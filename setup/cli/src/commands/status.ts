@@ -1,0 +1,72 @@
+// fieldbook status: the server's health, its status when it offers one, and the agent's state, in plain words.
+import { agentStatus, getHealth, getStatus, loadConfig, OutcropError, readToken } from '@fieldbook/shared'
+import type { OutcropHealth, OutcropStatus } from '@fieldbook/shared'
+import { parseArgs } from '../args.ts'
+import { EXIT, pathsOf } from '../context.ts'
+import type { Io } from '../context.ts'
+import { describeAgent } from './agent.ts'
+
+export async function statusCommand(argv: readonly string[], io: Io): Promise<number> {
+  const args = parseArgs(argv, ['json'])
+  const paths = pathsOf(io)
+  const config = await loadConfig(paths.configJson)
+  if (config === undefined) {
+    io.err('Fieldbook is not set up on this computer yet: run fieldbook setup.\n')
+    return EXIT.notSetUp
+  }
+  const server = config.server.url
+  let health: OutcropHealth | undefined
+  let healthError: string | undefined
+  try {
+    health = await getHealth(server, { timeoutMs: 5000 })
+  } catch (error) {
+    healthError = error instanceof OutcropError ? error.message : String(error)
+  }
+  let status: OutcropStatus | null | undefined
+  let statusError: string | undefined
+  if (health !== undefined) {
+    try {
+      const token = await readToken(paths.credentialsFile)
+      if (token === undefined) statusError = "This computer has no token for the server: run fieldbook setup."
+      else status = await getStatus(server, token, { health, timeoutMs: 5000 })
+    } catch (error) {
+      statusError = error instanceof Error ? error.message : String(error)
+    }
+  }
+  const agent = await agentStatus(paths)
+
+  if (args.flags.has('json')) {
+    io.out(`${JSON.stringify({ server: { url: server, health: health ?? null, error: healthError ?? null }, status: status ?? null, statusError: statusError ?? null, agent: agent ?? { state: 'stopped' } }, null, 2)}\n`)
+  } else {
+    io.out(`${describeServer(server, health, healthError)}\n`)
+    if (health !== undefined) io.out(`${describeStatus(status, statusError)}\n`)
+    io.out(`${describeAgent(agent)}\n`)
+  }
+  return health === undefined || statusError !== undefined || agent?.state === 'failed' ? EXIT.failed : EXIT.ok
+}
+
+export function describeServer(server: string, health: OutcropHealth | undefined, error: string | undefined): string {
+  if (health === undefined) return `Server: ${server} is not answering. ${error ?? ''} Is it on, and is this computer on the same network?`.replace(/\s+/g, ' ').trim()
+  const parts = [health.gateway === null ? null : `Outcrop gateway ${health.gateway}`, health.model === null ? null : `model ${health.model}`].filter((part) => part !== null)
+  const state =
+    health.status === 'ok' && health.loaded !== false
+      ? 'answering'
+      : health.status === 'loading'
+        ? 'on, and loading its model'
+        : health.status === 'switching'
+          ? 'on, and switching presets; requests wait until it is done'
+          : `on, but not ready (${health.status ?? 'no status'})`
+  return `Server: ${server} is ${state}${parts.length === 0 ? '' : ` (${parts.join(', ')})`}.`
+}
+
+export function describeStatus(status: OutcropStatus | null | undefined, error: string | undefined): string {
+  if (error !== undefined) return `  Its status for this computer: ${error}`
+  if (status === null || status === undefined) return '  Its status for this computer: not offered (this server is older than that).'
+  const facts = [
+    status.engine.preset === null ? null : `preset ${status.engine.preset}`,
+    status.conversations.atOnce === null ? null : `answers ${status.conversations.atOnce === 1 ? 'one conversation' : `${status.conversations.atOnce} conversations`} at a time`,
+    status.conversations.keptReady === null ? null : `keeps ${status.conversations.keptReady} ready`,
+    status.queue.running === null ? null : `${status.queue.running} running, ${status.queue.waiting ?? 0} waiting`,
+  ].filter((fact) => fact !== null)
+  return `  Its status: ${facts.length === 0 ? 'nothing it could tell' : facts.join('; ')}.`
+}

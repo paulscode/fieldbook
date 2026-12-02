@@ -1,0 +1,74 @@
+// What every command needs: where Fieldbook's files are, how to start the agent's supervisor, and what to write to.
+import { AgentError, fieldbookPaths, STARTED_BY_VARIABLE } from '@fieldbook/shared'
+import type { FieldbookPaths, SupervisorCommand } from '@fieldbook/shared'
+
+/** Fieldbook's version, as the patch and the status report it. */
+export const VERSION = '0.1.0'
+
+/** The exit codes, as `fieldbook --help` lists them. */
+export const EXIT = {
+  ok: 0,
+  failed: 1,
+  usage: 2,
+  notSetUp: 3,
+  checkFailed: 4,
+  alreadyRunning: 5,
+  cancelled: 130,
+} as const
+
+/** Where output goes, and what the command runs in. The real process, or a test's stand-in. */
+export interface Io {
+  readonly out: (text: string) => void
+  readonly err: (text: string) => void
+  readonly env: NodeJS.ProcessEnv
+  readonly cwd: string
+  /** Both stdin and stderr are a terminal: a question can be asked and answered. */
+  readonly interactive: boolean
+  /** stdout and stderr are the same terminal, so their lines interleave. */
+  readonly sharedTerminal: boolean
+  /** The script being run (`process.argv[1]`): how the supervisor is started again. */
+  readonly script: string
+}
+
+export function pathsOf(io: Io): FieldbookPaths {
+  return fieldbookPaths(io.env)
+}
+
+/**
+ * The dsh and Node to run, when the environment names them instead of install.json: FIELDBOOK_DSH_ROOT (tests and
+ * development) and FIELDBOOK_NODE; with only the first, the Node running this.
+ */
+export function overrides(env: NodeJS.ProcessEnv): { dshRoot: string | undefined; nodePath: string | undefined } {
+  const dshRoot = nonEmpty(env['FIELDBOOK_DSH_ROOT'])
+  const nodePath = nonEmpty(env['FIELDBOOK_NODE']) ?? (dshRoot === undefined ? undefined : process.execPath)
+  return { dshRoot, nodePath }
+}
+
+/** `fieldbook agent serve`, as this same program, with this environment. */
+export function supervisorCommand(io: Io): SupervisorCommand {
+  const env = { ...io.env }
+  // Whoever starts it says who they are; an inherited note is not theirs.
+  delete env[STARTED_BY_VARIABLE]
+  return { command: process.execPath, args: [io.script, 'agent', 'serve'], env }
+}
+
+/** The exit code for a failure to get the agent running. */
+export function exitCodeFor(error: unknown): number {
+  if (!(error instanceof AgentError)) return EXIT.failed
+  if (error.code !== 'failed') return EXIT.failed
+  if (error.findings.some((finding) => finding.code === 'not-set-up')) return EXIT.notSetUp
+  if (error.findings.some((finding) => finding.code === 'keeps-stopping')) return EXIT.failed
+  return EXIT.checkFailed
+}
+
+/** An agent failure in plain words, with what the checks found. */
+export function describeAgentError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  if (!(error instanceof AgentError) || error.findings.length === 0) return error.message
+  const found = error.findings.filter((finding) => finding.message !== error.message)
+  return [error.message, ...found.map((finding) => `  - ${finding.message}`)].join('\n')
+}
+
+function nonEmpty(value: string | undefined): string | undefined {
+  return value === undefined || value === '' ? undefined : value
+}

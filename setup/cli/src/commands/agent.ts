@@ -1,0 +1,124 @@
+// fieldbook agent start | stop | status | serve: the shared agent itself.
+import { AgentError, agentStatus, findOrStartAgent, serveAgent, STARTED_BY_VARIABLE, stopAgent } from '@fieldbook/shared'
+import type { AgentStatus } from '@fieldbook/shared'
+import { parseArgs, UsageError } from '../args.ts'
+import { describeAgentError, EXIT, exitCodeFor, overrides, pathsOf, supervisorCommand, VERSION } from '../context.ts'
+import type { Io } from '../context.ts'
+import { interimVerifyDump } from '../interim-check.ts'
+
+export async function agentCommand(argv: readonly string[], io: Io): Promise<number> {
+  const [sub, ...rest] = argv
+  switch (sub) {
+    case 'start':
+      parseArgs(rest)
+      return start(io)
+    case 'stop': {
+      const args = parseArgs(rest, ['force'])
+      return stop(io, args.flags.has('force'))
+    }
+    case 'status': {
+      const args = parseArgs(rest, ['json'])
+      return status(io, args.flags.has('json'))
+    }
+    case 'serve':
+      parseArgs(rest)
+      return serve(io)
+    default:
+      throw new UsageError(sub === undefined ? 'Say what to do with the agent: start, stop, status or serve.' : `"${sub.slice(0, 40)}" is not something the agent does: start, stop, status or serve.`)
+  }
+}
+
+async function start(io: Io): Promise<number> {
+  try {
+    // No lease: the agent stops by itself once nothing uses it.
+    const agent = await findOrStartAgent(pathsOf(io), { supervisor: supervisorCommand(io), client: 'cli', lease: 'none' })
+    io.out(`The agent is running (DeepSeek Harness ${agent.status.versions.dsh ?? '?'}). It stops by itself after ten minutes with nothing to do.\n`)
+    return EXIT.ok
+  } catch (error) {
+    io.err(`${describeAgentError(error)}\n`)
+    return exitCodeFor(error)
+  }
+}
+
+async function stop(io: Io, force: boolean): Promise<number> {
+  try {
+    if (!force) io.err('Waiting up to a minute for running sessions to finish…\n')
+    const outcome = await stopAgent(pathsOf(io), { force, timeoutMs: 60_000 })
+    io.out(outcome === 'stopped' ? 'The agent has stopped.\n' : 'The agent is not running.\n')
+    return EXIT.ok
+  } catch (error) {
+    io.err(`${error instanceof AgentError ? error.message : String(error)}\n`)
+    return EXIT.failed
+  }
+}
+
+async function status(io: Io, json: boolean): Promise<number> {
+  const found = await agentStatus(pathsOf(io))
+  if (json) {
+    io.out(`${JSON.stringify(found ?? { state: 'stopped' }, null, 2)}\n`)
+  } else {
+    io.out(`${describeAgent(found)}\n`)
+  }
+  return found?.state === 'failed' ? EXIT.failed : EXIT.ok
+}
+
+/** The agent's state, in plain words, on one or a few lines. */
+export function describeAgent(found: AgentStatus | undefined): string {
+  if (found === undefined) return 'Agent: not running. It starts when VS Code or `fieldbook run` needs it.'
+  const version = found.versions.dsh === null ? '' : ` (DeepSeek Harness ${found.versions.dsh})`
+  const by = found.startedBy === null ? '' : `, started by ${found.startedBy}: its commands get that environment`
+  switch (found.state) {
+    case 'ready': {
+      const sessions = found.sessionsRunning === null ? 'sessions unknown' : found.sessionsRunning === 1 ? '1 session running' : `${found.sessionsRunning} sessions running`
+      const jobs = found.jobsRunning === null || found.jobsRunning === 0 ? '' : `, ${found.jobsRunning} background ${found.jobsRunning === 1 ? 'command' : 'commands'}`
+      const clients = found.leases === 1 ? '1 client' : `${found.leases} clients`
+      const restarts = found.restarts === 0 ? '' : `\n  It was started again ${found.restarts === 1 ? 'once' : `${found.restarts} times`} after stopping unexpectedly.`
+      return `Agent: running since ${clock(found.readyAt ?? found.startedAt)}${version}${by}; ${sessions}${jobs}; ${clients}.${restarts}`
+    }
+    case 'starting':
+      return `Agent: starting${version}.`
+    case 'restarting':
+      return `Agent: starting again after it stopped unexpectedly${found.lastError === null ? '' : ` (${found.lastError.message})`}.`
+    case 'stopping':
+      return 'Agent: stopping.'
+    case 'failed': {
+      const error = found.lastError
+      const lines = [`Agent: not running. ${error?.message ?? 'It could not start.'}`]
+      for (const finding of error?.findings ?? []) if (finding.message !== error?.message) lines.push(`  - ${finding.message}`)
+      return lines.join('\n')
+    }
+  }
+}
+
+/** The supervisor in the foreground: what `agent start` runs, detached. */
+async function serve(io: Io): Promise<number> {
+  const paths = pathsOf(io)
+  const { dshRoot, nodePath } = overrides(io.env)
+  const outcome = await serveAgent({
+    paths,
+    verifyDump: interimVerifyDump(paths),
+    dshRoot,
+    nodePath,
+    env: withoutNote(io.env),
+    startedBy: io.env[STARTED_BY_VARIABLE] ?? 'terminal',
+    appVersion: VERSION,
+    handleSignals: true,
+    ...(io.sharedTerminal ? { echo: (line: string) => io.err(`${line}\n`) } : {}),
+  })
+  if (outcome === 'already-running') {
+    io.err('The agent is already running for this Fieldbook home.\n')
+    return EXIT.alreadyRunning
+  }
+  return EXIT.ok
+}
+
+function withoutNote(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const copy = { ...env }
+  delete copy[STARTED_BY_VARIABLE]
+  return copy
+}
+
+function clock(iso: string): string {
+  const time = new Date(iso)
+  return Number.isNaN(time.getTime()) ? iso : time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
