@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,7 +11,6 @@ import type { SandboxRunnerOptions } from '../src/sandbox-runner.ts'
 const PATHS = {
   bwrapPath: '/usr/bin/bwrap',
   ...sandboxFolders(fieldbookPaths({ HOME: '/home/YOU' }, { isPrivateFolder: () => false })),
-  emptyFile: '/home/YOU/.local/share/fieldbook/empty',
 }
 
 describe("sandboxFolders: Fieldbook's folders, as the sandbox treats them", () => {
@@ -74,10 +73,10 @@ describe('sandboxRunnerScript: the text', () => {
     ['bwrapPath', './bwrap'],
     ['hiddenFolders', ['dsh-home']],
     ['hiddenFolders', ['']],
-    ['emptyFile', '~/empty'],
+    ['bwrapPath', '~/bwrap'],
     ['hiddenFolders', ['/home/you/run\nexec sh']],
     ['readableFolders', ['/home/YOU/.local/share/fieldbook/a\rb']],
-    ['emptyFile', '/home/you/a\u0000b'],
+    ['bwrapPath', '/home/you/a\u0000b'],
   ] as [keyof SandboxRunnerOptions, string | string[]][])('refuses %s %j', (name, path) => {
     expect(() => sandboxRunnerScript({ ...PATHS, network: 'ask', [name]: path })).toThrow(`${name} must be an absolute path on one line`)
   })
@@ -105,7 +104,6 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     bwrapPath: join(awkward(), "b'w rap"),
     hiddenFolders: [join(awkward(), 'data'), join(awkward(), "run 'folder'"), join(awkward(), 'not made'), join(awkward(), 'state $x')],
     readableFolders: [join(awkward(), 'data', 'node')],
-    emptyFile: join(awkward(), 'empty $file'),
   })
   beforeAll(() => {
     // As the kernel names it, which is how the script and the stand-in see the folders in it.
@@ -149,12 +147,20 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
   // With /run empty, the folders NixOS and Guix System keep their programs in, again, where they exist.
   const SYSTEM_PROGRAMS = ['/run/current-system', '/run/wrappers', '/run/setuid-programs', '/run/opengl-driver'].flatMap((folder) => ['--ro-bind-try', folder, folder])
   const ASK = [...UNSET, '--new-session', '--unshare-ipc', '--tmpfs', '/tmp', '--tmpfs', '/run', ...SYSTEM_PROGRAMS, '--unshare-net']
-  const ALLOW = [...UNSET, '--new-session', '--unshare-ipc', '--tmpfs', '/tmp', '--tmpfs', '/run/user']
-  // With "allow", an empty file over each service socket that exists on this computer.
-  const sockets = (): string[] =>
-    ['/run/docker.sock', '/run/containerd/containerd.sock', '/run/podman/podman.sock', '/run/snapd.socket', '/run/snapd-snap.socket', '/run/dbus/system_bus_socket']
-      .filter((socket) => existsSync(socket) && statSync(socket).isSocket())
-      .flatMap((socket) => ['--ro-bind', paths().emptyFile, socket])
+  // With "allow", what name lookups take in /run, and the file /etc/resolv.conf leads to on this computer when that is there.
+  const resolvConf = existsSync('/etc/resolv.conf') ? realpathSync('/etc/resolv.conf') : ''
+  const ALLOW = [
+    ...UNSET,
+    '--new-session',
+    '--unshare-ipc',
+    '--tmpfs',
+    '/tmp',
+    '--tmpfs',
+    '/run',
+    ...SYSTEM_PROGRAMS,
+    ...['/run/systemd/resolve', '/run/avahi-daemon/socket'].flatMap((folder) => ['--ro-bind-try', folder, folder]),
+    ...(resolvConf.startsWith('/run/') ? ['--ro-bind-try', resolvConf, resolvConf] : []),
+  ]
   // Fieldbook's folders that are there, empty, then Node's copy readable.
   const hides = (): string[] => [
     ...['data', "run 'folder'", 'state $x'].flatMap((folder) => ['--tmpfs', join(awkward(), folder)]),
@@ -184,16 +190,17 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     expect(result).toEqual({ status: 0, args: [...DSH, ...ASK, ...hides(), ...COMMAND], stderr: '' })
   })
 
-  it('with "allow", the same without --unshare-net and with only /run/user empty, and the service sockets hidden', () => {
+  it('with "allow", the same without --unshare-net, and with what name lookups take in /run', () => {
     const result = run('allow', [...DSH, '--', ...COMMAND])
-    expect(result).toEqual({ status: 0, args: [...DSH, ...ALLOW, ...sockets(), ...hides(), ...COMMAND], stderr: '' })
+    expect(result).toEqual({ status: 0, args: [...DSH, ...ALLOW, ...hides(), ...COMMAND], stderr: '' })
   })
 
   it("makes dsh's mounts into a folder it empties again after emptying it, with dsh's own option, and no others", () => {
     const mounts = ['--bind', '/tmp/a project', '/tmp/a project', '--ro-bind-try', '/run/user/1000/x', '/run/user/1000/x', '--bind', '/run/y', '/run/y', '--bind-try', '/home/YOU/z', '/home/YOU/z', '--ro-bind', '/tmp', '/tmp']
     const again = ['--bind', '/tmp/a project', '/tmp/a project', '--ro-bind-try', '/run/user/1000/x', '/run/user/1000/x']
-    expect(run('ask', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ASK, ...again, '--bind', '/run/y', '/run/y', '--ro-bind', '/tmp', '/tmp', ...hides(), 'true'])
-    expect(run('allow', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ALLOW, ...sockets(), ...again, '--ro-bind', '/tmp', '/tmp', ...hides(), 'true'])
+    for (const [network, ours] of [['ask', ASK], ['allow', ALLOW]] as const) {
+      expect(run(network, [...mounts, '--', 'true']).args, network).toEqual([...mounts, ...ours, ...again, '--bind', '/run/y', '/run/y', '--ro-bind', '/tmp', '/tmp', ...hides(), 'true'])
+    }
   })
 
   it('keeps the protected files read-only in every folder commands may write in, from descriptors it then closes', () => {
@@ -214,7 +221,7 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     const mounts = ['--bind', project, project]
     expect(run('allow', [...mounts, '--', 'true'])).toEqual({
       status: 0,
-      args: [...mounts, ...ALLOW, ...sockets(), ...kept(project, project, ['.git', '.vscode', '.envrc', '.devcontainer', '.devcontainer.json', 'my app.code-workspace']), ...hides(), ...closing(3, 4, 5, 6, 8, 9), 'true'],
+      args: [...mounts, ...ALLOW, ...kept(project, project, ['.git', '.vscode', '.envrc', '.devcontainer', '.devcontainer.json', 'my app.code-workspace']), ...hides(), ...closing(3, 4, 5, 6, 8, 9), 'true'],
       stderr: '',
     })
     writeFileSync(join(project, '.hidden.code-workspace'), '')

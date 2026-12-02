@@ -60,8 +60,6 @@ export interface FieldbookPaths {
   readonly agentLog: string
   /** The script dsh runs every sandboxed command through. */
   readonly sandboxRunner: string
-  /** An empty file the sandbox shows in place of the credentials file. */
-  readonly emptyFile: string
   /** The source of truth: the server's address and the options. No secrets. */
   readonly configJson: string
   /** dsh's configuration, generated from `config.json`. Never edited by hand. */
@@ -148,7 +146,6 @@ function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: 
     clientsDir: join(runDir, 'clients'),
     agentLog: join(stateDir, 'agent.log'),
     sandboxRunner: join(dataDir, 'bin', 'fieldbook-sandbox'),
-    emptyFile: join(dataDir, 'empty'),
     configJson: join(configDir, 'config.json'),
     patchFile: join(configDir, 'dsh.patch.yml'),
     binLink: join(binDir, 'fieldbook'),

@@ -52,7 +52,21 @@ function whyNot(bwrap: string | undefined): string | undefined {
 const BWRAP = onPath('bwrap')
 const SKIPPED = whyNot(BWRAP)
 const SYSTEMD_RUN = onPath('systemd-run')
-const SERVICE_SOCKETS = ['/run/docker.sock', '/run/containerd/containerd.sock', '/run/podman/podman.sock', '/run/snapd.socket', '/run/snapd-snap.socket', '/run/dbus/system_bus_socket']
+// Sockets of services in /run that run what they are asked to, or reach other machines: none may be in reach.
+const SERVICE_SOCKETS = [
+  '/run/docker.sock',
+  '/run/containerd/containerd.sock',
+  '/run/podman/podman.sock',
+  '/run/snapd.socket',
+  '/run/snapd-snap.socket',
+  '/run/dbus/system_bus_socket',
+  '/run/libvirt/libvirt-sock',
+  '/run/libvirt/libvirt-sock-ro',
+  '/run/tailscale/tailscaled.sock',
+  '/run/systemd/private',
+]
+// The Outcrop dev stack, when the tests are given it: a server on this computer, for a fetch from inside.
+const DEV_STACK = process.env['FIELDBOOK_DEV_STACK']
 const VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO']
 
 /** Wait for a file to appear, for at most ten seconds. */
@@ -115,7 +129,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       [join(paths.cacheDir, 'download'), 'a download\n'],
       [NODE_FILE(), 'Node as nodejs.org publishes it\n'],
       [DSH_FILE(), '{"name":"dsh"}\n'],
-      [paths.emptyFile, ''],
+      [join(root, 'empty'), ''],
     ]
     for (const [file, text] of files) {
       mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 })
@@ -125,7 +139,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     mkdirSync(join(paths.sandboxRunner, '..'), { recursive: true, mode: 0o700 })
     for (const network of ['ask', 'allow'] as const) {
       const script = `${paths.sandboxRunner}-${network}`
-      writeFileSync(script, sandboxRunnerScript({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), emptyFile: paths.emptyFile, network }))
+      writeFileSync(script, sandboxRunnerScript({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), network }))
       chmodSync(script, 0o755)
     }
     // A port on this computer's loopback to try to reach from inside: nothing outside this test is contacted.
@@ -203,7 +217,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     const wait = ['sh', '-c', 'cd "$1" && touch ready; i=0; while [ ! -e go ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done; cat "$2"', 'sh', project(), paths.credentialsFile]
     for (const [how, start] of [
       ['the script', () => sandboxed('ask', dshArguments(project()), wait)],
-      ['the file alone', () => run(String(BWRAP), [...dshArguments(project()), '--ro-bind', paths.emptyFile, paths.credentialsFile, '--', ...wait])],
+      ['the file alone', () => run(String(BWRAP), [...dshArguments(project()), '--ro-bind', join(root, 'empty'), paths.credentialsFile, '--', ...wait])],
     ] as const) {
       const running = start()
       await appears(ready)
@@ -264,12 +278,37 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect((await sandboxed('ask', dshArguments(project()), ['getent', 'hosts', 'example.com'])).status).not.toBe(0)
   })
 
-  it('allow: /run/user is empty and each service socket is an empty file', async () => {
-    expect(await sandboxed('allow', dshArguments(project()), ['sh', '-c', 'ls -A /run/user'])).toEqual({ status: 0, stdout: '', stderr: '' })
-    for (const socket of SERVICE_SOCKETS.filter(isSocket)) {
-      expect((await plain(dshArguments(project()), ['test', '-S', socket])).status, socket).toBe(0)
-      expect(await sandboxed('allow', dshArguments(project()), ['sh', '-c', 'test ! -S "$1" && wc -c < "$1"', 'sh', socket]), socket).toEqual({ status: 0, stdout: '0\n', stderr: '' })
+  it('allow: /run is empty too, but for what looking up a name takes and the program folders: no user session, no service', async () => {
+    const userRun = `/run/user/${userInfo().uid}`
+    const resolvConf = realpathSync('/etc/resolv.conf')
+    // What this computer has of what the script keeps, by its first name in /run.
+    const kept = new Set(
+      ['/run/current-system', '/run/opengl-driver', '/run/setuid-programs', '/run/wrappers', '/run/systemd/resolve', '/run/avahi-daemon/socket', ...(resolvConf.startsWith('/run/') ? [resolvConf] : [])]
+        .filter((path) => existsSync(path))
+        .map((path) => path.split('/')[2]),
+    )
+    const listed = await sandboxed('allow', dshArguments(project()), ['sh', '-c', 'ls -A /run'])
+    expect(listed).toEqual({ status: 0, stdout: [...kept].sort().map((name) => `${name}\n`).join(''), stderr: '' })
+    if (existsSync('/run/systemd/resolve')) expect((await sandboxed('allow', dshArguments(project()), ['ls', '-A', '/run/systemd'])).stdout).toBe('resolve\n')
+    for (const socket of [...SERVICE_SOCKETS, `${userRun}/bus`, `${userRun}/systemd/private`]) {
+      expect((await sandboxed('allow', dshArguments(project()), ['test', '-e', socket])).status, socket).not.toBe(0)
     }
+  })
+
+  it.skipIf(!/^nameserver 127\.0\.0\.53$/m.test(readFileSync('/etc/resolv.conf', 'utf8')))(
+    "allow: a name is looked up through the system's resolver (systemd-resolved's stub here, which answers localhost itself)",
+    async () => {
+      // dns.resolve4 asks the name server /etc/resolv.conf names, as a program does that brings its own resolver.
+      const lookup = [process.execPath, '-e', "require('dns').resolve4('localhost', (e, a) => console.log(e ? e.code : a.join(',')))"]
+      expect(await sandboxed('allow', dshArguments(project()), lookup)).toEqual({ status: 0, stdout: '127.0.0.1\n', stderr: '' })
+      expect((await sandboxed('ask', dshArguments(project()), lookup)).stdout).not.toBe('127.0.0.1\n')
+    },
+  )
+
+  it.skipIf(DEV_STACK === undefined)('allow: an HTTP request to a server on this computer works, and with ask it does not', async () => {
+    const fetchHealth = [process.execPath, '-e', 'fetch(process.argv[1]).then((r) => console.log(r.status), (e) => console.log(e.cause?.code ?? e.message))', `${DEV_STACK}/health`]
+    expect(await sandboxed('allow', dshArguments(project()), fetchHealth)).toEqual({ status: 0, stdout: '200\n', stderr: '' })
+    expect((await sandboxed('ask', dshArguments(project()), fetchHealth)).stdout).not.toBe('200\n')
   })
 
   it.skipIf(SYSTEMD_RUN === undefined || !isSocket(`/run/user/${userInfo().uid}/systemd/private`))(

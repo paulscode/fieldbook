@@ -159,8 +159,7 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     if (bwrap !== undefined) {
       sandboxRunner = paths().sandboxRunner
       mkdirSync(join(paths().dataDir, 'bin'), { recursive: true })
-      writeFileSync(paths().emptyFile, '')
-      writeFileSync(sandboxRunner, sandboxRunnerScript({ bwrapPath: bwrap, ...sandboxFolders(paths()), emptyFile: paths().emptyFile, network: 'ask' }))
+      writeFileSync(sandboxRunner, sandboxRunnerScript({ bwrapPath: bwrap, ...sandboxFolders(paths()), network: 'ask' }))
       chmodSync(sandboxRunner, 0o755)
     }
     writeFileSync(patchFile(), generatePatch(config, { appVersion: APP_VERSION, sandboxRunner }))

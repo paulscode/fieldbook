@@ -19,13 +19,12 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true })
 })
 
-/** The script as setup writes it, and the empty file. */
+/** The script as setup writes it. */
 async function install(network: 'ask' | 'allow' = 'ask'): Promise<void> {
   await mkdir(dirname(paths.sandboxRunner), { recursive: true, mode: 0o700 })
-  const text = sandboxRunnerScript({ bwrapPath: BWRAP, ...sandboxFolders(paths), emptyFile: paths.emptyFile, network })
+  const text = sandboxRunnerScript({ bwrapPath: BWRAP, ...sandboxFolders(paths), network })
   await writeFile(paths.sandboxRunner, text, { mode: 0o700 })
   await chmod(paths.sandboxRunner, 0o700)
-  await writeFile(paths.emptyFile, '', { mode: 0o600 })
 }
 
 async function messages(network: 'ask' | 'allow' = 'ask', uid?: number): Promise<string[]> {
@@ -33,7 +32,7 @@ async function messages(network: 'ask' | 'allow' = 'ask', uid?: number): Promise
 }
 
 describe('the check of the sandbox script', () => {
-  it('passes the script Fieldbook writes for this home and these settings, mode 0700, with the empty file', async () => {
+  it('passes the script Fieldbook writes for this home and these settings, mode 0700', async () => {
     await install('ask')
     await expect(messages('ask')).resolves.toEqual([])
     await install('allow')
@@ -48,7 +47,7 @@ describe('the check of the sandbox script', () => {
       `The sandbox script ${paths.sandboxRunner} is not the one Fieldbook writes for this home and your settings (commands' network: ask): it was changed, or written for other settings. dsh runs every sandboxed command through it, so it decides what commands can reach. Run fieldbook setup again: it writes the script anew.`,
     )
     await install('ask')
-    await writeFile(paths.sandboxRunner, `${sandboxRunnerScript({ bwrapPath: BWRAP, ...sandboxFolders(paths), emptyFile: paths.emptyFile, network: 'ask' })}\n`)
+    await writeFile(paths.sandboxRunner, `${sandboxRunnerScript({ bwrapPath: BWRAP, ...sandboxFolders(paths), network: 'ask' })}\n`)
     expect(await messages('ask')).toEqual([expect.stringContaining('is not the one Fieldbook writes')])
     // A script for another bwrap is another script.
     expect(await checkSandboxScript({ paths, bwrapPath: '/opt/bwrap', network: 'ask' })).toHaveLength(1)
@@ -71,17 +70,9 @@ describe('the check of the sandbox script', () => {
     await install()
     await rm(paths.sandboxRunner)
     expect(await messages()).toEqual([`The sandbox script ${paths.sandboxRunner} is missing, and dsh would run every sandboxed command through it. Run fieldbook setup again: it writes the script anew.`])
-    await writeFile(join(root, 'elsewhere'), sandboxRunnerScript({ bwrapPath: BWRAP, ...sandboxFolders(paths), emptyFile: paths.emptyFile, network: 'ask' }), { mode: 0o700 })
+    await writeFile(join(root, 'elsewhere'), sandboxRunnerScript({ bwrapPath: BWRAP, ...sandboxFolders(paths), network: 'ask' }), { mode: 0o700 })
     await symlink(join(root, 'elsewhere'), paths.sandboxRunner)
     expect(await messages()).toEqual([expect.stringContaining('is not a plain file (it is a link, or a folder)')])
-  })
-
-  it('finds the empty file missing, or not empty', async () => {
-    await install()
-    await rm(paths.emptyFile)
-    expect(await messages()).toEqual([expect.stringContaining(`${paths.emptyFile} is missing: the sandbox script shows it to commands in place of each service socket`)])
-    await writeFile(paths.emptyFile, 'something')
-    expect(await messages()).toEqual([expect.stringContaining(`${paths.emptyFile} is not an empty file`)])
   })
 
   it("says so when the script cannot be made for this home's paths", async () => {

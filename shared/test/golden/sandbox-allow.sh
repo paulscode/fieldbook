@@ -13,7 +13,7 @@ for a do
   j=$((j + 1))
   if [ $at -gt 0 ]; then
     if [ $j = $((at + 2)) ]; then
-      case $a in /tmp | /tmp/* | /run/user | /run/user/*) again="$again $at" ;; esac
+      case $a in /tmp | /tmp/* | /run | /run/*) again="$again $at" ;; esac
       if [ $writes = 1 ]; then writable="$writable $at"; fi
       at=0
     fi
@@ -38,20 +38,22 @@ while [ $i -lt $d ]; do
 done
 shift
 m=$((n - d))
-set -- "$@" --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY --unsetenv GPG_AGENT_INFO --new-session --unshare-ipc --tmpfs /tmp --tmpfs /run/user
-for s in /run/docker.sock /run/containerd/containerd.sock /run/podman/podman.sock /run/snapd.socket /run/snapd-snap.socket /run/dbus/system_bus_socket; do
-  if [ -S "$s" ]; then set -- "$@" --ro-bind '/home/YOU/.local/share/fieldbook/empty' "$s"; fi
+# readlink says what a link or a descriptor leads to. It is taken from the system's folders, never from PATH.
+readlink=''
+for r in /usr/bin/readlink /bin/readlink /run/current-system/sw/bin/readlink /run/current-system/profile/bin/readlink; do
+  if [ -x "$r" ]; then readlink=$r; break; fi
 done
+set -- "$@" --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY --unsetenv GPG_AGENT_INFO --new-session --unshare-ipc --tmpfs /tmp --tmpfs /run --ro-bind-try /run/current-system /run/current-system --ro-bind-try /run/wrappers /run/wrappers --ro-bind-try /run/setuid-programs /run/setuid-programs --ro-bind-try /run/opengl-driver /run/opengl-driver --ro-bind-try /run/systemd/resolve /run/systemd/resolve --ro-bind-try /run/avahi-daemon/socket /run/avahi-daemon/socket
+# And the file /etc/resolv.conf leads to, where that is in /run.
+if [ -n "$readlink" ] && conf=$("$readlink" -f /etc/resolv.conf); then
+  case $conf in /run/*) set -- "$@" --ro-bind-try "$conf" "$conf" ;; esac
+fi
 # eval reads only "$@" and ${<number>}, never a path itself, so no path can become part of a command.
 for p in $again; do
   eval "set -- \"\$@\" \"\${$((m + p))}\" \"\${$((m + p + 1))}\" \"\${$((m + p + 2))}\""
 done
 # The protected files and folders of each folder commands may write in. Each is opened on a descriptor, and mounted
 # from it only if the descriptor is open on that very path, not on what a link there leads to.
-readlink=''
-for r in /usr/bin/readlink /bin/readlink /run/current-system/sw/bin/readlink /run/current-system/profile/bin/readlink; do
-  if [ -x "$r" ]; then readlink=$r; break; fi
-done
 # The descriptors still free, each followed by a space; and the ones used, as the redirections that close them.
 free='3 4 5 6 8 9 '; close=''
 for p in $writable; do

@@ -10,12 +10,14 @@
 // dsh calls its runner as `<runner> <dsh's bwrap arguments> -- <command>`. This script puts Fieldbook's own
 // arguments just before the first "--", after every one of dsh's, because a later mount wins over an earlier one:
 //
-// - always: the desktop's and agents' variables unset, a new session (no terminal to type into), no shared IPC, and
-//   an empty /tmp (dsh adds one only when commands may write);
-// - with `ask`: an empty /run as well (the user's and the system's services, and the DNS resolver, which would
-//   otherwise be a way out), but for the folders NixOS and Guix System keep their programs in, and no network;
-// - with `allow`: an empty /run/user, and an empty file over each of the system's service sockets that exist. The
-//   desktop's X11 server stays in reach through its abstract socket, which only a network namespace hides;
+// - always: the desktop's and agents' variables unset, a new session (no terminal to type into), no shared IPC, an
+//   empty /tmp (dsh adds one only when commands may write), and an empty /run: the user's and the system's services
+//   (systemd, the session and system buses, docker, libvirt, a VPN's daemon) are all there. Only the folders NixOS
+//   and Guix System keep their programs in are mounted again;
+// - with `ask`: no network either;
+// - with `allow`: in /run, what looking up a name takes as well: systemd-resolved's folder, the file /etc/resolv.conf
+//   leads to (NetworkManager's, resolvconf's), and avahi's socket for .local names. The desktop's X11 server stays in
+//   reach through its abstract socket, which only a network namespace hides;
 // - then each of dsh's own mounts that one of those empty folders would hide, again, so that dsh's view of the
 //   project stays as dsh made it;
 // - then, in each folder dsh lets commands write in, the files and folders that make a program outside the sandbox
@@ -52,11 +54,6 @@ export interface SandboxRunnerOptions {
    * `hiddenFolders`.
    */
   readonly readableFolders: readonly string[]
-  /**
-   * An empty regular file, which the caller creates and keeps empty: with `allow`, commands see it in place of each
-   * service socket. It must exist whenever dsh runs a command, since bwrap cannot mount over a path that is not there.
-   */
-  readonly emptyFile: string
   /** `ask`: commands have no network, and leaving the sandbox for it takes an approval. `allow`: they have it. */
   readonly network: CommandsNetwork
 }
@@ -84,17 +81,18 @@ function isInside(path: string, folder: string): boolean {
 const UNSET_VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO']
 
 /**
- * Sockets of system services that run what they are asked to, outside the sandbox. With `ask` all of /run is
- * hidden; with `allow` these are, each where it exists (a mount needs something to mount over).
- */
-const SERVICE_SOCKETS = ['/run/docker.sock', '/run/containerd/containerd.sock', '/run/podman/podman.sock', '/run/snapd.socket', '/run/snapd-snap.socket', '/run/dbus/system_bus_socket']
-
-/**
  * Folders in /run that hold the system's programs on NixOS and Guix System, which PATH names there
  * (/run/current-system/sw/bin, /run/wrappers/bin; /run/current-system/profile/bin, /run/setuid-programs), and the
  * graphics drivers NixOS puts in /run/opengl-driver. Mounted again, read-only, where they exist, once /run is empty.
  */
 const SYSTEM_PROGRAM_FOLDERS = ['/run/current-system', '/run/wrappers', '/run/setuid-programs', '/run/opengl-driver']
+
+/**
+ * What looking up a name takes in /run, mounted again read-only with `allow`, where it exists: systemd-resolved's
+ * folder, which /etc/resolv.conf most often leads to (its stub listens on 127.0.0.53, and its socket answers
+ * lookups only), and avahi's socket, through which .local names are looked up. Neither runs anything it is asked to.
+ */
+const NAME_LOOKUP = ['/run/systemd/resolve', '/run/avahi-daemon/socket']
 
 /** bwrap's options that mount a source on a destination writable: the two words after each are the two paths. */
 const WRITABLE_MOUNT_OPTIONS = ['--bind', '--bind-try', '--dev-bind', '--dev-bind-try']
@@ -121,8 +119,8 @@ const PROTECTED_IN_PROJECTS = ['.git', '.vscode', '.envrc', '.devcontainer', '.d
 const DESCRIPTORS = [3, 4, 5, 6, 8, 9]
 
 /**
- * Where the script looks for readlink, which tells it what a descriptor is open on: the system's folders only, never
- * PATH, where a folder of the project could come first with a program of its own.
+ * Where the script looks for readlink, which tells it what a descriptor is open on and where /etc/resolv.conf leads:
+ * the system's folders only, never PATH, where a folder of the project could come first with a program of its own.
  */
 const READLINK_PATHS = ['/usr/bin/readlink', '/bin/readlink', '/run/current-system/sw/bin/readlink', '/run/current-system/profile/bin/readlink']
 
@@ -132,7 +130,7 @@ const READLINK_PATHS = ['/usr/bin/readlink', '/bin/readlink', '/run/current-syst
  * ones, or `network` is neither `ask` nor `allow`.
  */
 export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
-  const { bwrapPath, hiddenFolders, readableFolders, emptyFile, network } = options
+  const { bwrapPath, hiddenFolders, readableFolders, network } = options
   const word = (name: keyof SandboxRunnerOptions, path: string): string => {
     if (typeof path !== 'string' || !posix.isAbsolute(path) || /[\n\r\0]/.test(path)) {
       throw new Error(`sandboxRunnerScript: ${name} must be an absolute path on one line.`)
@@ -140,7 +138,6 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     return shellQuote(path)
   }
   if (network !== 'ask' && network !== 'allow') throw new Error('sandboxRunnerScript: network must be "ask" or "allow".')
-  const empty = word('emptyFile', emptyFile)
   const bwrap = word('bwrapPath', bwrapPath)
   const ownFolders = hiddenFolders.map((folder) => word('hiddenFolders', posix.normalize(folder)))
   const readable = readableFolders.map((folder) => {
@@ -151,13 +148,15 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     return quoted
   })
   // The system's folders the script mounts empty, and so the destinations of dsh's mounts to make again after.
-  const emptied = network === 'ask' ? ['/tmp', '/run'] : ['/tmp', '/run/user']
+  const emptied = ['/tmp', '/run']
+  const again = (folders: readonly string[]): string[] => folders.flatMap((folder) => ['--ro-bind-try', folder, folder])
   const ours = [
     ...UNSET_VARIABLES.flatMap((name) => ['--unsetenv', name]),
     '--new-session',
     '--unshare-ipc',
     ...emptied.flatMap((folder) => ['--tmpfs', folder]),
-    ...(network === 'ask' ? [...SYSTEM_PROGRAM_FOLDERS.flatMap((folder) => ['--ro-bind-try', folder, folder]), '--unshare-net'] : []),
+    ...again(SYSTEM_PROGRAM_FOLDERS),
+    ...(network === 'ask' ? ['--unshare-net'] : again(NAME_LOOKUP)),
   ]
   return [
     '#!/bin/sh',
@@ -204,12 +203,18 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     'done',
     'shift',
     'm=$((n - d))',
+    '# readlink says what a link or a descriptor leads to. It is taken from the system\'s folders, never from PATH.',
+    "readlink=''",
+    `for r in ${READLINK_PATHS.join(' ')}; do`,
+    '  if [ -x "$r" ]; then readlink=$r; break; fi',
+    'done',
     `set -- "$@" ${ours.join(' ')}`,
     ...(network === 'allow'
       ? [
-          `for s in ${SERVICE_SOCKETS.join(' ')}; do`,
-          `  if [ -S "$s" ]; then set -- "$@" --ro-bind ${empty} "$s"; fi`,
-          'done',
+          '# And the file /etc/resolv.conf leads to, where that is in /run.',
+          'if [ -n "$readlink" ] && conf=$("$readlink" -f /etc/resolv.conf); then',
+          '  case $conf in /run/*) set -- "$@" --ro-bind-try "$conf" "$conf" ;; esac',
+          'fi',
         ]
       : []),
     '# eval reads only "$@" and ${<number>}, never a path itself, so no path can become part of a command.',
@@ -218,10 +223,6 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     'done',
     "# The protected files and folders of each folder commands may write in. Each is opened on a descriptor, and mounted",
     "# from it only if the descriptor is open on that very path, not on what a link there leads to.",
-    "readlink=''",
-    `for r in ${READLINK_PATHS.join(' ')}; do`,
-    '  if [ -x "$r" ]; then readlink=$r; break; fi',
-    'done',
     "# The descriptors still free, each followed by a space; and the ones used, as the redirections that close them.",
     `free='${DESCRIPTORS.join(' ')} '; close=''`,
     'for p in $writable; do',

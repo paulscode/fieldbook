@@ -471,10 +471,9 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     const config = await loadConfig(paths.configJson)
     if (config === undefined) throw new Error('no config.json')
     // As setup writes them.
-    const script = sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), emptyFile: paths.emptyFile, network: config.options.commandsNetwork })
+    const script = sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), network: config.options.commandsNetwork })
     mkdirSync(dirname(paths.sandboxRunner), { recursive: true, mode: 0o700 })
     writeFileSync(paths.sandboxRunner, script, { mode: 0o700 })
-    writeFileSync(paths.emptyFile, '', { mode: 0o600 })
 
     const connection = await connect(target)
     expect(readFileSync(paths.patchFile, 'utf8')).toContain(paths.sandboxRunner)
@@ -519,8 +518,7 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     const config = await loadConfig(paths.configJson)
     if (config === undefined) throw new Error('no config.json')
     mkdirSync(dirname(paths.sandboxRunner), { recursive: true, mode: 0o700 })
-    writeFileSync(paths.sandboxRunner, sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), emptyFile: paths.emptyFile, network: config.options.commandsNetwork }), { mode: 0o700 })
-    writeFileSync(paths.emptyFile, '', { mode: 0o600 })
+    writeFileSync(paths.sandboxRunner, sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), network: config.options.commandsNetwork }), { mode: 0o700 })
     mkdirSync(paths.cacheDir, { mode: 0o700 })
     writeFileSync(join(paths.cacheDir, 'download'), 'a download\n')
 
@@ -534,7 +532,8 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     const folders = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir, paths.nodeFolder]
     const job = scripted('bash', {
       description: 'Look later',
-      command: `sleep 1; for d in ${folders.map((folder) => `'${folder}'`).join(' ')}; do echo "[$d]"; ls -A "$d"; done > seen.txt 2>&1`,
+      // Written whole, then renamed, so that the test never reads half of it.
+      command: `sleep 1; for d in ${folders.map((folder) => `'${folder}'`).join(' ')}; do echo "[$d]"; ls -A "$d"; done > seen.partial 2>&1; mv seen.partial seen.txt`,
       run_in_background: true,
     })
     await promptSession(gw, { sessionId, content: `Work it out. ${workflow} ${job}` })
@@ -542,7 +541,7 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     const results = JSON.stringify((await eventsOf(gw, sessionId)).filter((event) => event.type === 'tool/result'))
     expect(results).toContain('workflow \\"Answer\\" completed (0 agents).\\nReturn value:\\n42')
     const seen = join(target.project, 'seen.txt')
-    await eventually(() => existsSync(seen) && readFileSync(seen, 'utf8').includes(`[${paths.nodeFolder}]`), 60_000, 'the background job to write what it saw')
+    await eventually(() => existsSync(seen), 60_000, 'the background job to write what it saw')
     expect(readFileSync(seen, 'utf8')).toBe(
       `[${paths.dataDir}]\ndsh\nnode\n[${paths.configDir}]\n[${paths.stateDir}]\n[${paths.cacheDir}]\n[${paths.nodeFolder}]\n${process.versions.node}\n`,
     )
