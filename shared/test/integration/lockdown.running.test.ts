@@ -18,7 +18,7 @@ import WebSocket from 'ws'
 import { defaultConfig } from '../../src/config.ts'
 import type { FieldbookConfig } from '../../src/config.ts'
 import { writeToken } from '../../src/credentials.ts'
-import { checkDump, checkProfileBundles, checkRunning, parsePinnedDefaults, parsePinnedRows } from '../../src/lockdown.ts'
+import { checkDump, checkHomeFiles, checkProfileBundles, checkRunning, parsePinnedDefaults, parsePinnedRows } from '../../src/lockdown.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import { sandboxRunnerScript } from '../../src/sandbox-runner.ts'
@@ -171,11 +171,12 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     if (scratch !== '') rmSync(scratch, { recursive: true, force: true })
   })
 
-  it('passes the checks before a start', () => {
+  it('passes the checks before a start', async () => {
     const result = dump()
     expect(result).toMatchObject({ status: 0, stderr: '' })
     expect(checkDump({ dump: result.stdout, stderr: result.stderr, config, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner })).toEqual({ ok: true, findings: [] })
     expect(checkProfileBundles(readFileSync(paths().profilePackageJson, 'utf8'))).toEqual({ ok: true, findings: [] })
+    expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
   })
 
   it('starts with the hot-reload rows switched off, and passes the checks after a start', async () => {
@@ -284,9 +285,11 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     )
   })
 
-  it('stops, having reported nothing that failed to load, and the check with the limits it was given still passes', async () => {
+  it('stops, having reported nothing that failed to load, and the checks for the next start pass on what it left', async () => {
     await stop()
     expect(output).not.toMatch(/did not activate|warning/i)
+    // dsh's home now holds what a run writes: sessions, storages, and the subagent limits in the profile patch.
+    expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
     const result = dump()
     expect(result).toMatchObject({ status: 0, stderr: '' })
     expect(checkDump({ dump: result.stdout, stderr: result.stderr, config, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner })).toEqual({ ok: true, findings: [] })

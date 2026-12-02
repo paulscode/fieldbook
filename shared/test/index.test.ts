@@ -32,6 +32,7 @@ const PUBLIC_API: string[] = [
   'parseDump',
   // lockdown
   'checkDump',
+  'checkHomeFiles',
   'checkProfileBundles',
   'checkRunning',
   'parsePinnedDefaults',

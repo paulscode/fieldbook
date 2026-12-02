@@ -1,8 +1,12 @@
-import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { ConfigError, defaultConfig } from '../src/config.ts'
 import { parseDump } from '../src/dump.ts'
-import { checkDump, checkProfileBundles, checkRunning, networkPackage, parsePinnedDefaults, parsePinnedRows, pinnedRowsOf, PROFILE_BUNDLES } from '../src/lockdown.ts'
+import { checkDump, checkHomeFiles, checkProfileBundles, checkRunning, networkPackage, parsePinnedDefaults, parsePinnedRows, pinnedRowsOf, PROFILE_BUNDLES } from '../src/lockdown.ts'
+import { fieldbookPaths } from '../src/paths.ts'
+import type { FieldbookPaths } from '../src/paths.ts'
 import type { DumpCheckInput, LockdownCode, LockdownResult, RunningCheckInput } from '../src/lockdown.ts'
 import { ALL_PRESET_IDS } from '../src/presets.ts'
 import { allRules, patchModel } from '../src/rows.ts'
@@ -445,6 +449,71 @@ describe('checkProfileBundles', () => {
 
   it.each(['', 'not json', '[]', 'null'])('fails on %j', (text) => {
     expect(checkProfileBundles(text).findings.map((finding) => finding.code)).toEqual(['profile-unreadable'])
+  })
+})
+
+describe('checkHomeFiles', () => {
+  let root = ''
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'fieldbook-home-files-'))
+  })
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+  const paths = (): FieldbookPaths => fieldbookPaths({ FIELDBOOK_HOME: root })
+  const web = (): string => dirname(paths().profilePackageJson)
+  /** A dsh home as dsh leaves it after a run: the four files of its profile, sessions, storages, credentials. */
+  function asDshLeavesIt(): void {
+    mkdirSync(web(), { recursive: true })
+    for (const name of ['cordis.patch.yml', 'cordis.yml', 'package.json', 'pnpm-workspace.yaml']) writeFileSync(join(web(), name), '')
+    for (const name of ['sessions', 'storages']) mkdirSync(join(paths().dshHome, name), { recursive: true })
+    writeFileSync(paths().credentialsFile, '')
+    mkdirSync(paths().runDir, { recursive: true })
+  }
+  const codesOf = async (): Promise<string[]> => (await checkHomeFiles(paths())).findings.map((finding) => finding.code)
+
+  it('passes a home as dsh leaves it, and one that does not exist yet', async () => {
+    expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
+    asDshLeavesIt()
+    expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
+  })
+
+  it.each([
+    ["a .env in dsh's home", (): void => writeFileSync(join(paths().dshHome, '.env'), 'DEEPSEEK_API_KEY=TESTTEST\n'), ['env-file']],
+    ['a .env in the folder dsh starts in', (): void => writeFileSync(join(paths().runDir, '.env'), ''), ['env-file']],
+    ['a .env that is a folder', (): void => mkdirSync(join(paths().runDir, '.env')), ['env-file']],
+    ['a .env that is a link to nowhere', (): void => symlinkSync(join(root, 'nowhere'), join(paths().dshHome, '.env')), ['env-file']],
+    [
+      'node_modules in the web profile',
+      (): void => {
+        mkdirSync(join(web(), 'node_modules', '@deepseek-ai', 'dsh-sandbox-local'), { recursive: true })
+      },
+      ['profile-node-modules'],
+    ],
+    [
+      'node_modules deeper in another profile',
+      (): void => {
+        mkdirSync(join(paths().dshHome, 'profiles', 'acp', 'x', 'node_modules'), { recursive: true })
+      },
+      ['profile-node-modules'],
+    ],
+    ['node_modules as a link', (): void => symlinkSync(root, join(web(), 'node_modules')), ['profile-node-modules']],
+    ['an exemption file for plugins dsh would not load', (): void => writeFileSync(join(web(), 'compatibility.json'), '{}'), ['profile-file']],
+    ['a file left over from an unfinished write', (): void => writeFileSync(join(web(), 'package.json.lock'), '1\n'), ['profile-file']],
+    ['a folder of its own', (): void => mkdirSync(join(web(), '.dsh-module-fallback')), ['profile-file']],
+  ] as [string, () => void, string[]][])('fails with %s', async (_name, change, expected) => {
+    asDshLeavesIt()
+    change()
+    expect(await codesOf()).toEqual(expected)
+  })
+
+  it('says what it found, why it matters and what to do', async () => {
+    asDshLeavesIt()
+    writeFileSync(join(paths().runDir, '.env'), '')
+    const [finding] = (await checkHomeFiles(paths())).findings
+    expect(finding?.message).toBe(
+      `Fieldbook found ${join(paths().runDir, '.env')}. dsh reads a .env file in the folder dsh is started in and takes settings and keys from it, which could change what dsh does or where it connects. Delete it, or move it out of ${paths().runDir}.`,
+    )
   })
 })
 

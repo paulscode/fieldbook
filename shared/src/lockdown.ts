@@ -5,17 +5,23 @@
 // only a warning, and the other layers can add rows the patch cannot prevent. So the patch is verified, not trusted:
 //
 // - before dsh starts, `checkDump` reads dsh's own account of the configuration it would start with
-//   (`dsh web --patch FILE --dump-config`, which starts nothing), and `checkProfileBundles` reads the list of
-//   bundles in dsh's profile folder;
+//   (`dsh web --patch FILE --dump-config`, which starts nothing), `checkProfileBundles` reads the list of bundles in
+//   dsh's profile folder, and `checkHomeFiles` looks for files in dsh's home that would change dsh without showing in
+//   the dump;
 // - after it starts, `checkRunning` reads what dsh reports: the dump cannot see a row that fails to load.
 //
 // What is required is rows.ts, the same data the patch is written from, so the two cannot drift apart. Each check
 // returns findings, each with a stable code and a plain message that names the row and says why it matters; no
-// finding means the check passed. The checks are pure: text and data in, findings out.
+// finding means the check passed. The checks are pure, text and data in and findings out, but for checkHomeFiles,
+// which reads the folders it checks.
+import type { Dirent } from 'node:fs'
+import { lstat, readdir } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import type { FieldbookConfig } from './config.ts'
 import { parseConfig } from './config.ts'
 import { DumpError, dumpRow, parseDump } from './dump.ts'
 import type { DumpRow } from './dump.ts'
+import type { FieldbookPaths } from './paths.ts'
 import { ALL_PRESET_IDS, PRESET_PACKAGE } from './presets.ts'
 import { allRules, patchModel, PROVIDER_ID } from './rows.ts'
 import type { InsertedRow, PatchOptions, RowRule } from './rows.ts'
@@ -92,6 +98,13 @@ export type LockdownCode =
   | 'profile-bundles'
   /** The profile names packages of its own. */
   | 'profile-packages'
+  // checkHomeFiles
+  /** A `.env` file in dsh's home or in the folder it starts in. */
+  | 'env-file'
+  /** A `node_modules` folder in dsh's profiles. */
+  | 'profile-node-modules'
+  /** A file in dsh's profile folder that dsh does not write there itself. */
+  | 'profile-file'
   // checkRunning
   /** What the running dsh reported cannot be read. */
   | 'running-unreadable'
@@ -631,6 +644,91 @@ export function checkProfileBundles(packageJsonText: string): LockdownResult {
     if (!empty) findings.push({ code: 'profile-packages', message: `${file} names packages of its own under "${key}": ${shown(value)}. dsh can load them as plugins, and none of them is Fieldbook's or part of the pinned dsh.` })
   }
   return result(findings)
+}
+
+// --- Before dsh starts: its home ---
+
+/**
+ * What dsh writes into its profile folder itself, seen by running it: the bundle list, the root and the patch of the
+ * composition, and pnpm's workspace file. Anything else there was put there by something else.
+ */
+const PROFILE_FILES = new Set(['cordis.patch.yml', 'cordis.yml', 'package.json', 'pnpm-workspace.yaml'])
+
+/**
+ * Check the files in dsh's home that would change dsh without showing in its dump, before a start. It fails on:
+ * a `.env` in dsh's home or in the folder dsh starts in (dsh reads both, for settings and keys); a `node_modules`
+ * folder anywhere in its profiles (dsh loads a package from there before its own installed copy); and anything in the
+ * `web` profile's folder that dsh does not write there itself. A home that does not exist yet has nothing to refuse.
+ */
+export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownResult> {
+  const findings: Finding[] = []
+  for (const [folder, what] of [
+    [paths.dshHome, "dsh's home"],
+    [paths.runDir, 'the folder dsh is started in'],
+  ] as const) {
+    const file = join(folder, '.env')
+    if (await present(file)) {
+      findings.push({
+        code: 'env-file',
+        message: `Fieldbook found ${file}. dsh reads a .env file in ${what} and takes settings and keys from it, which could change what dsh does or where it connects. Delete it, or move it out of ${folder}.`,
+      })
+    }
+  }
+  const profiles = join(paths.dshHome, 'profiles')
+  for (const folder of await nodeModulesIn(profiles)) {
+    findings.push({
+      code: 'profile-node-modules',
+      message: `Fieldbook found ${folder}. dsh loads a package from a node_modules folder in its profiles before its own installed copy, so a package there would run in place of dsh's own. Delete that folder.`,
+    })
+  }
+  const web = dirname(paths.profilePackageJson)
+  for (const name of await entries(web)) {
+    if (PROFILE_FILES.has(name) || name === 'node_modules') continue
+    findings.push({
+      code: 'profile-file',
+      message: `Fieldbook found ${join(web, name)} in dsh's profile folder, where dsh does not write it itself. dsh composes its configuration from that folder, so Fieldbook cannot tell what this does. Delete it, or move it elsewhere.`,
+    })
+  }
+  return result(findings)
+}
+
+/** Whether something is at a path: a file, a folder or a link, even a broken one. */
+async function present(path: string): Promise<boolean> {
+  try {
+    await lstat(path)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
+/** The names in a folder, sorted; none when it does not exist. */
+async function entries(folder: string): Promise<string[]> {
+  try {
+    return (await readdir(folder)).sort()
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+}
+
+/** Every `node_modules` under a folder, of any kind, without going into one or following a link. */
+async function nodeModulesIn(folder: string): Promise<string[]> {
+  let found: Dirent[]
+  try {
+    found = await readdir(folder, { withFileTypes: true })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+  const folders: string[] = []
+  for (const entry of found.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))) {
+    const path = join(folder, entry.name)
+    if (entry.name === 'node_modules') folders.push(path)
+    else if (entry.isDirectory()) folders.push(...(await nodeModulesIn(path)))
+  }
+  return folders
 }
 
 // --- After dsh starts ---
