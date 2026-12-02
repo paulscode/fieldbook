@@ -54,3 +54,122 @@ export type { SessionFolderCheck, SessionFolderProblem } from './session-folder.
 export { shellQuote } from './shell.ts'
 export { JsExpression } from './values.ts'
 export type { DumpValue, PatchValue } from './values.ts'
+export { LineRedactor, REDACTED, redactSecrets } from './redact.ts'
+export { GatewayError, isGatewayError } from './gateway/errors.ts'
+export type { ClientErrorCode } from './gateway/errors.ts'
+export { EventChannel, GatewayClient } from './gateway/client.ts'
+export type {
+  CallOptions,
+  EventHandlers,
+  EventOutcome,
+  GatewayRpc,
+  GatewayStream,
+  GatewayStreams,
+  QuestionAnswer,
+  SocketOptions,
+  StreamEnd,
+  StreamHandlers,
+} from './gateway/client.ts'
+export {
+  assistantTextOf,
+  eventsOfRecords,
+  expandCompactStream,
+  interactionOf,
+  parseEventsItem,
+  parseFollowFrame,
+  parseSessionEvent,
+  parseSessionSummary,
+  parseStreamChunk,
+  sessionNotice,
+  toolCallOf,
+  turnEndOf,
+} from './gateway/wire.ts'
+export type {
+  ActiveAttempt,
+  ApprovalDecision,
+  ApprovalInteraction,
+  AssistantStreamFrame,
+  EventsEmit,
+  EventsItem,
+  FollowFrame,
+  FollowSnapshot,
+  Interaction,
+  OtherInteraction,
+  Question,
+  QuestionOption,
+  QuestionsInteraction,
+  SessionEvent,
+  SessionHeader,
+  SessionNotice,
+  SessionSummary,
+  StreamChunk,
+  TokenUsage,
+  ToolCall,
+  TurnEnd,
+} from './gateway/wire.ts'
+export {
+  archiveSession,
+  cancelTurn,
+  createSession,
+  describeSettings,
+  executeCommand,
+  followSession,
+  forkSession,
+  listAgentPresets,
+  listJobs,
+  listSessions,
+  modelCatalog,
+  promptSession,
+  renameSession,
+  selectModel,
+  sessionEvents,
+  sessionState,
+  setSubagentLimit,
+  updateQueue,
+  updateSettings,
+  waitForSession,
+} from './gateway/api.ts'
+export type {
+  AgentPreset,
+  BackgroundJob,
+  CommandOutcome,
+  CreateSessionRequest,
+  EventsPage,
+  EventsRequest,
+  FollowHandlers,
+  FollowOptions,
+  ModelCatalog,
+  ModelChoice,
+  PromptPart,
+  PromptRequest,
+  QueueAction,
+  QueuedPrompt,
+  SessionAddress,
+  SessionState,
+  SettingsNamespace,
+  SubagentLimit,
+  WaitRequest,
+  WaitResult,
+} from './gateway/api.ts'
+export { OutcropError } from './outcrop/http.ts'
+export type { OutcropErrorCode, RequestOptions as OutcropRequestOptions } from './outcrop/http.ts'
+export { getHealth, parseHealth } from './outcrop/health.ts'
+export type { OutcropHealth } from './outcrop/health.ts'
+export { getStatus, parseStatus } from './outcrop/status.ts'
+export type { OutcropPreset, OutcropRequest, OutcropStatus, StatusOptions } from './outcrop/status.ts'
+export { capacityFromStatus, subagentLimit, UNREPORTED_CAPACITY } from './outcrop/limit.ts'
+export type { ServerCapacity, SubagentLimitDecision, SubagentLimitInput, SubagentSetting } from './outcrop/limit.ts'
+export { agentFiles, readAgentRecord } from './agent/files.ts'
+export type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './agent/files.ts'
+export { InstallError, readInstall, resolveDshLauncher, writeInstall } from './agent/install.ts'
+export type { DshLauncher, InstallRecord } from './agent/install.ts'
+export { agentConfigHash, dshEnvironment, STARTED_BY_VARIABLE } from './agent/launch.ts'
+export type { AgentConfigFacts, DshEnvironment } from './agent/launch.ts'
+export { verifyRunningDsh } from './agent/dsh.ts'
+export type { CheckResult, VerifyDump, VerifyRunning } from './agent/dsh.ts'
+export { DEFAULT_RESTART_POLICY } from './agent/restart.ts'
+export type { RestartPolicy } from './agent/restart.ts'
+export { serveAgent } from './agent/supervisor.ts'
+export type { AgentStatus, ServeAgentOptions, ServeOutcome } from './agent/supervisor.ts'
+export { AgentError, agentStatus, findOrStartAgent, stopAgent } from './agent/client.ts'
+export type { AgentConnection, AgentErrorCode, FindOrStartOptions, SupervisorCommand } from './agent/client.ts'

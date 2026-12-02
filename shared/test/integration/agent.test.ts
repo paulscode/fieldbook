@@ -1,0 +1,373 @@
+import { spawn } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { hostname } from 'node:os'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { agentStatus, findOrStartAgent, stopAgent } from '../../src/agent/client.ts'
+import type { AgentConnection } from '../../src/agent/client.ts'
+import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
+import { bootId, identityOf, isAlive, waitForExit } from '../../src/agent/processes.ts'
+import { cancelTurn, createSession, followSession, promptSession, sessionEvents, sessionState } from '../../src/gateway/api.ts'
+import { GatewayClient } from '../../src/gateway/client.ts'
+import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
+import { turnEndOf } from '../../src/gateway/wire.ts'
+import { eventually, integrationSettings, makeHome, scripted, supervisorFor } from './helpers.ts'
+import type { TestHome } from './helpers.ts'
+
+// Each test starts or drives dsh, which takes seconds; on a busy machine, more.
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 })
+
+const settings = integrationSettings()
+const homes: TestHome[] = []
+const connections: AgentConnection[] = []
+
+afterEach(async () => {
+  for (const connection of connections.splice(0)) await connection.dispose()
+  for (const home of homes.splice(0)) await home.remove()
+})
+
+async function home(extraEnv: NodeJS.ProcessEnv = {}): Promise<TestHome> {
+  if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
+  const created = await makeHome(settings, extraEnv)
+  homes.push(created)
+  return created
+}
+
+async function connect(target: TestHome, options: Parameters<typeof supervisorFor>[1] = {}): Promise<AgentConnection> {
+  const connection = await findOrStartAgent(target.paths, { supervisor: supervisorFor(target, options), client: 'cli' })
+  connections.push(connection)
+  return connection
+}
+
+/** The events of a session, oldest first, read through the gateway. */
+async function eventsOf(gw: GatewayClient, sessionId: string): Promise<SessionEvent[]> {
+  return [...(await sessionEvents(gw, sessionId, { maxMessages: 200 })).events]
+}
+
+describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh', () => {
+  it('starts one supervisor when two clients ask at the same moment, and a later client finds it', async () => {
+    const target = await home()
+    const [first, second] = await Promise.all([connect(target), connect(target)])
+    expect(first.status.supervisorPid).toBe(second.status.supervisorPid)
+    expect(first.status.dshPid).toBe(second.status.dshPid)
+    expect(first.launchUrl).toBe(second.launchUrl)
+    expect(first.status.state).toBe('ready')
+
+    const third = await connect(target)
+    expect(third.status.supervisorPid).toBe(first.status.supervisorPid)
+
+    const files = agentFiles(target.paths)
+    const record = await readAgentRecord(files.record)
+    expect(record).toMatchObject({
+      state: 'ready',
+      host: hostname(),
+      supervisor: { pid: first.status.supervisorPid, startTime: expect.stringMatching(/^\d+$/) },
+      dsh: { pid: first.status.dshPid, startTime: expect.stringMatching(/^\d+$/) },
+      startedBy: 'cli',
+      dshVersion: '0.2.2-rc.5',
+    })
+    expect(record?.bootId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(record?.configHash).toMatch(/^[0-9a-f]{64}$/)
+    // The sign-in URL is never on disk: not in agent.json, not in the log.
+    expect(readFileSync(files.record, 'utf8')).not.toContain('token')
+    expect(readFileSync(files.log, 'utf8')).not.toMatch(/token=(?!<hidden>)/)
+    const status = await agentStatus(target.paths)
+    expect(status?.leases).toBe(1)
+    expect(status?.startedBy).toBe('cli')
+    expect(status?.jobsRunning).toBe(0)
+    expect(JSON.stringify(status)).not.toContain('token=')
+    const gw = await GatewayClient.signIn(first.launchUrl)
+    gw.close()
+  })
+
+  it('stops on request: dsh, the supervisor, agent.json and the socket all go', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const { supervisorPid, dshPid } = connection.status
+    expect(await stopAgent(target.paths, { force: true })).toBe('stopped')
+    expect(isAlive(supervisorPid)).toBe(false)
+    expect(dshPid !== null && (await waitForExit(dshPid, 5000))).toBe(true)
+    const files = agentFiles(target.paths)
+    expect(existsSync(files.record)).toBe(false)
+    expect(existsSync(files.socket)).toBe(false)
+    expect(await stopAgent(target.paths)).toBe('not-running')
+    expect(readFileSync(files.log, 'utf8')).not.toMatch(/token=(?!<hidden>)/)
+  })
+
+  it('does not stop without force while a session runs, unless the session ends', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const gw = await GatewayClient.signIn(connection.launchUrl)
+    const { sessionId } = await createSession(gw, { cwd: target.project })
+    await promptSession(gw, { sessionId, content: `Wait. ${scripted('bash', { description: 'Wait', command: 'sleep 30' })}` })
+    await eventually(async () => (await sessionState(gw, sessionId)).running, 30_000, 'the turn to run')
+    await expect(stopAgent(target.paths, { timeoutMs: 1000 })).rejects.toMatchObject({ code: 'busy' })
+    expect(isAlive(connection.status.supervisorPid)).toBe(true)
+    await cancelTurn(gw, sessionId)
+    gw.close()
+    expect(await stopAgent(target.paths, { timeoutMs: 30_000 })).toBe('stopped')
+  })
+
+  it('starts dsh again when it is killed', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const before = connection.status.dshPid
+    expect(before).not.toBeNull()
+    process.kill(before ?? 0, 'SIGKILL')
+    await eventually(async () => {
+      const status = await agentStatus(target.paths)
+      return status?.state === 'ready' && status.dshPid !== before
+    }, 60_000, 'dsh to be started again')
+    const status = await agentStatus(target.paths)
+    expect(status?.restarts).toBe(1)
+    expect(status?.lastError?.message).toMatch(/stopped unexpectedly \(signal SIGKILL\)/)
+    const again = await connect(target)
+    expect(again.status.supervisorPid).toBe(connection.status.supervisorPid)
+    expect(again.launchUrl).not.toBe(connection.launchUrl)
+    const gw = await GatewayClient.signIn(again.launchUrl)
+    gw.close()
+  })
+
+  it('stops trying after too many failures in a row, and says why', async () => {
+    const target = await home()
+    const policy = { firstDelayMs: 100, maxDelayMs: 100, maxFailures: 2, windowMs: 600_000 }
+    const connection = await connect(target, { restartPolicy: policy })
+    process.kill(connection.status.dshPid ?? 0, 'SIGKILL')
+    await eventually(async () => (await agentStatus(target.paths))?.restarts === 1 && (await agentStatus(target.paths))?.state === 'ready', 60_000, 'a restart')
+    process.kill((await agentStatus(target.paths))?.dshPid ?? 0, 'SIGKILL')
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 30_000, 'the supervisor to give up')
+    const status = await agentStatus(target.paths)
+    expect(status?.lastError?.message).toMatch(/stopped unexpectedly 2 times in 10 minutes, so Fieldbook stopped trying/)
+    expect(status?.dshPid).toBeNull()
+    expect((await readAgentRecord(agentFiles(target.paths).record))?.state).toBe('failed')
+  })
+
+  it('stops by itself when no client holds a lease and no session runs', async () => {
+    const target = await home()
+    const connection = await findOrStartAgent(target.paths, { supervisor: supervisorFor(target, { idleMs: 1500 }), client: 'cli' })
+    const { supervisorPid, dshPid } = connection.status
+    await new Promise((resolve) => setTimeout(resolve, 2500))
+    expect(isAlive(supervisorPid)).toBe(true)
+    await connection.dispose()
+    expect(await waitForExit(supervisorPid, 20_000)).toBe(true)
+    expect(dshPid !== null && (await waitForExit(dshPid, 5000))).toBe(true)
+    expect(existsSync(agentFiles(target.paths).record)).toBe(false)
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toMatch(/no client, no running session and no background job/)
+  })
+
+  it('waits for a background job a session started before it stops by itself', async () => {
+    const target = await home()
+    const connection = await findOrStartAgent(target.paths, { supervisor: supervisorFor(target, { idleMs: 1500 }), client: 'cli' })
+    const gw = await GatewayClient.signIn(connection.launchUrl)
+    const { sessionId } = await createSession(gw, { cwd: target.project })
+    const job = scripted('bash', { description: 'Slow build', command: 'sleep 9; echo built', run_in_background: true })
+    await promptSession(gw, { sessionId, content: `Start it in the background. ${job}` })
+    await eventually(async () => (await agentStatus(target.paths))?.jobsRunning === 1, 30_000, 'the background job')
+    await eventually(async () => !(await sessionState(gw, sessionId)).running, 30_000, 'the turn to end')
+    gw.close()
+    await connection.dispose()
+    // The turn is over and nothing holds a lease, but the job runs: well past idleMs, the agent is still there.
+    await new Promise((resolve) => setTimeout(resolve, 4000))
+    expect(isAlive(connection.status.supervisorPid)).toBe(true)
+    // When the job ends, dsh wakes the session for it (a turn of its own); after that the agent stops.
+    expect(await waitForExit(connection.status.supervisorPid, 60_000)).toBe(true)
+  })
+
+  it('holds a timed lease until its time, though its client has gone', async () => {
+    const target = await home()
+    const connection = await findOrStartAgent(target.paths, { supervisor: supervisorFor(target, { idleMs: 1000 }), client: 'web', lease: { expiresInMs: 4000 } })
+    expect(connection.status.leases).toBe(0)
+    await new Promise((resolve) => setTimeout(resolve, 2500))
+    expect(isAlive(connection.status.supervisorPid)).toBe(true)
+    expect((await agentStatus(target.paths))?.leases).toBe(1)
+    expect(await waitForExit(connection.status.supervisorPid, 30_000)).toBe(true)
+  })
+
+  it('finishes a turn whose only client left', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    let gw = await GatewayClient.signIn(connection.launchUrl)
+    const { sessionId } = await createSession(gw, { cwd: target.project })
+    await promptSession(gw, { sessionId, content: `Wait, then say so. ${scripted('bash', { description: 'Wait', command: 'sleep 3; echo finished-alone' })}` })
+    gw.close()
+    await new Promise((resolve) => setTimeout(resolve, 6000))
+    gw = await GatewayClient.signIn(connection.launchUrl)
+    await eventually(async () => !(await sessionState(gw, sessionId)).running, 30_000, 'the turn to end')
+    const events = await eventsOf(gw, sessionId)
+    expect(events.flatMap((event) => turnEndOf(event)?.kind ?? [])).toEqual(['completed'])
+    expect(JSON.stringify(events.filter((event) => event.type === 'tool/result'))).toContain('finished-alone')
+    gw.close()
+  })
+
+  it('keeps an approval asked while no client is connected, and gives it to the next client', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    let gw = await GatewayClient.signIn(connection.launchUrl)
+    const { sessionId } = await createSession(gw, { cwd: target.project })
+    const escalate = scripted('bash', { description: 'Echo', command: 'echo approved-later', sandbox_permissions: 'danger-full-access', justification: 'A test asks.' })
+    await promptSession(gw, { sessionId, content: `First wait, then run it. ${scripted('bash', { description: 'Wait', command: 'sleep 3' })} ${escalate}` })
+    gw.close()
+    await new Promise((resolve) => setTimeout(resolve, 7000))
+
+    gw = await GatewayClient.signIn(connection.launchUrl)
+    expect((await sessionState(gw, sessionId)).pendingInput).toEqual(['approval'])
+    const asked: Interaction[] = []
+    const events = await gw.openEvents({
+      onInteraction: (interaction, channel) => {
+        asked.push(interaction)
+        if (interaction.kind === 'approval' && interaction.sessionId === sessionId) void channel.answerApproval(interaction.eventId, 'allowed-once')
+      },
+    })
+    await eventually(() => asked.length > 0, 10_000, 'the waiting approval')
+    expect(asked[0]).toMatchObject({ kind: 'approval', sessionId, toolName: 'bash' })
+    await eventually(async () => !(await sessionState(gw, sessionId)).running, 30_000, 'the turn to end')
+    const log = await eventsOf(gw, sessionId)
+    expect(log.filter((event) => event.type === 'approval/decided').map((event) => (event.data as { outcome: string }).outcome)).toEqual(['allowed-once'])
+    expect(JSON.stringify(log.filter((event) => event.type === 'tool/result'))).toContain('approved-later')
+    events.close()
+    gw.close()
+  })
+
+  it('keeps DSH_, DeepSeek and NODE_ variables from dsh, passes proxies to its commands but reaches the server directly, and keeps the sandbox', async () => {
+    const target = await home({
+      DSH_PERMISSION_MODE: 'danger-full-access',
+      DEEPSEEK_API_KEY: 'TESTTEST-not-a-key',
+      DEEPSEEK_BASE_URL: 'http://192.0.2.1/',
+      OUTCROP_API_KEY: 'lls_TESTTEST_not_a_token',
+      // Harmless to the supervisor, which runs with the starter's environment as the person's own command does;
+      // dsh must not see either.
+      NODE_OPTIONS: '--max-old-space-size=3071',
+      NODE_TLS_REJECT_UNAUTHORIZED: '0',
+      // A proxy that leads nowhere: the agent's commands get it, and the server must be reached around it.
+      HTTPS_PROXY: 'http://192.0.2.1:3128',
+      HTTP_PROXY: 'http://192.0.2.1:3128',
+      no_proxy: 'example.invalid',
+    })
+    const connection = await connect(target)
+    const environ = readFileSync(`/proc/${connection.status.dshPid ?? 0}/environ`, 'utf8').split('\0')
+    for (const name of ['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'OUTCROP_API_KEY', 'NODE_OPTIONS', 'NODE_TLS_REJECT_UNAUTHORIZED']) {
+      expect(environ.filter((entry) => entry.startsWith(`${name}=`))).toEqual([])
+    }
+    expect(environ).toContain('HTTPS_PROXY=http://192.0.2.1:3128')
+    const reported = (await agentStatus(target.paths))?.environment
+    expect(reported?.removed).toEqual(expect.arrayContaining(['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'OUTCROP_API_KEY', 'NODE_OPTIONS', 'NODE_TLS_REJECT_UNAUTHORIZED']))
+    expect(reported?.proxies).toEqual(expect.arrayContaining(['HTTPS_PROXY', 'HTTP_PROXY']))
+    expect((await readAgentRecord(agentFiles(target.paths).record))?.environment).toEqual(reported)
+    const log = readFileSync(agentFiles(target.paths).log, 'utf8')
+    expect(log).toMatch(/left out of dsh's environment: .*NODE_OPTIONS/)
+    expect(log).not.toContain('max-old-space-size')
+    expect(log).not.toContain('TESTTEST')
+    expect(environ).toContain(`DSH_HOME=${target.paths.dshHome}`)
+    expect(environ).toContain(`DSH_AGENTS_HOME=${target.paths.agentsHome}`)
+    expect(environ).toContain('DSH_TELEMETRY_MODE=DISABLED')
+    expect(environ).toContain('DSH_TELEMETRY_DISABLED=1')
+    expect(environ).toContain('no_proxy=example.invalid,127.0.0.1')
+    expect(environ).toContain('NO_PROXY=example.invalid,127.0.0.1')
+    expect(readFileSync(`/proc/${connection.status.dshPid ?? 0}/cmdline`, 'utf8').split('\0')).toContain('--no-open')
+
+    const gw = await GatewayClient.signIn(connection.launchUrl)
+    const { sessionId } = await createSession(gw, { cwd: target.project })
+    let permissions: unknown
+    const follow = await followSession(gw, sessionId, {
+      onFrame: (frame) => {
+        if (frame.type === 'snapshot') permissions = frame.projections['permissions']
+      },
+    })
+    await eventually(() => permissions !== undefined, 10_000, 'the snapshot')
+    expect(permissions).toEqual({ currentValue: 'workspace-write' })
+    // The proxy leads nowhere, so an answer means the server was reached directly.
+    await promptSession(gw, { sessionId, content: 'Say hello.' })
+    await eventually(async () => (await eventsOf(gw, sessionId)).some((event) => event.type === 'turn/end'), 60_000, 'the turn to end')
+    expect((await eventsOf(gw, sessionId)).flatMap((event) => turnEndOf(event)?.kind ?? [])).toEqual(['completed'])
+    follow.close()
+    gw.close()
+  })
+
+  it("stops the dsh of a supervisor that was killed, and nothing that is not this home's dsh", async () => {
+    const target = await home()
+    const first = await connect(target)
+    const orphan = first.status.dshPid ?? 0
+    process.kill(first.status.supervisorPid, 'SIGKILL')
+    expect(await waitForExit(first.status.supervisorPid, 5000)).toBe(true)
+    expect(isAlive(orphan)).toBe(true)
+    const second = await connect(target)
+    expect(second.status.supervisorPid).not.toBe(first.status.supervisorPid)
+    expect(await waitForExit(orphan, 5000)).toBe(true)
+    expect(second.status.dshPid).not.toBe(orphan)
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toMatch(new RegExp(`stopping DeepSeek Harness \\(process ${orphan}\\) left running`))
+  })
+
+  it("leaves alone a process that is not the recorded dsh: another program, or one that started at another time", async () => {
+    const target = await home()
+    const files = agentFiles(target.paths)
+    const bystander = spawn('sleep', ['60'], { stdio: 'ignore' })
+    try {
+      const pid = bystander.pid ?? 0
+      const record = async (startTime: string | null): Promise<void> =>
+        writeAgentRecord(files.record, {
+          version: 1,
+          state: 'ready',
+          host: hostname(),
+          bootId: (await bootId()) ?? null,
+          supervisor: { pid: 2147483646, startTime: '1' },
+          dsh: { pid, startTime },
+          startedBy: 'cli',
+          environment: null,
+          dshVersion: null,
+          nodeVersion: null,
+          configHash: null,
+          startedAt: new Date().toISOString(),
+          readyAt: null,
+          failure: null,
+        })
+      // The right process (ID and start time), but not dsh.
+      await record((await identityOf(pid)).startTime)
+      const first = await connect(target)
+      expect(isAlive(pid)).toBe(true)
+      expect(readFileSync(files.log, 'utf8')).toMatch(new RegExp(`process ${pid} named in agent.json is not this Fieldbook's DeepSeek Harness; left alone`))
+      await stopAgent(target.paths, { force: true })
+      await first.dispose()
+      // The right ID, but a start time that is not this process's.
+      await record('1')
+      await connect(target)
+      expect(isAlive(pid)).toBe(true)
+      expect(readFileSync(files.log, 'utf8')).toMatch(new RegExp(`process ${pid} named in agent.json started at another time`))
+    } finally {
+      bystander.kill()
+    }
+  })
+
+  it('ignores a record from an earlier boot, even when it names a dsh that runs', async () => {
+    const target = await home()
+    const files = agentFiles(target.paths)
+    const first = await connect(target)
+    const orphan = first.status.dshPid ?? 0
+    process.kill(first.status.supervisorPid, 'SIGKILL')
+    expect(await waitForExit(first.status.supervisorPid, 5000)).toBe(true)
+    try {
+      const recorded = await readAgentRecord(files.record)
+      if (recorded === undefined) throw new Error('no record')
+      await writeAgentRecord(files.record, { ...recorded, bootId: '00000000-0000-0000-0000-000000000000' })
+      await connect(target)
+      expect(isAlive(orphan)).toBe(true)
+      expect(readFileSync(files.log, 'utf8')).toMatch(/agent\.json is from another computer or an earlier boot/)
+    } finally {
+      process.kill(orphan, 'SIGTERM')
+      await waitForExit(orphan, 10_000)
+    }
+  })
+
+  it('does not start dsh when the check of its configuration fails, and says why; a later attempt starts afresh', async () => {
+    const target = await home()
+    const error = await findOrStartAgent(target.paths, { supervisor: supervisorFor(target, { failDumpCheck: true }), client: 'cli' }).catch((thrown: unknown) => thrown)
+    expect(error).toMatchObject({ code: 'failed', message: "Fieldbook won't start the agent: a privacy check failed.", findings: [{ code: 'test-refusal', message: 'The test asked the check to fail.' }] })
+    const record = await readAgentRecord(agentFiles(target.paths).record)
+    expect(record).toMatchObject({ state: 'failed', dsh: null })
+    expect(record?.failure?.findings).toEqual([{ code: 'test-refusal', message: 'The test asked the check to fail.' }])
+    const status = await agentStatus(target.paths)
+    expect(status?.state).toBe('failed')
+
+    const connection = await connect(target)
+    expect(connection.status.state).toBe('ready')
+    expect(connection.status.supervisorPid).not.toBe(status?.supervisorPid)
+  })
+})

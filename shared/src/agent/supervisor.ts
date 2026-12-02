@@ -1,0 +1,671 @@
+// The supervisor of the shared agent: the one process per Fieldbook home that starts dsh, keeps it running, answers
+// on the control socket, and stops it (PLAN §3.3). `fieldbook agent serve` runs it in the foreground;
+// `fieldbook agent start` and findOrStartAgent start it detached.
+//
+// Its life:
+// 1. Listen on agent.sock in the runtime folder; if another supervisor answers there, leave it be.
+// 2. Stop the dsh of a supervisor that was killed: only when agent.json is from this computer and this boot, the
+//    process it names is alive with the recorded start time, and its command line is the pinned dsh's for this home.
+// 3. Before each start of dsh: `dsh web --patch FILE --dump-config`, and the injected check of what it prints. If
+//    the check fails, dsh is not started, and the reasons go into agent.json and the status answer.
+// 4. Start dsh in the runtime folder, with the environment of whoever started the agent less what could reconfigure
+//    dsh, and wait for its ready line; check the running dsh. Its sign-in URL stays in this process's memory: it is
+//    handed out on the control socket (`signin`), never written to a file.
+// 5. If dsh stops unexpectedly, start it again after a growing delay; after too many failures, stop trying.
+// 6. Stop when asked, on a signal, or after a while with no lease, no running session and no background job. dsh is
+//    always stopped with it; agent.json and the timed leases are removed.
+import type { ChildProcess } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { chmod, mkdir, readFile, rm } from 'node:fs/promises'
+import { hostname } from 'node:os'
+import { dirname } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { loadConfig } from '../config.ts'
+import { listJobs, listSessions } from '../gateway/api.ts'
+import { GatewayClient } from '../gateway/client.ts'
+import type { FieldbookPaths } from '../paths.ts'
+import { redactSecrets } from '../redact.ts'
+import { ControlRefusal, ControlServer } from './control.ts'
+import type { ControlAnswer, ControlHandler } from './control.ts'
+import { runDump, startDsh, verifyRunningDsh } from './dsh.ts'
+import type { CheckResult, DshProgram, VerifyDump, VerifyRunning } from './dsh.ts'
+import { agentFiles, isCurrentRecord, readAgentRecord, writeAgentRecord } from './files.ts'
+import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './files.ts'
+import { readInstall, resolveDshLauncher } from './install.ts'
+import { agentConfigHash, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
+import { liveLeases, removeTimedLeases } from './leases.ts'
+import { AgentLog } from './log.ts'
+import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
+import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
+import type { RestartPolicy } from './restart.ts'
+
+export interface ServeAgentOptions {
+  readonly paths: FieldbookPaths
+  /** The check of dsh's configuration dump before each start (the lockdown check). */
+  readonly verifyDump: VerifyDump
+  /** The check of dsh once started. Fieldbook's presets and provider only, by default. */
+  readonly verifyRunning?: VerifyRunning
+  /** The folder dsh is installed in, instead of install.json's. */
+  readonly dshRoot?: string | undefined
+  /** The `node` that runs dsh, instead of install.json's. */
+  readonly nodePath?: string | undefined
+  /** The environment dsh's is made from: that of whoever started the agent. `process.env` when left out. */
+  readonly env?: Readonly<Record<string, string | undefined>>
+  /** The kind of client that started the agent (`cli`, `vscode`, `web`, `terminal`), for agent.json and status. */
+  readonly startedBy?: string | undefined
+  /** Fieldbook's version, for the status answer. */
+  readonly appVersion?: string
+  /** Stop after this long with no lease, no running session and no background job. Ten minutes when left out. */
+  readonly idleMs?: number
+  /** How often to look. The smaller of 30 s and a quarter of idleMs when left out. */
+  readonly idleCheckMs?: number
+  /** How long dsh has to stop after SIGTERM before SIGKILL. 10 s when left out. */
+  readonly stopTimeoutMs?: number
+  /** How long dsh has to print its ready line. 60 s when left out. */
+  readonly readyTimeoutMs?: number
+  /** The longest a `stop` without force waits for running sessions. Ten minutes when left out. */
+  readonly maxStopWaitMs?: number
+  readonly restartPolicy?: RestartPolicy
+  /** Also hand each log line to this (a supervisor run in a terminal). */
+  readonly echo?: (line: string) => void
+  /** Stop the supervisor, as a `stop` request with force does. */
+  readonly signal?: AbortSignal
+  /** Stop on SIGTERM, SIGINT and SIGHUP. Off unless asked for: a library does not take over signals by itself. */
+  readonly handleSignals?: boolean
+}
+
+/** Why serveAgent returned. */
+export type ServeOutcome =
+  /** Another supervisor already serves this Fieldbook home; this one did nothing. */
+  | 'already-running'
+  /** Asked to stop: a `stop` request, or the caller's signal. */
+  | 'stopped'
+  /** No lease, no running session and no background job for idleMs. */
+  | 'idle'
+  /** SIGTERM, SIGINT or SIGHUP. */
+  | 'signal'
+
+/** The status answer: everything about the agent except its sign-in URL. */
+export interface AgentStatus {
+  readonly state: AgentState
+  readonly supervisorPid: number
+  readonly dshPid: number | null
+  /** The kind of client that started the agent; every command the agent runs gets its environment. */
+  readonly startedBy: string | null
+  /** What dsh's environment left out of the starter's, and the proxies it kept: names only. */
+  readonly environment: EnvironmentReport | null
+  readonly versions: { readonly fieldbook: string | null; readonly dsh: string | null; readonly node: string | null }
+  readonly configHash: string | null
+  readonly startedAt: string
+  readonly readyAt: string | null
+  /** Sessions with a turn running; `null` when dsh is not running or did not say. */
+  readonly sessionsRunning: number | null
+  /** Background jobs running or stopping; `null` when dsh is not running or did not say. */
+  readonly jobsRunning: number | null
+  /** Leases that hold: live clients, and timed leases not yet over. */
+  readonly leases: number
+  /** What went wrong last: a failed check, a failed start, dsh stopping unexpectedly. */
+  readonly lastError: AgentFailure | null
+  /** How many times dsh was started again after it stopped unexpectedly. */
+  readonly restarts: number
+  /** Since when nothing has used the agent, as an ISO time; `null` while something does. */
+  readonly idleSince: string | null
+}
+
+/**
+ * Run the supervisor until it stops.
+ * @returns why it stopped.
+ */
+export async function serveAgent(options: ServeAgentOptions): Promise<ServeOutcome> {
+  return new Supervisor(options).run()
+}
+
+interface Prepared {
+  readonly web: DshProgram
+  readonly dump: DshProgram
+  readonly dshVersion: string
+  readonly nodeVersion: string
+  readonly configHash: string
+  readonly environment: EnvironmentReport
+}
+
+/** What sessions and jobs are doing, as far as dsh says. */
+interface Activity {
+  readonly sessionsRunning: number
+  readonly jobsRunning: number
+}
+
+/** Something stands in the way of starting dsh that a check cannot fix: Fieldbook is not set up. */
+class NotSetUp extends Error {}
+
+class Supervisor {
+  readonly #options: ServeAgentOptions
+  readonly #files: AgentFiles
+  readonly #log: AgentLog
+  readonly #stopping = new AbortController()
+  readonly #startedAt = new Date().toISOString()
+  readonly #idleMs: number
+  readonly #policy: RestartPolicy
+  #stopReason: ServeOutcome = 'stopped'
+  #state: AgentState = 'starting'
+  #control: ControlServer | undefined
+  #machine: { host: string; bootId: string | null } = { host: hostname(), bootId: null }
+  #self: ProcessIdentity = { pid: process.pid, startTime: null }
+  #dsh: ChildProcess | undefined
+  #dshIdentity: ProcessIdentity | null = null
+  #gateway: GatewayClient | undefined
+  /** dsh's sign-in URL while it is ready. In memory only. */
+  #launchUrl: string | null = null
+  #readyAt: string | null = null
+  #dshVersion: string | null = null
+  #nodeVersion: string | null = null
+  #configHash: string | null = null
+  #environment: EnvironmentReport | null = null
+  #lastError: AgentFailure | null = null
+  #failures: number[] = []
+  #restarts = 0
+  #idleSince: number | undefined
+  #checkingIdle = false
+  /** Writes of agent.json, one after the other, so that an older one never lands after a newer one. */
+  #recordWrites: Promise<void> = Promise.resolve()
+
+  constructor(options: ServeAgentOptions) {
+    this.#options = options
+    this.#files = agentFiles(options.paths)
+    this.#log = new AgentLog(this.#files.log, { echo: options.echo })
+    this.#idleMs = options.idleMs ?? 10 * 60_000
+    this.#policy = options.restartPolicy ?? DEFAULT_RESTART_POLICY
+  }
+
+  async run(): Promise<ServeOutcome> {
+    await mkdir(this.#files.runDir, { recursive: true, mode: 0o700 })
+    // Fieldbook's own folder: whatever mode it had, only the person may enter it.
+    await chmod(this.#files.runDir, 0o700)
+    await mkdir(this.#files.clientsDir, { recursive: true, mode: 0o700 })
+    await mkdir(dirname(this.#files.log), { recursive: true, mode: 0o700 })
+    const control = await ControlServer.listen(this.#files.socket, this.#files.socketLock, this.#handlers())
+    if (control === 'already-running') return 'already-running'
+    this.#control = control
+    this.#machine = { host: hostname(), bootId: (await bootId()) ?? null }
+    this.#self = await identityOf(process.pid)
+    this.#log.note(`supervisor ${process.pid} started${this.#options.startedBy === undefined ? '' : ` by ${this.#options.startedBy}`}`)
+
+    const onSignal = (): void => this.#stop('signal')
+    const signals: NodeJS.Signals[] = this.#options.handleSignals === true ? ['SIGTERM', 'SIGINT', 'SIGHUP'] : []
+    for (const signal of signals) process.on(signal, onSignal)
+    const onAbort = (): void => this.#stop('stopped')
+    if (this.#options.signal?.aborted === true) onAbort()
+    else this.#options.signal?.addEventListener('abort', onAbort, { once: true })
+    // Never leave dsh running without its supervisor: whatever ends this process, dsh is told to stop too.
+    const onExit = (): void => {
+      if (this.#dsh !== undefined && this.#dsh.exitCode === null && this.#dsh.signalCode === null) this.#dsh.kill('SIGTERM')
+    }
+    process.on('exit', onExit)
+    const checkMs = this.#options.idleCheckMs ?? Math.min(30_000, Math.max(100, Math.floor(this.#idleMs / 4)))
+    const idleTimer = setInterval(() => void this.#checkIdle(), checkMs)
+
+    try {
+      await this.#stopOrphan()
+      await this.#keepRunning()
+      // In a failed state the supervisor stays, to say why, until it is stopped or nothing has used it for a while.
+      await untilAborted(this.#stopping.signal)
+    } catch (error) {
+      this.#log.note(`the supervisor failed: ${messageOf(error)}`)
+    } finally {
+      clearInterval(idleTimer)
+      for (const signal of signals) process.off(signal, onSignal)
+      this.#options.signal?.removeEventListener('abort', onAbort)
+      await this.#shutdown()
+      process.off('exit', onExit)
+    }
+    return this.#stopReason
+  }
+
+  #stop(reason: ServeOutcome): void {
+    if (this.#stopping.signal.aborted) return
+    this.#stopReason = reason
+    this.#stopping.abort()
+  }
+
+  get #stopped(): boolean {
+    return this.#stopping.signal.aborted
+  }
+
+  // --- Starting dsh, and starting it again ---
+
+  async #keepRunning(): Promise<void> {
+    while (!this.#stopped) {
+      const outcome = await this.#startOnce()
+      if (outcome === 'not-started' || this.#stopped) return
+      if (outcome === 'ready') {
+        const child = this.#dsh
+        const exited =
+          child === undefined
+            ? undefined
+            : new Promise<string>((resolve) => {
+                if (child.exitCode !== null || child.signalCode !== null) resolve(exitText(child.exitCode, child.signalCode))
+                else child.once('exit', (code, signal) => resolve(exitText(code, signal)))
+              })
+        const how = await Promise.race([exited, untilAborted(this.#stopping.signal).then(() => undefined)])
+        if (this.#stopped) return
+        this.#dropDsh()
+        this.#lastError = failure(`DeepSeek Harness stopped unexpectedly (${how ?? 'unknown'}).`)
+        this.#log.note(this.#lastError.message)
+      }
+      this.#failures.push(Date.now())
+      const decision = restartDecision(this.#failures, Date.now(), this.#policy)
+      if (decision.action === 'give-up') {
+        await this.#fail(
+          `DeepSeek Harness stopped unexpectedly ${decision.recentFailures} times in ${Math.round(this.#policy.windowMs / 60_000)} minutes, so Fieldbook stopped trying. Its output is in ${this.#files.log}.`,
+          [{ code: 'keeps-stopping', message: this.#lastError?.message ?? 'DeepSeek Harness keeps stopping.' }],
+        )
+        return
+      }
+      await this.#setState('restarting')
+      this.#log.note(`starting DeepSeek Harness again in ${Math.round(decision.delayMs / 1000)} s`)
+      try {
+        await sleep(decision.delayMs, undefined, { signal: this.#stopping.signal })
+      } catch {
+        return
+      }
+      this.#restarts += 1
+    }
+  }
+
+  /**
+   * One start of dsh, checks included.
+   * @returns `ready`; `not-started` when a check failed or Fieldbook is not set up (no point in trying again); or
+   * `start-failed` when dsh itself did not start or did not answer (worth trying again).
+   */
+  async #startOnce(): Promise<'ready' | 'not-started' | 'start-failed'> {
+    await this.#setState('starting')
+    let prepared: Prepared
+    try {
+      prepared = await this.#prepare()
+    } catch (error) {
+      await this.#fail(messageOf(error), [{ code: 'not-set-up', message: messageOf(error) }])
+      return 'not-started'
+    }
+    this.#dshVersion = prepared.dshVersion
+    this.#nodeVersion = prepared.nodeVersion
+    this.#configHash = prepared.configHash
+    this.#environment = prepared.environment
+    const { removed, proxies } = prepared.environment
+    if (removed.length > 0) this.#log.note(`left out of dsh's environment: ${removed.join(', ')}`)
+    if (proxies.length > 0) this.#log.note(`passed on to the agent's commands: ${proxies.join(', ')}; the server is reached directly`)
+
+    const dump = await runDump(prepared.dump, { signal: this.#stopping.signal })
+    if (this.#stopped) return 'not-started'
+    if (dump.exitCode !== 0) {
+      const said = redactSecrets(dump.stderr.trim()).slice(-2000)
+      await this.#fail('DeepSeek Harness could not read its configuration, so Fieldbook did not start it.', [
+        { code: 'dump-failed', message: `dsh --dump-config ended with ${dump.exitCode === null ? 'no exit code (stopped)' : `exit code ${dump.exitCode}`}${said === '' ? '' : `: ${said}`}` },
+      ])
+      return 'not-started'
+    }
+    let verdict: CheckResult
+    try {
+      verdict = await this.#options.verifyDump(dump.stdout, dump.stderr)
+    } catch (error) {
+      verdict = { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not run: ${messageOf(error)}` }] }
+    }
+    if (!verdict.ok) {
+      await this.#fail("Fieldbook won't start the agent: a privacy check failed.", verdict.findings)
+      return 'not-started'
+    }
+
+    this.#log.clearTail()
+    this.#log.note(`starting DeepSeek Harness ${prepared.dshVersion}`)
+    let started: Awaited<ReturnType<typeof startDsh>>
+    try {
+      started = await startDsh(prepared.web, {
+        readyTimeoutMs: this.#options.readyTimeoutMs,
+        stopTimeoutMs: this.#options.stopTimeoutMs,
+        signal: this.#stopping.signal,
+        onOutput: (chunk) => this.#log.dshOutput(chunk),
+        onSpawn: (child) => {
+          this.#dsh = child
+          // Recorded at once, so that a supervisor killed from here on leaves a record of the dsh to stop.
+          void identityOf(child.pid ?? 0).then((identity) => {
+            if (this.#dsh === child) this.#dshIdentity = identity
+            return this.#writeRecord()
+          })
+        },
+      })
+    } catch (error) {
+      this.#dsh = undefined
+      this.#dshIdentity = null
+      this.#log.flushDsh()
+      this.#lastError = failure(messageOf(error))
+      this.#log.note(this.#lastError.message)
+      return this.#stopped ? 'not-started' : 'start-failed'
+    }
+
+    let gateway: GatewayClient | undefined
+    let check: CheckResult
+    try {
+      gateway = await GatewayClient.signIn(started.launchUrl, { timeoutMs: 15_000 })
+      check = await (this.#options.verifyRunning ?? verifyRunningDsh)(gateway, () => this.#log.tail)
+    } catch (error) {
+      gateway?.close()
+      this.#lastError = failure(`DeepSeek Harness started but did not answer: ${messageOf(error)}`)
+      this.#log.note(this.#lastError.message)
+      await stopChild(started.child, this.#options.stopTimeoutMs ?? 10_000)
+      this.#dsh = undefined
+      this.#dshIdentity = null
+      return this.#stopped ? 'not-started' : 'start-failed'
+    }
+    if (!check.ok) {
+      gateway.close()
+      await stopChild(started.child, this.#options.stopTimeoutMs ?? 10_000)
+      this.#dsh = undefined
+      this.#dshIdentity = null
+      await this.#fail('Fieldbook stopped the agent: a check of the running agent failed.', check.findings)
+      return 'not-started'
+    }
+    this.#gateway = gateway
+    this.#launchUrl = started.launchUrl
+    this.#readyAt = new Date().toISOString()
+    await this.#setState('ready')
+    this.#log.note(`DeepSeek Harness ${prepared.dshVersion} is ready (process ${started.child.pid ?? '?'})`)
+    return 'ready'
+  }
+
+  /** What to start, from install.json (or the options), config.json and the patch. */
+  async #prepare(): Promise<Prepared> {
+    const { paths } = this.#options
+    const launcher = await this.#launcher()
+    const config = await loadConfig(paths.configJson)
+    if (config === undefined) throw new NotSetUp(`Fieldbook is not set up: ${paths.configJson} does not exist. Run fieldbook setup.`)
+    let patch: string
+    try {
+      patch = await readFile(paths.patchFile, 'utf8')
+    } catch {
+      throw new NotSetUp(`Fieldbook is not set up: ${paths.patchFile} cannot be read. Run fieldbook setup.`)
+    }
+    await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
+    await mkdir(paths.agentsHome, { recursive: true, mode: 0o700 })
+    const { env, removed, proxies } = dshEnvironment(this.#options.env ?? process.env, { dshHome: paths.dshHome, agentsHome: paths.agentsHome, serverUrl: config.server.url })
+    const command = { nodePath: launcher.nodePath, launcher: launcher.launcher, patchFile: paths.patchFile, serverUrl: config.server.url }
+    return {
+      web: { ...dshWebCommand(command), cwd: paths.runDir, env },
+      dump: { ...dshDumpCommand(command), cwd: paths.runDir, env },
+      dshVersion: launcher.version,
+      nodeVersion: launcher.nodeVersion,
+      configHash: agentConfigHash({ config, dshVersion: launcher.version, nodeVersion: launcher.nodeVersion, patch }),
+      environment: { removed, proxies },
+    }
+  }
+
+  /** The pinned dsh's launcher and the Node that runs it, from the options or install.json. */
+  async #launcher(): Promise<{ launcher: string; version: string; nodePath: string; nodeVersion: string }> {
+    const install = await readInstall(this.#options.paths.installJson)
+    const dshRoot = this.#options.dshRoot ?? install?.dsh.root
+    const nodePath = this.#options.nodePath ?? install?.node.path
+    if (dshRoot === undefined || nodePath === undefined) throw new NotSetUp('DeepSeek Harness is not installed for Fieldbook yet. Run fieldbook setup.')
+    const { launcher, version } = await resolveDshLauncher(dshRoot)
+    const nodeVersion = nodePath === process.execPath ? process.versions.node : (install?.node.version ?? (await nodeVersionOf(nodePath)))
+    return { launcher, version, nodePath, nodeVersion }
+  }
+
+  /**
+   * A supervisor that was killed may have left its dsh running. It is stopped only when all of these hold: the
+   * record is from this computer and this boot; the process is alive and started when the record says; and its
+   * command line is the pinned dsh's, started with this home's patch. Anything less, and it is left alone.
+   */
+  async #stopOrphan(): Promise<void> {
+    const previous = await readAgentRecord(this.#files.record)
+    if (previous === undefined) return
+    if (previous.supervisor.pid === process.pid && previous.supervisor.startTime === this.#self.startTime) return
+    if (!isCurrentRecord(previous, this.#machine)) {
+      this.#log.note(`agent.json is from another computer or an earlier boot (${previous.host}); ignored`)
+    } else if (previous.dsh !== null && isAlive(previous.dsh.pid)) {
+      const { pid } = previous.dsh
+      const launcher = await this.#launcher().then(
+        (found) => found.launcher,
+        () => undefined,
+      )
+      const argv = await commandLineOf(pid)
+      if (!(await isSameProcess(previous.dsh))) {
+        this.#log.note(`process ${pid} named in agent.json started at another time: it is not the DeepSeek Harness recorded there; left alone`)
+      } else if (launcher === undefined || argv === undefined || !isOurDshCommandLine(argv, launcher, this.#options.paths.patchFile)) {
+        this.#log.note(`process ${pid} named in agent.json is not this Fieldbook's DeepSeek Harness; left alone`)
+      } else {
+        this.#log.note(`stopping DeepSeek Harness (process ${pid}) left running by supervisor ${previous.supervisor.pid}`)
+        const how = await stopProcess(pid, this.#options.stopTimeoutMs ?? 10_000)
+        this.#log.note(`process ${pid}: ${how}`)
+      }
+    }
+    await rm(this.#files.record, { force: true })
+  }
+
+  #dropDsh(): void {
+    this.#gateway?.close()
+    this.#gateway = undefined
+    this.#dsh = undefined
+    this.#dshIdentity = null
+    this.#launchUrl = null
+    this.#readyAt = null
+    this.#log.flushDsh()
+  }
+
+  async #fail(message: string, findings: readonly CheckFinding[]): Promise<void> {
+    this.#lastError = { message, findings, at: new Date().toISOString() }
+    this.#log.note(`not running: ${message}`)
+    for (const finding of findings) this.#log.note(`  ${finding.code}: ${finding.message}`)
+    await this.#setState('failed')
+  }
+
+  /** Change state. agent.json is written first, so that whoever sees the new state can read the record for it. */
+  async #setState(state: AgentState): Promise<void> {
+    await this.#writeRecord(state)
+    this.#state = state
+  }
+
+  #writeRecord(state: AgentState = this.#state): Promise<void> {
+    this.#recordWrites = this.#recordWrites.then(() => this.#writeRecordNow(state))
+    return this.#recordWrites
+  }
+
+  async #writeRecordNow(state: AgentState): Promise<void> {
+    const record: AgentRecord = {
+      version: 1,
+      state,
+      host: this.#machine.host,
+      bootId: this.#machine.bootId,
+      supervisor: this.#self,
+      dsh: this.#dsh === undefined ? null : this.#dshIdentity,
+      startedBy: this.#options.startedBy ?? null,
+      environment: this.#environment,
+      dshVersion: this.#dshVersion,
+      nodeVersion: this.#nodeVersion,
+      configHash: this.#configHash,
+      startedAt: this.#startedAt,
+      readyAt: this.#readyAt,
+      failure: state === 'failed' ? this.#lastError : null,
+    }
+    try {
+      await writeAgentRecord(this.#files.record, record)
+    } catch (error) {
+      this.#log.note(`could not write ${this.#files.record}: ${messageOf(error)}`)
+    }
+  }
+
+  // --- Idle exit ---
+
+  async #checkIdle(): Promise<void> {
+    if (this.#stopped || this.#checkingIdle) return
+    this.#checkingIdle = true
+    try {
+      if (await this.#inUse()) {
+        this.#idleSince = undefined
+        return
+      }
+      this.#idleSince ??= Date.now()
+      if (Date.now() - this.#idleSince >= this.#idleMs) {
+        this.#log.note(`no client, no running session and no background job for ${Math.round(this.#idleMs / 1000)} s; stopping`)
+        this.#stop('idle')
+      }
+    } catch (error) {
+      this.#idleSince = undefined
+      this.#log.note(`could not check whether the agent is in use: ${messageOf(error)}`)
+    } finally {
+      this.#checkingIdle = false
+    }
+  }
+
+  /** In use: a lease holds, dsh is on its way up, or dsh has a running session or background job (or cannot say). */
+  async #inUse(): Promise<boolean> {
+    if ((await liveLeases(this.#files.clientsDir)) > 0) return true
+    if (this.#state === 'starting' || this.#state === 'restarting') return true
+    if (this.#state !== 'ready') return false
+    const activity = await this.#activity()
+    return activity === null || activity.sessionsRunning > 0 || activity.jobsRunning > 0
+  }
+
+  /**
+   * Running sessions and background jobs. Jobs live in dsh's memory and belong to sessions whose agent is loaded,
+   * so those are the sessions asked; each answers for its own jobs and for the ones no session owns.
+   * @returns the counts, or `null` when dsh did not say.
+   */
+  async #activity(): Promise<Activity | null> {
+    const gateway = this.#gateway
+    if (gateway === undefined) return null
+    try {
+      const sessions = await listSessions(gateway, { timeoutMs: 5000 })
+      const sessionsRunning = sessions.filter((session) => session.running).length
+      if (sessionsRunning > 0) return { sessionsRunning, jobsRunning: 0 }
+      const running = new Set<string>()
+      for (const session of sessions.filter((candidate) => candidate.agentAvailable).slice(0, 50)) {
+        for (const job of await listJobs(gateway, session.sessionId, { timeoutMs: 5000 })) {
+          if (job.status === 'running' || job.status === 'stopping') running.add(job.id)
+        }
+      }
+      return { sessionsRunning, jobsRunning: running.size }
+    } catch {
+      return null
+    }
+  }
+
+  // --- The control socket ---
+
+  #handlers(): Record<string, ControlHandler> {
+    return {
+      ping: () => ({ supervisorPid: process.pid, state: this.#state }),
+      status: async (): Promise<ControlAnswer> => ({ ...(await this.#status()) }),
+      signin: () => this.#signIn(),
+      stop: async (request) => this.#stopRequest(request),
+    }
+  }
+
+  async #status(): Promise<AgentStatus> {
+    const activity = this.#state === 'ready' ? await this.#activity() : null
+    return {
+      state: this.#state,
+      supervisorPid: process.pid,
+      dshPid: this.#dsh?.pid ?? null,
+      startedBy: this.#options.startedBy ?? null,
+      environment: this.#environment,
+      versions: { fieldbook: this.#options.appVersion ?? null, dsh: this.#dshVersion, node: this.#nodeVersion },
+      configHash: this.#configHash,
+      startedAt: this.#startedAt,
+      readyAt: this.#readyAt,
+      sessionsRunning: activity?.sessionsRunning ?? null,
+      jobsRunning: activity === null || activity.sessionsRunning > 0 ? null : activity.jobsRunning,
+      leases: await liveLeases(this.#files.clientsDir),
+      lastError: this.#lastError,
+      restarts: this.#restarts,
+      idleSince: this.#idleSince === undefined ? null : new Date(this.#idleSince).toISOString(),
+    }
+  }
+
+  /** `signin`: dsh's sign-in URL, for a client to sign in with. Only while dsh is ready. */
+  #signIn(): ControlAnswer {
+    if (this.#state !== 'ready' || this.#launchUrl === null) {
+      throw new ControlRefusal('not-ready', `The agent is not ready (${this.#state}).`, { state: this.#state })
+    }
+    return { launchUrl: this.#launchUrl }
+  }
+
+  /**
+   * `stop {force?, timeoutMs?}`. Without force, running sessions are waited for, up to `timeoutMs` (a minute when
+   * left out); if any is still running then, the agent keeps running and the answer says so (`busy`).
+   */
+  async #stopRequest(request: Readonly<Record<string, unknown>>): Promise<ControlAnswer> {
+    const force = request['force'] === true
+    const asked = request['timeoutMs']
+    const waitMs = Math.min(typeof asked === 'number' && asked >= 0 ? asked : 60_000, this.#options.maxStopWaitMs ?? 10 * 60_000)
+    if (!force && this.#state === 'ready') {
+      const deadline = Date.now() + waitMs
+      for (;;) {
+        const activity = await this.#activity()
+        const running = activity?.sessionsRunning ?? null
+        if (running === 0 || this.#stopped) break
+        if (Date.now() >= deadline) {
+          throw new ControlRefusal(
+            'busy',
+            running === null
+              ? 'The agent could not tell whether a session is running, so it was not stopped. Stop it with --force to stop it anyway.'
+              : `${running === 1 ? 'A session is' : `${running} sessions are`} still running, so the agent was not stopped. Stop it with --force to stop ${running === 1 ? 'it' : 'them'} too.`,
+            { sessionsRunning: running },
+          )
+        }
+        await sleep(Math.min(1000, Math.max(0, deadline - Date.now())))
+      }
+    }
+    // After the answer has gone out.
+    setImmediate(() => this.#stop('stopped'))
+    return { stopping: true }
+  }
+
+  // --- Stopping ---
+
+  async #shutdown(): Promise<void> {
+    this.#state = 'stopping'
+    this.#launchUrl = null
+    this.#gateway?.close()
+    this.#gateway = undefined
+    const child = this.#dsh
+    if (child !== undefined) {
+      this.#log.note('stopping DeepSeek Harness')
+      const how = await stopChild(child, this.#options.stopTimeoutMs ?? 10_000)
+      if (how === 'killed') this.#log.note('DeepSeek Harness did not stop in time and was killed')
+      this.#dsh = undefined
+    }
+    this.#log.flushDsh()
+    // Timed leases last until their time or until the agent stops, whichever comes first.
+    await removeTimedLeases(this.#files.clientsDir).catch(() => undefined)
+    // The record is this supervisor's to remove, and nobody else's; a write still under way finishes first.
+    await this.#recordWrites
+    const record = await readAgentRecord(this.#files.record).catch(() => undefined)
+    if (record?.supervisor.pid === process.pid) await rm(this.#files.record, { force: true })
+    await this.#control?.close()
+    this.#log.note(`supervisor ${process.pid} stopped (${this.#stopReason})`)
+  }
+}
+
+function failure(message: string): AgentFailure {
+  return { message, findings: [], at: new Date().toISOString() }
+}
+
+function exitText(code: number | null, signal: NodeJS.Signals | null): string {
+  return signal === null ? `exit code ${code ?? '?'}` : `signal ${signal}`
+}
+
+function messageOf(error: unknown): string {
+  return redactSecrets(error instanceof Error ? error.message : String(error))
+}
+
+function untilAborted(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+}
+
+/** The version a `node` prints, without its "v"; `unknown` when it cannot be run. */
+function nodeVersionOf(nodePath: string): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(nodePath, ['--version'], { timeout: 10_000, encoding: 'utf8' }, (error, stdout) => {
+      resolve(error === null ? stdout.trim().replace(/^v/, '') : 'unknown')
+    })
+  })
+}

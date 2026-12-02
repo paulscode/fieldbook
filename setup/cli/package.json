@@ -5,6 +5,9 @@
   "description": "The fieldbook command: setup, doctor, the shared agent",
   "license": "MIT",
   "type": "module",
+  "bin": {
+    "fieldbook": "dist/fieldbook.js"
+  },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "build": "node build.mjs"
