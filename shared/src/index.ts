@@ -22,4 +22,23 @@ export { CredentialsError, readToken, removeToken, TOKEN_REF, writeToken } from 
 export type { CredentialsErrorCode, CredentialsWriteOptions } from './credentials.ts'
 export { fieldbookPaths } from './paths.ts'
 export type { FieldbookPaths, PathEnvironment } from './paths.ts'
+export {
+  AGENT_PERSONA_PREFIX,
+  AGENT_PRESET_CHOICES,
+  ALL_PRESET_IDS,
+  CHAT_PERSONA_PREFIX,
+  CHAT_PRESET_ID,
+  COMPACTION_SUMMARY_MAX_TOKENS,
+  DEFAULT_PRESET_ID,
+  FILE_LINKS_SENTENCE,
+  NETWORK_SENTENCE,
+  PLAN_MODE_SECTION,
+  PRESET_PACKAGE,
+  presetIdFor,
+  presetPlugins,
+  presetRowId,
+} from './presets.ts'
+export type { AgentPresetId, PluginRow, PresetChoices, PresetId, PresetSettings } from './presets.ts'
 export { shellQuote } from './shell.ts'
+export { JsExpression } from './values.ts'
+export type { DumpValue, PatchValue } from './values.ts'
