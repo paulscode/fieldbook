@@ -64,6 +64,8 @@ const PUBLIC_API: string[] = [
   'PROVIDER_ID',
   // sandbox-runner
   'sandboxRunnerScript',
+  // session-folder
+  'checkSessionFolder',
   // shell
   'shellQuote',
   // values

@@ -274,7 +274,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
 
   it('hides both even when the project folder holds them, because its own mounts come after dsh\'s', async () => {
     // A session on a folder that contains Fieldbook's home. Commands could then change Fieldbook's own files, the
-    // script included, so such a folder is not to be used at all; this is only the script's part.
+    // script included, so checkSessionFolder refuses such a folder; this is only the script's part.
     const result = await sandboxed('ask', dshArguments(root), ['sh', '-c', 'wc -c < "$1"; ls -A "$2"; echo ok > "$3/written"', 'sh', credentialsFile(), runDir(), root])
     expect(result).toEqual({ status: 0, stdout: '0\n', stderr: '' })
     expect(readFileSync(join(root, 'written'), 'utf8')).toBe('ok\n')

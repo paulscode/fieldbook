@@ -49,6 +49,8 @@ export { MODEL_MAX_OUTPUT_TOKENS, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED,
 export type { InsertedRow, PatchModel, PatchOptions, PatchSection, RowRule } from './rows.ts'
 export { sandboxRunnerScript } from './sandbox-runner.ts'
 export type { SandboxRunnerOptions } from './sandbox-runner.ts'
+export { checkSessionFolder } from './session-folder.ts'
+export type { SessionFolderCheck, SessionFolderProblem } from './session-folder.ts'
 export { shellQuote } from './shell.ts'
 export { JsExpression } from './values.ts'
 export type { DumpValue, PatchValue } from './values.ts'
