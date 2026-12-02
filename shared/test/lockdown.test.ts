@@ -108,7 +108,22 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
           "- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n  group: true\n  config:\n    - id: fetch-anything\n      name: '@example/fetch-anything'\n",
         ),
       },
-      ['unknown-row'],
+      ['group-row', 'unknown-row'],
+    ],
+    [
+      'a lockdown row made a group, which dsh runs whatever its disabled says',
+      { dump: edit("- id: web-fetch-http\n  name: '@deepseek-ai/dsh-web-fetch-http'\n  disabled: true\n", "- id: web-fetch-http\n  name: '@deepseek-ai/dsh-web-fetch-http'\n  disabled: true\n  group: true\n") },
+      ['group-row'],
+    ],
+    [
+      'a lockdown row made a group by an expression',
+      { dump: edit("- id: web-fetch-http\n  name: '@deepseek-ai/dsh-web-fetch-http'\n  disabled: true\n", "- id: web-fetch-http\n  name: '@deepseek-ai/dsh-web-fetch-http'\n  disabled: true\n  group: !!js 'false'\n") },
+      ['group-row'],
+    ],
+    [
+      "a network tool dsh switches off, made a group",
+      { dump: edit('    fetch: true\n    searchTimeoutMs: 60000\n  disabled: true\n', '    fetch: true\n    searchTimeoutMs: 60000\n  disabled: true\n  group: true\n') },
+      ['group-row', 'network-row'],
     ],
     ['a row there twice', { dump: `${GOOD}- id: sandbox-policy\n  name: '@deepseek-ai/dsh-sandbox-policy'\n` }, ['row-twice']],
     ["dsh's own preset-standard switched on again", { dump: edit('        disabled: true\n  disabled: true\n- id: preset-ptc\n', '        disabled: true\n- id: preset-ptc\n') }, ['preset-not-ours']],

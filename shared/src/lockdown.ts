@@ -73,6 +73,11 @@ export type LockdownCode =
   // checkDump: every other row
   /** A row is neither one the pinned dsh ships nor one of Fieldbook's. */
   | 'unknown-row'
+  /**
+   * A row is marked as a group: dsh runs it whatever its `disabled` says, and none of dsh's own rows is a group at
+   * the pinned version.
+   */
+  | 'group-row'
   /** A row of a package that can reach the network is on. */
   | 'network-row'
   // checkProfileBundles
@@ -154,7 +159,8 @@ export interface DumpCheckInput extends PatchOptions {
  * Outcrop exists, or Outcrop's address is not the configured server's; the default model or preset is not
  * Fieldbook's; the sandbox policy, the approval policy or the sandbox runner is not the one stated; one of
  * Fieldbook's presets is missing or changed, or any other preset is on; any row is neither one the pinned dsh ships
- * (by id and name) nor one of Fieldbook's; or a row of a package that can reach the network is on.
+ * (by id and name) nor one of Fieldbook's, or is marked as a group (dsh runs a group whatever its `disabled` says);
+ * or a row of a package that can reach the network is on.
  * @throws ConfigError when the configuration is not valid, and an Error when the options are not usable: both are
  * Fieldbook's own mistakes, not findings about dsh.
  */
@@ -190,28 +196,42 @@ export function checkDump(input: DumpCheckInput): LockdownResult {
   const stated = new Set<string>(rules.map((rule) => rule.id))
   const ours = new Set<string>(model.inserted.map((row) => row.id))
   const pinned = new Map(input.pinnedRows.map((row) => [row.id, row.name]))
-  for (const { row, off } of placed) {
+  for (const { row, off, group } of placed) {
     if (row.id !== undefined && ours.has(row.id)) continue
     if (row.id === undefined || pinned.get(row.id) !== row.name) findings.push(unknownRow(row))
-    // A row Fieldbook states was checked against that above; any other row that is on is looked at by its package.
+    if (group) {
+      findings.push({
+        code: 'group-row',
+        ...rowField(row),
+        message: `${label(row)} is marked as a group of rows (group: ${shown(row.group)}). dsh runs such a row whatever its disabled says, and the rows inside it too, and none of dsh's own rows is a group at the pinned version.`,
+      })
+    }
+    // A row Fieldbook states was checked against that above; any other row that runs is looked at by its package.
     if (off || (row.id !== undefined && stated.has(row.id))) continue
+    const how = group ? 'runs whatever its disabled says, being marked as a group' : notOffText(row.disabled)
     if (row.name === PRESET_PACKAGE) {
       findings.push({
         code: 'preset-not-ours',
-        row: row.id,
-        message: `The agent preset ${presetName(row)} (row "${row.id}") ${notOffText(row.disabled)}. Only Fieldbook's presets may be offered: their tools are the ones the lockdown allows.`,
+        ...rowField(row),
+        message: `${label(row)}, the agent preset ${presetName(row)}, ${how}. Only Fieldbook's presets may be offered: their tools are the ones the lockdown allows.`,
       })
     }
     const network = networkPackage(row.name ?? '')
     if (network !== undefined) {
-      findings.push({
-        code: 'network-row',
-        row: row.id,
-        message: `The row "${row.id}" (${row.name}) ${notOffText(row.disabled)}. It is ${network}, which can reach the network, so it must be disabled: true.`,
-      })
+      findings.push({ code: 'network-row', ...rowField(row), message: `${label(row)} ${how}. It is ${network}, which can reach the network, so it must be disabled: true.` })
     }
   }
   return result(findings)
+}
+
+/** A row in a message: its id and package, or what it lacks. */
+function label(row: DumpRow): string {
+  return row.id === undefined ? `A row with no id (${row.name ?? 'and no package name'})` : `The row "${row.id}" (${row.name ?? 'no package name'})`
+}
+
+/** The `row` of a finding, when the row has an id. */
+function rowField(row: DumpRow): { readonly row?: string } {
+  return row.id === undefined ? {} : { row: row.id }
 }
 
 /** dsh's `sandbox` row: the program that runs every sandboxed command. */
@@ -260,17 +280,23 @@ export function networkPackage(name: string): string | undefined {
 /** A row in dsh's tree: at the top, or inside a group. */
 interface Placed {
   readonly row: DumpRow
-  /** Switched off for certain: `disabled: true` on the row, or on a group it is in. */
+  /** Marked as a group (`group` set, an expression included). dsh runs such a row whatever its `disabled` says. */
+  readonly group: boolean
+  /** Switched off for certain: not a group, and `disabled: true` on the row or on a group it is in. */
   readonly off: boolean
 }
 
-/** Every row, the rows inside groups included (dsh's patches reach those by id too), in order. */
-function placeRows(rows: readonly DumpRow[], groupOff = false): Placed[] {
+/**
+ * Every row, the rows inside groups included (dsh's patches reach those by id too), in order. As dsh's loader has
+ * it: a row marked as a group always runs, and any other row is off when it, or a group it is in, says so.
+ */
+function placeRows(rows: readonly DumpRow[], inDisabledGroup = false): Placed[] {
   return rows.flatMap((row) => {
-    const off = groupOff || row.disabled === true
-    const isGroup = row.group instanceof JsExpression || Boolean(row.group)
-    if (!isGroup || !Array.isArray(row.config)) return [{ row, off }]
-    return [{ row, off }, ...placeRows(row.config.map((child) => childRow(child, row.origin)), off)]
+    const group = row.group instanceof JsExpression || Boolean(row.group)
+    const disabled = row.disabled === true
+    const placed = { row, group, off: !group && (disabled || inDisabledGroup) }
+    if (!group || !Array.isArray(row.config)) return [placed]
+    return [placed, ...placeRows(row.config.map((child) => childRow(child, row.origin)), inDisabledGroup || disabled)]
   })
 }
 
@@ -420,11 +446,10 @@ function insertedFindings(inserted: InsertedRow, entries: readonly Placed[] | un
 }
 
 function unknownRow(row: DumpRow): Finding {
-  const what = row.id === undefined ? `A row with no id (${row.name ?? 'and no package name'})` : `The row "${row.id}" (${row.name ?? 'no package name'})`
   return {
     code: 'unknown-row',
-    ...(row.id === undefined ? {} : { row: row.id }),
-    message: `${what}${row.origin === undefined ? '' : `, from ${row.origin},`} is neither one of the rows the pinned dsh ships nor one of Fieldbook's. Something other than Fieldbook added it, and Fieldbook cannot tell what it does.`,
+    ...rowField(row),
+    message: `${label(row)}${row.origin === undefined ? '' : `, from ${row.origin},`} is neither one of the rows the pinned dsh ships nor one of Fieldbook's. Something other than Fieldbook added it, and Fieldbook cannot tell what it does.`,
   }
 }
 
