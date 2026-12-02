@@ -30,6 +30,12 @@ const PUBLIC_API: string[] = [
   // dump
   'DumpError',
   'parseDump',
+  // lockdown
+  'checkDump',
+  'checkProfileBundles',
+  'checkRunning',
+  'parsePinnedRows',
+  'PROFILE_BUNDLES',
   // patch
   'generatePatch',
   // paths

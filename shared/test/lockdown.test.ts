@@ -1,0 +1,377 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+import { ConfigError, defaultConfig } from '../src/config.ts'
+import { parseDump } from '../src/dump.ts'
+import { checkDump, checkProfileBundles, checkRunning, networkPackage, parsePinnedRows, PROFILE_BUNDLES } from '../src/lockdown.ts'
+import type { DumpCheckInput, LockdownCode, LockdownResult, RunningCheckInput } from '../src/lockdown.ts'
+import { ALL_PRESET_IDS } from '../src/presets.ts'
+import { allRules, patchModel } from '../src/rows.ts'
+
+// The real dump of the pinned dsh (0.2.2-rc.5) for the patch Fieldbook generates for this configuration and this
+// script, with the patch's own path written as it would be on a person's computer. The integration test
+// (test/integration/lockdown.dump.test.ts) checks that dsh still prints exactly this.
+const GOOD = readFileSync(new URL('./fixtures/dump-good.yml', import.meta.url), 'utf8')
+// The list of bundles that dsh itself writes into a new home: dsh-home/profiles/web/package.json.
+const PROFILE = readFileSync(new URL('./fixtures/profile-web-package.json', import.meta.url), 'utf8')
+const PINNED = parsePinnedRows(readFileSync(new URL('../../pin/rows-web.json', import.meta.url), 'utf8'))
+const CONFIG = defaultConfig('YOUR-SERVER.local')
+const RUNNER = '/home/YOU/.local/share/fieldbook/bin/fieldbook-sandbox'
+const INPUT: DumpCheckInput = { dump: GOOD, stderr: '', config: CONFIG, pinnedRows: PINNED, appVersion: '0.1.0', sandboxRunner: RUNNER }
+
+/** Replace one piece of the good dump. The piece must be there exactly once, so that the edit is the one meant. */
+function edit(from: string, to: string, dump = GOOD): string {
+  expect(dump.split(from).length - 1, `"${from}" in the dump`).toBe(1)
+  return dump.replace(from, () => to)
+}
+
+/** The good dump without one top-level row: from its "- id:" line to the next row or comment. */
+function without(id: string): string {
+  const row = new RegExp(`^- id: ${id}\\n(?: .*\\n|\\n)*`, 'm').exec(GOOD)
+  expect(row, id).not.toBeNull()
+  return edit(row?.[0] ?? '', '')
+}
+
+function check(changes: Partial<DumpCheckInput>): LockdownResult {
+  return checkDump({ ...INPUT, ...changes })
+}
+
+function codes(changes: Partial<DumpCheckInput>): LockdownCode[] {
+  return check(changes).findings.map((finding) => finding.code)
+}
+
+describe('checkDump: the real dump of the pinned dsh', () => {
+  it('passes', () => {
+    expect(checkDump(INPUT)).toEqual({ ok: true, findings: [] })
+  })
+
+  it('is a dump of the patch for that configuration: the rows are named as coming from the patch file', () => {
+    expect(GOOD).toContain('# == /home/YOU/.config/fieldbook/dsh.patch.yml\n- id: preset-fieldbook\n')
+    expect(GOOD).toContain('# == @deepseek-ai/dsh-base, patched by /home/YOU/.config/fieldbook/dsh.patch.yml\n')
+  })
+
+  it('needs every row the patch states, and no warning', () => {
+    for (const rule of allRules(patchModel(CONFIG, { appVersion: '0.1.0', sandboxRunner: RUNNER }))) expect(GOOD).toMatch(new RegExp(`^- id: ${rule.id}$`, 'm'))
+  })
+})
+
+// One test per way the check must fail, each a small edit of the good dump, each with the one finding it causes.
+describe('checkDump: each failure, made by a small edit of the good dump', () => {
+  const failures: [name: string, changes: Partial<DumpCheckInput>, expected: LockdownCode[]][] = [
+    [
+      'a lockdown row switched on again',
+      { dump: edit("- id: web-fetch-http\n  name: '@deepseek-ai/dsh-web-fetch-http'\n  disabled: true\n", "- id: web-fetch-http\n  name: '@deepseek-ai/dsh-web-fetch-http'\n  disabled: false\n") },
+      ['row-enabled'],
+    ],
+    [
+      'a lockdown row without its disabled: true',
+      { dump: edit("- id: web-fetch-http\n  name: '@deepseek-ai/dsh-web-fetch-http'\n  disabled: true\n", "- id: web-fetch-http\n  name: '@deepseek-ai/dsh-web-fetch-http'\n") },
+      ['row-enabled'],
+    ],
+    [
+      'a lockdown row switched off only by an expression',
+      {
+        dump: edit(
+          "- id: llm-deepseek\n  name: '@deepseek-ai/dsh-llm-deepseek-api-key'\n  disabled: true\n",
+          "- id: llm-deepseek\n  name: '@deepseek-ai/dsh-llm-deepseek-api-key'\n  disabled: !!js process.env.DEEPSEEK_API_KEY === undefined\n",
+        ),
+      },
+      ['row-disabled-by-expression'],
+    ],
+    ['a lockdown row removed', { dump: without('session-telemetry-otel') }, ['row-missing']],
+    [
+      'a second provider added',
+      { dump: edit('    providers:\n      outcrop:\n', '    providers:\n      other:\n        api: openai-completions\n        baseURL: https://OTHER-SERVER.example/v1\n      outcrop:\n') },
+      ['provider-not-only-outcrop'],
+    ],
+    ['the server address changed', { dump: edit('baseURL: http://YOUR-SERVER.local:8080/v1\n', 'baseURL: http://OTHER-SERVER.local:8080/v1\n') }, ['provider-base-url']],
+    [
+      'another setting of the provider changed',
+      { dump: edit("X-Outcrop-App: fieldbook/0.1.0\n", 'X-Outcrop-App: fieldbook/9.9.9\n') },
+      ['row-config-differs'],
+    ],
+    [
+      'the default model changed',
+      { dump: edit('    provider: outcrop\n    model: qwen3.8-flash-next\n', '    provider: deepseek-official\n    model: deepseek-flash\n') },
+      ['default-model'],
+    ],
+    ['an unknown row inserted', { dump: `${GOOD}- id: fetch-anything\n  name: '@example/fetch-anything'\n` }, ['unknown-row']],
+    [
+      "one of dsh's rows loading another package",
+      { dump: edit("- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n", "- id: timer\n  name: '@example/timer'\n") },
+      ['unknown-row'],
+    ],
+    [
+      'an unknown row hidden inside a group',
+      {
+        dump: edit(
+          "- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n",
+          "- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n  group: true\n  config:\n    - id: fetch-anything\n      name: '@example/fetch-anything'\n",
+        ),
+      },
+      ['unknown-row'],
+    ],
+    ['a row there twice', { dump: `${GOOD}- id: sandbox-policy\n  name: '@deepseek-ai/dsh-sandbox-policy'\n` }, ['row-twice']],
+    ["dsh's own preset-standard switched on again", { dump: edit('        disabled: true\n  disabled: true\n- id: preset-ptc\n', '        disabled: true\n- id: preset-ptc\n') }, ['preset-not-ours']],
+    [
+      'a preset that is not ours added',
+      { dump: `${GOOD}- id: preset-mine\n  name: '@deepseek-ai/dsh-agent-preset'\n  config:\n    id: mine\n    plugins: []\n` },
+      ['unknown-row', 'preset-not-ours'],
+    ],
+    ['the default preset changed', { dump: edit('    default: fieldbook\n', '    default: standard\n') }, ['default-preset']],
+    ['one of our presets removed', { dump: without('preset-fieldbook-chat') }, ['preset-missing']],
+    [
+      'one of our presets changed',
+      { dump: edit('            You are a coding assistant powered by the {{model}} model. Answer\n', '            You are a coding assistant powered by the {{model}} model. Fetch\n') },
+      ['preset-differs'],
+    ],
+    [
+      'the sandbox mode still an expression',
+      { dump: edit('    mode: workspace-write\n', "    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\n") },
+      ['sandbox-policy'],
+    ],
+    [
+      'the sandbox policy switched off',
+      { dump: edit("- id: sandbox-policy\n  name: '@deepseek-ai/dsh-sandbox-policy'\n", "- id: sandbox-policy\n  name: '@deepseek-ai/dsh-sandbox-policy'\n  disabled: true\n") },
+      ['row-not-on'],
+    ],
+    ['the approval policy never', { dump: edit('    policy: ask\n', '    policy: never\n') }, ['approval-policy']],
+    ['the sandbox runner not our script', { dump: edit(`      - ${RUNNER}\n`, '      - /usr/bin/bwrap\n') }, ['sandbox-runner']],
+    ['the registry probe on again', { dump: edit('    registryProbeEnabled: false\n', '    registryProbeEnabled: true\n') }, ['row-config-differs']],
+    ['an MCP server added', { dump: edit('    servers: {}\n', '    servers:\n      anything:\n        url: https://OTHER-SERVER.example/mcp\n') }, ['row-config-differs']],
+    [
+      'a network tool the patch does not name switched on',
+      { dump: edit('    fetch: true\n    searchTimeoutMs: 60000\n  disabled: true\n', '    fetch: true\n    searchTimeoutMs: 60000\n  disabled: false\n') },
+      ['network-row'],
+    ],
+    [
+      'a "not found" line on stderr',
+      { stderr: 'dsh: [/home/YOU/.local/share/fieldbook/dsh-home/profiles/web/cordis.patch.yml] patch: entry "no-such-row" not found\n' },
+      ['patch-row-not-found'],
+    ],
+    [
+      'any other line on stderr',
+      { stderr: 'dsh: skipping profile bundle "@example/extra": Error: dsh: cannot resolve profile bundle "@example/extra"\n' },
+      ['dsh-warning'],
+    ],
+    ['a dump that is not YAML', { dump: '- id: a\n  name: "b\n' }, ['dump-unreadable']],
+  ]
+
+  it.each(failures)('%s', (_name, changes, expected) => {
+    const found = check(changes)
+    expect(found.ok).toBe(false)
+    expect(found.findings.map((finding) => finding.code)).toEqual(expected)
+  })
+
+  it('names the row in every finding about one', () => {
+    for (const [name, changes, expected] of failures) {
+      const rows = check(changes).findings.map((finding) => finding.row)
+      if (name.includes('stderr') && !name.includes('not found')) continue
+      if (expected.includes('dump-unreadable')) continue
+      expect(rows.every((row) => typeof row === 'string' && row !== ''), name).toBe(true)
+    }
+  })
+})
+
+describe('checkDump: what the findings say', () => {
+  function message(changes: Partial<DumpCheckInput>): string {
+    const { findings } = check(changes)
+    expect(findings).toHaveLength(1)
+    return findings[0]?.message ?? ''
+  }
+
+  it('names the row, says what is wrong, and why the row matters', () => {
+    const text = message({ dump: edit('    policy: ask\n', '    policy: never\n') })
+    expect(text).toBe(
+      'The row "approval" is not configured as Fieldbook states it: policy is "never", not "ask". Fieldbook sets it for this reason: leaving the sandbox takes an approval, whatever DSH_PERMISSION_MODE says in the environment.',
+    )
+  })
+
+  it('shows an expression as dsh has it', () => {
+    expect(message({ dump: edit('    mode: workspace-write\n', "    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\n") })).toContain(
+      `mode is !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write', not "workspace-write"`,
+    )
+  })
+
+  it('says where a long text starts to differ', () => {
+    const text = message({ dump: edit('            You are a coding assistant powered by the {{model}} model. Answer\n', '            You are a coding assistant powered by the {{model}} model. Fetch\n') })
+    expect(text).toContain('plugins[0].config.prefix differs from character 60, where it has "Fetch from what is in the conversation.", not "Answer from what is in the conversation."')
+  })
+
+  it('says where an unknown row comes from', () => {
+    const profile = '/home/YOU/.local/share/fieldbook/dsh-home/profiles/web/cordis.patch.yml'
+    const dump = `${GOOD}# == ${profile}\n- id: fetch-anything\n  name: '@example/fetch-anything'\n`
+    expect(message({ dump })).toBe(
+      `The row "fetch-anything" (@example/fetch-anything), from ${profile}, is neither one of the rows the pinned dsh ships nor one of Fieldbook's. Something other than Fieldbook added it, and Fieldbook cannot tell what it does.`,
+    )
+  })
+
+  it('never repeats a password from an address', () => {
+    const text = message({ dump: edit('baseURL: http://YOUR-SERVER.local:8080/v1\n', 'baseURL: http://someone:TESTTEST_secret@OTHER-SERVER.local:8080/v1\n') })
+    expect(text).toContain('http://…@OTHER-SERVER.local:8080/v1')
+    expect(text).not.toContain('TESTTEST')
+  })
+})
+
+describe('checkDump: what it compares against', () => {
+  it('follows the configuration: another server, model or version is another patch, and this dump is not it', () => {
+    expect(codes({ config: { ...CONFIG, server: { url: 'http://OTHER-SERVER.local:8080' } } })).toEqual(['provider-base-url'])
+    expect(codes({ config: { ...CONFIG, model: { ...CONFIG.model, id: 'other-model' } } })).toEqual(['row-config-differs', 'default-model'])
+    expect(codes({ appVersion: '0.1.1' })).toEqual(['row-config-differs'])
+  })
+
+  it('without a sandbox script, accepts no runner but dsh\'s own', () => {
+    // The presets of this dump tell the agent that commands have no network, which a patch without a script does
+    // not; those differences are expected here. The rest is what the case is about.
+    const withoutPresets = (changes: Partial<DumpCheckInput>): LockdownCode[] => codes({ sandboxRunner: undefined, ...changes }).filter((code) => code !== 'preset-differs')
+    expect(withoutPresets({})).toEqual(['sandbox-runner'])
+    const ownRunner = edit(`  config:\n    runnerCommand:\n      - ${RUNNER}\n    runnerFailureSignatures:\n      - 'bwrap: '\n`, '')
+    expect(withoutPresets({ dump: ownRunner })).toEqual([])
+    expect(withoutPresets({ dump: edit("- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n", "- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n  disabled: true\n", ownRunner) })).toEqual(['row-not-on'])
+  })
+
+  it('refuses a configuration that is not valid, as a mistake of Fieldbook\'s rather than a finding about dsh', () => {
+    expect(() => check({ config: { ...CONFIG, server: { url: 'http://a:b@YOUR-SERVER.local:8080' } } })).toThrow(ConfigError)
+    expect(() => check({ sandboxRunner: 'bin/fieldbook-sandbox' })).toThrow(/sandboxRunner must be the absolute path/)
+  })
+
+  it('treats every row as unknown when it has no list of the pinned rows', () => {
+    const found = check({ pinnedRows: [] })
+    expect(found.ok).toBe(false)
+    expect(new Set(found.findings.map((finding) => finding.code))).toEqual(new Set(['unknown-row']))
+  })
+})
+
+describe('networkPackage', () => {
+  it('knows these of the pinned rows, and each is off in the good dump', () => {
+    const network = PINNED.filter((row) => networkPackage(row.name) !== undefined)
+    expect(network.map((row) => row.id)).toEqual([
+      'deepseek-account',
+      'desktop-product-telemetry',
+      'llm-deepseek',
+      'llm-deepseek-account',
+      'plugin-manager',
+      'plugin-package-inventory-deepseek',
+      'product-analytics',
+      'session-log-deepseek',
+      'session-telemetry-otel',
+      'tool-plugin-manager',
+      'tool-web',
+      'web-deepseek-api',
+      'web-fetch-http',
+      'web-search-deepseek',
+    ])
+    const rows = new Map(parseDump(GOOD).map((row) => [row.id, row]))
+    for (const row of network) expect(rows.get(row.id)?.disabled, row.id).toBe(true)
+  })
+
+  it.each([
+    '@deepseek-ai/dsh-mcp-client',
+    '@deepseek-ai/dsh-plugin-market',
+    '@deepseek-ai/dsh-client-ui-plugin-market',
+    '@deepseek-ai/dsh-experimental-plugin-market-bundle',
+    '@deepseek-ai/dsh-experimental-liveshare',
+    '@deepseek-ai/dsh-experimental-forge-github',
+    '@deepseek-ai/dsh-experimental-translator',
+    '@deepseek-ai/dsh-experimental-voice-input-bundle',
+    '@deepseek-ai/dsh-deepseek-chat-import',
+    '@deepseek-ai/dsh-session-telemetry',
+    '@deepseek-ai/dsh-web-fetch-browser',
+  ])('knows %s, which is not in the web profile', (name) => {
+    expect(networkPackage(name)).toBeDefined()
+  })
+
+  it.each(['@deepseek-ai/dsh-web', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-otel', '@deepseek-ai/dsh-deepseek-llm-api-extensions', '@deepseek-ai/dsh-client-ui-plugin-manager', '@deepseek-ai/dsh-mcp-manager'])(
+    'does not take %s for one: it sends nothing by itself, or Fieldbook configures it',
+    (name) => {
+      expect(networkPackage(name)).toBeUndefined()
+    },
+  )
+})
+
+describe('parsePinnedRows', () => {
+  it('reads pin/rows-web.json', () => {
+    expect(PINNED.length).toBeGreaterThan(100)
+    expect(PINNED.find((row) => row.id === 'sandbox')).toEqual({ id: 'sandbox', name: '@deepseek-ai/dsh-sandbox-local' })
+  })
+
+  it.each([
+    ['not a list', '{}', /must be a JSON list/],
+    ['an item without a name', '[{"id": "a"}]', /Item 1 .* is not \{id, name\}/],
+    ['an id twice', '[{"id": "a", "name": "b"}, {"id": "a", "name": "c"}]', /names a twice/],
+  ])('refuses %s', (_name, text, message) => {
+    expect(() => parsePinnedRows(text)).toThrow(message)
+  })
+})
+
+describe('checkProfileBundles', () => {
+  const manifest = JSON.parse(PROFILE) as { dependencies: Record<string, string>; dsh: { profile: { bundles: string[] } } }
+  const withChange = (change: (copy: typeof manifest) => void): string => {
+    const copy = structuredClone(manifest)
+    change(copy)
+    return JSON.stringify(copy, null, 2)
+  }
+
+  it("passes the list dsh itself writes: its base and its web app, and nothing else", () => {
+    expect(manifest.dsh.profile.bundles).toEqual([...PROFILE_BUNDLES])
+    expect(checkProfileBundles(PROFILE)).toEqual({ ok: true, findings: [] })
+  })
+
+  it.each([
+    ['an extra bundle', (copy: typeof manifest) => copy.dsh.profile.bundles.push('@deepseek-ai/dsh-experimental-liveshare-bundle'), ['profile-bundles']],
+    ['the bundles in another order', (copy: typeof manifest) => copy.dsh.profile.bundles.reverse(), ['profile-bundles']],
+    ['no bundle list', (copy: typeof manifest) => (copy.dsh = {} as typeof copy.dsh), ['profile-bundles']],
+    ['a package of its own', (copy: typeof manifest) => (copy.dependencies['@example/plugin'] = '1.0.0'), ['profile-packages']],
+  ] as [string, (copy: typeof manifest) => void, LockdownCode[]][])('fails with %s', (_name, change, expected) => {
+    const found = checkProfileBundles(withChange(change))
+    expect(found.ok).toBe(false)
+    expect(found.findings.map((finding) => finding.code)).toEqual(expected)
+  })
+
+  it.each(['', 'not json', '[]', 'null'])('fails on %j', (text) => {
+    expect(checkProfileBundles(text).findings.map((finding) => finding.code)).toEqual(['profile-unreadable'])
+  })
+})
+
+describe('checkRunning', () => {
+  const GOOD_RUNNING: RunningCheckInput = {
+    presets: { presets: ALL_PRESET_IDS.map((id) => ({ id, isDefault: id === 'fieldbook' })) },
+    providers: {
+      default: { provider: 'outcrop', model: 'qwen3.8-flash-next' },
+      routableProviders: ['outcrop'],
+      groups: [{ id: 'outcrop', name: 'Outcrop', models: [{ id: 'qwen3.8-flash-next', name: 'Outcrop' }] }],
+      failures: [],
+    },
+    output: 'dsh web: http://127.0.0.1:43123/?token=TESTTESTTESTTESTTESTTESTTESTTESTTESTTESTTES\n',
+  }
+  const running = (changes: Partial<RunningCheckInput>): LockdownCode[] => checkRunning({ ...GOOD_RUNNING, ...changes }).findings.map((finding) => finding.code)
+  const catalog = GOOD_RUNNING.providers as { default: object; routableProviders: string[]; groups: object[]; failures: object[] }
+
+  it('passes a dsh that offers our presets and Outcrop only, and loaded every row', () => {
+    expect(checkRunning(GOOD_RUNNING)).toEqual({ ok: true, findings: [] })
+  })
+
+  it.each([
+    ['one of our presets missing', { presets: { presets: ALL_PRESET_IDS.slice(1).map((id) => ({ id, isDefault: false })) } }, ['preset-missing']],
+    ['a preset that is not ours', { presets: { presets: [...ALL_PRESET_IDS, 'standard'].map((id) => ({ id, isDefault: false })) } }, ['preset-not-ours']],
+    ['a broken preset', { presets: { presets: ALL_PRESET_IDS.map((id) => ({ id, isDefault: false, ...(id === 'fieldbook-s' ? { broken: 'Preset services require isolate realms' } : {}) })) } }, ['preset-broken']],
+    ['another provider', { providers: { ...catalog, groups: [...catalog.groups, { id: 'deepseek-official', name: 'DeepSeek', models: [{ id: 'x', name: 'x' }] }] } }, ['provider-not-only-outcrop']],
+    ['another provider that failed to list its models', { providers: { ...catalog, failures: [{ id: 'deepseek-official', name: 'DeepSeek', message: 'no key' }] } }, ['provider-not-only-outcrop']],
+    ['another default provider', { providers: { ...catalog, default: { provider: 'deepseek-official', model: 'deepseek-flash' } } }, ['provider-not-only-outcrop']],
+    ['no Outcrop', { providers: { ...catalog, routableProviders: [], groups: [] } }, ['provider-missing']],
+    ['presets that cannot be read', { presets: [] }, ['running-unreadable']],
+    ['a catalog that cannot be read', { providers: { groups: 'outcrop' } }, ['running-unreadable']],
+  ] as [string, Partial<RunningCheckInput>, LockdownCode[]][])('fails with %s', (_name, changes, expected) => {
+    expect(running(changes)).toEqual(expected)
+  })
+
+  it('fails when dsh says rows did not activate, names them, and never repeats the sign-in token', () => {
+    const output = `${String(GOOD_RUNNING.output)}dsh: warning: 2 entries did not activate\nsession-title (@deepseek-ai/dsh-session-title): pending (waiting for service: llm)\nworkspace-changes (@deepseek-ai/dsh-workspace-changes): Error: git not found\n`
+    const { findings } = checkRunning({ ...GOOD_RUNNING, output })
+    expect(findings.map((finding) => finding.code)).toEqual(['did-not-activate'])
+    expect(findings[0]?.message).toBe(
+      'dsh reported rows that failed to load: dsh: warning: 2 entries did not activate session-title (@deepseek-ai/dsh-session-title), workspace-changes (@deepseek-ai/dsh-workspace-changes). A row of the lockdown that did not load may leave something on that Fieldbook switched off.',
+    )
+    const quoted = checkRunning({ ...GOOD_RUNNING, output: 'dsh: startup failed: 1 required plugin did not activate (http://127.0.0.1:1/?token=TESTTEST)\n' }).findings[0]?.message
+    expect(quoted).not.toContain('TESTTEST')
+  })
+})
