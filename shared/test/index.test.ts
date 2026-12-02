@@ -30,6 +30,8 @@ const PUBLIC_API: string[] = [
   // dump
   'DumpError',
   'parseDump',
+  // patch
+  'generatePatch',
   // paths
   'fieldbookPaths',
   // presets
@@ -47,6 +49,12 @@ const PUBLIC_API: string[] = [
   'presetIdFor',
   'presetPlugins',
   'presetRowId',
+  // rows
+  'MODEL_MAX_OUTPUT_TOKENS',
+  'NOT_FOR_THIS_PANEL',
+  'NOTHING_ELSE_IS_CONTACTED',
+  'patchModel',
+  'PROVIDER_ID',
   // shell
   'shellQuote',
   // values

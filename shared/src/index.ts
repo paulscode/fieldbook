@@ -22,6 +22,7 @@ export { CredentialsError, readToken, removeToken, TOKEN_REF, writeToken } from 
 export type { CredentialsErrorCode, CredentialsWriteOptions } from './credentials.ts'
 export { DumpError, parseDump } from './dump.ts'
 export type { DumpRow } from './dump.ts'
+export { generatePatch } from './patch.ts'
 export { fieldbookPaths } from './paths.ts'
 export type { FieldbookPaths, PathEnvironment } from './paths.ts'
 export {
@@ -41,6 +42,8 @@ export {
   presetRowId,
 } from './presets.ts'
 export type { AgentPresetId, PluginRow, PresetChoices, PresetId, PresetSettings } from './presets.ts'
+export { MODEL_MAX_OUTPUT_TOKENS, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel, PROVIDER_ID } from './rows.ts'
+export type { InsertedRow, PatchModel, PatchOptions, PatchSection, RowRule } from './rows.ts'
 export { shellQuote } from './shell.ts'
 export { JsExpression } from './values.ts'
 export type { DumpValue, PatchValue } from './values.ts'

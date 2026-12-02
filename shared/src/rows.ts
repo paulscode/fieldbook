@@ -1,0 +1,217 @@
+// What Fieldbook sets in dsh's configuration, as data.
+//
+// This is the one place that says it. The patch generator (patch.ts) writes exactly these rows, and the lockdown
+// check (lockdown.ts) requires exactly these rows in what dsh then reports, so the two cannot drift apart: a row
+// added here is written and checked, and a row removed here is neither.
+//
+// Every row and key was run at the pinned dsh, 0.2.2-rc.5. `why` is the reason for a row in a few words; it goes
+// into the patch as a comment and into the check's messages.
+import { isAbsolute } from 'node:path'
+import type { FieldbookConfig } from './config.ts'
+import { TOKEN_REF } from './credentials.ts'
+import { ALL_PRESET_IDS, DEFAULT_PRESET_ID, PRESET_PACKAGE, presetPlugins, presetRowId } from './presets.ts'
+import { JsExpression } from './values.ts'
+import type { PatchValue } from './values.ts'
+
+/** What the patch is made for, besides `config.json`. */
+export interface PatchOptions {
+  /** Fieldbook's version. It goes to the server with each request, so its Requests page can say "Fieldbook". */
+  readonly appVersion: string
+  /**
+   * The script dsh is to run every sandboxed command through, as an absolute path (see sandbox-runner.ts). Leave
+   * it out when bwrap cannot be used on this computer; dsh then falls back to its own, weaker, sandbox.
+   */
+  readonly sandboxRunner?: string | undefined
+}
+
+/** One of dsh's own rows as Fieldbook wants it: switched off, or with exactly this configuration. */
+export type RowRule =
+  | { readonly id: string; readonly why: string; readonly off: true }
+  | { readonly id: string; readonly why: string; readonly config: PatchValue }
+
+/** A row Fieldbook adds to dsh's configuration. */
+export type InsertedRow = { readonly id: string; readonly name: string; readonly config: PatchValue }
+
+export interface PatchSection {
+  readonly title: string
+  readonly rules: readonly RowRule[]
+}
+
+/** Everything the patch says: the rows of dsh's that it changes, section by section, then the rows it adds. */
+export interface PatchModel {
+  readonly sections: readonly PatchSection[]
+  readonly inserted: readonly InsertedRow[]
+}
+
+/** The name Fieldbook's one provider has in dsh. */
+export const PROVIDER_ID = 'outcrop'
+
+/** The most a single reply may be, in tokens. */
+export const MODEL_MAX_OUTPUT_TOKENS = 16384
+
+/** Two hours: how long dsh waits for a reply to begin, and through silence inside one. Its defaults are ten and
+ * five minutes, and the second also covers a request waiting in the server's queue. */
+const REPLY_TIMEOUT_MS = 7_200_000
+
+function off(id: string, why: string): RowRule {
+  return { id, why, off: true }
+}
+
+function set(id: string, config: PatchValue, why: string): RowRule {
+  return { id, why, config }
+}
+
+/**
+ * Every row of the pinned dsh that can reach something other than the model server, and what closes it.
+ * (`llm-pi-ai` can too; the patch owns its whole list of providers, which is the first section.)
+ */
+export const NOTHING_ELSE_IS_CONTACTED: readonly RowRule[] = [
+  off('session-telemetry-otel', "session upload to DeepSeek's collector"),
+  off('desktop-product-telemetry', "telemetry of dsh's desktop app; off outside it already, and stated here so that the check is simple"),
+  off('product-analytics', "analytics of dsh's desktop app; the same"),
+  off('llm-deepseek', "DeepSeek's API, and its model list every 10 minutes, whenever a DeepSeek key is in the environment"),
+  off('llm-deepseek-account', "DeepSeek's API through a DeepSeek account"),
+  off('deepseek-account', "DeepSeek's account and sign-in services"),
+  off('session-log-deepseek', 'adds the session log to requests to DeepSeek'),
+  off('plugin-package-inventory-deepseek', 'adds the list of plugins to requests to DeepSeek'),
+  off('web-search-deepseek', "dsh's own web_search, through DeepSeek"),
+  off('web-deepseek-api', "DeepSeek's search and fetch API"),
+  off('web-fetch-http', "dsh's own web_fetch: a GET to any address, private ones included"),
+  off('plugin-manager', 'npm registries, GitHub and CDNs; also the way optional bundles get added'),
+  set('ui-plugin-manager', { registryProbeEnabled: false }, "dsh's install dialog would ping npm registries"),
+  set('mcp-manager', { servers: {} }, "no MCP servers, and none can be added from dsh's settings"),
+  off('preset-standard', 'dsh\'s own "standard" preset: it carries web_fetch, plugin_manager and schedules'),
+  off('preset-ptc', 'dsh\'s own "ptc" preset: the same, and it runs programs the model writes'),
+  off('preset-cordis', 'dsh\'s own "cordis" preset: the same, and tools for changing dsh itself'),
+  off('preset-minimal', 'dsh\'s own "minimal" preset: a shell with none of Fieldbook\'s settings'),
+  off('session-title-llm', 'a second conversation beside the first step of every session; titles come from the first prompt'),
+]
+
+/** Parts of dsh's own app that a Fieldbook session should not have. */
+export const NOT_FOR_THIS_PANEL: readonly RowRule[] = [
+  off('harness-dev-context', 'tells the model it is talking through the DeepSeek Harness Web GUI'),
+  off('skill-office', 'skills for Office documents'),
+  off('office-kit', 'the tools behind those skills'),
+  off('schedule', 'timers that start turns on their own'),
+  off('deliverable-file-references', 'tells the model to use the "present" tool, which Fieldbook does not mount; the presets say how to mention a file'),
+  off('terminal-controller', "dsh's own terminal API, which the panel does not use"),
+  off('ui-sidebar-terminal', "the terminal pane of dsh's own web UI"),
+  set(
+    'web-runtime',
+    // A patch replaces a row's whole configuration, so dsh's own two other keys are restated as dsh has them.
+    { openBrowser: false, printUrl: true, publicUrl: new JsExpression('ctx.webStartup.publicUrl'), surfaceContext: false },
+    "never open a browser, and do not add dsh's text about its web UI to the prompt",
+  ),
+  set('workspace-changes', { timeoutMs: 3000 }, "dsh's list of changed files per turn; its default makes a turn's first tool call wait up to 30 s in a big folder"),
+  set('session-query-sqlite', { path: ':memory:', openAt: 'first-search' }, 'session search, which is off as shipped'),
+]
+
+/**
+ * The sandbox for the agent's commands, and one limit.
+ *
+ * dsh's own `sandbox-policy` and `approval` rows read DSH_PERMISSION_MODE from the environment; with
+ * `danger-full-access` there, a new session has no sandbox at all (run, and seen). So both are written out with
+ * plain values. `workspaceRoot` is dsh's own expression, restated because a patch replaces the whole configuration.
+ */
+function sandboxAndLimits(options: PatchOptions): RowRule[] {
+  return [
+    set(
+      'sandbox-policy',
+      { mode: 'workspace-write', workspaceRoot: new JsExpression('process.cwd()') },
+      'commands may write in the project folder only, whatever DSH_PERMISSION_MODE says in the environment',
+    ),
+    set('approval', { policy: 'ask' }, 'leaving the sandbox takes an approval, whatever DSH_PERMISSION_MODE says in the environment'),
+    ...(options.sandboxRunner === undefined
+      ? []
+      : [
+          set(
+            'sandbox',
+            { runnerCommand: [options.sandboxRunner], runnerFailureSignatures: ['bwrap: '] },
+            "every sandboxed command runs through Fieldbook's script, which hides the token and the agent's sign-in file from it and, when commands must ask, the network",
+          ),
+        ]),
+    set('goal', { defaultMaxGoalRounds: 12 }, "dsh's default is 256 unattended rounds"),
+  ]
+}
+
+function provider(config: FieldbookConfig, options: PatchOptions): RowRule[] {
+  return [
+    set(
+      'llm-pi-ai',
+      {
+        providers: {
+          [PROVIDER_ID]: {
+            displayName: 'Outcrop',
+            // A name, not the token: dsh looks it up in its credentials file.
+            apiKeyEnv: TOKEN_REF,
+            api: 'openai-completions',
+            baseURL: `${config.server.url}/v1`,
+            defaultInput: config.model.images ? ['text', 'image'] : ['text'],
+            headers: { 'X-Outcrop-App': `fieldbook/${options.appVersion}` },
+            // Sends the session ID as prompt_cache_key, so the server can tell this computer's conversations apart.
+            cacheRetention: 'long',
+            timeoutMs: REPLY_TIMEOUT_MS,
+            streamIdleTimeoutMs: REPLY_TIMEOUT_MS,
+            // No `reasoning` key: a request that names no thinking level runs with thinking off, which is what
+            // dsh's own summary request needs. Fieldbook chooses thinking for each session when it creates it.
+            compat: {
+              supportsDeveloperRole: false,
+              maxTokensField: 'max_tokens',
+              supportsUsageInStreaming: true,
+              thinkingFormat: 'qwen-chat-template',
+              requiresReasoningContentOnAssistantMessages: true,
+            },
+            models: [
+              {
+                // The plain ID: whatever preset the server runs, never a request to switch.
+                id: config.model.id,
+                name: 'Outcrop',
+                contextWindow: config.model.contextWindow,
+                maxTokens: MODEL_MAX_OUTPUT_TOKENS,
+                reasoningEfforts: { off: null, high: 'high' },
+              },
+            ],
+          },
+        },
+      },
+      'the whole list of providers is this one, so nothing can be added to it',
+    ),
+    set('agent-default-model', { provider: PROVIDER_ID, model: config.model.id }, "dsh's own default is DeepSeek's cloud"),
+  ]
+}
+
+/**
+ * Everything the patch says for one configuration.
+ * @throws when `options` cannot be used: a version that is not a version, a script path that is not absolute.
+ */
+export function patchModel(config: FieldbookConfig, options: PatchOptions): PatchModel {
+  if (!/^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/.test(options.appVersion)) throw new Error('appVersion must be a version number such as 0.1.0.')
+  const runner = options.sandboxRunner
+  if (runner !== undefined && (!isAbsolute(runner) || /\p{Cc}/u.test(runner))) {
+    throw new Error("sandboxRunner must be the absolute path of Fieldbook's sandbox script.")
+  }
+  // The agent is told to ask for the network only when something takes the network away.
+  const commandsAskForNetwork = config.options.commandsNetwork === 'ask' && runner !== undefined
+  return {
+    sections: [
+      { title: 'The only model provider', rules: provider(config, options) },
+      { title: 'Nothing else may be contacted', rules: NOTHING_ELSE_IS_CONTACTED },
+      { title: "Parts of dsh's own app that do not belong in this panel", rules: NOT_FOR_THIS_PANEL },
+      { title: 'The sandbox for commands, and a limit', rules: sandboxAndLimits(options) },
+      {
+        title: "Fieldbook's own agent presets, added below; dsh's four are switched off above",
+        rules: [set('agent-preset-registry', { default: DEFAULT_PRESET_ID }, 'the preset of a session that names none')],
+      },
+    ],
+    inserted: ALL_PRESET_IDS.map((id) => ({
+      id: presetRowId(id),
+      name: PRESET_PACKAGE,
+      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork }) },
+    })),
+  }
+}
+
+/** Every rule of a model, in the order the patch states them. */
+export function allRules(model: PatchModel): RowRule[] {
+  return model.sections.flatMap((section) => section.rules)
+}
