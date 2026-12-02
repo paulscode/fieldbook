@@ -43,6 +43,8 @@ describe("dsh's environment", () => {
       DSH_AGENTS_HOME: HOMES.agentsHome,
       DSH_TELEMETRY_MODE: 'DISABLED',
       DSH_TELEMETRY_DISABLED: '1',
+      WS_NO_BUFFER_UTIL: '1',
+      WS_NO_UTF_8_VALIDATE: '1',
       no_proxy: 'your-server.local',
       NO_PROXY: 'your-server.local',
     })
@@ -114,11 +116,18 @@ describe("the supervisor's environment, when a client starts it", () => {
       FIELDBOOK_DSH_ROOT: '/opt/dsh',
       FIELDBOOK_AGENT_LEFT_OUT: 'NODE_OPTIONS,DSH_PERMISSION_MODE,DEEPSEEK_API_KEY,OUTCROP_API_KEY',
       FIELDBOOK_AGENT_STARTED_BY: 'vscode',
+      WS_NO_BUFFER_UTIL: '1',
+      WS_NO_UTF_8_VALIDATE: '1',
     })
   })
 
   it('drops notes inherited from another start, and has none for nothing left out', () => {
-    expect(supervisorEnvironment({ PATH: '/usr/bin', FIELDBOOK_AGENT_STARTED_BY: 'vscode', FIELDBOOK_AGENT_LEFT_OUT: 'NODE_OPTIONS' }, 'cli')).toEqual({ PATH: '/usr/bin', FIELDBOOK_AGENT_STARTED_BY: 'cli' })
+    expect(supervisorEnvironment({ PATH: '/usr/bin', FIELDBOOK_AGENT_STARTED_BY: 'vscode', FIELDBOOK_AGENT_LEFT_OUT: 'NODE_OPTIONS', WS_NO_BUFFER_UTIL: '' }, 'cli')).toEqual({
+      PATH: '/usr/bin',
+      FIELDBOOK_AGENT_STARTED_BY: 'cli',
+      WS_NO_BUFFER_UTIL: '1',
+      WS_NO_UTF_8_VALIDATE: '1',
+    })
   })
 })
 

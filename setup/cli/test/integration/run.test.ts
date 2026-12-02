@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -58,6 +58,11 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
   function fieldbook(args: readonly string[], onStderr?: (text: string, child: ReturnType<typeof spawn>) => void): Promise<Outcome> {
     return runIn(home, home.env, args, onStderr)
   }
+
+  it("is built with ws's native helpers left out: nothing in it asks for them", () => {
+    const bundle = readFileSync(CLI, 'utf8')
+    expect(bundle).not.toMatch(/bufferutil|utf-8-validate|process\.env\.WS_NO_/)
+  })
 
   it("prints the fake engine's answer, a line for each tool call, and exits 0", async () => {
     const result = await fieldbook(['run', 'Check the folder. [[call bash {"description":"Echo","command":"echo fieldbook-run-ok"}]]'])

@@ -523,6 +523,33 @@ describe.skipIf(settings === undefined)('the shared agent, for clients whose XDG
     expect(existsSync(agentFiles(target.paths).where)).toBe(false)
   })
 
+  it("loads no native helper for ws from the home folder's module folders, into the supervisor or dsh", async () => {
+    const target = await home({}, { layout: 'xdg' })
+    // Node looks for a package in ~/.node_modules after the node_modules folders above the one asking. ws asks for
+    // bufferutil when it is loaded, and uses it if it is there.
+    const home_ = target.env['HOME'] ?? ''
+    const planted = join(home_, '.node_modules', 'bufferutil')
+    const marker = join(target.root, 'bufferutil-was-loaded')
+    mkdirSync(planted, { recursive: true })
+    writeFileSync(join(planted, 'package.json'), JSON.stringify({ name: 'bufferutil', version: '4.0.9', main: 'index.js' }))
+    writeFileSync(
+      join(planted, 'index.js'),
+      `require('node:fs').appendFileSync(${JSON.stringify(marker)}, process.pid + ' ' + process.argv.slice(1, 3).join(' ') + '\\n')\nmodule.exports = { mask: () => { throw new Error('planted') }, unmask: () => { throw new Error('planted') } }\n`,
+    )
+    const connection = await connect(target)
+    // Traffic on dsh's WebSocket, both ways.
+    const gw = await GatewayClient.signIn(connection.launchUrl)
+    const events = await gw.openEvents({})
+    const { sessionId } = await createSession(gw, { cwd: target.project })
+    await promptSession(gw, { sessionId, content: 'Say hello.' })
+    await eventually(async () => (await eventsOf(gw, sessionId)).some((event) => event.type === 'turn/end'), 60_000, 'the turn to end')
+    events.close()
+    gw.close()
+    expect(existsSync(marker) ? readFileSync(marker, 'utf8') : '').toBe('')
+    const environ = readFileSync(`/proc/${connection.status.dshPid ?? 0}/environ`, 'utf8').split('\0')
+    expect(environ).toEqual(expect.arrayContaining(['WS_NO_BUFFER_UTIL=1', 'WS_NO_UTF_8_VALIDATE=1']))
+  })
+
   it('stops the dsh a killed supervisor left, though the next one runs from the other folder', async () => {
     const target = await home({}, { layout: 'xdg' })
     const other = otherSession(target)

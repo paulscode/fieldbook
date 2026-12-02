@@ -18,6 +18,14 @@ import { TOKEN_REF } from '../credentials.ts'
  */
 export const REMOVED_PREFIXES: readonly string[] = ['DSH_', 'DEEPSEEK_', 'NODE_']
 
+/**
+ * ws (dsh's gateway, and Fieldbook's client of it) asks for the native helpers bufferutil and utf-8-validate when it
+ * is loaded, and uses them if Node finds them: in any node_modules folder above its own, or in the home folder's
+ * ~/.node_modules. That would load code from outside the pin into dsh or the supervisor. These two variables make ws
+ * use its own JavaScript instead, and are set over whatever the person's environment says.
+ */
+export const WS_WITHOUT_NATIVE_HELPERS: Readonly<Record<string, string>> = { WS_NO_BUFFER_UTIL: '1', WS_NO_UTF_8_VALIDATE: '1' }
+
 /** Proxy variables, passed on for the agent's commands; the server itself is never reached through them. */
 const PROXY_NAMES: readonly string[] = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']
 
@@ -100,6 +108,7 @@ export function dshEnvironment(base: Readonly<Record<string, string | undefined>
   env['DSH_AGENTS_HOME'] = options.agentsHome
   env['DSH_TELEMETRY_MODE'] = 'DISABLED'
   env['DSH_TELEMETRY_DISABLED'] = '1'
+  Object.assign(env, WS_WITHOUT_NATIVE_HELPERS)
   // dsh reads the lower-case one first; each keeps what it had, starting from the other when it had nothing.
   const host = serverHostName(options.serverUrl)
   const lower = base['no_proxy']
@@ -111,9 +120,10 @@ export function dshEnvironment(base: Readonly<Record<string, string | undefined>
 
 /**
  * The environment of a supervisor that a client starts: the starter's, less what dsh's leaves out, for the same
- * reasons, and because the supervisor is a Node program too (NODE_OPTIONS would load code into it). The names left
- * out, never their values, go with it in LEFT_OUT_VARIABLE, so that its status still says what the agent does not
- * get; the client's kind goes in STARTED_BY_VARIABLE. Notes inherited from another start are dropped.
+ * reasons, and because the supervisor is a Node program too (NODE_OPTIONS would load code into it); and ws without
+ * its native helpers, as for dsh. The names left out, never their values, go with it in LEFT_OUT_VARIABLE, so that
+ * its status still says what the agent does not get; the client's kind goes in STARTED_BY_VARIABLE. Notes inherited
+ * from another start are dropped.
  */
 export function supervisorEnvironment(base: Readonly<Record<string, string | undefined>>, client: string): Record<string, string> {
   const env: Record<string, string> = {}
@@ -130,6 +140,7 @@ export function supervisorEnvironment(base: Readonly<Record<string, string | und
   }
   if (removed.length > 0) env[LEFT_OUT_VARIABLE] = removed.join(',')
   env[STARTED_BY_VARIABLE] = client
+  Object.assign(env, WS_WITHOUT_NATIVE_HELPERS)
   return env
 }
 

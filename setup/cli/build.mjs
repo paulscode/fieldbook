@@ -15,7 +15,10 @@ await build({
   platform: 'node',
   format: 'esm',
   target: 'node22',
-  // ws loads these native helpers when they are installed, and works without them.
+  // ws asks for these native helpers when it is loaded, and Node would look for them in every node_modules folder
+  // above this file and in ~/.node_modules: code from outside Fieldbook. ws is told not to ask (the two conditions
+  // become constants), and the names are left unresolved.
+  define: { 'process.env.WS_NO_BUFFER_UTIL': '"1"', 'process.env.WS_NO_UTF_8_VALIDATE': '"1"' },
   external: ['bufferutil', 'utf-8-validate'],
   // The bundled CommonJS code (ws) calls require(); an ES module has none of its own.
   banner: { js: "#!/usr/bin/env node\nimport { createRequire as __fieldbookRequire } from 'node:module';\nconst require = __fieldbookRequire(import.meta.url);" },
