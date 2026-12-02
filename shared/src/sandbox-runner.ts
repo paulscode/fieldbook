@@ -1,17 +1,25 @@
 // The script dsh runs every sandboxed command through, in place of bwrap: `bin/fieldbook-sandbox` in Fieldbook's
 // home, named by the patch's `sandbox` row (rows.ts).
 //
-// dsh's own sandbox mounts the whole disk readable (`--ro-bind / /`), so a command the agent runs could read dsh's
-// credentials file, which holds the Outcrop token, and the run folder, which holds the agent's sign-in URL. With
-// the network open, such a command could sign in to the agent and approve its own requests. dsh calls its runner as
+// dsh's own sandbox mounts the whole disk readable (`--ro-bind / /`) and keeps the network, so a command the agent
+// runs could read dsh's credentials file, which holds the Outcrop token, and the run folder, which holds the agent's
+// sign-in URL. It could also ask a service outside the sandbox to run something for it: the user's systemd and
+// session bus in /run/user, docker or the system bus in /run, the desktop's X11 sockets in /tmp. Checked by hand:
+// `systemd-run --user --wait --pipe curl ...` ran outside dsh's no-network sandbox and reached the network.
 //
-//   <runner> <dsh's bwrap arguments> -- <command>
+// dsh calls its runner as `<runner> <dsh's bwrap arguments> -- <command>`. This script puts Fieldbook's own
+// arguments just before the first "--", after every one of dsh's, because a later mount wins over an earlier one:
 //
-// and this script puts Fieldbook's own arguments just before the first "--", after every one of dsh's. A later
-// mount wins over an earlier one, so whatever dsh mounted, the credentials file reads as empty and the run folder is
-// empty; and when commands must ask for the network, `--unshare-net` takes it away. Then it runs bwrap. This shape
-// was run at the pinned dsh: the credentials file read as empty, the run folder was empty, writes stayed confined
-// to the project folder, and the network was there or not as chosen.
+// - always: the desktop's and agents' variables unset, a new session (no terminal to type into), no shared IPC, and
+//   an empty /tmp (dsh adds one only when commands may write);
+// - with `ask`: an empty /run as well (the user's and the system's services, and the DNS resolver, which would
+//   otherwise be a way out), and no network;
+// - with `allow`: an empty /run/user, and an empty file over each of the system's service sockets that exist;
+// - then each of dsh's own mounts that one of those empty folders would hide, again, so that dsh's view of the
+//   project stays as dsh made it;
+// - last, an empty file over the credentials file and an empty folder over the run folder.
+//
+// Then it runs bwrap. dsh's arguments at the pin are options and absolute paths, so its first "--" ends them.
 import { posix } from 'node:path'
 import type { CommandsNetwork } from './config.ts'
 import { shellQuote } from './shell.ts'
@@ -37,6 +45,18 @@ export interface SandboxRunnerOptions {
   readonly network: CommandsNetwork
 }
 
+/** Variables that lead a command to a service outside the sandbox: the session bus, the desktop, the key agents. */
+const UNSET_VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO']
+
+/**
+ * Sockets of system services that run what they are asked to, outside the sandbox. With `ask` all of /run is
+ * hidden; with `allow` these are, each where it exists (a mount needs something to mount over).
+ */
+const SERVICE_SOCKETS = ['/run/docker.sock', '/run/containerd/containerd.sock', '/run/podman/podman.sock', '/run/snapd.socket', '/run/snapd-snap.socket', '/run/dbus/system_bus_socket']
+
+/** bwrap's options that mount a source on a destination: the two words after each are the source and destination. */
+const MOUNT_OPTIONS = ['--bind', '--bind-try', '--dev-bind', '--dev-bind-try', '--ro-bind', '--ro-bind-try']
+
 /**
  * The text of the sandbox script, a POSIX `sh` script.
  * @throws when a path is not absolute or has a line break or a NUL in it, or `network` is neither `ask` nor `allow`.
@@ -50,38 +70,75 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     return shellQuote(path)
   }
   if (network !== 'ask' && network !== 'allow') throw new Error('sandboxRunnerScript: network must be "ask" or "allow".')
-  const added = [
-    '--ro-bind',
-    word('emptyFile', emptyFile),
-    word('credentialsFile', credentialsFile),
-    '--tmpfs',
-    word('runDir', runDir),
+  const empty = word('emptyFile', emptyFile)
+  const credentials = word('credentialsFile', credentialsFile)
+  const run = word('runDir', runDir)
+  const bwrap = word('bwrapPath', bwrapPath)
+  // The folders Fieldbook mounts empty, and so the destinations of dsh's mounts that have to be made again after.
+  const hidden = network === 'ask' ? ['/tmp', '/run'] : ['/tmp', '/run/user']
+  const ours = [
+    ...UNSET_VARIABLES.flatMap((name) => ['--unsetenv', name]),
+    '--new-session',
+    '--unshare-ipc',
+    ...hidden.flatMap((folder) => ['--tmpfs', folder]),
     ...(network === 'ask' ? ['--unshare-net'] : []),
-    '--',
   ]
   return [
     '#!/bin/sh',
     "# Generated by Fieldbook; it writes this file again when a setting changes. dsh runs every sandboxed command",
     "# through it, as: fieldbook-sandbox <dsh's bwrap arguments> -- <command>. Fieldbook's own arguments go in just",
-    "# before the first \"--\", after dsh's, because a later mount wins over an earlier one: commands see an empty",
-    `# file in place of dsh's credentials file and an empty folder in place of the agent's run folder${network === 'ask' ? ', and have no network' : ''}.`,
-    'n=$#; i=0; inserted=0',
-    'while [ $i -lt $n ]; do',
-    '  a=$1; shift',
-    '  if [ $inserted = 0 ] && [ "$a" = "--" ]; then',
-    `    set -- "$@" ${added.join(' ')}`,
-    '    inserted=1',
-    '  else',
-    '    set -- "$@" "$a"',
+    "# before the first \"--\", after dsh's, because a later mount wins over an earlier one: commands get no way to",
+    `# the services of the desktop and the system${network === 'ask' ? ', no network' : ''}, an empty file in place of dsh's credentials file and an`,
+    "# empty folder in place of the agent's run folder.",
+    "IFS=' '",
+    '# Where dsh\'s arguments end, and which of its mounts are into a folder made empty below: they are made again.',
+    'n=$#; d=0; j=0; at=0; again=\'\'',
+    'for a do',
+    '  j=$((j + 1))',
+    '  if [ $at -gt 0 ]; then',
+    '    if [ $j = $((at + 2)) ]; then',
+    `      case $a in ${hidden.flatMap((folder) => [folder, `${folder}/*`]).join(' | ')}) again="$again $at" ;; esac`,
+    '      at=0',
+    '    fi',
+    '    continue',
     '  fi',
-    '  i=$((i + 1))',
+    '  case $a in',
+    '    --) d=$j; break ;;',
+    `    ${MOUNT_OPTIONS.join(' | ')}) at=$j ;;`,
+    '  esac',
     'done',
-    '# Without a "--" nothing was added, and the command would run with the token and the network in reach.',
-    'if [ $inserted = 0 ]; then',
+    '# Without a "--" nothing can be added, and the command would run with the token and the services in reach.',
+    'if [ $d = 0 ]; then',
     `  echo 'fieldbook-sandbox: no "--" in the arguments, so the command was not run' >&2`,
     '  exit 1',
     'fi',
-    `exec ${word('bwrapPath', bwrapPath)} "$@"`,
+    "# dsh's arguments go to the end, so the command's m arguments come first and dsh's argument p is at m + p.",
+    'i=1',
+    'while [ $i -lt $d ]; do',
+    '  a=$1; shift; set -- "$@" "$a"',
+    '  i=$((i + 1))',
+    'done',
+    'shift',
+    'm=$((n - d))',
+    `set -- "$@" ${ours.join(' ')}`,
+    ...(network === 'allow'
+      ? [
+          `for s in ${SERVICE_SOCKETS.join(' ')}; do`,
+          `  if [ -S "$s" ]; then set -- "$@" --ro-bind ${empty} "$s"; fi`,
+          'done',
+        ]
+      : []),
+    'for p in $again; do',
+    '  eval "set -- \\"\\$@\\" \\"\\${$((m + p))}\\" \\"\\${$((m + p + 1))}\\" \\"\\${$((m + p + 2))}\\""',
+    'done',
+    `set -- "$@" --ro-bind ${empty} ${credentials} --tmpfs ${run} --`,
+    "# The command's arguments go to the end too, after the \"--\".",
+    'i=0',
+    'while [ $i -lt $m ]; do',
+    '  a=$1; shift; set -- "$@" "$a"',
+    '  i=$((i + 1))',
+    'done',
+    `exec ${bwrap} "$@"`,
     '',
   ].join('\n')
 }
