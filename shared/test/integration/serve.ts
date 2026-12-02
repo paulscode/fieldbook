@@ -9,6 +9,7 @@ import { fieldbookPaths } from '../../src/paths.ts'
 
 const options = JSON.parse(process.argv[2] ?? '{}') as {
   idleMs?: number
+  homeCheckQuietMs?: number
   restartPolicy?: { firstDelayMs: number; maxDelayMs: number; maxFailures: number; windowMs: number }
 }
 
@@ -18,6 +19,7 @@ const outcome = await serveAgent({
   startedBy: process.env[STARTED_BY_VARIABLE],
   appVersion: '0.1.0',
   idleMs: options.idleMs,
+  homeCheckQuietMs: options.homeCheckQuietMs,
   restartPolicy: options.restartPolicy,
   handleSignals: true,
 })

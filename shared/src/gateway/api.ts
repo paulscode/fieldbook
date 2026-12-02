@@ -593,6 +593,9 @@ export interface SubagentLimit {
  * Set dsh's limits for subagents while it runs: the `subagent` row's `maxDepth` and `maxActiveSubagents`. Sessions
  * that are running get the new limits at their next delegation. The write names the revision it read, and is tried
  * again on a conflict with another writer.
+ *
+ * dsh reads its home's configuration layers again at every settings write, so this is what the supervisor sends,
+ * with a check of dsh before and after; clients ask the supervisor (setAgentSubagentLimit), never dsh directly.
  * @returns the limits dsh then has.
  */
 export async function setSubagentLimit(gw: GatewayRpc, limit: SubagentLimit, options?: CallOptions): Promise<{ maxDepth: number; maxActiveSubagents: number }> {

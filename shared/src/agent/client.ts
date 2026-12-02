@@ -26,6 +26,8 @@ export type AgentErrorCode =
   | 'aborted'
   /** The supervisor refused a request for another reason. */
   | 'refused'
+  /** Nothing answered: no agent is running. */
+  | 'not-running'
 
 export class AgentError extends Error {
   override name = 'AgentError'
@@ -182,6 +184,36 @@ export async function stopAgent(
   }
   if (!(await waitForExit(status.supervisorPid, 60_000))) throw new AgentError('timeout', 'The agent said it would stop, and has not.')
   return 'stopped'
+}
+
+/**
+ * Change the subagent limit of the running agent. The supervisor makes the change (settings/update), with a check of
+ * dsh before and after it: dsh reads its home's configuration layers again at every settings write.
+ * @returns the limit then in effect.
+ * @throws AgentError `failed` with findings when a check failed (dsh is then started again or stopped, and the
+ * agent's status says why); `not-running`; `refused` for anything else.
+ */
+export async function setAgentSubagentLimit(
+  paths: FieldbookPaths,
+  limit: { readonly depth: 0 | 1; readonly atOnce: number },
+  { timeoutMs = 120_000 }: { timeoutMs?: number } = {},
+): Promise<{ maxDepth: number; maxActiveSubagents: number }> {
+  const files = await locateAgent(paths)
+  let answer
+  try {
+    answer = await askControl(files.socket, { type: 'subagent-limit', depth: limit.depth, atOnce: limit.atOnce }, { timeoutMs })
+  } catch (error) {
+    if (error instanceof AgentUnreachableError) throw new AgentError('not-running', error.message)
+    throw error
+  }
+  if (answer['ok'] !== true) {
+    const refusal = answer['error'] as { code?: unknown; message?: unknown } | undefined
+    const findings = Array.isArray(answer['findings']) ? (answer['findings'] as CheckFinding[]) : []
+    throw new AgentError(refusal?.code === 'check-failed' ? 'failed' : 'refused', typeof refusal?.message === 'string' ? refusal.message : 'The agent refused the change.', findings)
+  }
+  const { maxDepth, maxActiveSubagents } = answer
+  if (typeof maxDepth !== 'number' || typeof maxActiveSubagents !== 'number') throw new AgentError('refused', 'The agent answered something that is not a subagent limit.')
+  return { maxDepth, maxActiveSubagents }
 }
 
 /** The agent's status, or `undefined` when no supervisor answers. */

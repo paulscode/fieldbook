@@ -151,6 +151,7 @@ const PUBLIC_API: string[] = [
   'AgentError',
   'agentStatus',
   'findOrStartAgent',
+  'setAgentSubagentLimit',
   'stopAgent',
 ]
 
