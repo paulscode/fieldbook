@@ -99,6 +99,15 @@ const PUBLIC_API: string[] = [
   'updateQueue',
   'updateSettings',
   'waitForSession',
+  // outcrop
+  'OutcropError',
+  'getHealth',
+  'parseHealth',
+  'getStatus',
+  'parseStatus',
+  'capacityFromStatus',
+  'subagentLimit',
+  'UNREPORTED_CAPACITY',
 ]
 
 describe('the package entry point', () => {
