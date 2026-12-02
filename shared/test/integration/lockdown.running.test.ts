@@ -10,7 +10,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -21,7 +21,8 @@ import { writeToken } from '../../src/credentials.ts'
 import { checkDump, checkHomeFiles, checkProfileBundles, checkRunning, parsePinnedDefaults, parsePinnedRows } from '../../src/lockdown.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
-import { sandboxFolders, sandboxRunnerScript } from '../../src/sandbox-runner.ts'
+import type { PatchOptions } from '../../src/rows.ts'
+import { sandboxFolders } from '../../src/sandbox-runner.ts'
 
 const ROOT = process.env['FIELDBOOK_DSH_ROOT'] ?? ''
 const DSH = join(ROOT, 'node_modules', '.bin', 'dsh')
@@ -115,7 +116,7 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
   let output = ''
   let gateway: Gateway | undefined
   let config: FieldbookConfig
-  let sandboxRunner: string | undefined
+  let sandboxRunner: PatchOptions['sandboxRunner']
   const approvals: string[] = []
   const env = (): NodeJS.ProcessEnv => ({
     PATH: process.env['PATH'] ?? '',
@@ -156,12 +157,8 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     const base = defaultConfig(STACK)
     config = { ...base, model: { id: health.model, contextWindow: health.max_context, images: health.images } }
     const bwrap = usableBwrap()
-    if (bwrap !== undefined) {
-      sandboxRunner = paths().sandboxRunner
-      mkdirSync(join(paths().dataDir, 'bin'), { recursive: true })
-      writeFileSync(sandboxRunner, sandboxRunnerScript({ bwrapPath: bwrap, ...sandboxFolders(paths()), network: 'ask' }))
-      chmodSync(sandboxRunner, 0o755)
-    }
+    // The patch carries the script, made for this home.
+    if (bwrap !== undefined) sandboxRunner = { bwrapPath: bwrap, ...sandboxFolders(paths()), home: scratch }
     writeFileSync(patchFile(), generatePatch(config, { appVersion: APP_VERSION, sandboxRunner }))
   }, 60_000)
 

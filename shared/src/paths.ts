@@ -58,8 +58,6 @@ export interface FieldbookPaths {
   readonly clientsDir: string
   /** dsh's output and the supervisor's notes, tokens redacted. In the state folder: it outlives a reboot. */
   readonly agentLog: string
-  /** The script dsh runs every sandboxed command through. */
-  readonly sandboxRunner: string
   /** The source of truth: the server's address and the options. No secrets. */
   readonly configJson: string
   /** dsh's configuration, generated from `config.json`. Never edited by hand. */
@@ -145,7 +143,6 @@ function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: 
     agentJson: join(runDir, 'agent.json'),
     clientsDir: join(runDir, 'clients'),
     agentLog: join(stateDir, 'agent.log'),
-    sandboxRunner: join(dataDir, 'bin', 'fieldbook-sandbox'),
     configJson: join(configDir, 'config.json'),
     patchFile: join(configDir, 'dsh.patch.yml'),
     binLink: join(binDir, 'fieldbook'),

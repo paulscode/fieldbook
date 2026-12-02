@@ -29,8 +29,8 @@ export interface InstallRecord {
     readonly pin: string
   }
   /**
-   * The sandbox script (`bin/fieldbook-sandbox`), with the bwrap it runs, where setup found that bwrap works here;
-   * `null` where it does not, and dsh falls back to its own, weaker, sandbox. `extraSockets` are the sockets of
+   * The sandbox script's bwrap, where setup found that bwrap works here (the patch then carries the script); `null`
+   * where it does not, and dsh falls back to its own, weaker, sandbox. `extraSockets` are the sockets of
    * services that `findReachableSockets` found when setup or `fieldbook doctor` last looked: the script hides each
    * from commands. None when left out.
    */

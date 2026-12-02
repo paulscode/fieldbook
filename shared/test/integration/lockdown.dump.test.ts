@@ -18,6 +18,7 @@ import { parseDump } from '../../src/dump.ts'
 import { checkDump, checkProfileBundles, parsePinnedDefaults, parsePinnedRows, pinnedRowsOf } from '../../src/lockdown.ts'
 import { generatePatch } from '../../src/patch.ts'
 import type { PatchOptions } from '../../src/rows.ts'
+import { FIXTURE_RUNNER } from '../fixtures/runner.ts'
 
 const ROOT = process.env['FIELDBOOK_DSH_ROOT'] ?? ''
 const DSH = join(ROOT, 'node_modules', '.bin', 'dsh')
@@ -29,7 +30,7 @@ const PINNED = parsePinnedRows(readFileSync(new URL('../../../pin/rows-web.json'
 const PINNED_DEFAULTS_TEXT = readFileSync(new URL('../../../pin/dump-default-web.yml', import.meta.url), 'utf8')
 const PINNED_DEFAULTS = parsePinnedDefaults(PINNED_DEFAULTS_TEXT)
 const APP_VERSION = '0.1.0'
-const RUNNER = '/home/YOU/.local/share/fieldbook/bin/fieldbook-sandbox'
+const RUNNER = FIXTURE_RUNNER
 /** Where the patch is on a person's computer; the fixture names it so, wherever the test wrote it. */
 const PATCH_AS_INSTALLED = '/home/YOU/.config/fieldbook/dsh.patch.yml'
 

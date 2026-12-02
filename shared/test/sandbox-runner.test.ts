@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../src/paths.ts'
-import { sandboxFolders, sandboxRunnerScript } from '../src/sandbox-runner.ts'
+import { sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript } from '../src/sandbox-runner.ts'
 import type { SandboxRunnerOptions } from '../src/sandbox-runner.ts'
 
 const PATHS = {
@@ -49,12 +49,16 @@ describe('sandboxRunnerScript: the text', () => {
     expect(script).toBe(readFileSync(file, 'utf8'))
   })
 
-  it('is a POSIX sh script whose last step runs bwrap with the arguments it built', () => {
+  it("is a POSIX sh script for dsh's runnerCommand, /bin/sh -c, whose last step runs bwrap with the arguments it built", () => {
     for (const network of ['ask', 'allow'] as const) {
-      const lines = sandboxRunnerScript({ ...PATHS, network }).split('\n')
-      expect(lines[0]).toBe('#!/bin/sh')
+      const script = sandboxRunnerScript({ ...PATHS, network })
+      expect(sandboxRunnerCommand({ ...PATHS, network })).toEqual(['/bin/sh', '-c', script, 'fieldbook-sandbox'])
+      const lines = script.split('\n')
+      expect(lines[0]).toBe("# Fieldbook's sandbox script, generated from its config.json and given to dsh in its patch. dsh runs every")
       expect(lines.at(-2)).toBe(`exec '/usr/bin/bwrap' "$@"`)
       expect(lines.at(-1)).toBe('')
+      // Nothing a YAML block could not hold as it is: no tab, no line that ends with a space, a first line with text.
+      expect(lines.filter((line) => line.includes('\t') || line.endsWith(' '))).toEqual([])
     }
   })
 
@@ -97,7 +101,7 @@ describe('sandboxRunnerScript: the text', () => {
   })
 })
 
-// The script run by the system's sh, with a stand-in for bwrap that prints the arguments it is given, each followed
+// The script run as dsh runs it, by /bin/sh -c, with a stand-in for bwrap that prints the arguments it is given, each followed
 // by a NUL; for a descriptor given as a path, /proc/self/fd/N, it adds "=" and the file the descriptor is open on.
 // This needs no bwrap and starts nothing else; the real sandbox is tried in the integration tests.
 describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', () => {
@@ -135,11 +139,9 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
   })
 
   function run(network: 'ask' | 'allow', args: readonly string[], more: Partial<SandboxRunnerOptions> = {}): { status: number | null; args: string[]; stderr: string } {
-    const script = join(root, `fieldbook-sandbox-${network}`)
-    writeFileSync(script, sandboxRunnerScript({ ...paths(), ...more, network }))
-    chmodSync(script, 0o755)
-    // Run the way dsh runs it: the script itself is the program.
-    const result = spawnSync(script, args, { encoding: 'utf8', timeout: 10_000 })
+    // As dsh runs it: runnerCommand, then bwrap's arguments, "--" and the command.
+    const [shell = '', ...rest] = sandboxRunnerCommand({ ...paths(), ...more, network })
+    const result = spawnSync(shell, [...rest, ...args], { encoding: 'utf8', timeout: 10_000 })
     const printed = result.stdout === '' ? [] : result.stdout.split('\0').slice(0, -1)
     return { status: result.status, args: printed, stderr: result.stderr }
   }

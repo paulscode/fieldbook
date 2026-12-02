@@ -10,6 +10,7 @@ import type { FieldbookPaths } from '../src/paths.ts'
 import type { DumpCheckInput, LockdownCode, LockdownResult, RunningCheckInput } from '../src/lockdown.ts'
 import { ALL_PRESET_IDS } from '../src/presets.ts'
 import { allRules, patchModel } from '../src/rows.ts'
+import { FIXTURE_RUNNER } from './fixtures/runner.ts'
 
 // The real dump of the pinned dsh (0.2.2-rc.5) for the patch Fieldbook generates for this configuration and this
 // script, with the patch's own path written as it would be on a person's computer. The integration test
@@ -20,8 +21,13 @@ const PROFILE = readFileSync(new URL('./fixtures/profile-web-package.json', impo
 const PINNED = parsePinnedRows(readFileSync(new URL('../../pin/rows-web.json', import.meta.url), 'utf8'))
 const PINNED_DEFAULTS = parsePinnedDefaults(readFileSync(new URL('../../pin/dump-default-web.yml', import.meta.url), 'utf8'))
 const CONFIG = defaultConfig('YOUR-SERVER.local')
-const RUNNER = '/home/YOU/.local/share/fieldbook/bin/fieldbook-sandbox'
+const RUNNER = FIXTURE_RUNNER
 const INPUT: DumpCheckInput = { dump: GOOD, stderr: '', config: CONFIG, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: '0.1.0', sandboxRunner: RUNNER }
+
+/** The sandbox row's configuration in the good dump, as dsh prints it: the script, folded, and the signature. */
+const SANDBOX_CONFIG = (/^ {2}config:\n {4}runnerCommand:\n(?:(?: {6}.*)?\n)*? {4}runnerFailureSignatures:\n {6}- 'bwrap: '\n/m.exec(GOOD) ?? [''])[0]
+/** Its runnerCommand alone. */
+const RUNNER_COMMAND = SANDBOX_CONFIG.slice('  config:\n'.length, SANDBOX_CONFIG.indexOf('    runnerFailureSignatures:'))
 
 /** Replace one piece of the good dump. The piece must be there exactly once, so that the edit is the one meant. */
 function edit(from: string, to: string, dump = GOOD): string {
@@ -202,7 +208,8 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
       { dump: edit('        sandbox: workspace-write\n        approval: ask\n      danger-full-access:\n', '        sandbox: workspace-write\n        approval: never\n      danger-full-access:\n', edit('        approval: never\n- id: shell-env\n', '        approval: never\n    defaultPreset: workspace-write\n- id: shell-env\n')) },
       ['default-permission'],
     ],
-    ['the sandbox runner not our script', { dump: edit(`      - ${RUNNER}\n`, '      - /usr/bin/bwrap\n') }, ['sandbox-runner']],
+    ['the sandbox runner not our script', { dump: edit(RUNNER_COMMAND, '    runnerCommand:\n      - /usr/bin/bwrap\n') }, ['sandbox-runner']],
+    ['our sandbox script with one word changed', { dump: edit(' --unshare-net', ' --share-net') }, ['sandbox-runner']],
     ['the registry probe on again', { dump: edit('    registryProbeEnabled: false\n', '    registryProbeEnabled: true\n') }, ['row-config-differs']],
     ['an MCP server added', { dump: edit('    servers: {}\n', '    servers:\n      anything:\n        url: https://OTHER-SERVER.example/mcp\n') }, ['row-config-differs']],
     [
@@ -292,10 +299,10 @@ describe('checkDump: what it compares against', () => {
     // not; those differences are expected here. The rest is what the case is about.
     const withoutPresets = (changes: Partial<DumpCheckInput>): LockdownCode[] => codes({ sandboxRunner: undefined, ...changes }).filter((code) => code !== 'preset-differs')
     expect(withoutPresets({})).toEqual(['sandbox-runner'])
-    const ownRunner = edit(`  config:\n    runnerCommand:\n      - ${RUNNER}\n    runnerFailureSignatures:\n      - 'bwrap: '\n`, '')
+    const ownRunner = edit(SANDBOX_CONFIG, '')
     expect(withoutPresets({ dump: ownRunner })).toEqual([])
     // dsh reads a configuration of null as none.
-    expect(withoutPresets({ dump: edit(`  config:\n    runnerCommand:\n      - ${RUNNER}\n    runnerFailureSignatures:\n      - 'bwrap: '\n`, '  config: null\n') })).toEqual([])
+    expect(withoutPresets({ dump: edit(SANDBOX_CONFIG, '  config: null\n') })).toEqual([])
     expect(withoutPresets({ dump: edit("- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n", "- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n  disabled: true\n", ownRunner) })).toEqual(['sandbox-runner'])
   })
 
@@ -351,7 +358,7 @@ describe('checkDump: what it compares against', () => {
 
   it('refuses a configuration that is not valid, as a mistake of Fieldbook\'s rather than a finding about dsh', () => {
     expect(() => check({ config: { ...CONFIG, server: { url: 'http://a:b@YOUR-SERVER.local:8080' } } })).toThrow(ConfigError)
-    expect(() => check({ sandboxRunner: 'bin/fieldbook-sandbox' })).toThrow(/sandboxRunner must be the absolute path/)
+    expect(() => check({ sandboxRunner: { ...RUNNER, bwrapPath: 'bwrap' } })).toThrow(/bwrapPath must be an absolute path on one line/)
   })
 
   it('treats every row as unknown when it has no pinned rows at all', () => {

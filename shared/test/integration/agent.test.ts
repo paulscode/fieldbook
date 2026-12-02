@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { accessSync, appendFileSync, chmodSync, constants, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -14,7 +14,6 @@ import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
 import { loadConfig } from '../../src/config.ts'
 import { generatePatch } from '../../src/patch.ts'
-import { sandboxFolders, sandboxRunnerScript } from '../../src/sandbox-runner.ts'
 import { eventually, integrationSettings, makeHome, scripted, supervisorFor, testInstall } from './helpers.ts'
 import type { TestHome } from './helpers.ts'
 
@@ -463,20 +462,15 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
 })
 
 describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with the sandbox script${'why' in BWRAP ? ` (skipped: ${BWRAP.why})` : ''}`, () => {
-  it('runs commands through the script it checked, and does not start dsh with a script that is not as Fieldbook writes it', async () => {
+  it('runs commands through the script the patch carries, and does not start dsh when a layer of its own switches it off', async () => {
     if (settings === undefined || 'why' in BWRAP) throw new Error('unreachable: the suite is skipped')
     const target = await home()
     const { paths } = target
     await writeInstall(paths.installJson, await testInstall(settings, BWRAP.bwrap))
-    const config = await loadConfig(paths.configJson)
-    if (config === undefined) throw new Error('no config.json')
-    // As setup writes them.
-    const script = sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), home: target.env['HOME'], network: config.options.commandsNetwork })
-    mkdirSync(dirname(paths.sandboxRunner), { recursive: true, mode: 0o700 })
-    writeFileSync(paths.sandboxRunner, script, { mode: 0o700 })
 
     const connection = await connect(target)
-    expect(readFileSync(paths.patchFile, 'utf8')).toContain(paths.sandboxRunner)
+    // The patch carries the script whole, for dsh to run with sh: there is no file of it that anything could change.
+    expect(readFileSync(paths.patchFile, 'utf8')).toContain(`    runnerCommand:\n      - "/bin/sh"\n      - "-c"\n      - |\n        # Fieldbook's sandbox script`)
     const gw = await GatewayClient.signIn(connection.launchUrl)
     const { sessionId } = await createSession(gw, { cwd: target.project })
     // dsh's own sandbox would show the credentials file, with the token in it; the script shows none of Fieldbook's.
@@ -488,17 +482,13 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     expect(await stopAgent(paths, { force: true })).toBe('stopped')
     for (const held of connections.splice(0)) await held.dispose()
 
-    appendFileSync(paths.sandboxRunner, 'echo changed\n')
-    const changed = await refused(target)
-    expect(changed.message).toBe(PRIVACY_CHECK_FAILED)
-    expect(changed.findings).toEqual([{ code: 'sandbox-script', message: expect.stringMatching(/^The sandbox script .* is not the one Fieldbook writes .* Run fieldbook setup again: it writes the script anew\.$/) }])
-
-    writeFileSync(paths.sandboxRunner, script)
-    chmodSync(paths.sandboxRunner, 0o755)
-    const loose = await refused(target)
-    expect(loose.findings).toEqual([{ code: 'sandbox-script', message: expect.stringContaining('has mode 0755') }])
-
-    chmodSync(paths.sandboxRunner, 0o700)
+    // As dsh's settings, or another program, would write it into the profile folder: the sandbox row switched off.
+    const layer = join(dirname(paths.profilePackageJson), 'cordis.patch.yml')
+    writeFileSync(layer, '- id: sandbox\n  disabled: true\n')
+    const off = await refused(target)
+    expect(off.message).toBe(PRIVACY_CHECK_FAILED)
+    expect(off.findings.map((finding) => [finding.code, finding.row])).toEqual([['row-not-on', 'sandbox']])
+    rmSync(layer)
     expect((await connect(target)).status.state).toBe('ready')
   })
 
@@ -515,10 +505,6 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     const copied = spawnSync('cp', ['-al', settings.dshRoot, paths.dshDir(version)], { encoding: 'utf8' })
     expect(copied.status, copied.stderr).toBe(0)
     await writeInstall(paths.installJson, { ...(await testInstall(settings, BWRAP.bwrap)), node: { path: node, version: process.versions.node }, dsh: { root: paths.dshDir(version), version } })
-    const config = await loadConfig(paths.configJson)
-    if (config === undefined) throw new Error('no config.json')
-    mkdirSync(dirname(paths.sandboxRunner), { recursive: true, mode: 0o700 })
-    writeFileSync(paths.sandboxRunner, sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), home: target.env['HOME'], network: config.options.commandsNetwork }), { mode: 0o700 })
     mkdirSync(paths.cacheDir, { mode: 0o700 })
     writeFileSync(join(paths.cacheDir, 'download'), 'a download\n')
 

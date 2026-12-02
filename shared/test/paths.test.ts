@@ -19,7 +19,6 @@ describe('fieldbookPaths', () => {
       agentJson: '/home/you/.local/share/fieldbook/run/agent.json',
       clientsDir: '/home/you/.local/share/fieldbook/run/clients',
       agentLog: '/home/you/.local/state/fieldbook/agent.log',
-      sandboxRunner: '/home/you/.local/share/fieldbook/bin/fieldbook-sandbox',
       configJson: '/home/you/.config/fieldbook/config.json',
       patchFile: '/home/you/.config/fieldbook/dsh.patch.yml',
       binLink: '/home/you/.local/bin/fieldbook',
@@ -100,7 +99,7 @@ describe('fieldbookPaths', () => {
       paths.nodeDir('24.22.3'),
       paths.dshDir('0.2.2-rc.5'),
     ]
-    expect(everyPath).toHaveLength(21)
+    expect(everyPath).toHaveLength(20)
     for (const path of everyPath) expect(path.startsWith('/tmp/fb/')).toBe(true)
   })
 

@@ -3,7 +3,7 @@
 // Nothing here changes the system: it reads, writes in its own folder, and connects to a port it opens itself.
 import { spawn, spawnSync } from 'node:child_process'
 import type { StdioOptions } from 'node:child_process'
-import { accessSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import type { Server } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
@@ -12,7 +12,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
-import { sandboxFolders, sandboxRunnerScript } from '../../src/sandbox-runner.ts'
+import { sandboxFolders, sandboxRunnerCommand } from '../../src/sandbox-runner.ts'
 
 /**
  * bwrap's own arguments as dsh 0.2.2-rc.5 builds them (dsh-sandbox-local, bwrapProfileArgs): with a project folder
@@ -142,12 +142,6 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       writeFileSync(file, text, { mode: 0o600 })
     }
     mkdirSync(project())
-    mkdirSync(join(paths.sandboxRunner, '..'), { recursive: true, mode: 0o700 })
-    for (const network of ['ask', 'allow'] as const) {
-      const script = `${paths.sandboxRunner}-${network}`
-      writeFileSync(script, sandboxRunnerScript({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home: homeFolder(), extraSockets: [foundSocket()], network }))
-      chmodSync(script, 0o755)
-    }
     mkdirSync(dirname(dockerSocket()), { recursive: true })
     for (const path of [foundSocket(), dockerSocket()]) {
       const listening = createServer((socket) => socket.end())
@@ -167,9 +161,10 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     if (root !== '') rmSync(root, { recursive: true, force: true })
   })
 
-  /** A command in dsh's sandbox through the script, as dsh would run it. */
+  /** A command in dsh's sandbox through the script, as dsh runs it: its runnerCommand, then bwrap's arguments. */
   function sandboxed(network: 'ask' | 'allow', dsh: readonly string[], command: readonly string[], env?: NodeJS.ProcessEnv, extra?: number): Promise<Run> {
-    return run(`${paths.sandboxRunner}-${network}`, [...dsh, '--', ...command], env, extra)
+    const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home: homeFolder(), extraSockets: [foundSocket()], network })
+    return run(shell, [...rest, ...dsh, '--', ...command], env, extra)
   }
 
   /** The same command in dsh's own sandbox, without the script: what the script is there to change. */

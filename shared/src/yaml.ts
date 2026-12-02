@@ -98,14 +98,15 @@ function hasLineBreak(text: string): boolean {
 }
 
 /**
- * Whether text can go into a block: lines of letters, digits, punctuation, symbols and ordinary spaces, none
- * starting or ending with a space, the first not empty, with at most one line break at the end.
+ * Whether text can go into a block: lines of letters, digits, punctuation, symbols and ordinary spaces, none ending
+ * with a space, the first neither empty nor starting with a space (a reader takes the block's indentation from it),
+ * with at most one line break at the end. A later line may start with spaces, as a script's do: the block keeps them.
  */
 function fitsBlock(text: string): boolean {
   if (text === '' || text.endsWith('\n\n')) return false
   const lines = (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n')
-  if (lines[0] === '') return false
-  return lines.every((line) => /^[ \p{L}\p{M}\p{N}\p{P}\p{S}]*$/u.test(line) && !line.startsWith(' ') && !line.endsWith(' '))
+  if (lines[0] === '' || lines[0]?.startsWith(' ')) return false
+  return lines.every((line) => /^[ \p{L}\p{M}\p{N}\p{P}\p{S}]*$/u.test(line) && !line.endsWith(' '))
 }
 
 /** Text in double quotes. Everything but printable ASCII is escaped, so no reader sees anything but ASCII. */

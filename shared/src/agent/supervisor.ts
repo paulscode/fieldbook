@@ -7,9 +7,9 @@
 // 2. Stop the dsh of a supervisor that was killed: only when agent.json is from this computer and this boot, the
 //    process it names is alive with the recorded start time, and its command line is the pinned dsh's for this home.
 // 3. Before each start of dsh, the lockdown check (lockdown.ts): the patch is generated again from config.json, so
-//    that it can never drift from it; dsh's home is checked for files that would change dsh unseen, its profile for
-//    bundles and packages of its own, and the sandbox script, where it is used, against the one Fieldbook writes;
-//    then `dsh web --patch FILE --dump-config` and the check of what it prints. Any finding, and dsh is not started:
+//    that it can never drift from it, the sandbox script included, which it carries; dsh's home is checked for files
+//    that would change dsh unseen, and its profile for bundles and packages of its own; then
+//    `dsh web --patch FILE --dump-config` and the check of what it prints. Any finding, and dsh is not started:
 //    the findings go into agent.json and the status answer.
 // 4. Start dsh in the runtime folder, with the environment of whoever started the agent less what could reconfigure
 //    dsh, and wait for its ready line; check the running dsh (checkRunning). Its sign-in URL stays in memory: it is
@@ -21,7 +21,7 @@ import type { ChildProcess } from 'node:child_process'
 import { execFile } from 'node:child_process'
 import { access, chmod, mkdir, readFile, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { dirname } from 'node:path'
+import { dirname, isAbsolute } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { writeFileAtomic } from '../atomic.ts'
 import { loadConfig } from '../config.ts'
@@ -32,6 +32,8 @@ import { checkDump, checkHomeFiles, checkProfileBundles } from '../lockdown.ts'
 import { generatePatch } from '../patch.ts'
 import type { FieldbookPaths } from '../paths.ts'
 import { redactSecrets } from '../redact.ts'
+import { sandboxFolders } from '../sandbox-runner.ts'
+import type { SandboxRunnerOptions } from '../sandbox-runner.ts'
 import { ControlRefusal, ControlServer } from './control.ts'
 import type { ControlAnswer, ControlHandler } from './control.ts'
 import { runDump, startDsh, verifyRunningDsh } from './dsh.ts'
@@ -46,7 +48,6 @@ import { AgentLog } from './log.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
 import type { RestartPolicy } from './restart.ts'
-import { checkSandboxScript } from './sandbox-script.ts'
 
 export interface ServeAgentOptions {
   readonly paths: FieldbookPaths
@@ -134,11 +135,8 @@ interface Prepared {
   readonly dump: DshProgram
   readonly config: FieldbookConfig
   readonly pin: PinFiles
-  /**
-   * The sandbox script the patch names, the bwrap it runs and the sockets install.json lists for it to hide;
-   * `undefined` where dsh's own sandbox is used.
-   */
-  readonly sandbox: { readonly runner: string; readonly bwrap: string; readonly extraSockets: readonly string[] } | undefined
+  /** What the sandbox script the patch carries is made for; `undefined` where dsh's own sandbox is used. */
+  readonly sandbox: Omit<SandboxRunnerOptions, 'network'> | undefined
   readonly dshVersion: string
   readonly nodeVersion: string
   readonly configHash: string
@@ -327,7 +325,7 @@ class Supervisor {
     if (proxies.length > 0) this.#log.note(`passed on to the agent's commands: ${proxies.join(', ')}; the server is reached directly`)
 
     // The files first: what is in dsh's home could change what even the dump does.
-    const files = await this.#checkFiles(prepared)
+    const files = await this.#checkFiles()
     if (!files.ok) {
       await this.#fail(PRIVACY_CHECK_FAILED, files.findings)
       return 'not-started'
@@ -350,7 +348,7 @@ class Supervisor {
         pinnedRows: prepared.pin.pinnedRows,
         pinnedDefaults: prepared.pin.pinnedDefaults,
         appVersion: this.#options.appVersion,
-        sandboxRunner: prepared.sandbox?.runner,
+        sandboxRunner: prepared.sandbox,
       })
     } catch (error) {
       verdict = { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not run: ${messageOf(error)}` }] }
@@ -427,12 +425,18 @@ class Supervisor {
     const config = await loadConfig(paths.configJson)
     if (config === undefined) throw new NotSetUp(`Fieldbook is not set up: ${paths.configJson} does not exist. Run fieldbook setup.`)
     const pin = await readPinFiles(installed.pinDir)
-    const sandbox = installed.sandbox === null ? undefined : { runner: paths.sandboxRunner, bwrap: installed.sandbox.bwrap, extraSockets: installed.sandbox.extraSockets ?? [] }
-    const patch = generatePatch(config, { appVersion: this.#options.appVersion, sandboxRunner: sandbox?.runner })
+    const environment = this.#options.env ?? process.env
+    // The home folder, for the sockets Docker Desktop keeps there: as this supervisor's environment has it.
+    const home = environment['HOME'] !== undefined && isAbsolute(environment['HOME']) ? environment['HOME'] : undefined
+    const sandbox =
+      installed.sandbox === null
+        ? undefined
+        : { bwrapPath: installed.sandbox.bwrap, ...sandboxFolders(paths), home, extraSockets: installed.sandbox.extraSockets ?? [] }
+    const patch = generatePatch(config, { appVersion: this.#options.appVersion, sandboxRunner: sandbox })
     await writeFileAtomic(paths.patchFile, patch, { mode: 0o600, dirMode: 0o700 })
     await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
     await mkdir(paths.agentsHome, { recursive: true, mode: 0o700 })
-    const { env, removed, proxies } = dshEnvironment(this.#options.env ?? process.env, { dshHome: paths.dshHome, agentsHome: paths.agentsHome, serverUrl: config.server.url })
+    const { env, removed, proxies } = dshEnvironment(environment, { dshHome: paths.dshHome, agentsHome: paths.agentsHome, serverUrl: config.server.url })
     const command = { nodePath: installed.nodePath, launcher: installed.launcher, patchFile: paths.patchFile, serverUrl: config.server.url }
     return {
       web: { ...dshWebCommand(command), cwd: paths.runDir, env },
@@ -460,19 +464,14 @@ class Supervisor {
   }
 
   /**
-   * The checks of files before a start: in dsh's home, those that would change dsh without showing in its dump; the
-   * bundles and packages its profile names (once dsh has made its profile); and the sandbox script, where it is used.
+   * The checks of files before a start: in dsh's home, those that would change dsh without showing in its dump; and
+   * the bundles and packages its profile names (once dsh has made its profile).
    */
-  async #checkFiles(prepared: Prepared): Promise<CheckResult> {
+  async #checkFiles(): Promise<CheckResult> {
     const { paths } = this.#options
     try {
       const findings: CheckFinding[] = [...(await checkHomeFiles(paths)).findings]
       if (await exists(paths.profilePackageJson)) findings.push(...checkProfileBundles(await readFile(paths.profilePackageJson, 'utf8')).findings)
-      if (prepared.sandbox !== undefined) {
-        const { bwrap, extraSockets } = prepared.sandbox
-        const home = (this.#options.env ?? process.env)['HOME']
-        findings.push(...(await checkSandboxScript({ paths, bwrapPath: bwrap, extraSockets, home, network: prepared.config.options.commandsNetwork })))
-      }
       return { ok: findings.length === 0, findings }
     } catch (error) {
       return { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not read Fieldbook's files: ${messageOf(error)}` }] }

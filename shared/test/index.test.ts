@@ -68,6 +68,7 @@ const PUBLIC_API: string[] = [
   'PROVIDER_ID',
   // sandbox-runner
   'sandboxFolders',
+  'sandboxRunnerCommand',
   'sandboxRunnerScript',
   // session-folder
   'checkSessionFolder',
@@ -135,7 +136,6 @@ const PUBLIC_API: string[] = [
   'readPinFiles',
   'resolveDshLauncher',
   'writeInstall',
-  'checkSandboxScript',
   'agentConfigHash',
   'dshEnvironment',
   'STARTED_BY_VARIABLE',
