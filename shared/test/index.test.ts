@@ -49,6 +49,7 @@ const PUBLIC_API: string[] = [
   'presetIdFor',
   'presetPlugins',
   'presetRowId',
+  'SUBAGENT_WAIT_SENTENCE',
   // rows
   'MODEL_MAX_OUTPUT_TOKENS',
   'NOT_FOR_THIS_PANEL',

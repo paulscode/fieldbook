@@ -5,7 +5,7 @@ import { parse } from 'yaml'
 import { ConfigError, defaultConfig } from '../src/config.ts'
 import type { FieldbookConfig } from '../src/config.ts'
 import { generatePatch } from '../src/patch.ts'
-import { ALL_PRESET_IDS, FILE_LINKS_SENTENCE, NETWORK_SENTENCE, PLAN_MODE_SECTION, presetPlugins } from '../src/presets.ts'
+import { ALL_PRESET_IDS, FILE_LINKS_SENTENCE, NETWORK_SENTENCE, PLAN_MODE_SECTION, presetPlugins, SUBAGENT_WAIT_SENTENCE } from '../src/presets.ts'
 import { allRules, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel } from '../src/rows.ts'
 import type { PatchOptions } from '../src/rows.ts'
 import { JsExpression } from '../src/values.ts'
@@ -250,10 +250,14 @@ describe('the sandbox row and the network sentence', () => {
   })
 
   it('tells the agent to ask for the network only when commands must ask and a script takes the network away', () => {
-    const both = `${FILE_LINKS_SENTENCE}\n\n${NETWORK_SENTENCE}`
-    expect(suffixes(withOptions({ commandsNetwork: 'ask' }), OPTIONS)).toEqual([both, both, both, both, both, both, ''])
+    // In the order of ALL_PRESET_IDS: fieldbook, -g, -s, -gs, -sw, -gsw, -chat. The four with subagents are told how
+    // to wait for one.
+    const links = FILE_LINKS_SENTENCE
+    const wait = `${FILE_LINKS_SENTENCE}\n\n${SUBAGENT_WAIT_SENTENCE}`
+    const ask = (suffix: string): string => `${suffix}\n\n${NETWORK_SENTENCE}`
+    expect(suffixes(withOptions({ commandsNetwork: 'ask' }), OPTIONS)).toEqual([ask(links), ask(links), ask(wait), ask(wait), ask(wait), ask(wait), ''])
     for (const [network, options] of [['allow', OPTIONS], ['ask', { appVersion: '0.1.0' }], ['allow', { appVersion: '0.1.0' }]] as const) {
-      expect(suffixes(withOptions({ commandsNetwork: network }), options)).toEqual([...Array.from({ length: 6 }, () => FILE_LINKS_SENTENCE), ''])
+      expect(suffixes(withOptions({ commandsNetwork: network }), options)).toEqual([links, links, wait, wait, wait, wait, ''])
       expect(generatePatch(withOptions({ commandsNetwork: network }), options)).not.toContain('no network access')
     }
   })

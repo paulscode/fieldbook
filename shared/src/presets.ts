@@ -83,6 +83,16 @@ export const FILE_LINKS_SENTENCE =
   'Outside commands and code blocks, write each mention of an existing file as a Markdown link to its path relative to the working directory, with #L24 or #L24-L30 for known lines: [retry.ts](src/net/retry.ts#L24).'
 
 /**
+ * What to do while a subagent works, for the presets that can start one. On a server that answers one conversation
+ * at a time and keeps one ready, a parent that keeps checking on its subagent makes the server read the child's
+ * whole conversation again at every switch: measured, a delegated question took 984 s without this sentence and
+ * 477 s with it, and the parent made 4 requests instead of 10. The wording was tested with the real model; change
+ * it only with a new test. (3600000 is the longest wait dsh's wait_agent accepts.)
+ */
+export const SUBAGENT_WAIT_SENTENCE =
+  'A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it. Either end your turn, or call wait_agent once with timeout_ms 3600000.'
+
+/**
  * What to do when a command needs the network, for sessions whose commands run without it. The wording was tested
  * with the real model; change it only with a new test.
  */
@@ -157,7 +167,12 @@ export function presetPlugins(id: PresetId, settings: PresetSettings): PluginRow
     ]
   }
   const { goals, subagents, workflows } = AGENT_PRESET_CHOICES[id]
-  const suffix = settings.commandsAskForNetwork ? `${FILE_LINKS_SENTENCE}\n\n${NETWORK_SENTENCE}` : FILE_LINKS_SENTENCE
+  // One paragraph each, in this order: how to mention a file, then how to wait for a subagent, then the network.
+  const suffix = [
+    FILE_LINKS_SENTENCE,
+    ...(subagents ? [SUBAGENT_WAIT_SENTENCE] : []),
+    ...(settings.commandsAskForNetwork ? [NETWORK_SENTENCE] : []),
+  ].join('\n\n')
   return [
     plugin('persona', '@deepseek-ai/dsh-persona', { prefix: AGENT_PERSONA_PREFIX, suffix }),
     plugin('agent-instructions', '@deepseek-ai/dsh-agent-instructions', { maxBytes: 65536 }),

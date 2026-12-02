@@ -17,6 +17,7 @@ import {
   presetIdFor,
   presetPlugins,
   presetRowId,
+  SUBAGENT_WAIT_SENTENCE,
 } from '../src/presets.ts'
 import type { AgentPresetId, PluginRow, PresetId } from '../src/presets.ts'
 
@@ -169,7 +170,7 @@ describe('the rows of the agent presets', () => {
 
   it('names the plugins and sets their options exactly so', () => {
     expect(presetPlugins('fieldbook-gsw', ALLOW)).toEqual([
-      { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: AGENT_PERSONA_PREFIX, suffix: FILE_LINKS_SENTENCE } },
+      { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: AGENT_PERSONA_PREFIX, suffix: `${FILE_LINKS_SENTENCE}\n\n${SUBAGENT_WAIT_SENTENCE}` } },
       { id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 65536 } },
       { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
       { id: 'tool-bash', name: '@deepseek-ai/dsh-tool-bash' },
@@ -267,12 +268,32 @@ describe('what the agent is told', () => {
     expect(NETWORK_SENTENCE).toBe(
       'Commands run in a sandbox with no network access. When a command needs the network (installing packages, fetching a URL, pushing to a remote), run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.',
     )
+    expect(SUBAGENT_WAIT_SENTENCE).toBe(
+      'A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it. Either end your turn, or call wait_agent once with timeout_ms 3600000.',
+    )
   })
 
-  it('begins every agent preset with how to mention a file, then the network sentence when commands must ask', () => {
-    for (const preset of AGENT_PRESETS) {
-      expect(row(preset, 'persona', ASK)['config']).toEqual({ prefix: AGENT_PERSONA_PREFIX, suffix: `${FILE_LINKS_SENTENCE}\n\n${NETWORK_SENTENCE}` })
-      expect(row(preset, 'persona', ALLOW)['config']).toEqual({ prefix: AGENT_PERSONA_PREFIX, suffix: FILE_LINKS_SENTENCE })
+  it.each([
+    ['fieldbook', false],
+    ['fieldbook-g', false],
+    ['fieldbook-s', true],
+    ['fieldbook-gs', true],
+    ['fieldbook-sw', true],
+    ['fieldbook-gsw', true],
+  ] as [AgentPresetId, boolean][])('%s: how to mention a file, how to wait for a subagent (%s), then the network sentence when commands must ask', (preset, subagents) => {
+    const waiting = subagents ? [SUBAGENT_WAIT_SENTENCE] : []
+    expect(row(preset, 'persona', ASK)['config']).toEqual({
+      prefix: AGENT_PERSONA_PREFIX,
+      suffix: [FILE_LINKS_SENTENCE, ...waiting, NETWORK_SENTENCE].join('\n\n'),
+    })
+    expect(row(preset, 'persona', ALLOW)['config']).toEqual({ prefix: AGENT_PERSONA_PREFIX, suffix: [FILE_LINKS_SENTENCE, ...waiting].join('\n\n') })
+  })
+
+  it('tells exactly the presets that can start a subagent how to wait for one', () => {
+    for (const settings of [ASK, ALLOW]) {
+      const told = ALL_PRESET_IDS.filter((preset) => JSON.stringify(presetPlugins(preset, settings)).includes('wait_agent'))
+      expect(told).toEqual(AGENT_PRESETS.filter((preset) => AGENT_PRESET_CHOICES[preset].subagents))
+      for (const preset of told) expect(ids(preset, settings)).toContain('tool-subagent-control')
     }
   })
 

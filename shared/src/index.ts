@@ -40,6 +40,7 @@ export {
   presetIdFor,
   presetPlugins,
   presetRowId,
+  SUBAGENT_WAIT_SENTENCE,
 } from './presets.ts'
 export type { AgentPresetId, PluginRow, PresetChoices, PresetId, PresetSettings } from './presets.ts'
 export { MODEL_MAX_OUTPUT_TOKENS, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel, PROVIDER_ID } from './rows.ts'
