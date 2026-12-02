@@ -4,7 +4,7 @@
 //   FIELDBOOK_DSH_ROOT         the folder the pinned dsh is installed in (npm ci from pin/)
 //   FIELDBOOK_TEST_SERVER      an Outcrop server to talk to, for example Outcrop's dev stack: http://127.0.0.1:18188
 //   FIELDBOOK_TEST_TOKEN_FILE  a file holding a token for it (read here, never printed)
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -66,9 +66,31 @@ export interface TestHome {
   remove(): Promise<void>
 }
 
-export async function makeHome(settings: IntegrationSettings, extraEnv: NodeJS.ProcessEnv = {}): Promise<TestHome> {
+export interface HomeOptions {
+  /**
+   * `fieldbook-home` (the default): everything under one folder, FIELDBOOK_HOME. `xdg`: as on a person's computer,
+   * with a home folder of its own (HOME, and no FIELDBOOK_HOME or XDG_*_HOME) and a runtime folder of its own
+   * (XDG_RUNTIME_DIR, mode 0700), which decides where the agent's files go.
+   */
+  readonly layout?: 'fieldbook-home' | 'xdg'
+}
+
+/** The variables that move Fieldbook's folders, which an `xdg` home sets itself. */
+const FOLDER_VARIABLES = ['FIELDBOOK_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR']
+
+export async function makeHome(settings: IntegrationSettings, extraEnv: NodeJS.ProcessEnv = {}, options: HomeOptions = {}): Promise<TestHome> {
   const root = mkdtempSync(join(tmpdir(), 'fieldbook-it-'))
-  const paths = fieldbookPaths({ FIELDBOOK_HOME: root })
+  let env: NodeJS.ProcessEnv
+  if (options.layout === 'xdg') {
+    const runtime = join(root, 'runtime')
+    mkdirSync(runtime, { mode: 0o700 })
+    chmodSync(runtime, 0o700)
+    env = { ...process.env, ...extraEnv, HOME: join(root, 'home'), XDG_RUNTIME_DIR: runtime, FIELDBOOK_DSH_ROOT: settings.dshRoot }
+    for (const name of FOLDER_VARIABLES.filter((variable) => variable !== 'XDG_RUNTIME_DIR')) delete env[name]
+  } else {
+    env = { ...process.env, ...extraEnv, FIELDBOOK_HOME: root, FIELDBOOK_DSH_ROOT: settings.dshRoot }
+  }
+  const paths = fieldbookPaths(env)
   const config = defaultConfig(settings.server)
   await saveConfig(paths.configJson, config)
   // No sandbox script: the tests must not depend on bwrap being usable here.
@@ -83,7 +105,7 @@ export async function makeHome(settings: IntegrationSettings, extraEnv: NodeJS.P
     paths,
     project,
     settings,
-    env: { ...process.env, ...extraEnv, FIELDBOOK_HOME: root, FIELDBOOK_DSH_ROOT: settings.dshRoot },
+    env,
     remove: async () => {
       await stopAgent(paths, { force: true }).catch(() => undefined)
       rmSync(root, { recursive: true, force: true })
@@ -118,7 +140,7 @@ const SERVE = fileURLToPath(new URL('./serve.ts', import.meta.url))
 export function supervisorFor(home: TestHome, options: TestSupervisorOptions = {}): SupervisorCommand {
   return {
     command: process.execPath,
-    args: [SERVE, JSON.stringify({ home: home.root, ...options })],
+    args: [SERVE, JSON.stringify(options)],
     env: home.env,
   }
 }

@@ -7,6 +7,7 @@ import { agentStatus, findOrStartAgent, stopAgent } from '../../src/agent/client
 import type { AgentConnection, AgentError } from '../../src/agent/client.ts'
 import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
 import { writeInstall } from '../../src/agent/install.ts'
+import { readWhere } from '../../src/agent/where.ts'
 import { bootId, identityOf, isAlive, waitForExit } from '../../src/agent/processes.ts'
 import { cancelTurn, createSession, followSession, promptSession, sessionEvents, sessionState } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
@@ -14,9 +15,11 @@ import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
 import { loadConfig } from '../../src/config.ts'
 import { generatePatch } from '../../src/patch.ts'
+import { fieldbookPaths } from '../../src/paths.ts'
+import type { FieldbookPaths } from '../../src/paths.ts'
 import { sandboxRunnerScript } from '../../src/sandbox-runner.ts'
 import { eventually, integrationSettings, makeHome, scripted, supervisorFor, testInstall } from './helpers.ts'
-import type { TestHome } from './helpers.ts'
+import type { HomeOptions, TestHome } from './helpers.ts'
 
 // Each test starts or drives dsh, which takes seconds; on a busy machine, more.
 vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 })
@@ -30,15 +33,33 @@ afterEach(async () => {
   for (const home of homes.splice(0)) await home.remove()
 })
 
-async function home(extraEnv: NodeJS.ProcessEnv = {}): Promise<TestHome> {
+async function home(extraEnv: NodeJS.ProcessEnv = {}, options: HomeOptions = {}): Promise<TestHome> {
   if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
-  const created = await makeHome(settings, extraEnv)
+  const created = await makeHome(settings, extraEnv, options)
   homes.push(created)
   return created
 }
 
 async function connect(target: TestHome, options: Parameters<typeof supervisorFor>[1] = {}): Promise<AgentConnection> {
   const connection = await findOrStartAgent(target.paths, { supervisor: supervisorFor(target, options), client: 'cli' })
+  connections.push(connection)
+  return connection
+}
+
+/**
+ * A second client of an `xdg` home, as from another session of the same person: the same home folder, another
+ * runtime folder (its own, mode 0700).
+ */
+function otherSession(target: TestHome): { env: NodeJS.ProcessEnv; paths: FieldbookPaths } {
+  const runtime = join(target.root, 'runtime-b')
+  mkdirSync(runtime, { recursive: true, mode: 0o700 })
+  chmodSync(runtime, 0o700)
+  const env = { ...target.env, XDG_RUNTIME_DIR: runtime }
+  return { env, paths: fieldbookPaths(env) }
+}
+
+async function connectFrom(session: { env: NodeJS.ProcessEnv; paths: FieldbookPaths }, target: TestHome): Promise<AgentConnection> {
+  const connection = await findOrStartAgent(session.paths, { supervisor: { ...supervisorFor(target), env: session.env }, client: 'vscode' })
   connections.push(connection)
   return connection
 }
@@ -460,6 +481,59 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect((await connect(target)).status.state).toBe('ready')
   })
 
+})
+
+describe.skipIf(settings === undefined)('the shared agent, for clients whose XDG_RUNTIME_DIR differs', () => {
+  it('is one agent: clients starting it at the same moment from both folders get the same one, and a supervisor from the other folder steps back', async () => {
+    const target = await home({}, { layout: 'xdg' })
+    const other = otherSession(target)
+    expect(other.paths.runDir).toBe(join(target.root, 'runtime-b', 'fieldbook'))
+    expect(target.paths.runDir).toBe(join(target.root, 'runtime', 'fieldbook'))
+    expect(other.paths.dataDir).toBe(target.paths.dataDir)
+
+    const [first, second] = await Promise.all([connect(target), connectFrom(other, target)])
+    expect(second.status.supervisorPid).toBe(first.status.supervisorPid)
+    expect(second.launchUrl).toBe(first.launchUrl)
+    const where = await readWhere(agentFiles(target.paths).where)
+    if (where === undefined) throw new Error('no agent.where')
+    expect(where).toMatchObject({ host: hostname(), supervisor: { pid: first.status.supervisorPid, startTime: expect.stringMatching(/^\d+$/) } })
+    expect([target.paths.runDir, other.paths.runDir]).toContain(where.runDir)
+    const losing = where.runDir === target.paths.runDir ? other : { env: target.env, paths: target.paths }
+    // Both clients' lease (a lease is a process's, and both are this one) is where the supervisor counts it.
+    expect((await agentStatus(target.paths))?.leases).toBe(1)
+    expect((await agentStatus(other.paths))?.leases).toBe(1)
+    expect(existsSync(join(where.runDir, 'clients', `${process.pid}.json`))).toBe(true)
+    expect(existsSync(join(losing.paths.clientsDir, `${process.pid}.json`))).toBe(false)
+
+    // A supervisor started by hand from the other folder steps back, and says where the agent is.
+    const serve = supervisorFor(target)
+    const refused = spawnSync(serve.command, serve.args, { env: losing.env, encoding: 'utf8', timeout: 60_000 })
+    expect(refused.status).toBe(5)
+    expect(refused.stderr).toBe(`running elsewhere: ${where.runDir}\n`)
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain(`did not start: supervisor ${first.status.supervisorPid} already runs the agent of this Fieldbook home, with its files in ${where.runDir}`)
+    expect(existsSync(join(losing.paths.runDir, 'agent.sock'))).toBe(false)
+
+    // Either client stops it; the record goes with it.
+    expect(await stopAgent(losing.paths, { force: true })).toBe('stopped')
+    expect(existsSync(agentFiles(target.paths).where)).toBe(false)
+  })
+
+  it('stops the dsh a killed supervisor left, though the next one runs from the other folder', async () => {
+    const target = await home({}, { layout: 'xdg' })
+    const other = otherSession(target)
+    const first = await connect(target)
+    const orphan = first.status.dshPid ?? 0
+    process.kill(first.status.supervisorPid, 'SIGKILL')
+    expect(await waitForExit(first.status.supervisorPid, 5000)).toBe(true)
+    expect(isAlive(orphan)).toBe(true)
+    const second = await connectFrom(other, target)
+    expect(second.status.supervisorPid).not.toBe(first.status.supervisorPid)
+    expect(await waitForExit(orphan, 5000)).toBe(true)
+    expect(await readWhere(agentFiles(target.paths).where)).toMatchObject({ runDir: other.paths.runDir, supervisor: { pid: second.status.supervisorPid } })
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toMatch(new RegExp(`stopping DeepSeek Harness \\(process ${orphan}\\) left running`))
+    // The first client finds it in the other folder.
+    expect((await agentStatus(target.paths))?.supervisorPid).toBe(second.status.supervisorPid)
+  })
 })
 
 describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with the sandbox script${'why' in BWRAP ? ` (skipped: ${BWRAP.why})` : ''}`, () => {

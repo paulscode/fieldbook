@@ -1,6 +1,6 @@
 // fieldbook agent start | stop | status | serve: the shared agent itself.
-import { AgentError, agentStatus, findOrStartAgent, serveAgent, STARTED_BY_VARIABLE, stopAgent } from '@fieldbook/shared'
-import type { AgentStatus } from '@fieldbook/shared'
+import { AgentError, agentStatus, findOrStartAgent, runningElsewhere, serveAgent, STARTED_BY_VARIABLE, stopAgent } from '@fieldbook/shared'
+import type { AgentStatus, FieldbookPaths } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { describeAgentError, EXIT, exitCodeFor, overrides, pathsOf, supervisorCommand, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
@@ -128,7 +128,24 @@ async function serve(io: Io): Promise<number> {
     io.err('The agent is already running for this Fieldbook home.\n')
     return EXIT.alreadyRunning
   }
+  if (outcome === 'running-elsewhere') {
+    io.err(`${await elsewhereMessage(paths)}\n`)
+    return EXIT.alreadyRunning
+  }
   return EXIT.ok
+}
+
+/**
+ * Why a supervisor did not start: the agent of this Fieldbook home already runs, with its files in another runtime
+ * folder than this command's environment leads to.
+ */
+export async function elsewhereMessage(paths: FieldbookPaths): Promise<string> {
+  const record = await runningElsewhere(paths).catch(() => undefined)
+  const where = record === undefined ? 'another runtime folder' : record.runDir
+  return (
+    `The agent is already running for this Fieldbook home, with its files in ${where}; this command's environment leads to ${paths.runDir} instead ` +
+    '(its XDG_RUNTIME_DIR is not the same). Fieldbook\'s commands and VS Code find the running agent there. To run it from here instead, stop it first: fieldbook agent stop.'
+  )
 }
 
 function withoutNote(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

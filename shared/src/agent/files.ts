@@ -7,6 +7,8 @@
 //   agent.sock         mode 0600: the supervisor's control socket
 //   agent.sock.lock    held for a moment while a stale socket file is replaced
 //   clients/           one lease for each client while it is open (leases.ts)
+// In the data folder: agent.where, which runtime folder the running agent uses (where.ts), and agent.where.lock,
+// held for a moment while a supervisor claims it.
 // In the state folder: agent.log, dsh's output and the supervisor's notes, tokens redacted (agent.log.1 before it).
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -20,16 +22,25 @@ export interface AgentFiles {
   readonly socketLock: string
   readonly clientsDir: string
   readonly log: string
+  /** Which runtime folder the running agent uses: in the data folder, the same for every client. */
+  readonly where: string
+  readonly whereLock: string
 }
 
-export function agentFiles(paths: FieldbookPaths): AgentFiles {
+/**
+ * The agent's files for a Fieldbook home, in its runtime folder: this process's own (`paths.runDir`), or, for an
+ * agent that runs elsewhere (where.ts), that one.
+ */
+export function agentFiles(paths: FieldbookPaths, runDir: string = paths.runDir): AgentFiles {
   return {
-    runDir: paths.runDir,
-    record: paths.agentJson,
-    socket: join(paths.runDir, 'agent.sock'),
-    socketLock: join(paths.runDir, 'agent.sock.lock'),
-    clientsDir: paths.clientsDir,
+    runDir,
+    record: join(runDir, 'agent.json'),
+    socket: join(runDir, 'agent.sock'),
+    socketLock: join(runDir, 'agent.sock.lock'),
+    clientsDir: join(runDir, 'clients'),
     log: paths.agentLog,
+    where: join(paths.dataDir, 'agent.where'),
+    whereLock: join(paths.dataDir, 'agent.where.lock'),
   }
 }
 

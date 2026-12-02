@@ -3,7 +3,9 @@
 // `fieldbook agent start` and findOrStartAgent start it detached.
 //
 // Its life:
-// 1. Listen on agent.sock in the runtime folder; if another supervisor answers there, leave it be.
+// 1. Listen on agent.sock in the runtime folder; if another supervisor answers there, leave it be. Then record in
+//    agent.where, in the data folder, that this one runs the agent and in which runtime folder (where.ts); if the
+//    supervisor recorded there is alive, in another runtime folder, leave that one be too.
 // 2. Stop the dsh of a supervisor that was killed: only when agent.json is from this computer and this boot, the
 //    process it names is alive with the recorded start time, and its command line is the pinned dsh's for this home.
 // 3. Before each start of dsh, the lockdown check (lockdown.ts): the patch is generated again from config.json, so
@@ -21,7 +23,7 @@ import type { ChildProcess } from 'node:child_process'
 import { execFile } from 'node:child_process'
 import { access, chmod, mkdir, readFile, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { writeFileAtomic } from '../atomic.ts'
 import { loadConfig } from '../config.ts'
@@ -42,11 +44,14 @@ import { readInstall, readPinFiles, resolveDshLauncher } from './install.ts'
 import type { InstallRecord, PinFiles } from './install.ts'
 import { agentConfigHash, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
 import { liveLeases, removeTimedLeases } from './leases.ts'
+import { withLock } from './lock.ts'
 import { AgentLog } from './log.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
 import type { RestartPolicy } from './restart.ts'
 import { checkSandboxScript } from './sandbox-script.ts'
+import { isLive, readWhere, removeWhere, runningElsewhere, writeWhere } from './where.ts'
+import type { WhereRecord } from './where.ts'
 
 export interface ServeAgentOptions {
   readonly paths: FieldbookPaths
@@ -87,6 +92,11 @@ export interface ServeAgentOptions {
 export type ServeOutcome =
   /** Another supervisor already serves this Fieldbook home; this one did nothing. */
   | 'already-running'
+  /**
+   * Another supervisor already serves this Fieldbook home, with its files in another runtime folder (its
+   * XDG_RUNTIME_DIR was not this one's); this one did nothing. `runningElsewhere` says which folder.
+   */
+  | 'running-elsewhere'
   /** Asked to stop: a `stop` request, or the caller's signal. */
   | 'stopped'
   /** No lease, no running session and no background job for idleMs. */
@@ -204,6 +214,11 @@ class Supervisor {
   }
 
   async run(): Promise<ServeOutcome> {
+    this.#machine = { host: hostname(), bootId: (await bootId()) ?? null }
+    this.#self = await identityOf(process.pid)
+    // Before anything is made or listened on here: the agent may already run with its files in another folder.
+    const before = await runningElsewhere(this.#options.paths)
+    if (before !== undefined) return this.#leaveTo(before)
     await mkdir(this.#files.runDir, { recursive: true, mode: 0o700 })
     // Fieldbook's own folder: whatever mode it had, only the person may enter it.
     await chmod(this.#files.runDir, 0o700)
@@ -212,9 +227,19 @@ class Supervisor {
     const control = await ControlServer.listen(this.#files.socket, this.#files.socketLock, this.#handlers())
     if (control === 'already-running') return 'already-running'
     this.#control = control
-    this.#machine = { host: hostname(), bootId: (await bootId()) ?? null }
-    this.#self = await identityOf(process.pid)
-    this.#log.note(`supervisor ${process.pid} started${this.#options.startedBy === undefined ? '' : ` by ${this.#options.startedBy}`}`)
+    let claim: { refused?: WhereRecord; stale?: WhereRecord }
+    try {
+      claim = await this.#claimWhere()
+    } catch (error) {
+      this.#log.note(`supervisor ${process.pid} could not record where the agent runs, in ${this.#files.where}: ${messageOf(error)}`)
+      await control.close()
+      throw error
+    }
+    if (claim.refused !== undefined) {
+      await control.close()
+      return this.#leaveTo(claim.refused)
+    }
+    this.#log.note(`supervisor ${process.pid} started${this.#options.startedBy === undefined ? '' : ` by ${this.#options.startedBy}`}, with its files in ${this.#files.runDir}`)
 
     const onSignal = (): void => this.#stop('signal')
     const signals: NodeJS.Signals[] = this.#options.handleSignals === true ? ['SIGTERM', 'SIGINT', 'SIGHUP'] : []
@@ -231,7 +256,10 @@ class Supervisor {
     const idleTimer = setInterval(() => void this.#checkIdle(), checkMs)
 
     try {
-      await this.#stopOrphan()
+      // A supervisor that was killed in another runtime folder may have left its dsh, on this same dsh home.
+      const stale = claim.stale
+      if (stale !== undefined && stale.runDir !== this.#files.runDir) await this.#stopOrphan(join(stale.runDir, 'agent.json'), { remove: false })
+      await this.#stopOrphan(this.#files.record, { remove: true })
       await this.#keepRunning()
       // In a failed state the supervisor stays, to say why, until it is stopped or nothing has used it for a while.
       await untilAborted(this.#stopping.signal)
@@ -245,6 +273,29 @@ class Supervisor {
       process.off('exit', onExit)
     }
     return this.#stopReason
+  }
+
+  /**
+   * Record in agent.where that this supervisor runs the agent, with its files in this runtime folder, unless the
+   * supervisor recorded there is alive.
+   * @returns `refused` with that live record; or `stale` with the record this one replaced.
+   */
+  async #claimWhere(): Promise<{ refused?: WhereRecord; stale?: WhereRecord }> {
+    const files = this.#files
+    await mkdir(dirname(files.where), { recursive: true, mode: 0o700 })
+    return withLock(files.whereLock, async () => {
+      const recorded = await readWhere(files.where)
+      const mine = recorded !== undefined && recorded.supervisor.pid === this.#self.pid && recorded.supervisor.startTime === this.#self.startTime
+      if (recorded !== undefined && !mine && (await isLive(recorded, this.#machine))) return { refused: recorded }
+      await writeWhere(files.where, { version: 1, runDir: files.runDir, host: this.#machine.host, bootId: this.#machine.bootId, supervisor: this.#self })
+      return recorded === undefined || mine ? {} : { stale: recorded }
+    })
+  }
+
+  /** Leave the agent to the live supervisor agent.where names. */
+  #leaveTo(record: WhereRecord): ServeOutcome {
+    this.#log.note(`supervisor ${process.pid} did not start: supervisor ${record.supervisor.pid} already runs the agent of this Fieldbook home, with its files in ${record.runDir}`)
+    return record.runDir === this.#files.runDir ? 'already-running' : 'running-elsewhere'
   }
 
   #stop(reason: ServeOutcome): void {
@@ -476,9 +527,11 @@ class Supervisor {
    * A supervisor that was killed may have left its dsh running. It is stopped only when all of these hold: the
    * record is from this computer and this boot; the process is alive and started when the record says; and its
    * command line is the pinned dsh's, started with this home's patch. Anything less, and it is left alone.
+   * @param recordFile - that supervisor's agent.json; with `remove`, it is removed afterwards (only this
+   * supervisor's own runtime folder is cleared: another one is left as it is).
    */
-  async #stopOrphan(): Promise<void> {
-    const previous = await readAgentRecord(this.#files.record)
+  async #stopOrphan(recordFile: string, { remove }: { remove: boolean }): Promise<void> {
+    const previous = await readAgentRecord(recordFile).catch(() => undefined)
     if (previous === undefined) return
     if (previous.supervisor.pid === process.pid && previous.supervisor.startTime === this.#self.startTime) return
     if (!isCurrentRecord(previous, this.#machine)) {
@@ -500,7 +553,7 @@ class Supervisor {
         this.#log.note(`process ${pid}: ${how}`)
       }
     }
-    await rm(this.#files.record, { force: true })
+    if (remove) await rm(recordFile, { force: true })
   }
 
   #dropDsh(): void {
@@ -703,6 +756,8 @@ class Supervisor {
     await this.#recordWrites
     const record = await readAgentRecord(this.#files.record).catch(() => undefined)
     if (record?.supervisor.pid === process.pid) await rm(this.#files.record, { force: true })
+    // Before the socket goes: a client that finds no answer here then finds no live record either, and starts anew.
+    await withLock(this.#files.whereLock, () => removeWhere(this.#files.where, this.#self)).catch((error: unknown) => this.#log.note(`could not remove ${this.#files.where}: ${messageOf(error)}`))
     await this.#control?.close()
     this.#log.note(`supervisor ${process.pid} stopped (${this.#stopReason})`)
   }

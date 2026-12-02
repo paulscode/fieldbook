@@ -20,13 +20,34 @@ interface Outcome {
   readonly stderr: string
 }
 
+beforeAll(() => {
+  if (settings === undefined) return
+  const built = spawnSync(process.execPath, [BUILD], { encoding: 'utf8' })
+  if (built.status !== 0) throw new Error(`the build failed: ${built.stderr}`)
+})
+
+/** Run the command without a terminal, as a script would, in a home's project with this environment. */
+function runIn(home: TestHome, env: NodeJS.ProcessEnv, args: readonly string[], onStderr?: (text: string, child: ReturnType<typeof spawn>) => void): Promise<Outcome> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [CLI, ...args], { cwd: home.project, env, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString()
+    })
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString()
+      onStderr?.(stderr, child)
+    })
+    child.on('exit', (code) => resolve({ code, stdout, stderr }))
+  })
+}
+
 describe.skipIf(settings === undefined)('the fieldbook command, built, with the pinned dsh', () => {
   let home: TestHome
 
   beforeAll(async () => {
     if (settings === undefined) return
-    const built = spawnSync(process.execPath, [BUILD], { encoding: 'utf8' })
-    if (built.status !== 0) throw new Error(`the build failed: ${built.stderr}`)
     home = await makeHome(settings)
   })
 
@@ -34,21 +55,8 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
     await home?.remove()
   })
 
-  /** Run the command without a terminal, as a script would. */
   function fieldbook(args: readonly string[], onStderr?: (text: string, child: ReturnType<typeof spawn>) => void): Promise<Outcome> {
-    return new Promise((resolve) => {
-      const child = spawn(process.execPath, [CLI, ...args], { cwd: home.project, env: home.env, stdio: ['ignore', 'pipe', 'pipe'] })
-      let stdout = ''
-      let stderr = ''
-      child.stdout.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString()
-      })
-      child.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString()
-        onStderr?.(stderr, child)
-      })
-      child.on('exit', (code) => resolve({ code, stdout, stderr }))
-    })
+    return runIn(home, home.env, args, onStderr)
   }
 
   it("prints the fake engine's answer, a line for each tool call, and exits 0", async () => {
@@ -120,5 +128,36 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
       rmSync(envFile, { force: true })
       await stopAgent(home.paths, { force: true })
     }
+  })
+})
+
+describe.skipIf(settings === undefined)('the fieldbook command, from two sessions whose XDG_RUNTIME_DIR differs', () => {
+  let home: TestHome
+
+  beforeAll(async () => {
+    if (settings === undefined) return
+    home = await makeHome(settings, {}, { layout: 'xdg' })
+  })
+
+  afterAll(async () => {
+    await home?.remove()
+  })
+
+  it('finds the agent the other session started, and a supervisor started here steps back, saying where the agent is', async () => {
+    const start = await runIn(home, home.env, ['agent', 'start'])
+    expect(start.code).toBe(0)
+    // As from an SSH session: no runtime folder, so the agent's files would be in the data folder.
+    const ssh = { ...home.env }
+    delete ssh['XDG_RUNTIME_DIR']
+    const status = await runIn(home, ssh, ['agent', 'status', '--json'])
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'ready', startedBy: 'cli' })
+    const serve = await runIn(home, ssh, ['agent', 'serve'])
+    expect(serve.code).toBe(5)
+    expect(serve.stderr).toBe(
+      `The agent is already running for this Fieldbook home, with its files in ${home.paths.runDir}; this command's environment leads to ${join(home.paths.dataDir, 'run')} instead (its XDG_RUNTIME_DIR is not the same). Fieldbook's commands and VS Code find the running agent there. To run it from here instead, stop it first: fieldbook agent stop.\n`,
+    )
+    const stop = await runIn(home, ssh, ['agent', 'stop', '--force'])
+    expect(stop).toMatchObject({ code: 0, stdout: 'The agent has stopped.\n' })
+    expect(await agentStatus(home.paths)).toBeUndefined()
   })
 })

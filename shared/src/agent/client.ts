@@ -1,5 +1,6 @@
 // The client side of the shared agent: find it, or start its supervisor and wait until dsh is ready; sign in through
-// the control socket; hold a lease while in use; ask for its status; stop it.
+// the control socket; hold a lease while in use; ask for its status; stop it. The agent is looked for where
+// agent.where says it runs, which may be another runtime folder than this process's own (where.ts).
 import { spawn } from 'node:child_process'
 import { mkdir, open } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -12,6 +13,7 @@ import { STARTED_BY_VARIABLE } from './launch.ts'
 import { takeLease, takeTimedLease } from './leases.ts'
 import { waitForExit } from './processes.ts'
 import type { AgentStatus } from './supervisor.ts'
+import { locateAgent } from './where.ts'
 
 export type AgentErrorCode =
   /** The agent is not running because a check failed or Fieldbook is not set up; `findings` says what. */
@@ -75,10 +77,13 @@ export interface AgentConnection {
  * Find the running agent, or start it: ask the control socket; if nothing answers, start the supervisor detached
  * and wait until dsh is ready or the agent has failed. A supervisor that has failed is replaced by a new attempt,
  * since what failed may have been fixed since. Then take the lease and ask for the sign-in URL.
+ *
+ * The agent is looked for again on each round: a supervisor started at the same moment by a client with another
+ * runtime folder may be the one that runs, and the one started here then steps back.
  * @throws AgentError `failed` (with findings), `start-failed`, `timeout` or `aborted`.
  */
 export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrStartOptions): Promise<AgentConnection> {
-  const files = agentFiles(paths)
+  let files = await locateAgent(paths)
   const timeoutMs = options.timeoutMs ?? 120_000
   const deadline = Date.now() + timeoutMs
   let status = await askStatus(files)
@@ -87,10 +92,12 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
     await waitForExit(status.supervisorPid, 30_000)
     status = undefined
   }
-  const started = status === undefined ? await startSupervisor(files, options) : undefined
+  // A supervisor this process starts uses this process's own runtime folder.
+  const started = status === undefined ? await startSupervisor(agentFiles(paths), options) : undefined
   let goneSince: number | undefined
   for (;;) {
     if (options.signal?.aborted === true) throw new AgentError('aborted', 'Stopped waiting for the agent.')
+    files = await locateAgent(paths)
     status = await askStatus(files)
     if (status?.state === 'ready') {
       const connection = await signIn(files, status, options)
@@ -157,7 +164,7 @@ export async function stopAgent(
   paths: FieldbookPaths,
   { force = false, timeoutMs = 60_000 }: { force?: boolean; timeoutMs?: number } = {},
 ): Promise<'stopped' | 'not-running'> {
-  const files = agentFiles(paths)
+  const files = await locateAgent(paths)
   const status = await askStatus(files)
   if (status === undefined) return 'not-running'
   let answer
@@ -178,7 +185,7 @@ export async function stopAgent(
 
 /** The agent's status, or `undefined` when no supervisor answers. */
 export async function agentStatus(paths: FieldbookPaths, { timeoutMs = 10_000 }: { timeoutMs?: number } = {}): Promise<AgentStatus | undefined> {
-  return askStatus(agentFiles(paths), timeoutMs)
+  return askStatus(await locateAgent(paths), timeoutMs)
 }
 
 async function askStatus(files: AgentFiles, timeoutMs = 10_000): Promise<AgentStatus | undefined> {
