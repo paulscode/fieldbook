@@ -56,6 +56,8 @@ const PUBLIC_API: string[] = [
   'NOTHING_ELSE_IS_CONTACTED',
   'patchModel',
   'PROVIDER_ID',
+  // sandbox-runner
+  'sandboxRunnerScript',
   // shell
   'shellQuote',
   // values
