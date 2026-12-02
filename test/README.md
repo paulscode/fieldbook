@@ -1,0 +1,25 @@
+# Tests
+
+`npm test` runs the unit tests: no network, no dsh, nothing outside the temporary folder.
+
+`npm run test:integration` runs the integration tests (`test/vitest.integration.config.ts`, every
+`test/integration/` folder) against real programs on this computer. Each suite needs some of the variables
+below; without them it is skipped and says why.
+
+| Variable | What it is | Used by |
+| --- | --- | --- |
+| `FIELDBOOK_DSH_ROOT` | The folder the pinned dsh is installed in: `npm ci --ignore-scripts` of `pin/package.json` and `pin/package-lock.json` | every suite that runs dsh |
+| `FIELDBOOK_TEST_SERVER` | An Outcrop server to talk to, for example Outcrop's dev stack at `http://127.0.0.1:18188`, whose fake engine follows the tool calls a prompt scripts (`[[call <tool> <json>]]`) | the agent, the gateway, the Outcrop client, `fieldbook run`, the running lockdown check |
+| `FIELDBOOK_TEST_TOKEN_FILE` | A file holding a token for that server, mode 0600. It is read by path, copied into throwaway dsh homes and never printed | the same |
+| `FIELDBOOK_DSH_RUN_DIR` | Optional: an empty folder for the dump test's dsh to start in; a new one in the temporary folder when unset. Never this repository: dsh reads a `.env` in the folder it starts in | `lockdown.dump.test.ts` |
+
+`TMPDIR` must be a folder outside `/tmp`. The test homes and their projects go there, Fieldbook opens no
+session in `/tmp`, and dsh's sandbox shows commands an empty `/tmp`. The sandbox tests also need a `bwrap`
+that can make its namespaces here.
+
+The tests start `dsh web` processes and agent supervisors, each with a throwaway home in the temporary
+folder, and stop them when they end.
+
+To write expected output again after a change that is meant: `FIELDBOOK_UPDATE_GOLDEN=1 npm test` (the
+generated patch and sandbox script) and `FIELDBOOK_UPDATE_FIXTURE=1` with the integration tests (the dump
+fixtures).

@@ -1,6 +1,7 @@
 // What the integration tests share: a throwaway Fieldbook home set up for the test server, and a supervisor to start.
 //
-// They need three variables, and are skipped with a message without them:
+// They need three variables, and a temporary folder outside /tmp, and are skipped with a message without them
+// (test/README.md lists every variable the integration tests read):
 //   FIELDBOOK_DSH_ROOT         the folder the pinned dsh is installed in (npm ci from pin/)
 //   FIELDBOOK_TEST_SERVER      an Outcrop server to talk to, for example Outcrop's dev stack: http://127.0.0.1:18188
 //   FIELDBOOK_TEST_TOKEN_FILE  a file holding a token for it (read here, never printed)

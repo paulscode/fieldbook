@@ -4,8 +4,8 @@
 // first, the event stream carries the approval, the subagent limits Fieldbook sets while dsh runs take effect, and
 // dsh's own settings cannot change a row the patch states. Then the checks before and after a start pass.
 //
-// Needs FIELDBOOK_DSH_ROOT (the pinned dsh), FIELDBOOK_DEV_STACK (the dev stack's address, for example
-// http://127.0.0.1:18188) and FIELDBOOK_DEV_STACK_TOKEN_FILE (a file holding a token for it, which the test copies
+// Needs FIELDBOOK_DSH_ROOT (the pinned dsh), FIELDBOOK_TEST_SERVER (the dev stack's address, for example
+// http://127.0.0.1:18188) and FIELDBOOK_TEST_TOKEN_FILE (a file holding a token for it, which the test copies
 // into a throwaway dsh home and never prints). Skipped, saying why, without them. dsh is always stopped at the end.
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
@@ -25,8 +25,8 @@ import { sandboxRunnerScript } from '../../src/sandbox-runner.ts'
 
 const ROOT = process.env['FIELDBOOK_DSH_ROOT'] ?? ''
 const DSH = join(ROOT, 'node_modules', '.bin', 'dsh')
-const STACK = process.env['FIELDBOOK_DEV_STACK'] ?? ''
-const TOKEN_FILE = process.env['FIELDBOOK_DEV_STACK_TOKEN_FILE'] ?? ''
+const STACK = process.env['FIELDBOOK_TEST_SERVER'] ?? ''
+const TOKEN_FILE = process.env['FIELDBOOK_TEST_TOKEN_FILE'] ?? ''
 const PINNED = parsePinnedRows(readFileSync(new URL('../../../pin/rows-web.json', import.meta.url), 'utf8'))
 const PINNED_DEFAULTS = parsePinnedDefaults(readFileSync(new URL('../../../pin/dump-default-web.yml', import.meta.url), 'utf8'))
 const APP_VERSION = '0.1.0'
@@ -34,7 +34,7 @@ const APP_VERSION = '0.1.0'
 function whyNot(): string | undefined {
   if (ROOT === '') return 'FIELDBOOK_DSH_ROOT is not set'
   if (!existsSync(DSH)) return `there is no dsh in ${ROOT}`
-  if (STACK === '' || TOKEN_FILE === '') return 'FIELDBOOK_DEV_STACK and FIELDBOOK_DEV_STACK_TOKEN_FILE are not both set'
+  if (STACK === '' || TOKEN_FILE === '') return 'FIELDBOOK_TEST_SERVER and FIELDBOOK_TEST_TOKEN_FILE are not both set'
   if (!existsSync(TOKEN_FILE)) return `there is no token file at ${TOKEN_FILE}`
   return undefined
 }
