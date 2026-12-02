@@ -18,5 +18,8 @@ export {
   validateConfig,
 } from './config.ts'
 export type { CommandsNetwork, ConfigProblem, ConfigValidation, FieldbookConfig } from './config.ts'
+export { CredentialsError, readToken, removeToken, TOKEN_REF, writeToken } from './credentials.ts'
+export type { CredentialsErrorCode, CredentialsWriteOptions } from './credentials.ts'
 export { fieldbookPaths } from './paths.ts'
 export type { FieldbookPaths, PathEnvironment } from './paths.ts'
+export { shellQuote } from './shell.ts'

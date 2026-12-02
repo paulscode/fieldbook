@@ -21,8 +21,16 @@ const PUBLIC_API: string[] = [
   'saveConfig',
   'ServerAddressError',
   'validateConfig',
+  // credentials
+  'CredentialsError',
+  'readToken',
+  'removeToken',
+  'TOKEN_REF',
+  'writeToken',
   // paths
   'fieldbookPaths',
+  // shell
+  'shellQuote',
 ]
 
 describe('the package entry point', () => {
