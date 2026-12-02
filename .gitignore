@@ -1,0 +1,20 @@
+# Notes for whoever works on the project, not for the public repo
+internal_docs/
+
+# Credentials never belong here: tokens live in ~/.config/fieldbook (mode 0600) or the OS keychain
+.env
+.env.*
+*token*
+!**/*token*.ts
+!**/*token*.md
+*.pem
+*.key
+
+# Build output
+node_modules/
+out/
+dist/
+*.vsix
+.vscode-test/
+*.tsbuildinfo
+__pycache__/
