@@ -9,11 +9,13 @@
 # == @deepseek-ai/dsh-base
 - id: timer
   name: '@deepseek-ai/cordis-plugin-timer'
+# == @deepseek-ai/dsh-base, patched by /home/YOU/.config/fieldbook/dsh.patch.yml
 - id: hmr
   name: '@deepseek-ai/dsh-hmr'
-  disabled: !!js '!ctx.get(''profileContext'')'
+  disabled: true
   config:
     root: []
+# == @deepseek-ai/dsh-base
 - id: llm
   name: '@deepseek-ai/dsh-llm'
 - id: deepseek-llm-api-extensions
@@ -593,9 +595,10 @@
 - id: harness-dev-context
   name: '@deepseek-ai/dsh-harness-dev-context'
   disabled: true
-# == @deepseek-ai/dsh-web-app
 - id: client-hmr
   name: '@deepseek-ai/dsh-client-hmr'
+  disabled: true
+# == @deepseek-ai/dsh-web-app
 - id: modules
   name: '@deepseek-ai/dsh-client-modules'
 - id: connection

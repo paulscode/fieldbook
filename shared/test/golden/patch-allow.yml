@@ -152,6 +152,14 @@
 - id: ui-sidebar-terminal
   disabled: true
 
+# reloads dsh's code and its configuration files while it runs, after Fieldbook has checked them; without it a changed file waits for the next start, and its check
+- id: hmr
+  disabled: true
+
+# reloads the code of dsh's own web client while it runs, for dsh's own development
+- id: client-hmr
+  disabled: true
+
 # never open a browser, and do not add dsh's text about its web UI to the prompt
 - id: web-runtime
   config:

@@ -80,6 +80,11 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
     ],
     ['a lockdown row removed', { dump: without('session-telemetry-otel') }, ['row-missing']],
     [
+      "dsh's hot reload switched on again, which would apply changed files after the check",
+      { dump: edit("- id: hmr\n  name: '@deepseek-ai/dsh-hmr'\n  disabled: true\n", "- id: hmr\n  name: '@deepseek-ai/dsh-hmr'\n  disabled: !!js '!ctx.get(''profileContext'')'\n") },
+      ['row-disabled-by-expression'],
+    ],
+    [
       'a second provider added',
       { dump: edit('    providers:\n      outcrop:\n', '    providers:\n      other:\n        api: openai-completions\n        baseURL: https://OTHER-SERVER.example/v1\n      outcrop:\n') },
       ['provider-not-only-outcrop'],

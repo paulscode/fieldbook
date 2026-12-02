@@ -172,6 +172,7 @@ describe('the generated patch, as dsh reads it', () => {
       'session-log-deepseek', 'plugin-package-inventory-deepseek', 'web-search-deepseek', 'web-deepseek-api', 'web-fetch-http', 'plugin-manager',
       'preset-standard', 'preset-ptc', 'preset-cordis', 'preset-minimal', 'session-title-llm',
       'harness-dev-context', 'skill-office', 'office-kit', 'schedule', 'deliverable-file-references', 'terminal-controller', 'ui-sidebar-terminal',
+      'hmr', 'client-hmr',
     ]) {
       expect(entry(patch, id)).toEqual({ id, disabled: true })
     }
