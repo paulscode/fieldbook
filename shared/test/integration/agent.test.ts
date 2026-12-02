@@ -456,8 +456,15 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     chmodSync(target.paths.patchFile, 0o644)
     const connection = await connect(target)
     expect(connection.status.state).toBe('ready')
-    expect(readFileSync(target.paths.patchFile, 'utf8')).toBe(generatePatch(config, { appVersion: '0.1.0' }))
+    const patch = generatePatch(config, { appVersion: '0.1.0' })
+    expect(readFileSync(target.paths.patchFile, 'utf8')).toBe(patch)
     expect(statSync(target.paths.patchFile).mode & 0o777).toBe(0o600)
+    // dsh was given its own copy, for this start, in the runtime folder.
+    const copy = join(target.paths.runDir, 'dsh.patch.yml')
+    expect(readFileSync(copy, 'utf8')).toBe(patch)
+    expect(statSync(copy).mode & 0o777).toBe(0o600)
+    const argv = readFileSync(`/proc/${connection.status.dshPid ?? 0}/cmdline`, 'utf8').split('\0')
+    expect(argv[argv.indexOf('--patch') + 1]).toBe(copy)
   })
 
   it("does not start dsh when another layer changed one of its rows, or its profile names a package; the finding names the row", async () => {

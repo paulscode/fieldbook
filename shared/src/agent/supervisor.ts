@@ -9,10 +9,12 @@
 // 2. Stop the dsh of a supervisor that was killed: only when agent.json is from this computer and this boot, the
 //    process it names is alive with the recorded start time, and its command line is the pinned dsh's for this home.
 // 3. Before each start of dsh, the lockdown check (lockdown.ts): the patch is generated again from config.json, so
-//    that it can never drift from it; dsh's home is checked for files that would change dsh unseen, its profile for
-//    bundles and packages of its own, and the sandbox script, where it is used, against the one Fieldbook writes;
-//    then `dsh web --patch FILE --dump-config` and the check of what it prints. Any finding, and dsh is not started:
-//    the findings go into agent.json and the status answer.
+//    that it can never drift from it, and dsh gets its own copy of it for this start, in the runtime folder
+//    (start-patch.ts); dsh's home is checked for files that would change dsh unseen, its profile for bundles and
+//    packages of its own, and the sandbox script, where it is used, against the one Fieldbook writes; then
+//    `dsh web --patch COPY --dump-config` and the check of what it prints; and, just before dsh starts, the files
+//    and the copy again (dsh reads a .env and looks for modules only when it starts, which the dump does not do).
+//    Any finding, and dsh is not started: the findings go into agent.json and the status answer.
 // 4. Start dsh in the runtime folder, with the environment of whoever started the agent less what could reconfigure
 //    dsh, and wait for its ready line; check the running dsh (checkRunning). Its sign-in URL stays in memory: it is
 //    handed out on the control socket (`signin`), never written to a file.
@@ -50,6 +52,7 @@ import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSame
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
 import type { RestartPolicy } from './restart.ts'
 import { checkSandboxScript } from './sandbox-script.ts'
+import { checkStartPatch, startPatchIn, writeStartPatch } from './start-patch.ts'
 import { isLive, readWhere, removeWhere, runningElsewhere, writeWhere } from './where.ts'
 import type { WhereRecord } from './where.ts'
 
@@ -144,6 +147,9 @@ interface Prepared {
   readonly dump: DshProgram
   readonly config: FieldbookConfig
   readonly pin: PinFiles
+  /** The patch generated for this start, and dsh's copy of it, which the dump and dsh are given. */
+  readonly patch: string
+  readonly startPatch: string
   /** The sandbox script the patch names, and the bwrap it runs; `undefined` where dsh's own sandbox is used. */
   readonly sandbox: { readonly runner: string; readonly bwrap: string } | undefined
   readonly dshVersion: string
@@ -407,6 +413,14 @@ class Supervisor {
       await this.#fail(PRIVACY_CHECK_FAILED, verdict.findings)
       return 'not-started'
     }
+    // Immediately before dsh starts: what it reads only when it starts (a .env, the module folders), which the dump
+    // did not read; and the copy of the patch it is given, which must be the one the dump was checked with.
+    const last = await this.#checkFiles(prepared)
+    const copy = await checkStartPatch(prepared.startPatch, prepared.patch).catch((error: unknown) => [{ code: 'check-failed', message: `The privacy check could not read ${prepared.startPatch}: ${messageOf(error)}` }])
+    if (!last.ok || copy.length > 0) {
+      await this.#fail(PRIVACY_CHECK_FAILED, [...last.findings, ...copy])
+      return 'not-started'
+    }
 
     this.#log.clearTail()
     this.#log.note(`starting DeepSeek Harness ${prepared.dshVersion}`)
@@ -477,16 +491,21 @@ class Supervisor {
     const pin = await readPinFiles(installed.pinDir)
     const sandbox = installed.sandbox === null ? undefined : { runner: paths.sandboxRunner, bwrap: installed.sandbox.bwrap }
     const patch = generatePatch(config, { appVersion: this.#options.appVersion, sandboxRunner: sandbox?.runner })
+    // The person's copy, to read; and dsh's, for this start, in the runtime folder.
     await writeFileAtomic(paths.patchFile, patch, { mode: 0o600, dirMode: 0o700 })
+    const startPatch = startPatchIn(this.#files.runDir)
+    await writeStartPatch(startPatch, patch)
     await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
     await mkdir(paths.agentsHome, { recursive: true, mode: 0o700 })
     const { env, removed, proxies } = dshEnvironment(this.#options.env ?? process.env, { dshHome: paths.dshHome, agentsHome: paths.agentsHome, serverUrl: config.server.url })
-    const command = { nodePath: installed.nodePath, launcher: installed.launcher, patchFile: paths.patchFile, serverUrl: config.server.url }
+    const command = { nodePath: installed.nodePath, launcher: installed.launcher, patchFile: startPatch, serverUrl: config.server.url }
     return {
       web: { ...dshWebCommand(command), cwd: paths.runDir, env },
       dump: { ...dshDumpCommand(command), cwd: paths.runDir, env },
       config,
       pin,
+      patch,
+      startPatch,
       sandbox,
       dshVersion: installed.version,
       nodeVersion: installed.nodeVersion,
@@ -526,7 +545,8 @@ class Supervisor {
   /**
    * A supervisor that was killed may have left its dsh running. It is stopped only when all of these hold: the
    * record is from this computer and this boot; the process is alive and started when the record says; and its
-   * command line is the pinned dsh's, started with this home's patch. Anything less, and it is left alone.
+   * command line is the pinned dsh's, started with the copy of the patch in that runtime folder. Anything less, and
+   * it is left alone.
    * @param recordFile - that supervisor's agent.json; with `remove`, it is removed afterwards (only this
    * supervisor's own runtime folder is cleared: another one is left as it is).
    */
@@ -545,7 +565,7 @@ class Supervisor {
       const argv = await commandLineOf(pid)
       if (!(await isSameProcess(previous.dsh))) {
         this.#log.note(`process ${pid} named in agent.json started at another time: it is not the DeepSeek Harness recorded there; left alone`)
-      } else if (launcher === undefined || argv === undefined || !isOurDshCommandLine(argv, launcher, this.#options.paths.patchFile)) {
+      } else if (launcher === undefined || argv === undefined || !isOurDshCommandLine(argv, launcher, startPatchIn(dirname(recordFile)))) {
         this.#log.note(`process ${pid} named in agent.json is not this Fieldbook's DeepSeek Harness; left alone`)
       } else {
         this.#log.note(`stopping DeepSeek Harness (process ${pid}) left running by supervisor ${previous.supervisor.pid}`)
