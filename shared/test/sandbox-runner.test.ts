@@ -105,22 +105,32 @@ describe.skipIf(process.platform === 'win32')('sandboxRunnerScript: run by sh', 
       .filter((socket) => existsSync(socket) && statSync(socket).isSocket())
       .flatMap((socket) => ['--ro-bind', paths().emptyFile, socket])
   const hides = (): string[] => ['--ro-bind', paths().emptyFile, paths().credentialsFile, '--tmpfs', paths().runDir, '--']
+  // In a folder dsh lets commands write in, the files other programs run code from, read-only where they exist.
+  const protect = (from: string, to = from): string[] =>
+    ['.git/config', '.git/hooks', '.git/modules', '.vscode', '.envrc', '.devcontainer'].flatMap((file) => ['--ro-bind-try', `${from}/${file}`, `${to}/${file}`])
+  const PROJECT = '/home/YOU/my project'
 
   it('with "ask", puts its own arguments just before the first "--", and passes everything else as it was', () => {
     const result = run('ask', [...DSH, '--', ...COMMAND])
-    expect(result).toEqual({ status: 0, args: [...DSH, ...ASK, ...hides(), ...COMMAND], stderr: '' })
+    expect(result).toEqual({ status: 0, args: [...DSH, ...ASK, ...protect(PROJECT), ...hides(), ...COMMAND], stderr: '' })
   })
 
   it('with "allow", the same without --unshare-net and with only /run/user empty, and the service sockets hidden', () => {
     const result = run('allow', [...DSH, '--', ...COMMAND])
-    expect(result).toEqual({ status: 0, args: [...DSH, ...ALLOW, ...sockets(), ...hides(), ...COMMAND], stderr: '' })
+    expect(result).toEqual({ status: 0, args: [...DSH, ...ALLOW, ...sockets(), ...protect(PROJECT), ...hides(), ...COMMAND], stderr: '' })
   })
 
   it("makes dsh's mounts into a folder it empties again after emptying it, with dsh's own option, and no others", () => {
     const mounts = ['--bind', '/tmp/a project', '/tmp/a project', '--ro-bind-try', '/run/user/1000/x', '/run/user/1000/x', '--bind', '/run/y', '/run/y', '--bind-try', '/home/YOU/z', '/home/YOU/z', '--ro-bind', '/tmp', '/tmp']
     const again = ['--bind', '/tmp/a project', '/tmp/a project', '--ro-bind-try', '/run/user/1000/x', '/run/user/1000/x']
-    expect(run('ask', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ASK, ...again, '--bind', '/run/y', '/run/y', '--ro-bind', '/tmp', '/tmp', ...hides(), 'true'])
-    expect(run('allow', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ALLOW, ...sockets(), ...again, '--ro-bind', '/tmp', '/tmp', ...hides(), 'true'])
+    const protectedFiles = [...protect('/tmp/a project'), ...protect('/run/y'), ...protect('/home/YOU/z')]
+    expect(run('ask', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ASK, ...again, '--bind', '/run/y', '/run/y', '--ro-bind', '/tmp', '/tmp', ...protectedFiles, ...hides(), 'true'])
+    expect(run('allow', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ALLOW, ...sockets(), ...again, '--ro-bind', '/tmp', '/tmp', ...protectedFiles, ...hides(), 'true'])
+  })
+
+  it('keeps the protected files read-only in every folder commands may write in, and in no other', () => {
+    const mounts = ['--ro-bind', '/', '/', '--bind', '/home/YOU/a', '/home/YOU/a', '--ro-bind', '/home/YOU/b', '/home/YOU/b', '--dev-bind', '/home/YOU/c', '/elsewhere/c']
+    expect(run('ask', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ASK, ...protect('/home/YOU/a'), ...protect('/home/YOU/c', '/elsewhere/c'), ...hides(), 'true'])
   })
 
   it('adds its arguments once, before the first "--" only', () => {

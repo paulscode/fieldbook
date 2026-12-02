@@ -61,10 +61,13 @@ interface Run {
   readonly stderr: string
 }
 
-/** Run a program to its end without blocking this process, so a server in it can answer meanwhile. */
+/**
+ * Run a program to its end without blocking this process, so a server in it can answer meanwhile. It starts in the
+ * system's temporary folder, so that a relative path in a command never means a file of this repository.
+ */
 function run(program: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<Run> {
   return new Promise((resolve, reject) => {
-    const child = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'], env })
+    const child = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'], env, cwd: tmpdir() })
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk))
@@ -201,6 +204,62 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       }
     },
   )
+
+  describe.skipIf(onPath('git') === undefined)('a git repository as the project', () => {
+    // git with no settings of this computer's, and a name for commits.
+    const GIT_ENV = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_AUTHOR_NAME: 'Fieldbook test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'Fieldbook test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    }
+    const repository = (network: string): string => join(root, `repository ${network}`)
+
+    beforeAll(() => {
+      for (const network of ['ask', 'allow']) {
+        const result = spawnSync('git', ['init', '-q', repository(network)], { env: GIT_ENV, encoding: 'utf8' })
+        expect(result.status, result.stderr).toBe(0)
+        writeFileSync(join(repository(network), 'file.txt'), 'one\n')
+      }
+    })
+
+    it.each(['ask', 'allow'] as const)('%s: a command cannot change .git/config or add a hook', async (network) => {
+      const config = readFileSync(join(repository(network), '.git', 'config'), 'utf8')
+      const changeConfig = await sandboxed(network, dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && printf "[core]\\n\\tfsmonitor = true\\n" >> .git/config', 'sh', repository(network)], GIT_ENV)
+      expect(changeConfig.status).not.toBe(0)
+      expect(changeConfig.stderr).toContain('Read-only file system')
+      expect(readFileSync(join(repository(network), '.git', 'config'), 'utf8')).toBe(config)
+      // The same file in dsh's own sandbox, to show that it is the script that keeps it read-only.
+      const unprotected = await plain(dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && touch .git/config', 'sh', repository(network)], GIT_ENV)
+      expect(unprotected.status).toBe(0)
+      const addHook = await sandboxed(network, dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && echo "#!/bin/sh" > .git/hooks/post-commit', 'sh', repository(network)], GIT_ENV)
+      expect(addHook.status).not.toBe(0)
+      expect(addHook.stderr).toContain('Read-only file system')
+      expect(existsSync(join(repository(network), '.git', 'hooks', 'post-commit'))).toBe(false)
+    })
+
+    it.each(['ask', 'allow'] as const)('%s: a command can still add and commit', async (network) => {
+      const commit = await sandboxed(network, dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && git add file.txt && git commit -q -m "From the sandbox"', 'sh', repository(network)], GIT_ENV)
+      expect(commit).toEqual({ status: 0, stdout: '', stderr: '' })
+      const log = spawnSync('git', ['-C', repository(network), 'log', '--format=%s'], { env: GIT_ENV, encoding: 'utf8' })
+      expect(log.stdout).toBe('From the sandbox\n')
+    })
+
+    it('keeps an existing .vscode read-only, and creates none of the protected files where they are missing', async () => {
+      const project = repository('ask')
+      mkdirSync(join(project, '.vscode'))
+      writeFileSync(join(project, '.vscode', 'settings.json'), '{}\n')
+      const write = await sandboxed('ask', dshArguments(project), ['sh', '-c', 'echo "{\\"x\\": 1}" > "$1/.vscode/settings.json"', 'sh', project])
+      expect(write.status).not.toBe(0)
+      expect(write.stderr).toContain('Read-only file system')
+      expect(readFileSync(join(project, '.vscode', 'settings.json'), 'utf8')).toBe('{}\n')
+      expect(await sandboxed('ask', dshArguments(project), ['true'])).toEqual({ status: 0, stdout: '', stderr: '' })
+      for (const missing of ['.envrc', '.devcontainer', join('.git', 'modules')]) expect(existsSync(join(project, missing)), missing).toBe(false)
+    })
+  })
 
   it('ask: a connection to a port on this computer fails', async () => {
     const result = await sandboxed('ask', dshArguments(project()), [...CONNECT, String(port)])
