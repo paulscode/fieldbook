@@ -135,6 +135,16 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
       ['row-not-on'],
     ],
     ['the approval policy never', { dump: edit('    policy: ask\n', '    policy: never\n') }, ['approval-policy']],
+    [
+      'a default permission preset with no sandbox and no approvals',
+      { dump: edit('        approval: never\n- id: shell-env\n', '        approval: never\n    defaultPreset: danger-full-access\n- id: shell-env\n') },
+      ['default-permission'],
+    ],
+    [
+      'a default permission preset whose approval policy was changed',
+      { dump: edit('        sandbox: workspace-write\n        approval: ask\n      danger-full-access:\n', '        sandbox: workspace-write\n        approval: never\n      danger-full-access:\n', edit('        approval: never\n- id: shell-env\n', '        approval: never\n    defaultPreset: workspace-write\n- id: shell-env\n')) },
+      ['default-permission'],
+    ],
     ['the sandbox runner not our script', { dump: edit(`      - ${RUNNER}\n`, '      - /usr/bin/bwrap\n') }, ['sandbox-runner']],
     ['the registry probe on again', { dump: edit('    registryProbeEnabled: false\n', '    registryProbeEnabled: true\n') }, ['row-config-differs']],
     ['an MCP server added', { dump: edit('    servers: {}\n', '    servers:\n      anything:\n        url: https://OTHER-SERVER.example/mcp\n') }, ['row-config-differs']],
@@ -227,6 +237,13 @@ describe('checkDump: what it compares against', () => {
     const ownRunner = edit(`  config:\n    runnerCommand:\n      - ${RUNNER}\n    runnerFailureSignatures:\n      - 'bwrap: '\n`, '')
     expect(withoutPresets({ dump: ownRunner })).toEqual([])
     expect(withoutPresets({ dump: edit("- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n", "- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n  disabled: true\n", ownRunner) })).toEqual(['row-not-on'])
+  })
+
+  it('accepts a default permission preset that gives a new session the stated sandbox mode and approval policy', () => {
+    // dsh's settings write one into the profile folder; it is harmless when it names the preset the rows match.
+    expect(codes({ dump: edit('        approval: never\n- id: shell-env\n', '        approval: never\n    defaultPreset: workspace-write\n- id: shell-env\n') })).toEqual([])
+    // A stricter one is still not what Fieldbook states, so it is reported like any other difference.
+    expect(codes({ dump: edit('        approval: never\n- id: shell-env\n', '        approval: never\n    defaultPreset: read-only\n- id: shell-env\n') })).toEqual(['default-permission'])
   })
 
   it('refuses a configuration that is not valid, as a mistake of Fieldbook\'s rather than a finding about dsh', () => {

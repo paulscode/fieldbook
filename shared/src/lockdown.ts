@@ -56,6 +56,8 @@ export type LockdownCode =
   | 'sandbox-policy'
   /** The approval policy is not the plain `ask` Fieldbook states. */
   | 'approval-policy'
+  /** A default permission preset gives a new session another sandbox mode or approval policy than those stated. */
+  | 'default-permission'
   /** Sandboxed commands run through something other than Fieldbook's script (or dsh's own choice, without one). */
   | 'sandbox-runner'
   // checkDump and checkRunning: the agent presets
@@ -180,6 +182,7 @@ export function checkDump(input: DumpCheckInput): LockdownResult {
   const rules = allRules(model)
   for (const rule of rules) findings.push(...ruleFindings(rule, byId.get(rule.id)))
   if (!rules.some((rule) => rule.id === SANDBOX_ROW)) findings.push(...ownSandboxFindings(byId.get(SANDBOX_ROW)))
+  findings.push(...defaultPermissionFindings(rules, byId.get(PERMISSION_ROW)))
   for (const inserted of model.inserted) findings.push(...insertedFindings(inserted, byId.get(inserted.id)))
 
   const stated = new Set<string>(rules.map((rule) => rule.id))
@@ -211,6 +214,9 @@ export function checkDump(input: DumpCheckInput): LockdownResult {
 
 /** dsh's `sandbox` row: the program that runs every sandboxed command. */
 const SANDBOX_ROW = 'sandbox'
+
+/** dsh's `permission` row: the permission presets, one of which a new session starts with. */
+const PERMISSION_ROW = 'permission'
 
 /**
  * Specific codes for the rows whose configuration the panel explains on its own. Every other configured row gets
@@ -392,6 +398,38 @@ function ownSandboxFindings(entries: readonly Placed[] | undefined): Finding[] {
     findings.push({ code: 'sandbox-runner', row: SANDBOX_ROW, message: `The row "${SANDBOX_ROW}" names ${shown(runner)} to run sandboxed commands, and Fieldbook has no sandbox script on this computer: ${why}.` })
   }
   return findings
+}
+
+/**
+ * dsh starts a new session with the sandbox mode and approval policy of a permission preset: the `permission` row's
+ * `defaultPreset` when it names one, otherwise the preset that matches the `sandbox-policy` and `approval` rows.
+ * dsh's own settings can write a `defaultPreset` into its profile folder, and it would then decide both in place of
+ * the rows Fieldbook states. So a `defaultPreset`, when there is one, must name a preset with exactly the mode and
+ * the policy those rows state.
+ */
+function defaultPermissionFindings(rules: readonly RowRule[], entries: readonly Placed[] | undefined): Finding[] {
+  const statedValue = (id: string, key: string): unknown => {
+    const rule = rules.find((candidate) => candidate.id === id)
+    return rule !== undefined && 'config' in rule && isStatedMapping(rule.config) ? rule.config[key] : undefined
+  }
+  const mode = statedValue('sandbox-policy', 'mode')
+  const policy = statedValue('approval', 'policy')
+  const [entry] = entries ?? []
+  // Without the row there are no presets, and a session takes the two rows as they are; a row there twice is
+  // reported as such above.
+  if (entry === undefined || (entries?.length ?? 0) > 1 || typeof mode !== 'string' || typeof policy !== 'string') return []
+  const { config } = entry.row
+  const preset = isMapping(config) ? config['defaultPreset'] : undefined
+  if (config === undefined || (isMapping(config) && preset === undefined)) return []
+  const presets = isMapping(config) ? config['presets'] : undefined
+  const spec = typeof preset === 'string' && isMapping(presets) ? presets[preset] : undefined
+  if (isMapping(spec) && spec['sandbox'] === mode && spec['approval'] === policy) return []
+  const which = isMapping(config) ? `makes ${shown(preset)} the permission preset of a new session, which sets ${spec === undefined ? 'nothing Fieldbook can read' : shown(spec)}` : `is ${shown(config)}`
+  return [{
+    code: 'default-permission',
+    row: PERMISSION_ROW,
+    message: `The row "${PERMISSION_ROW}" ${which}. A new session must start with the sandbox mode ${shown(mode)} and the approval policy ${shown(policy)} that Fieldbook states, or its commands could write anywhere or leave the sandbox without asking.`,
+  }]
 }
 
 function insertedFindings(inserted: InsertedRow, entries: readonly Placed[] | undefined): Finding[] {
