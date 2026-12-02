@@ -49,7 +49,7 @@ describe('checkDump: the real dump of the pinned dsh', () => {
     expect(GOOD).toContain('# == @deepseek-ai/dsh-base, patched by /home/YOU/.config/fieldbook/dsh.patch.yml\n')
   })
 
-  it('needs every row the patch states, and no warning', () => {
+  it('has every row the patch states', () => {
     for (const rule of allRules(patchModel(CONFIG, { appVersion: '0.1.0', sandboxRunner: RUNNER }))) expect(GOOD).toMatch(new RegExp(`^- id: ${rule.id}$`, 'm'))
   })
 })
@@ -251,6 +251,8 @@ describe('checkDump: what it compares against', () => {
     expect(withoutPresets({})).toEqual(['sandbox-runner'])
     const ownRunner = edit(`  config:\n    runnerCommand:\n      - ${RUNNER}\n    runnerFailureSignatures:\n      - 'bwrap: '\n`, '')
     expect(withoutPresets({ dump: ownRunner })).toEqual([])
+    // dsh reads a configuration of null as none.
+    expect(withoutPresets({ dump: edit(`  config:\n    runnerCommand:\n      - ${RUNNER}\n    runnerFailureSignatures:\n      - 'bwrap: '\n`, '  config: null\n') })).toEqual([])
     expect(withoutPresets({ dump: edit("- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n", "- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n  disabled: true\n", ownRunner) })).toEqual(['row-not-on'])
   })
 
@@ -406,5 +408,27 @@ describe('checkRunning', () => {
     )
     const quoted = checkRunning({ ...GOOD_RUNNING, output: 'dsh: startup failed: 1 required plugin did not activate (http://127.0.0.1:1/?token=TESTTEST)\n' }).findings[0]?.message
     expect(quoted).not.toContain('TESTTEST')
+  })
+
+  it('names every row dsh lists, past the stack trace of each', () => {
+    const output = [
+      'dsh: warning: 2 entries did not activate',
+      'session-title (@deepseek-ai/dsh-session-title): Error: no llm',
+      '    at start (file:///dsh/lib/index.js:1:1)',
+      '    at async boot (file:///dsh/lib/index.js:2:2)',
+      'workspace-changes (@deepseek-ai/dsh-workspace-changes): Error: git not found',
+      '    at run (file:///dsh/lib/index.js:3:3)',
+      '',
+      'dsh web: http://127.0.0.1:43123/?token=TESTTEST',
+    ].join('\n')
+    expect(checkRunning({ ...GOOD_RUNNING, output }).findings.map((finding) => finding.message)).toEqual([
+      'dsh reported rows that failed to load: dsh: warning: 2 entries did not activate session-title (@deepseek-ai/dsh-session-title), workspace-changes (@deepseek-ai/dsh-workspace-changes). A row of the lockdown that did not load may leave something on that Fieldbook switched off.',
+    ])
+  })
+
+  it('takes null for "not broken" and for "no packages", as dsh does', () => {
+    expect(running({ presets: { presets: ALL_PRESET_IDS.map((id) => ({ id, isDefault: false, broken: null })) } })).toEqual([])
+    const profile = JSON.parse(PROFILE) as Record<string, unknown>
+    expect(checkProfileBundles(JSON.stringify({ ...profile, dependencies: null })).ok).toBe(true)
   })
 })

@@ -418,9 +418,10 @@ function ownSandboxFindings(entries: readonly Placed[] | undefined): Finding[] {
   if (!certainlyOn(entry.row)) {
     findings.push({ code: 'row-not-on', row: SANDBOX_ROW, message: `The row "${SANDBOX_ROW}" ${notOnText(entry.row.disabled)}, and dsh needs it to sandbox commands at all.` })
   }
+  // No configuration (or null, which dsh reads as none) and no runnerCommand, or an empty one, leave dsh its own choice.
   const { config } = entry.row
   const runner = isMapping(config) ? config['runnerCommand'] : config
-  if (config !== undefined && !(Array.isArray(runner) && runner.length === 0) && runner !== undefined) {
+  if (runner !== undefined && runner !== null && !(Array.isArray(runner) && runner.length === 0)) {
     findings.push({ code: 'sandbox-runner', row: SANDBOX_ROW, message: `The row "${SANDBOX_ROW}" names ${shown(runner)} to run sandboxed commands, and Fieldbook has no sandbox script on this computer: ${why}.` })
   }
   return findings
@@ -507,7 +508,8 @@ export function checkProfileBundles(packageJsonText: string): LockdownResult {
   }
   for (const key of ['dependencies', 'optionalDependencies', 'peerDependencies', 'bundleDependencies', 'bundledDependencies']) {
     const value = manifest[key]
-    const empty = value === undefined || (isRecord(value) && Object.keys(value).length === 0) || (Array.isArray(value) && value.length === 0)
+    // dsh reads a missing or null list as an empty one.
+    const empty = value === undefined || value === null || (isRecord(value) && Object.keys(value).length === 0) || (Array.isArray(value) && value.length === 0)
     if (!empty) findings.push({ code: 'profile-packages', message: `${file} names packages of its own under "${key}": ${shown(value)}. dsh can load them as plugins, and none of them is Fieldbook's or part of the pinned dsh.` })
   }
   return result(findings)
@@ -545,8 +547,9 @@ function runningPresetFindings(roster: unknown): Finding[] {
   return [
     ...ALL_PRESET_IDS.filter((id) => !ids.includes(id)).map((id): Finding => ({ code: 'preset-missing', row: id, message: `dsh does not offer Fieldbook's agent preset "${id}".` })),
     ...ids.filter((id) => !ours.includes(id)).map((id): Finding => ({ code: 'preset-not-ours', row: id, message: `dsh offers the agent preset "${id}", which is not one of Fieldbook's. Only Fieldbook's presets may be offered: their tools are the ones the lockdown allows.` })),
+    // dsh leaves `broken` out for a preset that works; null or empty says the same.
     ...offered
-      .filter((preset) => preset['broken'] !== undefined)
+      .filter((preset) => preset['broken'] !== undefined && preset['broken'] !== null && preset['broken'] !== '')
       .map((preset): Finding => ({ code: 'preset-broken', row: preset['id'] as string, message: `dsh cannot start a session with the agent preset "${String(preset['id'])}": ${clip(String(preset['broken']))}` })),
   ]
 }
@@ -577,12 +580,13 @@ function activationFindings(output: string): Finding[] {
   const lines = output.split(/\r?\n/)
   return lines.flatMap((line, index): Finding[] => {
     if (!line.includes('did not activate')) return []
-    // dsh lists the rows on the lines after its warning, one "<id> (<package>): <why>" each.
+    // dsh lists the rows on the lines after its warning, each "<id> (<package>): <why>", where the why can go on for
+    // lines (a stack trace). The list ends at an empty line or at dsh's next message.
     const rows: string[] = []
-    for (const next of lines.slice(index + 1, index + 11)) {
-      const listed = /^\s*([^\s()]+) \(([^)]*)\): /.exec(next)
-      if (listed === null) break
-      rows.push(`${listed[1] ?? ''} (${listed[2] ?? ''})`)
+    for (const next of lines.slice(index + 1, index + 401)) {
+      if (next.trim() === '' || next.startsWith('dsh:')) break
+      const listed = /^([^\s()]+) \(([^)]*)\): /.exec(next)
+      if (listed !== null && rows.length < 10) rows.push(`${listed[1] ?? ''} (${listed[2] ?? ''})`)
     }
     return [{
       code: 'did-not-activate',
