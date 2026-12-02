@@ -34,6 +34,7 @@ describe('checkSessionFolder', () => {
     '/run/media/you/USB DRIVE/project',
     '/run/media/you/USB',
     '/home/you/.local/binaries',
+    '/var/tmpfiles/app',
   ])('accepts %s', (folder) => {
     expect(checkSessionFolder(folder, PATHS, ENV)).toEqual({ ok: true })
   })
@@ -47,6 +48,8 @@ describe('checkSessionFolder', () => {
     ['/tmp', 'temporary-folder'],
     ['/tmp/', 'temporary-folder'],
     ['/tmp/app', 'temporary-folder'],
+    ['/var/tmp', 'temporary-folder'],
+    ['/var/tmp/app', 'temporary-folder'],
     ['/run', 'system-folder'],
     ['/run/user/1000/app', 'system-folder'],
     ['/proc/1', 'system-folder'],
