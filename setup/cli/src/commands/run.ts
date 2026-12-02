@@ -9,6 +9,7 @@ import { resolve } from 'node:path'
 import {
   cancelTurn,
   CHAT_PRESET_ID,
+  checkSessionFolder,
   createSession,
   DEFAULT_PRESET_ID,
   findOrStartAgent,
@@ -24,7 +25,6 @@ import type { AgentConnection, EventChannel, FollowFrame, GatewayError, GatewayS
 import { parseArgs, UsageError } from '../args.ts'
 import { describeAgentError, EXIT, exitCodeFor, pathsOf, supervisorCommand } from '../context.ts'
 import type { Io } from '../context.ts'
-import { checkSessionFolder } from '../session-folder.ts'
 
 export interface RunOptions {
   readonly task: string

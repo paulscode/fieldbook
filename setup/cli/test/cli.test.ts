@@ -1,7 +1,8 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { realpathSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AgentError, fieldbookPaths } from '@fieldbook/shared'
+import { AgentError, checkSessionFolder, fieldbookPaths } from '@fieldbook/shared'
 import type { AgentStatus } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parseArgs, UsageError } from '../src/args.ts'
@@ -11,7 +12,6 @@ import { describeServer, describeStatus } from '../src/commands/status.ts'
 import { describeAgentError, EXIT, exitCodeFor, overrides, supervisorCommand } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { HELP, main } from '../src/main.ts'
-import { checkSessionFolder } from '../src/session-folder.ts'
 
 let home = ''
 beforeEach(async () => {
@@ -126,20 +126,26 @@ describe('fieldbook run', () => {
     expect(describeToolCall(call)).toBe(line)
   })
 
-  it('refuses the whole home folder and a relative path (until the shared check replaces this one)', () => {
-    const paths = fieldbookPaths({ FIELDBOOK_HOME: home })
-    expect(checkSessionFolder('/home/you/', paths, { HOME: '/home/you' })).toEqual({ ok: false, problem: 'home-folder', message: expect.stringContaining('home folder') as string })
-    expect(checkSessionFolder('/home/you/./', paths, { HOME: '/home/you' })).toMatchObject({ ok: false, problem: 'home-folder' })
-    expect(checkSessionFolder('project', paths, { HOME: '/home/you' })).toMatchObject({ ok: false, problem: 'not-absolute' })
-    expect(checkSessionFolder('/home/you/project', paths, { HOME: '/home/you' })).toEqual({ ok: true })
-  })
-
-  it('says why it will not work on the home folder, and exits 1', async () => {
+  it("refuses a folder the shared check refuses, as the sandbox will see it (links resolved), with the check's words; exit 1", async () => {
     const { saveConfig, defaultConfig } = await import('@fieldbook/shared')
-    await saveConfig(fieldbookPaths({ FIELDBOOK_HOME: home }).configJson, defaultConfig('http://127.0.0.1:18188'))
-    const out = io({ HOME: home })
-    expect(await main(['run', '--cwd', home, 'do something'], out)).toBe(EXIT.failed)
-    expect(out.stderr).toContain('Fieldbook does not work on your whole home folder')
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: home })
+    await saveConfig(paths.configJson, defaultConfig('http://127.0.0.1:18188'))
+    // A link elsewhere that leads into Fieldbook's own data folder: the folder is the one it leads to.
+    await mkdir(paths.dataDir, { recursive: true })
+    const link = join(home, 'project-link')
+    await symlink(paths.dataDir, link)
+    for (const [cwd, env] of [
+      [home, { HOME: home }],
+      [link, { HOME: '/home/you' }],
+    ] as const) {
+      const verdict = checkSessionFolder(realpathSync(cwd), paths, { FIELDBOOK_HOME: home, ...env })
+      if (verdict.ok) throw new Error(`the shared check accepts ${cwd}`)
+      // Under /tmp, everything is refused for being there; elsewhere, for what it is.
+      expect(['temporary-folder', cwd === home ? 'home-folder' : 'fieldbook-folder']).toContain(verdict.problem)
+      const out = io(env)
+      expect(await main(['run', '--cwd', cwd, 'do something'], out)).toBe(EXIT.failed)
+      expect(out.stderr).toBe(`${verdict.message}\n`)
+    }
   })
 })
 
