@@ -48,7 +48,7 @@ export {
 export type { AgentPresetId, PluginRow, PresetChoices, PresetId, PresetSettings } from './presets.ts'
 export { MODEL_MAX_OUTPUT_TOKENS, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel, PROVIDER_ID } from './rows.ts'
 export type { InsertedRow, PatchModel, PatchOptions, PatchSection, RowRule } from './rows.ts'
-export { sandboxRunnerScript } from './sandbox-runner.ts'
+export { sandboxFolders, sandboxRunnerScript } from './sandbox-runner.ts'
 export type { SandboxRunnerOptions } from './sandbox-runner.ts'
 export { checkSessionFolder } from './session-folder.ts'
 export type { SessionFolderCheck, SessionFolderProblem } from './session-folder.ts'

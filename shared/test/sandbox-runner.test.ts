@@ -4,15 +4,40 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { sandboxRunnerScript } from '../src/sandbox-runner.ts'
+import { fieldbookPaths } from '../src/paths.ts'
+import { sandboxFolders, sandboxRunnerScript } from '../src/sandbox-runner.ts'
 import type { SandboxRunnerOptions } from '../src/sandbox-runner.ts'
 
 const PATHS = {
   bwrapPath: '/usr/bin/bwrap',
-  credentialsFile: '/home/YOU/.local/share/fieldbook/dsh-home/.credentials.yaml',
-  runDir: '/home/YOU/.local/share/fieldbook/run',
+  ...sandboxFolders(fieldbookPaths({ HOME: '/home/YOU' }, { isPrivateFolder: () => false })),
   emptyFile: '/home/YOU/.local/share/fieldbook/empty',
 }
+
+describe("sandboxFolders: Fieldbook's folders, as the sandbox treats them", () => {
+  it('hides the five folders, the run folder with the data folder when it is in it, and keeps Node and dsh readable', () => {
+    expect(PATHS).toMatchObject({
+      hiddenFolders: ['/home/YOU/.local/share/fieldbook', '/home/YOU/.config/fieldbook', '/home/YOU/.local/state/fieldbook', '/home/YOU/.cache/fieldbook'],
+      readableFolders: ['/home/YOU/.local/share/fieldbook/node', '/home/YOU/.local/share/fieldbook/dsh'],
+    })
+    const withRuntime = sandboxFolders(fieldbookPaths({ HOME: '/home/YOU', XDG_RUNTIME_DIR: '/run/user/1000' }, { isPrivateFolder: () => true }))
+    expect(withRuntime.hiddenFolders).toEqual(['/home/YOU/.local/share/fieldbook', '/home/YOU/.config/fieldbook', '/home/YOU/.local/state/fieldbook', '/home/YOU/.cache/fieldbook', '/run/user/1000/fieldbook'])
+    expect(sandboxFolders(fieldbookPaths({ FIELDBOOK_HOME: '/srv/fb' }))).toEqual({
+      hiddenFolders: ['/srv/fb/data', '/srv/fb/config', '/srv/fb/state', '/srv/fb/cache'],
+      readableFolders: ['/srv/fb/data/node', '/srv/fb/data/dsh'],
+    })
+  })
+
+  it('hides a folder once, and none that another one holds, whatever the order', () => {
+    // The configuration in the data folder, the cache the same folder as the state.
+    const nested = fieldbookPaths({ HOME: '/home/YOU', XDG_CONFIG_HOME: '/home/YOU/.local/share/fieldbook/etc', XDG_CACHE_HOME: '/home/YOU/.local/state' })
+    expect(sandboxFolders(nested).hiddenFolders).toEqual(['/home/YOU/.local/share/fieldbook', '/home/YOU/.local/state/fieldbook'])
+    // The data folder, which comes first, in the configuration folder.
+    const inner = fieldbookPaths({ HOME: '/home/YOU', XDG_DATA_HOME: '/home/YOU/.config/fieldbook/share' })
+    expect(sandboxFolders(inner).hiddenFolders).toEqual(['/home/YOU/.config/fieldbook', '/home/YOU/.local/state/fieldbook', '/home/YOU/.cache/fieldbook'])
+    expect(() => sandboxRunnerScript({ ...PATHS, ...sandboxFolders(inner), network: 'ask' })).not.toThrow()
+  })
+})
 
 describe('sandboxRunnerScript: the text', () => {
   // Set FIELDBOOK_UPDATE_GOLDEN=1 to write these files again after a change that is meant.
@@ -38,21 +63,29 @@ describe('sandboxRunnerScript: the text', () => {
   })
 
   it('writes each path as one single-quoted word, whatever is in it', () => {
-    const script = sandboxRunnerScript({ ...PATHS, runDir: "/home/y o u/it's $HOME/\"run\"\\`x`", network: 'allow' })
-    expect(script).toContain(`--tmpfs '/home/y o u/it'\\''s $HOME/"run"\\\`x\`' --`)
+    const awkward = "/home/y o u/it's $HOME/\"run\"\\`x`"
+    const script = sandboxRunnerScript({ ...PATHS, hiddenFolders: [awkward], readableFolders: [`${awkward}/node`], network: 'allow' })
+    expect(script).toContain(`for f in '/home/y o u/it'\\''s $HOME/"run"\\\`x\`'; do`)
+    expect(script).toContain(`--ro-bind-try '/home/y o u/it'\\''s $HOME/"run"\\\`x\`/node' '/home/y o u/it'\\''s $HOME/"run"\\\`x\`/node' --`)
   })
 
   it.each([
     ['bwrapPath', 'bwrap'],
     ['bwrapPath', './bwrap'],
-    ['credentialsFile', 'dsh-home/.credentials.yaml'],
-    ['runDir', ''],
+    ['hiddenFolders', ['dsh-home']],
+    ['hiddenFolders', ['']],
     ['emptyFile', '~/empty'],
-    ['runDir', '/home/you/run\nexec sh'],
-    ['credentialsFile', '/home/you/a\rb'],
+    ['hiddenFolders', ['/home/you/run\nexec sh']],
+    ['readableFolders', ['/home/YOU/.local/share/fieldbook/a\rb']],
     ['emptyFile', '/home/you/a\u0000b'],
-  ] as [keyof SandboxRunnerOptions, string][])('refuses %s %j', (name, path) => {
+  ] as [keyof SandboxRunnerOptions, string | string[]][])('refuses %s %j', (name, path) => {
     expect(() => sandboxRunnerScript({ ...PATHS, network: 'ask', [name]: path })).toThrow(`${name} must be an absolute path on one line`)
+  })
+
+  it('refuses a readable folder that is in none of the hidden ones', () => {
+    for (const folder of ['/home/YOU/.local/share/fieldbook', '/home/YOU/.local/share/fieldbookx/node', '/opt/node']) {
+      expect(() => sandboxRunnerScript({ ...PATHS, readableFolders: [folder], network: 'ask' }), folder).toThrow('each of readableFolders must be in one of hiddenFolders')
+    }
   })
 
   it('refuses a network setting it does not know', () => {
@@ -67,16 +100,18 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
   let root = ''
   // Folder and file names that a careless script would split, expand or end early.
   const awkward = (): string => join(root, `it's a "dir" with $HOME and \\ and *`)
+  // Fieldbook's folders: three that are there, one that is not (it is left out), and Node's copy in the first.
   const paths = (): Omit<SandboxRunnerOptions, 'network'> => ({
     bwrapPath: join(awkward(), "b'w rap"),
-    credentialsFile: join(awkward(), 'dsh home', '.credentials.yaml'),
-    runDir: join(awkward(), "run 'folder'"),
+    hiddenFolders: [join(awkward(), 'data'), join(awkward(), "run 'folder'"), join(awkward(), 'not made'), join(awkward(), 'state $x')],
+    readableFolders: [join(awkward(), 'data', 'node')],
     emptyFile: join(awkward(), 'empty $file'),
   })
   beforeAll(() => {
     // As the kernel names it, which is how the script and the stand-in see the folders in it.
     root = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-runner-')))
     mkdirSync(awkward())
+    for (const folder of [join(awkward(), 'data'), join(awkward(), "run 'folder'"), join(awkward(), 'state $x')]) mkdirSync(folder)
     writeFileSync(
       paths().bwrapPath,
       [
@@ -118,7 +153,14 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     ['/run/docker.sock', '/run/containerd/containerd.sock', '/run/podman/podman.sock', '/run/snapd.socket', '/run/snapd-snap.socket', '/run/dbus/system_bus_socket']
       .filter((socket) => existsSync(socket) && statSync(socket).isSocket())
       .flatMap((socket) => ['--ro-bind', paths().emptyFile, socket])
-  const hides = (): string[] => ['--ro-bind', paths().emptyFile, paths().credentialsFile, '--tmpfs', paths().runDir, '--']
+  // Fieldbook's folders that are there, empty, then Node's copy readable.
+  const hides = (): string[] => [
+    ...['data', "run 'folder'", 'state $x'].flatMap((folder) => ['--tmpfs', join(awkward(), folder)]),
+    '--ro-bind-try',
+    join(awkward(), 'data', 'node'),
+    join(awkward(), 'data', 'node'),
+    '--',
+  ]
   /** The mounts that keep `names` of folder `from` read-only at `to`, from descriptors 3, 4, 5, 6, 8 and 9 in turn. */
   const kept = (from: string, to: string, names: readonly string[], first = 0): string[] =>
     names.flatMap((name, index) => ['--ro-bind', `/proc/self/fd/${[3, 4, 5, 6, 8, 9][first + index]}=${from}/${name}`, `${to}/${name}`])

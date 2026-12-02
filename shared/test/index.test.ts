@@ -67,6 +67,7 @@ const PUBLIC_API: string[] = [
   'patchModel',
   'PROVIDER_ID',
   // sandbox-runner
+  'sandboxFolders',
   'sandboxRunnerScript',
   // session-folder
   'checkSessionFolder',

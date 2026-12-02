@@ -4,7 +4,7 @@
 # before the first "--", after dsh's, because a later mount wins over an earlier one: commands get no way to
 # the user's and the system's services (the desktop's X11 server, reached by its abstract socket, stays in
 # reach: only taking the network hides that), no write to the project files that other programs run
-# code from, an empty file in place of dsh's credentials file and an empty folder in place of the run folder.
+# code from, and Fieldbook's own folders empty but for its copies of Node and dsh.
 IFS=' '
 # Where dsh's arguments end; which of its mounts are into a folder made empty below, to be made again; and which
 # let commands write, to keep some files in them read-only. Each by the place of its option among the arguments.
@@ -85,7 +85,12 @@ for p in $writable; do
     fi
   done
 done
-set -- "$@" --ro-bind '/home/YOU/.local/share/fieldbook/empty' '/home/YOU/.local/share/fieldbook/dsh-home/.credentials.yaml' --tmpfs '/home/YOU/.local/share/fieldbook/run' --
+# Fieldbook's own folders, each an empty folder (one that is not there has nothing to hide), and in them the
+# copies of Node and dsh that dsh runs its workflow worker with, read-only.
+for f in '/home/YOU/.local/share/fieldbook' '/home/YOU/.config/fieldbook' '/home/YOU/.local/state/fieldbook' '/home/YOU/.cache/fieldbook'; do
+  if [ -d "$f" ]; then set -- "$@" --tmpfs "$f"; fi
+done
+set -- "$@" --ro-bind-try '/home/YOU/.local/share/fieldbook/node' '/home/YOU/.local/share/fieldbook/node' --ro-bind-try '/home/YOU/.local/share/fieldbook/dsh' '/home/YOU/.local/share/fieldbook/dsh' --
 # The command must not have those descriptors: through them it could change the files as they are outside.
 if [ -n "$close" ]; then set -- "$@" /bin/sh -c "exec$close; exec \"\$@\"" fieldbook-sandbox; fi
 # The command's arguments go to the end too, after the "--".

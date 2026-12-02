@@ -24,6 +24,8 @@ describe('fieldbookPaths', () => {
       configJson: '/home/you/.config/fieldbook/config.json',
       patchFile: '/home/you/.config/fieldbook/dsh.patch.yml',
       binLink: '/home/you/.local/bin/fieldbook',
+      nodeFolder: '/home/you/.local/share/fieldbook/node',
+      dshFolder: '/home/you/.local/share/fieldbook/dsh',
     })
     expect(paths.nodeDir('24.22.3')).toBe('/home/you/.local/share/fieldbook/node/24.22.3')
     expect(paths.dshDir('0.2.2-rc.5')).toBe('/home/you/.local/share/fieldbook/dsh/0.2.2-rc.5')
@@ -99,7 +101,7 @@ describe('fieldbookPaths', () => {
       paths.nodeDir('24.22.3'),
       paths.dshDir('0.2.2-rc.5'),
     ]
-    expect(everyPath).toHaveLength(20)
+    expect(everyPath).toHaveLength(22)
     for (const path of everyPath) expect(path.startsWith('/tmp/fb/')).toBe(true)
   })
 

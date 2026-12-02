@@ -21,7 +21,7 @@ import { writeToken } from '../../src/credentials.ts'
 import { checkDump, checkHomeFiles, checkProfileBundles, checkRunning, parsePinnedDefaults, parsePinnedRows } from '../../src/lockdown.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
-import { sandboxRunnerScript } from '../../src/sandbox-runner.ts'
+import { sandboxFolders, sandboxRunnerScript } from '../../src/sandbox-runner.ts'
 
 const ROOT = process.env['FIELDBOOK_DSH_ROOT'] ?? ''
 const DSH = join(ROOT, 'node_modules', '.bin', 'dsh')
@@ -160,7 +160,7 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
       sandboxRunner = paths().sandboxRunner
       mkdirSync(join(paths().dataDir, 'bin'), { recursive: true })
       writeFileSync(paths().emptyFile, '')
-      writeFileSync(sandboxRunner, sandboxRunnerScript({ bwrapPath: bwrap, credentialsFile: paths().credentialsFile, runDir: paths().runDir, emptyFile: paths().emptyFile, network: 'ask' }))
+      writeFileSync(sandboxRunner, sandboxRunnerScript({ bwrapPath: bwrap, ...sandboxFolders(paths()), emptyFile: paths().emptyFile, network: 'ask' }))
       chmodSync(sandboxRunner, 0o755)
     }
     writeFileSync(patchFile(), generatePatch(config, { appVersion: APP_VERSION, sandboxRunner }))

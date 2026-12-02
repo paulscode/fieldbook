@@ -68,6 +68,10 @@ export interface FieldbookPaths {
   readonly patchFile: string
   /** The `fieldbook` command. */
   readonly binLink: string
+  /** The private copies of Node, one folder for each version: Node as nodejs.org publishes it. */
+  readonly nodeFolder: string
+  /** The pinned dsh, one folder for each version: npm's packages, nothing of the person's. */
+  readonly dshFolder: string
   /** The private copy of Node of one version. */
   nodeDir(version: string): string
   /** The pinned dsh of one version. */
@@ -127,6 +131,8 @@ interface BaseFolders {
 function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: BaseFolders): FieldbookPaths {
   const dshHome = join(dataDir, 'dsh-home')
   const runDir = runtimeDir ?? join(dataDir, 'run')
+  const nodeFolder = join(dataDir, 'node')
+  const dshFolder = join(dataDir, 'dsh')
   return {
     dataDir,
     configDir,
@@ -146,8 +152,10 @@ function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: 
     configJson: join(configDir, 'config.json'),
     patchFile: join(configDir, 'dsh.patch.yml'),
     binLink: join(binDir, 'fieldbook'),
-    nodeDir: (version) => join(dataDir, 'node', versionFolder(version)),
-    dshDir: (version) => join(dataDir, 'dsh', versionFolder(version)),
+    nodeFolder,
+    dshFolder,
+    nodeDir: (version) => join(nodeFolder, versionFolder(version)),
+    dshDir: (version) => join(dshFolder, versionFolder(version)),
   }
 }
 

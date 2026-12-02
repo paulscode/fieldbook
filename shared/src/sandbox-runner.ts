@@ -26,32 +26,58 @@
 //   the descriptor is open on that very file: given a path, bwrap would look it up again, and a link a command put
 //   there (`.vscode -> ../../../run`) would have it mount whatever the link leads to, hidden folders included, where
 //   commands can read it. The descriptors are closed in the sandbox before the command starts;
-// - last, an empty file over the credentials file and an empty folder over the run folder.
+// - last, each of Fieldbook's own folders as an empty folder: data (the token, the secret of dsh's web UI, every
+//   session's transcript and checkpoints), configuration, state, cache and run (the agent's sign-in URL), with only
+//   Fieldbook's copies of Node and dsh readable in them, which dsh runs its workflow worker in the sandbox with.
+//   Hidden whole, a file in them cannot show up again under a running command when the host replaces it, as one
+//   file mounted alone does.
 //
 // Then it runs bwrap. dsh's arguments at the pin are options and absolute paths, so its first "--" ends them.
 import { posix } from 'node:path'
 import type { CommandsNetwork } from './config.ts'
+import type { FieldbookPaths } from './paths.ts'
 import { shellQuote } from './shell.ts'
 
-/**
- * What the script needs to know. Every path is absolute and is written into the script as it is. The three files
- * and folders must exist whenever dsh runs a command: bwrap cannot mount over a path that is not there (it would
- * have to create it in a read-only tree), so it refuses every command until they do.
- */
+/** What the script needs to know. Every path is absolute and is written into the script as it is. */
 export interface SandboxRunnerOptions {
   /** The bwrap program. */
   readonly bwrapPath: string
-  /** dsh's credentials file. Commands see `emptyFile` in its place. */
-  readonly credentialsFile: string
-  /** The folder dsh is started in. Commands see an empty folder in its place. */
-  readonly runDir: string
   /**
-   * An empty regular file, which the caller creates and keeps empty. (Mounting `/dev/null` instead makes a read
-   * fail with "Permission denied", where an empty file reads as empty.)
+   * Fieldbook's own folders, each of which commands see as an empty folder (`sandboxFolders` says which). One that is
+   * not there when a command starts holds nothing to hide, and is left out for that command.
+   */
+  readonly hiddenFolders: readonly string[]
+  /**
+   * Folders in those that commands may still read, read-only (`sandboxFolders`). Each must be in one of
+   * `hiddenFolders`.
+   */
+  readonly readableFolders: readonly string[]
+  /**
+   * An empty regular file, which the caller creates and keeps empty: with `allow`, commands see it in place of each
+   * service socket. It must exist whenever dsh runs a command, since bwrap cannot mount over a path that is not there.
    */
   readonly emptyFile: string
   /** `ask`: commands have no network, and leaving the sandbox for it takes an approval. `allow`: they have it. */
   readonly network: CommandsNetwork
+}
+
+/**
+ * Fieldbook's folders as the sandbox treats them: all hidden (data, configuration, state, cache and run; one inside
+ * another goes with it), and in the data folder Fieldbook's copies of Node and dsh readable. Those are published
+ * software and nothing of the person's, and dsh needs them in the sandbox: it runs its workflow worker there with
+ * that Node and a file of that dsh, and gives commands that Node as DSH_NODE_EXECUTABLE.
+ */
+export function sandboxFolders(paths: FieldbookPaths): Pick<SandboxRunnerOptions, 'hiddenFolders' | 'readableFolders'> {
+  const all = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir, paths.runDir]
+  return {
+    hiddenFolders: all.filter((folder, index) => all.indexOf(folder) === index && !all.some((other) => isInside(folder, other))),
+    readableFolders: [paths.nodeFolder, paths.dshFolder],
+  }
+}
+
+/** Whether `path` is in `folder`, comparing whole names. */
+function isInside(path: string, folder: string): boolean {
+  return path.startsWith(folder.endsWith('/') ? folder : `${folder}/`)
 }
 
 /** Variables that lead a command to a service outside the sandbox: the session bus, the desktop, the key agents. */
@@ -95,10 +121,11 @@ const READLINK_PATHS = ['/usr/bin/readlink', '/bin/readlink', '/run/current-syst
 
 /**
  * The text of the sandbox script, a POSIX `sh` script.
- * @throws when a path is not absolute or has a line break or a NUL in it, or `network` is neither `ask` nor `allow`.
+ * @throws when a path is not absolute or has a line break or a NUL in it, a readable folder is in none of the hidden
+ * ones, or `network` is neither `ask` nor `allow`.
  */
 export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
-  const { bwrapPath, credentialsFile, runDir, emptyFile, network } = options
+  const { bwrapPath, hiddenFolders, readableFolders, emptyFile, network } = options
   const word = (name: keyof SandboxRunnerOptions, path: string): string => {
     if (typeof path !== 'string' || !posix.isAbsolute(path) || /[\n\r\0]/.test(path)) {
       throw new Error(`sandboxRunnerScript: ${name} must be an absolute path on one line.`)
@@ -107,16 +134,22 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
   }
   if (network !== 'ask' && network !== 'allow') throw new Error('sandboxRunnerScript: network must be "ask" or "allow".')
   const empty = word('emptyFile', emptyFile)
-  const credentials = word('credentialsFile', credentialsFile)
-  const run = word('runDir', runDir)
   const bwrap = word('bwrapPath', bwrapPath)
-  // The folders Fieldbook mounts empty, and so the destinations of dsh's mounts that have to be made again after.
-  const hidden = network === 'ask' ? ['/tmp', '/run'] : ['/tmp', '/run/user']
+  const ownFolders = hiddenFolders.map((folder) => word('hiddenFolders', posix.normalize(folder)))
+  const readable = readableFolders.map((folder) => {
+    const quoted = word('readableFolders', posix.normalize(folder))
+    if (!hiddenFolders.some((hiddenFolder) => isInside(posix.normalize(folder), posix.normalize(hiddenFolder)))) {
+      throw new Error('sandboxRunnerScript: each of readableFolders must be in one of hiddenFolders.')
+    }
+    return quoted
+  })
+  // The system's folders the script mounts empty, and so the destinations of dsh's mounts to make again after.
+  const emptied = network === 'ask' ? ['/tmp', '/run'] : ['/tmp', '/run/user']
   const ours = [
     ...UNSET_VARIABLES.flatMap((name) => ['--unsetenv', name]),
     '--new-session',
     '--unshare-ipc',
-    ...hidden.flatMap((folder) => ['--tmpfs', folder]),
+    ...emptied.flatMap((folder) => ['--tmpfs', folder]),
     ...(network === 'ask' ? ['--unshare-net'] : []),
   ]
   return [
@@ -130,7 +163,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
           "# the user's and the system's services (the desktop's X11 server, reached by its abstract socket, stays in",
           '# reach: only taking the network hides that), no write to the project files that other programs run',
         ]),
-    "# code from, an empty file in place of dsh's credentials file and an empty folder in place of the run folder.",
+    "# code from, and Fieldbook's own folders empty but for its copies of Node and dsh.",
     "IFS=' '",
     "# Where dsh's arguments end; which of its mounts are into a folder made empty below, to be made again; and which",
     '# let commands write, to keep some files in them read-only. Each by the place of its option among the arguments.',
@@ -139,7 +172,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '  j=$((j + 1))',
     '  if [ $at -gt 0 ]; then',
     '    if [ $j = $((at + 2)) ]; then',
-    `      case $a in ${hidden.flatMap((folder) => [folder, `${folder}/*`]).join(' | ')}) again="$again $at" ;; esac`,
+    `      case $a in ${emptied.flatMap((folder) => [folder, `${folder}/*`]).join(' | ')}) again="$again $at" ;; esac`,
     '      if [ $writes = 1 ]; then writable="$writable $at"; fi',
     '      at=0',
     '    fi',
@@ -215,7 +248,12 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '    fi',
     '  done',
     'done',
-    `set -- "$@" --ro-bind ${empty} ${credentials} --tmpfs ${run} --`,
+    "# Fieldbook's own folders, each an empty folder (one that is not there has nothing to hide), and in them the",
+    '# copies of Node and dsh that dsh runs its workflow worker with, read-only.',
+    `for f in ${ownFolders.join(' ')}; do`,
+    '  if [ -d "$f" ]; then set -- "$@" --tmpfs "$f"; fi',
+    'done',
+    `set -- "$@"${readable.map((folder) => ` --ro-bind-try ${folder} ${folder}`).join('')} --`,
     '# The command must not have those descriptors: through them it could change the files as they are outside.',
     'if [ -n "$close" ]; then set -- "$@" /bin/sh -c "exec$close; exec \\"\\$@\\"" fieldbook-sandbox; fi',
     "# The command's arguments go to the end too, after the \"--\".",

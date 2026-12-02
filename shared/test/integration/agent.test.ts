@@ -1,12 +1,12 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, appendFileSync, chmodSync, constants, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { agentStatus, findOrStartAgent, stopAgent } from '../../src/agent/client.ts'
 import type { AgentConnection, AgentError } from '../../src/agent/client.ts'
 import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
-import { writeInstall } from '../../src/agent/install.ts'
+import { resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
 import { bootId, identityOf, isAlive, waitForExit } from '../../src/agent/processes.ts'
 import { cancelTurn, createSession, followSession, promptSession, sessionEvents, sessionState } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
@@ -14,7 +14,7 @@ import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
 import { loadConfig } from '../../src/config.ts'
 import { generatePatch } from '../../src/patch.ts'
-import { sandboxRunnerScript } from '../../src/sandbox-runner.ts'
+import { sandboxFolders, sandboxRunnerScript } from '../../src/sandbox-runner.ts'
 import { eventually, integrationSettings, makeHome, scripted, supervisorFor, testInstall } from './helpers.ts'
 import type { TestHome } from './helpers.ts'
 
@@ -471,7 +471,7 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     const config = await loadConfig(paths.configJson)
     if (config === undefined) throw new Error('no config.json')
     // As setup writes them.
-    const script = sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, credentialsFile: paths.credentialsFile, runDir: paths.runDir, emptyFile: paths.emptyFile, network: config.options.commandsNetwork })
+    const script = sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), emptyFile: paths.emptyFile, network: config.options.commandsNetwork })
     mkdirSync(dirname(paths.sandboxRunner), { recursive: true, mode: 0o700 })
     writeFileSync(paths.sandboxRunner, script, { mode: 0o700 })
     writeFileSync(paths.emptyFile, '', { mode: 0o600 })
@@ -480,11 +480,11 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     expect(readFileSync(paths.patchFile, 'utf8')).toContain(paths.sandboxRunner)
     const gw = await GatewayClient.signIn(connection.launchUrl)
     const { sessionId } = await createSession(gw, { cwd: target.project })
-    // dsh's own sandbox would show the credentials file, with the token in it; the script shows an empty file.
-    const look = scripted('bash', { description: 'Look', command: `printf 'size=%s sandboxed\\n' "$(wc -c < ${paths.credentialsFile})"` })
+    // dsh's own sandbox would show the credentials file, with the token in it; the script shows none of Fieldbook's.
+    const look = scripted('bash', { description: 'Look', command: `test -e '${paths.credentialsFile}' && echo credentials-shown || echo credentials-hidden` })
     await promptSession(gw, { sessionId, content: `Look. ${look}` })
     await eventually(async () => (await eventsOf(gw, sessionId)).some((event) => event.type === 'turn/end'), 60_000, 'the turn to end')
-    expect(JSON.stringify((await eventsOf(gw, sessionId)).filter((event) => event.type === 'tool/result'))).toContain('size=0 sandboxed')
+    expect(JSON.stringify((await eventsOf(gw, sessionId)).filter((event) => event.type === 'tool/result'))).toContain('credentials-hidden')
     gw.close()
     expect(await stopAgent(paths, { force: true })).toBe('stopped')
     for (const held of connections.splice(0)) await held.dispose()
@@ -501,5 +501,51 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
 
     chmodSync(paths.sandboxRunner, 0o700)
     expect((await connect(target)).status.state).toBe('ready')
+  })
+
+  it("runs the workflow worker and background jobs with Fieldbook's own Node and dsh, which commands see alone in its folders", async () => {
+    if (settings === undefined || 'why' in BWRAP) throw new Error('unreachable: the suite is skipped')
+    const target = await home()
+    const { paths } = target
+    // Node and dsh where setup puts them, in the data folder: linked, not copied, from the ones the tests use.
+    const { version } = await resolveDshLauncher(settings.dshRoot)
+    const node = join(paths.nodeDir(process.versions.node), 'bin', 'node')
+    mkdirSync(dirname(node), { recursive: true })
+    linkSync(process.execPath, node)
+    mkdirSync(paths.dshFolder, { recursive: true })
+    const copied = spawnSync('cp', ['-al', settings.dshRoot, paths.dshDir(version)], { encoding: 'utf8' })
+    expect(copied.status, copied.stderr).toBe(0)
+    await writeInstall(paths.installJson, { ...(await testInstall(settings, BWRAP.bwrap)), node: { path: node, version: process.versions.node }, dsh: { root: paths.dshDir(version), version } })
+    const config = await loadConfig(paths.configJson)
+    if (config === undefined) throw new Error('no config.json')
+    mkdirSync(dirname(paths.sandboxRunner), { recursive: true, mode: 0o700 })
+    writeFileSync(paths.sandboxRunner, sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), emptyFile: paths.emptyFile, network: config.options.commandsNetwork }), { mode: 0o700 })
+    writeFileSync(paths.emptyFile, '', { mode: 0o600 })
+    mkdirSync(paths.cacheDir, { mode: 0o700 })
+    writeFileSync(join(paths.cacheDir, 'download'), 'a download\n')
+
+    const connection = await connect(target)
+    expect(readFileSync(`/proc/${connection.status.dshPid ?? 0}/cmdline`, 'utf8').split('\0')[0]).toBe(node)
+    const gw = await GatewayClient.signIn(connection.launchUrl)
+    const { sessionId } = await createSession(gw, { cwd: target.project, agentPreset: 'fieldbook-sw' })
+    // dsh runs a workflow's script in a worker of its own, in the sandbox, with its Node and a file of its install.
+    const workflow = scripted('workflow', { script: 'return 6 * 7', meta: { name: 'Answer', description: 'Work out the answer.' } })
+    // A background job outlives its turn: it must see Fieldbook's folders as the turn's commands do.
+    const folders = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir, paths.nodeFolder]
+    const job = scripted('bash', {
+      description: 'Look later',
+      command: `sleep 1; for d in ${folders.map((folder) => `'${folder}'`).join(' ')}; do echo "[$d]"; ls -A "$d"; done > seen.txt 2>&1`,
+      run_in_background: true,
+    })
+    await promptSession(gw, { sessionId, content: `Work it out. ${workflow} ${job}` })
+    await eventually(async () => (await eventsOf(gw, sessionId)).some((event) => event.type === 'turn/end'), 120_000, 'the turn to end')
+    const results = JSON.stringify((await eventsOf(gw, sessionId)).filter((event) => event.type === 'tool/result'))
+    expect(results).toContain('workflow \\"Answer\\" completed (0 agents).\\nReturn value:\\n42')
+    const seen = join(target.project, 'seen.txt')
+    await eventually(() => existsSync(seen) && readFileSync(seen, 'utf8').includes(`[${paths.nodeFolder}]`), 60_000, 'the background job to write what it saw')
+    expect(readFileSync(seen, 'utf8')).toBe(
+      `[${paths.dataDir}]\ndsh\nnode\n[${paths.configDir}]\n[${paths.stateDir}]\n[${paths.cacheDir}]\n[${paths.nodeFolder}]\n${process.versions.node}\n`,
+    )
+    gw.close()
   })
 })

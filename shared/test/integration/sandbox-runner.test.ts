@@ -10,7 +10,9 @@ import { tmpdir, userInfo } from 'node:os'
 import { delimiter, join, relative } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { sandboxRunnerScript } from '../../src/sandbox-runner.ts'
+import { fieldbookPaths } from '../../src/paths.ts'
+import type { FieldbookPaths } from '../../src/paths.ts'
+import { sandboxFolders, sandboxRunnerScript } from '../../src/sandbox-runner.ts'
 
 /**
  * bwrap's own arguments as dsh 0.2.2-rc.5 builds them (dsh-sandbox-local, bwrapProfileArgs): with a project folder
@@ -94,25 +96,36 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
   let root = ''
   let server: Server | undefined
   let port = 0
-  // Fieldbook's home as setup lays it out, and a project folder beside it.
-  const home = (): string => join(root, 'fieldbook')
-  const credentialsFile = (): string => join(home(), 'dsh-home', '.credentials.yaml')
-  const runDir = (): string => join(home(), 'run')
-  const emptyFile = (): string => join(home(), 'empty')
+  // Fieldbook's home as setup lays it out (in one folder, as with FIELDBOOK_HOME), and a project folder beside it.
+  let paths: FieldbookPaths
   const project = (): string => join(root, 'my project')
+  // What each of Fieldbook's folders holds here: a file with a secret in each, and Node's and dsh's copies.
+  const TOKEN = 'lls_TESTTEST_0123456789'
+  const NODE_FILE = (): string => join(paths.nodeDir('24.0.0'), 'bin', 'node')
+  const DSH_FILE = (): string => join(paths.dshDir('0.2.2-rc.5'), 'package.json')
 
   beforeAll(async () => {
     root = mkdtempSync(join(tmpdir(), 'fieldbook-sandbox-'))
-    mkdirSync(join(home(), 'dsh-home'), { recursive: true, mode: 0o700 })
-    writeFileSync(credentialsFile(), 'version: 1\nrefs:\n  OUTCROP_API_KEY: lls_TESTTEST_0123456789\n', { mode: 0o600 })
-    mkdirSync(runDir(), { mode: 0o700 })
-    writeFileSync(join(runDir(), 'agent.json'), '{"url":"http://127.0.0.1:1/?token=TESTTEST"}\n', { mode: 0o600 })
-    writeFileSync(emptyFile(), '', { mode: 0o644 })
+    paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fieldbook') })
+    const files: [string, string][] = [
+      [paths.credentialsFile, `version: 1\nrefs:\n  OUTCROP_API_KEY: ${TOKEN}\n`],
+      [paths.agentJson, '{"url":"http://127.0.0.1:1/?token=TESTTEST"}\n'],
+      [paths.configJson, '{"server":{"url":"http://YOUR-SERVER.local"}}\n'],
+      [paths.agentLog, 'a log\n'],
+      [join(paths.cacheDir, 'download'), 'a download\n'],
+      [NODE_FILE(), 'Node as nodejs.org publishes it\n'],
+      [DSH_FILE(), '{"name":"dsh"}\n'],
+      [paths.emptyFile, ''],
+    ]
+    for (const [file, text] of files) {
+      mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 })
+      writeFileSync(file, text, { mode: 0o600 })
+    }
     mkdirSync(project())
-    mkdirSync(join(home(), 'bin'), { recursive: true })
+    mkdirSync(join(paths.sandboxRunner, '..'), { recursive: true, mode: 0o700 })
     for (const network of ['ask', 'allow'] as const) {
-      const script = join(home(), 'bin', `fieldbook-sandbox-${network}`)
-      writeFileSync(script, sandboxRunnerScript({ bwrapPath: String(BWRAP), credentialsFile: credentialsFile(), runDir: runDir(), emptyFile: emptyFile(), network }))
+      const script = `${paths.sandboxRunner}-${network}`
+      writeFileSync(script, sandboxRunnerScript({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), emptyFile: paths.emptyFile, network }))
       chmodSync(script, 0o755)
     }
     // A port on this computer's loopback to try to reach from inside: nothing outside this test is contacted.
@@ -129,7 +142,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
 
   /** A command in dsh's sandbox through the script, as dsh would run it. */
   function sandboxed(network: 'ask' | 'allow', dsh: readonly string[], command: readonly string[], env?: NodeJS.ProcessEnv, extra?: number): Promise<Run> {
-    return run(join(home(), 'bin', `fieldbook-sandbox-${network}`), [...dsh, '--', ...command], env, extra)
+    return run(`${paths.sandboxRunner}-${network}`, [...dsh, '--', ...command], env, extra)
   }
 
   /** The same command in dsh's own sandbox, without the script: what the script is there to change. */
@@ -144,18 +157,67 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     "const s = require('net').connect(Number(process.argv[1]), '127.0.0.1'); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => { console.log(e.code); process.exitCode = 3 })",
   ]
 
-  it.each(['ask', 'allow'] as const)('%s: the credentials file reads as empty, where dsh\'s own sandbox shows the token', async (network) => {
-    const read = ['sh', '-c', 'wc -c < "$1"; cat "$1"', 'sh', credentialsFile()]
-    const unhidden = await plain(dshArguments(project()), read)
-    expect(unhidden.status).toBe(0)
-    expect(unhidden.stdout).toContain('lls_TESTTEST_0123456789')
-    expect(await sandboxed(network, dshArguments(project()), read)).toEqual({ status: 0, stdout: '0\n', stderr: '' })
+  /** Print each file that a command can read, with what it holds. */
+  const READ_ALL = ['sh', '-c', 'for f do if [ -e "$f" ]; then echo "$f: $(cat "$f")"; fi; done', 'sh']
+  const secrets = (): string[] => [paths.credentialsFile, paths.agentJson, paths.configJson, paths.agentLog, join(paths.cacheDir, 'download')]
+
+  it.each(['ask', 'allow'] as const)("%s: none of Fieldbook's files is there, where dsh's own sandbox shows them all, the token too", async (network) => {
+    const unhidden = await plain(dshArguments(project()), [...READ_ALL, ...secrets()])
+    expect(unhidden.stdout).toContain(TOKEN)
+    for (const file of secrets()) expect(unhidden.stdout).toContain(`${file}: `)
+    expect(await sandboxed(network, dshArguments(project()), [...READ_ALL, ...secrets()])).toEqual({ status: 0, stdout: '', stderr: '' })
   })
 
-  it.each(['ask', 'allow'] as const)('%s: the run folder is empty, where dsh\'s own sandbox shows the sign-in file', async (network) => {
-    const list = ['sh', '-c', 'ls -A "$1"', 'sh', runDir()]
-    expect(await plain(dshArguments(project()), list)).toEqual({ status: 0, stdout: 'agent.json\n', stderr: '' })
-    expect(await sandboxed(network, dshArguments(project()), list)).toEqual({ status: 0, stdout: '', stderr: '' })
+  it.each(['ask', 'allow'] as const)("%s: Fieldbook's folders are empty but for its copies of Node and dsh, which commands can read and not change", async (network) => {
+    const { dataDir, configDir, stateDir, cacheDir } = paths
+    const look = [
+      'sh',
+      '-c',
+      'for d in "$1" "$2" "$3" "$4" "$1/node" "$1/dsh"; do echo "[$d]"; ls -A "$d"; done; cat "$5" "$6"; echo changed >> "$5"',
+      'sh',
+      dataDir,
+      configDir,
+      stateDir,
+      cacheDir,
+      NODE_FILE(),
+      DSH_FILE(),
+    ]
+    const result = await sandboxed(network, dshArguments(project()), look)
+    expect(result.stdout).toBe(
+      `[${dataDir}]\ndsh\nnode\n[${configDir}]\n[${stateDir}]\n[${cacheDir}]\n[${dataDir}/node]\n24.0.0\n[${dataDir}/dsh]\n0.2.2-rc.5\nNode as nodejs.org publishes it\n{"name":"dsh"}\n`,
+    )
+    expect(result.stderr).toContain('Read-only file system')
+    expect(readFileSync(NODE_FILE(), 'utf8')).toBe('Node as nodejs.org publishes it\n')
+  })
+
+  it("ask: a credentials file the host puts in place while a command runs does not show, as it did with the file alone mounted empty", async () => {
+    // The host replaces the file by renaming a new one over it, as Fieldbook and dsh write it. A file mounted alone
+    // comes loose, and the command sees the new one; under an empty folder there is nothing to come loose.
+    const ready = join(project(), 'ready')
+    const go = join(project(), 'go')
+    const replace = (): void => {
+      writeFileSync(`${paths.credentialsFile}.new`, `version: 1\nrefs:\n  OUTCROP_API_KEY: ${TOKEN}\n`, { mode: 0o600 })
+      renameSync(`${paths.credentialsFile}.new`, paths.credentialsFile)
+      writeFileSync(go, '')
+    }
+    const wait = ['sh', '-c', 'cd "$1" && touch ready; i=0; while [ ! -e go ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done; cat "$2"', 'sh', project(), paths.credentialsFile]
+    for (const [how, start] of [
+      ['the script', () => sandboxed('ask', dshArguments(project()), wait)],
+      ['the file alone', () => run(String(BWRAP), [...dshArguments(project()), '--ro-bind', paths.emptyFile, paths.credentialsFile, '--', ...wait])],
+    ] as const) {
+      const running = start()
+      await appears(ready)
+      replace()
+      const result = await running
+      rmSync(ready)
+      rmSync(go)
+      if (how === 'the script') {
+        expect(result.stdout, how).toBe('')
+        expect(result.stderr, how).toContain('No such file or directory')
+      } else {
+        expect(result.stdout, how).toContain(TOKEN)
+      }
+    }
   })
 
   it.each(['ask', 'allow'] as const)('%s: a write in the project folder works, and one outside it does not', async (network) => {
@@ -377,18 +439,18 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     mkdirSync(project)
     const up = relative(project, '/')
     symlinkSync(join(up, 'run'), join(project, '.devcontainer'))
-    symlinkSync(relative(project, home()), join(project, '.vscode'))
+    symlinkSync(relative(project, paths.dataDir), join(project, '.vscode'))
     symlinkSync(join(up, 'tmp'), join(project, '.husky'))
     const userRun = `/run/user/${userInfo().uid}`
     const look = [
       'sh',
       '-c',
-      'cd "$1" && test -L .devcontainer && test -L .vscode && wc -c < .vscode/dsh-home/.credentials.yaml && ls -A .vscode/run && ls -A "$2" 2>/dev/null; ls -A .husky',
+      'cd "$1" && test -L .devcontainer && test -L .vscode && ! test -e .vscode/dsh-home && ls -A .vscode && ls -A "$2" 2>/dev/null; ls -A .husky',
       'sh',
       project,
       userRun,
     ]
-    expect(await sandboxed(network, dshArguments(project), look)).toEqual({ status: 0, stdout: '0\n', stderr: '' })
+    expect(await sandboxed(network, dshArguments(project), look)).toEqual({ status: 0, stdout: 'dsh\nnode\n', stderr: '' })
     for (const link of ['.devcontainer', '.vscode', '.husky']) expect(lstatSync(join(project, link)).isSymbolicLink(), link).toBe(true)
   })
 
@@ -421,11 +483,11 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect(await sandboxed('allow', dshArguments(project()), [...CONNECT, String(port)])).toEqual({ status: 0, stdout: 'connected\n', stderr: '' })
   })
 
-  it('hides both even when the project folder holds them, because its own mounts come after dsh\'s', async () => {
+  it("hides Fieldbook's folders even when the project folder holds them, because its own mounts come after dsh's", async () => {
     // A session on a folder that contains Fieldbook's home. Commands could then change Fieldbook's own files, the
     // script included, so checkSessionFolder refuses such a folder; this is only the script's part.
-    const result = await sandboxed('ask', dshArguments(root), ['sh', '-c', 'wc -c < "$1"; ls -A "$2"; echo ok > "$3/written"', 'sh', credentialsFile(), runDir(), root])
-    expect(result).toEqual({ status: 0, stdout: '0\n', stderr: '' })
+    const result = await sandboxed('ask', dshArguments(root), ['sh', '-c', '"$@" && echo ok > "$0/written"', root, ...READ_ALL, ...secrets()])
+    expect(result).toEqual({ status: 0, stdout: '', stderr: '' })
     expect(readFileSync(join(root, 'written'), 'utf8')).toBe('ok\n')
   })
 })
