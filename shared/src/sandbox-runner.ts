@@ -16,7 +16,11 @@ import { posix } from 'node:path'
 import type { CommandsNetwork } from './config.ts'
 import { shellQuote } from './shell.ts'
 
-/** What the script needs to know. Every path is absolute and is written into the script as it is. */
+/**
+ * What the script needs to know. Every path is absolute and is written into the script as it is. The three files
+ * and folders must exist whenever dsh runs a command: bwrap cannot mount over a path that is not there (it would
+ * have to create it in a read-only tree), so it refuses every command until they do.
+ */
 export interface SandboxRunnerOptions {
   /** The bwrap program. */
   readonly bwrapPath: string
