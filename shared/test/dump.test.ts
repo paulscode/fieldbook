@@ -167,6 +167,8 @@ describe('parseDump', () => {
     ['a tag it does not know', '- id: a\n  name: b\n  disabled: !!python/object true\n', /not valid YAML \(TAG_RESOLVE_FAILED at line 3/],
     ['an expression that is not text', '- id: a\n  name: b\n  disabled: !!js [true]\n', /not valid YAML/],
     ['two documents', '- id: a\n  name: b\n---\n- id: c\n  name: d\n', /not valid YAML \(MULTIPLE_DOCS/],
+    ['an alias, which dsh never writes', '- &row\n  id: a\n  name: b\n- *row\n', /repeats a value by a YAML alias/],
+    ['a value that refers to itself', '- &row\n  id: a\n  name: b\n  config: *row\n', /repeats a value by a YAML alias/],
   ])('refuses %s', (_name, text, message) => {
     expect(() => parseDump(text)).toThrow(DumpError)
     expect(() => parseDump(text)).toThrow(message)

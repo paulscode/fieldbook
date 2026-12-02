@@ -4,7 +4,7 @@
 // The dump is a YAML list of rows. Between runs of rows dsh prints a comment, `# == <where these rows come from>`.
 // A value may carry dsh's tag `!!js`: an expression dsh would evaluate at start. Here such a value becomes a
 // JsExpression and is never evaluated.
-import { isNode, isSeq, parseDocument } from 'yaml'
+import { isNode, isSeq, parseDocument, visit } from 'yaml'
 import type { ScalarTag, YAMLError } from 'yaml'
 import { isMapping, JsExpression } from './values.ts'
 import type { DumpValue } from './values.ts'
@@ -54,10 +54,20 @@ export function parseDump(text: string): DumpRow[] {
   if (problems.length > 0) throw new DumpError(`dsh's configuration dump is not valid YAML (${problems.slice(0, 3).map(whereAndWhat).join('; ')}).`)
   const list = document.contents
   if (!isSeq(list)) throw new DumpError("dsh's configuration dump is not a list of rows.")
+  // dsh writes its dump without aliases (`*name`). One would make the same value appear in two rows, and one that
+  // refers to itself would make a value with no end.
+  let alias = false
+  visit(document, {
+    Alias() {
+      alias = true
+      return visit.BREAK
+    },
+  })
+  if (alias) throw new DumpError("dsh's configuration dump repeats a value by a YAML alias (*name), which dsh never writes.")
 
   let values: unknown
   try {
-    values = document.toJS()
+    values = document.toJS({ maxAliasCount: 0 })
   } catch {
     throw new DumpError("dsh's configuration dump could not be read.")
   }

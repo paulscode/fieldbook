@@ -179,6 +179,7 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
       ['dsh-warning'],
     ],
     ['a dump that is not YAML', { dump: '- id: a\n  name: "b\n' }, ['dump-unreadable']],
+    ['a dump with a value that refers to itself', { dump: `${GOOD}- &row\n  id: fetch-anything\n  name: '@example/fetch-anything'\n  config: *row\n` }, ['dump-unreadable']],
   ]
 
   it.each(failures)('%s', (_name, changes, expected) => {
