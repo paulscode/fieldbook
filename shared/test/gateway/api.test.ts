@@ -8,6 +8,7 @@ import {
   followSession,
   forkSession,
   listAgentPresets,
+  listJobs,
   listSessions,
   modelCatalog,
   promptSession,
@@ -267,6 +268,47 @@ describe('answers that are not what this dsh returns', () => {
     ['settings/describe', () => describeSettings(new Recorder(() => ({ namespaces: [{ ns: 'x' }] })))],
   ])('%s fails as client/unexpected-answer', async (_method, call) => {
     await expect(call()).rejects.toMatchObject({ code: 'client/unexpected-answer' })
+  })
+})
+
+describe('listJobs', () => {
+  function streams(script: (handlers: StreamHandlers) => void): GatewayStreams & { opened: unknown[]; closed: number } {
+    const fake = {
+      opened: [] as unknown[],
+      closed: 0,
+      openStream: async (endpoint: string, args: Readonly<Record<string, unknown>>, handlers: StreamHandlers) => {
+        fake.opened.push([endpoint, args])
+        setTimeout(() => script(handlers), 1)
+        return { endpoint, close: () => (fake.closed += 1), done: new Promise(() => undefined) } as unknown as GatewayStream
+      },
+    }
+    return fake
+  }
+
+  it("reads the first frame of job/list for a session, and closes the stream", async () => {
+    const gw = streams((handlers) =>
+      handlers.onItem({
+        type: 'rows',
+        jobs: [
+          { id: 'bash-1', kind: 'bash', label: 'sleep 8', owner: 'session-1', status: 'running', startedAt: 1, output: { total: 0, earliest: 0 } },
+          { id: 'bash-2', kind: 'bash', label: 'make', status: 'completed', startedAt: 1, output: { total: 0, earliest: 0 } },
+          { label: 'no id' },
+        ],
+      }),
+    )
+    await expect(listJobs(gw, 'session-1')).resolves.toEqual([
+      { id: 'bash-1', kind: 'bash', label: 'sleep 8', owner: 'session-1', status: 'running' },
+      { id: 'bash-2', kind: 'bash', label: 'make', owner: undefined, status: 'completed' },
+    ])
+    expect(gw.opened).toEqual([['job/list', { request: { sessionId: 'session-1' } }]])
+    expect(gw.closed).toBe(1)
+  })
+
+  it('fails on an error, an early end, a frame it cannot read, or no frame in time', async () => {
+    await expect(listJobs(streams((handlers) => handlers.onError?.(new GatewayError('job/not-found', 'x'))), 's')).rejects.toMatchObject({ code: 'job/not-found' })
+    await expect(listJobs(streams((handlers) => handlers.onEnd?.()), 's')).rejects.toMatchObject({ code: 'client/unexpected-answer' })
+    await expect(listJobs(streams((handlers) => handlers.onItem({ type: 'other' })), 's')).rejects.toMatchObject({ code: 'client/unexpected-answer' })
+    await expect(listJobs(streams(() => undefined), 's', { timeoutMs: 20 })).rejects.toMatchObject({ code: 'client/timeout' })
   })
 })
 

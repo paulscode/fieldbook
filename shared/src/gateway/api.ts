@@ -412,6 +412,67 @@ export async function archiveSession(
   return { archivedSessionIds: ids.filter((id): id is string => typeof id === 'string') }
 }
 
+/** A background job: a command that went on running after its turn (`run_in_background`, or past 60 s). */
+export interface BackgroundJob {
+  readonly id: string
+  /** For example `bash`. */
+  readonly kind: string
+  readonly label: string
+  /** The session that started it; `undefined` for a job no session owns. */
+  readonly owner: string | undefined
+  /** `running`, `stopping`, `completed`, `killed`, `failed`, or newer. */
+  readonly status: string
+}
+
+/**
+ * The background jobs a session can see: its own and every job no session owns. dsh offers them only as a stream
+ * (`job/list`), whose first item is the whole set; this reads that item and closes the stream.
+ */
+export async function listJobs(gw: GatewayStreams, sessionId: string, options: CallOptions = {}): Promise<BackgroundJob[]> {
+  const timeoutMs = options.timeoutMs ?? 15_000
+  let settle: (outcome: BackgroundJob[] | GatewayError) => void = () => undefined
+  const first = new Promise<BackgroundJob[] | GatewayError>((resolve) => {
+    settle = resolve
+  })
+  const stream = await gw.openStream(
+    'job/list',
+    { request: { sessionId } },
+    {
+      onItem: (value) => {
+        const jobs = isRecord(value) && value['type'] === 'rows' ? value['jobs'] : undefined
+        settle(Array.isArray(jobs) ? jobs.flatMap(parseJob) : unexpected('job/list'))
+      },
+      onEnd: () => settle(unexpected('job/list')),
+      onError: (error) => settle(error),
+    },
+    options,
+  )
+  let timer: NodeJS.Timeout | undefined
+  const outcome = await Promise.race([
+    first,
+    new Promise<GatewayError>((resolve) => {
+      timer = setTimeout(() => resolve(new GatewayError('client/timeout', `job/list: no answer within ${Math.round(timeoutMs / 1000)} s.`)), timeoutMs)
+    }),
+  ])
+  clearTimeout(timer)
+  stream.close()
+  if (outcome instanceof GatewayError) throw outcome
+  return outcome
+}
+
+function parseJob(value: unknown): BackgroundJob[] {
+  if (!isRecord(value) || typeof value['id'] !== 'string' || typeof value['status'] !== 'string') return []
+  return [
+    {
+      id: value['id'],
+      kind: optionalText(value['kind']) ?? '',
+      label: optionalText(value['label']) ?? '',
+      owner: optionalText(value['owner']),
+      status: value['status'],
+    },
+  ]
+}
+
 // --- What dsh offers ---
 
 /** One agent preset dsh can start a session with. */

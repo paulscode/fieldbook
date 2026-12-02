@@ -109,6 +109,7 @@ export {
   followSession,
   forkSession,
   listAgentPresets,
+  listJobs,
   listSessions,
   modelCatalog,
   promptSession,
@@ -123,6 +124,7 @@ export {
 } from './gateway/api.ts'
 export type {
   AgentPreset,
+  BackgroundJob,
   CommandOutcome,
   CreateSessionRequest,
   EventsPage,
@@ -150,3 +152,17 @@ export { getStatus, parseStatus } from './outcrop/status.ts'
 export type { OutcropPreset, OutcropRequest, OutcropStatus, StatusOptions } from './outcrop/status.ts'
 export { capacityFromStatus, subagentLimit, UNREPORTED_CAPACITY } from './outcrop/limit.ts'
 export type { ServerCapacity, SubagentLimitDecision, SubagentLimitInput, SubagentSetting } from './outcrop/limit.ts'
+export { agentFiles, readAgentRecord } from './agent/files.ts'
+export type { AgentFailure, AgentFiles, AgentRecord, AgentState, Finding, ProcessIdentity } from './agent/files.ts'
+export { InstallError, readInstall, resolveDshLauncher, writeInstall } from './agent/install.ts'
+export type { DshLauncher, InstallRecord } from './agent/install.ts'
+export { agentConfigHash, dshEnvironment, STARTED_BY_VARIABLE } from './agent/launch.ts'
+export type { AgentConfigFacts } from './agent/launch.ts'
+export { verifyRunningDsh } from './agent/dsh.ts'
+export type { CheckResult, VerifyDump, VerifyRunning } from './agent/dsh.ts'
+export { DEFAULT_RESTART_POLICY } from './agent/restart.ts'
+export type { RestartPolicy } from './agent/restart.ts'
+export { serveAgent } from './agent/supervisor.ts'
+export type { AgentStatus, ServeAgentOptions, ServeOutcome } from './agent/supervisor.ts'
+export { AgentError, agentStatus, findOrStartAgent, stopAgent } from './agent/client.ts'
+export type { AgentConnection, AgentErrorCode, FindOrStartOptions, SupervisorCommand } from './agent/client.ts'

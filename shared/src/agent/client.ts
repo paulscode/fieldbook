@@ -1,0 +1,226 @@
+// The client side of the shared agent: find it, or start its supervisor and wait until dsh is ready; sign in through
+// the control socket; hold a lease while in use; ask for its status; stop it.
+import { spawn } from 'node:child_process'
+import { mkdir, open } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import type { FieldbookPaths } from '../paths.ts'
+import { AgentUnreachableError, askControl } from './control.ts'
+import { agentFiles, isPid } from './files.ts'
+import type { AgentFailure, AgentFiles, AgentState, Finding } from './files.ts'
+import { STARTED_BY_VARIABLE } from './launch.ts'
+import { takeLease, takeTimedLease } from './leases.ts'
+import { waitForExit } from './processes.ts'
+import type { AgentStatus } from './supervisor.ts'
+
+export type AgentErrorCode =
+  /** The agent is not running because a check failed or Fieldbook is not set up; `findings` says what. */
+  | 'failed'
+  /** The supervisor stopped while starting; its log says why. */
+  | 'start-failed'
+  | 'timeout'
+  /** A stop without force found sessions still running. */
+  | 'busy'
+  | 'aborted'
+  /** The supervisor refused a request for another reason. */
+  | 'refused'
+
+export class AgentError extends Error {
+  override name = 'AgentError'
+  readonly code: AgentErrorCode
+  readonly findings: readonly Finding[]
+
+  constructor(code: AgentErrorCode, message: string, findings: readonly Finding[] = []) {
+    super(message)
+    this.code = code
+    this.findings = findings
+  }
+}
+
+/** How to start a supervisor: a program that runs serveAgent for this Fieldbook home (`fieldbook agent serve`). */
+export interface SupervisorCommand {
+  readonly command: string
+  readonly args: readonly string[]
+  /**
+   * The supervisor's environment. dsh's is made from it, so every command the agent runs gets it, whichever client
+   * asks for the command. This process's when left out.
+   */
+  readonly env?: NodeJS.ProcessEnv
+}
+
+export interface FindOrStartOptions {
+  readonly supervisor: SupervisorCommand
+  /** What kind of client asks: `cli`, `vscode`, `web`. Recorded as who started the agent, if this starts it. */
+  readonly client: string
+  /**
+   * The lease to hold: `process` (the default) while this process lives; `{expiresInMs}` until then (for a client
+   * that does not stay running), or until the agent is stopped; `none` for no lease.
+   */
+  readonly lease?: 'process' | 'none' | { readonly expiresInMs: number }
+  /** How long to wait for the agent to be ready. Two minutes when left out. */
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}
+
+/** A running agent, as a client needs it. */
+export interface AgentConnection {
+  /** dsh's sign-in URL. A secret: never show it, log it, write it to a file or pass it on. */
+  readonly launchUrl: string
+  readonly status: AgentStatus
+  /** Give up a process lease. The agent keeps running; it stops by itself once nothing uses it. */
+  dispose(): Promise<void>
+}
+
+/**
+ * Find the running agent, or start it: ask the control socket; if nothing answers, start the supervisor detached
+ * and wait until dsh is ready or the agent has failed. A supervisor that has failed is replaced by a new attempt,
+ * since what failed may have been fixed since. Then take the lease and ask for the sign-in URL.
+ * @throws AgentError `failed` (with findings), `start-failed`, `timeout` or `aborted`.
+ */
+export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrStartOptions): Promise<AgentConnection> {
+  const files = agentFiles(paths)
+  const timeoutMs = options.timeoutMs ?? 120_000
+  const deadline = Date.now() + timeoutMs
+  let status = await askStatus(files)
+  if (status !== undefined && (status.state === 'failed' || status.state === 'stopping')) {
+    if (status.state === 'failed') await askControl(files.socket, { type: 'stop', force: true }).catch(() => undefined)
+    await waitForExit(status.supervisorPid, 30_000)
+    status = undefined
+  }
+  const started = status === undefined ? await startSupervisor(files, options) : undefined
+  let goneSince: number | undefined
+  for (;;) {
+    if (options.signal?.aborted === true) throw new AgentError('aborted', 'Stopped waiting for the agent.')
+    status = await askStatus(files)
+    if (status?.state === 'ready') {
+      const connection = await signIn(files, status, options)
+      if (connection !== undefined) return connection
+    }
+    if (status?.state === 'failed') throw new AgentError('failed', status.lastError?.message ?? 'The agent could not start.', status.lastError?.findings ?? [])
+    // The supervisor started here stopped, and nothing answers: it did not get as far as the socket.
+    if (status === undefined && started?.exited === true) {
+      goneSince ??= Date.now()
+      if (Date.now() - goneSince > 3000) throw new AgentError('start-failed', `The agent stopped while it was starting. Its log is ${files.log}.`)
+    }
+    if (Date.now() > deadline) throw new AgentError('timeout', `The agent was not ready within ${Math.round(timeoutMs / 1000)} s. Its log is ${files.log}.`)
+    await sleep(200)
+  }
+}
+
+/** Take the lease, then ask for the sign-in URL; `undefined` when dsh stopped being ready in between. */
+async function signIn(files: AgentFiles, status: AgentStatus, options: FindOrStartOptions): Promise<AgentConnection | undefined> {
+  const lease = options.lease ?? 'process'
+  // A process lease is taken first, so that the agent cannot find itself unused between the answer and the lease.
+  const release = lease === 'process' ? await takeLease(files.clientsDir, options.client) : async (): Promise<void> => undefined
+  const answer = await askControl(files.socket, { type: 'signin' }).catch(() => undefined)
+  const launchUrl = answer?.['ok'] === true ? answer['launchUrl'] : undefined
+  if (typeof launchUrl !== 'string') {
+    await release()
+    return undefined
+  }
+  if (typeof lease === 'object') await takeTimedLease(files.clientsDir, options.client, lease.expiresInMs)
+  return { launchUrl, status, dispose: release }
+}
+
+/** Start the supervisor in a session of its own, its output going to the agent's log. */
+async function startSupervisor(files: AgentFiles, options: FindOrStartOptions): Promise<{ exited: boolean }> {
+  await mkdir(files.runDir, { recursive: true, mode: 0o700 })
+  await mkdir(dirname(files.log), { recursive: true, mode: 0o700 })
+  const log = await open(files.log, 'a', 0o600)
+  const state = { exited: false }
+  try {
+    const child = spawn(options.supervisor.command, [...options.supervisor.args], {
+      cwd: files.runDir,
+      detached: true,
+      stdio: ['ignore', log.fd, log.fd],
+      env: { ...(options.supervisor.env ?? process.env), [STARTED_BY_VARIABLE]: options.client },
+    })
+    child.once('exit', () => {
+      state.exited = true
+    })
+    child.once('error', () => {
+      state.exited = true
+    })
+    child.unref()
+  } finally {
+    await log.close()
+  }
+  return state
+}
+
+/**
+ * Stop the agent. Without force, sessions that are running are waited for, up to `timeoutMs`; if any is still
+ * running then, the agent keeps running and this fails with `busy`.
+ * @returns `not-running` when there was no agent to stop.
+ */
+export async function stopAgent(
+  paths: FieldbookPaths,
+  { force = false, timeoutMs = 60_000 }: { force?: boolean; timeoutMs?: number } = {},
+): Promise<'stopped' | 'not-running'> {
+  const files = agentFiles(paths)
+  const status = await askStatus(files)
+  if (status === undefined) return 'not-running'
+  let answer
+  try {
+    answer = await askControl(files.socket, { type: 'stop', force, timeoutMs }, { timeoutMs: timeoutMs + 15_000 })
+  } catch (error) {
+    if (error instanceof AgentUnreachableError && (await waitForExit(status.supervisorPid, 1000))) return 'stopped'
+    throw error
+  }
+  if (answer['ok'] !== true) {
+    const refusal = answer['error'] as { code?: unknown; message?: unknown } | undefined
+    const code = refusal?.code === 'busy' ? 'busy' : 'refused'
+    throw new AgentError(code, typeof refusal?.message === 'string' ? refusal.message : 'The agent refused to stop.')
+  }
+  if (!(await waitForExit(status.supervisorPid, 60_000))) throw new AgentError('timeout', 'The agent said it would stop, and has not.')
+  return 'stopped'
+}
+
+/** The agent's status, or `undefined` when no supervisor answers. */
+export async function agentStatus(paths: FieldbookPaths, { timeoutMs = 10_000 }: { timeoutMs?: number } = {}): Promise<AgentStatus | undefined> {
+  return askStatus(agentFiles(paths), timeoutMs)
+}
+
+async function askStatus(files: AgentFiles, timeoutMs = 10_000): Promise<AgentStatus | undefined> {
+  let answer
+  try {
+    answer = await askControl(files.socket, { type: 'status' }, { timeoutMs })
+  } catch (error) {
+    if (error instanceof AgentUnreachableError) return undefined
+    throw error
+  }
+  return answer['ok'] === true ? parseAgentStatus(answer) : undefined
+}
+
+const STATES: readonly AgentState[] = ['starting', 'ready', 'restarting', 'failed', 'stopping']
+
+/** Read a status answer; `undefined` when it is not one. */
+export function parseAgentStatus(value: Readonly<Record<string, unknown>>): AgentStatus | undefined {
+  const state = value['state']
+  const supervisorPid = value['supervisorPid']
+  const startedAt = value['startedAt']
+  if (!STATES.includes(state as AgentState) || !isPid(supervisorPid) || typeof startedAt !== 'string') return undefined
+  const versions = (typeof value['versions'] === 'object' && value['versions'] !== null ? value['versions'] : {}) as Record<string, unknown>
+  const text = (field: unknown): string | null => (typeof field === 'string' ? field : null)
+  const count = (field: unknown): number | null => (typeof field === 'number' && Number.isSafeInteger(field) && field >= 0 ? field : null)
+  const lastError = value['lastError'] as AgentFailure | null | undefined
+  return {
+    state: state as AgentState,
+    supervisorPid,
+    dshPid: isPid(value['dshPid']) ? value['dshPid'] : null,
+    startedBy: text(value['startedBy']),
+    versions: { fieldbook: text(versions['fieldbook']), dsh: text(versions['dsh']), node: text(versions['node']) },
+    configHash: text(value['configHash']),
+    startedAt,
+    readyAt: text(value['readyAt']),
+    sessionsRunning: count(value['sessionsRunning']),
+    jobsRunning: count(value['jobsRunning']),
+    leases: count(value['leases']) ?? 0,
+    lastError:
+      typeof lastError === 'object' && lastError !== null && typeof lastError.message === 'string'
+        ? { message: lastError.message, findings: Array.isArray(lastError.findings) ? lastError.findings : [], at: typeof lastError.at === 'string' ? lastError.at : '' }
+        : null,
+    restarts: count(value['restarts']) ?? 0,
+    idleSince: text(value['idleSince']),
+  }
+}

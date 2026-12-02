@@ -1,5 +1,7 @@
-// Where Fieldbook keeps its files. Every path is a pure function of an environment object, so nothing here reads
-// the real environment or touches the disk.
+// Where Fieldbook keeps its files. Every path is a function of an environment object, so nothing here reads the
+// real environment. The one thing read from the disk is whether the runtime folder is the person's own (see
+// PathOptions); tests pass a stand-in for that.
+import { statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 
 /** The environment variables that decide where Fieldbook's files live. `process.env` fits. */
@@ -12,6 +14,16 @@ export interface PathEnvironment {
   readonly XDG_CONFIG_HOME?: string | undefined
   readonly XDG_STATE_HOME?: string | undefined
   readonly XDG_CACHE_HOME?: string | undefined
+  /** The person's runtime folder (`/run/user/<uid>`): on this computer's own disk, and emptied at every boot. */
+  readonly XDG_RUNTIME_DIR?: string | undefined
+}
+
+export interface PathOptions {
+  /**
+   * Whether a folder belongs to the person running this and only they can enter it (mode 0700), as the XDG rules
+   * require of the runtime folder. The runtime folder is used only then. The default looks at the folder on disk.
+   */
+  readonly isPrivateFolder?: (folder: string) => boolean
 }
 
 /** Every file and folder Fieldbook uses on this computer. */
@@ -34,12 +46,17 @@ export interface FieldbookPaths {
   readonly profilePackageJson: string
   /** `DSH_AGENTS_HOME`: empty unless the person chooses to use `~/.agents`. */
   readonly agentsHome: string
-  /** The folder dsh is started in. Never a project. */
+  /**
+   * The runtime folder: where the running agent keeps its files, and the folder dsh is started in (never a
+   * project). `$XDG_RUNTIME_DIR/fieldbook` when that folder is the person's own, so that it is on this computer's
+   * own disk and gone after a reboot; otherwise `run` in the Fieldbook home. Mode 0700.
+   */
   readonly runDir: string
-  /** Where the running agent is: process ID, sign-in URL, versions. Mode 0600. */
+  /** Where the running agent is: process IDs, versions, state. Never its sign-in URL. Mode 0600. */
   readonly agentJson: string
-  /** One lease file for each open window. */
+  /** One lease file for each client while it is open. */
   readonly clientsDir: string
+  /** dsh's output and the supervisor's notes, tokens redacted. In the state folder: it outlives a reboot. */
   readonly agentLog: string
   /** The script dsh runs every sandboxed command through. */
   readonly sandboxRunner: string
@@ -62,12 +79,13 @@ export interface FieldbookPaths {
  *
  * Without `FIELDBOOK_HOME` the folders follow the XDG base directory rules: `~/.local/share/fieldbook`,
  * `~/.config/fieldbook`, `~/.local/state/fieldbook` and `~/.cache/fieldbook`, each moved by its `XDG_*_HOME`
- * variable. With `FIELDBOOK_HOME` everything is under that folder (`data`, `config`, `state`, `cache`, `bin`), and
- * the person's home folder is not used at all.
+ * variable; the runtime folder is in `$XDG_RUNTIME_DIR` when that is the person's own. With `FIELDBOOK_HOME`
+ * everything is under that folder (`data`, `config`, `state`, `cache`, `bin`), and the person's home folder is not
+ * used at all.
  * @param env - the environment to read; pass `process.env`.
  * @throws when the home folder is needed and not known, or `FIELDBOOK_HOME` is not an absolute path.
  */
-export function fieldbookPaths(env: PathEnvironment): FieldbookPaths {
+export function fieldbookPaths(env: PathEnvironment, options: PathOptions = {}): FieldbookPaths {
   const root = nonEmpty(env.FIELDBOOK_HOME)
   if (root !== undefined) {
     if (!isAbsolute(root)) throw new Error(`FIELDBOOK_HOME must be an absolute path (found "${root}").`)
@@ -77,18 +95,22 @@ export function fieldbookPaths(env: PathEnvironment): FieldbookPaths {
       stateDir: join(root, 'state'),
       cacheDir: join(root, 'cache'),
       binDir: join(root, 'bin'),
+      runtimeDir: undefined,
     })
   }
   const home = nonEmpty(env.HOME)
   if (home === undefined || !isAbsolute(home)) {
     throw new Error('Fieldbook cannot tell where your home folder is: the HOME variable is not set to a folder.')
   }
+  const runtime = env.XDG_RUNTIME_DIR
+  const isPrivate = options.isPrivateFolder ?? isPrivateFolderOnDisk
   return layout({
     dataDir: join(xdgBase(env.XDG_DATA_HOME, join(home, '.local', 'share')), 'fieldbook'),
     configDir: join(xdgBase(env.XDG_CONFIG_HOME, join(home, '.config')), 'fieldbook'),
     stateDir: join(xdgBase(env.XDG_STATE_HOME, join(home, '.local', 'state')), 'fieldbook'),
     cacheDir: join(xdgBase(env.XDG_CACHE_HOME, join(home, '.cache')), 'fieldbook'),
     binDir: join(home, '.local', 'bin'),
+    runtimeDir: runtime !== undefined && isAbsolute(runtime) && isPrivate(runtime) ? join(runtime, 'fieldbook') : undefined,
   })
 }
 
@@ -98,11 +120,13 @@ interface BaseFolders {
   stateDir: string
   cacheDir: string
   binDir: string
+  /** The runtime folder, when there is a usable one; `run` in the Fieldbook home otherwise. */
+  runtimeDir: string | undefined
 }
 
-function layout({ dataDir, configDir, stateDir, cacheDir, binDir }: BaseFolders): FieldbookPaths {
+function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: BaseFolders): FieldbookPaths {
   const dshHome = join(dataDir, 'dsh-home')
-  const runDir = join(dataDir, 'run')
+  const runDir = runtimeDir ?? join(dataDir, 'run')
   return {
     dataDir,
     configDir,
@@ -116,7 +140,7 @@ function layout({ dataDir, configDir, stateDir, cacheDir, binDir }: BaseFolders)
     runDir,
     agentJson: join(runDir, 'agent.json'),
     clientsDir: join(runDir, 'clients'),
-    agentLog: join(runDir, 'agent.log'),
+    agentLog: join(stateDir, 'agent.log'),
     sandboxRunner: join(dataDir, 'bin', 'fieldbook-sandbox'),
     emptyFile: join(dataDir, 'empty'),
     configJson: join(configDir, 'config.json'),
@@ -129,6 +153,16 @@ function layout({ dataDir, configDir, stateDir, cacheDir, binDir }: BaseFolders)
 
 function nonEmpty(value: string | undefined): string | undefined {
   return value === undefined || value === '' ? undefined : value
+}
+
+/** A folder that belongs to the person running this, mode 0700 exactly. Anything unclear counts as not private. */
+function isPrivateFolderOnDisk(folder: string): boolean {
+  try {
+    const status = statSync(folder)
+    return status.isDirectory() && typeof process.getuid === 'function' && status.uid === process.getuid() && (status.mode & 0o777) === 0o700
+  } catch {
+    return false
+  }
 }
 
 /** An XDG variable counts only when it holds an absolute path; the specification says to ignore anything else. */

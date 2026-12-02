@@ -1,0 +1,282 @@
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { parseAgentStatus } from '../../src/agent/client.ts'
+import { isCurrentRecord, parseAgentRecord, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
+import type { AgentRecord } from '../../src/agent/files.ts'
+import { InstallError, parseInstall, readInstall, resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
+import { liveLeases, removeTimedLeases, takeLease, takeTimedLease } from '../../src/agent/leases.ts'
+import { AgentLog } from '../../src/agent/log.ts'
+import { DEFAULT_RESTART_POLICY, restartDecision } from '../../src/agent/restart.ts'
+
+let folder = ''
+beforeEach(async () => {
+  folder = await mkdtemp(join(tmpdir(), 'fieldbook-agent-'))
+})
+afterEach(async () => {
+  await rm(folder, { recursive: true, force: true })
+})
+
+const RECORD: AgentRecord = {
+  version: 1,
+  state: 'ready',
+  host: 'your-computer',
+  bootId: '0b5e6a4c-5a3e-4f7e-9d3a-0123456789ab',
+  supervisor: { pid: 4242, startTime: '1234567' },
+  dsh: { pid: 4243, startTime: '1234580' },
+  startedBy: 'vscode',
+  dshVersion: '0.2.2-rc.5',
+  nodeVersion: '24.22.3',
+  configHash: 'a'.repeat(64),
+  startedAt: '2026-12-02T14:00:00.000Z',
+  readyAt: '2026-12-02T14:00:03.000Z',
+  failure: null,
+}
+
+describe('agent.json', () => {
+  it('is written readable by the person alone, and read back as it was', async () => {
+    const file = join(folder, 'run', 'agent.json')
+    await writeAgentRecord(file, RECORD)
+    expect((await stat(file)).mode & 0o777).toBe(0o600)
+    expect((await stat(join(folder, 'run'))).mode & 0o777).toBe(0o700)
+    await expect(readAgentRecord(file)).resolves.toEqual(RECORD)
+  })
+
+  it('has no field for the sign-in URL: one in an old file is not read', () => {
+    const record = parseAgentRecord({ ...RECORD, launchUrl: 'http://127.0.0.1:1/?token=TESTTEST' })
+    expect(record).toEqual(RECORD)
+    expect(Object.keys(record ?? {})).not.toContain('launchUrl')
+  })
+
+  it('is current only on the same computer and the same boot', () => {
+    expect(isCurrentRecord(RECORD, { host: 'your-computer', bootId: RECORD.bootId })).toBe(true)
+    expect(isCurrentRecord(RECORD, { host: 'other-computer', bootId: RECORD.bootId })).toBe(false)
+    expect(isCurrentRecord(RECORD, { host: 'your-computer', bootId: '11111111-2222-3333-4444-555555555555' })).toBe(false)
+    expect(isCurrentRecord(RECORD, { host: 'your-computer', bootId: null })).toBe(false)
+  })
+
+  it('is absent when there is no file, or one that is not a record', async () => {
+    const file = join(folder, 'agent.json')
+    await expect(readAgentRecord(file)).resolves.toBeUndefined()
+    await writeFile(file, '{"version": 1, "state": "re')
+    await expect(readAgentRecord(file)).resolves.toBeUndefined()
+  })
+
+  it.each([
+    [{ ...RECORD, version: 2 }],
+    [{ ...RECORD, state: 'dancing' }],
+    [{ ...RECORD, supervisor: { pid: 1, startTime: '5' } }],
+    [{ ...RECORD, supervisor: 4242 }],
+    [{ ...RECORD, host: undefined }],
+    [{ ...RECORD, startedAt: 5 }],
+  ])('refuses %j', (value) => {
+    expect(parseAgentRecord(value)).toBeUndefined()
+  })
+
+  it('reads a failure with its findings, a process that cannot be one as none, and a start time that is not one as unknown', () => {
+    const record = parseAgentRecord({
+      ...RECORD,
+      state: 'failed',
+      supervisor: { pid: 4242, startTime: 'yesterday' },
+      dsh: { pid: 0, startTime: '1' },
+      failure: { message: 'a check failed', findings: [{ code: 'x', message: 'y' }, { code: 1 }], at: '2026-12-02T14:00:00.000Z' },
+    })
+    expect(record?.supervisor).toEqual({ pid: 4242, startTime: null })
+    expect(record?.dsh).toBeNull()
+    expect(record?.failure).toEqual({ message: 'a check failed', findings: [{ code: 'x', message: 'y' }], at: '2026-12-02T14:00:00.000Z' })
+  })
+})
+
+describe('install.json', () => {
+  const INSTALL = { version: 1, node: { path: '/opt/node/bin/node', version: '24.22.3' }, dsh: { root: '/opt/dsh/0.2.2-rc.5', version: '0.2.2-rc.5' } } as const
+
+  it('round-trips, readable by the person alone', async () => {
+    const file = join(folder, 'install.json')
+    await expect(readInstall(file)).resolves.toBeUndefined()
+    await writeInstall(file, INSTALL)
+    await expect(readInstall(file)).resolves.toEqual(INSTALL)
+    expect((await stat(file)).mode & 0o777).toBe(0o600)
+  })
+
+  it.each([
+    [{ ...INSTALL, version: 2 }],
+    [{ ...INSTALL, node: { path: 'node', version: '24' } }],
+    [{ ...INSTALL, dsh: { root: '/opt/dsh' } }],
+    ['not an object'],
+  ])('refuses %j, saying to run setup again', (value) => {
+    expect(() => parseInstall(value)).toThrow(InstallError)
+    expect(() => parseInstall(value)).toThrow(/Run fieldbook setup again/)
+  })
+
+  it("finds dsh's launcher from its package's bin, and only inside its package", async () => {
+    const packageDir = join(folder, 'node_modules', '@deepseek-ai', 'dsh')
+    await mkdir(packageDir, { recursive: true })
+    const manifest = (bin: unknown): Promise<void> => writeFile(join(packageDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5', bin }))
+    await manifest({ dsh: 'lib/bin.js' })
+    await expect(resolveDshLauncher(folder)).resolves.toEqual({ launcher: join(packageDir, 'lib', 'bin.js'), version: '0.2.2-rc.5' })
+    await manifest('lib/other.js')
+    await expect(resolveDshLauncher(folder)).resolves.toMatchObject({ launcher: join(packageDir, 'lib', 'other.js') })
+    await manifest({ dsh: '../../../evil.js' })
+    await expect(resolveDshLauncher(folder)).rejects.toThrow(/outside dsh's package/)
+    await manifest({ other: 'x.js' })
+    await expect(resolveDshLauncher(folder)).rejects.toThrow(InstallError)
+    await expect(resolveDshLauncher(join(folder, 'nowhere'))).rejects.toThrow(/not installed/)
+  })
+})
+
+describe('the agent log', () => {
+  const token = 'TESTTEST_abcdefghijklmnopqrstuvwxyz0123456789'
+
+  it("redacts dsh's ready line however its output is cut, and keeps a tail for the checks", async () => {
+    const file = join(folder, 'agent.log')
+    const log = new AgentLog(file)
+    const line = `dsh web: http://127.0.0.1:41234/?token=${token}\n`
+    log.dshOutput(line.slice(0, 50))
+    log.dshOutput(line.slice(50))
+    log.dshOutput('dsh: warning: 1 entry did not activate')
+    log.flushDsh()
+    log.note(`signed in at http://127.0.0.1:41234/?token=${token}`)
+    const text = await readFile(file, 'utf8')
+    expect(text).not.toContain(token)
+    expect(text).toMatch(/dsh: dsh web: http:\/\/127\.0\.0\.1:41234\/\?token=<hidden>\n/)
+    expect(text).toMatch(/supervisor: signed in at http:\/\/127\.0\.0\.1:41234\/\?token=<hidden>\n/)
+    expect(log.tail).toContain('did not activate')
+    expect(log.tail).not.toContain(token)
+    expect((await stat(file)).mode & 0o777).toBe(0o600)
+    log.clearTail()
+    expect(log.tail).toBe('')
+  })
+
+  it('moves itself aside at its size limit, keeping one old file', async () => {
+    const file = join(folder, 'agent.log')
+    const log = new AgentLog(file, { maxBytes: 200 })
+    for (let index = 0; index < 12; index += 1) log.note(`note number ${index}`)
+    const current = await readFile(file, 'utf8')
+    const old = await readFile(`${file}.1`, 'utf8')
+    expect(Buffer.byteLength(current)).toBeLessThanOrEqual(200)
+    expect(Buffer.byteLength(old)).toBeLessThanOrEqual(200)
+    expect(current).toContain('note number 11')
+    expect(old).not.toContain('note number 0\n')
+  })
+
+  it('hands each line to echo as well', () => {
+    const lines: string[] = []
+    const log = new AgentLog(join(folder, 'agent.log'), { echo: (line) => lines.push(line) })
+    log.dshOutput('one\ntwo\n')
+    expect(lines.map((line) => line.replace(/^\S+ /, ''))).toEqual(['dsh: one', 'dsh: two'])
+  })
+
+  it('does not stop the agent when it cannot write', async () => {
+    await chmod(folder, 0o500)
+    try {
+      const log = new AgentLog(join(folder, 'agent.log'))
+      expect(() => log.note('nowhere to go')).not.toThrow()
+    } finally {
+      await chmod(folder, 0o700)
+    }
+  })
+})
+
+describe('leases', () => {
+  it('is one file per process, shared by its holders, gone with the last', async () => {
+    const clients = join(folder, 'clients')
+    const first = await takeLease(clients, 'cli')
+    const second = await takeLease(clients, 'vscode')
+    const file = join(clients, `${process.pid}.json`)
+    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ pid: process.pid })
+    expect((await stat(file)).mode & 0o777).toBe(0o600)
+    await expect(liveLeases(clients)).resolves.toBe(1)
+    await first()
+    await first()
+    await expect(liveLeases(clients)).resolves.toBe(1)
+    await second()
+    await expect(liveLeases(clients)).resolves.toBe(0)
+  })
+
+  it('counts a timed lease until its time, whatever became of its process, and drops it when the agent stops', async () => {
+    const clients = join(folder, 'clients')
+    await takeTimedLease(clients, 'web', 60_000)
+    await expect(liveLeases(clients)).resolves.toBe(1)
+    await expect(liveLeases(clients, Date.now() + 120_000)).resolves.toBe(0)
+    await takeTimedLease(clients, 'web', 60_000)
+    await removeTimedLeases(clients)
+    await expect(liveLeases(clients)).resolves.toBe(0)
+    await writeFile(join(clients, 'until-00000000-0000-0000-0000-000000000000.json'), 'not json')
+    await expect(liveLeases(clients)).resolves.toBe(0)
+  })
+
+  it("counts only live processes' leases, and removes the others", async () => {
+    const clients = join(folder, 'clients')
+    await mkdir(clients)
+    await writeFile(join(clients, '2147483646.json'), '{}')
+    await writeFile(join(clients, 'notes.txt'), 'not a lease')
+    await writeFile(join(clients, `${process.pid}.json`), '{}')
+    await expect(liveLeases(clients)).resolves.toBe(1)
+    await expect(stat(join(clients, '2147483646.json'))).rejects.toThrow()
+    await expect(stat(join(clients, 'notes.txt'))).resolves.toBeDefined()
+    await expect(liveLeases(join(folder, 'none'))).resolves.toBe(0)
+  })
+})
+
+describe('the restart policy', () => {
+  const minute = 60_000
+  it.each([
+    [[0], 0, { action: 'restart', delayMs: 1000, recentFailures: 1 }],
+    [[0, 1], 1, { action: 'restart', delayMs: 2000, recentFailures: 2 }],
+    [[0, 1, 2], 2, { action: 'restart', delayMs: 4000, recentFailures: 3 }],
+    [[0, 1, 2, 3], 3, { action: 'restart', delayMs: 8000, recentFailures: 4 }],
+    [[0, 1, 2, 3, 4], 4, { action: 'give-up', recentFailures: 5 }],
+    // Failures older than the window no longer count: the delay starts again at a second.
+    [[0, 1, 2, 3, 11 * minute], 11 * minute, { action: 'restart', delayMs: 1000, recentFailures: 1 }],
+  ])('after failures at %j, at %i: %j', (failures, now, decision) => {
+    expect(restartDecision(failures, now)).toEqual(decision)
+  })
+
+  it('doubles up to its ceiling', () => {
+    const policy = { ...DEFAULT_RESTART_POLICY, maxFailures: 100 }
+    expect(restartDecision(Array.from({ length: 9 }, () => 0), 0, policy)).toEqual({ action: 'restart', delayMs: 60_000, recentFailures: 9 })
+  })
+})
+
+describe('the status answer', () => {
+  it('reads what the supervisor sends, and nothing that is not a status', () => {
+    const answer = {
+      id: 1,
+      ok: true,
+      state: 'ready',
+      supervisorPid: 4242,
+      dshPid: 4243,
+      startedBy: 'vscode',
+      versions: { fieldbook: '0.1.0', dsh: '0.2.2-rc.5', node: '24.22.3' },
+      configHash: 'abc',
+      startedAt: '2026-12-02T14:00:00.000Z',
+      readyAt: '2026-12-02T14:00:03.000Z',
+      sessionsRunning: 0,
+      jobsRunning: 1,
+      leases: 1,
+      lastError: { message: 'dsh stopped', findings: [], at: '2026-12-02T14:01:00.000Z' },
+      restarts: 1,
+      idleSince: null,
+    }
+    expect(parseAgentStatus(answer)).toEqual({
+      state: 'ready',
+      supervisorPid: 4242,
+      dshPid: 4243,
+      startedBy: 'vscode',
+      versions: { fieldbook: '0.1.0', dsh: '0.2.2-rc.5', node: '24.22.3' },
+      configHash: 'abc',
+      startedAt: '2026-12-02T14:00:00.000Z',
+      readyAt: '2026-12-02T14:00:03.000Z',
+      sessionsRunning: 0,
+      jobsRunning: 1,
+      leases: 1,
+      lastError: { message: 'dsh stopped', findings: [], at: '2026-12-02T14:01:00.000Z' },
+      restarts: 1,
+      idleSince: null,
+    })
+    expect(parseAgentStatus({ ...answer, state: 'unknown' })).toBeUndefined()
+    expect(parseAgentStatus({ ...answer, supervisorPid: 'x' })).toBeUndefined()
+    expect(parseAgentStatus({ ...answer, sessionsRunning: -1, leases: 'x' })).toMatchObject({ sessionsRunning: null, leases: 0 })
+  })
+})

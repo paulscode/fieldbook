@@ -1,0 +1,183 @@
+// The shared agent's files, and `agent.json`, which says what the agent is.
+//
+// In the runtime folder (paths.runDir: $XDG_RUNTIME_DIR/fieldbook, or run/ in the Fieldbook home), mode 0700:
+//   agent.json         mode 0600: the processes, versions, state and last error. Never dsh's sign-in URL: the
+//                      agent's own file tools can read any file the person can, and the URL would let the model sign
+//                      in to the agent. Clients get the URL from the control socket instead.
+//   agent.sock         mode 0600: the supervisor's control socket
+//   agent.sock.lock    held for a moment while a stale socket file is replaced
+//   clients/           one lease for each client while it is open (leases.ts)
+// In the state folder: agent.log, dsh's output and the supervisor's notes, tokens redacted (agent.log.1 before it).
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { writeFileAtomic } from '../atomic.ts'
+import type { FieldbookPaths } from '../paths.ts'
+
+export interface AgentFiles {
+  readonly runDir: string
+  readonly record: string
+  readonly socket: string
+  readonly socketLock: string
+  readonly clientsDir: string
+  readonly log: string
+}
+
+export function agentFiles(paths: FieldbookPaths): AgentFiles {
+  return {
+    runDir: paths.runDir,
+    record: paths.agentJson,
+    socket: join(paths.runDir, 'agent.sock'),
+    socketLock: join(paths.runDir, 'agent.sock.lock'),
+    clientsDir: paths.clientsDir,
+    log: paths.agentLog,
+  }
+}
+
+/** One thing a check found wrong, in the person's words. */
+export interface Finding {
+  readonly code: string
+  readonly message: string
+}
+
+/** Why the agent is not running, when it failed. */
+export interface AgentFailure {
+  readonly message: string
+  readonly findings: readonly Finding[]
+  /** When, as an ISO time. */
+  readonly at: string
+}
+
+/**
+ * - `starting`: checking dsh's configuration, or waiting for dsh to be ready.
+ * - `ready`: dsh answers; clients may sign in.
+ * - `restarting`: dsh stopped unexpectedly and is started again after a delay.
+ * - `failed`: a check failed, or dsh kept stopping; dsh is not running. `failure` says why.
+ * - `stopping`: on its way out.
+ */
+export type AgentState = 'starting' | 'ready' | 'restarting' | 'failed' | 'stopping'
+
+const STATES: readonly AgentState[] = ['starting', 'ready', 'restarting', 'failed', 'stopping']
+
+/**
+ * One process, for the life of a boot: its ID, and when it started (clock ticks since boot, from /proc). An ID alone
+ * can be given to another process once the first has gone.
+ */
+export interface ProcessIdentity {
+  readonly pid: number
+  /** `null` where the start time cannot be read; such a record never leads to stopping a process. */
+  readonly startTime: string | null
+}
+
+/** What `agent.json` holds. */
+export interface AgentRecord {
+  readonly version: 1
+  readonly state: AgentState
+  /** The computer, and its boot: a record from another computer (a shared home folder) or an earlier boot is stale. */
+  readonly host: string
+  readonly bootId: string | null
+  readonly supervisor: ProcessIdentity
+  /** dsh, once started: the next supervisor stops it if this one died without doing so. */
+  readonly dsh: ProcessIdentity | null
+  /**
+   * The kind of client that started the agent (`cli`, `vscode`, `web`, `terminal`). Every command the agent runs
+   * gets that client's environment, whoever asks for the command.
+   */
+  readonly startedBy: string | null
+  readonly dshVersion: string | null
+  readonly nodeVersion: string | null
+  /** The configuration dsh was started with (see agentConfigHash). */
+  readonly configHash: string | null
+  /** When the supervisor started, as an ISO time. */
+  readonly startedAt: string
+  /** When dsh last became ready. */
+  readonly readyAt: string | null
+  readonly failure: AgentFailure | null
+}
+
+/**
+ * Read `agent.json`.
+ * @returns the record, or `undefined` when there is none or it cannot be read as one (a half-written file from
+ * another version, say): either way there is no agent this file can lead to.
+ */
+export async function readAgentRecord(file: string): Promise<AgentRecord | undefined> {
+  let text: string
+  try {
+    text = await readFile(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+  try {
+    return parseAgentRecord(JSON.parse(text))
+  } catch {
+    return undefined
+  }
+}
+
+/** Replace `agent.json` in one step, readable by the person alone. */
+export async function writeAgentRecord(file: string, record: AgentRecord): Promise<void> {
+  await writeFileAtomic(file, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+}
+
+/**
+ * Whether a record was written on this computer during this boot. Where no boot ID can be read, the computer's name
+ * has to do.
+ */
+export function isCurrentRecord(record: AgentRecord, machine: { readonly host: string; readonly bootId: string | null }): boolean {
+  return record.host === machine.host && record.bootId === machine.bootId
+}
+
+/** @returns the record, or `undefined` when the value is not one. */
+export function parseAgentRecord(value: unknown): AgentRecord | undefined {
+  if (!isObject(value)) return undefined
+  const state = value['state']
+  const supervisor = parseIdentity(value['supervisor'])
+  if (value['version'] !== 1 || !STATES.includes(state as AgentState) || supervisor === undefined) return undefined
+  if (typeof value['startedAt'] !== 'string' || typeof value['host'] !== 'string') return undefined
+  return {
+    version: 1,
+    state: state as AgentState,
+    host: value['host'],
+    bootId: textOrNull(value['bootId']),
+    supervisor,
+    dsh: parseIdentity(value['dsh']) ?? null,
+    startedBy: textOrNull(value['startedBy']),
+    dshVersion: textOrNull(value['dshVersion']),
+    nodeVersion: textOrNull(value['nodeVersion']),
+    configHash: textOrNull(value['configHash']),
+    startedAt: value['startedAt'],
+    readyAt: textOrNull(value['readyAt']),
+    failure: parseFailure(value['failure']),
+  }
+}
+
+function parseIdentity(value: unknown): ProcessIdentity | undefined {
+  if (!isObject(value) || !isPid(value['pid'])) return undefined
+  const startTime = value['startTime']
+  return { pid: value['pid'], startTime: typeof startTime === 'string' && /^\d+$/.test(startTime) ? startTime : null }
+}
+
+function parseFailure(value: unknown): AgentFailure | null {
+  if (!isObject(value) || typeof value['message'] !== 'string') return null
+  const findings = Array.isArray(value['findings'])
+    ? value['findings'].flatMap((finding): Finding[] => {
+        if (!isObject(finding)) return []
+        const { code, message } = finding
+        return typeof code === 'string' && typeof message === 'string' ? [{ code, message }] : []
+      })
+    : []
+  return { message: value['message'], findings, at: typeof value['at'] === 'string' ? value['at'] : '' }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function textOrNull(value: unknown): string | null {
+  return typeof value === 'string' ? value : null
+}
+
+/** A process ID that can name a process other than the whole group or every process. */
+export function isPid(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 1 && value <= 0x7fffffff
+}

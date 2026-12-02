@@ -88,6 +88,7 @@ const PUBLIC_API: string[] = [
   'followSession',
   'forkSession',
   'listAgentPresets',
+  'listJobs',
   'listSessions',
   'modelCatalog',
   'promptSession',
@@ -108,6 +109,23 @@ const PUBLIC_API: string[] = [
   'capacityFromStatus',
   'subagentLimit',
   'UNREPORTED_CAPACITY',
+  // agent
+  'agentFiles',
+  'readAgentRecord',
+  'InstallError',
+  'readInstall',
+  'resolveDshLauncher',
+  'writeInstall',
+  'agentConfigHash',
+  'dshEnvironment',
+  'STARTED_BY_VARIABLE',
+  'verifyRunningDsh',
+  'DEFAULT_RESTART_POLICY',
+  'serveAgent',
+  'AgentError',
+  'agentStatus',
+  'findOrStartAgent',
+  'stopAgent',
 ]
 
 describe('the package entry point', () => {

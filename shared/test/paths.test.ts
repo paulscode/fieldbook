@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../src/paths.ts'
 
@@ -17,7 +18,7 @@ describe('fieldbookPaths', () => {
       runDir: '/home/you/.local/share/fieldbook/run',
       agentJson: '/home/you/.local/share/fieldbook/run/agent.json',
       clientsDir: '/home/you/.local/share/fieldbook/run/clients',
-      agentLog: '/home/you/.local/share/fieldbook/run/agent.log',
+      agentLog: '/home/you/.local/state/fieldbook/agent.log',
       sandboxRunner: '/home/you/.local/share/fieldbook/bin/fieldbook-sandbox',
       emptyFile: '/home/you/.local/share/fieldbook/empty',
       configJson: '/home/you/.config/fieldbook/config.json',
@@ -45,6 +46,41 @@ describe('fieldbookPaths', () => {
     expect(paths.binLink).toBe('/home/you/.local/bin/fieldbook')
   })
 
+  it("keeps the running agent's files in the runtime folder when it is the person's own", () => {
+    const asked: string[] = []
+    const paths = fieldbookPaths(
+      { HOME: '/home/you', XDG_RUNTIME_DIR: '/run/user/1000' },
+      {
+        isPrivateFolder: (folder) => {
+          asked.push(folder)
+          return true
+        },
+      },
+    )
+    expect(asked).toEqual(['/run/user/1000'])
+    expect(paths).toMatchObject({
+      runDir: '/run/user/1000/fieldbook',
+      agentJson: '/run/user/1000/fieldbook/agent.json',
+      clientsDir: '/run/user/1000/fieldbook/clients',
+      agentLog: '/home/you/.local/state/fieldbook/agent.log',
+    })
+  })
+
+  it("falls back to the Fieldbook home when the runtime folder is not the person's own, or not absolute", () => {
+    expect(fieldbookPaths({ HOME: '/home/you', XDG_RUNTIME_DIR: '/run/user/1000' }, { isPrivateFolder: () => false }).runDir).toBe('/home/you/.local/share/fieldbook/run')
+    expect(fieldbookPaths({ HOME: '/home/you', XDG_RUNTIME_DIR: 'run/user' }, { isPrivateFolder: () => true }).runDir).toBe('/home/you/.local/share/fieldbook/run')
+    // The default check looks at the folder: one that does not exist is not usable.
+    expect(fieldbookPaths({ HOME: '/home/you', XDG_RUNTIME_DIR: '/nonexistent/runtime' }).runDir).toBe('/home/you/.local/share/fieldbook/run')
+  })
+
+  it('uses the real runtime folder when it qualifies', () => {
+    const runtime = process.env['XDG_RUNTIME_DIR']
+    if (runtime === undefined || process.getuid === undefined) return
+    const status = statSync(runtime)
+    const usable = status.uid === process.getuid() && (status.mode & 0o777) === 0o700
+    expect(fieldbookPaths({ HOME: '/home/you', XDG_RUNTIME_DIR: runtime }).runDir).toBe(usable ? `${runtime}/fieldbook` : '/home/you/.local/share/fieldbook/run')
+  })
+
   it('ignores an XDG variable that is empty or not an absolute path', () => {
     const paths = fieldbookPaths({ HOME: '/home/you', XDG_DATA_HOME: 'relative/data', XDG_CONFIG_HOME: '' })
     expect(paths.dataDir).toBe('/home/you/.local/share/fieldbook')
@@ -52,7 +88,7 @@ describe('fieldbookPaths', () => {
   })
 
   it('puts everything under FIELDBOOK_HOME when it is set', () => {
-    const paths = fieldbookPaths({ HOME: '/home/you', XDG_DATA_HOME: '/data', FIELDBOOK_HOME: '/tmp/fb' })
+    const paths = fieldbookPaths({ HOME: '/home/you', XDG_DATA_HOME: '/data', XDG_RUNTIME_DIR: '/run/user/1000', FIELDBOOK_HOME: '/tmp/fb' }, { isPrivateFolder: () => true })
     expect(paths.dataDir).toBe('/tmp/fb/data')
     expect(paths.configDir).toBe('/tmp/fb/config')
     expect(paths.stateDir).toBe('/tmp/fb/state')
