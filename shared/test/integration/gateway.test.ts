@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { findOrStartAgent } from '../../src/agent/client.ts'
 import type { AgentConnection } from '../../src/agent/client.ts'
 import {
@@ -28,6 +28,9 @@ import { assistantTextOf, toolCallOf, turnEndOf } from '../../src/gateway/wire.t
 import { ALL_PRESET_IDS } from '../../src/presets.ts'
 import { eventually, integrationSettings, makeHome, scripted, supervisorFor } from './helpers.ts'
 import type { TestHome } from './helpers.ts'
+
+// Each test starts or drives dsh, which takes seconds; on a busy machine, more.
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 })
 
 const settings = integrationSettings()
 const MODEL = 'qwen3.8-flash-next'

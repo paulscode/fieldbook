@@ -153,7 +153,7 @@ export type { OutcropPreset, OutcropRequest, OutcropStatus, StatusOptions } from
 export { capacityFromStatus, subagentLimit, UNREPORTED_CAPACITY } from './outcrop/limit.ts'
 export type { ServerCapacity, SubagentLimitDecision, SubagentLimitInput, SubagentSetting } from './outcrop/limit.ts'
 export { agentFiles, readAgentRecord } from './agent/files.ts'
-export type { AgentFailure, AgentFiles, AgentRecord, AgentState, Finding, ProcessIdentity } from './agent/files.ts'
+export type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, ProcessIdentity } from './agent/files.ts'
 export { InstallError, readInstall, resolveDshLauncher, writeInstall } from './agent/install.ts'
 export type { DshLauncher, InstallRecord } from './agent/install.ts'
 export { agentConfigHash, dshEnvironment, STARTED_BY_VARIABLE } from './agent/launch.ts'

@@ -1,9 +1,12 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { agentStatus, stopAgent } from '@fieldbook/shared'
 import { eventually, integrationSettings, makeHome } from '../../../../shared/test/integration/helpers.ts'
 import type { TestHome } from '../../../../shared/test/integration/helpers.ts'
+
+// Each test starts or drives dsh, which takes seconds; on a busy machine, more.
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 })
 
 const settings = integrationSettings()
 const CLI = fileURLToPath(new URL('../../dist/fieldbook.js', import.meta.url))

@@ -3,7 +3,7 @@
 // The answer's text goes to stdout as it is written; each tool call is one line on stderr; each approval is a y/N
 // question on the terminal (denied, with a note, when there is no terminal to ask on). Ctrl-C cancels the turn. The
 // exit code says how the turn ended.
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { createInterface } from 'node:readline/promises'
 import { resolve } from 'node:path'
 import {
@@ -54,9 +54,11 @@ export async function run(options: RunOptions, io: Io): Promise<number> {
     io.err(`${options.cwd} is not a folder.\n`)
     return EXIT.usage
   }
-  const verdict = checkSessionFolder(options.cwd, paths, io.env)
+  // The folder as the sandbox will see it, links resolved: that is the folder commands may write in.
+  const folder = realpathSync(options.cwd)
+  const verdict = checkSessionFolder(folder, paths, io.env)
   if (!verdict.ok) {
-    io.err(`${verdict.reason}\n`)
+    io.err(`${verdict.message}\n`)
     return EXIT.failed
   }
 
@@ -69,7 +71,7 @@ export async function run(options: RunOptions, io: Io): Promise<number> {
   }
   const session = new RunSession(io)
   try {
-    return await session.run(agent, options, config.model.id)
+    return await session.run(agent, { ...options, cwd: folder }, config.model.id)
   } finally {
     session.close()
     await agent.dispose()

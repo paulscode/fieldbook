@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import type { FieldbookPaths } from '../paths.ts'
 import { AgentUnreachableError, askControl } from './control.ts'
 import { agentFiles, isPid } from './files.ts'
-import type { AgentFailure, AgentFiles, AgentState, Finding } from './files.ts'
+import type { AgentFailure, AgentFiles, AgentState, CheckFinding } from './files.ts'
 import { STARTED_BY_VARIABLE } from './launch.ts'
 import { takeLease, takeTimedLease } from './leases.ts'
 import { waitForExit } from './processes.ts'
@@ -28,9 +28,9 @@ export type AgentErrorCode =
 export class AgentError extends Error {
   override name = 'AgentError'
   readonly code: AgentErrorCode
-  readonly findings: readonly Finding[]
+  readonly findings: readonly CheckFinding[]
 
-  constructor(code: AgentErrorCode, message: string, findings: readonly Finding[] = []) {
+  constructor(code: AgentErrorCode, message: string, findings: readonly CheckFinding[] = []) {
     super(message)
     this.code = code
     this.findings = findings

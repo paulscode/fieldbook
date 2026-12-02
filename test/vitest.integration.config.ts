@@ -1,15 +1,15 @@
-import { defineConfig } from 'vitest/config'
+import { fileURLToPath } from 'node:url'
+import { configDefaults, defineConfig } from 'vitest/config'
 
-// Integration tests: they start the pinned dsh and talk to an Outcrop test server, so they are slow, and each file
-// is skipped with a message unless FIELDBOOK_DSH_ROOT, FIELDBOOK_TEST_SERVER and FIELDBOOK_TEST_TOKEN_FILE are set.
-// Files run one at a time: each starts dsh processes of its own.
+// The integration tests: `npm run test:integration`, never `npm test`. They run real programs of this computer: the
+// pinned dsh (only `--dump-config`, which starts nothing and connects to nothing) when FIELDBOOK_DSH_ROOT names
+// its install folder, and bwrap when it works here. Each skips, saying why, when its program is not available.
 export default defineConfig({
   test: {
+    root: fileURLToPath(new URL('..', import.meta.url)),
     include: ['**/test/integration/**/*.test.ts'],
-    exclude: ['**/node_modules/**'],
+    exclude: [...configDefaults.exclude],
     environment: 'node',
-    fileParallelism: false,
-    testTimeout: 180_000,
-    hookTimeout: 180_000,
+    testTimeout: 60_000,
   },
 })

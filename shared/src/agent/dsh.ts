@@ -6,14 +6,14 @@ import { listAgentPresets, modelCatalog } from '../gateway/api.ts'
 import { ALL_PRESET_IDS } from '../presets.ts'
 import { redactSecrets } from '../redact.ts'
 import { PROVIDER_ID } from '../rows.ts'
-import type { Finding } from './files.ts'
+import type { CheckFinding } from './files.ts'
 import { readyUrlIn } from './launch.ts'
 import { stopChild } from './processes.ts'
 
 /** The outcome of a check. */
 export interface CheckResult {
   readonly ok: boolean
-  readonly findings: readonly Finding[]
+  readonly findings: readonly CheckFinding[]
 }
 
 /**
@@ -135,7 +135,7 @@ export function startDsh(program: DshProgram, options: StartOptions = {}): Promi
  * broken; its model catalog lists only Fieldbook's provider; and its output has no "did not activate" warning.
  */
 export const verifyRunningDsh: VerifyRunning = async (gateway, output) => {
-  const findings: Finding[] = []
+  const findings: CheckFinding[] = []
   const presets = await listAgentPresets(gateway, { timeoutMs: 15_000 })
   const offered = presets.map((preset) => preset.id).sort()
   const expected = [...ALL_PRESET_IDS].sort()

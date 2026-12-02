@@ -30,7 +30,7 @@ import type { ControlAnswer, ControlHandler } from './control.ts'
 import { runDump, startDsh, verifyRunningDsh } from './dsh.ts'
 import type { CheckResult, DshProgram, VerifyDump, VerifyRunning } from './dsh.ts'
 import { agentFiles, isCurrentRecord, readAgentRecord, writeAgentRecord } from './files.ts'
-import type { AgentFailure, AgentFiles, AgentRecord, AgentState, Finding, ProcessIdentity } from './files.ts'
+import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, ProcessIdentity } from './files.ts'
 import { readInstall, resolveDshLauncher } from './install.ts'
 import { agentConfigHash, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
 import { liveLeases, removeTimedLeases } from './leases.ts'
@@ -440,7 +440,7 @@ class Supervisor {
     this.#log.flushDsh()
   }
 
-  async #fail(message: string, findings: readonly Finding[]): Promise<void> {
+  async #fail(message: string, findings: readonly CheckFinding[]): Promise<void> {
     this.#lastError = { message, findings, at: new Date().toISOString() }
     this.#log.note(`not running: ${message}`)
     for (const finding of findings) this.#log.note(`  ${finding.code}: ${finding.message}`)

@@ -127,10 +127,20 @@ describe('fieldbook run', () => {
     expect(describeToolCall(call)).toBe(line)
   })
 
-  it('refuses to work on the whole home folder (until the shared check replaces this one)', () => {
+  it('refuses the whole home folder and a relative path (until the shared check replaces this one)', () => {
     const paths = fieldbookPaths({ FIELDBOOK_HOME: home })
-    expect(checkSessionFolder('/home/you/', paths, { HOME: '/home/you' })).toEqual({ ok: false, reason: expect.stringContaining('home folder') as string })
+    expect(checkSessionFolder('/home/you/', paths, { HOME: '/home/you' })).toEqual({ ok: false, problem: 'home-folder', message: expect.stringContaining('home folder') as string })
+    expect(checkSessionFolder('/home/you/./', paths, { HOME: '/home/you' })).toMatchObject({ ok: false, problem: 'home-folder' })
+    expect(checkSessionFolder('project', paths, { HOME: '/home/you' })).toMatchObject({ ok: false, problem: 'not-absolute' })
     expect(checkSessionFolder('/home/you/project', paths, { HOME: '/home/you' })).toEqual({ ok: true })
+  })
+
+  it('says why it will not work on the home folder, and exits 1', async () => {
+    const { saveConfig, defaultConfig } = await import('@fieldbook/shared')
+    await saveConfig(fieldbookPaths({ FIELDBOOK_HOME: home }).configJson, defaultConfig('http://127.0.0.1:18188'))
+    const out = io({ HOME: home })
+    expect(await main(['run', '--cwd', home, 'do something'], out)).toBe(EXIT.failed)
+    expect(out.stderr).toContain('Fieldbook does not work on your whole home folder')
   })
 })
 

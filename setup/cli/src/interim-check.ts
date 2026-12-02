@@ -5,11 +5,11 @@
 // while composing it (a row the patch names that dsh does not have is one); and the only model provider is Outcrop,
 // at the address in config.json.
 import { loadConfig, parseDump, PROVIDER_ID } from '@fieldbook/shared'
-import type { CheckResult, FieldbookPaths, Finding, VerifyDump } from '@fieldbook/shared'
+import type { CheckFinding, CheckResult, FieldbookPaths, VerifyDump } from '@fieldbook/shared'
 
 export function interimVerifyDump(paths: FieldbookPaths): VerifyDump {
   return async (dump: string, stderr: string): Promise<CheckResult> => {
-    const findings: Finding[] = []
+    const findings: CheckFinding[] = []
     if (stderr.trim() !== '') {
       findings.push({ code: 'dump-warnings', message: `DeepSeek Harness warned while reading its configuration: ${stderr.trim().slice(0, 500)}` })
     }

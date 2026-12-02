@@ -34,7 +34,7 @@ export function agentFiles(paths: FieldbookPaths): AgentFiles {
 }
 
 /** One thing a check found wrong, in the person's words. */
-export interface Finding {
+export interface CheckFinding {
   readonly code: string
   readonly message: string
 }
@@ -42,7 +42,7 @@ export interface Finding {
 /** Why the agent is not running, when it failed. */
 export interface AgentFailure {
   readonly message: string
-  readonly findings: readonly Finding[]
+  readonly findings: readonly CheckFinding[]
   /** When, as an ISO time. */
   readonly at: string
 }
@@ -160,7 +160,7 @@ function parseIdentity(value: unknown): ProcessIdentity | undefined {
 function parseFailure(value: unknown): AgentFailure | null {
   if (!isObject(value) || typeof value['message'] !== 'string') return null
   const findings = Array.isArray(value['findings'])
-    ? value['findings'].flatMap((finding): Finding[] => {
+    ? value['findings'].flatMap((finding): CheckFinding[] => {
         if (!isObject(finding)) return []
         const { code, message } = finding
         return typeof code === 'string' && typeof message === 'string' ? [{ code, message }] : []

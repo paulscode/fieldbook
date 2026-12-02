@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { hostname } from 'node:os'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { agentStatus, findOrStartAgent, stopAgent } from '../../src/agent/client.ts'
 import type { AgentConnection } from '../../src/agent/client.ts'
 import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
@@ -12,6 +12,9 @@ import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
 import { eventually, integrationSettings, makeHome, scripted, supervisorFor } from './helpers.ts'
 import type { TestHome } from './helpers.ts'
+
+// Each test starts or drives dsh, which takes seconds; on a busy machine, more.
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 })
 
 const settings = integrationSettings()
 const homes: TestHome[] = []
