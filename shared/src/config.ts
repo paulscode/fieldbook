@@ -1,0 +1,382 @@
+// config.json: the one thing a person (or setup, or the panel) decides. dsh's configuration is generated from it.
+// It holds no secrets: the token lives in dsh's credentials file.
+import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { isIPv4, isIPv6 } from 'node:net'
+import { writeFileAtomic } from './atomic.ts'
+
+/** The layout of `config.json` this code reads and writes. */
+export const CONFIG_VERSION = 1
+
+/** Whether a command the agent runs may use the network without asking first. */
+export type CommandsNetwork = 'ask' | 'allow'
+
+export interface FieldbookConfig {
+  readonly version: 1
+  readonly server: {
+    /** `http://name:port` or `https://name[:port]`: no trailing slash, no path. */
+    readonly url: string
+  }
+  readonly model: {
+    /** The model's plain ID on the server, never a preset's. */
+    readonly id: string
+    /** Its context window in tokens, as the server reports it. */
+    readonly contextWindow: number
+    /** Whether the model reads images. */
+    readonly images: boolean
+  }
+  readonly options: {
+    readonly commandsNetwork: CommandsNetwork
+    /** Let dsh read skills and instructions from `~/.agents`. */
+    readonly useAgentsHome: boolean
+  }
+}
+
+export const DEFAULT_MODEL: FieldbookConfig['model'] = { id: 'qwen3.8-flash-next', contextWindow: 262144, images: true }
+
+export const DEFAULT_OPTIONS: FieldbookConfig['options'] = { commandsNetwork: 'ask', useAgentsHome: false }
+
+/** The port Outcrop listens on when an address given without `https://` names none. */
+export const DEFAULT_SERVER_PORT = 8080
+
+/**
+ * A new configuration for one server, with every default.
+ * @param server - the server's address in any form {@link normalizeServer} accepts.
+ */
+export function defaultConfig(server: string): FieldbookConfig {
+  return {
+    version: CONFIG_VERSION,
+    server: { url: normalizeServer(server) },
+    model: { ...DEFAULT_MODEL },
+    options: { ...DEFAULT_OPTIONS },
+  }
+}
+
+// --- The server's address ---
+
+/** An address that {@link normalizeServer} does not accept. Its message never repeats what was typed. */
+export class ServerAddressError extends Error {
+  override name = 'ServerAddressError'
+}
+
+/**
+ * Turn what a person types for the server into the one form the configuration stores.
+ *
+ * Accepted: `name`, `name:port`, `http://name[:port]`, `https://name[:port]`, each with or without a trailing `/`
+ * or `/v1`. Without a scheme the address is `http`. An `http` address without a port gets 8080; an `https` address
+ * keeps its port, or has none. The name is kept as typed.
+ *
+ * Refused: any other scheme, a user name or password, a query, a fragment, any other path.
+ *
+ * The messages describe the problem without quoting the input, because the wrong thing pasted into an address
+ * field is sometimes a token.
+ * @returns `http://name:port`, `https://name` or `https://name:port`.
+ * @throws ServerAddressError
+ */
+export function normalizeServer(input: string): string {
+  const typed = input.trim()
+  if (typed === '') throw new ServerAddressError("Give the server's name or address, for example YOUR-SERVER.local.")
+  if (/[\s\p{Cc}]/u.test(typed)) throw new ServerAddressError('A server address has no spaces in it.')
+
+  let scheme = 'http'
+  let rest = typed
+  const withScheme = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/(.*)$/.exec(typed)
+  if (withScheme !== null) {
+    scheme = (withScheme[1] ?? '').toLowerCase()
+    rest = withScheme[2] ?? ''
+    if (scheme !== 'http' && scheme !== 'https') {
+      throw new ServerAddressError('A server address starts with http:// or https://, or with the name itself.')
+    }
+  }
+  if (rest.includes('?')) throw new ServerAddressError('A server address must not contain "?" or what follows it.')
+  if (rest.includes('#')) throw new ServerAddressError('A server address must not contain "#" or what follows it.')
+
+  const slash = rest.indexOf('/')
+  const authority = slash === -1 ? rest : rest.slice(0, slash)
+  const path = slash === -1 ? '' : rest.slice(slash)
+  if (authority.includes('@')) {
+    throw new ServerAddressError('A server address must not contain a user name or a password (nothing before an "@").')
+  }
+  if (path !== '' && path !== '/' && path !== '/v1' && path !== '/v1/') {
+    throw new ServerAddressError(
+      'A server address must not contain a path: give only the name and the port, for example http://YOUR-SERVER.local:8080.',
+    )
+  }
+
+  const { host, port } = splitAuthority(authority)
+  if (!isHostName(host)) {
+    throw new ServerAddressError('That is not a server name or address. Use a name such as YOUR-SERVER.local, or an IP address.')
+  }
+  if (port !== undefined && !isPort(port)) throw new ServerAddressError('The port must be a number from 1 to 65535.')
+
+  if (scheme === 'https') return port === undefined ? `https://${host}` : `https://${host}:${Number(port)}`
+  return `http://${host}:${port === undefined ? DEFAULT_SERVER_PORT : Number(port)}`
+}
+
+/** Split `name`, `name:port`, `[v6]` or `[v6]:port`. A port that is present but empty comes back as `''`. */
+function splitAuthority(authority: string): { host: string; port: string | undefined } {
+  if (authority.startsWith('[')) {
+    const bracketed = /^(\[[^\]]*\])(?::(.*))?$/.exec(authority)
+    if (bracketed === null) return { host: authority, port: undefined }
+    return { host: bracketed[1] ?? '', port: bracketed[2] }
+  }
+  const colon = authority.indexOf(':')
+  if (colon === -1) return { host: authority, port: undefined }
+  if (authority.indexOf(':', colon + 1) !== -1) {
+    throw new ServerAddressError('Write an IPv6 address in square brackets, for example http://[fd00::1]:8080.')
+  }
+  return { host: authority.slice(0, colon), port: authority.slice(colon + 1) }
+}
+
+/** A DNS name in ASCII, an IPv4 address, or an IPv6 address in brackets. */
+function isHostName(host: string): boolean {
+  if (host.startsWith('[')) return host.endsWith(']') && !host.includes('%') && isIPv6(host.slice(1, -1))
+  // Only digits and dots is an IPv4 address or nothing: "300.1.1.1" is not a name.
+  if (/^[0-9.]+$/.test(host)) return isIPv4(host)
+  if (host.length > 253) return false
+  if (!host.split('.').every((label) => /^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$/.test(label))) return false
+  // Node must read the name as this name. It reads "0x7f.1" as the address 127.0.0.1 and refuses "server.5",
+  // so neither is a name a request could be sent to as written.
+  try {
+    return new URL(`http://${host}/`).hostname.toLowerCase() === host.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
+function isPort(port: string): boolean {
+  return /^[0-9]{1,5}$/.test(port) && Number(port) >= 1 && Number(port) <= 65535
+}
+
+// --- Validation ---
+
+/** One thing wrong with a configuration. */
+export interface ConfigProblem {
+  /** The field, as a path such as `options.commandsNetwork`; empty for the file as a whole. */
+  readonly field: string
+  /** What is wrong, in a sentence that names the field. */
+  readonly message: string
+}
+
+export type ConfigValidation =
+  | { readonly ok: true; readonly config: FieldbookConfig }
+  | { readonly ok: false; readonly problems: readonly ConfigProblem[] }
+
+/** A configuration that is not valid, with every problem found. */
+export class ConfigError extends Error {
+  override name = 'ConfigError'
+  readonly problems: readonly ConfigProblem[]
+
+  /**
+   * @param problems - what is wrong; at least one.
+   * @param file - the file the configuration came from, to name it in the message.
+   */
+  constructor(problems: readonly ConfigProblem[], file?: string) {
+    const subject = file === undefined ? 'The configuration' : file
+    super(`${subject} is not valid:\n${problems.map((problem) => `- ${problem.message}`).join('\n')}`)
+    this.problems = problems
+  }
+}
+
+/**
+ * Check a parsed `config.json` and fill in what it leaves out.
+ *
+ * `version` and `server.url` are required. `model` and `options` and each key in them are optional and get their
+ * defaults, so a file written before an option existed stays valid. Anything Fieldbook does not know is a problem,
+ * not something to ignore: a misspelt option would otherwise silently do nothing.
+ * @returns the complete configuration, or every problem found.
+ */
+export function validateConfig(value: unknown): ConfigValidation {
+  const problems: ConfigProblem[] = []
+  const report = (field: string, message: string): void => {
+    problems.push({ field, message })
+  }
+
+  if (!isRecord(value)) {
+    return { ok: false, problems: [{ field: '', message: 'The configuration must be a JSON object.' }] }
+  }
+  reportUnknownKeys(value, ['version', 'server', 'model', 'options'], '', report)
+
+  if (value['version'] === undefined) {
+    report('version', `version is missing. This Fieldbook reads version ${CONFIG_VERSION}.`)
+  } else if (value['version'] !== CONFIG_VERSION) {
+    report('version', `version is ${shown(value['version'])}, and this Fieldbook reads version ${CONFIG_VERSION}.`)
+  }
+
+  let url = ''
+  const server = value['server']
+  if (!isRecord(server)) {
+    report('server', 'server must be an object with the server\'s address in "url".')
+  } else {
+    reportUnknownKeys(server, ['url'], 'server', report)
+    const found = server['url']
+    if (typeof found !== 'string') {
+      report('server.url', 'server.url must be the server\'s address, for example "http://YOUR-SERVER.local:8080".')
+    } else {
+      try {
+        url = normalizeServer(found)
+        if (url !== found) report('server.url', `server.url must be written as "${url}": no trailing slash, no path, and for http the port.`)
+      } catch (error) {
+        report('server.url', `server.url is not a server address. ${(error as Error).message}`)
+      }
+    }
+  }
+
+  const model = { ...DEFAULT_MODEL }
+  const givenModel = value['model']
+  if (givenModel !== undefined) {
+    if (!isRecord(givenModel)) {
+      report('model', 'model must be an object.')
+    } else {
+      reportUnknownKeys(givenModel, ['id', 'contextWindow', 'images'], 'model', report)
+      const { id, contextWindow, images } = givenModel
+      if (id !== undefined) {
+        if (typeof id === 'string' && /^[\x21-\x7E]{1,200}$/.test(id)) model.id = id
+        else report('model.id', "model.id must be the model's name on the server, with no spaces in it.")
+      }
+      if (contextWindow !== undefined) {
+        if (isTokenCount(contextWindow)) model.contextWindow = contextWindow
+        else report('model.contextWindow', `model.contextWindow must be a whole number of tokens, 1 or more (found ${shown(contextWindow)}).`)
+      }
+      if (images !== undefined) {
+        if (typeof images === 'boolean') model.images = images
+        else report('model.images', `model.images must be true or false (found ${shown(images)}).`)
+      }
+    }
+  }
+
+  const options = { ...DEFAULT_OPTIONS }
+  const givenOptions = value['options']
+  if (givenOptions !== undefined) {
+    if (!isRecord(givenOptions)) {
+      report('options', 'options must be an object.')
+    } else {
+      reportUnknownKeys(givenOptions, ['commandsNetwork', 'useAgentsHome'], 'options', report)
+      const { commandsNetwork, useAgentsHome } = givenOptions
+      if (commandsNetwork !== undefined) {
+        if (commandsNetwork === 'ask' || commandsNetwork === 'allow') options.commandsNetwork = commandsNetwork
+        else report('options.commandsNetwork', `options.commandsNetwork must be "ask" or "allow" (found ${shown(commandsNetwork)}).`)
+      }
+      if (useAgentsHome !== undefined) {
+        if (typeof useAgentsHome === 'boolean') options.useAgentsHome = useAgentsHome
+        else report('options.useAgentsHome', `options.useAgentsHome must be true or false (found ${shown(useAgentsHome)}).`)
+      }
+    }
+  }
+
+  if (problems.length > 0) return { ok: false, problems }
+  return { ok: true, config: { version: CONFIG_VERSION, server: { url }, model, options } }
+}
+
+/**
+ * The complete configuration for a parsed `config.json`.
+ * @throws ConfigError listing every problem.
+ */
+export function parseConfig(value: unknown): FieldbookConfig {
+  const result = validateConfig(value)
+  if (!result.ok) throw new ConfigError(result.problems)
+  return result.config
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
+}
+
+function reportUnknownKeys(
+  object: Record<string, unknown>,
+  known: readonly string[],
+  prefix: string,
+  report: (field: string, message: string) => void,
+): void {
+  for (const key of Object.keys(object)) {
+    if (known.includes(key)) continue
+    const field = prefix === '' ? key : `${prefix}.${key}`
+    report(field, `${shownName(field)} is not a setting Fieldbook knows.`)
+  }
+}
+
+/** A wrong value, short enough to print. */
+function shown(value: unknown): string {
+  const text = JSON.stringify(value) ?? String(value)
+  return text.length <= 40 ? text : `${text.slice(0, 37)}...`
+}
+
+function shownName(field: string): string {
+  return field.length <= 60 ? field : `${field.slice(0, 57)}...`
+}
+
+// --- The file ---
+
+/**
+ * Read and check `config.json`.
+ * @returns the configuration, or `undefined` when the file does not exist (setup has not run).
+ * @throws ConfigError when the file is not JSON or not a valid configuration.
+ */
+export async function loadConfig(file: string): Promise<FieldbookConfig | undefined> {
+  let text: string
+  try {
+    text = await readFile(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+  let value: unknown
+  try {
+    // A byte-order mark, which some editors put first, is not part of the JSON.
+    value = JSON.parse(text.replace(/^\uFEFF/, ''))
+  } catch (error) {
+    throw new ConfigError([{ field: '', message: `It is not JSON (${(error as Error).message}).` }], file)
+  }
+  const result = validateConfig(value)
+  if (!result.ok) throw new ConfigError(result.problems, file)
+  return result.config
+}
+
+/**
+ * Check a configuration and write it as `config.json`, replacing the file in one step.
+ * @throws ConfigError when the configuration is not valid; nothing is written then.
+ */
+export async function saveConfig(file: string, config: FieldbookConfig): Promise<void> {
+  const checked = parseConfig(config)
+  await writeFileAtomic(file, `${JSON.stringify(checked, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+}
+
+// --- Telling two configurations apart ---
+
+/**
+ * JSON with one spelling for each value: object keys in code-point order, no spaces. A key whose value is
+ * `undefined` is left out, as `JSON.stringify` does.
+ * @throws TypeError for anything JSON cannot hold: a number that is not finite, a function, a class instance.
+ */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value)
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new TypeError('canonicalJson: a number must be finite')
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`
+  if (typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    const object = value as Record<string, unknown>
+    const members = Object.keys(object)
+      .filter((key) => object[key] !== undefined)
+      .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`)
+    return `{${members.join(',')}}`
+  }
+  throw new TypeError(`canonicalJson: cannot write a value of type ${value === undefined ? 'undefined' : typeof value}`)
+}
+
+/**
+ * A fingerprint of a configuration and of whatever else decides how the agent runs (versions, paths). The agent
+ * records the one it was started with; a different one now means it has to be restarted to match.
+ * @param config - the configuration.
+ * @param extra - the other facts, as JSON. The order of object keys does not matter.
+ * @returns a SHA-256 in hexadecimal.
+ */
+export function configHash(config: FieldbookConfig, extra: unknown = null): string {
+  return createHash('sha256').update(canonicalJson({ config, extra })).digest('hex')
+}

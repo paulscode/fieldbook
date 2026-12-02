@@ -3,7 +3,27 @@ import * as shared from '../src/index.ts'
 
 // What setup and the extension may import. A name that disappears from this list breaks them, so removing one is
 // a decision, not an accident.
-const PUBLIC_API: string[] = ['fieldbookPaths']
+const PUBLIC_API: string[] = [
+  // atomic
+  'writeFileAtomic',
+  // config
+  'canonicalJson',
+  'CONFIG_VERSION',
+  'ConfigError',
+  'configHash',
+  'DEFAULT_MODEL',
+  'DEFAULT_OPTIONS',
+  'DEFAULT_SERVER_PORT',
+  'defaultConfig',
+  'loadConfig',
+  'normalizeServer',
+  'parseConfig',
+  'saveConfig',
+  'ServerAddressError',
+  'validateConfig',
+  // paths
+  'fieldbookPaths',
+]
 
 describe('the package entry point', () => {
   it('exports exactly the public API', () => {
