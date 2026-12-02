@@ -7,9 +7,10 @@
 // 2. Stop the dsh of a supervisor that was killed: only when agent.json is from this computer and this boot, the
 //    process it names is alive with the recorded start time, and its command line is the pinned dsh's for this home.
 // 3. Before each start of dsh, the lockdown check (lockdown.ts): the patch is generated again from config.json, so
-//    that it can never drift from it; dsh's home is checked for files that would change dsh unseen, and its profile
-//    for bundles and packages of its own; then `dsh web --patch FILE --dump-config` and the check of what it prints.
-//    Any finding, and dsh is not started: the findings go into agent.json and the status answer.
+//    that it can never drift from it; dsh's home is checked for files that would change dsh unseen, its profile for
+//    bundles and packages of its own, and the sandbox script, where it is used, against the one Fieldbook writes;
+//    then `dsh web --patch FILE --dump-config` and the check of what it prints. Any finding, and dsh is not started:
+//    the findings go into agent.json and the status answer.
 // 4. Start dsh in the runtime folder, with the environment of whoever started the agent less what could reconfigure
 //    dsh, and wait for its ready line; check the running dsh (checkRunning). Its sign-in URL stays in memory: it is
 //    handed out on the control socket (`signin`), never written to a file.
@@ -45,6 +46,7 @@ import { AgentLog } from './log.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
 import type { RestartPolicy } from './restart.ts'
+import { checkSandboxScript } from './sandbox-script.ts'
 
 export interface ServeAgentOptions {
   readonly paths: FieldbookPaths
@@ -132,8 +134,8 @@ interface Prepared {
   readonly dump: DshProgram
   readonly config: FieldbookConfig
   readonly pin: PinFiles
-  /** The sandbox script the patch names; `undefined` where dsh's own sandbox is used. */
-  readonly sandboxRunner: string | undefined
+  /** The sandbox script the patch names, and the bwrap it runs; `undefined` where dsh's own sandbox is used. */
+  readonly sandbox: { readonly runner: string; readonly bwrap: string } | undefined
   readonly dshVersion: string
   readonly nodeVersion: string
   readonly configHash: string
@@ -321,10 +323,10 @@ class Supervisor {
     if (removed.length > 0) this.#log.note(`left out of dsh's environment: ${removed.join(', ')}`)
     if (proxies.length > 0) this.#log.note(`passed on to the agent's commands: ${proxies.join(', ')}; the server is reached directly`)
 
-    // dsh's home first: what is in it could change what even the dump does.
-    const home = await this.#checkHome()
-    if (!home.ok) {
-      await this.#fail(PRIVACY_CHECK_FAILED, home.findings)
+    // The files first: what is in dsh's home could change what even the dump does.
+    const files = await this.#checkFiles(prepared)
+    if (!files.ok) {
+      await this.#fail(PRIVACY_CHECK_FAILED, files.findings)
       return 'not-started'
     }
     const dump = await runDump(prepared.dump, { signal: this.#stopping.signal })
@@ -345,7 +347,7 @@ class Supervisor {
         pinnedRows: prepared.pin.pinnedRows,
         pinnedDefaults: prepared.pin.pinnedDefaults,
         appVersion: this.#options.appVersion,
-        sandboxRunner: prepared.sandboxRunner,
+        sandboxRunner: prepared.sandbox?.runner,
       })
     } catch (error) {
       verdict = { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not run: ${messageOf(error)}` }] }
@@ -422,8 +424,8 @@ class Supervisor {
     const config = await loadConfig(paths.configJson)
     if (config === undefined) throw new NotSetUp(`Fieldbook is not set up: ${paths.configJson} does not exist. Run fieldbook setup.`)
     const pin = await readPinFiles(installed.pinDir)
-    const sandboxRunner = installed.sandbox === null ? undefined : paths.sandboxRunner
-    const patch = generatePatch(config, { appVersion: this.#options.appVersion, sandboxRunner })
+    const sandbox = installed.sandbox === null ? undefined : { runner: paths.sandboxRunner, bwrap: installed.sandbox.bwrap }
+    const patch = generatePatch(config, { appVersion: this.#options.appVersion, sandboxRunner: sandbox?.runner })
     await writeFileAtomic(paths.patchFile, patch, { mode: 0o600, dirMode: 0o700 })
     await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
     await mkdir(paths.agentsHome, { recursive: true, mode: 0o700 })
@@ -434,7 +436,7 @@ class Supervisor {
       dump: { ...dshDumpCommand(command), cwd: paths.runDir, env },
       config,
       pin,
-      sandboxRunner,
+      sandbox,
       dshVersion: installed.version,
       nodeVersion: installed.nodeVersion,
       configHash: agentConfigHash({ config, dshVersion: installed.version, nodeVersion: installed.nodeVersion, patch }),
@@ -455,17 +457,18 @@ class Supervisor {
   }
 
   /**
-   * The checks of dsh's home before a start: files that would change dsh without showing in its dump, and the
-   * bundles and packages its profile names (once dsh has made its profile).
+   * The checks of files before a start: in dsh's home, those that would change dsh without showing in its dump; the
+   * bundles and packages its profile names (once dsh has made its profile); and the sandbox script, where it is used.
    */
-  async #checkHome(): Promise<CheckResult> {
+  async #checkFiles(prepared: Prepared): Promise<CheckResult> {
     const { paths } = this.#options
     try {
       const findings: CheckFinding[] = [...(await checkHomeFiles(paths)).findings]
       if (await exists(paths.profilePackageJson)) findings.push(...checkProfileBundles(await readFile(paths.profilePackageJson, 'utf8')).findings)
+      if (prepared.sandbox !== undefined) findings.push(...(await checkSandboxScript({ paths, bwrapPath: prepared.sandbox.bwrap, network: prepared.config.options.commandsNetwork })))
       return { ok: findings.length === 0, findings }
     } catch (error) {
-      return { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not read dsh's home: ${messageOf(error)}` }] }
+      return { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not read Fieldbook's files: ${messageOf(error)}` }] }
     }
   }
 

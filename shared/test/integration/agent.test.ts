@@ -1,11 +1,12 @@
-import { spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { agentStatus, findOrStartAgent, stopAgent } from '../../src/agent/client.ts'
 import type { AgentConnection, AgentError } from '../../src/agent/client.ts'
 import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
+import { writeInstall } from '../../src/agent/install.ts'
 import { bootId, identityOf, isAlive, waitForExit } from '../../src/agent/processes.ts'
 import { cancelTurn, createSession, followSession, promptSession, sessionEvents, sessionState } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
@@ -13,7 +14,8 @@ import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
 import { loadConfig } from '../../src/config.ts'
 import { generatePatch } from '../../src/patch.ts'
-import { eventually, integrationSettings, makeHome, scripted, supervisorFor } from './helpers.ts'
+import { sandboxRunnerScript } from '../../src/sandbox-runner.ts'
+import { eventually, integrationSettings, makeHome, scripted, supervisorFor, testInstall } from './helpers.ts'
 import type { TestHome } from './helpers.ts'
 
 // Each test starts or drives dsh, which takes seconds; on a busy machine, more.
@@ -54,6 +56,28 @@ async function refused(target: TestHome): Promise<AgentError> {
 }
 
 const PRIVACY_CHECK_FAILED = "Fieldbook won't start the agent: a privacy check failed."
+
+/** bwrap, where it can make dsh's sandbox here; otherwise why not. */
+function usableBwrap(): { bwrap: string } | { why: string } {
+  if (process.platform !== 'linux') return { why: 'bwrap is a Linux program' }
+  const bwrap = (process.env['PATH'] ?? '')
+    .split(delimiter)
+    .filter((folder) => folder !== '')
+    .map((folder) => join(folder, 'bwrap'))
+    .find((candidate) => {
+      try {
+        accessSync(candidate, constants.X_OK)
+        return true
+      } catch {
+        return false
+      }
+    })
+  if (bwrap === undefined) return { why: 'bwrap is not installed' }
+  const probe = spawnSync(bwrap, ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--unshare-net', '--', 'true'], { encoding: 'utf8', timeout: 10_000 })
+  return probe.status === 0 ? { bwrap } : { why: `bwrap cannot make its sandbox here (${(probe.stderr || String(probe.status)).trim().split('\n')[0] ?? ''})` }
+}
+
+const BWRAP = usableBwrap()
 
 /** The events of a session, oldest first, read through the gateway. */
 async function eventsOf(gw: GatewayClient, sessionId: string): Promise<SessionEvent[]> {
@@ -436,4 +460,46 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect((await connect(target)).status.state).toBe('ready')
   })
 
+})
+
+describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with the sandbox script${'why' in BWRAP ? ` (skipped: ${BWRAP.why})` : ''}`, () => {
+  it('runs commands through the script it checked, and does not start dsh with a script that is not as Fieldbook writes it', async () => {
+    if (settings === undefined || 'why' in BWRAP) throw new Error('unreachable: the suite is skipped')
+    const target = await home()
+    const { paths } = target
+    await writeInstall(paths.installJson, await testInstall(settings, BWRAP.bwrap))
+    const config = await loadConfig(paths.configJson)
+    if (config === undefined) throw new Error('no config.json')
+    // As setup writes them.
+    const script = sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, credentialsFile: paths.credentialsFile, runDir: paths.runDir, emptyFile: paths.emptyFile, network: config.options.commandsNetwork })
+    mkdirSync(dirname(paths.sandboxRunner), { recursive: true, mode: 0o700 })
+    writeFileSync(paths.sandboxRunner, script, { mode: 0o700 })
+    writeFileSync(paths.emptyFile, '', { mode: 0o600 })
+
+    const connection = await connect(target)
+    expect(readFileSync(paths.patchFile, 'utf8')).toContain(paths.sandboxRunner)
+    const gw = await GatewayClient.signIn(connection.launchUrl)
+    const { sessionId } = await createSession(gw, { cwd: target.project })
+    // dsh's own sandbox would show the credentials file, with the token in it; the script shows an empty file.
+    const look = scripted('bash', { description: 'Look', command: `printf 'size=%s sandboxed\\n' "$(wc -c < ${paths.credentialsFile})"` })
+    await promptSession(gw, { sessionId, content: `Look. ${look}` })
+    await eventually(async () => (await eventsOf(gw, sessionId)).some((event) => event.type === 'turn/end'), 60_000, 'the turn to end')
+    expect(JSON.stringify((await eventsOf(gw, sessionId)).filter((event) => event.type === 'tool/result'))).toContain('size=0 sandboxed')
+    gw.close()
+    expect(await stopAgent(paths, { force: true })).toBe('stopped')
+    for (const held of connections.splice(0)) await held.dispose()
+
+    appendFileSync(paths.sandboxRunner, 'echo changed\n')
+    const changed = await refused(target)
+    expect(changed.message).toBe(PRIVACY_CHECK_FAILED)
+    expect(changed.findings).toEqual([{ code: 'sandbox-script', message: expect.stringMatching(/^The sandbox script .* is not the one Fieldbook writes .* Run fieldbook setup again: it writes the script anew\.$/) }])
+
+    writeFileSync(paths.sandboxRunner, script)
+    chmodSync(paths.sandboxRunner, 0o755)
+    const loose = await refused(target)
+    expect(loose.findings).toEqual([{ code: 'sandbox-script', message: expect.stringContaining('has mode 0755') }])
+
+    chmodSync(paths.sandboxRunner, 0o700)
+    expect((await connect(target)).status.state).toBe('ready')
+  })
 })

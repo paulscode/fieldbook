@@ -162,6 +162,8 @@ export type { ServerCapacity, SubagentLimitDecision, SubagentLimitInput, Subagen
 export { agentFiles, readAgentRecord } from './agent/files.ts'
 export type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './agent/files.ts'
 export { InstallError, readInstall, readPinFiles, resolveDshLauncher, writeInstall } from './agent/install.ts'
+export { checkSandboxScript } from './agent/sandbox-script.ts'
+export type { SandboxScriptCheck } from './agent/sandbox-script.ts'
 export type { DshLauncher, InstallRecord, PinFiles } from './agent/install.ts'
 export { agentConfigHash, dshEnvironment, STARTED_BY_VARIABLE } from './agent/launch.ts'
 export type { AgentConfigFacts, DshEnvironment } from './agent/launch.ts'

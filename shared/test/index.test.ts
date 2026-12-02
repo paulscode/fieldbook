@@ -131,6 +131,7 @@ const PUBLIC_API: string[] = [
   'readPinFiles',
   'resolveDshLauncher',
   'writeInstall',
+  'checkSandboxScript',
   'agentConfigHash',
   'dshEnvironment',
   'STARTED_BY_VARIABLE',
