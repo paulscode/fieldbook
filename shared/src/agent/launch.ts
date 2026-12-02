@@ -5,13 +5,21 @@ import type { FieldbookConfig } from '../config.ts'
 import { TOKEN_REF } from '../credentials.ts'
 
 /**
- * Variables that could reconfigure dsh, by the start of their name. `DSH_` is dsh's own (`DSH_PERMISSION_MODE` set to
- * `danger-full-access` removes the sandbox from new sessions as dsh ships). `DEEPSEEK_` is every DeepSeek variable dsh
- * reads at the pin: `DEEPSEEK_API_KEY` (dsh-llm-deepseek-api-key, dsh-web-deepseek-api, dsh-web-search-deepseek),
- * `DEEPSEEK_BASE_URL` (dsh-llm-deepseek), `DEEPSEEK_SEARCH_BASE_URL` (dsh-web-search-deepseek) and
- * `DEEPSEEK_FILES_API_TIMEOUT` (dsh-llm-deepseek). The DeepSeek account provider reads none of its own.
+ * Variables that could reconfigure dsh, by the start of their name, in any letter case.
+ * - `DSH_` is dsh's own (`DSH_PERMISSION_MODE` set to `danger-full-access` removes the sandbox from new sessions as
+ *   dsh ships).
+ * - `DEEPSEEK_` is every DeepSeek variable dsh reads at the pin: `DEEPSEEK_API_KEY` (dsh-llm-deepseek-api-key,
+ *   dsh-web-deepseek-api, dsh-web-search-deepseek), `DEEPSEEK_BASE_URL` (dsh-llm-deepseek),
+ *   `DEEPSEEK_SEARCH_BASE_URL` (dsh-web-search-deepseek) and `DEEPSEEK_FILES_API_TIMEOUT` (dsh-llm-deepseek). The
+ *   DeepSeek account provider reads none of its own.
+ * - `NODE_` is Node's own: `NODE_OPTIONS` can load any code into dsh, and `NODE_TLS_REJECT_UNAUTHORIZED`,
+ *   `NODE_EXTRA_CA_CERTS` and `NODE_PATH` change what it trusts and loads. What Fieldbook decides for Node goes on
+ *   the command line instead (`--use-system-ca`). The agent's commands lose them too, `NODE_ENV` among them.
  */
-export const REMOVED_PREFIXES: readonly string[] = ['DSH_', 'DEEPSEEK_']
+export const REMOVED_PREFIXES: readonly string[] = ['DSH_', 'DEEPSEEK_', 'NODE_']
+
+/** Proxy variables, passed on for the agent's commands; the server itself is never reached through them. */
+const PROXY_NAMES: readonly string[] = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']
 
 /**
  * Tells a supervisor which kind of client started it (`cli`, `vscode`, `web`). Set by findOrStartAgent; read by
@@ -33,18 +41,34 @@ export interface DshEnvironmentOptions {
   readonly serverUrl: string
 }
 
+/** dsh's environment, and what was done to the person's to make it. */
+export interface DshEnvironment {
+  readonly env: Record<string, string>
+  /** The names of the person's variables left out, in their order (never their values). */
+  readonly removed: readonly string[]
+  /** The names of the proxy variables passed on, for the agent's commands. */
+  readonly proxies: readonly string[]
+}
+
 /**
  * dsh's environment: the person's own, because the agent's commands need it (PATH, language, their tools), minus
  * anything that could reconfigure dsh; then Fieldbook's own settings. Proxy variables are kept, for the agent's
- * commands, but the server is never reached through a proxy.
+ * commands; the server's host is added to `no_proxy` and `NO_PROXY` last, so that nothing inherited can take it out
+ * and the server is never reached through a proxy.
  */
-export function dshEnvironment(base: Readonly<Record<string, string | undefined>>, options: DshEnvironmentOptions): Record<string, string> {
+export function dshEnvironment(base: Readonly<Record<string, string | undefined>>, options: DshEnvironmentOptions): DshEnvironment {
   const env: Record<string, string> = {}
+  const removed: string[] = []
+  const proxies: string[] = []
   for (const [name, value] of Object.entries(base)) {
     if (value === undefined) continue
     const upper = name.toUpperCase()
-    if (REMOVED_PREFIXES.some((prefix) => upper.startsWith(prefix))) continue
-    if (REMOVED_NAMES.includes(upper)) continue
+    if (REMOVED_PREFIXES.some((prefix) => upper.startsWith(prefix)) || REMOVED_NAMES.includes(upper)) {
+      // The supervisor's own note is not the person's to be told about.
+      if (upper !== STARTED_BY_VARIABLE) removed.push(name)
+      continue
+    }
+    if (PROXY_NAMES.includes(upper) && value !== '') proxies.push(name)
     env[name] = value
   }
   env['DSH_HOME'] = options.dshHome
@@ -57,7 +81,7 @@ export function dshEnvironment(base: Readonly<Record<string, string | undefined>
   const upper = base['NO_PROXY']
   env['no_proxy'] = withHost(lower ?? upper ?? '', host)
   env['NO_PROXY'] = withHost(upper ?? lower ?? '', host)
-  return env
+  return { env, removed, proxies }
 }
 
 /**

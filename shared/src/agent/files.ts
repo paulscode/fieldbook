@@ -68,6 +68,15 @@ export interface ProcessIdentity {
   readonly startTime: string | null
 }
 
+/**
+ * What dsh's environment left out of the starter's, and the proxies it kept: names only, never values. Doctor and
+ * the panel use it to explain why, say, the person's NODE_OPTIONS does not reach the agent's commands.
+ */
+export interface EnvironmentReport {
+  readonly removed: readonly string[]
+  readonly proxies: readonly string[]
+}
+
 /** What `agent.json` holds. */
 export interface AgentRecord {
   readonly version: 1
@@ -83,6 +92,8 @@ export interface AgentRecord {
    * gets that client's environment, whoever asks for the command.
    */
   readonly startedBy: string | null
+  /** Once dsh's environment has been made: what it left out, and the proxies it kept. */
+  readonly environment: EnvironmentReport | null
   readonly dshVersion: string | null
   readonly nodeVersion: string | null
   /** The configuration dsh was started with (see agentConfigHash). */
@@ -142,6 +153,7 @@ export function parseAgentRecord(value: unknown): AgentRecord | undefined {
     supervisor,
     dsh: parseIdentity(value['dsh']) ?? null,
     startedBy: textOrNull(value['startedBy']),
+    environment: parseEnvironmentReport(value['environment']),
     dshVersion: textOrNull(value['dshVersion']),
     nodeVersion: textOrNull(value['nodeVersion']),
     configHash: textOrNull(value['configHash']),
@@ -149,6 +161,13 @@ export function parseAgentRecord(value: unknown): AgentRecord | undefined {
     readyAt: textOrNull(value['readyAt']),
     failure: parseFailure(value['failure']),
   }
+}
+
+/** @returns the report, or `null` when the value is not one. */
+export function parseEnvironmentReport(value: unknown): EnvironmentReport | null {
+  if (!isObject(value)) return null
+  const names = (list: unknown): string[] => (Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string') : [])
+  return { removed: names(value['removed']), proxies: names(value['proxies']) }
 }
 
 function parseIdentity(value: unknown): ProcessIdentity | undefined {

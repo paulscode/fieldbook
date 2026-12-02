@@ -227,19 +227,35 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     gw.close()
   })
 
-  it('keeps DSH_ and DeepSeek variables of the environment from dsh, and the sandbox as configured', async () => {
+  it('keeps DSH_, DeepSeek and NODE_ variables from dsh, passes proxies to its commands but reaches the server directly, and keeps the sandbox', async () => {
     const target = await home({
       DSH_PERMISSION_MODE: 'danger-full-access',
       DEEPSEEK_API_KEY: 'TESTTEST-not-a-key',
       DEEPSEEK_BASE_URL: 'http://192.0.2.1/',
       OUTCROP_API_KEY: 'lls_TESTTEST_not_a_token',
+      // Harmless to the supervisor, which runs with the starter's environment as the person's own command does;
+      // dsh must not see either.
+      NODE_OPTIONS: '--max-old-space-size=3071',
+      NODE_TLS_REJECT_UNAUTHORIZED: '0',
+      // A proxy that leads nowhere: the agent's commands get it, and the server must be reached around it.
+      HTTPS_PROXY: 'http://192.0.2.1:3128',
+      HTTP_PROXY: 'http://192.0.2.1:3128',
       no_proxy: 'example.invalid',
     })
     const connection = await connect(target)
     const environ = readFileSync(`/proc/${connection.status.dshPid ?? 0}/environ`, 'utf8').split('\0')
-    for (const name of ['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'OUTCROP_API_KEY']) {
+    for (const name of ['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'OUTCROP_API_KEY', 'NODE_OPTIONS', 'NODE_TLS_REJECT_UNAUTHORIZED']) {
       expect(environ.filter((entry) => entry.startsWith(`${name}=`))).toEqual([])
     }
+    expect(environ).toContain('HTTPS_PROXY=http://192.0.2.1:3128')
+    const reported = (await agentStatus(target.paths))?.environment
+    expect(reported?.removed).toEqual(expect.arrayContaining(['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'OUTCROP_API_KEY', 'NODE_OPTIONS', 'NODE_TLS_REJECT_UNAUTHORIZED']))
+    expect(reported?.proxies).toEqual(expect.arrayContaining(['HTTPS_PROXY', 'HTTP_PROXY']))
+    expect((await readAgentRecord(agentFiles(target.paths).record))?.environment).toEqual(reported)
+    const log = readFileSync(agentFiles(target.paths).log, 'utf8')
+    expect(log).toMatch(/left out of dsh's environment: .*NODE_OPTIONS/)
+    expect(log).not.toContain('max-old-space-size')
+    expect(log).not.toContain('TESTTEST')
     expect(environ).toContain(`DSH_HOME=${target.paths.dshHome}`)
     expect(environ).toContain(`DSH_AGENTS_HOME=${target.paths.agentsHome}`)
     expect(environ).toContain('DSH_TELEMETRY_MODE=DISABLED')
@@ -258,6 +274,10 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     })
     await eventually(() => permissions !== undefined, 10_000, 'the snapshot')
     expect(permissions).toEqual({ currentValue: 'workspace-write' })
+    // The proxy leads nowhere, so an answer means the server was reached directly.
+    await promptSession(gw, { sessionId, content: 'Say hello.' })
+    await eventually(async () => (await eventsOf(gw, sessionId)).some((event) => event.type === 'turn/end'), 60_000, 'the turn to end')
+    expect((await eventsOf(gw, sessionId)).flatMap((event) => turnEndOf(event)?.kind ?? [])).toEqual(['completed'])
     follow.close()
     gw.close()
   })
@@ -291,6 +311,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
           supervisor: { pid: 2147483646, startTime: '1' },
           dsh: { pid, startTime },
           startedBy: 'cli',
+          environment: null,
           dshVersion: null,
           nodeVersion: null,
           configHash: null,

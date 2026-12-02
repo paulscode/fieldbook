@@ -30,7 +30,7 @@ import type { ControlAnswer, ControlHandler } from './control.ts'
 import { runDump, startDsh, verifyRunningDsh } from './dsh.ts'
 import type { CheckResult, DshProgram, VerifyDump, VerifyRunning } from './dsh.ts'
 import { agentFiles, isCurrentRecord, readAgentRecord, writeAgentRecord } from './files.ts'
-import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, ProcessIdentity } from './files.ts'
+import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './files.ts'
 import { readInstall, resolveDshLauncher } from './install.ts'
 import { agentConfigHash, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
 import { liveLeases, removeTimedLeases } from './leases.ts'
@@ -92,6 +92,8 @@ export interface AgentStatus {
   readonly dshPid: number | null
   /** The kind of client that started the agent; every command the agent runs gets its environment. */
   readonly startedBy: string | null
+  /** What dsh's environment left out of the starter's, and the proxies it kept: names only. */
+  readonly environment: EnvironmentReport | null
   readonly versions: { readonly fieldbook: string | null; readonly dsh: string | null; readonly node: string | null }
   readonly configHash: string | null
   readonly startedAt: string
@@ -124,6 +126,7 @@ interface Prepared {
   readonly dshVersion: string
   readonly nodeVersion: string
   readonly configHash: string
+  readonly environment: EnvironmentReport
 }
 
 /** What sessions and jobs are doing, as far as dsh says. */
@@ -157,6 +160,7 @@ class Supervisor {
   #dshVersion: string | null = null
   #nodeVersion: string | null = null
   #configHash: string | null = null
+  #environment: EnvironmentReport | null = null
   #lastError: AgentFailure | null = null
   #failures: number[] = []
   #restarts = 0
@@ -285,6 +289,10 @@ class Supervisor {
     this.#dshVersion = prepared.dshVersion
     this.#nodeVersion = prepared.nodeVersion
     this.#configHash = prepared.configHash
+    this.#environment = prepared.environment
+    const { removed, proxies } = prepared.environment
+    if (removed.length > 0) this.#log.note(`left out of dsh's environment: ${removed.join(', ')}`)
+    if (proxies.length > 0) this.#log.note(`passed on to the agent's commands: ${proxies.join(', ')}; the server is reached directly`)
 
     const dump = await runDump(prepared.dump, { signal: this.#stopping.signal })
     if (this.#stopped) return 'not-started'
@@ -377,7 +385,7 @@ class Supervisor {
     }
     await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
     await mkdir(paths.agentsHome, { recursive: true, mode: 0o700 })
-    const env = dshEnvironment(this.#options.env ?? process.env, { dshHome: paths.dshHome, agentsHome: paths.agentsHome, serverUrl: config.server.url })
+    const { env, removed, proxies } = dshEnvironment(this.#options.env ?? process.env, { dshHome: paths.dshHome, agentsHome: paths.agentsHome, serverUrl: config.server.url })
     const command = { nodePath: launcher.nodePath, launcher: launcher.launcher, patchFile: paths.patchFile, serverUrl: config.server.url }
     return {
       web: { ...dshWebCommand(command), cwd: paths.runDir, env },
@@ -385,6 +393,7 @@ class Supervisor {
       dshVersion: launcher.version,
       nodeVersion: launcher.nodeVersion,
       configHash: agentConfigHash({ config, dshVersion: launcher.version, nodeVersion: launcher.nodeVersion, patch }),
+      environment: { removed, proxies },
     }
   }
 
@@ -467,6 +476,7 @@ class Supervisor {
       supervisor: this.#self,
       dsh: this.#dsh === undefined ? null : this.#dshIdentity,
       startedBy: this.#options.startedBy ?? null,
+      environment: this.#environment,
       dshVersion: this.#dshVersion,
       nodeVersion: this.#nodeVersion,
       configHash: this.#configHash,
@@ -555,6 +565,7 @@ class Supervisor {
       supervisorPid: process.pid,
       dshPid: this.#dsh?.pid ?? null,
       startedBy: this.#options.startedBy ?? null,
+      environment: this.#environment,
       versions: { fieldbook: this.#options.appVersion ?? null, dsh: this.#dshVersion, node: this.#nodeVersion },
       configHash: this.#configHash,
       startedAt: this.#startedAt,

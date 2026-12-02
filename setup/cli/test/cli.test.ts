@@ -172,6 +172,7 @@ describe('what status says', () => {
     supervisorPid: 4242,
     dshPid: 4243,
     startedBy: 'vscode',
+    environment: { removed: [], proxies: [] },
     versions: { fieldbook: '0.1.0', dsh: '0.2.2-rc.5', node: '24.22.3' },
     configHash: 'x',
     startedAt: '2026-12-02T14:00:00.000Z',
@@ -197,6 +198,12 @@ describe('what status says', () => {
       }),
     ).toBe("Agent: not running. Fieldbook won't start the agent: a privacy check failed.\n  - Another provider is configured.")
     expect(describeAgent({ ...ready, state: 'starting' })).toBe('Agent: starting (DeepSeek Harness 0.2.2-rc.5).')
+    expect(describeAgent({ ...ready, restarts: 0, environment: { removed: ['NODE_OPTIONS'], proxies: [] } })).toMatch(
+      /\n {2}NODE_OPTIONS from your environment is not passed to the agent\.$/,
+    )
+    expect(describeAgent({ ...ready, restarts: 0, environment: { removed: ['NODE_OPTIONS', 'NODE_ENV', 'DSH_PERMISSION_MODE'], proxies: ['HTTPS_PROXY', 'no_proxy'] } })).toMatch(
+      /\n {2}NODE_OPTIONS, NODE_ENV and DSH_PERMISSION_MODE from your environment are not passed to the agent\.\n {2}The agent's commands use your proxy \(HTTPS_PROXY and no_proxy\); the server is reached directly\.$/,
+    )
   })
 
   it('describes the server and its status', () => {

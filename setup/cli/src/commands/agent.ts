@@ -73,7 +73,7 @@ export function describeAgent(found: AgentStatus | undefined): string {
       const jobs = found.jobsRunning === null || found.jobsRunning === 0 ? '' : `, ${found.jobsRunning} background ${found.jobsRunning === 1 ? 'command' : 'commands'}`
       const clients = found.leases === 1 ? '1 client' : `${found.leases} clients`
       const restarts = found.restarts === 0 ? '' : `\n  It was started again ${found.restarts === 1 ? 'once' : `${found.restarts} times`} after stopping unexpectedly.`
-      return `Agent: running since ${clock(found.readyAt ?? found.startedAt)}${version}${by}; ${sessions}${jobs}; ${clients}.${restarts}`
+      return `Agent: running since ${clock(found.readyAt ?? found.startedAt)}${version}${by}; ${sessions}${jobs}; ${clients}.${restarts}${describeEnvironment(found)}`
     }
     case 'starting':
       return `Agent: starting${version}.`
@@ -88,6 +88,27 @@ export function describeAgent(found: AgentStatus | undefined): string {
       return lines.join('\n')
     }
   }
+}
+
+/**
+ * What the agent's environment does not have of the starter's, and the proxies it does: so that the person knows why
+ * their own NODE_OPTIONS, say, does not apply to the agent's commands, and that those commands use their proxy.
+ */
+function describeEnvironment(found: AgentStatus): string {
+  const removed = found.environment?.removed ?? []
+  const proxies = found.environment?.proxies ?? []
+  const lines: string[] = []
+  if (removed.length > 0) {
+    lines.push(`  ${list(removed)} from your environment ${removed.length === 1 ? 'is' : 'are'} not passed to the agent.`)
+  }
+  if (proxies.length > 0) {
+    lines.push(`  The agent's commands use your proxy (${list(proxies)}); the server is reached directly.`)
+  }
+  return lines.map((line) => `\n${line}`).join('')
+}
+
+function list(names: readonly string[]): string {
+  return names.length === 1 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names.at(-1) ?? ''}`
 }
 
 /** The supervisor in the foreground: what `agent start` runs, detached. */

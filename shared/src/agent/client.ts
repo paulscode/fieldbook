@@ -6,7 +6,7 @@ import { dirname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { FieldbookPaths } from '../paths.ts'
 import { AgentUnreachableError, askControl } from './control.ts'
-import { agentFiles, isPid } from './files.ts'
+import { agentFiles, isPid, parseEnvironmentReport } from './files.ts'
 import type { AgentFailure, AgentFiles, AgentState, CheckFinding } from './files.ts'
 import { STARTED_BY_VARIABLE } from './launch.ts'
 import { takeLease, takeTimedLease } from './leases.ts'
@@ -209,6 +209,7 @@ export function parseAgentStatus(value: Readonly<Record<string, unknown>>): Agen
     supervisorPid,
     dshPid: isPid(value['dshPid']) ? value['dshPid'] : null,
     startedBy: text(value['startedBy']),
+    environment: parseEnvironmentReport(value['environment']),
     versions: { fieldbook: text(versions['fieldbook']), dsh: text(versions['dsh']), node: text(versions['node']) },
     configHash: text(value['configHash']),
     startedAt,

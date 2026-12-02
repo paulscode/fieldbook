@@ -10,25 +10,34 @@ describe("dsh's environment", () => {
     HOME: '/home/you',
     LANG: 'en_GB.UTF-8',
     HTTPS_PROXY: 'http://proxy.example:3128',
+    http_proxy: 'http://proxy.example:3128',
+    ALL_PROXY: '',
     DSH_PERMISSION_MODE: 'danger-full-access',
     DSH_HOME: '/home/you/.dsh',
     dsh_profile: 'web',
     DEEPSEEK_API_KEY: 'TESTTEST-not-a-key',
     DEEPSEEK_BASE_URL: 'http://192.0.2.1/',
     DeepSeek_Search_Base_URL: 'http://192.0.2.2/',
+    NODE_OPTIONS: '--require /home/you/evil.js',
+    NODE_TLS_REJECT_UNAUTHORIZED: '0',
+    NODE_EXTRA_CA_CERTS: '/home/you/ca.pem',
+    node_path: '/home/you/lib',
+    NODE_ENV: 'production',
     OUTCROP_API_KEY: 'lls_TESTTEST_not_a_token',
     FIELDBOOK_AGENT_STARTED_BY: 'vscode',
     EMPTY: '',
     GONE: undefined,
   }
 
-  it("is the person's own, less every DSH_ and DEEPSEEK_ variable, the token's name and the supervisor's own note, in any letter case", () => {
-    const env = dshEnvironment(person, { ...HOMES, serverUrl: 'http://YOUR-SERVER.local:8080' })
+  it("is the person's own, less every DSH_, DEEPSEEK_ and NODE_ variable, the token's name and the supervisor's note, in any letter case", () => {
+    const { env } = dshEnvironment(person, { ...HOMES, serverUrl: 'http://YOUR-SERVER.local:8080' })
     expect(env).toEqual({
       PATH: '/usr/bin:/bin',
       HOME: '/home/you',
       LANG: 'en_GB.UTF-8',
       HTTPS_PROXY: 'http://proxy.example:3128',
+      http_proxy: 'http://proxy.example:3128',
+      ALL_PROXY: '',
       EMPTY: '',
       DSH_HOME: HOMES.dshHome,
       DSH_AGENTS_HOME: HOMES.agentsHome,
@@ -39,26 +48,47 @@ describe("dsh's environment", () => {
     })
   })
 
+  it('names what it left out and the proxies it kept, never their values, and not its own note', () => {
+    const { removed, proxies } = dshEnvironment(person, { ...HOMES, serverUrl: 'http://YOUR-SERVER.local:8080' })
+    expect(removed).toEqual([
+      'DSH_PERMISSION_MODE',
+      'DSH_HOME',
+      'dsh_profile',
+      'DEEPSEEK_API_KEY',
+      'DEEPSEEK_BASE_URL',
+      'DeepSeek_Search_Base_URL',
+      'NODE_OPTIONS',
+      'NODE_TLS_REJECT_UNAUTHORIZED',
+      'NODE_EXTRA_CA_CERTS',
+      'node_path',
+      'NODE_ENV',
+      'OUTCROP_API_KEY',
+    ])
+    // An empty one is no proxy.
+    expect(proxies).toEqual(['HTTPS_PROXY', 'http_proxy'])
+    expect(JSON.stringify({ removed, proxies })).not.toMatch(/evil|TESTTEST|proxy\.example/)
+  })
+
   it("adds the server's host name to no_proxy and NO_PROXY, keeping what each had", () => {
-    const env = dshEnvironment({ no_proxy: 'localhost, .corp.example', NO_PROXY: 'localhost' }, { ...HOMES, serverUrl: 'https://YOUR-SERVER.local' })
+    const { env } = dshEnvironment({ no_proxy: 'localhost, .corp.example', NO_PROXY: 'localhost' }, { ...HOMES, serverUrl: 'https://YOUR-SERVER.local' })
     expect(env['no_proxy']).toBe('localhost,.corp.example,your-server.local')
     expect(env['NO_PROXY']).toBe('localhost,your-server.local')
   })
 
   it('starts each from the other when only one is set, so that the lower-case one dsh reads first loses nothing', () => {
-    const env = dshEnvironment({ NO_PROXY: 'intranet.example' }, { ...HOMES, serverUrl: 'http://127.0.0.1:18188' })
+    const { env } = dshEnvironment({ NO_PROXY: 'intranet.example' }, { ...HOMES, serverUrl: 'http://127.0.0.1:18188' })
     expect(env['no_proxy']).toBe('intranet.example,127.0.0.1')
     expect(env['NO_PROXY']).toBe('intranet.example,127.0.0.1')
   })
 
   it('does not list the host twice', () => {
-    const env = dshEnvironment({ no_proxy: 'your-server.local' }, { ...HOMES, serverUrl: 'http://YOUR-SERVER.local:8080' })
+    const { env } = dshEnvironment({ no_proxy: 'your-server.local' }, { ...HOMES, serverUrl: 'http://YOUR-SERVER.local:8080' })
     expect(env['no_proxy']).toBe('your-server.local')
   })
 
   it('writes an IPv6 server without its brackets', () => {
     expect(serverHostName('http://[fd00::1]:8080')).toBe('fd00::1')
-    expect(dshEnvironment({}, { ...HOMES, serverUrl: 'http://[fd00::1]:8080' })['no_proxy']).toBe('fd00::1')
+    expect(dshEnvironment({}, { ...HOMES, serverUrl: 'http://[fd00::1]:8080' }).env['no_proxy']).toBe('fd00::1')
   })
 })
 
