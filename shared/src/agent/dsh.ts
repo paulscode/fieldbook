@@ -1,26 +1,18 @@
-// Running dsh: the configuration dump before a start, the start itself, and the checks of what started.
+// Running dsh: the configuration dump before a start, the start itself, and the check of what started.
 import { execFile, spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import type { GatewayRpc } from '../gateway/client.ts'
-import { listAgentPresets, modelCatalog } from '../gateway/api.ts'
-import { ALL_PRESET_IDS } from '../presets.ts'
+import { checkRunning } from '../lockdown.ts'
 import { redactSecrets } from '../redact.ts'
-import { PROVIDER_ID } from '../rows.ts'
 import type { CheckFinding } from './files.ts'
 import { readyUrlIn } from './launch.ts'
 import { stopChild } from './processes.ts'
 
-/** The outcome of a check. */
+/** The outcome of a check. The lockdown check's results are of this kind. */
 export interface CheckResult {
   readonly ok: boolean
   readonly findings: readonly CheckFinding[]
 }
-
-/**
- * The check of dsh's configuration dump before dsh is started: given what `dsh web --patch FILE --dump-config`
- * printed on stdout and on stderr. The lockdown check is one.
- */
-export type VerifyDump = (dump: string, stderr: string) => CheckResult | Promise<CheckResult>
 
 /**
  * The check of a dsh that has started: its gateway, signed in, and its output so far (redacted). If it fails, dsh is
@@ -131,33 +123,11 @@ export function startDsh(program: DshProgram, options: StartOptions = {}): Promi
 }
 
 /**
- * The check after dsh has started (PLAN §3.4, steps 5 and 6): dsh offers exactly Fieldbook's agent presets, none
- * broken; its model catalog lists only Fieldbook's provider; and its output has no "did not activate" warning.
+ * The check after dsh has started: the lockdown check's `checkRunning`, on what dsh reports through its gateway (its
+ * agent presets and its model catalog, exactly as dsh answers) and on what it has printed since it started.
  */
 export const verifyRunningDsh: VerifyRunning = async (gateway, output) => {
-  const findings: CheckFinding[] = []
-  const presets = await listAgentPresets(gateway, { timeoutMs: 15_000 })
-  const offered = presets.map((preset) => preset.id).sort()
-  const expected = [...ALL_PRESET_IDS].sort()
-  if (offered.join('\n') !== expected.join('\n')) {
-    findings.push({
-      code: 'presets',
-      message: `DeepSeek Harness offers the agent presets ${offered.join(', ') || '(none)'}; Fieldbook expects exactly ${expected.join(', ')}.`,
-    })
-  }
-  for (const preset of presets) {
-    if (preset.broken !== undefined) findings.push({ code: 'preset-broken', message: `The agent preset ${preset.id} cannot start a session: ${preset.broken}` })
-  }
-  const catalog = await modelCatalog(gateway, { timeoutMs: 15_000 })
-  const providers = [...new Set([...catalog.providers.map((provider) => provider.id), ...catalog.failures.map((failure) => failure.id)])]
-  if (providers.length !== 1 || providers[0] !== PROVIDER_ID) {
-    findings.push({
-      code: 'providers',
-      message: `DeepSeek Harness's model catalog lists ${providers.join(', ') || 'no provider'}; Fieldbook expects only ${PROVIDER_ID}.`,
-    })
-  }
-  if (/did not activate/.test(output())) {
-    findings.push({ code: 'did-not-activate', message: 'DeepSeek Harness reported that part of its configuration did not activate (see run/agent.log).' })
-  }
-  return { ok: findings.length === 0, findings }
+  const presets = await gateway.rpc('agentPresets/list', {}, { timeoutMs: 15_000 })
+  const providers = await gateway.rpc('session/modelCatalog', {}, { timeoutMs: 15_000 })
+  return checkRunning({ presets, providers, output: output() })
 }

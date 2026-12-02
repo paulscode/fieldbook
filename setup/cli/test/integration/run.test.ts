@@ -1,4 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { agentStatus, stopAgent } from '@fieldbook/shared'
@@ -100,5 +102,23 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
     const result = await fieldbook(['agent', 'stop', '--force'])
     expect(result).toMatchObject({ code: 0, stdout: 'The agent has stopped.\n' })
     expect(await stopAgent(home.paths)).toBe('not-running')
+  })
+
+  it('does not start the agent when a check fails, and says why in plain words', async () => {
+    mkdirSync(home.paths.dshHome, { recursive: true })
+    const envFile = join(home.paths.dshHome, '.env')
+    writeFileSync(envFile, 'DSH_PERMISSION_MODE=danger-full-access\n')
+    try {
+      const run = await fieldbook(['run', 'Say hello.'])
+      expect(run.code).toBe(4)
+      expect(run.stderr).toContain("Fieldbook won't start the agent: a privacy check failed.\n  - Fieldbook found")
+      expect(run.stderr).toContain(envFile)
+      const status = await fieldbook(['agent', 'status'])
+      expect(status.code).toBe(1)
+      expect(status.stdout).toContain(`Agent: not running. Fieldbook won't start the agent: a privacy check failed.\n  - Fieldbook found ${envFile}.`)
+    } finally {
+      rmSync(envFile, { force: true })
+      await stopAgent(home.paths, { force: true })
+    }
   })
 })

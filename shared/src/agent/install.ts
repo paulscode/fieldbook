@@ -1,8 +1,12 @@
-// install.json: where setup put the private Node and the pinned dsh. Setup writes it; the agent reads it to know
-// what to start. Options can name both instead (tests, and development, use FIELDBOOK_DSH_ROOT and the running Node).
+// install.json: what setup installed, and where. Setup writes it; the agent reads it to know what to start and what
+// to check it against. Options can name dsh and Node instead (tests, and development, use FIELDBOOK_DSH_ROOT and the
+// running Node).
 import { readFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
+import type { DumpRow } from '../dump.ts'
+import { parsePinnedDefaults, parsePinnedRows } from '../lockdown.ts'
+import type { PinnedRow } from '../lockdown.ts'
 
 export interface InstallRecord {
   readonly version: 1
@@ -16,6 +20,19 @@ export interface InstallRecord {
     readonly root: string
     readonly version: string
   }
+  /** Fieldbook's own installed files. */
+  readonly core: {
+    /**
+     * Its `pin/` folder: the rows and the default composition of the pinned dsh, which the lockdown check compares
+     * dsh's dump with. They belong to the Fieldbook that installed dsh, so they are read from where it put them.
+     */
+    readonly pin: string
+  }
+  /**
+   * The sandbox script (`bin/fieldbook-sandbox`), with the bwrap it runs, where setup found that bwrap works here;
+   * `null` where it does not, and dsh falls back to its own, weaker, sandbox.
+   */
+  readonly sandbox: { readonly bwrap: string } | null
 }
 
 /** install.json is not one this code can read. */
@@ -55,7 +72,44 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
   const dshVersion = dsh?.['version']
   if (typeof nodePath !== 'string' || !isAbsolute(nodePath) || typeof nodeVersion !== 'string') throw problem("does not say where Node is")
   if (typeof dshRoot !== 'string' || !isAbsolute(dshRoot) || typeof dshVersion !== 'string') throw problem('does not say where DeepSeek Harness is')
-  return { version: 1, node: { path: nodePath, version: nodeVersion }, dsh: { root: dshRoot, version: dshVersion } }
+  const core = record['core'] as Record<string, unknown> | undefined
+  const pin = core?.['pin']
+  if (typeof pin !== 'string' || !isAbsolute(pin)) throw problem("does not say where Fieldbook's pin files are")
+  const sandbox = record['sandbox']
+  let sandboxRecord: InstallRecord['sandbox']
+  if (sandbox === null) {
+    sandboxRecord = null
+  } else {
+    const bwrap = typeof sandbox === 'object' ? (sandbox as Record<string, unknown>)['bwrap'] : undefined
+    if (typeof bwrap !== 'string' || !isAbsolute(bwrap)) throw problem('does not say whether the sandbox script is in use, or with which bwrap')
+    sandboxRecord = { bwrap }
+  }
+  return {
+    version: 1,
+    node: { path: nodePath, version: nodeVersion },
+    dsh: { root: dshRoot, version: dshVersion },
+    core: { pin },
+    sandbox: sandboxRecord,
+  }
+}
+
+/** The pinned dsh's rows and default composition, as the lockdown check takes them. */
+export interface PinFiles {
+  readonly pinnedRows: readonly PinnedRow[]
+  readonly pinnedDefaults: readonly DumpRow[]
+}
+
+/**
+ * Read `rows-web.json` and `dump-default-web.yml` from a pin folder.
+ * @throws InstallError when either is missing or cannot be read: without them nothing can be checked.
+ */
+export async function readPinFiles(pinDir: string): Promise<PinFiles> {
+  try {
+    const [rows, defaults] = await Promise.all([readFile(join(pinDir, 'rows-web.json'), 'utf8'), readFile(join(pinDir, 'dump-default-web.yml'), 'utf8')])
+    return { pinnedRows: parsePinnedRows(rows), pinnedDefaults: parsePinnedDefaults(defaults) }
+  } catch (error) {
+    throw new InstallError(`Fieldbook's pin files in ${pinDir} cannot be read (${error instanceof Error ? error.message : String(error)}). Run fieldbook setup again.`)
+  }
 }
 
 export async function writeInstall(file: string, record: InstallRecord): Promise<void> {

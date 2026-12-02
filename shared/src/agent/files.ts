@@ -33,9 +33,13 @@ export function agentFiles(paths: FieldbookPaths): AgentFiles {
   }
 }
 
-/** One thing a check found wrong, in the person's words. */
+/** One thing a check found wrong, in the person's words. The lockdown check's findings are of this kind. */
 export interface CheckFinding {
   readonly code: string
+  /** The row (or the preset or provider) concerned, when there is one. */
+  readonly row?: string
+  /** The key of the row that is not as the pinned dsh ships it, for a `row-changed`. */
+  readonly key?: string
   readonly message: string
 }
 
@@ -181,8 +185,9 @@ function parseFailure(value: unknown): AgentFailure | null {
   const findings = Array.isArray(value['findings'])
     ? value['findings'].flatMap((finding): CheckFinding[] => {
         if (!isObject(finding)) return []
-        const { code, message } = finding
-        return typeof code === 'string' && typeof message === 'string' ? [{ code, message }] : []
+        const { code, row, key, message } = finding
+        if (typeof code !== 'string' || typeof message !== 'string') return []
+        return [{ code, ...(typeof row === 'string' ? { row } : {}), ...(typeof key === 'string' ? { key } : {}), message }]
       })
     : []
   return { message: value['message'], findings, at: typeof value['at'] === 'string' ? value['at'] : '' }

@@ -1,15 +1,18 @@
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { agentStatus, findOrStartAgent, stopAgent } from '../../src/agent/client.ts'
-import type { AgentConnection } from '../../src/agent/client.ts'
+import type { AgentConnection, AgentError } from '../../src/agent/client.ts'
 import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
 import { bootId, identityOf, isAlive, waitForExit } from '../../src/agent/processes.ts'
 import { cancelTurn, createSession, followSession, promptSession, sessionEvents, sessionState } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
 import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
+import { loadConfig } from '../../src/config.ts'
+import { generatePatch } from '../../src/patch.ts'
 import { eventually, integrationSettings, makeHome, scripted, supervisorFor } from './helpers.ts'
 import type { TestHome } from './helpers.ts'
 
@@ -37,6 +40,20 @@ async function connect(target: TestHome, options: Parameters<typeof supervisorFo
   connections.push(connection)
   return connection
 }
+
+/** Ask for the agent, expecting it to fail. */
+async function refused(target: TestHome): Promise<AgentError> {
+  const outcome = await findOrStartAgent(target.paths, { supervisor: supervisorFor(target), client: 'cli' }).then(
+    async (connection) => {
+      connections.push(connection)
+      throw new Error('the agent started')
+    },
+    (error: unknown) => error as AgentError,
+  )
+  return outcome
+}
+
+const PRIVACY_CHECK_FAILED = "Fieldbook won't start the agent: a privacy check failed."
 
 /** The events of a session, oldest first, read through the gateway. */
 async function eventsOf(gw: GatewayClient, sessionId: string): Promise<SessionEvent[]> {
@@ -356,18 +373,67 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     }
   })
 
-  it('does not start dsh when the check of its configuration fails, and says why; a later attempt starts afresh', async () => {
+  it("does not run dsh at all when its home has a .env, says why, and a later attempt starts afresh", async () => {
     const target = await home()
-    const error = await findOrStartAgent(target.paths, { supervisor: supervisorFor(target, { failDumpCheck: true }), client: 'cli' }).catch((thrown: unknown) => thrown)
-    expect(error).toMatchObject({ code: 'failed', message: "Fieldbook won't start the agent: a privacy check failed.", findings: [{ code: 'test-refusal', message: 'The test asked the check to fail.' }] })
+    mkdirSync(target.paths.dshHome, { recursive: true })
+    const envFile = join(target.paths.dshHome, '.env')
+    writeFileSync(envFile, 'DSH_PERMISSION_MODE=danger-full-access\n')
+    const error = await refused(target)
+    expect(error).toMatchObject({ code: 'failed', message: PRIVACY_CHECK_FAILED })
+    expect(error.findings.map((finding) => finding.code)).toEqual(['env-file'])
+    expect(error.findings[0]?.message).toContain(`Fieldbook found ${envFile}.`)
     const record = await readAgentRecord(agentFiles(target.paths).record)
-    expect(record).toMatchObject({ state: 'failed', dsh: null })
-    expect(record?.failure?.findings).toEqual([{ code: 'test-refusal', message: 'The test asked the check to fail.' }])
+    expect(record).toMatchObject({ state: 'failed', dsh: null, failure: { message: PRIVACY_CHECK_FAILED } })
+    expect(record?.failure?.findings).toEqual(error.findings)
     const status = await agentStatus(target.paths)
-    expect(status?.state).toBe('failed')
+    expect(status).toMatchObject({ state: 'failed', dshPid: null, lastError: { message: PRIVACY_CHECK_FAILED, findings: error.findings } })
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain(`env-file: Fieldbook found ${envFile}.`)
+    // Not even its dump: dsh makes its profile on its first run, and there is none.
+    expect(existsSync(join(target.paths.dshHome, 'profiles'))).toBe(false)
 
+    rmSync(envFile)
     const connection = await connect(target)
     expect(connection.status.state).toBe('ready')
     expect(connection.status.supervisorPid).not.toBe(status?.supervisorPid)
   })
+
+  it('writes the patch again from config.json before each start, whatever the file held', async () => {
+    const target = await home()
+    const config = await loadConfig(target.paths.configJson)
+    if (config === undefined) throw new Error('no config.json')
+    // A patch for another server: had dsh been given it, the check would have refused what dsh then printed.
+    writeFileSync(target.paths.patchFile, generatePatch({ ...config, server: { url: 'http://192.0.2.1:8080' } }, { appVersion: '0.1.0' }))
+    chmodSync(target.paths.patchFile, 0o644)
+    const connection = await connect(target)
+    expect(connection.status.state).toBe('ready')
+    expect(readFileSync(target.paths.patchFile, 'utf8')).toBe(generatePatch(config, { appVersion: '0.1.0' }))
+    expect(statSync(target.paths.patchFile).mode & 0o777).toBe(0o600)
+  })
+
+  it("does not start dsh when another layer changed one of its rows, or its profile names a package; the finding names the row", async () => {
+    const target = await home()
+    // The first start makes dsh's profile.
+    await connect(target)
+    expect(await stopAgent(target.paths, { force: true })).toBe('stopped')
+    for (const connection of connections.splice(0)) await connection.dispose()
+
+    // As dsh's settings, or another program, would write it into the profile folder.
+    const layer = join(dirname(target.paths.profilePackageJson), 'cordis.patch.yml')
+    writeFileSync(layer, '- id: session-title\n  config:\n    fallbackMaxWords: 50\n')
+    const changed = await refused(target)
+    expect(changed.message).toBe(PRIVACY_CHECK_FAILED)
+    expect(changed.findings.map((finding) => [finding.code, finding.row, finding.key])).toEqual([['row-changed', 'session-title', 'config']])
+    // agent.json keeps the row and the key, for doctor and the panel.
+    expect((await readAgentRecord(agentFiles(target.paths).record))?.failure?.findings).toEqual(changed.findings)
+    rmSync(layer)
+
+    const manifest = JSON.parse(readFileSync(target.paths.profilePackageJson, 'utf8')) as Record<string, unknown>
+    writeFileSync(target.paths.profilePackageJson, JSON.stringify({ ...manifest, dependencies: { 'left-pad': '1.3.0' } }, null, 2))
+    const packages = await refused(target)
+    expect(packages.findings.map((finding) => finding.code)).toEqual(['profile-packages'])
+    writeFileSync(target.paths.profilePackageJson, JSON.stringify(manifest, null, 2))
+
+    expect((await connect(target)).status.state).toBe('ready')
+  })
+
 })

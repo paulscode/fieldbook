@@ -1,11 +1,12 @@
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parseAgentStatus } from '../../src/agent/client.ts'
 import { isCurrentRecord, parseAgentRecord, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
 import type { AgentRecord } from '../../src/agent/files.ts'
-import { InstallError, parseInstall, readInstall, resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
+import { InstallError, parseInstall, readInstall, readPinFiles, resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
 import { liveLeases, removeTimedLeases, takeLease, takeTimedLease } from '../../src/agent/leases.ts'
 import { AgentLog } from '../../src/agent/log.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from '../../src/agent/restart.ts'
@@ -90,7 +91,13 @@ describe('agent.json', () => {
 })
 
 describe('install.json', () => {
-  const INSTALL = { version: 1, node: { path: '/opt/node/bin/node', version: '24.22.3' }, dsh: { root: '/opt/dsh/0.2.2-rc.5', version: '0.2.2-rc.5' } } as const
+  const INSTALL = {
+    version: 1,
+    node: { path: '/opt/node/bin/node', version: '24.22.3' },
+    dsh: { root: '/opt/dsh/0.2.2-rc.5', version: '0.2.2-rc.5' },
+    core: { pin: '/opt/fieldbook/core/pin' },
+    sandbox: { bwrap: '/usr/bin/bwrap' },
+  } as const
 
   it('round-trips, readable by the person alone', async () => {
     const file = join(folder, 'install.json')
@@ -98,16 +105,33 @@ describe('install.json', () => {
     await writeInstall(file, INSTALL)
     await expect(readInstall(file)).resolves.toEqual(INSTALL)
     expect((await stat(file)).mode & 0o777).toBe(0o600)
+    // Where bwrap does not work, there is no sandbox script, and install.json says so.
+    await writeInstall(file, { ...INSTALL, sandbox: null })
+    await expect(readInstall(file)).resolves.toMatchObject({ sandbox: null })
   })
 
   it.each([
     [{ ...INSTALL, version: 2 }],
     [{ ...INSTALL, node: { path: 'node', version: '24' } }],
     [{ ...INSTALL, dsh: { root: '/opt/dsh' } }],
+    [{ ...INSTALL, core: undefined }],
+    [{ ...INSTALL, core: { pin: 'pin' } }],
+    [{ ...INSTALL, sandbox: undefined }],
+    [{ ...INSTALL, sandbox: { bwrap: 'bwrap' } }],
+    [{ ...INSTALL, sandbox: true }],
     ['not an object'],
   ])('refuses %j, saying to run setup again', (value) => {
     expect(() => parseInstall(value)).toThrow(InstallError)
     expect(() => parseInstall(value)).toThrow(/Run fieldbook setup again/)
+  })
+
+  it("reads the pin files the lockdown check compares dsh's dump with, and says so when they are not there", async () => {
+    const pinDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'pin')
+    const pin = await readPinFiles(pinDir)
+    expect(pin.pinnedRows.length).toBeGreaterThan(100)
+    expect(pin.pinnedDefaults.length).toBeGreaterThan(100)
+    await expect(readPinFiles(folder)).rejects.toThrow(InstallError)
+    await expect(readPinFiles(folder)).rejects.toThrow(/pin files .* cannot be read.*Run fieldbook setup again/)
   })
 
   it("finds dsh's launcher from its package's bin, and only inside its package", async () => {

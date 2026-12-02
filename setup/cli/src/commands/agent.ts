@@ -4,7 +4,6 @@ import type { AgentStatus } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { describeAgentError, EXIT, exitCodeFor, overrides, pathsOf, supervisorCommand, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
-import { interimVerifyDump } from '../interim-check.ts'
 
 export async function agentCommand(argv: readonly string[], io: Io): Promise<number> {
   const [sub, ...rest] = argv
@@ -117,7 +116,6 @@ async function serve(io: Io): Promise<number> {
   const { dshRoot, nodePath } = overrides(io.env)
   const outcome = await serveAgent({
     paths,
-    verifyDump: interimVerifyDump(paths),
     dshRoot,
     nodePath,
     env: withoutNote(io.env),

@@ -10,7 +10,6 @@ import { describeToolCall } from '../src/commands/run.ts'
 import { describeServer, describeStatus } from '../src/commands/status.ts'
 import { describeAgentError, EXIT, exitCodeFor, overrides, supervisorCommand } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
-import { interimVerifyDump } from '../src/interim-check.ts'
 import { HELP, main } from '../src/main.ts'
 import { checkSessionFolder } from '../src/session-folder.ts'
 
@@ -141,28 +140,6 @@ describe('fieldbook run', () => {
     const out = io({ HOME: home })
     expect(await main(['run', '--cwd', home, 'do something'], out)).toBe(EXIT.failed)
     expect(out.stderr).toContain('Fieldbook does not work on your whole home folder')
-  })
-})
-
-describe('the check of the dump until the lockdown check is merged', () => {
-  const dump = (providers: string): string =>
-    `# == @deepseek-ai/dsh-web-app\n- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    providers:\n${providers}`
-  const outcrop = '      outcrop:\n        baseURL: http://127.0.0.1:18188/v1\n'
-
-  it('passes a dump with only the outcrop provider and no warning, and finds the rest', async () => {
-    const paths = fieldbookPaths({ FIELDBOOK_HOME: home })
-    const { saveConfig, defaultConfig } = await import('@fieldbook/shared')
-    await saveConfig(paths.configJson, defaultConfig('http://127.0.0.1:18188'))
-    const check = interimVerifyDump(paths)
-    await expect(check(dump(outcrop), '')).resolves.toEqual({ ok: true, findings: [] })
-    const other = await check(dump(`${outcrop}      deepseek:\n        baseURL: https://api.example/\n`), '')
-    expect(other.findings.map((finding) => finding.code)).toEqual(['providers'])
-    const moved = await check(dump('      outcrop:\n        baseURL: http://192.0.2.1:8080/v1\n'), '')
-    expect(moved.findings.map((finding) => finding.code)).toEqual(['server'])
-    const warned = await check(dump(outcrop), 'patch row "nope" not found')
-    expect(warned.findings.map((finding) => finding.code)).toEqual(['dump-warnings'])
-    const broken = await check('- id: [unclosed', '')
-    expect(broken.findings.map((finding) => finding.code)).toEqual(['dump-unreadable'])
   })
 })
 

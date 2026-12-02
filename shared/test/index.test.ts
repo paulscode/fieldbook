@@ -128,6 +128,7 @@ const PUBLIC_API: string[] = [
   'readAgentRecord',
   'InstallError',
   'readInstall',
+  'readPinFiles',
   'resolveDshLauncher',
   'writeInstall',
   'agentConfigHash',

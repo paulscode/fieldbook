@@ -10,6 +10,7 @@ import { verifyRunningDsh } from '../../src/agent/dsh.ts'
 import { LockTimeoutError, withLock } from '../../src/agent/lock.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, processStartTime } from '../../src/agent/processes.ts'
 import type { CallOptions, GatewayRpc } from '../../src/gateway/client.ts'
+import { checkRunning } from '../../src/lockdown.ts'
 import { ALL_PRESET_IDS } from '../../src/presets.ts'
 
 let folder = ''
@@ -227,16 +228,14 @@ describe('the check of a running dsh', () => {
     await expect(verifyRunningDsh(gateway(good), () => 'dsh web: http://127.0.0.1:1/?token=<hidden>\n')).resolves.toEqual({ ok: true, findings: [] })
   })
 
-  it('finds a preset too many or missing, a broken one, another provider, and a warning', async () => {
-    const result = await verifyRunningDsh(
-      gateway({
-        'agentPresets/list': { presets: [{ id: 'fieldbook', isDefault: true, broken: 'missing plugin' }, { id: 'standard', isDefault: false }] },
-        'session/modelCatalog': { ...good['session/modelCatalog'], failures: [{ id: 'deepseek', name: 'DeepSeek', message: 'no key' }] },
-      }),
-      () => 'dsh web: warning: 1 entry did not activate\n',
-    )
-    expect(result.ok).toBe(false)
-    expect(result.findings.map((finding) => finding.code)).toEqual(['presets', 'preset-broken', 'providers', 'did-not-activate'])
-    expect(result.findings[2]?.message).toBe("DeepSeek Harness's model catalog lists outcrop, deepseek; Fieldbook expects only outcrop.")
+  it("is the lockdown check's checkRunning, on what dsh answers and what it printed", async () => {
+    const answers = {
+      'agentPresets/list': { presets: [{ id: 'fieldbook', isDefault: true, broken: 'missing plugin' }, { id: 'standard', isDefault: false }] },
+      'session/modelCatalog': { ...good['session/modelCatalog'], failures: [{ id: 'deepseek', name: 'DeepSeek', message: 'no key' }] },
+    }
+    const output = 'dsh web: warning: 1 entry did not activate\n'
+    const result = await verifyRunningDsh(gateway(answers), () => output)
+    expect(result).toEqual(checkRunning({ presets: answers['agentPresets/list'], providers: answers['session/modelCatalog'], output }))
+    expect(new Set(result.findings.map((finding) => finding.code))).toEqual(new Set(['preset-missing', 'preset-not-ours', 'preset-broken', 'provider-not-only-outcrop', 'did-not-activate']))
   })
 })

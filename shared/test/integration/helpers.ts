@@ -10,6 +10,8 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { stopAgent } from '../../src/agent/client.ts'
 import type { SupervisorCommand } from '../../src/agent/client.ts'
+import { resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
+import type { InstallRecord } from '../../src/agent/install.ts'
 import { defaultConfig, saveConfig } from '../../src/config.ts'
 import { writeToken } from '../../src/credentials.ts'
 import { generatePatch } from '../../src/patch.ts'
@@ -39,6 +41,9 @@ export function integrationSettings(): IntegrationSettings | undefined {
 
 let warned = false
 
+/** The repository's pin/ folder: the rows and default composition of the pinned dsh, as setup installs them. */
+export const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
+
 /** A Fieldbook home in the temporary folder, set up for the test server as setup would set it up. */
 export interface TestHome {
   readonly root: string
@@ -58,6 +63,7 @@ export async function makeHome(settings: IntegrationSettings, extraEnv: NodeJS.P
   const config = defaultConfig(settings.server)
   await saveConfig(paths.configJson, config)
   // No sandbox script: the tests must not depend on bwrap being usable here.
+  await writeInstall(paths.installJson, await testInstall(settings))
   writeFileSync(paths.patchFile, generatePatch(config, { appVersion: '0.1.0' }), { mode: 0o600 })
   await writeToken(paths.credentialsFile, readFileSync(settings.tokenFile, 'utf8').trim())
   const project = join(root, 'project')
@@ -76,11 +82,24 @@ export async function makeHome(settings: IntegrationSettings, extraEnv: NodeJS.P
   }
 }
 
+/**
+ * install.json as setup writes it, for the pinned dsh in FIELDBOOK_DSH_ROOT, the Node running the tests and the
+ * repository's pin files; with the sandbox script when `bwrap` is given, otherwise without.
+ */
+export async function testInstall(settings: IntegrationSettings, bwrap?: string): Promise<InstallRecord> {
+  const { version } = await resolveDshLauncher(settings.dshRoot)
+  return {
+    version: 1,
+    node: { path: process.execPath, version: process.versions.node },
+    dsh: { root: settings.dshRoot, version },
+    core: { pin: REPO_PIN },
+    sandbox: bwrap === undefined ? null : { bwrap },
+  }
+}
+
 /** Options for the test supervisor (serve.ts), passed as JSON on its command line. */
 export interface TestSupervisorOptions {
   readonly idleMs?: number
-  /** Make the dump check fail with this finding. */
-  readonly failDumpCheck?: boolean
   readonly restartPolicy?: { firstDelayMs: number; maxDelayMs: number; maxFailures: number; windowMs: number }
 }
 
@@ -90,7 +109,7 @@ const SERVE = fileURLToPath(new URL('./serve.ts', import.meta.url))
 export function supervisorFor(home: TestHome, options: TestSupervisorOptions = {}): SupervisorCommand {
   return {
     command: process.execPath,
-    args: [SERVE, JSON.stringify({ home: home.root, dshRoot: home.settings.dshRoot, ...options })],
+    args: [SERVE, JSON.stringify({ home: home.root, ...options })],
     env: home.env,
   }
 }
