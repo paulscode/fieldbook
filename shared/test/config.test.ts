@@ -111,6 +111,13 @@ describe('normalizeServer', () => {
     ['a'.repeat(64) + '.local', /not a server name or address/],
     ['<script>', /not a server name or address/],
     ['YOUR-SERVER.local\\v1', /not a server name or address/],
+    // A token pasted into the address field: one of Outcrop's, or any word with "_" in it.
+    ['lls_TESTTEST_0123456789', /looks like a token, not a server/],
+    ['LLS_TESTTEST_0123456789', /looks like a token, not a server/],
+    ['http://lls_TESTTEST_0123456789:8080', /looks like a token, not a server/],
+    ['https://lls_TESTTEST.example/v1', /looks like a token, not a server/],
+    ['sk_TESTTEST_0123456789', /looks like a token, not a server/],
+    ['my_server', /looks like a token, not a server/],
   ]
   it.each(refused)('refuses %j', (input, message) => {
     expect(() => normalizeServer(input)).toThrow(ServerAddressError)
@@ -119,7 +126,7 @@ describe('normalizeServer', () => {
 
   it('does not repeat what was typed in its messages', () => {
     const pasted = 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv'
-    for (const input of [`${pasted} x`, `ftp://${pasted}`, `http://${pasted}@host`, `host/${pasted}`, `host:${pasted}`, `host?${pasted}`, `${pasted}.`]) {
+    for (const input of [`${pasted} x`, `ftp://${pasted}`, `http://${pasted}@host`, `host/${pasted}`, `host:${pasted}`, `host?${pasted}`, `${pasted}.`, pasted, `${pasted}:8080`, `https://${pasted}/v1`]) {
       let message = ''
       try {
         normalizeServer(input)
@@ -209,6 +216,16 @@ describe('validateConfig', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.problems.map((problem) => problem.field)).toEqual(['version', 'server.url', 'model.images', 'options.commandsNetwork'])
+  })
+
+  it('names a token in the address as such, and does not print it', () => {
+    for (const url of ['lls_TESTTEST_0123456789', 'http://lls_TESTTEST_0123456789:8080', 'TESTTEST_0123456789']) {
+      const result = validateConfig({ ...GOOD, server: { url } })
+      expect(result.ok).toBe(false)
+      if (result.ok) return
+      expect(result.problems.map((problem) => problem.message)).toEqual([expect.stringMatching(/^server\.url is not a server address\. That looks like a token, not a server/)])
+      expect(JSON.stringify(result.problems)).not.toContain('TESTTEST')
+    }
   })
 
   it('does not print a long wrong value in full', () => {

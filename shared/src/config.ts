@@ -104,6 +104,11 @@ export function normalizeServer(input: string): string {
   }
 
   const { host, port } = splitAuthority(authority)
+  if (looksLikeToken(host)) {
+    throw new ServerAddressError(
+      'That looks like a token, not a server: give the name or address of the server, for example YOUR-SERVER.local. The token is asked for on its own.',
+    )
+  }
   if (!isHostName(host)) {
     throw new ServerAddressError('That is not a server name or address. Use a name such as YOUR-SERVER.local, or an IP address.')
   }
@@ -126,6 +131,14 @@ function splitAuthority(authority: string): { host: string; port: string | undef
     throw new ServerAddressError('Write an IPv6 address in square brackets, for example http://[fd00::1]:8080.')
   }
   return { host: authority.slice(0, colon), port: authority.slice(colon + 1) }
+}
+
+/**
+ * A name that is more likely a token pasted into the address field: Outcrop's tokens start with "lls_", and a name of
+ * one word with "_" in it is not one a computer on a network goes by (names with a dot may have one: my_server.lan).
+ */
+function looksLikeToken(host: string): boolean {
+  return /^lls_/i.test(host) || (!host.includes('.') && !host.startsWith('[') && host.includes('_'))
 }
 
 /** A DNS name in ASCII, an IPv4 address, or an IPv6 address in brackets. */
