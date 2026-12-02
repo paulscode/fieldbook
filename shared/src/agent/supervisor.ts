@@ -38,7 +38,7 @@ import type { FieldbookPaths } from '../paths.ts'
 import { redactSecrets } from '../redact.ts'
 import { ControlRefusal, ControlServer } from './control.ts'
 import type { ControlAnswer, ControlHandler } from './control.ts'
-import { runDump, startDsh, verifyRunningDsh } from './dsh.ts'
+import { providerBaseUrl, runDump, startDsh, verifyRunningDsh } from './dsh.ts'
 import type { CheckResult, DshProgram, VerifyRunning } from './dsh.ts'
 import { agentFiles, isCurrentRecord, readAgentRecord, writeAgentRecord } from './files.ts'
 import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './files.ts'
@@ -150,6 +150,8 @@ interface Prepared {
   /** The patch generated for this start, and dsh's copy of it, which the dump and dsh are given. */
   readonly patch: string
   readonly startPatch: string
+  /** Where the running dsh must send prompts: the patch's address for Outcrop. */
+  readonly providerBaseUrl: string
   /** The sandbox script the patch names, and the bwrap it runs; `undefined` where dsh's own sandbox is used. */
   readonly sandbox: { readonly runner: string; readonly bwrap: string } | undefined
   readonly dshVersion: string
@@ -455,7 +457,7 @@ class Supervisor {
     let check: CheckResult
     try {
       gateway = await GatewayClient.signIn(started.launchUrl, { timeoutMs: 15_000 })
-      check = await (this.#options.verifyRunning ?? verifyRunningDsh)(gateway, () => this.#log.tail)
+      check = await (this.#options.verifyRunning ?? verifyRunningDsh)(gateway, () => this.#log.tail, { providerBaseUrl: prepared.providerBaseUrl })
     } catch (error) {
       gateway?.close()
       this.#lastError = failure(`DeepSeek Harness started but did not answer: ${messageOf(error)}`)
@@ -508,6 +510,7 @@ class Supervisor {
       pin,
       patch,
       startPatch,
+      providerBaseUrl: providerBaseUrl(config, { appVersion: this.#options.appVersion, sandboxRunner: sandbox?.runner }),
       sandbox,
       dshVersion: installed.version,
       nodeVersion: installed.nodeVersion,

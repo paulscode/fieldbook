@@ -143,6 +143,8 @@ const PUBLIC_API: string[] = [
   'LEFT_OUT_VARIABLE',
   'STARTED_BY_VARIABLE',
   'supervisorEnvironment',
+  'providerBaseUrl',
+  'runningProviderFindings',
   'verifyRunningDsh',
   'DEFAULT_RESTART_POLICY',
   'serveAgent',

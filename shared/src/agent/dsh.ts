@@ -1,9 +1,12 @@
 // Running dsh: the configuration dump before a start, the start itself, and the check of what started.
 import { execFile, spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
+import type { FieldbookConfig } from '../config.ts'
 import type { GatewayRpc } from '../gateway/client.ts'
 import { checkRunning } from '../lockdown.ts'
 import { redactSecrets } from '../redact.ts'
+import { allRules, patchModel, PROVIDER_ID } from '../rows.ts'
+import type { PatchOptions } from '../rows.ts'
 import type { CheckFinding } from './files.ts'
 import { readyUrlIn } from './launch.ts'
 import { stopChild } from './processes.ts'
@@ -14,11 +17,17 @@ export interface CheckResult {
   readonly findings: readonly CheckFinding[]
 }
 
+/** What the running dsh must have that only config.json says: where its one model provider is. */
+export interface RunningExpectation {
+  /** The Outcrop provider's base URL, as the patch states it for config.json (providerBaseUrl). */
+  readonly providerBaseUrl: string
+}
+
 /**
- * The check of a dsh that has started: its gateway, signed in, and its output so far (redacted). If it fails, dsh is
- * stopped.
+ * The check of a dsh that has started: its gateway, signed in, its output so far (redacted), and what config.json
+ * says it must have. If it fails, dsh is stopped.
  */
-export type VerifyRunning = (gateway: GatewayRpc, output: () => string) => Promise<CheckResult>
+export type VerifyRunning = (gateway: GatewayRpc, output: () => string, expected: RunningExpectation) => Promise<CheckResult>
 
 /** A program to run, where, and with what environment. */
 export interface DshProgram {
@@ -124,10 +133,57 @@ export function startDsh(program: DshProgram, options: StartOptions = {}): Promi
 
 /**
  * The check after dsh has started: the lockdown check's `checkRunning`, on what dsh reports through its gateway (its
- * agent presets and its model catalog, exactly as dsh answers) and on what it has printed since it started.
+ * agent presets and its model catalog, exactly as dsh answers) and on what it has printed since it started; and the
+ * address of its model provider, as its settings have it in effect, against config.json.
  */
-export const verifyRunningDsh: VerifyRunning = async (gateway, output) => {
+export const verifyRunningDsh: VerifyRunning = async (gateway, output, expected) => {
   const presets = await gateway.rpc('agentPresets/list', {}, { timeoutMs: 15_000 })
   const providers = await gateway.rpc('session/modelCatalog', {}, { timeoutMs: 15_000 })
-  return checkRunning({ presets, providers, output: output() })
+  const settings = await gateway.rpc('settings/describe', {}, { timeoutMs: 15_000 })
+  const findings = [...checkRunning({ presets, providers, output: output() }).findings, ...runningProviderFindings(settings, expected.providerBaseUrl)]
+  return { ok: findings.length === 0, findings }
+}
+
+/** The base URL the patch gives Outcrop's provider for a configuration. */
+export function providerBaseUrl(config: FieldbookConfig, options: PatchOptions): string {
+  const rule = allRules(patchModel(config, options)).find((candidate) => candidate.id === 'llm-pi-ai')
+  const providers = rule !== undefined && 'config' in rule && isRecord(rule.config) ? rule.config['providers'] : undefined
+  const outcrop = isRecord(providers) ? providers[PROVIDER_ID] : undefined
+  const url = isRecord(outcrop) ? outcrop['baseURL'] : undefined
+  if (typeof url !== 'string') throw new Error("The patch states no address for Outcrop's provider.")
+  return url
+}
+
+/**
+ * The model providers the running dsh has in effect, from `settings/describe` (its `llm-pi-ai` namespace; the model
+ * catalog names providers but not their addresses): Outcrop alone, at the base URL the patch states for config.json.
+ */
+export function runningProviderFindings(described: unknown, baseUrl: string): CheckFinding[] {
+  const namespaces = isRecord(described) && Array.isArray(described['namespaces']) ? described['namespaces'] : []
+  const row = namespaces.find((namespace) => isRecord(namespace) && namespace['ns'] === 'llm-pi-ai')
+  const providers = isRecord(row) && isRecord(row['value']) ? row['value']['providers'] : undefined
+  if (!isRecord(providers)) {
+    return [{ code: 'running-unreadable', row: 'llm-pi-ai', message: "dsh's settings (settings/describe) do not show its model providers, so Fieldbook cannot tell where it sends prompts." }]
+  }
+  const findings: CheckFinding[] = []
+  const others = Object.keys(providers).filter((name) => name !== PROVIDER_ID)
+  if (others.length > 0) {
+    findings.push({ code: 'provider-not-only-outcrop', row: 'llm-pi-ai', message: `The running dsh has model providers besides Outcrop: ${others.map(shown).join(', ')}. A session could be given one of them and send your code and prompts there.` })
+  }
+  const outcrop = providers[PROVIDER_ID]
+  const found = isRecord(outcrop) ? outcrop['baseURL'] : undefined
+  if (found !== baseUrl) {
+    findings.push({ code: 'provider-base-url', row: 'llm-pi-ai', message: `The running dsh sends prompts to ${shown(found)}, not to ${shown(baseUrl)}, the server in config.json.` })
+  }
+  return findings
+}
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** A value for a message: on one line, short, with no password from an address and no token. */
+function shown(value: unknown): string {
+  const text = (value === undefined ? 'nothing' : (JSON.stringify(value) ?? String(value))).replace(/\/\/[^/\s"'@]*@/g, '//…@')
+  return redactSecrets(text.length <= 200 ? text : `${text.slice(0, 197)}...`)
 }

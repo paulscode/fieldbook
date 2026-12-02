@@ -6,11 +6,12 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AgentUnreachableError, askControl, ControlRefusal, ControlServer } from '../../src/agent/control.ts'
 import type { ControlHandler } from '../../src/agent/control.ts'
-import { verifyRunningDsh } from '../../src/agent/dsh.ts'
+import { providerBaseUrl, runningProviderFindings, verifyRunningDsh } from '../../src/agent/dsh.ts'
 import { LockTimeoutError, withLock } from '../../src/agent/lock.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, processStartTime } from '../../src/agent/processes.ts'
 import type { CallOptions, GatewayRpc } from '../../src/gateway/client.ts'
 import { checkRunning } from '../../src/lockdown.ts'
+import { defaultConfig } from '../../src/config.ts'
 import { ALL_PRESET_IDS } from '../../src/presets.ts'
 
 let folder = ''
@@ -219,13 +220,38 @@ describe('the check of a running dsh', () => {
       rpc: async <T>(method: string, _args: Readonly<Record<string, unknown>>, _options?: CallOptions): Promise<T> => answers[method] as T,
     }
   }
+  const BASE_URL = 'http://127.0.0.1:18188/v1'
+  const expected = { providerBaseUrl: BASE_URL }
+  const settingsWith = (providers: unknown): unknown => ({
+    writable: true,
+    namespaces: [
+      { ns: 'agent-default-model', revision: 1, value: { provider: 'outcrop', model: 'm' } },
+      { ns: 'llm-pi-ai', revision: 1, value: { providers } },
+    ],
+  })
   const good = {
     'agentPresets/list': { presets: ALL_PRESET_IDS.map((id) => ({ id, isDefault: id === 'fieldbook' })) },
     'session/modelCatalog': { default: { provider: 'outcrop', model: 'm' }, routableProviders: ['outcrop'], groups: [{ id: 'outcrop', name: 'Outcrop', models: [] }], failures: [] },
+    'settings/describe': settingsWith({ outcrop: { displayName: 'Outcrop', baseURL: BASE_URL } }),
   }
 
-  it("passes with exactly Fieldbook's presets, only Fieldbook's provider, and no warning", async () => {
-    await expect(verifyRunningDsh(gateway(good), () => 'dsh web: http://127.0.0.1:1/?token=<hidden>\n')).resolves.toEqual({ ok: true, findings: [] })
+  it("passes with exactly Fieldbook's presets, only Fieldbook's provider at the configured server, and no warning", async () => {
+    await expect(verifyRunningDsh(gateway(good), () => 'dsh web: http://127.0.0.1:1/?token=<hidden>\n', expected)).resolves.toEqual({ ok: true, findings: [] })
+  })
+
+  it('finds a provider at another address, another provider, or none it can read, in the settings in effect', async () => {
+    const codes = async (providers: unknown): Promise<string[]> =>
+      (await verifyRunningDsh(gateway({ ...good, 'settings/describe': settingsWith(providers) }), () => '', expected)).findings.map((finding) => finding.code)
+    expect(await codes({ outcrop: { baseURL: 'http://192.0.2.1:8080/v1' } })).toEqual(['provider-base-url'])
+    expect(await codes({ outcrop: { baseURL: BASE_URL }, deepseek: { baseURL: 'https://api.example/' } })).toEqual(['provider-not-only-outcrop'])
+    expect(await codes({ deepseek: { baseURL: BASE_URL } })).toEqual(['provider-not-only-outcrop', 'provider-base-url'])
+    expect(await codes(undefined)).toEqual(['running-unreadable'])
+    const moved = runningProviderFindings(settingsWith({ outcrop: { baseURL: 'http://someone:secret@192.0.2.1/v1' } }), BASE_URL)
+    expect(moved[0]?.message).toBe(`The running dsh sends prompts to "http://…@192.0.2.1/v1", not to "${BASE_URL}", the server in config.json.`)
+  })
+
+  it('takes the address from the patch Fieldbook generates for config.json', () => {
+    expect(providerBaseUrl(defaultConfig('http://YOUR-SERVER.local:8080'), { appVersion: '0.1.0' })).toBe('http://YOUR-SERVER.local:8080/v1')
   })
 
   it("is the lockdown check's checkRunning, on what dsh answers and what it printed", async () => {
@@ -234,7 +260,7 @@ describe('the check of a running dsh', () => {
       'session/modelCatalog': { ...good['session/modelCatalog'], failures: [{ id: 'deepseek', name: 'DeepSeek', message: 'no key' }] },
     }
     const output = 'dsh web: warning: 1 entry did not activate\n'
-    const result = await verifyRunningDsh(gateway(answers), () => output)
+    const result = await verifyRunningDsh(gateway({ ...good, ...answers }), () => output, expected)
     expect(result).toEqual(checkRunning({ presets: answers['agentPresets/list'], providers: answers['session/modelCatalog'], output }))
     expect(new Set(result.findings.map((finding) => finding.code))).toEqual(new Set(['preset-missing', 'preset-not-ours', 'preset-broken', 'provider-not-only-outcrop', 'did-not-activate']))
   })
