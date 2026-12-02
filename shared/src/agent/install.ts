@@ -30,9 +30,11 @@ export interface InstallRecord {
   }
   /**
    * The sandbox script (`bin/fieldbook-sandbox`), with the bwrap it runs, where setup found that bwrap works here;
-   * `null` where it does not, and dsh falls back to its own, weaker, sandbox.
+   * `null` where it does not, and dsh falls back to its own, weaker, sandbox. `extraSockets` are the sockets of
+   * services that `findReachableSockets` found when setup or `fieldbook doctor` last looked: the script hides each
+   * from commands. None when left out.
    */
-  readonly sandbox: { readonly bwrap: string } | null
+  readonly sandbox: { readonly bwrap: string; readonly extraSockets?: readonly string[] } | null
 }
 
 /** install.json is not one this code can read. */
@@ -80,9 +82,17 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
   if (sandbox === null) {
     sandboxRecord = null
   } else {
-    const bwrap = typeof sandbox === 'object' ? (sandbox as Record<string, unknown>)['bwrap'] : undefined
+    const fields = typeof sandbox === 'object' ? (sandbox as Record<string, unknown>) : {}
+    const bwrap = fields['bwrap']
     if (typeof bwrap !== 'string' || !isAbsolute(bwrap)) throw problem('does not say whether the sandbox script is in use, or with which bwrap')
-    sandboxRecord = { bwrap }
+    const extraSockets = fields['extraSockets']
+    if (extraSockets === undefined) {
+      sandboxRecord = { bwrap }
+    } else {
+      const usable = Array.isArray(extraSockets) && extraSockets.every((socket) => typeof socket === 'string' && isAbsolute(socket) && !/[\n\r\0]/.test(socket))
+      if (!usable) throw problem('lists sockets for the sandbox to hide that are not absolute paths on one line')
+      sandboxRecord = { bwrap, extraSockets: extraSockets as string[] }
+    }
   }
   return {
     version: 1,

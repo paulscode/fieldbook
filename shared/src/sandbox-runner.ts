@@ -28,6 +28,10 @@
 //   the descriptor is open on that very file: given a path, bwrap would look it up again, and a link a command put
 //   there (`.vscode -> ../../../run`) would have it mount whatever the link leads to, hidden folders included, where
 //   commands can read it. The descriptors are closed in the sandbox before the command starts;
+// - then /dev/null in place of each socket, outside /run and /tmp, of a service that runs what it is asked to: those
+//   of LXD, Incus, the Guix daemon and Docker Desktop (in the home folder), and those `findReachableSockets` found on
+//   this computer when setup or `fieldbook doctor` last ran. Each where it is a socket when the command starts; a
+//   socket that neither list names, made after the last search, stays in reach until doctor searches again;
 // - last, each of Fieldbook's own folders as an empty folder: data (the token, the secret of dsh's web UI, every
 //   session's transcript and checkpoints), configuration, state, cache and run (the agent's sign-in URL), with only
 //   Fieldbook's copies of Node and dsh readable in them, which dsh runs its workflow worker in the sandbox with.
@@ -35,6 +39,9 @@
 //   file mounted alone does.
 //
 // Then it runs bwrap. dsh's arguments at the pin are options and absolute paths, so its first "--" ends them.
+//
+// bwrap 0.4 (Debian 11, Ubuntu 20.04, RHEL 8 and 9) cannot mount a file over a socket, so on such a system with one
+// of those sockets every command fails: setup tries the script in both settings before it uses it.
 import { posix } from 'node:path'
 import type { CommandsNetwork } from './config.ts'
 import type { FieldbookPaths } from './paths.ts'
@@ -54,6 +61,13 @@ export interface SandboxRunnerOptions {
    * `hiddenFolders`.
    */
   readonly readableFolders: readonly string[]
+  /** The person's home folder, where Docker Desktop keeps its sockets; without it, those two are not looked for. */
+  readonly home?: string | undefined
+  /**
+   * More sockets to hide, as absolute paths: those `findReachableSockets` found on this computer, which setup and
+   * `fieldbook doctor` keep in install.json.
+   */
+  readonly extraSockets?: readonly string[] | undefined
   /** `ask`: commands have no network, and leaving the sandbox for it takes an approval. `allow`: they have it. */
   readonly network: CommandsNetwork
 }
@@ -94,6 +108,15 @@ const SYSTEM_PROGRAM_FOLDERS = ['/run/current-system', '/run/wrappers', '/run/se
  */
 const NAME_LOOKUP = ['/run/systemd/resolve', '/run/avahi-daemon/socket']
 
+/**
+ * Sockets outside /run and /tmp of services that run what they are asked to, outside the sandbox: LXD's and Incus's
+ * (containers given any of the host's folders), and the Guix daemon's (builds; anyone may connect).
+ */
+const SERVICE_SOCKETS = ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus/unix.socket', '/var/guix/daemon-socket/socket']
+
+/** Docker Desktop's sockets, in the home folder. */
+const SERVICE_SOCKETS_IN_HOME = ['.docker/desktop/docker.sock', '.docker/run/docker.sock']
+
 /** bwrap's options that mount a source on a destination writable: the two words after each are the two paths. */
 const WRITABLE_MOUNT_OPTIONS = ['--bind', '--bind-try', '--dev-bind', '--dev-bind-try']
 
@@ -130,7 +153,7 @@ const READLINK_PATHS = ['/usr/bin/readlink', '/bin/readlink', '/run/current-syst
  * ones, or `network` is neither `ask` nor `allow`.
  */
 export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
-  const { bwrapPath, hiddenFolders, readableFolders, network } = options
+  const { bwrapPath, hiddenFolders, readableFolders, home, extraSockets = [], network } = options
   const word = (name: keyof SandboxRunnerOptions, path: string): string => {
     if (typeof path !== 'string' || !posix.isAbsolute(path) || /[\n\r\0]/.test(path)) {
       throw new Error(`sandboxRunnerScript: ${name} must be an absolute path on one line.`)
@@ -147,6 +170,10 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     }
     return quoted
   })
+  if (home !== undefined) word('home', home)
+  const found = extraSockets.map((socket) => word('extraSockets', socket))
+  const builtIn = [...SERVICE_SOCKETS, ...(home === undefined ? [] : SERVICE_SOCKETS_IN_HOME.map((socket) => posix.join(home, socket)))].map(shellQuote)
+  const sockets = [...new Set([...builtIn, ...found])]
   // The system's folders the script mounts empty, and so the destinations of dsh's mounts to make again after.
   const emptied = ['/tmp', '/run']
   const again = (folders: readonly string[]): string[] => folders.flatMap((folder) => ['--ro-bind-try', folder, folder])
@@ -255,6 +282,10 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '      eval "exec $fd<&-"',
     '    fi',
     '  done',
+    'done',
+    '# /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp.',
+    `for s in ${sockets.join(' ')}; do`,
+    '  if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi',
     'done',
     "# Fieldbook's own folders, each an empty folder (one that is not there has nothing to hide), and in them the",
     '# copies of Node and dsh that dsh runs its workflow worker with, read-only.',

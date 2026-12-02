@@ -87,6 +87,10 @@ for p in $writable; do
     fi
   done
 done
+# /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp.
+for s in '/var/snap/lxd/common/lxd/unix.socket' '/var/lib/incus/unix.socket' '/var/guix/daemon-socket/socket'; do
+  if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi
+done
 # Fieldbook's own folders, each an empty folder (one that is not there has nothing to hide), and in them the
 # copies of Node and dsh that dsh runs its workflow worker with, read-only.
 for f in '/home/YOU/.local/share/fieldbook' '/home/YOU/.config/fieldbook' '/home/YOU/.local/state/fieldbook' '/home/YOU/.cache/fieldbook'; do

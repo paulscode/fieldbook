@@ -14,6 +14,10 @@ export interface SandboxScriptCheck {
   readonly paths: FieldbookPaths
   /** The bwrap the script runs, as install.json has it. */
   readonly bwrapPath: string
+  /** The sockets install.json lists for the script to hide. */
+  readonly extraSockets?: readonly string[] | undefined
+  /** The person's home folder, from the environment. */
+  readonly home?: string | undefined
   /** The setting for commands' network, from config.json. */
   readonly network: CommandsNetwork
   /** The person's user ID, which the script and its folder must belong to. This process's when left out. */
@@ -38,7 +42,7 @@ export async function checkSandboxScript(input: SandboxScriptCheck): Promise<Che
   const found = (message: string): CheckFinding => ({ code: CODE, message: `${message} ${REPAIR}` })
   let expected: string
   try {
-    expected = sandboxRunnerScript({ bwrapPath: input.bwrapPath, ...sandboxFolders(paths), network: input.network })
+    expected = sandboxRunnerScript({ bwrapPath: input.bwrapPath, ...sandboxFolders(paths), home: input.home, extraSockets: input.extraSockets, network: input.network })
   } catch (error) {
     return [found(`Fieldbook cannot make its sandbox script for this home: ${error instanceof Error ? error.message : String(error)}`)]
   }

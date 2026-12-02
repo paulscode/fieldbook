@@ -49,8 +49,12 @@ describe('the check of the sandbox script', () => {
     await install('ask')
     await writeFile(paths.sandboxRunner, `${sandboxRunnerScript({ bwrapPath: BWRAP, ...sandboxFolders(paths), network: 'ask' })}\n`)
     expect(await messages('ask')).toEqual([expect.stringContaining('is not the one Fieldbook writes')])
-    // A script for another bwrap is another script.
+    // A script for another bwrap is another script; so is one for other sockets, or another home folder.
     expect(await checkSandboxScript({ paths, bwrapPath: '/opt/bwrap', network: 'ask' })).toHaveLength(1)
+    expect(await checkSandboxScript({ paths, bwrapPath: BWRAP, extraSockets: ['/var/lib/x/socket'], network: 'ask' })).toHaveLength(1)
+    expect(await checkSandboxScript({ paths, bwrapPath: BWRAP, home: '/home/someone', network: 'ask' })).toHaveLength(1)
+    await writeFile(paths.sandboxRunner, sandboxRunnerScript({ bwrapPath: BWRAP, ...sandboxFolders(paths), home: '/home/someone', extraSockets: ['/var/lib/x/socket'], network: 'ask' }))
+    expect(await checkSandboxScript({ paths, bwrapPath: BWRAP, home: '/home/someone', extraSockets: ['/var/lib/x/socket'], network: 'ask' })).toEqual([])
   })
 
   it('finds a script others could read or change, or that belongs to another user', async () => {

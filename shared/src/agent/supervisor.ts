@@ -134,8 +134,11 @@ interface Prepared {
   readonly dump: DshProgram
   readonly config: FieldbookConfig
   readonly pin: PinFiles
-  /** The sandbox script the patch names, and the bwrap it runs; `undefined` where dsh's own sandbox is used. */
-  readonly sandbox: { readonly runner: string; readonly bwrap: string } | undefined
+  /**
+   * The sandbox script the patch names, the bwrap it runs and the sockets install.json lists for it to hide;
+   * `undefined` where dsh's own sandbox is used.
+   */
+  readonly sandbox: { readonly runner: string; readonly bwrap: string; readonly extraSockets: readonly string[] } | undefined
   readonly dshVersion: string
   readonly nodeVersion: string
   readonly configHash: string
@@ -424,7 +427,7 @@ class Supervisor {
     const config = await loadConfig(paths.configJson)
     if (config === undefined) throw new NotSetUp(`Fieldbook is not set up: ${paths.configJson} does not exist. Run fieldbook setup.`)
     const pin = await readPinFiles(installed.pinDir)
-    const sandbox = installed.sandbox === null ? undefined : { runner: paths.sandboxRunner, bwrap: installed.sandbox.bwrap }
+    const sandbox = installed.sandbox === null ? undefined : { runner: paths.sandboxRunner, bwrap: installed.sandbox.bwrap, extraSockets: installed.sandbox.extraSockets ?? [] }
     const patch = generatePatch(config, { appVersion: this.#options.appVersion, sandboxRunner: sandbox?.runner })
     await writeFileAtomic(paths.patchFile, patch, { mode: 0o600, dirMode: 0o700 })
     await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
@@ -465,7 +468,11 @@ class Supervisor {
     try {
       const findings: CheckFinding[] = [...(await checkHomeFiles(paths)).findings]
       if (await exists(paths.profilePackageJson)) findings.push(...checkProfileBundles(await readFile(paths.profilePackageJson, 'utf8')).findings)
-      if (prepared.sandbox !== undefined) findings.push(...(await checkSandboxScript({ paths, bwrapPath: prepared.sandbox.bwrap, network: prepared.config.options.commandsNetwork })))
+      if (prepared.sandbox !== undefined) {
+        const { bwrap, extraSockets } = prepared.sandbox
+        const home = (this.#options.env ?? process.env)['HOME']
+        findings.push(...(await checkSandboxScript({ paths, bwrapPath: bwrap, extraSockets, home, network: prepared.config.options.commandsNetwork })))
+      }
       return { ok: findings.length === 0, findings }
     } catch (error) {
       return { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not read Fieldbook's files: ${messageOf(error)}` }] }

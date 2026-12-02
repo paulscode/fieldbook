@@ -471,7 +471,7 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     const config = await loadConfig(paths.configJson)
     if (config === undefined) throw new Error('no config.json')
     // As setup writes them.
-    const script = sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), network: config.options.commandsNetwork })
+    const script = sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), home: target.env['HOME'], network: config.options.commandsNetwork })
     mkdirSync(dirname(paths.sandboxRunner), { recursive: true, mode: 0o700 })
     writeFileSync(paths.sandboxRunner, script, { mode: 0o700 })
 
@@ -518,7 +518,7 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     const config = await loadConfig(paths.configJson)
     if (config === undefined) throw new Error('no config.json')
     mkdirSync(dirname(paths.sandboxRunner), { recursive: true, mode: 0o700 })
-    writeFileSync(paths.sandboxRunner, sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), network: config.options.commandsNetwork }), { mode: 0o700 })
+    writeFileSync(paths.sandboxRunner, sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, ...sandboxFolders(paths), home: target.env['HOME'], network: config.options.commandsNetwork }), { mode: 0o700 })
     mkdirSync(paths.cacheDir, { mode: 0o700 })
     writeFileSync(join(paths.cacheDir, 'download'), 'a download\n')
 

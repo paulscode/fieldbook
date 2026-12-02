@@ -108,6 +108,10 @@ describe('install.json', () => {
     // Where bwrap does not work, there is no sandbox script, and install.json says so.
     await writeInstall(file, { ...INSTALL, sandbox: null })
     await expect(readInstall(file)).resolves.toMatchObject({ sandbox: null })
+    // The sockets setup found for the script to hide.
+    const found = { ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: ['/var/lib/x/socket', '/home/you/.tor/control'] } }
+    await writeInstall(file, found)
+    await expect(readInstall(file)).resolves.toEqual(found)
   })
 
   it.each([
@@ -119,6 +123,9 @@ describe('install.json', () => {
     [{ ...INSTALL, sandbox: undefined }],
     [{ ...INSTALL, sandbox: { bwrap: 'bwrap' } }],
     [{ ...INSTALL, sandbox: true }],
+    [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: '/var/lib/x/socket' } }],
+    [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: ['x/socket'] } }],
+    [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: ['/a\nb'] } }],
     ['not an object'],
   ])('refuses %j, saying to run setup again', (value) => {
     expect(() => parseInstall(value)).toThrow(InstallError)

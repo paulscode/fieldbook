@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -77,6 +78,10 @@ describe('sandboxRunnerScript: the text', () => {
     ['hiddenFolders', ['/home/you/run\nexec sh']],
     ['readableFolders', ['/home/YOU/.local/share/fieldbook/a\rb']],
     ['bwrapPath', '/home/you/a\u0000b'],
+    ['home', 'you'],
+    ['home', '/home/you\n'],
+    ['extraSockets', ['x.sock']],
+    ['extraSockets', ['/var/lib/x/socket', '/a\nb']],
   ] as [keyof SandboxRunnerOptions, string | string[]][])('refuses %s %j', (name, path) => {
     expect(() => sandboxRunnerScript({ ...PATHS, network: 'ask', [name]: path })).toThrow(`${name} must be an absolute path on one line`)
   })
@@ -129,9 +134,9 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     rmSync(root, { recursive: true, force: true })
   })
 
-  function run(network: 'ask' | 'allow', args: readonly string[]): { status: number | null; args: string[]; stderr: string } {
+  function run(network: 'ask' | 'allow', args: readonly string[], more: Partial<SandboxRunnerOptions> = {}): { status: number | null; args: string[]; stderr: string } {
     const script = join(root, `fieldbook-sandbox-${network}`)
-    writeFileSync(script, sandboxRunnerScript({ ...paths(), network }))
+    writeFileSync(script, sandboxRunnerScript({ ...paths(), ...more, network }))
     chmodSync(script, 0o755)
     // Run the way dsh runs it: the script itself is the program.
     const result = spawnSync(script, args, { encoding: 'utf8', timeout: 10_000 })
@@ -161,8 +166,14 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     ...['/run/systemd/resolve', '/run/avahi-daemon/socket'].flatMap((folder) => ['--ro-bind-try', folder, folder]),
     ...(resolvConf.startsWith('/run/') ? ['--ro-bind-try', resolvConf, resolvConf] : []),
   ]
-  // Fieldbook's folders that are there, empty, then Node's copy readable.
-  const hides = (): string[] => [
+  // The sockets of the built-in list that this computer has (none, on most), /dev/null over each.
+  const serviceSockets = (): string[] =>
+    ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus/unix.socket', '/var/guix/daemon-socket/socket']
+      .filter((path) => existsSync(path) && statSync(path).isSocket())
+      .flatMap((socket) => ['--ro-bind', '/dev/null', socket])
+  // Then Fieldbook's folders that are there, empty, and Node's copy readable.
+  const hides = (): string[] => [...serviceSockets(), ...folders()]
+  const folders = (): string[] => [
     ...['data', "run 'folder'", 'state $x'].flatMap((folder) => ['--tmpfs', join(awkward(), folder)]),
     '--ro-bind-try',
     join(awkward(), 'data', 'node'),
@@ -248,6 +259,27 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     const named = join(root, 'a link to it')
     symlinkSync(project, named)
     expect(run('ask', ['--bind', named, '/project', '--', 'true']).args).toEqual(['--bind', named, '/project', ...ASK, ...kept(project, '/project', ['.git']), ...hides(), ...closing(3), 'true'])
+  })
+
+  it("puts /dev/null over each socket it is to hide that is a socket now: the services', Docker Desktop's at home, those found", async () => {
+    // Short paths: a socket's must fit in about 108 bytes.
+    const home = join(root, 'h')
+    const found = join(root, 's', 'found.sock')
+    const notASocket = join(root, 's', 'plain')
+    mkdirSync(join(home, '.docker', 'run'), { recursive: true })
+    mkdirSync(join(root, 's'))
+    const servers = [createServer(), createServer()]
+    await Promise.all(servers.map((server, index) => new Promise<void>((resolve) => server.listen([join(home, '.docker', 'run', 'docker.sock'), found][index], resolve))))
+    writeFileSync(notASocket, '')
+    try {
+      const hidden = [join(home, '.docker', 'run', 'docker.sock'), found].flatMap((socket) => ['--ro-bind', '/dev/null', socket])
+      const result = run('allow', ['--', 'true'], { home, extraSockets: [found, notASocket, join(root, 's', 'missing.sock'), found] })
+      expect(result).toEqual({ status: 0, args: [...ALLOW, ...serviceSockets(), ...hidden, ...folders(), 'true'], stderr: '' })
+      // Without a home folder, Docker Desktop's are not looked for.
+      expect(run('ask', ['--', 'true'], { extraSockets: [found] }).args).toEqual([...ASK, ...serviceSockets(), '--ro-bind', '/dev/null', found, ...folders(), 'true'])
+    } finally {
+      await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))))
+    }
   })
 
   it('leaves a named pipe alone rather than wait on it', () => {

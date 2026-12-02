@@ -7,7 +7,7 @@ import { accessSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkd
 import { createServer } from 'node:net'
 import type { Server } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
-import { delimiter, join, relative } from 'node:path'
+import { delimiter, dirname, join, relative } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../../src/paths.ts'
@@ -110,6 +110,12 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
   let root = ''
   let server: Server | undefined
   let port = 0
+  // Sockets of services outside /run and /tmp, each with a server of the test's own: one found on this computer
+  // (install.json's extraSockets) and Docker Desktop's in a home folder. Short paths: a socket's must fit in 108 bytes.
+  const sockets: Server[] = []
+  const foundSocket = (): string => join(root, 'svc.sock')
+  const homeFolder = (): string => join(root, 'h')
+  const dockerSocket = (): string => join(homeFolder(), '.docker', 'run', 'docker.sock')
   // Fieldbook's home as setup lays it out (in one folder, as with FIELDBOOK_HOME), and a project folder beside it.
   let paths: FieldbookPaths
   const project = (): string => join(root, 'my project')
@@ -139,8 +145,14 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     mkdirSync(join(paths.sandboxRunner, '..'), { recursive: true, mode: 0o700 })
     for (const network of ['ask', 'allow'] as const) {
       const script = `${paths.sandboxRunner}-${network}`
-      writeFileSync(script, sandboxRunnerScript({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), network }))
+      writeFileSync(script, sandboxRunnerScript({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home: homeFolder(), extraSockets: [foundSocket()], network }))
       chmodSync(script, 0o755)
+    }
+    mkdirSync(dirname(dockerSocket()), { recursive: true })
+    for (const path of [foundSocket(), dockerSocket()]) {
+      const listening = createServer((socket) => socket.end())
+      sockets.push(listening)
+      await new Promise<void>((resolve) => listening.listen(path, resolve))
     }
     // A port on this computer's loopback to try to reach from inside: nothing outside this test is contacted.
     server = createServer((socket) => socket.end())
@@ -151,6 +163,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
 
   afterAll(async () => {
     await new Promise((resolve) => (server === undefined ? resolve(undefined) : server.close(resolve)))
+    await Promise.all(sockets.map((listening) => new Promise((resolve) => listening.close(resolve))))
     if (root !== '') rmSync(root, { recursive: true, force: true })
   })
 
@@ -510,6 +523,19 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       expect(await sandboxed(network, dshArguments(project), ['sh', '-c', 'readlink /proc/$$/fd/7'], process.env, fd)).toEqual({ status: 0, stdout: `${channel}\n`, stderr: '' })
     } finally {
       closeSync(fd)
+    }
+  })
+
+  it.each(['ask', 'allow'] as const)("%s: the sockets of services outside /run and /tmp are /dev/null, where dsh's own sandbox reaches them", async (network) => {
+    const reach = [process.execPath, '-e', "const s = require('net').connect(process.argv[1]); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => { console.log(e.code); process.exitCode = 3 })"]
+    for (const socket of [foundSocket(), dockerSocket()]) {
+      expect(await plain(dshArguments(project()), [...reach, socket]), socket).toEqual({ status: 0, stdout: 'connected\n', stderr: '' })
+      expect(await sandboxed(network, dshArguments(project()), [...reach, socket]), socket).toEqual({ status: 3, stdout: 'ECONNREFUSED\n', stderr: '' })
+      expect(await sandboxed(network, dshArguments(project()), ['sh', '-c', 'test -c "$1" && ! test -S "$1"', 'sh', socket]), socket).toEqual({ status: 0, stdout: '', stderr: '' })
+    }
+    // The built-in ones this computer has (here, the Guix daemon's), without connecting to them.
+    for (const socket of ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus/unix.socket', '/var/guix/daemon-socket/socket'].filter(isSocket)) {
+      expect((await sandboxed(network, dshArguments(project()), ['test', '-S', socket])).status, socket).not.toBe(0)
     }
   })
 
