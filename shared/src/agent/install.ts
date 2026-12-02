@@ -1,12 +1,14 @@
 // install.json: what setup installed, and where. Setup writes it; the agent reads it to know what to start and what
 // to check it against. Options can name dsh and Node instead (tests, and development, use FIELDBOOK_DSH_ROOT and the
 // running Node).
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { DumpRow } from '../dump.ts'
 import { parsePinnedDefaults, parsePinnedRows } from '../lockdown.ts'
 import type { PinnedRow } from '../lockdown.ts'
+import { PIN_SHA256 } from './pin-hashes.ts'
 
 export interface InstallRecord {
   readonly version: 1
@@ -38,6 +40,11 @@ export interface InstallRecord {
 /** install.json is not one this code can read. */
 export class InstallError extends Error {
   override name = 'InstallError'
+}
+
+/** The installed pin files are not the ones this Fieldbook was built with. */
+export class PinFilesError extends InstallError {
+  override name = 'PinFilesError'
 }
 
 /** @returns the record, or `undefined` when setup has not written one. */
@@ -100,16 +107,66 @@ export interface PinFiles {
 }
 
 /**
- * Read `rows-web.json` and `dump-default-web.yml` from a pin folder.
- * @throws InstallError when either is missing or cannot be read: without them nothing can be checked.
+ * The SHA-256 of each pin file in a folder, by name; a file that is not there is left out. (Fieldbook's own helper,
+ * until the lockdown's is merged.)
  */
-export async function readPinFiles(pinDir: string): Promise<PinFiles> {
+export async function pinFileHashes(pinDir: string, names: readonly string[] = Object.keys(PIN_SHA256)): Promise<Record<string, string>> {
+  const hashes: Record<string, string> = {}
+  for (const name of names) {
+    const bytes = await readIfThere(join(pinDir, name))
+    if (bytes !== undefined) hashes[name] = sha256(bytes)
+  }
+  return hashes
+}
+
+/**
+ * Read the pin files from an installed pin folder, after checking every one Fieldbook reads against the SHA-256
+ * built into this Fieldbook (pin-hashes.ts). The rows and the default composition are parsed from the very bytes
+ * that were checked.
+ * @throws PinFilesError when a file is missing or differs; InstallError when one cannot be read.
+ */
+export async function readPinFiles(pinDir: string, expected: Readonly<Record<string, string>> = PIN_SHA256): Promise<PinFiles> {
+  const contents = new Map<string, Buffer>()
+  const problems: string[] = []
+  for (const [name, hash] of Object.entries(expected)) {
+    let bytes: Buffer | undefined
+    try {
+      bytes = await readIfThere(join(pinDir, name))
+    } catch (error) {
+      throw new InstallError(`Fieldbook's pin file ${join(pinDir, name)} cannot be read (${error instanceof Error ? error.message : String(error)}). Run fieldbook setup again.`)
+    }
+    if (bytes === undefined) problems.push(`${name} is missing`)
+    else if (sha256(bytes) !== hash) problems.push(`${name} differs`)
+    else contents.set(name, bytes)
+  }
+  if (problems.length > 0) {
+    throw new PinFilesError(
+      `Fieldbook's pin files in ${pinDir} are not the ones this Fieldbook was built with: ${problems.join(', ')}. They decide what the privacy check accepts, so Fieldbook does not start the agent with them. Run fieldbook setup again.`,
+    )
+  }
+  const text = (name: string): string => {
+    const bytes = contents.get(name)
+    if (bytes === undefined) throw new InstallError(`Fieldbook was built without a hash for its pin file ${name}.`)
+    return bytes.toString('utf8')
+  }
   try {
-    const [rows, defaults] = await Promise.all([readFile(join(pinDir, 'rows-web.json'), 'utf8'), readFile(join(pinDir, 'dump-default-web.yml'), 'utf8')])
-    return { pinnedRows: parsePinnedRows(rows), pinnedDefaults: parsePinnedDefaults(defaults) }
+    return { pinnedRows: parsePinnedRows(text('rows-web.json')), pinnedDefaults: parsePinnedDefaults(text('dump-default-web.yml')) }
   } catch (error) {
     throw new InstallError(`Fieldbook's pin files in ${pinDir} cannot be read (${error instanceof Error ? error.message : String(error)}). Run fieldbook setup again.`)
   }
+}
+
+async function readIfThere(file: string): Promise<Buffer | undefined> {
+  try {
+    return await readFile(file)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
+function sha256(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex')
 }
 
 export async function writeInstall(file: string, record: InstallRecord): Promise<void> {

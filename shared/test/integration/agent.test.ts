@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -18,7 +18,7 @@ import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
 import { sandboxRunnerScript } from '../../src/sandbox-runner.ts'
-import { eventually, integrationSettings, makeHome, scripted, supervisorFor, testInstall } from './helpers.ts'
+import { eventually, integrationSettings, makeHome, REPO_PIN, scripted, supervisorFor, testInstall } from './helpers.ts'
 import type { HomeOptions, TestHome } from './helpers.ts'
 
 // Each test starts or drives dsh, which takes seconds; on a busy machine, more.
@@ -445,6 +445,20 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     const connection = await connect(target)
     expect(connection.status.state).toBe('ready')
     expect(connection.status.supervisorPid).not.toBe(status?.supervisorPid)
+  })
+
+  it('does not run dsh with pin files that are not the ones built in, and says which', async () => {
+    if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
+    const target = await home()
+    // A default composition with one more row in it would let that row through the check.
+    const pin = join(target.root, 'pin')
+    cpSync(REPO_PIN, pin, { recursive: true })
+    appendFileSync(join(pin, 'dump-default-web.yml'), '# == planted\n- id: planted\n  name: planted-package\n')
+    await writeInstall(target.paths.installJson, { ...(await testInstall(settings)), core: { pin } })
+    const error = await refused(target)
+    expect(error).toMatchObject({ code: 'failed', message: PRIVACY_CHECK_FAILED })
+    expect(error.findings).toEqual([{ code: 'pin-files', message: expect.stringContaining(`pin files in ${pin} are not the ones this Fieldbook was built with: dump-default-web.yml differs.`) }])
+    expect(existsSync(join(target.paths.dshHome, 'profiles'))).toBe(false)
   })
 
   it('writes the patch again from config.json before each start, whatever the file held', async () => {

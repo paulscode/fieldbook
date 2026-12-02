@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parseAgentStatus } from '../../src/agent/client.ts'
 import { isCurrentRecord, parseAgentRecord, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
 import type { AgentRecord } from '../../src/agent/files.ts'
-import { InstallError, parseInstall, readInstall, readPinFiles, resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
+import { InstallError, parseInstall, pinFileHashes, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
+import { PIN_SHA256 } from '../../src/agent/pin-hashes.ts'
 import { liveLeases, removeTimedLeases, takeLease, takeTimedLease } from '../../src/agent/leases.ts'
 import { AgentLog } from '../../src/agent/log.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from '../../src/agent/restart.ts'
@@ -130,8 +131,24 @@ describe('install.json', () => {
     const pin = await readPinFiles(pinDir)
     expect(pin.pinnedRows.length).toBeGreaterThan(100)
     expect(pin.pinnedDefaults.length).toBeGreaterThan(100)
-    await expect(readPinFiles(folder)).rejects.toThrow(InstallError)
-    await expect(readPinFiles(folder)).rejects.toThrow(/pin files .* cannot be read.*Run fieldbook setup again/)
+    await expect(readPinFiles(folder)).rejects.toThrow(PinFilesError)
+    await expect(readPinFiles(folder)).rejects.toThrow(/pin files in .* are not the ones this Fieldbook was built with: dump-default-web\.yml is missing, .* Run fieldbook setup again\.$/)
+  })
+
+  it('reads them only when each is the one this Fieldbook was built with, by its SHA-256', async () => {
+    const repoPin = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'pin')
+    // The hashes built in are those of the repository's pin files, every one but the README.
+    const names = (await readdir(repoPin)).filter((name) => name !== 'README.md').sort()
+    expect(Object.keys(PIN_SHA256).sort()).toEqual(names)
+    await expect(pinFileHashes(repoPin)).resolves.toEqual(PIN_SHA256)
+    await cp(repoPin, join(folder, 'pin'), { recursive: true })
+    await expect(readPinFiles(join(folder, 'pin'))).resolves.toMatchObject({ pinnedRows: expect.any(Array) })
+    // One byte more, in a file the check reads or in one setup installs from.
+    for (const name of ['rows-web.json', 'package-lock.json']) {
+      await cp(repoPin, join(folder, name), { recursive: true })
+      await writeFile(join(folder, name, name), `${await readFile(join(repoPin, name), 'utf8')} `)
+      await expect(readPinFiles(join(folder, name))).rejects.toThrow(new RegExp(`: ${name.replace('.', '\\.')} differs\\. They decide what the privacy check accepts`))
+    }
   })
 
   it("finds dsh's launcher from its package's bin, and only inside its package", async () => {

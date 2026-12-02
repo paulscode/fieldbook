@@ -42,7 +42,7 @@ import { runDump, startDsh, verifyRunningDsh } from './dsh.ts'
 import type { CheckResult, DshProgram, VerifyRunning } from './dsh.ts'
 import { agentFiles, isCurrentRecord, readAgentRecord, writeAgentRecord } from './files.ts'
 import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './files.ts'
-import { readInstall, readPinFiles, resolveDshLauncher } from './install.ts'
+import { PinFilesError, readInstall, readPinFiles, resolveDshLauncher } from './install.ts'
 import type { InstallRecord, PinFiles } from './install.ts'
 import { agentConfigHash, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
 import { liveLeases, removeTimedLeases } from './leases.ts'
@@ -369,7 +369,9 @@ class Supervisor {
     try {
       prepared = await this.#prepare()
     } catch (error) {
-      await this.#fail(messageOf(error), [{ code: 'not-set-up', message: messageOf(error) }])
+      // Pin files that are not the ones built in are a failed check, not a setup that is missing.
+      if (error instanceof PinFilesError) await this.#fail(PRIVACY_CHECK_FAILED, [{ code: 'pin-files', message: messageOf(error) }])
+      else await this.#fail(messageOf(error), [{ code: 'not-set-up', message: messageOf(error) }])
       return 'not-started'
     }
     this.#dshVersion = prepared.dshVersion
