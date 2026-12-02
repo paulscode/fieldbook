@@ -101,8 +101,9 @@ export const NETWORK_SENTENCE =
 
 /**
  * dsh's own instructions for plan mode, copied word for word from the pinned dsh-web-app/presets/standard.patch.yml
- * (DeepSeek Harness 0.2.2-rc.5, MIT). The row needs the text and has no default. A test compares this with that
- * file whenever the pinned dsh is installed. The long dashes in the first paragraph are dsh's.
+ * (DeepSeek Harness 0.2.2-rc.5, Copyright (c) 2026 DeepSeek, MIT licence: its notice is in THIRD_PARTY_NOTICES.md
+ * at the root of the repository). The row needs the text and has no default. A test compares this with that file
+ * whenever the pinned dsh is installed. The long dashes in the first paragraph are dsh's.
  */
 export const PLAN_MODE_SECTION =
   [

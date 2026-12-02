@@ -346,6 +346,12 @@ describe.skipIf(!existsSync(STANDARD))('against the pinned dsh (needs FIELDBOOK_
     expect((planMode?.['config'] as { section: string }).section).toBe(PLAN_MODE_SECTION)
   })
 
+  it("carries the licence of the package that text comes from, word for word, in THIRD_PARTY_NOTICES.md", () => {
+    const notices = readFileSync(new URL('../../THIRD_PARTY_NOTICES.md', import.meta.url), 'utf8')
+    const licence = readFileSync(join(STANDARD, '..', '..', 'LICENSE'), 'utf8')
+    expect(notices).toContain(`\`\`\`text\n${licence}\`\`\`\n`)
+  })
+
   it("gives every row the name, and every group the realm, of the same row in dsh's standard preset", () => {
     const standard = new Map(standardRows().map((candidate) => [candidate.id, candidate]))
     for (const ours of flat(presetPlugins('fieldbook-gsw', ASK))) {
