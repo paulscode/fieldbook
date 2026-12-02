@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -61,8 +61,9 @@ describe('sandboxRunnerScript: the text', () => {
 })
 
 // The script run by the system's sh, with a stand-in for bwrap that prints the arguments it is given, each followed
-// by a NUL. This needs no bwrap and starts nothing else; the real sandbox is tried in the integration tests.
-describe.skipIf(process.platform === 'win32')('sandboxRunnerScript: run by sh', () => {
+// by a NUL; for a descriptor given as a path, /proc/self/fd/N, it adds "=" and the file the descriptor is open on.
+// This needs no bwrap and starts nothing else; the real sandbox is tried in the integration tests.
+describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', () => {
   let root = ''
   // Folder and file names that a careless script would split, expand or end early.
   const awkward = (): string => join(root, `it's a "dir" with $HOME and \\ and *`)
@@ -73,9 +74,22 @@ describe.skipIf(process.platform === 'win32')('sandboxRunnerScript: run by sh', 
     emptyFile: join(awkward(), 'empty $file'),
   })
   beforeAll(() => {
-    root = mkdtempSync(join(tmpdir(), 'fieldbook-runner-'))
+    // As the kernel names it, which is how the script and the stand-in see the folders in it.
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-runner-')))
     mkdirSync(awkward())
-    writeFileSync(paths().bwrapPath, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n")
+    writeFileSync(
+      paths().bwrapPath,
+      [
+        '#!/bin/sh',
+        'for a do',
+        '  case $a in',
+        '    /proc/self/fd/[0-9]) printf \'%s=%s\\0\' "$a" "$(readlink "/proc/$$/fd/${a#/proc/self/fd/}")" ;;',
+        "    *) printf '%s\\0' \"$a\" ;;",
+        '  esac',
+        'done',
+        '',
+      ].join('\n'),
+    )
     chmodSync(paths().bwrapPath, 0o755)
   })
   afterAll(() => {
@@ -87,7 +101,7 @@ describe.skipIf(process.platform === 'win32')('sandboxRunnerScript: run by sh', 
     writeFileSync(script, sandboxRunnerScript({ ...paths(), network }))
     chmodSync(script, 0o755)
     // Run the way dsh runs it: the script itself is the program.
-    const result = spawnSync(script, args, { encoding: 'utf8' })
+    const result = spawnSync(script, args, { encoding: 'utf8', timeout: 10_000 })
     const printed = result.stdout === '' ? [] : result.stdout.split('\0').slice(0, -1)
     return { status: result.status, args: printed, stderr: result.stderr }
   }
@@ -105,32 +119,91 @@ describe.skipIf(process.platform === 'win32')('sandboxRunnerScript: run by sh', 
       .filter((socket) => existsSync(socket) && statSync(socket).isSocket())
       .flatMap((socket) => ['--ro-bind', paths().emptyFile, socket])
   const hides = (): string[] => ['--ro-bind', paths().emptyFile, paths().credentialsFile, '--tmpfs', paths().runDir, '--']
-  // In a folder dsh lets commands write in, the files other programs run code from, read-only where they exist.
-  const protect = (from: string, to = from): string[] =>
-    ['.git/config', '.git/hooks', '.git/modules', '.vscode', '.envrc', '.devcontainer'].flatMap((file) => ['--ro-bind-try', `${from}/${file}`, `${to}/${file}`])
-  const PROJECT = '/home/YOU/my project'
+  /** The mounts that keep `names` of folder `from` read-only at `to`, from descriptors 3, 4, 5, 6, 8 and 9 in turn. */
+  const kept = (from: string, to: string, names: readonly string[], first = 0): string[] =>
+    names.flatMap((name, index) => ['--ro-bind', `/proc/self/fd/${[3, 4, 5, 6, 8, 9][first + index]}=${from}/${name}`, `${to}/${name}`])
+  /** The program the command is started through when descriptors were opened: it closes them, then runs it. */
+  const closing = (...descriptors: number[]): string[] => ['/bin/sh', '-c', `exec${descriptors.map((fd) => ` ${fd}<&-`).join('')}; exec "$@"`, 'fieldbook-sandbox']
+  /** A folder under the test's own, with these files (ending in "/": folders) in it. */
+  function folder(name: string, entries: readonly string[]): string {
+    const path = join(awkward(), name)
+    mkdirSync(path)
+    for (const entry of entries) {
+      if (entry.endsWith('/')) mkdirSync(join(path, entry))
+      else writeFileSync(join(path, entry), '')
+    }
+    return path
+  }
 
   it('with "ask", puts its own arguments just before the first "--", and passes everything else as it was', () => {
     const result = run('ask', [...DSH, '--', ...COMMAND])
-    expect(result).toEqual({ status: 0, args: [...DSH, ...ASK, ...protect(PROJECT), ...hides(), ...COMMAND], stderr: '' })
+    expect(result).toEqual({ status: 0, args: [...DSH, ...ASK, ...hides(), ...COMMAND], stderr: '' })
   })
 
   it('with "allow", the same without --unshare-net and with only /run/user empty, and the service sockets hidden', () => {
     const result = run('allow', [...DSH, '--', ...COMMAND])
-    expect(result).toEqual({ status: 0, args: [...DSH, ...ALLOW, ...sockets(), ...protect(PROJECT), ...hides(), ...COMMAND], stderr: '' })
+    expect(result).toEqual({ status: 0, args: [...DSH, ...ALLOW, ...sockets(), ...hides(), ...COMMAND], stderr: '' })
   })
 
   it("makes dsh's mounts into a folder it empties again after emptying it, with dsh's own option, and no others", () => {
     const mounts = ['--bind', '/tmp/a project', '/tmp/a project', '--ro-bind-try', '/run/user/1000/x', '/run/user/1000/x', '--bind', '/run/y', '/run/y', '--bind-try', '/home/YOU/z', '/home/YOU/z', '--ro-bind', '/tmp', '/tmp']
     const again = ['--bind', '/tmp/a project', '/tmp/a project', '--ro-bind-try', '/run/user/1000/x', '/run/user/1000/x']
-    const protectedFiles = [...protect('/tmp/a project'), ...protect('/run/y'), ...protect('/home/YOU/z')]
-    expect(run('ask', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ASK, ...again, '--bind', '/run/y', '/run/y', '--ro-bind', '/tmp', '/tmp', ...protectedFiles, ...hides(), 'true'])
-    expect(run('allow', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ALLOW, ...sockets(), ...again, '--ro-bind', '/tmp', '/tmp', ...protectedFiles, ...hides(), 'true'])
+    expect(run('ask', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ASK, ...again, '--bind', '/run/y', '/run/y', '--ro-bind', '/tmp', '/tmp', ...hides(), 'true'])
+    expect(run('allow', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ALLOW, ...sockets(), ...again, '--ro-bind', '/tmp', '/tmp', ...hides(), 'true'])
   })
 
-  it('keeps the protected files read-only in every folder commands may write in, and in no other', () => {
-    const mounts = ['--ro-bind', '/', '/', '--bind', '/home/YOU/a', '/home/YOU/a', '--ro-bind', '/home/YOU/b', '/home/YOU/b', '--dev-bind', '/home/YOU/c', '/elsewhere/c']
-    expect(run('ask', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ASK, ...protect('/home/YOU/a'), ...protect('/home/YOU/c', '/elsewhere/c'), ...hides(), 'true'])
+  it('keeps the protected files read-only in every folder commands may write in, from descriptors it then closes', () => {
+    const everything = ['.git/', '.vscode/', '.envrc', '.devcontainer/', '.devcontainer.json', '.husky/']
+    const a = folder('a', ['.git/', '.envrc', 'src/'])
+    const b = folder('b', everything)
+    const c = folder('c', ['.git', '.vscode/', 'README.md'])
+    const mounts = ['--ro-bind', '/', '/', '--bind', a, a, '--ro-bind', b, b, '--dev-bind', c, '/elsewhere/c']
+    expect(run('ask', [...mounts, '--', ...COMMAND])).toEqual({
+      status: 0,
+      args: [...mounts, ...ASK, ...kept(a, a, ['.git', '.envrc']), ...kept(c, '/elsewhere/c', ['.git', '.vscode'], 2), ...hides(), ...closing(3, 4, 5, 6), ...COMMAND],
+      stderr: '',
+    })
+  })
+
+  it('keeps all six names and the workspace files at the top of the folder, skipping descriptor 7, and refuses a seventh', () => {
+    const project = folder('six', ['.git/', '.vscode/', '.envrc', '.devcontainer/', '.devcontainer.json', 'my app.code-workspace', 'deeper/', 'deeper/x.code-workspace', 'a.code-workspace.bak'])
+    const mounts = ['--bind', project, project]
+    expect(run('allow', [...mounts, '--', 'true'])).toEqual({
+      status: 0,
+      args: [...mounts, ...ALLOW, ...sockets(), ...kept(project, project, ['.git', '.vscode', '.envrc', '.devcontainer', '.devcontainer.json', 'my app.code-workspace']), ...hides(), ...closing(3, 4, 5, 6, 8, 9), 'true'],
+      stderr: '',
+    })
+    writeFileSync(join(project, '.hidden.code-workspace'), '')
+    expect(run('allow', [...mounts, '--', 'true'])).toEqual({
+      status: 1,
+      args: [],
+      stderr: 'fieldbook-sandbox: the project has more than 6 files and folders to keep read-only (.git, .vscode, .code-workspace files and the like), so the command was not run\n',
+    })
+  })
+
+  it('mounts nothing for a name that is a symbolic link, wherever it leads, nor for one that is missing', () => {
+    const project = folder('links', ['.git/', 'inside/'])
+    symlinkSync('inside', join(project, '.vscode'))
+    symlinkSync(join(root, '..'), join(project, '.devcontainer'))
+    symlinkSync('../../../../../../../../../../run', join(project, '.husky'))
+    symlinkSync('missing', join(project, '.envrc'))
+    symlinkSync('.git', join(project, 'loop.code-workspace'))
+    const mounts = ['--bind', project, project]
+    expect(run('ask', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ASK, ...kept(project, project, ['.git']), ...hides(), ...closing(3), 'true'])
+  })
+
+  it('finds the files of a folder that dsh names through a link, and mounts them where dsh mounted the folder', () => {
+    const project = folder('real', ['.git/'])
+    const named = join(root, 'a link to it')
+    symlinkSync(project, named)
+    expect(run('ask', ['--bind', named, '/project', '--', 'true']).args).toEqual(['--bind', named, '/project', ...ASK, ...kept(project, '/project', ['.git']), ...hides(), ...closing(3), 'true'])
+  })
+
+  it('leaves a named pipe alone rather than wait on it', () => {
+    const project = folder('pipe', ['.git/'])
+    const made = spawnSync('mkfifo', [join(project, '.envrc')])
+    expect(made.status).toBe(0)
+    expect(run('ask', ['--bind', project, project, '--', 'true']).args).toEqual(['--bind', project, project, ...ASK, ...kept(project, project, ['.git']), ...hides(), ...closing(3), 'true'])
   })
 
   it('adds its arguments once, before the first "--" only', () => {

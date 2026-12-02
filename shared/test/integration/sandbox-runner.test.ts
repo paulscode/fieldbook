@@ -2,11 +2,13 @@
 // its namespaces (not on stock Ubuntu 24.04 without the AppArmor profile, for example), and is skipped elsewhere.
 // Nothing here changes the system: it reads, writes in its own folder, and connects to a port it opens itself.
 import { spawn, spawnSync } from 'node:child_process'
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import type { StdioOptions } from 'node:child_process'
+import { accessSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import type { Server } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, join, relative } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { sandboxRunnerScript } from '../../src/sandbox-runner.ts'
 
@@ -51,6 +53,14 @@ const SYSTEMD_RUN = onPath('systemd-run')
 const SERVICE_SOCKETS = ['/run/docker.sock', '/run/containerd/containerd.sock', '/run/podman/podman.sock', '/run/snapd.socket', '/run/snapd-snap.socket', '/run/dbus/system_bus_socket']
 const VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO']
 
+/** Wait for a file to appear, for at most ten seconds. */
+async function appears(path: string): Promise<void> {
+  for (let waited = 0; !existsSync(path); waited += 20) {
+    if (waited > 10_000) throw new Error(`${path} did not appear`)
+    await sleep(20)
+  }
+}
+
 function isSocket(path: string): boolean {
   return existsSync(path) && statSync(path).isSocket()
 }
@@ -63,11 +73,14 @@ interface Run {
 
 /**
  * Run a program to its end without blocking this process, so a server in it can answer meanwhile. It starts in the
- * system's temporary folder, so that a relative path in a command never means a file of this repository.
+ * system's temporary folder, so that a relative path in a command never means a file of this repository. `extra` is
+ * a file descriptor of this process to give it as its descriptor 7, as dsh gives some programs a control channel.
  */
-function run(program: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<Run> {
+function run(program: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env, extra?: number): Promise<Run> {
   return new Promise((resolve, reject) => {
-    const child = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'], env, cwd: tmpdir() })
+    const stdio: StdioOptions = extra === undefined ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', extra]
+    const child = spawn(program, args, { stdio, env, cwd: tmpdir() })
+    if (child.stdout === null || child.stderr === null) throw new Error('spawn gave no pipes')
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk))
@@ -115,8 +128,8 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
   })
 
   /** A command in dsh's sandbox through the script, as dsh would run it. */
-  function sandboxed(network: 'ask' | 'allow', dsh: readonly string[], command: readonly string[], env?: NodeJS.ProcessEnv): Promise<Run> {
-    return run(join(home(), 'bin', `fieldbook-sandbox-${network}`), [...dsh, '--', ...command], env)
+  function sandboxed(network: 'ask' | 'allow', dsh: readonly string[], command: readonly string[], env?: NodeJS.ProcessEnv, extra?: number): Promise<Run> {
+    return run(join(home(), 'bin', `fieldbook-sandbox-${network}`), [...dsh, '--', ...command], env, extra)
   }
 
   /** The same command in dsh's own sandbox, without the script: what the script is there to change. */
@@ -216,49 +229,185 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       GIT_COMMITTER_NAME: 'Fieldbook test',
       GIT_COMMITTER_EMAIL: 'test@example.invalid',
     }
-    const repository = (network: string): string => join(root, `repository ${network}`)
+    function git(args: readonly string[]): string {
+      const result = spawnSync('git', args, { env: GIT_ENV, encoding: 'utf8', cwd: tmpdir() })
+      expect(result.status, result.stderr).toBe(0)
+      return result.stdout
+    }
+    /** A repository with one commit and a change not yet staged, made outside the sandbox. */
+    function repository(name: string): string {
+      const path = join(root, `repository ${name}`)
+      git(['init', '-q', path])
+      writeFileSync(join(path, 'file.txt'), 'one\n')
+      git(['-C', path, 'add', 'file.txt'])
+      git(['-C', path, 'commit', '-q', '-m', 'First'])
+      writeFileSync(join(path, 'file.txt'), 'two\n')
+      return path
+    }
+    /** A command in the repository, in the sandbox. */
+    const inside = (network: 'ask' | 'allow', project: string, script: string): Promise<Run> =>
+      sandboxed(network, dshArguments(project), ['sh', '-c', `cd "$1" && ${script}`, 'sh', project], GIT_ENV)
 
-    beforeAll(() => {
-      for (const network of ['ask', 'allow']) {
-        const result = spawnSync('git', ['init', '-q', repository(network)], { env: GIT_ENV, encoding: 'utf8' })
-        expect(result.status, result.stderr).toBe(0)
-        writeFileSync(join(repository(network), 'file.txt'), 'one\n')
+    it.each(['ask', 'allow'] as const)('%s: git commands that only read work: status, diff, log, show', async (network) => {
+      const project = repository(`reading ${network}`)
+      const read = await inside(network, project, 'git status --short && git diff --stat && git log --format=%s && git show --format=%s --stat HEAD')
+      expect(read.stderr).toBe('')
+      expect(read.status).toBe(0)
+      expect(read.stdout).toContain(' M file.txt\n')
+      expect(read.stdout).toContain(' file.txt | 2 +-\n')
+      expect(read.stdout).toContain('First\n')
+    })
+
+    it.each(['ask', 'allow'] as const)('%s: a commit, a new branch and a stash fail with a read-only error, and change nothing', async (network) => {
+      const project = repository(`writing ${network}`)
+      for (const command of ['git commit -q -am Second', 'git checkout -q -b other', 'git add file.txt']) {
+        const result = await inside(network, project, command)
+        expect(result.status, command).not.toBe(0)
+        expect(result.stderr, command).toContain('Read-only file system')
       }
+      // git stash fails without a word on a read-only repository (git 2.43).
+      expect((await inside(network, project, 'git stash')).status).not.toBe(0)
+      expect(git(['-C', project, 'log', '--format=%s'])).toBe('First\n')
+      expect(git(['-C', project, 'branch', '--format=%(refname:short)']).trim().split('\n')).toHaveLength(1)
+      expect(git(['-C', project, 'stash', 'list'])).toBe('')
+      expect(readFileSync(join(project, 'file.txt'), 'utf8')).toBe('two\n')
     })
 
-    it.each(['ask', 'allow'] as const)('%s: a command cannot change .git/config or add a hook', async (network) => {
-      const config = readFileSync(join(repository(network), '.git', 'config'), 'utf8')
-      const changeConfig = await sandboxed(network, dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && printf "[core]\\n\\tfsmonitor = true\\n" >> .git/config', 'sh', repository(network)], GIT_ENV)
-      expect(changeConfig.status).not.toBe(0)
-      expect(changeConfig.stderr).toContain('Read-only file system')
-      expect(readFileSync(join(repository(network), '.git', 'config'), 'utf8')).toBe(config)
-      // The same file in dsh's own sandbox, to show that it is the script that keeps it read-only.
-      const unprotected = await plain(dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && touch .git/config', 'sh', repository(network)], GIT_ENV)
+    it.each(['ask', 'allow'] as const)('%s: a command can neither change .git/config, add a hook, nor point git elsewhere with .git/commondir', async (network) => {
+      const project = repository(`settings ${network}`)
+      const config = readFileSync(join(project, '.git', 'config'), 'utf8')
+      for (const command of ['printf "[fieldbook]\\n\\tchanged = yes\\n" >> .git/config', 'echo "#!/bin/sh" > .git/hooks/post-commit', 'echo ../elsewhere > .git/commondir']) {
+        const result = await inside(network, project, command)
+        expect(result.status, command).not.toBe(0)
+        expect(result.stderr, command).toContain('Read-only file system')
+      }
+      expect(readFileSync(join(project, '.git', 'config'), 'utf8')).toBe(config)
+      expect(existsSync(join(project, '.git', 'hooks', 'post-commit'))).toBe(false)
+      expect(existsSync(join(project, '.git', 'commondir'))).toBe(false)
+      // The same in dsh's own sandbox, to show that it is the script that keeps .git read-only.
+      const unprotected = await plain(dshArguments(project), ['sh', '-c', 'cd "$1" && touch .git/config', 'sh', project], GIT_ENV)
       expect(unprotected.status).toBe(0)
-      const addHook = await sandboxed(network, dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && echo "#!/bin/sh" > .git/hooks/post-commit', 'sh', repository(network)], GIT_ENV)
-      expect(addHook.status).not.toBe(0)
-      expect(addHook.stderr).toContain('Read-only file system')
-      expect(existsSync(join(repository(network), '.git', 'hooks', 'post-commit'))).toBe(false)
     })
 
-    it.each(['ask', 'allow'] as const)('%s: a command can still add and commit', async (network) => {
-      const commit = await sandboxed(network, dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && git add file.txt && git commit -q -m "From the sandbox"', 'sh', repository(network)], GIT_ENV)
-      expect(commit).toEqual({ status: 0, stdout: '', stderr: '' })
-      const log = spawnSync('git', ['-C', repository(network), 'log', '--format=%s'], { env: GIT_ENV, encoding: 'utf8' })
-      expect(log.stdout).toBe('From the sandbox\n')
+    it.each(['ask', 'allow'] as const)('%s: nor move .git aside to put a copy it can change in its place', async (network) => {
+      const project = repository(`moved ${network}`)
+      const moved = await inside(network, project, 'mv .git .git.moved')
+      expect(moved.status).not.toBe(0)
+      expect(moved.stderr).toContain('Device or resource busy')
+      const removed = await inside(network, project, 'cp -a .git .git.copy && rm -rf .git')
+      expect(removed.status).not.toBe(0)
+      expect(git(['-C', project, 'log', '--format=%s'])).toBe('First\n')
+      expect(existsSync(join(project, '.git.moved'))).toBe(false)
+      // In dsh's own sandbox the same move works.
+      expect((await plain(dshArguments(project), ['sh', '-c', 'cd "$1" && mv .git .git.moved && mv .git.moved .git', 'sh', project])).status).toBe(0)
     })
 
-    it('keeps an existing .vscode read-only, and creates none of the protected files where they are missing', async () => {
-      const project = repository('ask')
-      mkdirSync(join(project, '.vscode'))
-      writeFileSync(join(project, '.vscode', 'settings.json'), '{}\n')
-      const write = await sandboxed('ask', dshArguments(project), ['sh', '-c', 'echo "{\\"x\\": 1}" > "$1/.vscode/settings.json"', 'sh', project])
-      expect(write.status).not.toBe(0)
-      expect(write.stderr).toContain('Read-only file system')
-      expect(readFileSync(join(project, '.vscode', 'settings.json'), 'utf8')).toBe('{}\n')
-      expect(await sandboxed('ask', dshArguments(project), ['true'])).toEqual({ status: 0, stdout: '', stderr: '' })
-      for (const missing of ['.envrc', '.devcontainer', join('.git', 'modules')]) expect(existsSync(join(project, missing)), missing).toBe(false)
+    it('keeps .git read-only while the host replaces .git/config, as git itself does, under a command that is running', async () => {
+      // A file mounted alone is the file the host had: once the host puts another in its place, a command that is
+      // running sees the new one, writable. The script mounts the whole folder, which stays mounted.
+      const project = repository('replaced')
+      const ready = join(project, 'ready')
+      const go = join(project, 'go')
+      const replace = (): void => {
+        const config = join(project, '.git', 'config')
+        writeFileSync(`${config}.lock`, readFileSync(config, 'utf8'))
+        renameSync(`${config}.lock`, config)
+        writeFileSync(go, '')
+      }
+      const wait = 'touch ready; i=0; while [ ! -e go ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done; printf "[fieldbook]\\n\\tchanged = yes\\n" >> .git/config'
+      const running = inside('ask', project, wait)
+      await appears(ready)
+      replace()
+      const result = await running
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain('Read-only file system')
+      expect(readFileSync(join(project, '.git', 'config'), 'utf8')).not.toContain('changed = yes')
+      // The file alone, mounted the way the script used to: the same replacement gives the command the file.
+      rmSync(ready)
+      rmSync(go)
+      const config = join(project, '.git', 'config')
+      const alone = run(String(BWRAP), [...dshArguments(project), '--ro-bind', config, config, '--', 'sh', '-c', `cd "$1" && ${wait}`, 'sh', project], GIT_ENV)
+      await appears(ready)
+      replace()
+      expect((await alone).status).toBe(0)
+      expect(readFileSync(config, 'utf8')).toContain('changed = yes')
     })
+
+    it.each(['ask', 'allow'] as const)("%s: a worktree's .git file is read-only too, and git still reads the worktree", async (network) => {
+      const main = repository(`main ${network}`)
+      const worktree = join(root, `worktree ${network}`)
+      git(['-C', main, 'worktree', 'add', '-q', '--detach', worktree])
+      expect(lstatSync(join(worktree, '.git')).isFile()).toBe(true)
+      const gitFile = readFileSync(join(worktree, '.git'), 'utf8')
+      const status = await inside(network, worktree, 'git status --short && git log --format=%s')
+      expect(status).toEqual({ status: 0, stdout: 'First\n', stderr: '' })
+      const changed = await inside(network, worktree, 'echo "gitdir: /elsewhere" > .git')
+      expect(changed.stderr).toContain('Read-only file system')
+      expect(readFileSync(join(worktree, '.git'), 'utf8')).toBe(gitFile)
+    })
+  })
+
+  it.each(['ask', 'allow'] as const)("%s: keeps VS Code's, direnv's, the dev containers' and husky's files read-only, and creates none that is missing", async (network) => {
+    const project = join(root, `editors ${network}`)
+    mkdirSync(project)
+    // Six, the most the script keeps: a seventh would stop every command (see the unit tests).
+    const files = ['.vscode/settings.json', '.envrc', '.devcontainer/devcontainer.json', '.devcontainer.json', '.husky/pre-commit', '.team.code-workspace']
+    for (const file of files) {
+      mkdirSync(join(project, file, '..'), { recursive: true })
+      writeFileSync(join(project, file), 'as it was\n')
+    }
+    for (const file of files) {
+      const write = await sandboxed(network, dshArguments(project), ['sh', '-c', 'echo changed > "$1"', 'sh', join(project, file)])
+      expect(write.status, file).not.toBe(0)
+      expect(write.stderr, file).toContain('Read-only file system')
+      expect(readFileSync(join(project, file), 'utf8'), file).toBe('as it was\n')
+    }
+    // Everything else in the folder stays writable.
+    expect(await sandboxed(network, dshArguments(project), ['sh', '-c', 'echo new > "$1/notes.txt" && cat "$1/notes.txt"', 'sh', project])).toEqual({ status: 0, stdout: 'new\n', stderr: '' })
+    const empty = join(root, `nothing to keep ${network}`)
+    mkdirSync(empty)
+    expect(await sandboxed(network, dshArguments(empty), ['true'])).toEqual({ status: 0, stdout: '', stderr: '' })
+    expect(readdirSync(empty)).toEqual([])
+  })
+
+  it.each(['ask', 'allow'] as const)('%s: a link a command leaves at a protected name shows none of what the sandbox hides', async (network) => {
+    // A command could leave these for the next one: links that lead from the project to /run and to Fieldbook's
+    // home. Mounted as paths, they would show the user's services and the token to every command after.
+    const project = join(root, `links ${network}`)
+    mkdirSync(project)
+    const up = relative(project, '/')
+    symlinkSync(join(up, 'run'), join(project, '.devcontainer'))
+    symlinkSync(relative(project, home()), join(project, '.vscode'))
+    symlinkSync(join(up, 'tmp'), join(project, '.husky'))
+    const userRun = `/run/user/${userInfo().uid}`
+    const look = [
+      'sh',
+      '-c',
+      'cd "$1" && test -L .devcontainer && test -L .vscode && wc -c < .vscode/dsh-home/.credentials.yaml && ls -A .vscode/run && ls -A "$2" 2>/dev/null; ls -A .husky',
+      'sh',
+      project,
+      userRun,
+    ]
+    expect(await sandboxed(network, dshArguments(project), look)).toEqual({ status: 0, stdout: '0\n', stderr: '' })
+    for (const link of ['.devcontainer', '.vscode', '.husky']) expect(lstatSync(join(project, link)).isSymbolicLink(), link).toBe(true)
+  })
+
+  it.each(['ask', 'allow'] as const)("%s: the command gets none of the script's descriptors, and keeps dsh's on 7", async (network) => {
+    const project = join(root, `descriptors ${network}`)
+    mkdirSync(join(project, '.git'), { recursive: true })
+    mkdirSync(join(project, '.vscode'))
+    // ls is a process of its own, so what it lists are the descriptors of the shell, the command.
+    const list = ['sh', '-c', 'ls /proc/$$/fd']
+    expect(await sandboxed(network, dshArguments(project), list)).toEqual({ status: 0, stdout: '0\n1\n2\n', stderr: '' })
+    const channel = join(root, `channel ${network}`)
+    writeFileSync(channel, '')
+    const fd = openSync(channel, 'r')
+    try {
+      expect(await sandboxed(network, dshArguments(project), list, process.env, fd)).toEqual({ status: 0, stdout: '0\n1\n2\n7\n', stderr: '' })
+      expect(await sandboxed(network, dshArguments(project), ['sh', '-c', 'readlink /proc/$$/fd/7'], process.env, fd)).toEqual({ status: 0, stdout: `${channel}\n`, stderr: '' })
+    } finally {
+      closeSync(fd)
+    }
   })
 
   it('ask: a connection to a port on this computer fails', async () => {

@@ -46,13 +46,48 @@ done
 for p in $again; do
   eval "set -- \"\$@\" \"\${$((m + p))}\" \"\${$((m + p + 1))}\" \"\${$((m + p + 2))}\""
 done
+# The protected files and folders of each folder commands may write in. Each is opened on a descriptor, and mounted
+# from it only if the descriptor is open on that very path, not on what a link there leads to.
+readlink=''
+for r in /usr/bin/readlink /bin/readlink /run/current-system/sw/bin/readlink /run/current-system/profile/bin/readlink; do
+  if [ -x "$r" ]; then readlink=$r; break; fi
+done
+# The descriptors still free, each followed by a space; and the ones used, as the redirections that close them.
+free='3 4 5 6 8 9 '; close=''
 for p in $writable; do
   eval "from=\${$((m + p + 1))}; to=\${$((m + p + 2))}"
-  for f in .git/config .git/hooks .git/modules .vscode .envrc .devcontainer; do
-    set -- "$@" --ro-bind-try "$from/$f" "$to/$f"
+  # The folder as the kernel names it, without links, which is how readlink names what a descriptor is open on.
+  real=$(cd -P -- "$from" 2>/dev/null && pwd -P) || continue
+  # With VS Code's workspace files at the top of the folder, as they are now (a pattern that matches none stays as it is).
+  for w in "$real/.git" "$real/.vscode" "$real/.envrc" "$real/.devcontainer" "$real/.devcontainer.json" "$real/.husky" "$real"/*.code-workspace "$real"/.*.code-workspace; do
+    # Missing, or a named pipe, which would keep the opening waiting.
+    if [ ! -e "$w" ] || [ -p "$w" ]; then continue; fi
+    if [ -z "$free" ]; then
+      echo 'fieldbook-sandbox: the project has more than 6 files and folders to keep read-only (.git, .vscode, .code-workspace files and the like), so the command was not run' >&2
+      exit 1
+    fi
+    fd=${free%% *}
+    if [ -z "$readlink" ]; then
+      echo 'fieldbook-sandbox: readlink is not in /usr/bin or /bin, so the command was not run' >&2
+      exit 1
+    fi
+    { eval "command exec $fd<\"\$w\""; } 2>/dev/null || continue
+    if ! opened=$("$readlink" "/proc/$$/fd/$fd"); then
+      echo 'fieldbook-sandbox: readlink failed, so the command was not run' >&2
+      exit 1
+    fi
+    if [ "$opened" = "$w" ]; then
+      set -- "$@" --ro-bind "/proc/self/fd/$fd" "$to/${w##*/}"
+      close="$close $fd<&-"
+      free=${free#* }
+    else
+      eval "exec $fd<&-"
+    fi
   done
 done
 set -- "$@" --ro-bind '/home/YOU/.local/share/fieldbook/empty' '/home/YOU/.local/share/fieldbook/dsh-home/.credentials.yaml' --tmpfs '/home/YOU/.local/share/fieldbook/run' --
+# The command must not have those descriptors: through them it could change the files as they are outside.
+if [ -n "$close" ]; then set -- "$@" /bin/sh -c "exec$close; exec \"\$@\"" fieldbook-sandbox; fi
 # The command's arguments go to the end too, after the "--".
 i=0
 while [ $i -lt $m ]; do

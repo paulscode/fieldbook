@@ -5,7 +5,7 @@ import { parse } from 'yaml'
 import { ConfigError, defaultConfig } from '../src/config.ts'
 import type { FieldbookConfig } from '../src/config.ts'
 import { generatePatch } from '../src/patch.ts'
-import { ALL_PRESET_IDS, FILE_LINKS_SENTENCE, NETWORK_SENTENCE, PLAN_MODE_SECTION, presetPlugins, SUBAGENT_WAIT_SENTENCE } from '../src/presets.ts'
+import { ALL_PRESET_IDS, FILE_LINKS_SENTENCE, GIT_READ_ONLY_SENTENCE, NETWORK_SENTENCE, PLAN_MODE_SECTION, presetPlugins, SUBAGENT_WAIT_SENTENCE } from '../src/presets.ts'
 import { allRules, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel } from '../src/rows.ts'
 import type { PatchOptions } from '../src/rows.ts'
 import { JsExpression } from '../src/values.ts'
@@ -237,7 +237,7 @@ describe('the generated patch, as dsh reads it', () => {
     expect(rows.map((row) => row.id)).toEqual(ALL_PRESET_IDS.map((id) => `preset-${id}`))
     expect(rows.map((row) => row.config.id)).toEqual([...ALL_PRESET_IDS])
     for (const [index, id] of ALL_PRESET_IDS.entries()) {
-      expect(rows[index]).toEqual({ id: `preset-${id}`, name: '@deepseek-ai/dsh-agent-preset', config: { id, plugins: presetPlugins(id, { commandsAskForNetwork: true }) } })
+      expect(rows[index]).toEqual({ id: `preset-${id}`, name: '@deepseek-ai/dsh-agent-preset', config: { id, plugins: presetPlugins(id, { commandsAskForNetwork: true, gitReadOnly: true }) } })
     }
     for (const id of ALL_PRESET_IDS) expect(patch.match(new RegExp(`^ {4}- id: preset-${id}$`, 'gm'))).toHaveLength(1)
   })
@@ -245,13 +245,13 @@ describe('the generated patch, as dsh reads it', () => {
   it("carries dsh's plan-mode text and Fieldbook's sentences unchanged", () => {
     const fieldbook = entries(patch).at(-1)?.insert?.[0]?.config.plugins as { id: string; config: Record<string, unknown> }[]
     const persona = fieldbook.find((row) => row.id === 'persona')
-    expect(persona?.config['suffix']).toBe(`${FILE_LINKS_SENTENCE}\n\n${NETWORK_SENTENCE}`)
+    expect(persona?.config['suffix']).toBe(`${FILE_LINKS_SENTENCE}\n\n${GIT_READ_ONLY_SENTENCE}\n\n${NETWORK_SENTENCE}`)
     const planning = fieldbook.find((row) => row.id === 'planning') as unknown as { config: { config: { section: string } }[] }
     expect(planning.config[0]?.config.section).toBe(PLAN_MODE_SECTION)
   })
 })
 
-describe('the sandbox row and the network sentence', () => {
+describe('the sandbox row, and the sentences about the repository and the network', () => {
   const suffixes = (config: FieldbookConfig, options: PatchOptions): string[] => {
     const rows = entries(generatePatch(config, options)).at(-1)?.insert ?? []
     return rows.map((row) => String(((row.config.plugins[0] as { config: Record<string, unknown> }).config['suffix'] as string | undefined) ?? ''))
@@ -269,16 +269,21 @@ describe('the sandbox row and the network sentence', () => {
     expect(sandbox(CONFIG, { appVersion: '0.1.0', sandboxRunner: undefined })).toEqual([])
   })
 
-  it('tells the agent to ask for the network only when commands must ask and a script takes the network away', () => {
+  it('tells the agent the repository is read-only whenever a script runs the commands, and to ask for the network only when commands must ask', () => {
     // In the order of ALL_PRESET_IDS: fieldbook, -g, -s, -gs, -sw, -gsw, -chat. The four with subagents are told how
     // to wait for one.
     const links = FILE_LINKS_SENTENCE
     const wait = `${FILE_LINKS_SENTENCE}\n\n${SUBAGENT_WAIT_SENTENCE}`
-    const ask = (suffix: string): string => `${suffix}\n\n${NETWORK_SENTENCE}`
+    const git = (suffix: string): string => `${suffix}\n\n${GIT_READ_ONLY_SENTENCE}`
+    const ask = (suffix: string): string => `${git(suffix)}\n\n${NETWORK_SENTENCE}`
     expect(suffixes(withOptions({ commandsNetwork: 'ask' }), OPTIONS)).toEqual([ask(links), ask(links), ask(wait), ask(wait), ask(wait), ask(wait), ''])
-    for (const [network, options] of [['allow', OPTIONS], ['ask', { appVersion: '0.1.0' }], ['allow', { appVersion: '0.1.0' }]] as const) {
+    expect(suffixes(withOptions({ commandsNetwork: 'allow' }), OPTIONS)).toEqual([git(links), git(links), git(wait), git(wait), git(wait), git(wait), ''])
+    expect(generatePatch(withOptions({ commandsNetwork: 'allow' }), OPTIONS)).not.toContain('no network access')
+    for (const network of ['ask', 'allow'] as const) {
+      const options = { appVersion: '0.1.0' }
       expect(suffixes(withOptions({ commandsNetwork: network }), options)).toEqual([links, links, wait, wait, wait, wait, ''])
       expect(generatePatch(withOptions({ commandsNetwork: network }), options)).not.toContain('no network access')
+      expect(generatePatch(withOptions({ commandsNetwork: network }), options)).not.toContain('read-only to commands')
     }
   })
 

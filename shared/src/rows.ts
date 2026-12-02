@@ -211,8 +211,10 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
   if (runner !== undefined && (!isAbsolute(runner) || /\p{Cc}/u.test(runner))) {
     throw new Error("sandboxRunner must be the absolute path of Fieldbook's sandbox script.")
   }
-  // The agent is told to ask for the network only when something takes the network away.
+  // The agent is told to ask for the network only when something takes the network away, and for changes to the
+  // repository only when the sandbox script makes it read-only.
   const commandsAskForNetwork = config.options.commandsNetwork === 'ask' && runner !== undefined
+  const gitReadOnly = runner !== undefined
   return {
     sections: [
       { title: 'The only model provider', rules: provider(config, options) },
@@ -227,7 +229,7 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
     inserted: ALL_PRESET_IDS.map((id) => ({
       id: presetRowId(id),
       name: PRESET_PACKAGE,
-      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork }) },
+      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, gitReadOnly }) },
     })),
   }
 }

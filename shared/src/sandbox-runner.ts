@@ -18,9 +18,14 @@
 //   desktop's X11 server stays in reach through its abstract socket, which only a network namespace hides;
 // - then each of dsh's own mounts that one of those empty folders would hide, again, so that dsh's view of the
 //   project stays as dsh made it;
-// - then, in each folder dsh lets commands write in, the files that make a program outside the sandbox run code,
-//   read-only where they exist: a command that writes `.git/config` (core.fsmonitor) or a git hook gets VS Code's
-//   git extension to run a program of its choosing within seconds. Missing ones are not created;
+// - then, in each folder dsh lets commands write in, the files and folders that make a program outside the sandbox
+//   run code, read-only and whole where they exist: a command that writes `.git/config` (core.fsmonitor) or a git hook
+//   gets VS Code's git extension to run a program of its choosing within seconds. So commands can read the repository
+//   but not change it (no commit, no new branch: those need an approval). Missing ones are not created, and one that
+//   is a symbolic link is left as it is. Each is opened here and mounted from its file descriptor, after a check that
+//   the descriptor is open on that very file: given a path, bwrap would look it up again, and a link a command put
+//   there (`.vscode -> ../../../run`) would have it mount whatever the link leads to, hidden folders included, where
+//   commands can read it. The descriptors are closed in the sandbox before the command starts;
 // - last, an empty file over the credentials file and an empty folder over the run folder.
 //
 // Then it runs bwrap. dsh's arguments at the pin are options and absolute paths, so its first "--" ends them.
@@ -65,11 +70,28 @@ const WRITABLE_MOUNT_OPTIONS = ['--bind', '--bind-try', '--dev-bind', '--dev-bin
 const READ_ONLY_MOUNT_OPTIONS = ['--ro-bind', '--ro-bind-try']
 
 /**
- * Files and folders of a project that a program outside the sandbox runs code from: git's settings, hooks and
- * submodules' settings (VS Code runs git in every open folder), VS Code's own folder settings and tasks, direnv's
- * `.envrc`, and dev containers. Commands may not change them.
+ * Files and folders of a project that a program outside the sandbox runs code from, each mounted read-only whole:
+ * the repository (`.git`, a folder, or a file in a worktree or a submodule: VS Code runs git in every open folder,
+ * and git runs programs its settings and hooks name), VS Code's own folder settings and tasks, direnv's `.envrc`, dev
+ * containers, and husky's hooks. Whole, because a command can otherwise move a protected file aside or point git
+ * elsewhere (`.git/commondir`), and a folder mounted whole cannot be renamed, nor detached by the host replacing a
+ * file inside it. VS Code's workspace files (`*.code-workspace`) at the top of the folder are added when the script
+ * runs.
  */
-const PROTECTED_IN_PROJECTS = ['.git/config', '.git/hooks', '.git/modules', '.vscode', '.envrc', '.devcontainer']
+const PROTECTED_IN_PROJECTS = ['.git', '.vscode', '.envrc', '.devcontainer', '.devcontainer.json', '.husky']
+
+/**
+ * The file descriptors the script opens those files on: every one a POSIX sh can name (3 to 9) but 7, on which dsh
+ * gives some programs a control channel (SUBPROCESS_CONTROL_FD at the pin). So at most six can be kept read-only;
+ * with more, the command is not run.
+ */
+const DESCRIPTORS = [3, 4, 5, 6, 8, 9]
+
+/**
+ * Where the script looks for readlink, which tells it what a descriptor is open on: the system's folders only, never
+ * PATH, where a folder of the project could come first with a program of its own.
+ */
+const READLINK_PATHS = ['/usr/bin/readlink', '/bin/readlink', '/run/current-system/sw/bin/readlink', '/run/current-system/profile/bin/readlink']
 
 /**
  * The text of the sandbox script, a POSIX `sh` script.
@@ -154,13 +176,48 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     'for p in $again; do',
     '  eval "set -- \\"\\$@\\" \\"\\${$((m + p))}\\" \\"\\${$((m + p + 1))}\\" \\"\\${$((m + p + 2))}\\""',
     'done',
+    "# The protected files and folders of each folder commands may write in. Each is opened on a descriptor, and mounted",
+    "# from it only if the descriptor is open on that very path, not on what a link there leads to.",
+    "readlink=''",
+    `for r in ${READLINK_PATHS.join(' ')}; do`,
+    '  if [ -x "$r" ]; then readlink=$r; break; fi',
+    'done',
+    "# The descriptors still free, each followed by a space; and the ones used, as the redirections that close them.",
+    `free='${DESCRIPTORS.join(' ')} '; close=''`,
     'for p in $writable; do',
     '  eval "from=\\${$((m + p + 1))}; to=\\${$((m + p + 2))}"',
-    `  for f in ${PROTECTED_IN_PROJECTS.join(' ')}; do`,
-    '    set -- "$@" --ro-bind-try "$from/$f" "$to/$f"',
+    '  # The folder as the kernel names it, without links, which is how readlink names what a descriptor is open on.',
+    '  real=$(cd -P -- "$from" 2>/dev/null && pwd -P) || continue',
+    "  # With VS Code's workspace files at the top of the folder, as they are now (a pattern that matches none stays as it is).",
+    `  for w in ${PROTECTED_IN_PROJECTS.map((name) => `"$real/${name}"`).join(' ')} "$real"/*.code-workspace "$real"/.*.code-workspace; do`,
+    '    # Missing, or a named pipe, which would keep the opening waiting.',
+    '    if [ ! -e "$w" ] || [ -p "$w" ]; then continue; fi',
+    '    if [ -z "$free" ]; then',
+    `      echo 'fieldbook-sandbox: the project has more than ${DESCRIPTORS.length} files and folders to keep read-only (.git, .vscode, .code-workspace files and the like), so the command was not run' >&2`,
+    '      exit 1',
+    '    fi',
+    '    fd=${free%% *}',
+    '    if [ -z "$readlink" ]; then',
+    `      echo 'fieldbook-sandbox: readlink is not in /usr/bin or /bin, so the command was not run' >&2`,
+    '      exit 1',
+    '    fi',
+    '    { eval "command exec $fd<\\"\\$w\\""; } 2>/dev/null || continue',
+    '    if ! opened=$("$readlink" "/proc/$$/fd/$fd"); then',
+    `      echo 'fieldbook-sandbox: readlink failed, so the command was not run' >&2`,
+    '      exit 1',
+    '    fi',
+    '    if [ "$opened" = "$w" ]; then',
+    '      set -- "$@" --ro-bind "/proc/self/fd/$fd" "$to/${w##*/}"',
+    '      close="$close $fd<&-"',
+    '      free=${free#* }',
+    '    else',
+    '      eval "exec $fd<&-"',
+    '    fi',
     '  done',
     'done',
     `set -- "$@" --ro-bind ${empty} ${credentials} --tmpfs ${run} --`,
+    '# The command must not have those descriptors: through them it could change the files as they are outside.',
+    'if [ -n "$close" ]; then set -- "$@" /bin/sh -c "exec$close; exec \\"\\$@\\"" fieldbook-sandbox; fi',
     "# The command's arguments go to the end too, after the \"--\".",
     'i=0',
     'while [ $i -lt $m ]; do',
