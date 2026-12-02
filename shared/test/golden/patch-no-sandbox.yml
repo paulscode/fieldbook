@@ -389,7 +389,7 @@
               suffix: |-
                 Outside commands and code blocks, write each mention of an existing file as a Markdown link to its path relative to the working directory, with #L24 or #L24-L30 for known lines: [retry.ts](src/net/retry.ts#L24).
 
-                A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it. Either end your turn, or call wait_agent once with timeout_ms 3600000.
+                A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it; when you need its result, call wait_agent once with timeout_ms 3600000.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -492,7 +492,7 @@
               suffix: |-
                 Outside commands and code blocks, write each mention of an existing file as a Markdown link to its path relative to the working directory, with #L24 or #L24-L30 for known lines: [retry.ts](src/net/retry.ts#L24).
 
-                A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it. Either end your turn, or call wait_agent once with timeout_ms 3600000.
+                A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it; when you need its result, call wait_agent once with timeout_ms 3600000.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -599,7 +599,7 @@
               suffix: |-
                 Outside commands and code blocks, write each mention of an existing file as a Markdown link to its path relative to the working directory, with #L24 or #L24-L30 for known lines: [retry.ts](src/net/retry.ts#L24).
 
-                A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it. Either end your turn, or call wait_agent once with timeout_ms 3600000.
+                A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it; when you need its result, call wait_agent once with timeout_ms 3600000.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -710,7 +710,7 @@
               suffix: |-
                 Outside commands and code blocks, write each mention of an existing file as a Markdown link to its path relative to the working directory, with #L24 or #L24-L30 for known lines: [retry.ts](src/net/retry.ts#L24).
 
-                A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it. Either end your turn, or call wait_agent once with timeout_ms 3600000.
+                A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it; when you need its result, call wait_agent once with timeout_ms 3600000.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:

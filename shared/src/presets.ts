@@ -85,12 +85,16 @@ export const FILE_LINKS_SENTENCE =
 /**
  * What to do while a subagent works, for the presets that can start one. On a server that answers one conversation
  * at a time and keeps one ready, a parent that keeps checking on its subagent makes the server read the child's
- * whole conversation again at every switch: measured, a delegated question took 984 s without this sentence and
- * 477 s with it, and the parent made 4 requests instead of 10. The wording was tested with the real model; change
- * it only with a new test. (3600000 is the longest wait dsh's wait_agent accepts.)
+ * whole conversation again at every switch. It does not tell the agent to end its turn: the parent's turn spans the
+ * child's work, and where the server can run several conversations the agent may go on working meanwhile.
+ *
+ * Measured with the real model on both test servers: each of six runs kept to a single turn. On the slowest server
+ * a delegated question took 510 s and 425 s (984 s without this sentence), and one handed to a fork 301 s (983 s
+ * without). The wording was tested; change it only with a new measurement. (3600000 is the longest wait dsh's
+ * wait_agent accepts.)
  */
 export const SUBAGENT_WAIT_SENTENCE =
-  'A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it. Either end your turn, or call wait_agent once with timeout_ms 3600000.'
+  'A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it; when you need its result, call wait_agent once with timeout_ms 3600000.'
 
 /**
  * What to do when a command needs the network, for sessions whose commands run without it. The wording was tested

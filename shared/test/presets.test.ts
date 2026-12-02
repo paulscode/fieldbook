@@ -269,7 +269,7 @@ describe('what the agent is told', () => {
       'Commands run in a sandbox with no network access. When a command needs the network (installing packages, fetching a URL, pushing to a remote), run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.',
     )
     expect(SUBAGENT_WAIT_SENTENCE).toBe(
-      'A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it. Either end your turn, or call wait_agent once with timeout_ms 3600000.',
+      'A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it; when you need its result, call wait_agent once with timeout_ms 3600000.',
     )
   })
 
