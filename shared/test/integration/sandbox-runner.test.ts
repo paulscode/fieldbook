@@ -251,10 +251,12 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect(await sandboxed(network, dshArguments(), list)).toEqual({ status: 0, stdout: '', stderr: '' })
   })
 
-  it('ask: /run is empty: no user session, no service sockets, no name resolver', async () => {
+  it("ask: /run is empty but for NixOS's and Guix's program folders: no user session, no service sockets, no name resolver", async () => {
     const userRun = `/run/user/${userInfo().uid}`
     if (existsSync(userRun)) expect((await plain(dshArguments(project()), ['test', '-e', userRun])).status).toBe(0)
-    expect(await sandboxed('ask', dshArguments(project()), ['sh', '-c', 'ls -A /run'])).toEqual({ status: 0, stdout: '', stderr: '' })
+    // Those of them this computer has (none but on NixOS and Guix System), as folders, read-only.
+    const programs = ['current-system', 'opengl-driver', 'setuid-programs', 'wrappers'].filter((name) => existsSync(join('/run', name)))
+    expect(await sandboxed('ask', dshArguments(project()), ['sh', '-c', 'ls -A /run'])).toEqual({ status: 0, stdout: programs.map((name) => `${name}\n`).join(''), stderr: '' })
     for (const socket of [...SERVICE_SOCKETS, `${userRun}/bus`, '/run/systemd/resolve/io.systemd.Resolve']) {
       expect((await sandboxed('ask', dshArguments(project()), ['test', '-e', socket])).status, socket).not.toBe(0)
     }

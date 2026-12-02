@@ -37,7 +37,7 @@ while [ $i -lt $d ]; do
 done
 shift
 m=$((n - d))
-set -- "$@" --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY --unsetenv GPG_AGENT_INFO --new-session --unshare-ipc --tmpfs /tmp --tmpfs /run --unshare-net
+set -- "$@" --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY --unsetenv GPG_AGENT_INFO --new-session --unshare-ipc --tmpfs /tmp --tmpfs /run --ro-bind-try /run/current-system /run/current-system --ro-bind-try /run/wrappers /run/wrappers --ro-bind-try /run/setuid-programs /run/setuid-programs --ro-bind-try /run/opengl-driver /run/opengl-driver --unshare-net
 # eval reads only "$@" and ${<number>}, never a path itself, so no path can become part of a command.
 for p in $again; do
   eval "set -- \"\$@\" \"\${$((m + p))}\" \"\${$((m + p + 1))}\" \"\${$((m + p + 2))}\""

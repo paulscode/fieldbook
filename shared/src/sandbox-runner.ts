@@ -13,7 +13,7 @@
 // - always: the desktop's and agents' variables unset, a new session (no terminal to type into), no shared IPC, and
 //   an empty /tmp (dsh adds one only when commands may write);
 // - with `ask`: an empty /run as well (the user's and the system's services, and the DNS resolver, which would
-//   otherwise be a way out), and no network;
+//   otherwise be a way out), but for the folders NixOS and Guix System keep their programs in, and no network;
 // - with `allow`: an empty /run/user, and an empty file over each of the system's service sockets that exist. The
 //   desktop's X11 server stays in reach through its abstract socket, which only a network namespace hides;
 // - then each of dsh's own mounts that one of those empty folders would hide, again, so that dsh's view of the
@@ -89,6 +89,13 @@ const UNSET_VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY',
  */
 const SERVICE_SOCKETS = ['/run/docker.sock', '/run/containerd/containerd.sock', '/run/podman/podman.sock', '/run/snapd.socket', '/run/snapd-snap.socket', '/run/dbus/system_bus_socket']
 
+/**
+ * Folders in /run that hold the system's programs on NixOS and Guix System, which PATH names there
+ * (/run/current-system/sw/bin, /run/wrappers/bin; /run/current-system/profile/bin, /run/setuid-programs), and the
+ * graphics drivers NixOS puts in /run/opengl-driver. Mounted again, read-only, where they exist, once /run is empty.
+ */
+const SYSTEM_PROGRAM_FOLDERS = ['/run/current-system', '/run/wrappers', '/run/setuid-programs', '/run/opengl-driver']
+
 /** bwrap's options that mount a source on a destination writable: the two words after each are the two paths. */
 const WRITABLE_MOUNT_OPTIONS = ['--bind', '--bind-try', '--dev-bind', '--dev-bind-try']
 
@@ -150,7 +157,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '--new-session',
     '--unshare-ipc',
     ...emptied.flatMap((folder) => ['--tmpfs', folder]),
-    ...(network === 'ask' ? ['--unshare-net'] : []),
+    ...(network === 'ask' ? [...SYSTEM_PROGRAM_FOLDERS.flatMap((folder) => ['--ro-bind-try', folder, folder]), '--unshare-net'] : []),
   ]
   return [
     '#!/bin/sh',
