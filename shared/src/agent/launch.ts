@@ -28,11 +28,34 @@ const PROXY_NAMES: readonly string[] = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'
 export const STARTED_BY_VARIABLE = 'FIELDBOOK_AGENT_STARTED_BY'
 
 /**
+ * Tells a supervisor which variables its starter's environment had that were left out of its own, by name (never
+ * value), comma-separated: so that its status still says what the agent does not get. Set by findOrStartAgent.
+ */
+export const LEFT_OUT_VARIABLE = 'FIELDBOOK_AGENT_LEFT_OUT'
+
+/** Fieldbook's own notes to the supervisor: never passed on, and not the person's to be told about. */
+const NOTES: readonly string[] = [STARTED_BY_VARIABLE, LEFT_OUT_VARIABLE]
+
+/**
  * Variables removed by name. The Outcrop token's name is one: dsh looks a credential up in its credentials file
  * first and in the environment after, so a stray variable of that name would become the token whenever the file
- * has none, and the commands the agent runs would see it. The supervisor's own note of who started it is the other.
+ * has none, and the commands the agent runs would see it. The supervisor's own notes are the others.
  */
-export const REMOVED_NAMES: readonly string[] = [TOKEN_REF, STARTED_BY_VARIABLE]
+export const REMOVED_NAMES: readonly string[] = [TOKEN_REF, ...NOTES]
+
+/** Whether a variable, by its name in upper case, is one that could reconfigure dsh. */
+function isLeftOut(upper: string): boolean {
+  return REMOVED_PREFIXES.some((prefix) => upper.startsWith(prefix)) || REMOVED_NAMES.includes(upper)
+}
+
+/** The names in a LEFT_OUT_VARIABLE value: variable names only, whatever else it holds. */
+function leftOutNames(value: string): string[] {
+  return value
+    .split(',')
+    .map((name) => name.trim())
+    .filter((name) => /^[A-Za-z_][A-Za-z0-9_]{0,199}$/.test(name))
+    .slice(0, 200)
+}
 
 export interface DshEnvironmentOptions {
   readonly dshHome: string
@@ -54,18 +77,20 @@ export interface DshEnvironment {
  * dsh's environment: the person's own, because the agent's commands need it (PATH, language, their tools), minus
  * anything that could reconfigure dsh; then Fieldbook's own settings. Proxy variables are kept, for the agent's
  * commands; the server's host is added to `no_proxy` and `NO_PROXY` last, so that nothing inherited can take it out
- * and the server is never reached through a proxy.
+ * and the server is never reached through a proxy. What was left out includes what the client that started the
+ * supervisor had already left out of the supervisor's environment (LEFT_OUT_VARIABLE).
  */
 export function dshEnvironment(base: Readonly<Record<string, string | undefined>>, options: DshEnvironmentOptions): DshEnvironment {
   const env: Record<string, string> = {}
+  const leftOutEarlier: string[] = []
   const removed: string[] = []
   const proxies: string[] = []
   for (const [name, value] of Object.entries(base)) {
     if (value === undefined) continue
     const upper = name.toUpperCase()
-    if (REMOVED_PREFIXES.some((prefix) => upper.startsWith(prefix)) || REMOVED_NAMES.includes(upper)) {
-      // The supervisor's own note is not the person's to be told about.
-      if (upper !== STARTED_BY_VARIABLE) removed.push(name)
+    if (upper === LEFT_OUT_VARIABLE) leftOutEarlier.push(...leftOutNames(value))
+    if (isLeftOut(upper)) {
+      if (!NOTES.includes(upper)) removed.push(name)
       continue
     }
     if (PROXY_NAMES.includes(upper) && value !== '') proxies.push(name)
@@ -81,7 +106,31 @@ export function dshEnvironment(base: Readonly<Record<string, string | undefined>
   const upper = base['NO_PROXY']
   env['no_proxy'] = withHost(lower ?? upper ?? '', host)
   env['NO_PROXY'] = withHost(upper ?? lower ?? '', host)
-  return { env, removed, proxies }
+  return { env, removed: [...new Set([...leftOutEarlier, ...removed])], proxies }
+}
+
+/**
+ * The environment of a supervisor that a client starts: the starter's, less what dsh's leaves out, for the same
+ * reasons, and because the supervisor is a Node program too (NODE_OPTIONS would load code into it). The names left
+ * out, never their values, go with it in LEFT_OUT_VARIABLE, so that its status still says what the agent does not
+ * get; the client's kind goes in STARTED_BY_VARIABLE. Notes inherited from another start are dropped.
+ */
+export function supervisorEnvironment(base: Readonly<Record<string, string | undefined>>, client: string): Record<string, string> {
+  const env: Record<string, string> = {}
+  const removed: string[] = []
+  for (const [name, value] of Object.entries(base)) {
+    if (value === undefined) continue
+    const upper = name.toUpperCase()
+    if (NOTES.includes(upper)) continue
+    if (isLeftOut(upper)) {
+      removed.push(name)
+      continue
+    }
+    env[name] = value
+  }
+  if (removed.length > 0) env[LEFT_OUT_VARIABLE] = removed.join(',')
+  env[STARTED_BY_VARIABLE] = client
+  return env
 }
 
 /**

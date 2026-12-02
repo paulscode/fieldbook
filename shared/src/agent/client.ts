@@ -9,7 +9,7 @@ import type { FieldbookPaths } from '../paths.ts'
 import { AgentUnreachableError, askControl } from './control.ts'
 import { agentFiles, isPid, parseEnvironmentReport } from './files.ts'
 import type { AgentFailure, AgentFiles, AgentState, CheckFinding } from './files.ts'
-import { STARTED_BY_VARIABLE } from './launch.ts'
+import { supervisorEnvironment } from './launch.ts'
 import { takeLease, takeTimedLease } from './leases.ts'
 import { waitForExit } from './processes.ts'
 import type { AgentStatus } from './supervisor.ts'
@@ -44,8 +44,9 @@ export interface SupervisorCommand {
   readonly command: string
   readonly args: readonly string[]
   /**
-   * The supervisor's environment. dsh's is made from it, so every command the agent runs gets it, whichever client
-   * asks for the command. This process's when left out.
+   * The environment the supervisor's is made from (supervisorEnvironment: less every variable that could reconfigure
+   * dsh or Node). dsh's is made from it in turn, so every command the agent runs gets it, whichever client asks for
+   * the command. This process's when left out.
    */
   readonly env?: NodeJS.ProcessEnv
 }
@@ -140,7 +141,7 @@ async function startSupervisor(files: AgentFiles, options: FindOrStartOptions): 
       cwd: files.runDir,
       detached: true,
       stdio: ['ignore', log.fd, log.fd],
-      env: { ...(options.supervisor.env ?? process.env), [STARTED_BY_VARIABLE]: options.client },
+      env: supervisorEnvironment(options.supervisor.env ?? process.env, options.client),
     })
     child.once('exit', () => {
       state.exited = true

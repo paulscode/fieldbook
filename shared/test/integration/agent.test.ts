@@ -289,15 +289,14 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     gw.close()
   })
 
-  it('keeps DSH_, DeepSeek and NODE_ variables from dsh, passes proxies to its commands but reaches the server directly, and keeps the sandbox', async () => {
+  it('keeps DSH_, DeepSeek and NODE_ variables from the supervisor and dsh, passes proxies to its commands but reaches the server directly, and keeps the sandbox', async () => {
     const target = await home({
       DSH_PERMISSION_MODE: 'danger-full-access',
       DEEPSEEK_API_KEY: 'TESTTEST-not-a-key',
       DEEPSEEK_BASE_URL: 'http://192.0.2.1/',
       OUTCROP_API_KEY: 'lls_TESTTEST_not_a_token',
-      // Harmless to the supervisor, which runs with the starter's environment as the person's own command does;
-      // dsh must not see either.
-      NODE_OPTIONS: '--max-old-space-size=3071',
+      // Any Node given this would stop at once: neither the supervisor nor dsh may get it.
+      NODE_OPTIONS: '--require=/nonexistent/fieldbook-test-must-not-load.cjs',
       NODE_TLS_REJECT_UNAUTHORIZED: '0',
       // A proxy that leads nowhere: the agent's commands get it, and the server must be reached around it.
       HTTPS_PROXY: 'http://192.0.2.1:3128',
@@ -306,9 +305,15 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     })
     const connection = await connect(target)
     const environ = readFileSync(`/proc/${connection.status.dshPid ?? 0}/environ`, 'utf8').split('\0')
+    const supervisorEnviron = readFileSync(`/proc/${connection.status.supervisorPid}/environ`, 'utf8').split('\0')
     for (const name of ['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'OUTCROP_API_KEY', 'NODE_OPTIONS', 'NODE_TLS_REJECT_UNAUTHORIZED']) {
       expect(environ.filter((entry) => entry.startsWith(`${name}=`))).toEqual([])
+      expect(supervisorEnviron.filter((entry) => entry.startsWith(`${name}=`))).toEqual([])
     }
+    // The supervisor has the names, never the values, to report; dsh has neither.
+    const leftOut = supervisorEnviron.find((entry) => entry.startsWith('FIELDBOOK_AGENT_LEFT_OUT='))?.split('=')[1]?.split(',')
+    expect(leftOut).toEqual(expect.arrayContaining(['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'OUTCROP_API_KEY', 'NODE_OPTIONS']))
+    expect(environ.filter((entry) => entry.startsWith('FIELDBOOK_AGENT_'))).toEqual([])
     expect(environ).toContain('HTTPS_PROXY=http://192.0.2.1:3128')
     const reported = (await agentStatus(target.paths))?.environment
     expect(reported?.removed).toEqual(expect.arrayContaining(['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'OUTCROP_API_KEY', 'NODE_OPTIONS', 'NODE_TLS_REJECT_UNAUTHORIZED']))
@@ -316,7 +321,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect((await readAgentRecord(agentFiles(target.paths).record))?.environment).toEqual(reported)
     const log = readFileSync(agentFiles(target.paths).log, 'utf8')
     expect(log).toMatch(/left out of dsh's environment: .*NODE_OPTIONS/)
-    expect(log).not.toContain('max-old-space-size')
+    expect(log).not.toContain('must-not-load')
     expect(log).not.toContain('TESTTEST')
     expect(environ).toContain(`DSH_HOME=${target.paths.dshHome}`)
     expect(environ).toContain(`DSH_AGENTS_HOME=${target.paths.agentsHome}`)

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { agentConfigHash, dshDumpCommand, dshEnvironment, dshWebCommand, readyUrlIn, serverHostName } from '../../src/agent/launch.ts'
+import { agentConfigHash, dshDumpCommand, dshEnvironment, dshWebCommand, readyUrlIn, serverHostName, supervisorEnvironment } from '../../src/agent/launch.ts'
 import { defaultConfig } from '../../src/config.ts'
 
 const HOMES = { dshHome: '/home/you/.local/share/fieldbook/dsh-home', agentsHome: '/home/you/.local/share/fieldbook/agents-home' }
@@ -69,6 +69,16 @@ describe("dsh's environment", () => {
     expect(JSON.stringify({ removed, proxies })).not.toMatch(/evil|TESTTEST|proxy\.example/)
   })
 
+  it('also names what the client left out of the supervisor, first, and passes on neither note', () => {
+    const supervisor = supervisorEnvironment(person, 'cli')
+    const { env, removed } = dshEnvironment(supervisor, { ...HOMES, serverUrl: 'http://YOUR-SERVER.local:8080' })
+    expect(removed).toEqual(dshEnvironment(person, { ...HOMES, serverUrl: 'http://YOUR-SERVER.local:8080' }).removed)
+    expect(Object.keys(env).filter((name) => name.startsWith('FIELDBOOK_'))).toEqual([])
+    // Only names come through it, whatever else it holds; each once.
+    const odd = dshEnvironment({ FIELDBOOK_AGENT_LEFT_OUT: 'NODE_OPTIONS, NODE_OPTIONS=--require x,a b,,DSH_X', DSH_X: '1' }, { ...HOMES, serverUrl: 'http://127.0.0.1:1' })
+    expect(odd.removed).toEqual(['NODE_OPTIONS', 'DSH_X'])
+  })
+
   it("adds the server's host name to no_proxy and NO_PROXY, keeping what each had", () => {
     const { env } = dshEnvironment({ no_proxy: 'localhost, .corp.example', NO_PROXY: 'localhost' }, { ...HOMES, serverUrl: 'https://YOUR-SERVER.local' })
     expect(env['no_proxy']).toBe('localhost,.corp.example,your-server.local')
@@ -89,6 +99,26 @@ describe("dsh's environment", () => {
   it('writes an IPv6 server without its brackets', () => {
     expect(serverHostName('http://[fd00::1]:8080')).toBe('fd00::1')
     expect(dshEnvironment({}, { ...HOMES, serverUrl: 'http://[fd00::1]:8080' }).env['no_proxy']).toBe('fd00::1')
+  })
+})
+
+describe("the supervisor's environment, when a client starts it", () => {
+  it('is the starter\'s, less what dsh\'s leaves out, with the names left out and the client\'s kind as notes', () => {
+    const env = supervisorEnvironment(
+      { PATH: '/usr/bin', HOME: '/home/you', NODE_OPTIONS: '--require /home/you/evil.js', DSH_PERMISSION_MODE: 'danger-full-access', DEEPSEEK_API_KEY: 'TESTTEST', OUTCROP_API_KEY: 'lls_TESTTEST_x', FIELDBOOK_DSH_ROOT: '/opt/dsh', GONE: undefined },
+      'vscode',
+    )
+    expect(env).toEqual({
+      PATH: '/usr/bin',
+      HOME: '/home/you',
+      FIELDBOOK_DSH_ROOT: '/opt/dsh',
+      FIELDBOOK_AGENT_LEFT_OUT: 'NODE_OPTIONS,DSH_PERMISSION_MODE,DEEPSEEK_API_KEY,OUTCROP_API_KEY',
+      FIELDBOOK_AGENT_STARTED_BY: 'vscode',
+    })
+  })
+
+  it('drops notes inherited from another start, and has none for nothing left out', () => {
+    expect(supervisorEnvironment({ PATH: '/usr/bin', FIELDBOOK_AGENT_STARTED_BY: 'vscode', FIELDBOOK_AGENT_LEFT_OUT: 'NODE_OPTIONS' }, 'cli')).toEqual({ PATH: '/usr/bin', FIELDBOOK_AGENT_STARTED_BY: 'cli' })
   })
 })
 
