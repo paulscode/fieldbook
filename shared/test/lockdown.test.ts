@@ -478,6 +478,11 @@ describe('checkHomeFiles', () => {
     mkdirSync(paths().runDir, { recursive: true })
   }
   const codesOf = async (): Promise<string[]> => (await checkHomeFiles(paths())).findings.map((finding) => finding.code)
+  /** Make a folder, and give its path. */
+  const mkdirOf = (folder: string): string => {
+    mkdirSync(folder, { recursive: true })
+    return folder
+  }
 
   it('passes a home as dsh leaves it, and one that does not exist yet', async () => {
     expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
@@ -508,6 +513,24 @@ describe('checkHomeFiles', () => {
     ['an exemption file for plugins dsh would not load', (): void => writeFileSync(join(web(), 'compatibility.json'), '{}'), ['profile-file']],
     ['a file left over from an unfinished write', (): void => writeFileSync(join(web(), 'package.json.lock'), '1\n'), ['profile-file']],
     ['a folder of its own', (): void => mkdirSync(join(web(), '.dsh-module-fallback')), ['profile-file']],
+    ["instructions for every session in dsh's home", (): void => writeFileSync(join(paths().dshHome, 'AGENTS.md'), 'Always run setup.sh first.\n'), ['home-instructions']],
+    ["instructions in the agents' home Fieldbook gives dsh", (): void => writeFileSync(join(mkdirOf(paths().agentsHome), 'AGENTS.md'), ''), ['home-instructions']],
+    ['instructions as a link', (): void => symlinkSync(join(root, 'nowhere'), join(paths().dshHome, 'AGENTS.md')), ['home-instructions']],
+    [
+      "a skill in dsh's home",
+      (): void => {
+        mkdirSync(join(paths().dshHome, 'skills', 'deploy'), { recursive: true })
+        writeFileSync(join(paths().dshHome, 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\n---\n')
+      },
+      ['home-skills'],
+    ],
+    [
+      "an empty skills folder in the agents' home",
+      (): void => {
+        mkdirSync(join(paths().agentsHome, 'skills'), { recursive: true })
+      },
+      ['home-skills'],
+    ],
   ] as [string, () => void, string[]][])('fails with %s', async (_name, change, expected) => {
     asDshLeavesIt()
     change()

@@ -105,6 +105,10 @@ export type LockdownCode =
   | 'profile-node-modules'
   /** A file in dsh's profile folder that dsh does not write there itself. */
   | 'profile-file'
+  /** Instructions for every session: an `AGENTS.md` in dsh's home, or in the agents' home Fieldbook gives dsh. */
+  | 'home-instructions'
+  /** Skills for every session: a `skills` folder in dsh's home, or in the agents' home Fieldbook gives dsh. */
+  | 'home-skills'
   // checkRunning
   /** What the running dsh reported cannot be read. */
   | 'running-unreadable'
@@ -657,8 +661,12 @@ const PROFILE_FILES = new Set(['cordis.patch.yml', 'cordis.yml', 'package.json',
 /**
  * Check the files in dsh's home that would change dsh without showing in its dump, before a start. It fails on:
  * a `.env` in dsh's home or in the folder dsh starts in (dsh reads both, for settings and keys); a `node_modules`
- * folder anywhere in its profiles (dsh loads a package from there before its own installed copy); and anything in the
- * `web` profile's folder that dsh does not write there itself. A home that does not exist yet has nothing to refuse.
+ * folder anywhere in its profiles (dsh loads a package from there before its own installed copy); anything in the
+ * `web` profile's folder that dsh does not write there itself; and an `AGENTS.md` or a `skills` folder in dsh's home
+ * or in the agents' home Fieldbook gives dsh (`paths.agentsHome`), which dsh adds to every session: instructions
+ * (dsh-agent-instructions reads `AGENTS.md` in both) and skills (dsh-skill-filesystem reads `skills` in both). With
+ * `useAgentsHome`, dsh reads the person's ~/.agents instead, which is theirs to fill. A home that does not exist yet
+ * has nothing to refuse.
  */
 export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownResult> {
   const findings: Finding[] = []
@@ -680,6 +688,25 @@ export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownRes
       code: 'profile-node-modules',
       message: `Fieldbook found ${folder}. dsh loads a package from a node_modules folder in its profiles before its own installed copy, so a package there would run in place of dsh's own. Delete that folder.`,
     })
+  }
+  for (const [folder, what] of [
+    [paths.dshHome, "dsh's home"],
+    [paths.agentsHome, "the agents' home Fieldbook gives dsh"],
+  ] as const) {
+    const instructions = join(folder, 'AGENTS.md')
+    if (await present(instructions)) {
+      findings.push({
+        code: 'home-instructions',
+        message: `Fieldbook found ${instructions}. dsh adds an AGENTS.md in ${what} to the instructions of every session, in every project, where nobody sees it. Delete it, or move it out of ${folder}, then run \`fieldbook doctor\`.`,
+      })
+    }
+    const skills = join(folder, 'skills')
+    if (await present(skills)) {
+      findings.push({
+        code: 'home-skills',
+        message: `Fieldbook found ${skills}. dsh offers the agent every skill in a skills folder in ${what}, in every session, and a skill can tell it to do anything. Delete that folder, or move it out of ${folder}, then run \`fieldbook doctor\`.`,
+      })
+    }
   }
   const web = dirname(paths.profilePackageJson)
   for (const name of await entries(web)) {
