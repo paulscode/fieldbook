@@ -1,0 +1,31 @@
+{
+  "name": "fieldbook",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A coding agent in VS Code, answered by your own Outcrop server. Built on DeepSeek Harness.",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "shared",
+    "setup/cli"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:integration": "vitest run --config test/vitest.integration.config.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.20.0",
+    "@types/node": "^22.13.0",
+    "esbuild": "^0.25.0",
+    "eslint": "^9.20.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "^8.24.0",
+    "vitest": "3.2.7"
+  }
+}

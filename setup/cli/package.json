@@ -1,0 +1,15 @@
+{
+  "name": "fieldbook-cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The fieldbook command: setup, doctor, the shared agent",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@fieldbook/shared": "0.1.0"
+  }
+}

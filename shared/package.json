@@ -1,0 +1,21 @@
+{
+  "name": "@fieldbook/shared",
+  "version": "0.1.0",
+  "private": true,
+  "description": "What setup and the extension share: the config model, the dsh patch, the lockdown check, the gateway client, the agent, the Outcrop client",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "ws": "^8.18.0",
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.14"
+  }
+}

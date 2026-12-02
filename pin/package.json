@@ -1,0 +1,9 @@
+{
+  "name": "fieldbook-dsh",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The DeepSeek Harness version Fieldbook is tested with, pinned with every dependency",
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.2.2-rc.5"
+  }
+}
