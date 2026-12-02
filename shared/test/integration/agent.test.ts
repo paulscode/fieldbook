@@ -115,7 +115,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     process.kill(before ?? 0, 'SIGKILL')
     await eventually(async () => {
       const status = await agentStatus(target.paths)
-      return status?.state === 'ready' && status.dshPid !== before
+      return status?.state === 'ready' && status.restarts === 1
     }, 60_000, 'dsh to be started again')
     const status = await agentStatus(target.paths)
     expect(status?.restarts).toBe(1)

@@ -248,6 +248,9 @@ class Supervisor {
               })
         const how = await Promise.race([exited, untilAborted(this.#stopping.signal).then(() => undefined)])
         if (this.#stopped) return
+        // At once, before anything is awaited: nobody may be told "ready" about a dsh that has gone. The record
+        // follows below, with the decision.
+        this.#state = 'restarting'
         this.#dropDsh()
         this.#lastError = failure(`DeepSeek Harness stopped unexpectedly (${how ?? 'unknown'}).`)
         this.#log.note(this.#lastError.message)
