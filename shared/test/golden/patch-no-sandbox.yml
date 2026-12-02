@@ -184,6 +184,20 @@
   config:
     policy: ask
 
+# dsh's own permission presets and no default among them, so that a new session starts with the two rows above, whatever dsh's settings say
+- id: permission
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+
 # dsh's default is 256 unattended rounds
 - id: goal
   config:

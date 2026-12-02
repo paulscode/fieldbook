@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { defaultConfig } from '../../src/config.ts'
 import type { FieldbookConfig } from '../../src/config.ts'
+import { parseDump } from '../../src/dump.ts'
 import { checkDump, checkProfileBundles, parsePinnedRows } from '../../src/lockdown.ts'
 import { generatePatch } from '../../src/patch.ts'
 import type { PatchOptions } from '../../src/rows.ts'
@@ -112,6 +113,12 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     }
     expect(printed).toBe(readFileSync(FIXTURE, 'utf8'))
     expect(result.profile).toBe(readFileSync(PROFILE_FIXTURE, 'utf8'))
+  })
+
+  it("states the permission presets exactly as dsh's own bundle has them: dsh does not count the row as changed", () => {
+    const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER }))
+    const permission = parseDump(result.stdout).filter((row) => row.id === 'permission')
+    expect(permission.map((row) => row.origin)).toEqual(['@deepseek-ai/dsh-base'])
   })
 
   it('says so when a patch names a row dsh does not have, in the words the check looks for', () => {

@@ -183,6 +183,20 @@
   config:
     policy: ask
 
+# dsh's own permission presets and no default among them, so that a new session starts with the two rows above, whatever dsh's settings say
+- id: permission
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+
 # every sandboxed command runs through Fieldbook's script, which hides the token and the agent's sign-in file from it and, when commands must ask, the network
 - id: sandbox
   config:

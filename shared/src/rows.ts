@@ -107,6 +107,20 @@ export const NOT_FOR_THIS_PANEL: readonly RowRule[] = [
 ]
 
 /**
+ * dsh's permission presets, as its base bundle ships them, with no `defaultPreset`. A new session starts with the
+ * sandbox mode and approval policy of the default preset: the `defaultPreset` when one is set (and dsh's own settings
+ * can set one, even while dsh runs), otherwise the preset that matches the `sandbox-policy` and `approval` rows.
+ * Stated in the patch, the row cannot be changed through dsh's settings.
+ */
+const PERMISSION_PRESETS: PatchValue = {
+  presets: {
+    'read-only': { sandbox: 'read-only', approval: 'ask' },
+    'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+    'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
+  },
+}
+
+/**
  * The sandbox for the agent's commands, and one limit.
  *
  * dsh's own `sandbox-policy` and `approval` rows read DSH_PERMISSION_MODE from the environment; with
@@ -121,6 +135,11 @@ function sandboxAndLimits(options: PatchOptions): RowRule[] {
       'commands may write in the project folder only, whatever DSH_PERMISSION_MODE says in the environment',
     ),
     set('approval', { policy: 'ask' }, 'leaving the sandbox takes an approval, whatever DSH_PERMISSION_MODE says in the environment'),
+    set(
+      'permission',
+      PERMISSION_PRESETS,
+      "dsh's own permission presets and no default among them, so that a new session starts with the two rows above, whatever dsh's settings say",
+    ),
     ...(options.sandboxRunner === undefined
       ? []
       : [

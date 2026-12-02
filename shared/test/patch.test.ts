@@ -113,6 +113,7 @@ describe('the generated patch, as dsh reads it', () => {
       ...NOT_FOR_THIS_PANEL.map((rule) => rule.id),
       'sandbox-policy',
       'approval',
+      'permission',
       'sandbox',
       'goal',
       'agent-preset-registry',
@@ -192,6 +193,24 @@ describe('the generated patch, as dsh reads it', () => {
     expect(patch).toMatch(/^ {4}mode: workspace-write$/m)
     expect(patch).toMatch(/^ {4}policy: ask$/m)
     expect(patch).not.toContain('DSH_PERMISSION_MODE ??')
+  })
+
+  it("states dsh's own permission presets, with no default among them, so that dsh's settings cannot set one", () => {
+    expect(entry(patch, 'permission')).toEqual({
+      id: 'permission',
+      config: {
+        presets: {
+          'read-only': { sandbox: 'read-only', approval: 'ask' },
+          'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+          'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
+        },
+      },
+    })
+    for (const network of ['ask', 'allow'] as const) {
+      for (const options of [OPTIONS, { appVersion: '0.1.0' }]) {
+        expect(entry(generatePatch(withOptions({ commandsNetwork: network }), options), 'permission')).toEqual(entry(patch, 'permission'))
+      }
+    }
   })
 
   it("writes dsh's expressions with dsh's tag, and nothing else as an expression", () => {

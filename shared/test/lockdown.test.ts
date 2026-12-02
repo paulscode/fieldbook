@@ -239,11 +239,12 @@ describe('checkDump: what it compares against', () => {
     expect(withoutPresets({ dump: edit("- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n", "- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n  disabled: true\n", ownRunner) })).toEqual(['row-not-on'])
   })
 
-  it('accepts a default permission preset that gives a new session the stated sandbox mode and approval policy', () => {
-    // dsh's settings write one into the profile folder; it is harmless when it names the preset the rows match.
-    expect(codes({ dump: edit('        approval: never\n- id: shell-env\n', '        approval: never\n    defaultPreset: workspace-write\n- id: shell-env\n') })).toEqual([])
-    // A stricter one is still not what Fieldbook states, so it is reported like any other difference.
-    expect(codes({ dump: edit('        approval: never\n- id: shell-env\n', '        approval: never\n    defaultPreset: read-only\n- id: shell-env\n') })).toEqual(['default-permission'])
+  it("requires dsh's permission presets with no default among them, as the patch states: any default is reported", () => {
+    for (const preset of ['workspace-write', 'read-only']) {
+      const found = check({ dump: edit('        approval: never\n- id: shell-env\n', `        approval: never\n    defaultPreset: ${preset}\n- id: shell-env\n`) })
+      expect(found.findings.map((finding) => finding.code)).toEqual(['default-permission'])
+      expect(found.findings[0]?.message).toContain(`defaultPreset is "${preset}", which Fieldbook does not state`)
+    }
   })
 
   it('refuses a configuration that is not valid, as a mistake of Fieldbook\'s rather than a finding about dsh', () => {
