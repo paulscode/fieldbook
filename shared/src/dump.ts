@@ -1,0 +1,86 @@
+// Reading what `dsh web --patch FILE --dump-config` prints: the configuration dsh would start with, composed from
+// its own bundles, its home folder and the patch, without starting anything.
+//
+// The dump is a YAML list of rows. Between runs of rows dsh prints a comment, `# == <where these rows come from>`.
+// A value may carry dsh's tag `!!js`: an expression dsh would evaluate at start. Here such a value becomes a
+// JsExpression and is never evaluated.
+import { isNode, isSeq, parseDocument } from 'yaml'
+import type { ScalarTag, YAMLError } from 'yaml'
+import { isMapping, JsExpression } from './values.ts'
+import type { DumpValue } from './values.ts'
+
+/** One row of dsh's configuration: a plugin dsh would load, unless the row is switched off. */
+export interface DumpRow {
+  /** The row's id. `undefined` when the row has none, or one that is not text. */
+  readonly id: string | undefined
+  /** The package or module the row loads. `undefined` when the row names none. */
+  readonly name: string | undefined
+  /** `true` when the row is switched off for certain. An expression here is a condition, not a fact. */
+  readonly disabled: DumpValue | undefined
+  /** Set on a row that holds other rows. dsh runs such a row even when it is marked as switched off. */
+  readonly group: DumpValue | undefined
+  readonly config: DumpValue | undefined
+  /** Where the row comes from, as dsh prints it above the row: a bundle, a patch file, or both. */
+  readonly origin: string | undefined
+}
+
+/** The text is not a dump this code can read. */
+export class DumpError extends Error {
+  override name = 'DumpError'
+}
+
+/** dsh's `!!js`. The yaml package would otherwise warn about a tag it does not know and hand back plain text. */
+const JS_EXPRESSION: ScalarTag = {
+  tag: 'tag:yaml.org,2002:js',
+  resolve: (source) => new JsExpression(source),
+}
+
+/**
+ * Parse a dump into its rows, in order.
+ * @throws DumpError when the text is not valid YAML, has a tag other than `!!js`, repeats a key within a mapping,
+ * or is not a list of mappings. Nothing is guessed: a dump that cannot be read in full is not read at all.
+ */
+export function parseDump(text: string): DumpRow[] {
+  const document = parseDocument(text, {
+    customTags: [JS_EXPRESSION],
+    merge: false,
+    prettyErrors: true,
+    schema: 'core',
+    strict: true,
+    uniqueKeys: true,
+    version: '1.2',
+  })
+  const problems = [...document.errors, ...document.warnings]
+  if (problems.length > 0) throw new DumpError(`dsh's configuration dump is not valid YAML (${problems.slice(0, 3).map(whereAndWhat).join('; ')}).`)
+  const list = document.contents
+  if (!isSeq(list)) throw new DumpError("dsh's configuration dump is not a list of rows.")
+
+  let values: unknown
+  try {
+    values = document.toJS()
+  } catch {
+    throw new DumpError("dsh's configuration dump could not be read.")
+  }
+  // dsh's comments, each with the place in the text where it stands.
+  const origins = [...text.matchAll(/^# == (.*)$/gm)].map((match) => ({ offset: match.index ?? 0, label: match[1] ?? '' }))
+
+  return (values as unknown[]).map((value, index) => {
+    if (!isMapping(value)) throw new DumpError(`Row ${index + 1} of dsh's configuration dump is not a mapping.`)
+    const node = list.items[index]
+    const start = isNode(node) && node.range ? node.range[0] : 0
+    return {
+      id: typeof value['id'] === 'string' ? value['id'] : undefined,
+      name: typeof value['name'] === 'string' ? value['name'] : undefined,
+      disabled: value['disabled'],
+      group: value['group'],
+      config: value['config'],
+      origin: origins.findLast((origin) => origin.offset < start)?.label,
+    }
+  })
+}
+
+/** A YAML problem by code and position, without the parser's own message, which quotes the text. */
+function whereAndWhat(problem: YAMLError): string {
+  const at = problem.linePos?.[0]
+  return at === undefined ? problem.code : `${problem.code} at line ${at.line}, column ${at.col}`
+}

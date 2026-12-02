@@ -27,6 +27,9 @@ const PUBLIC_API: string[] = [
   'removeToken',
   'TOKEN_REF',
   'writeToken',
+  // dump
+  'DumpError',
+  'parseDump',
   // paths
   'fieldbookPaths',
   // presets

@@ -20,6 +20,8 @@ export {
 export type { CommandsNetwork, ConfigProblem, ConfigValidation, FieldbookConfig } from './config.ts'
 export { CredentialsError, readToken, removeToken, TOKEN_REF, writeToken } from './credentials.ts'
 export type { CredentialsErrorCode, CredentialsWriteOptions } from './credentials.ts'
+export { DumpError, parseDump } from './dump.ts'
+export type { DumpRow } from './dump.ts'
 export { fieldbookPaths } from './paths.ts'
 export type { FieldbookPaths, PathEnvironment } from './paths.ts'
 export {
