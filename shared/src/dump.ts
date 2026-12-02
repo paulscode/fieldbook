@@ -20,8 +20,29 @@ export interface DumpRow {
   /** Set on a row that holds other rows. dsh runs such a row even when it is marked as switched off. */
   readonly group: DumpValue | undefined
   readonly config: DumpValue | undefined
+  /** Every other key of the row, as dsh prints it (`inject`, for one). */
+  readonly extra: { readonly [key: string]: DumpValue }
   /** Where the row comes from, as dsh prints it above the row: a bundle, a patch file, or both. */
   readonly origin: string | undefined
+}
+
+/** The keys a DumpRow has fields of its own for. */
+const ROW_FIELDS = new Set(['id', 'name', 'disabled', 'group', 'config'])
+
+/**
+ * A row's fields from its mapping in the dump. Also for the rows inside a group, which the dump prints as the
+ * group's configuration.
+ */
+export function dumpRow(value: { readonly [key: string]: DumpValue }, origin: string | undefined): DumpRow {
+  return {
+    id: typeof value['id'] === 'string' ? value['id'] : undefined,
+    name: typeof value['name'] === 'string' ? value['name'] : undefined,
+    disabled: value['disabled'],
+    group: value['group'],
+    config: value['config'],
+    extra: Object.fromEntries(Object.entries(value).filter(([key]) => !ROW_FIELDS.has(key))),
+    origin,
+  }
 }
 
 /** The text is not a dump this code can read. */
@@ -78,14 +99,7 @@ export function parseDump(text: string): DumpRow[] {
     if (!isMapping(value)) throw new DumpError(`Row ${index + 1} of dsh's configuration dump is not a mapping.`)
     const node = list.items[index]
     const start = isNode(node) && node.range ? node.range[0] : 0
-    return {
-      id: typeof value['id'] === 'string' ? value['id'] : undefined,
-      name: typeof value['name'] === 'string' ? value['name'] : undefined,
-      disabled: value['disabled'],
-      group: value['group'],
-      config: value['config'],
-      origin: origins.findLast((origin) => origin.offset < start)?.label,
-    }
+    return dumpRow(value, origins.findLast((origin) => origin.offset < start)?.label)
   })
 }
 

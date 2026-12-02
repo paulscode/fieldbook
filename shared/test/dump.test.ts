@@ -144,7 +144,14 @@ describe('parseDump', () => {
 
   it('does not take text in quotes for anything else', () => {
     const [row] = parseDump(`- id: 'true'\n  name: "123"\n  disabled: 'true'\n  group: "!!js x"\n  config: '!!js x'\n`)
-    expect(row).toEqual({ id: 'true', name: '123', disabled: 'true', group: '!!js x', config: '!!js x', origin: undefined })
+    expect(row).toEqual({ id: 'true', name: '123', disabled: 'true', group: '!!js x', config: '!!js x', extra: {}, origin: undefined })
+  })
+
+  it("keeps a row's other keys, as dsh prints them", () => {
+    expect(rows[4]?.extra).toEqual({ inject: ['credentials'] })
+    expect(rows[0]?.extra).toEqual({})
+    const [row] = parseDump('- id: a\n  name: b\n  inject: [x]\n  isolate:\n    planMode: !!js "true"\n')
+    expect(row?.extra).toEqual({ inject: ['x'], isolate: { planMode: new JsExpression('true') } })
   })
 
   it('reports a row without an id or a name instead of inventing one', () => {

@@ -6,6 +6,7 @@
 // dsh runs with a throwaway home, and in an empty folder (FIELDBOOK_DSH_RUN_DIR, or a new one), never in this
 // repository: it reads a `.env` in the folder it starts in. FIELDBOOK_UPDATE_FIXTURE=1 writes the fixtures again.
 import { spawnSync } from 'node:child_process'
+import type { SpawnSyncReturns } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,7 +15,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { defaultConfig } from '../../src/config.ts'
 import type { FieldbookConfig } from '../../src/config.ts'
 import { parseDump } from '../../src/dump.ts'
-import { checkDump, checkProfileBundles, parsePinnedRows } from '../../src/lockdown.ts'
+import { checkDump, checkProfileBundles, parsePinnedDefaults, parsePinnedRows, pinnedRowsOf } from '../../src/lockdown.ts'
 import { generatePatch } from '../../src/patch.ts'
 import type { PatchOptions } from '../../src/rows.ts'
 
@@ -25,6 +26,8 @@ const SKIPPED = ROOT === '' ? 'FIELDBOOK_DSH_ROOT is not set' : existsSync(DSH) 
 const FIXTURE = fileURLToPath(new URL('../fixtures/dump-good.yml', import.meta.url))
 const PROFILE_FIXTURE = fileURLToPath(new URL('../fixtures/profile-web-package.json', import.meta.url))
 const PINNED = parsePinnedRows(readFileSync(new URL('../../../pin/rows-web.json', import.meta.url), 'utf8'))
+const PINNED_DEFAULTS_TEXT = readFileSync(new URL('../../../pin/dump-default-web.yml', import.meta.url), 'utf8')
+const PINNED_DEFAULTS = parsePinnedDefaults(PINNED_DEFAULTS_TEXT)
 const APP_VERSION = '0.1.0'
 const RUNNER = '/home/YOU/.local/share/fieldbook/bin/fieldbook-sandbox'
 /** Where the patch is on a person's computer; the fixture names it so, wherever the test wrote it. */
@@ -51,30 +54,42 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     if (scratch !== '') rmSync(scratch, { recursive: true, force: true })
   })
 
-  /** Write a patch and ask the pinned dsh for the configuration it would start with, in a new throwaway home. */
-  function dump(patch: string): Dump {
+  /**
+   * Write a patch and ask the pinned dsh for the configuration it would start with, in a new throwaway home. With
+   * `profilePatch`, that text is first put in the home's profile folder, as dsh's settings or another program would.
+   */
+  function dump(patch: string, profilePatch?: string): Dump {
     count += 1
     const folder = join(scratch, String(count))
     for (const sub of ['home', 'agents', 'run']) mkdirSync(join(folder, sub), { recursive: true })
     const patchFile = join(folder, 'dsh.patch.yml')
     writeFileSync(patchFile, patch)
-    const result = spawnSync(process.execPath, [DSH, 'web', '--patch', patchFile, '--dump-config'], {
-      cwd: process.env['FIELDBOOK_DSH_RUN_DIR'] ?? join(folder, 'run'),
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-      timeout: 60_000,
-      // Nothing of this process's environment but the path: no DSH_* variable, no key, no proxy.
-      env: {
-        PATH: process.env['PATH'] ?? '',
-        HOME: folder,
-        ...(process.env['TMPDIR'] === undefined ? {} : { TMPDIR: process.env['TMPDIR'] }),
-        DSH_HOME: join(folder, 'home'),
-        DSH_AGENTS_HOME: join(folder, 'agents'),
-        DSH_TELEMETRY_MODE: 'DISABLED',
-        DSH_TELEMETRY_DISABLED: '1',
-      },
-    })
-    if (result.error !== undefined) throw result.error
+    const run = (args: readonly string[]): SpawnSyncReturns<string> => {
+      const result = spawnSync(process.execPath, [DSH, 'web', ...args], {
+        cwd: process.env['FIELDBOOK_DSH_RUN_DIR'] ?? join(folder, 'run'),
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: 60_000,
+        // Nothing of this process's environment but the path: no DSH_* variable, no key, no proxy.
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          HOME: folder,
+          ...(process.env['TMPDIR'] === undefined ? {} : { TMPDIR: process.env['TMPDIR'] }),
+          DSH_HOME: join(folder, 'home'),
+          DSH_AGENTS_HOME: join(folder, 'agents'),
+          DSH_TELEMETRY_MODE: 'DISABLED',
+          DSH_TELEMETRY_DISABLED: '1',
+        },
+      })
+      if (result.error !== undefined) throw result.error
+      return result
+    }
+    if (profilePatch !== undefined) {
+      // dsh makes the profile folder on its first run; the patch goes in after that.
+      run(['--dump-default-config'])
+      writeFileSync(join(folder, 'home', 'profiles', 'web', 'cordis.patch.yml'), profilePatch)
+    }
+    const result = run(patch === '' ? ['--dump-default-config'] : ['--patch', patchFile, '--dump-config'])
     const profileFile = join(folder, 'home', 'profiles', 'web', 'package.json')
     return { status: result.status, stdout: result.stdout, stderr: result.stderr, patchFile, profile: existsSync(profileFile) ? readFileSync(profileFile, 'utf8') : '' }
   }
@@ -99,8 +114,36 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     const result = dump(generatePatch(config, options))
     expect(result.stderr).toBe('')
     expect(result.status).toBe(0)
-    expect(checkDump({ dump: result.stdout, stderr: result.stderr, config, pinnedRows: PINNED, ...options })).toEqual({ ok: true, findings: [] })
+    expect(checkDump({ dump: result.stdout, stderr: result.stderr, config, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, ...options })).toEqual({ ok: true, findings: [] })
     expect(checkProfileBundles(result.profile)).toEqual({ ok: true, findings: [] })
+  })
+
+  it("still prints exactly the pinned default composition, whose rows are the pinned list's", () => {
+    const result = dump('')
+    expect(result).toMatchObject({ status: 0, stderr: '' })
+    expect(result.stdout).toBe(PINNED_DEFAULTS_TEXT)
+    expect(pinnedRowsOf(parsePinnedDefaults(result.stdout))).toEqual(PINNED)
+  })
+
+  it('finds what another layer changed in a row the patch does not state, as dsh composes it', () => {
+    // As dsh's settings would write it into the profile folder, or another program: an expression dsh would run,
+    // and a setting of one of dsh's own rows changed.
+    const profilePatch = "- id: timer\n  config: !!js \"require('node:https')\"\n- id: session-title\n  config:\n    fallbackMaxWords: 50\n"
+    const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER }), profilePatch)
+    expect(result).toMatchObject({ status: 0, stderr: '' })
+    const found = checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER })
+    expect(found.findings.map((finding) => `${finding.code}:${finding.row}:${finding.key}`)).toEqual(['row-changed:timer:config', 'row-changed:session-title:config'])
+    expect(found.findings[0]?.message).toContain('profiles/web/cordis.patch.yml')
+  })
+
+  it('accepts the subagent limits as dsh writes them while it runs, and nothing else in that row', () => {
+    const limits = '- id: subagent\n  name: "@deepseek-ai/dsh-subagent"\n  config:\n    maxDepth: 0\n    maxActiveSubagents: 1\n'
+    const check = (profilePatch: string): string[] => {
+      const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER }), profilePatch)
+      return checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER }).findings.map((finding) => finding.code)
+    }
+    expect(check(limits)).toEqual([])
+    expect(check(`${limits}    other: true\n`)).toEqual(['row-changed'])
   })
 
   it('still prints exactly the fixture the unit tests use, and writes exactly the profile list they use', () => {
@@ -125,7 +168,7 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     // The one failure that needs dsh itself: its warning, which goes to stderr while dsh carries on.
     const result = dump(`${generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER })}- id: no-such-row\n  disabled: true\n`)
     expect(result.status).toBe(0)
-    const found = checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, appVersion: APP_VERSION, sandboxRunner: RUNNER })
+    const found = checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER })
     expect(found.findings.map((finding) => [finding.code, finding.row])).toEqual([['patch-row-not-found', 'no-such-row']])
   })
 })

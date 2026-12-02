@@ -22,7 +22,7 @@ export { CredentialsError, readToken, removeToken, TOKEN_REF, writeToken } from 
 export type { CredentialsErrorCode, CredentialsWriteOptions } from './credentials.ts'
 export { DumpError, parseDump } from './dump.ts'
 export type { DumpRow } from './dump.ts'
-export { checkDump, checkProfileBundles, checkRunning, parsePinnedRows, PROFILE_BUNDLES } from './lockdown.ts'
+export { checkDump, checkProfileBundles, checkRunning, parsePinnedDefaults, parsePinnedRows, pinnedRowsOf, PROFILE_BUNDLES } from './lockdown.ts'
 export type { DumpCheckInput, Finding, LockdownCode, LockdownResult, PinnedRow, RunningCheckInput } from './lockdown.ts'
 export { generatePatch } from './patch.ts'
 export { fieldbookPaths } from './paths.ts'

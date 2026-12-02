@@ -14,7 +14,7 @@
 // finding means the check passed. The checks are pure: text and data in, findings out.
 import type { FieldbookConfig } from './config.ts'
 import { parseConfig } from './config.ts'
-import { DumpError, parseDump } from './dump.ts'
+import { DumpError, dumpRow, parseDump } from './dump.ts'
 import type { DumpRow } from './dump.ts'
 import { ALL_PRESET_IDS, PRESET_PACKAGE } from './presets.ts'
 import { allRules, patchModel, PROVIDER_ID } from './rows.ts'
@@ -74,10 +74,15 @@ export type LockdownCode =
   /** A row is neither one the pinned dsh ships nor one of Fieldbook's. */
   | 'unknown-row'
   /**
-   * A row is marked as a group: dsh runs it whatever its `disabled` says, and none of dsh's own rows is a group at
-   * the pinned version.
+   * A row is marked as a group where the pinned dsh's is not: dsh runs a group whatever its `disabled` says, and
+   * the rows inside it too.
    */
   | 'group-row'
+  /**
+   * A key of one of dsh's own rows (`config`, `disabled`, `inject`, ...) is not as the pinned dsh ships it, where
+   * Fieldbook's patch does not set it: something else changed it. The finding names the key.
+   */
+  | 'row-changed'
   /** A row of a package that can reach the network is on. */
   | 'network-row'
   // checkProfileBundles
@@ -102,6 +107,8 @@ export interface Finding {
   readonly code: LockdownCode
   /** The row (or for checkRunning, the preset or provider) concerned, when there is one. */
   readonly row?: string
+  /** The key of the row that differs from the pinned dsh's (`config`, `disabled`, ...), for a `row-changed`. */
+  readonly key?: string
   /** What is wrong and why it matters, in a sentence or two. */
   readonly message: string
 }
@@ -136,6 +143,35 @@ export function parsePinnedRows(text: string): PinnedRow[] {
   })
 }
 
+/**
+ * Read `pin/dump-default-web.yml`: the pinned dsh's own default composition, as `dsh web --dump-default-config`
+ * printed it.
+ * @throws when it cannot be read, or a row has no id or no name, or an id is there twice: the file is part of
+ * Fieldbook, not input.
+ */
+export function parsePinnedDefaults(text: string): DumpRow[] {
+  const rows = parseDump(text)
+  pinnedRowsOf(rows)
+  return rows
+}
+
+/**
+ * The rows of a default composition, the rows inside groups included, as `pin/rows-web.json` lists them: id and
+ * name, sorted by id.
+ * @throws when a row has no id or no name, or an id is there twice.
+ */
+export function pinnedRowsOf(defaults: readonly DumpRow[]): PinnedRow[] {
+  const rows = placeRows(defaults).map(({ row }): PinnedRow => {
+    if (row.id === undefined || row.name === undefined) throw new Error("A row of the pinned dsh's default composition has no id or no name.")
+    return { id: row.id, name: row.name }
+  })
+  rows.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+  for (const [index, row] of rows.entries()) {
+    if (index > 0 && rows[index - 1]?.id === row.id) throw new Error(`The pinned dsh's default composition has two rows called ${row.id}.`)
+  }
+  return rows
+}
+
 // --- Before dsh starts: its dump ---
 
 /** What checkDump needs: dsh's output, and what Fieldbook's patch was made from. */
@@ -146,26 +182,31 @@ export interface DumpCheckInput extends PatchOptions {
   readonly stderr: string
   /** The configuration the patch was generated from. */
   readonly config: FieldbookConfig
-  /** The rows the pinned dsh ships (`parsePinnedRows`). */
+  /** The rows the pinned dsh ships (`parsePinnedRows` of `pin/rows-web.json`). */
   readonly pinnedRows: readonly PinnedRow[]
+  /** The pinned dsh's own default composition (`parsePinnedDefaults` of `pin/dump-default-web.yml`). */
+  readonly pinnedDefaults: readonly DumpRow[]
 }
 
 /**
- * Check dsh's account of the configuration it would start with.
+ * Check dsh's account of the configuration it would start with: it must be the pinned dsh's own default
+ * composition with Fieldbook's patch applied, and nothing else.
  *
  * It fails when: dsh printed anything on stderr (a patch row it did not find, or any other warning); a row
  * Fieldbook states is missing, there twice, or not exactly as stated (off means literally `disabled: true`, never a
  * condition; a row with a configuration must be on and have exactly that configuration); a provider other than
  * Outcrop exists, or Outcrop's address is not the configured server's; the default model or preset is not
- * Fieldbook's; the sandbox policy, the approval policy or the sandbox runner is not the one stated; one of
- * Fieldbook's presets is missing or changed, or any other preset is on; any row is neither one the pinned dsh ships
- * (by id and name) nor one of Fieldbook's, or is marked as a group (dsh runs a group whatever its `disabled` says);
- * or a row of a package that can reach the network is on.
- * @throws ConfigError when the configuration is not valid, and an Error when the options are not usable: both are
- * Fieldbook's own mistakes, not findings about dsh.
+ * Fieldbook's; the sandbox policy, the approval policy, the permission presets or the sandbox runner are not the
+ * ones stated; one of Fieldbook's presets is missing or changed, or any other preset is on; any row is neither one
+ * the pinned dsh ships (by id and name) nor one of Fieldbook's; any key of any other row, inside groups too, is not
+ * exactly as the pinned dsh ships it (a `!!js` expression compared by its text), but for the subagent limits that
+ * Fieldbook changes while dsh runs; a pinned row is missing; or a row of a package that can reach the network runs.
+ * @throws ConfigError when the configuration is not valid, and an Error when the options are not usable or the two
+ * pinned lists do not agree: all Fieldbook's own mistakes, not findings about dsh.
  */
 export function checkDump(input: DumpCheckInput): LockdownResult {
   const model = patchModel(parseConfig(input.config), { appVersion: input.appVersion, sandboxRunner: input.sandboxRunner })
+  const defaults = pinnedDefaultsById(input.pinnedDefaults, input.pinnedRows)
   const findings: Finding[] = stderrFindings(input.stderr)
 
   let rows: DumpRow[]
@@ -190,38 +231,149 @@ export function checkDump(input: DumpCheckInput): LockdownResult {
 
   const rules = allRules(model)
   for (const rule of rules) findings.push(...ruleFindings(rule, byId.get(rule.id)))
-  if (!rules.some((rule) => rule.id === SANDBOX_ROW)) findings.push(...ownSandboxFindings(byId.get(SANDBOX_ROW)))
   for (const inserted of model.inserted) findings.push(...insertedFindings(inserted, byId.get(inserted.id)))
 
-  const stated = new Set<string>(rules.map((rule) => rule.id))
+  const stated = new Map<string, RowRule>(rules.map((rule) => [rule.id, rule]))
   const ours = new Set<string>(model.inserted.map((row) => row.id))
-  const pinned = new Map(input.pinnedRows.map((row) => [row.id, row.name]))
   for (const { row, off, group } of placed) {
     if (row.id !== undefined && ours.has(row.id)) continue
-    if (row.id === undefined || pinned.get(row.id) !== row.name) findings.push(unknownRow(row))
-    if (group) {
-      findings.push({
-        code: 'group-row',
-        ...rowField(row),
-        message: `${label(row)} is marked as a group of rows (group: ${shown(row.group)}). dsh runs such a row whatever its disabled says, and the rows inside it too, and none of dsh's own rows is a group at the pinned version.`,
-      })
+    const pinned = row.id === undefined ? undefined : defaults.get(row.id)
+    const known = pinned !== undefined && pinned.name === row.name
+    if (!known) findings.push(unknownRow(row))
+    const rule = row.id === undefined ? undefined : stated.get(row.id)
+    // A row Fieldbook does not state that runs is looked at by its package, whatever the pinned dsh has for it.
+    const running: Finding[] = []
+    if (!off && rule === undefined) {
+      const how = group ? 'runs whatever its disabled says, being marked as a group' : notOffText(row.disabled)
+      if (row.name === PRESET_PACKAGE) {
+        running.push({
+          code: 'preset-not-ours',
+          ...rowField(row),
+          message: `${label(row)}, the agent preset ${presetName(row)}, ${how}. Only Fieldbook's presets may be offered: their tools are the ones the lockdown allows.`,
+        })
+      }
+      const network = networkPackage(row.name ?? '')
+      if (network !== undefined) {
+        running.push({ code: 'network-row', ...rowField(row), message: `${label(row)} ${how}. It is ${network}, which can reach the network, so it must be disabled: true.` })
+      }
     }
-    // A row Fieldbook states was checked against that above; any other row that runs is looked at by its package.
-    if (off || (row.id !== undefined && stated.has(row.id))) continue
-    const how = group ? 'runs whatever its disabled says, being marked as a group' : notOffText(row.disabled)
-    if (row.name === PRESET_PACKAGE) {
-      findings.push({
-        code: 'preset-not-ours',
-        ...rowField(row),
-        message: `${label(row)}, the agent preset ${presetName(row)}, ${how}. Only Fieldbook's presets may be offered: their tools are the ones the lockdown allows.`,
-      })
-    }
-    const network = networkPackage(row.name ?? '')
-    if (network !== undefined) {
-      findings.push({ code: 'network-row', ...rowField(row), message: `${label(row)} ${how}. It is ${network}, which can reach the network, so it must be disabled: true.` })
-    }
+    findings.push(...running)
+    if (known) findings.push(...changedFindings(row, pinned, rule, running.length > 0))
+    else if (group) findings.push(groupFinding(row))
+  }
+  // The pinned dsh's own rows that the dump does not have (a row Fieldbook states is reported above).
+  for (const [id, pinned] of defaults) {
+    if (byId.has(id) || stated.has(id)) continue
+    findings.push({
+      code: 'row-missing',
+      row: id,
+      message: `The row "${id}" (${pinned.name ?? 'no package name'}), which the pinned dsh ships, is not in dsh's configuration: this is not the composition Fieldbook was pinned to, so Fieldbook cannot vouch for it.`,
+    })
   }
   return result(findings)
+}
+
+/**
+ * What Fieldbook changes in dsh's configuration while dsh runs, through dsh's settings, which dsh then writes into its
+ * profile folder: the subagent limits (they follow the server: see the plan's "Extra conversations"). Only these keys
+ * of the row's configuration may differ from the pinned dsh's, and only as whole numbers.
+ */
+const LIVE_KEYS: Readonly<Record<string, readonly string[]>> = { subagent: ['maxDepth', 'maxActiveSubagents'] }
+
+/** The pinned rows by id, the rows inside groups included, after checking that the two pinned lists agree. */
+function pinnedDefaultsById(defaults: readonly DumpRow[], rows: readonly PinnedRow[]): Map<string, DumpRow> {
+  const listed = pinnedRowsOf(defaults)
+  const sorted = [...rows].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+  if (!sameValue(listed, sorted.map(({ id, name }) => ({ id, name })))) {
+    throw new Error('pin/rows-web.json and pin/dump-default-web.yml do not list the same rows: run scripts/pin-rows.mjs again.')
+  }
+  return new Map(placeRows(defaults).map(({ row }) => [row.id ?? '', row]))
+}
+
+/** A row's keys as dsh prints them (but its id), each with its value. A configuration of null is none, as for dsh. */
+function rowFields(row: DumpRow): Map<string, DumpValue | undefined> {
+  const fields = new Map<string, DumpValue | undefined>([
+    ['name', row.name],
+    ['disabled', row.disabled],
+    ['group', row.group],
+    ['config', row.config === null ? undefined : row.config],
+  ])
+  for (const key of Object.keys(row.extra).sort()) fields.set(key, row.extra[key])
+  return fields
+}
+
+/** Whether a `group` value makes dsh treat the row as a group: any value that is true, or any expression. */
+function isGroupValue(value: DumpValue | undefined): boolean {
+  return value instanceof JsExpression || Boolean(value)
+}
+
+/**
+ * Where a row of the pinned dsh's differs from the pinned row: each key, but the ones Fieldbook's rule for the row
+ * governs (checked above), the rows inside a group (each compared as a row of its own), and `disabled` when the row
+ * was already reported for running.
+ */
+function changedFindings(row: DumpRow, pinned: DumpRow, rule: RowRule | undefined, reportedRunning: boolean): Finding[] {
+  const governed = rule === undefined ? [] : 'off' in rule ? ['disabled'] : ['disabled', 'config']
+  const live = LIVE_KEYS[pinned.id ?? ''] ?? []
+  const found = rowFields(row)
+  const expected = rowFields(pinned)
+  const findings: Finding[] = []
+  for (const key of new Set([...expected.keys(), ...found.keys()])) {
+    if (governed.includes(key) || (key === 'disabled' && reportedRunning) || (key === 'config' && isGroupValue(row.group))) continue
+    let foundValue = found.get(key)
+    let expectedValue = expected.get(key)
+    if (key === 'config' && live.length > 0) {
+      const wrong = isMapping(foundValue) ? live.find((name) => isMapping(foundValue) && foundValue[name] !== undefined && !isWholeNumber(foundValue[name])) : undefined
+      if (wrong !== undefined && isMapping(foundValue)) {
+        findings.push({
+          code: 'row-changed',
+          ...rowField(row),
+          key,
+          message: `${label(row)} has config.${wrong} ${shown(foundValue[wrong])}: while dsh runs Fieldbook sets it, and only ever to a whole number.${fromText(row)}`,
+        })
+        continue
+      }
+      foundValue = withoutKeys(foundValue, live)
+      expectedValue = withoutKeys(expectedValue, live)
+    }
+    const difference = differenceAt(expectedValue, foundValue, key, PINNED_WORDS)
+    if (difference === undefined) continue
+    if (key === 'group' && isGroupValue(foundValue)) {
+      findings.push(groupFinding(row))
+      continue
+    }
+    findings.push({
+      code: rule === undefined && row.id === SANDBOX_ROW ? 'sandbox-runner' : 'row-changed',
+      ...rowField(row),
+      key,
+      message: `${label(row)} is not as the pinned dsh ships it: ${difference}.${fromText(row)} Something other than Fieldbook changed it, and Fieldbook cannot tell what that does.`,
+    })
+  }
+  return findings
+}
+
+function groupFinding(row: DumpRow): Finding {
+  return {
+    code: 'group-row',
+    ...rowField(row),
+    message: `${label(row)} is marked as a group of rows (group: ${shown(row.group)}), which the pinned dsh's row is not. dsh runs such a row whatever its disabled says, and the rows inside it too.`,
+  }
+}
+
+/** Where the dump says a row comes from, as a sentence, when it says. */
+function fromText(row: DumpRow): string {
+  return row.origin === undefined ? '' : ` It comes from ${row.origin}.`
+}
+
+function isWholeNumber(value: DumpValue | undefined): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+/** A configuration without some of its keys; one left with none is no configuration. */
+function withoutKeys(value: DumpValue | undefined, keys: readonly string[]): DumpValue | undefined {
+  if (!isMapping(value)) return value
+  const rest = Object.fromEntries(Object.entries(value).filter(([key]) => !keys.includes(key)))
+  return Object.keys(rest).length === 0 ? undefined : rest
 }
 
 /** A row in a message: its id and package, or what it lacks. */
@@ -292,24 +444,14 @@ interface Placed {
  */
 function placeRows(rows: readonly DumpRow[], inDisabledGroup = false): Placed[] {
   return rows.flatMap((row) => {
-    const group = row.group instanceof JsExpression || Boolean(row.group)
+    const group = isGroupValue(row.group)
     const disabled = row.disabled === true
     const placed = { row, group, off: !group && (disabled || inDisabledGroup) }
     if (!group || !Array.isArray(row.config)) return [placed]
-    return [placed, ...placeRows(row.config.map((child) => childRow(child, row.origin)), inDisabledGroup || disabled)]
+    // A child that is not a mapping becomes a row with no id and no name: unknown, so reported.
+    const children = row.config.map((child) => dumpRow(isMapping(child) ? child : {}, row.origin))
+    return [placed, ...placeRows(children, inDisabledGroup || disabled)]
   })
-}
-
-function childRow(value: DumpValue, origin: string | undefined): DumpRow {
-  const entry = isMapping(value) ? value : {}
-  return {
-    id: typeof entry['id'] === 'string' ? entry['id'] : undefined,
-    name: typeof entry['name'] === 'string' ? entry['name'] : undefined,
-    disabled: entry['disabled'],
-    group: entry['group'],
-    config: entry['config'],
-    origin,
-  }
 }
 
 /** Whether dsh runs a row for certain: no `disabled`, or one that is false (dsh reads it as a truth value). */
@@ -401,30 +543,6 @@ function providerFindings(rule: ConfigRule, found: DumpValue | undefined): Findi
 /** A mapping in what Fieldbook states (rows.ts), as opposed to one found in the dump. */
 function isStatedMapping(value: unknown): value is { readonly [key: string]: unknown } {
   return isRecord(value) && !(value instanceof JsExpression)
-}
-
-/**
- * Without a sandbox script of Fieldbook's, the patch leaves dsh's `sandbox` row alone, and dsh chooses its own way
- * to run sandboxed commands. Then no other program may be named for that.
- */
-function ownSandboxFindings(entries: readonly Placed[] | undefined): Finding[] {
-  const why = "dsh runs every sandboxed command through the program this row names, and without Fieldbook's script that must be dsh's own choice"
-  if (entries === undefined || entries.length === 0) {
-    return [{ code: 'row-missing', row: SANDBOX_ROW, message: `The row "${SANDBOX_ROW}" is not in dsh's configuration: ${why}.` }]
-  }
-  const [entry] = entries
-  if (entry === undefined || entries.length > 1) return []
-  const findings: Finding[] = []
-  if (!certainlyOn(entry.row)) {
-    findings.push({ code: 'row-not-on', row: SANDBOX_ROW, message: `The row "${SANDBOX_ROW}" ${notOnText(entry.row.disabled)}, and dsh needs it to sandbox commands at all.` })
-  }
-  // No configuration (or null, which dsh reads as none) and no runnerCommand, or an empty one, leave dsh its own choice.
-  const { config } = entry.row
-  const runner = isMapping(config) ? config['runnerCommand'] : config
-  if (runner !== undefined && runner !== null && !(Array.isArray(runner) && runner.length === 0)) {
-    findings.push({ code: 'sandbox-runner', row: SANDBOX_ROW, message: `The row "${SANDBOX_ROW}" names ${shown(runner)} to run sandboxed commands, and Fieldbook has no sandbox script on this computer: ${why}.` })
-  }
-  return findings
 }
 
 function insertedFindings(inserted: InsertedRow, entries: readonly Placed[] | undefined): Finding[] {
@@ -605,18 +723,29 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** Whose values a difference is against, for the two cases where one side has nothing. */
+interface Wording {
+  /** After a value that the other side does not have. */
+  readonly absent: string
+  /** Before the value the other side has, where this one has none. */
+  readonly present: string
+}
+
+const STATED_WORDS: Wording = { absent: 'which Fieldbook does not state', present: 'where Fieldbook states' }
+const PINNED_WORDS: Wording = { absent: 'which the pinned dsh does not have', present: 'where the pinned dsh has' }
+
 /** The first place where `found` is not `expected`, as text: "path is X, not Y". */
-function differenceAt(expected: unknown, found: unknown, path = ''): string | undefined {
+function differenceAt(expected: unknown, found: unknown, path = '', words: Wording = STATED_WORDS): string | undefined {
   if (sameValue(expected, found)) return undefined
   if (isMapping(expected) && isMapping(found)) {
     for (const key of new Set([...Object.keys(expected), ...Object.keys(found)])) {
-      const inner = differenceAt(expected[key], found[key], path === '' ? key : `${path}.${key}`)
+      const inner = differenceAt(expected[key], found[key], path === '' ? key : `${path}.${key}`, words)
       if (inner !== undefined) return inner
     }
   }
   if (Array.isArray(expected) && Array.isArray(found) && expected.length === found.length) {
     for (const [index, item] of expected.entries()) {
-      const inner = differenceAt(item, found[index], `${path}[${index}]`)
+      const inner = differenceAt(item, found[index], `${path}[${index}]`, words)
       if (inner !== undefined) return inner
     }
   }
@@ -627,8 +756,8 @@ function differenceAt(expected: unknown, found: unknown, path = ''): string | un
     while (at < expected.length && at < found.length && expected[at] === found[at]) at += 1
     return `${where} differs from character ${at + 1}, where it has ${shown(found.slice(at, at + 40))}, not ${shown(expected.slice(at, at + 40))}`
   }
-  if (expected === undefined) return `${where} is ${shown(found)}, which Fieldbook does not state`
-  if (found === undefined) return `${where} is missing, where Fieldbook states ${shown(expected)}`
+  if (expected === undefined) return `${where} is ${shown(found)}, ${words.absent}`
+  if (found === undefined) return `${where} is missing, ${words.present} ${shown(expected)}`
   return `${where} is ${shown(found)}, not ${shown(expected)}`
 }
 

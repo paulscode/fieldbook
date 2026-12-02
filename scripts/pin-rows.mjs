@@ -1,19 +1,23 @@
-// Writes pin/rows-web.json: every row the pinned dsh ships in its `web` profile, as id and name. The lockdown
-// check refuses to start dsh when its configuration has a row that is neither in that list nor one of Fieldbook's.
+// Writes what the pinned dsh ships in its `web` profile, for the lockdown check:
 //
-// Run it when the pin moves, with the Node the pin names (it runs the TypeScript import below as it is):
+// - pin/dump-default-web.yml: dsh's own default composition, exactly as `dsh web --dump-default-config` prints it.
+//   The check requires every row that Fieldbook's patch does not state to be as it is here.
+// - pin/rows-web.json: every row of it, rows inside groups included, as id and name, sorted. The check refuses a row
+//   that is neither in this list nor one of Fieldbook's.
+//
+// Run it when the pin moves, with the Node the pin names (it runs the TypeScript imports below as they are):
 //
 //   FIELDBOOK_DSH_ROOT=<the folder `npm ci` installed the pinned dsh into> node scripts/pin-rows.mjs
 //
-// It asks dsh for its default configuration (`dsh web --dump-default-config`). That starts nothing and connects to
-// nothing, and it runs in a throwaway home so that it cannot see, or change, anybody's own dsh.
+// `--dump-default-config` starts nothing and connects to nothing, and it runs in a throwaway home so that it cannot
+// see, or change, anybody's own dsh.
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
-import { parseDump } from '../shared/src/dump.ts'
+import { parsePinnedDefaults, pinnedRowsOf } from '../shared/src/lockdown.ts'
 
 function fail(message) {
   process.stderr.write(`pin-rows: ${message}\n`)
@@ -48,17 +52,16 @@ if (dump.error !== undefined) fail(`could not run dsh: ${dump.error.message}`)
 if (dump.status !== 0) fail(`dsh ended with status ${dump.status}:\n${dump.stderr}`)
 if (dump.stderr !== '') fail(`dsh printed warnings, so its dump is not to be trusted:\n${dump.stderr}`)
 
-const rows = parseDump(dump.stdout).map(({ id, name }) => {
-  if (id === undefined || name === undefined) fail('a row of the dump has no id or no name.')
-  return { id, name }
-})
-rows.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
-for (let index = 1; index < rows.length; index += 1) {
-  if (rows[index].id === rows[index - 1].id) fail(`the dump has two rows called ${rows[index].id}.`)
+let rows
+try {
+  rows = pinnedRowsOf(parsePinnedDefaults(dump.stdout))
+} catch (error) {
+  fail(error.message)
 }
 
+const composition = fileURLToPath(new URL('../pin/dump-default-web.yml', import.meta.url))
+writeFileSync(composition, dump.stdout)
 // One row to a line, so that a moved pin shows as added and removed lines.
-const text = `[\n${rows.map((row) => `  ${JSON.stringify(row)}`).join(',\n')}\n]\n`
-const file = fileURLToPath(new URL('../pin/rows-web.json', import.meta.url))
-writeFileSync(file, text)
-process.stdout.write(`pin-rows: wrote ${rows.length} rows to ${file}\n`)
+const list = fileURLToPath(new URL('../pin/rows-web.json', import.meta.url))
+writeFileSync(list, `[\n${rows.map((row) => `  ${JSON.stringify(row)}`).join(',\n')}\n]\n`)
+process.stdout.write(`pin-rows: wrote dsh's default composition to ${composition} and its ${rows.length} rows to ${list}\n`)

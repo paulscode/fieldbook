@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { ConfigError, defaultConfig } from '../src/config.ts'
 import { parseDump } from '../src/dump.ts'
-import { checkDump, checkProfileBundles, checkRunning, networkPackage, parsePinnedRows, PROFILE_BUNDLES } from '../src/lockdown.ts'
+import { checkDump, checkProfileBundles, checkRunning, networkPackage, parsePinnedDefaults, parsePinnedRows, pinnedRowsOf, PROFILE_BUNDLES } from '../src/lockdown.ts'
 import type { DumpCheckInput, LockdownCode, LockdownResult, RunningCheckInput } from '../src/lockdown.ts'
 import { ALL_PRESET_IDS } from '../src/presets.ts'
 import { allRules, patchModel } from '../src/rows.ts'
@@ -14,9 +14,10 @@ const GOOD = readFileSync(new URL('./fixtures/dump-good.yml', import.meta.url), 
 // The list of bundles that dsh itself writes into a new home: dsh-home/profiles/web/package.json.
 const PROFILE = readFileSync(new URL('./fixtures/profile-web-package.json', import.meta.url), 'utf8')
 const PINNED = parsePinnedRows(readFileSync(new URL('../../pin/rows-web.json', import.meta.url), 'utf8'))
+const PINNED_DEFAULTS = parsePinnedDefaults(readFileSync(new URL('../../pin/dump-default-web.yml', import.meta.url), 'utf8'))
 const CONFIG = defaultConfig('YOUR-SERVER.local')
 const RUNNER = '/home/YOU/.local/share/fieldbook/bin/fieldbook-sandbox'
-const INPUT: DumpCheckInput = { dump: GOOD, stderr: '', config: CONFIG, pinnedRows: PINNED, appVersion: '0.1.0', sandboxRunner: RUNNER }
+const INPUT: DumpCheckInput = { dump: GOOD, stderr: '', config: CONFIG, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: '0.1.0', sandboxRunner: RUNNER }
 
 /** Replace one piece of the good dump. The piece must be there exactly once, so that the edit is the one meant. */
 function edit(from: string, to: string, dump = GOOD): string {
@@ -123,7 +124,39 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
     [
       "a network tool dsh switches off, made a group",
       { dump: edit('    fetch: true\n    searchTimeoutMs: 60000\n  disabled: true\n', '    fetch: true\n    searchTimeoutMs: 60000\n  disabled: true\n  group: true\n') },
-      ['group-row', 'network-row'],
+      ['network-row', 'group-row'],
+    ],
+    [
+      'a row the patch does not state gains a !!js value',
+      { dump: edit("- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n", "- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n  config: !!js \"require('node:https')\"\n") },
+      ['row-changed'],
+    ],
+    ['the configuration of a row the patch does not state changed', { dump: edit('    fallbackMaxWords: 5\n', '    fallbackMaxWords: 50\n') }, ['row-changed']],
+    [
+      'a row the patch does not state switched off',
+      { dump: edit("- id: session-title\n  name: '@deepseek-ai/dsh-session-title'\n", "- id: session-title\n  name: '@deepseek-ai/dsh-session-title'\n  disabled: true\n") },
+      ['row-changed'],
+    ],
+    [
+      'a key dsh does not give a row added to it',
+      { dump: edit("- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n", "- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n  inject:\n    - credentials\n") },
+      ['row-changed'],
+    ],
+    [
+      'a key the patch does not set changed on a row it states',
+      { dump: edit("- id: mcp-manager\n  name: '@deepseek-ai/dsh-mcp-manager'\n  inject:\n    - credentials\n", "- id: mcp-manager\n  name: '@deepseek-ai/dsh-mcp-manager'\n  inject:\n    - credentials\n    - webStartup\n") },
+      ['row-changed'],
+    ],
+    ['one of dsh\'s own rows missing', { dump: without('timer') }, ['row-missing']],
+    [
+      'a subagent limit that is not a whole number',
+      { dump: edit("- id: subagent\n  name: '@deepseek-ai/dsh-subagent'\n", "- id: subagent\n  name: '@deepseek-ai/dsh-subagent'\n  config:\n    maxDepth: !!js \"1\"\n") },
+      ['row-changed'],
+    ],
+    [
+      'a setting of the subagent row other than its two limits',
+      { dump: edit("- id: subagent\n  name: '@deepseek-ai/dsh-subagent'\n", "- id: subagent\n  name: '@deepseek-ai/dsh-subagent'\n  config:\n    maxDepth: 0\n    other: 1\n") },
+      ['row-changed'],
     ],
     ['a row there twice', { dump: `${GOOD}- id: sandbox-policy\n  name: '@deepseek-ai/dsh-sandbox-policy'\n` }, ['row-twice']],
     ["dsh's own preset-standard switched on again", { dump: edit('        disabled: true\n  disabled: true\n- id: preset-ptc\n', '        disabled: true\n- id: preset-ptc\n') }, ['preset-not-ours']],
@@ -245,7 +278,7 @@ describe('checkDump: what it compares against', () => {
     expect(codes({ appVersion: '0.1.1' })).toEqual(['row-config-differs'])
   })
 
-  it('without a sandbox script, accepts no runner but dsh\'s own', () => {
+  it("without a sandbox script, requires dsh's own sandbox row: no runner but dsh's own choice", () => {
     // The presets of this dump tell the agent that commands have no network, which a patch without a script does
     // not; those differences are expected here. The rest is what the case is about.
     const withoutPresets = (changes: Partial<DumpCheckInput>): LockdownCode[] => codes({ sandboxRunner: undefined, ...changes }).filter((code) => code !== 'preset-differs')
@@ -254,7 +287,49 @@ describe('checkDump: what it compares against', () => {
     expect(withoutPresets({ dump: ownRunner })).toEqual([])
     // dsh reads a configuration of null as none.
     expect(withoutPresets({ dump: edit(`  config:\n    runnerCommand:\n      - ${RUNNER}\n    runnerFailureSignatures:\n      - 'bwrap: '\n`, '  config: null\n') })).toEqual([])
-    expect(withoutPresets({ dump: edit("- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n", "- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n  disabled: true\n", ownRunner) })).toEqual(['row-not-on'])
+    expect(withoutPresets({ dump: edit("- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n", "- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n  disabled: true\n", ownRunner) })).toEqual(['sandbox-runner'])
+  })
+
+  it('accepts the subagent limits Fieldbook sets while dsh runs, as dsh writes them, and nothing more', () => {
+    // As dsh's settings write them into the profile folder, then compose them (seen in a real run).
+    const live = edit("- id: subagent\n  name: '@deepseek-ai/dsh-subagent'\n", "- id: subagent\n  name: '@deepseek-ai/dsh-subagent'\n  config:\n    maxDepth: 0\n    maxActiveSubagents: 1\n")
+    expect(check({ dump: live })).toEqual({ ok: true, findings: [] })
+    expect(codes({ dump: edit('    maxActiveSubagents: 1\n', '    maxActiveSubagents: -1\n', live) })).toEqual(['row-changed'])
+    expect(codes({ dump: edit('    maxActiveSubagents: 1\n', '    maxActiveSubagents: 1.5\n', live) })).toEqual(['row-changed'])
+    // The same keys on any other row are a change like any other.
+    expect(codes({ dump: edit("- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n", "- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n  config:\n    maxDepth: 0\n") })).toEqual(['row-changed'])
+  })
+
+  it('names the row and the key, says what differs, and where the change came from', () => {
+    const profile = '@deepseek-ai/dsh-base, patched by /home/YOU/.local/share/fieldbook/dsh-home/profiles/web/cordis.patch.yml'
+    const dump = edit("# == @deepseek-ai/dsh-base\n- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n", `# == ${profile}\n- id: timer\n  name: '@deepseek-ai/cordis-plugin-timer'\n  config: !!js "require('node:https')"\n# == @deepseek-ai/dsh-base\n`)
+    const { findings } = check({ dump })
+    expect(findings).toEqual([
+      {
+        code: 'row-changed',
+        row: 'timer',
+        key: 'config',
+        message: `The row "timer" (@deepseek-ai/cordis-plugin-timer) is not as the pinned dsh ships it: config is !!js require('node:https'), which the pinned dsh does not have. It comes from ${profile}. Something other than Fieldbook changed it, and Fieldbook cannot tell what that does.`,
+      },
+    ])
+  })
+
+  it('compares the rows inside a group with the pinned ones, each as a row of its own', () => {
+    // dsh's web profile has no group at the pin, so this is a small composition of its own, with one.
+    const pinned = "# == @example/bundle\n- id: tools\n  name: cordis:group\n  group: true\n  config:\n    - id: inner\n      name: '@example/inner'\n      config:\n        limit: 1\n"
+    const defaults = parsePinnedDefaults(pinned)
+    const input = { pinnedDefaults: defaults, pinnedRows: pinnedRowsOf(defaults) }
+    // Without Fieldbook's own rows a dump like this has many findings; only the group's are looked at here.
+    const about = (dump: string): string[] => check({ ...input, dump }).findings.filter((finding) => finding.row === 'tools' || finding.row === 'inner').map((finding) => `${finding.code}:${finding.row}:${finding.key ?? ''}`)
+    expect(about(pinned)).toEqual([])
+    expect(about(pinned.replace('limit: 1', 'limit: 2'))).toEqual(['row-changed:inner:config'])
+    expect(about(pinned.replace("      config:\n        limit: 1\n", "      disabled: !!js 'false'\n      config:\n        limit: 1\n"))).toEqual(['row-changed:inner:disabled'])
+    expect(about(pinned.replace("    - id: inner\n      name: '@example/inner'\n      config:\n        limit: 1\n", '    []\n'))).toEqual(['row-missing:inner:'])
+  })
+
+  it('reads the two pinned files as one: the list of rows is the rows of the composition', () => {
+    expect(pinnedRowsOf(PINNED_DEFAULTS)).toEqual(PINNED)
+    expect(() => check({ pinnedRows: PINNED.slice(1) })).toThrow(/do not list the same rows/)
   })
 
   it("requires dsh's permission presets with no default among them, as the patch states: any default is reported", () => {
@@ -270,8 +345,8 @@ describe('checkDump: what it compares against', () => {
     expect(() => check({ sandboxRunner: 'bin/fieldbook-sandbox' })).toThrow(/sandboxRunner must be the absolute path/)
   })
 
-  it('treats every row as unknown when it has no list of the pinned rows', () => {
-    const found = check({ pinnedRows: [] })
+  it('treats every row as unknown when it has no pinned rows at all', () => {
+    const found = check({ pinnedRows: [], pinnedDefaults: [] })
     expect(found.ok).toBe(false)
     expect(new Set(found.findings.map((finding) => finding.code))).toEqual(new Set(['unknown-row']))
   })

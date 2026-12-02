@@ -34,7 +34,9 @@ const PUBLIC_API: string[] = [
   'checkDump',
   'checkProfileBundles',
   'checkRunning',
+  'parsePinnedDefaults',
   'parsePinnedRows',
+  'pinnedRowsOf',
   'PROFILE_BUNDLES',
   // patch
   'generatePatch',
