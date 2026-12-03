@@ -109,8 +109,11 @@ describe('the status line, phase by phase (PLAN §4.4)', () => {
   })
 
   it('says what runs, and waits for the person when an approval or a question does', () => {
-    const running: Activity = { ...ASKING, requestInFlight: false, runningTool: { callId: 'c', tool: 'command', title: '$ npm test', command: 'npm test', since: NOW - 12_000 } }
-    expect(statusLine(input({ activity: running }))).toMatchObject({ phase: 'running-tool', text: 'Running `npm test`', since: NOW - 12_000 })
+    const running: Activity = { ...ASKING, requestInFlight: false, runningTool: { callId: 'c', itemId: 'c:1:1:c', tool: 'command', title: '$ npm test', command: 'npm test', since: NOW - 12_000, jobId: undefined } }
+    expect(statusLine(input({ activity: running }))).toMatchObject({ phase: 'running-tool', text: 'Running `npm test`', since: NOW - 12_000, actions: [] })
+    // A command dsh runs as a job: its output can be followed.
+    const job: Activity = { ...running, runningTool: { ...(running.runningTool as NonNullable<Activity['runningTool']>), jobId: 'bash-1' } }
+    expect(statusLine(input({ activity: job }))?.actions).toEqual([{ id: 'showOutput', label: 'Show output', target: 'c:1:1:c' }])
     expect(statusLine(input({ activity: { ...running, waitingApproval: true } }))).toMatchObject({ phase: 'waiting-you', text: 'Waiting for your OK' })
   })
 

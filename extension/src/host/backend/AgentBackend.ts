@@ -127,6 +127,11 @@ export interface AgentBackend {
   /** A request delivered earlier no longer needs this window's answer (answered, or ended), by its event ID. */
   onRequestGone(listener: (eventId: string) => void): Disposable
   setSubagentLimit(limit: { readonly depth: 0 | 1; readonly atOnce: number }): Promise<void>
+  /**
+   * Follow what a running command (a job of the session's) writes, from what dsh still holds of it: `onOutput` gets
+   * each piece as it comes, `onEnd` once the job has settled and all of it was read.
+   */
+  followJob(sessionId: string, jobId: string, listener: { onOutput(text: string): void; onEnd(): void }): Promise<Disposable>
   /** Close this window's connection; the agent keeps running. */
   dispose(): Promise<void>
 }

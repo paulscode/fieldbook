@@ -64,6 +64,8 @@ export type ProjectorInput =
   | { readonly kind: 'interaction-gone'; readonly eventId: string }
   /** Whether the session list says the session runs: used when the log shown does not reach the turn's start. */
   | { readonly kind: 'listed-running'; readonly running: boolean }
+  /** What a running command wrote, as its job's output is followed ("Show output"). */
+  | { readonly kind: 'tool-output'; readonly itemId: string; readonly text: string }
 
 /** What is going on in the session now, for the status line. Times are in ms since 1970. */
 export interface Activity {
@@ -88,8 +90,10 @@ export interface Activity {
         readonly toolTarget: string | undefined
       }
     | undefined
-  /** The newest call still running. */
-  readonly runningTool: { readonly callId: string; readonly tool: ToolKind; readonly title: string; readonly command: string | undefined; readonly since: number } | undefined
+  /** The newest call still running; for a command dsh runs as a job, its job, whose output can be followed. */
+  readonly runningTool:
+    | { readonly callId: string; readonly itemId: string; readonly tool: ToolKind; readonly title: string; readonly command: string | undefined; readonly since: number; readonly jobId: string | undefined }
+    | undefined
   readonly waitingApproval: boolean
   readonly waitingQuestion: boolean
   readonly retry: { readonly attempt: number; readonly of: number; readonly since: number; readonly message: string | undefined } | undefined
@@ -465,6 +469,14 @@ class Draft {
       case 'listed-running':
         if (this.#memory.listedRunning !== input.running) this.#remember({ listedRunning: input.running })
         return
+      case 'tool-output': {
+        // Until the result comes: then it is the whole of what the command wrote.
+        const tool = this.#find(input.itemId, 'tool')
+        if (tool === undefined || tool.state !== 'running') return
+        const output = (tool.output ?? '') + input.text
+        this.#put({ ...tool, output: output.length > OUTPUT_LIMIT ? output.slice(-OUTPUT_LIMIT) : output, outputTruncated: tool.outputTruncated || output.length > OUTPUT_LIMIT, following: true })
+        return
+      }
     }
   }
 
@@ -1077,6 +1089,7 @@ class Draft {
         output: old?.output,
         outputTruncated: old?.outputTruncated ?? false,
         errorCode: old?.errorCode,
+        following: old?.following ?? false,
       }
       this.#put(item)
     }
@@ -1131,7 +1144,7 @@ class Draft {
       // A result whose call is before the history shown.
       const name = call?.name ?? 'tool'
       const detail = detailOf(name, parseArguments(call?.args ?? ''), call?.args ?? '', this.#where())
-      tool = { kind: 'tool', id: `c:${key}`, turn: whole(data['turn']) ?? this.#memory.turn?.turn, time, callId, name, title: titleOf(name, detail, this.#memory.cwd, 'running'), state: 'running', detail, endedAt: undefined, output: undefined, outputTruncated: false, errorCode: undefined }
+      tool = { kind: 'tool', id: `c:${key}`, turn: whole(data['turn']) ?? this.#memory.turn?.turn, time, callId, name, title: titleOf(name, detail, this.#memory.cwd, 'running'), state: 'running', detail, endedAt: undefined, output: undefined, outputTruncated: false, errorCode: undefined, following: false }
     }
     let detail: ToolDetail = tool.detail
     let failed = facts.failed
@@ -1176,6 +1189,7 @@ class Draft {
       output: output === '' ? undefined : output,
       outputTruncated: !quiet && facts.output.length > OUTPUT_LIMIT,
       errorCode: facts.errorCode,
+      following: false,
     })
   }
 
@@ -1533,7 +1547,9 @@ function activityOf(conversation: Conversation, memory: Memory): Activity {
       if (item === undefined) continue
       if (turn !== undefined && item.turn !== undefined && item.turn < turn.turn) break
       if (item.kind === 'tool' && item.state === 'running' && runningTool === undefined) {
-        runningTool = { callId: item.callId, tool: item.detail.tool, title: item.title, command: item.detail.tool === 'command' ? item.detail.command : undefined, since: item.time }
+        const key = callKeyOf(item.id)
+        const jobId = [...memory.jobs].find(([, call]) => call === key)?.[0]
+        runningTool = { callId: item.callId, itemId: item.id, tool: item.detail.tool, title: item.title, command: item.detail.tool === 'command' ? item.detail.command : undefined, since: item.time, jobId }
       }
       if (item.kind === 'approval' && item.state === 'waiting') waitingApproval = true
       if (item.kind === 'question' && item.state === 'waiting') waitingQuestion = true

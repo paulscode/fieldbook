@@ -1,6 +1,6 @@
 // The conversation's items, one component each: enough to show the path end to end. The full design (grouped
 // reads, diffs, the to-do list, questions and plans) is the full panel's.
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import type { ApprovalItem, ContextChip, Item, NoticeItem, PanelSettings, ProposedChange, QuestionItem, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../shared/model.ts'
 import { count, duration, turnFigures } from '../shared/summary.ts'
@@ -89,7 +89,11 @@ function Answer({ item, send }: { item: TextItem; send: Send }) {
 const STATE_WORDS: Readonly<Record<ToolItem['state'], string>> = { preparing: 'preparing', running: 'running', done: 'done', failed: 'failed', cancelled: 'stopped' }
 
 function ToolCard({ item, folder }: { item: ToolItem; folder: string | undefined }) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(item.following)
+  // "Show output": the card opens on what the command writes.
+  useEffect(() => {
+    if (item.following) setOpen(true)
+  }, [item.following])
   const detail = item.detail
   const facts: string[] = []
   if (detail.tool === 'command' && detail.background) facts.push('in the background')

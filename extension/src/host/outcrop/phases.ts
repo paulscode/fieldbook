@@ -77,7 +77,9 @@ function phaseOf(input: PhaseInput): StatusLine | undefined {
   if (activity.runningTool !== undefined) {
     const tool = activity.runningTool
     const text = tool.command !== undefined ? `Running \`${firstLine(tool.command)}\`` : tool.title
-    return line('running-tool', text, { since: tool.since })
+    // A command dsh runs as a job: what it writes can be followed as it is written.
+    const actions: Action[] = tool.jobId === undefined ? [] : [{ id: 'showOutput', label: 'Show output', target: tool.itemId }]
+    return line('running-tool', text, { since: tool.since, actions })
   }
   const writing = activity.writing
   // A request the server no longer has: dsh would wait up to its two-hour limit for it (PLAN §4.4).

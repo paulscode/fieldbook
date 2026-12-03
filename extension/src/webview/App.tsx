@@ -160,7 +160,7 @@ function Status({ line, send }: { line: StatusLine | undefined; send: (intent: I
         {line.text}
         {elapsed}
         {line.actions.map((action) => (
-          <button key={action.id} type="button" className="link" onClick={() => send({ type: 'action', action: action.id })}>
+          <button key={action.id} type="button" className="link" onClick={() => send({ type: 'action', action: action.id, ...(action.target === undefined ? {} : { target: action.target }) })}>
             {action.label}
           </button>
         ))}

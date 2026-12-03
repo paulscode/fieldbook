@@ -231,6 +231,23 @@ export class FakeBackend implements AgentBackend {
 
   async setSubagentLimit(): Promise<void> {}
 
+  readonly #jobFollowers = new Map<string, Set<{ onOutput(text: string): void; onEnd(): void }>>()
+  /** Jobs whose output a client follows, by ID. */
+  readonly followedJobs: string[] = []
+
+  async followJob(_sessionId: string, jobId: string, listener: { onOutput(text: string): void; onEnd(): void }): Promise<Disposable> {
+    this.followedJobs.push(jobId)
+    const set = this.#jobFollowers.get(jobId) ?? new Set()
+    set.add(listener)
+    this.#jobFollowers.set(jobId, set)
+    return { dispose: () => set.delete(listener) }
+  }
+
+  /** A running command writes: what follows it gets it. */
+  jobOutput(jobId: string, text: string): void {
+    for (const listener of [...(this.#jobFollowers.get(jobId) ?? [])]) listener.onOutput(text)
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true
   }

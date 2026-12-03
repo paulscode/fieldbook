@@ -10,7 +10,7 @@ import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts
 import { MODES } from '../shared/model.ts'
 import type { ActionId, AgentView, ApprovalItem, Composer, ContextChip, Mode, PanelNotice, PanelState, ServerView, StatusLine, UserItem } from '../shared/model.ts'
 import { FolderRefusedError } from './backend/AgentBackend.ts'
-import type { AgentBackend, ApprovalRequest, QuestionRequest } from './backend/AgentBackend.ts'
+import type { AgentBackend, ApprovalRequest, Disposable, QuestionRequest } from './backend/AgentBackend.ts'
 import type { ConnectionState } from './backend/connection.ts'
 import { approvalConfirmation, fullAccessConfirmation, plainCommand } from './approvals/confirm.ts'
 import type { RealLocation } from './approvals/confirm.ts'
@@ -128,6 +128,8 @@ export class FieldbookHost {
   #picked: ContextChip[] = []
   /** The message being sent: the next waits for it. */
   #sending: Promise<void> = Promise.resolve()
+  /** Commands whose output is followed, by their tool item. */
+  readonly #followedJobs = new Map<string, Disposable>()
   #visible = false
   #starting: Promise<void> | undefined
   #ticker: ReturnType<typeof setInterval> | undefined
@@ -475,7 +477,29 @@ export class FieldbookHost {
       case 'openSession':
         await this.#openOther(target)
         return
+      case 'showOutput':
+        await this.#showOutput(target)
+        return
     }
+  }
+
+  /** "Show output": follow what a running command of the open session writes, into its card. */
+  async #showOutput(itemId: string | undefined): Promise<void> {
+    const controller = this.#controller
+    const backend = this.#backend
+    const running = controller?.projection.activity.runningTool
+    if (controller === undefined || backend === undefined || running === undefined || running.itemId !== itemId || running.jobId === undefined) return
+    if (this.#followedJobs.has(running.itemId)) return
+    const follow = await backend.followJob(controller.sessionId, running.jobId, {
+      onOutput: (text) => controller.apply({ kind: 'tool-output', itemId: running.itemId, text }),
+      onEnd: () => this.#stopFollowing(running.itemId),
+    })
+    this.#followedJobs.set(running.itemId, follow)
+  }
+
+  #stopFollowing(itemId: string): void {
+    this.#followedJobs.get(itemId)?.dispose()
+    this.#followedJobs.delete(itemId)
   }
 
   /** Open another session of this folder in the panel: only one the agent lists, in this folder. */
@@ -507,6 +531,7 @@ export class FieldbookHost {
 
   async dispose(): Promise<void> {
     this.#disposed = true
+    for (const itemId of [...this.#followedJobs.keys()]) this.#stopFollowing(itemId)
     clearInterval(this.#ticker)
     for (const unsubscribe of this.#unsubscribe.splice(0)) unsubscribe()
     this.#controller?.close()

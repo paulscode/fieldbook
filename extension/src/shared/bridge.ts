@@ -265,6 +265,7 @@ const ACTION_SET = {
   newSession: true,
   chooseFolder: true,
   openSession: true,
+  showOutput: true,
 } as const satisfies Record<ActionId, true>
 const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
 

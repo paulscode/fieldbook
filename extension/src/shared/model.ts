@@ -75,6 +75,8 @@ export type ActionId =
   | 'chooseFolder'
   /** Open another session of this folder in the panel (its `target`): one waiting for an answer, say. */
   | 'openSession'
+  /** Follow the output of a running command (its tool item is the `target`) as it is written. */
+  | 'showOutput'
 
 // --- The conversation ---
 
@@ -231,6 +233,8 @@ export interface ToolItem extends ItemBase {
   readonly outputTruncated: boolean
   /** dsh's own name for why it failed (`SANDBOX_UNAVAILABLE`, `INVALID_ARGS`, …), from the result's structured error. */
   readonly errorCode: string | undefined
+  /** Its output is followed as the command writes it ("Show output"): the card shows it open. */
+  readonly following: boolean
 }
 
 /**

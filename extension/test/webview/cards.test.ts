@@ -64,6 +64,7 @@ const COMMAND: ToolItem = {
   output: undefined,
   outputTruncated: false,
   errorCode: undefined,
+  following: false,
 }
 
 describe('a long command on the approval card', () => {

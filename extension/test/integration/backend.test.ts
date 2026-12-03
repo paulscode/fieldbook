@@ -180,6 +180,22 @@ describe.skipIf(settings === undefined)('the gateway adapter, against the pinned
     session.handle.close()
   })
 
+  it("follows what a running command writes, through its job", async () => {
+    const session = await newSession()
+    await session.handle.prompt([{ type: 'text', text: `Count. ${scripted('bash', { description: 'Count', command: 'for i in 1 2 3; do echo counted-$i; sleep 1; done' })}` }])
+    await eventually(() => session.projection().activity.runningTool?.jobId !== undefined, 30_000, 'the command to run as a job')
+    const jobId = session.projection().activity.runningTool?.jobId ?? ''
+    const written: string[] = []
+    let ended = false
+    const follow = await backend.followJob(session.handle.sessionId, jobId, { onOutput: (text) => written.push(text), onEnd: () => (ended = true) })
+    await eventually(() => written.join('').includes('counted-3'), 30_000, 'the output')
+    expect(written.join('')).toContain('counted-1')
+    await eventually(() => ended, 30_000, 'the end of the job')
+    follow.dispose()
+    await turnEnds(session)
+    session.handle.close()
+  })
+
   it('stops a running turn', async () => {
     const session = await newSession()
     await session.handle.prompt([{ type: 'text', text: `Wait. ${scripted('bash', { description: 'Wait', command: 'sleep 60' })}` }])

@@ -234,6 +234,29 @@ export class GatewayBackend implements AgentBackend {
     await setAgentSubagentLimit(this.#options.paths, limit)
   }
 
+  async followJob(sessionId: string, jobId: string, listener: { onOutput(text: string): void; onEnd(): void }): Promise<Disposable> {
+    // dsh's job stream: an `opened` frame, `output` batches as the command writes, a `status` once it has settled.
+    const stream = await this.#client().openStream(
+      'job/follow',
+      { request: { sessionId, jobId } },
+      {
+        onItem: (frame) => {
+          if (typeof frame !== 'object' || frame === null) return
+          const { type, chunks } = frame as { type?: unknown; chunks?: unknown }
+          if (type === 'output' && Array.isArray(chunks)) {
+            const text = chunks.map((chunk) => (typeof chunk === 'object' && chunk !== null && typeof (chunk as { text?: unknown }).text === 'string' ? (chunk as { text: string }).text : '')).join('')
+            if (text !== '') listener.onOutput(text)
+          } else if (type === 'status') {
+            listener.onEnd()
+          }
+        },
+        onEnd: () => listener.onEnd(),
+        onError: () => listener.onEnd(),
+      },
+    )
+    return { dispose: () => stream.close() }
+  }
+
   async dispose(): Promise<void> {
     for (const follower of this.#followers) follower.close()
     this.#followers.clear()

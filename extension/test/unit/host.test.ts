@@ -308,6 +308,28 @@ describe('what keeps the panel from working, in its words (PLAN §4.12)', () => 
     await h.dispose()
   })
 
+  it('"Show output" follows what a running command writes, into its card', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.newSession()
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    backend.record(sessionId, 'turn/start', { turn: 1 })
+    backend.record(sessionId, 'step/start', { turn: 1, step: 1 })
+    backend.record(sessionId, 'tool/call', { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'npm test', description: 'Test' }) })
+    backend.record(sessionId, 'job/registered', { jobId: 'bash-1', toolCall: { callId: 'c1' } })
+    const action = h.state.status?.actions.find((one) => one.id === 'showOutput')
+    expect(action).toEqual({ id: 'showOutput', label: 'Show output', target: 'c:1:1:c1' })
+    await h.handle({ type: 'action', action: 'showOutput', target: action?.target })
+    expect(backend.followedJobs).toEqual(['bash-1'])
+    backend.jobOutput('bash-1', ' PASS test/a.test.ts\n')
+    backend.jobOutput('bash-1', ' PASS test/b.test.ts\n')
+    expect(h.state.conversation?.items.find((item) => item.kind === 'tool')).toMatchObject({ following: true, output: ' PASS test/a.test.ts\n PASS test/b.test.ts\n' })
+    // Asked again, it is not followed twice.
+    await h.handle({ type: 'action', action: 'showOutput', target: action?.target })
+    expect(backend.followedJobs).toEqual(['bash-1'])
+    await h.dispose()
+  })
+
   it('"Run Doctor" runs fieldbook doctor in a terminal, for the Fieldbook home the settings name', () => {
     const env = environment({ kind: 'ok', path: '/home/you/project' }, { home: '/home/you/fb-home' })
     const { host: h } = host({ env })
