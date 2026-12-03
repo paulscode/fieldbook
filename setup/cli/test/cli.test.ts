@@ -95,7 +95,7 @@ describe('starting the supervisor', () => {
     expect(command.env).toEqual({ FIELDBOOK_HOME: home, PATH: '/usr/bin' })
   })
 
-  it('takes dsh and Node from the environment when it names them', () => {
+  it('takes dsh and Node from the environment when it names them, run from source as here (the built command does not)', () => {
     expect(overrides({})).toEqual({ dshRoot: undefined, nodePath: undefined })
     expect(overrides({ FIELDBOOK_DSH_ROOT: '/opt/dsh' })).toEqual({ dshRoot: '/opt/dsh', nodePath: process.execPath })
     expect(overrides({ FIELDBOOK_DSH_ROOT: '/opt/dsh', FIELDBOOK_NODE: '/opt/node' })).toEqual({ dshRoot: '/opt/dsh', nodePath: '/opt/node' })

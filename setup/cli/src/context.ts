@@ -35,10 +35,19 @@ export function pathsOf(io: Io): FieldbookPaths {
 }
 
 /**
- * The dsh and Node to run, when the environment names them instead of install.json: FIELDBOOK_DSH_ROOT (tests and
- * development) and FIELDBOOK_NODE; with only the first, the Node running this.
+ * `true` in the fieldbook command as built: build.mjs defines it. Not defined when Fieldbook runs from source, as the
+ * tests do.
+ */
+declare const __FIELDBOOK_BUILT__: boolean | undefined
+
+/**
+ * The dsh and Node to run, when the environment names them instead of install.json: FIELDBOOK_DSH_ROOT and
+ * FIELDBOOK_NODE; with only the first, the Node running this. Only when Fieldbook runs from source (the tests, and
+ * development): the built command takes both from install.json alone, so that no variable in a person's environment
+ * can swap the dsh or the Node the agent runs.
  */
 export function overrides(env: NodeJS.ProcessEnv): { dshRoot: string | undefined; nodePath: string | undefined } {
+  if (typeof __FIELDBOOK_BUILT__ !== 'undefined' && __FIELDBOOK_BUILT__) return { dshRoot: undefined, nodePath: undefined }
   const dshRoot = nonEmpty(env['FIELDBOOK_DSH_ROOT'])
   const nodePath = nonEmpty(env['FIELDBOOK_NODE']) ?? (dshRoot === undefined ? undefined : process.execPath)
   return { dshRoot, nodePath }

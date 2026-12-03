@@ -3,8 +3,8 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { agentStatus, stopAgent } from '@fieldbook/shared'
-import { eventually, integrationSettings, linkedDsh, makeHome } from '../../../../shared/test/integration/helpers.ts'
+import { agentStatus, resolveDshLauncher, stopAgent, writeInstall } from '@fieldbook/shared'
+import { eventually, integrationSettings, linkedDsh, makeHome, testInstall } from '../../../../shared/test/integration/helpers.ts'
 import type { TestHome } from '../../../../shared/test/integration/helpers.ts'
 
 // Each test starts or drives dsh, which takes seconds; on a busy machine, more.
@@ -169,28 +169,44 @@ describe.skipIf(settings === undefined)('the fieldbook command, from two session
 
 describe.skipIf(settings === undefined)('fieldbook status, when a check warns', () => {
   let home: TestHome
+  /** dsh's install linked into a folder of the home's own, with a node_modules folder above it that holds nothing dsh asks for. */
+  let dsh: { readonly root: string; readonly version: string }
+  let above: string
 
   beforeAll(async () => {
     if (settings === undefined) return
     home = await makeHome(settings)
+    dsh = await linkedDsh(home)
+    above = join(dirname(dsh.root), 'node_modules')
+    mkdirSync(above)
   })
 
   afterAll(async () => {
     await home?.remove()
   })
 
-  it('shows what the check found, and the agent runs', async () => {
-    // dsh's install with a node_modules folder above it that holds nothing dsh asks for: a warning, not a refusal.
-    const dsh = await linkedDsh(home)
-    const above = join(dirname(dsh.root), 'node_modules')
-    mkdirSync(above)
-    const env = { ...home.env, FIELDBOOK_DSH_ROOT: dsh.root }
+  it('takes dsh and Node from install.json alone, whatever FIELDBOOK_DSH_ROOT and FIELDBOOK_NODE say', async () => {
+    if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
+    // Had the built command taken them, the agent would run that dsh, and warn of the folder above it; or not start.
+    const env = { ...home.env, FIELDBOOK_DSH_ROOT: dsh.root, FIELDBOOK_NODE: join(home.root, 'no-such-node') }
     expect((await runIn(home, env, ['agent', 'start'])).code).toBe(0)
-    const status = await runIn(home, env, ['status'])
+    const status = JSON.parse((await runIn(home, env, ['agent', 'status', '--json'])).stdout) as { state: string; dshPid: number; warnings: unknown[] }
+    expect(status).toMatchObject({ state: 'ready', warnings: [] })
+    const argv = readFileSync(`/proc/${status.dshPid}/cmdline`, 'utf8').split('\0')
+    expect(argv.slice(0, 2)).toEqual([process.execPath, (await resolveDshLauncher(settings.dshRoot)).launcher])
+    expect((await runIn(home, env, ['agent', 'stop', '--force'])).code).toBe(0)
+  })
+
+  it('shows what the check found, and the agent runs', async () => {
+    if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
+    // As setup would write it: install.json names that dsh. A warning, not a refusal.
+    await writeInstall(home.paths.installJson, { ...(await testInstall(settings)), dsh: { root: dsh.root, version: dsh.version } })
+    expect((await runIn(home, home.env, ['agent', 'start'])).code).toBe(0)
+    const status = await runIn(home, home.env, ['status'])
     expect(status.code).toBe(0)
     const agentLines = status.stdout.slice(status.stdout.indexOf('Agent: running since'))
     expect(agentLines).toContain(`\n  Warning: ${above} is a node_modules folder above dsh's install`)
-    expect(JSON.parse((await runIn(home, env, ['agent', 'status', '--json'])).stdout)).toMatchObject({ state: 'ready', warnings: [{ code: 'ancestor-node-modules', warning: true }] })
-    expect((await runIn(home, env, ['agent', 'stop', '--force'])).code).toBe(0)
+    expect(JSON.parse((await runIn(home, home.env, ['agent', 'status', '--json'])).stdout)).toMatchObject({ state: 'ready', warnings: [{ code: 'ancestor-node-modules', warning: true }] })
+    expect((await runIn(home, home.env, ['agent', 'stop', '--force'])).code).toBe(0)
   })
 })
