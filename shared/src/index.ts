@@ -114,6 +114,9 @@ export type {
   ToolCall,
   TurnEnd,
 } from './gateway/wire.ts'
+// dsh's settings writers (setSubagentLimit, updateSettings) are not here: dsh reads its home's configuration again
+// at every settings write, so only the supervisor writes settings, with a check of dsh before and after. Others ask
+// it (setAgentSubagentLimit, below).
 export {
   archiveSession,
   cancelTurn,
@@ -131,9 +134,7 @@ export {
   selectModel,
   sessionEvents,
   sessionState,
-  setSubagentLimit,
   updateQueue,
-  updateSettings,
   waitForSession,
 } from './gateway/api.ts'
 export type {
