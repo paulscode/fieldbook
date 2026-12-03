@@ -1,9 +1,9 @@
-import { mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { agentStatus, AgentError, findOrStartAgent, stopAgent } from '../../src/agent/client.ts'
-import { ControlServer } from '../../src/agent/control.ts'
+import { agentStatus, AgentError, findOrStartAgent, MAX_SUPERVISOR_STARTS, stopAgent } from '../../src/agent/client.ts'
+import { ControlRefusal, ControlServer } from '../../src/agent/control.ts'
 import type { ControlHandler } from '../../src/agent/control.ts'
 import { agentFiles } from '../../src/agent/files.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
@@ -84,5 +84,83 @@ describe('a client that would start the supervisor', () => {
       code: 'start-failed',
       message: expect.stringMatching(/^The agent's control socket would be .*agent\.sock, a path of \d+ bytes, and this system allows at most 10[48] for a socket\. Give Fieldbook a shorter data folder/),
     })
+  })
+})
+
+/**
+ * A stand-in supervisor, run as `fieldbook agent serve` would be: each start is counted in `count`; the first
+ * `exitTimes` starts end at once (as one that steps back, or fails), later ones answer as a ready agent of this home
+ * until asked to stop (or for 30 s).
+ */
+async function standIn(exitTimes: number): Promise<{ command: string; args: string[]; count: string }> {
+  const script = join(root, 'stand-in.mts')
+  const count = join(root, 'starts')
+  const control = new URL('../../src/agent/control.ts', import.meta.url).pathname
+  await writeFile(
+    script,
+    `import { appendFileSync, readFileSync } from 'node:fs'
+import { ControlServer } from ${JSON.stringify(control)}
+const [count, socket, lock, dataDir, exitTimes] = process.argv.slice(2)
+appendFileSync(count, 'x')
+if (readFileSync(count, 'utf8').length <= Number(exitTimes)) process.exit(0)
+const timer = setTimeout(() => process.exit(0), 30_000)
+const server = await ControlServer.listen(socket, lock, {
+  ping: () => ({ supervisorPid: process.pid }),
+  status: () => ({ state: 'ready', supervisorPid: process.pid, startedAt: new Date().toISOString(), dataDir }),
+  signin: () => ({ launchUrl: 'http://127.0.0.1:9/?token=TESTTEST' }),
+  stop: () => {
+    setImmediate(() => void server.close().then(() => { clearTimeout(timer) }))
+    return { stopping: true }
+  },
+})
+`,
+  )
+  const files = agentFiles(paths)
+  return { command: process.execPath, args: [script, count, files.socket, files.socketLock, paths.dataDir, String(exitTimes)], count }
+}
+
+async function startsIn(count: string): Promise<number> {
+  return (await readFile(count, 'utf8').catch(() => '')).length
+}
+
+describe('a client whose supervisor goes', () => {
+  afterEach(async () => {
+    await stopAgent(paths, { force: true }).catch(() => undefined)
+  })
+
+  it('starts one again when the one it started stepped back and nothing answers', async () => {
+    const { count, ...supervisor } = await standIn(1)
+    const agent = await findOrStartAgent(paths, { supervisor, client: 'cli', lease: 'none', timeoutMs: 20_000 })
+    expect(agent.status.state).toBe('ready')
+    expect(await startsIn(count)).toBe(2)
+  })
+
+  it('starts one when the agent it found ready stopped before it signed in', async () => {
+    // A supervisor that answers "ready", then stops as the client asks to sign in.
+    const files = agentFiles(paths)
+    const held: { server?: ControlServer } = {}
+    const going = await ControlServer.listen(files.socket, files.socketLock, {
+      ping: () => ({ supervisorPid: 4242 }),
+      status: () => ({ state: 'ready', supervisorPid: 4242, startedAt: new Date().toISOString(), dataDir: paths.dataDir }),
+      signin: () => {
+        setImmediate(() => void held.server?.close())
+        throw new ControlRefusal('not-ready', 'The agent is not ready (stopping).')
+      },
+    })
+    if (going === 'already-running') throw new Error('a supervisor already listens')
+    held.server = going
+    const { count, ...supervisor } = await standIn(0)
+    const agent = await findOrStartAgent(paths, { supervisor, client: 'cli', lease: 'none', timeoutMs: 20_000 })
+    expect(agent.status.supervisorPid).not.toBe(4242)
+    expect(await startsIn(count)).toBe(1)
+  })
+
+  it(`starts at most ${MAX_SUPERVISOR_STARTS} supervisors, then says the agent stopped while starting`, async () => {
+    const { count, ...supervisor } = await standIn(99)
+    await expect(findOrStartAgent(paths, { supervisor, client: 'cli', lease: 'none', timeoutMs: 60_000 })).rejects.toMatchObject({
+      code: 'start-failed',
+      message: `The agent stopped while it was starting. Its log is ${paths.agentLog}.`,
+    })
+    expect(await startsIn(count)).toBe(MAX_SUPERVISOR_STARTS)
   })
 })
