@@ -158,13 +158,19 @@ guest 'cloud-init status --wait > /dev/null 2>&1 || true'
 note "up after $((SECONDS - started)) s: $(guest '. /etc/os-release && echo "$PRETTY_NAME, kernel $(uname -r)"')"
 
 # 1. What the test needs that is not Fieldbook's: bubblewrap and git, the share, a project folder outside the home.
-if [ "$bwrap" = yes ]; then packages='bubblewrap git'; else packages='git'; fi
+# Each as its program and its package; only those missing are installed, so an image that has them needs no package
+# manager at all.
+if [ "$bwrap" = yes ]; then wanted='git:git bwrap:bubblewrap'; else wanted='git:git'; fi
 step prepare "set -e
-  if command -v apt-get > /dev/null; then
+  need=''
+  for pair in $wanted; do
+    command -v \"\${pair%%:*}\" > /dev/null || need=\"\$need \${pair#*:}\"
+  done
+  if [ -n \"\$need\" ] && command -v apt-get > /dev/null; then
     sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update -qq
-    sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq $packages
-  elif command -v dnf > /dev/null; then
-    sudo dnf install -y -q $packages
+    sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq \$need
+  elif [ -n \"\$need\" ] && command -v dnf > /dev/null; then
+    sudo dnf install -y -q \$need
   fi
   sudo mkdir -p /mnt/share /srv/fieldbook-project
   sudo mount -t 9p -o trans=virtio,version=9p2000.L,ro share /mnt/share
