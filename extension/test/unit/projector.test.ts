@@ -719,10 +719,11 @@ describe('what the recordings do not show', () => {
   })
 
   it("follows dsh's continuation rule: an empty prompt continues only a turn the server failed", () => {
-    const failed = (code: string, attempt = true): ProjectorInput[] => [
+    const appended = (data: unknown, surfaceOp: string | undefined = 'append'): ProjectorInput => ({ kind: 'event', event: { type: 'user/message', seq: seq++, time: 1_000_000 + seq * 1000, data, surfaceOp } })
+    const failed = (code: string, attempt = true, surfaceOp: string | undefined = 'append'): ProjectorInput[] => [
       event('turn/start', { turn: 1 }),
       event('step/start', { turn: 1, step: 1 }),
-      event('user/message', { content: [{ type: 'text', text: 'Hi' }], source: { kind: 'user' }, role: 'user', id: 'm1' }),
+      appended({ content: [{ type: 'text', text: 'Hi' }], source: { kind: 'user' }, role: 'user', id: 'm1' }, surfaceOp),
       ...(attempt ? [event('assistant/attempt', { turn: 1, step: 1 })] : []),
       event('turn/end', { turn: 1, reason: { kind: 'error', error: { code, message: 'x' } } }),
     ]
@@ -730,6 +731,8 @@ describe('what the recordings do not show', () => {
     expect(projectAll(fresh(), failed('STREAM_CLOSED')).activity.continuable).toBe(true)
     expect(projectAll(fresh(), failed('AUTH')).activity.continuable).toBe(false)
     expect(projectAll(fresh(), failed('RATE_LIMIT', false)).activity.continuable).toBe(false)
+    // As dsh: a message not appended to the conversation does not count.
+    expect(projectAll(fresh(), failed('RATE_LIMIT', true, 'replace')).activity.continuable).toBe(false)
     const interrupted = projectAll(fresh(), [event('turn/start', { turn: 1 }), event('turn/end', { turn: 1, reason: { kind: 'interrupted' } })])
     expect(interrupted.activity).toMatchObject({ continuable: false, lastTurn: { outcome: 'interrupted' } })
     // dsh's own summary of it, when the turn is before the history shown.

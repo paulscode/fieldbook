@@ -291,7 +291,7 @@ export class FakeBackend implements AgentBackend {
   }
 
   #emit(session: FakeSession, type: string, data: unknown): void {
-    const event: SessionEvent = { type, seq: session.seq++, time: Date.now(), data }
+    const event: SessionEvent = { type, seq: session.seq++, time: Date.now(), data, surfaceOp: 'append' }
     session.log.push(event)
     for (const handlers of [...session.handlers]) handlers.onEvent(event)
   }

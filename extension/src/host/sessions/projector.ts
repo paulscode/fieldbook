@@ -657,7 +657,7 @@ class Draft {
     this.#events.push(lighten(event))
     this.#remember({ events: this.#events, lastSeq: event.seq })
     const data = record(event.data)
-    this.#continuation(event.type, data, event.seq)
+    this.#continuation(event.type, data, event.seq, event.surfaceOp)
     switch (event.type) {
       case 'turn/start':
         this.#turnStart(whole(data['turn']), time)
@@ -773,7 +773,7 @@ class Draft {
   }
 
   /** dsh's continuation rule, as its `conversationContinuation` projection applies it. */
-  #continuation(type: string, data: Record<string, unknown>, seq: number): void {
+  #continuation(type: string, data: Record<string, unknown>, seq: number, surfaceOp: string | undefined): void {
     const state = this.#memory.continuation
     let next = state
     switch (type) {
@@ -787,7 +787,8 @@ class Draft {
       case 'user/message': {
         const source = text(record(data['source'])['kind'])
         const content = Array.isArray(data['content']) ? data['content'] : []
-        if (!state.admitted && ((source === 'user' && content.length > 0) || (source === 'retry' && content.length === 0))) next = { ...state, admitted: true }
+        // As dsh: only a message appended to the conversation counts.
+        if (!state.admitted && surfaceOp === 'append' && ((source === 'user' && content.length > 0) || (source === 'retry' && content.length === 0))) next = { ...state, admitted: true }
         break
       }
       case 'assistant/attempt':
