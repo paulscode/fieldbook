@@ -45,6 +45,17 @@ export function describeFailure(failure: Failure): string {
   }
 }
 
+/**
+ * Whether sending the message again can help: the server was busy (its limit for this computer, a preset switch),
+ * did not answer, or answered with nothing or an error of its own.
+ */
+export function canSendAgain(failure: Failure): boolean {
+  const { code, status } = failure
+  if (status === 401 || status === 403) return false
+  if (status === 429 || code === 'RATE_LIMIT' || status === 503) return true
+  return code === 'TRANSPORT' || code === 'TIMEOUT' || code === 'STREAM_CLOSED' || code === 'EMPTY_RESPONSE' || code === 'SERVER'
+}
+
 /** Whether a failure means the token was refused, so that the panel offers to connect again. */
 export function isTokenRefused(failure: Failure): boolean {
   return failure.status === 401 || failure.status === 403 || failure.code === 'AUTH'

@@ -749,6 +749,24 @@ describe('what the recordings do not show', () => {
     expect(after.activity.writing).toMatchObject({ deltas: 1, measuredSince: 5000 })
   })
 
+  it('keeps a finished turn\'s figures and failure, how long the server usually took to answer, and when each subagent was made', () => {
+    const step = (turn: number, start: number, firstPiece: number): ProjectorInput[] => [
+      { kind: 'event', event: { type: 'step/start', seq: seq++, time: start, data: { turn, step: 1 } } },
+      { kind: 'event', event: { type: 'assistant/message', seq: seq++, time: firstPiece + 500, data: { turn, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, stream: [{ type: 'chunk', time: firstPiece, chunk: { type: 'block-start', index: 0, blockType: 'text' } }], usage: { inputTokens: 100, outputTokens: 5, cacheReadTokens: 900 } } } },
+    ]
+    const state = projectAll(fresh(), [
+      event('turn/start', { turn: 1 }),
+      ...step(1, 10_000, 30_000),
+      ...step(1, 40_000, 50_000),
+      ...step(1, 60_000, 100_000),
+      event('subagent/catalog', { childId: 'child-1', childCreatedAt: 55_000, label: 'Trace it' }),
+      event('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'RATE_LIMIT', message: 'HTTP 429', status: 429 } } }),
+    ])
+    expect(state.activity.usualWaitMs).toBe(20_000)
+    expect(state.activity.subagents).toEqual([{ id: 'child-1', label: 'Trace it', createdAt: 55_000 }])
+    expect(state.activity.lastTurn).toMatchObject({ outcome: 'error', figures: { files: 0, tokens: { read: 300, reused: 2700, written: 15 } }, error: { sendAgain: true, text: expect.stringMatching(/^The server allows this computer only so many requests/) } })
+  })
+
   it('is pure: the state it was given does not change', () => {
     const before = projectAll(fresh(), turnWithCall('call_p', 'ls'))
     const copy = JSON.parse(JSON.stringify(before.conversation)) as Conversation

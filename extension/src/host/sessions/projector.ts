@@ -43,7 +43,8 @@ import type {
 import { markLineBreaks, showCodePoints, showControls } from '../../shared/text.ts'
 import { isProtectedPath } from '../approvals/protected.ts'
 import { changedFilesItRuns } from '../approvals/warnings.ts'
-import { describeFailure } from '../errors.ts'
+import type { TurnFigures } from '../../shared/summary.ts'
+import { canSendAgain, describeFailure } from '../errors.ts'
 import { readPrompt } from './prompt.ts'
 import { resolveWorkdir } from '../paths.ts'
 import { changeOf, detailOf, isOutside, lineChanges, parseArguments, proposedChange, resolvedPath, resultFacts, shortDiffs, shownPath, titleOf, todosOf } from './tools.ts'
@@ -94,7 +95,22 @@ export interface Activity {
   readonly retry: { readonly attempt: number; readonly of: number; readonly since: number; readonly message: string | undefined } | undefined
   readonly compactingSince: number | undefined
   /** How the last turn ended, and when. */
-  readonly lastTurn: { readonly outcome: TurnOutcome; readonly endedAt: number; readonly summaryId: string } | undefined
+  readonly lastTurn:
+    | {
+        readonly outcome: TurnOutcome
+        readonly endedAt: number
+        readonly summaryId: string
+        /** Its figures, for "Done · 3 min 12 s · read …". */
+        readonly figures: TurnFigures
+        /** For a turn that ended in an error: what went wrong, in plain words, and whether sending again can help. */
+        readonly error: { readonly text: string; readonly sendAgain: boolean } | undefined
+      }
+    | undefined
+  /**
+   * How long the server usually took to start answering a step of this session (the middle of the last few waits):
+   * an estimate for a server without the status endpoint. `undefined` until two steps were measured.
+   */
+  readonly usualWaitMs: number | undefined
   /**
    * The last turn ended in a failure dsh lets an empty prompt continue (its own rule: the server's error, after the
    * person's message was taken and an attempt failed). Otherwise, "Continue" is a message of its own.
@@ -102,8 +118,8 @@ export interface Activity {
   readonly continuable: boolean
   /** The last request's tokens, as the server counted them: what a follow-up can expect to reuse. */
   readonly lastUsage: TokenCount | undefined
-  /** The subagents this session started (from dsh's catalog), by session ID. */
-  readonly subagents: readonly { readonly id: string; readonly label: string | undefined }[]
+  /** The subagents this session started (from dsh's catalog), by session ID, with when each was made. */
+  readonly subagents: readonly Subagent[]
   /** The newest event seen, by seq; -1 before any. */
   readonly lastSeq: number
   /** The oldest event seen, for paging back. */
@@ -218,11 +234,21 @@ export interface Memory {
   readonly planActive: boolean
   readonly listedRunning: boolean
   readonly compactingSince: number | undefined
-  readonly subagents: readonly { readonly id: string; readonly label: string | undefined }[]
+  readonly subagents: readonly Subagent[]
+  /** How long the server took to start answering each step lately, in ms: the newest last. */
+  readonly waits: readonly number[]
   /** Unknown event types already noted in a turn: `<turn>:<type>` to the notice. */
   readonly unknown: ReadonlyMap<string, string>
   /** dsh's continuation rule, followed event by event (its `conversationContinuation` projection). */
   readonly continuation: Continuation
+}
+
+/** A subagent of the session, from dsh's catalog. */
+export interface Subagent {
+  readonly id: string
+  readonly label: string | undefined
+  /** When dsh made it: its clock starts there. */
+  readonly createdAt: number | undefined
 }
 
 /** What dsh's continuation rule keeps: whether the turn took the person's message, an attempt failed, how it ended. */
@@ -266,6 +292,7 @@ export function emptyProjection(start: ProjectionStart): Projection {
     listedRunning: false,
     compactingSince: undefined,
     subagents: [],
+    waits: [],
     unknown: new Map(),
     continuation: NO_CONTINUATION,
   }
@@ -693,7 +720,7 @@ class Draft {
       case 'subagent/catalog': {
         const id = text(data['childId'])
         if (id !== undefined && !this.#memory.subagents.some((child) => child.id === id)) {
-          this.#remember({ subagents: [...this.#memory.subagents, { id, label: text(data['label']) ?? text(data['name']) }] })
+          this.#remember({ subagents: [...this.#memory.subagents, { id, label: text(data['label']) ?? text(data['name']), createdAt: finite(data['childCreatedAt']) }] })
         }
         return
       }
@@ -807,7 +834,18 @@ class Draft {
       error,
     }
     this.#put(summary)
-    this.#remember({ turn: undefined, lastTurn: { outcome, endedAt: time, summaryId: summary.id }, compactingSince: undefined })
+    const said = kind === 'error' ? { code: text(failure['code']), message: text(failure['message']), status: whole(failure['status']) } : undefined
+    this.#remember({
+      turn: undefined,
+      lastTurn: {
+        outcome,
+        endedAt: time,
+        summaryId: summary.id,
+        figures: { files: turn.files.length, durationMs: summary.durationMs, tokens: summary.tokens },
+        error: said === undefined || error === undefined ? undefined : { text: error, sendAgain: canSendAgain(said) },
+      },
+      compactingSince: undefined,
+    })
   }
 
   #userMessage(data: Record<string, unknown>, seq: number, time: number): void {
@@ -944,6 +982,10 @@ class Draft {
       this.#remove(live.created.filter((id) => !kept.has(id)))
       this.#remember({ live: undefined })
     }
+    // How long the server took to start answering this step: from the step's start to the reply's first piece.
+    const started = this.#memory.turn?.stepStartedAt
+    const firstPiece = live?.firstAt ?? Math.min(...[...timing.values()].map((block) => block.start))
+    if (started !== undefined && Number.isFinite(firstPiece) && firstPiece >= started) this.#remember({ waits: [...this.#memory.waits, firstPiece - started].slice(-9) })
     const usage = usageOf(data['usage'])
     const turn = this.#memory.turn
     if (turn !== undefined) {
@@ -1523,12 +1565,20 @@ function activityOf(conversation: Conversation, memory: Memory): Activity {
     retry: turn?.retry,
     compactingSince: memory.compactingSince,
     lastTurn: memory.lastTurn,
+    usualWaitMs: memory.waits.length < 2 ? undefined : middle(memory.waits),
     continuable: memory.continuation.ending !== undefined,
     lastUsage: memory.lastUsage,
     subagents: memory.subagents,
     lastSeq: memory.lastSeq,
     firstSeq: memory.events[0]?.seq,
   }
+}
+
+/** The middle of some numbers. */
+function middle(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b)
+  const half = Math.floor(sorted.length / 2)
+  return sorted.length % 2 === 1 ? (sorted[half] ?? 0) : ((sorted[half - 1] ?? 0) + (sorted[half] ?? 0)) / 2
 }
 
 function toolTargetOf(args: string): string | undefined {

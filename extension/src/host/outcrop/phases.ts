@@ -3,6 +3,7 @@
 // them, so that every phase can be tested.
 import type { OutcropHealth, OutcropRequest, OutcropStatus } from '@fieldbook/shared'
 import type { Action, StatusLine } from '../../shared/model.ts'
+import { duration, turnFigures } from '../../shared/summary.ts'
 import type { Activity } from '../sessions/projector.ts'
 
 /** How long a request may be missing from the server's status, while dsh waits for it, before it counts as lost. */
@@ -108,7 +109,9 @@ function phaseOf(input: PhaseInput): StatusLine | undefined {
     if (serverLine !== undefined) return serverLine
     const last = idle.activity?.lastTurn
     if (last === undefined) return undefined
-    return line('done', last.outcome === 'stopped' ? 'Stopped' : last.outcome === 'error' ? 'The turn ended with an error' : 'Done', { tone: last.outcome === 'error' ? 'error' : 'info' })
+    if (last.outcome === 'error') return line('done', last.error?.text ?? 'The turn ended with an error', { tone: 'error', actions: last.error?.sendAgain === true ? [SEND_AGAIN] : [] })
+    const figures = turnFigures(last.figures)
+    return line('done', `${last.outcome === 'stopped' ? 'Stopped' : 'Done'}${figures === '' ? '' : ` · ${figures}`}`)
   }
 
   function waitingLine(waiting: PhaseInput, act: Activity): StatusLine {
@@ -117,7 +120,11 @@ function phaseOf(input: PhaseInput): StatusLine | undefined {
     if (trouble !== undefined) return trouble
     if (server.health?.status === 'switching') return line('switching', "The server is switching presets. Requests wait until it's done", { since })
     if (server.health?.status === 'loading' || server.health?.loaded === false) return line('model-loading', 'The server is loading its model…', { since })
-    if (server.status === null || server.status === undefined) return line('waiting-server', 'Waiting for the server', { since })
+    if (server.status === null || server.status === undefined) {
+      // Without the status endpoint, queued and reading are one line; how long it usually takes here is an estimate.
+      const usual = act.usualWaitMs === undefined ? '' : ` · usually about ${duration(act.usualWaitMs)} here`
+      return line('waiting-server', `Waiting for the server${usual}`, { since })
+    }
     const request = mine(server.status, waiting.sessionId, waiting.subagentsRunning)
     if (request === undefined) return line('waiting-server', 'Waiting for the server', { since })
     switch (request.phase) {

@@ -20,6 +20,7 @@ const IDLE: Activity = {
   retry: undefined,
   compactingSince: undefined,
   lastTurn: undefined,
+  usualWaitMs: undefined,
   continuable: false,
   lastUsage: undefined,
   subagents: [],
@@ -122,9 +123,25 @@ describe('the status line, phase by phase (PLAN §4.4)', () => {
     const children = [{ id: 'child-1', label: 'Trace the gateway', since: NOW - 130_000 }]
     const between: Activity = { ...ASKING, requestInFlight: false }
     expect(statusLine(input({ activity: between, subagentsRunning: children }))).toMatchObject({ phase: 'waiting-subagent', text: 'Waiting for a subagent: Trace the gateway' })
-    const ended: Activity = { ...IDLE, lastTurn: { outcome: 'completed', endedAt: NOW - 1000, summaryId: 's:1' } }
+    const ended: Activity = { ...IDLE, lastTurn: { outcome: 'completed', endedAt: NOW - 1000, summaryId: 's:1', figures: { files: 0, durationMs: undefined, tokens: undefined }, error: undefined } }
     expect(statusLine(input({ activity: ended, subagentsRunning: children }))?.phase).toBe('waiting-subagent')
     expect(statusLine(input({ activity: ended }))).toMatchObject({ phase: 'done', text: 'Done' })
+    // The subagent's clock starts when it was made.
+    expect(statusLine(input({ activity: between, subagentsRunning: children }))?.since).toBe(NOW - 130_000)
+  })
+
+  it('says "Done" with the turn\'s figures, and after a failure of the server\'s what happened, with Send again', () => {
+    const done: Activity = { ...IDLE, lastTurn: { outcome: 'completed', endedAt: NOW, summaryId: 's:1', figures: { files: 1, durationMs: 192_000, tokens: { read: 1900, reused: 18_200, written: 640 } }, error: undefined } }
+    expect(statusLine(input({ activity: done }))).toMatchObject({ phase: 'done', text: 'Done · 1 file changed · 3 min 12 s · read 1,900 new tokens (18,200 reused) · wrote 640' })
+    const limited: Activity = { ...IDLE, lastTurn: { outcome: 'error', endedAt: NOW, summaryId: 's:2', figures: { files: 0, durationMs: 15_000, tokens: undefined }, error: { text: 'The server allows this computer only so many requests at once, and they are all running. This turn stopped; send it again when one has finished.', sendAgain: true } } }
+    expect(statusLine(input({ activity: limited }))).toMatchObject({ phase: 'done', tone: 'error', text: expect.stringMatching(/^The server allows this computer only so many requests at once/), actions: [{ id: 'sendAgain', label: 'Send again' }] })
+    const refused: Activity = { ...IDLE, lastTurn: { outcome: 'error', endedAt: NOW, summaryId: 's:3', figures: { files: 0, durationMs: 1000, tokens: undefined }, error: { text: "The server no longer accepts this computer's token. It may have been revoked.", sendAgain: false } } }
+    expect(statusLine(input({ activity: refused }))?.actions).toEqual([])
+  })
+
+  it('without the status endpoint, says how long the server usually takes here, once it has been measured', () => {
+    const usual: Activity = { ...ASKING, usualWaitMs: 42_000 }
+    expect(statusLine(input({ activity: usual, server: server({ status: null }) }))?.text).toBe('Waiting for the server · usually about 42 s here')
   })
 
   it("says the server no longer works on a request it stopped listing for 30 s while dsh waits, and offers to send it again", () => {

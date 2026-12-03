@@ -773,7 +773,8 @@ export class FieldbookHost {
     const conversation = controller.projection.conversation
     const last = conversation.items.findLast((item): item is UserItem => item.kind === 'user')
     if (conversation.running) await controller.stop()
-    if (last === undefined) {
+    // A turn the server failed goes on where it stopped, when dsh lets it (no copy of the message in the log).
+    if (last === undefined || (!conversation.running && controller.projection.activity.continuable)) {
       await this.#continue()
       return
     }
@@ -870,13 +871,14 @@ export class FieldbookHost {
     for (const listener of [...this.#listeners]) listener(state)
   }
 
+  /** This session's subagents that run, with their clocks from when dsh made each (its catalog says). */
   #runningChildren(): { id: string; label: string | undefined; since: number | undefined }[] {
     const parent = this.#controller?.sessionId
     if (parent === undefined) return []
-    const labels = new Map((this.#controller?.projection.activity.subagents ?? []).map((child) => [child.id, child.label]))
+    const known = new Map((this.#controller?.projection.activity.subagents ?? []).map((child) => [child.id, child]))
     return [...this.#sessions.values()]
       .filter((session) => session.parentSessionId === parent && session.running)
-      .map((session) => ({ id: session.sessionId, label: labels.get(session.sessionId) ?? session.title, since: session.updatedAt }))
+      .map((session) => ({ id: session.sessionId, label: known.get(session.sessionId)?.label ?? session.title, since: known.get(session.sessionId)?.createdAt ?? session.updatedAt }))
   }
 
   #compose(): PanelState {

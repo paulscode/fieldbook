@@ -286,6 +286,28 @@ describe('what keeps the panel from working, in its words (PLAN §4.12)', () => 
     expect(backend.prompts.at(-1)?.parts).toEqual([])
   })
 
+  it('Send again, after the server failed a turn: continues it where dsh lets it, and otherwise sends the message again', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.newSession()
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    const failedTurn = (turn: number, attempt: boolean): void => {
+      backend.record(sessionId, 'turn/start', { turn })
+      backend.record(sessionId, 'step/start', { turn, step: 1 })
+      backend.record(sessionId, 'user/message', { content: [{ type: 'text', text: 'Fix it.' }], source: { kind: 'user' }, role: 'user', id: `m${turn}` })
+      if (attempt) backend.record(sessionId, 'assistant/attempt', { turn, step: 1 })
+      backend.record(sessionId, 'turn/end', { turn, reason: { kind: 'error', error: { code: 'RATE_LIMIT', message: 'HTTP 429', status: 429 } } })
+    }
+    failedTurn(1, true)
+    expect(h.state.status).toMatchObject({ phase: 'done', actions: [{ id: 'sendAgain' }] })
+    await h.handle({ type: 'action', action: 'sendAgain' })
+    expect(backend.prompts.at(-1)?.parts).toEqual([])
+    failedTurn(2, false)
+    await h.handle({ type: 'action', action: 'sendAgain' })
+    expect(backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'Fix it.' }])
+    await h.dispose()
+  })
+
   it('"Run Doctor" runs fieldbook doctor in a terminal, for the Fieldbook home the settings name', () => {
     const env = environment({ kind: 'ok', path: '/home/you/project' }, { home: '/home/you/fb-home' })
     const { host: h } = host({ env })

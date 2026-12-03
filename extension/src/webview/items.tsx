@@ -3,6 +3,7 @@
 import { useState } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import type { ApprovalItem, ContextChip, Item, NoticeItem, PanelSettings, ProposedChange, QuestionItem, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../shared/model.ts'
+import { count, duration, turnFigures } from '../shared/summary.ts'
 import { Markdown } from './Markdown.tsx'
 
 type Send = (intent: Intent) => void
@@ -307,11 +308,7 @@ function Notice({ item }: { item: NoticeItem }) {
 
 /** "1 file changed · 3 min 12 s · read 1,900 new tokens (18,200 reused) · wrote 640" */
 export function summaryText(item: SummaryItem): string {
-  const parts: string[] = []
-  if (item.filesChanged.length > 0) parts.push(item.filesChanged.length === 1 ? '1 file changed' : `${item.filesChanged.length} files changed`)
-  if (item.durationMs !== undefined) parts.push(duration(item.durationMs))
-  if (item.tokens !== undefined) parts.push(`read ${count(item.tokens.read)} new tokens (${count(item.tokens.reused)} reused) · wrote ${count(item.tokens.written)}`)
-  return parts.join(' · ')
+  return turnFigures({ files: item.filesChanged.length, durationMs: item.durationMs, tokens: item.tokens })
 }
 
 function Summary({ item }: { item: SummaryItem }) {
@@ -325,12 +322,4 @@ function Summary({ item }: { item: SummaryItem }) {
   )
 }
 
-export function duration(ms: number): string {
-  const seconds = Math.max(0, Math.round(ms / 1000))
-  if (seconds < 60) return `${seconds} s`
-  return seconds % 60 === 0 ? `${Math.floor(seconds / 60)} min` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`
-}
-
-function count(value: number): string {
-  return value.toLocaleString('en-US')
-}
+export { duration }
