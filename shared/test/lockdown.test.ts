@@ -617,6 +617,25 @@ describe('checkHomeFiles', () => {
     for (const finding of (await checkHomeFiles(paths())).findings) expect(finding.message).toMatch(/run `fieldbook doctor`\.$/)
   }, 5000)
 
+  it("says of a changed file of the profile only what is so, and what to do about each", async () => {
+    asDshLeavesIt()
+    writeFileSync(join(web(), 'cordis.yml'), '- id: anything\n  name: some-package\n')
+    writeFileSync(join(web(), 'pnpm-workspace.yaml'), 'packages:\n  - .\nnodeLinker: isolated\n')
+    expect((await checkHomeFiles(paths())).findings).toEqual([
+      {
+        code: 'profile-changed',
+        message: `${join(web(), 'cordis.yml')} is not as dsh writes it: something else wrote it, and Fieldbook cannot tell what that does. Delete it (dsh writes it again at its next start), then run \`fieldbook doctor\`.`,
+      },
+      {
+        code: 'profile-changed',
+        message: `${join(web(), 'pnpm-workspace.yaml')} is not as dsh writes it: something else wrote it, and Fieldbook cannot tell what that does. Delete it (dsh needs it only to install a plugin, which Fieldbook switches off), then run \`fieldbook doctor\`.`,
+      },
+    ])
+    // Gone, it is nothing to refuse.
+    rmSync(join(web(), 'pnpm-workspace.yaml'))
+    expect((await checkHomeFiles(paths())).findings.map((finding) => finding.code)).toEqual(['profile-changed'])
+  })
+
   it('says what is there instead of a plain file, without waiting on it', async () => {
     asDshLeavesIt()
     replaceByFifo(join(web(), 'cordis.yml'))

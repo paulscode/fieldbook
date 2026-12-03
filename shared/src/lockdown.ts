@@ -117,7 +117,7 @@ export type LockdownCode =
   | 'agents-home-file'
   /** The profile's patch layer holds more than the subagent limits Fieldbook sets, or cannot be read. */
   | 'profile-patch'
-  /** A file dsh writes into its profile once, and never changes, is not as dsh writes it. */
+  /** A file of dsh's profile whose text dsh fixes (cordis.yml, pnpm-workspace.yaml) says something else, or is not a plain file. */
   | 'profile-changed'
   // checkModuleFolders
   /** A module dsh asks for and its install leaves out, where Node would find it. */
@@ -702,9 +702,13 @@ const REWRITTEN_BY_DSH = 'Delete that file (dsh writes it again, with its own bu
 const PROFILE_FILES = new Set(['cordis.patch.yml', 'cordis.yml', 'package.json', 'pnpm-workspace.yaml'])
 
 /**
- * The two files of the profile that dsh writes when it makes the profile and never changes, as the pinned dsh writes
- * them (seen by running it): the root of the composition, an empty list; and pnpm's settings for the plugins a
- * profile could install. Whatever else either said would change dsh, the second only when it installs a plugin.
+ * Two files of the profile whose text the pinned dsh fixes (seen in its code and by running it):
+ * - `cordis.yml`, the root of the composition, an empty list: dsh writes it anew, with this text, at every start and
+ *   every dump, before it reads it (prepareProfile). While it runs it reads it again only through hot reload, which
+ *   Fieldbook's patch switches off; its loader can also write the tree it loaded back into it (cordis-plugin-include).
+ * - `pnpm-workspace.yaml`, pnpm's settings for the plugins a profile could install: written once, when dsh makes the
+ *   profile, and read by pnpm only when dsh installs a plugin, which Fieldbook switches off.
+ * Fieldbook cannot tell when another text would be read, or what it would do, so it refuses any other.
  */
 const PROFILE_TEXTS: Readonly<Record<string, string>> = {
   'cordis.yml':
@@ -718,12 +722,18 @@ export interface AgentsHomeInUse {
   readonly persons: boolean
 }
 
+/** What to do about each of PROFILE_TEXTS when it says something else. */
+const PROFILE_REMEDY: Readonly<Record<string, string>> = {
+  'cordis.yml': 'Delete it (dsh writes it again at its next start), then run `fieldbook doctor`.',
+  'pnpm-workspace.yaml': 'Delete it (dsh needs it only to install a plugin, which Fieldbook switches off), then run `fieldbook doctor`.',
+}
+
 /** The only row the profile's patch layer may hold, and its only keys: the subagent limits Fieldbook sets live. */
 const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
 
 /**
- * Check the files in dsh's home that would change dsh without showing in its dump, or only after it starts, before
- * a start. What the pinned dsh reads there while it runs, and what this does with each:
+ * Check the files in dsh's home that would change dsh without showing in its dump, or only after it starts. What
+ * the pinned dsh reads there, when it starts and while it runs, and what this does with each:
  * - `.env`, in dsh's home and in the folder dsh starts in: settings and keys for dsh. Refused.
  * - `cordis.patch.yml` in dsh's home: a patch layer dsh applies after its profile's. Refused.
  * - `AGENTS.md` and `skills/`, in dsh's home and in the agents' home dsh is given (DSH_AGENTS_HOME): instructions
@@ -741,9 +751,10 @@ const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
  *   package from there before its own).
  * - `.credentials.yaml` (Fieldbook's token), `sessions/`, `storages/`, `dsh-runtimes/`, `cache/`: dsh's state and
  *   Fieldbook's token, not checked here.
- * A home that does not exist yet has nothing to refuse. This runs before a start only: while dsh runs, its settings
- * read the configuration files again whenever a setting is changed (Fieldbook changes the subagent limits so), and
- * apply what they then say, which this does not see.
+ * A home that does not exist yet has nothing to refuse. The supervisor runs this before each start, and again while
+ * dsh runs: when its watch reports a change, every 30 s, and before and after a settings change Fieldbook makes. Each
+ * time it sees the files only as they are then: dsh reads its layers again at every settings write, and what it
+ * reads between two checks this cannot see. The watch acts on the names it reports in between (home-watch.ts).
  */
 export async function checkHomeFiles(paths: FieldbookPaths, agentsHome: AgentsHomeInUse = { path: paths.agentsHome, persons: false }): Promise<LockdownResult> {
   const findings: Finding[] = []
@@ -808,10 +819,7 @@ export async function checkHomeFiles(paths: FieldbookPaths, agentsHome: AgentsHo
     if (found === undefined || found === text) continue
     findings.push({
       code: 'profile-changed',
-      message:
-        typeof found === 'string'
-          ? `${file} is not as dsh writes it, and dsh never changes it: something else did, and Fieldbook cannot tell what that does. Delete it (dsh writes it again at its next start), then run \`fieldbook doctor\`.`
-          : notPlainMessage(found),
+      message: typeof found === 'string' ? `${file} is not as dsh writes it: something else wrote it, and Fieldbook cannot tell what that does. ${PROFILE_REMEDY[name] ?? ''}` : notPlainMessage(found),
     })
   }
   const profilePatch = join(web, 'cordis.patch.yml')
