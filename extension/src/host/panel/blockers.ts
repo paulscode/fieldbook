@@ -4,7 +4,7 @@ import type { CheckFinding } from '@fieldbook/shared'
 import type { Action, Blocker, PanelNotice } from '../../shared/model.ts'
 
 const INSTALL: Action = { id: 'install', label: 'Install' }
-const UPDATE: Action = { id: 'update', label: 'Update' }
+const CHECK_AGAIN: Action = { id: 'checkAgain', label: 'Check again' }
 const OPEN_FOLDER: Action = { id: 'openFolder', label: 'Open Folder' }
 const MANAGE_TRUST: Action = { id: 'manageTrust', label: 'Manage Workspace Trust' }
 const RUN_DOCTOR: Action = { id: 'runDoctor', label: 'Run doctor' }
@@ -12,23 +12,29 @@ const SHOW_LOG: Action = { id: 'showLog', label: 'Show log' }
 const RETRY: Action = { id: 'retry', label: 'Try again' }
 const CHOOSE_FOLDER: Action = { id: 'chooseFolder', label: 'Choose a folder' }
 
+// What the install needs is checked again each time the panel is shown, and on "Check again".
+
 export function notInstalled(): Blocker {
   return {
     kind: 'not-installed',
     title: "The agent isn't installed yet.",
     text: "Fieldbook runs DeepSeek Harness, an open-source coding agent, on this computer. Fieldbook's setup installs it, connects it to your Outcrop server and checks it. Install opens a terminal with what to run.",
     details: [],
-    actions: [INSTALL],
+    actions: [INSTALL, CHECK_AGAIN],
   }
 }
 
+/**
+ * The agent has an older DeepSeek Harness than this extension works with. Fieldbook's update does not move to
+ * another version yet: the setup of the matching release does.
+ */
 export function needsUpdate(installed: string, wanted: string): Blocker {
   return {
     kind: 'needs-update',
-    title: 'Fieldbook needs to update its copy of DeepSeek Harness (about two minutes).',
-    text: `This version of the extension works with DeepSeek Harness ${wanted}; Fieldbook's agent has ${installed}. Update opens a terminal with the command that installs it.`,
+    title: `This version of the extension needs DeepSeek Harness ${wanted}; Fieldbook's agent has ${installed}.`,
+    text: "Run the setup from the Fieldbook release that matches this extension (./setup.sh in its bundle): it installs that version beside the one you have. Fieldbook's update command does not move to another version yet. Then choose Check again.",
     details: [],
-    actions: [UPDATE],
+    actions: [CHECK_AGAIN, RUN_DOCTOR],
   }
 }
 
@@ -36,14 +42,14 @@ export function untestedVersion(installed: string, wanted: string): Blocker {
   return {
     kind: 'untested-version',
     title: 'This combination has not been tested.',
-    text: `Fieldbook's agent has DeepSeek Harness ${installed}, and this version of the extension was tested with ${wanted} only. Update the extension, or run Fieldbook's update, which installs the version that matches it.`,
+    text: `Fieldbook's agent has DeepSeek Harness ${installed}, and this version of the extension was tested with ${wanted} only. Install the extension that came with your Fieldbook, or the Fieldbook release that matches this extension (./setup.sh in its bundle). Then choose Check again.`,
     details: [],
-    actions: [UPDATE, RUN_DOCTOR],
+    actions: [CHECK_AGAIN, RUN_DOCTOR],
   }
 }
 
 export function installBroken(message: string): Blocker {
-  return { kind: 'install-broken', title: "Fieldbook's install is not complete.", text: message, details: [], actions: [INSTALL, RUN_DOCTOR] }
+  return { kind: 'install-broken', title: "Fieldbook's install is not complete.", text: message, details: [], actions: [INSTALL, CHECK_AGAIN, RUN_DOCTOR] }
 }
 
 export function noFolder(): Blocker {

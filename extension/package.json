@@ -86,7 +86,7 @@
       },
       {
         "command": "fieldbook.updateAgent",
-        "title": "Update Fieldbook's Agent",
+        "title": "Check and Repair Fieldbook's Agent (fieldbook update)",
         "category": "Fieldbook"
       },
       {

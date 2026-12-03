@@ -140,17 +140,39 @@ describe('what keeps the panel from working, in its words (PLAN §4.12)', () => 
   it("the agent isn't installed: Install opens a terminal with what to run, for the person to run", async () => {
     const { host: h, env } = host({ install: { kind: 'not-installed' } })
     await h.start()
-    expect(blocker(h.state)).toMatchObject({ kind: 'not-installed', title: "The agent isn't installed yet.", actions: [{ id: 'install', label: 'Install' }] })
+    expect(blocker(h.state)).toMatchObject({ kind: 'not-installed', title: "The agent isn't installed yet.", actions: [{ id: 'install', label: 'Install' }, { id: 'checkAgain', label: 'Check again' }] })
     await h.handle({ type: 'action', action: 'install' })
     expect(env.terminals).toEqual([expect.objectContaining({ run: false, text: expect.stringContaining('setup.sh') })])
   })
 
-  it('the agent needs an update: Update opens a terminal with the command', async () => {
-    const { host: h, env } = host({ install: { kind: 'needs-update', installed: '0.2.2-rc.3', wanted: '0.2.2-rc.5' } })
+  it('the agent needs another version: says what installs it, without promising what update cannot do yet', async () => {
+    const { host: h } = host({ install: { kind: 'needs-update', installed: '0.2.2-rc.3', wanted: '0.2.2-rc.5' } })
     await h.start()
-    expect(blocker(h.state)).toMatchObject({ kind: 'needs-update', title: 'Fieldbook needs to update its copy of DeepSeek Harness (about two minutes).' })
-    await h.handle({ type: 'action', action: 'update' })
-    expect(env.terminals).toEqual([expect.objectContaining({ text: "'/home/you/.local/bin/fieldbook' update", run: false })])
+    expect(blocker(h.state)).toMatchObject({
+      kind: 'needs-update',
+      title: "This version of the extension needs DeepSeek Harness 0.2.2-rc.5; Fieldbook's agent has 0.2.2-rc.3.",
+      text: expect.stringContaining("Fieldbook's update command does not move to another version yet."),
+      actions: [{ id: 'checkAgain' }, { id: 'runDoctor' }],
+    })
+  })
+
+  it('looks at the install again when the panel is shown again, and on Check again', async () => {
+    let verdict: InstallVerdict = { kind: 'not-installed' }
+    const env = environment()
+    const backend = new FakeBackend()
+    const h = new FieldbookHost({ environment: env.env, paths: () => ({ paths: fieldbookPaths({ HOME: '/home/you' }), env: { HOME: '/home/you' } }), findInstall: async () => verdict, backend: () => backend, monitor: async () => undefined })
+    h.setVisible(true)
+    await until(() => h.state.blocker?.kind === 'not-installed', 'the blocker')
+    // Installed meanwhile, in a terminal: shown again, the panel starts.
+    verdict = OK
+    h.setVisible(false)
+    h.setVisible(true)
+    await until(() => h.state.blocker === undefined && backend.state.kind === 'ready', 'the start')
+    const second = host({ install: { kind: 'needs-update', installed: '0.2.2-rc.3', wanted: '0.2.2-rc.5' } })
+    await second.host.start()
+    await second.host.handle({ type: 'action', action: 'checkAgain' })
+    expect(blocker(second.host.state)?.kind).toBe('needs-update')
+    await h.dispose()
   })
 
   it('an untested combination, and an install that is not complete, say what to do', async () => {

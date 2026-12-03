@@ -421,6 +421,13 @@ export class FieldbookHost {
       case 'runDoctor':
         this.runDoctor()
         return
+      case 'checkAgain':
+        // Only a blocker of the install's: the folder's own blockers are looked at again when the folder changes.
+        if (this.#blocker !== undefined && ['not-installed', 'needs-update', 'untested-version', 'install-broken'].includes(this.#blocker.kind)) {
+          this.#starting = undefined
+          await this.start()
+        }
+        return
       case 'showLog':
         this.#env.showLog()
         return

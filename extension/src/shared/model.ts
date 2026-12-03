@@ -54,8 +54,10 @@ export interface Action {
 export type ActionId =
   /** Open a terminal with the command that installs Fieldbook's agent. */
   | 'install'
-  /** Open a terminal with the command that updates it. */
+  /** Open a terminal with Fieldbook's update command (which repairs the install; it does not change versions yet). */
   | 'update'
+  /** Look again at what the install needs (after the person ran its setup, say). */
+  | 'checkAgain'
   | 'openFolder'
   | 'manageTrust'
   | 'runDoctor'

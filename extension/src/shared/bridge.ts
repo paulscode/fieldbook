@@ -253,6 +253,7 @@ const MODES: readonly Mode[] = ['edit', 'askBeforeEdits', 'plan', 'fullAccess']
 const ACTION_SET = {
   install: true,
   update: true,
+  checkAgain: true,
   openFolder: true,
   manageTrust: true,
   runDoctor: true,
