@@ -33,18 +33,21 @@ import type {
 import { AgentConnection } from './connection.ts'
 import type { ConnectionState, LiveConnection, OpenedAgent } from './connection.ts'
 
-/** Everything the gateway does at the pin, and this adapter drives. */
+/**
+ * What this adapter does, and its contract tests show it doing against the pinned dsh: no more. dsh at the pin does
+ * the rest too (plan review, fork, compact, goals, subagent limits); each is claimed once it is driven and tested.
+ */
 export const GATEWAY_CAPABILITIES: BackendCapabilities = {
   streaming: true,
   history: true,
   steer: true,
   perSessionMode: true,
-  planReview: true,
+  planReview: false,
   questions: true,
-  fork: true,
-  compact: true,
-  goals: true,
-  subagents: true,
+  fork: false,
+  compact: false,
+  goals: false,
+  subagents: false,
 }
 
 /** dsh's permission presets for Fieldbook's modes. Plan is read-only with dsh's plan mode on. */

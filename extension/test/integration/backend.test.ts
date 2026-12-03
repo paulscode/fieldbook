@@ -95,10 +95,41 @@ describe.skipIf(settings === undefined)('the gateway adapter, against the pinned
     return session.projection().conversation
   }
 
-  it('connects to the agent it started, and can do what it says', async () => {
+  it('connects to the agent it started, and claims only what these tests show it doing', async () => {
     await expect(backend.connect()).resolves.toEqual({ dshVersion: '0.2.2-rc.5' })
-    expect(backend.capabilities).toEqual(GATEWAY_CAPABILITIES)
-    expect(Object.values(backend.capabilities).every((value) => value)).toBe(true)
+    expect(backend.capabilities).toEqual({ streaming: true, history: true, steer: true, perSessionMode: true, planReview: false, questions: true, fork: false, compact: false, goals: false, subagents: false })
+    expect(GATEWAY_CAPABILITIES).toBe(backend.capabilities)
+  })
+
+  it('reads a session\'s earlier history in pages, oldest last', async () => {
+    const session = await newSession()
+    await session.handle.prompt([{ type: 'text', text: 'Say hello.' }])
+    await turnEnds(session)
+    await session.handle.prompt([{ type: 'text', text: 'Say hello again.' }])
+    await turnEnds(session, 2)
+    const all = await session.handle.history()
+    // The person's own messages (dsh records its context as messages too, from other sources).
+    const typed = (event: SessionEvent): boolean => event.type === 'user/message' && (event.data as { source?: { kind?: string } }).source?.kind === 'user'
+    expect(all.events.filter(typed)).toHaveLength(2)
+    const second = all.events.find((event) => event.type === 'turn/start' && (event.data as { turn?: number }).turn === 2)
+    const before = await session.handle.history(second?.seq)
+    expect(before.events.every((event) => event.seq < (second?.seq ?? 0))).toBe(true)
+    expect(before.events.filter(typed)).toHaveLength(1)
+    session.handle.close()
+  })
+
+  it('steers a message into a running turn, at its next step', async () => {
+    const session = await newSession()
+    await session.handle.prompt([{ type: 'text', text: `Wait a little. ${scripted('bash', { description: 'Wait', command: 'sleep 3' })}` }])
+    await eventually(() => session.projection().activity.runningTool !== undefined, 30_000, 'the command to run')
+    await session.handle.prompt([{ type: 'text', text: 'Not that, the other one.' }], { how: 'steer' })
+    const conversation = await turnEnds(session)
+    expect(of(conversation, 'user').map((user) => [user.text, user.steered])).toEqual([
+      [expect.stringContaining('Wait a little.'), false],
+      ['Not that, the other one.', true],
+    ])
+    expect(of(conversation, 'summary')).toHaveLength(1)
+    session.handle.close()
   })
 
   it('refuses a session in a folder the session-folder rule refuses, with its message', async () => {

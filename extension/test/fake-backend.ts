@@ -11,7 +11,7 @@ const CAPABILITIES: BackendCapabilities = {
   steer: true,
   perSessionMode: true,
   planReview: false,
-  questions: false,
+  questions: true,
   fork: false,
   compact: false,
   goals: false,
