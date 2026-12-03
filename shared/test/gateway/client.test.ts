@@ -551,3 +551,68 @@ describe('time limits, however slowly the agent answers', () => {
     client.close()
   })
 })
+
+describe('what dsh says with a failure, redacted', () => {
+  const COOKIE_VALUE = FAKE_COOKIE.slice(FAKE_COOKIE.indexOf('=') + 1)
+  let client: GatewayClient
+  beforeEach(async () => {
+    client = await GatewayClient.signIn(gateway.launchUrl)
+  })
+  afterEach(() => {
+    client.close()
+  })
+
+  it("takes the launch token and the cookie's value out of a refusal's message, code and details, wherever they are", async () => {
+    gateway.rpc = () => ({
+      error: {
+        code: `gateway/${COOKIE_VALUE}`,
+        message: `no session for ${COOKIE_VALUE}; token: ${FAKE_TOKEN}; ${FAKE_COOKIE}`,
+        details: { cookie: FAKE_COOKIE, [FAKE_TOKEN]: [`Bearer ${FAKE_TOKEN}`, { deeper: `"${COOKIE_VALUE}"` }], count: 3 },
+      },
+    })
+    const error = await failure(() => client.rpc('session/list', { _request: {} }))
+    expectNoSecret(error)
+    expect(error.code).toBe('gateway/<hidden>')
+    expect(error.message).toBe('session/list: no session for <hidden>; token: <hidden>; dsh-auth-TESTTESTcookiename=<hidden>')
+    expect(error.details).toEqual({ cookie: 'dsh-auth-TESTTESTcookiename=<hidden>', '<hidden>': ['Bearer <hidden>', { deeper: '"<hidden>"' }], count: 3 })
+  })
+
+  it("does the same for a stream's failure", async () => {
+    gateway.onOpen = ({ streamId }, socket) => {
+      gateway.send({ type: 'error', streamId, error: { code: FAKE_COOKIE, message: `bad ${FAKE_TOKEN}`, details: { echo: COOKIE_VALUE } } }, socket)
+    }
+    const stream = await client.openStream('session/follow', {}, recorder())
+    const end = await stream.done
+    expectNoSecret(end)
+    expect(end.kind === 'error' && [end.error.code, end.error.message, end.error.details]).toEqual([
+      'dsh-auth-TESTTESTcookiename=<hidden>',
+      'session/follow: bad <hidden>',
+      { echo: '<hidden>' },
+    ])
+  })
+
+  it('and for the text of an answer that is not one', async () => {
+    gateway.rpc = () => ({ status: 500, body: `session ${COOKIE_VALUE} expired` })
+    const error = await failure(() => client.rpc('session/list', { _request: {} }))
+    expect(error.message).toBe('session/list: the agent answered HTTP 500: session <hidden> expired')
+  })
+
+  it('keeps 100 characters of a code, and of the details 16 KiB of text, 16 levels deep', async () => {
+    const levels = 100_000
+    const details = `{"deep":${'['.repeat(levels)}"bottom"${']'.repeat(levels)},"wide":${JSON.stringify(Array.from({ length: 100_000 }, (_, i) => `item ${i}`))},"long":"${'z'.repeat(1_000_000)}"}`
+    gateway.rpc = () => ({ status: 200, body: `{"result":{"ok":false,"error":{"code":"${'x'.repeat(1000)}","message":"refused","details":${details}}}}` })
+    const error = await failure(() => client.rpc('session/list', { _request: {} }))
+    expect(error.code).toBe(`${'x'.repeat(100)}… [900 more characters left out]`)
+    const kept = error.details as { deep: unknown; wide: unknown[] }
+    let arrays = 0
+    let level = kept.deep
+    while (Array.isArray(level)) {
+      arrays += 1
+      level = level[0]
+    }
+    expect([arrays, level]).toEqual([15, '[left out]'])
+    expect(kept.wide.at(-1)).toBe('[left out]')
+    expect(kept).not.toHaveProperty('long')
+    expect(JSON.stringify(kept).length).toBeLessThan(32 * 1024)
+  })
+})

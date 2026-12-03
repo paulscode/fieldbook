@@ -14,13 +14,17 @@
 // MAX_SOCKET_MESSAGE_BYTES, both counted after any compression is undone (the socket asks for none); a call follows
 // no redirect; and each call, connection included, ends within its time limit however slowly dsh answers.
 //
-// The launch URL and the cookie are secrets: anyone with either is signed in as the person. Neither is ever part of
-// an error message, and the cookie is kept in a private field, which neither JSON nor Node's inspector shows.
+// The launch URL and the cookie are secrets: anyone with either is signed in as the person. This client keeps the
+// launch token and the cookie in private fields, which neither JSON nor Node's inspector shows, and puts neither in a
+// message of its own. What dsh says that becomes part of a GatewayError (the message, code and details of a refused
+// call or a failed stream, the text of an answer that is not one) is redacted first: every copy of the launch token
+// or the cookie's value as it is, then everything redactSecrets recognizes (see dshFailure). A copy that dsh changed
+// first, in other letter case or encoded, is not recognized.
 import { randomUUID } from 'node:crypto'
 import WebSocket from 'ws'
 import type { RawData } from 'ws'
 import { BodyTooLarge, readBody, sizeText } from '../http-body.ts'
-import { describeCause, GatewayError } from './errors.ts'
+import { describeCause, dshFailure, GatewayError, withoutSecrets } from './errors.ts'
 import { interactionOf, isRecord, parseEventsItem, parseMuxFrame, sessionNotice, wireFailure } from './wire.ts'
 import type { ApprovalDecision, EventsEmit, EventsItem, EventsReady, Interaction, MuxServerFrame, SessionNotice } from './wire.ts'
 
@@ -105,20 +109,26 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 /** A method or stream name: `namespace/method` segments; no segment empty or starting with a dot. */
 const ENDPOINT = /^[A-Za-z0-9_$-][A-Za-z0-9_$.-]*(?:\/[A-Za-z0-9_$-][A-Za-z0-9_$.-]*)*$/
 
+/** A secret shorter than this is not looked for as it is: it could be part of any text. */
+const SHORTEST_SECRET = 8
+
 /** A signed-in client of one running dsh. */
 export class GatewayClient implements GatewayRpc, GatewayStreams {
   /** `http://127.0.0.1:<port>`: where dsh listens. Not a secret. */
   readonly origin: string
   readonly #cookie: string
+  /** The launch token and the cookie's value, taken out of what dsh says before it reaches an error. */
+  readonly #secrets: readonly string[]
   readonly #socketOptions: SocketOptions
   #socket: MuxSocket | undefined
   #connecting: Promise<MuxSocket> | undefined
   #closed = false
   readonly #disconnectListeners = new Set<(error: GatewayError) => void>()
 
-  private constructor(origin: string, cookie: string, socketOptions: SocketOptions) {
+  private constructor(origin: string, cookie: string, secrets: readonly string[], socketOptions: SocketOptions) {
     this.origin = origin
     this.#cookie = cookie
+    this.#secrets = secrets
     this.#socketOptions = socketOptions
   }
 
@@ -147,7 +157,8 @@ export class GatewayClient implements GatewayRpc, GatewayStreams {
         `The agent refused the sign-in (HTTP ${response.status}). If it was restarted, its address changed: ask for it again.`,
       )
     }
-    return new GatewayClient(url.origin, cookie, { pingIntervalMs: options.pingIntervalMs, staleAfterMs: options.staleAfterMs })
+    const secrets = [url.searchParams.get('token') ?? '', cookie.slice(cookie.indexOf('=') + 1)].filter((secret) => secret.length >= SHORTEST_SECRET)
+    return new GatewayClient(url.origin, cookie, secrets, { pingIntervalMs: options.pingIntervalMs, staleAfterMs: options.staleAfterMs })
   }
 
   /** Whether the stream socket is open now. Calls do not need it. */
@@ -191,7 +202,7 @@ export class GatewayClient implements GatewayRpc, GatewayStreams {
     try {
       answer = JSON.parse(body)
     } catch {
-      const said = body.trim().slice(0, 200)
+      const said = withoutSecrets(body.trim(), this.#secrets).slice(0, 200)
       throw new GatewayError('client/http', `${method}: the agent answered HTTP ${status}${said === '' ? '' : `: ${said}`}`)
     }
     const result = isRecord(answer) ? answer['result'] : undefined
@@ -201,7 +212,7 @@ export class GatewayClient implements GatewayRpc, GatewayStreams {
     if (result['ok']) return result['value'] as T
     const failure = wireFailure(result['error'])
     if (failure === undefined) throw new GatewayError('client/protocol', `${method}: the agent refused the call and did not say why.`)
-    throw new GatewayError(failure.code, `${method}: ${failure.message}`, failure.details)
+    throw dshFailure(failure, method, this.#secrets)
   }
 
   /**
@@ -308,7 +319,7 @@ export class GatewayClient implements GatewayRpc, GatewayStreams {
   async #openSocket(options: CallOptions): Promise<MuxSocket> {
     if (this.#socket?.isOpen === true) return this.#socket
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-    this.#connecting ??= MuxSocket.connect(this.origin, this.#cookie, this.#socketOptions, timeoutMs, (error) => {
+    this.#connecting ??= MuxSocket.connect(this.origin, this.#cookie, this.#secrets, this.#socketOptions, timeoutMs, (error) => {
       this.#lost(error)
     })
       .then((socket) => {
@@ -350,13 +361,15 @@ export class GatewayClient implements GatewayRpc, GatewayStreams {
 class MuxSocket {
   readonly #ws: WebSocket
   readonly #streams = new Map<string, OpenStream>()
+  readonly #secrets: readonly string[]
   readonly #onLost: (error: GatewayError) => void
   #state: 'open' | 'closed' = 'open'
   #lastSignOfLife = Date.now()
   readonly #timer: NodeJS.Timeout
 
-  private constructor(ws: WebSocket, options: SocketOptions, onLost: (error: GatewayError) => void) {
+  private constructor(ws: WebSocket, secrets: readonly string[], options: SocketOptions, onLost: (error: GatewayError) => void) {
     this.#ws = ws
+    this.#secrets = secrets
     this.#onLost = onLost
     const pingIntervalMs = options.pingIntervalMs ?? 5000
     const staleAfterMs = options.staleAfterMs ?? 15_000
@@ -397,6 +410,7 @@ class MuxSocket {
   static connect(
     origin: string,
     cookie: string,
+    secrets: readonly string[],
     options: SocketOptions,
     timeoutMs: number,
     onLost: (error: GatewayError) => void,
@@ -445,7 +459,7 @@ class MuxSocket {
         ws.removeAllListeners('error')
         ws.removeAllListeners('close')
         ws.removeAllListeners('unexpected-response')
-        resolve(new MuxSocket(ws, options, onLost))
+        resolve(new MuxSocket(ws, secrets, options, onLost))
       })
     })
   }
@@ -456,7 +470,7 @@ class MuxSocket {
 
   open(endpoint: string, args: Readonly<Record<string, unknown>>, handlers: StreamHandlers): GatewayStream {
     const streamId = `fb-${randomUUID()}`
-    const stream = new OpenStream(endpoint, handlers, (cancel) => {
+    const stream = new OpenStream(endpoint, handlers, this.#secrets, (cancel) => {
       this.#forget(streamId, cancel)
     })
     if (!this.isOpen) {
@@ -514,14 +528,16 @@ class OpenStream implements GatewayStream {
   readonly endpoint: string
   readonly done: Promise<StreamEnd>
   readonly #handlers: StreamHandlers
+  readonly #secrets: readonly string[]
   /** Drops the stream from its socket; with `true`, dsh is told to cancel it. */
   readonly #release: (cancel: boolean) => void
   #settle: (end: StreamEnd) => void = () => undefined
   #active = true
 
-  constructor(endpoint: string, handlers: StreamHandlers, release: (cancel: boolean) => void) {
+  constructor(endpoint: string, handlers: StreamHandlers, secrets: readonly string[], release: (cancel: boolean) => void) {
     this.endpoint = endpoint
     this.#handlers = handlers
+    this.#secrets = secrets
     this.#release = release
     this.done = new Promise((resolve) => {
       this.#settle = resolve
@@ -550,7 +566,7 @@ class OpenStream implements GatewayStream {
         this.#settle({ kind: 'end' })
         return
       }
-      const error = new GatewayError(frame.error.code, `${this.endpoint}: ${frame.error.message}`, frame.error.details)
+      const error = dshFailure(frame.error, this.endpoint, this.#secrets)
       this.#handlers.onError?.(error)
       this.#settle({ kind: 'error', error })
     } catch (thrown) {

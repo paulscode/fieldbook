@@ -1,5 +1,7 @@
 // What a call to dsh's gateway can fail with.
-import { redactSecrets } from '../redact.ts'
+import { REDACTED, redactSecrets } from '../redact.ts'
+import { isRecord } from './wire.ts'
+import type { WireFailure } from './wire.ts'
 
 /**
  * Failures this client detects itself, as opposed to the ones dsh reports. dsh's own codes have a namespace of
@@ -42,12 +44,12 @@ const MAX_MESSAGE_LENGTH = 2000
  * `code` is dsh's own code when dsh refused the call (for example `gateway/arguments-invalid` or
  * `session/conflict`), and one of {@link ClientErrorCode} otherwise. The message passes through redactSecrets, and
  * of a longer one only the first {@link MAX_MESSAGE_LENGTH} characters are kept, with a note of how many more there
- * were.
+ * were. One made from dsh's account of a failure has been through {@link dshFailure} as well.
  */
 export class GatewayError extends Error {
   override name = 'GatewayError'
   readonly code: string
-  /** What dsh sent with its refusal, if anything. */
+  /** What dsh sent with its refusal, if anything, redacted as {@link dshFailure} says. */
   readonly details: unknown
 
   constructor(code: string, message: string, details?: unknown) {
@@ -55,6 +57,76 @@ export class GatewayError extends Error {
     this.code = code
     this.details = details
   }
+}
+
+/** The most of dsh's code a GatewayError keeps: dsh's are a namespace and a name, such as `session/conflict`. */
+const MAX_CODE_LENGTH = 100
+/** The most text of dsh's details a GatewayError keeps (names and values, in all), and the most levels deep. */
+const MAX_DETAILS_LENGTH = 16 * 1024
+const MAX_DETAILS_DEPTH = 16
+/** What stands in for details past those limits. */
+const LEFT_OUT = '[left out]'
+
+/**
+ * The GatewayError for dsh's account of a failure (a refused call, a failed stream), made as safe to keep and to show
+ * as this client's own messages. In its message, its code and every text of its details, names included, every copy
+ * of one of `secrets` (the launch token, the cookie's value) is replaced as it is, and then whatever redactSecrets
+ * recognizes. A copy of a secret that dsh changed first (in other letter case, or encoded) is not recognized. The
+ * message keeps 2,000 characters, the code 100, and the details 16 KiB of text, 16 levels deep.
+ */
+export function dshFailure(failure: WireFailure, where: string, secrets: readonly string[]): GatewayError {
+  return new GatewayError(
+    redactSecrets(withoutSecrets(failure.code, secrets), MAX_CODE_LENGTH),
+    `${where}: ${withoutSecrets(failure.message, secrets)}`,
+    safeDetails(failure.details, secrets),
+  )
+}
+
+/** The text with every copy of each secret, as it is, replaced by {@link REDACTED}. */
+export function withoutSecrets(text: string, secrets: readonly string[]): string {
+  let result = text
+  for (const secret of secrets) if (secret !== '') result = result.split(secret).join(REDACTED)
+  return result
+}
+
+function safeDetails(value: unknown, secrets: readonly string[]): unknown {
+  let left = MAX_DETAILS_LENGTH
+  const safe = (text: string, max: number): string => {
+    const kept = redactSecrets(withoutSecrets(text, secrets), max)
+    left -= kept.length
+    return kept
+  }
+  const walk = (item: unknown, depth: number): unknown => {
+    if (left <= 0) return LEFT_OUT
+    if (typeof item === 'string') return safe(item, left)
+    if (!Array.isArray(item) && !isRecord(item)) {
+      left -= 8
+      return item
+    }
+    if (depth >= MAX_DETAILS_DEPTH) return LEFT_OUT
+    if (Array.isArray(item)) {
+      const items: unknown[] = []
+      for (const element of item) {
+        if (left <= 0) {
+          items.push(LEFT_OUT)
+          break
+        }
+        items.push(walk(element, depth + 1))
+      }
+      return items
+    }
+    const entries: [string, unknown][] = []
+    for (const [name, element] of Object.entries(item)) {
+      if (left <= 0) {
+        entries.push([LEFT_OUT, LEFT_OUT])
+        break
+      }
+      entries.push([safe(name, Math.min(left, MAX_CODE_LENGTH)), walk(element, depth + 1)])
+    }
+    // fromEntries makes each name an own property, "__proto__" too.
+    return Object.fromEntries(entries)
+  }
+  return walk(value, 0)
 }
 
 /** Whether a value is a {@link GatewayError} with this code. */
