@@ -15,6 +15,14 @@
  */
 export type Mode = 'edit' | 'askBeforeEdits' | 'plan' | 'fullAccess'
 
+/** Every mode's name and what it means (PLAN §4.5): to draw a session's mode, whether or not the panel offers it. */
+export const MODES: Readonly<Record<Mode, { readonly label: string; readonly description: string }>> = {
+  edit: { label: 'Edit this folder', description: 'Changes files in this folder and runs commands in the sandbox. Asks before changing anything outside it.' },
+  askBeforeEdits: { label: 'Ask before edits', description: 'Reads and explores freely. Asks before every change. Slower: each change is an extra round trip.' },
+  plan: { label: 'Plan', description: 'Explores and writes a plan. Changes nothing until you approve the plan.' },
+  fullAccess: { label: 'Full access', description: 'No sandbox, and it never asks: commands use the network and can change every file you can.' },
+}
+
 /** Lines of a file, 1-based and inclusive. */
 export interface LineRange {
   readonly start: number
@@ -213,6 +221,12 @@ export interface ApprovalItem extends ItemBase {
   readonly state: ApprovalState
   /** This window can answer it now. Every window hears of an approval; the first answer settles it everywhere. */
   readonly answerable: boolean
+  /**
+   * Why "Allow once" is confirmed in a dialog of VS Code's own, which the host raises with its own copy of what will
+   * run: the call leaves the sandbox (`full-access`), or changes a file that other programs run on their own
+   * (`protected-file`: `.git`, `.vscode`, `.envrc`, …). The panel's button only asks for that dialog; Deny needs none.
+   */
+  readonly confirmation: 'full-access' | 'protected-file' | undefined
 }
 
 /** One question the agent asks. */
@@ -417,7 +431,10 @@ export interface Composer {
   readonly placeholder: string
   /** What the editor offers to attach: the open file, the selection. The person can remove each. */
   readonly offered: readonly ContextChip[]
-  /** The modes the panel offers, in order. */
+  /**
+   * The modes the panel offers, in order: the host accepts no other. Full access is among them only when the
+   * person's settings allow it, and is confirmed in a dialog of VS Code's own when chosen.
+   */
   readonly modes: readonly { readonly mode: Mode; readonly label: string; readonly description: string }[]
   /** What a new session gets, from the settings. */
   readonly newSession: { readonly mode: Mode; readonly thinking: boolean }

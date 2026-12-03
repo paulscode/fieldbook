@@ -26,7 +26,8 @@
       "supported": "limited",
       "description": "Fieldbook stays off in folders you haven't trusted: a project's own instructions go straight to the model, and the agent runs commands in it.",
       "restrictedConfigurations": [
-        "fieldbook.home"
+        "fieldbook.home",
+        "fieldbook.allowFullAccess"
       ]
     },
     "virtualWorkspaces": false
@@ -129,6 +130,12 @@
           "default": "edit",
           "scope": "resource",
           "description": "The mode new sessions in this folder start in."
+        },
+        "fieldbook.allowFullAccess": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Offer the Full access mode: no sandbox, and the agent never asks. Choosing it is confirmed each time. This can be set only in your own settings, never by a folder's."
         },
         "fieldbook.thinking": {
           "type": "string",

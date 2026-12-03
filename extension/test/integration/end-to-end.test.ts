@@ -20,17 +20,22 @@ vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 })
 
 const settings = integrationSettings()
 
-function environment(folder: string, statusBar: string[]): HostEnvironment {
+function environment(folder: string, statusBar: string[], dialogs: string[]): HostEnvironment {
   const memory = new Map<string, string | undefined>()
   return {
     folder: () => ({ kind: 'ok', path: folder }),
-    settings: () => ({ defaultMode: 'edit', thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }),
+    settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }),
     offeredChips: () => [],
     selection: async () => undefined,
     remember: async (key, value) => void memory.set(key, value),
     recall: (key) => memory.get(key),
     openFile: async () => undefined,
     openLink: async () => undefined,
+    // The person confirms in VS Code's own dialog: here, by answering yes to what it shows.
+    confirm: async (message, detail) => {
+      dialogs.push(`${message}\n${detail}`)
+      return true
+    },
     terminal: () => undefined,
     command: async () => undefined,
     showLog: () => undefined,
@@ -47,6 +52,7 @@ describe.skipIf(settings === undefined)('end to end: a prompt, an approval answe
   let home: TestHome
   let host: FieldbookHost
   const statusBar: string[] = []
+  const dialogs: string[] = []
   const seen: PanelState[] = []
   /** A panel: the state it was sent, patched as the webview patches it. */
   let panel: PanelState | undefined
@@ -58,7 +64,7 @@ describe.skipIf(settings === undefined)('end to end: a prompt, an approval answe
     const record = await readInstall(home.paths.installJson)
     if (record === undefined) throw new Error('The test home has no install.json.')
     host = new FieldbookHost({
-      environment: environment(home.project, statusBar),
+      environment: environment(home.project, statusBar, dialogs),
       paths: () => ({ paths: home.paths, env: home.env }),
       findInstall: async () => ({ kind: 'ok', record, supervisor: supervisorFor(home) }),
       backend: (install, paths, env) => new GatewayBackend({ paths, env, open: (signal) => openAgent(paths, install.supervisor, signal) }),
@@ -104,8 +110,11 @@ describe.skipIf(settings === undefined)('end to end: a prompt, an approval answe
     // Nothing ran before the answer.
     expect(items(host.state).find((item) => item.kind === 'tool')).toMatchObject({ state: 'running', output: undefined })
 
-    // What the panel sends when the person presses Allow once.
+    // What the panel sends when the person presses Allow once: the host then asks in VS Code's own dialog.
     bridge.receive({ type: 'intent', intent: { type: 'answerApproval', id: card.id, decision: 'allow-once' } })
+    await eventually(() => dialogs.length === 1, 10_000, "VS Code's dialog")
+    expect(dialogs[0]).toContain('Allow this command to run outside the sandbox?')
+    expect(dialogs[0]).toContain('echo approved-in-the-panel')
     await eventually(() => items(host.state).some((item) => item.kind === 'summary'), 60_000, 'the turn to end')
     const final = items(host.state)
     expect(final.find((item) => item.kind === 'approval')).toMatchObject({ state: 'allowed', answerable: false })

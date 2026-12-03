@@ -143,8 +143,12 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
         <div className="muted">{answered}</div>
       ) : item.answerable ? (
         <div className="approval-actions">
-          <button type="button" onClick={() => send({ type: 'answerApproval', id: item.id, decision: 'allow-once' })}>
-            Allow once
+          <button
+            type="button"
+            title={item.confirmation === undefined ? undefined : 'VS Code asks you to confirm, with what will run'}
+            onClick={() => send({ type: 'answerApproval', id: item.id, decision: 'allow-once' })}
+          >
+            {item.confirmation === undefined ? 'Allow once' : 'Allow once…'}
           </button>
           <button type="button" className="secondary" onClick={() => send({ type: 'answerApproval', id: item.id, decision: 'deny' })}>
             Deny

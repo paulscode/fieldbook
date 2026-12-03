@@ -99,6 +99,11 @@ const tests: [string, () => Promise<void>][] = [
       fake.askApproval(sessionId, 'npm install')
       await until(() => panelState(testing.messages.sent)?.conversation?.items.some((item) => item.kind === 'approval' && item.answerable) === true, 'the card in the panel')
       const card = host.state.conversation?.items.find((item) => item.kind === 'approval')
+      assert.equal(card?.kind === 'approval' ? card.confirmation : undefined, 'full-access')
+      // "Allow once" on a card that leaves the sandbox only asks for VS Code's own dialog, which VS Code refuses to
+      // show while its tests run: nothing is answered.
+      await host.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
+      assert.equal(fake.answers.length, 0)
       await host.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'deny' })
       assert.deepEqual(fake.answers.map((answer) => answer.decision), ['rejected'])
     },

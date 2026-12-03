@@ -9,13 +9,15 @@ import type { HostEnvironment, HostSettings, HostSetup } from '../../src/host/ho
 import type { InstallVerdict } from '../../src/host/install/find.ts'
 import { FakeBackend } from '../fake-backend.ts'
 
-const SETTINGS: HostSettings = { defaultMode: 'edit', thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }
+const SETTINGS: HostSettings = { defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }
 
 function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok', path: '/home/you/project' }, settings: Partial<HostSettings> = {}) {
   const terminals: { name: string; text: string; run: boolean; env: Readonly<Record<string, string>> }[] = []
   const commands: string[] = []
   const opened: { path: string; line: number | undefined }[] = []
   const links: string[] = []
+  const dialogs: { message: string; detail: string; action: string }[] = []
+  let confirmAnswer = false
   const memory = new Map<string, string | undefined>()
   let saves = 0
   const env: HostEnvironment = {
@@ -27,6 +29,10 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     recall: (key) => memory.get(key),
     openFile: async (path, line) => void opened.push({ path, line }),
     openLink: async (href) => void links.push(href),
+    confirm: async (message, detail, action) => {
+      dialogs.push({ message, detail, action })
+      return confirmAnswer
+    },
     terminal: (name, text, run, termEnv) => void terminals.push({ name, text, run, env: termEnv }),
     command: async (id) => void commands.push(id),
     showLog: () => void commands.push('showLog'),
@@ -35,7 +41,19 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     setContext: () => undefined,
     log: { info: () => undefined, warn: () => undefined, error: () => undefined },
   }
-  return { env, terminals, commands, opened, links, memory, saves: () => saves }
+  return {
+    env,
+    terminals,
+    commands,
+    opened,
+    links,
+    memory,
+    dialogs,
+    saves: () => saves,
+    answerDialogs: (answer: boolean) => {
+      confirmAnswer = answer
+    },
+  }
 }
 
 const OK: InstallVerdict = { kind: 'ok', record: { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p' }, sandbox: null }, supervisor: { command: '/home/you/.local/bin/fieldbook', args: ['agent', 'serve'] } }
@@ -179,7 +197,7 @@ describe('a message, its answer, and an approval, through the host', () => {
   })
 
   it('shows the card for an approval of its own session, answers it once, and only a notice for another folder', async () => {
-    const { host: h, backend } = host()
+    const { host: h, backend, env } = host()
     await h.start()
     await h.send('Hello', [])
     const sessionId = h.state.conversation?.sessionId ?? ''
@@ -188,6 +206,12 @@ describe('a message, its answer, and an approval, through the host', () => {
     const card = h.state.conversation?.items.find((item) => item.kind === 'approval')
     expect(card).toMatchObject({ kind: 'approval', state: 'waiting', answerable: true, subject: 'npm install', fullAccess: true, reason: 'It needs the network.' })
     expect(h.state.status).toMatchObject({ phase: 'waiting-you' })
+    // "Allow once" on a card that leaves the sandbox only asks for VS Code's dialog: refused, nothing is answered.
+    await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
+    expect(backend.answers).toEqual([])
+    expect(env.dialogs.at(-1)).toMatchObject({ message: 'Allow this command to run outside the sandbox?', action: 'Allow once' })
+    expect(env.dialogs.at(-1)?.detail).toContain('npm install')
+    env.answerDialogs(true)
     await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
     expect(backend.answers).toEqual([{ eventId: expect.any(String), decision: 'allowed-once' }])
     // A second click finds nothing to answer.
@@ -217,6 +241,44 @@ describe('a message, its answer, and an approval, through the host', () => {
     await h.start()
     await h.handle({ type: 'send', text: 'Hello', chips: [], how: 'queue', session: { mode: 'askBeforeEdits', thinking: true } })
     expect(backend.created).toEqual([{ cwd: '/home/you/project', mode: 'askBeforeEdits', preset: 'fieldbook', thinking: true }])
+  })
+
+  it('denies without a dialog', async () => {
+    const { host: h, backend, env } = host()
+    await h.start()
+    await h.send('Hello', [])
+    await until(() => h.state.conversation?.running === false && (h.state.conversation?.items.length ?? 0) > 2, 'the first turn')
+    backend.askApproval(h.state.conversation?.sessionId ?? '', 'npm install')
+    const card = h.state.conversation?.items.find((item) => item.kind === 'approval')
+    expect(card).toMatchObject({ confirmation: 'full-access' })
+    await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'deny' })
+    expect(env.dialogs).toEqual([])
+    expect(backend.answers.map((answer) => answer.decision)).toEqual(['rejected'])
+  })
+
+  it('takes only the modes it offers, and Full access only behind its setting and a confirmation', async () => {
+    const { host: h, backend, env } = host()
+    await h.start()
+    await h.send('Hello', [])
+    expect(h.state.composer.modes.map((option) => option.mode)).toEqual(['edit', 'askBeforeEdits'])
+    for (const mode of ['fullAccess', 'plan'] as const) await h.handle({ type: 'setMode', mode })
+    await h.handle({ type: 'newSession', mode: 'fullAccess', thinking: false })
+    await h.handle({ type: 'send', text: 'x', chips: [], how: 'queue', session: { mode: 'fullAccess', thinking: false } })
+    expect(backend.modes).toEqual([])
+    expect(backend.created.map((created) => created.mode)).toEqual(['edit'])
+    expect(env.dialogs).toEqual([])
+    expect(h.state.notices.map((notice) => notice.text)).toContain('Fieldbook does not offer Full access here.')
+
+    const allowed = host({ env: environment({ kind: 'ok', path: '/home/you/project' }, { allowFullAccess: true }) })
+    await allowed.host.start()
+    await allowed.host.send('Hello', [])
+    expect(allowed.host.state.composer.modes.map((option) => option.mode)).toEqual(['edit', 'askBeforeEdits', 'fullAccess'])
+    await allowed.host.handle({ type: 'setMode', mode: 'fullAccess' })
+    expect(allowed.env.dialogs.at(-1)).toMatchObject({ message: 'Switch this session to Full access?', action: 'Switch to Full access' })
+    expect(allowed.backend.modes).toEqual([])
+    allowed.env.answerDialogs(true)
+    await allowed.host.handle({ type: 'setMode', mode: 'fullAccess' })
+    expect(allowed.backend.modes).toEqual(['fullAccess'])
   })
 
   it('changes the open session\'s mode', async () => {

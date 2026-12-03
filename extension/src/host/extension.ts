@@ -6,7 +6,7 @@ import type { HostMessage } from '../shared/bridge.ts'
 import type { Mode } from '../shared/model.ts'
 import { GatewayBackend } from './backend/gateway-backend.ts'
 import { openAgent } from './backend/connection.ts'
-import { FieldbookHost, MVP_MODES } from './host.ts'
+import { FieldbookHost } from './host.ts'
 import type { HostSetup } from './host.ts'
 import { findInstall, pathsFor } from './install/find.ts'
 import { PanelBridge } from './panel/bridge.ts'
@@ -100,7 +100,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     vscode.commands.registerCommand('fieldbook.stop', () => state.host.handle({ type: 'stop' })),
     vscode.commands.registerCommand('fieldbook.switchMode', async () => {
       const picked = await vscode.window.showQuickPick(
-        MVP_MODES.map((mode) => ({ label: mode.label, detail: mode.description, mode: mode.mode })),
+        state.host.state.composer.modes.map((mode) => ({ label: mode.label, detail: mode.description, mode: mode.mode })),
         { title: 'Fieldbook: the mode of the open session' },
       )
       if (picked !== undefined) await state.host.handle({ type: 'setMode', mode: picked.mode satisfies Mode })

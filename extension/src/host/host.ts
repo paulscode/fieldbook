@@ -7,10 +7,12 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import { loadConfig, readToken, shellQuote } from '@fieldbook/shared'
 import type { FieldbookPaths, OtherInteraction, PresetId, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent } from '../shared/bridge.ts'
-import type { ActionId, AgentView, Composer, ContextChip, Mode, PanelNotice, PanelState, ServerView, StatusLine, UserItem } from '../shared/model.ts'
+import { MODES } from '../shared/model.ts'
+import type { ActionId, AgentView, ApprovalItem, Composer, ContextChip, Mode, PanelNotice, PanelState, ServerView, StatusLine, UserItem } from '../shared/model.ts'
 import { FolderRefusedError } from './backend/AgentBackend.ts'
 import type { AgentBackend, ApprovalRequest, QuestionRequest } from './backend/AgentBackend.ts'
 import type { ConnectionState } from './backend/connection.ts'
+import { approvalConfirmation, fullAccessConfirmation } from './approvals/confirm.ts'
 import type { InstallVerdict } from './install/find.ts'
 import { ServerMonitor } from './outcrop/monitor.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
@@ -22,6 +24,8 @@ import type { ResolvedChip } from './sessions/prompt.ts'
 /** The `fieldbook.*` settings the host reads, for the folder. */
 export interface HostSettings {
   readonly defaultMode: Mode
+  /** Offer Full access (machine-scoped: a folder's settings cannot turn it on). */
+  readonly allowFullAccess: boolean
   readonly thinking: boolean
   readonly attachOpenFile: boolean
   readonly attachSelection: boolean
@@ -44,6 +48,11 @@ export interface HostEnvironment {
   remember(key: string, value: string | undefined): Promise<void>
   recall(key: string): string | undefined
   openFile(path: string, line?: number, endLine?: number): Promise<void>
+  /**
+   * Ask in a modal dialog of VS Code's own, which no page can answer: `true` only when the person chose `action`.
+   * Used before an approval that leaves the sandbox is answered, and before a switch to Full access.
+   */
+  confirm(message: string, detail: string, action: string): Promise<boolean>
   openLink(href: string): Promise<void>
   /** A terminal with a command in it: run at once, or typed for the person to run. */
   terminal(name: string, text: string, run: boolean, env: Readonly<Record<string, string>>): void
@@ -70,9 +79,14 @@ export interface HostSetup {
 
 /** The modes the MVP offers, with the words the panel shows (PLAN §4.5). */
 export const MVP_MODES: Composer['modes'] = [
-  { mode: 'edit', label: 'Edit this folder', description: 'Changes files in this folder and runs commands in the sandbox. Asks before changing anything outside it.' },
-  { mode: 'askBeforeEdits', label: 'Ask before edits', description: 'Reads and explores freely. Asks before every change. Slower: each change is an extra round trip.' },
+  { mode: 'edit', ...MODES.edit },
+  { mode: 'askBeforeEdits', ...MODES.askBeforeEdits },
 ]
+
+/** The modes offered with these settings: Full access only when the person's own settings allow it. */
+export function offeredModes(settings: HostSettings): Composer['modes'] {
+  return settings.allowFullAccess ? [...MVP_MODES, { mode: 'fullAccess', ...MODES.fullAccess }] : MVP_MODES
+}
 
 const PLACEHOLDER = 'Ask Fieldbook…'
 
@@ -195,7 +209,12 @@ export class FieldbookHost {
     if (text.trim() === '' && chips.length === 0) return
     await this.start()
     const settings = this.#env.settings()
-    const controller = this.#controller ?? (await this.#create(session?.mode ?? settings.defaultMode, session?.thinking ?? settings.thinking))
+    let controller = this.#controller
+    if (controller === undefined) {
+      const mode = session?.mode ?? settings.defaultMode
+      if (!(await this.#acceptMode(mode, true))) return
+      controller = await this.#create(mode, session?.thinking ?? settings.thinking)
+    }
     if (controller === undefined) return
     if (settings.saveBeforeTurn) await this.#env.saveAll()
     const resolved = await this.#resolve(chips)
@@ -207,22 +226,64 @@ export class FieldbookHost {
     await this.#controller?.stop()
   }
 
-  /** Allow once, or deny, the approval an item shows. */
+  /**
+   * Allow once, or deny, the approval an item shows. An approval that leaves the sandbox, or changes a protected file,
+   * is allowed only after VS Code's own dialog, which shows the host's copy of what will run: the page's button only
+   * asks for it. Deny needs no dialog.
+   */
   async answerApproval(itemId: string, decision: ApprovalAnswer): Promise<void> {
-    const answered = await this.#controller?.answerApproval(itemId, decision)
-    if (answered !== true) this.#env.log.warn(`The approval ${itemId} can no longer be answered here.`)
+    const controller = this.#controller
+    if (controller === undefined) return
+    if (decision === 'allow-once') {
+      const item = controller.projection.conversation.items.find((candidate): candidate is ApprovalItem => candidate.kind === 'approval' && candidate.id === itemId)
+      if (item === undefined || !item.answerable) {
+        this.#env.log.warn(`The approval ${itemId} can no longer be answered here.`)
+        return
+      }
+      if (item.confirmation !== undefined) {
+        const folder = this.#env.folder()
+        const dialog = approvalConfirmation(item, folder.kind === 'ok' ? folder.path : undefined)
+        if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) {
+          this.#env.log.info(`The approval ${itemId} was not confirmed: it still waits.`)
+          return
+        }
+      }
+    }
+    const answered = await controller.answerApproval(itemId, decision)
+    if (!answered) this.#env.log.warn(`The approval ${itemId} can no longer be answered here.`)
   }
 
   /** A new session in the folder; the one open stays as it is in the agent. */
   async newSession(mode?: Mode, thinking?: boolean): Promise<void> {
     await this.start()
     const settings = this.#env.settings()
-    await this.#create(mode ?? settings.defaultMode, thinking ?? settings.thinking)
+    const chosen = mode ?? settings.defaultMode
+    if (!(await this.#acceptMode(chosen, true))) return
+    await this.#create(chosen, thinking ?? settings.thinking)
   }
 
+  /** Change the open session's mode: only to a mode the panel offers, and to Full access only once confirmed. */
   async setMode(mode: Mode): Promise<void> {
     if (this.#controller === undefined) return
+    if (!(await this.#acceptMode(mode, false))) return
     await this.#controller.setMode(mode)
+  }
+
+  /**
+   * Whether the host goes ahead with a mode the page asked for: one it offered (Full access only when the person's
+   * settings allow it), and Full access only once confirmed in VS Code's own dialog. A page can ask for anything; the
+   * host does only what it offered.
+   */
+  async #acceptMode(mode: Mode, starting: boolean): Promise<boolean> {
+    if (!offeredModes(this.#env.settings()).some((option) => option.mode === mode)) {
+      this.#env.log.warn(`The panel asked for the mode "${mode}", which Fieldbook does not offer here.`)
+      this.#notice(words.failedAction('mode', `Fieldbook does not offer ${MODES[mode]?.label ?? 'that mode'} here.`))
+      return false
+    }
+    if (mode !== 'fullAccess') return true
+    const folder = this.#env.folder()
+    const dialog = fullAccessConfirmation(folder.kind === 'ok' ? folder.path : undefined, starting)
+    return this.#env.confirm(dialog.message, dialog.detail, dialog.action)
   }
 
   /** A button of a blocker, a notice or the status line. */
@@ -596,7 +657,7 @@ export class FieldbookHost {
         enabled: this.#blocker === undefined && backendState?.kind === 'ready',
         placeholder: PLACEHOLDER,
         offered: this.#blocker === undefined ? this.#env.offeredChips() : [],
-        modes: MVP_MODES,
+        modes: offeredModes(settings),
         newSession: { mode: settings.defaultMode, thinking: settings.thinking },
       },
       notices: this.#panelNotices(projection?.conversation.sessionId),

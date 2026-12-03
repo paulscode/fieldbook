@@ -35,6 +35,8 @@ export class FakeBackend implements AgentBackend {
   readonly prompts: { readonly sessionId: string; readonly parts: readonly PromptPart[]; readonly how: string }[] = []
   readonly answers: { readonly eventId: string; readonly decision: ApprovalDecision }[] = []
   readonly created: NewSession[] = []
+  /** The modes sessions were switched to. */
+  readonly modes: Mode[] = []
   retried = 0
   disposed = false
   readonly #sessions = new Map<string, FakeSession>()
@@ -106,6 +108,7 @@ export class FakeBackend implements AgentBackend {
         this.#emit(session, 'turn/end', { turn: session.turn, reason: { kind: 'aborted', reason: { kind: 'user' } } })
       },
       setMode: async (mode) => {
+        this.modes.push(mode)
         session.mode = mode
         this.#emit(session, 'permission/preset', { preset: mode === 'askBeforeEdits' ? 'read-only' : 'workspace-write' })
       },

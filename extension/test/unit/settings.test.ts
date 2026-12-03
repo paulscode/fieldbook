@@ -5,6 +5,7 @@ describe("the extension's settings", () => {
   it('has the defaults of PLAN §4.11: Edit this folder, thinking off, the chips on, Enter sends', () => {
     expect(readSettings(() => undefined)).toEqual({
       defaultMode: 'edit',
+      allowFullAccess: false,
       thinking: false,
       attachOpenFile: true,
       attachSelection: true,
@@ -21,7 +22,7 @@ describe("the extension's settings", () => {
   })
 
   it('takes anything not valid for the default, so no mode the MVP does not offer comes in', () => {
-    const set: Record<string, unknown> = { defaultMode: 'fullAccess', thinking: true, attachOpenFile: 'yes', showThinking: 'loud', home: 42 }
-    expect(readSettings((key) => set[key])).toMatchObject({ defaultMode: 'edit', thinking: false, attachOpenFile: true, showThinking: 'folded', home: '' })
+    const set: Record<string, unknown> = { defaultMode: 'fullAccess', allowFullAccess: 'yes', thinking: true, attachOpenFile: 'yes', showThinking: 'loud', home: 42 }
+    expect(readSettings((key) => set[key])).toMatchObject({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, showThinking: 'folded', home: '' })
   })
 })

@@ -36,6 +36,7 @@ import type {
   TurnOutcome,
 } from '../../shared/model.ts'
 import { showControls } from '../../shared/text.ts'
+import { isProtectedPath } from '../approvals/protected.ts'
 import { changedFilesItRuns } from '../approvals/warnings.ts'
 import { describeFailure } from '../errors.ts'
 import { readPrompt } from './prompt.ts'
@@ -955,6 +956,7 @@ class Draft {
     const justification = typeof args?.['justification'] === 'string' ? args['justification'] : undefined
     const said = justification ?? reason?.replace(/^escalate sandbox to [a-z-]+:\s*/i, '')
     const fullAccess = args?.['sandbox_permissions'] === 'danger-full-access' || /^escalate sandbox to danger-full-access/i.test(reason ?? '')
+    const confirmation = fullAccess ? 'full-access' : path !== undefined && isProtectedPath(path, this.#memory.cwd) ? 'protected-file' : undefined
     return {
       kind: 'approval',
       id,
@@ -970,6 +972,7 @@ class Draft {
       changedFilesItRuns: command === undefined ? [] : changedFilesItRuns(command, this.#memory.changed),
       state,
       answerable: state === 'waiting' && answerable,
+      confirmation,
     }
   }
 

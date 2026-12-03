@@ -384,6 +384,18 @@ describe('approvals as they arrive on $events', () => {
     expect(approval.subjectShown).toBe('echo ok ⟨U+202E⟩; rm -rf ~')
   })
 
+  it('asks for VS Code\'s dialog before allowing a call that leaves the sandbox, or changes a protected file', () => {
+    const full = project(projectAll(fresh(), turnWithCall('call_f', 'npm install')), { kind: 'interaction', interaction: approvalRequest('call_f') })
+    expect(of(full.conversation, 'approval')[0]?.confirmation).toBe('full-access')
+    const args = JSON.stringify({ file_path: '.git/config', content: '[core]\n\tfsmonitor = ./x' })
+    const guarded = projectAll(fresh(), [
+      event('turn/start', { turn: 1 }),
+      event('tool/call', { turn: 1, step: 1, callId: 'call_g', name: 'write', arguments: args }),
+      { kind: 'interaction', interaction: { kind: 'approval', eventId: 'ev-g', sessionId: 'session-1', toolName: 'write', callId: 'call_g', reason: 'a protected file', displayReason: undefined } },
+    ])
+    expect(of(guarded.conversation, 'approval')[0]).toMatchObject({ subject: '.git/config', fullAccess: false, confirmation: 'protected-file' })
+  })
+
   it('stops being answerable when the turn ends without an answer', () => {
     let state = projectAll(fresh(), turnWithCall('call_4', 'make'))
     state = projectAll(state, [{ kind: 'interaction', interaction: approvalRequest('call_4') }, event('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })])

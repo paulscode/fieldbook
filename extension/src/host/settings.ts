@@ -17,6 +17,7 @@ export function readSettings(get: (key: string) => unknown): HostSettings {
   const home = get('home')
   return {
     defaultMode: MODES.includes(mode as Mode) ? (mode as Mode) : 'edit',
+    allowFullAccess: get('allowFullAccess') === true,
     thinking: get('thinking') === 'on',
     attachOpenFile: flag('attachOpenFile', true),
     attachSelection: flag('attachSelection', true),

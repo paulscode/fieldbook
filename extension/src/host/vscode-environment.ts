@@ -75,6 +75,15 @@ export class VsCodeEnvironment implements HostEnvironment {
     await vscode.window.showTextDocument(vscode.Uri.file(path), options)
   }
 
+  async confirm(message: string, detail: string, action: string): Promise<boolean> {
+    try {
+      return (await vscode.window.showWarningMessage(message, { modal: true, detail }, action)) === action
+    } catch {
+      // No dialog could be shown (VS Code refuses dialogs while its tests run): nothing is confirmed.
+      return false
+    }
+  }
+
   async openLink(href: string): Promise<void> {
     // VS Code asks the person before it opens a link to a site they have not trusted.
     await vscode.env.openExternal(vscode.Uri.parse(href, true))
