@@ -5,8 +5,9 @@ import { spawn } from 'node:child_process'
 import { mkdir, open, realpath } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { isOwnRunDir } from '../paths.ts'
 import type { FieldbookPaths } from '../paths.ts'
-import { AgentUnreachableError, askControl } from './control.ts'
+import { AgentUnreachableError, askControl, probeSocket } from './control.ts'
 import { agentFiles, isPid, parseEnvironmentReport, parseFindings } from './files.ts'
 import type { AgentFailure, AgentFiles, AgentState, CheckFinding } from './files.ts'
 import { supervisorEnvironment } from './launch.ts'
@@ -14,7 +15,7 @@ import { takeLease, takeTimedLease } from './leases.ts'
 import { waitForExit } from './processes.ts'
 import type { AgentStatus } from './supervisor.ts'
 import { makeRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
-import { locateAgent } from './where.ts'
+import { isLive, locateAgent, readWhere, thisMachine } from './where.ts'
 
 export type AgentErrorCode =
   /** The agent is not running because a check failed or Fieldbook is not set up; `findings` says what. */
@@ -93,14 +94,17 @@ export const MAX_SUPERVISOR_STARTS = 3
  * The agent is looked for again on each round: a supervisor started at the same moment by a client with another
  * runtime folder may be the one that runs, and the one started here then steps back. When nothing answers and no
  * supervisor this call started is alive (the agent found at first stopped, or the one started here stepped back for
- * one that has gone since), a supervisor is started again, up to MAX_SUPERVISOR_STARTS in all.
+ * one that has gone since), a supervisor is started again, up to MAX_SUPERVISOR_STARTS in all. None is started while
+ * a supervisor of this home is alive that does not answer in time (the one agent.where names, or one that accepts on
+ * the socket and stays silent): a slow answer means busy, or paused, not gone; the wait then ends in `timeout`, which
+ * says so.
  * @throws AgentError `failed` (with findings), `start-failed`, `timeout`, `aborted` or `other-home`.
  */
 export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrStartOptions): Promise<AgentConnection> {
   let files = await locateAgent(paths)
   const timeoutMs = options.timeoutMs ?? 120_000
   const deadline = Date.now() + timeoutMs
-  let status = await askStatus(paths, files)
+  let status = await askStatus(paths, files, Math.max(1000, Math.min(10_000, timeoutMs)))
   if (status !== undefined && (status.state === 'failed' || status.state === 'stopping')) {
     if (status.state === 'failed') await askControl(files.socket, { type: 'stop', force: true }).catch(() => undefined)
     await waitForExit(status.supervisorPid, 30_000)
@@ -108,16 +112,22 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
   let started: { exited: boolean } | undefined
   let starts = 0
   let goneSince: number | undefined
+  /** A supervisor is alive that does not answer the status in time: busy, or paused. */
+  let silent: number | 'unknown' | undefined
   for (;;) {
     if (options.signal?.aborted === true) throw new AgentError('aborted', 'Stopped waiting for the agent.')
     files = await locateAgent(paths)
-    status = await askStatus(paths, files)
+    status = await askStatus(paths, files, Math.max(1000, Math.min(10_000, deadline - Date.now())))
+    silent = undefined
     if (status?.state === 'ready') {
       const connection = await signIn(files, status, options)
       if (connection !== undefined) return connection
     }
     if (status?.state === 'failed') throw new AgentError('failed', status.lastError?.message ?? 'The agent could not start.', status.lastError?.findings ?? [])
     if (status !== undefined || (started !== undefined && !started.exited)) {
+      goneSince = undefined
+    } else if ((silent = await liveSupervisor(paths, files)) !== undefined) {
+      // A slow answer means busy, not gone: no second supervisor while this one is alive.
       goneSince = undefined
     } else if (starts < MAX_SUPERVISOR_STARTS) {
       // A supervisor this process starts uses this process's own runtime folder.
@@ -129,9 +139,28 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
       goneSince ??= Date.now()
       if (Date.now() - goneSince > 3000) throw new AgentError('start-failed', `The agent stopped while it was starting. Its log is ${files.log}.`)
     }
-    if (Date.now() > deadline) throw new AgentError('timeout', `The agent was not ready within ${Math.round(timeoutMs / 1000)} s. Its log is ${files.log}.`)
+    if (Date.now() > deadline) {
+      const seconds = Math.round(timeoutMs / 1000)
+      throw new AgentError(
+        'timeout',
+        silent === undefined
+          ? `The agent was not ready within ${seconds} s. Its log is ${files.log}.`
+          : `The agent is running (supervisor ${silent}) but did not answer within ${seconds} s: it is busy, or stopped by a signal. Fieldbook does not start a second one meanwhile. Try again; if it keeps not answering, stop it (fieldbook agent stop --force, or end process ${silent}). Its log is ${files.log}.`,
+      )
+    }
     await sleep(200)
   }
+}
+
+/**
+ * A supervisor of this home that is alive though its status did not come: the one agent.where names, when it is
+ * alive, or whatever listens on the socket without answering in time.
+ * @returns its process ID (`unknown` when only the socket tells), or `undefined` when there is none.
+ */
+async function liveSupervisor(paths: FieldbookPaths, files: AgentFiles): Promise<number | 'unknown' | undefined> {
+  const record = await readWhere(agentFiles(paths).where).catch(() => undefined)
+  if (record !== undefined && isOwnRunDir(paths, record.runDir) && (await isLive(record, await thisMachine()))) return record.supervisor.pid
+  return (await probeSocket(files.socket)) === 'none' ? undefined : 'unknown'
 }
 
 /** Take the lease, then ask for the sign-in URL; `undefined` when dsh stopped being ready in between. */

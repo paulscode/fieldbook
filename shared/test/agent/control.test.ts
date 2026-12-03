@@ -1,10 +1,11 @@
+import { spawn } from 'node:child_process'
 import { linkSync } from 'node:fs'
 import { lstat, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { AgentUnreachableError, askControl, ControlRefusal, ControlServer } from '../../src/agent/control.ts'
+import { AgentUnreachableError, askControl, ControlRefusal, ControlServer, probeSocket } from '../../src/agent/control.ts'
 import type { ControlHandler } from '../../src/agent/control.ts'
 import { providerBaseUrl, runningProviderFindings, verifyRunningDsh } from '../../src/agent/dsh.ts'
 import { LockTimeoutError, withLock } from '../../src/agent/lock.ts'
@@ -90,6 +91,31 @@ describe('the control socket', () => {
     expect(outcomes.filter((outcome) => outcome === 'already-running')).toHaveLength(2)
     const answer = await askControl(socket, { type: 'ping' })
     expect(['a', 'b', 'c']).toContain(answer['name'])
+  })
+
+  it.skipIf(process.platform === 'win32')('leaves the socket to a server that is paused: it does not answer, but it is alive', async () => {
+    // A server in a process of its own, then stopped with SIGSTOP, as a stall of its event loop would leave it.
+    const child = spawn(process.execPath, ['-e', `require('node:net').createServer(() => {}).listen(${JSON.stringify(socket)}, () => process.stdout.write('up\\n'))`], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    })
+    try {
+      await new Promise<void>((resolve) => child.stdout.once('data', () => resolve()))
+      process.kill(child.pid ?? 0, 'SIGSTOP')
+      const started = Date.now()
+      expect(await probeSocket(socket, 300)).toBe('silent')
+      expect(Date.now() - started).toBeLessThan(2000)
+      expect(await ControlServer.listen(socket, lock, handlers('newcomer'))).toBe('already-running')
+      expect((await lstat(socket)).isSocket()).toBe(true)
+    } finally {
+      process.kill(child.pid ?? 0, 'SIGCONT')
+      child.kill('SIGKILL')
+      await new Promise((resolve) => child.once('exit', resolve))
+    }
+    // Its process gone, the file is stale: nothing accepts on it.
+    expect(await probeSocket(socket)).toBe('none')
+    expect(await probeSocket(join(folder, 'nothing.sock'))).toBe('none')
+    expect(await listen('new')).toBeInstanceOf(ControlServer)
+    expect(await probeSocket(socket)).toBe('answers')
   })
 
   it('replaces a socket file nobody listens on any more', async () => {

@@ -6,6 +6,8 @@ import { agentStatus, AgentError, findOrStartAgent, MAX_SUPERVISOR_STARTS, stopA
 import { ControlRefusal, ControlServer } from '../../src/agent/control.ts'
 import type { ControlHandler } from '../../src/agent/control.ts'
 import { agentFiles } from '../../src/agent/files.ts'
+import { identityOf } from '../../src/agent/processes.ts'
+import { thisMachine, writeWhere } from '../../src/agent/where.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
 
@@ -162,5 +164,18 @@ describe('a client whose supervisor goes', () => {
       message: `The agent stopped while it was starting. Its log is ${paths.agentLog}.`,
     })
     expect(await startsIn(count)).toBe(MAX_SUPERVISOR_STARTS)
+  })
+})
+
+describe.skipIf(process.platform !== 'linux')('a client whose supervisor is alive but does not answer', () => {
+  it('starts no second one while agent.where names a live supervisor, and says so when its wait is over', async () => {
+    // This test's own process stands for the supervisor: alive, recorded in agent.where, and not answering.
+    await writeWhere(agentFiles(paths).where, { version: 1, runDir: paths.runDir, ...(await thisMachine()), supervisor: await identityOf(process.pid) })
+    const { count, ...supervisor } = await standIn(0)
+    await expect(findOrStartAgent(paths, { supervisor, client: 'cli', lease: 'none', timeoutMs: 2000 })).rejects.toMatchObject({
+      code: 'timeout',
+      message: `The agent is running (supervisor ${process.pid}) but did not answer within 2 s: it is busy, or stopped by a signal. Fieldbook does not start a second one meanwhile. Try again; if it keeps not answering, stop it (fieldbook agent stop --force, or end process ${process.pid}). Its log is ${paths.agentLog}.`,
+    })
+    expect(await startsIn(count)).toBe(0)
   })
 })

@@ -171,6 +171,33 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     gw.close()
   })
 
+  it('keeps its socket while its supervisor is paused: a client waits and says why, a newcomer steps back, and it answers again after', async () => {
+    const target = await home()
+    const first = await connect(target)
+    const supervisor = first.status.supervisorPid
+    const files = agentFiles(target.paths)
+    const serve = supervisorFor(target)
+    let waited: AgentError | undefined
+    let newcomer: ReturnType<typeof spawnSync> | undefined
+    process.kill(supervisor, 'SIGSTOP')
+    try {
+      waited = await findOrStartAgent(target.paths, { supervisor: serve, client: 'cli', lease: 'none', timeoutMs: 6000 }).then(
+        () => undefined,
+        (error: unknown) => error as AgentError,
+      )
+      newcomer = spawnSync(serve.command, serve.args, { env: target.env, encoding: 'utf8', timeout: 60_000 })
+      expect(existsSync(files.socket)).toBe(true)
+    } finally {
+      process.kill(supervisor, 'SIGCONT')
+    }
+    expect(waited).toMatchObject({ code: 'timeout', message: expect.stringContaining(`The agent is running (supervisor ${supervisor}) but did not answer within 6 s`) })
+    expect(newcomer?.status).toBe(5)
+    expect(readFileSync(files.log, 'utf8')).toContain(`did not start: supervisor ${supervisor} already runs the agent of this Fieldbook home`)
+    expect(await agentStatus(target.paths)).toMatchObject({ supervisorPid: supervisor, dshPid: first.status.dshPid, state: 'ready' })
+    expect(await readWhere(files.where)).toMatchObject({ supervisor: { pid: supervisor } })
+    expect((await connect(target)).status.supervisorPid).toBe(supervisor)
+  })
+
   it('stops on request: dsh, the supervisor, agent.json and the socket all go', async () => {
     const target = await home()
     const connection = await connect(target)

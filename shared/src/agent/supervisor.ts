@@ -3,9 +3,10 @@
 // `fieldbook agent start` and findOrStartAgent start it detached.
 //
 // Its life:
-// 1. Listen on agent.sock in the runtime folder; if another supervisor answers there, leave it be. Then record in
-//    agent.where, in the data folder, that this one runs the agent and in which runtime folder (where.ts); if the
-//    supervisor recorded there is alive, in another runtime folder, leave that one be too.
+// 1. Record in agent.where, in the data folder, that this one runs the agent and in which runtime folder (where.ts);
+//    if the supervisor recorded there is alive (in this runtime folder or another), leave it be, however slowly it
+//    answers. Then listen on agent.sock in the runtime folder; if another supervisor listens there, answering or not,
+//    leave it be too; only a socket nobody listens on is replaced (control.ts).
 // 2. Stop the dsh of a supervisor that was killed: only when agent.json is from this computer and this boot, the
 //    process it names is alive with the recorded start time, and its command line is the pinned dsh's for this home.
 // 3. Before each start of dsh, the lockdown check (lockdown.ts): the patch is generated again from config.json, so
@@ -48,6 +49,8 @@ import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import { redactSecrets } from '../redact.ts'
 import { sandboxFolders } from '../sandbox-runner.ts'
 import type { SandboxRunnerOptions } from '../sandbox-runner.ts'
+import { ActivityCache, countActivity } from './activity.ts'
+import type { Activity } from './activity.ts'
 import { ControlRefusal, ControlServer } from './control.ts'
 import type { ControlAnswer, ControlHandler } from './control.ts'
 import { DeadlineError, withDeadline } from './deadline.ts'
@@ -227,6 +230,15 @@ const STEPS = {
   copy: { step: "the check of dsh's copy of the patch", ms: 10_000 },
 } as const
 
+/**
+ * How long asking dsh what its sessions and jobs are doing may take: well within the 10 s a client waits for the
+ * status answer, which asks it, together with the rest of the answer.
+ */
+const ACTIVITY_DEADLINE_MS = 5000
+
+/** How old the activity in a status answer may be: status answers asked for at once share one question to dsh. */
+const STATUS_ACTIVITY_AGE_MS = 2000
+
 /** How long dsh's configuration dump may take. */
 const DUMP_MS = 60_000
 
@@ -247,12 +259,6 @@ interface Halt {
   readonly then: 'restart' | 'failed'
   readonly message: string
   readonly findings: readonly CheckFinding[]
-}
-
-/** What sessions and jobs are doing, as far as dsh says. */
-interface Activity {
-  readonly sessionsRunning: number
-  readonly jobsRunning: number
 }
 
 /** Something stands in the way of starting dsh that a check cannot fix: Fieldbook is not set up. */
@@ -301,6 +307,15 @@ class Supervisor {
   #halt: Halt | undefined
   /** The checks while dsh runs, one at a time. */
   #checks: Promise<unknown> = Promise.resolve()
+  /** What sessions and jobs are doing in the running dsh, asked for a few at a time and kept for a moment. */
+  readonly #activityCache = new ActivityCache(async () => {
+    const gateway = this.#gateway
+    if (gateway === undefined) return null
+    return countActivity(
+      { listSessions: () => listSessions(gateway, { timeoutMs: 5000 }), listJobs: (sessionId) => listJobs(gateway, sessionId, { timeoutMs: 5000 }) },
+      { deadlineMs: ACTIVITY_DEADLINE_MS },
+    )
+  })
   /** The warnings of the last checks that passed: of dsh's home and its dump, and of the running dsh. */
   #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[] } = { home: [], running: [] }
 
@@ -325,21 +340,31 @@ class Supervisor {
     await makeRunFolder(this.#files.runDir)
     await mkdir(this.#files.clientsDir, { recursive: true, mode: 0o700 })
     await mkdir(dirname(this.#files.log), { recursive: true, mode: 0o700 })
-    const control = await ControlServer.listen(this.#files.socket, this.#files.socketLock, this.#handlers())
-    if (control === 'already-running') return 'already-running'
-    this.#control = control
+    // agent.where first: while the supervisor recorded there is alive, in this runtime folder or another, this one
+    // leaves it be, however slowly it answers (busy, or paused); and a socket is replaced only by the supervisor that
+    // holds the claim, so never while a live one is known.
     let claim: { refused?: WhereRecord; stale?: WhereRecord }
     try {
       claim = await this.#claimWhere()
     } catch (error) {
       this.#log.note(`supervisor ${process.pid} could not record where the agent runs, in ${this.#files.where}: ${messageOf(error)}`)
-      await control.close()
       throw error
     }
-    if (claim.refused !== undefined) {
-      await control.close()
-      return this.#leaveTo(claim.refused)
+    if (claim.refused !== undefined) return this.#leaveTo(claim.refused)
+    let control: ControlServer | 'already-running'
+    try {
+      control = await ControlServer.listen(this.#files.socket, this.#files.socketLock, this.#handlers())
+    } catch (error) {
+      await this.#releaseWhere()
+      throw error
     }
+    if (control === 'already-running') {
+      // A supervisor agent.where did not know of (one where /proc cannot tell it is alive) listens here: it stays.
+      await this.#releaseWhere()
+      this.#log.note(`supervisor ${process.pid} did not start: another supervisor listens on ${this.#files.socket}`)
+      return 'already-running'
+    }
+    this.#control = control
     this.#log.note(`supervisor ${process.pid} started${this.#options.startedBy === undefined ? '' : ` by ${this.#options.startedBy}`}, with its files in ${this.#files.runDir}`)
 
     const onSignal = (): void => this.#stop('signal')
@@ -391,10 +416,16 @@ class Supervisor {
     return withLock(files.whereLock, async () => {
       const recorded = await readWhere(files.where)
       const mine = recorded !== undefined && recorded.supervisor.pid === this.#self.pid && recorded.supervisor.startTime === this.#self.startTime
-      if (recorded !== undefined && !mine && (await isLive(recorded, this.#machine))) return { refused: recorded }
+      // A record of a folder that is not this home's is no supervisor of this home, alive or not.
+      if (recorded !== undefined && !mine && isOwnRunDir(this.#options.paths, recorded.runDir) && (await isLive(recorded, this.#machine))) return { refused: recorded }
       await writeWhere(files.where, { version: 1, runDir: files.runDir, host: this.#machine.host, bootId: this.#machine.bootId, supervisor: this.#self })
       return recorded === undefined || mine ? {} : { stale: recorded }
     })
+  }
+
+  /** Give up this supervisor's claim of agent.where, if it is still this one's. */
+  async #releaseWhere(): Promise<void> {
+    await withLock(this.#files.whereLock, () => removeWhere(this.#files.where, this.#self)).catch((error: unknown) => this.#log.note(`could not remove ${this.#files.where}: ${messageOf(error)}`))
   }
 
   /** Leave the agent to the live supervisor agent.where names. */
@@ -941,6 +972,7 @@ class Supervisor {
     this.#checkedPrint = undefined
     this.#gateway?.close()
     this.#gateway = undefined
+    this.#activityCache.clear()
     this.#dsh = undefined
     this.#dshIdentity = null
     this.#launchUrl = null
@@ -1027,27 +1059,12 @@ class Supervisor {
   }
 
   /**
-   * Running sessions and background jobs. Jobs live in dsh's memory and belong to sessions whose agent is loaded,
-   * so those are the sessions asked; each answers for its own jobs and for the ones no session owns.
-   * @returns the counts, or `null` when dsh did not say.
+   * Running sessions and background jobs (countActivity: the sessions' jobs asked for a few at a time, all within a
+   * deadline), no older than `maxAgeMs`.
+   * @returns the counts, or `null` when dsh is not running or did not say in time.
    */
-  async #activity(): Promise<Activity | null> {
-    const gateway = this.#gateway
-    if (gateway === undefined) return null
-    try {
-      const sessions = await listSessions(gateway, { timeoutMs: 5000 })
-      const sessionsRunning = sessions.filter((session) => session.running).length
-      if (sessionsRunning > 0) return { sessionsRunning, jobsRunning: 0 }
-      const running = new Set<string>()
-      for (const session of sessions.filter((candidate) => candidate.agentAvailable).slice(0, 50)) {
-        for (const job of await listJobs(gateway, session.sessionId, { timeoutMs: 5000 })) {
-          if (job.status === 'running' || job.status === 'stopping') running.add(job.id)
-        }
-      }
-      return { sessionsRunning, jobsRunning: running.size }
-    } catch {
-      return null
-    }
+  async #activity(maxAgeMs = 0): Promise<Activity | null> {
+    return this.#gateway === undefined ? null : this.#activityCache.get(maxAgeMs)
   }
 
   // --- The control socket ---
@@ -1115,7 +1132,7 @@ class Supervisor {
   }
 
   async #status(): Promise<AgentStatus> {
-    const activity = this.#state === 'ready' ? await this.#activity() : null
+    const activity = this.#state === 'ready' ? await this.#activity(STATUS_ACTIVITY_AGE_MS) : null
     return {
       state: this.#state,
       supervisorPid: process.pid,
@@ -1200,7 +1217,7 @@ class Supervisor {
     const record = await readAgentRecord(this.#files.record).catch(() => undefined)
     if (record?.supervisor.pid === process.pid) await rm(this.#files.record, { force: true })
     // Before the socket goes: a client that finds no answer here then finds no live record either, and starts anew.
-    await withLock(this.#files.whereLock, () => removeWhere(this.#files.where, this.#self)).catch((error: unknown) => this.#log.note(`could not remove ${this.#files.where}: ${messageOf(error)}`))
+    await this.#releaseWhere()
     await this.#control?.close()
     this.#log.note(`supervisor ${process.pid} stopped (${this.#stopReason})`)
   }

@@ -2,11 +2,14 @@
 // `{id, type, ...}`; its answer is `{id, ok: true, ...}` or `{id, ok: false, error: {code, message}}`. The requests
 // are a table of handlers, so that more can be added (checkpoints for undo will be).
 //
-// Listening on the socket is also what makes a supervisor the only one for its Fieldbook home. The socket file is
-// created by listening; a second supervisor's listen fails with EADDRINUSE, and it then asks the socket whether
-// anyone answers. Only when nobody does is the file stale (left by a supervisor that was killed), and only then is
+// Listening on the socket is also what makes a supervisor the only one for its runtime folder. The socket file is
+// created by listening; a second supervisor's listen fails with EADDRINUSE, and it then looks at what is there
+// (probeSocket). A supervisor that answers, or one that accepts the connection and does not answer in time (busy,
+// or paused: the kernel accepts for a process that is stopped), is alive, and the socket is left to it. Only when
+// nothing accepts the connection (ECONNREFUSED: the process that listened is gone) is the file stale, and only then is
 // it removed and the listen tried again, under a lock file, so that of two supervisors starting at the same moment
-// exactly one removes it and listens.
+// exactly one removes it and listens. The supervisor has claimed agent.where before (supervisor.ts), which it does
+// only when no live supervisor is recorded there: so a socket is replaced only when no live supervisor is known.
 import { chmod, lstat, rm } from 'node:fs/promises'
 import { createConnection, createServer } from 'node:net'
 import type { Server, Socket } from 'node:net'
@@ -60,9 +63,9 @@ export class ControlServer {
       const sockets = new Set<Socket>()
       const server = createServer((socket) => serve(socket, sockets, handlers))
       if (await listenOn(server, socketPath)) return ControlServer.#ready(server, sockets, socketPath)
-      if (await answersPing(socketPath)) return 'already-running'
+      if ((await probeSocket(socketPath)) !== 'none') return 'already-running'
       const outcome = await withLock(lockPath, async () => {
-        if (await answersPing(socketPath)) return 'already-running' as const
+        if ((await probeSocket(socketPath)) !== 'none') return 'already-running' as const
         await removeStaleSocket(socketPath)
         return (await listenOn(server, socketPath)) ? ('listening' as const) : ('taken' as const)
       })
@@ -121,13 +124,42 @@ async function removeStaleSocket(socketPath: string): Promise<void> {
   await rm(socketPath, { force: true })
 }
 
-async function answersPing(socketPath: string): Promise<boolean> {
-  try {
-    const answer = await askControl(socketPath, { type: 'ping' }, { timeoutMs: PING_TIMEOUT_MS })
-    return answer['ok'] === true
-  } catch {
-    return false
-  }
+/**
+ * What is at a control socket's path:
+ * - `answers`: a supervisor answered a ping;
+ * - `silent`: something accepted the connection and did not answer within `timeoutMs`, or the connection could not
+ *   be made for another reason than that nobody listens: a supervisor that is busy or paused, which is alive;
+ * - `none`: no socket file, or nobody listens on it (the process that did is gone).
+ */
+export type SocketProbe = 'answers' | 'silent' | 'none'
+
+/** What connecting says when nothing listens at a socket's path, or nothing could. */
+const NOTHING_THERE = ['ENOENT', 'ECONNREFUSED', 'ENOTDIR', 'EINVAL', 'ENAMETOOLONG']
+
+export function probeSocket(socketPath: string, timeoutMs = PING_TIMEOUT_MS): Promise<SocketProbe> {
+  return new Promise((resolve) => {
+    const socket = createConnection(socketPath)
+    socket.setEncoding('utf8')
+    let buffer = ''
+    let settled = false
+    const finish = (outcome: SocketProbe): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      resolve(outcome)
+    }
+    const timer = setTimeout(() => finish('silent'), timeoutMs)
+    socket.on('connect', () => socket.write(`${JSON.stringify({ type: 'ping', id: 1 })}\n`))
+    socket.on('data', (chunk: string) => {
+      buffer += chunk
+      if (buffer.includes('\n')) finish('answers')
+    })
+    // Nobody listens, or nothing can listen at that path (too long, or not in a folder): nothing is there.
+    socket.on('error', (error: NodeJS.ErrnoException) => finish(NOTHING_THERE.includes(error.code ?? '') ? 'none' : 'silent'))
+    // Accepted, then closed without an answer: something listens there.
+    socket.on('close', () => finish('silent'))
+  })
 }
 
 function serve(socket: Socket, sockets: Set<Socket>, handlers: Readonly<Record<string, ControlHandler>>): void {
