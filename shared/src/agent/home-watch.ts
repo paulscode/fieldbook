@@ -1,7 +1,8 @@
 // Watching dsh's home while dsh runs. dsh reads its configuration layers again at every settings write, and a file
 // put into its home after the checks before the start would be read then: so the supervisor watches the folders
-// those layers and dsh's profile are in (the home's top level, profiles/ and profiles/web/), and checks again when
-// what is in them has changed.
+// those layers and dsh's profile are in (the home's top level, profiles/ and profiles/web/), and the agents' home
+// Fieldbook gives dsh, where instructions and skills for every session would go, and checks again when what is in
+// them has changed.
 //
 // What counts as a change is the content: a fingerprint of the names, kinds and file contents in those folders.
 // dsh's own configuration dump rewrites profiles/web/cordis.yml with the same text, so it leaves the fingerprint as
@@ -14,9 +15,9 @@ import type { FSWatcher } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { FieldbookPaths } from '../paths.ts'
 
-/** The folders watched: dsh's home itself, its profiles, and the web profile. */
+/** The folders watched: dsh's home itself, its profiles, the web profile, and the agents' home. */
 export function watchedFolders(paths: FieldbookPaths): string[] {
-  return [paths.dshHome, join(paths.dshHome, 'profiles'), dirname(paths.profilePackageJson)]
+  return [paths.dshHome, join(paths.dshHome, 'profiles'), dirname(paths.profilePackageJson), paths.agentsHome]
 }
 
 /** Files larger than this are taken by size and time rather than read: dsh's layers and lists are small. */

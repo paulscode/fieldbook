@@ -17,8 +17,8 @@ afterEach(async () => {
 })
 
 describe("the fingerprint of dsh's home", () => {
-  it("is of dsh's home, its profiles and its web profile", () => {
-    expect(folders).toEqual([join(root, 'data', 'dsh-home'), join(root, 'data', 'dsh-home', 'profiles'), join(root, 'data', 'dsh-home', 'profiles', 'web')])
+  it("is of dsh's home, its profiles, its web profile and the agents' home", () => {
+    expect(folders).toEqual([join(root, 'data', 'dsh-home'), join(root, 'data', 'dsh-home', 'profiles'), join(root, 'data', 'dsh-home', 'profiles', 'web'), join(root, 'data', 'agents-home')])
   })
 
   it('stays when the same text is written again, and changes with any content, name, kind or link', async () => {
