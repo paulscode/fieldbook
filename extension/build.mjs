@@ -3,10 +3,11 @@
 //
 //   node build.mjs                 a development build, with source maps
 //   node build.mjs --production    what the .vsix carries: minified, no source maps
-import { copyFileSync, mkdirSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import { build } from 'esbuild'
+import { noticesText } from './scripts/notices.mjs'
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url))
 const production = process.argv.includes('--production')
@@ -18,12 +19,14 @@ const common = {
   bundle: true,
   minify: production,
   sourcemap: production ? false : 'linked',
-  // The licences of the bundled packages, in a file beside each bundle (dist/*.LEGAL.txt), which the .vsix carries.
-  legalComments: 'linked',
+  // The bundled packages' licences go whole into dist/THIRD_PARTY_LICENSES.txt (below), not as comments.
+  legalComments: 'none',
+  // What went into each bundle, for that file.
+  metafile: true,
   logLevel: 'warning',
 }
 
-await Promise.all([
+const results = await Promise.all([
   build({
     ...common,
     entryPoints: [here('./src/host/extension.ts')],
@@ -48,5 +51,13 @@ await Promise.all([
   }),
 ]).catch(() => process.exit(1))
 
+// Every package the bundles carry, with its licence text, from what esbuild says went into them. The .vsix carries it.
+writeFileSync(
+  here('./dist/THIRD_PARTY_LICENSES.txt'),
+  noticesText(
+    results.map((result) => result.metafile),
+    process.cwd(),
+  ),
+)
 // The notice for text Fieldbook copies from DeepSeek Harness (shared/src/presets.ts), which the host bundle may carry.
 copyFileSync(here('../THIRD_PARTY_NOTICES.md'), here('./dist/THIRD_PARTY_NOTICES.md'))

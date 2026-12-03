@@ -7,5 +7,5 @@
 !dist/extension.js
 !dist/webview.js
 !dist/webview.css
-!dist/*.LEGAL.txt
+!dist/THIRD_PARTY_LICENSES.txt
 !dist/THIRD_PARTY_NOTICES.md
