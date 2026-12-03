@@ -1,5 +1,5 @@
-import { realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AgentError, checkSessionFolder, fieldbookPaths } from '@fieldbook/shared'
@@ -9,9 +9,11 @@ import { parseArgs, UsageError } from '../src/args.ts'
 import { describeAgent } from '../src/commands/agent.ts'
 import { describeToolCall } from '../src/commands/run.ts'
 import { describeServer, describeStatus } from '../src/commands/status.ts'
+import { openInBrowser, redirectPage } from '../src/commands/web.ts'
 import { describeAgentError, EXIT, exitCodeFor, overrides, supervisorCommand } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { HELP, main } from '../src/main.ts'
+import type { Signals, StopSignal } from '../src/signals.ts'
 
 let home = ''
 beforeEach(async () => {
@@ -38,6 +40,31 @@ function io(env: NodeJS.ProcessEnv = {}): Io & { stdout: string; stderr: string 
     script: '/opt/fieldbook/fieldbook.js',
   }
   return captured
+}
+
+/** Stop signals a test sends itself, instead of the process's. */
+function fakeSignals(): Signals & { send(signal: StopSignal): void; readonly listening: number } {
+  const listeners = new Set<(signal: StopSignal) => void>()
+  return {
+    on(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    send(signal) {
+      for (const listener of [...listeners]) listener(signal)
+    },
+    get listening() {
+      return listeners.size
+    },
+  }
+}
+
+async function until(check: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for a condition')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
 }
 
 describe('the command line', () => {
@@ -170,6 +197,123 @@ describe('fieldbook run', () => {
       expect(await main(['run', '--cwd', cwd, 'do something'], out)).toBe(EXIT.failed)
       expect(out.stderr).toBe(`${verdict.message}\n`)
     }
+  })
+})
+
+describe('fieldbook web, opening the browser', () => {
+  // Obviously not a real sign-in address: nothing listens there.
+  const LAUNCH_URL = 'http://127.0.0.1:9/?token=TESTTEST-not-a-launch-token'
+  let runDir = ''
+  let bin = ''
+  let report = ''
+
+  /**
+   * A stand-in for xdg-open in a folder of its own, which hands the page to a stand-in browser. `browse`: it reads the
+   * page, asks for the address in it, then asks again, and writes what it saw to a report. `fail`: xdg-open fails.
+   * `idle`: it ends without asking.
+   */
+  async function fakeOpener(mode: 'browse' | 'fail' | 'idle'): Promise<NodeJS.ProcessEnv> {
+    bin = join(home, 'bin')
+    report = join(home, 'report.json')
+    await mkdir(bin, { recursive: true })
+    const browser = join(home, 'fake-browser.mjs')
+    await writeFile(
+      browser,
+      [
+        "import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'",
+        'const [report, mode, ...args] = process.argv.slice(2)',
+        "if (mode === 'fail') process.exit(3)",
+        'const facts = { args }',
+        "if (mode === 'browse') {",
+        '  const page = args[0]',
+        "  const text = readFileSync(page, 'utf8')",
+        '  facts.pageMode = (statSync(page).mode & 0o777).toString(8)',
+        "  facts.holdsToken = text.includes('token=')",
+        '  const address = /location\\.replace\\("([^"]+)"\\)/.exec(text)?.[1]',
+        '  facts.address = address',
+        '  facts.refresh = text.includes(`<meta http-equiv="refresh" content="0;url=${address}">`)',
+        "  const first = await fetch(address, { redirect: 'manual' })",
+        "  facts.first = { status: first.status, location: first.headers.get('location') }",
+        '  for (let i = 0; i < 100 && existsSync(page); i += 1) await new Promise((resolve) => setTimeout(resolve, 20))',
+        '  facts.pageGone = !existsSync(page)',
+        "  try { facts.second = (await fetch(address, { redirect: 'manual' })).status } catch { facts.second = 'refused' }",
+        '}',
+        'writeFileSync(report, JSON.stringify(facts))',
+        '',
+      ].join('\n'),
+    )
+    const opener = join(bin, 'xdg-open')
+    await writeFile(opener, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(browser)} ${JSON.stringify(report)} ${mode} "$@"\n`)
+    await chmod(opener, 0o755)
+    runDir = join(home, 'run')
+    await mkdir(runDir, { mode: 0o700, recursive: true })
+    await rm(report, { force: true })
+    return { PATH: bin }
+  }
+
+  const pagesLeft = (): string[] => readdirSync(runDir).filter((name) => name.endsWith('.html'))
+
+  it('hands xdg-open only a page in the runtime folder, mode 0600, which leads to a one-time address, and deletes it once that is asked for', async () => {
+    const out = io(await fakeOpener('browse'))
+    expect(await openInBrowser(LAUNCH_URL, runDir, out)).toBe(EXIT.ok)
+    expect(out.stdout).toBe("DeepSeek Harness's own web UI is open in your browser. The agent keeps running for it for up to eight hours, or until fieldbook agent stop.\n")
+    await until(() => existsSync(report))
+    const facts = JSON.parse(readFileSync(report, 'utf8')) as Record<string, unknown>
+    // xdg-open's command line, which every user can read, holds the page's path and nothing else.
+    expect(facts['args']).toEqual([expect.stringMatching(new RegExp(`^${runDir}/web-[A-Za-z0-9_-]+\\.html$`))])
+    expect(facts).toMatchObject({ pageMode: '600', holdsToken: false, refresh: true, pageGone: true })
+    expect(facts['address']).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{32}$/)
+    expect(facts['first']).toEqual({ status: 303, location: LAUNCH_URL })
+    // The address works once: the server answers no more, or not with the redirect.
+    expect(['refused', 404]).toContain(facts['second'])
+    expect(pagesLeft()).toEqual([])
+  })
+
+  it('deletes the page when xdg-open fails, or the browser never asks, and says to use --print', async () => {
+    const failing = io(await fakeOpener('fail'))
+    expect(await openInBrowser(LAUNCH_URL, runDir, failing)).toBe(EXIT.failed)
+    expect(failing.stderr).toBe('The browser could not be opened (xdg-open ended with exit code 3). Try fieldbook web --print.\n')
+    expect(pagesLeft()).toEqual([])
+    const idle = io(await fakeOpener('idle'))
+    expect(await openInBrowser(LAUNCH_URL, runDir, idle, { waitMs: 300 })).toBe(EXIT.failed)
+    expect(idle.stderr).toBe('The browser did not open the page (a browser confined as a snap may not be allowed to read it where Fieldbook keeps it). Try fieldbook web --print.\n')
+    expect(pagesLeft()).toEqual([])
+    const missing = io({ PATH: join(home, 'nothing-here') })
+    expect(await openInBrowser(LAUNCH_URL, runDir, missing)).toBe(EXIT.failed)
+    expect(missing.stderr).toMatch(/^The browser could not be opened \(.*ENOENT.*\)\. Try fieldbook web --print\.\n$/)
+    expect(pagesLeft()).toEqual([])
+  })
+
+  it('deletes the page and closes the address on Ctrl-C, SIGTERM or SIGHUP, and exits 130', async () => {
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+      const out = io(await fakeOpener('idle'))
+      const signals = fakeSignals()
+      const opening = openInBrowser(LAUNCH_URL, runDir, out, { signals })
+      await until(() => pagesLeft().length === 1 && signals.listening === 1)
+      const address = /location\.replace\("([^"]+)"\)/.exec(readFileSync(join(runDir, pagesLeft()[0] ?? ''), 'utf8'))?.[1] ?? ''
+      signals.send(signal)
+      expect(await opening).toBe(EXIT.cancelled)
+      expect(pagesLeft()).toEqual([])
+      expect(signals.listening).toBe(0)
+      await expect(fetch(address, { redirect: 'manual' })).rejects.toThrow()
+    }
+  })
+
+  it('says so when the page cannot be written', async () => {
+    const out = io(await fakeOpener('browse'))
+    expect(await openInBrowser(LAUNCH_URL, join(home, 'no-such-folder'), out)).toBe(EXIT.failed)
+    expect(out.stderr).toMatch(/^Fieldbook could not write the page that opens the browser, in .*no-such-folder \(.*ENOENT.*\)\. Try fieldbook web --print\.\n$/)
+  })
+
+  it('writes a page that sends the browser on with a meta refresh and a script, its address escaped for each', () => {
+    const page = redirectPage('http://127.0.0.1:1234/a"b<c>&d')
+    expect(page).toContain('<meta http-equiv="refresh" content="0;url=http://127.0.0.1:1234/a&quot;b&lt;c&gt;&amp;d">')
+    expect(page).toContain('<script>location.replace("http://127.0.0.1:1234/a\\"b\\u003cc>&d")</script>')
+    expect(page).toContain('<meta name="referrer" content="no-referrer">')
+  })
+
+  it('says in the help what the browser keeps', () => {
+    expect(HELP).toContain('The browser\n      keeps the sign-in address in its history, and a sign-in cookie for 30 days')
   })
 })
 

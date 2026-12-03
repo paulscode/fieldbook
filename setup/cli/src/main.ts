@@ -19,7 +19,9 @@ Usage:
   fieldbook status [--json]
       The server, its status for this computer when it offers one, and the agent.
   fieldbook web [--print]
-      Open DeepSeek Harness's own web UI, served by the shared agent, in your browser.
+      Open DeepSeek Harness's own web UI, served by the shared agent, in your browser. The browser
+      keeps the sign-in address in its history, and a sign-in cookie for 30 days: while the agent
+      runs, whoever uses that browser can use the agent as you.
       --print   print its sign-in address instead. Anyone who has that address can use the agent as you.
   fieldbook agent start | stop [--force] | status [--json] | serve
       The shared agent: one for this computer, used by every VS Code window and by fieldbook run.

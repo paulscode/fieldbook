@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -109,6 +109,48 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
     const json = await fieldbook(['agent', 'status', '--json'])
     expect(JSON.parse(json.stdout)).toMatchObject({ state: 'ready', startedBy: 'cli' })
     expect(json.stdout).not.toContain('token')
+  })
+
+  it('opens the web UI through a page in the runtime folder, which xdg-open is given and which is gone afterwards', async () => {
+    // A stand-in for xdg-open and the browser it starts: it reads the page, follows it to the one-time address and on
+    // to dsh, and reports what it saw; never the sign-in address itself.
+    const bin = join(home.root, 'fake-bin')
+    const report = join(home.root, 'browser.json')
+    mkdirSync(bin, { recursive: true })
+    const browser = join(home.root, 'fake-browser.mjs')
+    writeFileSync(
+      browser,
+      [
+        "import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'",
+        'const [report, page, ...rest] = process.argv.slice(2)',
+        "const text = readFileSync(page, 'utf8')",
+        'const pageMode = statSync(page).mode & 0o777',
+        'const address = /location\\.replace\\("([^"]+)"\\)/.exec(text)?.[1]',
+        "const first = await fetch(address, { redirect: 'manual' })",
+        "const location = first.headers.get('location') ?? ''",
+        "const signin = await fetch(location, { redirect: 'manual' })",
+        "const cookie = signin.headers.getSetCookie().find((header) => header.startsWith('dsh-auth-')) ?? ''",
+        'for (let i = 0; i < 100 && existsSync(page); i += 1) await new Promise((resolve) => setTimeout(resolve, 20))',
+        'writeFileSync(report, JSON.stringify({',
+        '  args: [page, ...rest], pageMode, holdsToken: text.includes("token="),',
+        '  first: first.status, toSignIn: /^http:\\/\\/127\\.0\\.0\\.1:\\d+\\/\\?token=[A-Za-z0-9_-]+$/.test(location),',
+        "  signin: signin.status, maxAge: /Max-Age=(\\d+)/.exec(cookie)?.[1] ?? null, pageGone: !existsSync(page),",
+        '}))',
+        '',
+      ].join('\n'),
+    )
+    writeFileSync(join(bin, 'xdg-open'), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(browser)} ${JSON.stringify(report)} "$@"\n`, { mode: 0o755 })
+    const result = await runIn(home, { ...home.env, PATH: `${bin}:${home.env['PATH'] ?? ''}` }, ['web'])
+    expect(result).toMatchObject({ code: 0, stdout: "DeepSeek Harness's own web UI is open in your browser. The agent keeps running for it for up to eight hours, or until fieldbook agent stop.\n" })
+    await eventually(() => existsSync(report), 10_000, 'the stand-in browser to report')
+    const facts = JSON.parse(readFileSync(report, 'utf8')) as Record<string, unknown>
+    expect(facts['args']).toEqual([expect.stringMatching(new RegExp(`^${home.paths.runDir}/web-[A-Za-z0-9_-]+\\.html$`))])
+    // The page could be read only by the person; it led to the one-time address only, which led to dsh's sign-in.
+    expect(facts).toMatchObject({ pageMode: 0o600, holdsToken: false, first: 303, toSignIn: true, signin: 303, pageGone: true })
+    // dsh's cookie lasts 30 days, as fieldbook --help and the README say.
+    expect(facts['maxAge']).toBe(String(30 * 24 * 60 * 60))
+    expect((await fieldbook(['--help'])).stdout).toContain('a sign-in cookie for 30 days')
+    expect(readdirSync(home.paths.runDir).filter((name) => name.endsWith('.html'))).toEqual([])
   })
 
   it('stops the agent', async () => {
