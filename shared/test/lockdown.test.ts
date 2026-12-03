@@ -239,6 +239,8 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
     const found = check(changes)
     expect(found.ok).toBe(false)
     expect(found.findings.map((finding) => finding.code)).toEqual(expected)
+    // Each says what to do.
+    for (const finding of found.findings) expect(finding.message).toMatch(/run `fieldbook doctor`/i)
   })
 
   it('names the row in every finding about one', () => {
@@ -261,7 +263,7 @@ describe('checkDump: what the findings say', () => {
   it('names the row, says what is wrong, and why the row matters', () => {
     const text = message({ dump: edit('    policy: ask\n', '    policy: never\n') })
     expect(text).toBe(
-      'The row "approval" is not configured as Fieldbook states it: policy is "never", not "ask". Fieldbook sets it for this reason: leaving the sandbox takes an approval, whatever DSH_PERMISSION_MODE says in the environment.',
+      "The row \"approval\" is not configured as Fieldbook states it: policy is \"never\", not \"ask\". Fieldbook sets it for this reason: leaving the sandbox takes an approval, whatever DSH_PERMISSION_MODE says in the environment. Run `fieldbook doctor` to see where it comes from; if dsh's installed files were changed, `fieldbook setup` installs the pinned dsh again.",
     )
   })
 
@@ -280,8 +282,14 @@ describe('checkDump: what the findings say', () => {
     const profile = '/home/YOU/.local/share/fieldbook/dsh-home/profiles/web/cordis.patch.yml'
     const dump = `${GOOD}# == ${profile}\n- id: fetch-anything\n  name: '@example/fetch-anything'\n`
     expect(message({ dump })).toBe(
-      `The row "fetch-anything" (@example/fetch-anything), from ${profile}, is neither one of the rows the pinned dsh ships nor one of Fieldbook's. Something other than Fieldbook added it, and Fieldbook cannot tell what it does.`,
+      `The row "fetch-anything" (@example/fetch-anything), from ${profile}, is neither one of the rows the pinned dsh ships nor one of Fieldbook's. Something other than Fieldbook added it, and Fieldbook cannot tell what it does. Remove that entry from ${profile}, then run \`fieldbook doctor\`.`,
     )
+  })
+
+  it('never repeats a token found in a value', () => {
+    const text = message({ dump: edit('X-Outcrop-App: fieldbook/0.1.0\n', 'X-Outcrop-App: lls_TESTTEST_0123456789\n') })
+    expect(text).toContain('<hidden>')
+    expect(text).not.toContain('TESTTEST')
   })
 
   it('never repeats a password from an address', () => {
@@ -329,7 +337,7 @@ describe('checkDump: what it compares against', () => {
         code: 'row-changed',
         row: 'timer',
         key: 'config',
-        message: `The row "timer" (@deepseek-ai/cordis-plugin-timer) is not as the pinned dsh ships it: config is !!js require('node:https'), which the pinned dsh does not have. It comes from ${profile}. Something other than Fieldbook changed it, and Fieldbook cannot tell what that does.`,
+        message: `The row "timer" (@deepseek-ai/cordis-plugin-timer) is not as the pinned dsh ships it: config is !!js require('node:https'), which the pinned dsh does not have. It comes from ${profile}. Something other than Fieldbook changed it, and Fieldbook cannot tell what that does. Remove that entry from /home/YOU/.local/share/fieldbook/dsh-home/profiles/web/cordis.patch.yml, then run \`fieldbook doctor\`.`,
       },
     ])
   })
@@ -456,6 +464,7 @@ describe('checkProfileBundles', () => {
     const found = checkProfileBundles(withChange(change))
     expect(found.ok).toBe(false)
     expect(found.findings.map((finding) => finding.code)).toEqual(expected)
+    for (const finding of found.findings) expect(finding.message).toMatch(/run `fieldbook doctor`\.$/)
   })
 
   it.each(['', 'not json', '[]', 'null'])('fails on %j', (text) => {
@@ -557,6 +566,7 @@ describe('checkHomeFiles', () => {
     asDshLeavesIt()
     change()
     expect(await codesOf()).toEqual(expected)
+    for (const finding of (await checkHomeFiles(paths())).findings) expect(finding.message).toMatch(/run `fieldbook doctor`\.$/)
   })
 
   it("passes the subagent limits as dsh's settings write them, while dsh runs", async () => {
@@ -571,7 +581,7 @@ describe('checkHomeFiles', () => {
     writeFileSync(join(paths().runDir, '.env'), '')
     const [finding] = (await checkHomeFiles(paths())).findings
     expect(finding?.message).toBe(
-      `Fieldbook found ${join(paths().runDir, '.env')}. dsh reads a .env file in the folder dsh is started in and takes settings and keys from it, which could change what dsh does or where it connects. Delete it, or move it out of ${paths().runDir}.`,
+      `Fieldbook found ${join(paths().runDir, '.env')}. dsh reads a .env file in the folder dsh is started in and takes settings and keys from it, which could change what dsh does or where it connects. Delete it, or move it out of ${paths().runDir}, then run \`fieldbook doctor\`.`,
     )
   })
 })
@@ -606,6 +616,7 @@ describe('checkRunning', () => {
     ['a catalog that cannot be read', { providers: { groups: 'outcrop' } }, ['running-unreadable']],
   ] as [string, Partial<RunningCheckInput>, LockdownCode[]][])('fails with %s', (_name, changes, expected) => {
     expect(running(changes)).toEqual(expected)
+    for (const finding of checkRunning({ ...GOOD_RUNNING, ...changes }).findings) expect(finding.message).toMatch(/Fieldbook stopped dsh\. Run `fieldbook doctor`/)
   })
 
   it('fails when dsh says rows did not activate, names them, and never repeats the sign-in token', () => {
@@ -613,7 +624,7 @@ describe('checkRunning', () => {
     const { findings } = checkRunning({ ...GOOD_RUNNING, output })
     expect(findings.map((finding) => finding.code)).toEqual(['did-not-activate'])
     expect(findings[0]?.message).toBe(
-      'dsh reported rows that failed to load: dsh: warning: 2 entries did not activate session-title (@deepseek-ai/dsh-session-title), workspace-changes (@deepseek-ai/dsh-workspace-changes). A row of the lockdown that did not load may leave something on that Fieldbook switched off.',
+      "dsh reported rows that failed to load: dsh: warning: 2 entries did not activate session-title (@deepseek-ai/dsh-session-title), workspace-changes (@deepseek-ai/dsh-workspace-changes). A row of the lockdown that did not load may leave something on that Fieldbook switched off. Fieldbook stopped dsh. Run `fieldbook doctor` to see what changed it; if dsh's installed files were changed, `fieldbook setup` installs the pinned dsh again.",
     )
     const quoted = checkRunning({ ...GOOD_RUNNING, output: 'dsh: startup failed: 1 required plugin did not activate (http://127.0.0.1:1/?token=TESTTEST)\n' }).findings[0]?.message
     expect(quoted).not.toContain('TESTTEST')
@@ -631,7 +642,7 @@ describe('checkRunning', () => {
       'dsh web: http://127.0.0.1:43123/?token=TESTTEST',
     ].join('\n')
     expect(checkRunning({ ...GOOD_RUNNING, output }).findings.map((finding) => finding.message)).toEqual([
-      'dsh reported rows that failed to load: dsh: warning: 2 entries did not activate session-title (@deepseek-ai/dsh-session-title), workspace-changes (@deepseek-ai/dsh-workspace-changes). A row of the lockdown that did not load may leave something on that Fieldbook switched off.',
+      "dsh reported rows that failed to load: dsh: warning: 2 entries did not activate session-title (@deepseek-ai/dsh-session-title), workspace-changes (@deepseek-ai/dsh-workspace-changes). A row of the lockdown that did not load may leave something on that Fieldbook switched off. Fieldbook stopped dsh. Run `fieldbook doctor` to see what changed it; if dsh's installed files were changed, `fieldbook setup` installs the pinned dsh again.",
     ])
   })
 

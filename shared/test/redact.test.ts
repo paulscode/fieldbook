@@ -11,6 +11,9 @@ describe('redactSecrets', () => {
     ['cookie: dsh-auth-AbC_d-1=v1.payload.signature; other=1', 'cookie: dsh-auth-AbC_d-1=<hidden>; other=1'],
     [`Authorization: Bearer lls_TESTTEST_0123456789`, 'Authorization: Bearer <hidden>'],
     ['nothing secret here: token is a word', 'nothing secret here: token is a word'],
+    ['apiKey: lls_TESTTEST_0123456789-abc', 'apiKey: <hidden>'],
+    ['"headers":{"X-Key":"lls_TESTTEST_x"}', '"headers":{"X-Key":"<hidden>"}'],
+    ['a word like walls_x stays', 'a word like walls_x stays'],
   ])('%s', (input, output) => {
     expect(redactSecrets(input)).toBe(output)
   })

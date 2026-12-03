@@ -1,8 +1,9 @@
 // Keeping secrets out of messages and logs.
 //
 // dsh prints its sign-in URL with the launch token in it (`dsh web: http://127.0.0.1:<port>/?token=...`), and its
-// sign-in cookie is as good as that token. Anything that could carry either is passed through redactSecrets before
-// it reaches an error message, a log line or a thrown value.
+// sign-in cookie is as good as that token; an Outcrop token (`lls_...`) is the person's own key to the server.
+// Anything that could carry one of them is passed through redactSecrets before it reaches an error message, a log
+// line or a thrown value.
 
 /** What stands in for a secret. */
 export const REDACTED = '<hidden>'
@@ -14,9 +15,11 @@ const PATTERNS: readonly [RegExp, string][] = [
   [/(dsh-auth-[A-Za-z0-9_-]*=)[^;\s"'<>]+/g, `$1${REDACTED}`],
   // A token in an Authorization header.
   [/(Bearer\s+)[^\s"'<>]+/gi, `$1${REDACTED}`],
+  // An Outcrop token, wherever it is: they start with "lls_".
+  [/\blls_[A-Za-z0-9_-]+/g, REDACTED],
 ]
 
-/** The text with every launch token, sign-in cookie and bearer token replaced by {@link REDACTED}. */
+/** The text with every launch token, sign-in cookie, bearer token and Outcrop token replaced by {@link REDACTED}. */
 export function redactSecrets(text: string): string {
   let result = text
   for (const [pattern, replacement] of PATTERNS) result = result.replace(pattern, replacement)
