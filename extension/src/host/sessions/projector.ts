@@ -482,6 +482,8 @@ class Draft {
           ...card,
           realPath: input.real === input.path ? card.realPath : input.real,
           outsideFolder: card.outsideFolder || input.outside,
+          // A file tool's file that really is one other programs run (a link into `.git/hooks`, say).
+          confirmation: card.confirmation ?? (card.path !== undefined && input.protectedFile ? 'protected-file' : undefined),
         })
         return
       }

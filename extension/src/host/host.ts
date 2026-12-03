@@ -335,10 +335,13 @@ export class FieldbookHost {
         this.#env.log.warn(`The approval ${itemId} can no longer be answered here.`)
         return
       }
-      if (item.confirmation !== undefined) {
-        const folder = this.#env.folder()
-        const sessionFolder = controller.projection.conversation.cwd ?? (folder.kind === 'ok' ? folder.path : undefined)
-        const dialog = approvalConfirmation(item, sessionFolder, approvalSource(controller.projection, item), await realLocation(item.runsIn ?? item.path, sessionFolder))
+      const folder = this.#env.folder()
+      const sessionFolder = controller.projection.conversation.cwd ?? (folder.kind === 'ok' ? folder.path : undefined)
+      // By the file's real path too, looked at now: a link (docs/hooks -> ../.git/hooks) does not skip the dialog.
+      const real = item.path === undefined ? undefined : await realFacts(item.path, sessionFolder)
+      const confirmation = item.confirmation ?? (real?.protectedFile === true ? 'protected-file' : undefined)
+      if (confirmation !== undefined) {
+        const dialog = approvalConfirmation({ ...item, confirmation }, sessionFolder, approvalSource(controller.projection, item), await realLocation(item.runsIn ?? item.path, sessionFolder))
         if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) {
           this.#env.log.info(`The approval ${itemId} was not confirmed: it still waits.`)
           return

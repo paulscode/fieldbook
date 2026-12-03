@@ -175,6 +175,25 @@ export class FakeBackend implements AgentBackend {
     return eventId
   }
 
+  /** dsh asks about a call already recorded (`record`): the request only, answered as `askApproval`'s are. */
+  askApprovalFor(sessionId: string, callId: string, toolName: string, reason: string): string {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    const eventId = `event-${this.#next++}`
+    this.#emit(session, 'approval/asked', { id: `ap-${eventId}`, toolName, callId, reason })
+    this.#settle.set(eventId, (decision) => {
+      this.#settle.delete(eventId)
+      this.answers.push({ eventId, decision })
+      this.#emit(session, 'approval/decided', { id: `ap-${eventId}`, outcome: decision })
+    })
+    const request: ApprovalRequest = {
+      interaction: { kind: 'approval', eventId, sessionId, toolName, callId, reason, displayReason: undefined },
+      answer: async (decision) => this.#settle.get(eventId)?.(decision),
+    }
+    for (const listener of [...this.#approvals]) listener(request)
+    return eventId
+  }
+
   /** Another client (a second window) answers a request first: this one is told it is gone, as dsh tells it. */
   answerElsewhere(eventId: string, decision: ApprovalDecision): void {
     const settle = this.#settle.get(eventId)
