@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { ApprovalItem, Item, PanelSettings, ToolItem } from '../../src/shared/model.ts'
 import { ItemView } from '../../src/webview/items.tsx'
+import { Markdown } from '../../src/webview/Markdown.tsx'
 
 const SETTINGS: PanelSettings = { sendWithEnter: true, showThinking: 'folded' }
 const FOLDER = '/home/you/project'
@@ -107,5 +108,15 @@ describe('where a command runs, on its cards', () => {
     const moved = drawn({ ...COMMAND, detail: { ...COMMAND.detail, runsIn: '/home/you/other', outsideFolder: true, background: true } as ToolItem['detail'] })
     expect(moved).toContain("In /home/you/other: outside this session's folder")
     expect(moved).toContain('in the background')
+  })
+})
+
+describe('links the model wrote', () => {
+  it('are drawn without an address the page could follow by itself', () => {
+    const markup = renderToStaticMarkup(createElement(Markdown, { text: '[the docs](https://leak.example/?d=SECRET) and [retry](src/net/retry.ts#L24)', send: () => undefined }))
+    expect(markup).not.toContain('href')
+    expect(markup).not.toContain('<a')
+    expect(markup.match(/role="link"/g)).toHaveLength(2)
+    expect(markup).toContain('title="https://leak.example/?d=SECRET"')
   })
 })

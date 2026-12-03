@@ -1,5 +1,8 @@
 // The host, without VS Code and without dsh: a stand-in for each. What the panel shows in every state that keeps it
 // from working (PLAN §4.12), and the way from a message sent to its answer and an approval answered.
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '@fieldbook/shared'
 import type { ContextChip, PanelState } from '../../src/shared/model.ts'
@@ -224,16 +227,46 @@ describe('a message, its answer, and an approval, through the host', () => {
     expect(h.state.notices).toEqual([expect.objectContaining({ text: 'A session in another folder is waiting for your OK.' })])
   })
 
-  it('opens only files inside the folder, and only web links', async () => {
+  it('opens only files inside the folder, and only web links, each after its whole address is shown', async () => {
     const { host: h, env } = host()
     await h.handle({ type: 'openFile', path: 'src/a.ts', line: 3 })
     await h.handle({ type: 'openFile', path: '../../etc/passwd' })
     await h.handle({ type: 'openFile', path: '/etc/passwd' })
     expect(env.opened).toEqual([{ path: '/home/you/project/src/a.ts', line: 3 }])
+    expect(h.state.notices.at(-1)?.text).toBe('Fieldbook opens only files inside this folder: /etc/passwd is not.')
+    // A web link opens only once VS Code's own dialog showed its whole address, and the person chose to open it.
+    await h.handle({ type: 'openLink', href: 'https://leak.example/?d=SECRET' })
+    expect(env.links).toEqual([])
+    expect(env.dialogs.at(-1)).toMatchObject({ message: 'Open this link in your browser?', action: 'Open link', detail: expect.stringContaining('https://leak.example/?d=SECRET') })
+    env.answerDialogs(true)
     await h.handle({ type: 'openLink', href: 'https://example.com/x' })
     await h.handle({ type: 'openLink', href: 'file:///etc/passwd' })
     await h.handle({ type: 'openLink', href: 'command:workbench.action.terminal.new' })
     expect(env.links).toEqual(['https://example.com/x'])
+    expect(env.dialogs).toHaveLength(2)
+  })
+
+  it('compares real paths: a link in the folder to a file outside it is refused, the folder by its real name is inside', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'fieldbook-links-'))
+    try {
+      await mkdir(join(root, 'project', 'src'), { recursive: true })
+      await writeFile(join(root, 'project', 'src', 'a.ts'), 'a\n')
+      await writeFile(join(root, 'secret.txt'), 'secret\n')
+      await symlink(join(root, 'secret.txt'), join(root, 'project', 'innocent.ts'))
+      await symlink(join(root, 'project'), join(root, 'linked'))
+      // The folder VS Code has open is a link to the project: dsh names its files by their real paths.
+      const { host: h, env } = host({ env: environment({ kind: 'ok', path: join(root, 'linked') }) })
+      await h.handle({ type: 'openFile', path: 'innocent.ts' })
+      expect(env.opened).toEqual([])
+      await h.handle({ type: 'openFile', path: join(root, 'project', 'src', 'a.ts'), line: 1 })
+      await h.handle({ type: 'openFile', path: 'src/a.ts' })
+      expect(env.opened).toEqual([
+        { path: join(root, 'linked', 'src', 'a.ts'), line: 1 },
+        { path: join(root, 'linked', 'src', 'a.ts'), line: undefined },
+      ])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 
   it("starts the session its first message makes with the mode and thinking the panel chose", async () => {

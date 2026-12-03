@@ -1,8 +1,10 @@
 // What the model writes, drawn as Markdown: through a sanitizer first (rehype-sanitize; raw HTML is not drawn at
-// all), as Outcrop's console does. A link opens through the host: a web link with VS Code's own prompt, a file link
-// (`src/retry.ts#L24`) in the editor, and only inside the folder. A picture loads only when it is already in the page
-// (`data:`): an image pointing at another site never loads, since that is a way to leak text through its address.
-import type { MouseEvent, ReactNode } from 'react'
+// all), as Outcrop's console does. A link is drawn without an address the page could follow (VS Code's webview opens
+// an `<a href>` by itself): it is a span the person clicks, which asks the host. The host opens a web link only once
+// the person has seen its whole address in VS Code's own dialog, and a file link (`src/retry.ts#L24`) in the editor,
+// only when the file really is inside the folder. A picture loads only when it is already in the page (`data:`): an
+// image pointing at another site never loads, since that is a way to leak text through its address.
+import type { KeyboardEvent, ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import type { Components } from 'react-markdown'
 import rehypeSanitize from 'rehype-sanitize'
@@ -27,9 +29,7 @@ export function fileTarget(href: string): { path: string; line?: number; endLine
 }
 
 export function Markdown({ text, send }: { text: string; send: (intent: Intent) => void }) {
-  const open = (href: string | undefined) => (event: MouseEvent) => {
-    event.preventDefault()
-    if (href === undefined) return
+  const open = (href: string): void => {
     if (/^https?:\/\//i.test(href)) {
       send({ type: 'openLink', href })
       return
@@ -41,10 +41,22 @@ export function Markdown({ text, send }: { text: string; send: (intent: Intent) 
     a({ href, children }): ReactNode {
       const usable = href !== undefined && (/^https?:\/\//i.test(href) || fileTarget(href) !== undefined)
       if (!usable) return <span title={href}>{children}</span>
+      // No `href`: nothing but this handler opens it, and it only asks the host.
       return (
-        <a href={href} onClick={open(href)} title={href}>
+        <span
+          role="link"
+          tabIndex={0}
+          className="link"
+          title={href}
+          onClick={() => open(href)}
+          onKeyDown={(event: KeyboardEvent) => {
+            if (event.key !== 'Enter') return
+            event.preventDefault()
+            open(href)
+          }}
+        >
           {children}
-        </a>
+        </span>
       )
     },
     img({ src, alt }): ReactNode {

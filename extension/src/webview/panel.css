@@ -60,8 +60,19 @@ summary:focus-visible {
   outline-offset: 1px;
 }
 
-a {
+a,
+.link {
   color: var(--vscode-textLink-foreground);
+}
+
+span.link {
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+span.link:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 1px;
 }
 
 .blocker h2 {

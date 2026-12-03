@@ -3,7 +3,7 @@
 // intents come back here. What only VS Code can do (open a file, a terminal, read the editor's selection) goes through
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access } from 'node:fs/promises'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
 import { loadConfig, readToken, shellQuote } from '@fieldbook/shared'
 import type { FieldbookPaths, OtherInteraction, PresetId, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent } from '../shared/bridge.ts'
@@ -12,11 +12,11 @@ import type { ActionId, AgentView, ApprovalItem, Composer, ContextChip, Mode, Pa
 import { FolderRefusedError } from './backend/AgentBackend.ts'
 import type { AgentBackend, ApprovalRequest, QuestionRequest } from './backend/AgentBackend.ts'
 import type { ConnectionState } from './backend/connection.ts'
-import { approvalConfirmation, fullAccessConfirmation } from './approvals/confirm.ts'
+import { approvalConfirmation, fullAccessConfirmation, plainCommand } from './approvals/confirm.ts'
 import type { RealLocation } from './approvals/confirm.ts'
 import type { InstallVerdict } from './install/find.ts'
 import { ServerMonitor } from './outcrop/monitor.ts'
-import { isInside, realPathOf } from './paths.ts'
+import { isInside, realPathOf, underFolder } from './paths.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
@@ -561,19 +561,28 @@ export class FieldbookHost {
     await controller.send(promptParts(last.text, resolved), 'queue')
   }
 
+  /**
+   * A file link the model wrote: relative to the agent's working folder. Only a file that really is inside the folder
+   * opens (real paths compared: a link inside the folder to a file outside it is refused); a link is not a way to
+   * open anything else.
+   */
   async #openFile(path: string, line?: number, endLine?: number): Promise<void> {
     const folder = this.#env.folder()
     if (folder.kind !== 'ok') return
-    const target = resolve(folder.path, path)
-    const inside = relative(folder.path, target)
-    // Only files inside the folder open: a link the model wrote is not a way to open anything else.
-    if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) {
-      this.#env.log.warn(`Not opened: ${path} is outside the folder.`)
+    const base = this.#controller?.projection.conversation.workingDirectory ?? folder.path
+    const target = await underFolder(resolve(base, path), folder.path)
+    if (target === undefined) {
+      this.#env.log.warn(`Not opened: ${path} is not inside the folder.`)
+      this.#notice(words.failedAction('openFile', `Fieldbook opens only files inside this folder: ${path} is not.`))
       return
     }
     await this.#env.openFile(target, line, endLine)
   }
 
+  /**
+   * A web link the model wrote: opened in the browser only once the person has seen its whole address in VS Code's
+   * own dialog (an address can carry what the agent read to the site it names), and only http and https.
+   */
   async #openLink(href: string): Promise<void> {
     let url: URL
     try {
@@ -581,8 +590,14 @@ export class FieldbookHost {
     } catch {
       return
     }
-    // Only web links, and through VS Code's own prompt for links to other sites.
-    if (url.protocol === 'http:' || url.protocol === 'https:') await this.#env.openLink(url.toString())
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return
+    const address = url.toString()
+    const open = await this.#env.confirm(
+      'Open this link in your browser?',
+      `${plainCommand(address)}\n\nThe agent wrote this link. Check where it goes: an address can carry text from this conversation to the site it names.`,
+      'Open link',
+    )
+    if (open) await this.#env.openLink(address)
   }
 
   async #commandExists(paths: FieldbookPaths): Promise<boolean> {

@@ -43,6 +43,17 @@ export async function realPathOf(path: string): Promise<string | undefined> {
 
 /** `path` is really inside `folder`: both with their symbolic links followed. */
 export async function reallyInside(path: string, folder: string): Promise<boolean> {
+  return (await underFolder(path, folder)) !== undefined
+}
+
+/**
+ * Where `path` really is, named under `folder` as the person knows it, when it really is inside it (both with their
+ * symbolic links followed); `undefined` when it is not. A link inside the folder to a file outside it is outside; a
+ * path through the folder's real name (dsh works with real paths) is inside.
+ */
+export async function underFolder(path: string, folder: string): Promise<string | undefined> {
   const [real, realFolder] = await Promise.all([realPathOf(path), realPathOf(folder)])
-  return real !== undefined && realFolder !== undefined && isInside(real, realFolder)
+  if (real === undefined || realFolder === undefined || !isInside(real, realFolder)) return undefined
+  const inside = relative(realFolder, real)
+  return inside === '' ? folder : join(folder, inside)
 }
