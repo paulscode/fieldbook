@@ -75,6 +75,14 @@ span.link:focus-visible {
   outline-offset: 1px;
 }
 
+.folder-line {
+  font-size: 0.9em;
+}
+
+.folder-working {
+  color: var(--vscode-editorWarning-foreground);
+}
+
 .blocker h2 {
   font-size: 1.1em;
   margin: 8px 0 0;

@@ -6,6 +6,9 @@ import type { ContextChip } from '../shared/model.ts'
 import type { HostEnvironment, HostSettings } from './host.ts'
 import { readSettings } from './settings.ts'
 
+/** Where the folder chosen among a workspace's several is remembered (for the workspace). */
+const CHOSEN_FOLDER = 'fieldbook.folder'
+
 export class VsCodeEnvironment implements HostEnvironment {
   readonly #context: vscode.ExtensionContext
   readonly #status: vscode.StatusBarItem
@@ -20,14 +23,41 @@ export class VsCodeEnvironment implements HostEnvironment {
   }
 
   folder(): ReturnType<HostEnvironment['folder']> {
-    const first = vscode.workspace.workspaceFolders?.[0]
-    if (first === undefined || first.uri.scheme !== 'file') return { kind: 'none' }
+    const roots = this.#roots()
+    if (roots.length === 0) return { kind: 'none' }
     if (!vscode.workspace.isTrusted) return { kind: 'untrusted' }
-    return { kind: 'ok', path: first.uri.fsPath }
+    const [only] = roots
+    if (roots.length === 1 && only !== undefined) return { kind: 'ok', path: only.uri.fsPath, several: false }
+    // Several folders: the one chosen for this workspace, never simply the first.
+    const chosen = this.#chosenRoot()
+    return chosen === undefined ? { kind: 'choose', roots: roots.map((root) => root.uri.fsPath) } : { kind: 'ok', path: chosen.uri.fsPath, several: true }
+  }
+
+  async chooseFolder(): Promise<boolean> {
+    const roots = this.#roots()
+    const picked = await vscode.window.showQuickPick(
+      roots.map((root) => ({ label: root.name, description: root.uri.fsPath, path: root.uri.fsPath })),
+      { title: 'Fieldbook: the folder it works on', placeHolder: 'This workspace has several folders. Fieldbook works on one at a time: which one?', ignoreFocusOut: true },
+    )
+    if (picked === undefined) return false
+    await this.#context.workspaceState.update(CHOSEN_FOLDER, picked.path)
+    return true
+  }
+
+  /** The workspace's folders on this computer's disk. */
+  #roots(): readonly vscode.WorkspaceFolder[] {
+    return (vscode.workspace.workspaceFolders ?? []).filter((root) => root.uri.scheme === 'file')
+  }
+
+  #chosenRoot(): vscode.WorkspaceFolder | undefined {
+    const roots = this.#roots()
+    if (roots.length === 1) return roots[0]
+    const chosen = this.#context.workspaceState.get<unknown>(CHOSEN_FOLDER)
+    return roots.find((root) => root.uri.fsPath === chosen)
   }
 
   settings(): HostSettings {
-    const configuration = vscode.workspace.getConfiguration('fieldbook', vscode.workspace.workspaceFolders?.[0])
+    const configuration = vscode.workspace.getConfiguration('fieldbook', this.#chosenRoot())
     return readSettings((key) => configuration.get<unknown>(key))
   }
 

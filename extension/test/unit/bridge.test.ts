@@ -35,6 +35,7 @@ function state(conv: Conversation | undefined, extra: Partial<PanelState> = {}):
     composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [], newSession: { mode: 'edit', thinking: false } },
     notices: [],
     settings: { sendWithEnter: true, showThinking: 'folded' },
+    folder: undefined,
     ...extra,
   }
 }

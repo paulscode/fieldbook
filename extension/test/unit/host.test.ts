@@ -22,10 +22,19 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
   const dialogs: { message: string; detail: string; action: string }[] = []
   let confirmAnswer = false
   let offered: ContextChip[] = [{ kind: 'file', path: 'src/a.ts' }]
+  let current = folder
+  let chosen: string | undefined
+  let choices = 0
   const memory = new Map<string, string | undefined>()
   let saves = 0
   const env: HostEnvironment = {
-    folder: () => folder,
+    folder: () => current,
+    chooseFolder: async () => {
+      choices += 1
+      if (chosen === undefined) return false
+      current = { kind: 'ok', path: chosen, several: true }
+      return true
+    },
     settings: () => ({ ...SETTINGS, ...settings }),
     offeredChips: (): ContextChip[] => offered,
     selection: async () => ({ text: 'const a = 1', language: 'typescript' }),
@@ -59,6 +68,14 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     },
     offer: (chips: ContextChip[]) => {
       offered = chips
+    },
+    /** The folder the next quick pick chooses (`undefined`: it is dismissed), and how many were shown. */
+    willChoose: (path: string | undefined) => {
+      chosen = path
+    },
+    choices: () => choices,
+    setFolder: (next: ReturnType<HostEnvironment['folder']>) => {
+      current = next
     },
   }
 }
@@ -230,6 +247,33 @@ describe('a message, its answer, and an approval, through the host', () => {
     const other = await backend.createSession({ cwd: '/home/you/other', mode: 'edit', preset: 'fieldbook', thinking: false }, { onSnapshot: () => undefined, onEvent: () => undefined, onStream: () => undefined })
     backend.askApproval(other.sessionId, 'make deploy')
     expect(h.state.notices).toEqual([expect.objectContaining({ text: 'A session in another folder is waiting for your OK.' })])
+  })
+
+  it('in a workspace with several folders, asks which one, names it, and moves when another is chosen', async () => {
+    const env = environment({ kind: 'choose', roots: ['/home/you/project', '/home/you/other'] })
+    const { host: h, backend } = host({ env })
+    // Dismissed: the panel says what it needs, with a button that asks again.
+    h.setVisible(true)
+    await until(() => h.state.blocker?.kind === 'choose-folder', 'the blocker')
+    await until(() => env.choices() === 1, 'the quick pick')
+    expect(h.state.blocker).toMatchObject({ title: 'Choose the folder Fieldbook works on.', actions: [{ id: 'chooseFolder', label: 'Choose a folder' }] })
+    expect(backend.state.kind).toBe('idle')
+    env.willChoose('/home/you/other')
+    await h.handle({ type: 'action', action: 'chooseFolder' })
+    await until(() => h.state.blocker === undefined && backend.state.kind === 'ready', 'the start')
+    expect(h.state.folder).toEqual({ path: '/home/you/other', name: 'other', several: true })
+    await h.send('Hello', [])
+    expect(backend.created.at(-1)?.cwd).toBe('/home/you/other')
+    const first = h.state.conversation?.sessionId
+    // Another folder chosen: the session stays in the agent, and the panel moves to the other folder.
+    env.setFolder({ kind: 'ok', path: '/home/you/project', several: true })
+    h.environmentChanged()
+    await until(() => h.state.conversation === undefined, 'the session to close')
+    expect(h.state.folder?.name).toBe('project')
+    await h.send('Hello again', [])
+    expect(backend.created.at(-1)?.cwd).toBe('/home/you/project')
+    expect(h.state.conversation?.sessionId).not.toBe(first)
+    await h.dispose()
   })
 
   it("draws the session's own mode, and says so in red when the panel does not offer it", async () => {

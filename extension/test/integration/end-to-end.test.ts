@@ -24,6 +24,7 @@ function environment(folder: string, statusBar: string[], dialogs: string[]): Ho
   const memory = new Map<string, string | undefined>()
   return {
     folder: () => ({ kind: 'ok', path: folder }),
+    chooseFolder: async () => false,
     settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }),
     offeredChips: () => [],
     selection: async () => undefined,

@@ -133,6 +133,7 @@ describe("the session's mode, in the message box", () => {
     composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }, { mode: 'askBeforeEdits', ...MODES.askBeforeEdits }], newSession: { mode: 'edit', thinking: false } },
     notices: [],
     settings: SETTINGS,
+    folder: { path: FOLDER, name: 'project', several: false },
   })
   const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, subscribe: () => () => undefined, onFocus: () => () => undefined, send: () => undefined } }))
 
@@ -151,5 +152,34 @@ describe("the session's mode, in the message box", () => {
 
   it('is not guessed while it is not known', () => {
     expect(page(state(undefined))).toMatch(/<option value="" disabled="" selected="">Mode not known yet<\/option>/)
+  })
+})
+
+describe('the folder, named in the panel', () => {
+  const base = (): PanelState => ({
+    blocker: undefined,
+    agent: { state: 'ready', dshVersion: '0.2.2-rc.5' },
+    server: undefined,
+    status: undefined,
+    conversation: undefined,
+    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }], newSession: { mode: 'edit', thinking: false } },
+    notices: [],
+    settings: SETTINGS,
+    folder: { path: FOLDER, name: 'project', several: false },
+  })
+  const text = (panel: PanelState): string =>
+    renderToStaticMarkup(createElement(App, { host: { state: panel, subscribe: () => () => undefined, onFocus: () => () => undefined, send: () => undefined } }))
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+
+  it('says which folder, with a way to choose another when the workspace has several', () => {
+    expect(text(base())).toContain('Folder: project')
+    expect(text(base())).not.toContain('Change')
+    expect(text({ ...base(), folder: { path: FOLDER, name: 'project', several: true } })).toContain('Folder: project Change')
+  })
+
+  it('says where the agent works when it moved out of the folder', () => {
+    const conversation = { sessionId: 's', cwd: FOLDER, workingDirectory: '/home/you/other', title: undefined, preset: 'fieldbook', mode: 'edit' as const, thinking: false, running: false, todos: undefined, items: [], queued: [], hasOlder: false, context: { window: undefined, used: undefined } }
+    expect(text({ ...base(), conversation })).toContain('Folder: project · the agent works in /home/you/other')
   })
 })

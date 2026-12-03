@@ -13,6 +13,7 @@ const BASE: PanelState = {
   composer: { enabled: false, placeholder: '', offered: [], modes: [], newSession: { mode: 'edit', thinking: false } },
   notices: [],
   settings: { sendWithEnter: true, showThinking: 'folded' },
+  folder: undefined,
 }
 
 /** A panel that keeps what it was sent, as the webview does. */

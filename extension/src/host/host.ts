@@ -3,7 +3,7 @@
 // intents come back here. What only VS Code can do (open a file, a terminal, read the editor's selection) goes through
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { basename, isAbsolute, resolve } from 'node:path'
 import { loadConfig, readToken, shellQuote } from '@fieldbook/shared'
 import type { FieldbookPaths, OtherInteraction, PresetId, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent } from '../shared/bridge.ts'
@@ -41,7 +41,17 @@ export interface HostSettings {
 /** What only VS Code can do, or know. */
 export interface HostEnvironment {
   /** The folder sessions work in: the first folder of the workspace, when it is trusted. */
-  folder(): { readonly kind: 'ok'; readonly path: string } | { readonly kind: 'none' } | { readonly kind: 'untrusted' }
+  /**
+   * The folder Fieldbook works on: the workspace's one folder, or the one chosen among several (`several`); `choose`
+   * while the workspace has several and none is chosen.
+   */
+  folder():
+    | { readonly kind: 'ok'; readonly path: string; readonly several?: boolean }
+    | { readonly kind: 'choose'; readonly roots: readonly string[] }
+    | { readonly kind: 'none' }
+    | { readonly kind: 'untrusted' }
+  /** Ask which of the workspace's folders Fieldbook works on (a quick pick): `true` once one is chosen. */
+  chooseFolder(): Promise<boolean>
   settings(): HostSettings
   /** What the editor offers to attach: the open file and the selection, as the settings allow. */
   offeredChips(): readonly ContextChip[]
@@ -114,6 +124,12 @@ export class FieldbookHost {
   #ticker: ReturnType<typeof setInterval> | undefined
   #state: PanelState
   #disposed = false
+  /** The kind of folder the blocker was drawn for: it is drawn again only when that changes. */
+  #blockedFor: string | undefined
+  /** The folder (as VS Code names it) the open session was opened for. */
+  #sessionFolder: string | undefined
+  /** The Fieldbook home the connection was made for. */
+  #backendHome: string | undefined
   readonly #unsubscribe: (() => void)[] = []
 
   constructor(setup: HostSetup) {
@@ -157,13 +173,38 @@ export class FieldbookHost {
     this.#refresh()
   }
 
-  /** The settings, the folder or the editor changed: draw again (and start again if the folder became usable). */
+  /**
+   * The settings, the folder or the editor changed: draw again; start again if the folder became usable, and move to
+   * another folder when the one in use is no longer the one chosen.
+   */
   environmentChanged(): void {
-    if (this.#blocker !== undefined && (this.#blocker.kind === 'no-folder' || this.#blocker.kind === 'untrusted')) {
+    const folder = this.#env.folder()
+    const usedFolder = this.#controller === undefined ? undefined : this.#sessionFolder
+    if (usedFolder !== undefined && (folder.kind !== 'ok' || folder.path !== usedFolder)) {
+      void this.#leaveFolder()
+      return
+    }
+    if (this.#blocker !== undefined && (this.#blocker.kind === 'no-folder' || this.#blocker.kind === 'untrusted' || this.#blocker.kind === 'choose-folder') && folder.kind !== this.#blockedFor) {
       this.#starting = undefined
       void this.start()
     }
     this.#refresh()
+  }
+
+  /** The folder in use is no longer the one: its session closes (it goes on in the agent), and the panel starts again. */
+  async #leaveFolder(): Promise<void> {
+    this.#controller?.close()
+    this.#controller = undefined
+    this.#sessionFolder = undefined
+    this.#starting = undefined
+    this.#refresh()
+    await this.start()
+  }
+
+  /** Ask which folder to work on; a choice moves the panel there. */
+  async #chooseFolder(): Promise<void> {
+    if (!(await this.#env.chooseFolder())) return
+    this.environmentChanged()
   }
 
   /** An intent from the panel. */
@@ -352,6 +393,9 @@ export class FieldbookHost {
       case 'newSession':
         await this.newSession()
         return
+      case 'chooseFolder':
+        await this.#chooseFolder()
+        return
     }
   }
 
@@ -376,8 +420,16 @@ export class FieldbookHost {
 
   async #start(): Promise<void> {
     const folder = this.#env.folder()
+    this.#blockedFor = folder.kind
     if (folder.kind === 'none') return this.#block(words.noFolder())
     if (folder.kind === 'untrusted') return this.#block(words.untrusted())
+    if (folder.kind === 'choose') {
+      this.#block(words.chooseFolder(folder.roots.length))
+      // Asked at once when the panel is in view; the blocker's button asks again.
+      if (this.#visible) void this.#chooseFolder()
+      return
+    }
+    this.#blockedFor = undefined
     const { paths, env } = this.#setup.paths(this.#env.settings().home)
     this.#paths = paths
     const install = await this.#setup.findInstall(paths, env)
@@ -394,19 +446,28 @@ export class FieldbookHost {
         break
     }
     this.#blocker = undefined
-    const backend = this.#setup.backend(install, paths, env)
-    this.#backend = backend
-    this.#watch(backend)
-    this.#monitor = await (this.#setup.monitor ?? defaultMonitor)(paths).catch((error: unknown) => {
-      this.#env.log.warn(`The server's status will not be shown: ${message(error)}`)
-      return undefined
-    })
-    if (this.#monitor !== undefined) {
-      this.#unsubscribe.push(this.#monitor.onChange(() => this.#refresh()))
-      this.#monitor.setVisible(this.#visible)
+    // One connection to the agent for the window: made once, and again only when Fieldbook's home changed.
+    let backend = this.#backend
+    if (backend !== undefined && this.#backendHome !== paths.dataDir) {
+      await this.#disconnect()
+      backend = undefined
     }
-    this.#refresh()
-    await backend.connect()
+    if (backend === undefined) {
+      backend = this.#setup.backend(install, paths, env)
+      this.#backend = backend
+      this.#backendHome = paths.dataDir
+      this.#watch(backend)
+      this.#monitor = await (this.#setup.monitor ?? defaultMonitor)(paths).catch((error: unknown) => {
+        this.#env.log.warn(`The server's status will not be shown: ${message(error)}`)
+        return undefined
+      })
+      if (this.#monitor !== undefined) {
+        this.#unsubscribe.push(this.#monitor.onChange(() => this.#refresh()))
+        this.#monitor.setVisible(this.#visible)
+      }
+      this.#refresh()
+      await backend.connect()
+    }
     if (backend.state.kind !== 'ready') return
     await this.#loadSessions(backend)
     const last = this.#env.recall(sessionKey(folder.path))
@@ -414,6 +475,23 @@ export class FieldbookHost {
       await this.#open(last).catch((error: unknown) => this.#env.log.warn(`Could not open the session this folder last had: ${message(error)}`))
     }
     this.#refresh()
+  }
+
+  /** Close the connection to the agent, and stop asking the server: the agent itself keeps running. */
+  async #disconnect(): Promise<void> {
+    for (const unsubscribe of this.#unsubscribe.splice(0)) unsubscribe()
+    this.#controller?.close()
+    this.#controller = undefined
+    this.#sessionFolder = undefined
+    this.#monitor?.dispose()
+    this.#monitor = undefined
+    const backend = this.#backend
+    this.#backend = undefined
+    this.#backendHome = undefined
+    this.#pendingApprovals.clear()
+    this.#pendingQuestions.clear()
+    this.#otherRequests.clear()
+    await backend?.dispose()
   }
 
   #block(blocker: NonNullable<PanelState['blocker']>): void {
@@ -537,6 +615,7 @@ export class FieldbookHost {
   #adopt(controller: SessionController, folder: string): void {
     this.#controller?.close()
     this.#controller = controller
+    this.#sessionFolder = folder
     for (const request of this.#pendingApprovals.values()) if (request.interaction.sessionId === controller.sessionId) controller.addApproval(request)
     for (const request of this.#pendingQuestions.values()) if (request.interaction.sessionId === controller.sessionId) controller.addQuestion(request)
     void this.#env.remember(sessionKey(folder), controller.sessionId)
@@ -699,6 +778,7 @@ export class FieldbookHost {
       },
       notices: this.#panelNotices(projection?.conversation.sessionId),
       settings: { sendWithEnter: settings.sendWithEnter, showThinking: settings.showThinking },
+      folder: folderView(this.#env.folder()),
     }
   }
 
@@ -753,6 +833,11 @@ async function realLocation(path: string | undefined, folder: string | undefined
   const [real, realFolder] = await Promise.all([realPathOf(path), folder === undefined ? undefined : realPathOf(folder)])
   if (real === undefined || real === path) return undefined
   return { path: real, outside: realFolder !== undefined && !isInside(real, realFolder) }
+}
+
+function folderView(folder: ReturnType<HostEnvironment['folder']>): PanelState['folder'] {
+  if (folder.kind !== 'ok') return undefined
+  return { path: folder.path, name: basename(folder.path) || folder.path, several: folder.several === true }
 }
 
 /** The key under which the session a folder last had is remembered. */

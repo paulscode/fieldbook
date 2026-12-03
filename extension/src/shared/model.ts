@@ -67,6 +67,8 @@ export type ActionId =
   /** Continue a session whose turn was cut off. */
   | 'continue'
   | 'newSession'
+  /** Choose the folder Fieldbook works on, in a workspace with several. */
+  | 'chooseFolder'
 
 // --- The conversation ---
 
@@ -413,6 +415,8 @@ export type BlockerKind =
   | 'untested-version'
   | 'install-broken'
   | 'no-folder'
+  /** The workspace has several folders, and none is chosen yet. */
+  | 'choose-folder'
   | 'untrusted'
   | 'folder-refused'
   | 'agent-failed'
@@ -510,10 +514,21 @@ export interface PanelSettings {
   readonly showThinking: 'folded' | 'open' | 'hidden'
 }
 
+/** The folder Fieldbook works on, as the panel names it. */
+export interface FolderView {
+  readonly path: string
+  /** Its last part: `project`. */
+  readonly name: string
+  /** The workspace has several folders: this one was chosen, and another can be. */
+  readonly several: boolean
+}
+
 /** Everything the panel draws. */
 export interface PanelState {
   /** When set, the panel draws this alone. */
   readonly blocker: Blocker | undefined
+  /** The folder Fieldbook works on, once there is one. */
+  readonly folder: FolderView | undefined
   readonly agent: AgentView
   readonly server: ServerView | undefined
   readonly status: StatusLine | undefined

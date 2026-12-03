@@ -15,6 +15,7 @@ export function App({ host }: { host: PanelHost }) {
   if (state.blocker !== undefined) return <BlockerView blocker={state.blocker} send={send} />
   return (
     <main className="panel">
+      <FolderLine state={state} send={send} />
       <Notices notices={state.notices} send={send} />
       <ConversationView state={state} send={send} />
       <Status line={state.status} send={send} />
@@ -43,6 +44,30 @@ function BlockerView({ blocker, send }: { blocker: Blocker; send: (intent: Inten
         ))}
       </div>
     </main>
+  )
+}
+
+/** The folder Fieldbook works on, named; where the agent works, when it moved elsewhere; and a way to choose another. */
+function FolderLine({ state, send }: { state: PanelState; send: (intent: Intent) => void }) {
+  const folder = state.folder
+  if (folder === undefined) return null
+  const working = state.conversation?.workingDirectory
+  const cwd = state.conversation?.cwd
+  return (
+    <div className="folder-line muted">
+      <span title={folder.path}>Folder: {folder.name}</span>
+      {working !== undefined && cwd !== undefined && working !== cwd ? (
+        <span className="folder-working" title={working}>
+          {' '}
+          · the agent works in {working}
+        </span>
+      ) : null}
+      {folder.several ? (
+        <button type="button" className="link" onClick={() => send({ type: 'action', action: 'chooseFolder' })}>
+          Change
+        </button>
+      ) : null}
+    </div>
   )
 }
 

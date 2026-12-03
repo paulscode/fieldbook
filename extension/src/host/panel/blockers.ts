@@ -10,6 +10,7 @@ const MANAGE_TRUST: Action = { id: 'manageTrust', label: 'Manage Workspace Trust
 const RUN_DOCTOR: Action = { id: 'runDoctor', label: 'Run doctor' }
 const SHOW_LOG: Action = { id: 'showLog', label: 'Show log' }
 const RETRY: Action = { id: 'retry', label: 'Try again' }
+const CHOOSE_FOLDER: Action = { id: 'chooseFolder', label: 'Choose a folder' }
 
 export function notInstalled(): Blocker {
   return {
@@ -47,6 +48,16 @@ export function installBroken(message: string): Blocker {
 
 export function noFolder(): Blocker {
   return { kind: 'no-folder', title: 'Open a folder to start.', text: 'Fieldbook works on the folder you have open.', details: [], actions: [OPEN_FOLDER] }
+}
+
+export function chooseFolder(count: number): Blocker {
+  return {
+    kind: 'choose-folder',
+    title: 'Choose the folder Fieldbook works on.',
+    text: `This workspace has ${count} folders. Fieldbook works on one at a time: its sessions start there, and its sandbox lets it change files only there.`,
+    details: [],
+    actions: [CHOOSE_FOLDER],
+  }
 }
 
 export function untrusted(): Blocker {

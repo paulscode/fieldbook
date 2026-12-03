@@ -15,6 +15,7 @@ const STATE = {
   composer: { enabled: true, placeholder: '', offered: [], modes: [], newSession: { mode: 'edit', thinking: false } },
   notices: [],
   settings: { sendWithEnter: true, showThinking: 'folded' },
+  folder: undefined,
 } as PanelState
 
 function page() {
