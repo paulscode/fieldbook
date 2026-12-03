@@ -426,10 +426,12 @@ export interface BackgroundJob {
 
 /**
  * The background jobs a session can see: its own and every job no session owns. dsh offers them only as a stream
- * (`job/list`), whose first item is the whole set; this reads that item and closes the stream.
+ * (`job/list`), whose first item is the whole set; this reads that item and closes the stream, all within the time
+ * limit (15 s when left out), the connection included.
  */
 export async function listJobs(gw: GatewayStreams, sessionId: string, options: CallOptions = {}): Promise<BackgroundJob[]> {
   const timeoutMs = options.timeoutMs ?? 15_000
+  const deadline = Date.now() + timeoutMs
   let settle: (outcome: BackgroundJob[] | GatewayError) => void = () => undefined
   const first = new Promise<BackgroundJob[] | GatewayError>((resolve) => {
     settle = resolve
@@ -445,13 +447,13 @@ export async function listJobs(gw: GatewayStreams, sessionId: string, options: C
       onEnd: () => settle(unexpected('job/list')),
       onError: (error) => settle(error),
     },
-    options,
+    { ...options, timeoutMs },
   )
   let timer: NodeJS.Timeout | undefined
   const outcome = await Promise.race([
     first,
     new Promise<GatewayError>((resolve) => {
-      timer = setTimeout(() => resolve(new GatewayError('client/timeout', `job/list: no answer within ${Math.round(timeoutMs / 1000)} s.`)), timeoutMs)
+      timer = setTimeout(() => resolve(new GatewayError('client/timeout', `job/list: no answer within ${Math.round(timeoutMs / 1000)} s.`)), Math.max(0, deadline - Date.now()))
     }),
   ])
   clearTimeout(timer)

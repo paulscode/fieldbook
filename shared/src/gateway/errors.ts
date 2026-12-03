@@ -18,6 +18,8 @@ export type ClientErrorCode =
   | 'client/http'
   /** dsh's answer was not one this client can read. */
   | 'client/protocol'
+  /** dsh's answer to a call was larger than this client reads (32 MiB); the rest of it was not read. */
+  | 'client/too-large'
   /** dsh's answer was well formed but not what the call returns. */
   | 'client/unexpected-answer'
   /** The call took longer than its time limit. */
@@ -31,12 +33,16 @@ export type ClientErrorCode =
   /** A stream's handler threw; the stream was closed. */
   | 'client/handler-failed'
 
+/** The most of a message a GatewayError keeps: dsh's own messages are a sentence or two. */
+const MAX_MESSAGE_LENGTH = 2000
+
 /**
  * A call to dsh's gateway that did not succeed.
  *
  * `code` is dsh's own code when dsh refused the call (for example `gateway/arguments-invalid` or
- * `session/conflict`), and one of {@link ClientErrorCode} otherwise. The message never contains the launch token
- * or the sign-in cookie.
+ * `session/conflict`), and one of {@link ClientErrorCode} otherwise. The message passes through redactSecrets, and
+ * of a longer one only the first {@link MAX_MESSAGE_LENGTH} characters are kept, with a note of how many more there
+ * were.
  */
 export class GatewayError extends Error {
   override name = 'GatewayError'
@@ -45,7 +51,7 @@ export class GatewayError extends Error {
   readonly details: unknown
 
   constructor(code: string, message: string, details?: unknown) {
-    super(redactSecrets(message))
+    super(redactSecrets(message, MAX_MESSAGE_LENGTH))
     this.code = code
     this.details = details
   }

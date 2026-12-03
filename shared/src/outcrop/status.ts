@@ -9,6 +9,12 @@ import { getJson, OutcropError, serverOrigin } from './http.ts'
 import type { RequestOptions } from './http.ts'
 import { amount, flag, isObject, objects, record, strings, text, wholeOrNull } from './values.ts'
 
+/**
+ * The most of a status answer this client reads: 1 MiB. Outcrop's is a few KB: it grows with the presets, and with
+ * this token's requests in flight, about 300 bytes each.
+ */
+const MAX_STATUS_BYTES = 1024 * 1024
+
 export interface OutcropStatus {
   readonly server: {
     readonly version: string | null
@@ -116,7 +122,7 @@ export async function getStatus(serverUrl: string, token: string, options: Statu
   const features = options.health?.features
   if (Array.isArray(features) && !features.includes('status')) return null
   if (!/^[\x21-\x7E]{1,4096}$/.test(token)) throw new OutcropError('bad-token', 'The token cannot be sent: it is empty, or has a character no token has.')
-  const { status, body } = await getJson(new URL('/v1/outcrop/status', origin), { authorization: `Bearer ${token}` }, options, token)
+  const { status, body } = await getJson(new URL('/v1/outcrop/status', origin), { authorization: `Bearer ${token}` }, options, MAX_STATUS_BYTES, token)
   if (status === 404) return null
   if (status === 401) {
     throw new OutcropError('unauthorized', "The server no longer accepts this computer's token. It may have been revoked.", status)

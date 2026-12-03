@@ -3,6 +3,9 @@ import { getJson, OutcropError, serverOrigin } from './http.ts'
 import type { RequestOptions } from './http.ts'
 import { flag, isObject, record, strings, text, wholeOrNull } from './values.ts'
 
+/** The most of a `/health` answer this client reads: Outcrop's is about 300 bytes. */
+const MAX_HEALTH_BYTES = 64 * 1024
+
 /**
  * What `/health` says. Every field is `null` when the server did not send it, or sent something of another type:
  * older servers lack the newer fields, and nothing here fails because of one.
@@ -42,7 +45,7 @@ export interface OutcropHealth {
  */
 export async function getHealth(serverUrl: string, options: RequestOptions = {}): Promise<OutcropHealth> {
   const origin = serverOrigin(serverUrl)
-  const { status, body } = await getJson(new URL('/health', origin), {}, options)
+  const { status, body } = await getJson(new URL('/health', origin), {}, options, MAX_HEALTH_BYTES)
   if (status !== 200) throw new OutcropError('http', `${origin.host} answered /health with HTTP ${status}. Is it an Outcrop server?`, status)
   if (!isObject(body)) throw new OutcropError('invalid-answer', `${origin.host} did not answer /health with what an Outcrop server sends.`)
   return parseHealth(body)

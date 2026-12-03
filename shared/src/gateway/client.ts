@@ -10,11 +10,16 @@
 //   (`emit`), requests that wait for an answer (`waterfall`: approvals, questions) and `cancel` when a request no
 //   longer needs this client. Answers go back through the call `$events/result`.
 //
+// What dsh sends is bounded: an answer to a call is read up to MAX_ANSWER_BYTES and a message on the socket up to
+// MAX_SOCKET_MESSAGE_BYTES, both counted after any compression is undone (the socket asks for none); a call follows
+// no redirect; and each call, connection included, ends within its time limit however slowly dsh answers.
+//
 // The launch URL and the cookie are secrets: anyone with either is signed in as the person. Neither is ever part of
 // an error message, and the cookie is kept in a private field, which neither JSON nor Node's inspector shows.
 import { randomUUID } from 'node:crypto'
 import WebSocket from 'ws'
 import type { RawData } from 'ws'
+import { BodyTooLarge, readBody, sizeText } from '../http-body.ts'
 import { describeCause, GatewayError } from './errors.ts'
 import { interactionOf, isRecord, parseEventsItem, parseMuxFrame, sessionNotice, wireFailure } from './wire.ts'
 import type { ApprovalDecision, EventsEmit, EventsItem, EventsReady, Interaction, MuxServerFrame, SessionNotice } from './wire.ts'
@@ -28,6 +33,22 @@ export interface CallOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 60_000
+
+/**
+ * The most this client reads of one answer to a call: 32 MiB, counted after any compression is undone. dsh's largest
+ * answers carry history (the session list, a page of a session's events, the replies a wait returns), which dsh cuts
+ * to 50 messages unless asked for fewer. In the sessions recorded with the pinned dsh the largest message was 137 KB
+ * and the whole log of the longest session 0.5 MB, so this is far above anything dsh sends, and far below what would
+ * trouble the editor's memory.
+ */
+export const MAX_ANSWER_BYTES = 32 * 1024 * 1024
+
+/**
+ * The most of one message on the stream socket, for the same reasons: the largest is the snapshot that starts a
+ * follow, which holds the same history. The socket is not compressed, so a message takes no more memory than it did
+ * on the wire.
+ */
+export const MAX_SOCKET_MESSAGE_BYTES = 32 * 1024 * 1024
 
 /** How a stream ended. */
 export type StreamEnd =
@@ -140,7 +161,8 @@ export class GatewayClient implements GatewayRpc, GatewayStreams {
    * @param args - the method's arguments by their TypeScript parameter names in dsh, for example
    * `{request: {cwd}}`; dsh refuses any other name (`gateway/arguments-invalid`).
    * @returns dsh's `result.value`; `undefined` for a method that returns nothing.
-   * @throws GatewayError with dsh's code and message when dsh refused the call, and a `client/` code otherwise.
+   * @throws GatewayError with dsh's code and message when dsh refused the call, and a `client/` code otherwise:
+   * `client/too-large` for an answer over {@link MAX_ANSWER_BYTES}, `client/http` for a redirect.
    */
   async rpc<T = unknown>(method: string, args: Readonly<Record<string, unknown>>, options: CallOptions = {}): Promise<T> {
     this.#checkOpen()
@@ -153,10 +175,12 @@ export class GatewayClient implements GatewayRpc, GatewayStreams {
         method: 'POST',
         headers: { 'content-type': 'application/json', cookie: this.#cookie },
         body: JSON.stringify({ type: 'client-request', rpcId: randomUUID(), method, payload: { args } }),
+        // A redirect would send the call, a prompt in it, wherever it pointed.
+        redirect: 'error',
         signal,
       })
       status = response.status
-      body = await response.text()
+      body = await readBody(response, MAX_ANSWER_BYTES)
     } catch (error) {
       throw callFailure(error, options, timeout, method)
     }
@@ -201,11 +225,14 @@ export class GatewayClient implements GatewayRpc, GatewayStreams {
 
   /**
    * Open the `$events` stream: notices for every session, and the requests that wait for an answer. It resolves
-   * once dsh has said it is ready. Requests that were already waiting come right after `ready`, and can reach the
-   * handlers before this resolves: that is why `onInteraction` is given the channel to answer with.
+   * once dsh has said it is ready, all within the call's time limit, the connection included. Requests that were
+   * already waiting come right after `ready`, and can reach the handlers before this resolves: that is why
+   * `onInteraction` is given the channel to answer with.
    * @throws GatewayError as {@link openStream} does, or `client/protocol` when the stream does not become ready.
    */
   async openEvents(handlers: EventHandlers, options: CallOptions = {}): Promise<EventChannel> {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    const deadline = Date.now() + timeoutMs
     let ready: EventsReady | undefined
     // Items that arrive between `ready` and the moment the channel exists wait in `early`, so none is lost or
     // reordered: dsh sends the requests that were already waiting right after `ready`, often in the same burst.
@@ -237,15 +264,13 @@ export class GatewayClient implements GatewayRpc, GatewayStreams {
       },
       options,
     )
-    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-    let timer: NodeJS.Timeout | undefined
-    const outcome = await Promise.race([
+    const outcome = await settledWithin(
       opened,
-      new Promise<GatewayError>((resolve) => {
-        timer = setTimeout(() => resolve(new GatewayError('client/timeout', `The agent's event stream did not become ready within ${Math.round(timeoutMs / 1000)} s.`)), timeoutMs)
-      }),
-    ])
-    clearTimeout(timer)
+      deadline - Date.now(),
+      options.signal,
+      () => new GatewayError('client/timeout', `The agent's event stream did not become ready within ${Math.round(timeoutMs / 1000)} s.`),
+      () => new GatewayError('client/aborted', 'Opening the event stream: stopped.'),
+    )
     if (outcome instanceof GatewayError) {
       stream.close()
       throw outcome
@@ -282,7 +307,8 @@ export class GatewayClient implements GatewayRpc, GatewayStreams {
 
   async #openSocket(options: CallOptions): Promise<MuxSocket> {
     if (this.#socket?.isOpen === true) return this.#socket
-    this.#connecting ??= MuxSocket.connect(this.origin, this.#cookie, this.#socketOptions, options.timeoutMs ?? DEFAULT_TIMEOUT_MS, (error) => {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    this.#connecting ??= MuxSocket.connect(this.origin, this.#cookie, this.#socketOptions, timeoutMs, (error) => {
       this.#lost(error)
     })
       .then((socket) => {
@@ -293,7 +319,17 @@ export class GatewayClient implements GatewayRpc, GatewayStreams {
       .finally(() => {
         this.#connecting = undefined
       })
-    return abortable(this.#connecting, options.signal)
+    // A call that finds the socket already being connected (by another call, with other limits) still waits no
+    // longer than its own time limit and signal allow.
+    const outcome = await settledWithin(
+      this.#connecting.catch((error: unknown) => (error instanceof GatewayError ? error : new GatewayError('client/unreachable', describeCause(error)))),
+      timeoutMs,
+      options.signal,
+      () => new GatewayError('client/timeout', `The agent's stream connection did not open within ${Math.round(timeoutMs / 1000)} s.`),
+      () => new GatewayError('client/aborted', 'Connecting to the agent: stopped.'),
+    )
+    if (outcome instanceof GatewayError) throw outcome
+    return outcome
   }
 
   #lost(error: GatewayError): void {
@@ -333,11 +369,15 @@ class MuxSocket {
     })
     ws.on('ping', alive)
     ws.on('pong', alive)
-    ws.on('error', () => {
-      // 'close' follows; it decides.
+    let lost = 'The connection to the agent was lost.'
+    ws.on('error', (error: Error & { code?: unknown }) => {
+      // 'close' follows; it decides. A message over the limit is the one cause worth saying.
+      if (error.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
+        lost = `The agent sent a message larger than ${sizeText(MAX_SOCKET_MESSAGE_BYTES)} on its stream connection, so Fieldbook closed the connection.`
+      }
     })
     ws.on('close', () => {
-      this.#ended(new GatewayError('client/disconnected', 'The connection to the agent was lost.'))
+      this.#ended(new GatewayError('client/disconnected', lost))
     })
     this.#timer = setInterval(() => {
       if (Date.now() - this.#lastSignOfLife > staleAfterMs) {
@@ -364,15 +404,24 @@ class MuxSocket {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(`${origin.replace(/^http/, 'ws')}/api/remote.mux`, {
         headers: { cookie },
-        handshakeTimeout: timeoutMs,
+        maxPayload: MAX_SOCKET_MESSAGE_BYTES,
+        // Uncompressed, so that no message takes more memory than it took on the wire (a compressed one of 100 KB can
+        // become 32 MiB, again and again). On this computer's own loopback, compression saves nothing.
+        perMessageDeflate: false,
       })
       let settled = false
       const fail = (error: GatewayError): void => {
         if (settled) return
         settled = true
+        clearTimeout(deadline)
         ws.terminate()
         reject(error)
       }
+      // The whole opening, however slowly dsh answers: ws's own handshake timeout counts only time with nothing
+      // received, which an answer sent a byte at a time never reaches.
+      const deadline = setTimeout(() => {
+        fail(new GatewayError('client/timeout', `The agent's stream connection did not open within ${Math.round(timeoutMs / 1000)} s.`))
+      }, timeoutMs)
       ws.on('error', (error) => {
         fail(new GatewayError('client/unreachable', `The agent's stream connection failed: ${describeCause(error)}`))
       })
@@ -392,6 +441,7 @@ class MuxSocket {
       ws.once('open', () => {
         if (settled) return
         settled = true
+        clearTimeout(deadline)
         ws.removeAllListeners('error')
         ws.removeAllListeners('close')
         ws.removeAllListeners('unexpected-response')
@@ -664,28 +714,42 @@ function callFailure(error: unknown, options: CallOptions, timeout: AbortSignal,
   if (timeout.aborted) {
     return new GatewayError('client/timeout', `${what}: the agent did not answer within ${Math.round((options.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000)} s.`)
   }
+  if (error instanceof BodyTooLarge) {
+    return new GatewayError('client/too-large', `${what}: the agent's answer is larger than ${sizeText(error.limit)}, so Fieldbook stopped reading it.`)
+  }
+  // What fetch throws for a redirect it was told not to follow.
+  if (error instanceof TypeError && error.cause instanceof Error && error.cause.message === 'unexpected redirect') {
+    return new GatewayError('client/http', `${what}: the agent answered with a redirect, which Fieldbook does not follow.`)
+  }
   return new GatewayError('client/unreachable', `${what}: the agent did not answer (${describeCause(error)}).`)
 }
 
-/** The promise, unless the signal stops the wait first. */
-function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (signal === undefined) return promise
-  if (signal.aborted) return Promise.reject(new GatewayError('client/aborted', 'Connecting to the agent: stopped.'))
-  return new Promise((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(new GatewayError('client/aborted', 'Connecting to the agent: stopped.'))
+/**
+ * What the promise settles with, unless `ms` pass or the signal stops the wait first: then what `late` or `stopped`
+ * makes. The promise must not reject.
+ */
+function settledWithin<T>(
+  promise: Promise<T>,
+  ms: number,
+  signal: AbortSignal | undefined,
+  late: () => GatewayError,
+  stopped: () => GatewayError,
+): Promise<T | GatewayError> {
+  return new Promise((resolve) => {
+    const finish = (outcome: T | GatewayError): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve(outcome)
     }
-    signal.addEventListener('abort', onAbort, { once: true })
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(value)
-      },
-      (error: unknown) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(error)
-      },
-    )
+    const onAbort = (): void => {
+      finish(stopped())
+    }
+    const timer = setTimeout(() => {
+      finish(late())
+    }, Math.max(0, ms))
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted === true) onAbort()
+    void promise.then(finish)
   })
 }
 
