@@ -33,9 +33,49 @@ export interface ApprovalSource {
   readonly change: FileChange | undefined
 }
 
+/** What the model wrote is drawn indented behind this mark: nothing it writes can look like the dialog's own lines. */
+const QUOTE = '  \u2502 '
+
+/** The most lines an excerpt keeps: its first ones, and its last ones. */
+const COMMAND_HEAD = 12
+const COMMAND_TAIL = 4
+const CHANGE_HEAD = 5
+const CHANGE_TAIL = 2
+/** The most characters a line of the model's keeps. */
+const LINE_LIMIT = 160
+/** The most changed files named one by one. */
+const FILES_NAMED = 3
+
+/** A text on one line: every line break marked in place (⏎), every character but printable ASCII as its code point. */
+export function inline(text: string, limit = 300): string {
+  const shown = showCodePoints(text).replace(/\n/g, '\u23CE')
+  return shown.length > limit ? `${shown.slice(0, limit)}\u2026 (${shown.length - limit} more characters)` : shown
+}
+
+/**
+ * The model's text as the dialog quotes it: each line indented behind a mark, cut at {@link LINE_LIMIT} characters,
+ * and, when there are more lines than `head + tail`, the first `head` and the last `tail` with a line saying how
+ * many are left out.
+ */
+export function quoted(text: string, head: number, tail: number): string[] {
+  const lines = text.split('\n')
+  const line = (one: string, last: boolean): string => {
+    const shown = showCodePoints(one) + (last ? '' : '\u23CE')
+    return `${QUOTE}${shown.length > LINE_LIMIT ? `${shown.slice(0, LINE_LIMIT)}\u2026 (${shown.length - LINE_LIMIT} more characters)` : shown}`
+  }
+  const all = lines.map((one, index) => line(one, index === lines.length - 1))
+  if (lines.length <= head + tail + 1) return all
+  const left = lines.length - head - tail
+  return [...all.slice(0, head), `${QUOTE}\u2026 ${left} lines left out here: the card shows every line \u2026`, ...all.slice(-tail)]
+}
+
 /**
  * The dialog for "Allow once" on a card that needs one. `source` is what the card was made from, unaltered; `real`
  * is where the command runs, or the file is, with symbolic links followed, when the host found that it differs.
+ *
+ * It has to fit in VS Code's dialog on a small screen, buttons included: where it acts and Fieldbook's warnings come
+ * first, and a long command or change is cut to its first and last lines (the card shows them all). What the model
+ * wrote is quoted, indented behind a mark, so that it cannot pass for the dialog's own words.
  */
 export function approvalConfirmation(item: ApprovalItem, sessionFolder: string | undefined, source: ApprovalSource, real?: RealLocation): Confirmation {
   const lines = item.subject.split('\n').length
@@ -46,21 +86,22 @@ export function approvalConfirmation(item: ApprovalItem, sessionFolder: string |
   } else {
     parts.push(command ? 'It runs outside the sandbox: with the network, and with every file you can change.' : 'It acts outside the sandbox: on every file you can change.')
   }
-  parts.push('')
-  parts.push(command ? `Command${lines > 1 ? ` (${lines} lines)` : ''}:` : 'File:')
-  parts.push(plainCommand(command ? item.subject : (item.path ?? item.subject)))
-  if (!command && real !== undefined) parts.push(`(really ${plainCommand(real.path)})`)
-  parts.push('')
+  // Where it acts, and Fieldbook's warnings: first, so that they are in sight whatever follows.
   const folder = command ? (item.runsIn ?? sessionFolder) : undefined
-  if (folder !== undefined) parts.push(`In: ${plainCommand(folder)}${real === undefined ? '' : ` (really ${plainCommand(real.path)})`}`)
+  if (folder !== undefined) parts.push(`In: ${inline(folder)}${real === undefined ? '' : ` (really ${inline(real.path)})`}`)
+  if (!command) parts.push(`File: ${inline(item.path ?? item.subject)}${real === undefined ? '' : ` (really ${inline(real.path)})`}`)
   if (item.outsideFolder || real?.outside === true) {
-    const within = sessionFolder === undefined ? '' : ` (${plainCommand(sessionFolder)})`
+    const within = sessionFolder === undefined ? '' : ` (${inline(sessionFolder)})`
     parts.push(`\u26A0 ${command ? 'It runs' : 'The file is'} outside this session's folder${within}.`)
   }
   if (item.background) parts.push('It keeps running in the background after you allow it.')
-  if (source.change !== undefined) parts.push('', ...changeLines(source.change))
-  for (const path of item.changedFilesItRuns) parts.push(`⚠ This session changed ${plainCommand(path)}, which this command runs.`)
-  if (source.reason !== undefined) parts.push(`The agent says: "${plainCommand(source.reason)}"`)
+  const changed = item.changedFilesItRuns
+  for (const path of changed.slice(0, FILES_NAMED)) parts.push(`\u26A0 This session changed ${inline(path)}, which this command runs.`)
+  if (changed.length > FILES_NAMED) parts.push(`\u26A0 And ${changed.length - FILES_NAMED} more files this session changed, which this command runs (the card names them).`)
+  parts.push('')
+  if (command) parts.push(`The command${lines > 1 ? ` (${lines} lines)` : ''}, as the agent wrote it:`, ...quoted(item.subject, COMMAND_HEAD, COMMAND_TAIL))
+  if (source.change !== undefined) parts.push(...changeLines(source.change))
+  if (source.reason !== undefined) parts.push('The agent says:', `${QUOTE}${inline(source.reason)}`)
   return {
     message: item.confirmation === 'protected-file' ? 'Allow the agent to change this file?' : command ? 'Allow this command to run outside the sandbox?' : 'Allow this change outside the sandbox?',
     detail: parts.join('\n').trim(),
@@ -68,18 +109,16 @@ export function approvalConfirmation(item: ApprovalItem, sessionFolder: string |
   }
 }
 
-/** The longest part of each text of a change the dialog shows. */
-const DIALOG_CHANGE_LIMIT = 1500
-
-/** A file change, in the dialog's plain form. */
+/** A file change, in the dialog's plain form: each text cut to its first and last lines. */
 function changeLines(change: FileChange): string[] {
   const lines = (text: string): string => (lineCount(text) === 1 ? '1 line' : `${lineCount(text)} lines`)
-  const part = (text: string): string[] => {
-    const left = text.length - DIALOG_CHANGE_LIMIT
-    return [plainCommand(text.slice(0, DIALOG_CHANGE_LIMIT)), ...(left > 0 ? [`(and ${left} more characters, not shown here)`] : [])]
-  }
-  if (change.kind === 'write') return [`The whole file becomes (${lines(change.newText)}):`, ...part(change.newText)]
-  return [`Replace${change.replaceAll ? ' every match of' : ''} (${lines(change.oldText)}):`, ...part(change.oldText), `With (${lines(change.newText)}):`, ...part(change.newText)]
+  if (change.kind === 'write') return [`The whole file becomes (${lines(change.newText)}):`, ...quoted(change.newText, CHANGE_HEAD * 2, CHANGE_TAIL)]
+  return [
+    `Replace${change.replaceAll ? ' every match of' : ''} (${lines(change.oldText)}):`,
+    ...quoted(change.oldText, CHANGE_HEAD, CHANGE_TAIL),
+    `With (${lines(change.newText)}):`,
+    ...quoted(change.newText, CHANGE_HEAD, CHANGE_TAIL),
+  ]
 }
 
 /** The dialog for switching a session, or starting one, in Full access. */
@@ -88,7 +127,7 @@ export function fullAccessConfirmation(folder: string | undefined, starting: boo
     message: starting ? 'Start a session in Full access?' : 'Switch this session to Full access?',
     detail: [
       'In Full access the agent works without the sandbox and never asks: its commands use the network and can change every file you can, and so can its own file tools.',
-      ...(folder === undefined ? [] : ['', `Folder: ${plainCommand(folder)}`]),
+      ...(folder === undefined ? [] : ['', `Folder: ${inline(folder)}`]),
     ].join('\n'),
     action: starting ? 'Start in Full access' : 'Switch to Full access',
   }
