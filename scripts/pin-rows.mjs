@@ -4,6 +4,8 @@
 //   The check requires every row that Fieldbook's patch does not state to be as it is here.
 // - pin/rows-web.json: every row of it, rows inside groups included, as id and name, sorted. The check refuses a row
 //   that is neither in this list nor one of Fieldbook's.
+// - pin/optional-modules.json: the modules some package of the install asks for as optional and the install leaves
+//   out, which Node would look for above it (shared/src/modules.ts). The check refuses each where Node would find it.
 //
 // Run it when the pin moves, with the Node the pin names (it runs the TypeScript imports below as they are):
 //
@@ -18,6 +20,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import { parsePinnedDefaults, pinnedRowsOf } from '../shared/src/lockdown.ts'
+import { optionalModulesOf } from '../shared/src/modules.ts'
 
 function fail(message) {
   process.stderr.write(`pin-rows: ${message}\n`)
@@ -64,4 +67,7 @@ writeFileSync(composition, dump.stdout)
 // One row to a line, so that a moved pin shows as added and removed lines.
 const list = fileURLToPath(new URL('../pin/rows-web.json', import.meta.url))
 writeFileSync(list, `[\n${rows.map((row) => `  ${JSON.stringify(row)}`).join(',\n')}\n]\n`)
-process.stdout.write(`pin-rows: wrote dsh's default composition to ${composition} and its ${rows.length} rows to ${list}\n`)
+const modules = optionalModulesOf(root)
+const optional = fileURLToPath(new URL('../pin/optional-modules.json', import.meta.url))
+writeFileSync(optional, `[\n${modules.map((name) => `  ${JSON.stringify(name)}`).join(',\n')}\n]\n`)
+process.stdout.write(`pin-rows: wrote dsh's default composition to ${composition}, its ${rows.length} rows to ${list}, and the ${modules.length} modules its install leaves out to ${optional}\n`)

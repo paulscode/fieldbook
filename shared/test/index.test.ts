@@ -72,6 +72,9 @@ const PUBLIC_API: string[] = [
   'sandboxRunnerScript',
   // session-folder
   'checkSessionFolder',
+  // modules
+  'checkModuleFolders',
+  'optionalModulesOf',
   // sockets
   'findReachableSockets',
   // shell

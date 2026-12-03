@@ -107,16 +107,24 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
 export interface PinFiles {
   readonly pinnedRows: readonly PinnedRow[]
   readonly pinnedDefaults: readonly DumpRow[]
+  /** The modules dsh's install asks for and leaves out (`optional-modules.json`): see modules.ts. */
+  readonly optionalModules: readonly string[]
 }
 
 /**
- * Read `rows-web.json` and `dump-default-web.yml` from a pin folder.
- * @throws InstallError when either is missing or cannot be read: without them nothing can be checked.
+ * Read `rows-web.json`, `dump-default-web.yml` and `optional-modules.json` from a pin folder.
+ * @throws InstallError when one is missing or cannot be read: without them nothing can be checked.
  */
 export async function readPinFiles(pinDir: string): Promise<PinFiles> {
   try {
-    const [rows, defaults] = await Promise.all([readFile(join(pinDir, 'rows-web.json'), 'utf8'), readFile(join(pinDir, 'dump-default-web.yml'), 'utf8')])
-    return { pinnedRows: parsePinnedRows(rows), pinnedDefaults: parsePinnedDefaults(defaults) }
+    const [rows, defaults, optional] = await Promise.all(
+      ['rows-web.json', 'dump-default-web.yml', 'optional-modules.json'].map((name) => readFile(join(pinDir, name), 'utf8')),
+    )
+    const optionalModules: unknown = JSON.parse(optional ?? '')
+    if (!Array.isArray(optionalModules) || !optionalModules.every((name) => typeof name === 'string' && name !== '' && !name.includes('..'))) {
+      throw new Error('optional-modules.json is not a list of module names')
+    }
+    return { pinnedRows: parsePinnedRows(rows ?? ''), pinnedDefaults: parsePinnedDefaults(defaults ?? ''), optionalModules: optionalModules as string[] }
   } catch (error) {
     throw new InstallError(`Fieldbook's pin files in ${pinDir} cannot be read (${error instanceof Error ? error.message : String(error)}). Run fieldbook setup again.`)
   }

@@ -52,6 +52,8 @@ export { sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript } from './san
 export type { SandboxRunnerOptions } from './sandbox-runner.ts'
 export { checkSessionFolder } from './session-folder.ts'
 export type { SessionFolderCheck, SessionFolderProblem } from './session-folder.ts'
+export { checkModuleFolders, optionalModulesOf } from './modules.ts'
+export type { ModuleFolderInput } from './modules.ts'
 export { findReachableSockets } from './sockets.ts'
 export type { SocketSearch, SocketSearchResult } from './sockets.ts'
 export { shellQuote } from './shell.ts'

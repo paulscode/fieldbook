@@ -115,6 +115,11 @@ export type LockdownCode =
   | 'profile-patch'
   /** A file dsh writes into its profile once, and never changes, is not as dsh writes it. */
   | 'profile-changed'
+  // checkModuleFolders
+  /** A module dsh asks for and its install leaves out, where Node would find it. */
+  | 'module-folder'
+  /** A `node_modules` folder above dsh's install, without any such module (a warning). */
+  | 'ancestor-node-modules'
   // checkRunning
   /** What the running dsh reported cannot be read. */
   | 'running-unreadable'
@@ -134,10 +139,12 @@ export interface Finding {
   readonly key?: string
   /** What is wrong and why it matters, in a sentence or two. */
   readonly message: string
+  /** Something to look at that does not stop a start. Every other finding does. */
+  readonly warning?: boolean
 }
 
 export interface LockdownResult {
-  /** No findings: the check passed. */
+  /** No findings but warnings: the check passed. */
   readonly ok: boolean
   readonly findings: readonly Finding[]
 }
@@ -937,7 +944,7 @@ function activationFindings(output: string): Finding[] {
 // --- Writing the findings ---
 
 function result(findings: readonly Finding[]): LockdownResult {
-  return { ok: findings.length === 0, findings }
+  return { ok: findings.every((finding) => finding.warning === true), findings }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -29,6 +29,8 @@ import type { FieldbookConfig } from '../config.ts'
 import { listJobs, listSessions } from '../gateway/api.ts'
 import { GatewayClient } from '../gateway/client.ts'
 import { checkDump, checkHomeFiles, checkProfileBundles } from '../lockdown.ts'
+import { checkModuleFolders } from '../modules.ts'
+import type { ModuleFolderInput } from '../modules.ts'
 import { generatePatch } from '../patch.ts'
 import type { FieldbookPaths } from '../paths.ts'
 import { redactSecrets } from '../redact.ts'
@@ -137,6 +139,8 @@ interface Prepared {
   readonly pin: PinFiles
   /** What the sandbox script the patch carries is made for; `undefined` where dsh's own sandbox is used. */
   readonly sandbox: Omit<SandboxRunnerOptions, 'network'> | undefined
+  /** Where Node would look for a module dsh's install leaves out: checkModuleFolders. */
+  readonly modules: ModuleFolderInput
   readonly dshVersion: string
   readonly nodeVersion: string
   readonly configHash: string
@@ -145,6 +149,8 @@ interface Prepared {
 
 /** What is installed, from install.json or the options. */
 interface Installed {
+  /** The folder dsh is installed in. */
+  readonly dshRoot: string
   readonly launcher: string
   readonly version: string
   readonly nodePath: string
@@ -325,7 +331,7 @@ class Supervisor {
     if (proxies.length > 0) this.#log.note(`passed on to the agent's commands: ${proxies.join(', ')}; the server is reached directly`)
 
     // The files first: what is in dsh's home could change what even the dump does.
-    const files = await this.#checkFiles()
+    const files = await this.#checkFiles(prepared)
     if (!files.ok) {
       await this.#fail(PRIVACY_CHECK_FAILED, files.findings)
       return 'not-started'
@@ -444,6 +450,7 @@ class Supervisor {
       config,
       pin,
       sandbox,
+      modules: { dshRoot: installed.dshRoot, nodePath: installed.nodePath, home, optionalModules: pin.optionalModules },
       dshVersion: installed.version,
       nodeVersion: installed.nodeVersion,
       configHash: agentConfigHash({ config, dshVersion: installed.version, nodeVersion: installed.nodeVersion, patch }),
@@ -460,19 +467,22 @@ class Supervisor {
     if (dshRoot === undefined || nodePath === undefined || pinDir === undefined) throw new NotSetUp('DeepSeek Harness is not installed for Fieldbook yet. Run fieldbook setup.')
     const { launcher, version } = await resolveDshLauncher(dshRoot)
     const nodeVersion = nodePath === process.execPath ? process.versions.node : (install?.node.version ?? (await nodeVersionOf(nodePath)))
-    return { launcher, version, nodePath, nodeVersion, pinDir, sandbox: install?.sandbox ?? null }
+    return { dshRoot, launcher, version, nodePath, nodeVersion, pinDir, sandbox: install?.sandbox ?? null }
   }
 
   /**
    * The checks of files before a start: in dsh's home, those that would change dsh without showing in its dump; and
    * the bundles and packages its profile names (once dsh has made its profile).
    */
-  async #checkFiles(): Promise<CheckResult> {
+  async #checkFiles(prepared: Prepared): Promise<CheckResult> {
     const { paths } = this.#options
     try {
       const findings: CheckFinding[] = [...(await checkHomeFiles(paths)).findings]
       if (await exists(paths.profilePackageJson)) findings.push(...checkProfileBundles(await readFile(paths.profilePackageJson, 'utf8')).findings)
-      return { ok: findings.length === 0, findings }
+      findings.push(...(await checkModuleFolders(prepared.modules)).findings)
+      // A warning does not stop the start; it goes into the log, and into agent.json with a failure's findings.
+      for (const finding of findings) if (finding.warning === true) this.#log.note(`warning: ${finding.message}`)
+      return { ok: findings.every((finding) => finding.warning === true), findings }
     } catch (error) {
       return { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not read Fieldbook's files: ${messageOf(error)}` }] }
     }

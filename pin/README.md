@@ -9,6 +9,7 @@ frozen. This folder is that pin.
 | `package.json`, `package-lock.json` | What `npm ci` installs: `@deepseek-ai/dsh` at the pinned version and every dependency at the version and integrity hash recorded when the pin was made |
 | `dump-default-web.yml` | The pinned dsh's own default composition of its `web` profile, exactly as `dsh web --dump-default-config` prints it. Fieldbook refuses to start dsh if any row its patch does not state differs from this, but for the subagent limits it changes while dsh runs. Written by `scripts/pin-rows.mjs`, never by hand |
 | `rows-web.json` | The rows of that composition, as id and name. Setup refuses to start dsh if it finds a row that is neither in this list nor Fieldbook's own. Written by `scripts/pin-rows.mjs` with the file above, never by hand |
+| `optional-modules.json` | The modules some package of the install asks for as optional and the install leaves out, so that Node would look for them in `node_modules` folders above it, in `~/.node_modules`, `~/.node_libraries` and Node's `lib/node`. Fieldbook refuses to start dsh while one of them is in such a folder. Written by `scripts/pin-rows.mjs` from the installed pin, never by hand; a test checks that it is current |
 
 Setup installs with `npm ci --ignore-scripts`: no package's install script runs. On Linux dsh needs none.
 

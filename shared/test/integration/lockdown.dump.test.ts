@@ -16,6 +16,7 @@ import { defaultConfig } from '../../src/config.ts'
 import type { FieldbookConfig } from '../../src/config.ts'
 import { parseDump } from '../../src/dump.ts'
 import { checkDump, checkProfileBundles, parsePinnedDefaults, parsePinnedRows, pinnedRowsOf } from '../../src/lockdown.ts'
+import { optionalModulesOf } from '../../src/modules.ts'
 import { generatePatch } from '../../src/patch.ts'
 import type { PatchOptions } from '../../src/rows.ts'
 import { FIXTURE_RUNNER } from '../fixtures/runner.ts'
@@ -174,6 +175,11 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     expect(printed).toBe(readFileSync(FIXTURE, 'utf8'))
     expect(result.profile).toBe(readFileSync(PROFILE_FIXTURE, 'utf8'))
     for (const [name, fixture] of PROFILE_FILE_FIXTURES) expect(result.profileFiles[name], name).toBe(readFileSync(fixture, 'utf8'))
+  })
+
+  it('lists in pin/optional-modules.json exactly the modules the pinned install asks for and leaves out', () => {
+    const listed: unknown = JSON.parse(readFileSync(new URL('../../../pin/optional-modules.json', import.meta.url), 'utf8'))
+    expect(optionalModulesOf(ROOT)).toEqual(listed)
   })
 
   it("states the permission presets exactly as dsh's own bundle has them: dsh does not count the row as changed", () => {
