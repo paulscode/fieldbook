@@ -94,11 +94,16 @@ describe('the status line, phase by phase (PLAN §4.4)', () => {
   })
 
   it('follows what dsh streams: thinking, writing with its speed, preparing a tool call', () => {
-    const thinking: Activity = { ...ASKING, writing: { block: 'thinking', since: NOW - 18_000, lastAt: NOW, deltas: 300, toolName: undefined, toolTarget: undefined } }
+    const thinking: Activity = { ...ASKING, writing: { block: 'thinking', since: NOW - 18_000, lastAt: NOW, deltas: 300, measuredSince: NOW - 18_000, toolName: undefined, toolTarget: undefined } }
     expect(statusLine(input({ activity: thinking }))).toMatchObject({ phase: 'thinking', text: 'Thinking', since: NOW - 18_000 })
-    const writing: Activity = { ...ASKING, writing: { block: 'text', since: NOW - 4000, lastAt: NOW, deltas: 152, toolName: undefined, toolTarget: undefined } }
+    const writing: Activity = { ...ASKING, writing: { block: 'text', since: NOW - 4000, lastAt: NOW, deltas: 153, measuredSince: NOW - 4000, toolName: undefined, toolTarget: undefined } }
     expect(statusLine(input({ activity: writing }))?.text).toBe('Writing · 38 tokens a second')
-    const preparing: Activity = { ...ASKING, writing: { block: 'tool-call', since: NOW - 1000, lastAt: NOW, deltas: 9, toolName: 'edit', toolTarget: 'src/net/retry.ts' } }
+    // Only pieces that came as they were written count: a follow that joined late measures from its first.
+    const joined: Activity = { ...ASKING, writing: { block: 'text', since: NOW - 60_000, lastAt: NOW, deltas: 41, measuredSince: NOW - 2000, toolName: undefined, toolTarget: undefined } }
+    expect(statusLine(input({ activity: joined }))?.text).toBe('Writing · 20 tokens a second')
+    const replayed: Activity = { ...ASKING, writing: { block: 'text', since: NOW - 60_000, lastAt: NOW, deltas: 0, measuredSince: undefined, toolName: undefined, toolTarget: undefined } }
+    expect(statusLine(input({ activity: replayed }))?.text).toBe('Writing')
+    const preparing: Activity = { ...ASKING, writing: { block: 'tool-call', since: NOW - 1000, lastAt: NOW, deltas: 9, measuredSince: NOW - 1000, toolName: 'edit', toolTarget: 'src/net/retry.ts' } }
     expect(statusLine(input({ activity: preparing }))?.text).toBe('Preparing an edit to retry.ts…')
   })
 

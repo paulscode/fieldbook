@@ -78,7 +78,10 @@ export interface Activity {
         readonly block: 'thinking' | 'text' | 'tool-call'
         readonly since: number
         readonly lastAt: number
+        /** Pieces of this block that came as they were written: a snapshot's replay is not counted. */
         readonly deltas: number
+        /** When the first of them came: the writing speed is measured from it. */
+        readonly measuredSince: number | undefined
         /** For a tool call being written: its tool, and what it is about so far ("retry.ts"). */
         readonly toolName: string | undefined
         readonly toolTarget: string | undefined
@@ -140,7 +143,13 @@ interface LiveBlock {
   readonly startedAt: number | undefined
   readonly name: string | undefined
   readonly args: string
+  /** The pieces of this block that arrived as they were written (not those a snapshot replayed), and when. */
+  readonly pieces: number
+  readonly firstPieceAt: number | undefined
+  readonly lastPieceAt: number | undefined
 }
+
+const newBlock = (kind: LiveBlock['kind'], startedAt: number | undefined): LiveBlock => ({ kind, itemId: undefined, startedAt, name: undefined, args: '', pieces: 0, firstPieceAt: undefined, lastPieceAt: undefined })
 
 interface LiveMemory {
   readonly attemptId: string
@@ -1295,7 +1304,7 @@ class Draft {
     switch (chunk.type) {
       case 'block-start': {
         const kind = chunk.blockType === 'reasoning' || chunk.blockType === 'text' || chunk.blockType === 'tool-call' ? chunk.blockType : 'other'
-        const block: LiveBlock = { kind, itemId: undefined, startedAt: exact, name: undefined, args: '' }
+        const block = newBlock(kind, exact)
         this.#setBlock(chunk.index, block, kind === 'other' ? live.current : chunk.index)
         if (kind === 'reasoning' || kind === 'text') this.#ensureTextItem(chunk.index, kind, time)
         return
@@ -1303,15 +1312,15 @@ class Draft {
       case 'text-delta':
       case 'reasoning-delta': {
         const kind = chunk.type === 'text-delta' ? 'text' : 'reasoning'
-        if (live.blocks.get(chunk.index) === undefined) this.#setBlock(chunk.index, { kind, itemId: undefined, startedAt: exact, name: undefined, args: '' }, chunk.index)
+        if (live.blocks.get(chunk.index) === undefined) this.#setBlock(chunk.index, newBlock(kind, exact), chunk.index)
         const id = this.#ensureTextItem(chunk.index, kind, time)
         const item = this.items[this.#indexOf(id)]
         if (item?.kind === 'text' || item?.kind === 'thinking') this.#put({ ...item, text: item.text + chunk.text })
-        this.#countDelta(chunk.index)
+        this.#countDelta(chunk.index, exact)
         return
       }
       case 'tool-call-delta': {
-        const block = live.blocks.get(chunk.index) ?? { kind: 'tool-call', itemId: undefined, startedAt: exact, name: undefined, args: '' }
+        const block = live.blocks.get(chunk.index) ?? newBlock('tool-call', exact)
         const name = block.name ?? chunk.name ?? 'tool'
         const args = block.args + chunk.argumentsDelta
         const itemId = callItemId(name, this.#keyOf(chunk.id, live.turn, live.step))
@@ -1319,7 +1328,7 @@ class Draft {
         this.#setBlock(chunk.index, { ...block, kind: 'tool-call', name, args, itemId }, chunk.index)
         this.#callWritten(chunk.id, name, args, live.turn, live.step, block.startedAt ?? time, false)
         if (isNew) this.#created(itemId)
-        this.#countDelta(chunk.index)
+        this.#countDelta(chunk.index, exact)
         return
       }
       case 'block-end': {
@@ -1353,9 +1362,18 @@ class Draft {
     this.#remember({ live: { ...live, blocks, current } })
   }
 
-  #countDelta(index: number): void {
+  /** One more piece of a block; `exact` is when it was written, for a piece that came as it was (not replayed). */
+  #countDelta(index: number, exact: number | undefined): void {
     const live = this.#memory.live
-    if (live !== undefined) this.#remember({ live: { ...live, deltas: live.deltas + 1, current: index } })
+    if (live === undefined) return
+    const block = live.blocks.get(index)
+    let blocks = live.blocks
+    if (block !== undefined && exact !== undefined) {
+      const counted = new Map(live.blocks)
+      counted.set(index, { ...block, pieces: block.pieces + 1, firstPieceAt: block.firstPieceAt ?? exact, lastPieceAt: exact })
+      blocks = counted
+    }
+    this.#remember({ live: { ...live, blocks, deltas: live.deltas + 1, current: index } })
   }
 
   #created(id: string): void {
@@ -1472,8 +1490,9 @@ function activityOf(conversation: Conversation, memory: Memory): Activity {
     writing = {
       block: block.kind === 'reasoning' ? 'thinking' : block.kind,
       since: block.startedAt ?? live.firstAt,
-      lastAt: live.lastAt ?? live.firstAt,
-      deltas: live.deltas,
+      lastAt: block.lastPieceAt ?? live.lastAt ?? live.firstAt,
+      deltas: block.pieces,
+      measuredSince: block.firstPieceAt,
       toolName: block.name,
       toolTarget: typeof target === 'string' ? target : undefined,
     }

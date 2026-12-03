@@ -86,8 +86,9 @@ function phaseOf(input: PhaseInput): StatusLine | undefined {
   if (writing !== undefined && activity.requestInFlight) {
     if (writing.block === 'thinking') return line('thinking', 'Thinking', { since: writing.since })
     if (writing.block === 'text') {
-      const seconds = (writing.lastAt - writing.since) / 1000
-      const rate = seconds >= 1 ? Math.round(writing.deltas / seconds) : undefined
+      // This block's own pieces, between the first and the last that came as they were written.
+      const seconds = writing.measuredSince === undefined ? 0 : (writing.lastAt - writing.measuredSince) / 1000
+      const rate = seconds >= 1 && writing.deltas > 1 ? Math.round((writing.deltas - 1) / seconds) : undefined
       return line('writing', rate === undefined ? 'Writing' : `Writing · ${rate} tokens a second`, { since: writing.since })
     }
     return line('preparing-tool', preparing(writing.toolName, writing.toolTarget), { since: writing.since })

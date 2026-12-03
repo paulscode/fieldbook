@@ -711,6 +711,28 @@ describe('what the recordings do not show', () => {
     expect(project(fresh(), { kind: 'snapshot', snapshot }).activity.continuable).toBe(true)
   })
 
+  it('counts the writing speed by block, from the pieces that came as they were written', () => {
+    const state = projectAll(fresh(), [
+      event('turn/start', { turn: 1 }),
+      event('step/start', { turn: 1, step: 1 }),
+      frame({ type: 'start', attemptId: 'A', turn: 1, step: 1 }),
+      // A thinking block, then the answer: the answer's speed is its own.
+      frame({ type: 'chunk', attemptId: 'A', index: 0, time: 1000, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } }),
+      ...Array.from({ length: 50 }, (_, n) => frame({ type: 'chunk', attemptId: 'A', index: n + 1, time: 1000 + n * 10, chunk: { type: 'reasoning-delta', index: 0, text: 'x' } })),
+      frame({ type: 'chunk', attemptId: 'A', index: 51, time: 1600, chunk: { type: 'block-end', index: 0, block: undefined } }),
+      frame({ type: 'chunk', attemptId: 'A', index: 52, time: 2000, chunk: { type: 'block-start', index: 1, blockType: 'text' } }),
+      ...Array.from({ length: 21 }, (_, n) => frame({ type: 'chunk', attemptId: 'A', index: n + 53, time: 2000 + n * 100, chunk: { type: 'text-delta', index: 1, text: 'y' } })),
+    ])
+    expect(state.activity.writing).toMatchObject({ block: 'text', since: 2000, deltas: 21, measuredSince: 2000, lastAt: 4000 })
+    // A follow that joins while it is written: the replayed pieces are not counted.
+    const joined = project(fresh(), {
+      kind: 'snapshot',
+      snapshot: { type: 'snapshot', header: { id: 'session-1', cwd: '/home/you/project' } as FollowSnapshot['header'], cursor: 0, events: [], hasMore: false, projections: {}, activeAttempt: { attemptId: 'B', turn: 1, step: 1, nextIndex: 3, chunks: [{ type: 'block-start', index: 0, blockType: 'text' }, { type: 'text-delta', index: 0, text: 'a' }, { type: 'text-delta', index: 0, text: 'b' }] } },
+    })
+    const after = projectAll(joined, [frame({ type: 'chunk', attemptId: 'B', index: 3, time: 5000, chunk: { type: 'text-delta', index: 0, text: 'c' } })])
+    expect(after.activity.writing).toMatchObject({ deltas: 1, measuredSince: 5000 })
+  })
+
   it('is pure: the state it was given does not change', () => {
     const before = projectAll(fresh(), turnWithCall('call_p', 'ls'))
     const copy = JSON.parse(JSON.stringify(before.conversation)) as Conversation
