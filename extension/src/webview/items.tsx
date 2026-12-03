@@ -1,0 +1,196 @@
+// The conversation's items, one component each: enough to show the path end to end. The full design (grouped
+// reads, diffs, the to-do list, questions and plans) is the full panel's.
+import { useState } from 'react'
+import type { Intent } from '../shared/bridge.ts'
+import type { ApprovalItem, ContextChip, Item, NoticeItem, PanelSettings, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../shared/model.ts'
+import { Markdown } from './Markdown.tsx'
+
+type Send = (intent: Intent) => void
+
+export function ItemView({ item, send, settings }: { item: Item; send: Send; settings: PanelSettings }) {
+  switch (item.kind) {
+    case 'user':
+      return <UserMessage item={item} />
+    case 'thinking':
+      return settings.showThinking === 'hidden' ? null : <Thinking item={item} open={settings.showThinking === 'open'} />
+    case 'text':
+      return <Answer item={item} send={send} />
+    case 'tool':
+      return <ToolCard item={item} />
+    case 'approval':
+      return <ApprovalCard item={item} send={send} />
+    case 'notice':
+      return <Notice item={item} />
+    case 'summary':
+      return <Summary item={item} />
+    case 'question':
+      return <div className="notice info">The agent asks a question; answering it here comes with the full panel.</div>
+    case 'plan':
+      return (
+        <div className="plan">
+          <div className="muted">A plan ({item.state})</div>
+          <Markdown text={item.markdown} send={send} />
+        </div>
+      )
+  }
+}
+
+export function chipLabel(chip: ContextChip): string {
+  const name = chip.kind === 'image' ? chip.name : (chip.path.split('/').at(-1) ?? chip.path)
+  if (chip.kind !== 'selection') return name
+  return chip.lines.start === chip.lines.end ? `${name} ${chip.lines.start}` : `${name} ${chip.lines.start}–${chip.lines.end}`
+}
+
+function UserMessage({ item }: { item: UserItem }) {
+  return (
+    <div className="user">
+      <div className="who">You{item.steered ? ' (into the running turn)' : ''}</div>
+      <div className="user-text">{item.text}</div>
+      {item.chips.length > 0 ? (
+        <div className="chips">
+          {item.chips.map((chip, index) => (
+            <span key={index} className="chip" title={chip.kind === 'image' ? chip.name : chip.path}>
+              {chipLabel(chip)}
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function Thinking({ item, open }: { item: ThinkingItem; open: boolean }) {
+  if (item.streaming) return <div className="thinking live">{item.text}</div>
+  const seconds = item.durationMs === undefined ? undefined : Math.max(1, Math.round(item.durationMs / 1000))
+  return (
+    <details className="thinking" open={open}>
+      <summary>{seconds === undefined ? 'Thought' : `Thought for ${seconds} s`}</summary>
+      <div className="thinking-text">{item.text}</div>
+    </details>
+  )
+}
+
+function Answer({ item, send }: { item: TextItem; send: Send }) {
+  return (
+    <div className={item.streaming ? 'answer live' : 'answer'}>
+      <Markdown text={item.text} send={send} />
+      {item.interrupted ? <div className="muted">Stopped here.</div> : null}
+    </div>
+  )
+}
+
+const STATE_WORDS: Readonly<Record<ToolItem['state'], string>> = { preparing: 'preparing', running: 'running', done: 'done', failed: 'failed', cancelled: 'stopped' }
+
+function ToolCard({ item }: { item: ToolItem }) {
+  const [open, setOpen] = useState(false)
+  const detail = item.detail
+  const facts: string[] = []
+  if (detail.tool === 'command' && detail.exitCode !== undefined && detail.exitCode !== 0) facts.push(`exit ${detail.exitCode}`)
+  if (detail.tool === 'edit' && item.state === 'done') facts.push(`+${detail.added} −${detail.removed}`)
+  if (detail.tool === 'search' && detail.found !== undefined) facts.push(`${detail.found} found`)
+  if (item.endedAt !== undefined) facts.push(`${Math.max(0, Math.round((item.endedAt - item.time) / 100) / 10)} s`)
+  facts.push(detail.tool === 'command' && item.state === 'done' ? 'passed' : STATE_WORDS[item.state])
+  const more = item.output !== undefined
+  return (
+    <div className={`tool ${item.state}`}>
+      <button type="button" className="tool-line" aria-expanded={more ? open : undefined} disabled={!more} onClick={() => setOpen(!open)}>
+        <span className="tool-title">{item.title}</span>
+        <span className="tool-facts">{facts.join(' · ')}</span>
+      </button>
+      {open && more ? (
+        <pre className="tool-output">
+          {item.outputTruncated ? '…\n' : ''}
+          {item.output}
+        </pre>
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * The approval card (PLAN §4.5): exactly what runs, with hidden characters named; the agent's reason, labelled as
+ * its own words; the files this session changed that the command runs. Neither button takes the focus when the card
+ * appears, and the message box's Enter never answers it. There is no "always allow".
+ */
+function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
+  const command = item.toolName === 'bash'
+  const heading = item.fullAccess
+    ? command
+      ? 'The agent wants to run a command outside the sandbox'
+      : 'The agent wants to change a file outside the sandbox'
+    : `The agent asks to use ${item.toolName}`
+  const answered = item.state === 'allowed' ? 'Allowed once.' : item.state === 'denied' ? 'Denied.' : item.state === 'gone' ? 'No longer needed.' : undefined
+  return (
+    <section className={`approval ${item.state}`} aria-label={heading}>
+      <div className="approval-heading">{heading}</div>
+      {item.fullAccess ? <div className="approval-warning">With full access: the network, and every file you can change</div> : null}
+      <pre className="approval-subject">{command ? `$ ${item.subjectShown}` : item.subjectShown}</pre>
+      {item.cwd !== undefined ? <div className="approval-where">In {item.cwd}</div> : null}
+      {item.reason !== undefined ? (
+        <div className="approval-reason">
+          <span className="muted">The agent says </span>
+          <q>
+            <bdi>{item.reason}</bdi>
+          </q>
+        </div>
+      ) : null}
+      {item.changedFilesItRuns.map((path) => (
+        <div key={path} className="approval-changed">
+          ⚠ This session changed {path}, which this command runs
+        </div>
+      ))}
+      {answered !== undefined ? (
+        <div className="muted">{answered}</div>
+      ) : item.answerable ? (
+        <div className="approval-actions">
+          <button type="button" onClick={() => send({ type: 'answerApproval', id: item.id, decision: 'allow-once' })}>
+            Allow once
+          </button>
+          <button type="button" className="secondary" onClick={() => send({ type: 'answerApproval', id: item.id, decision: 'deny' })}>
+            Deny
+          </button>
+        </div>
+      ) : (
+        <div className="muted">Waiting for an answer in another window.</div>
+      )}
+    </section>
+  )
+}
+
+function Notice({ item }: { item: NoticeItem }) {
+  return (
+    <div className={`notice ${item.tone}`} title={item.detail}>
+      {item.text}
+    </div>
+  )
+}
+
+/** "1 file changed · 3 min 12 s · read 1,900 new tokens (18,200 reused) · wrote 640" */
+export function summaryText(item: SummaryItem): string {
+  const parts: string[] = []
+  if (item.filesChanged.length > 0) parts.push(item.filesChanged.length === 1 ? '1 file changed' : `${item.filesChanged.length} files changed`)
+  if (item.durationMs !== undefined) parts.push(duration(item.durationMs))
+  if (item.tokens !== undefined) parts.push(`read ${count(item.tokens.read)} new tokens (${count(item.tokens.reused)} reused) · wrote ${count(item.tokens.written)}`)
+  return parts.join(' · ')
+}
+
+function Summary({ item }: { item: SummaryItem }) {
+  const outcome = item.outcome === 'completed' ? '' : item.outcome === 'stopped' ? 'Stopped' : item.outcome === 'error' ? 'Ended with an error' : `Ended (${item.reason})`
+  return (
+    <div className={`summary ${item.outcome}`}>
+      {outcome !== '' ? <span className="summary-outcome">{outcome}</span> : null}
+      <span>{summaryText(item)}</span>
+      {item.error !== undefined ? <div className="summary-error">{item.error}</div> : null}
+    </div>
+  )
+}
+
+export function duration(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000))
+  if (seconds < 60) return `${seconds} s`
+  return seconds % 60 === 0 ? `${Math.floor(seconds / 60)} min` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`
+}
+
+function count(value: number): string {
+  return value.toLocaleString('en-US')
+}
