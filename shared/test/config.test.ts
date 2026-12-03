@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -302,6 +303,20 @@ describe('loadConfig and saveConfig', () => {
     await expect(loadConfig(file)).rejects.toThrow(ConfigError)
     await expect(loadConfig(file)).rejects.toThrow(`${file} is not valid:\n- options.commandsNetwork must be "ask" or "allow" (found "never").`)
   })
+
+  it('reads the file only as a plain file, or a link to one, without waiting on anything else there', async () => {
+    const file = join(folder, 'config.json')
+    execFileSync('mkfifo', ['-m', '600', file])
+    await expect(loadConfig(file)).rejects.toThrow(new ConfigError([{ field: '', message: 'It is a named pipe, not a plain file.' }], file))
+    await rm(file)
+    await writeFile(file, `${JSON.stringify(GOOD)}${' '.repeat(1024 * 1024)}`)
+    await expect(loadConfig(file)).rejects.toThrow(`${file} is not valid:\n- It is larger than 1 MiB.`)
+    await rm(file)
+    // A person may keep it with their other settings, and link it here.
+    await saveConfig(join(folder, 'kept.json'), GOOD)
+    await symlink(join(folder, 'kept.json'), file)
+    expect(await loadConfig(file)).toEqual(GOOD)
+  }, 5000)
 
   it('says so when the file is not JSON', async () => {
     const file = join(folder, 'config.json')

@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { hostname } from 'node:os'
@@ -535,6 +535,39 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect((await connect(target)).status.state).toBe('ready')
   })
 
+  it("does not wait on a named pipe where dsh's profile has a file: the start fails at once, and says what is there", async () => {
+    const target = await home()
+    // The first start makes dsh's profile.
+    await connect(target)
+    expect(await stopAgent(target.paths, { force: true })).toBe('stopped')
+    for (const connection of connections.splice(0)) await connection.dispose()
+    const web = dirname(target.paths.profilePackageJson)
+
+    // As the review left one: a check that read it would wait until something wrote to it, and the agent with it.
+    const root = join(web, 'cordis.yml')
+    const rootText = readFileSync(root, 'utf8')
+    rmSync(root)
+    execFileSync('mkfifo', ['-m', '600', root])
+    const started = Date.now()
+    const error = await refused(target)
+    expect(Date.now() - started).toBeLessThan(30_000)
+    expect(error).toMatchObject({ code: 'failed', message: PRIVACY_CHECK_FAILED })
+    expect(error.findings).toEqual([{ code: 'profile-changed', message: expect.stringMatching(new RegExp(`^${root} is a named pipe, not a plain file\\. `)) }])
+    rmSync(root)
+    writeFileSync(root, rootText)
+
+    // dsh's profile list, which the supervisor reads for checkProfileBundles.
+    const manifest = readFileSync(target.paths.profilePackageJson, 'utf8')
+    rmSync(target.paths.profilePackageJson)
+    execFileSync('mkfifo', ['-m', '600', target.paths.profilePackageJson])
+    expect((await refused(target)).findings).toEqual([
+      { code: 'profile-unreadable', message: expect.stringMatching(new RegExp(`^${target.paths.profilePackageJson} is a named pipe, not a plain file\\. `)) },
+    ])
+    rmSync(target.paths.profilePackageJson)
+    writeFileSync(target.paths.profilePackageJson, manifest)
+
+    expect((await connect(target)).status.state).toBe('ready')
+  })
 })
 
 describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's home, and the changes Fieldbook makes", () => {
@@ -577,6 +610,28 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
     expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain("stopping DeepSeek Harness: Fieldbook stopped the agent: something changed in dsh's home")
     // It stays stopped: the next client's start goes through the full check, which still finds it.
     await expect(refused(target)).resolves.toMatchObject({ message: PRIVACY_CHECK_FAILED, findings: [expect.objectContaining({ code: 'home-patch' })] })
+  })
+
+  it('stops dsh when a named pipe takes the place of a file of its profile while it runs, and answers meanwhile', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const workspace = join(dirname(target.paths.profilePackageJson), 'pnpm-workspace.yaml')
+    rmSync(workspace)
+    execFileSync('mkfifo', ['-m', '600', workspace])
+    // The review's settings change went unanswered for 20 s, behind a check that waited on the pipe. Now it is
+    // answered: refused, as the check of the home fails one way or the other.
+    const error = await setAgentSubagentLimit(target.paths, { depth: 1, atOnce: 1 }, { timeoutMs: 20_000 }).then(
+      () => {
+        throw new Error('the change was made')
+      },
+      (thrown: unknown) => thrown as AgentError,
+    )
+    expect(['failed', 'refused']).toContain(error.code)
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 30_000, 'dsh to be stopped')
+    expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
+    expect((await agentStatus(target.paths))?.lastError?.findings).toEqual([
+      { code: 'profile-changed', message: expect.stringMatching(new RegExp(`^${workspace} is a named pipe, not a plain file\\. `)) },
+    ])
   })
 
   it("stops dsh when instructions for every session appear in the agents' home while it runs", async () => {

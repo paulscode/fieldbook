@@ -2,9 +2,10 @@
 // the text generated from config.json for this start; the dump and the started dsh are given this copy, and it is
 // checked again just before dsh starts. The patch in the configuration folder is the person's to read: nothing
 // that changes it after the check reaches dsh.
-import { lstat, readFile } from 'node:fs/promises'
+import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
+import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import type { CheckFinding } from './files.ts'
 
 /** The copy's name in the runtime folder. */
@@ -39,6 +40,16 @@ export async function checkStartPatch(file: string, text: string, uid: number = 
   if (!stats.isFile()) return found('is not a plain file')
   if (stats.uid !== uid) return found('belongs to another user')
   if ((stats.mode & 0o777) !== 0o600) return found(`has mode ${(stats.mode & 0o777).toString(8).padStart(4, '0')}, not 0600`)
-  if ((await readFile(file, 'utf8')) !== text) return found('is not what Fieldbook wrote for this start: it was changed')
-  return []
+  const changed = found('is not what Fieldbook wrote for this start: it was changed')
+  let written: Buffer | undefined
+  try {
+    // Never more than was written: a longer file is not the one written.
+    written = await readPlainFile(file, { maxBytes: Buffer.byteLength(text) })
+  } catch (error) {
+    if (!(error instanceof NotPlainFileError)) throw error
+    // Longer than what was written, or replaced by something else since it was looked at.
+    return error.tooLarge ? changed : found(`is not a plain file: it is ${error.found}`)
+  }
+  if (written === undefined) return found('is missing')
+  return written.toString('utf8') === text ? [] : changed
 }

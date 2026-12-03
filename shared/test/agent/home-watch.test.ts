@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -54,6 +55,18 @@ describe("the fingerprint of dsh's home", () => {
     await rm(folders[2] ?? '', { recursive: true })
     await expect(homeFingerprint(folders)).resolves.toMatch(/^[0-9a-f]{64}$/)
   })
+
+  it('reads nothing but plain files: a named pipe, or a link to a device, is taken by its kind, without waiting', async () => {
+    const [, , web = ''] = folders
+    await writeFile(join(web, 'cordis.yml'), '[]\n')
+    const before = await homeFingerprint(folders)
+    await rm(join(web, 'cordis.yml'))
+    execFileSync('mkfifo', ['-m', '600', join(web, 'cordis.yml')])
+    const withPipe = await homeFingerprint(folders)
+    expect(withPipe).not.toBe(before)
+    await symlink('/dev/zero', join(web, 'zero'))
+    expect(await homeFingerprint(folders)).not.toBe(withPipe)
+  }, 2000)
 })
 
 describe("the watch of dsh's home", () => {

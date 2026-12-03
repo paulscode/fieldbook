@@ -6,14 +6,16 @@
 //
 // What counts as a change is the content: a fingerprint of the names, kinds and file contents in those folders.
 // dsh's own configuration dump rewrites profiles/web/cordis.yml with the same text, so it leaves the fingerprint as
-// it was, and a check does not set off another one.
+// it was, and a check does not set off another one. Only plain files are read for it, without waiting on anything
+// (plain-file.ts): a named pipe or a device in those folders is taken by its kind.
 import { createHash } from 'node:crypto'
-import { lstat, readdir, readFile, readlink } from 'node:fs/promises'
-import type { Dirent } from 'node:fs'
+import { lstat, readdir, readlink } from 'node:fs/promises'
+import type { Stats } from 'node:fs'
 import { watch } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { FieldbookPaths } from '../paths.ts'
+import { kindOf, NotPlainFileError, readPlainFile } from '../plain-file.ts'
 
 /** The folders watched: dsh's home itself, its profiles, the web profile, and the agents' home. */
 export function watchedFolders(paths: FieldbookPaths): string[] {
@@ -24,41 +26,50 @@ export function watchedFolders(paths: FieldbookPaths): string[] {
 const READ_LIMIT = 1024 * 1024
 
 /**
- * A fingerprint of what is in the folders, not in their subfolders: each entry's name and kind, a file's content, a
- * link's target. The same text written again gives the same fingerprint.
+ * A fingerprint of what is in the folders, not in their subfolders: each entry's name and kind, a plain file's
+ * content, a link's target. The same text written again gives the same fingerprint.
  */
 export async function homeFingerprint(folders: readonly string[]): Promise<string> {
   const hash = createHash('sha256')
   for (const folder of folders) {
     hash.update(`${folder}\0`)
-    let entries: Dirent[]
+    let names: string[]
     try {
-      entries = await readdir(folder, { withFileTypes: true })
+      names = await readdir(folder)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       hash.update('(none)\0')
       continue
     }
-    for (const entry of entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))) {
-      const path = join(folder, entry.name)
-      hash.update(`${entry.name}\0`)
-      try {
-        if (entry.isFile()) {
-          const stats = await lstat(path)
-          if (stats.size > READ_LIMIT) hash.update(`file ${stats.size} ${stats.mtimeMs}\0`)
-          else hash.update('file\0').update(await readFile(path)).update('\0')
-        } else if (entry.isSymbolicLink()) {
-          hash.update(`link ${await readlink(path)}\0`)
-        } else {
-          hash.update(entry.isDirectory() ? 'folder\0' : 'other\0')
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-        hash.update('gone\0')
-      }
+    for (const name of names.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))) {
+      hash.update(`${name}\0`)
+      hash.update(await entryPrint(join(folder, name)))
     }
   }
   return hash.digest('hex')
+}
+
+/** What one entry of a watched folder adds to the fingerprint. */
+async function entryPrint(path: string): Promise<string | Buffer> {
+  let stats: Stats
+  try {
+    stats = await lstat(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'gone\0'
+    throw error
+  }
+  try {
+    if (stats.isSymbolicLink()) return `link ${await readlink(path)}\0`
+    if (!stats.isFile()) return `${kindOf(stats)}\0`
+    if (stats.size > READ_LIMIT) return `file ${stats.size} ${stats.mtimeMs}\0`
+    const bytes = await readPlainFile(path, { maxBytes: READ_LIMIT })
+    return bytes === undefined ? 'gone\0' : Buffer.concat([Buffer.from('file\0'), bytes, Buffer.from('\0')])
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'gone\0'
+    // Replaced by something else since it was looked at, or grown past the limit: a change all the same.
+    if (error instanceof NotPlainFileError) return `changed ${error.found}\0`
+    throw error
+  }
 }
 
 export interface HomeWatchOptions {

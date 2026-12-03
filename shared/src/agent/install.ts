@@ -1,14 +1,21 @@
 // install.json: what setup installed, and where. Setup writes it; the agent reads it to know what to start and what
 // to check it against. Options can name dsh and Node instead (tests, and development, use FIELDBOOK_DSH_ROOT and the
 // running Node).
-import { readFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { DumpRow } from '../dump.ts'
 import { parsePinnedDefaults, parsePinnedRows } from '../lockdown.ts'
 import type { PinnedRow } from '../lockdown.ts'
 import { PIN_FILES, pinDigestOf, readPinBytes } from '../pin.ts'
+import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import { PIN_DIGEST } from './pin-digest.ts'
+
+/**
+ * The most install.json, or dsh's package.json, may hold for Fieldbook to read it. Each is a few kilobytes; either
+ * is read only as a plain file (plain-file.ts), a link to one included, so that nothing else at its path holds the
+ * start up.
+ */
+const MANIFEST_LIMIT = 1024 * 1024
 
 export interface InstallRecord {
   readonly version: 1
@@ -51,16 +58,17 @@ export class PinFilesError extends InstallError {
 
 /** @returns the record, or `undefined` when setup has not written one. */
 export async function readInstall(file: string): Promise<InstallRecord | undefined> {
-  let text: string
+  let bytes: Buffer | undefined
   try {
-    text = await readFile(file, 'utf8')
+    bytes = await readPlainFile(file, { maxBytes: MANIFEST_LIMIT, followLink: true })
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    if (error instanceof NotPlainFileError) throw new InstallError(`${error.message} Run fieldbook setup again.`)
     throw error
   }
+  if (bytes === undefined) return undefined
   let value: unknown
   try {
-    value = JSON.parse(text)
+    value = JSON.parse(bytes.toString('utf8'))
   } catch {
     throw new InstallError(`${file} is not JSON. Run fieldbook setup again.`)
   }
@@ -128,6 +136,8 @@ export async function readPinFiles(pinDir: string, expected: string = PIN_DIGEST
     const code = (error as NodeJS.ErrnoException).code
     const path = (error as NodeJS.ErrnoException).path
     if (code === 'ENOENT') throw new PinFilesError(`Fieldbook's pin files in ${pinDir} are not complete: ${path ?? 'one of them'} is missing. Run fieldbook setup again.`)
+    // A named pipe or a device in place of one, or one far larger than the pin's: not the pin setup installed.
+    if (error instanceof NotPlainFileError) throw new PinFilesError(`Fieldbook's pin files in ${pinDir} are not as setup installs them: ${error.message} Run fieldbook setup again.`)
     throw new InstallError(`Fieldbook's pin files in ${pinDir} cannot be read (${error instanceof Error ? error.message : String(error)}). Run fieldbook setup again.`)
   }
   if (pinDigestOf(files) !== expected) {
@@ -167,8 +177,11 @@ export async function resolveDshLauncher(dshRoot: string): Promise<DshLauncher> 
   const packageDir = join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh')
   let manifest: Record<string, unknown>
   try {
-    manifest = JSON.parse(await readFile(join(packageDir, 'package.json'), 'utf8')) as Record<string, unknown>
-  } catch {
+    const bytes = await readPlainFile(join(packageDir, 'package.json'), { maxBytes: MANIFEST_LIMIT, followLink: true })
+    if (bytes === undefined) throw new Error('no package.json')
+    manifest = JSON.parse(bytes.toString('utf8')) as Record<string, unknown>
+  } catch (error) {
+    if (error instanceof NotPlainFileError) throw new InstallError(`DeepSeek Harness is not installed in ${dshRoot} as setup installs it: ${error.message} Run fieldbook setup.`)
     throw new InstallError(`DeepSeek Harness is not installed in ${dshRoot}. Run fieldbook setup.`)
   }
   const bin = manifest['bin']

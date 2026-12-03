@@ -10,8 +10,8 @@
 // (readPinFiles), from the very bytes it then uses. It covers pin.json, and so the lockfile digest in it, and the
 // lockfile itself.
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { readPlainFile } from './plain-file.ts'
 
 /** One package a lockfile installs. */
 export interface LockfileEntry {
@@ -62,13 +62,24 @@ export async function pinDigest(pinDir: string): Promise<string> {
   return pinDigestOf(await readPinBytes(pinDir))
 }
 
+/** The most one of the pin's files may hold for Fieldbook to read it: the largest, the lockfile, is under 1 MiB. */
+export const PIN_FILE_LIMIT = 16 * 1024 * 1024
+
 /**
  * Read each of the pin's files once, for a caller that checks them with pinDigestOf and then uses the same bytes.
- * @throws when one of them cannot be read (the error names its path).
+ * Each is read only as a plain file of at most PIN_FILE_LIMIT bytes (a link to one included), without waiting on
+ * anything else at its path (plain-file.ts).
+ * @throws when one of them is missing (code ENOENT) or cannot be read (the error names its path); NotPlainFileError
+ * when one is not a plain file, or is larger than that.
  */
 export async function readPinBytes(pinDir: string): Promise<Map<string, Buffer>> {
   const files = new Map<string, Buffer>()
-  for (const name of PIN_FILES) files.set(name, await readFile(join(pinDir, name)))
+  for (const name of PIN_FILES) {
+    const path = join(pinDir, name)
+    const bytes = await readPlainFile(path, { maxBytes: PIN_FILE_LIMIT, followLink: true })
+    if (bytes === undefined) throw Object.assign(new Error(`ENOENT: no such file, ${path}`), { code: 'ENOENT', path })
+    files.set(name, bytes)
+  }
   return files
 }
 

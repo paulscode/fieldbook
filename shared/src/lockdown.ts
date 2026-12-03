@@ -15,13 +15,14 @@
 // finding means the check passed. The checks are pure, text and data in and findings out, but for checkHomeFiles,
 // which reads the folders it checks.
 import type { Dirent } from 'node:fs'
-import { lstat, readdir, readFile } from 'node:fs/promises'
+import { lstat, readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { FieldbookConfig } from './config.ts'
 import { parseConfig } from './config.ts'
 import { DumpError, dumpRow, parseDump } from './dump.ts'
 import type { DumpRow } from './dump.ts'
 import type { FieldbookPaths } from './paths.ts'
+import { NotPlainFileError, readPlainFile } from './plain-file.ts'
 import { ALL_PRESET_IDS, PRESET_PACKAGE } from './presets.ts'
 import { redactSecrets } from './redact.ts'
 import { allRules, patchModel, PROVIDER_ID } from './rows.ts'
@@ -782,16 +783,19 @@ export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownRes
   for (const [name, text] of Object.entries(PROFILE_TEXTS)) {
     const file = join(web, name)
     const found = await textOf(file)
-    if (found !== undefined && found !== text) {
-      findings.push({
-        code: 'profile-changed',
-        message: `${file} is not as dsh writes it, and dsh never changes it: something else did, and Fieldbook cannot tell what that does. Delete it (dsh writes it again at its next start), then run \`fieldbook doctor\`.`,
-      })
-    }
+    if (found === undefined || found === text) continue
+    findings.push({
+      code: 'profile-changed',
+      message:
+        typeof found === 'string'
+          ? `${file} is not as dsh writes it, and dsh never changes it: something else did, and Fieldbook cannot tell what that does. Delete it (dsh writes it again at its next start), then run \`fieldbook doctor\`.`
+          : notPlainMessage(found),
+    })
   }
   const profilePatch = join(web, 'cordis.patch.yml')
   const patchText = await textOf(profilePatch)
-  if (patchText !== undefined) findings.push(...profilePatchFindings(profilePatch, patchText))
+  if (typeof patchText === 'string') findings.push(...profilePatchFindings(profilePatch, patchText))
+  else if (patchText !== undefined) findings.push({ code: 'profile-patch', message: notPlainMessage(patchText) })
   for (const name of await entries(web)) {
     if (PROFILE_FILES.has(name) || name === 'node_modules') continue
     findings.push({
@@ -838,17 +842,26 @@ function profilePatchFindings(file: string, text: string): Finding[] {
   return findings
 }
 
-/** The text of a file; undefined when there is no file there. */
-async function textOf(path: string): Promise<string | undefined> {
+/** The most a file of dsh's profile may hold for checkHomeFiles to read it: dsh writes a few hundred bytes there. */
+export const PROFILE_FILE_LIMIT = 1024 * 1024
+
+/**
+ * The text of a file in dsh's profile: `undefined` when there is none. Only a plain file, not a link, of at most
+ * PROFILE_FILE_LIMIT bytes is read, without waiting on anything else (plain-file.ts); anything else at the path comes
+ * back as what is wrong with it, for the finding.
+ */
+async function textOf(path: string): Promise<string | NotPlainFileError | undefined> {
   try {
-    return await readFile(path, 'utf8')
+    return (await readPlainFile(path, { maxBytes: PROFILE_FILE_LIMIT }))?.toString('utf8')
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (code === 'ENOENT') return undefined
-    // A folder, or a link to one, in place of the file: its text is nothing dsh wrote.
-    if (code === 'EISDIR') return ''
+    if (error instanceof NotPlainFileError) return error
     throw error
   }
+}
+
+/** The message for a file of dsh's profile that is not a plain file Fieldbook reads. */
+function notPlainMessage(error: NotPlainFileError): string {
+  return `${error.message} dsh writes a small plain file there, and Fieldbook checks no other kind. Delete it, then run \`fieldbook doctor\`.`
 }
 
 /** Whether something is at a path: a file, a folder or a link, even a broken one. */

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -37,6 +38,10 @@ describe("dsh's copy of the patch for a start", () => {
     expect(await codes()).toEqual([expect.stringContaining('is not a plain file')])
     await rm(file)
     expect(await codes()).toEqual([expect.stringContaining('is missing')])
+    // A named pipe: never read, so never waited on.
+    execFileSync('mkfifo', ['-m', '600', file])
+    expect(await codes()).toEqual([expect.stringContaining('is not a plain file')])
+    await rm(file)
     await writeStartPatch(file, TEXT)
     expect(await checkStartPatch(file, TEXT, (process.getuid?.() ?? 0) + 1)).toEqual([expect.objectContaining({ code: 'patch-copy', message: expect.stringContaining('belongs to another user') })])
   })
