@@ -15,7 +15,7 @@
 // finding means the check passed. The checks are pure, text and data in and findings out, but for checkHomeFiles,
 // which reads the folders it checks.
 import type { Dirent } from 'node:fs'
-import { lstat, readdir } from 'node:fs/promises'
+import { lstat, readdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { FieldbookConfig } from './config.ts'
 import { parseConfig } from './config.ts'
@@ -109,6 +109,12 @@ export type LockdownCode =
   | 'home-instructions'
   /** Skills for every session: a `skills` folder in dsh's home, or in the agents' home Fieldbook gives dsh. */
   | 'home-skills'
+  /** A patch layer in dsh's home itself, which dsh applies after its profile's. */
+  | 'home-patch'
+  /** The profile's patch layer holds more than the subagent limits Fieldbook sets, or cannot be read. */
+  | 'profile-patch'
+  /** A file dsh writes into its profile once, and never changes, is not as dsh writes it. */
+  | 'profile-changed'
   // checkRunning
   /** What the running dsh reported cannot be read. */
   | 'running-unreadable'
@@ -659,14 +665,35 @@ export function checkProfileBundles(packageJsonText: string): LockdownResult {
 const PROFILE_FILES = new Set(['cordis.patch.yml', 'cordis.yml', 'package.json', 'pnpm-workspace.yaml'])
 
 /**
- * Check the files in dsh's home that would change dsh without showing in its dump, before a start. It fails on:
- * a `.env` in dsh's home or in the folder dsh starts in (dsh reads both, for settings and keys); a `node_modules`
- * folder anywhere in its profiles (dsh loads a package from there before its own installed copy); anything in the
- * `web` profile's folder that dsh does not write there itself; and an `AGENTS.md` or a `skills` folder in dsh's home
- * or in the agents' home Fieldbook gives dsh (`paths.agentsHome`), which dsh adds to every session: instructions
- * (dsh-agent-instructions reads `AGENTS.md` in both) and skills (dsh-skill-filesystem reads `skills` in both). With
- * `useAgentsHome`, dsh reads the person's ~/.agents instead, which is theirs to fill. A home that does not exist yet
- * has nothing to refuse.
+ * The two files of the profile that dsh writes when it makes the profile and never changes, as the pinned dsh writes
+ * them (seen by running it): the root of the composition, an empty list; and pnpm's settings for the plugins a
+ * profile could install. Whatever else either said would change dsh, the second only when it installs a plugin.
+ */
+const PROFILE_TEXTS: Readonly<Record<string, string>> = {
+  'cordis.yml':
+    "# dsh profile root — an empty entry list. The tree is composed as patches:\n# each bundle in package.json's dsh.profile.bundles, then cordis.patch.yml, then any\n# --patch overlays. Edit cordis.patch.yml, not this file.\n[]\n",
+  'pnpm-workspace.yaml': 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n',
+}
+
+/** The only row the profile's patch layer may hold, and its only keys: the subagent limits Fieldbook sets live. */
+const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
+
+/**
+ * Check the files in dsh's home that would change dsh without showing in its dump, or only after it starts, before
+ * a start. What the pinned dsh reads there while it runs, and what this does with each:
+ * - `.env`, in dsh's home and in the folder dsh starts in: settings and keys for dsh. Refused.
+ * - `cordis.patch.yml` in dsh's home: a patch layer dsh applies after its profile's. Refused.
+ * - `AGENTS.md` and `skills/`, in dsh's home and in the agents' home Fieldbook gives dsh (`paths.agentsHome`):
+ *   instructions and skills for every session (dsh-agent-instructions, dsh-skill-filesystem). Refused. With
+ *   `useAgentsHome` dsh reads the person's ~/.agents instead, which is theirs to fill.
+ * - `profiles/web/package.json`: the bundles and packages of the profile; checkProfileBundles checks it.
+ * - `profiles/web/cordis.yml` and `pnpm-workspace.yaml`: must be exactly as dsh writes them.
+ * - `profiles/web/cordis.patch.yml`, where dsh's settings write: may hold the subagent limits and nothing else.
+ * - anything else in `profiles/web`, and a `node_modules` anywhere in the profiles: refused (dsh would load a
+ *   package from there before its own).
+ * - `.credentials.yaml` (Fieldbook's token), `sessions/`, `storages/`, `dsh-runtimes/`, `cache/`: dsh's state and
+ *   Fieldbook's token, not checked here.
+ * A home that does not exist yet has nothing to refuse.
  */
 export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownResult> {
   const findings: Finding[] = []
@@ -708,7 +735,27 @@ export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownRes
       })
     }
   }
+  const homePatch = join(paths.dshHome, 'cordis.patch.yml')
+  if (await present(homePatch)) {
+    findings.push({
+      code: 'home-patch',
+      message: `Fieldbook found ${homePatch}. dsh applies a cordis.patch.yml in its home after its profile's, so it could change any row of dsh's configuration. Delete it, then run \`fieldbook doctor\`.`,
+    })
+  }
   const web = dirname(paths.profilePackageJson)
+  for (const [name, text] of Object.entries(PROFILE_TEXTS)) {
+    const file = join(web, name)
+    const found = await textOf(file)
+    if (found !== undefined && found !== text) {
+      findings.push({
+        code: 'profile-changed',
+        message: `${file} is not as dsh writes it, and dsh never changes it: something else did, and Fieldbook cannot tell what that does. Delete it (dsh writes it again at its next start), then run \`fieldbook doctor\`.`,
+      })
+    }
+  }
+  const profilePatch = join(web, 'cordis.patch.yml')
+  const patchText = await textOf(profilePatch)
+  if (patchText !== undefined) findings.push(...profilePatchFindings(profilePatch, patchText))
   for (const name of await entries(web)) {
     if (PROFILE_FILES.has(name) || name === 'node_modules') continue
     findings.push({
@@ -717,6 +764,55 @@ export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownRes
     })
   }
   return result(findings)
+}
+
+/**
+ * The profile's patch layer, where dsh's settings write: an empty list as dsh makes it, or the subagent row with
+ * whole numbers for its two limits, which Fieldbook sets while dsh runs. Anything else could change a row unseen.
+ */
+function profilePatchFindings(file: string, text: string): Finding[] {
+  const finding = (what: string): Finding => ({
+    code: 'profile-patch',
+    message: `${file} ${what}, where only the subagent limits Fieldbook sets belong. dsh applies it after its bundles, so it could change dsh's configuration. Remove what is not the subagent limits from that file, then run \`fieldbook doctor\`.`,
+  })
+  let rows: DumpRow[]
+  try {
+    rows = parseDump(text)
+  } catch {
+    return [finding('cannot be read as a list of rows')]
+  }
+  const findings: Finding[] = []
+  for (const row of rows) {
+    const keys = Object.keys(row.extra)
+    if (row.id !== SUBAGENT_ROW.id) findings.push(finding(`has a row ${row.id === undefined ? 'with no id' : `with the id ${shown(row.id)}`}`))
+    else if (row.name !== undefined && row.name !== SUBAGENT_ROW.name) findings.push(finding(`names the package ${shown(row.name)} for the subagent row`))
+    else if (row.disabled !== undefined || row.group !== undefined || keys.length > 0) {
+      findings.push(finding(`sets ${[...(row.disabled === undefined ? [] : ['disabled']), ...(row.group === undefined ? [] : ['group']), ...keys].join(', ')} on the subagent row`))
+    } else if (row.config !== undefined) {
+      const config = row.config
+      if (!isMapping(config)) findings.push(finding('sets a configuration of the subagent row that is not a mapping'))
+      else {
+        for (const [key, value] of Object.entries(config)) {
+          if (!(LIVE_KEYS[SUBAGENT_ROW.id] ?? []).includes(key)) findings.push(finding(`sets config.${key} of the subagent row`))
+          else if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) findings.push(finding(`sets config.${key} of the subagent row to something other than a whole number`))
+        }
+      }
+    }
+  }
+  return findings
+}
+
+/** The text of a file; undefined when there is no file there. */
+async function textOf(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, 'utf8')
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return undefined
+    // A folder, or a link to one, in place of the file: its text is nothing dsh wrote.
+    if (code === 'EISDIR') return ''
+    throw error
+  }
 }
 
 /** Whether something is at a path: a file, a folder or a link, even a broken one. */

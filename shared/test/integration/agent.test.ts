@@ -433,7 +433,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect(statSync(target.paths.patchFile).mode & 0o777).toBe(0o600)
   })
 
-  it("does not start dsh when another layer changed one of its rows, or its profile names a package; the finding names the row", async () => {
+  it("does not start dsh when its profile's patch layer changes a row, or its profile names a package", async () => {
     const target = await home()
     // The first start makes dsh's profile.
     await connect(target)
@@ -445,8 +445,9 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     writeFileSync(layer, '- id: session-title\n  config:\n    fallbackMaxWords: 50\n')
     const changed = await refused(target)
     expect(changed.message).toBe(PRIVACY_CHECK_FAILED)
-    expect(changed.findings.map((finding) => [finding.code, finding.row, finding.key])).toEqual([['row-changed', 'session-title', 'config']])
-    // agent.json keeps the row and the key, for doctor and the panel.
+    expect(changed.findings.map((finding) => finding.code)).toEqual(['profile-patch'])
+    expect(changed.findings[0]?.message).toContain('where only the subagent limits Fieldbook sets belong')
+    // agent.json keeps the findings, for doctor and the panel.
     expect((await readAgentRecord(agentFiles(target.paths).record))?.failure?.findings).toEqual(changed.findings)
     rmSync(layer)
 
@@ -487,7 +488,7 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     writeFileSync(layer, '- id: sandbox\n  disabled: true\n')
     const off = await refused(target)
     expect(off.message).toBe(PRIVACY_CHECK_FAILED)
-    expect(off.findings.map((finding) => [finding.code, finding.row])).toEqual([['row-not-on', 'sandbox']])
+    expect(off.findings.map((finding) => finding.code)).toEqual(['profile-patch'])
     rmSync(layer)
     expect((await connect(target)).status.state).toBe('ready')
   })

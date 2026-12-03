@@ -18,6 +18,10 @@ import { FIXTURE_RUNNER } from './fixtures/runner.ts'
 const GOOD = readFileSync(new URL('./fixtures/dump-good.yml', import.meta.url), 'utf8')
 // The list of bundles that dsh itself writes into a new home: dsh-home/profiles/web/package.json.
 const PROFILE = readFileSync(new URL('./fixtures/profile-web-package.json', import.meta.url), 'utf8')
+// Each file dsh writes into a new profile, as the pinned dsh writes it (the dump test keeps them so).
+const PROFILE_TEXTS: Readonly<Record<string, string>> = Object.fromEntries(
+  ['cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml', 'package.json'].map((name) => [name, readFileSync(new URL(`./fixtures/profile-web-${name}`, import.meta.url), 'utf8')]),
+)
 const PINNED = parsePinnedRows(readFileSync(new URL('../../pin/rows-web.json', import.meta.url), 'utf8'))
 const PINNED_DEFAULTS = parsePinnedDefaults(readFileSync(new URL('../../pin/dump-default-web.yml', import.meta.url), 'utf8'))
 const CONFIG = defaultConfig('YOUR-SERVER.local')
@@ -472,7 +476,7 @@ describe('checkHomeFiles', () => {
   /** A dsh home as dsh leaves it after a run: the four files of its profile, sessions, storages, credentials. */
   function asDshLeavesIt(): void {
     mkdirSync(web(), { recursive: true })
-    for (const name of ['cordis.patch.yml', 'cordis.yml', 'package.json', 'pnpm-workspace.yaml']) writeFileSync(join(web(), name), '')
+    for (const name of ['cordis.patch.yml', 'cordis.yml', 'package.json', 'pnpm-workspace.yaml']) writeFileSync(join(web(), name), PROFILE_TEXTS[name] ?? '')
     for (const name of ['sessions', 'storages']) mkdirSync(join(paths().dshHome, name), { recursive: true })
     writeFileSync(paths().credentialsFile, '')
     mkdirSync(paths().runDir, { recursive: true })
@@ -524,6 +528,24 @@ describe('checkHomeFiles', () => {
       },
       ['home-skills'],
     ],
+    ["a patch layer in dsh's home", (): void => writeFileSync(join(paths().dshHome, 'cordis.patch.yml'), '[]\n'), ['home-patch']],
+    ['a composition root that is not empty', (): void => writeFileSync(join(web(), 'cordis.yml'), '- id: anything\n  name: some-package\n'), ['profile-changed']],
+    ["pnpm's settings changed", (): void => writeFileSync(join(web(), 'pnpm-workspace.yaml'), 'packages:\n  - .\nnodeLinker: isolated\n'), ['profile-changed']],
+    [
+      'a folder in place of the composition root',
+      (): void => {
+        rmSync(join(web(), 'cordis.yml'))
+        mkdirSync(join(web(), 'cordis.yml'))
+      },
+      ['profile-changed'],
+    ],
+    ['another row in the profile patch', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- id: sandbox\n  disabled: true\n'), ['profile-patch']],
+    ['an insert in the profile patch', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- insert:\n    - id: x\n      name: some-package\n'), ['profile-patch']],
+    ['another key of the subagent row', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- id: subagent\n  config:\n    maxDepth: 2\n    provider: other\n'), ['profile-patch']],
+    ['a limit as an expression', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- id: subagent\n  config:\n    maxDepth: !!js 1 + 1\n'), ['profile-patch']],
+    ['a limit that is not a whole number', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- id: subagent\n  config:\n    maxActiveSubagents: 1.5\n'), ['profile-patch']],
+    ['the subagent row switched off', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- id: subagent\n  disabled: true\n'), ['profile-patch']],
+    ['a profile patch that is not a list', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), 'id: subagent\n'), ['profile-patch']],
     [
       "an empty skills folder in the agents' home",
       (): void => {
@@ -535,6 +557,13 @@ describe('checkHomeFiles', () => {
     asDshLeavesIt()
     change()
     expect(await codesOf()).toEqual(expected)
+  })
+
+  it("passes the subagent limits as dsh's settings write them, while dsh runs", async () => {
+    asDshLeavesIt()
+    // Seen in a real run: the template's comments, then the row.
+    writeFileSync(join(web(), 'cordis.patch.yml'), `${PROFILE_TEXTS['cordis.patch.yml']?.replace('[]\n', '') ?? ''}- id: subagent\n  name: "@deepseek-ai/dsh-subagent"\n  config:\n    maxDepth: 0\n    maxActiveSubagents: 1\n`)
+    expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
   })
 
   it('says what it found, why it matters and what to do', async () => {
