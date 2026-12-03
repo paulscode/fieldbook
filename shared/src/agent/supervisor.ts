@@ -7,8 +7,9 @@
 //    if the supervisor recorded there is alive (in this runtime folder or another), leave it be, however slowly it
 //    answers. Then listen on agent.sock in the runtime folder; if another supervisor listens there, answering or not,
 //    leave it be too; only a socket nobody listens on is replaced (control.ts).
-// 2. Stop the dsh of a supervisor that was killed: only when agent.json is from this computer and this boot, the
-//    process it names is alive with the recorded start time, and its command line is the pinned dsh's for this home.
+// 2. Stop the dsh of a supervisor that was killed: only when agent.json is in a runtime folder of this home and of
+//    its data folder, from this computer and this boot, the supervisor it names is not alive, the process it names
+//    is alive with the recorded start time, and its command line is the pinned dsh's for this home.
 // 3. Before each start of dsh, the lockdown check (lockdown.ts): the patch is generated again from config.json, so
 //    that it can never drift from it, the sandbox script included, which it carries, and dsh gets its own copy of it
 //    for this start, in the runtime folder (start-patch.ts); dsh's home is checked for files that would change dsh
@@ -17,13 +18,19 @@
 //    before dsh starts, the files and the copy again (dsh reads a .env and looks for modules only when it starts,
 //    which the dump does not do). Any finding, and dsh is not started: the findings go into agent.json and the
 //    status answer. Warnings do not stop it: they go into the status answer and the log.
-// 4. Start dsh in the runtime folder, with the environment of whoever started the agent less what could reconfigure
-//    dsh, and wait for its ready line; check the running dsh (checkRunning). Its sign-in URL stays in memory: it is
+// 4. Start dsh in the runtime folder, with the environment of whoever started the agent less the variables
+//    launch.ts leaves out (REMOVED_PREFIXES and REMOVED_NAMES: dsh's own, DeepSeek's, Node's, those of its plugin
+//    framework, of its native helper's loader and of the OpenAI library, Fieldbook's own, the token's name, and
+//    LOG_TOKENS and LOG_STREAM), each family one known to change what dsh does at the pin; every other variable is
+//    passed on, to dsh and to the commands it runs, and could change what they do. Then wait for its ready line; check the running dsh (checkRunning). Its sign-in URL stays in memory: it is
 //    handed out on the control socket (`signin`), never written to a file.
 // 5. While dsh runs: it reads its home's configuration layers again at every settings write, so its home is watched
 //    (home-watch.ts) and checked again (its files and a fresh dump) when what is in it changes, and a settings
 //    change Fieldbook makes (the subagent limit, through the control socket) is checked before and after. A failed
-//    check stops dsh.
+//    check stops dsh. Such a check comes after the change it finds: dsh may already have read it and acted on it (a
+//    settings write makes it read its layers at once), so stopping dsh ends what the change did, it does not keep
+//    it from happening. Only the checks before a start, and the one before a settings change Fieldbook makes, come
+//    first.
 // 6. If dsh stops unexpectedly, start it again after a growing delay; after too many failures, stop trying.
 // 7. Stop when asked, on a signal, or after a while with no lease, no running session and no background job. dsh is
 //    always stopped with it; agent.json and the timed leases are removed.
@@ -46,7 +53,7 @@ import { generatePatch } from '../patch.ts'
 import { isOwnRunDir } from '../paths.ts'
 import type { FieldbookPaths } from '../paths.ts'
 import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
-import { redactSecrets } from '../redact.ts'
+import { redactedTail, redactSecrets } from '../redact.ts'
 import { sandboxFolders } from '../sandbox-runner.ts'
 import type { SandboxRunnerOptions } from '../sandbox-runner.ts'
 import { ActivityCache, countActivity } from './activity.ts'
@@ -680,7 +687,8 @@ class Supervisor {
     const dumpStarted = Date.now()
     const dump = await runDump(prepared.dump, { timeoutMs: DUMP_MS, signal: this.#stopping.signal })
     if (dump.exitCode !== 0) {
-      const said = redactSecrets(dump.stderr.trim()).slice(-2000)
+      // The end of what dsh said, cut before it is redacted (redactSecrets reads at most 1 MiB, from the start).
+      const said = redactedTail(dump.stderr.trim(), 2000)
       const ended =
         dump.exitCode !== null ? `ended with exit code ${dump.exitCode}` : Date.now() - dumpStarted >= DUMP_MS ? `did not finish within ${DUMP_MS / 1000} s` : 'ended with no exit code (stopped)'
       return failed([{ code: 'dump-failed', message: `dsh --dump-config ${ended}${said === '' ? '' : `: ${said}`}` }], DUMP_FAILED)

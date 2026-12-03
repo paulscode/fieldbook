@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { LineRedactor, REDACT_LIMIT, redactSecrets } from '../src/redact.ts'
+import { LineRedactor, REDACT_LIMIT, redactedTail, redactSecrets } from '../src/redact.ts'
 
 const TOKEN = 'TESTTEST_launchtoken-0123456789abcdefghijkl'
 /** A name as dsh gives its cookie: a SHA-256 in base64url, 43 characters. */
@@ -100,5 +100,31 @@ describe('LineRedactor', () => {
     const redactor = new LineRedactor(4 * REDACT_LIMIT)
     expect(redactor.push(`${'x'.repeat(REDACT_LIMIT)}\n`) === `${'x'.repeat(REDACT_LIMIT)}\n`).toBe(true)
     expect(redactor.push(`${'x'.repeat(REDACT_LIMIT + 1)}\nnext\n`)).toBe(`[a line longer than ${REDACT_LIMIT} characters was left out]\nnext\n`)
+  })
+})
+
+describe('redactedTail', () => {
+  it('redacts a short text whole', () => {
+    expect(redactedTail(`a\nsee ?token=${TOKEN}`, 2000)).toBe('a\nsee ?token=<hidden>')
+  })
+
+  it('keeps the end of a text far longer than redactSecrets reads, redacted, from the start of a line', () => {
+    const text = `${'x'.repeat(3 * REDACT_LIMIT)}\nfirst ${'y'.repeat(50)}\nError: bad key lls_TESTTEST_abc at ?token=${TOKEN}`
+    const tail = redactedTail(text, 100)
+    expect(tail).toBe(`[${text.lastIndexOf('Error')} characters left out]\nError: bad key <hidden> at ?token=<hidden>`)
+    expect(tail.length).toBeLessThan(150)
+  })
+
+  it('leaves no part of a secret without what it is known by at the cut', () => {
+    // The cut goes through a token: the line it is in is left out, not its end shown.
+    const cut = redactedTail(`start\nkey lls_TESTTEST_${'a'.repeat(60)}\nlast line`, 40)
+    expect(cut).toBe(`[${'start\nkey lls_TESTTEST_'.length + 60 + 1} characters left out]\nlast line`)
+    expect(cut).not.toContain('aaa')
+    // A bearer token on the line after "Bearer": that line goes too.
+    const bearer = redactedTail(`${'x'.repeat(100)}\nAuthorization: Bearer\nSECRETVALUE\nlast line`, 30)
+    expect(bearer).not.toContain('SECRETVALUE')
+    expect(bearer.endsWith('\nlast line')).toBe(true)
+    // No line break in the last part: nothing of it.
+    expect(redactedTail(`a\n${'lls_TESTTEST_b'.repeat(20)}`, 50)).toBe(`[${2 + 14 * 20} characters left out]`)
   })
 })

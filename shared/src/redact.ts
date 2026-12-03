@@ -50,6 +50,28 @@ export function redactSecrets(text: string, max = REDACT_LIMIT): string {
 }
 
 /**
+ * The end of a text, redacted: at most its last `max` characters (and the note before them), cut before it is
+ * redacted, since redactSecrets keeps only the start of a text longer than REDACT_LIMIT. The cut never leaves part of a
+ * secret without what it is known by: what is kept starts at the start of a line, the line the cut goes through left
+ * out, and the next one too while the text before ends with "Bearer" (the one pattern whose secret may follow on the
+ * next line). A text no longer than `max` is redacted whole; one whose last `max` characters hold no line break
+ * keeps nothing but the note.
+ */
+export function redactedTail(text: string, max: number): string {
+  if (text.length <= max) return redactSecrets(text)
+  // The first line break at or after the character before the last `max`: what follows it starts a line.
+  let lineBreak = text.indexOf('\n', text.length - max - 1)
+  let start: number
+  for (;;) {
+    if (lineBreak === -1 || lineBreak >= text.length - 1) return `[${text.length} characters left out]`
+    start = lineBreak + 1
+    if (!/bearer\s*$/i.test(text.slice(Math.max(0, start - 64), start))) break
+    lineBreak = text.indexOf('\n', start)
+  }
+  return `[${start} characters left out]\n${redactSecrets(text.slice(start))}`
+}
+
+/**
  * Redacts a stream of text line by line, so that a secret split across two chunks is still caught whole.
  *
  * Complete lines come out at once; the rest of a line waits for its end. A line longer than `maxLineLength` is left

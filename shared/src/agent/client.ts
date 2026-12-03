@@ -50,9 +50,10 @@ export interface SupervisorCommand {
   readonly command: string
   readonly args: readonly string[]
   /**
-   * The environment the supervisor's is made from (supervisorEnvironment: less every variable that could reconfigure
-   * dsh or Node). dsh's is made from it in turn, so every command the agent runs gets it, whichever client asks for
-   * the command. This process's when left out.
+   * The environment the supervisor's is made from (supervisorEnvironment: less the variables launch.ts leaves out of
+   * dsh's, the families known to change what dsh or Node does at the pin, and less Fieldbook's own but those the
+   * supervisor reads; every other variable is kept). dsh's is made from it in turn, so every command the agent runs
+   * gets it, whichever client asks for the command. This process's when left out.
    */
   readonly env?: NodeJS.ProcessEnv
 }
