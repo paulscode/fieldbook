@@ -147,6 +147,30 @@ describe('fieldbook run', () => {
       expect(out.stderr).toBe(`${verdict.message}\n`)
     }
   })
+
+  it("refuses a folder in the home folder's git repository, which dsh would take as the project, and ~/.ssh", async () => {
+    const { saveConfig, defaultConfig } = await import('@fieldbook/shared')
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: home })
+    await saveConfig(paths.configJson, defaultConfig('http://127.0.0.1:18188'))
+    // A home folder of its own, which is a git repository (of dotfiles), with a folder in it that is not one.
+    const you = join(home, 'you')
+    await mkdir(join(you, '.git'), { recursive: true })
+    await mkdir(join(you, 'notes'))
+    await mkdir(join(you, '.ssh'))
+    for (const [cwd, expected] of [
+      [join(you, 'notes'), 'home-repository'],
+      [join(you, '.ssh'), 'protected-folder'],
+    ] as const) {
+      const env = { FIELDBOOK_HOME: home, HOME: you }
+      const verdict = checkSessionFolder(realpathSync(cwd), paths, env)
+      if (verdict.ok) throw new Error(`the shared check accepts ${cwd}`)
+      // Under /tmp, everything is refused for being there; elsewhere, for what it is.
+      expect(['temporary-folder', expected]).toContain(verdict.problem)
+      const out = io({ HOME: you })
+      expect(await main(['run', '--cwd', cwd, 'do something'], out)).toBe(EXIT.failed)
+      expect(out.stderr).toBe(`${verdict.message}\n`)
+    }
+  })
 })
 
 describe('what status says', () => {

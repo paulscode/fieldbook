@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../src/paths.ts'
 import type { PathEnvironment } from '../src/paths.ts'
@@ -35,6 +35,13 @@ describe('checkSessionFolder', () => {
     '/run/media/you/USB',
     '/home/you/.local/binaries',
     '/var/tmpfiles/app',
+    // Folders that only share a name, or the start of one, with a protected folder.
+    '/home/you/.sshfiles',
+    '/home/you/projects/app/.ssh',
+    '/home/you/.config/systemd-notes',
+    '/home/you/.config/autostarter',
+    '/home/you/.local/share/applications-old',
+    '/home/you/.gnupg2',
   ])('accepts %s', (folder) => {
     expect(checkSessionFolder(folder, PATHS, ENV)).toEqual({ ok: true })
   })
@@ -75,6 +82,18 @@ describe('checkSessionFolder', () => {
     ['/run/media', 'system-folder'],
     ['/run/media/you', 'system-folder'],
     ['/run/mediafiles/you/USB', 'system-folder'],
+    // What runs as you, or holds your keys.
+    ['/home/you/.ssh', 'protected-folder'],
+    ['/home/you/.ssh/keys', 'protected-folder'],
+    ['/home/you/.gnupg', 'protected-folder'],
+    ['/home/you/.gnupg/private-keys-v1.d', 'protected-folder'],
+    ['/home/you/.config/systemd', 'protected-folder'],
+    ['/home/you/.config/systemd/user', 'protected-folder'],
+    ['/home/you/.config/autostart', 'protected-folder'],
+    ['/home/you/.config/environment.d', 'protected-folder'],
+    ['/home/you/.local/share/applications', 'protected-folder'],
+    ['/home/you/.local/share/applications/mimeapps', 'protected-folder'],
+    ['/home/you/.local/share/systemd/user', 'protected-folder'],
   ] as [string, SessionFolderProblem][])('refuses %j: %s', (folder, expected) => {
     expect(problem(folder)).toBe(expected)
   })
@@ -84,14 +103,33 @@ describe('checkSessionFolder', () => {
     expect(problem('/srv/data', moved)).toBe('fieldbook-folder')
     expect(problem('/srv', moved)).toBe('fieldbook-folder')
     expect(problem('/srv/config/fieldbook/x', moved)).toBe('fieldbook-folder')
-    expect(problem('/home/you/.local/share', moved)).toBeUndefined()
+    expect(problem('/home/you/.local/share/notes', moved)).toBeUndefined()
     const together: PathEnvironment = { HOME: '/home/you', FIELDBOOK_HOME: '/opt/fieldbook' }
     expect(problem('/opt', together)).toBe('fieldbook-folder')
     expect(problem('/opt/fieldbook/data/run', together)).toBe('fieldbook-folder')
-    expect(problem('/home/you/.local/share', together)).toBeUndefined()
+    expect(problem('/home/you/.local/share/notes', together)).toBeUndefined()
     expect(problem('/home/you', together)).toBe('home-folder')
     expect(problem('/opt/fieldbook/bin', together)).toBe('fieldbook-folder')
     expect(problem('/home/you/.local/bin', together)).toBeUndefined()
+  })
+
+  it("refuses the folders that hold the protected ones, where Fieldbook's are elsewhere, and follows XDG_CONFIG_HOME and XDG_DATA_HOME", () => {
+    const together: PathEnvironment = { HOME: '/home/you', FIELDBOOK_HOME: '/opt/fieldbook' }
+    expect(problem('/home/you/.config', together)).toBe('protected-folder')
+    expect(problem('/home/you/.local/share', together)).toBe('protected-folder')
+    expect(problem('/home/you/.local', together)).toBe('protected-folder')
+    expect(problem('/home/you/.config/nvim', together)).toBeUndefined()
+    const moved: PathEnvironment = { HOME: '/home/you', XDG_DATA_HOME: '/srv/data', XDG_CONFIG_HOME: '/srv/config' }
+    expect(problem('/home/you/.local/share', moved)).toBe('protected-folder')
+    expect(problem('/home/you/.config/systemd/user', moved)).toBe('protected-folder')
+    expect(problem('/srv/config/systemd/user', moved)).toBe('protected-folder')
+    expect(problem('/srv/config/autostart', moved)).toBe('protected-folder')
+    expect(problem('/srv/config/environment.d', moved)).toBe('protected-folder')
+    expect(problem('/srv/data/applications', moved)).toBe('protected-folder')
+    expect(problem('/srv/data/systemd/user', moved)).toBe('protected-folder')
+    expect(problem('/srv/config/nvim', moved)).toBeUndefined()
+    // An XDG variable that is not an absolute path counts for nothing.
+    expect(problem('/home/you/projects/systemd', { HOME: '/home/you', XDG_CONFIG_HOME: 'projects' })).toBeUndefined()
   })
 
   it('without a home folder in the environment, still refuses the rest', () => {
@@ -117,6 +155,25 @@ describe('checkSessionFolder', () => {
     ])
   })
 
+  it('says why a protected folder is refused, in it or holding it, and what to do instead', () => {
+    const together: PathEnvironment = { HOME: '/home/you', FIELDBOOK_HOME: '/opt/fieldbook' }
+    const messages = (
+      [
+        ['/home/you/.ssh/keys', ENV],
+        ['/home/you/.config/systemd/user', ENV],
+        ['/home/you/.local', together],
+      ] as const
+    ).map(([folder, env]) => {
+      const result = checkSessionFolder(folder, fieldbookPaths(env), env)
+      return result.ok ? '' : result.message
+    })
+    expect(messages).toEqual([
+      `"/home/you/.ssh/keys" is in your SSH folder (/home/you/.ssh): it holds your keys and says who may log in as you, so commands the agent runs must not be able to change it. Open the project's own folder instead, for example ~/projects/app.`,
+      `"/home/you/.config/systemd/user" is in systemd's folder of your services (/home/you/.config/systemd): systemd starts what it finds there as you, so commands the agent runs must not be able to change it. Open the project's own folder instead, for example ~/projects/app.`,
+      `"/home/you/.local" holds your desktop's applications folder (/home/you/.local/share/applications): your desktop starts what it finds there to open files and addresses, so commands the agent runs must not be able to change it. Open the project's own folder instead, for example ~/projects/app.`,
+    ])
+  })
+
   it('writes a folder it refuses on one line, whatever is in its name', () => {
     const result = checkSessionFolder('/tmp/a\nb', PATHS, ENV)
     expect(result.ok ? '' : result.message).toContain('"/tmp/a\\nb"')
@@ -137,9 +194,11 @@ describe.skipIf(TEMPORARY === '/tmp' || TEMPORARY.startsWith('/tmp/'))('checkSes
 
   beforeAll(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-folders-')))
-    for (const folder of [['home', 'you', '.local', 'share', 'fieldbook', 'dsh-home'], ['home', 'you', '.local', 'bin'], ['home', 'you', '.config', 'fieldbook'], ['home', 'you', 'projects', 'app'], ['elsewhere', 'fb', 'data']]) {
+    // The folder of projects is a git repository: dsh takes it as the project, whatever is above the test's folder.
+    for (const folder of [['home', 'you', '.local', 'share', 'fieldbook', 'dsh-home'], ['home', 'you', '.local', 'bin'], ['home', 'you', '.config', 'fieldbook'], ['home', 'you', 'projects', 'app'], ['home', 'you', 'projects', '.git'], ['home', 'you', '.ssh'], ['elsewhere', 'fb', 'data']]) {
       mkdirSync(at(...folder), { recursive: true })
     }
+    symlinkSync(at('home', 'you', '.ssh'), at('to-ssh'))
     symlinkSync(at('home', 'you'), at('to-home'))
     symlinkSync(at('home', 'you', '.local', 'share', 'fieldbook'), at('to-data'))
     symlinkSync(at('home', 'you', '.local', 'bin'), at('to-bin'))
@@ -172,6 +231,11 @@ describe.skipIf(TEMPORARY === '/tmp' || TEMPORARY.startsWith('/tmp/'))('checkSes
     expect(check(at('to-bin'))).toBe('fieldbook-folder')
   })
 
+  it('refuses a protected folder through a link', () => {
+    expect(check(at('to-ssh'))).toBe('protected-folder')
+    expect(check(at('to-ssh', 'not-made-yet'))).toBe('protected-folder')
+  })
+
   it('refuses the folders of the system through a link', () => {
     expect(check(at('to-tmp', 'app'))).toBe('temporary-folder')
     expect(check(at('to-run', 'user'))).toBe('system-folder')
@@ -186,5 +250,104 @@ describe.skipIf(TEMPORARY === '/tmp' || TEMPORARY.startsWith('/tmp/'))('checkSes
     const linkedFieldbook: PathEnvironment = { HOME: at('home', 'you'), FIELDBOOK_HOME: at('fb-as-a-link') }
     expect(check(at('elsewhere', 'fb', 'data'), linkedFieldbook)).toBe('fieldbook-folder')
     expect(check(at('elsewhere'), linkedFieldbook)).toBe('fieldbook-folder')
+  })
+})
+
+// The project dsh takes for a session: the nearest folder with a .git, from the session's folder up. Real folders in a
+// folder of the test's own; skipped where that folder is in /tmp, or in a git repository (whose root would hold every
+// home folder made here).
+function repositoryAbove(folder: string): boolean {
+  for (let current = folder; ; current = dirname(current)) {
+    if (existsSync(join(current, '.git'))) return true
+    if (dirname(current) === current) return false
+  }
+}
+const IN_A_REPOSITORY = repositoryAbove(TEMPORARY)
+describe.skipIf(TEMPORARY === '/tmp' || TEMPORARY.startsWith('/tmp/') || IN_A_REPOSITORY)('checkSessionFolder, and the project dsh takes', () => {
+  let root = ''
+  const at = (...parts: string[]): string => join(root, ...parts)
+  const check = (folder: string, home: string): ReturnType<typeof checkSessionFolder> => {
+    const env: PathEnvironment = { HOME: home }
+    return checkSessionFolder(folder, fieldbookPaths(env, { isPrivateFolder: () => false }), env)
+  }
+  const problemOf = (folder: string, home: string): SessionFolderProblem | undefined => {
+    const result = check(folder, home)
+    return result.ok ? undefined : result.problem
+  }
+
+  beforeAll(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-repositories-')))
+    for (const folder of [
+      // A home folder that is a git repository (of dotfiles), with folders in it that are not, and projects that are.
+      ['dotfiles', '.git'],
+      ['dotfiles', 'notes', 'deeper'],
+      ['dotfiles', 'projects', 'app', '.git'],
+      ['dotfiles', 'work', '.git'],
+      ['dotfiles', 'work', 'service'],
+      ['outside', 'app'],
+      // A home folder in a repository that holds it.
+      ['above', '.git'],
+      ['above', 'home', 'you', 'notes'],
+      ['above', 'srv', 'app'],
+      // A home folder whose .git is a worktree's file, and one whose .git is a link to nothing, which dsh passes over.
+      ['worktree', 'notes'],
+      ['broken', 'notes'],
+      // A repository beside the home folders, holding none of them.
+      ['srv', '.git'],
+      ['srv', 'code', 'app'],
+    ]) {
+      mkdirSync(at(...folder), { recursive: true })
+    }
+    writeFileSync(at('worktree', '.git'), 'gitdir: /elsewhere/.git/worktrees/home\n')
+    symlinkSync(at('nothing-here'), at('broken', '.git'))
+    // A link in the home folder to a folder outside it, and one outside it to a folder in it.
+    symlinkSync(at('outside'), at('dotfiles', 'link-out'))
+    symlinkSync(at('dotfiles', 'notes'), at('to-notes'))
+  })
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  it("refuses a folder whose nearest .git is the home folder's, and says why and what to do", () => {
+    expect(problemOf(at('dotfiles', 'notes'), at('dotfiles'))).toBe('home-repository')
+    expect(problemOf(at('dotfiles', 'notes', 'deeper'), at('dotfiles'))).toBe('home-repository')
+    expect(problemOf(at('dotfiles', 'not-made-yet'), at('dotfiles'))).toBe('home-repository')
+    expect(problemOf(at('worktree', 'notes'), at('worktree'))).toBe('home-repository')
+    const result = check(at('dotfiles', 'notes'), at('dotfiles'))
+    expect(result.ok ? '' : result.message).toBe(
+      `Fieldbook does not open a session in "${at('dotfiles', 'notes')}": the nearest .git above it is your home folder's ("${at('dotfiles', '.git')}"), so dsh would take your whole home folder as the project, and give the session the instructions and skills it finds there (AGENTS.md and CLAUDE.md in every folder from there down to this one, and the skills in its .agents and .dsh folders). Make the project a git repository of its own (git init in its folder), and open that.`,
+    )
+  })
+
+  it('refuses a folder whose nearest .git is that of a folder holding the home folder, in it or beside it', () => {
+    const home = at('above', 'home', 'you')
+    expect(problemOf(at('above', 'home', 'you', 'notes'), home)).toBe('home-repository')
+    expect(problemOf(at('above', 'srv', 'app'), home)).toBe('home-repository')
+    const result = check(at('above', 'srv', 'app'), home)
+    expect(result.ok ? '' : result.message).toContain(
+      `: the nearest .git above it is "${at('above', '.git')}", and "${at('above')}" holds your home folder, so dsh would take all of "${at('above')}" as the project,`,
+    )
+  })
+
+  it('looks for the .git both as the folder is written and as the kernel finds it', () => {
+    // As written, the link's folder is in the home folder's repository; where it leads, it is in none.
+    expect(problemOf(at('dotfiles', 'link-out', 'app'), at('dotfiles'))).toBe('home-repository')
+    // As written, the folder is in none; where the link leads, it is in the home folder's.
+    const result = check(at('to-notes'), at('dotfiles'))
+    expect(result.ok ? '' : result.problem).toBe('home-repository')
+    expect(result.ok ? '' : result.message).toContain(`"${at('to-notes')}" ("${at('dotfiles', 'notes')}", through a link)`)
+  })
+
+  it('accepts a folder with a .git of its own, one below a repository in the home folder, and one in no repository', () => {
+    expect(problemOf(at('dotfiles', 'projects', 'app'), at('dotfiles'))).toBeUndefined()
+    expect(problemOf(at('dotfiles', 'work', 'service'), at('dotfiles'))).toBeUndefined()
+    expect(problemOf(at('outside', 'app'), at('dotfiles'))).toBeUndefined()
+    expect(problemOf(at('srv', 'code', 'app'), at('dotfiles'))).toBeUndefined()
+    expect(problemOf(at('broken', 'notes'), at('broken'))).toBeUndefined()
+  })
+
+  it('without a home folder in the environment, takes no repository as the home folder\'s', () => {
+    const env: PathEnvironment = { FIELDBOOK_HOME: at('fieldbook') }
+    expect(checkSessionFolder(at('dotfiles', 'notes'), fieldbookPaths(env), env)).toEqual({ ok: true })
   })
 })
