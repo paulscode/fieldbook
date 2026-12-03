@@ -735,6 +735,16 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect((await connect(target)).status.warnings).toEqual([])
   })
 
+  it('warns, in the status and agent.json, when the data folder is on a network file system, and starts dsh all the same', async () => {
+    const target = await home()
+    const connection = await connect(target, { networkFileSystem: 'NFS' })
+    expect(connection.status.state).toBe('ready')
+    expect(connection.status.warnings).toEqual([
+      { code: 'network-file-system', warning: true, message: expect.stringContaining(`Fieldbook's data folder, ${target.paths.dataDir}, is on a network file system (NFS).`) },
+    ])
+    expect((await readAgentRecord(agentFiles(target.paths).record))?.warnings).toEqual(connection.status.warnings)
+  })
+
   it('writes the patch again from config.json before each start, whatever the file held', async () => {
     const target = await home()
     const config = await loadConfig(target.paths.configJson)

@@ -163,6 +163,8 @@ export interface TestSupervisorOptions {
   /** How soon after a change dsh's home is checked again while dsh runs. */
   readonly homeCheckDelayMs?: number
   readonly restartPolicy?: { firstDelayMs: number; maxDelayMs: number; maxFailures: number; windowMs: number }
+  /** Have the supervisor take the data folder to be on this network file system (`NFS`, say). */
+  readonly networkFileSystem?: string
 }
 
 const SERVE = fileURLToPath(new URL('./serve.ts', import.meta.url))

@@ -67,6 +67,7 @@ import { liveLeases, removeTimedLeases } from './leases.ts'
 import { withLock } from './lock.ts'
 import { AgentLog } from './log.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
+import { networkFileSystemFindings } from './network-fs.ts'
 import { NotSetUp, prepareFailure } from './prepare-failure.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
 import { makeRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
@@ -107,6 +108,8 @@ export interface ServeAgentOptions {
    */
   readonly homeCheckDelayMs?: number
   readonly restartPolicy?: RestartPolicy
+  /** Which network file system a folder is on (networkFileSystemOf, by default): tests stand in for a network one. */
+  readonly fileSystemOf?: (folder: string) => Promise<string | undefined>
   /** Also hand each log line to this (a supervisor run in a terminal). */
   readonly echo?: (line: string) => void
   /** Stop the supervisor, as a `stop` request with force does. */
@@ -914,6 +917,8 @@ class Supervisor {
         const findings: CheckFinding[] = [...(await checkHomeFiles(paths, prepared.agentsHome)).findings]
         findings.push(...(await profileBundleFindings(paths.profilePackageJson)))
         findings.push(...(await checkModuleFolders(prepared.modules)).findings)
+        // A warning only: a data folder on a network file system (network-fs.ts). fieldbook doctor should say so too.
+        findings.push(...(await networkFileSystemFindings(paths.dataDir, this.#options.fileSystemOf)))
         // A warning does not stop the start: a check that passes hands its warnings on (#takeWarnings), and a
         // failure's findings keep them.
         return { ok: findings.every((finding) => finding.warning === true), findings }

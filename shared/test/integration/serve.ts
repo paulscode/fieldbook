@@ -11,6 +11,7 @@ const options = JSON.parse(process.argv[2] ?? '{}') as {
   idleMs?: number
   homeCheckDelayMs?: number
   restartPolicy?: { firstDelayMs: number; maxDelayMs: number; maxFailures: number; windowMs: number }
+  networkFileSystem?: string
 }
 
 const paths = fieldbookPaths(process.env)
@@ -21,6 +22,7 @@ const outcome = await serveAgent({
   idleMs: options.idleMs,
   homeCheckDelayMs: options.homeCheckDelayMs,
   restartPolicy: options.restartPolicy,
+  ...(options.networkFileSystem === undefined ? {} : { fileSystemOf: async () => options.networkFileSystem }),
   handleSignals: true,
 })
 if (outcome === 'running-elsewhere') process.stderr.write(`running elsewhere: ${(await runningElsewhere(paths))?.runDir ?? 'unknown'}\n`)
