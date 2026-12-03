@@ -505,6 +505,14 @@ export class FieldbookHost {
     this.#refresh()
   }
 
+  /** This window answers a request: it no longer waits, here or for any session (no word of it comes back). */
+  async #answered(eventId: string, answer: () => Promise<void>): Promise<void> {
+    this.#pendingApprovals.delete(eventId)
+    this.#pendingQuestions.delete(eventId)
+    this.#refresh()
+    await answer()
+  }
+
   /** Close the connection to the agent, and stop asking the server: the agent itself keeps running. */
   async #disconnect(): Promise<void> {
     for (const unsubscribe of this.#unsubscribe.splice(0)) unsubscribe()
@@ -532,13 +540,23 @@ export class FieldbookHost {
     const subscriptions = [
       backend.onState((state) => this.#connectionChanged(state)),
       backend.onSessionsChanged((change) => this.#sessionChanged(change)),
-      backend.onApproval((request) => {
-        this.#pendingApprovals.set(request.interaction.eventId, request)
+      // dsh tells the other clients when one answers a request, never the one that answered: an answer from here
+      // takes the request out of what waits at once.
+      backend.onApproval((asked) => {
+        const eventId = asked.interaction.eventId
+        const request: ApprovalRequest = { interaction: asked.interaction, answer: (decision) => this.#answered(eventId, () => asked.answer(decision)) }
+        this.#pendingApprovals.set(eventId, request)
         if (request.interaction.sessionId === this.#controller?.sessionId) this.#controller.addApproval(request)
         this.#refresh()
       }),
-      backend.onQuestion((request) => {
-        this.#pendingQuestions.set(request.interaction.eventId, request)
+      backend.onQuestion((asked) => {
+        const eventId = asked.interaction.eventId
+        const request: QuestionRequest = {
+          interaction: asked.interaction,
+          answer: (answers) => this.#answered(eventId, () => asked.answer(answers)),
+          decline: (message) => this.#answered(eventId, () => asked.decline(message)),
+        }
+        this.#pendingQuestions.set(eventId, request)
         if (request.interaction.sessionId === this.#controller?.sessionId) this.#controller.addQuestion(request)
         this.#refresh()
       }),

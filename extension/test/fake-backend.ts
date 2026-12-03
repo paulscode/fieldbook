@@ -46,6 +46,8 @@ export class FakeBackend implements AgentBackend {
   readonly #changes = new Set<(change: SessionNotice) => void>()
   readonly #approvals = new Set<(request: ApprovalRequest) => void>()
   readonly #gone = new Set<(eventId: string) => void>()
+  /** How each request still waiting is settled, by event ID. */
+  readonly #settle = new Map<string, (decision: ApprovalDecision) => void>()
   #next = 1
 
   onState(listener: (state: ConnectionState) => void): Disposable {
@@ -148,18 +150,34 @@ export class FakeBackend implements AgentBackend {
     const eventId = `event-${this.#next++}`
     this.#emit(session, 'approval/asked', { id: `ap-${eventId}`, toolName: 'bash', callId, reason: 'escalate sandbox to danger-full-access: It needs the network.' })
     const interaction: ApprovalInteraction = { kind: 'approval', eventId, sessionId, toolName: 'bash', callId, reason: 'escalate sandbox to danger-full-access: It needs the network.', displayReason: undefined }
+    const turn = session.turn
+    // The first answer settles it, from whichever client; a later one is refused, as dsh refuses it.
+    this.#settle.set(eventId, (decision) => {
+      this.#settle.delete(eventId)
+      this.answers.push({ eventId, decision })
+      this.#emit(session, 'approval/decided', { id: `ap-${eventId}`, outcome: decision })
+      this.#emit(session, 'tool/result', { turn, step: 1, message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: decision === 'allowed-once' ? 'ran' : 'Error: the user rejected it' }], isError: decision !== 'allowed-once' } })
+      this.#emit(session, 'turn/end', { turn, reason: { kind: 'completed' } })
+    })
     const request: ApprovalRequest = {
       interaction,
+      // As dsh: the client that answers hears nothing back of it; only the others are told it is gone.
       answer: async (decision) => {
-        this.answers.push({ eventId, decision })
-        for (const listener of [...this.#gone]) listener(eventId)
-        this.#emit(session, 'approval/decided', { id: `ap-${eventId}`, outcome: decision })
-        this.#emit(session, 'tool/result', { turn: session.turn, step: 1, message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: decision === 'allowed-once' ? 'ran' : 'Error: the user rejected it' }], isError: decision !== 'allowed-once' } })
-        this.#emit(session, 'turn/end', { turn: session.turn, reason: { kind: 'completed' } })
+        const settle = this.#settle.get(eventId)
+        if (settle === undefined) throw new Error('The request was answered already.')
+        settle(decision)
       },
     }
     for (const listener of [...this.#approvals]) listener(request)
     return eventId
+  }
+
+  /** Another client (a second window) answers a request first: this one is told it is gone, as dsh tells it. */
+  answerElsewhere(eventId: string, decision: ApprovalDecision): void {
+    const settle = this.#settle.get(eventId)
+    if (settle === undefined) throw new Error('The request was answered already.')
+    for (const listener of [...this.#gone]) listener(eventId)
+    settle(decision)
   }
 
   onApproval(listener: (request: ApprovalRequest) => void): Disposable {

@@ -287,6 +287,40 @@ describe('a message, its answer, and an approval, through the host', () => {
     expect(h.state.notices).toEqual([expect.objectContaining({ text: 'A session in /home/you/other is waiting for your OK.', actions: [] })])
   })
 
+  it('answered here: nothing waits any more, though dsh tells only the other windows it is gone', async () => {
+    const { host: h, backend, env } = host()
+    env.answerDialogs(true)
+    await h.start()
+    await h.send('Hello', [])
+    await until(() => h.state.conversation?.running === false, 'the answer')
+    const first = h.state.conversation?.sessionId ?? ''
+    backend.askApproval(first, 'npm install')
+    const card = h.state.conversation?.items.find((item) => item.kind === 'approval')
+    await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
+    expect(backend.answers).toEqual([expect.objectContaining({ decision: 'allowed-once' })])
+    expect(h.state.status?.phase).not.toBe('waiting-you')
+    // Another session open: the one answered does not wait for an OK.
+    await h.newSession()
+    expect(h.state.notices).toEqual([])
+  })
+
+  it('answered in another window first: the card here says so, and an answer from here is not sent', async () => {
+    const { host: h, backend, env } = host()
+    env.answerDialogs(true)
+    await h.start()
+    await h.send('Hello', [])
+    await until(() => h.state.conversation?.running === false, 'the answer')
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    const eventId = backend.askApproval(sessionId, 'npm install')
+    const card = h.state.conversation?.items.find((item) => item.kind === 'approval')
+    expect(card).toMatchObject({ answerable: true })
+    backend.answerElsewhere(eventId, 'rejected')
+    expect(h.state.conversation?.items.find((item) => item.kind === 'approval')).toMatchObject({ state: 'denied', answerable: false })
+    await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
+    expect(backend.answers).toEqual([{ eventId, decision: 'rejected' }])
+    expect(env.dialogs).toEqual([])
+  })
+
   it("offers to open another session of this folder that waits for an answer, and opens it with its card", async () => {
     const { host: h, backend } = host()
     await h.start()
