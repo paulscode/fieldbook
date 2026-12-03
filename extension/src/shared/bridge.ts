@@ -117,7 +117,19 @@ export function diffState(before: PanelState, after: PanelState): Patch[] {
   return patches
 }
 
-const TOP_KEYS: readonly TopKey[] = ['blocker', 'agent', 'server', 'status', 'composer', 'notices', 'settings']
+/** Every field but the conversation: the compiler checks that none is missing, so that every change reaches the panel. */
+const TOP_KEY_SET = {
+  blocker: true,
+  folder: true,
+  privacy: true,
+  agent: true,
+  server: true,
+  status: true,
+  composer: true,
+  notices: true,
+  settings: true,
+} as const satisfies Record<TopKey, true>
+const TOP_KEYS = Object.keys(TOP_KEY_SET) as readonly TopKey[]
 
 /** The patches that turn one conversation into another. */
 export function diffConversation(before: Conversation | undefined, after: Conversation | undefined): Patch[] {
