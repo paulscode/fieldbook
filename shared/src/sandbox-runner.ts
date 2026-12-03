@@ -12,9 +12,9 @@
 // arguments just before the first "--", after every one of dsh's, because a later mount wins over an earlier one:
 //
 // - always: the desktop's and agents' variables unset, a new session (no terminal to type into), no shared IPC, an
-//   empty /tmp (dsh adds one only when commands may write), and an empty /run: the user's and the system's services
-//   (systemd, the session and system buses, docker, libvirt, a VPN's daemon) are all there. Only the folders NixOS
-//   and Guix System keep their programs in are mounted again;
+//   empty /tmp (dsh adds one only when commands may write), and an empty /run, where most of the user's and the
+//   system's services listen (systemd, the session and system buses, docker, libvirt, a VPN's daemon). Only the
+//   folders NixOS and Guix System keep their programs in are mounted again;
 // - with `ask`: no network either;
 // - with `allow`: in /run, what looking up a name takes as well: systemd-resolved's folder, the file /etc/resolv.conf
 //   leads to (NetworkManager's, resolvconf's), and avahi's socket for .local names. The desktop's X11 server stays in
@@ -30,9 +30,10 @@
 //   there (`.vscode -> ../../../run`) would have it mount whatever the link leads to, hidden folders included, where
 //   commands can read it. The descriptors are closed in the sandbox before the command starts;
 // - then /dev/null in place of each socket, outside /run and /tmp, of a service that runs what it is asked to: those
-//   of LXD, Incus, the Guix daemon and Docker Desktop (in the home folder), and those `findReachableSockets` found on
-//   this computer when setup or `fieldbook doctor` last ran. Each where it is a socket when the command starts; a
-//   socket that neither list names, made after the last search, stays in reach until doctor searches again;
+//   of LXD, Incus, the Guix daemon and Docker Desktop (in the home folder), and those install.json lists, which setup
+//   and `fieldbook doctor` are to fill with what `findReachableSockets` finds on this computer. Each where it is a
+//   socket when the command starts; any other socket outside /run and /tmp stays in reach, one made after the last
+//   search until doctor searches again;
 // - last, each of Fieldbook's own folders as an empty folder: data (the token, the secret of dsh's web UI, every
 //   session's transcript and checkpoints), configuration, state, cache and run (the agent's sign-in URL), with only
 //   Fieldbook's copies of Node and dsh readable in them, which dsh runs its workflow worker in the sandbox with.
@@ -42,7 +43,7 @@
 // Then it runs bwrap. dsh's arguments at the pin are options and absolute paths, so its first "--" ends them.
 //
 // bwrap 0.4 (Debian 11, Ubuntu 20.04, RHEL 8 and 9) cannot mount a file over a socket, so on such a system with one
-// of those sockets every command fails: setup tries the script in both settings before it uses it.
+// of those sockets every command fails: setup is to try the script in both settings before it uses it.
 import { posix } from 'node:path'
 import type { CommandsNetwork } from './config.ts'
 import type { FieldbookPaths } from './paths.ts'
@@ -206,12 +207,14 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
       ? [
           "# earlier one. Commands get an empty /run and /tmp (but for the system's program folders), /dev/null for the",
           '# sockets of the services listed below, no network, the project files that other programs run code from',
-          "# read-only, and Fieldbook's own folders empty but for its copies of Node and dsh.",
+          "# read-only where they exist (and are not links), and Fieldbook's own folders empty but for its copies of",
+          '# Node and dsh.',
         ]
       : [
           "# earlier one. Commands get an empty /run and /tmp (but for the system's program folders and what looking up",
           '# a name takes), /dev/null for the sockets of the services listed below, the project files that other',
-          "# programs run code from read-only, and Fieldbook's own folders empty but for its copies of Node and dsh.",
+          "# programs run code from read-only where they exist (and are not links), and Fieldbook's own folders empty",
+          '# but for its copies of Node and dsh.',
           "# They keep the network, and with it the desktop's X11 server, through its abstract socket.",
         ]),
     "IFS=' '",
@@ -283,7 +286,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '    fi',
     '    fd=${free%% *}',
     '    if [ -z "$readlink" ]; then',
-    `      echo 'fieldbook-sandbox: readlink is not in /usr/bin or /bin, so the command was not run' >&2`,
+    `      echo 'fieldbook-sandbox: no readlink in the system folders it looks in, so the command was not run' >&2`,
     '      exit 1',
     '    fi',
     '    { eval "command exec $fd<\\"\\$w\\""; } 2>/dev/null || continue',

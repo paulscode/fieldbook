@@ -3,7 +3,8 @@
 # Fieldbook's own arguments go in just before the first "--", after dsh's, because a later mount wins over an
 # earlier one. Commands get an empty /run and /tmp (but for the system's program folders and what looking up
 # a name takes), /dev/null for the sockets of the services listed below, the project files that other
-# programs run code from read-only, and Fieldbook's own folders empty but for its copies of Node and dsh.
+# programs run code from read-only where they exist (and are not links), and Fieldbook's own folders empty
+# but for its copies of Node and dsh.
 # They keep the network, and with it the desktop's X11 server, through its abstract socket.
 IFS=' '
 # Where dsh's arguments end; which of its mounts are into a folder made empty below, to be made again; and which
@@ -70,7 +71,7 @@ for p in $writable; do
     fi
     fd=${free%% *}
     if [ -z "$readlink" ]; then
-      echo 'fieldbook-sandbox: readlink is not in /usr/bin or /bin, so the command was not run' >&2
+      echo 'fieldbook-sandbox: no readlink in the system folders it looks in, so the command was not run' >&2
       exit 1
     fi
     { eval "command exec $fd<\"\$w\""; } 2>/dev/null || continue

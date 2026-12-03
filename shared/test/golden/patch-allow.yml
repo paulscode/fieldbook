@@ -152,7 +152,7 @@
 - id: ui-sidebar-terminal
   disabled: true
 
-# reloads dsh's code and its configuration files while it runs, after Fieldbook has checked them; without it a changed file waits for the next start, and its check
+# would watch dsh's code and configuration files and load each change as it happens, after Fieldbook checked them at the start; off, dsh does not watch them, though its own settings still read the configuration files again whenever a setting is changed
 - id: hmr
   disabled: true
 
@@ -218,7 +218,8 @@
         # Fieldbook's own arguments go in just before the first "--", after dsh's, because a later mount wins over an
         # earlier one. Commands get an empty /run and /tmp (but for the system's program folders and what looking up
         # a name takes), /dev/null for the sockets of the services listed below, the project files that other
-        # programs run code from read-only, and Fieldbook's own folders empty but for its copies of Node and dsh.
+        # programs run code from read-only where they exist (and are not links), and Fieldbook's own folders empty
+        # but for its copies of Node and dsh.
         # They keep the network, and with it the desktop's X11 server, through its abstract socket.
         IFS=' '
         # Where dsh's arguments end; which of its mounts are into a folder made empty below, to be made again; and which
@@ -285,7 +286,7 @@
             fi
             fd=${free%% *}
             if [ -z "$readlink" ]; then
-              echo 'fieldbook-sandbox: readlink is not in /usr/bin or /bin, so the command was not run' >&2
+              echo 'fieldbook-sandbox: no readlink in the system folders it looks in, so the command was not run' >&2
               exit 1
             fi
             { eval "command exec $fd<\"\$w\""; } 2>/dev/null || continue

@@ -66,7 +66,7 @@ export interface FieldbookPaths {
   readonly binLink: string
   /** The private copies of Node, one folder for each version: Node as nodejs.org publishes it. */
   readonly nodeFolder: string
-  /** The pinned dsh, one folder for each version: npm's packages, nothing of the person's. */
+  /** The pinned dsh, one folder for each version: the packages `npm ci` of pin/ installs, nothing of the person's. */
   readonly dshFolder: string
   /** The private copy of Node of one version. */
   nodeDir(version: string): string

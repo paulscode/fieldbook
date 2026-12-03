@@ -727,7 +727,9 @@ const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
  *   package from there before its own).
  * - `.credentials.yaml` (Fieldbook's token), `sessions/`, `storages/`, `dsh-runtimes/`, `cache/`: dsh's state and
  *   Fieldbook's token, not checked here.
- * A home that does not exist yet has nothing to refuse.
+ * A home that does not exist yet has nothing to refuse. This runs before a start only: while dsh runs, its settings
+ * read the configuration files again whenever a setting is changed (Fieldbook changes the subagent limits so), and
+ * apply what they then say, which this does not see.
  */
 export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownResult> {
   const findings: Finding[] = []

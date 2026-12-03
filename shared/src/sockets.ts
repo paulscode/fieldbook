@@ -3,8 +3,9 @@
 // The sandbox script empties /run and /tmp, where most services keep their sockets, and hides the sockets of a few
 // services that keep theirs elsewhere (sandbox-runner.ts). Any other service that listens on a socket in a folder
 // commands can see is in their reach: a VPN daemon's, a Tor control socket in the home folder, a database's. Setup
-// and `fieldbook doctor` look for such sockets here and keep what they find in install.json, and the script hides
-// each of those too. A socket made after that stays in reach until doctor looks again.
+// and `fieldbook doctor` are to look for such sockets here and keep what they find in install.json (they do not
+// yet), and the script hides each socket listed there. A socket made after that stays in reach until doctor looks
+// again.
 import { constants } from 'node:fs'
 import { access, readdir } from 'node:fs/promises'
 import { posix } from 'node:path'

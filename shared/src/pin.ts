@@ -2,8 +2,9 @@
 //
 // package-lock.json says what `npm ci` installs: each package's version, where it is downloaded from and the hash npm
 // checks it against. pin.json carries a digest of exactly those, so that a lockfile changed without a deliberate move
-// of the pin (pin.json's `lockfile`) fails a test. pinDigest is one value for all of the pin's files, for install.json
-// and doctor to tell whether the pin files Fieldbook reads are the ones it installed.
+// of the pin (pin.json's `lockfile`) fails a test. pinDigest is one value for all of the pin's files, which setup is
+// to keep in install.json, for the supervisor or doctor to tell whether the pin files Fieldbook reads are still the
+// ones it installed. Nothing calls it yet.
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'

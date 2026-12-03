@@ -30,9 +30,9 @@ export interface InstallRecord {
   }
   /**
    * The sandbox script's bwrap, where setup found that bwrap works here (the patch then carries the script); `null`
-   * where it does not, and dsh falls back to its own, weaker, sandbox. `extraSockets` are the sockets of
-   * services that `findReachableSockets` found when setup or `fieldbook doctor` last looked: the script hides each
-   * from commands. None when left out.
+   * where it does not, and dsh falls back to its own, weaker, sandbox. `extraSockets` are sockets of services for
+   * the script to hide from commands, which setup and `fieldbook doctor` are to fill with what `findReachableSockets`
+   * finds. None when left out.
    */
   readonly sandbox: { readonly bwrap: string; readonly extraSockets?: readonly string[] } | null
 }

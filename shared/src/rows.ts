@@ -98,7 +98,10 @@ export const NOT_FOR_THIS_PANEL: readonly RowRule[] = [
   off('deliverable-file-references', 'tells the model to use the "present" tool, which Fieldbook does not mount; the presets say how to mention a file'),
   off('terminal-controller', "dsh's own terminal API, which the panel does not use"),
   off('ui-sidebar-terminal', "the terminal pane of dsh's own web UI"),
-  off('hmr', "reloads dsh's code and its configuration files while it runs, after Fieldbook has checked them; without it a changed file waits for the next start, and its check"),
+  off(
+    'hmr',
+    "would watch dsh's code and configuration files and load each change as it happens, after Fieldbook checked them at the start; off, dsh does not watch them, though its own settings still read the configuration files again whenever a setting is changed",
+  ),
   off('client-hmr', "reloads the code of dsh's own web client while it runs, for dsh's own development"),
   set(
     'web-runtime',

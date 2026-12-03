@@ -203,8 +203,10 @@
         # sockets of the services listed below, no network, the project files
         that other programs run code from
 
-        # read-only, and Fieldbook's own folders empty but for its copies of
-        Node and dsh.
+        # read-only where they exist (and are not links), and Fieldbook's own
+        folders empty but for its copies of
+
+        # Node and dsh.
 
         IFS=' '
 
@@ -306,7 +308,7 @@
             fi
             fd=${free%% *}
             if [ -z "$readlink" ]; then
-              echo 'fieldbook-sandbox: readlink is not in /usr/bin or /bin, so the command was not run' >&2
+              echo 'fieldbook-sandbox: no readlink in the system folders it looks in, so the command was not run' >&2
               exit 1
             fi
             { eval "command exec $fd<\"\$w\""; } 2>/dev/null || continue
