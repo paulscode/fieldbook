@@ -49,6 +49,16 @@ function roundTrip(before: PanelState, after: PanelState): ReturnType<typeof dif
   return patches
 }
 
+describe('answers to the agent\'s questions', () => {
+  it('carry the choices by their place and any text, checked like every intent', () => {
+    const answer = { type: 'answerQuestion', id: 'q:1:1:call_1', answers: [{ id: 'q1', options: [1], text: 'and tests' }] }
+    expect(parsePanelMessage({ type: 'intent', intent: answer })).toEqual({ type: 'intent', intent: answer })
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'declineQuestion', id: 'q:1:1:call_1' } })).toEqual({ type: 'intent', intent: { type: 'declineQuestion', id: 'q:1:1:call_1' } })
+    for (const options of [[-1], [1.5], ['B'], 'B']) expect(parsePanelMessage({ type: 'intent', intent: { ...answer, answers: [{ id: 'q1', options }] } })).toBeUndefined()
+    expect(parsePanelMessage({ type: 'intent', intent: { ...answer, answers: [{ id: 'q1', options: [], text: 42 }] } })).toBeUndefined()
+  })
+})
+
 describe('a button that says what it acts on', () => {
   it('carries its target, checked like every intent', () => {
     expect(parsePanelMessage({ type: 'intent', intent: { type: 'action', action: 'openSession', target: 'session-1' } })).toEqual({ type: 'intent', intent: { type: 'action', action: 'openSession', target: 'session-1' } })

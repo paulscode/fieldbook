@@ -19,7 +19,7 @@
 // window has not seen yet cannot be answered.
 //
 // Nothing here throws on what it does not know: an unknown event or chunk type becomes a neutral notice.
-import type { AssistantStreamFrame, FollowSnapshot, Interaction, SessionEvent, StreamChunk } from '@fieldbook/shared'
+import type { AssistantStreamFrame, FollowSnapshot, Interaction, QuestionsInteraction, SessionEvent, StreamChunk } from '@fieldbook/shared'
 import type {
   ApprovalItem,
   ContextChip,
@@ -954,6 +954,23 @@ class Draft {
     return key
   }
 
+  /**
+   * The call a request for answers that names none is about (dsh names it only for a timed wait): the newest call
+   * asking the same questions that still waits, and no other request is joined to.
+   */
+  #askingCall(interaction: QuestionsInteraction): string | undefined {
+    const asked = interaction.questions.map((question) => question.id).join('\n')
+    const taken = new Set([...this.#memory.requestItems].filter(([eventId]) => eventId !== interaction.eventId).map(([, id]) => id))
+    const items = this.items
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      const item = items[index]
+      if (item?.kind !== 'question' || item.state !== 'waiting' || taken.has(item.id)) continue
+      const key = callKeyOf(item.id)
+      if (key !== undefined && item.questions.map((question) => question.id).join('\n') === asked) return key
+    }
+    return undefined
+  }
+
   /** A call the model has written (live, or committed): its card, or its plan or questions. Returns its key. */
   #callWritten(callId: string, name: string, args: string, turn: number | undefined, step: number | undefined, time: number, complete: boolean, exactTime = false): string {
     const key = this.#keyOf(callId, turn, step)
@@ -1004,10 +1021,12 @@ class Draft {
       const known = calls.get(key)
       calls.set(key, { callId, name, args, exitCode: known?.exitCode, settled: known?.settled ?? true })
       this.#remember({ calls })
-      // A request for an answer that came before this window saw its call is joined to it now.
+      // A request for an answer that came before this window saw its call is joined to it now (questions that name no
+      // call, by the questions they ask).
       for (const [eventId, interaction] of this.#memory.interactions) {
         const joined = this.#memory.requestItems.get(eventId)
-        if (interaction.kind !== 'other' && interaction.callId === callId && joined !== undefined && callKeyOf(joined) === undefined) this.#interaction(interaction)
+        if (interaction.kind === 'other' || joined === undefined || callKeyOf(joined) !== undefined) continue
+        if (interaction.callId === callId || (interaction.kind === 'questions' && interaction.callId === undefined && name === 'ask_user_question')) this.#interaction(interaction)
       }
     }
     return key
@@ -1380,7 +1399,7 @@ class Draft {
     const interactions = new Map(this.#memory.interactions)
     interactions.set(interaction.eventId, interaction)
     this.#remember({ interactions })
-    const key = this.#runningCall(interaction.callId)
+    const key = interaction.kind === 'questions' && interaction.callId === undefined ? this.#askingCall(interaction) : this.#runningCall(interaction.callId)
     const prefix = interaction.kind === 'approval' ? 'a' : 'q'
     const id = key === undefined ? `${prefix}:x:${interaction.eventId}` : `${prefix}:${key}`
     const previous = this.#memory.requestItems.get(interaction.eventId)
@@ -1397,14 +1416,15 @@ class Draft {
       const old = this.#find(id, 'question')
       const questions = interaction.questions.map((question) => ({
         id: question.id,
-        question: question.question,
-        header: question.header,
-        options: question.options,
+        question: showControls(question.question),
+        header: question.header === undefined ? undefined : showControls(question.header),
+        detail: question.detail === undefined ? undefined : showControls(question.detail),
+        options: question.options.map((option) => ({ label: showControls(option.label), description: option.description === undefined ? undefined : showControls(option.description) })),
         multiSelect: question.multiSelect,
       }))
       this.#put(
         old !== undefined
-          ? { ...old, answerable: old.state === 'waiting', questions: old.questions.length > 0 ? old.questions : questions }
+          ? { ...old, answerable: old.state === 'waiting', questions: questions.length > 0 ? questions : old.questions }
           : { kind: 'question', id, turn: this.#memory.turn?.turn, time: this.#memory.now, callId: interaction.callId, questions, state: 'waiting', answerable: true },
       )
     }
@@ -1547,13 +1567,14 @@ function questionsOf(value: unknown): QuestionItem['questions'] {
     const fields = record(entry)
     const question = text(fields['question'])
     if (question === undefined) return []
+    const shown = (value: string | undefined): string | undefined => (value === undefined ? undefined : showControls(value))
     const options = Array.isArray(fields['options'])
       ? fields['options'].flatMap((option) => {
           const label = text(record(option)['label'])
-          return label === undefined ? [] : [{ label, description: text(record(option)['description']) }]
+          return label === undefined ? [] : [{ label: showControls(label), description: shown(text(record(option)['description'])) }]
         })
       : []
-    return [{ id: text(fields['id']) ?? `${index}`, question, header: text(fields['header']), options, multiSelect: fields['multiSelect'] === true }]
+    return [{ id: text(fields['id']) ?? `${index}`, question: showControls(question), header: shown(text(fields['header'])), detail: shown(text(fields['detail'])), options, multiSelect: fields['multiSelect'] === true || fields['multi_select'] === true }]
   })
 }
 

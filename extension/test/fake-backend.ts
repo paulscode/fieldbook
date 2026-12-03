@@ -1,6 +1,6 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
-import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, SessionEvent, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QuestionsInteraction, SessionEvent, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
 import type { Mode } from '../src/shared/model.ts'
@@ -36,6 +36,9 @@ export class FakeBackend implements AgentBackend {
   failure: { readonly message: string; readonly findings: readonly { readonly code: string; readonly message: string }[] } | undefined
   readonly prompts: { readonly sessionId: string; readonly parts: readonly PromptPart[]; readonly how: string }[] = []
   readonly answers: { readonly eventId: string; readonly decision: ApprovalDecision }[] = []
+  /** What questions were answered with, or the message they were declined with. */
+  readonly questionAnswers: { readonly eventId: string; readonly answers?: readonly QuestionAnswer[]; readonly declined?: string }[] = []
+  readonly #questionListeners = new Set<(request: QuestionRequest) => void>()
   readonly created: NewSession[] = []
   /** The modes sessions were switched to. */
   readonly modes: Mode[] = []
@@ -184,8 +187,38 @@ export class FakeBackend implements AgentBackend {
     return subscribe(this.#approvals, listener)
   }
 
-  onQuestion(_listener: (request: QuestionRequest) => void): Disposable {
-    return { dispose: () => undefined }
+  onQuestion(listener: (request: QuestionRequest) => void): Disposable {
+    return subscribe(this.#questionListeners, listener)
+  }
+
+  /** The agent asks the person questions (`ask_user_question`), in a turn of its own, and waits for the answer. */
+  askQuestions(sessionId: string, questions: QuestionsInteraction['questions']): string {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.turn += 1
+    const turn = session.turn
+    const callId = `call_fake_${this.#next++}`
+    const args = JSON.stringify({ questions: questions.map((question) => ({ id: question.id, question: question.question, options: question.options, multi_select: question.multiSelect })) })
+    this.#emit(session, 'turn/start', { turn })
+    this.#emit(session, 'tool/call', { turn, step: 1, callId, name: 'ask_user_question', arguments: args })
+    const eventId = `event-${this.#next++}`
+    const settle = (text: string, failed: boolean): void => {
+      this.#emit(session, 'tool/result', { turn, step: 1, message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text }], isError: failed } })
+      this.#emit(session, 'turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    const request: QuestionRequest = {
+      interaction: { kind: 'questions', eventId, sessionId, questions, callId },
+      answer: async (answers) => {
+        this.questionAnswers.push({ eventId, answers })
+        settle(JSON.stringify({ answers }), false)
+      },
+      decline: async (message) => {
+        this.questionAnswers.push({ eventId, declined: message })
+        settle(`Error: ${message}`, true)
+      },
+    }
+    for (const listener of [...this.#questionListeners]) listener(request)
+    return eventId
   }
 
   onOtherRequest(_listener: (request: OtherInteraction) => void): Disposable {

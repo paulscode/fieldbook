@@ -5,8 +5,8 @@
 import { access } from 'node:fs/promises'
 import { basename, isAbsolute, resolve } from 'node:path'
 import { loadConfig, readToken, shellQuote } from '@fieldbook/shared'
-import type { FieldbookPaths, OtherInteraction, PresetId, SessionNotice, SessionSummary } from '@fieldbook/shared'
-import type { ApprovalAnswer, Intent } from '../shared/bridge.ts'
+import type { FieldbookPaths, OtherInteraction, PresetId, QuestionAnswer, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { MODES } from '../shared/model.ts'
 import type { ActionId, AgentView, ApprovalItem, Composer, ContextChip, Mode, PanelNotice, PanelState, ServerView, StatusLine, UserItem } from '../shared/model.ts'
 import { FolderRefusedError } from './backend/AgentBackend.ts'
@@ -20,7 +20,7 @@ import { isInside, realPathOf, underFolder } from './paths.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
-import { approvalSource } from './sessions/projector.ts'
+import { approvalSource, interactionFor } from './sessions/projector.ts'
 import { promptParts } from './sessions/prompt.ts'
 import { SANDBOX_UNAVAILABLE } from './sessions/tools.ts'
 import type { ResolvedChip } from './sessions/prompt.ts'
@@ -225,6 +225,12 @@ export class FieldbookHost {
         case 'answerApproval':
           await this.answerApproval(intent.id, intent.decision)
           return
+        case 'answerQuestion':
+          await this.answerQuestion(intent.id, intent.answers)
+          return
+        case 'declineQuestion':
+          await this.declineQuestion(intent.id)
+          return
         case 'newSession':
           await this.newSession(intent.mode, intent.thinking)
           return
@@ -310,6 +316,38 @@ export class FieldbookHost {
     }
     const answered = await controller.answerApproval(itemId, decision)
     if (!answered) this.#env.log.warn(`The approval ${itemId} can no longer be answered here.`)
+  }
+
+  /**
+   * Answer the questions an item shows. The page sends which options were chosen, by their place; the labels dsh
+   * takes come from the host's own copy of the request, and a choice that is not one of them is refused.
+   */
+  async answerQuestion(itemId: string, choices: readonly QuestionChoice[]): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined) return
+    const interaction = interactionFor(controller.projection, itemId)
+    if (interaction?.kind !== 'questions') {
+      this.#env.log.warn(`The question ${itemId} can no longer be answered here.`)
+      return
+    }
+    const answers: QuestionAnswer[] = []
+    for (const question of interaction.questions) {
+      const choice = choices.find((candidate) => candidate.id === question.id)
+      const picked = [...new Set(choice?.options ?? [])]
+      if (picked.some((index) => index >= question.options.length) || (!question.multiSelect && picked.length > 1)) {
+        this.#env.log.warn(`The panel answered the question ${question.id} with a choice it did not offer: not sent.`)
+        return
+      }
+      const text = choice?.text?.trim() ?? ''
+      answers.push({ id: question.id, selected: picked.map((index) => question.options[index]?.label ?? ''), ...(text === '' ? {} : { custom: text }) })
+    }
+    if (!(await controller.answerQuestion(itemId, answers))) this.#env.log.warn(`The question ${itemId} can no longer be answered here.`)
+  }
+
+  /** Decline the questions an item shows: the agent is told the person chose not to answer. */
+  async declineQuestion(itemId: string): Promise<void> {
+    const declined = await this.#controller?.declineQuestion(itemId, 'The user chose not to answer these questions. Do not ask them again; go on without the answers, or stop and say what you need.')
+    if (declined !== true) this.#env.log.warn(`The question ${itemId} can no longer be answered here.`)
   }
 
   /** A new session in the folder; the one open stays as it is in the agent. */
@@ -842,12 +880,12 @@ export class FieldbookHost {
   #panelNotices(openSession: string | undefined): PanelNotice[] {
     const notices = [...this.#notices.values()]
     const elsewhere = new Set<string>()
-    for (const request of this.#pendingApprovals.values()) {
+    for (const request of [...this.#pendingApprovals.values(), ...this.#pendingQuestions.values()]) {
       const sessionId = request.interaction.sessionId
       if (sessionId === openSession || elsewhere.has(sessionId)) continue
       elsewhere.add(sessionId)
       const cwd = this.#sessions.get(sessionId)?.cwd
-      notices.push(words.approvalElsewhere(sessionId, cwd, this.#inFolder(cwd)))
+      notices.push(words.approvalElsewhere(sessionId, cwd, this.#inFolder(cwd), request.interaction.kind === 'questions' ? 'answer' : 'OK'))
     }
     const statusError = this.#monitor?.statusError
     const conversation = this.#controller?.projection.conversation

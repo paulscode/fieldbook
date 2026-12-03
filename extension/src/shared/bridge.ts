@@ -63,6 +63,13 @@ export type Intent =
   /** Stop the running turn. */
   | { readonly type: 'stop' }
   | { readonly type: 'answerApproval'; readonly id: string; readonly decision: ApprovalAnswer }
+  /**
+   * Answer the questions a question item shows: for each, the options chosen (by their place in the item's list) and
+   * any text typed. The host reads the options' labels from its own copy.
+   */
+  | { readonly type: 'answerQuestion'; readonly id: string; readonly answers: readonly QuestionChoice[] }
+  /** Decline to answer the questions an item shows: the agent is told so, and the turn goes on. */
+  | { readonly type: 'declineQuestion'; readonly id: string }
   | { readonly type: 'newSession'; readonly mode: Mode; readonly thinking: boolean }
   /** Change the open session's mode. */
   | { readonly type: 'setMode'; readonly mode: Mode }
@@ -74,6 +81,16 @@ export type Intent =
   | { readonly type: 'action'; readonly action: ActionId; readonly target?: string | undefined }
   /** Show older history. */
   | { readonly type: 'loadOlder' }
+
+/** One question's answer, as the panel sends it. */
+export interface QuestionChoice {
+  /** The question's id. */
+  readonly id: string
+  /** The options chosen, by their place in the question's list. */
+  readonly options: readonly number[]
+  /** Text typed ("Other"). */
+  readonly text?: string | undefined
+}
 
 /** How the person answers an approval. There is no "always". */
 export type ApprovalAnswer = 'allow-once' | 'deny'
@@ -263,6 +280,16 @@ export function parsePanelMessage(value: unknown): PanelMessage | undefined {
   return intent === undefined ? undefined : { type: 'intent', intent }
 }
 
+function parseChoice(value: unknown): QuestionChoice | undefined {
+  if (!isRecord(value)) return undefined
+  const id = value['id']
+  const options = value['options']
+  const text = value['text']
+  if (!isShortText(id) || !Array.isArray(options) || options.length > 50 || !options.every((option) => Number.isSafeInteger(option) && (option as number) >= 0)) return undefined
+  if (text !== undefined && (typeof text !== 'string' || text.length > 20_000)) return undefined
+  return text === undefined ? { id, options: options as number[] } : { id, options: options as number[], text }
+}
+
 function parseIntent(value: unknown): Intent | undefined {
   if (!isRecord(value)) return undefined
   switch (value['type']) {
@@ -286,6 +313,17 @@ function parseIntent(value: unknown): Intent | undefined {
       const decision = value['decision']
       if (!isShortText(id) || (decision !== 'allow-once' && decision !== 'deny')) return undefined
       return { type: 'answerApproval', id, decision }
+    }
+    case 'answerQuestion': {
+      const id = value['id']
+      const answers = value['answers']
+      if (!isShortText(id) || !Array.isArray(answers) || answers.length > 20) return undefined
+      const parsed = answers.map(parseChoice)
+      return parsed.some((choice) => choice === undefined) ? undefined : { type: 'answerQuestion', id, answers: parsed as QuestionChoice[] }
+    }
+    case 'declineQuestion': {
+      const id = value['id']
+      return isShortText(id) ? { type: 'declineQuestion', id } : undefined
     }
     case 'newSession': {
       const mode = value['mode']

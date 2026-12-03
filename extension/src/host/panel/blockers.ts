@@ -144,12 +144,12 @@ export function noSandbox(): PanelNotice {
 
 /** An approval for a session of another folder: this window shows a notice, the window with that folder the card. */
 /** Another session waits for an answer: one of this folder's can be opened here; another folder's is answered there. */
-export function approvalElsewhere(sessionId: string, cwd: string | undefined, here: boolean): PanelNotice {
+export function approvalElsewhere(sessionId: string, cwd: string | undefined, here: boolean, what: 'OK' | 'answer' = 'OK'): PanelNotice {
   if (here) {
-    return { id: `elsewhere:${sessionId}`, tone: 'warning', text: 'Another session in this folder is waiting for your OK.', actions: [{ id: 'openSession', label: 'Open', target: sessionId }] }
+    return { id: `elsewhere:${sessionId}`, tone: 'warning', text: `Another session in this folder is waiting for your ${what}.`, actions: [{ id: 'openSession', label: 'Open', target: sessionId }] }
   }
   const where = cwd === undefined ? 'another folder' : cwd
-  return { id: `elsewhere:${sessionId}`, tone: 'info', text: `A session in ${where} is waiting for your OK.`, actions: [] }
+  return { id: `elsewhere:${sessionId}`, tone: 'info', text: `A session in ${where} is waiting for your ${what}.`, actions: [] }
 }
 
 /** The open session is in a mode the panel does not offer (it was set elsewhere): said in red, with what it means. */

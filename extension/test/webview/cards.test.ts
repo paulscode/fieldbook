@@ -223,3 +223,26 @@ describe("what the model writes, among Fieldbook's own words", () => {
     expect(card.slice(reason)).toContain('Installing needs the network.” ⚠ This session changed no file this command runs. “')
   })
 })
+
+describe("the agent's questions", () => {
+  const card = {
+    kind: 'question' as const,
+    id: 'q:1:1:call_1',
+    turn: 1,
+    time: 0,
+    callId: 'call_1',
+    questions: [{ id: 'q1', question: 'Which framework?', header: 'Tests', detail: 'For the new tests.', options: [{ label: 'vitest', description: undefined }, { label: 'jest', description: 'Older.' }], multiSelect: false }],
+    state: 'waiting' as const,
+    answerable: true,
+  }
+
+  it('shows each question with its options and room for another answer, Send waiting for one, and Decline', () => {
+    const markup = renderToStaticMarkup(createElement(ItemView, { item: card, send: () => undefined, settings: SETTINGS, folder: FOLDER }))
+    expect(drawn(card)).toContain('The agent asks Tests: Which framework? For the new tests. vitest jest · Older.')
+    expect(markup.match(/type="radio"/g)).toHaveLength(2)
+    expect(markup).toMatch(/<button type="button" disabled="">Send answer<\/button>/)
+    expect(markup).toContain('Decline')
+    expect(renderToStaticMarkup(createElement(ItemView, { item: { ...card, questions: [{ ...card.questions[0], multiSelect: true }] } as typeof card, send: () => undefined, settings: SETTINGS, folder: FOLDER })).match(/type="checkbox"/g)).toHaveLength(2)
+    expect(drawn({ ...card, state: 'answered', answerable: false })).toContain('Answered.')
+  })
+})

@@ -1,6 +1,6 @@
 // One session, open in this window: its follow, its projection, the approvals this window may answer, and what the
 // panel asks of it (send, stop, allow once or deny, change the mode, show older history).
-import type { PromptPart } from '@fieldbook/shared'
+import type { PromptPart, QuestionAnswer } from '@fieldbook/shared'
 import type { ApprovalAnswer } from '../../shared/bridge.ts'
 import type { Mode } from '../../shared/model.ts'
 import type { AgentBackend, ApprovalRequest, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../backend/AgentBackend.ts'
@@ -106,6 +106,30 @@ export class SessionController {
     this.requestGone(interaction.eventId)
     await request.answer(answer === 'allow-once' ? 'allowed-once' : 'rejected')
     return true
+  }
+
+  /** Answer the questions an item shows, as dsh takes them. @returns whether they were answered. */
+  async answerQuestion(itemId: string, answers: readonly QuestionAnswer[]): Promise<boolean> {
+    const request = this.#questionRequest(itemId)
+    if (request === undefined) return false
+    this.requestGone(request.interaction.eventId)
+    await request.answer(answers)
+    return true
+  }
+
+  /** Decline the questions an item shows: dsh tells the agent no answer is coming. */
+  async declineQuestion(itemId: string, message: string): Promise<boolean> {
+    const request = this.#questionRequest(itemId)
+    if (request === undefined) return false
+    this.requestGone(request.interaction.eventId)
+    await request.decline(message)
+    return true
+  }
+
+  /** The request a question item can be answered by, while this window can answer it. */
+  #questionRequest(itemId: string): QuestionRequest | undefined {
+    const interaction = interactionFor(this.#projection, itemId)
+    return interaction?.kind === 'questions' ? this.#questions.get(interaction.eventId) : undefined
   }
 
   async send(parts: readonly PromptPart[], how: 'queue' | 'steer'): Promise<void> {

@@ -190,6 +190,35 @@ span.link:focus-visible {
   color: var(--vscode-editorWarning-foreground);
 }
 
+.question {
+  border: 1px solid var(--vscode-focusBorder);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.question-one {
+  border: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.question-one legend {
+  padding: 0 0 2px;
+}
+
+.question-text {
+  font: inherit;
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, transparent);
+  padding: 2px 4px;
+}
+
 .approval {
   border: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-focusBorder));
   padding: 8px;

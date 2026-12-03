@@ -321,6 +321,33 @@ describe('a message, its answer, and an approval, through the host', () => {
     expect(env.dialogs).toEqual([])
   })
 
+  it("answers the agent's questions with the labels of its own copy, and declines them", async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.newSession()
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    const questions = [
+      { id: 'q1', question: 'Which framework?', detail: undefined, header: 'Tests', options: [{ label: 'vitest', description: undefined }, { label: 'jest', description: 'Older.' }], multiSelect: false, planReview: undefined, intent: undefined },
+      { id: 'q2', question: 'Anything else?', detail: undefined, header: undefined, options: [], multiSelect: false, planReview: undefined, intent: undefined },
+    ]
+    const first = backend.askQuestions(sessionId, questions)
+    const card = h.state.conversation?.items.find((item) => item.kind === 'question')
+    expect(card).toMatchObject({ state: 'waiting', answerable: true, questions: [{ id: 'q1', question: 'Which framework?', options: [{ label: 'vitest' }, { label: 'jest', description: 'Older.' }] }, { id: 'q2' }] })
+    expect(h.state.status?.phase).toBe('waiting-you')
+    // A choice it did not offer, or two for a question that takes one, is not sent.
+    await h.handle({ type: 'answerQuestion', id: card?.id ?? '', answers: [{ id: 'q1', options: [2] }] })
+    await h.handle({ type: 'answerQuestion', id: card?.id ?? '', answers: [{ id: 'q1', options: [0, 1] }] })
+    expect(backend.questionAnswers).toEqual([])
+    await h.handle({ type: 'answerQuestion', id: card?.id ?? '', answers: [{ id: 'q1', options: [1] }, { id: 'q2', options: [], text: '  Use the fake timers.  ' }] })
+    expect(backend.questionAnswers).toEqual([{ eventId: first, answers: [{ id: 'q1', selected: ['jest'] }, { id: 'q2', selected: [], custom: 'Use the fake timers.' }] }])
+    expect(h.state.conversation?.items.find((item) => item.kind === 'question')).toMatchObject({ state: 'answered', answerable: false })
+    const second = backend.askQuestions(sessionId, [questions[0] as (typeof questions)[number]])
+    const next = h.state.conversation?.items.findLast((item) => item.kind === 'question')
+    await h.handle({ type: 'declineQuestion', id: next?.id ?? '' })
+    expect(backend.questionAnswers.at(-1)).toEqual({ eventId: second, declined: expect.stringMatching(/^The user chose not to answer/) })
+    await h.dispose()
+  })
+
   it("offers to open another session of this folder that waits for an answer, and opens it with its card", async () => {
     const { host: h, backend } = host()
     await h.start()

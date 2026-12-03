@@ -11,7 +11,7 @@ import type { AssistantStreamFrame, FollowSnapshot, SessionEvent, SessionNotice 
 import { eventually, integrationSettings, makeHome, scripted, supervisorFor } from '../../../shared/test/integration/helpers.ts'
 import type { TestHome } from '../../../shared/test/integration/helpers.ts'
 import { FolderRefusedError } from '../../src/host/backend/AgentBackend.ts'
-import type { ApprovalRequest, NewSession, SessionHandle } from '../../src/host/backend/AgentBackend.ts'
+import type { ApprovalRequest, NewSession, QuestionRequest, SessionHandle } from '../../src/host/backend/AgentBackend.ts'
 import { openAgent } from '../../src/host/backend/connection.ts'
 import { GATEWAY_CAPABILITIES, GatewayBackend } from '../../src/host/backend/gateway-backend.ts'
 import { emptyProjection, projectAll } from '../../src/host/sessions/projector.ts'
@@ -39,6 +39,7 @@ describe.skipIf(settings === undefined)('the gateway adapter, against the pinned
   let backend: GatewayBackend
   const decisions = new Map<string, 'allowed-once' | 'rejected'>()
   const approvals: ApprovalRequest[] = []
+  const questions: QuestionRequest[] = []
   const notices: SessionNotice[] = []
 
   beforeAll(async () => {
@@ -50,6 +51,7 @@ describe.skipIf(settings === undefined)('the gateway adapter, against the pinned
       const decision = decisions.get(request.interaction.sessionId)
       if (decision !== undefined) void request.answer(decision)
     })
+    backend.onQuestion((request) => questions.push(request))
     backend.onSessionsChanged((notice) => notices.push(notice))
     await backend.connect()
   })
@@ -140,6 +142,30 @@ describe.skipIf(settings === undefined)('the gateway adapter, against the pinned
     expect(of(conversation, 'approval')).toEqual([expect.objectContaining({ callId: tool?.callId, state: 'allowed', fullAccess: true, subject: 'echo allowed-to-run', reason: 'A test asks.' })])
     expect(tool).toMatchObject({ state: 'done', output: expect.stringContaining('allowed-to-run') })
     session.handle.close()
+  })
+
+  it("draws the agent's questions, answers them with the labels chosen, and declines them", async () => {
+    const ask = scripted('ask_user_question', { questions: [{ id: 'q1', question: 'Which framework?', options: [{ label: 'vitest' }, { label: 'jest', description: 'Older.' }] }] })
+    const session = await newSession()
+    await session.handle.prompt([{ type: 'text', text: `Ask me. ${ask}` }])
+    await eventually(() => questions.some((request) => request.interaction.sessionId === session.handle.sessionId), 30_000, 'the question')
+    const request = questions.find((one) => one.interaction.sessionId === session.handle.sessionId) as QuestionRequest
+    expect(request.interaction.questions).toEqual([expect.objectContaining({ id: 'q1', question: 'Which framework?', options: [{ label: 'vitest', description: undefined }, { label: 'jest', description: 'Older.' }] })])
+    for (const input of [{ kind: 'interaction' as const, interaction: request.interaction }]) session.inputs.push(input)
+    // dsh names the call only for a timed wait: the request is joined to the call by the questions it asks.
+    expect(of(session.projection().conversation, 'question')).toEqual([expect.objectContaining({ state: 'waiting', answerable: true, callId: expect.any(String) })])
+    await request.answer([{ id: 'q1', selected: ['jest'], custom: 'With fake timers.' }])
+    const answered = await turnEnds(session)
+    expect(of(answered, 'question')).toEqual([expect.objectContaining({ state: 'answered' })])
+    // Declined: the agent is told no answer is coming, and the turn goes on to its end.
+    const declining = await newSession()
+    await declining.handle.prompt([{ type: 'text', text: `Ask me. ${ask}` }])
+    await eventually(() => questions.some((one) => one.interaction.sessionId === declining.handle.sessionId), 30_000, 'the second question')
+    const second = questions.find((one) => one.interaction.sessionId === declining.handle.sessionId) as QuestionRequest
+    await second.decline('The user chose not to answer these questions.')
+    expect(of(await turnEnds(declining), 'summary')).toHaveLength(1)
+    session.handle.close()
+    declining.handle.close()
   })
 
   it('returns an error to the model when the approval is denied, and the command does not run', async () => {

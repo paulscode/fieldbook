@@ -2,7 +2,7 @@
 // reads, diffs, the to-do list, questions and plans) is the full panel's.
 import { useState } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import type { ApprovalItem, ContextChip, Item, NoticeItem, PanelSettings, ProposedChange, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../shared/model.ts'
+import type { ApprovalItem, ContextChip, Item, NoticeItem, PanelSettings, ProposedChange, QuestionItem, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../shared/model.ts'
 import { Markdown } from './Markdown.tsx'
 
 type Send = (intent: Intent) => void
@@ -25,7 +25,7 @@ export function ItemView({ item, send, settings, folder }: { item: Item; send: S
     case 'summary':
       return <Summary item={item} />
     case 'question':
-      return <div className="notice info">The agent asks a question; answering it here comes with the full panel.</div>
+      return <QuestionCard item={item} send={send} />
     case 'plan':
       return (
         <div className="plan">
@@ -220,6 +220,80 @@ export function ChangeView({ change }: { change: ProposedChange }) {
       </pre>
       {cut(change.newCut)}
     </div>
+  )
+}
+
+/**
+ * The agent's questions: each with its options (one, or several when it says so) and room for an answer of one's
+ * own. The turn waits for them: Send answers them, Decline tells the agent no answer is coming.
+ */
+function QuestionCard({ item, send }: { item: QuestionItem; send: Send }) {
+  const [chosen, setChosen] = useState<Readonly<Record<string, { readonly options: readonly number[]; readonly text: string }>>>({})
+  const choiceOf = (id: string) => chosen[id] ?? { options: [], text: '' }
+  // A question left without an answer is skipped (dsh tells the agent so); at least one is answered.
+  const ready = item.questions.some((question) => {
+    const choice = choiceOf(question.id)
+    return choice.options.length > 0 || choice.text.trim() !== ''
+  })
+  const done = item.state === 'answered' ? 'Answered.' : item.state === 'gone' ? 'No longer needed.' : undefined
+  return (
+    <section id={itemElementId(item.id)} className={`question ${item.state}`} aria-label="The agent asks">
+      <div className="approval-heading">The agent asks</div>
+      {item.questions.map((question) => {
+        const choice = choiceOf(question.id)
+        const pick = (index: number, on: boolean): void => {
+          const options = question.multiSelect ? (on ? [...choice.options, index] : choice.options.filter((other) => other !== index)) : on ? [index] : []
+          setChosen({ ...chosen, [question.id]: { ...choice, options } })
+        }
+        return (
+          <fieldset key={question.id} className="question-one" disabled={!item.answerable}>
+            <legend>
+              {question.header !== undefined ? <span className="muted">{question.header}: </span> : null}
+              <bdi>{question.question}</bdi>
+            </legend>
+            {question.detail !== undefined ? <div className="muted">{question.detail}</div> : null}
+            {question.options.map((option, index) => (
+              <label key={index} className="question-option">
+                <input
+                  type={question.multiSelect ? 'checkbox' : 'radio'}
+                  name={`${item.id}:${question.id}`}
+                  checked={choice.options.includes(index)}
+                  onChange={(event) => pick(index, event.target.checked)}
+                />{' '}
+                <bdi>{option.label}</bdi>
+                {option.description !== undefined ? <span className="muted"> · {option.description}</span> : null}
+              </label>
+            ))}
+            <input
+              type="text"
+              className="question-text"
+              aria-label={question.options.length > 0 ? 'Another answer' : 'Your answer'}
+              placeholder={question.options.length > 0 ? 'Or answer in your own words' : 'Your answer'}
+              value={choice.text}
+              onChange={(event) => setChosen({ ...chosen, [question.id]: { ...choice, text: event.target.value } })}
+            />
+          </fieldset>
+        )
+      })}
+      {done !== undefined ? (
+        <div className="muted">{done}</div>
+      ) : item.answerable ? (
+        <div className="approval-actions">
+          <button
+            type="button"
+            disabled={!ready}
+            onClick={() => send({ type: 'answerQuestion', id: item.id, answers: item.questions.map((question) => ({ id: question.id, options: choiceOf(question.id).options, text: choiceOf(question.id).text })) })}
+          >
+            Send answer
+          </button>
+          <button type="button" className="secondary" onClick={() => send({ type: 'declineQuestion', id: item.id })}>
+            Decline
+          </button>
+        </div>
+      ) : (
+        <div className="muted">Waiting for an answer in another window.</div>
+      )}
+    </section>
   )
 }
 

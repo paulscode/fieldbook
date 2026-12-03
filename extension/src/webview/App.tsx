@@ -97,7 +97,7 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
   const lastText = last !== undefined && (last.kind === 'text' || last.kind === 'thinking') ? last.text.length : 0
   // A card that waits for the person is brought into view from its top (its heading and what it is about, not
   // just its buttons), and the conversation stays there while it waits; otherwise it follows its end.
-  const waiting = conversation?.items.findLast((item) => item.kind === 'approval' && item.state === 'waiting')?.id
+  const waiting = conversation?.items.findLast((item) => (item.kind === 'approval' || item.kind === 'question') && item.state === 'waiting')?.id
   useEffect(() => {
     if (waiting !== undefined) document.getElementById(itemElementId(waiting))?.scrollIntoView({ block: 'start' })
   }, [waiting])

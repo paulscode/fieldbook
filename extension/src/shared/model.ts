@@ -297,16 +297,22 @@ export interface ApprovalItem extends ItemBase {
   readonly confirmation: 'full-access' | 'protected-file' | undefined
 }
 
-/** One question the agent asks. */
+/** One question the agent asks. Its texts have their hidden characters named: the model writes them. */
 export interface Question {
   readonly id: string
   readonly question: string
   readonly header: string | undefined
+  /** More about it, drawn with it. */
+  readonly detail: string | undefined
   readonly options: readonly { readonly label: string; readonly description: string | undefined }[]
+  /** More than one option may be chosen. */
   readonly multiSelect: boolean
 }
 
-/** The agent asks the person (`ask_user_question`). Drawn by the full panel, not the MVP's. */
+/**
+ * The agent asks the person (`ask_user_question`), and the turn waits for the answer: the card answers it (options,
+ * and text of one's own), or declines, which tells the agent no answer is coming.
+ */
 export interface QuestionItem extends ItemBase {
   readonly kind: 'question'
   readonly callId: string | undefined
