@@ -120,6 +120,8 @@ export interface AgentRecord {
   /** When dsh last became ready. */
   readonly readyAt: string | null
   readonly failure: AgentFailure | null
+  /** What the last check that passed found to look at, without stopping dsh (findings with `warning`). */
+  readonly warnings: readonly CheckFinding[]
 }
 
 /**
@@ -177,6 +179,7 @@ export function parseAgentRecord(value: unknown): AgentRecord | undefined {
     startedAt: value['startedAt'],
     readyAt: textOrNull(value['readyAt']),
     failure: parseFailure(value['failure']),
+    warnings: parseFindings(value['warnings']),
   }
 }
 
@@ -195,15 +198,18 @@ function parseIdentity(value: unknown): ProcessIdentity | undefined {
 
 function parseFailure(value: unknown): AgentFailure | null {
   if (!isObject(value) || typeof value['message'] !== 'string') return null
-  const findings = Array.isArray(value['findings'])
-    ? value['findings'].flatMap((finding): CheckFinding[] => {
-        if (!isObject(finding)) return []
-        const { code, row, key, message, warning } = finding
-        if (typeof code !== 'string' || typeof message !== 'string') return []
-        return [{ code, ...(typeof row === 'string' ? { row } : {}), ...(typeof key === 'string' ? { key } : {}), message, ...(warning === true ? { warning } : {}) }]
-      })
-    : []
-  return { message: value['message'], findings, at: typeof value['at'] === 'string' ? value['at'] : '' }
+  return { message: value['message'], findings: parseFindings(value['findings']), at: typeof value['at'] === 'string' ? value['at'] : '' }
+}
+
+/** @returns the findings in a list, leaving out anything that is not one. */
+export function parseFindings(value: unknown): CheckFinding[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((finding): CheckFinding[] => {
+    if (!isObject(finding)) return []
+    const { code, row, key, message, warning } = finding
+    if (typeof code !== 'string' || typeof message !== 'string') return []
+    return [{ code, ...(typeof row === 'string' ? { row } : {}), ...(typeof key === 'string' ? { key } : {}), message, ...(warning === true ? { warning } : {}) }]
+  })
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

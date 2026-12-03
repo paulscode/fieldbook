@@ -72,7 +72,7 @@ export function describeAgent(found: AgentStatus | undefined): string {
       const jobs = found.jobsRunning === null || found.jobsRunning === 0 ? '' : `, ${found.jobsRunning} background ${found.jobsRunning === 1 ? 'command' : 'commands'}`
       const clients = found.leases === 1 ? '1 client' : `${found.leases} clients`
       const restarts = found.restarts === 0 ? '' : `\n  It was started again ${found.restarts === 1 ? 'once' : `${found.restarts} times`} after stopping unexpectedly.`
-      return `Agent: running since ${clock(found.readyAt ?? found.startedAt)}${version}${by}; ${sessions}${jobs}; ${clients}.${restarts}${describeEnvironment(found)}`
+      return `Agent: running since ${clock(found.readyAt ?? found.startedAt)}${version}${by}; ${sessions}${jobs}; ${clients}.${restarts}${describeEnvironment(found)}${describeWarnings(found.warnings)}`
     }
     case 'starting':
       return `Agent: starting${version}.`
@@ -83,7 +83,7 @@ export function describeAgent(found: AgentStatus | undefined): string {
     case 'failed': {
       const error = found.lastError
       const lines = [`Agent: not running. ${error?.message ?? 'It could not start.'}`]
-      for (const finding of error?.findings ?? []) if (finding.message !== error?.message) lines.push(`  - ${finding.message}`)
+      for (const finding of error?.findings ?? []) if (finding.message !== error?.message) lines.push(`  - ${finding.warning === true ? 'Warning: ' : ''}${finding.message}`)
       return lines.join('\n')
     }
   }
@@ -104,6 +104,11 @@ function describeEnvironment(found: AgentStatus): string {
     lines.push(`  The agent's commands use your proxy (${list(proxies)}); the server is reached directly.`)
   }
   return lines.map((line) => `\n${line}`).join('')
+}
+
+/** What the checks found to look at that did not stop the agent: one line each. */
+function describeWarnings(warnings: AgentStatus['warnings']): string {
+  return warnings.map((warning) => `\n  Warning: ${warning.message}`).join('')
 }
 
 function list(names: readonly string[]): string {

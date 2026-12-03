@@ -6,8 +6,9 @@
 //   FIELDBOOK_TEST_SERVER      an Outcrop server to talk to, for example Outcrop's dev stack: http://127.0.0.1:18188
 //   FIELDBOOK_TEST_TOKEN_FILE  a file holding a token for it (read here, never printed)
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { stopAgent } from '../../src/agent/client.ts'
 import type { SupervisorCommand } from '../../src/agent/client.ts'
@@ -127,6 +128,19 @@ export async function testInstall(settings: IntegrationSettings, bwrap?: string)
     core: { pin: REPO_PIN },
     sandbox: bwrap === undefined ? null : { bwrap, extraSockets: [] },
   }
+}
+
+/**
+ * The pinned dsh, linked (not copied) into a folder of the home's own, `<root>/dsh/<version>`, for a test that needs
+ * dsh's install somewhere it may change what is around it. The same file system as FIELDBOOK_DSH_ROOT.
+ */
+export async function linkedDsh(home: TestHome): Promise<{ readonly root: string; readonly version: string }> {
+  const { version } = await resolveDshLauncher(home.settings.dshRoot)
+  const root = join(home.root, 'dsh', version)
+  mkdirSync(dirname(root), { recursive: true })
+  const linked = spawnSync('cp', ['-al', home.settings.dshRoot, root], { encoding: 'utf8' })
+  if (linked.status !== 0) throw new Error(`could not link dsh's install into ${root}: ${linked.stderr}`)
+  return { root, version }
 }
 
 /** Options for the test supervisor (serve.ts), passed as JSON on its command line. */

@@ -18,7 +18,7 @@ import { loadConfig } from '../../src/config.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
-import { eventually, integrationSettings, makeHome, REPO_PIN, scripted, supervisorFor, testInstall } from './helpers.ts'
+import { eventually, integrationSettings, linkedDsh, makeHome, REPO_PIN, scripted, supervisorFor, testInstall } from './helpers.ts'
 import type { HomeOptions, TestHome } from './helpers.ts'
 
 // Each test starts or drives dsh, which takes seconds; on a busy machine, more.
@@ -387,6 +387,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
           startedAt: new Date().toISOString(),
           readyAt: null,
           failure: null,
+          warnings: [],
         })
       // The right process (ID and start time), but not dsh.
       await record((await identityOf(pid)).startTime)
@@ -461,6 +462,30 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect(error).toMatchObject({ code: 'failed', message: PRIVACY_CHECK_FAILED })
     expect(error.findings).toEqual([{ code: 'pin-files', message: expect.stringContaining(`pin files in ${pin} are not the ones this Fieldbook was built with: one of `) }])
     expect(existsSync(join(target.paths.dshHome, 'profiles'))).toBe(false)
+  })
+
+  it('starts dsh though a check warns, and says what in the status, agent.json and the log, once', async () => {
+    if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
+    const target = await home()
+    // dsh's install in a folder of the home's own, with a node_modules folder above it that holds nothing dsh asks for.
+    const dsh = await linkedDsh(target)
+    const above = join(dirname(dsh.root), 'node_modules')
+    mkdirSync(above)
+    await writeInstall(target.paths.installJson, { ...(await testInstall(settings)), dsh: { root: dsh.root, version: dsh.version } })
+    const connection = await connect(target)
+    expect(connection.status.state).toBe('ready')
+    expect(connection.status.warnings).toEqual([{ code: 'ancestor-node-modules', warning: true, message: expect.stringMatching(new RegExp(`^${above} is a node_modules folder above dsh's install`)) }])
+    expect((await readAgentRecord(agentFiles(target.paths).record))?.warnings).toEqual(connection.status.warnings)
+    // Checked twice before the start, and again once dsh runs: logged when it first appears.
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    const log = readFileSync(agentFiles(target.paths).log, 'utf8')
+    expect(log.split(`warning: ancestor-node-modules: ${above} is a node_modules folder`).length - 1).toBe(1)
+    expect((await agentStatus(target.paths))?.warnings).toEqual(connection.status.warnings)
+    // Gone once the folder is: the next start says nothing of it.
+    rmSync(above, { recursive: true })
+    expect(await stopAgent(target.paths, { force: true })).toBe('stopped')
+    for (const held of connections.splice(0)) await held.dispose()
+    expect((await connect(target)).status.warnings).toEqual([])
   })
 
   it('writes the patch again from config.json before each start, whatever the file held', async () => {

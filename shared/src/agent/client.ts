@@ -7,7 +7,7 @@ import { dirname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { FieldbookPaths } from '../paths.ts'
 import { AgentUnreachableError, askControl } from './control.ts'
-import { agentFiles, isPid, parseEnvironmentReport } from './files.ts'
+import { agentFiles, isPid, parseEnvironmentReport, parseFindings } from './files.ts'
 import type { AgentFailure, AgentFiles, AgentState, CheckFinding } from './files.ts'
 import { supervisorEnvironment } from './launch.ts'
 import { takeLease, takeTimedLease } from './leases.ts'
@@ -208,7 +208,7 @@ export async function setAgentSubagentLimit(
   }
   if (answer['ok'] !== true) {
     const refusal = answer['error'] as { code?: unknown; message?: unknown } | undefined
-    const findings = Array.isArray(answer['findings']) ? (answer['findings'] as CheckFinding[]) : []
+    const findings = parseFindings(answer['findings'])
     throw new AgentError(refusal?.code === 'check-failed' ? 'failed' : 'refused', typeof refusal?.message === 'string' ? refusal.message : 'The agent refused the change.', findings)
   }
   const { maxDepth, maxActiveSubagents } = answer
@@ -259,8 +259,9 @@ export function parseAgentStatus(value: Readonly<Record<string, unknown>>): Agen
     leases: count(value['leases']) ?? 0,
     lastError:
       typeof lastError === 'object' && lastError !== null && typeof lastError.message === 'string'
-        ? { message: lastError.message, findings: Array.isArray(lastError.findings) ? lastError.findings : [], at: typeof lastError.at === 'string' ? lastError.at : '' }
+        ? { message: lastError.message, findings: parseFindings(lastError.findings), at: typeof lastError.at === 'string' ? lastError.at : '' }
         : null,
+    warnings: parseFindings(value['warnings']),
     restarts: count(value['restarts']) ?? 0,
     idleSince: text(value['idleSince']),
   }

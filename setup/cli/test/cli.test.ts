@@ -164,6 +164,7 @@ describe('what status says', () => {
     jobsRunning: 2,
     leases: 3,
     lastError: null,
+    warnings: [],
     restarts: 1,
     idleSince: null,
   }
@@ -181,6 +182,12 @@ describe('what status says', () => {
       }),
     ).toBe("Agent: not running. Fieldbook won't start the agent: a privacy check failed.\n  - Another provider is configured.")
     expect(describeAgent({ ...ready, state: 'starting' })).toBe('Agent: starting (DeepSeek Harness 0.2.2-rc.5).')
+    // What a check found to look at, without stopping the agent.
+    const warning = { code: 'ancestor-node-modules', warning: true, message: '/home/you/node_modules is a node_modules folder above dsh\'s install.' }
+    expect(describeAgent({ ...ready, restarts: 0, warnings: [warning] })).toMatch(/; 3 clients\.\n {2}Warning: \/home\/you\/node_modules is a node_modules folder above dsh's install\.$/)
+    expect(
+      describeAgent({ ...ready, state: 'failed', lastError: { message: 'A check failed.', findings: [{ code: 'env-file', message: 'A .env.' }, warning], at: '' } }),
+    ).toBe("Agent: not running. A check failed.\n  - A .env.\n  - Warning: /home/you/node_modules is a node_modules folder above dsh's install.")
     expect(describeAgent({ ...ready, restarts: 0, environment: { removed: ['NODE_OPTIONS'], proxies: [] } })).toMatch(
       /\n {2}NODE_OPTIONS from your environment is not passed to the agent\.$/,
     )

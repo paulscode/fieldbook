@@ -36,6 +36,7 @@ const RECORD: AgentRecord = {
   startedAt: '2026-12-02T14:00:00.000Z',
   readyAt: '2026-12-02T14:00:03.000Z',
   failure: null,
+  warnings: [{ code: 'ancestor-node-modules', warning: true, message: 'A node_modules folder above the install.' }],
 }
 
 describe('agent.json', () => {
@@ -310,6 +311,7 @@ describe('the status answer', () => {
       jobsRunning: 1,
       leases: 1,
       lastError: { message: 'dsh stopped', findings: [], at: '2026-12-02T14:01:00.000Z' },
+      warnings: [{ code: 'ancestor-node-modules', warning: true, message: 'A node_modules folder above the install.', extra: 1 }, 'not a finding'],
       restarts: 1,
       idleSince: null,
     }
@@ -327,6 +329,7 @@ describe('the status answer', () => {
       jobsRunning: 1,
       leases: 1,
       lastError: { message: 'dsh stopped', findings: [], at: '2026-12-02T14:01:00.000Z' },
+      warnings: [{ code: 'ancestor-node-modules', warning: true, message: 'A node_modules folder above the install.' }],
       restarts: 1,
       idleSince: null,
     })

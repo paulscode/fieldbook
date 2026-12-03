@@ -15,7 +15,7 @@
 //    dsh's install leaves out; then `dsh web --patch COPY --dump-config` and the check of what it prints; and, just
 //    before dsh starts, the files and the copy again (dsh reads a .env and looks for modules only when it starts,
 //    which the dump does not do). Any finding, and dsh is not started: the findings go into agent.json and the
-//    status answer. Warnings do not stop it: they go into the log.
+//    status answer. Warnings do not stop it: they go into the status answer and the log.
 // 4. Start dsh in the runtime folder, with the environment of whoever started the agent less what could reconfigure
 //    dsh, and wait for its ready line; check the running dsh (checkRunning). Its sign-in URL stays in memory: it is
 //    handed out on the control socket (`signin`), never written to a file.
@@ -142,6 +142,11 @@ export interface AgentStatus {
   readonly leases: number
   /** What went wrong last: a failed check, a failed start, dsh stopping unexpectedly. */
   readonly lastError: AgentFailure | null
+  /**
+   * What the last check that passed found to look at, which did not stop dsh: findings with `warning`, such as a
+   * `node_modules` folder above dsh's install. Also in the log, when they first appear.
+   */
+  readonly warnings: readonly CheckFinding[]
   /** How many times dsh was started again after it stopped unexpectedly. */
   readonly restarts: number
   /** Since when nothing has used the agent, as an ISO time; `null` while something does. */
@@ -259,6 +264,8 @@ class Supervisor {
   #halt: Halt | undefined
   /** The checks while dsh runs, one at a time. */
   #checks: Promise<unknown> = Promise.resolve()
+  /** The warnings of the last checks that passed: of dsh's home and its dump, and of the running dsh. */
+  #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[] } = { home: [], running: [] }
 
   constructor(options: ServeAgentOptions) {
     this.#options = options
@@ -449,6 +456,7 @@ class Supervisor {
       return 'not-started'
     }
     this.#checkedPrint = checked.print
+    this.#takeWarnings('home', checked.result.findings)
 
     this.#log.clearTail()
     this.#log.note(`starting DeepSeek Harness ${prepared.dshVersion}`)
@@ -499,6 +507,7 @@ class Supervisor {
       await this.#fail('Fieldbook stopped the agent: a check of the running agent failed.', check.findings)
       return 'not-started'
     }
+    this.#takeWarnings('running', check.findings)
     this.#gateway = gateway
     this.#prepared = prepared
     this.#launchUrl = started.launchUrl
@@ -569,6 +578,23 @@ class Supervisor {
     return { result: { ok: true, findings: [...verdict.findings, ...last.findings] }, headline: PRIVACY_CHECK_FAILED }
   }
 
+  /** Every warning the last checks that passed found. */
+  get #allWarnings(): readonly CheckFinding[] {
+    return [...this.#warnings.home, ...this.#warnings.running]
+  }
+
+  /**
+   * The warnings of a check that passed, of dsh's home and dump or of the running dsh: kept for the status answer and
+   * agent.json, and logged when new.
+   */
+  #takeWarnings(source: 'home' | 'running', findings: readonly CheckFinding[]): void {
+    const key = (finding: CheckFinding): string => `${finding.code}\0${finding.message}`
+    const warnings = [...new Map(findings.filter((finding) => finding.warning === true).map((finding) => [key(finding), finding])).values()]
+    const known = new Set(this.#allWarnings.map(key))
+    for (const warning of warnings) if (!known.has(key(warning))) this.#log.note(`warning: ${warning.code}: ${warning.message}`)
+    this.#warnings = { ...this.#warnings, [source]: warnings }
+  }
+
   /** dsh's copy of the patch for this start, as written. */
   async #checkCopy(prepared: Prepared): Promise<CheckFinding[]> {
     return checkStartPatch(prepared.startPatch, prepared.patch).catch((error: unknown) => [
@@ -603,6 +629,7 @@ class Supervisor {
       if (this.#stopped || this.#state !== 'ready' || this.#prepared !== prepared) return
       if (checked.result.ok) {
         this.#checkedPrint = checked.print
+        this.#takeWarnings('home', checked.result.findings)
         this.#log.note("dsh's home changed while it ran; checked again, and the check passed")
         return
       }
@@ -692,8 +719,8 @@ class Supervisor {
       const findings: CheckFinding[] = [...(await checkHomeFiles(paths)).findings]
       if (await exists(paths.profilePackageJson)) findings.push(...checkProfileBundles(await readFile(paths.profilePackageJson, 'utf8')).findings)
       findings.push(...(await checkModuleFolders(prepared.modules)).findings)
-      // A warning does not stop the start; it goes into the log, and into agent.json with a failure's findings.
-      for (const finding of findings) if (finding.warning === true) this.#log.note(`warning: ${finding.message}`)
+      // A warning does not stop the start: a check that passes hands its warnings on (#takeWarnings), and a failure's
+      // findings keep them.
       return { ok: findings.every((finding) => finding.warning === true), findings }
     } catch (error) {
       return { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not read Fieldbook's files: ${messageOf(error)}` }] }
@@ -749,6 +776,8 @@ class Supervisor {
   }
 
   async #fail(message: string, findings: readonly CheckFinding[]): Promise<void> {
+    // The failure's findings say all there is, warnings included.
+    this.#warnings = { home: [], running: [] }
     this.#lastError = { message, findings, at: new Date().toISOString() }
     this.#log.note(`not running: ${message}`)
     for (const finding of findings) this.#log.note(`  ${finding.code}: ${finding.message}`)
@@ -782,6 +811,7 @@ class Supervisor {
       startedAt: this.#startedAt,
       readyAt: this.#readyAt,
       failure: state === 'failed' ? this.#lastError : null,
+      warnings: this.#allWarnings,
     }
     try {
       await writeAgentRecord(this.#files.record, record)
@@ -902,6 +932,8 @@ class Supervisor {
         throw new ControlRefusal('check-failed', message, { findings: running.findings })
       }
       this.#checkedPrint = after.print
+      this.#takeWarnings('home', after.result.findings)
+      this.#takeWarnings('running', running.findings)
       if (limit === undefined) throw new ControlRefusal('failed', `DeepSeek Harness did not change the subagent limit: ${messageOf(writeError)}`)
       this.#log.note(`subagent limit set: depth ${limit.maxDepth}, ${limit.maxActiveSubagents} at once`)
       return { maxDepth: limit.maxDepth, maxActiveSubagents: limit.maxActiveSubagents }
@@ -924,6 +956,7 @@ class Supervisor {
       jobsRunning: activity === null || activity.sessionsRunning > 0 ? null : activity.jobsRunning,
       leases: await liveLeases(this.#files.clientsDir),
       lastError: this.#lastError,
+      warnings: this.#allWarnings,
       restarts: this.#restarts,
       idleSince: this.#idleSince === undefined ? null : new Date(this.#idleSince).toISOString(),
     }
