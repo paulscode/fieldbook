@@ -1,8 +1,9 @@
 // The pinned dsh, started with Fieldbook's patch against an Outcrop dev stack whose engine follows the tool calls a
 // prompt scripts ("[[call <tool> <json>]]"). It shows that dsh works as Fieldbook configures it (the hot-reload rows
-// switched off among the rest): a session runs a tool call and answers, a command that leaves the sandbox asks
-// first, the event stream carries the approval, the subagent limits Fieldbook sets while dsh runs take effect, and
-// dsh's own settings cannot change a row the patch states. Then the checks before and after a start pass.
+// and workspace-changes switched off among the rest): a session runs a tool call and answers, a command that leaves
+// the sandbox asks first, the event stream carries the approval, the subagent limits Fieldbook sets while dsh runs
+// take effect, and dsh's own settings cannot change a row the patch states. Then the checks before and after a start
+// pass.
 //
 // Needs FIELDBOOK_DSH_ROOT (the pinned dsh), FIELDBOOK_TEST_SERVER (the dev stack's address, for example
 // http://127.0.0.1:18188) and FIELDBOOK_TEST_TOKEN_FILE (a file holding a token for it, which the test copies

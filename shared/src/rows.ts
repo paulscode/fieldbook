@@ -109,7 +109,11 @@ export const NOT_FOR_THIS_PANEL: readonly RowRule[] = [
     { openBrowser: false, printUrl: true, publicUrl: new JsExpression('ctx.webStartup.publicUrl'), surfaceContext: false },
     "never open a browser, and do not add dsh's text about its web UI to the prompt",
   ),
-  set('workspace-changes', { timeoutMs: 3000 }, "dsh's list of changed files per turn; its default makes a turn's first tool call wait up to 30 s in a big folder"),
+  off(
+    'workspace-changes',
+    "runs git add --all in the session's folder at every turn's start, outside any sandbox, so git would run whatever a .git/config written there names (core.fsmonitor, a filter) with the person's rights; Fieldbook's own checkpoints take its place",
+  ),
+  off('ui-deliverables', "the pane of dsh's own web UI that shows a turn's changes: it needs workspace-changes, and would not load without it"),
   set('session-query-sqlite', { path: ':memory:', openAt: 'first-search' }, 'session search, which is off as shipped'),
 ]
 

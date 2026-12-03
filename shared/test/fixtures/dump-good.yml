@@ -889,14 +889,12 @@
 - id: deliverable-file-references
   name: '@deepseek-ai/dsh-deliverable-file-references'
   disabled: true
-# == @deepseek-ai/dsh-web-app
 - id: ui-deliverables
   name: '@deepseek-ai/dsh-client-ui-deliverables'
-# == @deepseek-ai/dsh-web-app, patched by /home/YOU/.config/fieldbook/dsh.patch.yml
+  disabled: true
 - id: workspace-changes
   name: '@deepseek-ai/dsh-workspace-changes'
-  config:
-    timeoutMs: 3000
+  disabled: true
 # == @deepseek-ai/dsh-web-app
 - id: ui-workspace
   name: '@deepseek-ai/dsh-client-ui-workspace'

@@ -177,7 +177,7 @@ describe('the generated patch, as dsh reads it', () => {
       'session-log-deepseek', 'plugin-package-inventory-deepseek', 'web-search-deepseek', 'web-deepseek-api', 'web-fetch-http', 'plugin-manager',
       'preset-standard', 'preset-ptc', 'preset-cordis', 'preset-minimal', 'session-title-llm',
       'harness-dev-context', 'skill-office', 'office-kit', 'schedule', 'deliverable-file-references', 'terminal-controller', 'ui-sidebar-terminal',
-      'hmr', 'client-hmr',
+      'hmr', 'client-hmr', 'workspace-changes', 'ui-deliverables',
     ]) {
       expect(entry(patch, id)).toEqual({ id, disabled: true })
     }
@@ -187,7 +187,6 @@ describe('the generated patch, as dsh reads it', () => {
 
   it('sets the other rows exactly so', () => {
     expect(entry(patch, 'web-runtime').config).toEqual({ openBrowser: false, printUrl: true, publicUrl: new JsExpression('ctx.webStartup.publicUrl'), surfaceContext: false })
-    expect(entry(patch, 'workspace-changes').config).toEqual({ timeoutMs: 3000 })
     expect(entry(patch, 'session-query-sqlite').config).toEqual({ path: ':memory:', openAt: 'first-search' })
     expect(entry(patch, 'goal').config).toEqual({ defaultMaxGoalRounds: 12 })
     expect(entry(patch, 'agent-preset-registry').config).toEqual({ default: 'fieldbook' })
