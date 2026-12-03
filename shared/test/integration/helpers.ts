@@ -146,8 +146,8 @@ export async function linkedDsh(home: TestHome): Promise<{ readonly root: string
 /** Options for the test supervisor (serve.ts), passed as JSON on its command line. */
 export interface TestSupervisorOptions {
   readonly idleMs?: number
-  /** How long dsh's home must be quiet before it is checked again while dsh runs. */
-  readonly homeCheckQuietMs?: number
+  /** How soon after a change dsh's home is checked again while dsh runs. */
+  readonly homeCheckDelayMs?: number
   readonly restartPolicy?: { firstDelayMs: number; maxDelayMs: number; maxFailures: number; windowMs: number }
 }
 

@@ -52,7 +52,7 @@ import { DeadlineError, withDeadline } from './deadline.ts'
 import { providerBaseUrl, runDump, startDsh, verifyRunningDsh } from './dsh.ts'
 import type { CheckResult, DshProgram, VerifyRunning } from './dsh.ts'
 import { agentFiles, isCurrentRecord, readAgentRecord, writeAgentRecord } from './files.ts'
-import { HomeWatch, homeFingerprint, watchedFolders } from './home-watch.ts'
+import { HomeWatch, homeFingerprint, SETTLE_MS, watchedFolders } from './home-watch.ts'
 import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './files.ts'
 import { PinFilesError, readInstall, readPinFiles, resolveDshLauncher } from './install.ts'
 import type { InstallRecord, PinFiles } from './install.ts'
@@ -94,10 +94,10 @@ export interface ServeAgentOptions {
   /** The longest a `stop` without force waits for running sessions. Ten minutes when left out. */
   readonly maxStopWaitMs?: number
   /**
-   * How long dsh's home must be quiet after a change, while dsh runs, before it is checked again. Half a second when
-   * left out.
+   * How soon after a change in dsh's home, while dsh runs, it is checked again; later changes join that check and do
+   * not put it off. A quarter of a second when left out (home-watch.ts, CHECK_DELAY_MS).
    */
-  readonly homeCheckQuietMs?: number
+  readonly homeCheckDelayMs?: number
   readonly restartPolicy?: RestartPolicy
   /** Also hand each log line to this (a supervisor run in a terminal). */
   readonly echo?: (line: string) => void
@@ -226,6 +226,8 @@ interface CheckNow {
   readonly headline: string
   /** The fingerprint of dsh's home the result holds for. */
   readonly print: string
+  /** The check could not finish: dsh's home kept changing while it ran (`home-changing`). */
+  readonly changing?: boolean
 }
 
 /** dsh stopped on purpose, because a check failed while it ran: what to do once it has gone, and why. */
@@ -280,6 +282,8 @@ class Supervisor {
   /** The fingerprint of dsh's home as last checked and passed. */
   #checkedPrint: string | undefined
   #homeWatch: HomeWatch | undefined
+  /** A check of dsh's home is waiting its turn among the checks: another change joins it. */
+  #homeCheckWaiting = false
   /** Set while dsh is being stopped because a check failed. */
   #halt: Halt | undefined
   /** The checks while dsh runs, one at a time. */
@@ -535,9 +539,13 @@ class Supervisor {
     this.#readyAt = new Date().toISOString()
     await this.#setState('ready')
     this.#log.note(`DeepSeek Harness ${prepared.dshVersion} is ready (process ${started.child.pid ?? '?'})`)
-    this.#homeWatch = new HomeWatch(watchedFolders(this.#options.paths), () => void this.#onHomeChange(), { quietMs: this.#options.homeCheckQuietMs })
+    this.#homeWatch = new HomeWatch(
+      watchedFolders(this.#options.paths),
+      { check: () => this.#onHomeChange(), unsettled: (seen) => this.#onHomeUnsettled(seen) },
+      { delayMs: this.#options.homeCheckDelayMs },
+    )
     // What dsh's start itself changed, or anything else since the checks, is looked at in a moment.
-    this.#homeWatch.nudge()
+    this.#homeWatch.startChecks()
     return 'ready'
   }
 
@@ -547,7 +555,9 @@ class Supervisor {
    * The files in dsh's home and its profile (and the sandbox script, where it is used); dsh's copy of the patch; the
    * dump of its configuration with that copy, and the lockdown check of it; then the files and the copy once more,
    * last, since dsh reads a .env and looks for modules only when it starts, which the dump does not do. All of it
-   * again when dsh's home changed while it was checked, so that the result holds for what is there.
+   * again when dsh's home changed while it was checked, so that a result that passes holds for what is there; a
+   * failure stands as it is, changed or not, since what it found was there. After three rounds that the home changed
+   * in, the check could not finish (`changing`).
    */
   async #checkNow(prepared: Prepared): Promise<CheckNow> {
     const folders = watchedFolders(this.#options.paths)
@@ -555,7 +565,7 @@ class Supervisor {
       for (let round = 0; round < 3; round += 1) {
         const before = await this.#fingerprint(folders)
         const outcome = await this.#checkOnce(prepared)
-        if (this.#stopped) return { ...outcome, print: before }
+        if (this.#stopped || !outcome.result.ok) return { ...outcome, print: before }
         const after = await this.#fingerprint(folders)
         if (after === before) return { ...outcome, print: after }
       }
@@ -567,6 +577,7 @@ class Supervisor {
       result: { ok: false, findings: [{ code: 'home-changing', message: "dsh's home kept changing while Fieldbook checked it, so the check could not finish. Something is writing there." }] },
       headline: PRIVACY_CHECK_FAILED,
       print: '',
+      changing: true,
     }
   }
 
@@ -644,20 +655,27 @@ class Supervisor {
   }
 
   /**
-   * dsh's home may have changed while dsh runs: when its fingerprint is not the one last checked, check again, and
-   * stop dsh if that fails twice a second apart (dsh writes its own settings through a lock file and a temporary
-   * file in its profile, which a check that falls in the middle of the write would count).
+   * dsh's home may have changed while dsh runs (the watch calls this soon after a change, and every 30 s): when its
+   * fingerprint is not the one last checked, check it again, and stop dsh if that fails. A check that falls in the
+   * middle of dsh's own settings write finds its lock file and temporary file in the profile (`profile-file`): a
+   * failure with such a finding is made again a second later, any other stops dsh at once. A check that could not
+   * finish because the home kept changing is made again soon; the watch stops dsh when the changes do not stop
+   * (#onHomeUnsettled). One check waits its turn at a time: changes meanwhile join it.
    */
-  async #onHomeChange(): Promise<void> {
-    await this.#serial(async () => {
+  #onHomeChange(): void {
+    if (this.#homeCheckWaiting) return
+    this.#homeCheckWaiting = true
+    this.#serial(async () => {
+      this.#homeCheckWaiting = false
       const prepared = this.#prepared
-      if (this.#state !== 'ready' || prepared === undefined || this.#halt !== undefined) return
+      const watch = this.#homeWatch
+      if (this.#state !== 'ready' || prepared === undefined || watch === undefined || this.#halt !== undefined) return
       let checked: CheckNow
       try {
         const print = await this.#fingerprint(watchedFolders(this.#options.paths))
         if (print === this.#checkedPrint) return
         checked = await this.#checkNow(prepared)
-        if (!checked.result.ok && !this.#stopped) {
+        if (!checked.result.ok && checked.result.findings.some((finding) => finding.code === 'profile-file') && !this.#stopped) {
           await sleep(1000)
           checked = await this.#checkNow(prepared)
         }
@@ -665,7 +683,7 @@ class Supervisor {
         // A check that could not be made is a check that failed: dsh does not go on unchecked.
         checked = { result: { ok: false, findings: [stepFinding(error, "The privacy check could not look at what is in dsh's home")] }, headline: PRIVACY_CHECK_FAILED, print: '' }
       }
-      this.#homeWatch?.renew()
+      watch.renew()
       if (this.#stopped || this.#state !== 'ready' || this.#prepared !== prepared) return
       if (checked.result.ok) {
         this.#checkedPrint = checked.print
@@ -673,8 +691,27 @@ class Supervisor {
         this.#log.note("dsh's home changed while it ran; checked again, and the check passed")
         return
       }
+      if (checked.changing === true) {
+        watch.nudge()
+        return
+      }
       await this.#haltDsh('failed', HOME_CHECK_FAILED, checked.result.findings)
     }).catch((error: unknown) => this.#log.note(`could not check dsh's home again: ${messageOf(error)}`))
+  }
+
+  /**
+   * dsh's home kept changing while dsh ran, with no pause in which a check of it could finish. dsh reads its
+   * configuration files again at every settings change, so it is stopped.
+   */
+  #onHomeUnsettled(seen: readonly string[]): void {
+    if (this.#state !== 'ready' || this.#halt !== undefined) return
+    const seconds = Math.round(SETTLE_MS / 1000)
+    void this.#haltDsh('failed', `Fieldbook stopped the agent: dsh's home kept changing while it ran, so the privacy check of it could not finish.`, [
+      {
+        code: 'home-changing',
+        message: `dsh's home kept changing for more than ${seconds} s while dsh ran${seen.length === 0 ? '' : ` (the last changes: ${seen.join(', ')})`}, with no pause in which a check of it could finish. dsh reads its configuration files there again at every settings change, so Fieldbook does not let it run unchecked. Stop what keeps writing there, then start the agent again.`,
+      },
+    ])
   }
 
   /**

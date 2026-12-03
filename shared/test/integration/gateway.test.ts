@@ -48,7 +48,10 @@ describe.skipIf(settings === undefined)("the gateway's calls, against the pinned
   beforeAll(async () => {
     if (settings === undefined) return
     home = await makeHome(settings)
-    agent = await findOrStartAgent(home.paths, { supervisor: supervisorFor(home), client: 'cli' })
+    // These tests are of the gateway's calls, not of the watch of dsh's home. Choosing a session's model makes dsh
+    // write an agent-default-model row into its profile's patch layer, which the check refuses, and the watch would
+    // stop dsh a quarter of a second later: so the watch here waits ten minutes (its 30 s check still comes).
+    agent = await findOrStartAgent(home.paths, { supervisor: supervisorFor(home, { homeCheckDelayMs: 600_000 }), client: 'cli' })
     gw = await GatewayClient.signIn(agent.launchUrl)
     events = await gw.openEvents({
       onNotice: (notice) => notices.push(notice),

@@ -10,7 +10,7 @@ import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/f
 import { resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
 import { readWhere } from '../../src/agent/where.ts'
 import { bootId, identityOf, isAlive, waitForExit } from '../../src/agent/processes.ts'
-import { cancelTurn, createSession, describeSettings, followSession, promptSession, sessionEvents, sessionState } from '../../src/gateway/api.ts'
+import { cancelTurn, createSession, describeSettings, followSession, promptSession, sessionEvents, sessionState, updateSettings } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
 import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
@@ -612,6 +612,63 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
     await expect(refused(target)).resolves.toMatchObject({ message: PRIVACY_CHECK_FAILED, findings: [expect.objectContaining({ code: 'home-patch' })] })
   })
 
+  /** Rewrite a file in the agents' home every 200 ms, as the review did; stop with the returned function. */
+  function busyAgentsHome(target: TestHome): () => void {
+    let count = 0
+    const timer = setInterval(() => writeFileSync(join(target.paths.agentsHome, 'notes.txt'), `note ${count++}\n`), 200)
+    return () => clearInterval(timer)
+  }
+
+  it('checks a refused setting at once though a file in the agents\' home is rewritten every 200 ms, and stops dsh', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const quiet = busyAgentsHome(target)
+    try {
+      // The review's write: a setting dsh's own settings API takes, which the check of its profile refuses. The old
+      // watch waited for the folders to be quiet, and kept it live for 70 s.
+      const gw = await GatewayClient.signIn(connection.launchUrl)
+      try {
+        const row = (await describeSettings(gw)).namespaces.find((namespace) => namespace.ns === 'agent-loop')
+        const current = (row?.value as Record<string, unknown> | undefined)?.['maxParallelToolCalls']
+        await updateSettings(gw, { ns: 'agent-loop', patch: { maxParallelToolCalls: (typeof current === 'number' ? current : 4) + 3 }, ...(row === undefined ? {} : { expectedRevision: row.revision }) })
+      } finally {
+        gw.close()
+      }
+      const written = Date.now()
+      await eventually(async () => (await agentStatus(target.paths))?.state !== 'ready', 20_000, 'dsh to be stopped')
+      // A quarter of a second, and a check; seconds to spare for a busy computer.
+      expect(Date.now() - written).toBeLessThan(5000)
+    } finally {
+      quiet()
+    }
+    expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 20_000, 'the failed state')
+    const status = await agentStatus(target.paths)
+    expect(status?.lastError?.message).toBe("Fieldbook stopped the agent: something changed in dsh's home while it ran, and the privacy check of it then failed.")
+    expect(status?.lastError?.findings.map((finding) => finding.code)).toContain('profile-patch')
+  })
+
+  it('stops dsh when its home keeps changing for more than 5 s, and says what changed', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const quiet = busyAgentsHome(target)
+    const started = Date.now()
+    try {
+      await eventually(async () => (await agentStatus(target.paths))?.state !== 'ready', 30_000, 'dsh to be stopped')
+    } finally {
+      quiet()
+    }
+    // About 5 s: never sooner, and not much later.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(5000)
+    expect(Date.now() - started).toBeLessThan(15_000)
+    expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 20_000, 'the failed state')
+    const status = await agentStatus(target.paths)
+    expect(status?.lastError?.message).toBe("Fieldbook stopped the agent: dsh's home kept changing while it ran, so the privacy check of it could not finish.")
+    expect(status?.lastError?.findings).toEqual([{ code: 'home-changing', message: expect.stringContaining(join(target.paths.agentsHome, 'notes.txt')) }])
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain("stopping DeepSeek Harness: Fieldbook stopped the agent: dsh's home kept changing")
+  })
+
   it('stops dsh when a named pipe takes the place of a file of its profile while it runs, and answers meanwhile', async () => {
     const target = await home()
     const connection = await connect(target)
@@ -646,7 +703,7 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
   it('does not send a settings change when the check before it fails, and starts dsh again through the full check', async () => {
     const target = await home()
     // The watch waits a minute here, so that the check before the change is the one that sees the layer.
-    const connection = await connect(target, { homeCheckQuietMs: 60_000 })
+    const connection = await connect(target, { homeCheckDelayMs: 60_000 })
     writeFileSync(join(target.paths.dshHome, 'cordis.patch.yml'), LAYER)
     const error = await setAgentSubagentLimit(target.paths, { depth: 1, atOnce: 3 }).then(
       () => {
@@ -669,7 +726,7 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
 
   it("starts dsh again through the full check when its copy of the patch was changed, and the copy is then as written", async () => {
     const target = await home()
-    const connection = await connect(target, { homeCheckQuietMs: 60_000 })
+    const connection = await connect(target, { homeCheckDelayMs: 60_000 })
     const copy = join(target.paths.runDir, 'dsh.patch.yml')
     const written = readFileSync(copy, 'utf8')
     appendFileSync(copy, '- id: session-title\n  config:\n    fallbackMaxWords: 50\n')
