@@ -183,6 +183,17 @@ a {
   font-weight: 600;
 }
 
+/* A long command scrolls inside its card: the heading above it and the buttons below it stay where they are. */
+.approval-subject {
+  max-height: 14em;
+  overflow-y: auto;
+  margin: 0;
+}
+
+.approval-lines {
+  color: var(--vscode-editorWarning-foreground);
+}
+
 .approval-warning,
 .approval-changed {
   color: var(--vscode-editorWarning-foreground);

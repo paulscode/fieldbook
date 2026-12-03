@@ -23,6 +23,11 @@ export function showControls(text: string): string {
   })
 }
 
+/** The text with each line break marked at the end of its line (`⏎`): a run of empty lines shows as such. */
+export function markLineBreaks(text: string): string {
+  return text.replace(/\n/g, '\u23CE\n')
+}
+
 /** Whether the text has any character {@link showControls} would replace. */
 export function hasHiddenCharacters(text: string): boolean {
   return showControls(text) !== text

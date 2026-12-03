@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { hasHiddenCharacters, showControls } from '../../src/shared/text.ts'
+import { hasHiddenCharacters, markLineBreaks, showControls } from '../../src/shared/text.ts'
+
+describe('markLineBreaks', () => {
+  it('marks every line break at the end of its line, empty lines included', () => {
+    expect(markLineBreaks('a\n\nb')).toBe('a\u23CE\n\u23CE\nb')
+    expect(markLineBreaks('one line')).toBe('one line')
+  })
+})
 
 describe('showControls', () => {
   it('leaves an ordinary command as it is, line breaks and spaces included', () => {

@@ -5,7 +5,7 @@ import type { KeyboardEvent } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import type { Blocker, ContextChip, Mode, PanelNotice, PanelState, StatusLine } from '../shared/model.ts'
 import type { PanelHost } from './host.ts'
-import { chipLabel, ItemView } from './items.tsx'
+import { chipLabel, itemElementId, ItemView } from './items.tsx'
 
 export function App({ host }: { host: PanelHost }) {
   const state = useSyncExternalStore(host.subscribe, () => host.state)
@@ -69,9 +69,15 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
   const count = conversation?.items.length ?? 0
   const last = conversation?.items.at(-1)
   const lastText = last !== undefined && (last.kind === 'text' || last.kind === 'thinking') ? last.text.length : 0
+  // A card that waits for the person is brought into view from its top (its heading and what it is about, not
+  // just its buttons), and the conversation stays there while it waits; otherwise it follows its end.
+  const waiting = conversation?.items.findLast((item) => item.kind === 'approval' && item.state === 'waiting')?.id
   useEffect(() => {
-    end.current?.scrollIntoView({ block: 'end' })
-  }, [count, lastText])
+    if (waiting !== undefined) document.getElementById(itemElementId(waiting))?.scrollIntoView({ block: 'start' })
+  }, [waiting])
+  useEffect(() => {
+    if (waiting === undefined) end.current?.scrollIntoView({ block: 'end' })
+  }, [count, lastText, waiting])
   if (conversation === undefined) {
     return (
       <div className="empty">

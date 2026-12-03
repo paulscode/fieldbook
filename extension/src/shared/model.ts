@@ -221,8 +221,13 @@ export interface ApprovalItem extends ItemBase {
   readonly toolName: string
   /** What will happen, exactly: the command line, or the path a file tool will change. */
   readonly subject: string
-  /** The same, with control and bidirectional characters made visible (`⟨U+202E⟩`): what the card shows. */
+  /**
+   * The same, with control and bidirectional characters made visible (`⟨U+202E⟩`) and each line break marked at the
+   * end of its line (`⏎`): what the card shows.
+   */
   readonly subjectShown: string
+  /** How many lines the subject has: the card says so when there is more than one. */
+  readonly subjectLines: number
   /** It runs outside the sandbox: with the network, and every file the person can change. */
   readonly fullAccess: boolean
   /**

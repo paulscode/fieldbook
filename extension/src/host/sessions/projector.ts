@@ -35,7 +35,7 @@ import type {
   ToolKind,
   TurnOutcome,
 } from '../../shared/model.ts'
-import { showControls } from '../../shared/text.ts'
+import { markLineBreaks, showControls } from '../../shared/text.ts'
 import { isProtectedPath } from '../approvals/protected.ts'
 import { changedFilesItRuns } from '../approvals/warnings.ts'
 import { describeFailure } from '../errors.ts'
@@ -997,7 +997,8 @@ class Draft {
       callId,
       toolName,
       subject,
-      subjectShown: showControls(subject),
+      subjectShown: markLineBreaks(showControls(subject)),
+      subjectLines: subject.split('\n').length,
       fullAccess,
       runsIn,
       path: file,

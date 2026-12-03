@@ -36,6 +36,11 @@ export function ItemView({ item, send, settings, folder }: { item: Item; send: S
   }
 }
 
+/** The id of an item's element in the page, for scrolling to it. */
+export function itemElementId(id: string): string {
+  return `fieldbook-item-${id}`
+}
+
 export function chipLabel(chip: ContextChip): string {
   const name = chip.kind === 'image' ? chip.name : (chip.path.split('/').at(-1) ?? chip.path)
   if (chip.kind !== 'selection') return name
@@ -129,10 +134,14 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
     : `The agent asks to use ${item.toolName}`
   const answered = item.state === 'allowed' ? 'Allowed once.' : item.state === 'denied' ? 'Denied.' : item.state === 'gone' ? 'No longer needed.' : undefined
   return (
-    <section className={`approval ${item.state}`} aria-label={heading}>
+    <section id={itemElementId(item.id)} className={`approval ${item.state}`} aria-label={heading}>
       <div className="approval-heading">{heading}</div>
       {item.fullAccess ? <div className="approval-warning">With full access: the network, and every file you can change</div> : null}
-      <pre className="approval-subject">{command ? `$ ${item.subjectShown}` : item.subjectShown}</pre>
+      {item.subjectLines > 1 ? <div className="approval-lines">{command ? 'The command' : 'It'} has {item.subjectLines} lines:</div> : null}
+      {/* Its own scroll, so that a long command cannot push the card's heading, or its buttons, out of view. */}
+      <pre className="approval-subject" tabIndex={0} aria-label={command ? 'The command' : 'What it changes'}>
+        {command ? `$ ${item.subjectShown}` : item.subjectShown}
+      </pre>
       {item.runsIn !== undefined ? <div className="approval-where">In {item.runsIn}</div> : null}
       {item.path !== undefined && item.path !== item.subject ? <div className="approval-where">The file {item.path}</div> : null}
       {item.outsideFolder ? <div className="approval-warning">⚠ {command ? 'It runs' : 'The file is'} outside this session's folder</div> : null}
