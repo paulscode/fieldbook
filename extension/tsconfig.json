@@ -14,6 +14,7 @@
     "test"
   ],
   "exclude": [
-    "test/webview"
+    "test/webview",
+    "test/panel"
   ]
 }

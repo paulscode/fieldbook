@@ -200,10 +200,11 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "typecheck": "tsc -p tsconfig.json && tsc -p src/webview/tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p src/webview/tsconfig.json && tsc -p test/panel/tsconfig.json",
     "vscode:prepublish": "node build.mjs --production",
     "package": "vsce package --no-dependencies",
-    "test:vscode": "node test/vscode/run.mjs"
+    "test:vscode": "node test/vscode/run.mjs",
+    "test:panel": "playwright test -c test/panel/playwright.config.ts"
   },
   "dependencies": {
     "@fieldbook/shared": "0.1.0",
@@ -214,6 +215,8 @@
     "remark-gfm": "4.0.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
+    "@playwright/test": "1.65.0",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@types/vscode": "1.106.0",
