@@ -1,10 +1,14 @@
 // What VS Code does for the host: the folder and whether it is trusted, the settings, the editor's open file and
 // selection, files and links, terminals, the status bar.
-import { basename, dirname, isAbsolute, relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import * as vscode from 'vscode'
 import type { ContextChip } from '../shared/model.ts'
 import type { HostEnvironment, HostSettings } from './host.ts'
+import { realPathOf } from './paths.ts'
 import { readSettings } from './settings.ts'
+
+/** The most files the "@ File" picker lists. */
+const MAX_LISTED = 20_000
 
 /** Where the folder chosen among a workspace's several is remembered (for the workspace). */
 const CHOSEN_FOLDER = 'fieldbook.folder'
@@ -44,18 +48,33 @@ export class VsCodeEnvironment implements HostEnvironment {
     return true
   }
 
+  /**
+   * A quick pick of the folder's files. Left out: what `files.exclude` and `search.exclude` leave out, `node_modules`
+   * and `.git`, and every file reached through a symbolic link (its real path is not where it is listed). `.gitignore`
+   * is not read: a file it names is listed. The list stops at 20,000 files, and says so.
+   */
   async pickFile(): Promise<string | undefined> {
     const folder = this.folder()
     if (folder.kind !== 'ok') return undefined
     const base = vscode.Uri.file(folder.path)
-    // The folder's own files only: what is ignored as built or installed is left out, as VS Code's search leaves it.
-    const files = await vscode.workspace.findFiles(new vscode.RelativePattern(base, '**/*'), '{**/node_modules/**,**/.git/**}', 20_000)
-    const items = files
-      .map((uri) => relative(folder.path, uri.fsPath))
-      .filter((path) => path !== '' && !path.startsWith('..') && !isAbsolute(path))
-      .sort()
-      .map((path) => ({ label: basename(path), description: dirname(path) === '.' ? undefined : dirname(path), path }))
-    const picked = await vscode.window.showQuickPick(items, { title: 'Fieldbook: attach a file', placeHolder: 'A file of this folder, to send with your message', matchOnDescription: true })
+    const excluded = (section: string): string[] => {
+      const setting = vscode.workspace.getConfiguration(section, base).get<Record<string, unknown>>('exclude') ?? {}
+      return Object.entries(setting).flatMap(([glob, on]) => (on === true ? [glob] : []))
+    }
+    const globs = [...new Set(['**/node_modules/**', '**/.git/**', ...excluded('files'), ...excluded('search')])]
+    const files = await vscode.workspace.findFiles(new vscode.RelativePattern(base, '**/*'), `{${globs.join(',')}}`, MAX_LISTED)
+    const realFolder = await realPathOf(folder.path)
+    const listed: string[] = []
+    for (const uri of files) {
+      const path = relative(folder.path, uri.fsPath)
+      if (path === '' || path === '..' || path.startsWith(`..${sep}`) || isAbsolute(path)) continue
+      // Through a link somewhere on its way: not listed.
+      if (realFolder === undefined || (await realPathOf(uri.fsPath)) !== join(realFolder, path)) continue
+      listed.push(path)
+    }
+    const items = listed.sort().map((path) => ({ label: basename(path), description: dirname(path) === '.' ? undefined : dirname(path), path }))
+    const cut = files.length >= MAX_LISTED ? ` (only the first ${MAX_LISTED.toLocaleString('en-US')} files found are listed)` : ''
+    const picked = await vscode.window.showQuickPick(items, { title: `Fieldbook: attach a file${cut}`, placeHolder: 'A file of this folder, to send with your message', matchOnDescription: true })
     return picked?.path
   }
 

@@ -2,7 +2,7 @@
 // view registers in the secondary side bar and its page runs under its content security policy, and a message goes
 // from the host to a stand-in for the agent and its answer back to the panel. No agent and no server are used.
 import { strict as assert } from 'node:assert'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -169,12 +169,19 @@ const tests: [string, () => Promise<void>][] = [
       const testing = api.testing
       assert.ok(testing)
       const host = testing.host()
+      // Files that sort before math.js and are not to be listed: one through a link, one files.exclude leaves out.
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
+      symlinkSync(join(workspace, 'math.js'), join(workspace, 'a-linked.js'))
+      writeFileSync(join(workspace, 'a-skipped.log'), 'x\n')
+      await vscode.workspace.getConfiguration('files').update('exclude', { '**/*.log': true }, vscode.ConfigurationTarget.Global)
       const picking = host.handle({ type: 'pickFile' })
-      // The workspace has one file: the picker lists it first; accepting it attaches it.
+      // The picker lists math.js first: accepting the first item attaches it.
       await new Promise((resolve) => setTimeout(resolve, 1500))
       await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem')
       await picking
       await until(() => host.state.composer.offered.some((chip) => chip.kind === 'file' && chip.path === 'math.js'), 'the file offered')
+      assert.equal(host.state.composer.offered.some((chip) => chip.kind === 'file' && chip.path.startsWith('a-')), false)
+      await vscode.workspace.getConfiguration('files').update('exclude', undefined, vscode.ConfigurationTarget.Global)
     },
   ],
   [
