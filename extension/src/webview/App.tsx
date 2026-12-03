@@ -1,36 +1,90 @@
-// The minimal panel: what blocks it, the conversation, the status line, the message box. Everything it draws comes
-// from the host's state; everything it does is an intent sent to the host.
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+// The panel (PLAN §4.2): what blocks it, or the session's title, the conversation, the to-do list, the status line and
+// the message box. Everything it draws comes from the host's state; everything it does is an intent sent to the host.
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { KeyboardEvent } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import { MODES } from '../shared/model.ts'
-import type { Blocker, ContextChip, Mode, PanelNotice, PanelState, StatusLine } from '../shared/model.ts'
+import type { Blocker, ContextChip, Mode, PanelNotice, PanelState } from '../shared/model.ts'
+import { Composer } from './Composer.tsx'
+import type { NewSession } from './Composer.tsx'
 import type { PanelHost } from './host.ts'
-import { chipLabel, itemElementId, ItemView } from './items.tsx'
+import { itemElementId, rowLabel, RowView, TodoList } from './items.tsx'
+import { actionIntent, Announcer, Status } from './status.tsx'
+import { baseName, rowsOf, serverWords, speedLine } from './view.ts'
+
+/** How long the first Esc waits for the second before a running turn is stopped. */
+export const ESC_WINDOW_MS = 3000
 
 export function App({ host }: { host: PanelHost }) {
   const state = useSyncExternalStore(host.subscribe, () => host.state, () => host.state)
-  if (state === undefined) return <main className="panel muted">Fieldbook is starting…</main>
+  if (state === undefined) {
+    return (
+      <main className="panel">
+        <p className="muted" role="status">
+          Fieldbook is starting…
+        </p>
+      </main>
+    )
+  }
   const send = (intent: Intent): void => host.send(intent)
   if (state.blocker !== undefined) return <BlockerView blocker={state.blocker} send={send} />
+  return <Panel state={state} host={host} send={send} />
+}
+
+function Panel({ state, host, send }: { state: PanelState; host: PanelHost; send: (intent: Intent) => void }) {
+  const [text, setText] = useState('')
+  const [newMode, setNewMode] = useState<Mode>(state.composer.newSession.mode)
+  const [newThinking, setNewThinking] = useState(state.composer.newSession.thinking)
+  const [escArmed, setEscArmed] = useState(false)
+  const box = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => host.onFocus(() => box.current?.focus()), [host])
+  const running = state.conversation?.running === true
+  // Esc asks once ("Press Esc again to stop"), because a slip costs minutes here.
+  useEffect(() => {
+    if (!escArmed) return
+    const timer = setTimeout(() => setEscArmed(false), ESC_WINDOW_MS)
+    return () => clearTimeout(timer)
+  }, [escArmed])
+  useEffect(() => {
+    if (!running) setEscArmed(false)
+  }, [running])
+  const onKey = (event: KeyboardEvent<HTMLElement>): void => {
+    if (event.key !== 'Escape' || event.defaultPrevented || !running) return
+    event.preventDefault()
+    if (escArmed) {
+      setEscArmed(false)
+      send({ type: 'stop' })
+    } else setEscArmed(true)
+  }
+  const newSession: NewSession = { mode: newMode, thinking: newThinking, setMode: setNewMode, setThinking: setNewThinking }
+  const start = (words: string): void => {
+    setText(words)
+    box.current?.focus()
+  }
   return (
-    <main className="panel">
-      <FolderLine state={state} send={send} />
+    <main className="panel" onKeyDown={onKey}>
+      <h1 className="visually-hidden">Fieldbook</h1>
+      <Header state={state} send={send} />
       <Notices notices={state.notices} send={send} />
-      <ConversationView state={state} send={send} />
-      <Status line={state.status} send={send} />
-      <Composer state={state} host={host} send={send} />
+      {state.conversation === undefined || state.conversation.items.length === 0 ? <Empty state={state} start={start} /> : <ConversationView state={state} send={send} />}
+      <footer className="dock">
+        {state.conversation?.todos !== undefined && state.conversation.todos.length > 0 ? <TodoList todos={state.conversation.todos} label="The agent's to-do list" /> : null}
+        <Status line={state.status} agent={state.agent} send={send} escArmed={escArmed} />
+        <Composer state={state} send={send} draft={{ text, setText }} box={box} newSession={newSession} />
+      </footer>
+      <Announcer state={state} escArmed={escArmed} />
     </main>
   )
 }
 
 function BlockerView({ blocker, send }: { blocker: Blocker; send: (intent: Intent) => void }) {
   return (
-    <main className="panel blocker" role="alert">
-      <h2>{blocker.title}</h2>
-      <p>{blocker.text}</p>
+    <main className="panel blocker">
+      <div role="alert" className="blocker-text">
+        <h1>{blocker.title}</h1>
+        <p>{blocker.text}</p>
+      </div>
       {blocker.details.length > 0 ? (
-        <ul>
+        <ul className="blocker-details">
           {blocker.details.map((detail, index) => (
             <li key={index}>{detail}</li>
           ))}
@@ -38,7 +92,7 @@ function BlockerView({ blocker, send }: { blocker: Blocker; send: (intent: Inten
       ) : null}
       <div className="actions">
         {blocker.actions.map((action, index) => (
-          <button key={action.id} type="button" className={index === 0 ? '' : 'secondary'} onClick={() => send({ type: 'action', action: action.id })}>
+          <button key={`${action.id}:${action.target ?? ''}`} type="button" className={index === 0 ? '' : 'secondary'} onClick={() => send(actionIntent(action))}>
             {action.label}
           </button>
         ))}
@@ -47,29 +101,36 @@ function BlockerView({ blocker, send }: { blocker: Blocker; send: (intent: Inten
   )
 }
 
-/** The folder Fieldbook works on, named; where the agent works, when it moved elsewhere; and a way to choose another. */
-function FolderLine({ state, send }: { state: PanelState; send: (intent: Intent) => void }) {
+/** The session's title; the folder Fieldbook works on, where the agent works when it moved elsewhere, and a way to choose another. */
+function Header({ state, send }: { state: PanelState; send: (intent: Intent) => void }) {
   const folder = state.folder
-  if (folder === undefined) return null
-  const working = state.conversation?.workingDirectory
-  const cwd = state.conversation?.cwd
+  const conversation = state.conversation
+  const working = conversation?.workingDirectory
+  const cwd = conversation?.cwd
   return (
-    <div className="folder-line muted">
-      <span title={folder.path}>Folder: {folder.name}</span>
-      {working !== undefined && cwd !== undefined && working !== cwd ? (
-        <span className="folder-working" title={working}>
-          {' '}
-          · the agent works in {working}
-        </span>
+    <header className="panel-head">
+      <h2 className="title">{conversation === undefined ? 'New session' : <bdi>{conversation.title ?? 'Untitled session'}</bdi>}</h2>
+      {folder !== undefined ? (
+        <div className="folder-line muted">
+          <span title={folder.path}>Folder: {folder.name}</span>
+          {working !== undefined && cwd !== undefined && working !== cwd ? (
+            <span className="folder-working" title={working}>
+              {' '}
+              · the agent works in {working}
+            </span>
+          ) : null}
+          {folder.several ? (
+            <button type="button" className="link" onClick={() => send({ type: 'action', action: 'chooseFolder' })}>
+              Change
+            </button>
+          ) : null}
+        </div>
       ) : null}
-      {folder.several ? (
-        <button type="button" className="link" onClick={() => send({ type: 'action', action: 'chooseFolder' })}>
-          Change
-        </button>
-      ) : null}
-    </div>
+    </header>
   )
 }
+
+const NOTICE_MARKS: Readonly<Record<PanelNotice['tone'], string>> = { info: 'ℹ', warning: '⚠', error: '✕' }
 
 function Notices({ notices, send }: { notices: readonly PanelNotice[]; send: (intent: Intent) => void }) {
   if (notices.length === 0) return null
@@ -77,9 +138,12 @@ function Notices({ notices, send }: { notices: readonly PanelNotice[]; send: (in
     <div className="panel-notices">
       {notices.map((notice) => (
         <div key={notice.id} className={`notice ${notice.tone}`} role={notice.tone === 'error' ? 'alert' : undefined}>
+          <span className="tone-mark" aria-hidden="true">
+            {NOTICE_MARKS[notice.tone]}
+          </span>
           <span>{notice.text}</span>
           {notice.actions.map((action) => (
-            <button key={action.id} type="button" className="link" onClick={() => send({ type: 'action', action: action.id, ...(action.target === undefined ? {} : { target: action.target }) })}>
+            <button key={`${action.id}:${action.target ?? ''}`} type="button" className="link" onClick={() => send(actionIntent(action))}>
               {action.label}
             </button>
           ))}
@@ -89,206 +153,119 @@ function Notices({ notices, send }: { notices: readonly PanelNotice[]; send: (in
   )
 }
 
+/** Starting points drawn from what the editor offers: they fill the box, and send nothing by themselves. */
+function starters(offered: readonly ContextChip[]): string[] {
+  const file = offered.find((chip) => chip.kind === 'file')
+  const selection = offered.find((chip) => chip.kind === 'selection')
+  const words: string[] = []
+  if (file !== undefined) words.push('Explain this file.')
+  if (selection !== undefined) words.push('Find a bug in the selection.')
+  const named = file ?? selection
+  if (named !== undefined) words.push(`Write tests for ${baseName(named.path)}.`)
+  if (words.length === 0) words.push("Explain how this folder's code is laid out.")
+  return words
+}
+
+/** An empty session: starting points, the server's state, and one line about speed from its own measured figure. */
+function Empty({ state, start }: { state: PanelState; start: (words: string) => void }) {
+  const server = state.server
+  const speed = speedLine(server)
+  return (
+    <section className="empty" aria-label="Starting points">
+      <p>Ask Fieldbook to read, change or explain the code in this folder.</p>
+      <ul className="starters">
+        {starters(state.composer.offered).map((words) => (
+          <li key={words}>
+            <button type="button" className="secondary starter" disabled={!state.composer.enabled} onClick={() => start(words)}>
+              {words.replace(/\.$/, '')}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {server !== undefined ? (
+        <p className="muted">
+          <span className={`dot ${server.state === 'ok' ? 'ok' : server.state === 'unknown' ? 'unknown' : server.state === 'loading' || server.state === 'switching' ? 'busy' : 'down'}`} aria-hidden="true" /> The server, {server.host}: {serverWords(server)}
+          {server.preset !== undefined ? ` · ${server.preset}` : ''}
+        </p>
+      ) : null}
+      {speed !== undefined ? <p className="muted">{speed}</p> : null}
+      <p className="muted">It works in a sandbox: it changes files only in this folder, and asks before anything outside it.</p>
+      {state.privacy.map((note) => (
+        <p key={note} className="muted privacy-note">
+          {note}
+        </p>
+      ))}
+    </section>
+  )
+}
+
+/**
+ * The conversation, as a feed: each row an article, one of them in the Tab order; Page Up and Page Down (or Alt+Up
+ * and Alt+Down) move between them, Home and End to the first and last. A card that waits for the person is brought
+ * into view from its top (its heading and what it is about, not just its buttons), and the conversation stays there
+ * while it waits; otherwise it follows its end. The focus is never moved by what arrives.
+ */
 function ConversationView({ state, send }: { state: PanelState; send: (intent: Intent) => void }) {
   const end = useRef<HTMLDivElement>(null)
+  const feed = useRef<HTMLDivElement>(null)
   const conversation = state.conversation
-  const count = conversation?.items.length ?? 0
-  const last = conversation?.items.at(-1)
+  const items = conversation?.items
+  const rows = useMemo(() => (items === undefined ? [] : rowsOf(items, state.settings)), [items, state.settings])
+  const [current, setCurrent] = useState<string | undefined>(undefined)
+  const count = items?.length ?? 0
+  const last = items?.at(-1)
   const lastText = last !== undefined && (last.kind === 'text' || last.kind === 'thinking') ? last.text.length : 0
-  // A card that waits for the person is brought into view from its top (its heading and what it is about, not
-  // just its buttons), and the conversation stays there while it waits; otherwise it follows its end.
-  const waiting = conversation?.items.findLast((item) => (item.kind === 'approval' || item.kind === 'question') && item.state === 'waiting')?.id
+  const waiting = items?.findLast((item) => (item.kind === 'approval' || item.kind === 'question') && item.state === 'waiting')?.id
+  const busy = items?.some((item) => (item.kind === 'text' || item.kind === 'thinking') && item.streaming) === true
   useEffect(() => {
     if (waiting !== undefined) document.getElementById(itemElementId(waiting))?.scrollIntoView({ block: 'start' })
   }, [waiting])
   useEffect(() => {
     if (waiting === undefined) end.current?.scrollIntoView({ block: 'end' })
   }, [count, lastText, waiting])
-  if (conversation === undefined) {
-    return (
-      <div className="empty">
-        <p>Ask Fieldbook to read, change or explain the code in this folder.</p>
-        <p className="muted">It works in a sandbox: it changes files only in this folder, and asks before anything outside it.</p>
-        {state.privacy.map((note) => (
-          <p key={note} className="muted privacy-note">
-            {note}
-          </p>
-        ))}
-      </div>
-    )
+  if (conversation === undefined) return null
+  const tabbable = rows.some((row) => row.id === current) ? current : rows.at(-1)?.id
+  const onKey = (event: KeyboardEvent<HTMLDivElement>): void => {
+    const target = event.target as HTMLElement
+    if (target.getAttribute('role') !== 'article' && !(event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))) return
+    const articles = [...(feed.current?.querySelectorAll<HTMLElement>(':scope > [role="article"]') ?? [])]
+    const at = articles.findIndex((article) => article.contains(target))
+    if (at === -1) return
+    let next: number | undefined
+    if (event.key === 'PageDown' || (event.altKey && event.key === 'ArrowDown')) next = Math.min(articles.length - 1, at + 1)
+    else if (event.key === 'PageUp' || (event.altKey && event.key === 'ArrowUp')) next = Math.max(0, at - 1)
+    else if (event.key === 'Home' && target.getAttribute('role') === 'article') next = 0
+    else if (event.key === 'End' && target.getAttribute('role') === 'article') next = articles.length - 1
+    if (next === undefined) return
+    event.preventDefault()
+    articles[next]?.focus()
   }
   return (
-    <div className="conversation" aria-label="The conversation">
-      {conversation.title !== undefined ? (
-        <h2 className="title">
-          <span className="muted">Session: </span>
-          <bdi>{conversation.title}</bdi>
-        </h2>
-      ) : null}
+    <div className="conversation">
       {conversation.hasOlder ? (
-        <button type="button" className="link" onClick={() => send({ type: 'loadOlder' })}>
+        <button type="button" className="link older" onClick={() => send({ type: 'loadOlder' })}>
           Show earlier messages
         </button>
       ) : null}
-      {conversation.items.map((item) => (
-        <ItemView key={item.id} item={item} send={send} settings={state.settings} folder={conversation.cwd} />
-      ))}
-      {conversation.queued.map((message) => (
-        <div key={message.id} className="queued muted">
-          {message.steering ? 'Into the running turn: ' : 'Queued: '}
-          {message.text}
-        </div>
-      ))}
-      <div ref={end} />
-    </div>
-  )
-}
-
-/** "Thinking · 0:18": the clock runs here, so the host need not send a patch every second for it. */
-function Status({ line, send }: { line: StatusLine | undefined; send: (intent: Intent) => void }) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (line?.since === undefined) return
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [line?.since])
-  if (line === undefined) return null
-  const elapsed = line.since === undefined ? '' : ` · ${clock(now - line.since)}`
-  return (
-    <div className={`status ${line.tone}`} role="status">
-      <div>
-        {line.text}
-        {elapsed}
-        {line.actions.map((action) => (
-          <button key={action.id} type="button" className="link" onClick={() => send({ type: 'action', action: action.id, ...(action.target === undefined ? {} : { target: action.target }) })}>
-            {action.label}
-          </button>
-        ))}
-      </div>
-      {line.progress !== undefined && line.progress.total > 0 ? (
-        <progress max={line.progress.total} value={Math.min(line.progress.done, line.progress.total)} aria-label="How much of the prompt the server has read" />
-      ) : null}
-      {line.note !== undefined ? <div className="muted">{line.note}</div> : null}
-    </div>
-  )
-}
-
-function clock(ms: number): string {
-  const seconds = Math.max(0, Math.floor(ms / 1000))
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
-}
-
-function Composer({ state, host, send }: { state: PanelState; host: PanelHost; send: (intent: Intent) => void }) {
-  const [text, setText] = useState('')
-  const [removed, setRemoved] = useState<readonly string[]>([])
-  // What a new session gets: chosen here before its first message, the settings' to start with.
-  const [newMode, setNewMode] = useState<Mode>(state.composer.newSession.mode)
-  const [newThinking, setNewThinking] = useState(state.composer.newSession.thinking)
-  const box = useRef<HTMLTextAreaElement>(null)
-  const running = state.conversation?.running === true
-  const offered = state.composer.offered
-  const offeredKey = JSON.stringify(offered)
-  // A chip removed stays removed until the editor offers something else.
-  useEffect(() => setRemoved([]), [offeredKey])
-  useEffect(() => host.onFocus(() => box.current?.focus()), [host])
-  const chips: ContextChip[] = offered.filter((chip) => !removed.includes(JSON.stringify(chip)))
-  const submit = (how: 'queue' | 'steer'): void => {
-    if (!state.composer.enabled || (text.trim() === '' && chips.length === 0)) return
-    send({ type: 'send', text, chips, how, ...(state.conversation === undefined ? { session: { mode: newMode, thinking: newThinking } } : {}) })
-    setText('')
-  }
-  const onKey = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
-    const control = event.ctrlKey || event.metaKey
-    if (running && control) {
-      event.preventDefault()
-      submit('steer')
-    } else if (state.settings.sendWithEnter ? !event.shiftKey && !control : control) {
-      event.preventDefault()
-      submit('queue')
-    }
-  }
-  const conversation = state.conversation
-  // The session's own mode, as dsh says: one the panel does not offer is drawn as such, in red.
-  const mode = conversation === undefined ? newMode : conversation.mode
-  const described = state.composer.modes.find((option) => option.mode === mode)
-  const unoffered = mode !== undefined && described === undefined
-  return (
-    <div className="composer">
-      {chips.length > 0 ? (
-        <div className="chips">
-          {chips.map((chip) => (
-            <span key={JSON.stringify(chip)} className="chip">
-              {chipLabel(chip)}
-              <button type="button" className="chip-remove" aria-label={`Remove ${chipLabel(chip)}`} onClick={() => setRemoved([...removed, JSON.stringify(chip)])}>
-                ✕
-              </button>
-            </span>
-          ))}
-        </div>
-      ) : null}
-      <textarea
-        ref={box}
-        value={text}
-        rows={3}
-        placeholder={state.composer.placeholder}
-        aria-label="Message to Fieldbook"
-        disabled={!state.composer.enabled}
-        onChange={(event) => setText(event.target.value)}
-        onKeyDown={onKey}
-      />
-      <div className="composer-row">
-        <span className="composer-choices">
-          <select
-            aria-label="Mode"
-            className={unoffered ? 'mode-unoffered' : undefined}
-            title={mode === undefined ? "The session's mode is not known yet." : MODES[mode].description}
-            value={mode ?? ''}
-            onChange={(event) => {
-              const chosen = state.composer.modes.find((option) => option.mode === event.target.value)?.mode
-              if (chosen === undefined) return
-              if (conversation === undefined) setNewMode(chosen)
-              else send({ type: 'setMode', mode: chosen })
+      <div className="feed" role="feed" aria-label="The conversation" aria-busy={busy} ref={feed} onKeyDown={onKey}>
+        {rows.map((row, index) => (
+          <div
+            key={row.id}
+            role="article"
+            className="row"
+            tabIndex={row.id === tabbable ? 0 : -1}
+            aria-posinset={index + 1}
+            aria-setsize={rows.length}
+            aria-label={rowLabel(row)}
+            onFocus={(event) => {
+              if (event.target === event.currentTarget) setCurrent(row.id)
             }}
           >
-            {mode === undefined ? (
-              <option value="" disabled>
-                Mode not known yet
-              </option>
-            ) : null}
-            {unoffered ? (
-              <option value={mode} disabled>
-                {MODES[mode].label} (not offered here)
-              </option>
-            ) : null}
-            {state.composer.modes.map((option) => (
-              <option key={option.mode} value={option.mode}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-          <button type="button" className="secondary" title="Attach a file of this folder" aria-label="Attach a file" onClick={() => send({ type: 'pickFile' })}>
-            @ File
-          </button>
-          {conversation === undefined ? (
-            <label title="Slower; for problems that need long reasoning. It is chosen for the session when it starts.">
-              <input type="checkbox" checked={newThinking} onChange={(event) => setNewThinking(event.target.checked)} /> Think before each step
-            </label>
-          ) : (
-            <span className="muted">{conversation.thinking ? 'thinking on' : 'thinking off'}</span>
-          )}
-        </span>
-        <span className="composer-buttons">
-          {running ? (
-            <button type="button" className="secondary" onClick={() => send({ type: 'stop' })}>
-              Stop
-            </button>
-          ) : null}
-          <button type="button" disabled={!state.composer.enabled || (text.trim() === '' && chips.length === 0)} onClick={() => submit('queue')}>
-            {running ? 'Queue' : 'Send'}
-          </button>
-        </span>
+            <RowView row={row} send={send} settings={state.settings} folder={conversation.cwd} />
+          </div>
+        ))}
       </div>
+      <div ref={end} />
     </div>
   )
 }

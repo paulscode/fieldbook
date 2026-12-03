@@ -151,7 +151,7 @@ describe("the session's mode, in the message box", () => {
 
   it('is drawn in red when the panel does not offer it, and is not one to choose', () => {
     const full = page(state('fullAccess'))
-    expect(full).toContain('class="mode-unoffered"')
+    expect(full).toContain('class="mode-unoffered mode-full-access"')
     expect(full).toMatch(/<option value="fullAccess" disabled="" selected="">Full access \(not offered here\)<\/option>/)
     expect(full).not.toMatch(/<option value="edit" selected/)
   })
