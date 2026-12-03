@@ -1,0 +1,203 @@
+// A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
+// "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
+import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, SessionEvent, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
+import type { ConnectionState } from '../src/host/backend/connection.ts'
+import type { Mode } from '../src/shared/model.ts'
+
+const CAPABILITIES: BackendCapabilities = {
+  streaming: true,
+  history: true,
+  steer: true,
+  perSessionMode: true,
+  planReview: false,
+  questions: false,
+  fork: false,
+  compact: false,
+  goals: false,
+  subagents: false,
+}
+
+interface FakeSession {
+  readonly id: string
+  readonly cwd: string
+  readonly handlers: SessionHandlers[]
+  seq: number
+  turn: number
+  mode: Mode
+}
+
+export class FakeBackend implements AgentBackend {
+  readonly capabilities = CAPABILITIES
+  state: ConnectionState = { kind: 'idle' }
+  /** Set before connecting to make the agent fail its checks. */
+  failure: { readonly message: string; readonly findings: readonly { readonly code: string; readonly message: string }[] } | undefined
+  readonly prompts: { readonly sessionId: string; readonly parts: readonly PromptPart[]; readonly how: string }[] = []
+  readonly answers: { readonly eventId: string; readonly decision: ApprovalDecision }[] = []
+  readonly created: NewSession[] = []
+  retried = 0
+  disposed = false
+  readonly #sessions = new Map<string, FakeSession>()
+  readonly #state = new Set<(state: ConnectionState) => void>()
+  readonly #changes = new Set<(change: SessionNotice) => void>()
+  readonly #approvals = new Set<(request: ApprovalRequest) => void>()
+  readonly #gone = new Set<(eventId: string) => void>()
+  #next = 1
+
+  onState(listener: (state: ConnectionState) => void): Disposable {
+    return subscribe(this.#state, listener)
+  }
+
+  setState(state: ConnectionState): void {
+    this.state = state
+    for (const listener of [...this.#state]) listener(state)
+  }
+
+  async connect(): Promise<{ dshVersion: string | undefined }> {
+    this.setState(this.failure === undefined ? { kind: 'ready', dshVersion: '0.2.2-rc.5', restarted: false } : { kind: 'failed', message: this.failure.message, findings: this.failure.findings, code: 'failed' })
+    return { dshVersion: this.failure === undefined ? '0.2.2-rc.5' : undefined }
+  }
+
+  retry(): void {
+    this.retried += 1
+    this.failure = undefined
+    void this.connect()
+  }
+
+  async listSessions(filter: { readonly cwd?: string } = {}): Promise<SessionSummary[]> {
+    return [...this.#sessions.values()]
+      .filter((session) => filter.cwd === undefined || session.cwd === filter.cwd)
+      .map((session) => ({ sessionId: session.id, cwd: session.cwd, updatedAt: 0, running: false, blank: false, agentAvailable: true, parentSessionId: undefined, origin: undefined, title: undefined, projections: {} }))
+  }
+
+  onSessionsChanged(listener: (change: SessionNotice) => void): Disposable {
+    return subscribe(this.#changes, listener)
+  }
+
+  async createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle> {
+    this.created.push(options)
+    const id = `session-fake-${this.#next++}`
+    this.#sessions.set(id, { id, cwd: options.cwd, handlers: [], seq: 0, turn: 0, mode: options.mode })
+    return this.openSession(id, handlers)
+  }
+
+  async openSession(sessionId: string, handlers: SessionHandlers): Promise<SessionHandle> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.handlers.push(handlers)
+    const preset = session.mode === 'askBeforeEdits' ? 'read-only' : 'workspace-write'
+    handlers.onSnapshot({
+      type: 'snapshot',
+      header: { id: sessionId, cwd: session.cwd, createdAt: Date.now(), agentPreset: 'fieldbook', parentSession: undefined, origin: undefined },
+      cursor: session.seq,
+      events: [{ type: 'permission/preset', seq: session.seq++, time: Date.now(), data: { preset } }],
+      hasMore: false,
+      projections: {},
+      activeAttempt: undefined,
+    })
+    return {
+      sessionId,
+      history: async () => ({ events: [], more: false }),
+      prompt: async (parts, options) => {
+        this.prompts.push({ sessionId, parts, how: options?.how ?? 'queue' })
+        setTimeout(() => this.#answer(session, parts), 5)
+      },
+      cancel: async () => {
+        this.#emit(session, 'turn/end', { turn: session.turn, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+      },
+      setMode: async (mode) => {
+        session.mode = mode
+        this.#emit(session, 'permission/preset', { preset: mode === 'askBeforeEdits' ? 'read-only' : 'workspace-write' })
+      },
+      setThinking: async () => undefined,
+      goal: async () => undefined,
+      rename: async () => undefined,
+      fork: async () => sessionId,
+      compact: async () => undefined,
+      close: () => {
+        session.handlers.splice(session.handlers.indexOf(handlers), 1)
+      },
+    }
+  }
+
+  /** dsh asks whether a command may leave the sandbox, in a turn of its own. */
+  askApproval(sessionId: string, command: string): string {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.turn += 1
+    const callId = `call_fake_${this.#next++}`
+    const args = JSON.stringify({ command, description: 'Run it', sandbox_permissions: 'danger-full-access', justification: 'It needs the network.' })
+    this.#emit(session, 'turn/start', { turn: session.turn })
+    this.#emit(session, 'tool/call', { turn: session.turn, step: 1, callId, name: 'bash', arguments: args })
+    const eventId = `event-${this.#next++}`
+    this.#emit(session, 'approval/asked', { id: `ap-${eventId}`, toolName: 'bash', callId, reason: 'escalate sandbox to danger-full-access: It needs the network.' })
+    const interaction: ApprovalInteraction = { kind: 'approval', eventId, sessionId, toolName: 'bash', callId, reason: 'escalate sandbox to danger-full-access: It needs the network.', displayReason: undefined }
+    const request: ApprovalRequest = {
+      interaction,
+      answer: async (decision) => {
+        this.answers.push({ eventId, decision })
+        for (const listener of [...this.#gone]) listener(eventId)
+        this.#emit(session, 'approval/decided', { id: `ap-${eventId}`, outcome: decision })
+        this.#emit(session, 'tool/result', { turn: session.turn, step: 1, message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: decision === 'allowed-once' ? 'ran' : 'Error: the user rejected it' }], isError: decision !== 'allowed-once' } })
+        this.#emit(session, 'turn/end', { turn: session.turn, reason: { kind: 'completed' } })
+      },
+    }
+    for (const listener of [...this.#approvals]) listener(request)
+    return eventId
+  }
+
+  onApproval(listener: (request: ApprovalRequest) => void): Disposable {
+    return subscribe(this.#approvals, listener)
+  }
+
+  onQuestion(_listener: (request: QuestionRequest) => void): Disposable {
+    return { dispose: () => undefined }
+  }
+
+  onOtherRequest(_listener: (request: OtherInteraction) => void): Disposable {
+    return { dispose: () => undefined }
+  }
+
+  onRequestGone(listener: (eventId: string) => void): Disposable {
+    return subscribe(this.#gone, listener)
+  }
+
+  async setSubagentLimit(): Promise<void> {}
+
+  async dispose(): Promise<void> {
+    this.disposed = true
+  }
+
+  #answer(session: FakeSession, parts: readonly PromptPart[]): void {
+    session.turn += 1
+    const turn = session.turn
+    const said = parts.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join(' ')
+    const id = `message-${this.#next++}`
+    this.#emit(session, 'turn/start', { turn })
+    this.#emit(session, 'step/start', { turn, step: 1 })
+    this.#emit(session, 'user/message', { content: parts, source: { kind: 'user' }, role: 'user', id })
+    const reply = `You said: ${said}`
+    const attemptId = `attempt-${turn}`
+    this.#stream(session, { type: 'start', attemptId, turn, step: 1 })
+    this.#stream(session, { type: 'chunk', attemptId, index: 0, time: Date.now(), chunk: { type: 'block-start', index: 0, blockType: 'text' } })
+    this.#stream(session, { type: 'chunk', attemptId, index: 1, time: Date.now(), chunk: { type: 'text-delta', index: 0, text: reply } })
+    this.#emit(session, 'assistant/message', { turn, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: reply }] }, usage: { inputTokens: 100, outputTokens: 5, cacheReadTokens: 900 } })
+    this.#stream(session, { type: 'end', attemptId, outcome: 'committed', seq: session.seq - 1 })
+    this.#emit(session, 'step/end', { turn, step: 1 })
+    this.#emit(session, 'turn/end', { turn, reason: { kind: 'completed' } })
+  }
+
+  #emit(session: FakeSession, type: string, data: unknown): void {
+    const event: SessionEvent = { type, seq: session.seq++, time: Date.now(), data }
+    for (const handlers of [...session.handlers]) handlers.onEvent(event)
+  }
+
+  #stream(session: FakeSession, frame: AssistantStreamFrame): void {
+    for (const handlers of [...session.handlers]) handlers.onStream(frame)
+  }
+}
+
+function subscribe<T>(listeners: Set<(value: T) => void>, listener: (value: T) => void): Disposable {
+  listeners.add(listener)
+  return { dispose: () => listeners.delete(listener) }
+}

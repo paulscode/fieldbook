@@ -1,0 +1,680 @@
+// The extension host's side of Fieldbook, without VS Code: it finds the install, connects to the shared agent, asks
+// the server how it is, follows the session the panel shows, and turns all of it into the panel's state. The panel's
+// intents come back here. What only VS Code can do (open a file, a terminal, read the editor's selection) goes through
+// the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
+import { loadConfig, readToken, shellQuote } from '@fieldbook/shared'
+import type { FieldbookPaths, OtherInteraction, PresetId, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { ApprovalAnswer, Intent } from '../shared/bridge.ts'
+import type { Action, ActionId, AgentView, Composer, ContextChip, Mode, PanelNotice, PanelState, ServerView, StatusLine, UserItem } from '../shared/model.ts'
+import { FolderRefusedError } from './backend/AgentBackend.ts'
+import type { AgentBackend, ApprovalRequest, QuestionRequest } from './backend/AgentBackend.ts'
+import type { ConnectionState } from './backend/connection.ts'
+import type { InstallVerdict } from './install/find.ts'
+import { ServerMonitor } from './outcrop/monitor.ts'
+import { statusBarText, statusLine } from './outcrop/phases.ts'
+import * as words from './panel/blockers.ts'
+import { SessionController } from './sessions/controller.ts'
+import { promptParts } from './sessions/prompt.ts'
+import type { ResolvedChip } from './sessions/prompt.ts'
+
+/** The `fieldbook.*` settings the host reads, for the folder. */
+export interface HostSettings {
+  readonly defaultMode: Mode
+  readonly thinking: boolean
+  readonly attachOpenFile: boolean
+  readonly attachSelection: boolean
+  readonly saveBeforeTurn: boolean
+  readonly sendWithEnter: boolean
+  readonly showThinking: 'folded' | 'open' | 'hidden'
+  readonly home: string
+}
+
+/** What only VS Code can do, or know. */
+export interface HostEnvironment {
+  /** The folder sessions work in: the first folder of the workspace, when it is trusted. */
+  folder(): { readonly kind: 'ok'; readonly path: string } | { readonly kind: 'none' } | { readonly kind: 'untrusted' }
+  settings(): HostSettings
+  /** What the editor offers to attach: the open file and the selection, as the settings allow. */
+  offeredChips(): readonly ContextChip[]
+  /** The text of a selection chip, read from the editor when the message is sent. */
+  selection(path: string, lines: { readonly start: number; readonly end: number }): Promise<{ readonly text: string; readonly language: string | undefined } | undefined>
+  /** Remembered per workspace: which session a folder last had open. */
+  remember(key: string, value: string | undefined): Promise<void>
+  recall(key: string): string | undefined
+  openFile(path: string, line?: number, endLine?: number): Promise<void>
+  openLink(href: string): Promise<void>
+  /** A terminal with a command in it: run at once, or typed for the person to run. */
+  terminal(name: string, text: string, run: boolean, env: Readonly<Record<string, string>>): void
+  command(id: 'openFolder' | 'manageTrust'): Promise<void>
+  showLog(): void
+  saveAll(): Promise<void>
+  /** The status bar item and the context keys the commands use. */
+  statusBar(text: string, tooltip: string, attention: boolean): void
+  setContext(key: string, value: boolean): void
+  readonly log: { info(line: string): void; warn(line: string): void; error(line: string): void }
+}
+
+/** What the host is built from. Tests give stand-ins. */
+export interface HostSetup {
+  readonly environment: HostEnvironment
+  /** The folders, for the Fieldbook home the settings name. */
+  readonly paths: (home: string) => { readonly paths: FieldbookPaths; readonly env: NodeJS.ProcessEnv }
+  readonly findInstall: (paths: FieldbookPaths, env: NodeJS.ProcessEnv) => Promise<InstallVerdict>
+  readonly backend: (install: Extract<InstallVerdict, { kind: 'ok' }>, paths: FieldbookPaths, env: NodeJS.ProcessEnv) => AgentBackend
+  /** The server's monitor; the default reads config.json and the token from Fieldbook's files. */
+  readonly monitor?: (paths: FieldbookPaths) => Promise<ServerMonitor | undefined>
+  readonly now?: () => number
+}
+
+/** The modes the MVP offers, with the words the panel shows (PLAN §4.5). */
+export const MVP_MODES: Composer['modes'] = [
+  { mode: 'edit', label: 'Edit this folder', description: 'Changes files in this folder and runs commands in the sandbox. Asks before changing anything outside it.' },
+  { mode: 'askBeforeEdits', label: 'Ask before edits', description: 'Reads and explores freely. Asks before every change. Slower: each change is an extra round trip.' },
+]
+
+const PLACEHOLDER = 'Ask Fieldbook…'
+
+export class FieldbookHost {
+  readonly #setup: HostSetup
+  readonly #env: HostEnvironment
+  readonly #listeners = new Set<(state: PanelState) => void>()
+  #paths: FieldbookPaths | undefined
+  #blocker: PanelState['blocker']
+  #backend: AgentBackend | undefined
+  #monitor: ServerMonitor | undefined
+  #controller: SessionController | undefined
+  #sessions = new Map<string, SessionSummary>()
+  #pendingApprovals = new Map<string, ApprovalRequest>()
+  #pendingQuestions = new Map<string, QuestionRequest>()
+  #otherRequests = new Map<string, OtherInteraction>()
+  #notices = new Map<string, PanelNotice>()
+  #visible = false
+  #starting: Promise<void> | undefined
+  #ticker: ReturnType<typeof setInterval> | undefined
+  #state: PanelState
+  #disposed = false
+  readonly #unsubscribe: (() => void)[] = []
+
+  constructor(setup: HostSetup) {
+    this.#setup = setup
+    this.#env = setup.environment
+    this.#state = this.#compose()
+  }
+
+  /** The panel's state now. */
+  get state(): PanelState {
+    return this.#state
+  }
+
+  /** The open session, while there is one: for tests and commands. */
+  get session(): SessionController | undefined {
+    return this.#controller
+  }
+
+  onState(listener: (state: PanelState) => void): () => void {
+    this.#listeners.add(listener)
+    return () => this.#listeners.delete(listener)
+  }
+
+  /**
+   * Start: check the folder and the install, connect to the agent (starting it if need be), and open the session the
+   * folder last had. Nothing starts until the panel is first shown (or a command needs it).
+   */
+  start(): Promise<void> {
+    this.#starting ??= this.#start().catch((error: unknown) => {
+      this.#env.log.error(`Fieldbook could not start: ${message(error)}`)
+      this.#notice(words.failedAction('start', `Fieldbook could not start: ${message(error)}`))
+    })
+    return this.#starting
+  }
+
+  /** The panel is shown or hidden: the server is asked how it is only while it is shown. */
+  setVisible(visible: boolean): void {
+    this.#visible = visible
+    this.#monitor?.setVisible(visible)
+    if (visible) void this.start()
+    this.#refresh()
+  }
+
+  /** The settings, the folder or the editor changed: draw again (and start again if the folder became usable). */
+  environmentChanged(): void {
+    if (this.#blocker !== undefined && (this.#blocker.kind === 'no-folder' || this.#blocker.kind === 'untrusted')) {
+      this.#starting = undefined
+      void this.start()
+    }
+    this.#refresh()
+  }
+
+  /** An intent from the panel. */
+  async handle(intent: Intent): Promise<void> {
+    try {
+      switch (intent.type) {
+        case 'send':
+          await this.send(intent.text, intent.chips, intent.how)
+          return
+        case 'stop':
+          await this.stop()
+          return
+        case 'answerApproval':
+          await this.answerApproval(intent.id, intent.decision)
+          return
+        case 'newSession':
+          await this.newSession(intent.mode, intent.thinking)
+          return
+        case 'setMode':
+          await this.setMode(intent.mode)
+          return
+        case 'openFile':
+          await this.#openFile(intent.path, intent.line, intent.endLine)
+          return
+        case 'openLink':
+          await this.#openLink(intent.href)
+          return
+        case 'action':
+          await this.act(intent.action)
+          return
+        case 'loadOlder':
+          await this.#controller?.loadOlder()
+          return
+      }
+    } catch (error) {
+      this.#env.log.error(`${intent.type}: ${message(error)}`)
+      this.#notice(words.failedAction(intent.type, message(error)))
+    }
+  }
+
+  // --- The host API the panel uses (through intents) ---
+
+  /** Send a message, starting a session in the folder first when none is open. */
+  async send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer' = 'queue'): Promise<void> {
+    if (text.trim() === '' && chips.length === 0) return
+    await this.start()
+    const settings = this.#env.settings()
+    const controller = this.#controller ?? (await this.#create(settings.defaultMode, settings.thinking))
+    if (controller === undefined) return
+    if (settings.saveBeforeTurn) await this.#env.saveAll()
+    const resolved = await this.#resolve(chips)
+    this.#notices.delete('failed:send')
+    await controller.send(promptParts(text, resolved), how)
+  }
+
+  async stop(): Promise<void> {
+    await this.#controller?.stop()
+  }
+
+  /** Allow once, or deny, the approval an item shows. */
+  async answerApproval(itemId: string, decision: ApprovalAnswer): Promise<void> {
+    const answered = await this.#controller?.answerApproval(itemId, decision)
+    if (answered !== true) this.#env.log.warn(`The approval ${itemId} can no longer be answered here.`)
+  }
+
+  /** A new session in the folder; the one open stays as it is in the agent. */
+  async newSession(mode?: Mode, thinking?: boolean): Promise<void> {
+    await this.start()
+    const settings = this.#env.settings()
+    await this.#create(mode ?? settings.defaultMode, thinking ?? settings.thinking)
+  }
+
+  async setMode(mode: Mode): Promise<void> {
+    if (this.#controller === undefined) return
+    await this.#controller.setMode(mode)
+  }
+
+  /** A button of a blocker, a notice or the status line. */
+  async act(action: ActionId): Promise<void> {
+    const paths = this.#paths
+    const home = this.#env.settings().home.trim()
+    const env: Record<string, string> = home === '' ? {} : { FIELDBOOK_HOME: home }
+    switch (action) {
+      case 'install':
+        this.#env.terminal(
+          'Fieldbook setup',
+          paths !== undefined && (await this.#commandExists(paths)) ? `${shellQuote(paths.binLink)} setup` : "# Fieldbook's agent is not installed: unpack Fieldbook's setup bundle and run ./setup.sh in it (its README says how).",
+          false,
+          env,
+        )
+        return
+      case 'update':
+        this.#env.terminal('Fieldbook update', paths === undefined ? 'fieldbook update' : `${shellQuote(paths.binLink)} update`, false, env)
+        return
+      case 'runDoctor':
+        this.runDoctor()
+        return
+      case 'showLog':
+        this.#env.showLog()
+        return
+      case 'openFolder':
+        await this.#env.command('openFolder')
+        return
+      case 'manageTrust':
+        await this.#env.command('manageTrust')
+        return
+      case 'retry':
+        this.#notices.delete('agent-reconnecting')
+        if (this.#blocker?.kind === 'agent-failed') this.#blocker = undefined
+        this.#backend?.retry()
+        if (this.#backend === undefined) {
+          this.#starting = undefined
+          await this.start()
+        }
+        this.#refresh()
+        return
+      case 'tryNow':
+        await this.#monitor?.checkHealth()
+        return
+      case 'sendAgain':
+        await this.#sendAgain()
+        return
+      case 'continue':
+        this.#notices.delete('agent-restarted')
+        await this.#controller?.continue()
+        this.#refresh()
+        return
+      case 'newSession':
+        await this.newSession()
+        return
+    }
+  }
+
+  /** "Fieldbook: Run Doctor": `fieldbook doctor` in a terminal. */
+  runDoctor(): void {
+    const home = this.#env.settings().home.trim()
+    const { paths } = this.#setup.paths(home)
+    this.#env.terminal('Fieldbook doctor', `${shellQuote(paths.binLink)} doctor`, true, home === '' ? {} : { FIELDBOOK_HOME: home })
+  }
+
+  async dispose(): Promise<void> {
+    this.#disposed = true
+    clearInterval(this.#ticker)
+    for (const unsubscribe of this.#unsubscribe.splice(0)) unsubscribe()
+    this.#controller?.close()
+    this.#monitor?.dispose()
+    await this.#backend?.dispose()
+    this.#listeners.clear()
+  }
+
+  // --- Starting ---
+
+  async #start(): Promise<void> {
+    const folder = this.#env.folder()
+    if (folder.kind === 'none') return this.#block(words.noFolder())
+    if (folder.kind === 'untrusted') return this.#block(words.untrusted())
+    const { paths, env } = this.#setup.paths(this.#env.settings().home)
+    this.#paths = paths
+    const install = await this.#setup.findInstall(paths, env)
+    switch (install.kind) {
+      case 'not-installed':
+        return this.#block(words.notInstalled())
+      case 'needs-update':
+        return this.#block(words.needsUpdate(install.installed, install.wanted))
+      case 'untested':
+        return this.#block(words.untestedVersion(install.installed, install.wanted))
+      case 'broken':
+        return this.#block(words.installBroken(install.message))
+      case 'ok':
+        break
+    }
+    this.#blocker = undefined
+    const backend = this.#setup.backend(install, paths, env)
+    this.#backend = backend
+    this.#watch(backend)
+    this.#monitor = await (this.#setup.monitor ?? defaultMonitor)(paths).catch((error: unknown) => {
+      this.#env.log.warn(`The server's status will not be shown: ${message(error)}`)
+      return undefined
+    })
+    if (this.#monitor !== undefined) {
+      this.#unsubscribe.push(this.#monitor.onChange(() => this.#refresh()))
+      this.#monitor.setVisible(this.#visible)
+    }
+    this.#refresh()
+    await backend.connect()
+    if (backend.state.kind !== 'ready') return
+    await this.#loadSessions(backend)
+    const last = this.#env.recall(sessionKey(folder.path))
+    if (last !== undefined && this.#sessions.has(last) && this.#controller === undefined) {
+      await this.#open(last).catch((error: unknown) => this.#env.log.warn(`Could not open the session this folder last had: ${message(error)}`))
+    }
+    this.#refresh()
+  }
+
+  #block(blocker: NonNullable<PanelState['blocker']>): void {
+    this.#blocker = blocker
+    this.#starting = undefined
+    this.#refresh()
+  }
+
+  #watch(backend: AgentBackend): void {
+    const subscriptions = [
+      backend.onState((state) => this.#connectionChanged(state)),
+      backend.onSessionsChanged((change) => this.#sessionChanged(change)),
+      backend.onApproval((request) => {
+        this.#pendingApprovals.set(request.interaction.eventId, request)
+        if (request.interaction.sessionId === this.#controller?.sessionId) this.#controller.addApproval(request)
+        this.#refresh()
+      }),
+      backend.onQuestion((request) => {
+        this.#pendingQuestions.set(request.interaction.eventId, request)
+        if (request.interaction.sessionId === this.#controller?.sessionId) this.#controller.addQuestion(request)
+        this.#refresh()
+      }),
+      backend.onOtherRequest((request) => {
+        this.#otherRequests.set(request.eventId, request)
+        this.#env.log.warn(`dsh asks for something this version of Fieldbook cannot show (${request.event}); another client may answer it.`)
+        this.#refresh()
+      }),
+      backend.onRequestGone((eventId) => {
+        this.#pendingApprovals.delete(eventId)
+        this.#pendingQuestions.delete(eventId)
+        this.#otherRequests.delete(eventId)
+        this.#controller?.requestGone(eventId)
+        this.#refresh()
+      }),
+    ]
+    this.#unsubscribe.push(...subscriptions.map((subscription) => () => subscription.dispose()))
+  }
+
+  #connectionChanged(state: ConnectionState): void {
+    if (state.kind === 'failed') this.#blocker = words.agentFailed(state.message, state.findings)
+    else if (this.#blocker?.kind === 'agent-failed') this.#blocker = undefined
+    if (state.kind === 'reconnecting' && state.attempt > 0) this.#notices.set('agent-reconnecting', words.reconnecting(state.message, state.retryAt, this.#now()))
+    else this.#notices.delete('agent-reconnecting')
+    if (state.kind === 'ready') {
+      if (state.restarted) this.#notices.set('agent-restarted', words.agentRestarted())
+      const backend = this.#backend
+      if (backend !== undefined) void this.#loadSessions(backend).then(() => this.#refresh())
+    }
+    this.#refresh()
+  }
+
+  async #loadSessions(backend: AgentBackend): Promise<void> {
+    try {
+      const sessions = await backend.listSessions()
+      this.#sessions = new Map(sessions.map((session) => [session.sessionId, session]))
+      const open = this.#controller === undefined ? undefined : this.#sessions.get(this.#controller.sessionId)
+      if (open !== undefined) this.#controller?.listedRunning(open.running)
+    } catch (error) {
+      this.#env.log.warn(`Could not read the session list: ${message(error)}`)
+    }
+  }
+
+  #sessionChanged(change: SessionNotice): void {
+    const sessions = new Map(this.#sessions)
+    switch (change.kind) {
+      case 'added':
+        sessions.set(change.session.sessionId, change.session)
+        break
+      case 'removed':
+        sessions.delete(change.sessionId)
+        break
+      case 'status': {
+        const known = sessions.get(change.sessionId)
+        if (known !== undefined) sessions.set(change.sessionId, { ...known, running: change.running })
+        if (change.sessionId === this.#controller?.sessionId) this.#controller.listedRunning(change.running)
+        break
+      }
+      case 'activity': {
+        const known = sessions.get(change.sessionId)
+        if (known !== undefined) sessions.set(change.sessionId, { ...known, updatedAt: change.updatedAt })
+        break
+      }
+      case 'error':
+        this.#env.log.warn(`dsh reports an error in session ${change.sessionId}: ${change.message}`)
+        break
+    }
+    this.#sessions = sessions
+    this.#refresh()
+  }
+
+  // --- Sessions ---
+
+  async #create(mode: Mode, thinking: boolean): Promise<SessionController | undefined> {
+    const backend = this.#backend
+    const folder = this.#env.folder()
+    if (backend === undefined || folder.kind !== 'ok') return undefined
+    let controller: SessionController
+    try {
+      controller = await SessionController.create(backend, { cwd: folder.path, mode, preset: 'fieldbook' satisfies PresetId, thinking }, () => this.#refresh())
+    } catch (error) {
+      if (error instanceof FolderRefusedError) {
+        this.#block(words.folderRefused(error.message))
+        return undefined
+      }
+      throw error
+    }
+    this.#adopt(controller, folder.path)
+    return controller
+  }
+
+  async #open(sessionId: string): Promise<void> {
+    const backend = this.#backend
+    const folder = this.#env.folder()
+    if (backend === undefined || folder.kind !== 'ok') return
+    const listed = this.#sessions.get(sessionId)
+    const controller = await SessionController.open(backend, sessionId, listed?.cwd ?? folder.path, () => this.#refresh())
+    if (listed?.running === true) controller.listedRunning(true)
+    this.#adopt(controller, folder.path)
+  }
+
+  #adopt(controller: SessionController, folder: string): void {
+    this.#controller?.close()
+    this.#controller = controller
+    for (const request of this.#pendingApprovals.values()) if (request.interaction.sessionId === controller.sessionId) controller.addApproval(request)
+    for (const request of this.#pendingQuestions.values()) if (request.interaction.sessionId === controller.sessionId) controller.addQuestion(request)
+    void this.#env.remember(sessionKey(folder), controller.sessionId)
+    this.#refresh()
+  }
+
+  async #resolve(chips: readonly ContextChip[]): Promise<ResolvedChip[]> {
+    const resolved: ResolvedChip[] = []
+    for (const chip of chips) {
+      if (chip.kind === 'file') resolved.push({ kind: 'file', path: chip.path })
+      else if (chip.kind === 'selection') {
+        const selected = await this.#env.selection(chip.path, chip.lines)
+        if (selected !== undefined) resolved.push({ kind: 'selection', path: chip.path, lines: chip.lines, text: selected.text, language: selected.language })
+      }
+    }
+    return resolved
+  }
+
+  /** "Send again": stop the turn whose request the server lost, and send its message once more. */
+  async #sendAgain(): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined) return
+    const conversation = controller.projection.conversation
+    const last = conversation.items.findLast((item): item is UserItem => item.kind === 'user')
+    if (conversation.running) await controller.stop()
+    if (last === undefined) {
+      await controller.continue()
+      return
+    }
+    const resolved = await this.#resolve(last.chips)
+    await controller.send(promptParts(last.text, resolved), 'queue')
+  }
+
+  async #openFile(path: string, line?: number, endLine?: number): Promise<void> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return
+    const { resolve, relative, isAbsolute } = await import('node:path')
+    const target = resolve(folder.path, path)
+    const inside = relative(folder.path, target)
+    // Only files inside the folder open: a link the model wrote is not a way to open anything else.
+    if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) {
+      this.#env.log.warn(`Not opened: ${path} is outside the folder.`)
+      return
+    }
+    await this.#env.openFile(target, line, endLine)
+  }
+
+  async #openLink(href: string): Promise<void> {
+    let url: URL
+    try {
+      url = new URL(href)
+    } catch {
+      return
+    }
+    // Only web links, and through VS Code's own prompt for links to other sites.
+    if (url.protocol === 'http:' || url.protocol === 'https:') await this.#env.openLink(url.toString())
+  }
+
+  async #commandExists(paths: FieldbookPaths): Promise<boolean> {
+    const { access } = await import('node:fs/promises')
+    try {
+      await access(paths.binLink)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  #notice(notice: PanelNotice): void {
+    this.#notices.set(notice.id, notice)
+    this.#refresh()
+  }
+
+  // --- The state ---
+
+  #refresh(): void {
+    if (this.#disposed) return
+    const state = this.#compose()
+    this.#state = state
+    const projection = this.#controller?.projection
+    const inFlight = projection?.activity.requestInFlight === true ? [projection.conversation.sessionId, ...this.#runningChildren().map((child) => child.id)] : []
+    this.#monitor?.setInFlight(inFlight)
+    const running = projection?.conversation.running === true
+    this.#env.setContext('fieldbook.turnRunning', running)
+    const waiting = state.status?.phase === 'waiting-you'
+    this.#env.statusBar(`Fieldbook: ${state.blocker === undefined ? statusBarText(state.status) : 'off'}`, state.status?.text ?? state.blocker?.title ?? 'Fieldbook', waiting)
+    // The clock and the estimates move every second while something happens.
+    const ticking = running || state.status?.phase === 'server-off' || this.#notices.has('agent-reconnecting')
+    if (ticking && this.#ticker === undefined) {
+      this.#ticker = setInterval(() => this.#refresh(), 1000)
+      this.#ticker.unref?.()
+    } else if (!ticking && this.#ticker !== undefined) {
+      clearInterval(this.#ticker)
+      this.#ticker = undefined
+    }
+    for (const listener of [...this.#listeners]) listener(state)
+  }
+
+  #runningChildren(): { id: string; label: string | undefined; since: number | undefined }[] {
+    const parent = this.#controller?.sessionId
+    if (parent === undefined) return []
+    const labels = new Map((this.#controller?.projection.activity.subagents ?? []).map((child) => [child.id, child.label]))
+    return [...this.#sessions.values()]
+      .filter((session) => session.parentSessionId === parent && session.running)
+      .map((session) => ({ id: session.sessionId, label: labels.get(session.sessionId) ?? session.title, since: session.updatedAt }))
+  }
+
+  #compose(): PanelState {
+    const settings = this.#env.settings()
+    const backendState = this.#backend?.state
+    const projection = this.#controller?.projection
+    // Without a monitor (no config.json to read the server from), the status line still follows the session.
+    const facts = this.#monitor?.facts ?? { host: '', health: undefined, unreachable: false, notOutcrop: false, nextCheckAt: undefined, status: undefined }
+    const now = this.#now()
+    const status: StatusLine | undefined =
+      this.#blocker !== undefined
+        ? undefined
+        : statusLine({
+            now,
+            server: facts,
+            activity: projection?.activity,
+            sessionId: projection?.conversation.sessionId,
+            subagentsRunning: this.#runningChildren(),
+            missingSince: projection === undefined ? undefined : this.#monitor?.missingSince(projection.conversation.sessionId),
+          })
+    return {
+      blocker: this.#blocker,
+      agent: agentView(backendState),
+      server: serverView(this.#monitor),
+      status,
+      conversation: projection?.conversation,
+      composer: {
+        enabled: this.#blocker === undefined && backendState?.kind === 'ready',
+        placeholder: PLACEHOLDER,
+        offered: this.#blocker === undefined ? this.#env.offeredChips() : [],
+        modes: MVP_MODES,
+        newSession: { mode: settings.defaultMode, thinking: settings.thinking },
+      },
+      notices: this.#panelNotices(projection?.conversation.sessionId),
+      settings: { sendWithEnter: settings.sendWithEnter, showThinking: settings.showThinking },
+    }
+  }
+
+  #panelNotices(openSession: string | undefined): PanelNotice[] {
+    const notices = [...this.#notices.values()]
+    const elsewhere = new Set<string>()
+    for (const request of this.#pendingApprovals.values()) {
+      const sessionId = request.interaction.sessionId
+      if (sessionId === openSession || elsewhere.has(sessionId)) continue
+      elsewhere.add(sessionId)
+      notices.push(words.approvalElsewhere(sessionId, this.#sessions.get(sessionId)?.cwd))
+    }
+    const statusError = this.#monitor?.statusError
+    const conversation = this.#controller?.projection.conversation
+    const lastError = conversation?.items.findLast((item) => item.kind === 'summary')
+    if (statusError !== undefined) notices.push(words.tokenRefused(statusError.code === 'forbidden'))
+    else if (lastError?.kind === 'summary' && lastError.error?.startsWith("The server no longer accepts this computer's token") === true) notices.push(words.tokenRefused(false))
+    if (this.#monitor?.facts.notOutcrop === true) notices.push(words.notOutcrop(this.#monitor.host))
+    if (conversation?.items.some((item) => item.kind === 'tool' && item.output?.includes('no sandbox backend is usable') === true) === true) notices.push(words.noSandbox())
+    return notices
+  }
+
+  #now(): number {
+    return this.#setup.now?.() ?? Date.now()
+  }
+}
+
+/** The key under which the session a folder last had is remembered. */
+function sessionKey(folder: string): string {
+  return `fieldbook.session:${folder}`
+}
+
+function agentView(state: ConnectionState | undefined): AgentView {
+  switch (state?.kind) {
+    case undefined:
+    case 'idle':
+    case 'closed':
+      return { state: 'off', dshVersion: undefined }
+    case 'connecting':
+      return { state: 'starting', dshVersion: undefined }
+    case 'reconnecting':
+      return { state: 'reconnecting', dshVersion: undefined }
+    case 'failed':
+      return { state: 'failed', dshVersion: undefined }
+    case 'ready':
+      return { state: 'ready', dshVersion: state.dshVersion }
+  }
+}
+
+function serverView(monitor: ServerMonitor | undefined): ServerView | undefined {
+  if (monitor === undefined) return undefined
+  const facts = monitor.facts
+  const health = facts.health
+  const state: ServerView['state'] = facts.unreachable
+    ? 'unreachable'
+    : facts.notOutcrop
+      ? 'not-outcrop'
+      : health === undefined
+        ? 'unknown'
+        : health.status === 'loading' || health.loaded === false
+          ? 'loading'
+          : health.status === 'switching'
+            ? 'switching'
+            : 'ok'
+  const status = facts.status ?? undefined
+  return { host: facts.host, state, preset: status?.engine.preset ?? undefined, readsPerSecond: status?.speed.readsTokS ?? undefined, checkedAt: undefined }
+}
+
+/** The server's monitor, from config.json and the token in dsh's credentials file. */
+async function defaultMonitor(paths: FieldbookPaths): Promise<ServerMonitor | undefined> {
+  const config = await loadConfig(paths.configJson)
+  if (config === undefined) return undefined
+  return new ServerMonitor({ serverUrl: config.server.url, token: () => readToken(paths.credentialsFile) })
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export type { Action }

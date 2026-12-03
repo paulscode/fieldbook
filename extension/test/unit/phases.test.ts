@@ -30,7 +30,7 @@ const IDLE: Activity = {
 const ASKING: Activity = { ...IDLE, running: true, turnStartedAt: NOW - 12_000, requestInFlight: true, requestSince: NOW - 10_000 }
 
 function server(extra: Partial<ServerFacts> = {}): ServerFacts {
-  return { host: 'YOUR-SERVER.local', health: HEALTH, unreachable: false, nextCheckAt: undefined, status: undefined, ...extra }
+  return { host: 'YOUR-SERVER.local', health: HEALTH, unreachable: false, notOutcrop: false, nextCheckAt: undefined, status: undefined, ...extra }
 }
 
 function status(request: Record<string, unknown> | undefined, extra: Record<string, unknown> = {}): OutcropStatus {
@@ -52,8 +52,10 @@ describe('the status line, phase by phase (PLAN §4.4)', () => {
     expect(statusLine(input({ activity: IDLE, server: server({ unreachable: true, nextCheckAt: NOW + 10_000 }) }))).toMatchObject({
       phase: 'server-off',
       text: "Can't reach YOUR-SERVER.local. Trying again in 10 s",
+      note: 'Is the server on, and is this computer on the same network?',
       actions: [{ id: 'tryNow', label: 'Try now' }],
     })
+    expect(statusLine(input({ activity: IDLE, server: server({ notOutcrop: true, nextCheckAt: NOW + 10_000 }) }))?.text).toBe("The server is on, but Outcrop isn't answering yet. Trying again in 10 s")
   })
 
   it('says when the model is loading, or the server switching presets', () => {

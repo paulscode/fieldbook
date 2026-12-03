@@ -28,6 +28,7 @@ export class ServerMonitor {
   readonly host: string
   #health: OutcropHealth | undefined
   #unreachable = false
+  #notOutcrop = false
   #status: OutcropStatus | null | undefined
   /** Why the status could not be read: the token refused, say. */
   #statusError: OutcropError | undefined
@@ -49,7 +50,8 @@ export class ServerMonitor {
 
   /** What the phases need. */
   get facts(): ServerFacts {
-    return { host: this.host, health: this.#health, unreachable: this.#unreachable, nextCheckAt: this.#unreachable ? this.#nextHealthAt : undefined, status: this.#status }
+    const trouble = this.#unreachable || this.#notOutcrop
+    return { host: this.host, health: this.#health, unreachable: this.#unreachable, notOutcrop: this.#notOutcrop, nextCheckAt: trouble ? this.#nextHealthAt : undefined, status: this.#status }
   }
 
   /** The status endpoint's last answer, when it gave one. */
@@ -105,11 +107,15 @@ export class ServerMonitor {
       const features = this.#health?.features
       this.#health = health
       this.#unreachable = false
+      this.#notOutcrop = health.service !== null && health.service !== 'strata'
       // A server that gained or lost the status endpoint (an update) is asked again.
       if (JSON.stringify(features) !== JSON.stringify(health.features)) this.#status = undefined
     } catch (error) {
-      if (!this.#unreachable) this.#options.log?.(`The server did not answer /health: ${error instanceof Error ? error.message : String(error)}`)
-      this.#unreachable = true
+      if (!this.#unreachable && !this.#notOutcrop) this.#options.log?.(`The server did not answer /health: ${error instanceof Error ? error.message : String(error)}`)
+      // An answer that is not Outcrop's (an HTTP error, another program) means the machine is there and Outcrop is not.
+      const answered = error instanceof OutcropError && (error.code === 'http' || error.code === 'invalid-answer')
+      this.#unreachable = !answered
+      this.#notOutcrop = answered
     }
     this.#nextHealthAt = this.#now() + every
     if (this.#visible && !this.#disposed) {

@@ -1,0 +1,141 @@
+// What the panel says when something keeps it from working, in the words of PLAN §4.12: what happened, in the
+// person's terms, and the next step as a button.
+import type { CheckFinding } from '@fieldbook/shared'
+import type { Action, Blocker, PanelNotice } from '../../shared/model.ts'
+
+const INSTALL: Action = { id: 'install', label: 'Install' }
+const UPDATE: Action = { id: 'update', label: 'Update' }
+const OPEN_FOLDER: Action = { id: 'openFolder', label: 'Open Folder' }
+const MANAGE_TRUST: Action = { id: 'manageTrust', label: 'Manage Workspace Trust' }
+const RUN_DOCTOR: Action = { id: 'runDoctor', label: 'Run doctor' }
+const SHOW_LOG: Action = { id: 'showLog', label: 'Show log' }
+const RETRY: Action = { id: 'retry', label: 'Try again' }
+
+export function notInstalled(): Blocker {
+  return {
+    kind: 'not-installed',
+    title: "The agent isn't installed yet.",
+    text: "Fieldbook runs DeepSeek Harness, an open-source coding agent, on this computer. Fieldbook's setup installs it, connects it to your Outcrop server and checks it. Install opens a terminal with what to run.",
+    details: [],
+    actions: [INSTALL],
+  }
+}
+
+export function needsUpdate(installed: string, wanted: string): Blocker {
+  return {
+    kind: 'needs-update',
+    title: 'Fieldbook needs to update its copy of DeepSeek Harness (about two minutes).',
+    text: `This version of the extension works with DeepSeek Harness ${wanted}; Fieldbook's agent has ${installed}. Update opens a terminal with the command that installs it.`,
+    details: [],
+    actions: [UPDATE],
+  }
+}
+
+export function untestedVersion(installed: string, wanted: string): Blocker {
+  return {
+    kind: 'untested-version',
+    title: 'This combination has not been tested.',
+    text: `Fieldbook's agent has DeepSeek Harness ${installed}, and this version of the extension was tested with ${wanted} only. Update the extension, or run Fieldbook's update, which installs the version that matches it.`,
+    details: [],
+    actions: [UPDATE, RUN_DOCTOR],
+  }
+}
+
+export function installBroken(message: string): Blocker {
+  return { kind: 'install-broken', title: "Fieldbook's install is not complete.", text: message, details: [], actions: [INSTALL, RUN_DOCTOR] }
+}
+
+export function noFolder(): Blocker {
+  return { kind: 'no-folder', title: 'Open a folder to start.', text: 'Fieldbook works on the folder you have open.', details: [], actions: [OPEN_FOLDER] }
+}
+
+export function untrusted(): Blocker {
+  return {
+    kind: 'untrusted',
+    title: "Fieldbook is off in folders you haven't trusted.",
+    text: "A project's own instructions go straight to the model, and the agent runs commands in the folder. Trust the folder to use Fieldbook here.",
+    details: [],
+    actions: [MANAGE_TRUST],
+  }
+}
+
+export function folderRefused(message: string): Blocker {
+  return { kind: 'folder-refused', title: 'Fieldbook does not work in this folder.', text: message, details: [], actions: [OPEN_FOLDER] }
+}
+
+/**
+ * Findings that are not about what dsh is configured to do: Fieldbook is not set up, or dsh kept stopping. Every
+ * other finding comes from a check of dsh's configuration, its home or its install (the lockdown check, PLAN §3.4).
+ */
+const NOT_PRIVACY = new Set(['not-set-up', 'keeps-stopping'])
+
+/**
+ * The agent will not start until something is fixed. A failed privacy check is said as such, with each finding in
+ * words; anything else (not set up, dsh kept stopping) with the supervisor's own message.
+ */
+export function agentFailed(message: string, findings: readonly CheckFinding[]): Blocker {
+  const problems = findings.filter((finding) => finding.warning !== true)
+  const privacy = problems.some((finding) => !NOT_PRIVACY.has(finding.code))
+  const details = problems.map((finding) => finding.message).filter((line) => line !== message)
+  return {
+    kind: 'agent-failed',
+    title: privacy ? "Fieldbook won't start the agent: a privacy check failed." : "Fieldbook's agent could not start.",
+    text: privacy ? 'Fieldbook checks what the agent is configured to do before it starts it, and found the following. Run doctor to see every check.' : message,
+    details,
+    actions: [RUN_DOCTOR, SHOW_LOG, RETRY],
+  }
+}
+
+/** The connection was lost and is being made again. */
+export function reconnecting(message: string, retryAt: number, now: number): PanelNotice {
+  const seconds = Math.max(1, Math.round((retryAt - now) / 1000))
+  return {
+    id: 'agent-reconnecting',
+    tone: 'warning',
+    text: `Fieldbook lost its connection to the agent (${message}). Trying again in ${seconds} s.`,
+    actions: [{ id: 'retry', label: 'Try now' }, SHOW_LOG],
+  }
+}
+
+export function agentRestarted(): PanelNotice {
+  return {
+    id: 'agent-restarted',
+    tone: 'warning',
+    text: 'The agent stopped and was started again. Your session is saved; the turn that was running was cut off.',
+    actions: [{ id: 'continue', label: 'Continue' }, SHOW_LOG],
+  }
+}
+
+export function tokenRefused(forbidden: boolean): PanelNotice {
+  return {
+    id: 'token-refused',
+    tone: 'error',
+    text: forbidden
+      ? "The server refused this computer's token from this address. A token can be limited to one network; if this computer has moved, connect it again."
+      : "The server no longer accepts this computer's token. It may have been revoked.",
+    actions: [{ id: 'install', label: 'Connect again' }, RUN_DOCTOR],
+  }
+}
+
+export function notOutcrop(host: string): PanelNotice {
+  return { id: 'not-outcrop', tone: 'warning', text: `The server at ${host} is on, but Outcrop isn't answering yet.`, actions: [{ id: 'tryNow', label: 'Try again' }] }
+}
+
+export function noSandbox(): PanelNotice {
+  return {
+    id: 'no-sandbox',
+    tone: 'error',
+    text: "Commands can't run here: this system won't let the sandbox start. Run doctor to see what to change (one command).",
+    actions: [RUN_DOCTOR],
+  }
+}
+
+/** An approval for a session of another folder: this window shows a notice, the window with that folder the card. */
+export function approvalElsewhere(sessionId: string, cwd: string | undefined): PanelNotice {
+  const where = cwd === undefined ? 'another folder' : cwd
+  return { id: `elsewhere:${sessionId}`, tone: 'info', text: `A session in ${where} is waiting for your OK.`, actions: [] }
+}
+
+export function failedAction(id: string, message: string): PanelNotice {
+  return { id: `failed:${id}`, tone: 'error', text: message, actions: [SHOW_LOG] }
+}

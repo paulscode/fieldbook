@@ -1,37 +1,152 @@
 // The extension's entry point. VS Code loads it the first time the panel is shown or one of Fieldbook's commands
 // runs (the activation events it infers from package.json), never at start-up: a window that never uses Fieldbook
-// costs nothing.
+// costs nothing. Even then, nothing starts until the panel is shown or a command needs the agent.
 import * as vscode from 'vscode'
+import type { HostMessage } from '../shared/bridge.ts'
+import type { Mode } from '../shared/model.ts'
+import { GatewayBackend } from './backend/gateway-backend.ts'
+import { openAgent } from './backend/connection.ts'
+import { FieldbookHost, MVP_MODES } from './host.ts'
+import type { HostSetup } from './host.ts'
+import { findInstall, pathsFor } from './install/find.ts'
+import { PanelBridge } from './panel/bridge.ts'
 import { FieldbookView, VIEW_ID } from './panel/view.ts'
+import { VsCodeEnvironment } from './vscode-environment.ts'
 
-let disposables: vscode.Disposable[] = []
+/** What the extension gives other code: only its own tests, when VS Code runs them. */
+export interface FieldbookApi {
+  readonly testing?: {
+    /** The host now. */
+    host(): FieldbookHost
+    /** Start the host again with parts of its setup replaced: a stand-in for the agent, say. */
+    restart(overrides: Partial<HostSetup>): FieldbookHost
+    /** What the panel's page sent and was sent, as the bridge saw it. */
+    readonly messages: { readonly sent: HostMessage[]; readonly received: unknown[] }
+  }
+}
 
-export function activate(context: vscode.ExtensionContext): void {
+let current: { host: FieldbookHost } | undefined
+
+export function activate(context: vscode.ExtensionContext): FieldbookApi {
   const log = vscode.window.createOutputChannel('Fieldbook', { log: true })
   const status = vscode.window.createStatusBarItem('fieldbook.status', vscode.StatusBarAlignment.Right, 100)
   status.name = 'Fieldbook'
   status.text = '$(book) Fieldbook'
-  status.tooltip = 'Fieldbook: show the panel'
-  status.command = `${VIEW_ID}.focus`
+  status.tooltip = 'Fieldbook'
+  status.command = 'fieldbook.statusMenu'
   status.show()
+  const environment = new VsCodeEnvironment(context, status, log)
+  const defaults: HostSetup = {
+    environment,
+    paths: (home) => pathsFor(process.env, home),
+    findInstall,
+    backend: (install, paths, env) => new GatewayBackend({ paths, env, open: (signal) => openAgent(paths, install.supervisor, signal), log: (line) => log.info(line) }),
+  }
+  const testing = context.extensionMode === vscode.ExtensionMode.Test
+  const messages = { sent: [] as HostMessage[], received: [] as unknown[] }
+
+  let post: ((message: HostMessage) => Thenable<boolean>) | undefined
+  let visible = false
+  const state = { host: new FieldbookHost(defaults) }
+  current = state
+  const bridge = new PanelBridge(state.host.state, {
+    post: (message) => {
+      if (testing) messages.sent.push(message)
+      return post === undefined ? Promise.resolve(false) : post(message)
+    },
+    onIntent: (intent) => void state.host.handle(intent),
+    onRejected: (message) => log.warn(`The panel sent something Fieldbook does not act on: ${JSON.stringify(message).slice(0, 200)}`),
+  })
+  let unsubscribe = state.host.onState((next) => bridge.update(next))
 
   const view = new FieldbookView(context.extensionUri, {
-    onReady: () => log.info('The panel is ready.'),
-    onMessage: () => undefined,
-    onGone: () => undefined,
-    onVisibility: () => undefined,
+    onReady: (send) => {
+      post = send
+      if (testing) messages.received.push({ type: 'ready' })
+      bridge.receive({ type: 'ready' })
+    },
+    onMessage: (message) => {
+      if (testing) messages.received.push(message)
+      bridge.receive(message)
+    },
+    onGone: () => {
+      post = undefined
+      bridge.detach()
+    },
+    onVisibility: (shown) => {
+      visible = shown
+      state.host.setVisible(shown)
+    },
   })
-  disposables = [
+
+  const reveal = async (): Promise<void> => {
+    await view.reveal()
+  }
+  const changed = (): void => state.host.environmentChanged()
+
+  context.subscriptions.push(
     log,
     status,
     view,
     vscode.window.registerWebviewViewProvider(VIEW_ID, view),
+    vscode.commands.registerCommand('fieldbook.focus', async () => {
+      await reveal()
+      bridge.focus()
+    }),
+    vscode.commands.registerCommand('fieldbook.newSession', async () => {
+      await reveal()
+      await state.host.handle({ type: 'action', action: 'newSession' })
+    }),
+    vscode.commands.registerCommand('fieldbook.stop', () => state.host.handle({ type: 'stop' })),
+    vscode.commands.registerCommand('fieldbook.switchMode', async () => {
+      const picked = await vscode.window.showQuickPick(
+        MVP_MODES.map((mode) => ({ label: mode.label, detail: mode.description, mode: mode.mode })),
+        { title: 'Fieldbook: the mode of the open session' },
+      )
+      if (picked !== undefined) await state.host.handle({ type: 'setMode', mode: picked.mode satisfies Mode })
+    }),
+    vscode.commands.registerCommand('fieldbook.runDoctor', () => state.host.runDoctor()),
     vscode.commands.registerCommand('fieldbook.showLog', () => log.show()),
-    vscode.commands.registerCommand('fieldbook.focus', () => view.reveal()),
-  ]
-  context.subscriptions.push(...disposables)
+    vscode.commands.registerCommand('fieldbook.updateAgent', () => state.host.handle({ type: 'action', action: 'update' })),
+    vscode.commands.registerCommand('fieldbook.statusMenu', async () => {
+      const choices = [
+        { label: 'Show Fieldbook', run: reveal },
+        { label: 'Run Doctor', run: async () => state.host.runDoctor() },
+        { label: 'Show Log', run: async () => log.show() },
+      ]
+      const picked = await vscode.window.showQuickPick(choices, { title: `Fieldbook: ${state.host.state.status?.text ?? state.host.state.blocker?.title ?? 'idle'}` })
+      await picked?.run()
+    }),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration('fieldbook')) changed()
+    }),
+    vscode.workspace.onDidGrantWorkspaceTrust(changed),
+    vscode.workspace.onDidChangeWorkspaceFolders(changed),
+    vscode.window.onDidChangeActiveTextEditor(changed),
+    vscode.window.onDidChangeTextEditorSelection(changed),
+    { dispose: () => unsubscribe() },
+  )
+
+  if (!testing) return {}
+  return {
+    testing: {
+      host: () => state.host,
+      restart: (overrides) => {
+        unsubscribe()
+        void state.host.dispose()
+        state.host = new FieldbookHost({ ...defaults, ...overrides })
+        unsubscribe = state.host.onState((next) => bridge.update(next))
+        state.host.setVisible(visible)
+        bridge.update(state.host.state)
+        return state.host
+      },
+      messages,
+    },
+  }
 }
 
-export function deactivate(): void {
-  for (const disposable of disposables.splice(0)) disposable.dispose()
+/** The window is closing: the connection goes, and the agent keeps running for the other windows and its turns. */
+export async function deactivate(): Promise<void> {
+  await current?.host.dispose()
+  current = undefined
 }

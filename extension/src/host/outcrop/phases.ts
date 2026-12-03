@@ -16,8 +16,10 @@ export interface ServerFacts {
   /** The server's name, as the person knows it. */
   readonly host: string
   readonly health: OutcropHealth | undefined
-  /** Why `/health` did not answer, when it did not. */
+  /** `/health` did not answer: nothing at the address, or no answer in time. */
   readonly unreachable: boolean
+  /** Something answers at the address, but not as Outcrop does: Outcrop is starting, or stopped. */
+  readonly notOutcrop: boolean
   /** When `/health` will be asked again, for "Trying again in 10 s". */
   readonly nextCheckAt: number | undefined
   /** `undefined`: not asked; `null`: the server has no status endpoint. */
@@ -139,10 +141,11 @@ function phaseOf(input: PhaseInput): StatusLine | undefined {
 
 /** The server is off, or not Outcrop, or loading or switching, whatever the session is doing. */
 function serverTrouble(server: ServerFacts, now: number): StatusLine | undefined {
-  if (server.unreachable) {
+  if (server.unreachable || server.notOutcrop) {
     const seconds = server.nextCheckAt === undefined ? undefined : Math.max(1, Math.round((server.nextCheckAt - now) / 1000))
     const again = seconds === undefined ? '' : `. Trying again in ${seconds} s`
-    return line('server-off', `Can't reach ${server.host}${again}`, { tone: 'warning', actions: [TRY_NOW] })
+    if (server.notOutcrop) return line('server-off', `The server is on, but Outcrop isn't answering yet${again}`, { tone: 'warning', actions: [TRY_NOW] })
+    return line('server-off', `Can't reach ${server.host}${again}`, { tone: 'warning', note: 'Is the server on, and is this computer on the same network?', actions: [TRY_NOW] })
   }
   if (server.health?.status === 'switching') return line('switching', "The server is switching presets. Requests wait until it's done")
   if (server.health?.status === 'loading') return line('model-loading', 'The server is loading its model…')
