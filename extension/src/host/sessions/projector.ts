@@ -10,8 +10,13 @@
 //
 // A reply is drawn twice over: live, from the stream's blocks, and then for good from the `assistant/message` event
 // that commits it, which dsh sends before the stream's `end` (checked on every recorded session). The items keep the
-// same ids from the first chunk to the commit (`b:<turn>:<step>:<block>`, `c:<call id>`), so the panel never draws a
-// reply twice. A stream attempt that dsh abandons (a retry) loses its items.
+// same ids from the first chunk to the commit (`b:<turn>:<step>:<block>`, `c:<turn>:<step>:<call id>`), so the panel
+// never draws a reply twice. A stream attempt that dsh abandons (a retry) loses its items.
+//
+// A call is known by its turn, its step and its ID together: a server need not keep call IDs unique across replies
+// (some take them from what the model writes). What names a call by its ID alone (an approval, a job) is joined to
+// the newest call with that ID that is still running, and to none while there is none: an approval for a call this
+// window has not seen yet cannot be answered.
 //
 // Nothing here throws on what it does not know: an unknown event or chunk type becomes a neutral notice.
 import type { AssistantStreamFrame, FollowSnapshot, Interaction, SessionEvent, StreamChunk } from '@fieldbook/shared'
@@ -148,6 +153,7 @@ interface LiveMemory {
 }
 
 interface CallMemory {
+  readonly callId: string
   readonly name: string
   readonly args: string
   readonly exitCode: number | undefined
@@ -175,8 +181,16 @@ export interface Memory {
   readonly lastTurn: Activity['lastTurn']
   readonly lastUsage: TokenCount | undefined
   readonly live: LiveMemory | undefined
+  /** The calls written, by call key: `<turn>:<step>:<call ID>`. */
   readonly calls: ReadonlyMap<string, CallMemory>
+  /** The newest call with each call ID, by its key. */
+  readonly latestCall: ReadonlyMap<string, string>
+  /** Each background job's call, by job ID. */
   readonly jobs: ReadonlyMap<string, string>
+  /** The item each request for an answer this window got was joined to, by the request's event ID. */
+  readonly requestItems: ReadonlyMap<string, string>
+  /** The item each `approval/asked` was joined to, by its ID (`approval/decided` names it). */
+  readonly askedItems: ReadonlyMap<string, string>
   /** Files the session's file tools changed, as shown (relative to the folder when inside it). */
   readonly changed: readonly string[]
   /** Requests for an answer this window got, by event ID. */
@@ -208,7 +222,10 @@ export function emptyProjection(start: ProjectionStart): Projection {
     lastUsage: undefined,
     live: undefined,
     calls: new Map(),
+    latestCall: new Map(),
     jobs: new Map(),
+    requestItems: new Map(),
+    askedItems: new Map(),
     changed: [],
     interactions: new Map(),
     inbox: { turn: [], step: [] },
@@ -252,12 +269,9 @@ export function projectAll(state: Projection, inputs: Iterable<ProjectorInput>):
   return current
 }
 
-/** The `$events` request behind an approval or question item, for answering it. */
+/** The `$events` request joined to an approval or question item, for answering it: that one, and no other. */
 export function interactionFor(state: Projection, itemId: string): Interaction | undefined {
-  for (const interaction of state.memory.interactions.values()) {
-    if (interaction.kind === 'approval' && itemId === approvalId(interaction.callId, interaction.eventId)) return interaction
-    if (interaction.kind === 'questions' && itemId === questionId(interaction.callId, interaction.eventId)) return interaction
-  }
+  for (const [eventId, joined] of state.memory.requestItems) if (joined === itemId) return state.memory.interactions.get(eventId)
   return undefined
 }
 
@@ -266,9 +280,11 @@ export function interactionFor(state: Projection, itemId: string): Interaction |
  * words and the change a file tool asks for. For the host's own copy in VS Code's dialog.
  */
 export function approvalSource(state: Projection, item: ApprovalItem): { readonly reason: string | undefined; readonly change: FileChange | undefined } {
-  const call = item.callId === undefined ? undefined : state.memory.calls.get(item.callId)
+  const key = item.toolItemId === undefined ? undefined : callKeyOf(item.toolItemId)
+  const call = key === undefined ? undefined : state.memory.calls.get(key)
   const args = parseArguments(call?.args ?? '')
-  const asked = state.memory.events.findLast((event) => event.type === 'approval/asked' && text(record(event.data)['callId']) === item.callId)
+  const askedId = [...state.memory.askedItems].find(([, joined]) => joined === item.id)?.[0]
+  const asked = askedId === undefined ? undefined : state.memory.events.findLast((event) => event.type === 'approval/asked' && text(record(event.data)['id']) === askedId)
   const interaction = interactionFor(state, item.id)
   const reason = (interaction?.kind === 'approval' ? interaction.reason : undefined) ?? (asked === undefined ? undefined : text(record(asked.data)['reason']))
   return { reason: agentReason(args, reason), change: call === undefined ? undefined : changeOf(call.name, args) }
@@ -281,8 +297,12 @@ function agentReason(args: Record<string, unknown> | undefined, reason: string |
   return said === undefined || said === '' ? undefined : said
 }
 
-const approvalId = (callId: string | undefined, fallback: string): string => `a:${callId ?? fallback}`
-const questionId = (callId: string | undefined, fallback: string): string => `q:${callId ?? fallback}`
+/** A call's key: its turn, its step and its ID. */
+const keyOf = (turn: number | undefined, step: number | undefined, callId: string): string => `${turn ?? '-'}:${step ?? '-'}:${callId}`
+/** The item a call is drawn as: a plan, questions, or a tool card. */
+const callItemId = (name: string, key: string): string => (name === 'exit_plan_mode' ? `p:${key}` : name === 'ask_user_question' ? `q:${key}` : `c:${key}`)
+/** The call key in an item's id (`c:<key>`, `a:<key>`, …); `undefined` for an item no call is known for (`a:x:…`). */
+const callKeyOf = (itemId: string): string | undefined => (itemId.startsWith('a:x:') || itemId.startsWith('q:x:') ? undefined : itemId.slice(2))
 const blockId = (turn: number | undefined, step: number | undefined, index: number, seq?: number): string =>
   turn === undefined || step === undefined ? `b:e${seq ?? 0}:${index}` : `b:${turn}:${step}:${index}`
 
@@ -829,8 +849,8 @@ class Draft {
           const name = text(fields['name'])
           if (callId === undefined || name === undefined) return
           const args = text(fields['arguments']) ?? ''
-          this.#callWritten(callId, name, args, turnNumber, liveBlock?.startedAt ?? timing.get(index)?.start ?? time, true, true)
-          kept.add(`c:${callId}`)
+          const key = this.#callWritten(callId, name, args, turnNumber, step, liveBlock?.startedAt ?? timing.get(index)?.start ?? time, true, true)
+          kept.add(callItemId(name, key))
           return
         }
         default:
@@ -852,19 +872,43 @@ class Draft {
     }
   }
 
-  /** A call the model has written (live, or committed): its card, or its plan or questions. */
-  #callWritten(callId: string, name: string, args: string, turn: number | undefined, time: number, complete: boolean, exactTime = false): void {
+  /** The key of a call written in a turn and a step; where either is not said, the turn and step running now. */
+  #keyOf(callId: string, turn: number | undefined, step: number | undefined): string {
+    const running = this.#memory.turn
+    return keyOf(turn ?? running?.turn, step ?? (running === undefined || running.steps === 0 ? undefined : running.steps), callId)
+  }
+
+  /**
+   * The call something names by its ID alone (an approval, a job) is about: the newest call with that ID, and only
+   * while it runs (one that has finished was asked about already). `undefined` while this window has not seen it.
+   */
+  #runningCall(callId: string | undefined): string | undefined {
+    if (callId === undefined) return undefined
+    const key = this.#memory.latestCall.get(callId)
+    if (key === undefined) return undefined
+    const call = this.#memory.calls.get(key)
+    const item = call === undefined ? undefined : this.items[this.#indexOf(callItemId(call.name, key))]
+    if (item === undefined) return undefined
+    if (item.kind === 'tool' && item.state !== 'running') return undefined
+    if (item.kind === 'question' && item.state !== 'waiting') return undefined
+    return key
+  }
+
+  /** A call the model has written (live, or committed): its card, or its plan or questions. Returns its key. */
+  #callWritten(callId: string, name: string, args: string, turn: number | undefined, step: number | undefined, time: number, complete: boolean, exactTime = false): string {
+    const key = this.#keyOf(callId, turn, step)
+    const id = callItemId(name, key)
     const parsed = parseArguments(args)
     if (name === 'exit_plan_mode') {
-      const old = this.#find(`p:${callId}`, 'plan')
+      const old = this.#find(id, 'plan')
       const markdown = typeof parsed?.['plan'] === 'string' ? parsed['plan'] : ''
-      const plan: PlanItem = { kind: 'plan', id: `p:${callId}`, turn, time: exactTime ? time : (old?.time ?? time), callId, markdown, state: old?.state ?? 'proposed' }
+      const plan: PlanItem = { kind: 'plan', id, turn, time: exactTime ? time : (old?.time ?? time), callId, markdown, state: old?.state ?? 'proposed' }
       this.#put(plan)
     } else if (name === 'ask_user_question') {
-      const old = this.#find(`q:${callId}`, 'question')
+      const old = this.#find(id, 'question')
       const question: QuestionItem = {
         kind: 'question',
-        id: `q:${callId}`,
+        id,
         turn,
         time: exactTime ? time : (old?.time ?? time),
         callId,
@@ -874,12 +918,12 @@ class Draft {
       }
       this.#put(question)
     } else {
-      const old = this.#find(`c:${callId}`, 'tool')
+      const old = this.#find(id, 'tool')
       const detail = old !== undefined && old.state !== 'preparing' && !complete ? old.detail : mergeDetail(old?.detail, detailOf(name, parsed, args, this.#where()))
       const state = old !== undefined && old.state !== 'preparing' ? old.state : complete ? 'running' : 'preparing'
       const item: ToolItem = {
         kind: 'tool',
-        id: `c:${callId}`,
+        id,
         turn: old?.turn ?? turn,
         time: exactTime ? time : (old?.time ?? time),
         callId,
@@ -893,12 +937,19 @@ class Draft {
       }
       this.#put(item)
     }
+    if (this.#memory.latestCall.get(callId) !== key) this.#remember({ latestCall: new Map([...this.#memory.latestCall, [callId, key]]) })
     if (complete) {
       const calls = new Map(this.#memory.calls)
-      const known = calls.get(callId)
-      calls.set(callId, { name, args, exitCode: known?.exitCode, settled: known?.settled ?? true })
+      const known = calls.get(key)
+      calls.set(key, { callId, name, args, exitCode: known?.exitCode, settled: known?.settled ?? true })
       this.#remember({ calls })
+      // A request for an answer that came before this window saw its call is joined to it now.
+      for (const [eventId, interaction] of this.#memory.interactions) {
+        const joined = this.#memory.requestItems.get(eventId)
+        if (interaction.kind !== 'other' && interaction.callId === callId && joined !== undefined && callKeyOf(joined) === undefined) this.#interaction(interaction)
+      }
     }
+    return key
   }
 
   #toolCall(data: Record<string, unknown>, time: number): void {
@@ -906,8 +957,8 @@ class Draft {
     const name = text(data['name'])
     if (callId === undefined || name === undefined) return
     const args = typeof data['arguments'] === 'string' ? data['arguments'] : JSON.stringify(data['arguments'] ?? null)
-    this.#callWritten(callId, name, args, whole(data['turn']) ?? this.#memory.turn?.turn, time, true)
-    const tool = this.#find(`c:${callId}`, 'tool')
+    const key = this.#callWritten(callId, name, args, whole(data['turn']), whole(data['step']), time, true)
+    const tool = this.#find(`c:${key}`, 'tool')
     if (tool !== undefined && tool.state === 'preparing') this.#put({ ...tool, state: 'running' })
   }
 
@@ -916,23 +967,26 @@ class Draft {
     const callId = text(message['toolCallId']) ?? text(record(message['source'])['callId'])
     if (callId === undefined) return
     const facts = resultFacts(data)
-    const call = this.#memory.calls.get(callId)
-    const plan = this.#find(`p:${callId}`, 'plan')
+    // The call by its turn and step when the result says them and the call is known by them; otherwise the newest.
+    const said = this.#keyOf(callId, whole(data['turn']), whole(data['step']))
+    const key = this.#memory.calls.has(said) ? said : (this.#memory.latestCall.get(callId) ?? said)
+    const call = this.#memory.calls.get(key)
+    const plan = this.#find(`p:${key}`, 'plan')
     if (plan !== undefined) {
       this.#put({ ...plan, state: !facts.failed && /^Plan approved/i.test(facts.output) ? 'approved' : 'rejected' })
       return
     }
-    const question = this.#find(`q:${callId}`, 'question')
+    const question = this.#find(`q:${key}`, 'question')
     if (question !== undefined) {
       this.#put({ ...question, state: 'answered', answerable: false })
       return
     }
-    let tool = this.#find(`c:${callId}`, 'tool')
+    let tool = this.#find(`c:${key}`, 'tool')
     if (tool === undefined) {
       // A result whose call is before the history shown.
       const name = call?.name ?? 'tool'
       const detail = detailOf(name, parseArguments(call?.args ?? ''), call?.args ?? '', this.#where())
-      tool = { kind: 'tool', id: `c:${callId}`, turn: whole(data['turn']) ?? this.#memory.turn?.turn, time, callId, name, title: titleOf(name, detail, this.#memory.cwd, 'running'), state: 'running', detail, endedAt: undefined, output: undefined, outputTruncated: false }
+      tool = { kind: 'tool', id: `c:${key}`, turn: whole(data['turn']) ?? this.#memory.turn?.turn, time, callId, name, title: titleOf(name, detail, this.#memory.cwd, 'running'), state: 'running', detail, endedAt: undefined, output: undefined, outputTruncated: false }
     }
     let detail: ToolDetail = tool.detail
     let failed = facts.failed
@@ -989,22 +1043,25 @@ class Draft {
   #jobRegistered(data: Record<string, unknown>): void {
     const jobId = text(data['jobId'])
     const callId = text(record(data['toolCall'])['callId'])
-    if (jobId === undefined || callId === undefined) return
-    this.#remember({ jobs: new Map([...this.#memory.jobs, [jobId, callId]]) })
-    const call = this.#memory.calls.get(callId)
-    if (call !== undefined) this.#remember({ calls: new Map([...this.#memory.calls, [callId, { ...call, settled: false }]]) })
+    // A job starts while its call runs: the newest call with that ID.
+    const key = callId === undefined ? undefined : this.#memory.latestCall.get(callId)
+    if (jobId === undefined || key === undefined) return
+    this.#remember({ jobs: new Map([...this.#memory.jobs, [jobId, key]]) })
+    const call = this.#memory.calls.get(key)
+    if (call !== undefined) this.#remember({ calls: new Map([...this.#memory.calls, [key, { ...call, settled: false }]]) })
   }
 
   #jobSettled(data: Record<string, unknown>, time: number): void {
-    const callId = text(record(data['toolCall'])['callId']) ?? this.#memory.jobs.get(text(data['jobId']) ?? '')
-    if (callId === undefined) return
+    const callId = text(record(data['toolCall'])['callId'])
+    const key = this.#memory.jobs.get(text(data['jobId']) ?? '') ?? (callId === undefined ? undefined : this.#memory.latestCall.get(callId))
+    if (key === undefined) return
     const code = /exit code: (-?\d+)/.exec(text(data['detail']) ?? '')
     const exitCode = code === null ? undefined : Number(code[1])
     const calls = new Map(this.#memory.calls)
-    const call = calls.get(callId)
-    if (call !== undefined) calls.set(callId, { ...call, exitCode: exitCode ?? call.exitCode, settled: true })
+    const call = calls.get(key)
+    if (call !== undefined) calls.set(key, { ...call, exitCode: exitCode ?? call.exitCode, settled: true })
     this.#remember({ calls })
-    const tool = this.#find(`c:${callId}`, 'tool')
+    const tool = this.#find(`c:${key}`, 'tool')
     if (tool === undefined || tool.detail.tool !== 'command') return
     if (tool.state === 'done' || tool.state === 'failed' || tool.state === 'cancelled') {
       // It went on running after its call had answered: a background command, now finished.
@@ -1015,15 +1072,24 @@ class Draft {
 
   #approvalAsked(data: Record<string, unknown>, time: number): void {
     const callId = text(data['callId'])
-    const id = approvalId(callId, text(data['id']) ?? `${time}`)
+    const askedId = text(data['id']) ?? `${time}`
+    // dsh records it while the call it is about runs: that call (the newest with its ID), when it is known.
+    const key = this.#runningCall(callId)
+    const id = key === undefined ? `a:x:${askedId}` : `a:${key}`
+    this.#remember({ askedItems: new Map([...this.#memory.askedItems, [askedId, id]]) })
     const old = this.#find(id, 'approval')
     const toolName = text(data['toolName']) ?? old?.toolName ?? 'tool'
-    const live = [...this.#memory.interactions.values()].some((interaction) => interaction.kind === 'approval' && approvalId(interaction.callId, interaction.eventId) === id)
-    this.#put(this.#approvalItem(id, callId, toolName, text(data['reason']), old?.time ?? time, old?.state ?? 'waiting', live || (old?.answerable ?? false)))
+    const joined = [...this.#memory.requestItems.values()].includes(id)
+    this.#put(this.#approvalItem(id, key, callId, toolName, text(data['reason']), old?.time ?? time, old?.state ?? 'waiting', joined))
   }
 
-  #approvalItem(id: string, callId: string | undefined, toolName: string, reason: string | undefined, time: number, state: ApprovalItem['state'], answerable: boolean): ApprovalItem {
-    const call = callId === undefined ? undefined : this.#memory.calls.get(callId)
+  /**
+   * An approval's card. `key` is its call's, when known; `joined` says a request this window can answer is joined to
+   * it. It can be answered only then, and only once its call is known: what would run is shown before it can be
+   * allowed.
+   */
+  #approvalItem(id: string, key: string | undefined, callId: string | undefined, toolName: string, reason: string | undefined, time: number, state: ApprovalItem['state'], joined: boolean): ApprovalItem {
+    const call = key === undefined ? undefined : this.#memory.calls.get(key)
     const args = parseArguments(call?.args ?? '')
     const command = typeof args?.['command'] === 'string' ? args['command'] : undefined
     const path = typeof args?.['file_path'] === 'string' ? args['file_path'] : undefined
@@ -1034,12 +1100,15 @@ class Draft {
     const runsIn = command === undefined ? undefined : resolveWorkdir(typeof args?.['workdir'] === 'string' ? args['workdir'] : undefined, this.#memory.workdir)
     const file = command === undefined && path !== undefined ? resolvedPath(path, this.#memory.workdir) : undefined
     const confirmation = fullAccess ? 'full-access' : file !== undefined && isProtectedPath(file, this.#memory.cwd) ? 'protected-file' : undefined
+    const turn = key === undefined ? undefined : whole(Number(key.split(':')[0]))
     return {
       kind: 'approval',
       id,
-      turn: this.#memory.turn?.turn,
+      turn: turn ?? this.#memory.turn?.turn,
       time,
       callId,
+      toolItemId: key === undefined ? undefined : callItemId(call?.name ?? toolName, key),
+      callKnown: call !== undefined,
       toolName,
       subject,
       subjectShown: markLineBreaks(showControls(subject)),
@@ -1053,7 +1122,7 @@ class Draft {
       reason: said === undefined ? undefined : showControls(said),
       changedFilesItRuns: command === undefined ? [] : changedFilesItRuns(command, this.#memory.changed),
       state,
-      answerable: state === 'waiting' && answerable,
+      answerable: state === 'waiting' && joined && call !== undefined,
       confirmation,
     }
   }
@@ -1061,9 +1130,8 @@ class Draft {
   #approvalDecided(data: Record<string, unknown>): void {
     const decided = text(data['id'])
     const outcome = text(data['outcome'])
-    const asked = this.#memory.events.findLast((event) => event.type === 'approval/asked' && text(record(event.data)['id']) === decided)
-    const callId = asked === undefined ? undefined : text(record(asked.data)['callId'])
-    const item = this.#find(approvalId(callId, decided ?? ''), 'approval')
+    const id = decided === undefined ? undefined : this.#memory.askedItems.get(decided)
+    const item = id === undefined ? undefined : this.#find(id, 'approval')
     if (item === undefined) return
     this.#put({ ...item, state: outcome === 'allowed-once' || outcome === 'allowed' ? 'allowed' : outcome === 'rejected' ? 'denied' : 'gone', answerable: false })
   }
@@ -1164,10 +1232,10 @@ class Draft {
         const block = live.blocks.get(chunk.index) ?? { kind: 'tool-call', itemId: undefined, startedAt: exact, name: undefined, args: '' }
         const name = block.name ?? chunk.name ?? 'tool'
         const args = block.args + chunk.argumentsDelta
-        const itemId = name === 'exit_plan_mode' ? `p:${chunk.id}` : name === 'ask_user_question' ? `q:${chunk.id}` : `c:${chunk.id}`
+        const itemId = callItemId(name, this.#keyOf(chunk.id, live.turn, live.step))
         const isNew = this.#indexOf(itemId) === -1
         this.#setBlock(chunk.index, { ...block, kind: 'tool-call', name, args, itemId }, chunk.index)
-        this.#callWritten(chunk.id, name, args, live.turn, block.startedAt ?? time, false)
+        this.#callWritten(chunk.id, name, args, live.turn, live.step, block.startedAt ?? time, false)
         if (isNew) this.#created(itemId)
         this.#countDelta(chunk.index)
         return
@@ -1239,20 +1307,30 @@ class Draft {
 
   // --- Requests for an answer ---
 
+  /**
+   * A request for an answer this window can give: joined to the call it names, the newest with its ID that is still
+   * running. Before this window has seen that call, its card says so and cannot be answered; it is joined to the call
+   * when the call comes.
+   */
   #interaction(interaction: Interaction): void {
+    if (interaction.kind === 'other') return
     const interactions = new Map(this.#memory.interactions)
     interactions.set(interaction.eventId, interaction)
     this.#remember({ interactions })
+    const key = this.#runningCall(interaction.callId)
+    const prefix = interaction.kind === 'approval' ? 'a' : 'q'
+    const id = key === undefined ? `${prefix}:x:${interaction.eventId}` : `${prefix}:${key}`
+    const previous = this.#memory.requestItems.get(interaction.eventId)
+    if (previous !== undefined && previous !== id) this.#remove([previous])
+    if (previous !== id) this.#remember({ requestItems: new Map([...this.#memory.requestItems, [interaction.eventId, id]]) })
     if (interaction.kind === 'approval') {
-      const id = approvalId(interaction.callId, interaction.eventId)
       const old = this.#find(id, 'approval')
       if (old !== undefined) {
-        if (old.state === 'waiting') this.#put({ ...old, answerable: true })
+        if (old.state === 'waiting') this.#put({ ...old, answerable: old.callKnown })
         return
       }
-      this.#put(this.#approvalItem(id, interaction.callId, interaction.toolName, interaction.reason, this.#memory.now, 'waiting', true))
+      this.#put(this.#approvalItem(id, key, interaction.callId, interaction.toolName, interaction.reason, this.#memory.now, 'waiting', true))
     } else if (interaction.kind === 'questions') {
-      const id = questionId(interaction.callId, interaction.eventId)
       const old = this.#find(id, 'question')
       const questions = interaction.questions.map((question) => ({
         id: question.id,
@@ -1274,14 +1352,13 @@ class Draft {
     if (interaction === undefined) return
     const interactions = new Map(this.#memory.interactions)
     interactions.delete(eventId)
-    this.#remember({ interactions })
-    if (interaction.kind === 'approval') {
-      const item = this.#find(approvalId(interaction.callId, interaction.eventId), 'approval')
-      if (item !== undefined) this.#put({ ...item, answerable: false })
-    } else if (interaction.kind === 'questions') {
-      const item = this.#find(questionId(interaction.callId, interaction.eventId), 'question')
-      if (item !== undefined) this.#put({ ...item, answerable: false })
-    }
+    const requestItems = new Map(this.#memory.requestItems)
+    const id = requestItems.get(eventId)
+    requestItems.delete(eventId)
+    this.#remember({ interactions, requestItems })
+    if (id === undefined) return
+    const item = this.items[this.#indexOf(id)]
+    if (item?.kind === 'approval' || item?.kind === 'question') this.#put({ ...item, answerable: false })
   }
 }
 

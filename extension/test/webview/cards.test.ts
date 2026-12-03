@@ -31,6 +31,8 @@ const APPROVAL: ApprovalItem = {
   turn: 1,
   time: 0,
   callId: 'call_1',
+  toolItemId: 'c:1:1:call_1',
+  callKnown: true,
   toolName: 'bash',
   subject: 'make install',
   subjectShown: 'make install',
@@ -198,5 +200,14 @@ describe('HTML the model wrote', () => {
     const inline = markup('Press <kbd>Enter</kbd> or <img src=x onerror=alert(1)>.')
     expect(inline).toContain('Press &lt;kbd&gt;Enter&lt;/kbd&gt; or &lt;img src=x onerror=alert(1)&gt;.')
     expect(inline).not.toContain('<img')
+  })
+})
+
+describe('an approval whose call is not known yet', () => {
+  it('says so, and offers no answer', () => {
+    const card = drawn({ ...APPROVAL, id: 'a:x:ev-9', toolItemId: undefined, callKnown: false, subject: '', subjectShown: '', answerable: false })
+    expect(card).toContain('Fieldbook has not seen the call this is about yet')
+    expect(card).not.toContain('Allow once')
+    expect(card).not.toContain('Deny')
   })
 })

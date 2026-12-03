@@ -238,8 +238,15 @@ export type ApprovalState = 'waiting' | 'allowed' | 'denied' | 'gone'
  */
 export interface ApprovalItem extends ItemBase {
   readonly kind: 'approval'
-  /** The call it is about: the tool item with the same `callId`. */
+  /** dsh's ID for the call it is about. A call ID need not be unique: `toolItemId` names the call's item. */
   readonly callId: string | undefined
+  /** The tool item of the call it is about, once that call is known. */
+  readonly toolItemId: string | undefined
+  /**
+   * This window has seen the call it is about, so what would run is known. Until then the card says so, and it
+   * cannot be answered here (a request for an answer can come before its call does).
+   */
+  readonly callKnown: boolean
   /** The tool's name in dsh: `bash` for a command, or a file tool. */
   readonly toolName: string
   /** What will happen, exactly: the command line, or the path a file tool will change. */
@@ -271,7 +278,10 @@ export interface ApprovalItem extends ItemBase {
   /** Files this session changed that the command will run: a package manifest's scripts, a Makefile, tests. */
   readonly changedFilesItRuns: readonly string[]
   readonly state: ApprovalState
-  /** This window can answer it now. Every window hears of an approval; the first answer settles it everywhere. */
+  /**
+   * This window can answer it now: it got the request, and knows the call. Every window hears of an approval; the
+   * first answer settles it everywhere.
+   */
   readonly answerable: boolean
   /**
    * Why "Allow once" is confirmed in a dialog of VS Code's own, which the host raises with its own copy of what will

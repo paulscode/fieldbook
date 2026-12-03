@@ -238,7 +238,8 @@ span.link:focus-visible {
 }
 
 .approval-warning,
-.approval-changed {
+.approval-changed,
+.approval-unknown {
   color: var(--vscode-editorWarning-foreground);
 }
 

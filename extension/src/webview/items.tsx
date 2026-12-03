@@ -167,6 +167,8 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
       ))}
       {answered !== undefined ? (
         <div className="muted">{answered}</div>
+      ) : !item.callKnown ? (
+        <div className="approval-unknown">Fieldbook has not seen the call this is about yet, so what it would run is not known: it can be answered once it has.</div>
       ) : item.answerable ? (
         <div className="approval-actions">
           <button
