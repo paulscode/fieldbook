@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { request } from 'node:http'
 import { createServer } from 'node:net'
 import { hostname } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -15,7 +16,7 @@ import { GatewayClient } from '../../src/gateway/client.ts'
 import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
 import { loadConfig } from '../../src/config.ts'
-import { readCookieSecret } from '../../src/credentials.ts'
+import { readCookieSecret, readToken } from '../../src/credentials.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
@@ -100,6 +101,33 @@ function usableBwrap(): { bwrap: string } | { why: string } {
 }
 
 const BWRAP = usableBwrap()
+
+/**
+ * What a browser gets for dsh's sign-in URL: a cookie, `dsh-auth-<…>=<…>`, for the address it was given at. Kept in
+ * memory only.
+ */
+async function browserCookie(launchUrl: string): Promise<string> {
+  const response = await fetch(launchUrl, { redirect: 'manual' })
+  await response.body?.cancel()
+  const cookie = response.headers
+    .getSetCookie()
+    .map((header) => (header.split(';', 1)[0] ?? '').trim())
+    .find((pair) => pair.startsWith('dsh-auth-'))
+  if (cookie === undefined) throw new Error(`dsh gave no cookie (HTTP ${response.status})`)
+  return cookie
+}
+
+/** The HTTP status of dsh's page at a port on this computer, asked with these headers, Host among them. */
+function getFrom(port: number, headers: Readonly<Record<string, string>>): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const asked = request({ host: '127.0.0.1', port, path: '/', method: 'GET', headers }, (response) => {
+      response.resume()
+      resolve(response.statusCode ?? 0)
+    })
+    asked.on('error', reject)
+    asked.end()
+  })
+}
 
 /** The events of a session, oldest first, read through the gateway. */
 async function eventsOf(gw: GatewayClient, sessionId: string): Promise<SessionEvent[]> {
@@ -404,6 +432,44 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     // As booleans and counts: a failure must not print the secret either.
     expect(log.includes(secret)).toBe(false)
     expect(log.split('\n').length).toBeLessThan(200)
+  })
+
+  it('has dsh sign its cookies with a new secret at each start: a cookie from before a restart no longer signs in, and the token stays', async () => {
+    if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
+    const target = await home()
+    const port = (launchUrl: string): number => Number(new URL(launchUrl).port)
+    const first = await connect(target)
+    const secrets = [await readCookieSecret(target.paths.credentialsFile)]
+    // What a browser keeps once it has opened the sign-in URL: a cookie for that address, good there for 30 days.
+    const address = new URL(first.launchUrl).host
+    const cookie = await browserCookie(first.launchUrl)
+    expect(await getFrom(port(first.launchUrl), { host: address, cookie })).toBe(200)
+    expect(await getFrom(port(first.launchUrl), { host: address })).toBe(401)
+
+    // dsh started again by the same supervisor. Anything on this computer can send the new dsh the old address as the
+    // Host, with the old cookie: signed with the same secret, that signed in.
+    process.kill(first.status.dshPid ?? 0, 'SIGKILL')
+    await eventually(async () => {
+      const status = await agentStatus(target.paths)
+      return status?.state === 'ready' && status.restarts === 1
+    }, 60_000, 'dsh to be started again')
+    const second = await connect(target)
+    secrets.push(await readCookieSecret(target.paths.credentialsFile))
+    expect(await getFrom(port(second.launchUrl), { host: address, cookie })).toBe(401)
+
+    // The agent stopped, and started again.
+    expect(await stopAgent(target.paths, { force: true })).toBe('stopped')
+    for (const held of connections.splice(0)) await held.dispose()
+    const third = await connect(target)
+    secrets.push(await readCookieSecret(target.paths.credentialsFile))
+    expect(await getFrom(port(third.launchUrl), { host: address, cookie })).toBe(401)
+    expect(await getFrom(port(third.launchUrl), { host: new URL(third.launchUrl).host, cookie: await browserCookie(third.launchUrl) })).toBe(200)
+
+    // Three secrets, none of them in the log; the token as it was. As booleans: a failure must not print them.
+    expect(secrets.every((secret) => secret !== undefined) && new Set(secrets).size === 3).toBe(true)
+    const log = readFileSync(agentFiles(target.paths).log, 'utf8')
+    expect(secrets.some((secret) => secret !== undefined && log.includes(secret))).toBe(false)
+    expect((await readToken(target.paths.credentialsFile)) === readFileSync(settings.tokenFile, 'utf8').trim()).toBe(true)
   })
 
   it('has dsh load its native helper from its install, and write no copy of it into the temporary folder', async () => {

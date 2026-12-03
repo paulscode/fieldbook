@@ -35,7 +35,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { writeFileAtomic } from '../atomic.ts'
 import { loadConfig } from '../config.ts'
 import type { FieldbookConfig } from '../config.ts'
-import { readCookieSecret } from '../credentials.ts'
+import { readCookieSecret, removeCookieSecret } from '../credentials.ts'
 import { listJobs, listSessions, setSubagentLimit } from '../gateway/api.ts'
 import { GatewayClient } from '../gateway/client.ts'
 import { checkDump, checkHomeFiles, checkProfileBundles } from '../lockdown.ts'
@@ -450,7 +450,7 @@ class Supervisor {
     if (removed.length > 0) this.#log.note(`left out of dsh's environment: ${removed.join(', ')}`)
     if (proxies.length > 0) this.#log.note(`passed on to the agent's commands: ${proxies.join(', ')}; the server is reached directly`)
 
-    await this.#hideCookieSecret()
+    await this.#renewCookieSecret()
     const checked = await this.#checkNow(prepared)
     if (this.#stopped) return 'not-started'
     if (!checked.result.ok) {
@@ -535,6 +535,21 @@ class Supervisor {
       if (secret !== undefined) this.#log.hide(secret)
     } catch (error) {
       this.#log.note(`could not read the secret dsh signs its sign-in cookies with, to keep it out of this log: ${messageOf(error)}`)
+    }
+  }
+
+  /**
+   * Before each start of dsh, the first at the supervisor's start, with dsh stopped: its record of the secret it signs
+   * its sign-in cookies with is removed from its credentials file, under dsh's writer lock, and dsh makes a new one as
+   * it starts. No cookie from an earlier dsh signs in to it, whatever address it is sent to. The old secret is hidden
+   * from the log first, in case it stays.
+   */
+  async #renewCookieSecret(): Promise<void> {
+    await this.#hideCookieSecret()
+    try {
+      await removeCookieSecret(this.#options.paths.credentialsFile)
+    } catch (error) {
+      this.#log.note(`could not remove the secret dsh signs its sign-in cookies with, so cookies from before this start of dsh still sign in: ${messageOf(error)}`)
     }
   }
 

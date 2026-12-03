@@ -3,8 +3,9 @@
 // The file is dsh's, not ours. At the pinned version it is `version: 1`, with the token under
 // `refs: { OUTCROP_API_KEY: <token> }`, and dsh keeps entries of its own beside it (a `records:` section that holds,
 // among other things, the secret it signs its sign-in cookies with). So the file is edited, never overwritten:
-// every key we do not own, and every comment, comes through a write unchanged. That secret is read too, only for the
-// agent's log to keep it out (readCookieSecret).
+// every key we do not own, and every comment, comes through a write unchanged. That secret is read too, for the
+// agent's log to keep it out (readCookieSecret), and its record is removed before each start of dsh, so that dsh makes
+// a new one (removeCookieSecret).
 //
 // A token never appears in an error message here. That is why YAML errors are reported by code and position only:
 // the parser's own message quotes the line, and the line is the secret.
@@ -13,7 +14,7 @@ import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { Document, parseDocument } from 'yaml'
+import { Document, isMap, isScalar, parseDocument } from 'yaml'
 import type { YAMLError } from 'yaml'
 import { writeFileAtomic } from './atomic.ts'
 import { shellQuote } from './shell.ts'
@@ -129,6 +130,34 @@ export async function removeToken(file: string, options: CredentialsWriteOptions
     if (tokenIn(checkedFields(text, file), file) === undefined) return false
     const document = editable(text)
     document.deleteIn(['refs', TOKEN_REF])
+    await writeFileAtomic(file, written(document), { mode: 0o600, dirMode: 0o700 })
+    return true
+  })
+}
+
+/**
+ * Remove dsh's cookie secret (COOKIE_SECRET_RECORD), keeping everything else in the file: dsh makes a new secret when
+ * it next starts, and no cookie signed with the old one signs in again. For a dsh that is stopped: a running one keeps
+ * the secret it read. The write takes dsh's own writer lock, as writeToken's does.
+ * @returns whether there was a record to remove.
+ * @throws CredentialsError when the file is not one this code understands (it is then left as it is), or another
+ * writer holds the lock for too long.
+ */
+export async function removeCookieSecret(file: string, options: CredentialsWriteOptions = {}): Promise<boolean> {
+  // Nothing to remove, and no folder to put a lock in.
+  if ((await readIfPresent(file)) === undefined) return false
+  return withWriterLock(file, options, async () => {
+    const text = await readIfPresent(file)
+    if (text === undefined) return false
+    const records = checkedFields(text, file)['records']
+    if (!isRecord(records) || !Object.hasOwn(records, COOKIE_SECRET_RECORD)) return false
+    const document = editable(text)
+    // As dsh removes a record: a comment above the section's first entry is that entry's, though the parser gives it
+    // to the section, where it would end up above the next one.
+    const section = document.get('records', true)
+    const first = isMap(section) ? section.items[0] : undefined
+    if (isMap(section) && isScalar(first?.key) && first.key.value === COOKIE_SECRET_RECORD) section.commentBefore = null
+    document.deleteIn(['records', COOKIE_SECRET_RECORD])
     await writeFileAtomic(file, written(document), { mode: 0o600, dirMode: 0o700 })
     return true
   })
