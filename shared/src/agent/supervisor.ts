@@ -27,37 +27,28 @@
 // 7. Stop when asked, on a signal, or after a while with no lease, no running session and no background job. dsh is
 //    always stopped with it; agent.json and the timed leases are removed.
 import type { ChildProcess } from 'node:child_process'
-import { execFile } from 'node:child_process'
-import { access, chmod, mkdir, readFile, rm } from 'node:fs/promises'
+import { chmod, mkdir, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { writeFileAtomic } from '../atomic.ts'
-import { loadConfig } from '../config.ts'
-import type { FieldbookConfig } from '../config.ts'
 import { listJobs, listSessions, setSubagentLimit } from '../gateway/api.ts'
 import { GatewayClient } from '../gateway/client.ts'
-import { checkDump, checkHomeFiles, checkProfileBundles } from '../lockdown.ts'
-import { checkModuleFolders } from '../modules.ts'
-import type { ModuleFolderInput } from '../modules.ts'
-import { generatePatch } from '../patch.ts'
 import type { FieldbookPaths } from '../paths.ts'
 import { redactSecrets } from '../redact.ts'
-import { sandboxFolders } from '../sandbox-runner.ts'
-import type { SandboxRunnerOptions } from '../sandbox-runner.ts'
 import { ControlRefusal, ControlServer } from './control.ts'
 import type { ControlAnswer, ControlHandler } from './control.ts'
-import { providerBaseUrl, runDump, startDsh, verifyRunningDsh } from './dsh.ts'
+import { startDsh, verifyRunningDsh } from './dsh.ts'
 import type { CheckResult, DshProgram, VerifyRunning } from './dsh.ts'
 import { agentFiles, isCurrentRecord, readAgentRecord, writeAgentRecord } from './files.ts'
 import { HomeWatch, homeFingerprint, watchedFolders } from './home-watch.ts'
 import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './files.ts'
-import { PinFilesError, readInstall, readPinFiles, resolveDshLauncher } from './install.ts'
-import type { InstallRecord, PinFiles } from './install.ts'
-import { agentConfigHash, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
+import { PinFilesError, readInstall, resolveDshLauncher } from './install.ts'
 import { liveLeases, removeTimedLeases } from './leases.ts'
 import { withLock } from './lock.ts'
 import { AgentLog } from './log.ts'
+import { checkPlanDump, checkPlanFiles, dumpProgram, planStart, webProgram } from './plan.ts'
+import type { StartPlan } from './plan.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
 import type { RestartPolicy } from './restart.ts'
@@ -161,36 +152,12 @@ export async function serveAgent(options: ServeAgentOptions): Promise<ServeOutco
   return new Supervisor(options).run()
 }
 
-interface Prepared {
+/** A plan (plan.ts) with what this start adds: dsh's copy of the patch, and the two programs given it. */
+interface Prepared extends StartPlan {
   readonly web: DshProgram
   readonly dump: DshProgram
-  readonly config: FieldbookConfig
-  readonly pin: PinFiles
-  /** The patch generated for this start, and dsh's copy of it, which the dump and dsh are given. */
-  readonly patch: string
+  /** dsh's copy of the patch for this start, in the runtime folder, which the dump and dsh are given. */
   readonly startPatch: string
-  /** Where the running dsh must send prompts: the patch's address for Outcrop. */
-  readonly providerBaseUrl: string
-  /** What the sandbox script the patch carries is made for; `undefined` where dsh's own sandbox is used. */
-  readonly sandbox: Omit<SandboxRunnerOptions, 'network'> | undefined
-  /** Where Node would look for a module dsh's install leaves out: checkModuleFolders. */
-  readonly modules: ModuleFolderInput
-  readonly dshVersion: string
-  readonly nodeVersion: string
-  readonly configHash: string
-  readonly environment: EnvironmentReport
-}
-
-/** What is installed, from install.json or the options. */
-interface Installed {
-  /** The folder dsh is installed in. */
-  readonly dshRoot: string
-  readonly launcher: string
-  readonly version: string
-  readonly nodePath: string
-  readonly nodeVersion: string
-  readonly pinDir: string
-  readonly sandbox: InstallRecord['sandbox']
 }
 
 /** The headline of a failed check before a start; the findings say what. */
@@ -221,9 +188,6 @@ interface Activity {
   readonly sessionsRunning: number
   readonly jobsRunning: number
 }
-
-/** Something stands in the way of starting dsh that a check cannot fix: Fieldbook is not set up. */
-class NotSetUp extends Error {}
 
 class Supervisor {
   readonly #options: ServeAgentOptions
@@ -547,31 +511,15 @@ class Supervisor {
   async #checkOnce(prepared: Prepared): Promise<Omit<CheckNow, 'print'>> {
     const failed = (findings: readonly CheckFinding[], headline = PRIVACY_CHECK_FAILED): Omit<CheckNow, 'print'> => ({ result: { ok: false, findings }, headline })
     // The files first: what is in dsh's home could change what even the dump does.
-    const files = await this.#checkFiles(prepared)
+    const files = await checkPlanFiles(this.#options.paths, prepared)
     if (!files.ok) return failed(files.findings)
     const copy = await this.#checkCopy(prepared)
     if (copy.length > 0) return failed(copy)
-    const dump = await runDump(prepared.dump, { signal: this.#stopping.signal })
-    if (dump.exitCode !== 0) {
-      const said = redactSecrets(dump.stderr.trim()).slice(-2000)
-      return failed([{ code: 'dump-failed', message: `dsh --dump-config ended with ${dump.exitCode === null ? 'no exit code (stopped)' : `exit code ${dump.exitCode}`}${said === '' ? '' : `: ${said}`}` }], DUMP_FAILED)
-    }
-    let verdict: CheckResult
-    try {
-      verdict = checkDump({
-        dump: dump.stdout,
-        stderr: dump.stderr,
-        config: prepared.config,
-        pinnedRows: prepared.pin.pinnedRows,
-        pinnedDefaults: prepared.pin.pinnedDefaults,
-        appVersion: this.#options.appVersion,
-        sandboxRunner: prepared.sandbox,
-      })
-    } catch (error) {
-      verdict = { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not run: ${messageOf(error)}` }] }
-    }
+    const dump = await checkPlanDump(prepared, prepared.startPatch, { signal: this.#stopping.signal })
+    if (dump.dumpFailed) return failed(dump.result.findings, DUMP_FAILED)
+    const verdict = dump.result
     if (!verdict.ok) return failed([...verdict.findings, ...files.findings])
-    const last = await this.#checkFiles(prepared)
+    const last = await checkPlanFiles(this.#options.paths, prepared)
     const copyAgain = await this.#checkCopy(prepared)
     if (!last.ok || copyAgain.length > 0) return failed([...last.findings, ...copyAgain])
     // Passed: what is left are warnings, the dump's and the files' (the last ones found).
@@ -661,70 +609,28 @@ class Supervisor {
    */
   async #prepare(): Promise<Prepared> {
     const { paths } = this.#options
-    const installed = await this.#install()
-    const config = await loadConfig(paths.configJson)
-    if (config === undefined) throw new NotSetUp(`Fieldbook is not set up: ${paths.configJson} does not exist. Run fieldbook setup.`)
-    const pin = await readPinFiles(installed.pinDir)
-    const environment = this.#options.env ?? process.env
-    // The home folder, for the sockets Docker Desktop keeps there: as this supervisor's environment has it.
-    const home = environment['HOME'] !== undefined && isAbsolute(environment['HOME']) ? environment['HOME'] : undefined
-    const sandbox =
-      installed.sandbox === null ? undefined : { bwrapPath: installed.sandbox.bwrap, ...sandboxFolders(paths), home, extraSockets: installed.sandbox.extraSockets }
-    const patchOptions = { appVersion: this.#options.appVersion, sandboxRunner: sandbox }
-    const patch = generatePatch(config, patchOptions)
+    const plan = await planStart({
+      paths,
+      appVersion: this.#options.appVersion,
+      env: this.#options.env ?? process.env,
+      dshRoot: this.#options.dshRoot,
+      nodePath: this.#options.nodePath,
+      pinDir: this.#options.pinDir,
+    })
     // The person's copy, to read; and dsh's, for this start, in the runtime folder.
-    await writeFileAtomic(paths.patchFile, patch, { mode: 0o600, dirMode: 0o700 })
+    await writeFileAtomic(paths.patchFile, plan.patch, { mode: 0o600, dirMode: 0o700 })
     const startPatch = startPatchIn(this.#files.runDir)
-    await writeStartPatch(startPatch, patch)
+    await writeStartPatch(startPatch, plan.patch)
     await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
     await mkdir(paths.agentsHome, { recursive: true, mode: 0o700 })
-    const { env, removed, proxies } = dshEnvironment(environment, { dshHome: paths.dshHome, agentsHome: paths.agentsHome, serverUrl: config.server.url })
-    const command = { nodePath: installed.nodePath, launcher: installed.launcher, patchFile: startPatch, serverUrl: config.server.url }
-    return {
-      web: { ...dshWebCommand(command), cwd: paths.runDir, env },
-      dump: { ...dshDumpCommand(command), cwd: paths.runDir, env },
-      config,
-      pin,
-      patch,
-      startPatch,
-      providerBaseUrl: providerBaseUrl(config, patchOptions),
-      sandbox,
-      modules: { dshRoot: installed.dshRoot, nodePath: installed.nodePath, home, optionalModules: pin.optionalModules },
-      dshVersion: installed.version,
-      nodeVersion: installed.nodeVersion,
-      configHash: agentConfigHash({ config, dshVersion: installed.version, nodeVersion: installed.nodeVersion, patch }),
-      environment: { removed, proxies },
-    }
+    return { ...plan, web: webProgram(plan, startPatch), dump: dumpProgram(plan, startPatch), startPatch }
   }
 
-  /** What is installed: from install.json, where the options do not say otherwise. */
-  async #install(): Promise<Installed> {
-    const install = await readInstall(this.#options.paths.installJson)
-    const dshRoot = this.#options.dshRoot ?? install?.dsh.root
-    const nodePath = this.#options.nodePath ?? install?.node.path
-    const pinDir = this.#options.pinDir ?? install?.core.pin
-    if (dshRoot === undefined || nodePath === undefined || pinDir === undefined) throw new NotSetUp('DeepSeek Harness is not installed for Fieldbook yet. Run fieldbook setup.')
-    const { launcher, version } = await resolveDshLauncher(dshRoot)
-    const nodeVersion = nodePath === process.execPath ? process.versions.node : (install?.node.version ?? (await nodeVersionOf(nodePath)))
-    return { dshRoot, launcher, version, nodePath, nodeVersion, pinDir, sandbox: install?.sandbox ?? null }
-  }
-
-  /**
-   * The checks of files before a start: in dsh's home, those that would change dsh without showing in its dump; and
-   * the bundles and packages its profile names (once dsh has made its profile).
-   */
-  async #checkFiles(prepared: Prepared): Promise<CheckResult> {
-    const { paths } = this.#options
-    try {
-      const findings: CheckFinding[] = [...(await checkHomeFiles(paths)).findings]
-      if (await exists(paths.profilePackageJson)) findings.push(...checkProfileBundles(await readFile(paths.profilePackageJson, 'utf8')).findings)
-      findings.push(...(await checkModuleFolders(prepared.modules)).findings)
-      // A warning does not stop the start: a check that passes hands its warnings on (#takeWarnings), and a failure's
-      // findings keep them.
-      return { ok: findings.every((finding) => finding.warning === true), findings }
-    } catch (error) {
-      return { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not read Fieldbook's files: ${messageOf(error)}` }] }
-    }
+  /** dsh's launcher, from install.json, where the options do not name another dsh. */
+  async #launcher(): Promise<string> {
+    const dshRoot = this.#options.dshRoot ?? (await readInstall(this.#options.paths.installJson))?.dsh.root
+    if (dshRoot === undefined) throw new Error('DeepSeek Harness is not installed for Fieldbook yet.')
+    return (await resolveDshLauncher(dshRoot)).launcher
   }
 
   /**
@@ -743,10 +649,7 @@ class Supervisor {
       this.#log.note(`agent.json is from another computer or an earlier boot (${previous.host}); ignored`)
     } else if (previous.dsh !== null && isAlive(previous.dsh.pid)) {
       const { pid } = previous.dsh
-      const launcher = await this.#install().then(
-        (found) => found.launcher,
-        () => undefined,
-      )
+      const launcher = await this.#launcher().catch(() => undefined)
       const argv = await commandLineOf(pid)
       if (!(await isSameProcess(previous.dsh))) {
         this.#log.note(`process ${pid} named in agent.json started at another time: it is not the DeepSeek Harness recorded there; left alone`)
@@ -1043,26 +946,7 @@ function messageOf(error: unknown): string {
   return redactSecrets(error instanceof Error ? error.message : String(error))
 }
 
-/** Whether a file is there. */
-async function exists(file: string): Promise<boolean> {
-  try {
-    await access(file)
-    return true
-  } catch {
-    return false
-  }
-}
-
 function untilAborted(signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve()
   return new Promise((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
-}
-
-/** The version a `node` prints, without its "v"; `unknown` when it cannot be run. */
-function nodeVersionOf(nodePath: string): Promise<string> {
-  return new Promise((resolve) => {
-    execFile(nodePath, ['--version'], { timeout: 10_000, encoding: 'utf8' }, (error, stdout) => {
-      resolve(error === null ? stdout.trim().replace(/^v/, '') : 'unknown')
-    })
-  })
 }
