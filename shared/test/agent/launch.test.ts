@@ -45,9 +45,15 @@ describe("dsh's environment", () => {
       DSH_TELEMETRY_DISABLED: '1',
       WS_NO_BUFFER_UTIL: '1',
       WS_NO_UTF_8_VALIDATE: '1',
+      NARB_DISABLE_NATIVE_CACHE: '1',
       no_proxy: 'your-server.local',
       NO_PROXY: 'your-server.local',
     })
+  })
+
+  it("has dsh load its native helper from its install, with no copy in a cache, whatever the person's environment says", () => {
+    const { env } = dshEnvironment({ NARB_DISABLE_NATIVE_CACHE: '0' }, { ...HOMES, serverUrl: 'http://127.0.0.1:18188' })
+    expect(env['NARB_DISABLE_NATIVE_CACHE']).toBe('1')
   })
 
   it('names what it left out and the proxies it kept, never their values, and not its own note', () => {

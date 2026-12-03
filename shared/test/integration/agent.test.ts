@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { hostname } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -349,6 +349,26 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect((await eventsOf(gw, sessionId)).flatMap((event) => turnEndOf(event)?.kind ?? [])).toEqual(['completed'])
     follow.close()
     gw.close()
+  })
+
+  it('has dsh load its native helper from its install, and write no copy of it into the temporary folder', async () => {
+    if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
+    // As dsh ships, its loader would copy the helper into a cache in the temporary folder, or wherever this says.
+    const target = await home({ NARB_DISABLE_NATIVE_CACHE: '0' })
+    const temporary = join(target.root, 'tmp')
+    mkdirSync(temporary)
+    target.env['TMPDIR'] = temporary
+    const connection = await connect(target)
+    const dshPid = connection.status.dshPid ?? 0
+    expect(readFileSync(`/proc/${dshPid}/environ`, 'utf8').split('\0')).toContain('NARB_DISABLE_NATIVE_CACHE=1')
+    const mapped = readFileSync(`/proc/${dshPid}/maps`, 'utf8')
+      .split('\n')
+      .map((line) => line.split(/\s+/).slice(5).join(' '))
+      .filter((file) => file.endsWith('.node'))
+    const install = realpathSync(settings.dshRoot)
+    expect(mapped.some((file) => file.includes('/node-addon-require-builtin-'))).toBe(true)
+    expect(mapped.filter((file) => !file.startsWith(`${install}/`))).toEqual([])
+    expect(readdirSync(temporary).filter((name) => name.startsWith('node-addon-native-custom-loader'))).toEqual([])
   })
 
   it("stops the dsh of a supervisor that was killed, and nothing that is not this home's dsh", async () => {
