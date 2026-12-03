@@ -2,10 +2,12 @@
 // the server how it is, follows the session the panel shows, and turns all of it into the panel's state. The panel's
 // intents come back here. What only VS Code can do (open a file, a terminal, read the editor's selection) goes through
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
+import { access } from 'node:fs/promises'
+import { isAbsolute, relative, resolve } from 'node:path'
 import { loadConfig, readToken, shellQuote } from '@fieldbook/shared'
 import type { FieldbookPaths, OtherInteraction, PresetId, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent } from '../shared/bridge.ts'
-import type { Action, ActionId, AgentView, Composer, ContextChip, Mode, PanelNotice, PanelState, ServerView, StatusLine, UserItem } from '../shared/model.ts'
+import type { ActionId, AgentView, Composer, ContextChip, Mode, PanelNotice, PanelState, ServerView, StatusLine, UserItem } from '../shared/model.ts'
 import { FolderRefusedError } from './backend/AgentBackend.ts'
 import type { AgentBackend, ApprovalRequest, QuestionRequest } from './backend/AgentBackend.ts'
 import type { ConnectionState } from './backend/connection.ts'
@@ -497,7 +499,6 @@ export class FieldbookHost {
   async #openFile(path: string, line?: number, endLine?: number): Promise<void> {
     const folder = this.#env.folder()
     if (folder.kind !== 'ok') return
-    const { resolve, relative, isAbsolute } = await import('node:path')
     const target = resolve(folder.path, path)
     const inside = relative(folder.path, target)
     // Only files inside the folder open: a link the model wrote is not a way to open anything else.
@@ -520,7 +521,6 @@ export class FieldbookHost {
   }
 
   async #commandExists(paths: FieldbookPaths): Promise<boolean> {
-    const { access } = await import('node:fs/promises')
     try {
       await access(paths.binLink)
       return true
@@ -680,4 +680,3 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-export type { Action }
