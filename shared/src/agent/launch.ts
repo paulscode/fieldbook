@@ -5,7 +5,9 @@ import type { FieldbookConfig } from '../config.ts'
 import { TOKEN_REF } from '../credentials.ts'
 
 /**
- * Variables that could reconfigure dsh, by the start of their name, in any letter case.
+ * Variables left out by the start of their name, in any letter case: families that change what dsh does at the pin,
+ * and Fieldbook's own. With those REMOVED_NAMES names, they are all that dsh's environment leaves out of the person's:
+ * every other variable is passed on (dshEnvironment).
  * - `DSH_` is dsh's own (`DSH_PERMISSION_MODE` set to `danger-full-access` removes the sandbox from new sessions as
  *   dsh ships).
  * - `DEEPSEEK_` is every DeepSeek variable dsh reads at the pin: `DEEPSEEK_API_KEY` (dsh-llm-deepseek-api-key,
@@ -89,7 +91,7 @@ const SUPERVISOR_VARIABLES: readonly string[] = ['FIELDBOOK_HOME', 'FIELDBOOK_DS
  */
 export const REMOVED_NAMES: readonly string[] = [TOKEN_REF, 'LOG_TOKENS', 'LOG_STREAM']
 
-/** Whether a variable, by its name in upper case, is one that could reconfigure dsh. */
+/** Whether a variable, by its name in upper case, is one that REMOVED_PREFIXES or REMOVED_NAMES leaves out. */
 function isLeftOut(upper: string): boolean {
   return REMOVED_PREFIXES.some((prefix) => upper.startsWith(prefix)) || REMOVED_NAMES.includes(upper)
 }
@@ -120,16 +122,19 @@ export interface DshEnvironment {
 }
 
 /**
- * dsh's environment: the person's own, because the agent's commands need it (PATH, language, their tools), minus
- * anything that could reconfigure dsh; then Fieldbook's own settings. Proxy variables are kept, for the agent's
- * commands; the server's host is added to `no_proxy` and `NO_PROXY` last, so that nothing inherited can take it out
- * and the server is never reached through a proxy. What was left out includes what the client that started the
- * supervisor had already left out of the supervisor's environment (LEFT_OUT_VARIABLE).
+ * dsh's environment: the person's own, because the agent's commands need it (PATH, language, their tools), less the
+ * variables REMOVED_PREFIXES and REMOVED_NAMES name, in any letter case: every `DSH_`, `DEEPSEEK_`, `NODE_`,
+ * `CORDIS_`, `NARB_`, `OPENAI_` and `FIELDBOOK_` variable, `LOG_TOKENS`, `LOG_STREAM` and the token's name; then
+ * Fieldbook's own settings. Proxy variables are kept, for the agent's commands; the server's host is added to
+ * `no_proxy` and `NO_PROXY` last, so that nothing inherited can take it out and the server is never reached through a
+ * proxy. What was left out includes what the client that started the supervisor had already left out of the
+ * supervisor's environment (LEFT_OUT_VARIABLE).
  *
- * The person's other variables stay, for dsh as for the commands it runs, and among them are some that change how
- * any program loads, trusts and runs: `LD_PRELOAD` and the other `LD_` variables, `OPENSSL_CONF` and the other
- * `OPENSSL_` ones, `SSL_CERT_FILE` and `SSL_CERT_DIR`, and `GIT_` ones such as `GIT_CONFIG_COUNT`. They are the
- * person's settings for everything they run, and they apply to the agent as to the rest; its status says so.
+ * Nothing else is left out, and some of what stays changes dsh as it changes any program the person runs:
+ * `LD_PRELOAD` and the other `LD_` variables can load code into it, `OPENSSL_CONF` and the other `OPENSSL_` ones
+ * change how its OpenSSL is set up, `SSL_CERT_FILE` and `SSL_CERT_DIR` which certificates it (over HTTPS) and the
+ * programs it runs trust, and `GIT_` ones such as `GIT_CONFIG_COUNT` what git does when dsh or a command runs it. They
+ * are the person's settings for everything they run, and apply to the agent as to the rest; its status says so.
  */
 export function dshEnvironment(base: Readonly<Record<string, string | undefined>>, options: DshEnvironmentOptions): DshEnvironment {
   const env: Record<string, string> = {}
