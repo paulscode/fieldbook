@@ -137,6 +137,21 @@ describe('what keeps the panel from working, in its words (PLAN §4.12)', () => 
     expect(env.commands).toEqual(['manageTrust'])
   })
 
+  it('a folder trusted while the panel shows: Fieldbook starts there, without being asked again', async () => {
+    const env = environment({ kind: 'untrusted' })
+    const { host: h, backend } = host({ env })
+    h.setVisible(true)
+    await until(() => h.state.blocker?.kind === 'untrusted', 'the blocker')
+    // Something else changes (the editor): nothing starts while the folder is not trusted.
+    h.environmentChanged()
+    expect(backend.state.kind).toBe('idle')
+    env.setFolder({ kind: 'ok', path: '/home/you/project' })
+    h.environmentChanged()
+    await until(() => h.state.blocker === undefined && backend.state.kind === 'ready', 'the start once trusted')
+    expect(h.state.composer.enabled).toBe(true)
+    await h.dispose()
+  })
+
   it("the agent isn't installed: Install opens a terminal with what to run, for the person to run", async () => {
     const { host: h, env } = host({ install: { kind: 'not-installed' } })
     await h.start()

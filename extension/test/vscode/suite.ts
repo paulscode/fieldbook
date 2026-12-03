@@ -2,9 +2,12 @@
 // view registers in the secondary side bar and its page runs under its content security policy, and a message goes
 // from the host to a stand-in for the agent and its answer back to the panel. No agent and no server are used.
 import { strict as assert } from 'node:assert'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { AddressInfo } from 'node:net'
-import { getHealth } from '@fieldbook/shared'
+import { fieldbookPaths, getHealth, shellQuote } from '@fieldbook/shared'
 import * as vscode from 'vscode'
 import { applyPatches, sameValue } from '../../src/shared/bridge.ts'
 import type { HostMessage } from '../../src/shared/bridge.ts'
@@ -43,13 +46,20 @@ const fake = new FakeBackend()
 
 const tests: [string, () => Promise<void>][] = [
   [
-    'the extension is there, and activates without starting anything',
+    'the extension is there, not active until it is needed, and activates without starting anything',
     async () => {
       const extension = vscode.extensions.getExtension<FieldbookApi>('paulscode.fieldbook')
       assert.ok(extension, 'the extension paulscode.fieldbook is installed')
+      // Nothing of Fieldbook's was used yet: VS Code has not loaded it.
+      assert.equal(extension.isActive, false)
       api = await extension.activate()
       assert.ok(api.testing, 'the extension gives its tests their hooks in test mode')
-      assert.equal(fake.state.kind, 'idle')
+      // Activated, it has started nothing: no agent, no connection, no check of the install.
+      const state = api.testing.host().state
+      assert.equal(state.agent.state, 'off')
+      assert.equal(state.blocker, undefined)
+      assert.equal(state.server, undefined)
+      assert.equal(api.testing.visible(), false)
     },
   ],
   [
@@ -73,6 +83,12 @@ const tests: [string, () => Promise<void>][] = [
       await until(() => testing.messages.sent.some((message) => message.type === 'state'), 'the state sent to the page')
       // Showing the panel started the host: it connected to the stand-in for the agent.
       await until(() => fake.state.kind === 'ready', 'the connection')
+      // The view is in the secondary side bar: closing that bar hides it, and opening the bar shows it again.
+      await until(() => testing.visible(), 'the view in sight')
+      await vscode.commands.executeCommand('workbench.action.closeAuxiliaryBar')
+      await until(() => !testing.visible(), 'the view hidden with the secondary side bar')
+      await vscode.commands.executeCommand('workbench.action.toggleAuxiliaryBar')
+      await until(() => testing.visible(), 'the view shown with the secondary side bar')
     },
   ],
   [
@@ -162,12 +178,22 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
-    '"Fieldbook: Run Doctor" opens a terminal running fieldbook doctor',
+    '"Fieldbook: Run Doctor" runs fieldbook doctor in a terminal: the fieldbook command of the Fieldbook home in use',
     async () => {
+      // A Fieldbook home of the test's own, whose fieldbook command only notes that it ran: never the tester's own.
+      const home = join(process.env['FIELDBOOK_TEST_SCRATCH'] ?? tmpdir(), 'doctor-home')
+      const ran = join(home, 'ran.txt')
+      mkdirSync(join(home, 'bin'), { recursive: true })
+      writeFileSync(join(home, 'bin', 'fieldbook'), `#!/bin/sh\nprintf '%s\\n' "$*" > ${shellQuote(ran)}\n`, { mode: 0o755 })
+      const testing = api.testing
+      assert.ok(testing)
+      testing.restart({ backend: () => fake, findInstall: async () => OK, monitor: async () => undefined, paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }) })
       const before = vscode.window.terminals.length
       await vscode.commands.executeCommand('fieldbook.runDoctor')
       await until(() => vscode.window.terminals.some((terminal) => terminal.name === 'Fieldbook doctor'), 'the terminal')
       assert.equal(vscode.window.terminals.length, before + 1)
+      await until(() => existsSync(ran), 'the fieldbook command to run', 30_000)
+      assert.equal(readFileSync(ran, 'utf8'), 'doctor\n')
       for (const terminal of vscode.window.terminals) terminal.dispose()
     },
   ],

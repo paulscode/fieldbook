@@ -90,8 +90,9 @@ describe.skipIf(settings === undefined)('the gateway adapter, against the pinned
     return followed(handle, inputs, raw)
   }
 
-  async function turnEnds(session: Followed, count = 1): Promise<Conversation> {
-    await eventually(() => of(session.projection().conversation, 'summary').length >= count, 90_000, `turn ${count} to end`)
+  /** The dev stack's fake engine answers one request at a time, other worktrees' tests' too: a turn may wait long. */
+  async function turnEnds(session: Followed, count = 1, timeoutMs = 90_000): Promise<Conversation> {
+    await eventually(() => of(session.projection().conversation, 'summary').length >= count, timeoutMs, `turn ${count} to end`)
     return session.projection().conversation
   }
 
@@ -199,6 +200,37 @@ describe.skipIf(settings === undefined)('the gateway adapter, against the pinned
     declining.handle.close()
   })
 
+  it('lets two windows answer one approval: the first answer settles it, and the other window is told it is gone', async () => {
+    const other = new GatewayBackend({ paths: home.paths, env: home.env, open: (signal) => openAgent(home.paths, supervisorFor(home), signal) })
+    const theirs: ApprovalRequest[] = []
+    const gone: string[] = []
+    const goneHere: string[] = []
+    other.onApproval((request) => theirs.push(request))
+    other.onRequestGone((eventId) => gone.push(eventId))
+    const forget = backend.onRequestGone((eventId) => goneHere.push(eventId))
+    try {
+      await other.connect()
+      const session = await newSession()
+      await session.handle.prompt([{ type: 'text', text: `Run it. ${scripted('bash', { description: 'Echo', command: 'echo answered-once', sandbox_permissions: 'danger-full-access', justification: 'A test asks.' })}` }])
+      await eventually(() => theirs.some((request) => request.interaction.sessionId === session.handle.sessionId) && approvals.some((request) => request.interaction.sessionId === session.handle.sessionId), 30_000, 'the approval in both windows')
+      const mine = approvals.find((request) => request.interaction.sessionId === session.handle.sessionId) as ApprovalRequest
+      const second = theirs.find((request) => request.interaction.sessionId === session.handle.sessionId) as ApprovalRequest
+      expect(second.interaction.eventId).toBe(mine.interaction.eventId)
+      // The other window answers first; this one is told the request is gone, and dsh never hears this window's answer.
+      await second.answer('allowed-once')
+      await eventually(() => goneHere.includes(mine.interaction.eventId), 30_000, 'word here that it is gone')
+      expect(gone).not.toContain(second.interaction.eventId)
+      await mine.answer('rejected')
+      const conversation = await turnEnds(session)
+      expect(of(conversation, 'approval')).toEqual([expect.objectContaining({ state: 'allowed' })])
+      expect(of(conversation, 'tool')[0]?.output).toContain('answered-once')
+      session.handle.close()
+    } finally {
+      forget.dispose()
+      await other.dispose()
+    }
+  })
+
   it('returns an error to the model when the approval is denied, and the command does not run', async () => {
     const session = await newSession()
     decisions.set(session.handle.sessionId, 'rejected')
@@ -303,7 +335,7 @@ describe.skipIf(settings === undefined)('the gateway adapter, against the pinned
     )
     const first = followed(handle, inputs, [])
     await first.handle.prompt([{ type: 'text', text: 'Write a long answer.' }])
-    const a = await turnEnds(first)
+    const a = await turnEnds(first, 1, 170_000)
     await eventually(() => joined !== undefined, 10_000, 'the other window to follow')
     const theirs = (): ProjectorInput[] => followInputs(raw.map((value) => JSON.stringify(value)).join('\n'))
     const project = (): Conversation => projectAll(emptyProjection({ sessionId: handle.sessionId, cwd: home.project }), theirs()).conversation

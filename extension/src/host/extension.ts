@@ -22,6 +22,8 @@ export interface FieldbookApi {
     restart(overrides: Partial<HostSetup>): FieldbookHost
     /** What the panel's page sent and was sent, as the bridge saw it. */
     readonly messages: { readonly sent: HostMessage[]; readonly received: unknown[] }
+    /** Whether the panel's view is in sight, as VS Code says. */
+    visible(): boolean
   }
 }
 
@@ -141,6 +143,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
         return state.host
       },
       messages,
+      visible: () => visible,
     },
   }
 }
