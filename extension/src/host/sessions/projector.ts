@@ -64,6 +64,11 @@ export type ProjectorInput =
   | { readonly kind: 'interaction-gone'; readonly eventId: string }
   /** Whether the session list says the session runs: used when the log shown does not reach the turn's start. */
   | { readonly kind: 'listed-running'; readonly running: boolean }
+  /**
+   * Where an approval's call really acts, as the host found with symbolic links followed: its real path, whether that is
+   * outside the folder, and whether it is a file other programs run (`.git/hooks`, …).
+   */
+  | { readonly kind: 'real-location'; readonly itemId: string; readonly path: string; readonly real: string; readonly outside: boolean; readonly protectedFile: boolean }
   /** What a running command wrote, as its job's output is followed ("Show output"). */
   | { readonly kind: 'tool-output'; readonly itemId: string; readonly text: string }
 
@@ -469,6 +474,17 @@ class Draft {
       case 'listed-running':
         if (this.#memory.listedRunning !== input.running) this.#remember({ listedRunning: input.running })
         return
+      case 'real-location': {
+        const card = this.#find(input.itemId, 'approval')
+        // Only for what the card still says it acts on: a later look at another path changes nothing.
+        if (card === undefined || (card.runsIn ?? card.path) !== input.path) return
+        this.#put({
+          ...card,
+          realPath: input.real === input.path ? card.realPath : input.real,
+          outsideFolder: card.outsideFolder || input.outside,
+        })
+        return
+      }
       case 'tool-output': {
         // Until the result comes: then it is the whole of what the command wrote.
         const tool = this.#find(input.itemId, 'tool')
@@ -1277,6 +1293,7 @@ class Draft {
       fullAccess,
       runsIn,
       path: file,
+      realPath: undefined,
       outsideFolder: isOutside(runsIn ?? file, this.#memory.cwd),
       background: command !== undefined && args?.['run_in_background'] === true,
       change: call === undefined ? undefined : proposedChange(call.name, args),

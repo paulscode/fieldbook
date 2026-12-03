@@ -21,6 +21,7 @@ const CARD: ApprovalItem = {
   fullAccess: true,
   runsIn: '/home/you/project',
   path: undefined,
+  realPath: undefined,
   outsideFolder: false,
   background: false,
   change: undefined,

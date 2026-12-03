@@ -626,6 +626,27 @@ describe('a message, its answer, and an approval, through the host', () => {
     expect(env.dialogs).toHaveLength(2)
   })
 
+  it('looks at the real folder of an approval as it arrives, and the card says where the command really runs', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'fieldbook-real-'))
+    try {
+      await mkdir(join(root, 'project'), { recursive: true })
+      await mkdir(join(root, 'outside'), { recursive: true })
+      await symlink(join(root, 'outside'), join(root, 'project', 'lnk'))
+      const { host: h, backend } = host({ env: environment({ kind: 'ok', path: join(root, 'project') }) })
+      await h.start()
+      await h.newSession()
+      const sessionId = h.state.conversation?.sessionId ?? ''
+      backend.record(sessionId, 'turn/start', { turn: 1 })
+      backend.record(sessionId, 'tool/call', { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'make', description: 'Make', workdir: 'lnk', sandbox_permissions: 'danger-full-access', justification: 'x' }) })
+      backend.record(sessionId, 'approval/asked', { id: 'ap1', toolName: 'bash', callId: 'c1', reason: 'escalate sandbox to danger-full-access: x' })
+      await until(() => h.state.conversation?.items.some((item) => item.kind === 'approval' && item.realPath !== undefined) === true, 'the real folder')
+      expect(h.state.conversation?.items.find((item) => item.kind === 'approval')).toMatchObject({ runsIn: join(root, 'project', 'lnk'), realPath: join(root, 'outside'), outsideFolder: true })
+      await h.dispose()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('compares real paths: a link in the folder to a file outside it is refused, the folder by its real name is inside', async () => {
     const root = await mkdtemp(join(tmpdir(), 'fieldbook-links-'))
     try {

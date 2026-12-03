@@ -17,6 +17,7 @@ import type { RealLocation } from './approvals/confirm.ts'
 import type { InstallVerdict } from './install/find.ts'
 import { ServerMonitor } from './outcrop/monitor.ts'
 import { isInside, realPathOf, underFolder } from './paths.ts'
+import { isProtectedPath } from './approvals/protected.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
@@ -127,6 +128,8 @@ export class FieldbookHost {
   #picked: ContextChip[] = []
   /** The message being sent: the next waits for it. */
   #sending: Promise<void> = Promise.resolve()
+  /** Approvals whose real location the host has looked at (session, item, path). */
+  readonly #lookedAt = new Set<string>()
   /** Commands whose output is followed, by their tool item. */
   readonly #followedJobs = new Map<string, Disposable>()
   #visible = false
@@ -486,6 +489,26 @@ export class FieldbookHost {
       case 'showOutput':
         await this.#showOutput(target)
         return
+    }
+  }
+
+  /**
+   * The card works out where a call acts from names alone; the host looks at the real path as soon as an approval
+   * arrives, and the card is updated with what it finds (a link may lead out of the folder, or into `.git`).
+   */
+  #lookAtRealLocations(): void {
+    const controller = this.#controller
+    if (controller === undefined) return
+    const folder = controller.projection.conversation.cwd
+    for (const item of controller.projection.conversation.items) {
+      if (item.kind !== 'approval' || item.state !== 'waiting') continue
+      const path = item.runsIn ?? item.path
+      const key = `${controller.sessionId}\n${item.id}\n${path ?? ''}`
+      if (path === undefined || this.#lookedAt.has(key)) continue
+      this.#lookedAt.add(key)
+      void realFacts(path, folder).then((facts) => {
+        if (facts !== undefined && this.#controller === controller) controller.apply({ kind: 'real-location', itemId: item.id, path, ...facts })
+      })
     }
   }
 
@@ -881,6 +904,7 @@ export class FieldbookHost {
 
   #refresh(): void {
     if (this.#disposed) return
+    this.#lookAtRealLocations()
     const state = this.#compose()
     this.#state = state
     const projection = this.#controller?.projection
@@ -1031,10 +1055,19 @@ function chipKey(chip: ContextChip): string {
  * names the real folder (a `workdir` through a link can lead anywhere).
  */
 async function realLocation(path: string | undefined, folder: string | undefined): Promise<RealLocation | undefined> {
+  const facts = await realFacts(path, folder)
+  return facts === undefined || facts.real === path ? undefined : { path: facts.real, outside: facts.outside }
+}
+
+/**
+ * Where a path really is, symbolic links followed: its real path, whether that is outside the folder (both real),
+ * and whether it is a file other programs run on their own.
+ */
+async function realFacts(path: string | undefined, folder: string | undefined): Promise<{ real: string; outside: boolean; protectedFile: boolean } | undefined> {
   if (path === undefined || !isAbsolute(path)) return undefined
   const [real, realFolder] = await Promise.all([realPathOf(path), folder === undefined ? undefined : realPathOf(folder)])
-  if (real === undefined || real === path) return undefined
-  return { path: real, outside: realFolder !== undefined && !isInside(real, realFolder) }
+  if (real === undefined) return undefined
+  return { real, outside: realFolder !== undefined && !isInside(real, realFolder), protectedFile: isProtectedPath(real, realFolder) }
 }
 
 function folderView(folder: ReturnType<HostEnvironment['folder']>): PanelState['folder'] {

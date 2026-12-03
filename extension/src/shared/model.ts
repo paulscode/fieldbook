@@ -283,7 +283,12 @@ export interface ApprovalItem extends ItemBase {
   readonly runsIn: string | undefined
   /** For a file tool, the file it changes, resolved the same way. */
   readonly path: string | undefined
-  /** `runsIn`, or `path`, is outside the session's folder: the card warns. */
+  /**
+   * Where `runsIn` or `path` really is, symbolic links followed, once the host has looked and found it differs; and
+   * `undefined` until then. The host looks as soon as the approval arrives.
+   */
+  readonly realPath: string | undefined
+  /** `runsIn`, or `path`, is outside the session's folder, by its name or (once looked at) by its real path: the card warns. */
   readonly outsideFolder: boolean
   /** A command started in the background (`run_in_background`): it keeps running after it is allowed. */
   readonly background: boolean

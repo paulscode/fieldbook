@@ -40,6 +40,7 @@ const APPROVAL: ApprovalItem = {
   fullAccess: true,
   runsIn: FOLDER,
   path: undefined,
+  realPath: undefined,
   outsideFolder: false,
   background: false,
   change: undefined,
@@ -254,5 +255,11 @@ describe('pictures the model puts in its answer', () => {
     expect(markup).not.toContain('<img')
     expect(markup).toContain('[picture: the chart]')
     expect(markup).toContain('[picture: not loaded]')
+  })
+})
+
+describe('the real folder, on the card', () => {
+  it('says where the command really runs once the host has looked', () => {
+    expect(drawn({ ...APPROVAL, runsIn: '/home/you/project/lnk', realPath: '/etc', outsideFolder: true })).toContain("In /home/you/project/lnk (really /etc) ⚠ It runs outside this session's folder")
   })
 })

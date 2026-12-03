@@ -155,8 +155,18 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
       <pre className="approval-subject" tabIndex={0} aria-label={command ? 'The command' : 'What it changes'}>
         {command ? `$ ${item.subjectShown}` : item.subjectShown}
       </pre>
-      {item.runsIn !== undefined ? <div className="approval-where">In {item.runsIn}</div> : null}
-      {item.path !== undefined && item.path !== item.subject ? <div className="approval-where">The file {item.path}</div> : null}
+      {item.runsIn !== undefined ? (
+        <div className="approval-where">
+          In {item.runsIn}
+          {item.realPath !== undefined ? ` (really ${item.realPath})` : ''}
+        </div>
+      ) : null}
+      {item.path !== undefined && (item.path !== item.subject || item.realPath !== undefined) ? (
+        <div className="approval-where">
+          The file {item.path}
+          {item.realPath !== undefined ? ` (really ${item.realPath})` : ''}
+        </div>
+      ) : null}
       {item.outsideFolder ? <div className="approval-warning">⚠ {command ? 'It runs' : 'The file is'} outside this session's folder</div> : null}
       {item.background ? <div className="approval-where">It keeps running in the background once allowed.</div> : null}
       {item.change !== undefined ? <ChangeView change={item.change} /> : null}

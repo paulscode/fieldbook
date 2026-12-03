@@ -552,6 +552,16 @@ describe('approvals as they arrive on $events', () => {
     expect(of(state.conversation, 'user').map((item) => item.text)).toEqual(['Hi.', 'Go on.'])
   })
 
+  it("takes where the host found a call really acts: its real path, and outside the folder when it is", () => {
+    let state = projectAll(fresh(), [event('turn/start', { turn: 1 }), event('tool/call', { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'make', description: 'Make', workdir: 'lnk', sandbox_permissions: 'danger-full-access', justification: 'x' }) }), { kind: 'interaction', interaction: approvalRequest('c1', 'ev-1') }])
+    expect(of(state.conversation, 'approval')[0]).toMatchObject({ runsIn: '/home/you/project/lnk', realPath: undefined, outsideFolder: false })
+    // For another path than the card's: nothing changes.
+    state = project(state, { kind: 'real-location', itemId: 'a:1:1:c1', path: '/elsewhere', real: '/x', outside: true, protectedFile: false })
+    expect(of(state.conversation, 'approval')[0]).toMatchObject({ realPath: undefined, outsideFolder: false })
+    state = project(state, { kind: 'real-location', itemId: 'a:1:1:c1', path: '/home/you/project/lnk', real: '/etc', outside: true, protectedFile: false })
+    expect(of(state.conversation, 'approval')[0]).toMatchObject({ runsIn: '/home/you/project/lnk', realPath: '/etc', outsideFolder: true })
+  })
+
   it('takes the working folder from the snapshot, when a cd was before the history shown', () => {
     const state = project(fresh(), {
       kind: 'snapshot',
