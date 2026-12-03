@@ -14,8 +14,10 @@
   },
   "scripts": {
     "build": "npm run build --workspaces --if-present",
+    "build:setup": "node scripts/build-setup.mjs",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "lint": "eslint .",
+    "lint:sh": "shellcheck --shell=sh setup/linux/setup.sh",
     "test": "vitest run",
     "test:integration": "vitest run --config test/vitest.integration.config.ts"
   },

@@ -1,0 +1,130 @@
+// The bootstrap, setup/linux/setup.sh, run for real with the values the build writes in replaced by a stand-in
+// Node: an archive of the test's own, put where a download would have left it, so nothing is downloaded. Its address
+// is a closed port of this computer, so that a download it does try fails at once.
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+const TEMPLATE = readFileSync(fileURLToPath(new URL('../../linux/setup.sh', import.meta.url)), 'utf8')
+const ARCH = process.arch === 'arm64' ? 'arm64' : 'x64'
+const ARCHIVE = `node-v24.22.3-linux-${ARCH}.tar.xz`
+const WORKS = process.platform === 'linux' && spawnSync('xz', ['--version']).status === 0 && spawnSync('getconf', ['GNU_LIBC_VERSION']).status === 0
+
+let root = ''
+let bundle = ''
+let archive = ''
+
+/** The stand-in Node: a script that says it ran, with its arguments and what the bootstrap told it. */
+function makeArchive(folder: string): string {
+  const top = join(folder, 'src', 'node-v24.22.3-linux-x64')
+  mkdirSync(join(top, 'bin'), { recursive: true })
+  mkdirSync(join(top, 'lib'), { recursive: true })
+  writeFileSync(join(top, 'bin', 'node'), '#!/bin/sh\nprintf "node ran: %s\\n" "$*"\nprintf "made: [%s]\\n" "$FIELDBOOK_BOOTSTRAP_MADE"\n')
+  chmodSync(join(top, 'bin', 'node'), 0o755)
+  writeFileSync(join(top, 'lib', 'some.js'), '// part of Node\n')
+  const file = join(folder, ARCHIVE)
+  const made = spawnSync('tar', ['-cJf', file, '-C', join(folder, 'src'), 'node-v24.22.3-linux-x64'])
+  if (made.status !== 0) throw new Error('could not make the stand-in archive')
+  return file
+}
+
+function script(sha: string): string {
+  return TEMPLATE.replaceAll('@NODE_VERSION@', '24.22.3').replaceAll('@NODE_BASE_URL@', 'https://127.0.0.1:9/').replaceAll('@NODE_SHA256_LINUX_X64@', sha).replaceAll('@NODE_SHA256_LINUX_ARM64@', sha)
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'fieldbook-bootstrap-'))
+  archive = makeArchive(root)
+  bundle = join(root, 'bundle')
+  mkdirSync(join(bundle, 'pin'), { recursive: true })
+  writeFileSync(join(bundle, 'fieldbook.js'), '// the core\n')
+  writeFileSync(join(bundle, 'pin', 'pin.json'), '{}')
+  writeFileSync(join(bundle, 'setup.sh'), script(createHash('sha256').update(readFileSync(archive)).digest('hex')))
+  chmodSync(join(bundle, 'setup.sh'), 0o755)
+})
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true })
+})
+
+/** Run setup.sh in a home of its own, with the archive already in the cache (unless `cached` is false). */
+function bootstrap(args: readonly string[], { cached = true, env = {} }: { cached?: boolean; env?: NodeJS.ProcessEnv } = {}): { status: number | null; stdout: string; stderr: string } {
+  const home = join(root, 'fb')
+  if (cached) {
+    mkdirSync(join(home, 'cache'), { recursive: true })
+    writeFileSync(join(home, 'cache', ARCHIVE), readFileSync(archive))
+  }
+  const result = spawnSync(join(bundle, 'setup.sh'), [...args], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: join(root, 'home'), FIELDBOOK_HOME: home, ...env } })
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr }
+}
+
+const nodeDir = (): string => join(root, 'fb', 'data', 'node', '24.22.3')
+
+describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
+  it("checks the archive against the pinned SHA-256, unpacks it with a list of its files, and runs the core with the options", () => {
+    const first = bootstrap(['--server', 'YOUR-SERVER.local', '--yes'])
+    expect(first.stderr).toBe('')
+    expect(first.status).toBe(0)
+    expect(first.stdout).toContain(`Using the Node archive downloaded before (${join(root, 'fb', 'cache', ARCHIVE)}).`)
+    expect(first.stdout).toContain(`Installed Node 24.22.3 in ${nodeDir()}.`)
+    expect(first.stdout).toContain(`node ran: ${join(bundle, 'fieldbook.js')} setup --server YOUR-SERVER.local --yes`)
+    // The list names each file Node came with, and not itself.
+    const list = readFileSync(join(nodeDir(), '.fieldbook-sha256sums'), 'utf8')
+    expect(list.split('\n').filter((line) => line !== '').map((line) => line.slice(66)).sort()).toEqual(['./bin/node', './lib/some.js'])
+    expect(spawnSync('sha256sum', ['-c', '.fieldbook-sha256sums'], { cwd: nodeDir() }).status).toBe(0)
+    // Fieldbook's folders are the person's alone.
+    expect(statSync(join(root, 'fb', 'data')).mode & 0o777).toBe(0o700)
+    // The second time, Node is there and whole: nothing is unpacked.
+    const second = bootstrap(['--yes'])
+    expect(second.stdout).toContain(`Node 24.22.3 is installed in ${nodeDir()}, and whole.`)
+    expect(second.stdout).toContain('made: []')
+  })
+
+  it('tells the core which folders on the way to its own it made, so that uninstall can remove them', () => {
+    const home = join(root, 'home')
+    mkdirSync(home)
+    mkdirSync(join(root, 'cache-home', 'fieldbook'), { recursive: true })
+    writeFileSync(join(root, 'cache-home', 'fieldbook', ARCHIVE), readFileSync(archive))
+    const result = spawnSync(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: home, XDG_CACHE_HOME: join(root, 'cache-home') } })
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toContain(`made: [${join(home, '.local', 'share')}\n${join(home, '.local')}]`)
+  })
+
+  it('says the download failed, with what to do, when the archive is not there yet', () => {
+    const result = bootstrap(['--yes'], { cached: false })
+    expect(result.status).toBe(24)
+    expect(result.stderr).toMatch(/^setup\.sh: the download of https:\/\/127\.0\.0\.1:9\/node-v24\.22\.3-linux-.*\.tar\.xz failed\. Check the network connection/m)
+    expect(existsSync(nodeDir())).toBe(false)
+  })
+
+  it('unpacks again a copy that is no longer whole', () => {
+    bootstrap(['--yes'])
+    writeFileSync(join(nodeDir(), 'lib', 'some.js'), '// changed\n')
+    const again = bootstrap(['--yes'])
+    expect(again.stdout).toContain('Installed Node 24.22.3')
+    expect(readFileSync(join(nodeDir(), 'lib', 'some.js'), 'utf8')).toBe('// part of Node\n')
+  })
+
+  it('refuses an archive that is not the pinned one, and deletes it', () => {
+    writeFileSync(join(bundle, 'setup.sh'), script('0'.repeat(64)))
+    const result = bootstrap(['--yes'])
+    // The one in the cache does not match, so it downloads: from a closed port, here.
+    expect(result.status).toBe(24)
+    expect(existsSync(nodeDir())).toBe(false)
+  })
+
+  it('has an exit code of its own for each thing that stops it, and its help', () => {
+    rmSync(join(bundle, 'fieldbook.js'))
+    expect(bootstrap(['--yes'])).toMatchObject({ status: 27, stderr: expect.stringMatching(/is not a whole Fieldbook release bundle/) })
+    writeFileSync(join(bundle, 'fieldbook.js'), '// the core\n')
+    expect(bootstrap(['--yes'], { env: { FIELDBOOK_HOME: 'relative/home' } })).toMatchObject({ status: 28, stderr: expect.stringMatching(/FIELDBOOK_HOME must be an absolute path/) })
+    const help = bootstrap(['--help'])
+    expect(help.status).toBe(0)
+    expect(help.stdout).toMatch(/^Usage: \.\/setup\.sh \[--server NAME\]/)
+    expect(existsSync(join(root, 'fb', 'data'))).toBe(false)
+  })
+})

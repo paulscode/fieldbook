@@ -1,0 +1,203 @@
+#!/bin/sh
+# Fieldbook's setup for Linux. It installs the Node that Fieldbook runs on, then hands over to `fieldbook setup`
+# with the options it was given:
+#
+#   ./setup.sh [--server NAME] [--token-file FILE] [--https | --http] [--fix-sandbox] [--yes] [--dry-run]
+#
+# It checks the system, the architecture, glibc and the tools it needs; downloads the pinned Node for this
+# architecture from nodejs.org; checks the archive's SHA-256 against the one written below when this bundle was
+# built (never fetched); unpacks it into the Fieldbook home, with the SHA-256 of each file it unpacked beside them;
+# and runs Fieldbook's core with it. A Node already there and whole is not downloaded again. With --dry-run it
+# writes nothing of Fieldbook's: a Node it needs for the dry run goes in a temporary folder, removed afterwards.
+#
+# Exit codes before the hand-over (fieldbook setup's own after it, listed by ./setup.sh --help):
+#   20  not Linux                          25  the archive's SHA-256 is not the pinned one
+#   21  not x86-64 or arm64                26  the archive could not be unpacked
+#   22  no glibc, or one older than 2.28   27  this folder is not a whole release bundle
+#   23  a tool it needs is missing         28  HOME or FIELDBOOK_HOME does not say where Fieldbook goes
+#   24  the download failed
+set -eu
+unset CDPATH
+
+# Written in by the build from pin/pin.json.
+NODE_VERSION='@NODE_VERSION@'
+NODE_BASE_URL='@NODE_BASE_URL@'
+NODE_SHA256_X64='@NODE_SHA256_LINUX_X64@'
+NODE_SHA256_ARM64='@NODE_SHA256_LINUX_ARM64@'
+
+# The list of Node's files and their SHA-256, beside them (fieldbook doctor and update check it).
+SUMS=.fieldbook-sha256sums
+
+say() { printf '%s\n' "$*"; }
+fail() {
+  code=$1
+  shift
+  printf 'setup.sh: %s\n' "$*" >&2
+  exit "$code"
+}
+
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+core=$here/fieldbook.js
+if [ ! -f "$core" ] || [ ! -f "$here/pin/pin.json" ]; then
+  fail 27 "$here is not a whole Fieldbook release bundle (fieldbook.js and pin/ belong beside setup.sh). Unpack the bundle again."
+fi
+
+dry_run=no
+for arg in "$@"; do
+  case $arg in
+    -h | --help)
+      say "Usage: ./setup.sh [--server NAME] [--token-file FILE] [--https | --http] [--fix-sandbox] [--yes] [--dry-run]"
+      say "It installs Node $NODE_VERSION for Fieldbook, then runs fieldbook setup with these options."
+      say "Its own exit codes: 20 not Linux, 21 not x86-64 or arm64, 22 no glibc 2.28 or newer, 23 a tool missing"
+      say "(curl or wget, tar, xz, sha256sum), 24 the download failed, 25 the archive is not the pinned one, 26 it"
+      say "could not be unpacked, 27 the bundle is not whole, 28 HOME or FIELDBOOK_HOME is not usable."
+      say "fieldbook setup --help says the rest, once Node is installed."
+      exit 0
+      ;;
+    --dry-run) dry_run=yes ;;
+  esac
+done
+
+# This computer.
+case $(uname -s) in
+  Linux) ;;
+  *) fail 20 "this is Fieldbook's setup for Linux, and this system is $(uname -s)." ;;
+esac
+case $(uname -m) in
+  x86_64 | amd64) arch=x64 sha=$NODE_SHA256_X64 ;;
+  aarch64 | arm64) arch=arm64 sha=$NODE_SHA256_ARM64 ;;
+  *) fail 21 "Fieldbook runs on x86-64 and arm64, and this computer is $(uname -m)." ;;
+esac
+glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+case $glibc in
+  'glibc '*) glibc=${glibc#glibc } ;;
+  *) fail 22 "this system's C library is not glibc (Alpine and other musl systems are not supported): Node $NODE_VERSION needs glibc 2.28 or newer." ;;
+esac
+major=${glibc%%.*}
+minor=${glibc#*.}
+minor=${minor%%.*}
+if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 28 ]; }; then
+  fail 22 "this system has glibc $glibc, and Node $NODE_VERSION needs 2.28 or newer (Ubuntu 20.04, Debian 10, Fedora 29 or later)."
+fi
+if command -v curl > /dev/null 2>&1; then
+  fetch=curl
+elif command -v wget > /dev/null 2>&1; then
+  fetch=wget
+else
+  fail 23 'it needs curl or wget to download Node: install one (sudo apt install curl, or sudo dnf install curl), then run it again.'
+fi
+for tool in tar xz sha256sum; do
+  command -v "$tool" > /dev/null 2>&1 || fail 23 "it needs $tool: install it (the package is xz-utils for xz on Debian and Ubuntu, xz on Fedora), then run it again."
+done
+
+# Where Fieldbook's files go: as fieldbook works it out (FIELDBOOK_HOME, or the XDG folders).
+if [ -n "${FIELDBOOK_HOME:-}" ]; then
+  case $FIELDBOOK_HOME in
+    /*) ;;
+    *) fail 28 "FIELDBOOK_HOME must be an absolute path (it is \"$FIELDBOOK_HOME\")." ;;
+  esac
+  data=$FIELDBOOK_HOME/data
+  cache=$FIELDBOOK_HOME/cache
+else
+  case ${HOME:-} in
+    /*) ;;
+    *) fail 28 'HOME is not set to a folder, so where Fieldbook goes cannot be told.' ;;
+  esac
+  case ${XDG_DATA_HOME:-} in
+    /*) data=$XDG_DATA_HOME/fieldbook ;;
+    *) data=$HOME/.local/share/fieldbook ;;
+  esac
+  case ${XDG_CACHE_HOME:-} in
+    /*) cache=$XDG_CACHE_HOME/fieldbook ;;
+    *) cache=$HOME/.cache/fieldbook ;;
+  esac
+fi
+node_dir=$data/node/$NODE_VERSION
+file=node-v$NODE_VERSION-linux-$arch.tar.xz
+url=$NODE_BASE_URL$file
+
+# Whether a copy of Node is there and whole: every file it unpacked still has its SHA-256.
+whole() {
+  [ -x "$1/bin/node" ] && [ -f "$1/$SUMS" ] && (cd "$1" && sha256sum -c "$SUMS" > /dev/null 2>&1)
+}
+
+# The archive's SHA-256 is the pinned one.
+pinned() {
+  printf '%s  %s\n' "$sha" "$1" | sha256sum -c - > /dev/null 2>&1
+}
+
+# Download the archive to $1, and check it.
+download() {
+  say "Downloading Node $NODE_VERSION for $arch from nodejs.org..."
+  rm -f "$1"
+  case $fetch in
+    curl) curl -fsSL --proto '=https' --retry 3 -o "$1" "$url" || fail 24 "the download of $url failed. Check the network connection (and the proxy, if one is set), then run setup.sh again." ;;
+    wget) wget -q --https-only -O "$1" "$url" || fail 24 "the download of $url failed. Check the network connection (and the proxy, if one is set), then run setup.sh again." ;;
+  esac
+  if ! pinned "$1"; then
+    rm -f "$1"
+    fail 25 "the archive downloaded from $url is not the one Fieldbook pins: its SHA-256 differs. It was deleted. Run setup.sh again; if it happens again, the download is being changed on its way."
+  fi
+}
+
+# Unpack the archive $1 into the folder $2, with the list of its files, all or nothing.
+unpack() {
+  part=$2.part-$$
+  rm -rf "$part"
+  mkdir -p "$part"
+  if ! tar -xJf "$1" -C "$part" --strip-components=1; then
+    rm -rf "$part"
+    fail 26 "the Node archive could not be unpacked into $(dirname -- "$2"). Is there room?"
+  fi
+  # The list is written beside the folder, so that it does not list itself, then moved in.
+  if ! (cd "$part" && find . -type f -exec sha256sum {} +) > "$part.sums"; then
+    rm -rf "$part" "$part.sums"
+    fail 26 "the list of Node's files could not be written in $(dirname -- "$2")."
+  fi
+  mv "$part.sums" "$part/$SUMS"
+  rm -rf "$2"
+  mv "$part" "$2"
+}
+
+# A dry run writes nothing of Fieldbook's: with no Node of its own yet, it gets one in a temporary folder.
+if [ "$dry_run" = yes ] && ! whole "$node_dir"; then
+  say "Would download Node $NODE_VERSION for $arch from $url, check its SHA-256, and unpack it into $node_dir."
+  temp=$(mktemp -d)
+  trap 'rm -rf "$temp"' EXIT
+  download "$temp/$file"
+  unpack "$temp/$file" "$temp/node"
+  status=0
+  "$temp/node/bin/node" "$core" setup "$@" || status=$?
+  exit "$status"
+fi
+
+# The folders on the way that are not there yet: fieldbook setup notes them, and uninstall removes them when empty.
+missing_above() {
+  folder=$(dirname -- "$1")
+  while [ "$folder" != / ] && [ "$folder" != "${HOME:-/}" ] && [ ! -d "$folder" ]; do
+    printf '%s\n' "$folder"
+    folder=$(dirname -- "$folder")
+  done
+}
+
+if whole "$node_dir"; then
+  say "Node $NODE_VERSION is installed in $node_dir, and whole."
+  made=''
+else
+  made=$(missing_above "$data"; missing_above "$cache")
+  # Fieldbook's own folders are the person's alone.
+  (umask 077 && mkdir -p "$data/node" "$cache")
+  archive=$cache/$file
+  if [ -f "$archive" ] && pinned "$archive"; then
+    say "Using the Node archive downloaded before ($archive)."
+  else
+    download "$archive.part"
+    mv "$archive.part" "$archive"
+  fi
+  unpack "$archive" "$node_dir"
+  say "Installed Node $NODE_VERSION in $node_dir."
+fi
+
+FIELDBOOK_BOOTSTRAP_MADE=$made
+export FIELDBOOK_BOOTSTRAP_MADE
+exec "$node_dir/bin/node" "$core" setup "$@"
