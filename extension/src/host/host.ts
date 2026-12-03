@@ -8,6 +8,7 @@ import { clearStoppedOnPurpose, loadConfig, readToken, shellQuote } from '@field
 import type { FieldbookPaths, OtherInteraction, PresetId, QuestionAnswer, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { MODES } from '../shared/model.ts'
+import { showControls } from '../shared/text.ts'
 import type { ActionId, AgentView, ApprovalItem, Composer, ContextChip, Mode, PanelNotice, PanelState, ServerView, StatusLine, UserItem } from '../shared/model.ts'
 import { FolderRefusedError } from './backend/AgentBackend.ts'
 import type { AgentBackend, ApprovalRequest, Disposable, QuestionRequest } from './backend/AgentBackend.ts'
@@ -177,7 +178,7 @@ export class FieldbookHost {
   start(): Promise<void> {
     this.#starting ??= this.#start().catch((error: unknown) => {
       this.#env.log.error(`Fieldbook could not start: ${message(error)}`)
-      this.#notice(words.failedAction('start', `Fieldbook could not start: ${message(error)}`))
+      this.#notice(words.failedAction('start', `Fieldbook could not start: ${showControls(message(error))}`))
     })
     return this.#starting
   }
@@ -273,7 +274,7 @@ export class FieldbookHost {
       }
     } catch (error) {
       this.#env.log.error(`${intent.type}: ${message(error)}`)
-      this.#notice(words.failedAction(intent.type, message(error)))
+      this.#notice(words.failedAction(intent.type, showControls(message(error))))
     }
   }
 
@@ -811,7 +812,7 @@ export class FieldbookHost {
       if (chip.kind === 'image') continue
       if ((await underFolder(resolve(folder.path, chip.path), folder.path)) === undefined) {
         this.#env.log.warn(`Left out ${chip.path}: it is not inside the folder.`)
-        this.#notice(words.failedAction('chips', `Fieldbook left out ${chip.path}: it is not inside this folder.`))
+        this.#notice(words.failedAction('chips', `Fieldbook left out ${showControls(chip.path)}: it is not inside this folder.`))
         continue
       }
       if (chip.kind === 'file') resolved.push({ kind: 'file', path: chip.path })
@@ -862,7 +863,7 @@ export class FieldbookHost {
     const target = await underFolder(resolve(base, path), folder.path)
     if (target === undefined) {
       this.#env.log.warn(`Not opened: ${path} is not inside the folder.`)
-      this.#notice(words.failedAction('openFile', `Fieldbook opens only files inside this folder: ${path} is not.`))
+      this.#notice(words.failedAction('openFile', `Fieldbook opens only files inside this folder: ${showControls(path)} is not.`))
       return
     }
     await this.#env.openFile(target, line, endLine)
@@ -1028,7 +1029,7 @@ export class FieldbookHost {
     if (path === undefined) return
     const inside = await underFolder(resolve(folder.path, path), folder.path)
     if (inside === undefined) {
-      this.#notice(words.failedAction('chips', `Fieldbook attaches only files inside this folder: ${path} is not.`))
+      this.#notice(words.failedAction('chips', `Fieldbook attaches only files inside this folder: ${showControls(path)} is not.`))
       return
     }
     const chip: ContextChip = { kind: 'file', path: relative(folder.path, inside) }

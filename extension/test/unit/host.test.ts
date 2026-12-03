@@ -607,6 +607,17 @@ describe('a message, its answer, and an approval, through the host', () => {
     await h.dispose()
   })
 
+  it('names hidden characters in a path it repeats in a notice: a link, a chip, a picked file', async () => {
+    const { host: h, env } = host()
+    await h.start()
+    await h.handle({ type: 'openFile', path: '/etc/\u202Edwssap' })
+    expect(h.state.notices.at(-1)?.text).toBe('Fieldbook opens only files inside this folder: /etc/\u27E8U+202E\u27E9dwssap is not.')
+    env.willPick('../\u200Bsecret')
+    await h.handle({ type: 'pickFile' })
+    expect(h.state.notices.at(-1)?.text).toBe('Fieldbook attaches only files inside this folder: ../\u27E8U+200B\u27E9secret is not.')
+    await h.dispose()
+  })
+
   it('opens only files inside the folder, and only web links, each after its whole address is shown', async () => {
     const { host: h, env } = host()
     await h.handle({ type: 'openFile', path: 'src/a.ts', line: 3 })
