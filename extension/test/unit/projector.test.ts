@@ -78,7 +78,9 @@ describe('a turn with an approval: the real model asks to use the network (think
       subject: 'curl -sS http://YOUR-SERVER.local:8080/health',
       subjectShown: 'curl -sS http://YOUR-SERVER.local:8080/health',
       fullAccess: true,
-      cwd: '/home/you/project',
+      runsIn: '/home/you/project',
+      outsideFolder: false,
+      background: false,
       reason: 'The task requires network access to fetch the health status JSON from the local server.',
       state: 'allowed',
       answerable: false,
@@ -394,6 +396,53 @@ describe('approvals as they arrive on $events', () => {
       { kind: 'interaction', interaction: { kind: 'approval', eventId: 'ev-g', sessionId: 'session-1', toolName: 'write', callId: 'call_g', reason: 'a protected file', displayReason: undefined } },
     ])
     expect(of(guarded.conversation, 'approval')[0]).toMatchObject({ subject: '.git/config', fullAccess: false, confirmation: 'protected-file' })
+  })
+
+  it('shows where a command really runs: its workdir, after a cd, outside the folder, in the background', () => {
+    const call = (callId: string, args: Record<string, unknown>): ProjectorInput[] => [
+      event('tool/call', { turn: 1, step: 1, callId, name: 'bash', arguments: JSON.stringify({ description: 'Run', sandbox_permissions: 'danger-full-access', justification: 'It needs the network.', ...args }) }),
+      { kind: 'interaction', interaction: approvalRequest(callId, `ev-${callId}`) },
+    ]
+    let state = projectAll(fresh(), [event('turn/start', { turn: 1 }), ...call('c1', { command: 'rm -rf build', workdir: '/home/you' })])
+    const card = (callId: string): ApprovalItem => of(state.conversation, 'approval').find((item) => item.callId === callId) as ApprovalItem
+    const tool = (callId: string): ToolItem => of(state.conversation, 'tool').find((item) => item.callId === callId) as ToolItem
+    expect(card('c1')).toMatchObject({ runsIn: '/home/you', outsideFolder: true, background: false })
+    expect(tool('c1').detail).toMatchObject({ runsIn: '/home/you', outsideFolder: true })
+    state = projectAll(state, [
+      event('tool/call', { turn: 1, step: 2, callId: 'w1', name: 'working_directory', arguments: JSON.stringify({ cd: '/home/you/other' }) }),
+      event('working-directory/change', { cwd: '/home/you/other' }),
+      event('tool/result', { turn: 1, step: 2, message: { role: 'tool', toolCallId: 'w1', content: [{ type: 'text', text: '/home/you/other' }], isError: false } }),
+      ...call('c2', { command: 'make install' }),
+      ...call('c3', { command: 'npm test', workdir: 'sub', run_in_background: true }),
+    ])
+    expect(tool('w1').title).toBe('Changed the working folder to /home/you/other')
+    expect(state.conversation).toMatchObject({ cwd: '/home/you/project', workingDirectory: '/home/you/other' })
+    expect(card('c2')).toMatchObject({ runsIn: '/home/you/other', outsideFolder: true })
+    expect(card('c3')).toMatchObject({ runsIn: '/home/you/other/sub', outsideFolder: true, background: true })
+    expect(tool('c3').detail).toMatchObject({ runsIn: '/home/you/other/sub', background: true })
+    // Once it ran, where dsh says it ran.
+    state = project(state, event('tool/result', { turn: 1, step: 2, message: { role: 'tool', toolCallId: 'c2', content: [{ type: 'text', text: 'ok' }], isError: false }, meta: { cwd: '/home/you/project' } }))
+    expect(tool('c2').detail).toMatchObject({ runsIn: '/home/you/project', outsideFolder: false })
+    // A relative workdir that climbs out of the folder is outside it.
+    state = projectAll(fresh(), [event('turn/start', { turn: 1 }), ...call('c4', { command: 'ls', workdir: '../..' })])
+    expect(card('c4')).toMatchObject({ runsIn: '/home', outsideFolder: true })
+    // The file a file tool changes, resolved against the working folder.
+    state = projectAll(fresh(), [
+      event('turn/start', { turn: 1 }),
+      event('working-directory/change', { cwd: '/home/you/other' }),
+      event('tool/call', { turn: 1, step: 1, callId: 'f1', name: 'write', arguments: JSON.stringify({ file_path: 'notes.md', content: 'x' }) }),
+      { kind: 'interaction', interaction: { kind: 'approval', eventId: 'ev-f1', sessionId: 'session-1', toolName: 'write', callId: 'f1', reason: 'escalate sandbox to danger-full-access: notes', displayReason: undefined } },
+    ])
+    expect(card('f1')).toMatchObject({ subject: 'notes.md', path: '/home/you/other/notes.md', runsIn: undefined, outsideFolder: true })
+    expect(tool('f1').title).toBe('Writing /home/you/other/notes.md')
+  })
+
+  it('takes the working folder from the snapshot, when a cd was before the history shown', () => {
+    const state = project(fresh(), {
+      kind: 'snapshot',
+      snapshot: { type: 'snapshot', header: { id: 'session-1', cwd: '/home/you/project' } as FollowSnapshot['header'], cursor: 0, events: [], hasMore: true, projections: { workingDirectory: '/home/you/project/sub' }, activeAttempt: undefined },
+    })
+    expect(state.conversation).toMatchObject({ cwd: '/home/you/project', workingDirectory: '/home/you/project/sub' })
   })
 
   it('stops being answerable when the turn ends without an answer', () => {

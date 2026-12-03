@@ -138,11 +138,23 @@ export type ToolDetail =
       readonly description: string | undefined
       /** The model asked to run it outside the sandbox (an approval decides). */
       readonly fullAccess: boolean
+      /**
+       * The folder it runs in: its `workdir` resolved against the agent's working folder (which a `cd` moves), and,
+       * once it ran, the folder dsh says it ran in. `undefined` while neither is known.
+       */
+      readonly runsIn: string | undefined
+      /** `runsIn` is outside the session's folder. */
+      readonly outsideFolder: boolean
       readonly exitCode: number | undefined
-      /** It went on running after its turn, or was started in the background. */
+      /** It runs in the background: started so (`run_in_background`), or it went on running after its call answered. */
       readonly background: boolean
     }
-  | { readonly tool: 'read'; readonly path: string; readonly lines: LineRange | undefined }
+  | {
+      readonly tool: 'read'
+      /** The file: absolute once the model's path is resolved against the agent's working folder. */
+      readonly path: string
+      readonly lines: LineRange | undefined
+    }
   | {
       readonly tool: 'search'
       /** What was looked for: a pattern of text, or of file names. */
@@ -154,6 +166,7 @@ export type ToolDetail =
     }
   | {
       readonly tool: 'edit'
+      /** The file: absolute once the model's path is resolved against the agent's working folder. */
       readonly path: string
       readonly added: number
       readonly removed: number
@@ -212,8 +225,17 @@ export interface ApprovalItem extends ItemBase {
   readonly subjectShown: string
   /** It runs outside the sandbox: with the network, and every file the person can change. */
   readonly fullAccess: boolean
-  /** The folder it runs in. */
-  readonly cwd: string | undefined
+  /**
+   * For a command, the folder it runs in: its `workdir` resolved against the agent's working folder, which a `cd`
+   * moves. `undefined` for a file tool, and while the call is not known.
+   */
+  readonly runsIn: string | undefined
+  /** For a file tool, the file it changes, resolved the same way. */
+  readonly path: string | undefined
+  /** `runsIn`, or `path`, is outside the session's folder: the card warns. */
+  readonly outsideFolder: boolean
+  /** A command started in the background (`run_in_background`): it keeps running after it is allowed. */
+  readonly background: boolean
   /** Why, in the agent's own words (to be labelled as such), with control characters made visible. */
   readonly reason: string | undefined
   /** Files this session changed that the command will run: a package manifest's scripts, a Makefile, tests. */
@@ -314,7 +336,13 @@ export interface QueuedMessage {
 /** One session's conversation. */
 export interface Conversation {
   readonly sessionId: string
+  /** The session's folder: where it was started, and what its sandbox lets it change. */
   readonly cwd: string | undefined
+  /**
+   * The agent's working folder: where its commands run and its relative paths start. The session's folder, until the
+   * agent moves it (`working_directory` with `cd`); its sandbox stays the session's folder.
+   */
+  readonly workingDirectory: string | undefined
   readonly title: string | undefined
   /** The agent preset the session was created with (Fieldbook's: `fieldbook`, `fieldbook-chat`, …). */
   readonly preset: string | undefined

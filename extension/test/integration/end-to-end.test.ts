@@ -104,7 +104,7 @@ describe.skipIf(settings === undefined)('end to end: a prompt, an approval answe
     bridge.receive({ type: 'intent', intent: { type: 'send', text: `Run it. ${call}`, chips: [], how: 'queue' } })
     await eventually(() => items(host.state).some((item) => item.kind === 'approval' && item.answerable), 60_000, 'the approval card')
     const card = items(host.state).find((item): item is ApprovalItem => item.kind === 'approval') as ApprovalItem
-    expect(card).toMatchObject({ state: 'waiting', toolName: 'bash', subject: 'echo approved-in-the-panel', fullAccess: true, reason: 'The test needs the network.', cwd: home.project })
+    expect(card).toMatchObject({ state: 'waiting', toolName: 'bash', subject: 'echo approved-in-the-panel', fullAccess: true, reason: 'The test needs the network.', runsIn: home.project, outsideFolder: false })
     expect(host.state.status).toMatchObject({ phase: 'waiting-you', text: 'Waiting for your OK' })
     expect(statusBar.at(-1)).toBe('Fieldbook: needs your OK')
     // Nothing ran before the answer.

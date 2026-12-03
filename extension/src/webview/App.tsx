@@ -89,7 +89,7 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
         </button>
       ) : null}
       {conversation.items.map((item) => (
-        <ItemView key={item.id} item={item} send={send} settings={state.settings} />
+        <ItemView key={item.id} item={item} send={send} settings={state.settings} folder={conversation.cwd} />
       ))}
       {conversation.queued.map((message) => (
         <div key={message.id} className="queued muted">

@@ -10,6 +10,7 @@ function conversation(items: readonly Item[], extra: Partial<Conversation> = {})
   return {
     sessionId: 'session-1',
     cwd: '/home/you/project',
+    workingDirectory: '/home/you/project',
     title: undefined,
     preset: 'fieldbook',
     mode: 'edit',

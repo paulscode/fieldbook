@@ -7,7 +7,8 @@ import { Markdown } from './Markdown.tsx'
 
 type Send = (intent: Intent) => void
 
-export function ItemView({ item, send, settings }: { item: Item; send: Send; settings: PanelSettings }) {
+/** `folder` is the session's folder: a command that runs elsewhere says where. */
+export function ItemView({ item, send, settings, folder }: { item: Item; send: Send; settings: PanelSettings; folder: string | undefined }) {
   switch (item.kind) {
     case 'user':
       return <UserMessage item={item} />
@@ -16,7 +17,7 @@ export function ItemView({ item, send, settings }: { item: Item; send: Send; set
     case 'text':
       return <Answer item={item} send={send} />
     case 'tool':
-      return <ToolCard item={item} />
+      return <ToolCard item={item} folder={folder} />
     case 'approval':
       return <ApprovalCard item={item} send={send} />
     case 'notice':
@@ -81,10 +82,11 @@ function Answer({ item, send }: { item: TextItem; send: Send }) {
 
 const STATE_WORDS: Readonly<Record<ToolItem['state'], string>> = { preparing: 'preparing', running: 'running', done: 'done', failed: 'failed', cancelled: 'stopped' }
 
-function ToolCard({ item }: { item: ToolItem }) {
+function ToolCard({ item, folder }: { item: ToolItem; folder: string | undefined }) {
   const [open, setOpen] = useState(false)
   const detail = item.detail
   const facts: string[] = []
+  if (detail.tool === 'command' && detail.background) facts.push('in the background')
   if (detail.tool === 'command' && detail.exitCode !== undefined && detail.exitCode !== 0) facts.push(`exit ${detail.exitCode}`)
   if (detail.tool === 'edit' && item.state === 'done') facts.push(`+${detail.added} −${detail.removed}`)
   if (detail.tool === 'search' && detail.found !== undefined) facts.push(`${detail.found} found`)
@@ -97,6 +99,12 @@ function ToolCard({ item }: { item: ToolItem }) {
         <span className="tool-title">{item.title}</span>
         <span className="tool-facts">{facts.join(' · ')}</span>
       </button>
+      {detail.tool === 'command' && detail.runsIn !== undefined && detail.runsIn !== folder ? (
+        <div className={detail.outsideFolder ? 'tool-where warning' : 'tool-where'}>
+          In {detail.runsIn}
+          {detail.outsideFolder ? ': outside this session\'s folder' : ''}
+        </div>
+      ) : null}
       {open && more ? (
         <pre className="tool-output">
           {item.outputTruncated ? '…\n' : ''}
@@ -125,7 +133,10 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
       <div className="approval-heading">{heading}</div>
       {item.fullAccess ? <div className="approval-warning">With full access: the network, and every file you can change</div> : null}
       <pre className="approval-subject">{command ? `$ ${item.subjectShown}` : item.subjectShown}</pre>
-      {item.cwd !== undefined ? <div className="approval-where">In {item.cwd}</div> : null}
+      {item.runsIn !== undefined ? <div className="approval-where">In {item.runsIn}</div> : null}
+      {item.path !== undefined && item.path !== item.subject ? <div className="approval-where">The file {item.path}</div> : null}
+      {item.outsideFolder ? <div className="approval-warning">⚠ {command ? 'It runs' : 'The file is'} outside this session's folder</div> : null}
+      {item.background ? <div className="approval-where">It keeps running in the background once allowed.</div> : null}
       {item.reason !== undefined ? (
         <div className="approval-reason">
           <span className="muted">The agent says </span>

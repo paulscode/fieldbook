@@ -3,7 +3,7 @@
 // from the host to a stand-in for the agent and its answer back to the panel. No agent and no server are used.
 import { strict as assert } from 'node:assert'
 import * as vscode from 'vscode'
-import { applyPatches } from '../../src/shared/bridge.ts'
+import { applyPatches, sameValue } from '../../src/shared/bridge.ts'
 import type { HostMessage } from '../../src/shared/bridge.ts'
 import type { PanelState } from '../../src/shared/model.ts'
 import type { FieldbookApi } from '../../src/host/extension.ts'
@@ -82,7 +82,8 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(fake.prompts.length, 1)
       assert.deepEqual(fake.prompts[0]?.parts, [{ type: 'text', text: 'Hello from the test' }])
       // The page has what the host has: the whole state once, then patches.
-      await until(() => JSON.stringify(panelState(testing.messages.sent)) === JSON.stringify(host.state), 'the panel to catch up')
+      // (The same data: a patch may leave the keys of an object in another order, which the page does not see.)
+      await until(() => sameValue(panelState(testing.messages.sent), host.state), 'the panel to catch up')
       const items = panelState(testing.messages.sent)?.conversation?.items ?? []
       assert.deepEqual(items.map((item) => item.kind), ['user', 'text', 'summary'])
       assert.equal(items[1]?.kind === 'text' ? items[1].text : undefined, 'You said: Hello from the test')

@@ -13,8 +13,10 @@ import { FolderRefusedError } from './backend/AgentBackend.ts'
 import type { AgentBackend, ApprovalRequest, QuestionRequest } from './backend/AgentBackend.ts'
 import type { ConnectionState } from './backend/connection.ts'
 import { approvalConfirmation, fullAccessConfirmation } from './approvals/confirm.ts'
+import type { RealLocation } from './approvals/confirm.ts'
 import type { InstallVerdict } from './install/find.ts'
 import { ServerMonitor } from './outcrop/monitor.ts'
+import { isInside, realPathOf } from './paths.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
@@ -242,7 +244,8 @@ export class FieldbookHost {
       }
       if (item.confirmation !== undefined) {
         const folder = this.#env.folder()
-        const dialog = approvalConfirmation(item, folder.kind === 'ok' ? folder.path : undefined)
+        const sessionFolder = controller.projection.conversation.cwd ?? (folder.kind === 'ok' ? folder.path : undefined)
+        const dialog = approvalConfirmation(item, sessionFolder, await realLocation(item.runsIn ?? item.path, sessionFolder))
         if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) {
           this.#env.log.info(`The approval ${itemId} was not confirmed: it still waits.`)
           return
@@ -687,6 +690,17 @@ export class FieldbookHost {
   #now(): number {
     return this.#setup.now?.() ?? Date.now()
   }
+}
+
+/**
+ * Where a call really acts, symbolic links followed, when that differs from its path: for the confirmation, which
+ * names the real folder (a `workdir` through a link can lead anywhere).
+ */
+async function realLocation(path: string | undefined, folder: string | undefined): Promise<RealLocation | undefined> {
+  if (path === undefined || !isAbsolute(path)) return undefined
+  const [real, realFolder] = await Promise.all([realPathOf(path), folder === undefined ? undefined : realPathOf(folder)])
+  if (real === undefined || real === path) return undefined
+  return { path: real, outside: realFolder !== undefined && !isInside(real, realFolder) }
 }
 
 /** The key under which the session a folder last had is remembered. */

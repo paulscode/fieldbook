@@ -40,7 +40,9 @@ import { isProtectedPath } from '../approvals/protected.ts'
 import { changedFilesItRuns } from '../approvals/warnings.ts'
 import { describeFailure } from '../errors.ts'
 import { readPrompt } from './prompt.ts'
-import { detailOf, lineChanges, parseArguments, resultFacts, shortDiffs, shownPath, titleOf, todosOf } from './tools.ts'
+import { resolveWorkdir } from '../paths.ts'
+import { detailOf, isOutside, lineChanges, parseArguments, resolvedPath, resultFacts, shortDiffs, shownPath, titleOf, todosOf } from './tools.ts'
+import type { Whereabouts } from './tools.ts'
 
 // --- Input and output ---
 
@@ -165,7 +167,10 @@ export interface Memory {
   readonly events: readonly SessionEvent[]
   readonly lastSeq: number
   readonly now: number
+  /** The session's folder. */
   readonly cwd: string | undefined
+  /** The agent's working folder now: the session's folder until a `cd` moves it (`working-directory/change`). */
+  readonly workdir: string | undefined
   readonly turn: TurnMemory | undefined
   readonly lastTurn: Activity['lastTurn']
   readonly lastUsage: TokenCount | undefined
@@ -197,6 +202,7 @@ export function emptyProjection(start: ProjectionStart): Projection {
     lastSeq: -1,
     now: 0,
     cwd: start.cwd,
+    workdir: start.cwd,
     turn: undefined,
     lastTurn: undefined,
     lastUsage: undefined,
@@ -217,6 +223,7 @@ export function emptyProjection(start: ProjectionStart): Projection {
   const conversation: Conversation = {
     sessionId: start.sessionId,
     cwd: start.cwd,
+    workingDirectory: start.cwd,
     title: undefined,
     preset: undefined,
     mode: undefined,
@@ -297,7 +304,6 @@ const NOT_DRAWN = new Set([
   'tool/ptc-dispatch',
   'tool/ptc-dispatch-start',
   'web/deepseek-search-llm-request',
-  'working-directory/change',
   'plugin:action-cards/decision',
   'plugin:worktree/created',
 ])
@@ -407,6 +413,16 @@ class Draft {
     this.#put({ kind: 'notice', id, turn: this.#memory.turn?.turn, time, notice, tone, text, detail })
   }
 
+  #workingDirectory(directory: string): void {
+    if (directory !== this.#memory.workdir) this.#remember({ workdir: directory })
+    if (directory !== this.#conversation.workingDirectory) this.#set({ workingDirectory: directory })
+  }
+
+  /** Where a call written now starts from. */
+  #where(): Whereabouts {
+    return { folder: this.#memory.cwd, directory: this.#memory.workdir }
+  }
+
   #tick(time: number | undefined): number {
     const now = time === undefined ? this.#memory.now : Math.max(this.#memory.now, time)
     if (now !== this.#memory.now) this.#remember({ now })
@@ -425,9 +441,12 @@ class Draft {
     if (this.#memory.events.length === 0) {
       this.#set({ hasOlder: snapshot.hasMore, preset: snapshot.header.agentPreset ?? this.#conversation.preset })
       if (snapshot.header.cwd !== undefined) {
-        this.#remember({ cwd: snapshot.header.cwd })
-        this.#set({ cwd: snapshot.header.cwd })
+        this.#remember({ cwd: snapshot.header.cwd, workdir: snapshot.header.cwd })
+        this.#set({ cwd: snapshot.header.cwd, workingDirectory: snapshot.header.cwd })
       }
+      // Where the agent works now, as dsh's summary says: a `cd` before the history shown moved it.
+      const current = snapshot.projections['workingDirectory']
+      if (typeof current === 'string' && current !== '') this.#workingDirectory(current)
     }
     for (const event of snapshot.events) if (event.seq > this.#memory.lastSeq) this.#event(event)
     const active = snapshot.activeAttempt
@@ -449,11 +468,14 @@ class Draft {
   #older(events: readonly SessionEvent[], hasMore: boolean): void {
     const known = new Set(this.#memory.events.map((event) => event.seq))
     const all = [...events.filter((event) => !known.has(event.seq)).map(lighten), ...this.#memory.events].sort((a, b) => a.seq - b.seq)
-    const { interactions, live, listedRunning } = this.#memory
+    const { interactions, live, listedRunning, workdir } = this.#memory
     const liveItems = live === undefined ? [] : this.items.filter((item) => live.created.includes(item.id))
     this.#reset(hasMore)
     this.#remember({ listedRunning })
+    // The working folder now does not change for reading further back.
+    if (workdir !== undefined) this.#workingDirectory(workdir)
     for (const event of all) this.#event(event)
+    if (workdir !== undefined) this.#workingDirectory(workdir)
     // The reply being written is drawn from the stream, which is not kept: its items as they are now carry on.
     if (live !== undefined) {
       for (const item of liveItems) this.#put(item)
@@ -576,6 +598,11 @@ class Draft {
       case 'goal/change':
         this.#goal(data, event.seq, time)
         return
+      case 'working-directory/change': {
+        const cwd = text(data['cwd'])
+        if (cwd !== undefined && cwd !== '') this.#workingDirectory(cwd)
+        return
+      }
       case 'command/run':
         return
       case 'command/done':
@@ -803,7 +830,7 @@ class Draft {
       this.#put(question)
     } else {
       const old = this.#find(`c:${callId}`, 'tool')
-      const detail = old !== undefined && old.state !== 'preparing' && !complete ? old.detail : mergeDetail(old?.detail, detailOf(name, parsed, args))
+      const detail = old !== undefined && old.state !== 'preparing' && !complete ? old.detail : mergeDetail(old?.detail, detailOf(name, parsed, args, this.#where()))
       const state = old !== undefined && old.state !== 'preparing' ? old.state : complete ? 'running' : 'preparing'
       const item: ToolItem = {
         kind: 'tool',
@@ -859,7 +886,7 @@ class Draft {
     if (tool === undefined) {
       // A result whose call is before the history shown.
       const name = call?.name ?? 'tool'
-      const detail = detailOf(name, parseArguments(call?.args ?? ''), call?.args ?? '')
+      const detail = detailOf(name, parseArguments(call?.args ?? ''), call?.args ?? '', this.#where())
       tool = { kind: 'tool', id: `c:${callId}`, turn: whole(data['turn']) ?? this.#memory.turn?.turn, time, callId, name, title: titleOf(name, detail, this.#memory.cwd, 'running'), state: 'running', detail, endedAt: undefined, output: undefined, outputTruncated: false }
     }
     let detail: ToolDetail = tool.detail
@@ -867,7 +894,9 @@ class Draft {
     switch (detail.tool) {
       case 'command': {
         const exitCode = call?.exitCode ?? facts.exitCode
-        detail = { ...detail, exitCode }
+        // Where it ran, as dsh says.
+        const runsIn = facts.cwd ?? detail.runsIn
+        detail = { ...detail, exitCode, runsIn, outsideFolder: isOutside(runsIn, this.#memory.cwd) }
         failed = failed || (exitCode !== undefined && exitCode !== 0)
         break
       }
@@ -956,7 +985,10 @@ class Draft {
     const justification = typeof args?.['justification'] === 'string' ? args['justification'] : undefined
     const said = justification ?? reason?.replace(/^escalate sandbox to [a-z-]+:\s*/i, '')
     const fullAccess = args?.['sandbox_permissions'] === 'danger-full-access' || /^escalate sandbox to danger-full-access/i.test(reason ?? '')
-    const confirmation = fullAccess ? 'full-access' : path !== undefined && isProtectedPath(path, this.#memory.cwd) ? 'protected-file' : undefined
+    // Where it acts, resolved as dsh will: against the agent's working folder now.
+    const runsIn = command === undefined ? undefined : resolveWorkdir(typeof args?.['workdir'] === 'string' ? args['workdir'] : undefined, this.#memory.workdir)
+    const file = command === undefined && path !== undefined ? resolvedPath(path, this.#memory.workdir) : undefined
+    const confirmation = fullAccess ? 'full-access' : file !== undefined && isProtectedPath(file, this.#memory.cwd) ? 'protected-file' : undefined
     return {
       kind: 'approval',
       id,
@@ -967,7 +999,10 @@ class Draft {
       subject,
       subjectShown: showControls(subject),
       fullAccess,
-      cwd: this.#memory.cwd,
+      runsIn,
+      path: file,
+      outsideFolder: isOutside(runsIn ?? file, this.#memory.cwd),
+      background: command !== undefined && args?.['run_in_background'] === true,
       reason: said === undefined || said === '' ? undefined : showControls(said),
       changedFilesItRuns: command === undefined ? [] : changedFilesItRuns(command, this.#memory.changed),
       state,

@@ -25,8 +25,18 @@ export interface Confirmation {
   readonly action: string
 }
 
-/** The dialog for "Allow once" on a card that needs one. */
-export function approvalConfirmation(item: ApprovalItem, sessionFolder: string | undefined): Confirmation {
+/** Where a call really acts, with symbolic links followed, when that is not what its path says. */
+export interface RealLocation {
+  readonly path: string
+  /** It is outside the session's folder (both real paths). */
+  readonly outside: boolean
+}
+
+/**
+ * The dialog for "Allow once" on a card that needs one. `real` is where the command runs, or the file is, with
+ * symbolic links followed, when the host found that it differs from the path.
+ */
+export function approvalConfirmation(item: ApprovalItem, sessionFolder: string | undefined, real?: RealLocation): Confirmation {
   const lines = item.subject.split('\n').length
   const command = item.toolName === 'bash'
   const parts: string[] = []
@@ -37,10 +47,16 @@ export function approvalConfirmation(item: ApprovalItem, sessionFolder: string |
   }
   parts.push('')
   parts.push(command ? `Command${lines > 1 ? ` (${lines} lines)` : ''}:` : 'File:')
-  parts.push(plainCommand(item.subject))
+  parts.push(plainCommand(command ? item.subject : (item.path ?? item.subject)))
+  if (!command && real !== undefined) parts.push(`(really ${plainCommand(real.path)})`)
   parts.push('')
-  const folder = item.cwd ?? sessionFolder
-  if (folder !== undefined) parts.push(`In: ${plainCommand(folder)}`)
+  const folder = command ? (item.runsIn ?? sessionFolder) : undefined
+  if (folder !== undefined) parts.push(`In: ${plainCommand(folder)}${real === undefined ? '' : ` (really ${plainCommand(real.path)})`}`)
+  if (item.outsideFolder || real?.outside === true) {
+    const within = sessionFolder === undefined ? '' : ` (${plainCommand(sessionFolder)})`
+    parts.push(`\u26A0 ${command ? 'It runs' : 'The file is'} outside this session's folder${within}.`)
+  }
+  if (item.background) parts.push('It keeps running in the background after you allow it.')
   for (const path of item.changedFilesItRuns) parts.push(`⚠ This session changed ${plainCommand(path)}, which this command runs.`)
   if (item.reason !== undefined) parts.push(`The agent says: "${plainCommand(item.reason)}"`)
   return {

@@ -4,8 +4,9 @@
 // The tool names are dsh's at the pinned version, as Fieldbook's presets mount them (shared/src/presets.ts): bash,
 // read, read_image, write, edit, glob, grep, job_output, job_list, job_kill, todo_write, and the tools that are not
 // drawn as tool cards (ask_user_question, exit_plan_mode). Anything else is drawn as "other", by its name.
-import { isAbsolute, relative } from 'node:path'
+import { isAbsolute, relative, resolve } from 'node:path'
 import type { FileDiff, LineRange, Todo, ToolDetail, ToolKind, ToolState } from '../../shared/model.ts'
+import { isInside, resolveWorkdir } from '../paths.ts'
 
 /** The arguments of a call, parsed; `undefined` while they are incomplete or when they are not a JSON object. */
 export function parseArguments(text: string): Record<string, unknown> | undefined {
@@ -42,31 +43,43 @@ const ARGUMENTS_LIMIT = 2000
 /** A diff side longer than this is cut short in the model; the counts are made from the whole. */
 const DIFF_TEXT_LIMIT = 8000
 
+/** Where a call starts from: the session's folder, and the agent's working folder when the call was written. */
+export interface Whereabouts {
+  readonly folder: string | undefined
+  readonly directory: string | undefined
+}
+
 /**
  * What the panel knows of a call from its name and arguments. `args` is `undefined` while the model is still
- * writing them (the raw text so far is in `raw`).
+ * writing them (the raw text so far is in `raw`). Paths are resolved as dsh resolves them: against the agent's working
+ * folder.
  */
-export function detailOf(name: string, args: Record<string, unknown> | undefined, raw: string): ToolDetail {
+export function detailOf(name: string, args: Record<string, unknown> | undefined, raw: string, where: Whereabouts = { folder: undefined, directory: undefined }): ToolDetail {
   const kind = toolKind(name)
   const text = (key: string): string | undefined => (typeof args?.[key] === 'string' ? (args[key] as string) : undefined)
   switch (kind) {
-    case 'command':
+    case 'command': {
+      // Where it runs is known once the arguments are: a `workdir` may still be on its way.
+      const runsIn = args === undefined ? undefined : resolveWorkdir(text('workdir'), where.directory)
       return {
         tool: 'command',
         command: text('command') ?? partialString(raw, 'command') ?? '',
         description: text('description'),
         fullAccess: args?.['sandbox_permissions'] === 'danger-full-access',
+        runsIn,
+        outsideFolder: isOutside(runsIn, where.folder),
         exitCode: undefined,
         background: args?.['run_in_background'] === true,
       }
+    }
     case 'read': {
       const offset = whole(args?.['offset'])
       const limit = whole(args?.['limit'])
       const lines: LineRange | undefined = offset === undefined ? undefined : { start: offset, end: limit === undefined ? offset : offset + limit - 1 }
-      return { tool: 'read', path: text('file_path') ?? text('path') ?? partialString(raw, 'file_path') ?? '', lines }
+      return { tool: 'read', path: resolvedPath(text('file_path') ?? text('path') ?? partialString(raw, 'file_path') ?? '', where.directory), lines }
     }
     case 'edit':
-      return { tool: 'edit', path: text('file_path') ?? partialString(raw, 'file_path') ?? '', added: 0, removed: 0, created: false, diffs: [] }
+      return { tool: 'edit', path: resolvedPath(text('file_path') ?? partialString(raw, 'file_path') ?? '', where.directory), added: 0, removed: 0, created: false, diffs: [] }
     case 'search':
       return { tool: 'search', pattern: text('pattern') ?? partialString(raw, 'pattern') ?? '', path: text('path') ?? text('include'), found: undefined }
     case 'todo':
@@ -92,9 +105,21 @@ export function todosOf(value: unknown): Todo[] {
 
 /** A path as the panel shows it: relative to the session's folder when it is inside it. */
 export function shownPath(path: string, cwd: string | undefined): string {
-  if (cwd === undefined || !isAbsolute(path)) return path
+  if (cwd === undefined || !isAbsolute(path) || !isInside(path, cwd)) return path
   const inside = relative(cwd, path)
-  return inside === '' || inside.startsWith('..') || isAbsolute(inside) ? path : inside
+  return inside === '' ? path : inside
+}
+
+/** A file tool's path as dsh resolves it: against the agent's working folder, when relative. */
+export function resolvedPath(path: string, directory: string | undefined): string {
+  if (path === '') return path
+  if (isAbsolute(path)) return resolve(path)
+  return directory === undefined ? path : resolve(directory, path)
+}
+
+/** `path` is known, and outside the session's folder. */
+export function isOutside(path: string | undefined, folder: string | undefined): boolean {
+  return path !== undefined && folder !== undefined && isAbsolute(path) && !isInside(path, folder)
 }
 
 /** The one-line title of a call: what happened, once it is done; what is happening, before. */
@@ -125,12 +150,12 @@ export function titleOf(name: string, detail: ToolDetail, cwd: string | undefine
     case 'web':
       return detail.query !== undefined ? `Searched the web for ${quoted(detail.query)}` : detail.url !== undefined ? `Opened ${detail.url}` : 'Used the web'
     case 'other':
-      return otherTitle(name, parseArguments(detail.arguments))
+      return otherTitle(name, parseArguments(detail.arguments), state)
   }
 }
 
 /** Titles for dsh's tools that have no card of their own. */
-function otherTitle(name: string, args: Record<string, unknown> | undefined): string {
+function otherTitle(name: string, args: Record<string, unknown> | undefined, state: ToolState): string {
   const said = (key: string): string | undefined => {
     const value = args?.[key]
     return typeof value === 'string' && value.trim() !== '' ? firstLine(value) : undefined
@@ -153,8 +178,13 @@ function otherTitle(name: string, args: Record<string, unknown> | undefined): st
       const skill = said('name')
       return skill === undefined ? 'Used a skill' : `Used the skill ${skill}`
     }
-    case 'working_directory':
-      return 'Checked the working folder'
+    case 'working_directory': {
+      // With `cd`, it moves the agent's working folder: where its commands run from then on.
+      const to = said('cd')
+      if (to === undefined) return 'Checked the working folder'
+      if (state === 'failed') return `Could not change the working folder to ${to}`
+      return state === 'done' ? `Changed the working folder to ${to}` : `Changing the working folder to ${to}`
+    }
     case 'create_goal':
       return 'Set a goal'
     case 'update_goal':
@@ -218,6 +248,8 @@ export interface ResultFacts {
   readonly exitCode: number | undefined
   /** dsh's own name for a failure (`FS_EDIT_NOT_FOUND`, `INVALID_ARGS`, …). */
   readonly errorCode: string | undefined
+  /** Where a command ran, as dsh reports it. */
+  readonly cwd: string | undefined
 }
 
 /** Read a `tool/result` event's data. */
@@ -247,6 +279,7 @@ export function resultFacts(data: Record<string, unknown>): ResultFacts {
     found: typeof total === 'number' ? total : Array.isArray(paths) ? paths.length : undefined,
     exitCode: marker === null ? undefined : Number(marker[1]),
     errorCode: typeof error['code'] === 'string' ? error['code'] : undefined,
+    cwd: typeof meta['cwd'] === 'string' && isAbsolute(meta['cwd']) ? meta['cwd'] : undefined,
   }
 }
 

@@ -161,6 +161,16 @@ a {
   color: var(--vscode-errorForeground);
 }
 
+.tool-where {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.95em;
+  padding-left: 4px;
+}
+
+.tool-where.warning {
+  color: var(--vscode-editorWarning-foreground);
+}
+
 .approval {
   border: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-focusBorder));
   padding: 8px;
