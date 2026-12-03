@@ -244,6 +244,10 @@ export function validateConfig(value: unknown): ConfigValidation {
       reportUnknownKeys(givenModel, ['id', 'contextWindow', 'images'], 'model', report)
       const { id, contextWindow, images } = givenModel
       if (id !== undefined) {
+        // An id that a YAML reader takes for a number when it is written bare, such as "+.5", passes here and reaches
+        // dsh as text. dsh's dump (js-yaml) writes it bare, and the dump reader (yaml, YAML 1.2) reads a number there,
+        // so the lockdown check finds the model changed and dsh is not started: it fails closed, and no server names
+        // a model so.
         if (typeof id === 'string' && /^[\x21-\x7E]{1,200}$/.test(id)) model.id = id
         else report('model.id', "model.id must be the model's name on the server, with no spaces in it.")
       }
