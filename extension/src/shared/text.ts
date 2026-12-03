@@ -5,10 +5,11 @@
 
 /**
  * Control characters (but the line break), format characters (bidirectional controls, zero-width characters, the
- * byte-order mark, tags), line and paragraph separators, spaces other than the plain one, variation selectors, and
- * the characters that draw as nothing although they are letters.
+ * byte-order mark, tags), line and paragraph separators, spaces other than the plain one, every character Unicode
+ * says is ignorable by default (variation selectors, fillers, the characters that draw as nothing although they are
+ * letters), the Braille blank, and the combining marks drawn over the character before them (a stroke, a slash).
  */
-const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Zs}]|\u115F|\u1160|\u3164|\uFFA0|[\uFE00-\uFE0F]|[\u{E0100}-\u{E01EF}]/gu
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Zs}\p{Default_Ignorable_Code_Point}]|\u2800|[\u0334-\u0338]|[\u20D2\u20D3\u20E5\u20EA\u20EB]|[\u{E0100}-\u{E01EF}]/gu
 
 const NAMES: Readonly<Record<string, string>> = { '\t': 'TAB', '\r': 'CR', '\u001B': 'ESC', '\0': 'NUL' }
 
@@ -21,6 +22,20 @@ export function showControls(text: string): string {
     const code = character.codePointAt(0) ?? 0
     return `⟨U+${code.toString(16).toUpperCase().padStart(4, '0')}⟩`
   })
+}
+
+/**
+ * The text with every character but printable ASCII and the line break as its code point (`⟨U+043E⟩`, `⟨TAB⟩`): for
+ * what runs, where a letter of another script can look exactly like a Latin one.
+ */
+export function showCodePoints(text: string): string {
+  let out = ''
+  for (const character of text) {
+    const code = character.codePointAt(0) ?? 0
+    if (character === '\n' || (code >= 0x20 && code <= 0x7e)) out += character
+    else out += `\u27E8${NAMES[character] ?? `U+${code.toString(16).toUpperCase().padStart(4, '0')}`}\u27E9`
+  }
+  return out
 }
 
 /** The text with each line break marked at the end of its line (`⏎`): a run of empty lines shows as such. */

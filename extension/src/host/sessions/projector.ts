@@ -40,7 +40,7 @@ import type {
   ToolKind,
   TurnOutcome,
 } from '../../shared/model.ts'
-import { markLineBreaks, showControls } from '../../shared/text.ts'
+import { markLineBreaks, showCodePoints, showControls } from '../../shared/text.ts'
 import { isProtectedPath } from '../approvals/protected.ts'
 import { changedFilesItRuns } from '../approvals/warnings.ts'
 import { describeFailure } from '../errors.ts'
@@ -539,7 +539,7 @@ class Draft {
     const plan = record(projections['plan'])['active']
     if (typeof plan === 'boolean') this.#remember({ planActive: plan })
     const title = projections['title']
-    if (typeof title === 'string') this.#set({ title })
+    if (typeof title === 'string') this.#set({ title: showControls(title) })
     if ('modelSelection' in projections) {
       const effort = record(record(projections['modelSelection'])['next'])['reasoningEffort']
       this.#set({ thinking: typeof effort === 'string' && effort !== 'off' && effort !== 'none' && effort !== '' })
@@ -633,7 +633,8 @@ class Draft {
         else if (typeof data['id'] === 'string') this.#set({ preset: data['id'] })
         return
       case 'session/title':
-        if (typeof data['title'] === 'string') this.#set({ title: data['title'] })
+        // The model writes the title: it is drawn among Fieldbook's own words, with its hidden characters named.
+        if (typeof data['title'] === 'string') this.#set({ title: showControls(data['title']) })
         return
       case 'request/context': {
         const window = whole(data['contextWindow'])
@@ -671,7 +672,7 @@ class Draft {
       case 'command/run':
         return
       case 'command/done':
-        if (data['kind'] === 'error' && typeof data['text'] === 'string') this.#notice(`n:${event.seq}`, 'mode', 'warning', data['text'], time)
+        if (data['kind'] === 'error' && typeof data['text'] === 'string') this.#notice(`n:${event.seq}`, 'mode', 'warning', showControls(data['text']), time)
         return
       default:
         if (!NOT_DRAWN.has(event.type)) this.#unknown(event.type, event.seq, time)
@@ -731,7 +732,7 @@ class Draft {
       durationMs: Math.max(0, time - turn.startedAt),
       tokens: turn.usage,
       steps: turn.steps,
-      filesChanged: turn.files,
+      filesChanged: turn.files.map(showControls),
       error,
     }
     this.#put(summary)
@@ -760,7 +761,7 @@ class Draft {
     switch (kind) {
       case 'tool-jobs': {
         const label = /\(\w+: ([^)\n]*)\) finished/.exec(content)?.[1]
-        what = label === undefined ? 'A background command finished' : `A background command finished (\`${label.length > 80 ? `${label.slice(0, 80)}…` : label}\`)`
+        what = label === undefined ? 'A background command finished' : `A background command finished (\`${showCodePoints(label.length > 80 ? `${label.slice(0, 80)}…` : label)}\`)`
         break
       }
       case 'subagent-settled':
@@ -934,6 +935,7 @@ class Draft {
         endedAt: old?.endedAt,
         output: old?.output,
         outputTruncated: old?.outputTruncated ?? false,
+        errorCode: old?.errorCode,
       }
       this.#put(item)
     }
@@ -986,7 +988,7 @@ class Draft {
       // A result whose call is before the history shown.
       const name = call?.name ?? 'tool'
       const detail = detailOf(name, parseArguments(call?.args ?? ''), call?.args ?? '', this.#where())
-      tool = { kind: 'tool', id: `c:${key}`, turn: whole(data['turn']) ?? this.#memory.turn?.turn, time, callId, name, title: titleOf(name, detail, this.#memory.cwd, 'running'), state: 'running', detail, endedAt: undefined, output: undefined, outputTruncated: false }
+      tool = { kind: 'tool', id: `c:${key}`, turn: whole(data['turn']) ?? this.#memory.turn?.turn, time, callId, name, title: titleOf(name, detail, this.#memory.cwd, 'running'), state: 'running', detail, endedAt: undefined, output: undefined, outputTruncated: false, errorCode: undefined }
     }
     let detail: ToolDetail = tool.detail
     let failed = facts.failed
@@ -1030,6 +1032,7 @@ class Draft {
       endedAt: time,
       output: output === '' ? undefined : output,
       outputTruncated: !quiet && facts.output.length > OUTPUT_LIMIT,
+      errorCode: facts.errorCode,
     })
   }
 
@@ -1111,7 +1114,8 @@ class Draft {
       callKnown: call !== undefined,
       toolName,
       subject,
-      subjectShown: markLineBreaks(showControls(subject)),
+      // What runs, with every character but printable ASCII as its code point; a path with its hidden characters named.
+      subjectShown: markLineBreaks(command === undefined ? showControls(subject) : showCodePoints(subject)),
       subjectLines: subject.split('\n').length,
       fullAccess,
       runsIn,
@@ -1120,7 +1124,7 @@ class Draft {
       background: command !== undefined && args?.['run_in_background'] === true,
       change: call === undefined ? undefined : proposedChange(call.name, args),
       reason: said === undefined ? undefined : showControls(said),
-      changedFilesItRuns: command === undefined ? [] : changedFilesItRuns(command, this.#memory.changed),
+      changedFilesItRuns: command === undefined ? [] : changedFilesItRuns(command, this.#memory.changed).map(showControls),
       state,
       answerable: state === 'waiting' && joined && call !== undefined,
       confirmation,
@@ -1153,7 +1157,7 @@ class Draft {
     const operation = text(data['operation'])
     if (objective === undefined || operation === undefined) return
     const said: Record<string, string> = { create: 'Goal set', complete: 'Goal reached', pause: 'Goal paused', resume: 'Goal resumed', clear: 'Goal cleared' }
-    this.#notice(`n:${seq}`, 'woke', 'info', `${said[operation] ?? 'Goal changed'}: ${objective}`, time)
+    this.#notice(`n:${seq}`, 'woke', 'info', `${said[operation] ?? 'Goal changed'}: ${showControls(objective)}`, time)
   }
 
   #unknown(type: string, seq: number, time: number): void {

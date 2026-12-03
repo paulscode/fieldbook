@@ -223,6 +223,8 @@ export interface ToolItem extends ItemBase {
   /** What the tool answered, or why it failed: its end, when long (`outputTruncated`). */
   readonly output: string | undefined
   readonly outputTruncated: boolean
+  /** dsh's own name for why it failed (`SANDBOX_UNAVAILABLE`, `INVALID_ARGS`, …), from the result's structured error. */
+  readonly errorCode: string | undefined
 }
 
 /**

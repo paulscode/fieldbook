@@ -22,6 +22,7 @@ import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
 import { approvalSource } from './sessions/projector.ts'
 import { promptParts } from './sessions/prompt.ts'
+import { SANDBOX_UNAVAILABLE } from './sessions/tools.ts'
 import type { ResolvedChip } from './sessions/prompt.ts'
 
 /** The `fieldbook.*` settings the host reads, for the folder. */
@@ -806,7 +807,8 @@ export class FieldbookHost {
     if (statusError !== undefined) notices.push(words.tokenRefused(statusError.code === 'forbidden'))
     else if (lastError?.kind === 'summary' && lastError.error?.startsWith("The server no longer accepts this computer's token") === true) notices.push(words.tokenRefused(false))
     if (this.#monitor?.facts.notOutcrop === true) notices.push(words.notOutcrop(this.#monitor.host))
-    if (conversation?.items.some((item) => item.kind === 'tool' && item.output?.includes('no sandbox backend is usable') === true) === true) notices.push(words.noSandbox())
+    // From dsh's structured error, never from what a tool printed: a command can print anything.
+    if (conversation?.items.some((item) => item.kind === 'tool' && item.errorCode === SANDBOX_UNAVAILABLE) === true) notices.push(words.noSandbox())
     return notices
   }
 

@@ -4,20 +4,13 @@
 // named, and every character outside printable ASCII as its code point (a Cyrillic letter in a package name can look
 // exactly like a Latin one).
 import type { ApprovalItem } from '../../shared/model.ts'
+import { markLineBreaks, showCodePoints } from '../../shared/text.ts'
 import { lineCount } from '../sessions/tools.ts'
 import type { FileChange } from '../sessions/tools.ts'
 
 /** A text with every line break marked (⏎), and every character but printable ASCII as `⟨U+XXXX⟩`. */
 export function plainCommand(text: string): string {
-  let out = ''
-  for (const character of text) {
-    const code = character.codePointAt(0) ?? 0
-    if (character === '\n') out += '⏎\n'
-    else if (code >= 0x20 && code <= 0x7e) out += character
-    else if (character === '\t') out += '⟨TAB⟩'
-    else out += `⟨U+${code.toString(16).toUpperCase().padStart(4, '0')}⟩`
-  }
-  return out
+  return markLineBreaks(showCodePoints(text))
 }
 
 export interface Confirmation {

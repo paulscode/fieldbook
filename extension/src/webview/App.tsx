@@ -119,7 +119,12 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
   }
   return (
     <div className="conversation" aria-label="The conversation">
-      {conversation.title !== undefined ? <h2 className="title">{conversation.title}</h2> : null}
+      {conversation.title !== undefined ? (
+        <h2 className="title">
+          <span className="muted">Session: </span>
+          <bdi>{conversation.title}</bdi>
+        </h2>
+      ) : null}
       {conversation.hasOlder ? (
         <button type="button" className="link" onClick={() => send({ type: 'loadOlder' })}>
           Show earlier messages

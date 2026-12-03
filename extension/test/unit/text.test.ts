@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { hasHiddenCharacters, markLineBreaks, showControls } from '../../src/shared/text.ts'
+import { hasHiddenCharacters, markLineBreaks, showCodePoints, showControls } from '../../src/shared/text.ts'
+
+describe('showCodePoints', () => {
+  it('keeps printable ASCII and line breaks, and shows every other character as its code point', () => {
+    expect(showCodePoints('npm install @types/n\u043Ede\ncd ~')).toBe('npm install @types/n⟨U+043E⟩de\ncd ~')
+    expect(showCodePoints('a\tb\rc\u001B[0m\u00E9')).toBe('a⟨TAB⟩b⟨CR⟩c⟨ESC⟩[0m⟨U+00E9⟩')
+    expect(showCodePoints('\u{1F600}')).toBe('⟨U+1F600⟩')
+  })
+})
 
 describe('markLineBreaks', () => {
   it('marks every line break at the end of its line, empty lines included', () => {
@@ -25,6 +33,24 @@ describe('showControls', () => {
     expect(showControls('echo safe\rrm -rf ~')).toBe('echo safe⟨CR⟩rm -rf ~')
     expect(showControls('a\u001B[2Kb')).toBe('a⟨ESC⟩[2Kb')
     expect(showControls('a\tb\0c\u007Fd')).toBe('a⟨TAB⟩b⟨NUL⟩c⟨U+007F⟩d')
+  })
+
+  it('names every character Unicode says is ignorable, the Braille blank, and marks drawn over a character', () => {
+    for (const [character, name] of [
+      ['\u034F', 'U+034F'],
+      ['\u17B4', 'U+17B4'],
+      ['\u17B5', 'U+17B5'],
+      ['\u180B', 'U+180B'],
+      ['\u180F', 'U+180F'],
+      ['\u2800', 'U+2800'],
+      ['\u0338', 'U+0338'],
+      ['\u2064', 'U+2064'],
+      ['\u{1D173}', 'U+1D173'],
+    ]) {
+      expect(showControls(`a${character}b`), name).toBe(`a⟨${name}⟩b`)
+    }
+    // Text in other scripts, with its own marks, is left as it is.
+    expect(showControls('\u0915\u093F\u0924\u093E\u092C \u00E9t\u00E9 \u4E2D\u6587')).toBe('\u0915\u093F\u0924\u093E\u092C \u00E9t\u00E9 \u4E2D\u6587')
   })
 
   it('names characters that draw as nothing or as a plain space', () => {

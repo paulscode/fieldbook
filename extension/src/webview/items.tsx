@@ -29,7 +29,7 @@ export function ItemView({ item, send, settings, folder }: { item: Item; send: S
     case 'plan':
       return (
         <div className="plan">
-          <div className="muted">A plan ({item.state})</div>
+          <div className="muted">A plan the agent wrote ({item.state})</div>
           <Markdown text={item.markdown} send={send} />
         </div>
       )
@@ -152,19 +152,20 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
       {item.outsideFolder ? <div className="approval-warning">⚠ {command ? 'It runs' : 'The file is'} outside this session's folder</div> : null}
       {item.background ? <div className="approval-where">It keeps running in the background once allowed.</div> : null}
       {item.change !== undefined ? <ChangeView change={item.change} /> : null}
-      {item.reason !== undefined ? (
-        <div className="approval-reason">
-          <span className="muted">The agent says </span>
-          <q>
-            <bdi>{item.reason}</bdi>
-          </q>
-        </div>
-      ) : null}
       {item.changedFilesItRuns.map((path) => (
         <div key={path} className="approval-changed">
           ⚠ This session changed {path}, which this command runs
         </div>
       ))}
+      {/* The agent's own words come after everything Fieldbook says, framed as the agent's: they can say anything. */}
+      {item.reason !== undefined ? (
+        <figure className="approval-reason">
+          <figcaption className="muted">The agent's reason, in its own words (Fieldbook has not checked it):</figcaption>
+          <blockquote>
+            <bdi>{item.reason}</bdi>
+          </blockquote>
+        </figure>
+      ) : null}
       {answered !== undefined ? (
         <div className="muted">{answered}</div>
       ) : !item.callKnown ? (

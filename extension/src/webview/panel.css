@@ -243,7 +243,20 @@ span.link:focus-visible {
   color: var(--vscode-editorWarning-foreground);
 }
 
-.approval-reason bdi {
+.approval-reason {
+  margin: 0;
+}
+
+.approval-reason blockquote {
+  margin: 2px 0 0;
+  padding: 2px 8px;
+  border-left: 2px solid var(--vscode-textBlockQuote-border, var(--vscode-panel-border));
+  font-style: italic;
+  white-space: pre-wrap;
+}
+
+.approval-reason bdi,
+.title bdi {
   unicode-bidi: isolate;
 }
 

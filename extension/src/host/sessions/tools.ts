@@ -6,7 +6,7 @@
 // drawn as tool cards (ask_user_question, exit_plan_mode). Anything else is drawn as "other", by its name.
 import { isAbsolute, relative, resolve } from 'node:path'
 import type { FileDiff, LineRange, ProposedChange, Todo, ToolDetail, ToolKind, ToolState } from '../../shared/model.ts'
-import { showControls } from '../../shared/text.ts'
+import { showCodePoints, showControls } from '../../shared/text.ts'
 import { isInside, resolveWorkdir } from '../paths.ts'
 
 /** The arguments of a call, parsed; `undefined` while they are incomplete or when they are not a JSON object. */
@@ -175,12 +175,22 @@ export function isOutside(path: string | undefined, folder: string | undefined):
   return path !== undefined && folder !== undefined && isAbsolute(path) && !isInside(path, folder)
 }
 
-/** The one-line title of a call: what happened, once it is done; what is happening, before. */
+/**
+ * The one-line title of a call: what happened, once it is done; what is happening, before. What the model wrote in
+ * it has its hidden characters named, and a command's every character but printable ASCII shown as its code point:
+ * a title is drawn among Fieldbook's own words.
+ */
 export function titleOf(name: string, detail: ToolDetail, cwd: string | undefined, state: ToolState): string {
+  return showControls(rawTitle(name, detail, cwd, state))
+}
+
+function rawTitle(name: string, detail: ToolDetail, cwd: string | undefined, state: ToolState): string {
   switch (detail.tool) {
     case 'command': {
-      const line = firstLine(detail.command)
-      return line === '' ? 'Command' : `$ ${line}`
+      const trimmed = detail.command.trim()
+      if (trimmed === '') return 'Command'
+      const end = trimmed.indexOf('\n')
+      return end === -1 ? `$ ${showCodePoints(trimmed)}` : `$ ${showCodePoints(trimmed.slice(0, end))} …`
     }
     case 'read': {
       if (detail.path === '') return 'Reading a file'
@@ -306,6 +316,9 @@ export interface ResultFacts {
   /** Where a command ran, as dsh reports it. */
   readonly cwd: string | undefined
 }
+
+/** dsh's code for a command that could not run because no sandbox can start on this system. */
+export const SANDBOX_UNAVAILABLE = 'SANDBOX_UNAVAILABLE'
 
 /** Read a `tool/result` event's data. */
 export function resultFacts(data: Record<string, unknown>): ResultFacts {

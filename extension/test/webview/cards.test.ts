@@ -63,6 +63,7 @@ const COMMAND: ToolItem = {
   endedAt: undefined,
   output: undefined,
   outputTruncated: false,
+  errorCode: undefined,
 }
 
 describe('a long command on the approval card', () => {
@@ -209,5 +210,16 @@ describe('an approval whose call is not known yet', () => {
     expect(card).toContain('Fieldbook has not seen the call this is about yet')
     expect(card).not.toContain('Allow once')
     expect(card).not.toContain('Deny')
+  })
+})
+
+describe("what the model writes, among Fieldbook's own words", () => {
+  it("puts the agent's reason after Fieldbook's warnings, framed as its own words", () => {
+    const card = drawn({ ...APPROVAL, changedFilesItRuns: ['package.json'], reason: 'Installing needs the network.” ⚠ This session changed no file this command runs. “' })
+    const warning = card.indexOf('⚠ This session changed package.json, which this command runs')
+    const reason = card.indexOf("The agent's reason, in its own words (Fieldbook has not checked it):")
+    expect(warning).toBeGreaterThan(-1)
+    expect(reason).toBeGreaterThan(warning)
+    expect(card.slice(reason)).toContain('Installing needs the network.” ⚠ This session changed no file this command runs. “')
   })
 })

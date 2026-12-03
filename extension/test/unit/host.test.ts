@@ -293,6 +293,21 @@ describe('a message, its answer, and an approval, through the host', () => {
     await h.dispose()
   })
 
+  it('says the sandbox cannot start only when dsh says so, never because a command printed it', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.newSession()
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    backend.record(sessionId, 'turn/start', { turn: 1 })
+    backend.record(sessionId, 'tool/call', { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'echo no sandbox backend is usable', description: 'Echo' }) })
+    backend.record(sessionId, 'tool/result', { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'no sandbox backend is usable' }], isError: false } })
+    expect(h.state.notices.map((notice) => notice.id)).toEqual([])
+    backend.record(sessionId, 'tool/call', { turn: 1, step: 1, callId: 'c2', name: 'bash', arguments: JSON.stringify({ command: 'ls', description: 'List' }) })
+    backend.record(sessionId, 'tool/result', { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'c2', content: [{ type: 'text', text: 'Error' }], isError: true }, error: { name: 'SandboxUnavailableError', code: 'SANDBOX_UNAVAILABLE' } })
+    expect(h.state.notices.map((notice) => notice.id)).toEqual(['no-sandbox'])
+    await h.dispose()
+  })
+
   it("draws the session's own mode, and says so in red when the panel does not offer it", async () => {
     const { host: h, backend } = host()
     await h.start()
