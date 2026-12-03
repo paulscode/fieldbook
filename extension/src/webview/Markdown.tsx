@@ -1,5 +1,6 @@
-// What the model writes, drawn as Markdown: through a sanitizer first (rehype-sanitize; raw HTML is not drawn at
-// all), as Outcrop's console does. A link is drawn without an address the page could follow (VS Code's webview opens
+// What the model writes, drawn as Markdown: through a sanitizer first (rehype-sanitize), as Outcrop's console does.
+// HTML the model writes (a block, a tag, a comment) is never drawn as HTML, and never dropped unseen either: it is
+// shown as the text it is, so that nothing the model wrote is hidden from the person. A link is drawn without an address the page could follow (VS Code's webview opens
 // an `<a href>` by itself): it is a span the person clicks, which asks the host. The host opens a web link only once
 // the person has seen its whole address in VS Code's own dialog, and a file link (`src/retry.ts#L24`) in the editor,
 // only when the file really is inside the folder. A picture loads only when it is already in the page (`data:`): an
@@ -26,6 +27,35 @@ export function fileTarget(href: string): { path: string; line?: number; endLine
   if (lines === null) return { path }
   const line = Number(lines[1])
   return lines[2] === undefined ? { path, line } : { path, line, endLine: Number(lines[2]) }
+}
+
+/** A node of the HTML tree react-markdown makes, as far as {@link rawAsText} reads it. */
+interface HtmlNode {
+  type: string
+  value?: string
+  tagName?: string
+  properties?: Record<string, unknown>
+  children?: HtmlNode[]
+}
+
+/**
+ * Raw HTML in the tree (react-markdown passes it on as `raw` nodes, which the sanitizer would drop without a trace),
+ * turned into text: a block of it on lines of its own, inline HTML where it stands.
+ */
+export function rawAsText() {
+  const walk = (node: HtmlNode, block: boolean): void => {
+    const children = node.children
+    if (children === undefined) return
+    children.forEach((child, index) => {
+      if (child.type !== 'raw') {
+        walk(child, false)
+        return
+      }
+      const text: HtmlNode = { type: 'text', value: child.value ?? '' }
+      children[index] = block ? { type: 'element', tagName: 'pre', properties: {}, children: [text] } : text
+    })
+  }
+  return (tree: HtmlNode): void => walk(tree, true)
 }
 
 export function Markdown({ text, send }: { text: string; send: (intent: Intent) => void }) {
@@ -66,7 +96,7 @@ export function Markdown({ text, send }: { text: string; send: (intent: Intent) 
   }
   return (
     <div className="markdown">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeSanitize]} components={components} skipHtml>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rawAsText, rehypeSanitize]} components={components}>
         {text}
       </ReactMarkdown>
     </div>
