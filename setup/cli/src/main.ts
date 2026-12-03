@@ -1,6 +1,7 @@
 // The fieldbook command: read the command line, run the command, return the exit code.
 import { UsageError } from './args.ts'
 import { agentCommand } from './commands/agent.ts'
+import { doctorCommand } from './commands/doctor.ts'
 import { runCommand } from './commands/run.ts'
 import { setupCommand } from './commands/setup.ts'
 import { statusCommand } from './commands/status.ts'
@@ -14,6 +15,9 @@ Usage:
   fieldbook setup [--server NAME] [--token-file FILE] [--https | --http] [--fix-sandbox] [--yes] [--dry-run]
       Install Fieldbook on this computer and connect it to your Outcrop server; run again, it changes
       only what is not as it should be. fieldbook setup --help says more.
+  fieldbook doctor [--report] [--json] [--question]
+      Check everything Fieldbook needs, one line each, with what to do about what is not right.
+      --report  also write it, secrets taken out, to a file in Fieldbook's state folder
   fieldbook run "task" [--cwd DIR] [--think] [--chat]
       Do one task in a folder (this one unless --cwd says otherwise), through the shared agent.
       The answer is printed as it is written; each tool call is a line on stderr. When the agent asks
@@ -33,7 +37,8 @@ Usage:
 
 Exit codes:
   0    done
-  1    something failed (the message says what), or the turn ended in an error
+  1    something failed (the message says what), the turn ended in an error, or doctor found something
+       that matters not working
   2    the command line was not understood, or a question needed --yes where there is no terminal
   3    Fieldbook is not set up on this computer
   4    a privacy check failed, so the agent was not started
@@ -63,6 +68,8 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
         return EXIT.ok
       case 'setup':
         return await setupCommand(rest, io)
+      case 'doctor':
+        return await doctorCommand(rest, io)
       case 'run':
         return await runCommand(rest, io)
       case 'status':

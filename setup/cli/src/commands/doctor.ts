@@ -1,0 +1,419 @@
+// fieldbook doctor: every check of Fieldbook on this computer, one line each, green or not, with what to do about
+// each that is not (PLAN §4.12): the install, config.json, the token, the server, the privacy check, the sandbox, the
+// agent, a proxy, free space and git. With --report the same goes to a file in the state folder, secrets taken out.
+//
+// It changes nothing but one thing: the sockets the sandbox hides, which it looks for again and keeps in install.json
+// (setup found them first). It starts nothing, unless --question asks it to put a question to the server.
+import { mkdir, rm } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import {
+  agentStatus,
+  checkPlan,
+  checkToken,
+  ConfigError,
+  CredentialsError,
+  findAgent,
+  findOrStartAgent,
+  GatewayClient,
+  getHealth,
+  getStatus,
+  loadConfig,
+  OutcropError,
+  planStart,
+  readInstall,
+  readToken,
+  verifyRunningDsh,
+  writeFileAtomic,
+  writeInstall,
+} from '@fieldbook/shared'
+import type { AgentStatus, FieldbookConfig, FieldbookPaths, InstallRecord, OutcropHealth, OutcropStatus, StartPlan } from '@fieldbook/shared'
+import { parseArgs } from '../args.ts'
+import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
+import type { Io } from '../context.ts'
+import { coreSource, readOwnPin } from '../core.ts'
+import type { PinJson } from '../core.ts'
+import { checkDshInstall } from '../install-dsh.ts'
+import { checkNodeFiles } from '../node-files.ts'
+import { askFirstQuestion } from '../question.ts'
+import { redacted, Report, tilde } from '../report.ts'
+import type { Mark } from '../report.ts'
+import { checkSandbox, describeSandbox } from '../sandbox.ts'
+import { architectureName, freeSpace, gitVersion, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW } from '../system.ts'
+
+export const DOCTOR_HELP = `fieldbook doctor: check everything Fieldbook needs, one line each, with what to do about what is not right
+
+Usage: fieldbook doctor [--report] [--json] [--question]
+
+  --report    also write it, with the token and other secrets taken out, to a file in Fieldbook's state folder
+              (to attach to an issue), and print where
+  --json      print the checks as JSON instead
+  --question  also put a short question to the server through the agent, as setup does, and say how long the
+              answer took; never while a session of this computer is running
+
+Exit code 0 when everything that matters works (lines marked ! are worth a look, but do not count); 1 when
+something does not; 3 when Fieldbook is not set up on this computer.
+`
+
+/** One check: what it found, marked, and the lines that say what it means and what to do. */
+export interface DoctorCheck {
+  readonly id: string
+  readonly mark: Mark
+  readonly headline: string
+  readonly lines: readonly string[]
+}
+
+export async function doctorCommand(argv: readonly string[], io: Io): Promise<number> {
+  const args = parseArgs(argv, ['report', 'json', 'question', 'help'])
+  if (args.flags.has('help')) {
+    io.out(DOCTOR_HELP)
+    return EXIT.ok
+  }
+  const paths = pathsOf(io)
+  const found = await runChecks(io, paths, { question: args.flags.has('question') })
+  const notSetUp = found.checks.some((check) => check.id === 'not-set-up')
+  const failed = found.checks.some((check) => check.mark === 'fail')
+  if (args.flags.has('json')) {
+    io.out(`${redacted(JSON.stringify({ ok: !failed, checks: found.checks }, null, 2), found.secrets)}\n`)
+  } else {
+    const report = new Report(io)
+    report.say(`Fieldbook doctor ${VERSION}\n`)
+    for (const check of found.checks) report.mark(check.mark, redacted(check.headline, found.secrets), ...check.lines.map((line) => redacted(line, found.secrets)))
+    report.say(failed ? '\nSomething that matters is not working: the lines marked ✗ say what to do.' : '\nEverything that matters works.')
+  }
+  if (args.flags.has('report')) {
+    const file = await writeReport(paths, io, found)
+    io.err(`The report is in ${file}. It has no token in it; look it over before you share it.\n`)
+  }
+  return notSetUp ? EXIT.notSetUp : failed ? EXIT.failed : EXIT.ok
+}
+
+interface Found {
+  readonly checks: DoctorCheck[]
+  /** Values never to show: the token. */
+  readonly secrets: string[]
+}
+
+function check(id: string, mark: Mark, headline: string, ...lines: readonly string[]): DoctorCheck {
+  return { id, mark, headline, lines }
+}
+
+/** Every check, in order; those that need what an earlier one could not find say so instead. */
+export async function runChecks(io: Io, paths: FieldbookPaths, options: { readonly question: boolean }): Promise<Found> {
+  const env = io.env
+  const checks: DoctorCheck[] = []
+  const secrets: string[] = []
+  let install: InstallRecord | undefined
+  try {
+    install = await readInstall(paths.installJson)
+  } catch (error) {
+    checks.push(check('install', 'fail', messageOf(error), 'Run fieldbook setup again: it writes install.json anew.'))
+  }
+  let config: FieldbookConfig | undefined
+  let configError: string | undefined
+  try {
+    config = await loadConfig(paths.configJson)
+  } catch (error) {
+    configError = error instanceof ConfigError ? error.message : messageOf(error)
+  }
+  if (install === undefined && config === undefined && configError === undefined && checks.length === 0) {
+    checks.push(check('not-set-up', 'fail', 'Fieldbook is not set up on this computer.', "Run setup.sh from Fieldbook's release bundle, or fieldbook setup."))
+    return { checks, secrets }
+  }
+
+  const pin = await readOwnPin(coreSource(io.script).pinDir).catch(() => undefined)
+  if (install !== undefined) checks.push(await installCheck(install, pin))
+
+  if (configError !== undefined) checks.push(check('config', 'fail', configError, 'Correct it, or run fieldbook setup again to write it anew.'))
+  else if (config === undefined) checks.push(check('config', 'fail', `${tilde(paths.configJson, env)} is missing.`, 'Run fieldbook setup again.'))
+  else checks.push(check('config', 'ok', `config.json is valid: server ${config.server.url}, ${config.options.commandsNetwork === 'ask' ? 'commands ask before using the network' : 'commands may use the network ("Allowed")'}`))
+
+  // The token and the server.
+  let token: string | undefined
+  let tokenProblem: DoctorCheck | undefined
+  try {
+    token = await readToken(paths.credentialsFile)
+    if (token === undefined) tokenProblem = check('token', 'fail', 'This computer has no token for the server.', 'Give it one: fieldbook setup --token-file FILE.')
+  } catch (error) {
+    tokenProblem = check('token', 'fail', error instanceof CredentialsError ? error.message : messageOf(error))
+  }
+  if (token !== undefined) secrets.push(token)
+  let health: OutcropHealth | undefined
+  let status: OutcropStatus | null = null
+  if (config !== undefined) {
+    const server = await serverChecks(config.server.url, token, tokenProblem)
+    health = server.health
+    status = server.status
+    checks.push(...server.checks)
+  } else if (tokenProblem !== undefined) {
+    checks.push(tokenProblem)
+  }
+
+  // The privacy check, as the agent would run it before a start.
+  let plan: StartPlan | undefined
+  if (install !== undefined && config !== undefined) {
+    const planned = await lockdownCheck(io, paths)
+    plan = planned.plan
+    checks.push(planned.check)
+  }
+
+  // The sandbox, tried again; the sockets it hides, looked for again.
+  if (install !== undefined) checks.push(...(await sandboxChecks(io, paths, install, config)))
+
+  // The agent, and its checks while it runs.
+  const agent = await agentStatus(paths).catch(() => undefined)
+  checks.push(await agentCheck(paths, agent, plan))
+
+  if (options.question) checks.push(await questionCheck(io, paths, agent, config, token, health, status))
+
+  const proxies = proxyVariables(env)
+  checks.push(
+    proxies.length === 0
+      ? check('proxy', 'ok', 'No proxy is set in your environment')
+      : check('proxy', 'warn', `A proxy is set in your environment (${proxies.join(', ')}).`, 'The agent reaches the server directly, not through it; the commands the agent runs use the proxy.'),
+  )
+  const space = freeSpace(paths.dataDir)
+  if (space !== undefined) {
+    checks.push(
+      space.bytes < SPACE_LOW
+        ? check('space', 'warn', `Only ${sizeText(space.bytes)} is free in ${tilde(space.measured, env)}.`, 'Sessions and logs grow there; make room.')
+        : check('space', 'ok', `${sizeText(space.bytes)} free in ${tilde(space.measured, env)}`),
+    )
+  }
+  const git = gitVersion(env)
+  checks.push(git === undefined ? check('git', 'warn', "git is not installed: Fieldbook's undo needs it.", `Install it: ${installCommand(osRelease(), 'git') ?? "install the package git with your system's package manager"}.`) : check('git', 'ok', `git ${git} (Fieldbook's undo uses it)`))
+  return { checks, secrets }
+}
+
+/** Node and dsh: there, the pinned versions, whole; and the pin files the core was built with. */
+async function installCheck(install: InstallRecord, pin: PinJson | undefined): Promise<DoctorCheck> {
+  const problems: string[] = []
+  const fixes = new Set<string>()
+  if (pin !== undefined && install.node.version !== pin.node.version) problems.push(`Node is ${install.node.version}, and this Fieldbook is pinned to ${pin.node.version}.`)
+  const nodeDir = dirname(dirname(install.node.path))
+  const nodeProblems = await checkNodeFiles(nodeDir)
+  if (nodeProblems !== undefined && nodeProblems.length > 0) {
+    problems.push(`Fieldbook's copy of Node is not whole: ${nodeProblems.join(' ')}`)
+    fixes.add("Run setup.sh from Fieldbook's release bundle again: it installs Node anew.")
+  }
+  if (pin !== undefined && install.dsh.version !== pin.dsh.version) problems.push(`DeepSeek Harness is ${install.dsh.version}, and this Fieldbook is pinned to ${pin.dsh.version}.`)
+  const dshProblems = await checkDshInstall(install.dsh.root, install.core.pin, install.dsh.version).catch((error: unknown) => [messageOf(error)])
+  if (dshProblems.length > 0) {
+    problems.push(`DeepSeek Harness is not whole: ${dshProblems.join(' ')}`)
+    fixes.add('Run fieldbook update: it installs it again.')
+  }
+  if (problems.length > 0) return check('install', 'fail', 'The install is not as Fieldbook put it.', ...problems, ...fixes)
+  const installed = `Fieldbook ${install.core.version ?? VERSION}, Node ${install.node.version}, DeepSeek Harness ${install.dsh.version}`
+  if (nodeProblems === undefined) {
+    return check('install', 'warn', `Installed as pinned: ${installed}. Whether Node is whole cannot be told: ${nodeDir} has no list of its files, which setup.sh writes when it unpacks Node.`)
+  }
+  return check('install', 'ok', `Installed as pinned, and whole: ${installed}`)
+}
+
+/** /health, then the token against /v1/models, then the status for the preset and speeds. */
+async function serverChecks(url: string, token: string | undefined, tokenProblem: DoctorCheck | undefined): Promise<{ checks: DoctorCheck[]; health: OutcropHealth | undefined; status: OutcropStatus | null }> {
+  let health: OutcropHealth | undefined
+  let serverCheck: DoctorCheck
+  try {
+    health = await getHealth(url, { timeoutMs: 10_000 })
+    if (health.service !== 'strata') serverCheck = check('server', 'fail', `${url} answers, but not as an Outcrop server.`, 'Check the address in config.json, or run fieldbook setup --server NAME.')
+    else serverCheck = check('server', health.status === 'ok' && health.loaded !== false ? 'ok' : 'warn', serverWords(url, health))
+  } catch (error) {
+    serverCheck = check('server', 'fail', `The server does not answer: ${messageOf(error)}`, 'Is it on, and is this computer on the same network? Its console shows whether Outcrop is running.')
+  }
+  if (health === undefined) return { checks: [tokenProblem ?? check('token', 'warn', "This computer's token could not be checked: the server does not answer."), serverCheck], health, status: null }
+  let tokenCheck: DoctorCheck
+  let status: OutcropStatus | null = null
+  if (token === undefined) {
+    tokenCheck = tokenProblem ?? check('token', 'fail', 'This computer has no token for the server.')
+  } else {
+    try {
+      await checkToken(url, token, { timeoutMs: 15_000 })
+      status = await getStatus(url, token, { health, timeoutMs: 10_000 }).catch(() => null)
+      const name = status?.you.token.name
+      const scopes = status?.you.token.scopes
+      tokenCheck = check('token', 'ok', `The server accepts this computer's token${name === null || name === undefined ? '' : ` (it is called "${name}" there${scopes === null || scopes === undefined || scopes.length === 0 ? '' : `, and may use: ${scopes.join(', ')}`})`}`)
+    } catch (error) {
+      tokenCheck = check('token', 'fail', `The server does not take this computer's token: ${messageOf(error)}`, 'Give it a token that works: fieldbook setup --token-file FILE.')
+    }
+  }
+  if (status !== null && serverCheck.mark !== 'fail') serverCheck = { ...serverCheck, headline: `${serverCheck.headline}${statusWords(status)}` }
+  else if (serverCheck.mark !== 'fail' && token !== undefined && tokenCheck.mark === 'ok') serverCheck = { ...serverCheck, lines: [...serverCheck.lines, 'It does not offer its status for this computer, so its preset and speeds are not shown.'] }
+  return { checks: [tokenCheck, serverCheck], health, status }
+}
+
+function serverWords(url: string, health: OutcropHealth): string {
+  const facts = [health.gateway === null ? null : `gateway ${health.gateway}`, health.model === null ? null : `model ${health.model}`].filter((fact) => fact !== null).join(', ')
+  const state = health.status === 'ok' && health.loaded !== false ? 'answers' : health.status === 'loading' ? 'is loading its model' : health.status === 'switching' ? 'is switching presets' : `says "${health.status ?? 'nothing'}"`
+  return `The server ${state}: ${url}, Outcrop (${facts})${url.startsWith('https://') ? ', over HTTPS' : ', over plain HTTP'}`
+}
+
+function statusWords(status: OutcropStatus): string {
+  const reads = status.speed.readsTokS
+  const writes = status.speed.writesTokS
+  const preset = status.engine.preset === null ? '' : `; preset ${status.engine.preset}`
+  const speeds = reads === null && writes === null ? '' : `; it reads about ${Math.round(reads ?? 0)} tokens a second and writes about ${Math.round(writes ?? 0)}`
+  return `${preset}${speeds}`
+}
+
+/** The privacy check, without starting dsh: the plan the agent would start with, and the check of it. */
+async function lockdownCheck(io: Io, paths: FieldbookPaths): Promise<{ plan: StartPlan | undefined; check: DoctorCheck }> {
+  let plan: StartPlan
+  try {
+    const { dshRoot, nodePath } = overrides(io.env)
+    plan = await planStart({ paths, appVersion: VERSION, env: io.env, dshRoot, nodePath })
+  } catch (error) {
+    return { plan: undefined, check: check('privacy', 'fail', `The privacy check could not run: ${messageOf(error)}`) }
+  }
+  await mkdir(paths.runDir, { recursive: true, mode: 0o700 })
+  const copy = join(paths.runDir, `dsh.patch.doctor-${process.pid}.yml`)
+  try {
+    await writeFileAtomic(copy, plan.patch, { mode: 0o600 })
+    const checked = await checkPlan(paths, plan, copy)
+    const warnings = checked.result.findings.filter((finding) => finding.warning === true).map((finding) => `Worth a look: ${finding.message}`)
+    if (checked.result.ok) return { plan, check: check('privacy', 'ok', "Nothing is configured to leave your network: the privacy check of DeepSeek Harness's configuration passed", ...warnings) }
+    const failures = checked.result.findings.filter((finding) => finding.warning !== true).map((finding) => `- ${finding.message}`)
+    return {
+      plan,
+      check: check('privacy', 'fail', checked.dumpFailed ? 'DeepSeek Harness could not read its configuration, so the privacy check could not run:' : "The privacy check failed, so Fieldbook would not start the agent:", ...failures, ...warnings),
+    }
+  } finally {
+    await rm(copy, { force: true })
+  }
+}
+
+/**
+ * The sandbox tried again, against what install.json says; and the sockets it hides looked for again, kept in
+ * install.json when they changed.
+ */
+async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallRecord, config: FieldbookConfig | undefined): Promise<DoctorCheck[]> {
+  const found = await checkSandbox({ paths, env: io.env })
+  const words = describeSandbox(found, installCommand(osRelease(), 'bubblewrap'))
+  const checks: DoctorCheck[] = []
+  if (install.sandbox === null) {
+    if (found.kind === 'works') {
+      checks.push(check('sandbox', 'warn', `The sandbox works now, and Fieldbook does not use it yet${found.version === undefined ? '' : ` (bubblewrap ${found.version})`}.`, 'Run fieldbook setup again to use it: commands then ask before using the network.'))
+    } else {
+      const setting = config?.options.commandsNetwork === 'ask' ? ['config.json says commands ask before using the network, but without the sandbox nothing keeps them off it.'] : []
+      checks.push(check('sandbox', 'warn', words.headline, ...words.lines, ...setting))
+    }
+    return checks
+  }
+  // install.json says the script is in use: it must still work, with the setting config.json has.
+  const setting = config?.options.commandsNetwork ?? 'ask'
+  const recordedUsable = install.sandbox.unusable?.[setting] === undefined
+  const usableNow = found.kind === 'works' && found.unusable[setting] === undefined
+  if (recordedUsable && !usableNow) {
+    checks.push(
+      check('sandbox', 'fail', `The sandbox worked when setup ran, and does not now: ${found.kind === 'works' ? (found.unusable[setting] ?? '') : words.headline}`, 'Every command the agent runs would fail. Run fieldbook setup again: it uses what works here.'),
+    )
+    return checks
+  }
+  checks.push(check('sandbox', words.ok ? 'ok' : 'warn', words.headline, ...words.lines))
+  if (found.kind === 'works') {
+    const before = [...install.sandbox.extraSockets].sort()
+    const now = [...found.extraSockets].sort()
+    if (before.join('\n') !== now.join('\n')) {
+      const added = now.filter((socket) => !before.includes(socket))
+      const gone = before.filter((socket) => !now.includes(socket))
+      await writeInstall(paths.installJson, { ...install, sandbox: { ...install.sandbox, extraSockets: now } })
+      checks.push(
+        check(
+          'sockets',
+          'warn',
+          'The sockets the sandbox hides from commands have changed; install.json has the new list.',
+          ...added.map((socket) => `Now hidden: ${socket}`),
+          ...gone.map((socket) => `No longer there: ${socket}`),
+          'The agent uses the new list from its next start: fieldbook agent stop, when no session is running.',
+        ),
+      )
+    }
+    if (!found.socketsComplete) checks.push(check('sockets', 'warn', 'The search for sockets that commands could reach ran out of time, so some folders were not looked in.'))
+  }
+  return checks
+}
+
+/** The agent: not running is fine; running, its own checks; failed, why. */
+async function agentCheck(paths: FieldbookPaths, status: AgentStatus | undefined, plan: StartPlan | undefined): Promise<DoctorCheck> {
+  if (status === undefined) return check('agent', 'ok', 'The agent is not running; it starts when VS Code or fieldbook run needs it')
+  const warnings = status.warnings.map((warning) => `Worth a look: ${warning.message}`)
+  switch (status.state) {
+    case 'failed':
+      return check('agent', 'fail', `The agent is not running: ${status.lastError?.message ?? 'it could not start.'}`, ...(status.lastError?.findings ?? []).map((finding) => `- ${finding.message}`), `Its log is ${paths.agentLog}.`)
+    case 'starting':
+    case 'restarting':
+    case 'stopping':
+      return check('agent', 'warn', `The agent is ${status.state}; run fieldbook doctor again in a moment.`, ...warnings)
+    case 'ready':
+      break
+  }
+  const lines: string[] = [...warnings]
+  if (plan !== undefined && status.configHash !== plan.configHash) {
+    lines.push('It runs with the configuration from before the last change; it picks up the new one when it starts again: fieldbook agent stop, when no session is running.')
+  }
+  const connection = await findAgent(paths, { client: 'doctor', lease: 'none' }).catch(() => undefined)
+  if (connection === undefined) return check('agent', 'warn', 'The agent is running, and could not be asked for its checks.', ...lines)
+  let gateway: GatewayClient | undefined
+  try {
+    gateway = await GatewayClient.signIn(connection.launchUrl, { timeoutMs: 15_000 })
+    const verdict = await verifyRunningDsh(gateway, () => '', { providerBaseUrl: plan?.providerBaseUrl ?? '' })
+    const findings = verdict.findings.filter((finding) => plan !== undefined || finding.code !== 'provider-base-url')
+    if (findings.some((finding) => finding.warning !== true)) {
+      return check('agent', 'fail', 'The agent is running, and a check of it failed:', ...findings.map((finding) => `- ${finding.message}`), 'Stop it: fieldbook agent stop. Its next start runs every check again.', ...lines)
+    }
+    const sessions = status.sessionsRunning === null ? '' : `; ${status.sessionsRunning === 1 ? '1 session' : `${status.sessionsRunning} sessions`} running`
+    return check('agent', 'ok', `The agent is running (DeepSeek Harness ${status.versions.dsh ?? '?'})${sessions}, and its checks pass`, ...lines)
+  } catch (error) {
+    return check('agent', 'warn', `The agent is running, and could not be asked for its checks: ${messageOf(error)}`, ...lines)
+  } finally {
+    gateway?.close()
+    await connection.dispose()
+  }
+}
+
+/** --question: one question through the agent, never while a session of this computer runs. */
+async function questionCheck(
+  io: Io,
+  paths: FieldbookPaths,
+  status: AgentStatus | undefined,
+  config: FieldbookConfig | undefined,
+  token: string | undefined,
+  health: OutcropHealth | undefined,
+  serverStatus: OutcropStatus | null,
+): Promise<DoctorCheck> {
+  if (config === undefined || token === undefined || health === undefined) return check('question', 'warn', 'The test question was not asked: the server or the token is not working (above).')
+  if (status?.state === 'ready' && status.sessionsRunning !== 0) {
+    return check('question', 'warn', "The test question was not asked: a session is running on this computer, and the question would push its conversation out of the server's memory.")
+  }
+  try {
+    const agent = await findOrStartAgent(paths, { supervisor: { command: process.execPath, args: [io.script, 'agent', 'serve'], env: io.env }, client: 'doctor' })
+    try {
+      const answered = await askFirstQuestion(agent, paths)
+      const preset = serverStatus?.engine.preset
+      return check('question', 'ok', `A test question was answered in ${answered.seconds} s${preset === null || preset === undefined ? '' : ` (preset ${preset})`}`)
+    } finally {
+      await agent.dispose()
+    }
+  } catch (error) {
+    return check('question', 'fail', `The test question was not answered: ${messageOf(error)}`, 'Is the server busy, or switching presets? Its console shows what it is doing.')
+  }
+}
+
+/** --report: the same checks, and what they ran on, in a file in the state folder, with the token taken out. */
+async function writeReport(paths: FieldbookPaths, io: Io, found: Found): Promise<string> {
+  const os = osRelease()
+  const lines = [
+    `Fieldbook doctor ${VERSION}, ${new Date().toISOString()}`,
+    `System: ${os.name ?? 'Linux'} on ${architectureName(process.arch)}, glibc ${glibcVersion() ?? 'none'}; Node ${process.versions.node}`,
+    `Folders: data ${paths.dataDir}, config ${paths.configDir}, state ${paths.stateDir}, cache ${paths.cacheDir}, run ${paths.runDir}`,
+    '',
+    ...found.checks.flatMap((entry) => [`${entry.mark === 'ok' ? '✓' : entry.mark === 'warn' ? '!' : '✗'} ${entry.headline}`, ...entry.lines.map((line) => `    ${line}`)]),
+    '',
+  ]
+  const file = join(paths.stateDir, `doctor-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`)
+  await writeFileAtomic(file, redacted(lines.join('\n'), found.secrets), { mode: 0o600, dirMode: 0o700 })
+  return tilde(file, io.env)
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof OutcropError || error instanceof Error ? error.message : String(error)
+}
