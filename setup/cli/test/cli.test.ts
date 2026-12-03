@@ -1,8 +1,13 @@
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { X509Certificate } from 'node:crypto'
+import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { createServer as createHttpsServer } from 'node:https'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
+import tls from 'node:tls'
 import { AgentError, checkSessionFolder, fieldbookPaths } from '@fieldbook/shared'
 import type { AgentStatus } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -11,7 +16,7 @@ import { parseArgs, UsageError } from '../src/args.ts'
 import { describeAgent } from '../src/commands/agent.ts'
 import { approvalQuestion, deniedNote, describeToolCall, followRun, visible } from '../src/commands/run.ts'
 import type { RunTiming } from '../src/commands/run.ts'
-import { describeServer, describeStatus } from '../src/commands/status.ts'
+import { describeServer, describeStatus, statusCommand, trustSystemCertificates } from '../src/commands/status.ts'
 import { openInBrowser, redirectPage } from '../src/commands/web.ts'
 import { describeAgentError, EXIT, exitCodeFor, overrides, supervisorCommand } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
@@ -711,6 +716,68 @@ describe('fieldbook web, opening the browser', () => {
 
   it('says in the help what the browser keeps', () => {
     expect(HELP).toContain('The browser\n      keeps the sign-in address in its history, and a sign-in cookie for 30 days')
+  })
+})
+
+// A local HTTPS server, its certificate signed by a throwaway authority made with openssl for the test. The system's
+// store is never touched: the test gives the command its own list as the system's.
+const OPENSSL = spawnSync('openssl', ['version'], { encoding: 'utf8' }).status === 0
+describe.skipIf(!OPENSSL)(`fieldbook status, for a server over HTTPS${OPENSSL ? '' : ' (skipped: openssl is not installed)'}`, () => {
+  let saved: string[] = []
+  beforeEach(() => {
+    saved = tls.getCACertificates('default')
+  })
+  afterEach(() => {
+    tls.setDefaultCACertificates(saved)
+  })
+
+  /** A throwaway authority and a certificate for 127.0.0.1 it signed, in the test's folder. */
+  function makeCertificates(): { ca: string; key: string; cert: string } {
+    const at = (name: string): string => join(home, name)
+    writeFileSync(at('san.cnf'), 'subjectAltName=IP:127.0.0.1\n')
+    for (const args of [
+      ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', at('ca.key'), '-out', at('ca.pem'), '-days', '1', '-subj', '/CN=Fieldbook test authority, throwaway'],
+      ['req', '-newkey', 'rsa:2048', '-nodes', '-keyout', at('server.key'), '-out', at('server.csr'), '-subj', '/CN=127.0.0.1'],
+      ['x509', '-req', '-in', at('server.csr'), '-CA', at('ca.pem'), '-CAkey', at('ca.key'), '-CAcreateserial', '-out', at('server.pem'), '-days', '1', '-extfile', at('san.cnf')],
+    ]) {
+      const made = spawnSync('openssl', args, { encoding: 'utf8' })
+      if (made.status !== 0) throw new Error(`openssl ${args[0] ?? ''} failed: ${made.stderr}`)
+    }
+    return { ca: readFileSync(at('ca.pem'), 'utf8'), key: readFileSync(at('server.key'), 'utf8'), cert: readFileSync(at('server.pem'), 'utf8') }
+  }
+
+  it("trusts the system's certificates, as dsh does, and the server is not answering without them", async () => {
+    const { ca, key, cert } = makeCertificates()
+    const server = createHttpsServer({ key, cert }, (request, response) => {
+      response.writeHead(request.url === '/health' ? 200 : 404, { 'content-type': 'application/json', connection: 'close' }).end('{"status":"ok","service":"strata","features":[]}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const url = `https://127.0.0.1:${(server.address() as AddressInfo).port}`
+      const { saveConfig, defaultConfig, writeToken } = await import('@fieldbook/shared')
+      const paths = fieldbookPaths({ FIELDBOOK_HOME: home })
+      await saveConfig(paths.configJson, { ...defaultConfig('http://127.0.0.1:18188'), server: { url } })
+      await writeToken(paths.credentialsFile, 'lls_TESTTEST_not_a_token_0123456789')
+      // Without the authority among the system's certificates, the server cannot be trusted.
+      const untrusted = io()
+      expect(await statusCommand([], untrusted, { systemCertificates: () => [] })).toBe(EXIT.failed)
+      expect(untrusted.stdout).toMatch(new RegExp(`^Server: ${url} is not answering\\. Can't reach 127\\.0\\.0\\.1:\\d+: fetch failed \\(.*certificate.*\\)`, 'm'))
+      // With it, as when the person's system trusts the server's authority.
+      const trusted = io()
+      expect(await statusCommand([], trusted, { systemCertificates: () => [ca] })).toBe(EXIT.ok)
+      expect(trusted.stdout).toContain(`Server: ${url} is answering.`)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it('trusts, by default, what Node trusts with --use-system-ca: its own certificates and the system store', () => {
+    // The same certificates, told by their fingerprints: Node keeps each once, written its own way.
+    const fingerprints = (pems: readonly string[]): Set<string> => new Set(pems.map((pem) => new X509Certificate(pem).fingerprint256))
+    const expected = fingerprints([...tls.getCACertificates('bundled'), ...tls.getCACertificates('system')])
+    trustSystemCertificates()
+    expect(fingerprints(tls.getCACertificates('default'))).toEqual(expected)
   })
 })
 
