@@ -73,9 +73,15 @@ export type Intent =
   | { readonly type: 'newSession'; readonly mode: Mode; readonly thinking: boolean }
   /** Change the open session's mode. */
   | { readonly type: 'setMode'; readonly mode: Mode }
-  /** Open a file the conversation mentions, in the editor; only inside the session's folder. */
+  /**
+   * Open a file the conversation mentions, in the editor: a path relative to the agent's working folder, or absolute.
+   * The host opens it only when its real path is inside the folder.
+   */
   | { readonly type: 'openFile'; readonly path: string; readonly line?: number; readonly endLine?: number }
-  /** Open a link the model wrote, through VS Code's own prompt for external links. */
+  /**
+   * Open a web link the model wrote: the host opens it (http and https only) once VS Code's own dialog has shown its
+   * whole address and the person chose to open it.
+   */
   | { readonly type: 'openLink'; readonly href: string }
   /** A button of a blocker, a notice or the status line, with what it acts on when it says. */
   | { readonly type: 'action'; readonly action: ActionId; readonly target?: string | undefined }
