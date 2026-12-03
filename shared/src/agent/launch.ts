@@ -1,5 +1,6 @@
 // How dsh is started: its environment, its command line, and the line it prints when it is ready. All pure.
 import { createHash } from 'node:crypto'
+import { isAbsolute, join } from 'node:path'
 import { configHash } from '../config.ts'
 import type { FieldbookConfig } from '../config.ts'
 import { TOKEN_REF } from '../credentials.ts'
@@ -67,9 +68,33 @@ function leftOutNames(value: string): string[] {
 
 export interface DshEnvironmentOptions {
   readonly dshHome: string
+  /** Fieldbook's own agents' home, empty: the one dsh gets unless `useAgentsHome`. */
   readonly agentsHome: string
+  /** config.json's options.useAgentsHome: dsh gets the person's ~/.agents instead (agentsHomeFor). */
+  readonly useAgentsHome?: boolean
   /** The server's address; its host name is added to `no_proxy` and `NO_PROXY`. */
   readonly serverUrl: string
+}
+
+/** The agents' home dsh is given (DSH_AGENTS_HOME), where it reads instructions and skills for every session. */
+export interface AgentsHome {
+  readonly path: string
+  /** The person's own ~/.agents, as config.json's options.useAgentsHome asks: its instructions and skills are theirs. */
+  readonly persons: boolean
+}
+
+/**
+ * The agents' home for dsh: Fieldbook's own empty folder; or, with `useAgentsHome`, the person's ~/.agents, from HOME
+ * in the environment dsh's is made from (the supervisor's).
+ * @throws Error when `useAgentsHome` is on and that HOME is not an absolute path: there is no ~/.agents to give.
+ */
+export function agentsHomeFor(base: Readonly<Record<string, string | undefined>>, options: Pick<DshEnvironmentOptions, 'agentsHome' | 'useAgentsHome'>): AgentsHome {
+  if (options.useAgentsHome !== true) return { path: options.agentsHome, persons: false }
+  const home = base['HOME']
+  if (home === undefined || !isAbsolute(home)) {
+    throw new Error("config.json's options.useAgentsHome is on, but the agent's environment has no home folder (HOME is not an absolute path), so Fieldbook cannot tell which ~/.agents to give dsh. Start the agent with HOME set, or turn options.useAgentsHome off.")
+  }
+  return { path: join(home, '.agents'), persons: true }
 }
 
 /** dsh's environment, and what was done to the person's to make it. */
@@ -86,7 +111,9 @@ export interface DshEnvironment {
  * anything that could reconfigure dsh; then Fieldbook's own settings. Proxy variables are kept, for the agent's
  * commands; the server's host is added to `no_proxy` and `NO_PROXY` last, so that nothing inherited can take it out
  * and the server is never reached through a proxy. What was left out includes what the client that started the
- * supervisor had already left out of the supervisor's environment (LEFT_OUT_VARIABLE).
+ * supervisor had already left out of the supervisor's environment (LEFT_OUT_VARIABLE). The agents' home is
+ * agentsHomeFor's.
+ * @throws Error as agentsHomeFor does.
  */
 export function dshEnvironment(base: Readonly<Record<string, string | undefined>>, options: DshEnvironmentOptions): DshEnvironment {
   const env: Record<string, string> = {}
@@ -105,7 +132,7 @@ export function dshEnvironment(base: Readonly<Record<string, string | undefined>
     env[name] = value
   }
   env['DSH_HOME'] = options.dshHome
-  env['DSH_AGENTS_HOME'] = options.agentsHome
+  env['DSH_AGENTS_HOME'] = agentsHomeFor(base, options).path
   env['DSH_TELEMETRY_MODE'] = 'DISABLED'
   env['DSH_TELEMETRY_DISABLED'] = '1'
   Object.assign(env, WS_WITHOUT_NATIVE_HELPERS)

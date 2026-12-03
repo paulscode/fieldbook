@@ -1,8 +1,25 @@
 import { describe, expect, it } from 'vitest'
-import { agentConfigHash, dshDumpCommand, dshEnvironment, dshWebCommand, readyUrlIn, serverHostName, supervisorEnvironment } from '../../src/agent/launch.ts'
+import { agentConfigHash, agentsHomeFor, dshDumpCommand, dshEnvironment, dshWebCommand, readyUrlIn, serverHostName, supervisorEnvironment } from '../../src/agent/launch.ts'
 import { defaultConfig } from '../../src/config.ts'
 
 const HOMES = { dshHome: '/home/you/.local/share/fieldbook/dsh-home', agentsHome: '/home/you/.local/share/fieldbook/agents-home' }
+
+describe("the agents' home dsh is given", () => {
+  it("is Fieldbook's own empty folder, unless config.json's options.useAgentsHome asks for the person's ~/.agents", () => {
+    const person = { HOME: '/home/you' }
+    expect(agentsHomeFor(person, { agentsHome: HOMES.agentsHome })).toEqual({ path: HOMES.agentsHome, persons: false })
+    expect(agentsHomeFor(person, { agentsHome: HOMES.agentsHome, useAgentsHome: false })).toEqual({ path: HOMES.agentsHome, persons: false })
+    expect(agentsHomeFor(person, { agentsHome: HOMES.agentsHome, useAgentsHome: true })).toEqual({ path: '/home/you/.agents', persons: true })
+    expect(dshEnvironment(person, { ...HOMES, serverUrl: 'http://YOUR-SERVER.local:8080' }).env['DSH_AGENTS_HOME']).toBe(HOMES.agentsHome)
+    expect(dshEnvironment(person, { ...HOMES, useAgentsHome: true, serverUrl: 'http://YOUR-SERVER.local:8080' }).env['DSH_AGENTS_HOME']).toBe('/home/you/.agents')
+  })
+
+  it('is no ~/.agents at all without a home folder: the start fails, saying why', () => {
+    for (const base of [{}, { HOME: '' }, { HOME: 'you' }]) {
+      expect(() => dshEnvironment(base, { ...HOMES, useAgentsHome: true, serverUrl: 'http://127.0.0.1:1' })).toThrow(/options\.useAgentsHome is on, but the agent's environment has no home folder/)
+    }
+  })
+})
 
 describe("dsh's environment", () => {
   const person = {

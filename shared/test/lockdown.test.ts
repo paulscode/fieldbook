@@ -633,6 +633,33 @@ describe('checkHomeFiles', () => {
     ])
   }, 5000)
 
+  it("passes the instructions and skills of the person's own ~/.agents, with useAgentsHome, and nothing that could load code", async () => {
+    asDshLeavesIt()
+    const agents = mkdirOf(join(root, 'home', '.agents'))
+    const persons = { path: agents, persons: true }
+    writeFileSync(join(agents, 'AGENTS.md'), 'Answer in French.\n')
+    mkdirSync(join(agents, 'skills', 'deploy'), { recursive: true })
+    writeFileSync(join(agents, 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\n---\n')
+    expect(await checkHomeFiles(paths(), persons)).toEqual({ ok: true, findings: [] })
+    // Not dsh's own home's, and not those of Fieldbook's own agents' home when that is the one dsh is given.
+    writeFileSync(join(paths().dshHome, 'AGENTS.md'), '')
+    expect((await checkHomeFiles(paths(), persons)).findings.map((finding) => finding.code)).toEqual(['home-instructions'])
+    rmSync(join(paths().dshHome, 'AGENTS.md'))
+    expect((await checkHomeFiles(paths(), { path: agents, persons: false })).findings.map((finding) => finding.code)).toEqual(['home-instructions', 'home-skills'])
+    // A patch layer or a package folder: refused there, whichever agents' home it is.
+    writeFileSync(join(agents, 'cordis.patch.yml'), '[]\n')
+    mkdirSync(join(agents, 'node_modules'))
+    const found = (await checkHomeFiles(paths(), persons)).findings
+    expect(found).toEqual([
+      { code: 'agents-home-file', message: expect.stringMatching(new RegExp(`^Fieldbook found ${join(agents, 'cordis.patch.yml')}\\. The pinned dsh reads only instructions and skills from your ~/\\.agents, `)) },
+      { code: 'agents-home-file', message: expect.stringContaining(join(agents, 'node_modules')) },
+    ])
+    for (const finding of found) expect(finding.message).toMatch(/run `fieldbook doctor`\.$/)
+    mkdirSync(paths().agentsHome, { recursive: true })
+    writeFileSync(join(paths().agentsHome, 'cordis.patch.yml'), '[]\n')
+    expect((await checkHomeFiles(paths())).findings.map((finding) => finding.code)).toEqual(['agents-home-file'])
+  })
+
   it("passes the subagent limits as dsh's settings write them, while dsh runs", async () => {
     asDshLeavesIt()
     // Seen in a real run: the template's comments, then the row.

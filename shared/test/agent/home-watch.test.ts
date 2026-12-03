@@ -228,6 +228,16 @@ describe('the names the check refuses, as the watch reports them', () => {
     expect(isDshProfileName('package.json.lock.takeover-x')).toBe(false)
   })
 
+  it("judges the person's ~/.agents, with useAgentsHome, by what could load code only", () => {
+    const agents = join(root, 'home', '.agents')
+    expect(watchedFolders(paths(), agents)).toEqual([...folders.slice(0, 3), agents])
+    const persons = { path: agents, persons: true }
+    for (const name of ['AGENTS.md', 'skills', 'notes.txt']) expect(refusedName(paths(), agents, name, persons), name).toBeUndefined()
+    for (const name of ['cordis.patch.yml', 'node_modules']) expect(refusedName(paths(), agents, name, persons)).toMatchObject({ code: 'agents-home-file' })
+    // Fieldbook's own agents' home refuses those too.
+    expect(refusedName(paths(), folders[AGENTS] ?? '', 'node_modules')).toMatchObject({ code: 'agents-home-file' })
+  })
+
   it('reports each name at once, made or gone, before checks start, and the names in a folder watched anew', async () => {
     const [home = '', , web = ''] = folders
     const names: string[] = []

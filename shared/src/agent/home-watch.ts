@@ -1,8 +1,8 @@
 // Watching dsh's home while dsh runs. dsh reads its configuration layers again at every settings write, and a file
 // put into its home after the checks before the start would be read then: so the supervisor watches the folders
 // those layers and dsh's profile are in (the home's top level, profiles/ and profiles/web/), and the agents' home
-// Fieldbook gives dsh, where instructions and skills for every session would go, and checks again when what is in
-// them has changed.
+// dsh is given, where instructions and skills for every session go (Fieldbook's own empty folder, or the person's
+// ~/.agents with config.json's options.useAgentsHome), and checks again when what is in them has changed.
 //
 // What counts as a change is the content: a fingerprint of the names, kinds and file contents in those folders.
 // dsh's own configuration dump rewrites profiles/web/cordis.yml with the same text, so it leaves the fingerprint as
@@ -19,13 +19,17 @@ import type { Stats } from 'node:fs'
 import { readdirSync, statSync, watch } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import type { AgentsHomeInUse } from '../lockdown.ts'
 import type { FieldbookPaths } from '../paths.ts'
 import { kindOf, NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import type { CheckFinding } from './files.ts'
 
-/** The folders watched: dsh's home itself, its profiles, the web profile, and the agents' home. */
-export function watchedFolders(paths: FieldbookPaths): string[] {
-  return [paths.dshHome, join(paths.dshHome, 'profiles'), dirname(paths.profilePackageJson), paths.agentsHome]
+/**
+ * The folders watched: dsh's home itself, its profiles, the web profile, and the agents' home dsh is given (Fieldbook's
+ * own, unless config.json's options.useAgentsHome gives it the person's ~/.agents).
+ */
+export function watchedFolders(paths: FieldbookPaths, agentsHome: string = paths.agentsHome): string[] {
+  return [paths.dshHome, join(paths.dshHome, 'profiles'), dirname(paths.profilePackageJson), agentsHome]
 }
 
 // --- Names the check refuses ---
@@ -51,9 +55,9 @@ export function isDshProfileName(name: string): boolean {
 
 /**
  * The finding for a name reported in one of the watched folders, when checkHomeFiles would refuse what bears it
- * (with the same code); none for any other name. `folder` is one of watchedFolders(paths).
+ * (with the same code); none for any other name. `folder` is one of watchedFolders(paths, agentsHome.path).
  */
-export function refusedName(paths: FieldbookPaths, folder: string, name: string): CheckFinding | undefined {
+export function refusedName(paths: FieldbookPaths, folder: string, name: string, agentsHome: AgentsHomeInUse = { path: paths.agentsHome, persons: false }): CheckFinding | undefined {
   const path = join(folder, name)
   const saw = (where: string, why: string, code: string): CheckFinding => ({
     code,
@@ -78,9 +82,15 @@ export function refusedName(paths: FieldbookPaths, folder: string, name: string)
     if (!isDshProfileName(name)) {
       return saw("dsh's profile folder", 'dsh does not write it there itself, and composes its configuration from that folder, so Fieldbook cannot tell what it does.', 'profile-file')
     }
-  } else if (folder === paths.agentsHome) {
-    if (name === 'AGENTS.md') return instructions("the agents' home Fieldbook gives dsh")
-    if (name === 'skills') return skills("the agents' home Fieldbook gives dsh")
+  }
+  // Not `else`: the person's ~/.agents could be any of the folders above, though it should not be.
+  if (folder === agentsHome.path) {
+    const where = agentsHome.persons ? 'your ~/.agents, the agents\' home dsh is given' : "the agents' home Fieldbook gives dsh"
+    if (!agentsHome.persons && name === 'AGENTS.md') return instructions(where)
+    if (!agentsHome.persons && name === 'skills') return skills(where)
+    if (name === 'cordis.patch.yml' || name === 'node_modules') {
+      return saw(where, 'The pinned dsh reads only instructions and skills there, but Fieldbook keeps patch layers and package folders out of every folder dsh reads its files from.', 'agents-home-file')
+    }
   }
   return undefined
 }

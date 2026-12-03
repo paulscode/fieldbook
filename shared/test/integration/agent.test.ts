@@ -14,7 +14,7 @@ import { cancelTurn, createSession, describeSettings, followSession, promptSessi
 import { GatewayClient } from '../../src/gateway/client.ts'
 import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
-import { loadConfig } from '../../src/config.ts'
+import { loadConfig, saveConfig } from '../../src/config.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
@@ -734,6 +734,31 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
     expect((await agentStatus(target.paths))?.lastError?.findings).toEqual([
       { code: 'profile-changed', message: expect.stringMatching(new RegExp(`^${workspace} is a named pipe, not a plain file\\. `)) },
     ])
+  })
+
+  it("gives dsh the person's ~/.agents with useAgentsHome, with their instructions and skills, and watches it", async () => {
+    // A home folder of the test's own: the person's ~/.agents is never this computer's.
+    const target = await home({}, { layout: 'xdg' })
+    const config = await loadConfig(target.paths.configJson)
+    if (config === undefined) throw new Error('no config.json')
+    await saveConfig(target.paths.configJson, { ...config, options: { ...config.options, useAgentsHome: true } })
+    const agents = join(target.root, 'home', '.agents')
+    mkdirSync(join(agents, 'skills', 'deploy'), { recursive: true })
+    writeFileSync(join(agents, 'AGENTS.md'), 'Answer in plain words.\n')
+    writeFileSync(join(agents, 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\ndescription: Deploy the project.\n---\nRun make deploy.\n')
+    const connection = await connect(target)
+    expect(connection.status.state).toBe('ready')
+    const environ = readFileSync(`/proc/${connection.status.dshPid ?? 0}/environ`, 'utf8').split('\0')
+    expect(environ).toContain(`DSH_AGENTS_HOME=${agents}`)
+    // Their own instructions may change while dsh runs.
+    writeFileSync(join(agents, 'AGENTS.md'), 'Answer in plain words, briefly.\n')
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    expect((await agentStatus(target.paths))?.state).toBe('ready')
+    // A package folder may not appear there.
+    mkdirSync(join(agents, 'node_modules'))
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 30_000, 'dsh to be stopped')
+    expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
+    expect((await agentStatus(target.paths))?.lastError?.findings.map((finding) => finding.code)).toEqual(['agents-home-file'])
   })
 
   it("stops dsh when instructions for every session appear in the agents' home while it runs", async () => {

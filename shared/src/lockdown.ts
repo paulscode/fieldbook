@@ -113,6 +113,8 @@ export type LockdownCode =
   | 'home-skills'
   /** A patch layer in dsh's home itself, which dsh applies after its profile's. */
   | 'home-patch'
+  /** A patch layer or a `node_modules` folder in the agents' home dsh is given. */
+  | 'agents-home-file'
   /** The profile's patch layer holds more than the subagent limits Fieldbook sets, or cannot be read. */
   | 'profile-patch'
   /** A file dsh writes into its profile once, and never changes, is not as dsh writes it. */
@@ -710,6 +712,12 @@ const PROFILE_TEXTS: Readonly<Record<string, string>> = {
   'pnpm-workspace.yaml': 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n',
 }
 
+/** The agents' home dsh is given, and whether it is the person's own (agentsHomeFor, launch.ts). */
+export interface AgentsHomeInUse {
+  readonly path: string
+  readonly persons: boolean
+}
+
 /** The only row the profile's patch layer may hold, and its only keys: the subagent limits Fieldbook sets live. */
 const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
 
@@ -718,9 +726,14 @@ const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
  * a start. What the pinned dsh reads there while it runs, and what this does with each:
  * - `.env`, in dsh's home and in the folder dsh starts in: settings and keys for dsh. Refused.
  * - `cordis.patch.yml` in dsh's home: a patch layer dsh applies after its profile's. Refused.
- * - `AGENTS.md` and `skills/`, in dsh's home and in the agents' home Fieldbook gives dsh (`paths.agentsHome`):
- *   instructions and skills for every session (dsh-agent-instructions, dsh-skill-filesystem). Refused. With
- *   `useAgentsHome` dsh reads the person's ~/.agents instead, which is theirs to fill.
+ * - `AGENTS.md` and `skills/`, in dsh's home and in the agents' home dsh is given (DSH_AGENTS_HOME): instructions
+ *   and skills for every session (dsh-agent-instructions, dsh-skill-filesystem). Refused in dsh's home always, and in
+ *   the agents' home when it is Fieldbook's own empty folder (`paths.agentsHome`). With config.json's
+ *   options.useAgentsHome, dsh is given the person's ~/.agents instead (agentsHomeFor, launch.ts), whose
+ *   instructions and skills are theirs to choose: there they pass.
+ * - `cordis.patch.yml` and `node_modules` in the agents' home, whichever it is: refused. The pinned dsh reads neither
+ *   there (only AGENTS.md and skills/), but a patch layer or a package folder where dsh reads its own files has no
+ *   place there.
  * - `profiles/web/package.json`: the bundles and packages of the profile; checkProfileBundles checks it.
  * - `profiles/web/cordis.yml` and `pnpm-workspace.yaml`: must be exactly as dsh writes them.
  * - `profiles/web/cordis.patch.yml`, where dsh's settings write: may hold the subagent limits and nothing else.
@@ -732,7 +745,7 @@ const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
  * read the configuration files again whenever a setting is changed (Fieldbook changes the subagent limits so), and
  * apply what they then say, which this does not see.
  */
-export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownResult> {
+export async function checkHomeFiles(paths: FieldbookPaths, agentsHome: AgentsHomeInUse = { path: paths.agentsHome, persons: false }): Promise<LockdownResult> {
   const findings: Finding[] = []
   for (const [folder, what] of [
     [paths.dshHome, "dsh's home"],
@@ -753,10 +766,10 @@ export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownRes
       message: `Fieldbook found ${folder}. dsh loads a package from a node_modules folder in its profiles before its own installed copy, so a package there would run in place of dsh's own. Delete that folder, then run \`fieldbook doctor\`.`,
     })
   }
-  for (const [folder, what] of [
-    [paths.dshHome, "dsh's home"],
-    [paths.agentsHome, "the agents' home Fieldbook gives dsh"],
-  ] as const) {
+  const homes: (readonly [string, string])[] = [[paths.dshHome, "dsh's home"]]
+  // The person's own ~/.agents holds the instructions and skills they chose for dsh.
+  if (!agentsHome.persons) homes.push([agentsHome.path, "the agents' home Fieldbook gives dsh"])
+  for (const [folder, what] of homes) {
     const instructions = join(folder, 'AGENTS.md')
     if (await present(instructions)) {
       findings.push({
@@ -769,6 +782,15 @@ export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownRes
       findings.push({
         code: 'home-skills',
         message: `Fieldbook found ${skills}. dsh offers the agent every skill in a skills folder in ${what}, in every session, and a skill can tell it to do anything. Delete that folder, or move it out of ${folder}, then run \`fieldbook doctor\`.`,
+      })
+    }
+  }
+  for (const name of ['cordis.patch.yml', 'node_modules']) {
+    const file = join(agentsHome.path, name)
+    if (await present(file)) {
+      findings.push({
+        code: 'agents-home-file',
+        message: `Fieldbook found ${file}. The pinned dsh reads only instructions and skills from ${agentsHome.persons ? 'your ~/.agents' : "the agents' home Fieldbook gives it"}, but Fieldbook keeps patch layers and package folders out of every folder dsh reads its files from, so that none can be loaded into dsh. Move it out of ${agentsHome.path}, then run \`fieldbook doctor\`.`,
       })
     }
   }

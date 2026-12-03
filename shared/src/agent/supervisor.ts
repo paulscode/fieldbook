@@ -56,7 +56,8 @@ import { HomeWatch, homeFingerprint, refusedName, SETTLE_MS, watchedFolders } fr
 import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './files.ts'
 import { PinFilesError, readInstall, readPinFiles, resolveDshLauncher } from './install.ts'
 import type { InstallRecord, PinFiles } from './install.ts'
-import { agentConfigHash, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
+import { agentConfigHash, agentsHomeFor, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
+import type { AgentsHome } from './launch.ts'
 import { liveLeases, removeTimedLeases } from './leases.ts'
 import { withLock } from './lock.ts'
 import { AgentLog } from './log.ts'
@@ -177,6 +178,8 @@ interface Prepared {
   readonly sandbox: Omit<SandboxRunnerOptions, 'network'> | undefined
   /** Where Node would look for a module dsh's install leaves out: checkModuleFolders. */
   readonly modules: ModuleFolderInput
+  /** The agents' home dsh is given (DSH_AGENTS_HOME): Fieldbook's own, or the person's ~/.agents (useAgentsHome). */
+  readonly agentsHome: AgentsHome
   readonly dshVersion: string
   readonly nodeVersion: string
   readonly configHash: string
@@ -480,7 +483,7 @@ class Supervisor {
     if (proxies.length > 0) this.#log.note(`passed on to the agent's commands: ${proxies.join(', ')}; the server is reached directly`)
 
     // From before the checks: a name the check refuses, put into dsh's home from here on, counts though it goes again.
-    this.#watchHome()
+    this.#watchHome(prepared)
     const checked = await this.#checkNow(prepared)
     if (this.#stopped) return 'not-started'
     if (!checked.result.ok) {
@@ -564,7 +567,7 @@ class Supervisor {
    * in, the check could not finish (`changing`).
    */
   async #checkNow(prepared: Prepared): Promise<CheckNow> {
-    const folders = watchedFolders(this.#options.paths)
+    const folders = watchedFolders(this.#options.paths, prepared.agentsHome.path)
     try {
       for (let round = 0; round < 3; round += 1) {
         const before = await this.#fingerprint(folders)
@@ -679,7 +682,7 @@ class Supervisor {
       if (this.#state !== 'ready' || prepared === undefined || watch === undefined || this.#halt !== undefined) return
       let checked: CheckNow
       try {
-        const print = await this.#fingerprint(watchedFolders(this.#options.paths))
+        const print = await this.#fingerprint(watchedFolders(this.#options.paths, prepared.agentsHome.path))
         if (print === this.#checkedPrint) return
         checked = await this.#checkNow(prepared)
         if (!checked.result.ok && checked.result.findings.some((finding) => finding.code === 'profile-file') && !this.#stopped) {
@@ -710,12 +713,16 @@ class Supervisor {
    * Watch dsh's home for this start: names at once (#onHomeName), and, once dsh is ready, changes (#onHomeChange,
    * #onHomeUnsettled).
    */
-  #watchHome(): void {
+  #watchHome(prepared: Prepared): void {
     this.#homeWatch?.close()
     this.#nameFindings = []
     this.#homeWatch = new HomeWatch(
-      watchedFolders(this.#options.paths),
-      { check: () => this.#onHomeChange(), unsettled: (seen) => this.#onHomeUnsettled(seen), name: (folder, name) => this.#onHomeName(folder, name) },
+      watchedFolders(this.#options.paths, prepared.agentsHome.path),
+      {
+        check: () => this.#onHomeChange(),
+        unsettled: (seen) => this.#onHomeUnsettled(seen),
+        name: (folder, name) => this.#onHomeName(folder, name, prepared.agentsHome),
+      },
       { delayMs: this.#options.homeCheckDelayMs },
     )
   }
@@ -724,8 +731,8 @@ class Supervisor {
    * A name the watch reported: when the check refuses it, it is kept (the checks of this start fail with it), and dsh,
    * when it runs, is stopped at once, whether or not the name is still there.
    */
-  #onHomeName(folder: string, name: string): void {
-    const finding = refusedName(this.#options.paths, folder, name)
+  #onHomeName(folder: string, name: string, agentsHome: AgentsHome): void {
+    const finding = refusedName(this.#options.paths, folder, name, agentsHome)
     if (finding === undefined) return
     if (!this.#nameFindings.some((kept) => kept.message === finding.message) && this.#nameFindings.length < 20) this.#nameFindings.push(finding)
     if (this.#state === 'ready' && this.#halt === undefined) void this.#haltDsh('failed', NAME_REFUSED, [finding])
@@ -787,7 +794,8 @@ class Supervisor {
     await writeStartPatch(startPatch, patch)
     await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
     await mkdir(paths.agentsHome, { recursive: true, mode: 0o700 })
-    const { env, removed, proxies } = dshEnvironment(environment, { dshHome: paths.dshHome, agentsHome: paths.agentsHome, serverUrl: config.server.url })
+    const homes = { dshHome: paths.dshHome, agentsHome: paths.agentsHome, useAgentsHome: config.options.useAgentsHome }
+    const { env, removed, proxies } = dshEnvironment(environment, { ...homes, serverUrl: config.server.url })
     const command = { nodePath: installed.nodePath, launcher: installed.launcher, patchFile: startPatch, serverUrl: config.server.url }
     return {
       web: { ...dshWebCommand(command), cwd: paths.runDir, env },
@@ -799,6 +807,7 @@ class Supervisor {
       providerBaseUrl: providerBaseUrl(config, patchOptions),
       sandbox,
       modules: { dshRoot: installed.dshRoot, nodePath: installed.nodePath, home, optionalModules: pin.optionalModules },
+      agentsHome: agentsHomeFor(environment, homes),
       dshVersion: installed.version,
       nodeVersion: installed.nodeVersion,
       configHash: agentConfigHash({ config, dshVersion: installed.version, nodeVersion: installed.nodeVersion, patch }),
@@ -826,7 +835,7 @@ class Supervisor {
     const { paths } = this.#options
     try {
       return await withDeadline(STEPS.files.step, STEPS.files.ms, async () => {
-        const findings: CheckFinding[] = [...(await checkHomeFiles(paths)).findings]
+        const findings: CheckFinding[] = [...(await checkHomeFiles(paths, prepared.agentsHome)).findings]
         findings.push(...(await profileBundleFindings(paths.profilePackageJson)))
         findings.push(...(await checkModuleFolders(prepared.modules)).findings)
         // A warning does not stop the start: a check that passes hands its warnings on (#takeWarnings), and a
