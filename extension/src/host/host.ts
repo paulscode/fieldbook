@@ -41,10 +41,9 @@ export interface HostSettings {
 
 /** What only VS Code can do, or know. */
 export interface HostEnvironment {
-  /** The folder sessions work in: the first folder of the workspace, when it is trusted. */
   /**
-   * The folder Fieldbook works on: the workspace's one folder, or the one chosen among several (`several`); `choose`
-   * while the workspace has several and none is chosen.
+   * The folder Fieldbook works on, when it is trusted: the workspace's one folder, or the one chosen among several
+   * (`several`); `choose` while the workspace has several and none is chosen.
    */
   folder():
     | { readonly kind: 'ok'; readonly path: string; readonly several?: boolean }

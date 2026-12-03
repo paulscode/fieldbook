@@ -1,11 +1,15 @@
-// The panel's page: one script and one style sheet from the extension's own folder, under a content security policy
-// that lets nothing else in. The panel has no network access at all: everything it shows comes from the extension
-// host by message, and a Markdown image pointing at another site never loads (that is a well-known way to leak text
-// through a URL).
+// The panel's page: one script and one style sheet from the extension's own folder, under a content security policy.
+// The policy runs only the script with the page's nonce, allows no connection of any kind, and takes styles, fonts and
+// images only from VS Code's resource origin (`webview.cspSource`: "'self' https://*.vscode-cdn.net" at 1.106, which
+// serves the files of the folders the view allows, the extension's dist/ and media/). Everything the panel shows comes
+// from the extension host by message; it draws no image (Markdown.tsx), so an image's address cannot leak text.
 import { randomBytes } from 'node:crypto'
 
 export interface PanelPage {
-  /** The webview's own source expression (`webview.cspSource`): the extension's files, as the webview serves them. */
+  /**
+   * VS Code's source expression for the webview's resources (`webview.cspSource`): "'self' https://*.vscode-cdn.net"
+   * at 1.106, the origin through which the webview loads the files of its `localResourceRoots`.
+   */
   readonly cspSource: string
   /** The script's address, as `webview.asWebviewUri` gives it. */
   readonly scriptUri: string
@@ -21,8 +25,8 @@ export function newNonce(): string {
 }
 
 /**
- * The policy: nothing by default; scripts only by nonce; styles and fonts only from the extension; no connections of
- * any kind; images only from the extension or inlined as `data:`; no frames, forms or base URL.
+ * The policy: nothing by default; scripts only by nonce; styles, fonts and images only from VS Code's resource origin;
+ * no connections of any kind; no frames, forms or base URL.
  */
 export function contentSecurityPolicy(cspSource: string, nonce: string): string {
   if (!/^[A-Za-z0-9_-]{16,}$/.test(nonce)) throw new Error('A nonce is at least 16 base64url characters.')
@@ -34,7 +38,7 @@ export function contentSecurityPolicy(cspSource: string, nonce: string): string 
     `script-src 'nonce-${nonce}'`,
     `style-src ${cspSource}`,
     `font-src ${cspSource}`,
-    `img-src ${cspSource} data:`,
+    `img-src ${cspSource}`,
     "connect-src 'none'",
     "frame-src 'none'",
     "form-action 'none'",

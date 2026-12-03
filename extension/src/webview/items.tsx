@@ -129,9 +129,12 @@ function ToolCard({ item, folder }: { item: ToolItem; folder: string | undefined
 }
 
 /**
- * The approval card (PLAN §4.5): exactly what runs, with hidden characters named; the agent's reason, labelled as
- * its own words; the files this session changed that the command runs. Neither button takes the focus when the card
- * appears, and the message box's Enter never answers it. There is no "always allow".
+ * The approval card (PLAN §4.5): the call as the model wrote it (a command line with every character outside printable
+ * ASCII as its code point and every line break marked, or a file and the change asked for), where it runs, Fieldbook's
+ * warnings (the files this session changed that the command runs), and after them the agent's reason, framed as its
+ * own words. What a command then runs (a project's scripts) the card names where it can, never in full. Neither
+ * button takes the focus when the card appears, and the message box's Enter never answers it. Allow once, for a call
+ * that leaves the sandbox, only asks for VS Code's own dialog. There is no "always allow".
  */
 function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
   const command = item.toolName === 'bash'

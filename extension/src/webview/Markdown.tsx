@@ -3,8 +3,8 @@
 // shown as the text it is, so that nothing the model wrote is hidden from the person. A link is drawn without an address the page could follow (VS Code's webview opens
 // an `<a href>` by itself): it is a span the person clicks, which asks the host. The host opens a web link only once
 // the person has seen its whole address in VS Code's own dialog, and a file link (`src/retry.ts#L24`) in the editor,
-// only when the file really is inside the folder. A picture loads only when it is already in the page (`data:`): an
-// image pointing at another site never loads, since that is a way to leak text through its address.
+// only when the file really is inside the folder. No picture is drawn: an image is shown as a line naming it, since an
+// image's address is a well-known way to leak text (and the sanitizer would keep only http and https ones anyway).
 import type { KeyboardEvent, ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import type { Components } from 'react-markdown'
@@ -89,8 +89,7 @@ export function Markdown({ text, send }: { text: string; send: (intent: Intent) 
         </span>
       )
     },
-    img({ src, alt }): ReactNode {
-      if (typeof src === 'string' && src.startsWith('data:image/')) return <img src={src} alt={alt ?? ''} />
+    img({ alt }): ReactNode {
       return <span className="muted">[picture: {alt === undefined || alt === '' ? 'not loaded' : alt}]</span>
     },
   }

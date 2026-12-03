@@ -247,8 +247,10 @@ export interface ToolItem extends ItemBase {
 export type ApprovalState = 'waiting' | 'allowed' | 'denied' | 'gone'
 
 /**
- * dsh asks whether a call may leave the sandbox. The card shows exactly what will run. There is deliberately no
- * "always allow" for such a call: an approved command runs whatever the project's scripts say at that moment.
+ * dsh asks whether a call may leave the sandbox, or (in "Ask before edits") change a file. The card shows the call as
+ * the model wrote it: the command line, or the file and the change asked for; what a command then runs (a project's
+ * scripts) it names where it can (`changedFilesItRuns`), never in full. There is deliberately no "always allow" for
+ * such a call: an approved command runs whatever the project's scripts say at that moment.
  */
 export interface ApprovalItem extends ItemBase {
   readonly kind: 'approval'
@@ -263,7 +265,7 @@ export interface ApprovalItem extends ItemBase {
   readonly callKnown: boolean
   /** The tool's name in dsh: `bash` for a command, or a file tool. */
   readonly toolName: string
-  /** What will happen, exactly: the command line, or the path a file tool will change. */
+  /** The command line, as the model wrote it, or the path a file tool will change. */
   readonly subject: string
   /**
    * The same, with control and bidirectional characters made visible (`⟨U+202E⟩`) and each line break marked at the

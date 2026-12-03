@@ -4,14 +4,14 @@ import { contentSecurityPolicy, newNonce, panelHtml } from '../../src/host/panel
 const SOURCE = 'https://*.vscode-cdn.net'
 
 describe("the panel's page", () => {
-  it('lets in only its own nonce script, its own styles and fonts, and images from itself or data:', () => {
+  it("lets in only its own nonce script, and styles, fonts and images from VS Code's resource origin", () => {
     const policy = contentSecurityPolicy(SOURCE, 'abcdefghijklmnopqrstuvwx')
     const rules = new Map(policy.split('; ').map((rule) => [rule.split(' ')[0], rule.split(' ').slice(1).join(' ')]))
     expect(rules.get('default-src')).toBe("'none'")
     expect(rules.get('script-src')).toBe("'nonce-abcdefghijklmnopqrstuvwx'")
     expect(rules.get('style-src')).toBe(SOURCE)
     expect(rules.get('font-src')).toBe(SOURCE)
-    expect(rules.get('img-src')).toBe(`${SOURCE} data:`)
+    expect(rules.get('img-src')).toBe(SOURCE)
     expect(rules.get('connect-src')).toBe("'none'")
     expect(rules.get('frame-src')).toBe("'none'")
     expect(rules.get('form-action')).toBe("'none'")

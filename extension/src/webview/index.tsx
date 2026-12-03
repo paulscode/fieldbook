@@ -1,5 +1,5 @@
-// The panel's script. It runs in the webview, with no network and no secrets: it draws what the extension host sends
-// and sends back what the person asks for.
+// The panel's script. It runs in the webview with no secrets and no connection of its own (its policy allows none,
+// and it loads no picture): it draws what the extension host sends and sends back what the person asks for.
 import { createRoot } from 'react-dom/client'
 import { App } from './App.tsx'
 import { connectPanel } from './host.ts'
