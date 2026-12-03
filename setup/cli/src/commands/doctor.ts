@@ -360,7 +360,7 @@ async function agentCheck(paths: FieldbookPaths, status: AgentStatus | undefined
     if (findings.some((finding) => finding.warning !== true)) {
       return check('agent', 'fail', 'The agent is running, and a check of it failed:', ...findings.map((finding) => `- ${finding.message}`), 'Stop it: fieldbook agent stop. Its next start runs every check again.', ...lines)
     }
-    const sessions = status.sessionsRunning === null ? '' : `; ${status.sessionsRunning === 1 ? '1 session' : `${status.sessionsRunning} sessions`} running`
+    const sessions = status.sessionsRunning === null ? '' : status.sessionsRunning === 0 ? '; no session is running' : `; ${status.sessionsRunning === 1 ? '1 session is' : `${status.sessionsRunning} sessions are`} running`
     return check('agent', 'ok', `The agent is running (DeepSeek Harness ${status.versions.dsh ?? '?'})${sessions}, and its checks pass`, ...lines)
   } catch (error) {
     return check('agent', 'warn', `The agent is running, and could not be asked for its checks: ${messageOf(error)}`, ...lines)
