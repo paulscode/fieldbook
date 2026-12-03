@@ -194,6 +194,30 @@ a {
   color: var(--vscode-editorWarning-foreground);
 }
 
+.change-old,
+.change-new {
+  font-family: var(--vscode-editor-font-family);
+  font-size: var(--vscode-editor-font-size);
+  white-space: pre-wrap;
+  max-height: 14em;
+  overflow-y: auto;
+  margin: 0 0 4px;
+  padding: 6px;
+}
+
+.change-old {
+  background: var(--vscode-diffEditor-removedTextBackground, var(--vscode-textCodeBlock-background));
+}
+
+.change-new {
+  background: var(--vscode-diffEditor-insertedTextBackground, var(--vscode-textCodeBlock-background));
+}
+
+.change-label,
+.change-cut {
+  color: var(--vscode-descriptionForeground);
+}
+
 .approval-warning,
 .approval-changed {
   color: var(--vscode-editorWarning-foreground);

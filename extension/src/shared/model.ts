@@ -128,6 +128,25 @@ export interface FileDiff {
   readonly newText: string
 }
 
+/**
+ * The change a file tool asks to make, read from its call (before it runs): what an approval for it is about. The
+ * texts have their hidden characters named (`⟨U+202E⟩`), and are cut short at their end when long.
+ */
+export interface ProposedChange {
+  /** `edit`: `oldText` replaced by `newText` (every match when `replaceAll`). `write`: the file becomes `newText`. */
+  readonly kind: 'edit' | 'write'
+  /** What an edit replaces; empty for a write. */
+  readonly oldText: string
+  readonly newText: string
+  readonly replaceAll: boolean
+  /** Lines of each whole text. */
+  readonly oldLines: number
+  readonly newLines: number
+  /** Characters of each text left out at its end; 0 when it is whole. */
+  readonly oldCut: number
+  readonly newCut: number
+}
+
 /** What the panel knows of a call, by kind. */
 export type ToolDetail =
   | {
@@ -174,6 +193,8 @@ export type ToolDetail =
       readonly created: boolean
       /** The parts that changed; empty while running, or for a new file. Long texts are cut short (`…`). */
       readonly diffs: readonly FileDiff[]
+      /** The change the model asked for, from the call's arguments: known before it runs. */
+      readonly proposed: ProposedChange | undefined
     }
   | { readonly tool: 'todo'; readonly todos: readonly Todo[] }
   | { readonly tool: 'job'; readonly jobId: string | undefined }
@@ -241,6 +262,8 @@ export interface ApprovalItem extends ItemBase {
   readonly outsideFolder: boolean
   /** A command started in the background (`run_in_background`): it keeps running after it is allowed. */
   readonly background: boolean
+  /** For `edit` and `write`: the change it asks to make, which the card shows. */
+  readonly change: ProposedChange | undefined
   /** Why, in the agent's own words (to be labelled as such), with control characters made visible. */
   readonly reason: string | undefined
   /** Files this session changed that the command will run: a package manifest's scripts, a Makefile, tests. */

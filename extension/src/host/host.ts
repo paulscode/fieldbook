@@ -20,6 +20,7 @@ import { isInside, realPathOf } from './paths.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
+import { approvalSource } from './sessions/projector.ts'
 import { promptParts } from './sessions/prompt.ts'
 import type { ResolvedChip } from './sessions/prompt.ts'
 
@@ -245,7 +246,7 @@ export class FieldbookHost {
       if (item.confirmation !== undefined) {
         const folder = this.#env.folder()
         const sessionFolder = controller.projection.conversation.cwd ?? (folder.kind === 'ok' ? folder.path : undefined)
-        const dialog = approvalConfirmation(item, sessionFolder, await realLocation(item.runsIn ?? item.path, sessionFolder))
+        const dialog = approvalConfirmation(item, sessionFolder, approvalSource(controller.projection, item), await realLocation(item.runsIn ?? item.path, sessionFolder))
         if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) {
           this.#env.log.info(`The approval ${itemId} was not confirmed: it still waits.`)
           return

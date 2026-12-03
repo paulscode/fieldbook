@@ -5,7 +5,8 @@
 // read, read_image, write, edit, glob, grep, job_output, job_list, job_kill, todo_write, and the tools that are not
 // drawn as tool cards (ask_user_question, exit_plan_mode). Anything else is drawn as "other", by its name.
 import { isAbsolute, relative, resolve } from 'node:path'
-import type { FileDiff, LineRange, Todo, ToolDetail, ToolKind, ToolState } from '../../shared/model.ts'
+import type { FileDiff, LineRange, ProposedChange, Todo, ToolDetail, ToolKind, ToolState } from '../../shared/model.ts'
+import { showControls } from '../../shared/text.ts'
 import { isInside, resolveWorkdir } from '../paths.ts'
 
 /** The arguments of a call, parsed; `undefined` while they are incomplete or when they are not a JSON object. */
@@ -43,6 +44,9 @@ const ARGUMENTS_LIMIT = 2000
 /** A diff side longer than this is cut short in the model; the counts are made from the whole. */
 const DIFF_TEXT_LIMIT = 8000
 
+/** The longest text of a proposed change the model carries, each side. */
+const PROPOSED_TEXT_LIMIT = 6000
+
 /** Where a call starts from: the session's folder, and the agent's working folder when the call was written. */
 export interface Whereabouts {
   readonly folder: string | undefined
@@ -79,7 +83,15 @@ export function detailOf(name: string, args: Record<string, unknown> | undefined
       return { tool: 'read', path: resolvedPath(text('file_path') ?? text('path') ?? partialString(raw, 'file_path') ?? '', where.directory), lines }
     }
     case 'edit':
-      return { tool: 'edit', path: resolvedPath(text('file_path') ?? partialString(raw, 'file_path') ?? '', where.directory), added: 0, removed: 0, created: false, diffs: [] }
+      return {
+        tool: 'edit',
+        path: resolvedPath(text('file_path') ?? partialString(raw, 'file_path') ?? '', where.directory),
+        added: 0,
+        removed: 0,
+        created: false,
+        diffs: [],
+        proposed: proposedChange(name, args),
+      }
     case 'search':
       return { tool: 'search', pattern: text('pattern') ?? partialString(raw, 'pattern') ?? '', path: text('path') ?? text('include'), found: undefined }
     case 'todo':
@@ -90,6 +102,47 @@ export function detailOf(name: string, args: Record<string, unknown> | undefined
       return { tool: 'web', query: text('query'), url: text('url') }
     case 'other':
       return { tool: 'other', arguments: raw.length > ARGUMENTS_LIMIT ? `${raw.slice(0, ARGUMENTS_LIMIT)}…` : raw }
+  }
+}
+
+/** The change an `edit` or `write` call asks for, whole and as the model wrote it. */
+export interface FileChange {
+  readonly kind: 'edit' | 'write'
+  readonly oldText: string
+  readonly newText: string
+  readonly replaceAll: boolean
+}
+
+/** The change an `edit` or `write` call asks for, from its arguments; `undefined` while they are incomplete. */
+export function changeOf(name: string, args: Record<string, unknown> | undefined): FileChange | undefined {
+  if (args === undefined) return undefined
+  if (name === 'write') return typeof args['content'] === 'string' ? { kind: 'write', oldText: '', newText: args['content'], replaceAll: false } : undefined
+  if (name !== 'edit' || typeof args['old_string'] !== 'string' || typeof args['new_string'] !== 'string') return undefined
+  return { kind: 'edit', oldText: args['old_string'], newText: args['new_string'], replaceAll: args['replace_all'] === true }
+}
+
+/** Lines of a text, a last line break not starting another. */
+export function lineCount(text: string): number {
+  return text === '' ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
+}
+
+/** The change an `edit` or `write` call asks for, as the panel carries it: hidden characters named, long texts cut. */
+export function proposedChange(name: string, args: Record<string, unknown> | undefined): ProposedChange | undefined {
+  const change = changeOf(name, args)
+  if (change === undefined) return undefined
+  const cut = (text: string): { text: string; cut: number } =>
+    text.length > PROPOSED_TEXT_LIMIT ? { text: text.slice(0, PROPOSED_TEXT_LIMIT), cut: text.length - PROPOSED_TEXT_LIMIT } : { text, cut: 0 }
+  const old = cut(change.oldText)
+  const next = cut(change.newText)
+  return {
+    kind: change.kind,
+    oldText: showControls(old.text),
+    newText: showControls(next.text),
+    replaceAll: change.replaceAll,
+    oldLines: lineCount(change.oldText),
+    newLines: lineCount(change.newText),
+    oldCut: old.cut,
+    newCut: next.cut,
   }
 }
 

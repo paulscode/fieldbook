@@ -41,8 +41,8 @@ import { changedFilesItRuns } from '../approvals/warnings.ts'
 import { describeFailure } from '../errors.ts'
 import { readPrompt } from './prompt.ts'
 import { resolveWorkdir } from '../paths.ts'
-import { detailOf, isOutside, lineChanges, parseArguments, resolvedPath, resultFacts, shortDiffs, shownPath, titleOf, todosOf } from './tools.ts'
-import type { Whereabouts } from './tools.ts'
+import { changeOf, detailOf, isOutside, lineChanges, parseArguments, proposedChange, resolvedPath, resultFacts, shortDiffs, shownPath, titleOf, todosOf } from './tools.ts'
+import type { FileChange, Whereabouts } from './tools.ts'
 
 // --- Input and output ---
 
@@ -259,6 +259,26 @@ export function interactionFor(state: Projection, itemId: string): Interaction |
     if (interaction.kind === 'questions' && itemId === questionId(interaction.callId, interaction.eventId)) return interaction
   }
   return undefined
+}
+
+/**
+ * What an approval item was made from, unaltered (the card's copy has its hidden characters named): the agent's
+ * words and the change a file tool asks for. For the host's own copy in VS Code's dialog.
+ */
+export function approvalSource(state: Projection, item: ApprovalItem): { readonly reason: string | undefined; readonly change: FileChange | undefined } {
+  const call = item.callId === undefined ? undefined : state.memory.calls.get(item.callId)
+  const args = parseArguments(call?.args ?? '')
+  const asked = state.memory.events.findLast((event) => event.type === 'approval/asked' && text(record(event.data)['callId']) === item.callId)
+  const interaction = interactionFor(state, item.id)
+  const reason = (interaction?.kind === 'approval' ? interaction.reason : undefined) ?? (asked === undefined ? undefined : text(record(asked.data)['reason']))
+  return { reason: agentReason(args, reason), change: call === undefined ? undefined : changeOf(call.name, args) }
+}
+
+/** Why, in the agent's words: its justification, or dsh's reason without the part dsh adds. */
+function agentReason(args: Record<string, unknown> | undefined, reason: string | undefined): string | undefined {
+  const justification = typeof args?.['justification'] === 'string' ? args['justification'] : undefined
+  const said = justification ?? reason?.replace(/^escalate sandbox to [a-z-]+:\s*/i, '')
+  return said === undefined || said === '' ? undefined : said
 }
 
 const approvalId = (callId: string | undefined, fallback: string): string => `a:${callId ?? fallback}`
@@ -982,8 +1002,7 @@ class Draft {
     const command = typeof args?.['command'] === 'string' ? args['command'] : undefined
     const path = typeof args?.['file_path'] === 'string' ? args['file_path'] : undefined
     const subject = command ?? path ?? call?.args ?? ''
-    const justification = typeof args?.['justification'] === 'string' ? args['justification'] : undefined
-    const said = justification ?? reason?.replace(/^escalate sandbox to [a-z-]+:\s*/i, '')
+    const said = agentReason(args, reason)
     const fullAccess = args?.['sandbox_permissions'] === 'danger-full-access' || /^escalate sandbox to danger-full-access/i.test(reason ?? '')
     // Where it acts, resolved as dsh will: against the agent's working folder now.
     const runsIn = command === undefined ? undefined : resolveWorkdir(typeof args?.['workdir'] === 'string' ? args['workdir'] : undefined, this.#memory.workdir)
@@ -1004,7 +1023,8 @@ class Draft {
       path: file,
       outsideFolder: isOutside(runsIn ?? file, this.#memory.cwd),
       background: command !== undefined && args?.['run_in_background'] === true,
-      reason: said === undefined || said === '' ? undefined : showControls(said),
+      change: call === undefined ? undefined : proposedChange(call.name, args),
+      reason: said === undefined ? undefined : showControls(said),
       changedFilesItRuns: command === undefined ? [] : changedFilesItRuns(command, this.#memory.changed),
       state,
       answerable: state === 'waiting' && answerable,

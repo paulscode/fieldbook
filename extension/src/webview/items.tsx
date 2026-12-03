@@ -2,7 +2,7 @@
 // reads, diffs, the to-do list, questions and plans) is the full panel's.
 import { useState } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import type { ApprovalItem, ContextChip, Item, NoticeItem, PanelSettings, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../shared/model.ts'
+import type { ApprovalItem, ContextChip, Item, NoticeItem, PanelSettings, ProposedChange, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../shared/model.ts'
 import { Markdown } from './Markdown.tsx'
 
 type Send = (intent: Intent) => void
@@ -97,7 +97,9 @@ function ToolCard({ item, folder }: { item: ToolItem; folder: string | undefined
   if (detail.tool === 'search' && detail.found !== undefined) facts.push(`${detail.found} found`)
   if (item.endedAt !== undefined) facts.push(`${Math.max(0, Math.round((item.endedAt - item.time) / 100) / 10)} s`)
   facts.push(detail.tool === 'command' && item.state === 'done' ? 'passed' : STATE_WORDS[item.state])
-  const more = item.output !== undefined
+  // A file change that has not run yet (it may wait for an approval) shows what it asks to change.
+  const proposed = detail.tool === 'edit' && item.state !== 'done' && item.state !== 'failed' ? detail.proposed : undefined
+  const more = item.output !== undefined || proposed !== undefined
   return (
     <div className={`tool ${item.state}`}>
       <button type="button" className="tool-line" aria-expanded={more ? open : undefined} disabled={!more} onClick={() => setOpen(!open)}>
@@ -110,7 +112,8 @@ function ToolCard({ item, folder }: { item: ToolItem; folder: string | undefined
           {detail.outsideFolder ? ': outside this session\'s folder' : ''}
         </div>
       ) : null}
-      {open && more ? (
+      {open && proposed !== undefined ? <ChangeView change={proposed} /> : null}
+      {open && item.output !== undefined ? (
         <pre className="tool-output">
           {item.outputTruncated ? '…\n' : ''}
           {item.output}
@@ -131,7 +134,9 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
     ? command
       ? 'The agent wants to run a command outside the sandbox'
       : 'The agent wants to change a file outside the sandbox'
-    : `The agent asks to use ${item.toolName}`
+    : item.change !== undefined
+      ? `The agent asks to ${item.change.kind === 'write' ? 'write' : 'change'} a file`
+      : `The agent asks to use ${item.toolName}`
   const answered = item.state === 'allowed' ? 'Allowed once.' : item.state === 'denied' ? 'Denied.' : item.state === 'gone' ? 'No longer needed.' : undefined
   return (
     <section id={itemElementId(item.id)} className={`approval ${item.state}`} aria-label={heading}>
@@ -146,6 +151,7 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
       {item.path !== undefined && item.path !== item.subject ? <div className="approval-where">The file {item.path}</div> : null}
       {item.outsideFolder ? <div className="approval-warning">⚠ {command ? 'It runs' : 'The file is'} outside this session's folder</div> : null}
       {item.background ? <div className="approval-where">It keeps running in the background once allowed.</div> : null}
+      {item.change !== undefined ? <ChangeView change={item.change} /> : null}
       {item.reason !== undefined ? (
         <div className="approval-reason">
           <span className="muted">The agent says </span>
@@ -178,6 +184,39 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
         <div className="muted">Waiting for an answer in another window.</div>
       )}
     </section>
+  )
+}
+
+/** The change a file tool asks to make: what it replaces and with what, or the file's whole new content. */
+export function ChangeView({ change }: { change: ProposedChange }) {
+  const lines = (n: number): string => (n === 1 ? '1 line' : `${n} lines`)
+  const cut = (characters: number) => (characters > 0 ? <div className="change-cut">…and {count(characters)} more characters, not shown here.</div> : null)
+  if (change.kind === 'write') {
+    return (
+      <div className="change">
+        <div className="change-label">The whole file becomes ({lines(change.newLines)}):</div>
+        <pre className="change-new" tabIndex={0}>
+          {change.newText}
+        </pre>
+        {cut(change.newCut)}
+      </div>
+    )
+  }
+  return (
+    <div className="change">
+      <div className="change-label">
+        Replace{change.replaceAll ? ' every match of' : ''} ({lines(change.oldLines)}):
+      </div>
+      <pre className="change-old" tabIndex={0}>
+        {change.oldText}
+      </pre>
+      {cut(change.oldCut)}
+      <div className="change-label">With ({lines(change.newLines)}):</div>
+      <pre className="change-new" tabIndex={0}>
+        {change.newText}
+      </pre>
+      {cut(change.newCut)}
+    </div>
   )
 }
 

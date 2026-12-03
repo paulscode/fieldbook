@@ -4,6 +4,8 @@
 // named, and every character outside printable ASCII as its code point (a Cyrillic letter in a package name can look
 // exactly like a Latin one).
 import type { ApprovalItem } from '../../shared/model.ts'
+import { lineCount } from '../sessions/tools.ts'
+import type { FileChange } from '../sessions/tools.ts'
 
 /** A text with every line break marked (⏎), and every character but printable ASCII as `⟨U+XXXX⟩`. */
 export function plainCommand(text: string): string {
@@ -32,11 +34,17 @@ export interface RealLocation {
   readonly outside: boolean
 }
 
+/** What the card was made from, unaltered: the dialog shows it in its own plain form. */
+export interface ApprovalSource {
+  readonly reason: string | undefined
+  readonly change: FileChange | undefined
+}
+
 /**
- * The dialog for "Allow once" on a card that needs one. `real` is where the command runs, or the file is, with
- * symbolic links followed, when the host found that it differs from the path.
+ * The dialog for "Allow once" on a card that needs one. `source` is what the card was made from, unaltered; `real`
+ * is where the command runs, or the file is, with symbolic links followed, when the host found that it differs.
  */
-export function approvalConfirmation(item: ApprovalItem, sessionFolder: string | undefined, real?: RealLocation): Confirmation {
+export function approvalConfirmation(item: ApprovalItem, sessionFolder: string | undefined, source: ApprovalSource, real?: RealLocation): Confirmation {
   const lines = item.subject.split('\n').length
   const command = item.toolName === 'bash'
   const parts: string[] = []
@@ -57,13 +65,28 @@ export function approvalConfirmation(item: ApprovalItem, sessionFolder: string |
     parts.push(`\u26A0 ${command ? 'It runs' : 'The file is'} outside this session's folder${within}.`)
   }
   if (item.background) parts.push('It keeps running in the background after you allow it.')
+  if (source.change !== undefined) parts.push('', ...changeLines(source.change))
   for (const path of item.changedFilesItRuns) parts.push(`⚠ This session changed ${plainCommand(path)}, which this command runs.`)
-  if (item.reason !== undefined) parts.push(`The agent says: "${plainCommand(item.reason)}"`)
+  if (source.reason !== undefined) parts.push(`The agent says: "${plainCommand(source.reason)}"`)
   return {
     message: item.confirmation === 'protected-file' ? 'Allow the agent to change this file?' : command ? 'Allow this command to run outside the sandbox?' : 'Allow this change outside the sandbox?',
     detail: parts.join('\n').trim(),
     action: 'Allow once',
   }
+}
+
+/** The longest part of each text of a change the dialog shows. */
+const DIALOG_CHANGE_LIMIT = 1500
+
+/** A file change, in the dialog's plain form. */
+function changeLines(change: FileChange): string[] {
+  const lines = (text: string): string => (lineCount(text) === 1 ? '1 line' : `${lineCount(text)} lines`)
+  const part = (text: string): string[] => {
+    const left = text.length - DIALOG_CHANGE_LIMIT
+    return [plainCommand(text.slice(0, DIALOG_CHANGE_LIMIT)), ...(left > 0 ? [`(and ${left} more characters, not shown here)`] : [])]
+  }
+  if (change.kind === 'write') return [`The whole file becomes (${lines(change.newText)}):`, ...part(change.newText)]
+  return [`Replace${change.replaceAll ? ' every match of' : ''} (${lines(change.oldText)}):`, ...part(change.oldText), `With (${lines(change.newText)}):`, ...part(change.newText)]
 }
 
 /** The dialog for switching a session, or starting one, in Full access. */
