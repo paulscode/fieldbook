@@ -90,6 +90,17 @@ const NOT_PRIVACY = new Set(['not-set-up', 'keeps-stopping'])
  * The agent will not start until something is fixed. A failed privacy check is said as such, with each finding in
  * words; anything else (not set up, dsh kept stopping) with the supervisor's own message.
  */
+/** The agent was stopped on purpose (`fieldbook agent stop`, update, uninstall): it starts again only when asked. */
+export function agentStopped(message: string): Blocker {
+  return {
+    kind: 'agent-stopped',
+    title: 'The agent is stopped.',
+    text: `${message} Start it when you want to use Fieldbook here.`,
+    details: [],
+    actions: [{ id: 'startAgent', label: 'Start the agent' }, SHOW_LOG],
+  }
+}
+
 export function agentFailed(message: string, findings: readonly CheckFinding[]): Blocker {
   const problems = findings.filter((finding) => finding.warning !== true)
   const privacy = problems.some((finding) => !NOT_PRIVACY.has(finding.code))

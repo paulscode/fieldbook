@@ -184,6 +184,17 @@ describe('what keeps the panel from working, in its words (PLAN §4.12)', () => 
     expect(blocker(broken.host.state)).toMatchObject({ kind: 'install-broken', text: "Fieldbook's command is missing." })
   })
 
+  it('the agent was stopped on purpose: says so, and starts it only when asked', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    backend.setState({ kind: 'failed', message: 'The agent was stopped (fieldbook agent stop), and Fieldbook does not start it again by itself.', findings: [], code: 'stopped' })
+    expect(blocker(h.state)).toMatchObject({ kind: 'agent-stopped', title: 'The agent is stopped.', actions: [{ id: 'startAgent', label: 'Start the agent' }, { id: 'showLog' }] })
+    await h.handle({ type: 'action', action: 'startAgent' })
+    expect(backend.retried).toBe(1)
+    expect(blocker(h.state)).toBeUndefined()
+    await h.dispose()
+  })
+
   it('a privacy check failed: the agent is not started, each finding is said, and doctor is offered', async () => {
     const backend = new FakeBackend()
     backend.failure = { message: 'The lockdown check failed.', findings: [{ code: 'provider-not-only-outcrop', message: 'Another model provider is configured: deepseek.' }] }

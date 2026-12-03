@@ -10,6 +10,7 @@ import { AgentUnreachableError, askControl } from './control.ts'
 import { agentFiles, isPid, parseEnvironmentReport, parseFindings } from './files.ts'
 import type { AgentFailure, AgentFiles, AgentState, CheckFinding } from './files.ts'
 import { supervisorEnvironment } from './launch.ts'
+import { readStoppedOnPurpose } from './stopped.ts'
 import { takeLease, takeTimedLease } from './leases.ts'
 import { waitForExit } from './processes.ts'
 import type { AgentStatus } from './supervisor.ts'
@@ -28,6 +29,8 @@ export type AgentErrorCode =
   | 'refused'
   /** Nothing answered: no agent is running. */
   | 'not-running'
+  /** No agent runs, and it was stopped on purpose (`fieldbook agent stop`): asked not to be started by itself. */
+  | 'stopped'
 
 export class AgentError extends Error {
   override name = 'AgentError'
@@ -65,6 +68,12 @@ export interface FindOrStartOptions {
   /** How long to wait for the agent to be ready. Two minutes when left out. */
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
+  /**
+   * Do not start the agent when it was stopped on purpose (`fieldbook agent stop`, update, uninstall): throw
+   * AgentError `stopped` instead. For a client that starts it without being asked (a VS Code window); one the person
+   * runs to use the agent starts it.
+   */
+  readonly respectStop?: boolean
 }
 
 /** A running agent, as a client needs it. */
@@ -94,6 +103,10 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
     if (status.state === 'failed') await askControl(files.socket, { type: 'stop', force: true }).catch(() => undefined)
     await waitForExit(status.supervisorPid, 30_000)
     status = undefined
+  }
+  if (status === undefined && options.respectStop === true) {
+    const stopped = await readStoppedOnPurpose(paths)
+    if (stopped !== undefined) throw new AgentError('stopped', `The agent was stopped (${stopped.by}), and Fieldbook does not start it again by itself.`)
   }
   // A supervisor this process starts uses this process's own runtime folder.
   const started = status === undefined ? await startSupervisor(agentFiles(paths), options) : undefined

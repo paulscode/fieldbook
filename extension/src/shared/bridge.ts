@@ -254,6 +254,7 @@ const ACTION_SET = {
   install: true,
   update: true,
   checkAgain: true,
+  startAgent: true,
   openFolder: true,
   manageTrust: true,
   runDoctor: true,

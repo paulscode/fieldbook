@@ -58,6 +58,8 @@ export type ActionId =
   | 'update'
   /** Look again at what the install needs (after the person ran its setup, say). */
   | 'checkAgain'
+  /** Start the agent, which was stopped on purpose (`fieldbook agent stop`). */
+  | 'startAgent'
   | 'openFolder'
   | 'manageTrust'
   | 'runDoctor'
@@ -448,6 +450,8 @@ export type BlockerKind =
   | 'untrusted'
   | 'folder-refused'
   | 'agent-failed'
+  /** The agent was stopped on purpose, and is not started again by itself. */
+  | 'agent-stopped'
   | 'agent-unreachable'
 
 /** Where the connection to Fieldbook's agent stands. */

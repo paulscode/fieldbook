@@ -1,0 +1,55 @@
+// "Stopped on purpose": the person stopped the agent (`fieldbook agent stop`), or Fieldbook's update or uninstall
+// did, and no VS Code window is to start it again by itself until the person says so ("Start the agent", or any
+// command that starts it). A small file in the runtime folder: it goes at log-out with the agent's other files.
+//
+// Whatever starts a supervisor clears it (the supervisor itself, once it serves); a window that finds it, and no
+// agent running, says the agent is stopped instead of starting it.
+import { mkdir, readFile, rm, writeFile, rename } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { FieldbookPaths } from '../paths.ts'
+
+/** Who stopped the agent, and when. */
+export interface StoppedOnPurpose {
+  /** When, in ms since 1970. */
+  readonly at: number
+  /** What stopped it, in the person's words: `fieldbook agent stop`, `fieldbook update`, `fieldbook uninstall`. */
+  readonly by: string
+}
+
+/** The marker's file, in the runtime folder of a Fieldbook home. */
+export function stoppedOnPurposePath(paths: FieldbookPaths): string {
+  return join(paths.runDir, 'stopped-on-purpose.json')
+}
+
+/** Leave the marker: windows do not start the agent again by themselves. */
+export async function markStoppedOnPurpose(paths: FieldbookPaths, by: string, now: number = Date.now()): Promise<void> {
+  await mkdir(paths.runDir, { recursive: true, mode: 0o700 })
+  const file = stoppedOnPurposePath(paths)
+  const temporary = `${file}.${process.pid}.tmp`
+  await writeFile(temporary, `${JSON.stringify({ at: now, by } satisfies StoppedOnPurpose)}\n`, { mode: 0o600 })
+  await rename(temporary, file)
+}
+
+/** The marker, when the agent was stopped on purpose; `undefined` otherwise (or when it cannot be read). */
+export async function readStoppedOnPurpose(paths: FieldbookPaths): Promise<StoppedOnPurpose | undefined> {
+  let text: string
+  try {
+    text = await readFile(stoppedOnPurposePath(paths), 'utf8')
+  } catch {
+    return undefined
+  }
+  try {
+    const value: unknown = JSON.parse(text)
+    if (typeof value !== 'object' || value === null) return undefined
+    const { at, by } = value as { at?: unknown; by?: unknown }
+    return { at: typeof at === 'number' && Number.isFinite(at) ? at : 0, by: typeof by === 'string' && by.length <= 200 ? by : 'Fieldbook' }
+  } catch {
+    // A marker that cannot be read still says the agent was stopped on purpose.
+    return { at: 0, by: 'Fieldbook' }
+  }
+}
+
+/** Take the marker away: the agent may be started again by anything that needs it. */
+export async function clearStoppedOnPurpose(paths: FieldbookPaths): Promise<void> {
+  await rm(stoppedOnPurposePath(paths), { force: true })
+}

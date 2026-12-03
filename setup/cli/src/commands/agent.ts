@@ -1,5 +1,5 @@
 // fieldbook agent start | stop | status | serve: the shared agent itself.
-import { AgentError, agentStatus, findOrStartAgent, runningElsewhere, serveAgent, STARTED_BY_VARIABLE, stopAgent } from '@fieldbook/shared'
+import { AgentError, agentStatus, clearStoppedOnPurpose, findOrStartAgent, markStoppedOnPurpose, runningElsewhere, serveAgent, STARTED_BY_VARIABLE, stopAgent } from '@fieldbook/shared'
 import type { AgentStatus, FieldbookPaths } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { describeAgentError, EXIT, exitCodeFor, overrides, pathsOf, supervisorCommand, VERSION } from '../context.ts'
@@ -29,6 +29,8 @@ export async function agentCommand(argv: readonly string[], io: Io): Promise<num
 
 async function start(io: Io): Promise<number> {
   try {
+    // Asked to run: stopped on purpose no longer (the supervisor clears the mark too, once it serves).
+    await clearStoppedOnPurpose(pathsOf(io))
     // No lease: the agent stops by itself once nothing uses it.
     const agent = await findOrStartAgent(pathsOf(io), { supervisor: supervisorCommand(io), client: 'cli', lease: 'none' })
     io.out(`The agent is running (DeepSeek Harness ${agent.status.versions.dsh ?? '?'}). It stops by itself after ten minutes with nothing to do.\n`)
@@ -43,7 +45,9 @@ async function stop(io: Io, force: boolean): Promise<number> {
   try {
     if (!force) io.err('Waiting up to a minute for running sessions to finish…\n')
     const outcome = await stopAgent(pathsOf(io), { force, timeoutMs: 60_000 })
-    io.out(outcome === 'stopped' ? 'The agent has stopped.\n' : 'The agent is not running.\n')
+    // VS Code windows do not start it again by themselves: each says it is stopped, and offers to start it.
+    await markStoppedOnPurpose(pathsOf(io), 'fieldbook agent stop')
+    io.out(outcome === 'stopped' ? 'The agent has stopped. VS Code windows will not start it again until you start it.\n' : 'The agent is not running. VS Code windows will not start it until you start it.\n')
     return EXIT.ok
   } catch (error) {
     io.err(`${error instanceof AgentError ? error.message : String(error)}\n`)

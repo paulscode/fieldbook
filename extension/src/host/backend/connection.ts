@@ -13,9 +13,12 @@ export interface OpenedAgent {
   release(): Promise<void>
 }
 
-/** Find the agent or start it (`fieldbook agent serve`), take this process's lease, and sign in. */
+/**
+ * Find the agent or start it (`fieldbook agent serve`), take this process's lease, and sign in. An agent stopped on
+ * purpose (`fieldbook agent stop`) is not started: AgentError `stopped`, until the person says to start it.
+ */
 export async function openAgent(paths: FieldbookPaths, supervisor: SupervisorCommand, signal?: AbortSignal): Promise<OpenedAgent> {
-  const agent = await findOrStartAgent(paths, { supervisor, client: 'vscode', lease: 'process', ...(signal === undefined ? {} : { signal }) })
+  const agent = await findOrStartAgent(paths, { supervisor, client: 'vscode', lease: 'process', respectStop: true, ...(signal === undefined ? {} : { signal }) })
   try {
     const client = await GatewayClient.signIn(agent.launchUrl, { signal })
     return { client, status: agent.status, release: () => agent.dispose() }
@@ -168,8 +171,9 @@ export class AgentConnection {
         return
       } catch (error) {
         if (this.#abort.signal.aborted) return
-        if (error instanceof AgentError && error.code === 'failed') {
-          this.#options.log?.(`The agent cannot start: ${error.message}`)
+        // What waits for the person: a failed check, or an agent stopped on purpose. Not tried again until asked.
+        if (error instanceof AgentError && (error.code === 'failed' || error.code === 'stopped')) {
+          this.#options.log?.(`The agent ${error.code === 'stopped' ? 'is stopped' : 'cannot start'}: ${error.message}`)
           this.#set({ kind: 'failed', message: error.message, findings: error.findings, code: error.code })
           return
         }

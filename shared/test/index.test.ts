@@ -164,6 +164,10 @@ const PUBLIC_API: string[] = [
   'findOrStartAgent',
   'setAgentSubagentLimit',
   'stopAgent',
+  'clearStoppedOnPurpose',
+  'markStoppedOnPurpose',
+  'readStoppedOnPurpose',
+  'stoppedOnPurposePath',
 ]
 
 describe('the package entry point', () => {

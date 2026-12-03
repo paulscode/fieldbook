@@ -4,7 +4,7 @@
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access } from 'node:fs/promises'
 import { basename, isAbsolute, relative, resolve } from 'node:path'
-import { loadConfig, readToken, shellQuote } from '@fieldbook/shared'
+import { clearStoppedOnPurpose, loadConfig, readToken, shellQuote } from '@fieldbook/shared'
 import type { FieldbookPaths, OtherInteraction, PresetId, QuestionAnswer, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { MODES } from '../shared/model.ts'
@@ -432,6 +432,13 @@ export class FieldbookHost {
       case 'runDoctor':
         this.runDoctor()
         return
+      case 'startAgent':
+        // The person says to start it: stopped on purpose no longer, and the connection starts it.
+        if (paths !== undefined) await clearStoppedOnPurpose(paths)
+        if (this.#blocker?.kind === 'agent-stopped') this.#blocker = undefined
+        this.#backend?.retry()
+        this.#refresh()
+        return
       case 'checkAgain':
         // Only a blocker of the install's: the folder's own blockers are looked at again when the folder changes.
         if (this.#blocker !== undefined && ['not-installed', 'needs-update', 'untested-version', 'install-broken'].includes(this.#blocker.kind)) {
@@ -675,8 +682,8 @@ export class FieldbookHost {
   }
 
   #connectionChanged(state: ConnectionState): void {
-    if (state.kind === 'failed') this.#blocker = words.agentFailed(state.message, state.findings)
-    else if (this.#blocker?.kind === 'agent-failed') this.#blocker = undefined
+    if (state.kind === 'failed') this.#blocker = state.code === 'stopped' ? words.agentStopped(state.message) : words.agentFailed(state.message, state.findings)
+    else if (this.#blocker?.kind === 'agent-failed' || this.#blocker?.kind === 'agent-stopped') this.#blocker = undefined
     if (state.kind === 'reconnecting' && state.attempt > 0) this.#notices.set('agent-reconnecting', words.reconnecting(state.message, state.retryAt, this.#now()))
     else this.#notices.delete('agent-reconnecting')
     if (state.kind === 'ready') {

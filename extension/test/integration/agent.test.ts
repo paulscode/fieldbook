@@ -5,7 +5,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { agentStatus } from '@fieldbook/shared'
+import { agentStatus, clearStoppedOnPurpose, markStoppedOnPurpose, readStoppedOnPurpose, stopAgent } from '@fieldbook/shared'
 import { eventually, integrationSettings, makeHome, supervisorFor } from '../../../shared/test/integration/helpers.ts'
 import type { TestHome } from '../../../shared/test/integration/helpers.ts'
 import { AgentConnection, openAgent } from '../../src/host/backend/connection.ts'
@@ -58,5 +58,23 @@ describe.skipIf(settings === undefined)("a window's connection to the shared age
     const status = await agentStatus(home.paths)
     expect(status?.state).toBe('ready')
     expect(status?.leases).toBe(0)
+  })
+
+  it('does not start an agent stopped on purpose, and starts it once that word is taken away', async () => {
+    await stopAgent(home.paths, { force: true, timeoutMs: 60_000 })
+    await markStoppedOnPurpose(home.paths, 'fieldbook agent stop')
+    const window = new AgentConnection({ open: (signal) => openAgent(home.paths, supervisorFor(home), signal), events: {}, delays: [500] })
+    try {
+      await window.start()
+      expect(window.state).toMatchObject({ kind: 'failed', code: 'stopped', message: 'The agent was stopped (fieldbook agent stop), and Fieldbook does not start it again by itself.' })
+      expect(await agentStatus(home.paths)).toBeUndefined()
+      await clearStoppedOnPurpose(home.paths)
+      window.retryNow()
+      await eventually(() => window.state.kind === 'ready', 120_000, 'the agent to start')
+      // A supervisor that serves takes the word away itself.
+      expect(await readStoppedOnPurpose(home.paths)).toBeUndefined()
+    } finally {
+      await window.dispose()
+    }
   })
 })
