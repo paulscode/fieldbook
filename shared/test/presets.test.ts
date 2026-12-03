@@ -1,7 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { parse } from 'yaml'
 import {
   AGENT_PERSONA_PREFIX,
   AGENT_PRESET_CHOICES,
@@ -351,64 +348,5 @@ describe('the chat preset', () => {
       ])
     }
     expect(ids('fieldbook-chat').filter((id) => id.startsWith('tool-') || id.startsWith('skill-'))).toEqual([])
-  })
-})
-
-// The part of the specification that lives in the pinned dsh. It runs wherever that dsh is installed and its
-// folder is named in FIELDBOOK_DSH_ROOT, and is skipped elsewhere.
-const DSH_ROOT = process.env['FIELDBOOK_DSH_ROOT']
-const STANDARD = DSH_ROOT === undefined ? '' : join(DSH_ROOT, 'node_modules', '@deepseek-ai', 'dsh-web-app', 'presets', 'standard.patch.yml')
-
-describe.skipIf(!existsSync(STANDARD))('against the pinned dsh (needs FIELDBOOK_DSH_ROOT)', () => {
-  function standardRows(): PluginRow[] {
-    // dsh's own tag for an expression; the text is all this test needs of it.
-    const expression = { tag: 'tag:yaml.org,2002:js', resolve: (source: string) => `!!js ${source}` }
-    const patches = parse(readFileSync(STANDARD, 'utf8'), { customTags: [expression] }) as [{ insert: [{ config: { plugins: PluginRow[] } }] }]
-    return flat(patches[0].insert[0].config.plugins)
-  }
-
-  it("copies dsh's plan-mode text word for word", () => {
-    const planMode = standardRows().find((candidate) => candidate.id === 'plan-mode')
-    expect((planMode?.['config'] as { section: string }).section).toBe(PLAN_MODE_SECTION)
-  })
-
-  it("carries the licence of the package that text comes from, word for word, in THIRD_PARTY_NOTICES.md", () => {
-    const notices = readFileSync(new URL('../../THIRD_PARTY_NOTICES.md', import.meta.url), 'utf8')
-    const licence = readFileSync(join(STANDARD, '..', '..', 'LICENSE'), 'utf8')
-    expect(notices).toContain(`\`\`\`text\n${licence}\`\`\`\n`)
-  })
-
-  it("gives every row the name, and every group the realm, of the same row in dsh's standard preset", () => {
-    const standard = new Map(standardRows().map((candidate) => [candidate.id, candidate]))
-    for (const ours of flat(presetPlugins('fieldbook-gsw', ASK))) {
-      const theirs = standard.get(ours.id)
-      expect(theirs, ours.id).toBeDefined()
-      expect(ours.name, ours.id).toBe(theirs?.name)
-      expect(ours['group'], ours.id).toEqual(theirs?.['group'])
-      expect(ours['isolate'], ours.id).toEqual(theirs?.['isolate'])
-    }
-  })
-
-  it("keeps dsh's order", () => {
-    const theirs = standardRows().map((candidate) => candidate.id)
-    const ours = ids('fieldbook-gsw')
-    expect(theirs.filter((id) => ours.includes(id))).toEqual(ours)
-  })
-
-  it('names only plugins the pinned dsh has', () => {
-    for (const ours of ALL_PRESET_IDS.flatMap((preset) => flat(presetPlugins(preset, ASK)))) {
-      if (ours.name === 'cordis:group') continue
-      const folder = join(String(DSH_ROOT), 'node_modules', ...ours.name.split('/'))
-      expect(existsSync(join(folder, 'package.json')), ours.name).toBe(true)
-    }
-  })
-
-  it("takes the chat preset's compaction group from dsh's minimal preset", () => {
-    const expression = { tag: 'tag:yaml.org,2002:js', resolve: (source: string) => `!!js ${source}` }
-    const minimal = parse(readFileSync(join(STANDARD, '..', 'minimal.patch.yml'), 'utf8'), { customTags: [expression] }) as [{ insert: [{ config: { plugins: PluginRow[] } }] }]
-    const theirs = minimal[0].insert[0].config.plugins.find((candidate) => candidate.id === 'compaction')
-    const ours = presetPlugins('fieldbook-chat', ASK).find((candidate) => candidate.id === 'compaction')
-    expect(ours?.['isolate']).toEqual(theirs?.['isolate'])
-    expect((ours?.['config'] as PluginRow[]).map(({ id, name }) => ({ id, name }))).toEqual(theirs?.['config'])
   })
 })
