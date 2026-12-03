@@ -1,0 +1,299 @@
+// The sandbox check (PLAN §3.6): does bwrap work here, first with the arguments dsh gives it, then with Fieldbook's
+// own script, exactly as the patch would carry it, in both settings of "Commands and the network"? And the one fix
+// there is for Ubuntu 24.04 and later, whose AppArmor stops bwrap from making its namespace: a profile for bwrap.
+//
+// Nothing here changes the system but fixApparmor, which runs two commands with sudo, and only when asked to.
+import { spawnSync } from 'node:child_process'
+import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import { findReachableSockets, sandboxFolders, sandboxRunnerCommand, shellQuote } from '@fieldbook/shared'
+import type { CommandsNetwork, FieldbookPaths, SandboxProblem, SandboxProblemKind, SandboxRecord } from '@fieldbook/shared'
+
+/** bwrap's own arguments as dsh 0.2.2-rc.5 builds them for `workspace-write` (dsh-sandbox-local, bwrapProfileArgs). */
+export function dshBwrapArguments(workspace: string): string[] {
+  return ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent', '--tmpfs', '/tmp', '--bind', workspace, workspace]
+}
+
+/** Where bwrap is looked for first: the system's own folders, before PATH. */
+const SYSTEM_FOLDERS = ['/usr/bin', '/bin', '/usr/sbin', '/usr/local/bin', '/run/current-system/sw/bin']
+
+/** The system's setting that Ubuntu 24.04 and later turn on: AppArmor then decides who may make a user namespace. */
+const APPARMOR_RESTRICTION = '/proc/sys/kernel/apparmor_restrict_unprivileged_userns'
+
+/** How long one try of the sandbox may take. */
+const PROBE_TIMEOUT_MS = 15_000
+
+/** Where the AppArmor profile for bwrap goes. */
+export const APPARMOR_FILE = '/etc/apparmor.d/bwrap'
+
+const SETTINGS: readonly CommandsNetwork[] = ['ask', 'allow']
+
+/** What the check found. */
+export interface SandboxFinding {
+  /** `works`: the script runs with at least one setting; otherwise why bwrap cannot be used. */
+  readonly kind: 'works' | SandboxProblemKind
+  /** The bwrap that was tried, as an absolute path. */
+  readonly bwrap: string | undefined
+  /** Its version, such as "0.9.0". */
+  readonly version: string | undefined
+  /** Sockets of services that commands could reach, for the script to hide (findReachableSockets). */
+  readonly extraSockets: readonly string[]
+  /** Whether the search for them read every folder in reach before its time was up. */
+  readonly socketsComplete: boolean
+  /** The settings the script failed with, and bwrap's own words. */
+  readonly unusable: Readonly<Partial<Record<CommandsNetwork, string>>>
+  /** What bwrap said when it could not make its sandbox at all. */
+  readonly detail: string | undefined
+}
+
+export interface SandboxCheckOptions {
+  readonly paths: FieldbookPaths
+  readonly env: NodeJS.ProcessEnv
+  /** How long the search for sockets may take. Ten seconds when left out. */
+  readonly socketTimeMs?: number
+  /** The bwrap to try, instead of the one findBwrap finds; `null` for none (tests). */
+  readonly bwrap?: string | null
+}
+
+/** Find bwrap: in the system's folders, then on PATH. */
+export function findBwrap(env: NodeJS.ProcessEnv): string | undefined {
+  const onPath = (env['PATH'] ?? '').split(':').filter((folder) => isAbsolute(folder))
+  for (const folder of [...SYSTEM_FOLDERS, ...onPath]) {
+    const candidate = join(folder, 'bwrap')
+    try {
+      accessSync(candidate, constants.X_OK)
+      return candidate
+    } catch {
+      // not here
+    }
+  }
+  return undefined
+}
+
+/** Whether AppArmor decides who may make a user namespace here (stock Ubuntu 24.04 and later). */
+export function apparmorRestrictsNamespaces(): boolean {
+  try {
+    return readFileSync(APPARMOR_RESTRICTION, 'utf8').trim() === '1'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Try the sandbox: bwrap with dsh's own arguments and no network, running `true`; then, where that works, the script
+ * the patch would carry, with each setting of the network, the same way.
+ */
+export async function checkSandbox(options: SandboxCheckOptions): Promise<SandboxFinding> {
+  const { paths, env } = options
+  const bwrap = options.bwrap === undefined ? findBwrap(env) : (options.bwrap ?? undefined)
+  const none = { extraSockets: [], socketsComplete: true, unusable: {} }
+  if (bwrap === undefined) return { kind: 'bwrap-missing', bwrap: undefined, version: undefined, detail: undefined, ...none }
+  const version = /bubblewrap (\S+)/.exec(run(bwrap, ['--version']).stdout)?.[1]
+  const workspace = mkdtempSync(join(tmpdir(), 'fieldbook-sandbox-check-'))
+  try {
+    const plain = run(bwrap, [...dshBwrapArguments(workspace), '--unshare-net', '--', 'true'])
+    if (plain.status !== 0) {
+      return { kind: apparmorRestrictsNamespaces() ? 'apparmor' : 'refused', bwrap, version, detail: firstLine(plain.stderr), ...none }
+    }
+    const sockets = await searchSockets(paths, env, options.socketTimeMs)
+    const unusable: Partial<Record<CommandsNetwork, string>> = {}
+    for (const network of SETTINGS) {
+      const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), extraSockets: sockets.sockets, network })
+      const tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', 'true'])
+      if (tried.status !== 0) unusable[network] = firstLine(tried.stderr) || `it ended with exit code ${tried.status ?? 'none'}`
+    }
+    const kind = Object.keys(unusable).length === SETTINGS.length ? 'script' : 'works'
+    return { kind, bwrap, version, extraSockets: sockets.sockets, socketsComplete: sockets.complete, unusable, detail: undefined }
+  } finally {
+    rmSync(workspace, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Look for sockets commands could reach that the script does not already hide (/run and /tmp are emptied): in the
+ * home folder, /var, /srv and /opt, not in Fieldbook's own folders, which commands do not see.
+ */
+export async function searchSockets(paths: FieldbookPaths, env: NodeJS.ProcessEnv, timeLimitMs = 10_000): Promise<{ sockets: string[]; complete: boolean }> {
+  const home = homeOf(env)
+  const roots = [...(home === undefined ? [] : [home]), '/var', '/srv', '/opt']
+  return findReachableSockets({ roots, maxDepth: 6, exclude: sandboxFolders(paths).hiddenFolders, timeLimitMs })
+}
+
+/** What install.json records for a finding: the script where it works, and otherwise why there is none. */
+export function sandboxRecordOf(finding: SandboxFinding, message: string): { sandbox: SandboxRecord | null; sandboxProblem: SandboxProblem | undefined } {
+  if (finding.kind !== 'works' || finding.bwrap === undefined) return { sandbox: null, sandboxProblem: { kind: finding.kind === 'works' ? 'refused' : finding.kind, message } }
+  const unusable = Object.keys(finding.unusable).length === 0 ? {} : { unusable: { ...finding.unusable } }
+  return { sandbox: { bwrap: finding.bwrap, extraSockets: [...finding.extraSockets], ...unusable }, sandboxProblem: undefined }
+}
+
+/** Which setting of "Commands and the network" the sandbox can give: `ask` only where the script works with it. */
+export function canAsk(finding: SandboxFinding): boolean {
+  return finding.kind === 'works' && finding.unusable.ask === undefined
+}
+
+// --- What a finding means, in words (PLAN §3.6) ---
+
+/** What happens without the sandbox script: dsh's own sandbox, and what it does not do. */
+export const WEAKER_SANDBOX =
+  "Fieldbook works without it: DeepSeek Harness falls back to its own, weaker sandbox, in which commands the agent runs still write only in the project folder, but can use the network, reach your desktop session and read Fieldbook's token."
+
+/** What the AppArmor fix costs (A14): said wherever the fix is offered. */
+export const APPARMOR_COST =
+  'What it costs: any program on this computer can then make a user namespace through bwrap, which Ubuntu restricts on purpose, to shrink what an attacker who already runs code here can reach in the kernel.'
+
+export interface SandboxWords {
+  readonly ok: boolean
+  /** One line: what was found. */
+  readonly headline: string
+  /** What it means and what to do, a line each. */
+  readonly lines: readonly string[]
+}
+
+/**
+ * A finding in words: what works, what does not and why, and what to do.
+ * @param install - how to install bubblewrap on this system (installCommand), when known.
+ */
+export function describeSandbox(finding: SandboxFinding, install: string | undefined): SandboxWords {
+  const version = finding.version === undefined ? '' : ` (bubblewrap ${finding.version})`
+  const network = 'With that, "Commands and the network" is "Allowed": commands do not ask before using the network.'
+  switch (finding.kind) {
+    case 'works': {
+      if (finding.unusable.ask !== undefined) {
+        return {
+          ok: false,
+          headline: `The sandbox works${version}, but cannot keep commands off the network here: ${finding.unusable.ask}`,
+          lines: ["Commands the agent runs still write only in the project folder and cannot see Fieldbook's files or your desktop session.", network],
+        }
+      }
+      return {
+        ok: true,
+        headline: `The sandbox works${version}: commands the agent runs write only in the project folder, cannot see Fieldbook's files or your desktop session, and ask before using the network.`,
+        lines:
+          finding.unusable.allow === undefined
+            ? []
+            : [
+                `With "Commands and the network" set to "Allowed", this bwrap cannot run Fieldbook's script (${finding.unusable.allow}), so DeepSeek Harness's own sandbox would be used then, which does not hide Fieldbook's files or your desktop session from commands. bubblewrap 0.5 or newer can.`,
+              ],
+      }
+    }
+    case 'apparmor':
+      return {
+        ok: false,
+        headline: 'The sandbox cannot start: AppArmor stops bwrap from making its namespace, as Ubuntu 24.04 and later do until a profile allows it.',
+        lines: [WEAKER_SANDBOX, network, ...apparmorFix(finding.bwrap)],
+      }
+    case 'bwrap-missing':
+      return {
+        ok: false,
+        headline: 'The sandbox cannot start: bwrap, from the package bubblewrap, is not installed.',
+        lines: [
+          WEAKER_SANDBOX,
+          network,
+          `To have the sandbox, install bubblewrap, then run fieldbook setup again: ${install ?? "install the package bubblewrap with your system's package manager"}.`,
+          ...(apparmorRestrictsNamespaces() ? ['On this system bwrap will then also need an AppArmor profile; setup will say how.'] : []),
+        ],
+      }
+    case 'refused':
+      return {
+        ok: false,
+        headline: `The sandbox cannot start: bwrap${version} cannot make its sandbox here${finding.detail === undefined || finding.detail === '' ? '' : ` (${finding.detail})`}.`,
+        lines: [
+          WEAKER_SANDBOX,
+          network,
+          'This happens where the system does not let ordinary users make user namespaces (the settings kernel.unprivileged_userns_clone and user.max_user_namespaces), and inside some containers.',
+        ],
+      }
+    case 'script':
+      return {
+        ok: false,
+        headline: `The sandbox cannot be used: bwrap${version} works, but Fieldbook's sandbox script failed (${finding.unusable.ask ?? finding.unusable.allow ?? 'no reason given'}).`,
+        lines: [WEAKER_SANDBOX, network],
+      }
+  }
+}
+
+/** The fix for the AppArmor case, as shown: the profile, the two commands, the cost, and how to have setup run them. */
+function apparmorFix(bwrap: string | undefined): string[] {
+  if (bwrap === undefined) return []
+  let profile: string
+  try {
+    profile = apparmorProfile(realBwrap(bwrap))
+  } catch (error) {
+    return [error instanceof Error ? error.message : String(error)]
+  }
+  return [
+    `The fix needs sudo, once: this AppArmor profile for bwrap, in ${APPARMOR_FILE},`,
+    '',
+    ...profile.trimEnd().split('\n').map((line) => `    ${line}`),
+    '',
+    'and these two commands to write and load it:',
+    ...apparmorCommands().map((command) => `    ${command}`),
+    APPARMOR_COST,
+    'fieldbook setup --fix-sandbox runs those two commands for you, after showing them.',
+  ]
+}
+
+// --- The AppArmor profile, for Ubuntu 24.04 and later ---
+
+/**
+ * The AppArmor profile that lets bwrap make its namespace, as Ubuntu documents it, for the bwrap at this path.
+ * @throws when the path cannot be written into a profile as it is (a space, a quote).
+ */
+export function apparmorProfile(bwrap: string): string {
+  if (!/^\/[A-Za-z0-9._+/-]+$/.test(bwrap)) throw new Error(`The path of bwrap (${bwrap}) cannot be written into an AppArmor profile as it is.`)
+  return ['abi <abi/4.0>,', 'include <tunables/global>', '', `profile bwrap ${bwrap} flags=(unconfined) {`, '  userns,', '', '  include if exists <local/bwrap>', '}', ''].join('\n')
+}
+
+/** The two commands of the fix, as they are shown to the person. */
+export function apparmorCommands(): string[] {
+  return [`sudo tee ${APPARMOR_FILE} > /dev/null    (with the profile above as its input)`, `sudo apparmor_parser -r ${APPARMOR_FILE}`]
+}
+
+/** The real file bwrap is: AppArmor attaches a profile to the program's path with its links followed. */
+export function realBwrap(bwrap: string): string {
+  try {
+    return realpathSync(bwrap)
+  } catch {
+    return bwrap
+  }
+}
+
+/**
+ * Apply the fix: write the profile with sudo, then load it with sudo. sudo asks for a password on the terminal if it
+ * needs one. A profile file that is there with other content is left alone.
+ * @returns what went wrong, or `undefined` when both commands ran.
+ */
+export function fixApparmor(bwrap: string): string | undefined {
+  const profile = apparmorProfile(realBwrap(bwrap))
+  let existing: string | undefined
+  try {
+    existing = readFileSync(APPARMOR_FILE, 'utf8')
+  } catch {
+    existing = undefined
+  }
+  if (existing !== undefined && existing !== profile) {
+    return `${APPARMOR_FILE} is already there, with other content. Fieldbook does not change it: compare it with the profile above, or remove it, then run fieldbook setup --fix-sandbox again.`
+  }
+  if (existing === undefined) {
+    const written = spawnSync('sudo', ['tee', APPARMOR_FILE], { input: profile, stdio: ['pipe', 'ignore', 'inherit'], timeout: 300_000 })
+    if (written.status !== 0) return `sudo tee ${shellQuote(APPARMOR_FILE)} did not succeed${written.error === undefined ? '' : ` (${written.error.message})`}.`
+  }
+  const loaded = spawnSync('sudo', ['apparmor_parser', '-r', APPARMOR_FILE], { stdio: 'inherit', timeout: 300_000 })
+  if (loaded.status !== 0) return `sudo apparmor_parser -r ${APPARMOR_FILE} did not succeed${loaded.error === undefined ? '' : ` (${loaded.error.message})`}.`
+  return undefined
+}
+
+function homeOf(env: NodeJS.ProcessEnv): string | undefined {
+  const home = env['HOME']
+  return home !== undefined && isAbsolute(home) ? home : undefined
+}
+
+function run(command: string, args: readonly string[]): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync(command, args, { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, cwd: tmpdir(), stdio: ['ignore', 'pipe', 'pipe'] })
+  return { status: result.status, stdout: result.stdout ?? '', stderr: result.error === undefined ? (result.stderr ?? '') : `${result.error.message}\n${result.stderr ?? ''}` }
+}
+
+function firstLine(text: string): string {
+  return (text.trim().split('\n')[0] ?? '').slice(0, 300)
+}

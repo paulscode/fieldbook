@@ -1,11 +1,12 @@
 // What every command needs: where Fieldbook's files are, how to start the agent's supervisor, and what to write to.
 import { AgentError, fieldbookPaths, STARTED_BY_VARIABLE } from '@fieldbook/shared'
 import type { FieldbookPaths, SupervisorCommand } from '@fieldbook/shared'
+import type { Asker } from './ask.ts'
 
 /** Fieldbook's version, as the patch and the status report it. */
 export const VERSION = '0.1.0'
 
-/** The exit codes, as `fieldbook --help` lists them. */
+/** The exit codes, as `fieldbook --help` lists them. Setup's say which of its steps failed. */
 export const EXIT = {
   ok: 0,
   failed: 1,
@@ -13,6 +14,20 @@ export const EXIT = {
   notSetUp: 3,
   checkFailed: 4,
   alreadyRunning: 5,
+  /** setup, step 1: this computer cannot run Fieldbook. */
+  system: 10,
+  /** setup, step 2 (and update): DeepSeek Harness or Fieldbook's core could not be installed. */
+  install: 11,
+  /** setup, step 3: the server could not be found, or is not Outcrop, or not over HTTPS when that was asked. */
+  server: 12,
+  /** setup, step 4: no token, or the server refused it. */
+  token: 13,
+  /** setup, step 5: the configuration could not be written. */
+  config: 14,
+  /** setup, step 6: the agent did not start, or the server did not answer its question. */
+  verify: 15,
+  /** setup, step 7 (and update): the fieldbook command could not be installed. */
+  command: 16,
   cancelled: 130,
 } as const
 
@@ -28,6 +43,10 @@ export interface Io {
   readonly sharedTerminal: boolean
   /** The script being run (`process.argv[1]`): how the supervisor is started again. */
   readonly script: string
+  /** stdout is a terminal that shows colours (and NO_COLOR is not set). */
+  readonly colour?: boolean
+  /** How questions are asked, where `interactive`; the terminal's when left out. */
+  readonly asker?: Asker
 }
 
 export function pathsOf(io: Io): FieldbookPaths {
