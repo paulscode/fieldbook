@@ -34,9 +34,9 @@ export interface InstallRecord {
    * The sandbox script's bwrap, where setup found that bwrap works here (the patch then carries the script); `null`
    * where it does not, and dsh falls back to its own, weaker, sandbox. `extraSockets` are sockets of services for
    * the script to hide from commands, which setup and `fieldbook doctor` are to fill with what `findReachableSockets`
-   * finds. None when left out.
+   * finds; empty when install.json leaves them out.
    */
-  readonly sandbox: { readonly bwrap: string; readonly extraSockets?: readonly string[] } | null
+  readonly sandbox: { readonly bwrap: string; readonly extraSockets: readonly string[] } | null
 }
 
 /** install.json is not one this code can read. */
@@ -92,14 +92,10 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
     const fields = typeof sandbox === 'object' ? (sandbox as Record<string, unknown>) : {}
     const bwrap = fields['bwrap']
     if (typeof bwrap !== 'string' || !isAbsolute(bwrap)) throw problem('does not say whether the sandbox script is in use, or with which bwrap')
-    const extraSockets = fields['extraSockets']
-    if (extraSockets === undefined) {
-      sandboxRecord = { bwrap }
-    } else {
-      const usable = Array.isArray(extraSockets) && extraSockets.every((socket) => typeof socket === 'string' && isAbsolute(socket) && !/[\n\r\0]/.test(socket))
-      if (!usable) throw problem('lists sockets for the sandbox to hide that are not absolute paths on one line')
-      sandboxRecord = { bwrap, extraSockets: extraSockets as string[] }
-    }
+    const extraSockets = fields['extraSockets'] ?? []
+    const usable = Array.isArray(extraSockets) && extraSockets.every((socket) => typeof socket === 'string' && isAbsolute(socket) && !/[\n\r\0]/.test(socket))
+    if (!usable) throw problem('lists sockets for the sandbox to hide that are not absolute paths on one line')
+    sandboxRecord = { bwrap, extraSockets: extraSockets as string[] }
   }
   return {
     version: 1,

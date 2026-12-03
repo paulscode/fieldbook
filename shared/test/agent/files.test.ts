@@ -97,7 +97,7 @@ describe('install.json', () => {
     node: { path: '/opt/node/bin/node', version: '24.22.3' },
     dsh: { root: '/opt/dsh/0.2.2-rc.5', version: '0.2.2-rc.5' },
     core: { pin: '/opt/fieldbook/core/pin' },
-    sandbox: { bwrap: '/usr/bin/bwrap' },
+    sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [] },
   } as const
 
   it('round-trips, readable by the person alone', async () => {
@@ -113,6 +113,8 @@ describe('install.json', () => {
     const found = { ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: ['/var/lib/x/socket', '/home/you/.tor/control'] } }
     await writeInstall(file, found)
     await expect(readInstall(file)).resolves.toEqual(found)
+    // None, when install.json leaves them out.
+    expect(parseInstall({ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap' } }).sandbox).toEqual({ bwrap: '/usr/bin/bwrap', extraSockets: [] })
   })
 
   it.each([

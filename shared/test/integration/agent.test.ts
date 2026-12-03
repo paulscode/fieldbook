@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { hostname } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -673,19 +674,36 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
     if (settings === undefined || 'why' in BWRAP) throw new Error('unreachable: the suite is skipped')
     const target = await home()
     const { paths } = target
-    await writeInstall(paths.installJson, await testInstall(settings, BWRAP.bwrap))
+    // Two services' sockets in a folder commands can see: setup found the first (install.json's extraSockets).
+    const listed = join(target.root, 'listed.sock')
+    const unlisted = join(target.root, 'unlisted.sock')
+    const services = [createServer().listen(listed), createServer().listen(unlisted)]
+    try {
+      await writeInstall(paths.installJson, { ...(await testInstall(settings, BWRAP.bwrap)), sandbox: { bwrap: BWRAP.bwrap, extraSockets: [listed] } })
 
-    const connection = await connect(target)
-    // The patch carries the script whole, for dsh to run with sh: there is no file of it that anything could change.
-    expect(readFileSync(paths.patchFile, 'utf8')).toContain(`    runnerCommand:\n      - "/bin/sh"\n      - "-c"\n      - |\n        # Fieldbook's sandbox script`)
-    const gw = await GatewayClient.signIn(connection.launchUrl)
-    const { sessionId } = await createSession(gw, { cwd: target.project })
-    // dsh's own sandbox would show the credentials file, with the token in it; the script shows none of Fieldbook's.
-    const look = scripted('bash', { description: 'Look', command: `test -e '${paths.credentialsFile}' && echo credentials-shown || echo credentials-hidden` })
-    await promptSession(gw, { sessionId, content: `Look. ${look}` })
-    await eventually(async () => (await eventsOf(gw, sessionId)).some((event) => event.type === 'turn/end'), 60_000, 'the turn to end')
-    expect(JSON.stringify((await eventsOf(gw, sessionId)).filter((event) => event.type === 'tool/result'))).toContain('credentials-hidden')
-    gw.close()
+      const connection = await connect(target)
+      // The patch carries the script whole, for dsh to run with sh: there is no file of it that anything could change.
+      const patch = readFileSync(paths.patchFile, 'utf8')
+      expect(patch).toContain(`    runnerCommand:\n      - "/bin/sh"\n      - "-c"\n      - |\n        # Fieldbook's sandbox script`)
+      expect(patch).toContain(listed)
+      const gw = await GatewayClient.signIn(connection.launchUrl)
+      const { sessionId } = await createSession(gw, { cwd: target.project })
+      // dsh's own sandbox would show the credentials file, with the token in it; the script shows none of Fieldbook's,
+      // nor the socket install.json lists.
+      const look = scripted('bash', {
+        description: 'Look',
+        command: `test -e '${paths.credentialsFile}' && echo credentials-shown || echo credentials-hidden; for s in '${listed}' '${unlisted}'; do test -S "$s" && echo "shown $s" || echo "hidden $s"; done`,
+      })
+      await promptSession(gw, { sessionId, content: `Look. ${look}` })
+      await eventually(async () => (await eventsOf(gw, sessionId)).some((event) => event.type === 'turn/end'), 60_000, 'the turn to end')
+      const results = JSON.stringify((await eventsOf(gw, sessionId)).filter((event) => event.type === 'tool/result'))
+      expect(results).toContain('credentials-hidden')
+      expect(results).toContain(`hidden ${listed}`)
+      expect(results).toContain(`shown ${unlisted}`)
+      gw.close()
+    } finally {
+      for (const service of services) service.close()
+    }
     expect(await stopAgent(paths, { force: true })).toBe('stopped')
     for (const held of connections.splice(0)) await held.dispose()
 

@@ -125,7 +125,7 @@ export async function testInstall(settings: IntegrationSettings, bwrap?: string)
     node: { path: process.execPath, version: process.versions.node },
     dsh: { root: settings.dshRoot, version },
     core: { pin: REPO_PIN },
-    sandbox: bwrap === undefined ? null : { bwrap },
+    sandbox: bwrap === undefined ? null : { bwrap, extraSockets: [] },
   }
 }
 

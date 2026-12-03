@@ -642,7 +642,7 @@ class Supervisor {
     // The home folder, for the sockets Docker Desktop keeps there: as this supervisor's environment has it.
     const home = environment['HOME'] !== undefined && isAbsolute(environment['HOME']) ? environment['HOME'] : undefined
     const sandbox =
-      installed.sandbox === null ? undefined : { bwrapPath: installed.sandbox.bwrap, ...sandboxFolders(paths), home, extraSockets: installed.sandbox.extraSockets ?? [] }
+      installed.sandbox === null ? undefined : { bwrapPath: installed.sandbox.bwrap, ...sandboxFolders(paths), home, extraSockets: installed.sandbox.extraSockets }
     const patchOptions = { appVersion: this.#options.appVersion, sandboxRunner: sandbox }
     const patch = generatePatch(config, patchOptions)
     // The person's copy, to read; and dsh's, for this start, in the runtime folder.
