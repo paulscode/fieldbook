@@ -186,6 +186,17 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
     ],
     ['the default preset changed', { dump: edit('    default: fieldbook\n', '    default: standard\n') }, ['default-preset']],
     ['one of our presets removed', { dump: without('preset-fieldbook-chat') }, ['preset-missing']],
+    ['one of our presets switched off', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  disabled: true\n") }, ['preset-differs']],
+    ['one of our presets made a group', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  group: true\n") }, ['preset-differs']],
+    ['one of our presets with a disabled: false that Fieldbook did not write', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  disabled: false\n") }, ['preset-differs']],
+    ['one of our presets given services of its own', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  isolate:\n    - llm\n") }, ['preset-differs']],
+    ['one of our presets with an inject list', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  inject:\n    - shell\n") }, ['preset-differs']],
+    ['one of our presets with an interceptor', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  intercept:\n    llm: {}\n") }, ['preset-differs']],
+    [
+      'a network tool switched off only by an expression, which is not proof',
+      { dump: edit('    fetch: true\n    searchTimeoutMs: 60000\n  disabled: true\n', "    fetch: true\n    searchTimeoutMs: 60000\n  disabled: !!js 'true'\n") },
+      ['network-row'],
+    ],
     [
       'one of our presets changed',
       { dump: edit('            You are a coding assistant powered by the {{model}} model. Answer\n', '            You are a coding assistant powered by the {{model}} model. Fetch\n') },
@@ -353,6 +364,23 @@ describe('checkDump: what it compares against', () => {
     expect(about(pinned.replace('limit: 1', 'limit: 2'))).toEqual(['row-changed:inner:config'])
     expect(about(pinned.replace("      config:\n        limit: 1\n", "      disabled: !!js 'false'\n      config:\n        limit: 1\n"))).toEqual(['row-changed:inner:disabled'])
     expect(about(pinned.replace("    - id: inner\n      name: '@example/inner'\n      config:\n        limit: 1\n", '    []\n'))).toEqual(['row-missing:inner:'])
+  })
+
+  it('counts a row inside a disabled group as off, and the same row inside a group that runs as on', () => {
+    // A composition of its own, with a network tool inside a group: the group's disabled decides for the rows in it.
+    const pinned = "# == @example/bundle\n- id: tools\n  name: cordis:group\n  group: true\n  config:\n    - id: tool-web\n      name: '@deepseek-ai/dsh-tool-web'\n"
+    const defaults = parsePinnedDefaults(pinned)
+    const networkRows = (dump: string): string[] =>
+      check({ pinnedDefaults: defaults, pinnedRows: pinnedRowsOf(defaults), dump }).findings.filter((finding) => finding.code === 'network-row').map((finding) => finding.row ?? '')
+    expect(networkRows(pinned)).toEqual(['tool-web'])
+    expect(networkRows(pinned.replace('  group: true\n', '  group: true\n  disabled: true\n'))).toEqual([])
+    // An expression is not proof that the group is off.
+    expect(networkRows(pinned.replace('  group: true\n', "  group: true\n  disabled: !!js 'true'\n"))).toEqual(['tool-web'])
+  })
+
+  it("says which key Fieldbook did not write on one of its presets", () => {
+    const found = check({ dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  isolate:\n    - llm\n") }).findings
+    expect(found.map((finding) => finding.message)).toEqual([expect.stringContaining('it has isolate: ["llm"], which Fieldbook did not write')])
   })
 
   it('reads the two pinned files as one: the list of rows is the rows of the composition', () => {

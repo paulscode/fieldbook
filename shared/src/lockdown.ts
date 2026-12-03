@@ -603,10 +603,14 @@ function insertedFindings(inserted: InsertedRow, entries: readonly Placed[] | un
   const [entry] = entries
   if (entry === undefined || entries.length > 1) return []
   const { row } = entry
+  // Fieldbook writes the id, the name and the configuration of its presets and nothing else: any other key (disabled,
+  // group, inject, intercept, isolate) changes how dsh runs the row, or what it gives the row.
   const problems = [
     ...(row.name === inserted.name ? [] : [`it loads ${shown(row.name)}, not ${shown(inserted.name)}`]),
     ...(certainlyOn(row) ? [] : [`it ${notOnText(row.disabled)}`]),
+    ...(row.disabled === undefined || !certainlyOn(row) ? [] : [`it has disabled: ${shown(row.disabled)}, which Fieldbook did not write`]),
     ...(row.group === undefined ? [] : [`it has group: ${shown(row.group)}, which Fieldbook did not write`]),
+    ...Object.entries(row.extra).map(([key, value]) => `it has ${clip(key)}: ${shown(value)}, which Fieldbook did not write`),
   ]
   const difference = differenceAt(inserted.config, row.config)
   if (difference !== undefined) problems.push(difference)
