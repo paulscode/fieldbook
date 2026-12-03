@@ -2,16 +2,50 @@
 
 A coding agent in VS Code, answered by your own server.
 
-Fieldbook connects [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`, an open-source coding
-agent) on your computer to [Outcrop](https://github.com/paulscode/outcrop) on a StartOS server on your local
-network, so the model runs on your own hardware. It has two parts:
+Fieldbook runs [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`, an open-source coding
+agent) on your computer against [Outcrop](https://github.com/paulscode/outcrop) on your own network, so the model
+runs on your own hardware. It configures dsh to talk to that server and nothing else, and checks that before the
+agent starts. It has two parts:
 
-- **Setup** (`setup/`): one script that installs DeepSeek Harness, finds the Outcrop server, gets a token for this
-  computer and configures the harness to use it. Linux first; macOS and Windows later.
+- **Setup** (`setup/`): installs a pinned copy of DeepSeek Harness, connects it to your Outcrop server, checks it, and
+  adds the `fieldbook` command. Linux first; macOS and Windows later.
 - **The VS Code extension** (`extension/`): a chat panel in VS Code's secondary side bar, beside Chat and Claude Code.
   It works on the folder you have open, and keeps a history of sessions you can reopen and continue.
 
-**Status:** early. Nothing here is ready to use yet.
+**Status:** early. Setup works on Linux; the extension is not ready yet.
+
+## What it needs
+
+- Linux on x86-64 or arm64, with glibc 2.28 or newer. Tested on Ubuntu 22.04 and 24.04, Debian 12 and 13, and Fedora
+  45.
+- An Outcrop server on your network, and a token for this computer (made in its console, under Tokens).
+- 1.5 GB free, and `curl` or `wget`, `tar`, `xz` and `sha256sum`. `git` for undo, and `bubblewrap` for the sandbox
+  that keeps the agent's commands in the project folder and off the network until you allow it.
+
+## Install
+
+Until there is a download address, build the release bundle from this repository, with Node 24:
+
+```sh
+npm ci && npm run build:setup
+tar -xzf dist/fieldbook-setup-0.1.0-linux.tar.gz && cd fieldbook-setup-0.1.0-linux
+./setup.sh --server YOUR-SERVER.local
+```
+
+It asks for the token (or give it with `--token-file FILE`), installs everything in `~/.local/share/fieldbook`, and
+ends by asking your server a first question: "Your server answered in 24 s (the first question is the slow one)."
+
+## Use, check, remove
+
+```sh
+fieldbook run "add a test for parse()"   # one task, in this folder
+fieldbook doctor                          # checks everything, and says what to do about what is not right
+fieldbook uninstall                       # removes Fieldbook; your sessions are kept unless --purge
+```
+
+On Ubuntu 24.04 and later the sandbox needs one AppArmor profile, added once with `sudo`; setup explains it, shows
+what it costs, and works without it. [`setup/README.md`](setup/README.md) has the details: every step, the options,
+where the files go, and the sandbox.
 
 ## License
 
