@@ -511,7 +511,10 @@ export interface Composer {
   /** A message can be sent now (a turn running takes one too: it is queued). */
   readonly enabled: boolean
   readonly placeholder: string
-  /** What the editor offers to attach: the open file, the selection. The person can remove each. */
+  /**
+   * What the message box offers to attach: the editor's open file or selection, and the files the person picked
+   * (until the message is sent). The person can remove each; the host accepts no other.
+   */
   readonly offered: readonly ContextChip[]
   /**
    * The modes the panel offers, in order: the host accepts no other. Full access is among them only when the

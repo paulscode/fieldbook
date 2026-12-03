@@ -26,6 +26,7 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
   let chosen: string | undefined
   let choices = 0
   let proxy: string | undefined
+  let pick: string | undefined
   const memory = new Map<string, string | undefined>()
   let saves = 0
   const env: HostEnvironment = {
@@ -38,6 +39,7 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     },
     settings: () => ({ ...SETTINGS, ...settings }),
     proxy: () => proxy,
+    pickFile: async () => pick,
     offeredChips: (): ContextChip[] => offered,
     selection: async () => ({ text: 'const a = 1', language: 'typescript' }),
     remember: async (key, value) => void memory.set(key, value),
@@ -78,6 +80,10 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     choices: () => choices,
     setProxy: (value: string | undefined) => {
       proxy = value
+    },
+    /** What the next file picker gives. */
+    willPick: (path: string | undefined) => {
+      pick = path
     },
     setFolder: (next: ReturnType<HostEnvironment['folder']>) => {
       current = next
@@ -421,6 +427,22 @@ describe('a message, its answer, and an approval, through the host', () => {
     await h.handle({ type: 'setMode', mode: 'edit' })
     expect(h.state.conversation?.mode).toBe('edit')
     expect(h.state.notices).toEqual([])
+    await h.dispose()
+  })
+
+  it('"@ File" offers the file picked, sends it with the next message, and attaches nothing outside the folder', async () => {
+    const { host: h, backend, env } = host()
+    await h.start()
+    env.willPick('src/net/retry.ts')
+    await h.handle({ type: 'pickFile' })
+    expect(h.state.composer.offered).toEqual([{ kind: 'file', path: 'src/a.ts' }, { kind: 'file', path: 'src/net/retry.ts' }])
+    await h.handle({ type: 'send', text: 'Why?', chips: [{ kind: 'file', path: 'src/net/retry.ts' }], how: 'queue' })
+    expect(backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'Why?' }, { type: 'text', text: '@src/net/retry.ts' }])
+    expect(h.state.composer.offered).toEqual([{ kind: 'file', path: 'src/a.ts' }])
+    env.willPick('../../.ssh/id_ed25519')
+    await h.handle({ type: 'pickFile' })
+    expect(h.state.composer.offered).toEqual([{ kind: 'file', path: 'src/a.ts' }])
+    expect(h.state.notices.at(-1)?.text).toBe('Fieldbook attaches only files inside this folder: ../../.ssh/id_ed25519 is not.')
     await h.dispose()
   })
 

@@ -81,6 +81,8 @@ export type Intent =
   | { readonly type: 'action'; readonly action: ActionId; readonly target?: string | undefined }
   /** Show older history. */
   | { readonly type: 'loadOlder' }
+  /** Pick a file of the folder to attach (VS Code's own picker): it joins what the message box offers. */
+  | { readonly type: 'pickFile' }
 
 /** One question's answer, as the panel sends it. */
 export interface QuestionChoice {
@@ -307,6 +309,7 @@ function parseIntent(value: unknown): Intent | undefined {
     }
     case 'stop':
     case 'loadOlder':
+    case 'pickFile':
       return { type: value['type'] }
     case 'answerApproval': {
       const id = value['id']

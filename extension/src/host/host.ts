@@ -3,7 +3,7 @@
 // intents come back here. What only VS Code can do (open a file, a terminal, read the editor's selection) goes through
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access } from 'node:fs/promises'
-import { basename, isAbsolute, resolve } from 'node:path'
+import { basename, isAbsolute, relative, resolve } from 'node:path'
 import { loadConfig, readToken, shellQuote } from '@fieldbook/shared'
 import type { FieldbookPaths, OtherInteraction, PresetId, QuestionAnswer, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
@@ -53,6 +53,8 @@ export interface HostEnvironment {
     | { readonly kind: 'untrusted' }
   /** Ask which of the workspace's folders Fieldbook works on (a quick pick): `true` once one is chosen. */
   chooseFolder(): Promise<boolean>
+  /** Ask which file of the folder to attach (a quick pick of its files): its path relative to the folder. */
+  pickFile(): Promise<string | undefined>
   settings(): HostSettings
   /** What the editor offers to attach: the open file and the selection, as the settings allow. */
   offeredChips(): readonly ContextChip[]
@@ -122,6 +124,8 @@ export class FieldbookHost {
   #notices = new Map<string, PanelNotice>()
   /** The chips the host offered lately (the editor's file and selection), by `chipKey`: the only ones it accepts. */
   readonly #offered = new Set<string>()
+  /** Files the person picked to attach to the next message. */
+  #picked: ContextChip[] = []
   #visible = false
   #starting: Promise<void> | undefined
   #ticker: ReturnType<typeof setInterval> | undefined
@@ -249,6 +253,9 @@ export class FieldbookHost {
         case 'loadOlder':
           await this.#controller?.loadOlder()
           return
+        case 'pickFile':
+          await this.#pickFile()
+          return
       }
     } catch (error) {
       this.#env.log.error(`${intent.type}: ${message(error)}`)
@@ -284,6 +291,9 @@ export class FieldbookHost {
     const resolved = await this.#resolve(offered)
     this.#notices.delete('failed:send')
     await controller.send(promptParts(text, resolved), how)
+    // What was picked went with this message.
+    this.#picked = []
+    this.#refresh()
   }
 
   async stop(): Promise<void> {
@@ -866,7 +876,7 @@ export class FieldbookHost {
       composer: {
         enabled: this.#blocker === undefined && backendState?.kind === 'ready',
         placeholder: PLACEHOLDER,
-        offered: this.#blocker === undefined ? this.#offer(this.#env.offeredChips()) : [],
+        offered: this.#blocker === undefined ? this.#offer(this.#offeredChips()) : [],
         modes: offeredModes(settings),
         newSession: { mode: settings.defaultMode, thinking: settings.thinking },
       },
@@ -903,6 +913,13 @@ export class FieldbookHost {
     return notices
   }
 
+  /** The editor's chips, then the files picked, each once. */
+  #offeredChips(): ContextChip[] {
+    const chips: ContextChip[] = []
+    for (const chip of [...this.#env.offeredChips(), ...this.#picked]) if (!chips.some((other) => chipKey(other) === chipKey(chip))) chips.push(chip)
+    return chips
+  }
+
   /** What this window's configuration means for where requests go: said where the panel introduces itself. */
   #privacyNotes(): readonly string[] {
     const proxy = this.#env.proxy()
@@ -911,6 +928,22 @@ export class FieldbookHost {
 
   #now(): number {
     return this.#setup.now?.() ?? Date.now()
+  }
+
+  /** "@ File": a file of the folder the person picks joins what the message box offers; only one really inside it. */
+  async #pickFile(): Promise<void> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return
+    const path = await this.#env.pickFile()
+    if (path === undefined) return
+    const inside = await underFolder(resolve(folder.path, path), folder.path)
+    if (inside === undefined) {
+      this.#notice(words.failedAction('chips', `Fieldbook attaches only files inside this folder: ${path} is not.`))
+      return
+    }
+    const chip: ContextChip = { kind: 'file', path: relative(folder.path, inside) }
+    this.#picked = [...this.#picked.filter((other) => chipKey(other) !== chipKey(chip)), chip]
+    this.#refresh()
   }
 
   /** Remember the chips offered to the panel, the last few dozen: a message may be sent just after the editor moved. */

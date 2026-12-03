@@ -148,6 +148,20 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
+    '"@ File" picks a file of the folder in VS Code\'s own picker, and offers it',
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      const picking = host.handle({ type: 'pickFile' })
+      // The workspace has one file: the picker lists it first; accepting it attaches it.
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem')
+      await picking
+      await until(() => host.state.composer.offered.some((chip) => chip.kind === 'file' && chip.path === 'math.js'), 'the file offered')
+    },
+  ],
+  [
     '"Fieldbook: Run Doctor" opens a terminal running fieldbook doctor',
     async () => {
       const before = vscode.window.terminals.length

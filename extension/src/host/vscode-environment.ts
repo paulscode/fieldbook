@@ -1,6 +1,6 @@
 // What VS Code does for the host: the folder and whether it is trusted, the settings, the editor's open file and
 // selection, files and links, terminals, the status bar.
-import { relative, isAbsolute } from 'node:path'
+import { basename, dirname, isAbsolute, relative } from 'node:path'
 import * as vscode from 'vscode'
 import type { ContextChip } from '../shared/model.ts'
 import type { HostEnvironment, HostSettings } from './host.ts'
@@ -42,6 +42,21 @@ export class VsCodeEnvironment implements HostEnvironment {
     if (picked === undefined) return false
     await this.#context.workspaceState.update(CHOSEN_FOLDER, picked.path)
     return true
+  }
+
+  async pickFile(): Promise<string | undefined> {
+    const folder = this.folder()
+    if (folder.kind !== 'ok') return undefined
+    const base = vscode.Uri.file(folder.path)
+    // The folder's own files only: what is ignored as built or installed is left out, as VS Code's search leaves it.
+    const files = await vscode.workspace.findFiles(new vscode.RelativePattern(base, '**/*'), '{**/node_modules/**,**/.git/**}', 20_000)
+    const items = files
+      .map((uri) => relative(folder.path, uri.fsPath))
+      .filter((path) => path !== '' && !path.startsWith('..') && !isAbsolute(path))
+      .sort()
+      .map((path) => ({ label: basename(path), description: dirname(path) === '.' ? undefined : dirname(path), path }))
+    const picked = await vscode.window.showQuickPick(items, { title: 'Fieldbook: attach a file', placeHolder: 'A file of this folder, to send with your message', matchOnDescription: true })
+    return picked?.path
   }
 
   /** The workspace's folders on this computer's disk. */

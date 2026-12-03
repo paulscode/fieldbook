@@ -59,6 +59,12 @@ describe('answers to the agent\'s questions', () => {
   })
 })
 
+describe('the file picker', () => {
+  it('is asked for with nothing else', () => {
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'pickFile' } })).toEqual({ type: 'intent', intent: { type: 'pickFile' } })
+  })
+})
+
 describe('a button that says what it acts on', () => {
   it('carries its target, checked like every intent', () => {
     expect(parsePanelMessage({ type: 'intent', intent: { type: 'action', action: 'openSession', target: 'session-1' } })).toEqual({ type: 'intent', intent: { type: 'action', action: 'openSession', target: 'session-1' } })

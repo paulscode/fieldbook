@@ -267,6 +267,9 @@ function Composer({ state, host, send }: { state: PanelState; host: PanelHost; s
               </option>
             ))}
           </select>
+          <button type="button" className="secondary" title="Attach a file of this folder" aria-label="Attach a file" onClick={() => send({ type: 'pickFile' })}>
+            @ File
+          </button>
           {conversation === undefined ? (
             <label title="Slower; for problems that need long reasoning. It is chosen for the session when it starts.">
               <input type="checkbox" checked={newThinking} onChange={(event) => setNewThinking(event.target.checked)} /> Think before each step
