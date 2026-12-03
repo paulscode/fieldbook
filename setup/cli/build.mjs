@@ -5,12 +5,12 @@ import { chmodSync } from 'node:fs'
 import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import { build } from 'esbuild'
-import { writePinHashes } from '../../scripts/pin-hashes.mjs'
+import { writePinDigest } from '../../scripts/pin-digest.mjs'
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url))
 
-// The SHA-256 of the pin files this build is made from, built into it: the installed pin/ is checked against them.
-writePinHashes()
+// The digest of the pin this build is made from, built into it: the installed pin/ is checked against it.
+await writePinDigest()
 
 await build({
   entryPoints: [here('./src/index.ts')],

@@ -2,9 +2,13 @@
 //
 // package-lock.json says what `npm ci` installs: each package's version, where it is downloaded from and the hash npm
 // checks it against. pin.json carries a digest of exactly those, so that a lockfile changed without a deliberate move
-// of the pin (pin.json's `lockfile`) fails a test. pinDigest is one value for all of the pin's files, which setup is
-// to keep in install.json, for the supervisor or doctor to tell whether the pin files Fieldbook reads are still the
-// ones it installed. Nothing calls it yet.
+// of the pin (pin.json's `lockfile`) fails a test: that keeps the pin itself consistent.
+//
+// pinDigest is one value for all of the pin's files, and the one check of an installed pin: the build of the
+// fieldbook command writes the digest of the pin it is built from into the core (scripts/pin-digest.mjs,
+// agent/pin-digest.ts), and the supervisor compares the installed pin/ with it before it reads a file of it
+// (readPinFiles), from the very bytes it then uses. It covers pin.json, and so the lockfile digest in it, and the
+// lockfile itself.
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -55,9 +59,28 @@ export function lockfileDigest(lockText: string): string {
  * @throws when one of them cannot be read.
  */
 export async function pinDigest(pinDir: string): Promise<string> {
+  return pinDigestOf(await readPinBytes(pinDir))
+}
+
+/**
+ * Read each of the pin's files once, for a caller that checks them with pinDigestOf and then uses the same bytes.
+ * @throws when one of them cannot be read (the error names its path).
+ */
+export async function readPinBytes(pinDir: string): Promise<Map<string, Buffer>> {
+  const files = new Map<string, Buffer>()
+  for (const name of PIN_FILES) files.set(name, await readFile(join(pinDir, name)))
+  return files
+}
+
+/**
+ * pinDigest of files already read, by name.
+ * @throws when one of PIN_FILES is not among them.
+ */
+export function pinDigestOf(files: ReadonlyMap<string, Uint8Array>): string {
   const hash = createHash('sha256')
   for (const name of PIN_FILES) {
-    const bytes = await readFile(join(pinDir, name))
+    const bytes = files.get(name)
+    if (bytes === undefined) throw new Error(`pinDigestOf: ${name} is not among the files.`)
     hash.update(`${name}\n${bytes.length}\n`)
     hash.update(bytes)
   }

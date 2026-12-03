@@ -449,7 +449,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect(connection.status.supervisorPid).not.toBe(status?.supervisorPid)
   })
 
-  it('does not run dsh with pin files that are not the ones built in, and says which', async () => {
+  it('does not run dsh with pin files that are not the ones built in, and says so', async () => {
     if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
     const target = await home()
     // A default composition with one more row in it would let that row through the check.
@@ -459,7 +459,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     await writeInstall(target.paths.installJson, { ...(await testInstall(settings)), core: { pin } })
     const error = await refused(target)
     expect(error).toMatchObject({ code: 'failed', message: PRIVACY_CHECK_FAILED })
-    expect(error.findings).toEqual([{ code: 'pin-files', message: expect.stringContaining(`pin files in ${pin} are not the ones this Fieldbook was built with: dump-default-web.yml differs.`) }])
+    expect(error.findings).toEqual([{ code: 'pin-files', message: expect.stringContaining(`pin files in ${pin} are not the ones this Fieldbook was built with: one of `) }])
     expect(existsSync(join(target.paths.dshHome, 'profiles'))).toBe(false)
   })
 

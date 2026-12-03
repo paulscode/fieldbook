@@ -1,4 +1,4 @@
-import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -6,8 +6,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parseAgentStatus } from '../../src/agent/client.ts'
 import { isCurrentRecord, parseAgentRecord, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
 import type { AgentRecord } from '../../src/agent/files.ts'
-import { InstallError, parseInstall, pinFileHashes, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
-import { PIN_SHA256 } from '../../src/agent/pin-hashes.ts'
+import { InstallError, parseInstall, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
+import { PIN_DIGEST } from '../../src/agent/pin-digest.ts'
+import { PIN_FILES, pinDigest } from '../../src/pin.ts'
 import { liveLeases, removeTimedLeases, takeLease, takeTimedLease } from '../../src/agent/leases.ts'
 import { AgentLog } from '../../src/agent/log.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from '../../src/agent/restart.ts'
@@ -142,23 +143,23 @@ describe('install.json', () => {
     expect(pin.pinnedDefaults.length).toBeGreaterThan(100)
     expect(pin.optionalModules).toContain('bufferutil')
     await expect(readPinFiles(folder)).rejects.toThrow(PinFilesError)
-    await expect(readPinFiles(folder)).rejects.toThrow(/pin files in .* are not the ones this Fieldbook was built with: dump-default-web\.yml is missing, .* Run fieldbook setup again\.$/)
+    await expect(readPinFiles(folder)).rejects.toThrow(new RegExp(`pin files in ${folder} are not complete: ${join(folder, 'pin.json')} is missing\\. Run fieldbook setup again\\.$`))
   })
 
-  it('reads them only when each is the one this Fieldbook was built with, by its SHA-256', async () => {
+  it("reads them only when they have the pin's digest this Fieldbook was built with", async () => {
     const repoPin = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'pin')
-    // The hashes built in are those of the repository's pin files, every one but the README.
-    const names = (await readdir(repoPin)).filter((name) => name !== 'README.md').sort()
-    expect(Object.keys(PIN_SHA256).sort()).toEqual(names)
-    await expect(pinFileHashes(repoPin)).resolves.toEqual(PIN_SHA256)
+    // The digest built in is the repository pin's: scripts/pin-digest.mjs writes it again when the pin moves.
+    expect(PIN_DIGEST).toBe(await pinDigest(repoPin))
     await cp(repoPin, join(folder, 'pin'), { recursive: true })
     await expect(readPinFiles(join(folder, 'pin'))).resolves.toMatchObject({ pinnedRows: expect.any(Array) })
-    // One byte more, in a file the check reads or in one setup installs from.
-    for (const name of ['rows-web.json', 'optional-modules.json', 'package-lock.json']) {
+    // One byte more in any file it covers: what the check reads, and what setup installs from.
+    for (const name of PIN_FILES) {
       await cp(repoPin, join(folder, name), { recursive: true })
       await writeFile(join(folder, name, name), `${await readFile(join(repoPin, name), 'utf8')} `)
-      await expect(readPinFiles(join(folder, name))).rejects.toThrow(new RegExp(`: ${name.replace('.', '\\.')} differs\\. They decide what the privacy check accepts`))
+      await expect(readPinFiles(join(folder, name)), name).rejects.toThrow(/are not the ones this Fieldbook was built with: one of pin\.json, package-lock\.json, rows-web\.json, dump-default-web\.yml, optional-modules\.json differs\. They decide/)
     }
+    await rm(join(folder, 'pin', 'optional-modules.json'))
+    await expect(readPinFiles(join(folder, 'pin'))).rejects.toThrow(/optional-modules\.json is missing/)
   })
 
   it("finds dsh's launcher from its package's bin, and only inside its package", async () => {

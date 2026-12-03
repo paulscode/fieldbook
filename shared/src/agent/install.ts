@@ -1,14 +1,14 @@
 // install.json: what setup installed, and where. Setup writes it; the agent reads it to know what to start and what
 // to check it against. Options can name dsh and Node instead (tests, and development, use FIELDBOOK_DSH_ROOT and the
 // running Node).
-import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { DumpRow } from '../dump.ts'
 import { parsePinnedDefaults, parsePinnedRows } from '../lockdown.ts'
 import type { PinnedRow } from '../lockdown.ts'
-import { PIN_SHA256 } from './pin-hashes.ts'
+import { PIN_FILES, pinDigestOf, readPinBytes } from '../pin.ts'
+import { PIN_DIGEST } from './pin-digest.ts'
 
 export interface InstallRecord {
   readonly version: 1
@@ -115,48 +115,27 @@ export interface PinFiles {
 }
 
 /**
- * The SHA-256 of each pin file in a folder, by name; a file that is not there is left out. (Fieldbook's own helper,
- * until the lockdown's is merged.)
+ * Read the pin files from an installed pin folder, after checking them against the pin's digest built into this
+ * Fieldbook (PIN_DIGEST: pinDigest, over every one of PIN_FILES). The rows, the default composition and the optional
+ * modules are parsed from the very bytes that were checked.
+ * @throws PinFilesError when a file is missing or the digest differs; InstallError when one cannot be read.
  */
-export async function pinFileHashes(pinDir: string, names: readonly string[] = Object.keys(PIN_SHA256)): Promise<Record<string, string>> {
-  const hashes: Record<string, string> = {}
-  for (const name of names) {
-    const bytes = await readIfThere(join(pinDir, name))
-    if (bytes !== undefined) hashes[name] = sha256(bytes)
+export async function readPinFiles(pinDir: string, expected: string = PIN_DIGEST): Promise<PinFiles> {
+  let files: ReadonlyMap<string, Buffer>
+  try {
+    files = await readPinBytes(pinDir)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    const path = (error as NodeJS.ErrnoException).path
+    if (code === 'ENOENT') throw new PinFilesError(`Fieldbook's pin files in ${pinDir} are not complete: ${path ?? 'one of them'} is missing. Run fieldbook setup again.`)
+    throw new InstallError(`Fieldbook's pin files in ${pinDir} cannot be read (${error instanceof Error ? error.message : String(error)}). Run fieldbook setup again.`)
   }
-  return hashes
-}
-
-/**
- * Read the pin files from an installed pin folder, after checking every one Fieldbook reads against the SHA-256
- * built into this Fieldbook (pin-hashes.ts). The rows, the default composition and the optional modules are parsed
- * from the very bytes that were checked.
- * @throws PinFilesError when a file is missing or differs; InstallError when one cannot be read.
- */
-export async function readPinFiles(pinDir: string, expected: Readonly<Record<string, string>> = PIN_SHA256): Promise<PinFiles> {
-  const contents = new Map<string, Buffer>()
-  const problems: string[] = []
-  for (const [name, hash] of Object.entries(expected)) {
-    let bytes: Buffer | undefined
-    try {
-      bytes = await readIfThere(join(pinDir, name))
-    } catch (error) {
-      throw new InstallError(`Fieldbook's pin file ${join(pinDir, name)} cannot be read (${error instanceof Error ? error.message : String(error)}). Run fieldbook setup again.`)
-    }
-    if (bytes === undefined) problems.push(`${name} is missing`)
-    else if (sha256(bytes) !== hash) problems.push(`${name} differs`)
-    else contents.set(name, bytes)
-  }
-  if (problems.length > 0) {
+  if (pinDigestOf(files) !== expected) {
     throw new PinFilesError(
-      `Fieldbook's pin files in ${pinDir} are not the ones this Fieldbook was built with: ${problems.join(', ')}. They decide what the privacy check accepts, so Fieldbook does not start the agent with them. Run fieldbook setup again.`,
+      `Fieldbook's pin files in ${pinDir} are not the ones this Fieldbook was built with: one of ${PIN_FILES.join(', ')} differs. They decide what the privacy check accepts and what setup installs, so Fieldbook does not start the agent with them. Run fieldbook setup again.`,
     )
   }
-  const text = (name: string): string => {
-    const bytes = contents.get(name)
-    if (bytes === undefined) throw new InstallError(`Fieldbook was built without a hash for its pin file ${name}.`)
-    return bytes.toString('utf8')
-  }
+  const text = (name: string): string => files.get(name)?.toString('utf8') ?? ''
   try {
     const optionalModules: unknown = JSON.parse(text('optional-modules.json'))
     if (!Array.isArray(optionalModules) || !optionalModules.every((name) => typeof name === 'string' && name !== '' && !name.includes('..'))) {
@@ -166,19 +145,6 @@ export async function readPinFiles(pinDir: string, expected: Readonly<Record<str
   } catch (error) {
     throw new InstallError(`Fieldbook's pin files in ${pinDir} cannot be read (${error instanceof Error ? error.message : String(error)}). Run fieldbook setup again.`)
   }
-}
-
-async function readIfThere(file: string): Promise<Buffer | undefined> {
-  try {
-    return await readFile(file)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-    throw error
-  }
-}
-
-function sha256(bytes: Buffer): string {
-  return createHash('sha256').update(bytes).digest('hex')
 }
 
 export async function writeInstall(file: string, record: InstallRecord): Promise<void> {
