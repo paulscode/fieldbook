@@ -107,6 +107,8 @@ export class FieldbookHost {
   #pendingQuestions = new Map<string, QuestionRequest>()
   #otherRequests = new Map<string, OtherInteraction>()
   #notices = new Map<string, PanelNotice>()
+  /** The chips the host offered lately (the editor's file and selection), by `chipKey`: the only ones it accepts. */
+  readonly #offered = new Set<string>()
   #visible = false
   #starting: Promise<void> | undefined
   #ticker: ReturnType<typeof setInterval> | undefined
@@ -210,6 +212,13 @@ export class FieldbookHost {
    */
   async send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer' = 'queue', session?: { readonly mode: Mode; readonly thinking: boolean }): Promise<void> {
     if (text.trim() === '' && chips.length === 0) return
+    // Only what the host offered: a page can name any file, and a chip sends what it names to the model.
+    const offered = chips.filter((chip) => this.#offered.has(chipKey(chip)))
+    if (offered.length < chips.length) {
+      this.#env.log.warn(`The panel sent ${chips.length - offered.length} attachment(s) Fieldbook did not offer: left out.`)
+      this.#notice(words.failedAction('chips', 'Fieldbook left out an attachment it did not offer.'))
+    }
+    if (text.trim() === '' && offered.length === 0) return
     await this.start()
     const settings = this.#env.settings()
     let controller = this.#controller
@@ -220,7 +229,7 @@ export class FieldbookHost {
     }
     if (controller === undefined) return
     if (settings.saveBeforeTurn) await this.#env.saveAll()
-    const resolved = await this.#resolve(chips)
+    const resolved = await this.#resolve(offered)
     this.#notices.delete('failed:send')
     await controller.send(promptParts(text, resolved), how)
   }
@@ -534,11 +543,20 @@ export class FieldbookHost {
     this.#refresh()
   }
 
+  /** What chips carry, read now: only files whose real path is inside the folder (a link in it may lead out). */
   async #resolve(chips: readonly ContextChip[]): Promise<ResolvedChip[]> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return []
     const resolved: ResolvedChip[] = []
     for (const chip of chips) {
+      if (chip.kind === 'image') continue
+      if ((await underFolder(resolve(folder.path, chip.path), folder.path)) === undefined) {
+        this.#env.log.warn(`Left out ${chip.path}: it is not inside the folder.`)
+        this.#notice(words.failedAction('chips', `Fieldbook left out ${chip.path}: it is not inside this folder.`))
+        continue
+      }
       if (chip.kind === 'file') resolved.push({ kind: 'file', path: chip.path })
-      else if (chip.kind === 'selection') {
+      else {
         const selected = await this.#env.selection(chip.path, chip.lines)
         if (selected !== undefined) resolved.push({ kind: 'selection', path: chip.path, lines: chip.lines, text: selected.text, language: selected.language })
       }
@@ -675,7 +693,7 @@ export class FieldbookHost {
       composer: {
         enabled: this.#blocker === undefined && backendState?.kind === 'ready',
         placeholder: PLACEHOLDER,
-        offered: this.#blocker === undefined ? this.#env.offeredChips() : [],
+        offered: this.#blocker === undefined ? this.#offer(this.#env.offeredChips()) : [],
         modes: offeredModes(settings),
         newSession: { mode: settings.defaultMode, thinking: settings.thinking },
       },
@@ -706,6 +724,22 @@ export class FieldbookHost {
   #now(): number {
     return this.#setup.now?.() ?? Date.now()
   }
+
+  /** Remember the chips offered to the panel, the last few dozen: a message may be sent just after the editor moved. */
+  #offer(chips: readonly ContextChip[]): readonly ContextChip[] {
+    for (const chip of chips) {
+      const key = chipKey(chip)
+      this.#offered.delete(key)
+      this.#offered.add(key)
+    }
+    for (const key of [...this.#offered].slice(0, Math.max(0, this.#offered.size - 32))) this.#offered.delete(key)
+    return chips
+  }
+}
+
+/** A chip, as a key: the same chip always gives the same key. */
+function chipKey(chip: ContextChip): string {
+  return chip.kind === 'image' ? `image:${chip.name}` : chip.kind === 'file' ? `file:${chip.path}` : `selection:${chip.lines.start}-${chip.lines.end}:${chip.path}`
 }
 
 /**

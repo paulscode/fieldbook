@@ -21,12 +21,13 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
   const links: string[] = []
   const dialogs: { message: string; detail: string; action: string }[] = []
   let confirmAnswer = false
+  let offered: ContextChip[] = [{ kind: 'file', path: 'src/a.ts' }]
   const memory = new Map<string, string | undefined>()
   let saves = 0
   const env: HostEnvironment = {
     folder: () => folder,
     settings: () => ({ ...SETTINGS, ...settings }),
-    offeredChips: (): ContextChip[] => [{ kind: 'file', path: 'src/a.ts' }],
+    offeredChips: (): ContextChip[] => offered,
     selection: async () => ({ text: 'const a = 1', language: 'typescript' }),
     remember: async (key, value) => void memory.set(key, value),
     recall: (key) => memory.get(key),
@@ -55,6 +56,9 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     saves: () => saves,
     answerDialogs: (answer: boolean) => {
       confirmAnswer = answer
+    },
+    offer: (chips: ContextChip[]) => {
+      offered = chips
     },
   }
 }
@@ -181,8 +185,9 @@ describe('what keeps the panel from working, in its words (PLAN §4.12)', () => 
 describe('a message, its answer, and an approval, through the host', () => {
   it("starts a session in the folder, sends the message with its chips, and draws the answer", async () => {
     const { host: h, backend, env } = host()
+    env.offer([{ kind: 'file', path: 'src/a.ts' }, { kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }])
     await h.start()
-    expect(h.state.composer).toMatchObject({ enabled: true, offered: [{ kind: 'file', path: 'src/a.ts' }], newSession: { mode: 'edit', thinking: false } })
+    expect(h.state.composer).toMatchObject({ enabled: true, offered: [{ kind: 'file', path: 'src/a.ts' }, { kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }], newSession: { mode: 'edit', thinking: false } })
     await h.send('What does this do?', [{ kind: 'file', path: 'src/a.ts' }, { kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }])
     expect(backend.created).toEqual([{ cwd: '/home/you/project', mode: 'edit', preset: 'fieldbook', thinking: false }])
     expect(backend.prompts[0]?.parts).toEqual([
@@ -225,6 +230,34 @@ describe('a message, its answer, and an approval, through the host', () => {
     const other = await backend.createSession({ cwd: '/home/you/other', mode: 'edit', preset: 'fieldbook', thinking: false }, { onSnapshot: () => undefined, onEvent: () => undefined, onStream: () => undefined })
     backend.askApproval(other.sessionId, 'make deploy')
     expect(h.state.notices).toEqual([expect.objectContaining({ text: 'A session in another folder is waiting for your OK.' })])
+  })
+
+  it('sends only the chips it offered, and only files really inside the folder', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.handle({ type: 'send', text: 'Read these.', chips: [{ kind: 'file', path: 'src/a.ts' }, { kind: 'file', path: '../../.ssh/id_ed25519' }, { kind: 'selection', path: '/etc/passwd', lines: { start: 1, end: 9 } }], how: 'queue' })
+    expect(backend.prompts.at(-1)?.parts).toEqual([
+      { type: 'text', text: 'Read these.' },
+      { type: 'text', text: '@src/a.ts' },
+    ])
+    expect(h.state.notices.at(-1)?.text).toBe('Fieldbook left out an attachment it did not offer.')
+    const root = await mkdtemp(join(tmpdir(), 'fieldbook-chips-'))
+    try {
+      await mkdir(join(root, 'project'), { recursive: true })
+      await writeFile(join(root, 'secret.txt'), 'secret\n')
+      await symlink(join(root, 'secret.txt'), join(root, 'project', 'notes.md'))
+      // The editor has a link in the folder open: the file it leads to is outside, and is not sent.
+      const linked = host({ env: environment({ kind: 'ok', path: join(root, 'project') }) })
+      linked.env.offer([{ kind: 'file', path: 'notes.md' }])
+      await linked.host.start()
+      await linked.host.handle({ type: 'send', text: 'And this.', chips: [{ kind: 'file', path: 'notes.md' }], how: 'queue' })
+      expect(linked.backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'And this.' }])
+      expect(linked.host.state.notices.at(-1)?.text).toBe('Fieldbook left out notes.md: it is not inside this folder.')
+      await linked.host.dispose()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+    await h.dispose()
   })
 
   it('opens only files inside the folder, and only web links, each after its whole address is shown', async () => {
