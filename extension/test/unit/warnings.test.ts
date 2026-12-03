@@ -44,6 +44,22 @@ describe('which files a command runs, of those this session changed', () => {
     expect(changedFilesItRuns('sh ./build.sh', ['build.sh'])).toEqual(['build.sh'])
   })
 
+  it('finds the program past a prefix and its options, and past a backslash', () => {
+    const changed = ['.git/hooks/pre-commit', 'package.json', 'Makefile']
+    for (const [command, runs] of [
+      ['timeout 60 git commit -m x', ['.git/hooks/pre-commit', 'package.json']],
+      ['nice -n 5 make', ['Makefile']],
+      ['sudo -u me make install', ['Makefile']],
+      ['\\git commit -m x', ['.git/hooks/pre-commit', 'package.json']],
+      ['env -i PATH=/usr/bin git commit', ['.git/hooks/pre-commit', 'package.json']],
+      ['xargs -n 1 make', ['Makefile']],
+      ['time -p make', ['Makefile']],
+      ['timeout -s KILL 5m npm install', ['package.json']],
+    ] as const) {
+      expect(changedFilesItRuns(command, changed), command).toEqual(runs)
+    }
+  })
+
   it('names a script the command runs by its path', () => {
     expect(changedFilesItRuns('bash scripts/deploy.sh --prod', ['scripts/deploy.sh', 'scripts/other.sh'])).toEqual(['scripts/deploy.sh'])
     expect(changedFilesItRuns('./build.sh', ['build.sh'])).toEqual(['build.sh'])

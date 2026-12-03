@@ -42,8 +42,36 @@ const RULES: readonly Rule[] = [
   { programs: /^(git|pre-commit|husky|lefthook|lint-staged)$/, files: GIT_FILES },
 ]
 
-/** Words that start another program rather than being one: prefixes, and the shell's own keywords. */
-const PREFIXES = new Set(['sudo', 'env', 'exec', 'time', 'nice', 'nohup', 'command', 'builtin', 'xargs', 'timeout', 'stdbuf', 'doas', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', '!'])
+/**
+ * Words that start another program rather than being one (prefixes, and the shell's own keywords), with the options
+ * of each that take a value of their own (`sudo -u me make`, `nice -n 5 make`).
+ */
+const PREFIXES: ReadonlyMap<string, ReadonlySet<string>> = new Map(
+  Object.entries({
+    sudo: ['-u', '-g', '-h', '-p', '-C', '-D', '-r', '-t', '-U', '-T', '--user', '--group', '--host', '--prompt', '--chdir'],
+    doas: ['-u', '-C'],
+    env: ['-u', '-C', '-S', '--unset', '--chdir', '--split-string'],
+    exec: ['-a'],
+    time: ['-f', '-o', '--format', '--output'],
+    nice: ['-n', '--adjustment'],
+    nohup: [],
+    command: [],
+    builtin: [],
+    xargs: ['-n', '-I', '-L', '-P', '-d', '-E', '-s', '-a', '--max-args', '--max-procs', '--delimiter', '--arg-file'],
+    timeout: ['-s', '-k', '--signal', '--kill-after'],
+    stdbuf: ['-i', '-o', '-e', '--input', '--output', '--error'],
+    ionice: ['-c', '-n', '-p'],
+    chrt: [],
+    if: [],
+    then: [],
+    else: [],
+    elif: [],
+    do: [],
+    while: [],
+    until: [],
+    '!': [],
+  }).map(([word, options]) => [word, new Set(options)]),
+)
 
 /** Shells, whose `-c` takes a command line of its own. */
 const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|fish)$/
@@ -62,15 +90,34 @@ export function programsOf(command: string, depth = 0): string[] {
       .map((word) => word.replace(/^['"]+|['"]+$/g, ''))
       .filter((word) => word !== '')
     let index = 0
+    let prefix: string | undefined
     while (index < words.length) {
-      const word = words[index] ?? ''
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || PREFIXES.has(word) || /^-/.test(word)) {
+      // A backslash before a word only stops an alias from being used: `\git` runs git.
+      const word = (words[index] ?? '').replace(/^\\/, '')
+      const options = PREFIXES.get(word)
+      if (options !== undefined) {
+        prefix = word
         index += 1
+        continue
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+        index += 1
+        continue
+      }
+      if (/^-/.test(word)) {
+        // An option of the prefix that takes a value: the value goes with it (`-n 5`, `-u me`).
+        index += prefix !== undefined && PREFIXES.get(prefix)?.has(word) === true ? 2 : 1
+        continue
+      }
+      // timeout's duration comes before the program.
+      if (prefix === 'timeout' && /^\d/.test(word)) {
+        index += 1
+        prefix = undefined
         continue
       }
       break
     }
-    const program = words[index]
+    const program = words[index]?.replace(/^\\/, '')
     if (program === undefined || program === 'cd' || program === 'fi' || program === 'done' || program === 'esac') continue
     const name = basename(program)
     programs.push(name)
