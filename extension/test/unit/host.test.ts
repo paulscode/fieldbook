@@ -334,6 +334,21 @@ describe('what keeps the panel from working, in its words (PLAN §4.12)', () => 
     await h.dispose()
   })
 
+  it('offers Continue rather than Send again when none of the person\'s messages is in view, and sends no words of its own for them', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.newSession()
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    // A turn whose message is before the history shown, ended by the server's limit, with nothing dsh would continue.
+    backend.record(sessionId, 'turn/start', { turn: 4 })
+    backend.record(sessionId, 'turn/end', { turn: 4, reason: { kind: 'error', error: { code: 'RATE_LIMIT', message: 'HTTP 429', status: 429 } } })
+    expect(h.state.status?.actions).toEqual([{ id: 'continue', label: 'Continue' }])
+    const before = backend.prompts.length
+    await h.handle({ type: 'action', action: 'sendAgain' })
+    expect(backend.prompts.length).toBe(before)
+    await h.dispose()
+  })
+
   it('"Show output" follows what a running command writes, into its card', async () => {
     const { host: h, backend } = host()
     await h.start()

@@ -832,8 +832,13 @@ export class FieldbookHost {
     const last = conversation.items.findLast((item): item is UserItem => item.kind === 'user')
     if (conversation.running) await controller.stop()
     // A turn the server failed goes on where it stopped, when dsh lets it (no copy of the message in the log).
-    if (last === undefined || (!conversation.running && controller.projection.activity.continuable)) {
-      await this.#continue()
+    if (!conversation.running && controller.projection.activity.continuable) {
+      await controller.continue()
+      return
+    }
+    // No message of the person's in view: nothing of theirs to send again (the panel offers Continue instead).
+    if (last === undefined) {
+      this.#env.log.warn('Send again: no message of yours is in view to send again.')
       return
     }
     const resolved = await this.#resolve(last.chips)
@@ -962,7 +967,7 @@ export class FieldbookHost {
       blocker: this.#blocker,
       agent: agentView(backendState),
       server: serverView(this.#monitor),
-      status,
+      status: withoutWordsNotWritten(status, projection?.conversation),
       conversation: projection?.conversation,
       composer: {
         enabled: this.#blocker === undefined && backendState?.kind === 'ready',
@@ -1077,6 +1082,16 @@ async function realFacts(path: string | undefined, folder: string | undefined): 
 function folderView(folder: ReturnType<HostEnvironment['folder']>): PanelState['folder'] {
   if (folder.kind !== 'ok') return undefined
   return { path: folder.path, name: basename(folder.path) || folder.path, several: folder.several === true }
+}
+
+/**
+ * "Send again" sends the person's own last message: with none in view (history that begins later), the line offers
+ * Continue instead, which says what it sends.
+ */
+function withoutWordsNotWritten(status: StatusLine | undefined, conversation: PanelState['conversation']): StatusLine | undefined {
+  if (status === undefined || !status.actions.some((action) => action.id === 'sendAgain')) return status
+  if (conversation?.items.some((item) => item.kind === 'user') === true) return status
+  return { ...status, actions: status.actions.map((action) => (action.id === 'sendAgain' ? { id: 'continue', label: 'Continue' } : action)) }
 }
 
 /** The key under which the session a folder last had is remembered. */
