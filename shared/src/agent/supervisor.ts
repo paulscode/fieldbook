@@ -42,6 +42,7 @@ import { checkDump, checkHomeFiles, checkProfileBundles, PROFILE_FILE_LIMIT } fr
 import { checkModuleFolders } from '../modules.ts'
 import type { ModuleFolderInput } from '../modules.ts'
 import { generatePatch } from '../patch.ts'
+import { isOwnRunDir } from '../paths.ts'
 import type { FieldbookPaths } from '../paths.ts'
 import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import { redactSecrets } from '../redact.ts'
@@ -358,7 +359,11 @@ class Supervisor {
     try {
       // A supervisor that was killed in another runtime folder may have left its dsh, on this same dsh home.
       const stale = claim.stale
-      if (stale !== undefined && stale.runDir !== this.#files.runDir) await this.#stopOrphan(join(stale.runDir, 'agent.json'), { remove: false })
+      if (stale !== undefined && stale.runDir !== this.#files.runDir) {
+        // Only a folder paths.ts gives for this home: a record could name any folder, another home's among them.
+        if (isOwnRunDir(this.#options.paths, stale.runDir)) await this.#stopOrphan(join(stale.runDir, 'agent.json'), { remove: false })
+        else this.#log.note(`agent.where named ${stale.runDir}, which is not a runtime folder of this Fieldbook home; nothing there is stopped`)
+      }
       await this.#stopOrphan(this.#files.record, { remove: true })
       await this.#keepRunning()
       // In a failed state the supervisor stays, to say why, until it is stopped or nothing has used it for a while.
@@ -887,9 +892,11 @@ class Supervisor {
 
   /**
    * A supervisor that was killed may have left its dsh running. It is stopped only when all of these hold: the
-   * record is from this computer and this boot; the process is alive and started when the record says; and its
-   * command line is the pinned dsh's, started with the copy of the patch in that runtime folder. Anything less, and
-   * it is left alone.
+   * record is in a runtime folder of this home (the caller sees to that) and says it is of this home's data folder
+   * (a record from before agent.json said so is taken as this home's, being in its folder); it is from this computer
+   * and this boot; the supervisor it names is not alive; the process is alive and started when the record says; and
+   * its command line is the pinned dsh's, started with the copy of the patch in that runtime folder. Anything less,
+   * and it is left alone; the record too, while its supervisor is alive.
    * @param recordFile - that supervisor's agent.json; with `remove`, it is removed afterwards (only this
    * supervisor's own runtime folder is cleared: another one is left as it is).
    */
@@ -897,6 +904,14 @@ class Supervisor {
     const previous = await readAgentRecord(recordFile).catch(() => undefined)
     if (previous === undefined) return
     if (previous.supervisor.pid === process.pid && previous.supervisor.startTime === this.#self.startTime) return
+    if (previous.dataDir !== null && previous.dataDir !== this.#options.paths.dataDir) {
+      this.#log.note(`${recordFile} is of another Fieldbook home (${previous.dataDir}); left alone`)
+      return
+    }
+    if (isCurrentRecord(previous, this.#machine) && (await isSameProcess(previous.supervisor))) {
+      this.#log.note(`supervisor ${previous.supervisor.pid} named in ${recordFile} is alive: its DeepSeek Harness is left alone`)
+      return
+    }
     if (!isCurrentRecord(previous, this.#machine)) {
       this.#log.note(`agent.json is from another computer or an earlier boot (${previous.host}); ignored`)
     } else if (previous.dsh !== null && isAlive(previous.dsh.pid)) {

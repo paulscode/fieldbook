@@ -574,6 +574,33 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect(existsSync(agentFiles(target.paths).whereLock)).toBe(false)
   })
 
+  it("stops no other home's dsh, whatever this home's agent.where and agent.json say", async () => {
+    const other = await home()
+    const target = await home()
+    const theirs = await connect(other)
+    const theirDsh = theirs.status.dshPid ?? 0
+    const machine = { host: hostname(), bootId: (await bootId()) ?? null }
+    // agent.where names the other home's runtime folder, with a supervisor that is not alive: as forged in the review.
+    const gone = spawnSync('true').pid ?? 2147483646
+    writeFileSync(agentFiles(target.paths).where, `${JSON.stringify({ version: 1, runDir: other.paths.runDir, ...machine, supervisor: { pid: gone, startTime: '1' } })}\n`, { mode: 0o600 })
+    await connect(target)
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain(`agent.where named ${other.paths.runDir}, which is not a runtime folder of this Fieldbook home; nothing there is stopped`)
+    await stopAgent(target.paths, { force: true })
+    // This home's own agent.json names the other home's live supervisor and its dsh, as if it were this home's.
+    const record = await readAgentRecord(agentFiles(other.paths).record)
+    if (record === undefined) throw new Error('no record')
+    await writeAgentRecord(agentFiles(target.paths).record, { ...record, dataDir: target.paths.dataDir })
+    await connect(target)
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain(`supervisor ${theirs.status.supervisorPid} named in ${agentFiles(target.paths).record} is alive: its DeepSeek Harness is left alone`)
+    await stopAgent(target.paths, { force: true })
+    // And with the other home's data folder in it, as it really is: another home's record.
+    await writeAgentRecord(agentFiles(target.paths).record, record)
+    await connect(target)
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain(`${agentFiles(target.paths).record} is of another Fieldbook home (${other.paths.dataDir}); left alone`)
+    expect(isAlive(theirDsh)).toBe(true)
+    expect(await agentStatus(other.paths)).toMatchObject({ supervisorPid: theirs.status.supervisorPid, dshPid: theirDsh, restarts: 0, state: 'ready' })
+  })
+
   it('ignores a record from an earlier boot, even when it names a dsh that runs', async () => {
     const target = await home()
     const files = agentFiles(target.paths)

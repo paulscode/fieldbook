@@ -13,6 +13,7 @@ import { readFile, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { isAbsolute } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
+import { isOwnRunDir } from '../paths.ts'
 import type { FieldbookPaths } from '../paths.ts'
 import { agentFiles, isPid } from './files.ts'
 import type { AgentFiles, ProcessIdentity } from './files.ts'
@@ -94,12 +95,15 @@ export async function locateAgent(paths: FieldbookPaths): Promise<AgentFiles> {
 }
 
 /**
- * The live record of an agent whose runtime folder is not the one this process works out for itself.
- * @returns `undefined` when there is none: no record, a stale one, or one for this same folder.
+ * The live record of an agent whose runtime folder is not the one this process works out for itself, but is one of
+ * this home's (isOwnRunDir).
+ * @returns `undefined` when there is none: no record, a stale one, one for this same folder, or one for a folder that
+ * is not this home's.
  */
 export async function runningElsewhere(paths: FieldbookPaths): Promise<WhereRecord | undefined> {
   const own = agentFiles(paths)
   const record = await readWhere(own.where).catch(() => undefined)
-  if (record === undefined || record.runDir === own.runDir) return undefined
+  // Only a runtime folder of this home: a record that leads anywhere else is not followed.
+  if (record === undefined || record.runDir === own.runDir || !isOwnRunDir(paths, record.runDir)) return undefined
   return (await isLive(record, await thisMachine())) ? record : undefined
 }

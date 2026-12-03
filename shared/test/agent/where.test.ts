@@ -89,6 +89,13 @@ describe('agent.where', () => {
     // The session whose folder it is: nothing elsewhere.
     await expect(runningElsewhere(withRuntime)).resolves.toBeUndefined()
     await expect(locateAgent(withRuntime)).resolves.toEqual(agentFiles(withRuntime))
+    // A live record that names a folder that is not one of this home's leads nowhere either: another home's run
+    // folder, a folder of the old name, or one inside this home's.
+    for (const runDir of [join(root, 'other', 'data', 'run'), join(root, 'runtime', 'fieldbook'), join(withRuntime.runDir, 'inner')]) {
+      await writeWhere(files.where, await recordOfThisProcess(runDir))
+      await expect(runningElsewhere(withoutRuntime)).resolves.toBeUndefined()
+      await expect(locateAgent(withoutRuntime)).resolves.toEqual(files)
+    }
     // A record of a supervisor that has gone leads nowhere.
     await writeWhere(files.where, { ...(await recordOfThisProcess(withRuntime.runDir)), supervisor: { pid: 2147483646, startTime: '1' } })
     await expect(locateAgent(withoutRuntime)).resolves.toEqual(files)
