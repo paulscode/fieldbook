@@ -47,7 +47,7 @@ import { PinFilesError, readInstall, resolveDshLauncher } from './install.ts'
 import { liveLeases, removeTimedLeases } from './leases.ts'
 import { withLock } from './lock.ts'
 import { AgentLog } from './log.ts'
-import { checkPlanDump, checkPlanFiles, dumpProgram, planStart, webProgram } from './plan.ts'
+import { checkPlanDump, checkPlanFiles, planStart, webProgram } from './plan.ts'
 import type { StartPlan } from './plan.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
@@ -152,10 +152,9 @@ export async function serveAgent(options: ServeAgentOptions): Promise<ServeOutco
   return new Supervisor(options).run()
 }
 
-/** A plan (plan.ts) with what this start adds: dsh's copy of the patch, and the two programs given it. */
+/** A plan (plan.ts) with what this start adds: dsh's copy of the patch, and `dsh web` given it. */
 interface Prepared extends StartPlan {
   readonly web: DshProgram
-  readonly dump: DshProgram
   /** dsh's copy of the patch for this start, in the runtime folder, which the dump and dsh are given. */
   readonly startPatch: string
 }
@@ -623,7 +622,7 @@ class Supervisor {
     await writeStartPatch(startPatch, plan.patch)
     await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
     await mkdir(paths.agentsHome, { recursive: true, mode: 0o700 })
-    return { ...plan, web: webProgram(plan, startPatch), dump: dumpProgram(plan, startPatch), startPatch }
+    return { ...plan, web: webProgram(plan, startPatch), startPatch }
   }
 
   /** dsh's launcher, from install.json, where the options do not name another dsh. */
