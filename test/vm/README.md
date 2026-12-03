@@ -6,8 +6,8 @@ removes it again, the way a person would on a new computer. `RESULTS.md` has wha
 For one cloud image, it starts a VM with QEMU and KVM (on an overlay disk, so the image is not changed), with a
 cloud-init seed and an SSH key made for the run, and in the VM:
 
-1. installs `bubblewrap` and `git` with the system's package manager (not with `--no-bwrap`), and makes a project
-   folder outside the home folder;
+1. installs `git` and `bubblewrap` (not with `--no-bwrap`) with the system's package manager, where the image lacks
+   them, and makes a project folder outside the home folder;
 2. lists the home folder;
 3. runs `./setup.sh --server URL --token-file TOKEN --yes` from the unpacked bundle (with `--fix-sandbox` when asked),
    and checks that its output says the server answered, and what it says of the sandbox (`--expect-sandbox`);
