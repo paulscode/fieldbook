@@ -58,16 +58,16 @@ export interface FieldbookPaths {
   readonly clientsDir: string
   /** dsh's output and the supervisor's notes, tokens redacted. In the state folder: it outlives a reboot. */
   readonly agentLog: string
-  /** The script dsh runs every sandboxed command through. */
-  readonly sandboxRunner: string
-  /** An empty file the sandbox shows in place of the credentials file. */
-  readonly emptyFile: string
   /** The source of truth: the server's address and the options. No secrets. */
   readonly configJson: string
   /** dsh's configuration, generated from `config.json`. Never edited by hand. */
   readonly patchFile: string
   /** The `fieldbook` command. */
   readonly binLink: string
+  /** The private copies of Node, one folder for each version: Node as nodejs.org publishes it. */
+  readonly nodeFolder: string
+  /** The pinned dsh, one folder for each version: the packages `npm ci` of pin/ installs, nothing of the person's. */
+  readonly dshFolder: string
   /** The private copy of Node of one version. */
   nodeDir(version: string): string
   /** The pinned dsh of one version. */
@@ -127,6 +127,8 @@ interface BaseFolders {
 function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: BaseFolders): FieldbookPaths {
   const dshHome = join(dataDir, 'dsh-home')
   const runDir = runtimeDir ?? join(dataDir, 'run')
+  const nodeFolder = join(dataDir, 'node')
+  const dshFolder = join(dataDir, 'dsh')
   return {
     dataDir,
     configDir,
@@ -141,13 +143,13 @@ function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: 
     agentJson: join(runDir, 'agent.json'),
     clientsDir: join(runDir, 'clients'),
     agentLog: join(stateDir, 'agent.log'),
-    sandboxRunner: join(dataDir, 'bin', 'fieldbook-sandbox'),
-    emptyFile: join(dataDir, 'empty'),
     configJson: join(configDir, 'config.json'),
     patchFile: join(configDir, 'dsh.patch.yml'),
     binLink: join(binDir, 'fieldbook'),
-    nodeDir: (version) => join(dataDir, 'node', versionFolder(version)),
-    dshDir: (version) => join(dataDir, 'dsh', versionFolder(version)),
+    nodeFolder,
+    dshFolder,
+    nodeDir: (version) => join(nodeFolder, versionFolder(version)),
+    dshDir: (version) => join(dshFolder, versionFolder(version)),
   }
 }
 

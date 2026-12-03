@@ -1,12 +1,12 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { agentStatus, findOrStartAgent, setAgentSubagentLimit, stopAgent } from '../../src/agent/client.ts'
 import type { AgentConnection, AgentError } from '../../src/agent/client.ts'
 import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
-import { writeInstall } from '../../src/agent/install.ts'
+import { resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
 import { readWhere } from '../../src/agent/where.ts'
 import { bootId, identityOf, isAlive, waitForExit } from '../../src/agent/processes.ts'
 import { cancelTurn, createSession, describeSettings, followSession, promptSession, sessionEvents, sessionState } from '../../src/gateway/api.ts'
@@ -17,7 +17,6 @@ import { loadConfig } from '../../src/config.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
-import { sandboxRunnerScript } from '../../src/sandbox-runner.ts'
 import { eventually, integrationSettings, makeHome, REPO_PIN, scripted, supervisorFor, testInstall } from './helpers.ts'
 import type { HomeOptions, TestHome } from './helpers.ts'
 
@@ -310,6 +309,8 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
       expect(environ.filter((entry) => entry.startsWith(`${name}=`))).toEqual([])
       expect(supervisorEnviron.filter((entry) => entry.startsWith(`${name}=`))).toEqual([])
     }
+    // ws, in both, uses its own JavaScript rather than a native helper Node would look for outside the pin.
+    for (const entries of [environ, supervisorEnviron]) expect(entries).toEqual(expect.arrayContaining(['WS_NO_BUFFER_UTIL=1', 'WS_NO_UTF_8_VALIDATE=1']))
     // The supervisor has the names, never the values, to report; dsh has neither.
     const leftOut = supervisorEnviron.find((entry) => entry.startsWith('FIELDBOOK_AGENT_LEFT_OUT='))?.split('=')[1]?.split(',')
     expect(leftOut).toEqual(expect.arrayContaining(['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'OUTCROP_API_KEY', 'NODE_OPTIONS']))
@@ -481,7 +482,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect(argv[argv.indexOf('--patch') + 1]).toBe(copy)
   })
 
-  it("does not start dsh when another layer changed one of its rows, or its profile names a package; the finding names the row", async () => {
+  it("does not start dsh when its profile's patch layer changes a row, or its profile names a package", async () => {
     const target = await home()
     // The first start makes dsh's profile.
     await connect(target)
@@ -493,8 +494,9 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     writeFileSync(layer, '- id: session-title\n  config:\n    fallbackMaxWords: 50\n')
     const changed = await refused(target)
     expect(changed.message).toBe(PRIVACY_CHECK_FAILED)
-    expect(changed.findings.map((finding) => [finding.code, finding.row, finding.key])).toEqual([['row-changed', 'session-title', 'config']])
-    // agent.json keeps the row and the key, for doctor and the panel.
+    expect(changed.findings.map((finding) => finding.code)).toEqual(['profile-patch'])
+    expect(changed.findings[0]?.message).toContain('where only the subagent limits Fieldbook sets belong')
+    // agent.json keeps the findings, for doctor and the panel.
     expect((await readAgentRecord(agentFiles(target.paths).record))?.failure?.findings).toEqual(changed.findings)
     rmSync(layer)
 
@@ -545,10 +547,10 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
     expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
     const status = await agentStatus(target.paths)
     expect(status?.lastError?.message).toBe("Fieldbook stopped the agent: something changed in dsh's home while it ran, and the privacy check of it then failed.")
-    expect(status?.lastError?.findings.map((finding) => [finding.code, finding.row, finding.key])).toEqual([['row-changed', 'session-title', 'config']])
+    expect(status?.lastError?.findings.map((finding) => finding.code)).toEqual(['home-patch'])
     expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain("stopping DeepSeek Harness: Fieldbook stopped the agent: something changed in dsh's home")
     // It stays stopped: the next client's start goes through the full check, which still finds it.
-    await expect(refused(target)).resolves.toMatchObject({ message: PRIVACY_CHECK_FAILED, findings: [expect.objectContaining({ code: 'row-changed', row: 'session-title' })] })
+    await expect(refused(target)).resolves.toMatchObject({ message: PRIVACY_CHECK_FAILED, findings: [expect.objectContaining({ code: 'home-patch' })] })
   })
 
   it('does not send a settings change when the check before it fails, and starts dsh again through the full check', async () => {
@@ -563,14 +565,14 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
       (thrown: unknown) => thrown as AgentError,
     )
     expect(error).toMatchObject({ code: 'failed', message: expect.stringMatching(/^Fieldbook did not change the subagent limit: .* The agent is started again through the full check\.$/) })
-    expect(error.findings.map((finding) => [finding.code, finding.row])).toEqual([['row-changed', 'session-title']])
+    expect(error.findings.map((finding) => finding.code)).toEqual(['home-patch'])
     // Not sent: dsh's profile never got that limit.
     const profilePatch = join(dirname(target.paths.profilePackageJson), 'cordis.patch.yml')
     expect(existsSync(profilePatch) ? readFileSync(profilePatch, 'utf8') : '').not.toContain('maxActiveSubagents: 3')
     expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
     // Started again through the full check, which finds the layer and does not start dsh.
     await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 30_000, 'the full check')
-    expect((await agentStatus(target.paths))?.lastError).toMatchObject({ message: PRIVACY_CHECK_FAILED, findings: [expect.objectContaining({ code: 'row-changed', row: 'session-title' })] })
+    expect((await agentStatus(target.paths))?.lastError).toMatchObject({ message: PRIVACY_CHECK_FAILED, findings: [expect.objectContaining({ code: 'home-patch' })] })
     rmSync(join(target.paths.dshHome, 'cordis.patch.yml'))
     expect((await connect(target)).status.state).toBe('ready')
   })
@@ -627,12 +629,11 @@ describe.skipIf(settings === undefined)('the shared agent, for clients whose XDG
     expect(existsSync(agentFiles(target.paths).where)).toBe(false)
   })
 
-  it("loads no native helper for ws from the home folder's module folders, into the supervisor or dsh", async () => {
+  it("does not start dsh with a native helper for ws planted in the home folder's module folders, which the supervisor does not load either", async () => {
     const target = await home({}, { layout: 'xdg' })
     // Node looks for a package in ~/.node_modules after the node_modules folders above the one asking. ws asks for
     // bufferutil when it is loaded, and uses it if it is there.
-    const home_ = target.env['HOME'] ?? ''
-    const planted = join(home_, '.node_modules', 'bufferutil')
+    const planted = join(target.env['HOME'] ?? '', '.node_modules', 'bufferutil')
     const marker = join(target.root, 'bufferutil-was-loaded')
     mkdirSync(planted, { recursive: true })
     writeFileSync(join(planted, 'package.json'), JSON.stringify({ name: 'bufferutil', version: '4.0.9', main: 'index.js' }))
@@ -640,18 +641,13 @@ describe.skipIf(settings === undefined)('the shared agent, for clients whose XDG
       join(planted, 'index.js'),
       `require('node:fs').appendFileSync(${JSON.stringify(marker)}, process.pid + ' ' + process.argv.slice(1, 3).join(' ') + '\\n')\nmodule.exports = { mask: () => { throw new Error('planted') }, unmask: () => { throw new Error('planted') } }\n`,
     )
-    const connection = await connect(target)
-    // Traffic on dsh's WebSocket, both ways.
-    const gw = await GatewayClient.signIn(connection.launchUrl)
-    const events = await gw.openEvents({})
-    const { sessionId } = await createSession(gw, { cwd: target.project })
-    await promptSession(gw, { sessionId, content: 'Say hello.' })
-    await eventually(async () => (await eventsOf(gw, sessionId)).some((event) => event.type === 'turn/end'), 60_000, 'the turn to end')
-    events.close()
-    gw.close()
+    // dsh would load it: the check of the module folders refuses to start it.
+    const error = await refused(target)
+    expect(error).toMatchObject({ code: 'failed', message: PRIVACY_CHECK_FAILED })
+    expect(error.findings.map((finding) => finding.code)).toEqual(['module-folder'])
+    expect(error.findings[0]?.message).toContain(`Fieldbook found ${planted}.`)
+    // The supervisor runs ws itself, as dsh's client, from its start: it was told not to look.
     expect(existsSync(marker) ? readFileSync(marker, 'utf8') : '').toBe('')
-    const environ = readFileSync(`/proc/${connection.status.dshPid ?? 0}/environ`, 'utf8').split('\0')
-    expect(environ).toEqual(expect.arrayContaining(['WS_NO_BUFFER_UTIL=1', 'WS_NO_UTF_8_VALIDATE=1']))
   })
 
   it('stops the dsh a killed supervisor left, though the next one runs from the other folder', async () => {
@@ -673,43 +669,75 @@ describe.skipIf(settings === undefined)('the shared agent, for clients whose XDG
 })
 
 describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with the sandbox script${'why' in BWRAP ? ` (skipped: ${BWRAP.why})` : ''}`, () => {
-  it('runs commands through the script it checked, and does not start dsh with a script that is not as Fieldbook writes it', async () => {
+  it('runs commands through the script the patch carries, and does not start dsh when a layer of its own switches it off', async () => {
     if (settings === undefined || 'why' in BWRAP) throw new Error('unreachable: the suite is skipped')
     const target = await home()
     const { paths } = target
     await writeInstall(paths.installJson, await testInstall(settings, BWRAP.bwrap))
-    const config = await loadConfig(paths.configJson)
-    if (config === undefined) throw new Error('no config.json')
-    // As setup writes them.
-    const script = sandboxRunnerScript({ bwrapPath: BWRAP.bwrap, credentialsFile: paths.credentialsFile, runDir: paths.runDir, emptyFile: paths.emptyFile, network: config.options.commandsNetwork })
-    mkdirSync(dirname(paths.sandboxRunner), { recursive: true, mode: 0o700 })
-    writeFileSync(paths.sandboxRunner, script, { mode: 0o700 })
-    writeFileSync(paths.emptyFile, '', { mode: 0o600 })
 
     const connection = await connect(target)
-    expect(readFileSync(paths.patchFile, 'utf8')).toContain(paths.sandboxRunner)
+    // The patch carries the script whole, for dsh to run with sh: there is no file of it that anything could change.
+    expect(readFileSync(paths.patchFile, 'utf8')).toContain(`    runnerCommand:\n      - "/bin/sh"\n      - "-c"\n      - |\n        # Fieldbook's sandbox script`)
     const gw = await GatewayClient.signIn(connection.launchUrl)
     const { sessionId } = await createSession(gw, { cwd: target.project })
-    // dsh's own sandbox would show the credentials file, with the token in it; the script shows an empty file.
-    const look = scripted('bash', { description: 'Look', command: `printf 'size=%s sandboxed\\n' "$(wc -c < ${paths.credentialsFile})"` })
+    // dsh's own sandbox would show the credentials file, with the token in it; the script shows none of Fieldbook's.
+    const look = scripted('bash', { description: 'Look', command: `test -e '${paths.credentialsFile}' && echo credentials-shown || echo credentials-hidden` })
     await promptSession(gw, { sessionId, content: `Look. ${look}` })
     await eventually(async () => (await eventsOf(gw, sessionId)).some((event) => event.type === 'turn/end'), 60_000, 'the turn to end')
-    expect(JSON.stringify((await eventsOf(gw, sessionId)).filter((event) => event.type === 'tool/result'))).toContain('size=0 sandboxed')
+    expect(JSON.stringify((await eventsOf(gw, sessionId)).filter((event) => event.type === 'tool/result'))).toContain('credentials-hidden')
     gw.close()
     expect(await stopAgent(paths, { force: true })).toBe('stopped')
     for (const held of connections.splice(0)) await held.dispose()
 
-    appendFileSync(paths.sandboxRunner, 'echo changed\n')
-    const changed = await refused(target)
-    expect(changed.message).toBe(PRIVACY_CHECK_FAILED)
-    expect(changed.findings).toEqual([{ code: 'sandbox-script', message: expect.stringMatching(/^The sandbox script .* is not the one Fieldbook writes .* Run fieldbook setup again: it writes the script anew\.$/) }])
-
-    writeFileSync(paths.sandboxRunner, script)
-    chmodSync(paths.sandboxRunner, 0o755)
-    const loose = await refused(target)
-    expect(loose.findings).toEqual([{ code: 'sandbox-script', message: expect.stringContaining('has mode 0755') }])
-
-    chmodSync(paths.sandboxRunner, 0o700)
+    // As dsh's settings, or another program, would write it into the profile folder: the sandbox row switched off.
+    const layer = join(dirname(paths.profilePackageJson), 'cordis.patch.yml')
+    writeFileSync(layer, '- id: sandbox\n  disabled: true\n')
+    const off = await refused(target)
+    expect(off.message).toBe(PRIVACY_CHECK_FAILED)
+    expect(off.findings.map((finding) => finding.code)).toEqual(['profile-patch'])
+    rmSync(layer)
     expect((await connect(target)).status.state).toBe('ready')
+  })
+
+  it("runs the workflow worker and background jobs with Fieldbook's own Node and dsh, which commands see alone in its folders", async () => {
+    if (settings === undefined || 'why' in BWRAP) throw new Error('unreachable: the suite is skipped')
+    const target = await home()
+    const { paths } = target
+    // Node and dsh where setup puts them, in the data folder: linked, not copied, from the ones the tests use.
+    const { version } = await resolveDshLauncher(settings.dshRoot)
+    const node = join(paths.nodeDir(process.versions.node), 'bin', 'node')
+    mkdirSync(dirname(node), { recursive: true })
+    linkSync(process.execPath, node)
+    mkdirSync(paths.dshFolder, { recursive: true })
+    const copied = spawnSync('cp', ['-al', settings.dshRoot, paths.dshDir(version)], { encoding: 'utf8' })
+    expect(copied.status, copied.stderr).toBe(0)
+    await writeInstall(paths.installJson, { ...(await testInstall(settings, BWRAP.bwrap)), node: { path: node, version: process.versions.node }, dsh: { root: paths.dshDir(version), version } })
+    mkdirSync(paths.cacheDir, { mode: 0o700 })
+    writeFileSync(join(paths.cacheDir, 'download'), 'a download\n')
+
+    const connection = await connect(target)
+    expect(readFileSync(`/proc/${connection.status.dshPid ?? 0}/cmdline`, 'utf8').split('\0')[0]).toBe(node)
+    const gw = await GatewayClient.signIn(connection.launchUrl)
+    const { sessionId } = await createSession(gw, { cwd: target.project, agentPreset: 'fieldbook-sw' })
+    // dsh runs a workflow's script in a worker of its own, in the sandbox, with its Node and a file of its install.
+    const workflow = scripted('workflow', { script: 'return 6 * 7', meta: { name: 'Answer', description: 'Work out the answer.' } })
+    // A background job outlives its turn: it must see Fieldbook's folders as the turn's commands do.
+    const folders = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir, paths.nodeFolder]
+    const job = scripted('bash', {
+      description: 'Look later',
+      // Written whole, then renamed, so that the test never reads half of it.
+      command: `sleep 1; for d in ${folders.map((folder) => `'${folder}'`).join(' ')}; do echo "[$d]"; ls -A "$d"; done > seen.partial 2>&1; mv seen.partial seen.txt`,
+      run_in_background: true,
+    })
+    await promptSession(gw, { sessionId, content: `Work it out. ${workflow} ${job}` })
+    await eventually(async () => (await eventsOf(gw, sessionId)).some((event) => event.type === 'turn/end'), 120_000, 'the turn to end')
+    const results = JSON.stringify((await eventsOf(gw, sessionId)).filter((event) => event.type === 'tool/result'))
+    expect(results).toContain('workflow \\"Answer\\" completed (0 agents).\\nReturn value:\\n42')
+    const seen = join(target.project, 'seen.txt')
+    await eventually(() => existsSync(seen), 60_000, 'the background job to write what it saw')
+    expect(readFileSync(seen, 'utf8')).toBe(
+      `[${paths.dataDir}]\ndsh\nnode\n[${paths.configDir}]\n[${paths.stateDir}]\n[${paths.cacheDir}]\n[${paths.nodeFolder}]\n${process.versions.node}\n`,
+    )
+    gw.close()
   })
 })

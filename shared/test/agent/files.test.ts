@@ -109,6 +109,10 @@ describe('install.json', () => {
     // Where bwrap does not work, there is no sandbox script, and install.json says so.
     await writeInstall(file, { ...INSTALL, sandbox: null })
     await expect(readInstall(file)).resolves.toMatchObject({ sandbox: null })
+    // The sockets setup found for the script to hide.
+    const found = { ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: ['/var/lib/x/socket', '/home/you/.tor/control'] } }
+    await writeInstall(file, found)
+    await expect(readInstall(file)).resolves.toEqual(found)
   })
 
   it.each([
@@ -120,6 +124,9 @@ describe('install.json', () => {
     [{ ...INSTALL, sandbox: undefined }],
     [{ ...INSTALL, sandbox: { bwrap: 'bwrap' } }],
     [{ ...INSTALL, sandbox: true }],
+    [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: '/var/lib/x/socket' } }],
+    [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: ['x/socket'] } }],
+    [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: ['/a\nb'] } }],
     ['not an object'],
   ])('refuses %j, saying to run setup again', (value) => {
     expect(() => parseInstall(value)).toThrow(InstallError)
@@ -131,6 +138,7 @@ describe('install.json', () => {
     const pin = await readPinFiles(pinDir)
     expect(pin.pinnedRows.length).toBeGreaterThan(100)
     expect(pin.pinnedDefaults.length).toBeGreaterThan(100)
+    expect(pin.optionalModules).toContain('bufferutil')
     await expect(readPinFiles(folder)).rejects.toThrow(PinFilesError)
     await expect(readPinFiles(folder)).rejects.toThrow(/pin files in .* are not the ones this Fieldbook was built with: dump-default-web\.yml is missing, .* Run fieldbook setup again\.$/)
   })
@@ -144,7 +152,7 @@ describe('install.json', () => {
     await cp(repoPin, join(folder, 'pin'), { recursive: true })
     await expect(readPinFiles(join(folder, 'pin'))).resolves.toMatchObject({ pinnedRows: expect.any(Array) })
     // One byte more, in a file the check reads or in one setup installs from.
-    for (const name of ['rows-web.json', 'package-lock.json']) {
+    for (const name of ['rows-web.json', 'optional-modules.json', 'package-lock.json']) {
       await cp(repoPin, join(folder, name), { recursive: true })
       await writeFile(join(folder, name, name), `${await readFile(join(repoPin, name), 'utf8')} `)
       await expect(readPinFiles(join(folder, name))).rejects.toThrow(new RegExp(`: ${name.replace('.', '\\.')} differs\\. They decide what the privacy check accepts`))

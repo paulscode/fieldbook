@@ -5,13 +5,16 @@ import { parse } from 'yaml'
 import { ConfigError, defaultConfig } from '../src/config.ts'
 import type { FieldbookConfig } from '../src/config.ts'
 import { generatePatch } from '../src/patch.ts'
-import { ALL_PRESET_IDS, FILE_LINKS_SENTENCE, NETWORK_SENTENCE, PLAN_MODE_SECTION, presetPlugins, SUBAGENT_WAIT_SENTENCE } from '../src/presets.ts'
+import { ALL_PRESET_IDS, FILE_LINKS_SENTENCE, GIT_READ_ONLY_SENTENCE, NETWORK_SENTENCE, PLAN_MODE_SECTION, presetPlugins, SUBAGENT_WAIT_SENTENCE } from '../src/presets.ts'
 import { allRules, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel } from '../src/rows.ts'
 import type { PatchOptions } from '../src/rows.ts'
+import { fieldbookPaths } from '../src/paths.ts'
+import { sandboxFolders, sandboxRunnerCommand } from '../src/sandbox-runner.ts'
 import { JsExpression } from '../src/values.ts'
 
 const CONFIG = defaultConfig('YOUR-SERVER.local')
-const RUNNER = '/home/you/.local/share/fieldbook/bin/fieldbook-sandbox'
+// What the sandbox script is made for, for a person whose home folder is /home/you.
+const RUNNER = { bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(fieldbookPaths({ HOME: '/home/you' }, { isPrivateFolder: () => false })), home: '/home/you' }
 const OPTIONS: PatchOptions = { appVersion: '0.1.0', sandboxRunner: RUNNER }
 
 function withOptions(options: Partial<FieldbookConfig['options']>): FieldbookConfig {
@@ -69,11 +72,13 @@ describe('the generated patch, byte for byte', () => {
     expect(generatePatch(structuredClone(CONFIG), { ...OPTIONS })).toBe(first)
   })
 
-  it('has no date, no host name of this computer and no path but the one it was given', () => {
+  it("has no date, no host name of this computer and none of its paths: only those it was given, and the system's", () => {
     const patch = generatePatch(CONFIG, OPTIONS)
     expect(patch).not.toMatch(/20[0-9][0-9]-[0-9][0-9]/)
-    expect(patch.match(/\/home\/[^\s"]*/g)?.every((path) => path === RUNNER)).toBe(true)
+    // In the script: Fieldbook's folders and Docker Desktop's sockets, all in the home folder it was given.
+    expect(patch.match(/\/home\/[^\s"']*/g)?.every((path) => path.startsWith('/home/you/'))).toBe(true)
     expect(patch).not.toContain(process.cwd())
+    if (process.env['HOME'] !== undefined && process.env['HOME'].length > 1) expect(patch).not.toContain(process.env['HOME'])
   })
 
   it('says at the top that it is generated, by what and from what', () => {
@@ -237,7 +242,7 @@ describe('the generated patch, as dsh reads it', () => {
     expect(rows.map((row) => row.id)).toEqual(ALL_PRESET_IDS.map((id) => `preset-${id}`))
     expect(rows.map((row) => row.config.id)).toEqual([...ALL_PRESET_IDS])
     for (const [index, id] of ALL_PRESET_IDS.entries()) {
-      expect(rows[index]).toEqual({ id: `preset-${id}`, name: '@deepseek-ai/dsh-agent-preset', config: { id, plugins: presetPlugins(id, { commandsAskForNetwork: true }) } })
+      expect(rows[index]).toEqual({ id: `preset-${id}`, name: '@deepseek-ai/dsh-agent-preset', config: { id, plugins: presetPlugins(id, { commandsAskForNetwork: true, gitReadOnly: true }) } })
     }
     for (const id of ALL_PRESET_IDS) expect(patch.match(new RegExp(`^ {4}- id: preset-${id}$`, 'gm'))).toHaveLength(1)
   })
@@ -245,23 +250,27 @@ describe('the generated patch, as dsh reads it', () => {
   it("carries dsh's plan-mode text and Fieldbook's sentences unchanged", () => {
     const fieldbook = entries(patch).at(-1)?.insert?.[0]?.config.plugins as { id: string; config: Record<string, unknown> }[]
     const persona = fieldbook.find((row) => row.id === 'persona')
-    expect(persona?.config['suffix']).toBe(`${FILE_LINKS_SENTENCE}\n\n${NETWORK_SENTENCE}`)
+    expect(persona?.config['suffix']).toBe(`${FILE_LINKS_SENTENCE}\n\n${GIT_READ_ONLY_SENTENCE}\n\n${NETWORK_SENTENCE}`)
     const planning = fieldbook.find((row) => row.id === 'planning') as unknown as { config: { config: { section: string } }[] }
     expect(planning.config[0]?.config.section).toBe(PLAN_MODE_SECTION)
   })
 })
 
-describe('the sandbox row and the network sentence', () => {
+describe('the sandbox row, and the sentences about the repository and the network', () => {
   const suffixes = (config: FieldbookConfig, options: PatchOptions): string[] => {
     const rows = entries(generatePatch(config, options)).at(-1)?.insert ?? []
     return rows.map((row) => String(((row.config.plugins[0] as { config: Record<string, unknown> }).config['suffix'] as string | undefined) ?? ''))
   }
   const sandbox = (config: FieldbookConfig, options: PatchOptions): PatchEntry[] => entries(generatePatch(config, options)).filter((candidate) => candidate.id === 'sandbox')
 
-  it('runs commands through the script in both network settings', () => {
+  it('runs commands through the script, written out whole, made for the network setting of config.json', () => {
     for (const network of ['ask', 'allow'] as const) {
-      expect(sandbox(withOptions({ commandsNetwork: network }), OPTIONS)).toEqual([{ id: 'sandbox', config: { runnerCommand: [RUNNER], runnerFailureSignatures: ['bwrap: '] } }])
+      const runnerCommand = sandboxRunnerCommand({ ...RUNNER, network })
+      expect(runnerCommand.slice(0, 2)).toEqual(['/bin/sh', '-c'])
+      expect(sandbox(withOptions({ commandsNetwork: network }), OPTIONS)).toEqual([{ id: 'sandbox', config: { runnerCommand, runnerFailureSignatures: ['bwrap: '] } }])
     }
+    // As a block, line by line, as the script is written.
+    expect(generatePatch(CONFIG, OPTIONS)).toContain(`    runnerCommand:\n      - "/bin/sh"\n      - "-c"\n      - |\n        # Fieldbook's sandbox script, generated`)
   })
 
   it('sets no sandbox row without a script', () => {
@@ -269,22 +278,28 @@ describe('the sandbox row and the network sentence', () => {
     expect(sandbox(CONFIG, { appVersion: '0.1.0', sandboxRunner: undefined })).toEqual([])
   })
 
-  it('tells the agent to ask for the network only when commands must ask and a script takes the network away', () => {
+  it('tells the agent the repository is read-only whenever a script runs the commands, and to ask for the network only when commands must ask', () => {
     // In the order of ALL_PRESET_IDS: fieldbook, -g, -s, -gs, -sw, -gsw, -chat. The four with subagents are told how
     // to wait for one.
     const links = FILE_LINKS_SENTENCE
     const wait = `${FILE_LINKS_SENTENCE}\n\n${SUBAGENT_WAIT_SENTENCE}`
-    const ask = (suffix: string): string => `${suffix}\n\n${NETWORK_SENTENCE}`
+    const git = (suffix: string): string => `${suffix}\n\n${GIT_READ_ONLY_SENTENCE}`
+    const ask = (suffix: string): string => `${git(suffix)}\n\n${NETWORK_SENTENCE}`
     expect(suffixes(withOptions({ commandsNetwork: 'ask' }), OPTIONS)).toEqual([ask(links), ask(links), ask(wait), ask(wait), ask(wait), ask(wait), ''])
-    for (const [network, options] of [['allow', OPTIONS], ['ask', { appVersion: '0.1.0' }], ['allow', { appVersion: '0.1.0' }]] as const) {
+    expect(suffixes(withOptions({ commandsNetwork: 'allow' }), OPTIONS)).toEqual([git(links), git(links), git(wait), git(wait), git(wait), git(wait), ''])
+    expect(generatePatch(withOptions({ commandsNetwork: 'allow' }), OPTIONS)).not.toContain('no network access')
+    for (const network of ['ask', 'allow'] as const) {
+      const options = { appVersion: '0.1.0' }
       expect(suffixes(withOptions({ commandsNetwork: network }), options)).toEqual([links, links, wait, wait, wait, wait, ''])
       expect(generatePatch(withOptions({ commandsNetwork: network }), options)).not.toContain('no network access')
+      expect(generatePatch(withOptions({ commandsNetwork: network }), options)).not.toContain('read-only to commands')
     }
   })
 
-  it('writes a script path with spaces, quotes and other letters so that dsh reads the same path', () => {
-    const awkward = '/home/y o u/it\'s "here"/Dépôt 日本/fieldbook-sandbox'
-    expect(sandbox(CONFIG, { appVersion: '0.1.0', sandboxRunner: awkward })[0]?.config?.['runnerCommand']).toEqual([awkward])
+  it('writes paths with spaces, quotes and other letters into the script so that a reader gets the script back exactly', () => {
+    const awkward = '/home/y o u/it\'s "here"/Dépôt 日本'
+    const runner = { ...RUNNER, bwrapPath: `${awkward}/bwrap`, home: awkward, extraSockets: [`${awkward}/s.sock`] }
+    expect(sandbox(CONFIG, { appVersion: '0.1.0', sandboxRunner: runner })[0]?.config?.['runnerCommand']).toEqual(sandboxRunnerCommand({ ...runner, network: 'ask' }))
   })
 })
 
@@ -328,7 +343,7 @@ describe('what generatePatch refuses', () => {
     expect(() => generatePatch(CONFIG, { appVersion })).toThrow(/appVersion must be a version number/)
   })
 
-  it.each(['', 'bin/fieldbook-sandbox', './fieldbook-sandbox', 'fieldbook-sandbox', '/home/you/a\nb', '/home/you/a\u0000b'])('the script path %j', (sandboxRunner) => {
-    expect(() => generatePatch(CONFIG, { appVersion: '0.1.0', sandboxRunner })).toThrow(/sandboxRunner must be the absolute path/)
+  it.each(['', 'bin/bwrap', './bwrap', 'bwrap', '/usr/bin/a\nb', '/usr/bin/a\u0000b'])('the bwrap path %j for the sandbox script', (bwrapPath) => {
+    expect(() => generatePatch(CONFIG, { appVersion: '0.1.0', sandboxRunner: { ...RUNNER, bwrapPath } })).toThrow(/bwrapPath must be an absolute path on one line/)
   })
 })

@@ -6,10 +6,11 @@
 //
 // Every row and key was run at the pinned dsh, 0.2.2-rc.5. `why` is the reason for a row in a few words; it goes
 // into the patch as a comment and into the check's messages.
-import { isAbsolute } from 'node:path'
 import type { FieldbookConfig } from './config.ts'
 import { TOKEN_REF } from './credentials.ts'
 import { ALL_PRESET_IDS, DEFAULT_PRESET_ID, PRESET_PACKAGE, presetPlugins, presetRowId } from './presets.ts'
+import { sandboxRunnerCommand } from './sandbox-runner.ts'
+import type { SandboxRunnerOptions } from './sandbox-runner.ts'
 import { JsExpression } from './values.ts'
 import type { PatchValue } from './values.ts'
 
@@ -18,10 +19,11 @@ export interface PatchOptions {
   /** Fieldbook's version. It goes to the server with each request, so its Requests page can say "Fieldbook". */
   readonly appVersion: string
   /**
-   * The script dsh is to run every sandboxed command through, as an absolute path (see sandbox-runner.ts). Leave
-   * it out when bwrap cannot be used on this computer; dsh then falls back to its own, weaker, sandbox.
+   * What Fieldbook's sandbox script is made for (sandbox-runner.ts), but the network setting, which config.json
+   * gives. The patch carries the whole script, which dsh runs every sandboxed command through. Leave it out when bwrap
+   * cannot be used on this computer; dsh then falls back to its own, weaker, sandbox.
    */
-  readonly sandboxRunner?: string | undefined
+  readonly sandboxRunner?: Omit<SandboxRunnerOptions, 'network'> | undefined
 }
 
 /** One of dsh's own rows as Fieldbook wants it: switched off, or with exactly this configuration. */
@@ -96,7 +98,10 @@ export const NOT_FOR_THIS_PANEL: readonly RowRule[] = [
   off('deliverable-file-references', 'tells the model to use the "present" tool, which Fieldbook does not mount; the presets say how to mention a file'),
   off('terminal-controller', "dsh's own terminal API, which the panel does not use"),
   off('ui-sidebar-terminal', "the terminal pane of dsh's own web UI"),
-  off('hmr', "reloads dsh's code and its configuration files while it runs, after Fieldbook has checked them; without it a changed file waits for the next start, and its check"),
+  off(
+    'hmr',
+    "would watch dsh's code and configuration files and load each change as it happens, after Fieldbook checked them at the start; off, dsh does not watch them, though its own settings still read the configuration files again whenever a setting is changed",
+  ),
   off('client-hmr', "reloads the code of dsh's own web client while it runs, for dsh's own development"),
   set(
     'web-runtime',
@@ -129,7 +134,7 @@ const PERMISSION_PRESETS: PatchValue = {
  * `danger-full-access` there, a new session has no sandbox at all (run, and seen). So both are written out with
  * plain values. `workspaceRoot` is dsh's own expression, restated because a patch replaces the whole configuration.
  */
-function sandboxAndLimits(options: PatchOptions): RowRule[] {
+function sandboxAndLimits(config: FieldbookConfig, options: PatchOptions): RowRule[] {
   return [
     set(
       'sandbox-policy',
@@ -147,8 +152,11 @@ function sandboxAndLimits(options: PatchOptions): RowRule[] {
       : [
           set(
             'sandbox',
-            { runnerCommand: [options.sandboxRunner], runnerFailureSignatures: ['bwrap: '] },
-            "every sandboxed command runs through Fieldbook's script, which hides the token and the agent's sign-in file from it and, when commands must ask, the network",
+            {
+              runnerCommand: sandboxRunnerCommand({ ...options.sandboxRunner, network: config.options.commandsNetwork }),
+              runnerFailureSignatures: ['bwrap: '],
+            },
+            "every sandboxed command runs through Fieldbook's script, written out here: it hides Fieldbook's folders and the services in /run and /tmp from the command, keeps the project's repository and editor settings read-only, and takes the network away when commands must ask for it",
           ),
         ]),
     set('goal', { defaultMaxGoalRounds: 12 }, "dsh's default is 256 unattended rounds"),
@@ -203,22 +211,22 @@ function provider(config: FieldbookConfig, options: PatchOptions): RowRule[] {
 
 /**
  * Everything the patch says for one configuration.
- * @throws when `options` cannot be used: a version that is not a version, a script path that is not absolute.
+ * @throws when `options` cannot be used: a version that is not a version, a path for the sandbox script that is not
+ * absolute (see sandboxRunnerScript).
  */
 export function patchModel(config: FieldbookConfig, options: PatchOptions): PatchModel {
   if (!/^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/.test(options.appVersion)) throw new Error('appVersion must be a version number such as 0.1.0.')
   const runner = options.sandboxRunner
-  if (runner !== undefined && (!isAbsolute(runner) || /\p{Cc}/u.test(runner))) {
-    throw new Error("sandboxRunner must be the absolute path of Fieldbook's sandbox script.")
-  }
-  // The agent is told to ask for the network only when something takes the network away.
+  // The agent is told to ask for the network only when something takes the network away, and for changes to the
+  // repository only when the sandbox script makes it read-only.
   const commandsAskForNetwork = config.options.commandsNetwork === 'ask' && runner !== undefined
+  const gitReadOnly = runner !== undefined
   return {
     sections: [
       { title: 'The only model provider', rules: provider(config, options) },
       { title: 'Nothing else may be contacted', rules: NOTHING_ELSE_IS_CONTACTED },
       { title: "Parts of dsh's own app that do not belong in this panel", rules: NOT_FOR_THIS_PANEL },
-      { title: 'The sandbox for commands, and a limit', rules: sandboxAndLimits(options) },
+      { title: 'The sandbox for commands, and a limit', rules: sandboxAndLimits(config, options) },
       {
         title: "Fieldbook's own agent presets, added below; dsh's four are switched off above",
         rules: [set('agent-preset-registry', { default: DEFAULT_PRESET_ID }, 'the preset of a session that names none')],
@@ -227,7 +235,7 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
     inserted: ALL_PRESET_IDS.map((id) => ({
       id: presetRowId(id),
       name: PRESET_PACKAGE,
-      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork }) },
+      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, gitReadOnly }) },
     })),
   }
 }

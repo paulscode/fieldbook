@@ -1,18 +1,43 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { sandboxRunnerScript } from '../src/sandbox-runner.ts'
+import { fieldbookPaths } from '../src/paths.ts'
+import { sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript } from '../src/sandbox-runner.ts'
 import type { SandboxRunnerOptions } from '../src/sandbox-runner.ts'
 
 const PATHS = {
   bwrapPath: '/usr/bin/bwrap',
-  credentialsFile: '/home/YOU/.local/share/fieldbook/dsh-home/.credentials.yaml',
-  runDir: '/home/YOU/.local/share/fieldbook/run',
-  emptyFile: '/home/YOU/.local/share/fieldbook/empty',
+  ...sandboxFolders(fieldbookPaths({ HOME: '/home/YOU' }, { isPrivateFolder: () => false })),
 }
+
+describe("sandboxFolders: Fieldbook's folders, as the sandbox treats them", () => {
+  it('hides the five folders, the run folder with the data folder when it is in it, and keeps Node and dsh readable', () => {
+    expect(PATHS).toMatchObject({
+      hiddenFolders: ['/home/YOU/.local/share/fieldbook', '/home/YOU/.config/fieldbook', '/home/YOU/.local/state/fieldbook', '/home/YOU/.cache/fieldbook'],
+      readableFolders: ['/home/YOU/.local/share/fieldbook/node', '/home/YOU/.local/share/fieldbook/dsh'],
+    })
+    const withRuntime = sandboxFolders(fieldbookPaths({ HOME: '/home/YOU', XDG_RUNTIME_DIR: '/run/user/1000' }, { isPrivateFolder: () => true }))
+    expect(withRuntime.hiddenFolders).toEqual(['/home/YOU/.local/share/fieldbook', '/home/YOU/.config/fieldbook', '/home/YOU/.local/state/fieldbook', '/home/YOU/.cache/fieldbook', '/run/user/1000/fieldbook'])
+    expect(sandboxFolders(fieldbookPaths({ FIELDBOOK_HOME: '/srv/fb' }))).toEqual({
+      hiddenFolders: ['/srv/fb/data', '/srv/fb/config', '/srv/fb/state', '/srv/fb/cache'],
+      readableFolders: ['/srv/fb/data/node', '/srv/fb/data/dsh'],
+    })
+  })
+
+  it('hides a folder once, and none that another one holds, whatever the order', () => {
+    // The configuration in the data folder, the cache the same folder as the state.
+    const nested = fieldbookPaths({ HOME: '/home/YOU', XDG_CONFIG_HOME: '/home/YOU/.local/share/fieldbook/etc', XDG_CACHE_HOME: '/home/YOU/.local/state' })
+    expect(sandboxFolders(nested).hiddenFolders).toEqual(['/home/YOU/.local/share/fieldbook', '/home/YOU/.local/state/fieldbook'])
+    // The data folder, which comes first, in the configuration folder.
+    const inner = fieldbookPaths({ HOME: '/home/YOU', XDG_DATA_HOME: '/home/YOU/.config/fieldbook/share' })
+    expect(sandboxFolders(inner).hiddenFolders).toEqual(['/home/YOU/.config/fieldbook', '/home/YOU/.local/state/fieldbook', '/home/YOU/.cache/fieldbook'])
+    expect(() => sandboxRunnerScript({ ...PATHS, ...sandboxFolders(inner), network: 'ask' })).not.toThrow()
+  })
+})
 
 describe('sandboxRunnerScript: the text', () => {
   // Set FIELDBOOK_UPDATE_GOLDEN=1 to write these files again after a change that is meant.
@@ -24,12 +49,16 @@ describe('sandboxRunnerScript: the text', () => {
     expect(script).toBe(readFileSync(file, 'utf8'))
   })
 
-  it('is a POSIX sh script whose last step runs bwrap with the arguments it built', () => {
+  it("is a POSIX sh script for dsh's runnerCommand, /bin/sh -c, whose last step runs bwrap with the arguments it built", () => {
     for (const network of ['ask', 'allow'] as const) {
-      const lines = sandboxRunnerScript({ ...PATHS, network }).split('\n')
-      expect(lines[0]).toBe('#!/bin/sh')
+      const script = sandboxRunnerScript({ ...PATHS, network })
+      expect(sandboxRunnerCommand({ ...PATHS, network })).toEqual(['/bin/sh', '-c', script, 'fieldbook-sandbox'])
+      const lines = script.split('\n')
+      expect(lines[0]).toBe("# Fieldbook's sandbox script, generated from its config.json and given to dsh in its patch. dsh runs every")
       expect(lines.at(-2)).toBe(`exec '/usr/bin/bwrap' "$@"`)
       expect(lines.at(-1)).toBe('')
+      // Nothing a YAML block could not hold as it is: no tab, no line that ends with a space, a first line with text.
+      expect(lines.filter((line) => line.includes('\t') || line.endsWith(' '))).toEqual([])
     }
   })
 
@@ -38,21 +67,33 @@ describe('sandboxRunnerScript: the text', () => {
   })
 
   it('writes each path as one single-quoted word, whatever is in it', () => {
-    const script = sandboxRunnerScript({ ...PATHS, runDir: "/home/y o u/it's $HOME/\"run\"\\`x`", network: 'allow' })
-    expect(script).toContain(`--tmpfs '/home/y o u/it'\\''s $HOME/"run"\\\`x\`' --`)
+    const awkward = "/home/y o u/it's $HOME/\"run\"\\`x`"
+    const script = sandboxRunnerScript({ ...PATHS, hiddenFolders: [awkward], readableFolders: [`${awkward}/node`], network: 'allow' })
+    expect(script).toContain(`for f in '/home/y o u/it'\\''s $HOME/"run"\\\`x\`'; do`)
+    expect(script).toContain(`--ro-bind-try '/home/y o u/it'\\''s $HOME/"run"\\\`x\`/node' '/home/y o u/it'\\''s $HOME/"run"\\\`x\`/node' --`)
   })
 
   it.each([
     ['bwrapPath', 'bwrap'],
     ['bwrapPath', './bwrap'],
-    ['credentialsFile', 'dsh-home/.credentials.yaml'],
-    ['runDir', ''],
-    ['emptyFile', '~/empty'],
-    ['runDir', '/home/you/run\nexec sh'],
-    ['credentialsFile', '/home/you/a\rb'],
-    ['emptyFile', '/home/you/a\u0000b'],
-  ] as [keyof SandboxRunnerOptions, string][])('refuses %s %j', (name, path) => {
+    ['hiddenFolders', ['dsh-home']],
+    ['hiddenFolders', ['']],
+    ['bwrapPath', '~/bwrap'],
+    ['hiddenFolders', ['/home/you/run\nexec sh']],
+    ['readableFolders', ['/home/YOU/.local/share/fieldbook/a\rb']],
+    ['bwrapPath', '/home/you/a\u0000b'],
+    ['home', 'you'],
+    ['home', '/home/you\n'],
+    ['extraSockets', ['x.sock']],
+    ['extraSockets', ['/var/lib/x/socket', '/a\nb']],
+  ] as [keyof SandboxRunnerOptions, string | string[]][])('refuses %s %j', (name, path) => {
     expect(() => sandboxRunnerScript({ ...PATHS, network: 'ask', [name]: path })).toThrow(`${name} must be an absolute path on one line`)
+  })
+
+  it('refuses a readable folder that is in none of the hidden ones', () => {
+    for (const folder of ['/home/YOU/.local/share/fieldbook', '/home/YOU/.local/share/fieldbookx/node', '/opt/node']) {
+      expect(() => sandboxRunnerScript({ ...PATHS, readableFolders: [folder], network: 'ask' }), folder).toThrow('each of readableFolders must be in one of hiddenFolders')
+    }
   })
 
   it('refuses a network setting it does not know', () => {
@@ -60,34 +101,47 @@ describe('sandboxRunnerScript: the text', () => {
   })
 })
 
-// The script run by the system's sh, with a stand-in for bwrap that prints the arguments it is given, each followed
-// by a NUL. This needs no bwrap and starts nothing else; the real sandbox is tried in the integration tests.
-describe.skipIf(process.platform === 'win32')('sandboxRunnerScript: run by sh', () => {
+// The script run as dsh runs it, by /bin/sh -c, with a stand-in for bwrap that prints the arguments it is given, each followed
+// by a NUL; for a descriptor given as a path, /proc/self/fd/N, it adds "=" and the file the descriptor is open on.
+// This needs no bwrap and starts nothing else; the real sandbox is tried in the integration tests.
+describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', () => {
   let root = ''
   // Folder and file names that a careless script would split, expand or end early.
   const awkward = (): string => join(root, `it's a "dir" with $HOME and \\ and *`)
+  // Fieldbook's folders: three that are there, one that is not (it is left out), and Node's copy in the first.
   const paths = (): Omit<SandboxRunnerOptions, 'network'> => ({
     bwrapPath: join(awkward(), "b'w rap"),
-    credentialsFile: join(awkward(), 'dsh home', '.credentials.yaml'),
-    runDir: join(awkward(), "run 'folder'"),
-    emptyFile: join(awkward(), 'empty $file'),
+    hiddenFolders: [join(awkward(), 'data'), join(awkward(), "run 'folder'"), join(awkward(), 'not made'), join(awkward(), 'state $x')],
+    readableFolders: [join(awkward(), 'data', 'node')],
   })
   beforeAll(() => {
-    root = mkdtempSync(join(tmpdir(), 'fieldbook-runner-'))
+    // As the kernel names it, which is how the script and the stand-in see the folders in it.
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-runner-')))
     mkdirSync(awkward())
-    writeFileSync(paths().bwrapPath, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n")
+    for (const folder of [join(awkward(), 'data'), join(awkward(), "run 'folder'"), join(awkward(), 'state $x')]) mkdirSync(folder)
+    writeFileSync(
+      paths().bwrapPath,
+      [
+        '#!/bin/sh',
+        'for a do',
+        '  case $a in',
+        '    /proc/self/fd/[0-9]) printf \'%s=%s\\0\' "$a" "$(readlink "/proc/$$/fd/${a#/proc/self/fd/}")" ;;',
+        "    *) printf '%s\\0' \"$a\" ;;",
+        '  esac',
+        'done',
+        '',
+      ].join('\n'),
+    )
     chmodSync(paths().bwrapPath, 0o755)
   })
   afterAll(() => {
     rmSync(root, { recursive: true, force: true })
   })
 
-  function run(network: 'ask' | 'allow', args: readonly string[]): { status: number | null; args: string[]; stderr: string } {
-    const script = join(root, `fieldbook-sandbox-${network}`)
-    writeFileSync(script, sandboxRunnerScript({ ...paths(), network }))
-    chmodSync(script, 0o755)
-    // Run the way dsh runs it: the script itself is the program.
-    const result = spawnSync(script, args, { encoding: 'utf8' })
+  function run(network: 'ask' | 'allow', args: readonly string[], more: Partial<SandboxRunnerOptions> = {}): { status: number | null; args: string[]; stderr: string } {
+    // As dsh runs it: runnerCommand, then bwrap's arguments, "--" and the command.
+    const [shell = '', ...rest] = sandboxRunnerCommand({ ...paths(), ...more, network })
+    const result = spawnSync(shell, [...rest, ...args], { encoding: 'utf8', timeout: 10_000 })
     const printed = result.stdout === '' ? [] : result.stdout.split('\0').slice(0, -1)
     return { status: result.status, args: printed, stderr: result.stderr }
   }
@@ -97,40 +151,144 @@ describe.skipIf(process.platform === 'win32')('sandboxRunnerScript: run by sh', 
   // A command whose own arguments include a second "--", an empty one, and characters the shell would act on.
   const COMMAND = ['sh', '-c', 'echo "$@"', 'x', '--', '', "it's", 'two\nlines', '$HOME', '*', '"quoted"', '--bind', '/tmp', '/tmp']
   const UNSET = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO'].flatMap((name) => ['--unsetenv', name])
-  const ASK = [...UNSET, '--new-session', '--unshare-ipc', '--tmpfs', '/tmp', '--tmpfs', '/run', '--unshare-net']
-  const ALLOW = [...UNSET, '--new-session', '--unshare-ipc', '--tmpfs', '/tmp', '--tmpfs', '/run/user']
-  // With "allow", an empty file over each service socket that exists on this computer.
-  const sockets = (): string[] =>
-    ['/run/docker.sock', '/run/containerd/containerd.sock', '/run/podman/podman.sock', '/run/snapd.socket', '/run/snapd-snap.socket', '/run/dbus/system_bus_socket']
-      .filter((socket) => existsSync(socket) && statSync(socket).isSocket())
-      .flatMap((socket) => ['--ro-bind', paths().emptyFile, socket])
-  const hides = (): string[] => ['--ro-bind', paths().emptyFile, paths().credentialsFile, '--tmpfs', paths().runDir, '--']
-  // In a folder dsh lets commands write in, the files other programs run code from, read-only where they exist.
-  const protect = (from: string, to = from): string[] =>
-    ['.git/config', '.git/hooks', '.git/modules', '.vscode', '.envrc', '.devcontainer'].flatMap((file) => ['--ro-bind-try', `${from}/${file}`, `${to}/${file}`])
-  const PROJECT = '/home/YOU/my project'
+  // With /run empty, the folders NixOS and Guix System keep their programs in, again, where they exist.
+  const SYSTEM_PROGRAMS = ['/run/current-system', '/run/wrappers', '/run/setuid-programs', '/run/opengl-driver'].flatMap((folder) => ['--ro-bind-try', folder, folder])
+  const ASK = [...UNSET, '--new-session', '--unshare-ipc', '--tmpfs', '/tmp', '--tmpfs', '/run', ...SYSTEM_PROGRAMS, '--unshare-net']
+  // With "allow", what name lookups take in /run, and the file /etc/resolv.conf leads to on this computer when that is there.
+  const resolvConf = existsSync('/etc/resolv.conf') ? realpathSync('/etc/resolv.conf') : ''
+  const ALLOW = [
+    ...UNSET,
+    '--new-session',
+    '--unshare-ipc',
+    '--tmpfs',
+    '/tmp',
+    '--tmpfs',
+    '/run',
+    ...SYSTEM_PROGRAMS,
+    ...['/run/systemd/resolve', '/run/avahi-daemon/socket'].flatMap((folder) => ['--ro-bind-try', folder, folder]),
+    ...(resolvConf.startsWith('/run/') ? ['--ro-bind-try', resolvConf, resolvConf] : []),
+  ]
+  // The sockets of the built-in list that this computer has (none, on most), /dev/null over each.
+  const serviceSockets = (): string[] =>
+    ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus/unix.socket', '/var/guix/daemon-socket/socket']
+      .filter((path) => existsSync(path) && statSync(path).isSocket())
+      .flatMap((socket) => ['--ro-bind', '/dev/null', socket])
+  // Then Fieldbook's folders that are there, empty, and Node's copy readable.
+  const hides = (): string[] => [...serviceSockets(), ...folders()]
+  const folders = (): string[] => [
+    ...['data', "run 'folder'", 'state $x'].flatMap((folder) => ['--tmpfs', join(awkward(), folder)]),
+    '--ro-bind-try',
+    join(awkward(), 'data', 'node'),
+    join(awkward(), 'data', 'node'),
+    '--',
+  ]
+  /** The mounts that keep `names` of folder `from` read-only at `to`, from descriptors 3, 4, 5, 6, 8 and 9 in turn. */
+  const kept = (from: string, to: string, names: readonly string[], first = 0): string[] =>
+    names.flatMap((name, index) => ['--ro-bind', `/proc/self/fd/${[3, 4, 5, 6, 8, 9][first + index]}=${from}/${name}`, `${to}/${name}`])
+  /** The program the command is started through when descriptors were opened: it closes them, then runs it. */
+  const closing = (...descriptors: number[]): string[] => ['/bin/sh', '-c', `exec${descriptors.map((fd) => ` ${fd}<&-`).join('')}; exec "$@"`, 'fieldbook-sandbox']
+  /** A folder under the test's own, with these files (ending in "/": folders) in it. */
+  function folder(name: string, entries: readonly string[]): string {
+    const path = join(awkward(), name)
+    mkdirSync(path)
+    for (const entry of entries) {
+      if (entry.endsWith('/')) mkdirSync(join(path, entry))
+      else writeFileSync(join(path, entry), '')
+    }
+    return path
+  }
 
   it('with "ask", puts its own arguments just before the first "--", and passes everything else as it was', () => {
     const result = run('ask', [...DSH, '--', ...COMMAND])
-    expect(result).toEqual({ status: 0, args: [...DSH, ...ASK, ...protect(PROJECT), ...hides(), ...COMMAND], stderr: '' })
+    expect(result).toEqual({ status: 0, args: [...DSH, ...ASK, ...hides(), ...COMMAND], stderr: '' })
   })
 
-  it('with "allow", the same without --unshare-net and with only /run/user empty, and the service sockets hidden', () => {
+  it('with "allow", the same without --unshare-net, and with what name lookups take in /run', () => {
     const result = run('allow', [...DSH, '--', ...COMMAND])
-    expect(result).toEqual({ status: 0, args: [...DSH, ...ALLOW, ...sockets(), ...protect(PROJECT), ...hides(), ...COMMAND], stderr: '' })
+    expect(result).toEqual({ status: 0, args: [...DSH, ...ALLOW, ...hides(), ...COMMAND], stderr: '' })
   })
 
   it("makes dsh's mounts into a folder it empties again after emptying it, with dsh's own option, and no others", () => {
     const mounts = ['--bind', '/tmp/a project', '/tmp/a project', '--ro-bind-try', '/run/user/1000/x', '/run/user/1000/x', '--bind', '/run/y', '/run/y', '--bind-try', '/home/YOU/z', '/home/YOU/z', '--ro-bind', '/tmp', '/tmp']
     const again = ['--bind', '/tmp/a project', '/tmp/a project', '--ro-bind-try', '/run/user/1000/x', '/run/user/1000/x']
-    const protectedFiles = [...protect('/tmp/a project'), ...protect('/run/y'), ...protect('/home/YOU/z')]
-    expect(run('ask', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ASK, ...again, '--bind', '/run/y', '/run/y', '--ro-bind', '/tmp', '/tmp', ...protectedFiles, ...hides(), 'true'])
-    expect(run('allow', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ALLOW, ...sockets(), ...again, '--ro-bind', '/tmp', '/tmp', ...protectedFiles, ...hides(), 'true'])
+    for (const [network, ours] of [['ask', ASK], ['allow', ALLOW]] as const) {
+      expect(run(network, [...mounts, '--', 'true']).args, network).toEqual([...mounts, ...ours, ...again, '--bind', '/run/y', '/run/y', '--ro-bind', '/tmp', '/tmp', ...hides(), 'true'])
+    }
   })
 
-  it('keeps the protected files read-only in every folder commands may write in, and in no other', () => {
-    const mounts = ['--ro-bind', '/', '/', '--bind', '/home/YOU/a', '/home/YOU/a', '--ro-bind', '/home/YOU/b', '/home/YOU/b', '--dev-bind', '/home/YOU/c', '/elsewhere/c']
-    expect(run('ask', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ASK, ...protect('/home/YOU/a'), ...protect('/home/YOU/c', '/elsewhere/c'), ...hides(), 'true'])
+  it('keeps the protected files read-only in every folder commands may write in, from descriptors it then closes', () => {
+    const everything = ['.git/', '.vscode/', '.envrc', '.devcontainer/', '.devcontainer.json', '.husky/']
+    const a = folder('a', ['.git/', '.envrc', 'src/'])
+    const b = folder('b', everything)
+    const c = folder('c', ['.git', '.vscode/', 'README.md'])
+    const mounts = ['--ro-bind', '/', '/', '--bind', a, a, '--ro-bind', b, b, '--dev-bind', c, '/elsewhere/c']
+    expect(run('ask', [...mounts, '--', ...COMMAND])).toEqual({
+      status: 0,
+      args: [...mounts, ...ASK, ...kept(a, a, ['.git', '.envrc']), ...kept(c, '/elsewhere/c', ['.git', '.vscode'], 2), ...hides(), ...closing(3, 4, 5, 6), ...COMMAND],
+      stderr: '',
+    })
+  })
+
+  it('keeps all six names and the workspace files at the top of the folder, skipping descriptor 7, and refuses a seventh', () => {
+    const project = folder('six', ['.git/', '.vscode/', '.envrc', '.devcontainer/', '.devcontainer.json', 'my app.code-workspace', 'deeper/', 'deeper/x.code-workspace', 'a.code-workspace.bak'])
+    const mounts = ['--bind', project, project]
+    expect(run('allow', [...mounts, '--', 'true'])).toEqual({
+      status: 0,
+      args: [...mounts, ...ALLOW, ...kept(project, project, ['.git', '.vscode', '.envrc', '.devcontainer', '.devcontainer.json', 'my app.code-workspace']), ...hides(), ...closing(3, 4, 5, 6, 8, 9), 'true'],
+      stderr: '',
+    })
+    writeFileSync(join(project, '.hidden.code-workspace'), '')
+    expect(run('allow', [...mounts, '--', 'true'])).toEqual({
+      status: 1,
+      args: [],
+      stderr: 'fieldbook-sandbox: the project has more than 6 files and folders to keep read-only (.git, .vscode, .code-workspace files and the like), so the command was not run\n',
+    })
+  })
+
+  it('mounts nothing for a name that is a symbolic link, wherever it leads, nor for one that is missing', () => {
+    const project = folder('links', ['.git/', 'inside/'])
+    symlinkSync('inside', join(project, '.vscode'))
+    symlinkSync(join(root, '..'), join(project, '.devcontainer'))
+    symlinkSync('../../../../../../../../../../run', join(project, '.husky'))
+    symlinkSync('missing', join(project, '.envrc'))
+    symlinkSync('.git', join(project, 'loop.code-workspace'))
+    const mounts = ['--bind', project, project]
+    expect(run('ask', [...mounts, '--', 'true']).args).toEqual([...mounts, ...ASK, ...kept(project, project, ['.git']), ...hides(), ...closing(3), 'true'])
+  })
+
+  it('finds the files of a folder that dsh names through a link, and mounts them where dsh mounted the folder', () => {
+    const project = folder('real', ['.git/'])
+    const named = join(root, 'a link to it')
+    symlinkSync(project, named)
+    expect(run('ask', ['--bind', named, '/project', '--', 'true']).args).toEqual(['--bind', named, '/project', ...ASK, ...kept(project, '/project', ['.git']), ...hides(), ...closing(3), 'true'])
+  })
+
+  it("puts /dev/null over each socket it is to hide that is a socket now: the services', Docker Desktop's at home, those found", async () => {
+    // Short paths: a socket's must fit in about 108 bytes.
+    const home = join(root, 'h')
+    const found = join(root, 's', 'found.sock')
+    const notASocket = join(root, 's', 'plain')
+    mkdirSync(join(home, '.docker', 'run'), { recursive: true })
+    mkdirSync(join(root, 's'))
+    const servers = [createServer(), createServer()]
+    await Promise.all(servers.map((server, index) => new Promise<void>((resolve) => server.listen([join(home, '.docker', 'run', 'docker.sock'), found][index], resolve))))
+    writeFileSync(notASocket, '')
+    try {
+      const hidden = [join(home, '.docker', 'run', 'docker.sock'), found].flatMap((socket) => ['--ro-bind', '/dev/null', socket])
+      const result = run('allow', ['--', 'true'], { home, extraSockets: [found, notASocket, join(root, 's', 'missing.sock'), found] })
+      expect(result).toEqual({ status: 0, args: [...ALLOW, ...serviceSockets(), ...hidden, ...folders(), 'true'], stderr: '' })
+      // Without a home folder, Docker Desktop's are not looked for.
+      expect(run('ask', ['--', 'true'], { extraSockets: [found] }).args).toEqual([...ASK, ...serviceSockets(), '--ro-bind', '/dev/null', found, ...folders(), 'true'])
+    } finally {
+      await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))))
+    }
+  })
+
+  it('leaves a named pipe alone rather than wait on it', () => {
+    const project = folder('pipe', ['.git/'])
+    const made = spawnSync('mkfifo', [join(project, '.envrc')])
+    expect(made.status).toBe(0)
+    expect(run('ask', ['--bind', project, project, '--', 'true']).args).toEqual(['--bind', project, project, ...ASK, ...kept(project, project, ['.git']), ...hides(), ...closing(3), 'true'])
   })
 
   it('adds its arguments once, before the first "--" only', () => {

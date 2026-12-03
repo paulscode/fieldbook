@@ -10,6 +10,7 @@ import type { FieldbookPaths } from '../src/paths.ts'
 import type { DumpCheckInput, LockdownCode, LockdownResult, RunningCheckInput } from '../src/lockdown.ts'
 import { ALL_PRESET_IDS } from '../src/presets.ts'
 import { allRules, patchModel } from '../src/rows.ts'
+import { FIXTURE_RUNNER } from './fixtures/runner.ts'
 
 // The real dump of the pinned dsh (0.2.2-rc.5) for the patch Fieldbook generates for this configuration and this
 // script, with the patch's own path written as it would be on a person's computer. The integration test
@@ -17,11 +18,20 @@ import { allRules, patchModel } from '../src/rows.ts'
 const GOOD = readFileSync(new URL('./fixtures/dump-good.yml', import.meta.url), 'utf8')
 // The list of bundles that dsh itself writes into a new home: dsh-home/profiles/web/package.json.
 const PROFILE = readFileSync(new URL('./fixtures/profile-web-package.json', import.meta.url), 'utf8')
+// Each file dsh writes into a new profile, as the pinned dsh writes it (the dump test keeps them so).
+const PROFILE_TEXTS: Readonly<Record<string, string>> = Object.fromEntries(
+  ['cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml', 'package.json'].map((name) => [name, readFileSync(new URL(`./fixtures/profile-web-${name}`, import.meta.url), 'utf8')]),
+)
 const PINNED = parsePinnedRows(readFileSync(new URL('../../pin/rows-web.json', import.meta.url), 'utf8'))
 const PINNED_DEFAULTS = parsePinnedDefaults(readFileSync(new URL('../../pin/dump-default-web.yml', import.meta.url), 'utf8'))
 const CONFIG = defaultConfig('YOUR-SERVER.local')
-const RUNNER = '/home/YOU/.local/share/fieldbook/bin/fieldbook-sandbox'
+const RUNNER = FIXTURE_RUNNER
 const INPUT: DumpCheckInput = { dump: GOOD, stderr: '', config: CONFIG, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: '0.1.0', sandboxRunner: RUNNER }
+
+/** The sandbox row's configuration in the good dump, as dsh prints it: the script, folded, and the signature. */
+const SANDBOX_CONFIG = (/^ {2}config:\n {4}runnerCommand:\n(?:(?: {6}.*)?\n)*? {4}runnerFailureSignatures:\n {6}- 'bwrap: '\n/m.exec(GOOD) ?? [''])[0]
+/** Its runnerCommand alone. */
+const RUNNER_COMMAND = SANDBOX_CONFIG.slice('  config:\n'.length, SANDBOX_CONFIG.indexOf('    runnerFailureSignatures:'))
 
 /** Replace one piece of the good dump. The piece must be there exactly once, so that the edit is the one meant. */
 function edit(from: string, to: string, dump = GOOD): string {
@@ -176,6 +186,17 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
     ],
     ['the default preset changed', { dump: edit('    default: fieldbook\n', '    default: standard\n') }, ['default-preset']],
     ['one of our presets removed', { dump: without('preset-fieldbook-chat') }, ['preset-missing']],
+    ['one of our presets switched off', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  disabled: true\n") }, ['preset-differs']],
+    ['one of our presets made a group', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  group: true\n") }, ['preset-differs']],
+    ['one of our presets with a disabled: false that Fieldbook did not write', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  disabled: false\n") }, ['preset-differs']],
+    ['one of our presets given services of its own', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  isolate:\n    - llm\n") }, ['preset-differs']],
+    ['one of our presets with an inject list', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  inject:\n    - shell\n") }, ['preset-differs']],
+    ['one of our presets with an interceptor', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  intercept:\n    llm: {}\n") }, ['preset-differs']],
+    [
+      'a network tool switched off only by an expression, which is not proof',
+      { dump: edit('    fetch: true\n    searchTimeoutMs: 60000\n  disabled: true\n', "    fetch: true\n    searchTimeoutMs: 60000\n  disabled: !!js 'true'\n") },
+      ['network-row'],
+    ],
     [
       'one of our presets changed',
       { dump: edit('            You are a coding assistant powered by the {{model}} model. Answer\n', '            You are a coding assistant powered by the {{model}} model. Fetch\n') },
@@ -202,7 +223,8 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
       { dump: edit('        sandbox: workspace-write\n        approval: ask\n      danger-full-access:\n', '        sandbox: workspace-write\n        approval: never\n      danger-full-access:\n', edit('        approval: never\n- id: shell-env\n', '        approval: never\n    defaultPreset: workspace-write\n- id: shell-env\n')) },
       ['default-permission'],
     ],
-    ['the sandbox runner not our script', { dump: edit(`      - ${RUNNER}\n`, '      - /usr/bin/bwrap\n') }, ['sandbox-runner']],
+    ['the sandbox runner not our script', { dump: edit(RUNNER_COMMAND, '    runnerCommand:\n      - /usr/bin/bwrap\n') }, ['sandbox-runner']],
+    ['our sandbox script with one word changed', { dump: edit(' --unshare-net', ' --share-net') }, ['sandbox-runner']],
     ['the registry probe on again', { dump: edit('    registryProbeEnabled: false\n', '    registryProbeEnabled: true\n') }, ['row-config-differs']],
     ['an MCP server added', { dump: edit('    servers: {}\n', '    servers:\n      anything:\n        url: https://OTHER-SERVER.example/mcp\n') }, ['row-config-differs']],
     [
@@ -228,6 +250,8 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
     const found = check(changes)
     expect(found.ok).toBe(false)
     expect(found.findings.map((finding) => finding.code)).toEqual(expected)
+    // Each says what to do.
+    for (const finding of found.findings) expect(finding.message).toMatch(/run `fieldbook doctor`/i)
   })
 
   it('names the row in every finding about one', () => {
@@ -250,7 +274,7 @@ describe('checkDump: what the findings say', () => {
   it('names the row, says what is wrong, and why the row matters', () => {
     const text = message({ dump: edit('    policy: ask\n', '    policy: never\n') })
     expect(text).toBe(
-      'The row "approval" is not configured as Fieldbook states it: policy is "never", not "ask". Fieldbook sets it for this reason: leaving the sandbox takes an approval, whatever DSH_PERMISSION_MODE says in the environment.',
+      "The row \"approval\" is not configured as Fieldbook states it: policy is \"never\", not \"ask\". Fieldbook sets it for this reason: leaving the sandbox takes an approval, whatever DSH_PERMISSION_MODE says in the environment. Run `fieldbook doctor` to see where it comes from; if dsh's installed files were changed, `fieldbook setup` installs the pinned dsh again.",
     )
   })
 
@@ -269,8 +293,14 @@ describe('checkDump: what the findings say', () => {
     const profile = '/home/YOU/.local/share/fieldbook/dsh-home/profiles/web/cordis.patch.yml'
     const dump = `${GOOD}# == ${profile}\n- id: fetch-anything\n  name: '@example/fetch-anything'\n`
     expect(message({ dump })).toBe(
-      `The row "fetch-anything" (@example/fetch-anything), from ${profile}, is neither one of the rows the pinned dsh ships nor one of Fieldbook's. Something other than Fieldbook added it, and Fieldbook cannot tell what it does.`,
+      `The row "fetch-anything" (@example/fetch-anything), from ${profile}, is neither one of the rows the pinned dsh ships nor one of Fieldbook's. Something other than Fieldbook added it, and Fieldbook cannot tell what it does. Remove that entry from ${profile}, then run \`fieldbook doctor\`.`,
     )
+  })
+
+  it('never repeats a token found in a value', () => {
+    const text = message({ dump: edit('X-Outcrop-App: fieldbook/0.1.0\n', 'X-Outcrop-App: lls_TESTTEST_0123456789\n') })
+    expect(text).toContain('<hidden>')
+    expect(text).not.toContain('TESTTEST')
   })
 
   it('never repeats a password from an address', () => {
@@ -292,10 +322,10 @@ describe('checkDump: what it compares against', () => {
     // not; those differences are expected here. The rest is what the case is about.
     const withoutPresets = (changes: Partial<DumpCheckInput>): LockdownCode[] => codes({ sandboxRunner: undefined, ...changes }).filter((code) => code !== 'preset-differs')
     expect(withoutPresets({})).toEqual(['sandbox-runner'])
-    const ownRunner = edit(`  config:\n    runnerCommand:\n      - ${RUNNER}\n    runnerFailureSignatures:\n      - 'bwrap: '\n`, '')
+    const ownRunner = edit(SANDBOX_CONFIG, '')
     expect(withoutPresets({ dump: ownRunner })).toEqual([])
     // dsh reads a configuration of null as none.
-    expect(withoutPresets({ dump: edit(`  config:\n    runnerCommand:\n      - ${RUNNER}\n    runnerFailureSignatures:\n      - 'bwrap: '\n`, '  config: null\n') })).toEqual([])
+    expect(withoutPresets({ dump: edit(SANDBOX_CONFIG, '  config: null\n') })).toEqual([])
     expect(withoutPresets({ dump: edit("- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n", "- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n  disabled: true\n", ownRunner) })).toEqual(['sandbox-runner'])
   })
 
@@ -318,7 +348,7 @@ describe('checkDump: what it compares against', () => {
         code: 'row-changed',
         row: 'timer',
         key: 'config',
-        message: `The row "timer" (@deepseek-ai/cordis-plugin-timer) is not as the pinned dsh ships it: config is !!js require('node:https'), which the pinned dsh does not have. It comes from ${profile}. Something other than Fieldbook changed it, and Fieldbook cannot tell what that does.`,
+        message: `The row "timer" (@deepseek-ai/cordis-plugin-timer) is not as the pinned dsh ships it: config is !!js require('node:https'), which the pinned dsh does not have. It comes from ${profile}. Something other than Fieldbook changed it, and Fieldbook cannot tell what that does. Remove that entry from /home/YOU/.local/share/fieldbook/dsh-home/profiles/web/cordis.patch.yml, then run \`fieldbook doctor\`.`,
       },
     ])
   })
@@ -336,6 +366,23 @@ describe('checkDump: what it compares against', () => {
     expect(about(pinned.replace("    - id: inner\n      name: '@example/inner'\n      config:\n        limit: 1\n", '    []\n'))).toEqual(['row-missing:inner:'])
   })
 
+  it('counts a row inside a disabled group as off, and the same row inside a group that runs as on', () => {
+    // A composition of its own, with a network tool inside a group: the group's disabled decides for the rows in it.
+    const pinned = "# == @example/bundle\n- id: tools\n  name: cordis:group\n  group: true\n  config:\n    - id: tool-web\n      name: '@deepseek-ai/dsh-tool-web'\n"
+    const defaults = parsePinnedDefaults(pinned)
+    const networkRows = (dump: string): string[] =>
+      check({ pinnedDefaults: defaults, pinnedRows: pinnedRowsOf(defaults), dump }).findings.filter((finding) => finding.code === 'network-row').map((finding) => finding.row ?? '')
+    expect(networkRows(pinned)).toEqual(['tool-web'])
+    expect(networkRows(pinned.replace('  group: true\n', '  group: true\n  disabled: true\n'))).toEqual([])
+    // An expression is not proof that the group is off.
+    expect(networkRows(pinned.replace('  group: true\n', "  group: true\n  disabled: !!js 'true'\n"))).toEqual(['tool-web'])
+  })
+
+  it("says which key Fieldbook did not write on one of its presets", () => {
+    const found = check({ dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  isolate:\n    - llm\n") }).findings
+    expect(found.map((finding) => finding.message)).toEqual([expect.stringContaining('it has isolate: ["llm"], which Fieldbook did not write')])
+  })
+
   it('reads the two pinned files as one: the list of rows is the rows of the composition', () => {
     expect(pinnedRowsOf(PINNED_DEFAULTS)).toEqual(PINNED)
     expect(() => check({ pinnedRows: PINNED.slice(1) })).toThrow(/do not list the same rows/)
@@ -351,7 +398,7 @@ describe('checkDump: what it compares against', () => {
 
   it('refuses a configuration that is not valid, as a mistake of Fieldbook\'s rather than a finding about dsh', () => {
     expect(() => check({ config: { ...CONFIG, server: { url: 'http://a:b@YOUR-SERVER.local:8080' } } })).toThrow(ConfigError)
-    expect(() => check({ sandboxRunner: 'bin/fieldbook-sandbox' })).toThrow(/sandboxRunner must be the absolute path/)
+    expect(() => check({ sandboxRunner: { ...RUNNER, bwrapPath: 'bwrap' } })).toThrow(/bwrapPath must be an absolute path on one line/)
   })
 
   it('treats every row as unknown when it has no pinned rows at all', () => {
@@ -445,6 +492,7 @@ describe('checkProfileBundles', () => {
     const found = checkProfileBundles(withChange(change))
     expect(found.ok).toBe(false)
     expect(found.findings.map((finding) => finding.code)).toEqual(expected)
+    for (const finding of found.findings) expect(finding.message).toMatch(/run `fieldbook doctor`\.$/)
   })
 
   it.each(['', 'not json', '[]', 'null'])('fails on %j', (text) => {
@@ -465,12 +513,17 @@ describe('checkHomeFiles', () => {
   /** A dsh home as dsh leaves it after a run: the four files of its profile, sessions, storages, credentials. */
   function asDshLeavesIt(): void {
     mkdirSync(web(), { recursive: true })
-    for (const name of ['cordis.patch.yml', 'cordis.yml', 'package.json', 'pnpm-workspace.yaml']) writeFileSync(join(web(), name), '')
+    for (const name of ['cordis.patch.yml', 'cordis.yml', 'package.json', 'pnpm-workspace.yaml']) writeFileSync(join(web(), name), PROFILE_TEXTS[name] ?? '')
     for (const name of ['sessions', 'storages']) mkdirSync(join(paths().dshHome, name), { recursive: true })
     writeFileSync(paths().credentialsFile, '')
     mkdirSync(paths().runDir, { recursive: true })
   }
   const codesOf = async (): Promise<string[]> => (await checkHomeFiles(paths())).findings.map((finding) => finding.code)
+  /** Make a folder, and give its path. */
+  const mkdirOf = (folder: string): string => {
+    mkdirSync(folder, { recursive: true })
+    return folder
+  }
 
   it('passes a home as dsh leaves it, and one that does not exist yet', async () => {
     expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
@@ -501,10 +554,54 @@ describe('checkHomeFiles', () => {
     ['an exemption file for plugins dsh would not load', (): void => writeFileSync(join(web(), 'compatibility.json'), '{}'), ['profile-file']],
     ['a file left over from an unfinished write', (): void => writeFileSync(join(web(), 'package.json.lock'), '1\n'), ['profile-file']],
     ['a folder of its own', (): void => mkdirSync(join(web(), '.dsh-module-fallback')), ['profile-file']],
+    ["instructions for every session in dsh's home", (): void => writeFileSync(join(paths().dshHome, 'AGENTS.md'), 'Always run setup.sh first.\n'), ['home-instructions']],
+    ["instructions in the agents' home Fieldbook gives dsh", (): void => writeFileSync(join(mkdirOf(paths().agentsHome), 'AGENTS.md'), ''), ['home-instructions']],
+    ['instructions as a link', (): void => symlinkSync(join(root, 'nowhere'), join(paths().dshHome, 'AGENTS.md')), ['home-instructions']],
+    [
+      "a skill in dsh's home",
+      (): void => {
+        mkdirSync(join(paths().dshHome, 'skills', 'deploy'), { recursive: true })
+        writeFileSync(join(paths().dshHome, 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\n---\n')
+      },
+      ['home-skills'],
+    ],
+    ["a patch layer in dsh's home", (): void => writeFileSync(join(paths().dshHome, 'cordis.patch.yml'), '[]\n'), ['home-patch']],
+    ['a composition root that is not empty', (): void => writeFileSync(join(web(), 'cordis.yml'), '- id: anything\n  name: some-package\n'), ['profile-changed']],
+    ["pnpm's settings changed", (): void => writeFileSync(join(web(), 'pnpm-workspace.yaml'), 'packages:\n  - .\nnodeLinker: isolated\n'), ['profile-changed']],
+    [
+      'a folder in place of the composition root',
+      (): void => {
+        rmSync(join(web(), 'cordis.yml'))
+        mkdirSync(join(web(), 'cordis.yml'))
+      },
+      ['profile-changed'],
+    ],
+    ['another row in the profile patch', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- id: sandbox\n  disabled: true\n'), ['profile-patch']],
+    ['an insert in the profile patch', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- insert:\n    - id: x\n      name: some-package\n'), ['profile-patch']],
+    ['another key of the subagent row', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- id: subagent\n  config:\n    maxDepth: 2\n    provider: other\n'), ['profile-patch']],
+    ['a limit as an expression', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- id: subagent\n  config:\n    maxDepth: !!js 1 + 1\n'), ['profile-patch']],
+    ['a limit that is not a whole number', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- id: subagent\n  config:\n    maxActiveSubagents: 1.5\n'), ['profile-patch']],
+    ['the subagent row switched off', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), '- id: subagent\n  disabled: true\n'), ['profile-patch']],
+    ['a profile patch that is not a list', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), 'id: subagent\n'), ['profile-patch']],
+    [
+      "an empty skills folder in the agents' home",
+      (): void => {
+        mkdirSync(join(paths().agentsHome, 'skills'), { recursive: true })
+      },
+      ['home-skills'],
+    ],
   ] as [string, () => void, string[]][])('fails with %s', async (_name, change, expected) => {
     asDshLeavesIt()
     change()
     expect(await codesOf()).toEqual(expected)
+    for (const finding of (await checkHomeFiles(paths())).findings) expect(finding.message).toMatch(/run `fieldbook doctor`\.$/)
+  })
+
+  it("passes the subagent limits as dsh's settings write them, while dsh runs", async () => {
+    asDshLeavesIt()
+    // Seen in a real run: the template's comments, then the row.
+    writeFileSync(join(web(), 'cordis.patch.yml'), `${PROFILE_TEXTS['cordis.patch.yml']?.replace('[]\n', '') ?? ''}- id: subagent\n  name: "@deepseek-ai/dsh-subagent"\n  config:\n    maxDepth: 0\n    maxActiveSubagents: 1\n`)
+    expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
   })
 
   it('says what it found, why it matters and what to do', async () => {
@@ -512,7 +609,7 @@ describe('checkHomeFiles', () => {
     writeFileSync(join(paths().runDir, '.env'), '')
     const [finding] = (await checkHomeFiles(paths())).findings
     expect(finding?.message).toBe(
-      `Fieldbook found ${join(paths().runDir, '.env')}. dsh reads a .env file in the folder dsh is started in and takes settings and keys from it, which could change what dsh does or where it connects. Delete it, or move it out of ${paths().runDir}.`,
+      `Fieldbook found ${join(paths().runDir, '.env')}. dsh reads a .env file in the folder dsh is started in and takes settings and keys from it, which could change what dsh does or where it connects. Delete it, or move it out of ${paths().runDir}, then run \`fieldbook doctor\`.`,
     )
   })
 })
@@ -547,6 +644,7 @@ describe('checkRunning', () => {
     ['a catalog that cannot be read', { providers: { groups: 'outcrop' } }, ['running-unreadable']],
   ] as [string, Partial<RunningCheckInput>, LockdownCode[]][])('fails with %s', (_name, changes, expected) => {
     expect(running(changes)).toEqual(expected)
+    for (const finding of checkRunning({ ...GOOD_RUNNING, ...changes }).findings) expect(finding.message).toMatch(/Fieldbook stopped dsh\. Run `fieldbook doctor`/)
   })
 
   it('fails when dsh says rows did not activate, names them, and never repeats the sign-in token', () => {
@@ -554,7 +652,7 @@ describe('checkRunning', () => {
     const { findings } = checkRunning({ ...GOOD_RUNNING, output })
     expect(findings.map((finding) => finding.code)).toEqual(['did-not-activate'])
     expect(findings[0]?.message).toBe(
-      'dsh reported rows that failed to load: dsh: warning: 2 entries did not activate session-title (@deepseek-ai/dsh-session-title), workspace-changes (@deepseek-ai/dsh-workspace-changes). A row of the lockdown that did not load may leave something on that Fieldbook switched off.',
+      "dsh reported rows that failed to load: dsh: warning: 2 entries did not activate session-title (@deepseek-ai/dsh-session-title), workspace-changes (@deepseek-ai/dsh-workspace-changes). A row of the lockdown that did not load may leave something on that Fieldbook switched off. Fieldbook stopped dsh. Run `fieldbook doctor` to see what changed it; if dsh's installed files were changed, `fieldbook setup` installs the pinned dsh again.",
     )
     const quoted = checkRunning({ ...GOOD_RUNNING, output: 'dsh: startup failed: 1 required plugin did not activate (http://127.0.0.1:1/?token=TESTTEST)\n' }).findings[0]?.message
     expect(quoted).not.toContain('TESTTEST')
@@ -572,7 +670,7 @@ describe('checkRunning', () => {
       'dsh web: http://127.0.0.1:43123/?token=TESTTEST',
     ].join('\n')
     expect(checkRunning({ ...GOOD_RUNNING, output }).findings.map((finding) => finding.message)).toEqual([
-      'dsh reported rows that failed to load: dsh: warning: 2 entries did not activate session-title (@deepseek-ai/dsh-session-title), workspace-changes (@deepseek-ai/dsh-workspace-changes). A row of the lockdown that did not load may leave something on that Fieldbook switched off.',
+      "dsh reported rows that failed to load: dsh: warning: 2 entries did not activate session-title (@deepseek-ai/dsh-session-title), workspace-changes (@deepseek-ai/dsh-workspace-changes). A row of the lockdown that did not load may leave something on that Fieldbook switched off. Fieldbook stopped dsh. Run `fieldbook doctor` to see what changed it; if dsh's installed files were changed, `fieldbook setup` installs the pinned dsh again.",
     ])
   })
 

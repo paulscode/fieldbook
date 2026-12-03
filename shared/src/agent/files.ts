@@ -52,6 +52,8 @@ export interface CheckFinding {
   /** The key of the row that is not as the pinned dsh ships it, for a `row-changed`. */
   readonly key?: string
   readonly message: string
+  /** Something to look at that did not stop the start. */
+  readonly warning?: boolean
 }
 
 /** Why the agent is not running, when it failed. */
@@ -196,9 +198,9 @@ function parseFailure(value: unknown): AgentFailure | null {
   const findings = Array.isArray(value['findings'])
     ? value['findings'].flatMap((finding): CheckFinding[] => {
         if (!isObject(finding)) return []
-        const { code, row, key, message } = finding
+        const { code, row, key, message, warning } = finding
         if (typeof code !== 'string' || typeof message !== 'string') return []
-        return [{ code, ...(typeof row === 'string' ? { row } : {}), ...(typeof key === 'string' ? { key } : {}), message }]
+        return [{ code, ...(typeof row === 'string' ? { row } : {}), ...(typeof key === 'string' ? { key } : {}), message, ...(warning === true ? { warning } : {}) }]
       })
     : []
   return { message: value['message'], findings, at: typeof value['at'] === 'string' ? value['at'] : '' }

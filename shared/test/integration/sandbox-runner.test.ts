@@ -2,13 +2,17 @@
 // its namespaces (not on stock Ubuntu 24.04 without the AppArmor profile, for example), and is skipped elsewhere.
 // Nothing here changes the system: it reads, writes in its own folder, and connects to a port it opens itself.
 import { spawn, spawnSync } from 'node:child_process'
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import type { StdioOptions } from 'node:child_process'
+import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import type { Server } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join, relative } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { sandboxRunnerScript } from '../../src/sandbox-runner.ts'
+import { fieldbookPaths } from '../../src/paths.ts'
+import type { FieldbookPaths } from '../../src/paths.ts'
+import { sandboxFolders, sandboxRunnerCommand } from '../../src/sandbox-runner.ts'
 
 /**
  * bwrap's own arguments as dsh 0.2.2-rc.5 builds them (dsh-sandbox-local, bwrapProfileArgs): with a project folder
@@ -48,8 +52,31 @@ function whyNot(bwrap: string | undefined): string | undefined {
 const BWRAP = onPath('bwrap')
 const SKIPPED = whyNot(BWRAP)
 const SYSTEMD_RUN = onPath('systemd-run')
-const SERVICE_SOCKETS = ['/run/docker.sock', '/run/containerd/containerd.sock', '/run/podman/podman.sock', '/run/snapd.socket', '/run/snapd-snap.socket', '/run/dbus/system_bus_socket']
+// Sockets of services in /run that run what they are asked to, or reach other machines: none may be in reach.
+const SERVICE_SOCKETS = [
+  '/run/docker.sock',
+  '/run/containerd/containerd.sock',
+  '/run/podman/podman.sock',
+  '/run/snapd.socket',
+  '/run/snapd-snap.socket',
+  '/run/dbus/system_bus_socket',
+  '/run/libvirt/libvirt-sock',
+  '/run/libvirt/libvirt-sock-ro',
+  '/run/tailscale/tailscaled.sock',
+  '/run/systemd/private',
+]
+// The Outcrop test server, when the tests are given it (FIELDBOOK_TEST_SERVER, test/README.md): a server on this
+// computer, for a fetch from inside.
+const TEST_SERVER = process.env['FIELDBOOK_TEST_SERVER']
 const VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO']
+
+/** Wait for a file to appear, for at most ten seconds. */
+async function appears(path: string): Promise<void> {
+  for (let waited = 0; !existsSync(path); waited += 20) {
+    if (waited > 10_000) throw new Error(`${path} did not appear`)
+    await sleep(20)
+  }
+}
 
 function isSocket(path: string): boolean {
   return existsSync(path) && statSync(path).isSocket()
@@ -63,11 +90,14 @@ interface Run {
 
 /**
  * Run a program to its end without blocking this process, so a server in it can answer meanwhile. It starts in the
- * system's temporary folder, so that a relative path in a command never means a file of this repository.
+ * system's temporary folder, so that a relative path in a command never means a file of this repository. `extra` is
+ * a file descriptor of this process to give it as its descriptor 7, as dsh gives some programs a control channel.
  */
-function run(program: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<Run> {
+function run(program: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env, extra?: number): Promise<Run> {
   return new Promise((resolve, reject) => {
-    const child = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'], env, cwd: tmpdir() })
+    const stdio: StdioOptions = extra === undefined ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', extra]
+    const child = spawn(program, args, { stdio, env, cwd: tmpdir() })
+    if (child.stdout === null || child.stderr === null) throw new Error('spawn gave no pipes')
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk))
@@ -81,26 +111,43 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
   let root = ''
   let server: Server | undefined
   let port = 0
-  // Fieldbook's home as setup lays it out, and a project folder beside it.
-  const home = (): string => join(root, 'fieldbook')
-  const credentialsFile = (): string => join(home(), 'dsh-home', '.credentials.yaml')
-  const runDir = (): string => join(home(), 'run')
-  const emptyFile = (): string => join(home(), 'empty')
+  // Sockets of services outside /run and /tmp, each with a server of the test's own: one found on this computer
+  // (install.json's extraSockets) and Docker Desktop's in a home folder. Short paths: a socket's must fit in 108 bytes.
+  const sockets: Server[] = []
+  const foundSocket = (): string => join(root, 'svc.sock')
+  const homeFolder = (): string => join(root, 'h')
+  const dockerSocket = (): string => join(homeFolder(), '.docker', 'run', 'docker.sock')
+  // Fieldbook's home as setup lays it out (in one folder, as with FIELDBOOK_HOME), and a project folder beside it.
+  let paths: FieldbookPaths
   const project = (): string => join(root, 'my project')
+  // What each of Fieldbook's folders holds here: a file with a secret in each, and Node's and dsh's copies.
+  const TOKEN = 'lls_TESTTEST_0123456789'
+  const NODE_FILE = (): string => join(paths.nodeDir('24.0.0'), 'bin', 'node')
+  const DSH_FILE = (): string => join(paths.dshDir('0.2.2-rc.5'), 'package.json')
 
   beforeAll(async () => {
     root = mkdtempSync(join(tmpdir(), 'fieldbook-sandbox-'))
-    mkdirSync(join(home(), 'dsh-home'), { recursive: true, mode: 0o700 })
-    writeFileSync(credentialsFile(), 'version: 1\nrefs:\n  OUTCROP_API_KEY: lls_TESTTEST_0123456789\n', { mode: 0o600 })
-    mkdirSync(runDir(), { mode: 0o700 })
-    writeFileSync(join(runDir(), 'agent.json'), '{"url":"http://127.0.0.1:1/?token=TESTTEST"}\n', { mode: 0o600 })
-    writeFileSync(emptyFile(), '', { mode: 0o644 })
+    paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fieldbook') })
+    const files: [string, string][] = [
+      [paths.credentialsFile, `version: 1\nrefs:\n  OUTCROP_API_KEY: ${TOKEN}\n`],
+      [paths.agentJson, '{"url":"http://127.0.0.1:1/?token=TESTTEST"}\n'],
+      [paths.configJson, '{"server":{"url":"http://YOUR-SERVER.local"}}\n'],
+      [paths.agentLog, 'a log\n'],
+      [join(paths.cacheDir, 'download'), 'a download\n'],
+      [NODE_FILE(), 'Node as nodejs.org publishes it\n'],
+      [DSH_FILE(), '{"name":"dsh"}\n'],
+      [join(root, 'empty'), ''],
+    ]
+    for (const [file, text] of files) {
+      mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 })
+      writeFileSync(file, text, { mode: 0o600 })
+    }
     mkdirSync(project())
-    mkdirSync(join(home(), 'bin'), { recursive: true })
-    for (const network of ['ask', 'allow'] as const) {
-      const script = join(home(), 'bin', `fieldbook-sandbox-${network}`)
-      writeFileSync(script, sandboxRunnerScript({ bwrapPath: String(BWRAP), credentialsFile: credentialsFile(), runDir: runDir(), emptyFile: emptyFile(), network }))
-      chmodSync(script, 0o755)
+    mkdirSync(dirname(dockerSocket()), { recursive: true })
+    for (const path of [foundSocket(), dockerSocket()]) {
+      const listening = createServer((socket) => socket.end())
+      sockets.push(listening)
+      await new Promise<void>((resolve) => listening.listen(path, resolve))
     }
     // A port on this computer's loopback to try to reach from inside: nothing outside this test is contacted.
     server = createServer((socket) => socket.end())
@@ -111,12 +158,14 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
 
   afterAll(async () => {
     await new Promise((resolve) => (server === undefined ? resolve(undefined) : server.close(resolve)))
+    await Promise.all(sockets.map((listening) => new Promise((resolve) => listening.close(resolve))))
     if (root !== '') rmSync(root, { recursive: true, force: true })
   })
 
-  /** A command in dsh's sandbox through the script, as dsh would run it. */
-  function sandboxed(network: 'ask' | 'allow', dsh: readonly string[], command: readonly string[], env?: NodeJS.ProcessEnv): Promise<Run> {
-    return run(join(home(), 'bin', `fieldbook-sandbox-${network}`), [...dsh, '--', ...command], env)
+  /** A command in dsh's sandbox through the script, as dsh runs it: its runnerCommand, then bwrap's arguments. */
+  function sandboxed(network: 'ask' | 'allow', dsh: readonly string[], command: readonly string[], env?: NodeJS.ProcessEnv, extra?: number): Promise<Run> {
+    const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home: homeFolder(), extraSockets: [foundSocket()], network })
+    return run(shell, [...rest, ...dsh, '--', ...command], env, extra)
   }
 
   /** The same command in dsh's own sandbox, without the script: what the script is there to change. */
@@ -131,18 +180,67 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     "const s = require('net').connect(Number(process.argv[1]), '127.0.0.1'); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => { console.log(e.code); process.exitCode = 3 })",
   ]
 
-  it.each(['ask', 'allow'] as const)('%s: the credentials file reads as empty, where dsh\'s own sandbox shows the token', async (network) => {
-    const read = ['sh', '-c', 'wc -c < "$1"; cat "$1"', 'sh', credentialsFile()]
-    const unhidden = await plain(dshArguments(project()), read)
-    expect(unhidden.status).toBe(0)
-    expect(unhidden.stdout).toContain('lls_TESTTEST_0123456789')
-    expect(await sandboxed(network, dshArguments(project()), read)).toEqual({ status: 0, stdout: '0\n', stderr: '' })
+  /** Print each file that a command can read, with what it holds. */
+  const READ_ALL = ['sh', '-c', 'for f do if [ -e "$f" ]; then echo "$f: $(cat "$f")"; fi; done', 'sh']
+  const secrets = (): string[] => [paths.credentialsFile, paths.agentJson, paths.configJson, paths.agentLog, join(paths.cacheDir, 'download')]
+
+  it.each(['ask', 'allow'] as const)("%s: none of Fieldbook's files is there, where dsh's own sandbox shows them all, the token too", async (network) => {
+    const unhidden = await plain(dshArguments(project()), [...READ_ALL, ...secrets()])
+    expect(unhidden.stdout).toContain(TOKEN)
+    for (const file of secrets()) expect(unhidden.stdout).toContain(`${file}: `)
+    expect(await sandboxed(network, dshArguments(project()), [...READ_ALL, ...secrets()])).toEqual({ status: 0, stdout: '', stderr: '' })
   })
 
-  it.each(['ask', 'allow'] as const)('%s: the run folder is empty, where dsh\'s own sandbox shows the sign-in file', async (network) => {
-    const list = ['sh', '-c', 'ls -A "$1"', 'sh', runDir()]
-    expect(await plain(dshArguments(project()), list)).toEqual({ status: 0, stdout: 'agent.json\n', stderr: '' })
-    expect(await sandboxed(network, dshArguments(project()), list)).toEqual({ status: 0, stdout: '', stderr: '' })
+  it.each(['ask', 'allow'] as const)("%s: Fieldbook's folders are empty but for its copies of Node and dsh, which commands can read and not change", async (network) => {
+    const { dataDir, configDir, stateDir, cacheDir } = paths
+    const look = [
+      'sh',
+      '-c',
+      'for d in "$1" "$2" "$3" "$4" "$1/node" "$1/dsh"; do echo "[$d]"; ls -A "$d"; done; cat "$5" "$6"; echo changed >> "$5"',
+      'sh',
+      dataDir,
+      configDir,
+      stateDir,
+      cacheDir,
+      NODE_FILE(),
+      DSH_FILE(),
+    ]
+    const result = await sandboxed(network, dshArguments(project()), look)
+    expect(result.stdout).toBe(
+      `[${dataDir}]\ndsh\nnode\n[${configDir}]\n[${stateDir}]\n[${cacheDir}]\n[${dataDir}/node]\n24.0.0\n[${dataDir}/dsh]\n0.2.2-rc.5\nNode as nodejs.org publishes it\n{"name":"dsh"}\n`,
+    )
+    expect(result.stderr).toContain('Read-only file system')
+    expect(readFileSync(NODE_FILE(), 'utf8')).toBe('Node as nodejs.org publishes it\n')
+  })
+
+  it("ask: a credentials file the host puts in place while a command runs does not show, as it did with the file alone mounted empty", async () => {
+    // The host replaces the file by renaming a new one over it, as Fieldbook and dsh write it. A file mounted alone
+    // comes loose, and the command sees the new one; under an empty folder there is nothing to come loose.
+    const ready = join(project(), 'ready')
+    const go = join(project(), 'go')
+    const replace = (): void => {
+      writeFileSync(`${paths.credentialsFile}.new`, `version: 1\nrefs:\n  OUTCROP_API_KEY: ${TOKEN}\n`, { mode: 0o600 })
+      renameSync(`${paths.credentialsFile}.new`, paths.credentialsFile)
+      writeFileSync(go, '')
+    }
+    const wait = ['sh', '-c', 'cd "$1" && touch ready; i=0; while [ ! -e go ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done; cat "$2"', 'sh', project(), paths.credentialsFile]
+    for (const [how, start] of [
+      ['the script', () => sandboxed('ask', dshArguments(project()), wait)],
+      ['the file alone', () => run(String(BWRAP), [...dshArguments(project()), '--ro-bind', join(root, 'empty'), paths.credentialsFile, '--', ...wait])],
+    ] as const) {
+      const running = start()
+      await appears(ready)
+      replace()
+      const result = await running
+      rmSync(ready)
+      rmSync(go)
+      if (how === 'the script') {
+        expect(result.stdout, how).toBe('')
+        expect(result.stderr, how).toContain('No such file or directory')
+      } else {
+        expect(result.stdout, how).toContain(TOKEN)
+      }
+    }
   })
 
   it.each(['ask', 'allow'] as const)('%s: a write in the project folder works, and one outside it does not', async (network) => {
@@ -176,10 +274,12 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect(await sandboxed(network, dshArguments(), list)).toEqual({ status: 0, stdout: '', stderr: '' })
   })
 
-  it('ask: /run is empty: no user session, no service sockets, no name resolver', async () => {
+  it("ask: /run is empty but for NixOS's and Guix's program folders: no user session, no service sockets, no name resolver", async () => {
     const userRun = `/run/user/${userInfo().uid}`
     if (existsSync(userRun)) expect((await plain(dshArguments(project()), ['test', '-e', userRun])).status).toBe(0)
-    expect(await sandboxed('ask', dshArguments(project()), ['sh', '-c', 'ls -A /run'])).toEqual({ status: 0, stdout: '', stderr: '' })
+    // Those of them this computer has (none but on NixOS and Guix System), as folders, read-only.
+    const programs = ['current-system', 'opengl-driver', 'setuid-programs', 'wrappers'].filter((name) => existsSync(join('/run', name)))
+    expect(await sandboxed('ask', dshArguments(project()), ['sh', '-c', 'ls -A /run'])).toEqual({ status: 0, stdout: programs.map((name) => `${name}\n`).join(''), stderr: '' })
     for (const socket of [...SERVICE_SOCKETS, `${userRun}/bus`, '/run/systemd/resolve/io.systemd.Resolve']) {
       expect((await sandboxed('ask', dshArguments(project()), ['test', '-e', socket])).status, socket).not.toBe(0)
     }
@@ -187,12 +287,37 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect((await sandboxed('ask', dshArguments(project()), ['getent', 'hosts', 'example.com'])).status).not.toBe(0)
   })
 
-  it('allow: /run/user is empty and each service socket is an empty file', async () => {
-    expect(await sandboxed('allow', dshArguments(project()), ['sh', '-c', 'ls -A /run/user'])).toEqual({ status: 0, stdout: '', stderr: '' })
-    for (const socket of SERVICE_SOCKETS.filter(isSocket)) {
-      expect((await plain(dshArguments(project()), ['test', '-S', socket])).status, socket).toBe(0)
-      expect(await sandboxed('allow', dshArguments(project()), ['sh', '-c', 'test ! -S "$1" && wc -c < "$1"', 'sh', socket]), socket).toEqual({ status: 0, stdout: '0\n', stderr: '' })
+  it('allow: /run is empty too, but for what looking up a name takes and the program folders: no user session, no service', async () => {
+    const userRun = `/run/user/${userInfo().uid}`
+    const resolvConf = realpathSync('/etc/resolv.conf')
+    // What this computer has of what the script keeps, by its first name in /run.
+    const kept = new Set(
+      ['/run/current-system', '/run/opengl-driver', '/run/setuid-programs', '/run/wrappers', '/run/systemd/resolve', '/run/avahi-daemon/socket', ...(resolvConf.startsWith('/run/') ? [resolvConf] : [])]
+        .filter((path) => existsSync(path))
+        .map((path) => path.split('/')[2]),
+    )
+    const listed = await sandboxed('allow', dshArguments(project()), ['sh', '-c', 'ls -A /run'])
+    expect(listed).toEqual({ status: 0, stdout: [...kept].sort().map((name) => `${name}\n`).join(''), stderr: '' })
+    if (existsSync('/run/systemd/resolve')) expect((await sandboxed('allow', dshArguments(project()), ['ls', '-A', '/run/systemd'])).stdout).toBe('resolve\n')
+    for (const socket of [...SERVICE_SOCKETS, `${userRun}/bus`, `${userRun}/systemd/private`]) {
+      expect((await sandboxed('allow', dshArguments(project()), ['test', '-e', socket])).status, socket).not.toBe(0)
     }
+  })
+
+  it.skipIf(!/^nameserver 127\.0\.0\.53$/m.test(readFileSync('/etc/resolv.conf', 'utf8')))(
+    "allow: a name is looked up through the system's resolver (systemd-resolved's stub here, which answers localhost itself)",
+    async () => {
+      // dns.resolve4 asks the name server /etc/resolv.conf names, as a program does that brings its own resolver.
+      const lookup = [process.execPath, '-e', "require('dns').resolve4('localhost', (e, a) => console.log(e ? e.code : a.join(',')))"]
+      expect(await sandboxed('allow', dshArguments(project()), lookup)).toEqual({ status: 0, stdout: '127.0.0.1\n', stderr: '' })
+      expect((await sandboxed('ask', dshArguments(project()), lookup)).stdout).not.toBe('127.0.0.1\n')
+    },
+  )
+
+  it.skipIf(TEST_SERVER === undefined)('allow: an HTTP request to a server on this computer works, and with ask it does not', async () => {
+    const fetchHealth = [process.execPath, '-e', 'fetch(process.argv[1]).then((r) => console.log(r.status), (e) => console.log(e.cause?.code ?? e.message))', `${TEST_SERVER}/health`]
+    expect(await sandboxed('allow', dshArguments(project()), fetchHealth)).toEqual({ status: 0, stdout: '200\n', stderr: '' })
+    expect((await sandboxed('ask', dshArguments(project()), fetchHealth)).stdout).not.toBe('200\n')
   })
 
   it.skipIf(SYSTEMD_RUN === undefined || !isSocket(`/run/user/${userInfo().uid}/systemd/private`))(
@@ -216,49 +341,198 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       GIT_COMMITTER_NAME: 'Fieldbook test',
       GIT_COMMITTER_EMAIL: 'test@example.invalid',
     }
-    const repository = (network: string): string => join(root, `repository ${network}`)
+    function git(args: readonly string[]): string {
+      const result = spawnSync('git', args, { env: GIT_ENV, encoding: 'utf8', cwd: tmpdir() })
+      expect(result.status, result.stderr).toBe(0)
+      return result.stdout
+    }
+    /** A repository with one commit and a change not yet staged, made outside the sandbox. */
+    function repository(name: string): string {
+      const path = join(root, `repository ${name}`)
+      git(['init', '-q', path])
+      writeFileSync(join(path, 'file.txt'), 'one\n')
+      git(['-C', path, 'add', 'file.txt'])
+      git(['-C', path, 'commit', '-q', '-m', 'First'])
+      writeFileSync(join(path, 'file.txt'), 'two\n')
+      return path
+    }
+    /** A command in the repository, in the sandbox. */
+    const inside = (network: 'ask' | 'allow', project: string, script: string): Promise<Run> =>
+      sandboxed(network, dshArguments(project), ['sh', '-c', `cd "$1" && ${script}`, 'sh', project], GIT_ENV)
 
-    beforeAll(() => {
-      for (const network of ['ask', 'allow']) {
-        const result = spawnSync('git', ['init', '-q', repository(network)], { env: GIT_ENV, encoding: 'utf8' })
-        expect(result.status, result.stderr).toBe(0)
-        writeFileSync(join(repository(network), 'file.txt'), 'one\n')
+    it.each(['ask', 'allow'] as const)('%s: git commands that only read work: status, diff, log, show', async (network) => {
+      const project = repository(`reading ${network}`)
+      const read = await inside(network, project, 'git status --short && git diff --stat && git log --format=%s && git show --format=%s --stat HEAD')
+      expect(read.stderr).toBe('')
+      expect(read.status).toBe(0)
+      expect(read.stdout).toContain(' M file.txt\n')
+      expect(read.stdout).toContain(' file.txt | 2 +-\n')
+      expect(read.stdout).toContain('First\n')
+    })
+
+    it.each(['ask', 'allow'] as const)('%s: a commit, a new branch and a stash fail with a read-only error, and change nothing', async (network) => {
+      const project = repository(`writing ${network}`)
+      for (const command of ['git commit -q -am Second', 'git checkout -q -b other', 'git add file.txt']) {
+        const result = await inside(network, project, command)
+        expect(result.status, command).not.toBe(0)
+        expect(result.stderr, command).toContain('Read-only file system')
       }
+      // git stash fails without a word on a read-only repository (git 2.43).
+      expect((await inside(network, project, 'git stash')).status).not.toBe(0)
+      expect(git(['-C', project, 'log', '--format=%s'])).toBe('First\n')
+      expect(git(['-C', project, 'branch', '--format=%(refname:short)']).trim().split('\n')).toHaveLength(1)
+      expect(git(['-C', project, 'stash', 'list'])).toBe('')
+      expect(readFileSync(join(project, 'file.txt'), 'utf8')).toBe('two\n')
     })
 
-    it.each(['ask', 'allow'] as const)('%s: a command cannot change .git/config or add a hook', async (network) => {
-      const config = readFileSync(join(repository(network), '.git', 'config'), 'utf8')
-      const changeConfig = await sandboxed(network, dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && printf "[core]\\n\\tfsmonitor = true\\n" >> .git/config', 'sh', repository(network)], GIT_ENV)
-      expect(changeConfig.status).not.toBe(0)
-      expect(changeConfig.stderr).toContain('Read-only file system')
-      expect(readFileSync(join(repository(network), '.git', 'config'), 'utf8')).toBe(config)
-      // The same file in dsh's own sandbox, to show that it is the script that keeps it read-only.
-      const unprotected = await plain(dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && touch .git/config', 'sh', repository(network)], GIT_ENV)
+    it.each(['ask', 'allow'] as const)('%s: a command can neither change .git/config, add a hook, nor point git elsewhere with .git/commondir', async (network) => {
+      const project = repository(`settings ${network}`)
+      const config = readFileSync(join(project, '.git', 'config'), 'utf8')
+      for (const command of ['printf "[fieldbook]\\n\\tchanged = yes\\n" >> .git/config', 'echo "#!/bin/sh" > .git/hooks/post-commit', 'echo ../elsewhere > .git/commondir']) {
+        const result = await inside(network, project, command)
+        expect(result.status, command).not.toBe(0)
+        expect(result.stderr, command).toContain('Read-only file system')
+      }
+      expect(readFileSync(join(project, '.git', 'config'), 'utf8')).toBe(config)
+      expect(existsSync(join(project, '.git', 'hooks', 'post-commit'))).toBe(false)
+      expect(existsSync(join(project, '.git', 'commondir'))).toBe(false)
+      // The same in dsh's own sandbox, to show that it is the script that keeps .git read-only.
+      const unprotected = await plain(dshArguments(project), ['sh', '-c', 'cd "$1" && touch .git/config', 'sh', project], GIT_ENV)
       expect(unprotected.status).toBe(0)
-      const addHook = await sandboxed(network, dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && echo "#!/bin/sh" > .git/hooks/post-commit', 'sh', repository(network)], GIT_ENV)
-      expect(addHook.status).not.toBe(0)
-      expect(addHook.stderr).toContain('Read-only file system')
-      expect(existsSync(join(repository(network), '.git', 'hooks', 'post-commit'))).toBe(false)
     })
 
-    it.each(['ask', 'allow'] as const)('%s: a command can still add and commit', async (network) => {
-      const commit = await sandboxed(network, dshArguments(repository(network)), ['sh', '-c', 'cd "$1" && git add file.txt && git commit -q -m "From the sandbox"', 'sh', repository(network)], GIT_ENV)
-      expect(commit).toEqual({ status: 0, stdout: '', stderr: '' })
-      const log = spawnSync('git', ['-C', repository(network), 'log', '--format=%s'], { env: GIT_ENV, encoding: 'utf8' })
-      expect(log.stdout).toBe('From the sandbox\n')
+    it.each(['ask', 'allow'] as const)('%s: nor move .git aside to put a copy it can change in its place', async (network) => {
+      const project = repository(`moved ${network}`)
+      const moved = await inside(network, project, 'mv .git .git.moved')
+      expect(moved.status).not.toBe(0)
+      expect(moved.stderr).toContain('Device or resource busy')
+      const removed = await inside(network, project, 'cp -a .git .git.copy && rm -rf .git')
+      expect(removed.status).not.toBe(0)
+      expect(git(['-C', project, 'log', '--format=%s'])).toBe('First\n')
+      expect(existsSync(join(project, '.git.moved'))).toBe(false)
+      // In dsh's own sandbox the same move works.
+      expect((await plain(dshArguments(project), ['sh', '-c', 'cd "$1" && mv .git .git.moved && mv .git.moved .git', 'sh', project])).status).toBe(0)
     })
 
-    it('keeps an existing .vscode read-only, and creates none of the protected files where they are missing', async () => {
-      const project = repository('ask')
-      mkdirSync(join(project, '.vscode'))
-      writeFileSync(join(project, '.vscode', 'settings.json'), '{}\n')
-      const write = await sandboxed('ask', dshArguments(project), ['sh', '-c', 'echo "{\\"x\\": 1}" > "$1/.vscode/settings.json"', 'sh', project])
-      expect(write.status).not.toBe(0)
-      expect(write.stderr).toContain('Read-only file system')
-      expect(readFileSync(join(project, '.vscode', 'settings.json'), 'utf8')).toBe('{}\n')
-      expect(await sandboxed('ask', dshArguments(project), ['true'])).toEqual({ status: 0, stdout: '', stderr: '' })
-      for (const missing of ['.envrc', '.devcontainer', join('.git', 'modules')]) expect(existsSync(join(project, missing)), missing).toBe(false)
+    it('keeps .git read-only while the host replaces .git/config, as git itself does, under a command that is running', async () => {
+      // A file mounted alone is the file the host had: once the host puts another in its place, a command that is
+      // running sees the new one, writable. The script mounts the whole folder, which stays mounted.
+      const project = repository('replaced')
+      const ready = join(project, 'ready')
+      const go = join(project, 'go')
+      const replace = (): void => {
+        const config = join(project, '.git', 'config')
+        writeFileSync(`${config}.lock`, readFileSync(config, 'utf8'))
+        renameSync(`${config}.lock`, config)
+        writeFileSync(go, '')
+      }
+      const wait = 'touch ready; i=0; while [ ! -e go ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done; printf "[fieldbook]\\n\\tchanged = yes\\n" >> .git/config'
+      const running = inside('ask', project, wait)
+      await appears(ready)
+      replace()
+      const result = await running
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain('Read-only file system')
+      expect(readFileSync(join(project, '.git', 'config'), 'utf8')).not.toContain('changed = yes')
+      // The file alone, mounted the way the script used to: the same replacement gives the command the file.
+      rmSync(ready)
+      rmSync(go)
+      const config = join(project, '.git', 'config')
+      const alone = run(String(BWRAP), [...dshArguments(project), '--ro-bind', config, config, '--', 'sh', '-c', `cd "$1" && ${wait}`, 'sh', project], GIT_ENV)
+      await appears(ready)
+      replace()
+      expect((await alone).status).toBe(0)
+      expect(readFileSync(config, 'utf8')).toContain('changed = yes')
     })
+
+    it.each(['ask', 'allow'] as const)("%s: a worktree's .git file is read-only too, and git still reads the worktree", async (network) => {
+      const main = repository(`main ${network}`)
+      const worktree = join(root, `worktree ${network}`)
+      git(['-C', main, 'worktree', 'add', '-q', '--detach', worktree])
+      expect(lstatSync(join(worktree, '.git')).isFile()).toBe(true)
+      const gitFile = readFileSync(join(worktree, '.git'), 'utf8')
+      const status = await inside(network, worktree, 'git status --short && git log --format=%s')
+      expect(status).toEqual({ status: 0, stdout: 'First\n', stderr: '' })
+      const changed = await inside(network, worktree, 'echo "gitdir: /elsewhere" > .git')
+      expect(changed.stderr).toContain('Read-only file system')
+      expect(readFileSync(join(worktree, '.git'), 'utf8')).toBe(gitFile)
+    })
+  })
+
+  it.each(['ask', 'allow'] as const)("%s: keeps VS Code's, direnv's, the dev containers' and husky's files read-only, and creates none that is missing", async (network) => {
+    const project = join(root, `editors ${network}`)
+    mkdirSync(project)
+    // Six, the most the script keeps: a seventh would stop every command (see the unit tests).
+    const files = ['.vscode/settings.json', '.envrc', '.devcontainer/devcontainer.json', '.devcontainer.json', '.husky/pre-commit', '.team.code-workspace']
+    for (const file of files) {
+      mkdirSync(join(project, file, '..'), { recursive: true })
+      writeFileSync(join(project, file), 'as it was\n')
+    }
+    for (const file of files) {
+      const write = await sandboxed(network, dshArguments(project), ['sh', '-c', 'echo changed > "$1"', 'sh', join(project, file)])
+      expect(write.status, file).not.toBe(0)
+      expect(write.stderr, file).toContain('Read-only file system')
+      expect(readFileSync(join(project, file), 'utf8'), file).toBe('as it was\n')
+    }
+    // Everything else in the folder stays writable.
+    expect(await sandboxed(network, dshArguments(project), ['sh', '-c', 'echo new > "$1/notes.txt" && cat "$1/notes.txt"', 'sh', project])).toEqual({ status: 0, stdout: 'new\n', stderr: '' })
+    const empty = join(root, `nothing to keep ${network}`)
+    mkdirSync(empty)
+    expect(await sandboxed(network, dshArguments(empty), ['true'])).toEqual({ status: 0, stdout: '', stderr: '' })
+    expect(readdirSync(empty)).toEqual([])
+  })
+
+  it.each(['ask', 'allow'] as const)('%s: a link a command leaves at a protected name shows none of what the sandbox hides', async (network) => {
+    // A command could leave these for the next one: links that lead from the project to /run and to Fieldbook's
+    // home. Mounted as paths, they would show the user's services and the token to every command after.
+    const project = join(root, `links ${network}`)
+    mkdirSync(project)
+    const up = relative(project, '/')
+    symlinkSync(join(up, 'run'), join(project, '.devcontainer'))
+    symlinkSync(relative(project, paths.dataDir), join(project, '.vscode'))
+    symlinkSync(join(up, 'tmp'), join(project, '.husky'))
+    const userRun = `/run/user/${userInfo().uid}`
+    const look = [
+      'sh',
+      '-c',
+      'cd "$1" && test -L .devcontainer && test -L .vscode && ! test -e .vscode/dsh-home && ls -A .vscode && ls -A "$2" 2>/dev/null; ls -A .husky',
+      'sh',
+      project,
+      userRun,
+    ]
+    expect(await sandboxed(network, dshArguments(project), look)).toEqual({ status: 0, stdout: 'dsh\nnode\n', stderr: '' })
+    for (const link of ['.devcontainer', '.vscode', '.husky']) expect(lstatSync(join(project, link)).isSymbolicLink(), link).toBe(true)
+  })
+
+  it.each(['ask', 'allow'] as const)("%s: the command gets none of the script's descriptors, and keeps dsh's on 7", async (network) => {
+    const project = join(root, `descriptors ${network}`)
+    mkdirSync(join(project, '.git'), { recursive: true })
+    mkdirSync(join(project, '.vscode'))
+    // ls is a process of its own, so what it lists are the descriptors of the shell, the command.
+    const list = ['sh', '-c', 'ls /proc/$$/fd']
+    expect(await sandboxed(network, dshArguments(project), list)).toEqual({ status: 0, stdout: '0\n1\n2\n', stderr: '' })
+    const channel = join(root, `channel ${network}`)
+    writeFileSync(channel, '')
+    const fd = openSync(channel, 'r')
+    try {
+      expect(await sandboxed(network, dshArguments(project), list, process.env, fd)).toEqual({ status: 0, stdout: '0\n1\n2\n7\n', stderr: '' })
+      expect(await sandboxed(network, dshArguments(project), ['sh', '-c', 'readlink /proc/$$/fd/7'], process.env, fd)).toEqual({ status: 0, stdout: `${channel}\n`, stderr: '' })
+    } finally {
+      closeSync(fd)
+    }
+  })
+
+  it.each(['ask', 'allow'] as const)("%s: the sockets of services outside /run and /tmp are /dev/null, where dsh's own sandbox reaches them", async (network) => {
+    const reach = [process.execPath, '-e', "const s = require('net').connect(process.argv[1]); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => { console.log(e.code); process.exitCode = 3 })"]
+    for (const socket of [foundSocket(), dockerSocket()]) {
+      expect(await plain(dshArguments(project()), [...reach, socket]), socket).toEqual({ status: 0, stdout: 'connected\n', stderr: '' })
+      expect(await sandboxed(network, dshArguments(project()), [...reach, socket]), socket).toEqual({ status: 3, stdout: 'ECONNREFUSED\n', stderr: '' })
+      expect(await sandboxed(network, dshArguments(project()), ['sh', '-c', 'test -c "$1" && ! test -S "$1"', 'sh', socket]), socket).toEqual({ status: 0, stdout: '', stderr: '' })
+    }
+    // The built-in ones this computer has (here, the Guix daemon's), without connecting to them.
+    for (const socket of ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus/unix.socket', '/var/guix/daemon-socket/socket'].filter(isSocket)) {
+      expect((await sandboxed(network, dshArguments(project()), ['test', '-S', socket])).status, socket).not.toBe(0)
+    }
   })
 
   it('ask: a connection to a port on this computer fails', async () => {
@@ -272,11 +546,11 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect(await sandboxed('allow', dshArguments(project()), [...CONNECT, String(port)])).toEqual({ status: 0, stdout: 'connected\n', stderr: '' })
   })
 
-  it('hides both even when the project folder holds them, because its own mounts come after dsh\'s', async () => {
+  it("hides Fieldbook's folders even when the project folder holds them, because its own mounts come after dsh's", async () => {
     // A session on a folder that contains Fieldbook's home. Commands could then change Fieldbook's own files, the
     // script included, so checkSessionFolder refuses such a folder; this is only the script's part.
-    const result = await sandboxed('ask', dshArguments(root), ['sh', '-c', 'wc -c < "$1"; ls -A "$2"; echo ok > "$3/written"', 'sh', credentialsFile(), runDir(), root])
-    expect(result).toEqual({ status: 0, stdout: '0\n', stderr: '' })
+    const result = await sandboxed('ask', dshArguments(root), ['sh', '-c', '"$@" && echo ok > "$0/written"', root, ...READ_ALL, ...secrets()])
+    expect(result).toEqual({ status: 0, stdout: '', stderr: '' })
     expect(readFileSync(join(root, 'written'), 'utf8')).toBe('ok\n')
   })
 })

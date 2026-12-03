@@ -15,7 +15,7 @@
 // finding means the check passed. The checks are pure, text and data in and findings out, but for checkHomeFiles,
 // which reads the folders it checks.
 import type { Dirent } from 'node:fs'
-import { lstat, readdir } from 'node:fs/promises'
+import { lstat, readdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { FieldbookConfig } from './config.ts'
 import { parseConfig } from './config.ts'
@@ -23,6 +23,7 @@ import { DumpError, dumpRow, parseDump } from './dump.ts'
 import type { DumpRow } from './dump.ts'
 import type { FieldbookPaths } from './paths.ts'
 import { ALL_PRESET_IDS, PRESET_PACKAGE } from './presets.ts'
+import { redactSecrets } from './redact.ts'
 import { allRules, patchModel, PROVIDER_ID } from './rows.ts'
 import type { InsertedRow, PatchOptions, RowRule } from './rows.ts'
 import { isMapping, JsExpression, sameValue } from './values.ts'
@@ -105,6 +106,21 @@ export type LockdownCode =
   | 'profile-node-modules'
   /** A file in dsh's profile folder that dsh does not write there itself. */
   | 'profile-file'
+  /** Instructions for every session: an `AGENTS.md` in dsh's home, or in the agents' home Fieldbook gives dsh. */
+  | 'home-instructions'
+  /** Skills for every session: a `skills` folder in dsh's home, or in the agents' home Fieldbook gives dsh. */
+  | 'home-skills'
+  /** A patch layer in dsh's home itself, which dsh applies after its profile's. */
+  | 'home-patch'
+  /** The profile's patch layer holds more than the subagent limits Fieldbook sets, or cannot be read. */
+  | 'profile-patch'
+  /** A file dsh writes into its profile once, and never changes, is not as dsh writes it. */
+  | 'profile-changed'
+  // checkModuleFolders
+  /** A module dsh asks for and its install leaves out, where Node would find it. */
+  | 'module-folder'
+  /** A `node_modules` folder above dsh's install, without any such module (a warning). */
+  | 'ancestor-node-modules'
   // checkRunning
   /** What the running dsh reported cannot be read. */
   | 'running-unreadable'
@@ -124,10 +140,12 @@ export interface Finding {
   readonly key?: string
   /** What is wrong and why it matters, in a sentence or two. */
   readonly message: string
+  /** Something to look at that does not stop a start. Every other finding does. */
+  readonly warning?: boolean
 }
 
 export interface LockdownResult {
-  /** No findings: the check passed. */
+  /** No findings but warnings: the check passed. */
   readonly ok: boolean
   readonly findings: readonly Finding[]
 }
@@ -227,8 +245,8 @@ export function checkDump(input: DumpCheckInput): LockdownResult {
     rows = parseDump(input.dump)
   } catch (error) {
     if (!(error instanceof DumpError)) throw error
-    findings.push({ code: 'dump-unreadable', message: `${error.message} Fieldbook cannot check a configuration it cannot read.` })
-    return result(findings)
+    findings.push({ code: 'dump-unreadable', message: `${redactSecrets(error.message)} Fieldbook cannot check a configuration it cannot read.` })
+    return result(findings.map((finding) => withRemedy(finding, undefined)))
   }
   const placed = placeRows(rows)
   const byId = new Map<string, Placed[]>()
@@ -283,7 +301,25 @@ export function checkDump(input: DumpCheckInput): LockdownResult {
       message: `The row "${id}" (${pinned.name ?? 'no package name'}), which the pinned dsh ships, is not in dsh's configuration: this is not the composition Fieldbook was pinned to, so Fieldbook cannot vouch for it.`,
     })
   }
-  return result(findings)
+  // Each says what to do, by where dsh says the row comes from.
+  return result(findings.map((finding) => withRemedy(finding, finding.row === undefined ? undefined : byId.get(finding.row)?.[0]?.row.origin)))
+}
+
+/** Fieldbook's own patch, which it writes again from config.json before each start: never where a change stays. */
+const FIELDBOOK_PATCH = 'dsh.patch.yml'
+
+/**
+ * A finding about dsh's dump, with what to do about it: take the entry out of the file dsh says the row comes from,
+ * where that is a file other than Fieldbook's own patch; otherwise find where it comes from, or install the pinned
+ * dsh again.
+ */
+function withRemedy(finding: Finding, origin: string | undefined): Finding {
+  const files = (origin?.match(/\/[^\s,]+\.ya?ml/g) ?? []).filter((file) => !file.endsWith(`/${FIELDBOOK_PATCH}`))
+  const remedy =
+    files.length > 0
+      ? `Remove that entry from ${files.join(' and ')}, then run \`fieldbook doctor\`.`
+      : "Run `fieldbook doctor` to see where it comes from; if dsh's installed files were changed, `fieldbook setup` installs the pinned dsh again."
+  return { ...finding, message: `${finding.message} ${remedy}` }
 }
 
 /**
@@ -391,7 +427,8 @@ function withoutKeys(value: DumpValue | undefined, keys: readonly string[]): Dum
 
 /** A row in a message: its id and package, or what it lacks. */
 function label(row: DumpRow): string {
-  return row.id === undefined ? `A row with no id (${row.name ?? 'and no package name'})` : `The row "${row.id}" (${row.name ?? 'no package name'})`
+  const name = row.name === undefined ? undefined : clip(row.name)
+  return row.id === undefined ? `A row with no id (${name ?? 'and no package name'})` : `The row "${clip(row.id)}" (${name ?? 'no package name'})`
 }
 
 /** The `row` of a finding, when the row has an id. */
@@ -566,10 +603,14 @@ function insertedFindings(inserted: InsertedRow, entries: readonly Placed[] | un
   const [entry] = entries
   if (entry === undefined || entries.length > 1) return []
   const { row } = entry
+  // Fieldbook writes the id, the name and the configuration of its presets and nothing else: any other key (disabled,
+  // group, inject, intercept, isolate) changes how dsh runs the row, or what it gives the row.
   const problems = [
     ...(row.name === inserted.name ? [] : [`it loads ${shown(row.name)}, not ${shown(inserted.name)}`]),
     ...(certainlyOn(row) ? [] : [`it ${notOnText(row.disabled)}`]),
+    ...(row.disabled === undefined || !certainlyOn(row) ? [] : [`it has disabled: ${shown(row.disabled)}, which Fieldbook did not write`]),
     ...(row.group === undefined ? [] : [`it has group: ${shown(row.group)}, which Fieldbook did not write`]),
+    ...Object.entries(row.extra).map(([key, value]) => `it has ${clip(key)}: ${shown(value)}, which Fieldbook did not write`),
   ]
   const difference = differenceAt(inserted.config, row.config)
   if (difference !== undefined) problems.push(difference)
@@ -624,9 +665,9 @@ export function checkProfileBundles(packageJsonText: string): LockdownResult {
   try {
     manifest = JSON.parse(packageJsonText.replace(/^\uFEFF/, ''))
   } catch {
-    return result([{ code: 'profile-unreadable', message: `${file} is not JSON, so Fieldbook cannot tell which bundles dsh would load.` }])
+    return result([{ code: 'profile-unreadable', message: `${file} is not JSON, so Fieldbook cannot tell which bundles dsh would load. ${REWRITTEN_BY_DSH}` }])
   }
-  if (!isRecord(manifest)) return result([{ code: 'profile-unreadable', message: `${file} is not a JSON object, so Fieldbook cannot tell which bundles dsh would load.` }])
+  if (!isRecord(manifest)) return result([{ code: 'profile-unreadable', message: `${file} is not a JSON object, so Fieldbook cannot tell which bundles dsh would load. ${REWRITTEN_BY_DSH}` }])
   const findings: Finding[] = []
   const dsh = manifest['dsh']
   const profile = isRecord(dsh) ? dsh['profile'] : undefined
@@ -634,17 +675,20 @@ export function checkProfileBundles(packageJsonText: string): LockdownResult {
   if (!sameValue(bundles, PROFILE_BUNDLES)) {
     findings.push({
       code: 'profile-bundles',
-      message: `${file} names the bundles ${shown(bundles)}, not dsh's own ${shown(PROFILE_BUNDLES)}. Every other bundle adds rows of its own to dsh's configuration.`,
+      message: `${file} names the bundles ${shown(bundles)}, not dsh's own ${shown(PROFILE_BUNDLES)}. Every other bundle adds rows of its own to dsh's configuration. ${REWRITTEN_BY_DSH}`,
     })
   }
   for (const key of ['dependencies', 'optionalDependencies', 'peerDependencies', 'bundleDependencies', 'bundledDependencies']) {
     const value = manifest[key]
     // dsh reads a missing or null list as an empty one.
     const empty = value === undefined || value === null || (isRecord(value) && Object.keys(value).length === 0) || (Array.isArray(value) && value.length === 0)
-    if (!empty) findings.push({ code: 'profile-packages', message: `${file} names packages of its own under "${key}": ${shown(value)}. dsh can load them as plugins, and none of them is Fieldbook's or part of the pinned dsh.` })
+    if (!empty) findings.push({ code: 'profile-packages', message: `${file} names packages of its own under "${key}": ${shown(value)}. dsh can load them as plugins, and none of them is Fieldbook's or part of the pinned dsh. Remove them from that file, then run \`fieldbook doctor\`.` })
   }
   return result(findings)
 }
+
+/** What to do about dsh's profile list: dsh writes it anew, as it should be, when it is not there. */
+const REWRITTEN_BY_DSH = 'Delete that file (dsh writes it again, with its own bundles and no packages, at its next start), then run `fieldbook doctor`.'
 
 // --- Before dsh starts: its home ---
 
@@ -655,10 +699,37 @@ export function checkProfileBundles(packageJsonText: string): LockdownResult {
 const PROFILE_FILES = new Set(['cordis.patch.yml', 'cordis.yml', 'package.json', 'pnpm-workspace.yaml'])
 
 /**
- * Check the files in dsh's home that would change dsh without showing in its dump, before a start. It fails on:
- * a `.env` in dsh's home or in the folder dsh starts in (dsh reads both, for settings and keys); a `node_modules`
- * folder anywhere in its profiles (dsh loads a package from there before its own installed copy); and anything in the
- * `web` profile's folder that dsh does not write there itself. A home that does not exist yet has nothing to refuse.
+ * The two files of the profile that dsh writes when it makes the profile and never changes, as the pinned dsh writes
+ * them (seen by running it): the root of the composition, an empty list; and pnpm's settings for the plugins a
+ * profile could install. Whatever else either said would change dsh, the second only when it installs a plugin.
+ */
+const PROFILE_TEXTS: Readonly<Record<string, string>> = {
+  'cordis.yml':
+    "# dsh profile root — an empty entry list. The tree is composed as patches:\n# each bundle in package.json's dsh.profile.bundles, then cordis.patch.yml, then any\n# --patch overlays. Edit cordis.patch.yml, not this file.\n[]\n",
+  'pnpm-workspace.yaml': 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n',
+}
+
+/** The only row the profile's patch layer may hold, and its only keys: the subagent limits Fieldbook sets live. */
+const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
+
+/**
+ * Check the files in dsh's home that would change dsh without showing in its dump, or only after it starts, before
+ * a start. What the pinned dsh reads there while it runs, and what this does with each:
+ * - `.env`, in dsh's home and in the folder dsh starts in: settings and keys for dsh. Refused.
+ * - `cordis.patch.yml` in dsh's home: a patch layer dsh applies after its profile's. Refused.
+ * - `AGENTS.md` and `skills/`, in dsh's home and in the agents' home Fieldbook gives dsh (`paths.agentsHome`):
+ *   instructions and skills for every session (dsh-agent-instructions, dsh-skill-filesystem). Refused. With
+ *   `useAgentsHome` dsh reads the person's ~/.agents instead, which is theirs to fill.
+ * - `profiles/web/package.json`: the bundles and packages of the profile; checkProfileBundles checks it.
+ * - `profiles/web/cordis.yml` and `pnpm-workspace.yaml`: must be exactly as dsh writes them.
+ * - `profiles/web/cordis.patch.yml`, where dsh's settings write: may hold the subagent limits and nothing else.
+ * - anything else in `profiles/web`, and a `node_modules` anywhere in the profiles: refused (dsh would load a
+ *   package from there before its own).
+ * - `.credentials.yaml` (Fieldbook's token), `sessions/`, `storages/`, `dsh-runtimes/`, `cache/`: dsh's state and
+ *   Fieldbook's token, not checked here.
+ * A home that does not exist yet has nothing to refuse. This runs before a start only: while dsh runs, its settings
+ * read the configuration files again whenever a setting is changed (Fieldbook changes the subagent limits so), and
+ * apply what they then say, which this does not see.
  */
 export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownResult> {
   const findings: Finding[] = []
@@ -670,7 +741,7 @@ export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownRes
     if (await present(file)) {
       findings.push({
         code: 'env-file',
-        message: `Fieldbook found ${file}. dsh reads a .env file in ${what} and takes settings and keys from it, which could change what dsh does or where it connects. Delete it, or move it out of ${folder}.`,
+        message: `Fieldbook found ${file}. dsh reads a .env file in ${what} and takes settings and keys from it, which could change what dsh does or where it connects. Delete it, or move it out of ${folder}, then run \`fieldbook doctor\`.`,
       })
     }
   }
@@ -678,18 +749,106 @@ export async function checkHomeFiles(paths: FieldbookPaths): Promise<LockdownRes
   for (const folder of await nodeModulesIn(profiles)) {
     findings.push({
       code: 'profile-node-modules',
-      message: `Fieldbook found ${folder}. dsh loads a package from a node_modules folder in its profiles before its own installed copy, so a package there would run in place of dsh's own. Delete that folder.`,
+      message: `Fieldbook found ${folder}. dsh loads a package from a node_modules folder in its profiles before its own installed copy, so a package there would run in place of dsh's own. Delete that folder, then run \`fieldbook doctor\`.`,
+    })
+  }
+  for (const [folder, what] of [
+    [paths.dshHome, "dsh's home"],
+    [paths.agentsHome, "the agents' home Fieldbook gives dsh"],
+  ] as const) {
+    const instructions = join(folder, 'AGENTS.md')
+    if (await present(instructions)) {
+      findings.push({
+        code: 'home-instructions',
+        message: `Fieldbook found ${instructions}. dsh adds an AGENTS.md in ${what} to the instructions of every session, in every project, where nobody sees it. Delete it, or move it out of ${folder}, then run \`fieldbook doctor\`.`,
+      })
+    }
+    const skills = join(folder, 'skills')
+    if (await present(skills)) {
+      findings.push({
+        code: 'home-skills',
+        message: `Fieldbook found ${skills}. dsh offers the agent every skill in a skills folder in ${what}, in every session, and a skill can tell it to do anything. Delete that folder, or move it out of ${folder}, then run \`fieldbook doctor\`.`,
+      })
+    }
+  }
+  const homePatch = join(paths.dshHome, 'cordis.patch.yml')
+  if (await present(homePatch)) {
+    findings.push({
+      code: 'home-patch',
+      message: `Fieldbook found ${homePatch}. dsh applies a cordis.patch.yml in its home after its profile's, so it could change any row of dsh's configuration. Delete it, then run \`fieldbook doctor\`.`,
     })
   }
   const web = dirname(paths.profilePackageJson)
+  for (const [name, text] of Object.entries(PROFILE_TEXTS)) {
+    const file = join(web, name)
+    const found = await textOf(file)
+    if (found !== undefined && found !== text) {
+      findings.push({
+        code: 'profile-changed',
+        message: `${file} is not as dsh writes it, and dsh never changes it: something else did, and Fieldbook cannot tell what that does. Delete it (dsh writes it again at its next start), then run \`fieldbook doctor\`.`,
+      })
+    }
+  }
+  const profilePatch = join(web, 'cordis.patch.yml')
+  const patchText = await textOf(profilePatch)
+  if (patchText !== undefined) findings.push(...profilePatchFindings(profilePatch, patchText))
   for (const name of await entries(web)) {
     if (PROFILE_FILES.has(name) || name === 'node_modules') continue
     findings.push({
       code: 'profile-file',
-      message: `Fieldbook found ${join(web, name)} in dsh's profile folder, where dsh does not write it itself. dsh composes its configuration from that folder, so Fieldbook cannot tell what this does. Delete it, or move it elsewhere.`,
+      message: `Fieldbook found ${join(web, name)} in dsh's profile folder, where dsh does not write it itself. dsh composes its configuration from that folder, so Fieldbook cannot tell what this does. Delete it, or move it elsewhere, then run \`fieldbook doctor\`.`,
     })
   }
   return result(findings)
+}
+
+/**
+ * The profile's patch layer, where dsh's settings write: an empty list as dsh makes it, or the subagent row with
+ * whole numbers for its two limits, which Fieldbook sets while dsh runs. Anything else could change a row unseen.
+ */
+function profilePatchFindings(file: string, text: string): Finding[] {
+  const finding = (what: string): Finding => ({
+    code: 'profile-patch',
+    message: `${file} ${what}, where only the subagent limits Fieldbook sets belong. dsh applies it after its bundles, so it could change dsh's configuration. Remove what is not the subagent limits from that file, then run \`fieldbook doctor\`.`,
+  })
+  let rows: DumpRow[]
+  try {
+    rows = parseDump(text)
+  } catch {
+    return [finding('cannot be read as a list of rows')]
+  }
+  const findings: Finding[] = []
+  for (const row of rows) {
+    const keys = Object.keys(row.extra)
+    if (row.id !== SUBAGENT_ROW.id) findings.push(finding(`has a row ${row.id === undefined ? 'with no id' : `with the id ${shown(row.id)}`}`))
+    else if (row.name !== undefined && row.name !== SUBAGENT_ROW.name) findings.push(finding(`names the package ${shown(row.name)} for the subagent row`))
+    else if (row.disabled !== undefined || row.group !== undefined || keys.length > 0) {
+      findings.push(finding(`sets ${[...(row.disabled === undefined ? [] : ['disabled']), ...(row.group === undefined ? [] : ['group']), ...keys].join(', ')} on the subagent row`))
+    } else if (row.config !== undefined) {
+      const config = row.config
+      if (!isMapping(config)) findings.push(finding('sets a configuration of the subagent row that is not a mapping'))
+      else {
+        for (const [key, value] of Object.entries(config)) {
+          if (!(LIVE_KEYS[SUBAGENT_ROW.id] ?? []).includes(key)) findings.push(finding(`sets config.${key} of the subagent row`))
+          else if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) findings.push(finding(`sets config.${key} of the subagent row to something other than a whole number`))
+        }
+      }
+    }
+  }
+  return findings
+}
+
+/** The text of a file; undefined when there is no file there. */
+async function textOf(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, 'utf8')
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return undefined
+    // A folder, or a link to one, in place of the file: its text is nothing dsh wrote.
+    if (code === 'EISDIR') return ''
+    throw error
+  }
 }
 
 /** Whether something is at a path: a file, a folder or a link, even a broken one. */
@@ -749,7 +908,9 @@ export interface RunningCheckInput {
  * dump cannot show because it never loads a module.
  */
 export function checkRunning(input: RunningCheckInput): LockdownResult {
-  return result([...runningPresetFindings(input.presets), ...catalogFindings(input.providers), ...activationFindings(input.output)])
+  const remedy = "Fieldbook stopped dsh. Run `fieldbook doctor` to see what changed it; if dsh's installed files were changed, `fieldbook setup` installs the pinned dsh again."
+  const findings = [...runningPresetFindings(input.presets), ...catalogFindings(input.providers), ...activationFindings(input.output)]
+  return result(findings.map((finding) => ({ ...finding, message: `${finding.message} ${remedy}` })))
 }
 
 function runningPresetFindings(roster: unknown): Finding[] {
@@ -814,7 +975,7 @@ function activationFindings(output: string): Finding[] {
 // --- Writing the findings ---
 
 function result(findings: readonly Finding[]): LockdownResult {
-  return { ok: findings.length === 0, findings }
+  return { ok: findings.every((finding) => finding.warning === true), findings }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -889,11 +1050,11 @@ function shown(value: unknown): string {
   return clip(text)
 }
 
-/** Text from dsh, one line, at most 200 characters, with the userinfo of any address and any sign-in token taken out. */
+/**
+ * Text from dsh, one line, at most 200 characters, with the userinfo of any address and every secret redactSecrets
+ * knows taken out: a sign-in token, a cookie, a bearer token, an Outcrop token.
+ */
 function clip(text: string): string {
-  const safe = text
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/\/\/[^/\s"'@]*@/g, '//…@')
-    .replace(/([?&]token=)[^&\s"']+/g, '$1…')
+  const safe = redactSecrets(text.replace(/[\r\n]+/g, ' ')).replace(/\/\/[^/\s"'@]*@/g, '//…@')
   return safe.length <= 200 ? safe : `${safe.slice(0, 197)}...`
 }

@@ -104,6 +104,11 @@ export function normalizeServer(input: string): string {
   }
 
   const { host, port } = splitAuthority(authority)
+  if (looksLikeToken(host)) {
+    throw new ServerAddressError(
+      'That looks like a token, not a server: give the name or address of the server, for example YOUR-SERVER.local. The token is asked for on its own.',
+    )
+  }
   if (!isHostName(host)) {
     throw new ServerAddressError('That is not a server name or address. Use a name such as YOUR-SERVER.local, or an IP address.')
   }
@@ -126,6 +131,14 @@ function splitAuthority(authority: string): { host: string; port: string | undef
     throw new ServerAddressError('Write an IPv6 address in square brackets, for example http://[fd00::1]:8080.')
   }
   return { host: authority.slice(0, colon), port: authority.slice(colon + 1) }
+}
+
+/**
+ * A name that is more likely a token pasted into the address field: Outcrop's tokens start with "lls_", and a name of
+ * one word with "_" in it is not one a computer on a network goes by (names with a dot may have one: my_server.lan).
+ */
+function looksLikeToken(host: string): boolean {
+  return /^lls_/i.test(host) || (!host.includes('.') && !host.startsWith('[') && host.includes('_'))
 }
 
 /** A DNS name in ASCII, an IPv4 address, or an IPv6 address in brackets. */
@@ -231,6 +244,10 @@ export function validateConfig(value: unknown): ConfigValidation {
       reportUnknownKeys(givenModel, ['id', 'contextWindow', 'images'], 'model', report)
       const { id, contextWindow, images } = givenModel
       if (id !== undefined) {
+        // An id that a YAML reader takes for a number when it is written bare, such as "+.5", passes here and reaches
+        // dsh as text. dsh's dump (js-yaml) writes it bare, and the dump reader (yaml, YAML 1.2) reads a number there,
+        // so the lockdown check finds the model changed and dsh is not started: it fails closed, and no server names
+        // a model so.
         if (typeof id === 'string' && /^[\x21-\x7E]{1,200}$/.test(id)) model.id = id
         else report('model.id', "model.id must be the model's name on the server, with no spaces in it.")
       }

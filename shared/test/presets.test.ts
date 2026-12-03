@@ -1,7 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { parse } from 'yaml'
 import {
   AGENT_PERSONA_PREFIX,
   AGENT_PRESET_CHOICES,
@@ -11,6 +8,7 @@ import {
   COMPACTION_SUMMARY_MAX_TOKENS,
   DEFAULT_PRESET_ID,
   FILE_LINKS_SENTENCE,
+  GIT_READ_ONLY_SENTENCE,
   NETWORK_SENTENCE,
   PLAN_MODE_SECTION,
   PRESET_PACKAGE,
@@ -21,8 +19,10 @@ import {
 } from '../src/presets.ts'
 import type { AgentPresetId, PluginRow, PresetId } from '../src/presets.ts'
 
-const ASK = { commandsAskForNetwork: true }
-const ALLOW = { commandsAskForNetwork: false }
+const ASK = { commandsAskForNetwork: true, gitReadOnly: true }
+const ALLOW = { commandsAskForNetwork: false, gitReadOnly: true }
+/** No sandbox script: dsh's own sandbox, which neither takes the network away nor protects the repository. */
+const NO_SCRIPT = { commandsAskForNetwork: false, gitReadOnly: false }
 const AGENT_PRESETS = ALL_PRESET_IDS.filter((id): id is AgentPresetId => id !== 'fieldbook-chat')
 
 /** Every row of a preset, with the rows inside its groups, in order. */
@@ -170,7 +170,11 @@ describe('the rows of the agent presets', () => {
 
   it('names the plugins and sets their options exactly so', () => {
     expect(presetPlugins('fieldbook-gsw', ALLOW)).toEqual([
-      { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: AGENT_PERSONA_PREFIX, suffix: `${FILE_LINKS_SENTENCE}\n\n${SUBAGENT_WAIT_SENTENCE}` } },
+      {
+        id: 'persona',
+        name: '@deepseek-ai/dsh-persona',
+        config: { prefix: AGENT_PERSONA_PREFIX, suffix: `${FILE_LINKS_SENTENCE}\n\n${SUBAGENT_WAIT_SENTENCE}\n\n${GIT_READ_ONLY_SENTENCE}` },
+      },
       { id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 65536 } },
       { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
       { id: 'tool-bash', name: '@deepseek-ai/dsh-tool-bash' },
@@ -271,6 +275,9 @@ describe('what the agent is told', () => {
     expect(SUBAGENT_WAIT_SENTENCE).toBe(
       'A subagent you start does not need watching: you are told when it finishes. While it works, do not do its work yourself and do not check on it; when you need its result, call wait_agent once with timeout_ms 3600000.',
     )
+    expect(GIT_READ_ONLY_SENTENCE).toBe(
+      'The project\'s .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.',
+    )
   })
 
   it.each([
@@ -280,13 +287,27 @@ describe('what the agent is told', () => {
     ['fieldbook-gs', true],
     ['fieldbook-sw', true],
     ['fieldbook-gsw', true],
-  ] as [AgentPresetId, boolean][])('%s: how to mention a file, how to wait for a subagent (%s), then the network sentence when commands must ask', (preset, subagents) => {
-    const waiting = subagents ? [SUBAGENT_WAIT_SENTENCE] : []
-    expect(row(preset, 'persona', ASK)['config']).toEqual({
-      prefix: AGENT_PERSONA_PREFIX,
-      suffix: [FILE_LINKS_SENTENCE, ...waiting, NETWORK_SENTENCE].join('\n\n'),
-    })
-    expect(row(preset, 'persona', ALLOW)['config']).toEqual({ prefix: AGENT_PERSONA_PREFIX, suffix: [FILE_LINKS_SENTENCE, ...waiting].join('\n\n') })
+  ] as [AgentPresetId, boolean][])(
+    '%s: how to mention a file, how to wait for a subagent (%s), then the repository and the network sentences when they hold',
+    (preset, subagents) => {
+      const waiting = subagents ? [SUBAGENT_WAIT_SENTENCE] : []
+      expect(row(preset, 'persona', ASK)['config']).toEqual({
+        prefix: AGENT_PERSONA_PREFIX,
+        suffix: [FILE_LINKS_SENTENCE, ...waiting, GIT_READ_ONLY_SENTENCE, NETWORK_SENTENCE].join('\n\n'),
+      })
+      expect(row(preset, 'persona', ALLOW)['config']).toEqual({
+        prefix: AGENT_PERSONA_PREFIX,
+        suffix: [FILE_LINKS_SENTENCE, ...waiting, GIT_READ_ONLY_SENTENCE].join('\n\n'),
+      })
+      expect(row(preset, 'persona', NO_SCRIPT)['config']).toEqual({ prefix: AGENT_PERSONA_PREFIX, suffix: [FILE_LINKS_SENTENCE, ...waiting].join('\n\n') })
+    },
+  )
+
+  it('tells every agent preset, and not the chat, that the repository is read-only when a script runs the commands', () => {
+    for (const settings of [ASK, ALLOW, NO_SCRIPT]) {
+      const told = ALL_PRESET_IDS.filter((preset) => JSON.stringify(presetPlugins(preset, settings)).includes('.git folder is read-only'))
+      expect(told).toEqual(settings.gitReadOnly ? AGENT_PRESETS : [])
+    }
   })
 
   it('tells exactly the presets that can start a subagent how to wait for one', () => {
@@ -297,11 +318,13 @@ describe('what the agent is told', () => {
     }
   })
 
-  it('is otherwise the same whatever the network setting', () => {
+  it('is otherwise the same whatever the network setting, and with or without a script', () => {
     for (const preset of ALL_PRESET_IDS) {
       const [, ...asking] = presetPlugins(preset, ASK)
       const [, ...allowing] = presetPlugins(preset, ALLOW)
+      const [, ...unscripted] = presetPlugins(preset, NO_SCRIPT)
       expect(asking).toEqual(allowing)
+      expect(unscripted).toEqual(allowing)
     }
   })
 })
@@ -325,64 +348,5 @@ describe('the chat preset', () => {
       ])
     }
     expect(ids('fieldbook-chat').filter((id) => id.startsWith('tool-') || id.startsWith('skill-'))).toEqual([])
-  })
-})
-
-// The part of the specification that lives in the pinned dsh. It runs wherever that dsh is installed and its
-// folder is named in FIELDBOOK_DSH_ROOT, and is skipped elsewhere.
-const DSH_ROOT = process.env['FIELDBOOK_DSH_ROOT']
-const STANDARD = DSH_ROOT === undefined ? '' : join(DSH_ROOT, 'node_modules', '@deepseek-ai', 'dsh-web-app', 'presets', 'standard.patch.yml')
-
-describe.skipIf(!existsSync(STANDARD))('against the pinned dsh (needs FIELDBOOK_DSH_ROOT)', () => {
-  function standardRows(): PluginRow[] {
-    // dsh's own tag for an expression; the text is all this test needs of it.
-    const expression = { tag: 'tag:yaml.org,2002:js', resolve: (source: string) => `!!js ${source}` }
-    const patches = parse(readFileSync(STANDARD, 'utf8'), { customTags: [expression] }) as [{ insert: [{ config: { plugins: PluginRow[] } }] }]
-    return flat(patches[0].insert[0].config.plugins)
-  }
-
-  it("copies dsh's plan-mode text word for word", () => {
-    const planMode = standardRows().find((candidate) => candidate.id === 'plan-mode')
-    expect((planMode?.['config'] as { section: string }).section).toBe(PLAN_MODE_SECTION)
-  })
-
-  it("carries the licence of the package that text comes from, word for word, in THIRD_PARTY_NOTICES.md", () => {
-    const notices = readFileSync(new URL('../../THIRD_PARTY_NOTICES.md', import.meta.url), 'utf8')
-    const licence = readFileSync(join(STANDARD, '..', '..', 'LICENSE'), 'utf8')
-    expect(notices).toContain(`\`\`\`text\n${licence}\`\`\`\n`)
-  })
-
-  it("gives every row the name, and every group the realm, of the same row in dsh's standard preset", () => {
-    const standard = new Map(standardRows().map((candidate) => [candidate.id, candidate]))
-    for (const ours of flat(presetPlugins('fieldbook-gsw', ASK))) {
-      const theirs = standard.get(ours.id)
-      expect(theirs, ours.id).toBeDefined()
-      expect(ours.name, ours.id).toBe(theirs?.name)
-      expect(ours['group'], ours.id).toEqual(theirs?.['group'])
-      expect(ours['isolate'], ours.id).toEqual(theirs?.['isolate'])
-    }
-  })
-
-  it("keeps dsh's order", () => {
-    const theirs = standardRows().map((candidate) => candidate.id)
-    const ours = ids('fieldbook-gsw')
-    expect(theirs.filter((id) => ours.includes(id))).toEqual(ours)
-  })
-
-  it('names only plugins the pinned dsh has', () => {
-    for (const ours of ALL_PRESET_IDS.flatMap((preset) => flat(presetPlugins(preset, ASK)))) {
-      if (ours.name === 'cordis:group') continue
-      const folder = join(String(DSH_ROOT), 'node_modules', ...ours.name.split('/'))
-      expect(existsSync(join(folder, 'package.json')), ours.name).toBe(true)
-    }
-  })
-
-  it("takes the chat preset's compaction group from dsh's minimal preset", () => {
-    const expression = { tag: 'tag:yaml.org,2002:js', resolve: (source: string) => `!!js ${source}` }
-    const minimal = parse(readFileSync(join(STANDARD, '..', 'minimal.patch.yml'), 'utf8'), { customTags: [expression] }) as [{ insert: [{ config: { plugins: PluginRow[] } }] }]
-    const theirs = minimal[0].insert[0].config.plugins.find((candidate) => candidate.id === 'compaction')
-    const ours = presetPlugins('fieldbook-chat', ASK).find((candidate) => candidate.id === 'compaction')
-    expect(ours?.['isolate']).toEqual(theirs?.['isolate'])
-    expect((ours?.['config'] as PluginRow[]).map(({ id, name }) => ({ id, name }))).toEqual(theirs?.['config'])
   })
 })

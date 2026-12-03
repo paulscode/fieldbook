@@ -104,6 +104,14 @@ export const NETWORK_SENTENCE =
   'Commands run in a sandbox with no network access. When a command needs the network (installing packages, fetching a URL, pushing to a remote), run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.'
 
 /**
+ * What to do when a command needs to change the repository, for sessions whose commands run through Fieldbook's
+ * sandbox script: it shows commands the project's `.git` read-only, so a commit, a new branch or a stash fails inside
+ * the sandbox. The wording is to be tested with the real model; change it only with a new test.
+ */
+export const GIT_READ_ONLY_SENTENCE =
+  'The project\'s .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.'
+
+/**
  * dsh's own instructions for plan mode, copied word for word from the pinned dsh-web-app/presets/standard.patch.yml
  * (DeepSeek Harness 0.2.2-rc.5, Copyright (c) 2026 DeepSeek, MIT licence: its notice is in THIRD_PARTY_NOTICES.md
  * at the root of the repository). The row needs the text and has no default. A test compares this with that file
@@ -156,6 +164,8 @@ const COMMAND_COMPACT = plugin('command-compact', '@deepseek-ai/dsh-command-comp
 export interface PresetSettings {
   /** Commands run in a sandbox without network and must ask to leave it; the agent is told how. */
   readonly commandsAskForNetwork: boolean
+  /** Commands run through Fieldbook's sandbox script, which shows them the project's `.git` read-only. */
+  readonly gitReadOnly: boolean
 }
 
 /**
@@ -172,10 +182,12 @@ export function presetPlugins(id: PresetId, settings: PresetSettings): PluginRow
     ]
   }
   const { goals, subagents, workflows } = AGENT_PRESET_CHOICES[id]
-  // One paragraph each, in this order: how to mention a file, then how to wait for a subagent, then the network.
+  // One paragraph each, in this order: how to mention a file, how to wait for a subagent, then the sandbox: the
+  // repository, the network.
   const suffix = [
     FILE_LINKS_SENTENCE,
     ...(subagents ? [SUBAGENT_WAIT_SENTENCE] : []),
+    ...(settings.gitReadOnly ? [GIT_READ_ONLY_SENTENCE] : []),
     ...(settings.commandsAskForNetwork ? [NETWORK_SENTENCE] : []),
   ].join('\n\n')
   return [

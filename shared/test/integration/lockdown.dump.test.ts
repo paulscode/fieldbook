@@ -16,8 +16,10 @@ import { defaultConfig } from '../../src/config.ts'
 import type { FieldbookConfig } from '../../src/config.ts'
 import { parseDump } from '../../src/dump.ts'
 import { checkDump, checkProfileBundles, parsePinnedDefaults, parsePinnedRows, pinnedRowsOf } from '../../src/lockdown.ts'
+import { optionalModulesOf } from '../../src/modules.ts'
 import { generatePatch } from '../../src/patch.ts'
 import type { PatchOptions } from '../../src/rows.ts'
+import { FIXTURE_RUNNER } from '../fixtures/runner.ts'
 
 const ROOT = process.env['FIELDBOOK_DSH_ROOT'] ?? ''
 const DSH = join(ROOT, 'node_modules', '.bin', 'dsh')
@@ -25,11 +27,16 @@ const SKIPPED = ROOT === '' ? 'FIELDBOOK_DSH_ROOT is not set' : existsSync(DSH) 
 
 const FIXTURE = fileURLToPath(new URL('../fixtures/dump-good.yml', import.meta.url))
 const PROFILE_FIXTURE = fileURLToPath(new URL('../fixtures/profile-web-package.json', import.meta.url))
+/** The other files dsh writes into a new profile, which checkHomeFiles compares with what dsh writes. */
+const PROFILE_FILE_FIXTURES: readonly [name: string, fixture: string][] = ['cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml'].map((name) => [
+  name,
+  fileURLToPath(new URL(`../fixtures/profile-web-${name}`, import.meta.url)),
+])
 const PINNED = parsePinnedRows(readFileSync(new URL('../../../pin/rows-web.json', import.meta.url), 'utf8'))
 const PINNED_DEFAULTS_TEXT = readFileSync(new URL('../../../pin/dump-default-web.yml', import.meta.url), 'utf8')
 const PINNED_DEFAULTS = parsePinnedDefaults(PINNED_DEFAULTS_TEXT)
 const APP_VERSION = '0.1.0'
-const RUNNER = '/home/YOU/.local/share/fieldbook/bin/fieldbook-sandbox'
+const RUNNER = FIXTURE_RUNNER
 /** Where the patch is on a person's computer; the fixture names it so, wherever the test wrote it. */
 const PATCH_AS_INSTALLED = '/home/YOU/.config/fieldbook/dsh.patch.yml'
 
@@ -41,6 +48,8 @@ interface Dump {
   readonly patchFile: string
   /** The profile list dsh wrote into its throwaway home. */
   readonly profile: string
+  /** The other files of that profile, by name. */
+  readonly profileFiles: Readonly<Record<string, string>>
 }
 
 describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned dsh${SKIPPED === undefined ? '' : ` (skipped: ${SKIPPED})`}`, () => {
@@ -90,8 +99,16 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
       writeFileSync(join(folder, 'home', 'profiles', 'web', 'cordis.patch.yml'), profilePatch)
     }
     const result = run(patch === '' ? ['--dump-default-config'] : ['--patch', patchFile, '--dump-config'])
-    const profileFile = join(folder, 'home', 'profiles', 'web', 'package.json')
-    return { status: result.status, stdout: result.stdout, stderr: result.stderr, patchFile, profile: existsSync(profileFile) ? readFileSync(profileFile, 'utf8') : '' }
+    const web = join(folder, 'home', 'profiles', 'web')
+    const textOf = (name: string): string => (existsSync(join(web, name)) ? readFileSync(join(web, name), 'utf8') : '')
+    return {
+      status: result.status,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      patchFile,
+      profile: textOf('package.json'),
+      profileFiles: Object.fromEntries(PROFILE_FILE_FIXTURES.map(([name]) => [name, textOf(name)])),
+    }
   }
 
   const base = defaultConfig('YOUR-SERVER.local')
@@ -153,9 +170,16 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     if (process.env['FIELDBOOK_UPDATE_FIXTURE'] === '1') {
       writeFileSync(FIXTURE, printed)
       writeFileSync(PROFILE_FIXTURE, result.profile)
+      for (const [name, fixture] of PROFILE_FILE_FIXTURES) writeFileSync(fixture, result.profileFiles[name] ?? '')
     }
     expect(printed).toBe(readFileSync(FIXTURE, 'utf8'))
     expect(result.profile).toBe(readFileSync(PROFILE_FIXTURE, 'utf8'))
+    for (const [name, fixture] of PROFILE_FILE_FIXTURES) expect(result.profileFiles[name], name).toBe(readFileSync(fixture, 'utf8'))
+  })
+
+  it('lists in pin/optional-modules.json exactly the modules the pinned install asks for and leaves out', () => {
+    const listed: unknown = JSON.parse(readFileSync(new URL('../../../pin/optional-modules.json', import.meta.url), 'utf8'))
+    expect(optionalModulesOf(ROOT)).toEqual(listed)
   })
 
   it("states the permission presets exactly as dsh's own bundle has them: dsh does not count the row as changed", () => {

@@ -36,6 +36,7 @@ export {
   COMPACTION_SUMMARY_MAX_TOKENS,
   DEFAULT_PRESET_ID,
   FILE_LINKS_SENTENCE,
+  GIT_READ_ONLY_SENTENCE,
   NETWORK_SENTENCE,
   PLAN_MODE_SECTION,
   PRESET_PACKAGE,
@@ -47,10 +48,16 @@ export {
 export type { AgentPresetId, PluginRow, PresetChoices, PresetId, PresetSettings } from './presets.ts'
 export { MODEL_MAX_OUTPUT_TOKENS, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel, PROVIDER_ID } from './rows.ts'
 export type { InsertedRow, PatchModel, PatchOptions, PatchSection, RowRule } from './rows.ts'
-export { sandboxRunnerScript } from './sandbox-runner.ts'
+export { sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript } from './sandbox-runner.ts'
 export type { SandboxRunnerOptions } from './sandbox-runner.ts'
 export { checkSessionFolder } from './session-folder.ts'
 export type { SessionFolderCheck, SessionFolderProblem } from './session-folder.ts'
+export { checkModuleFolders, optionalModulesOf } from './modules.ts'
+export type { ModuleFolderInput } from './modules.ts'
+export { lockfileDigest, lockfileEntries, PIN_FILES, pinDigest } from './pin.ts'
+export type { LockfileEntry } from './pin.ts'
+export { findReachableSockets } from './sockets.ts'
+export type { SocketSearch, SocketSearchResult } from './sockets.ts'
 export { shellQuote } from './shell.ts'
 export { JsExpression } from './values.ts'
 export type { DumpValue, PatchValue } from './values.ts'
@@ -162,10 +169,8 @@ export type { ServerCapacity, SubagentLimitDecision, SubagentLimitInput, Subagen
 export { agentFiles, readAgentRecord } from './agent/files.ts'
 export type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './agent/files.ts'
 export { InstallError, pinFileHashes, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, writeInstall } from './agent/install.ts'
-export { PIN_SHA256 } from './agent/pin-hashes.ts'
 export type { DshLauncher, InstallRecord, PinFiles } from './agent/install.ts'
-export { checkSandboxScript } from './agent/sandbox-script.ts'
-export type { SandboxScriptCheck } from './agent/sandbox-script.ts'
+export { PIN_SHA256 } from './agent/pin-hashes.ts'
 export { locateAgent, readWhere, runningElsewhere } from './agent/where.ts'
 export type { WhereRecord } from './agent/where.ts'
 export { agentConfigHash, dshEnvironment, LEFT_OUT_VARIABLE, STARTED_BY_VARIABLE, supervisorEnvironment } from './agent/launch.ts'

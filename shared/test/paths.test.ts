@@ -19,11 +19,11 @@ describe('fieldbookPaths', () => {
       agentJson: '/home/you/.local/share/fieldbook/run/agent.json',
       clientsDir: '/home/you/.local/share/fieldbook/run/clients',
       agentLog: '/home/you/.local/state/fieldbook/agent.log',
-      sandboxRunner: '/home/you/.local/share/fieldbook/bin/fieldbook-sandbox',
-      emptyFile: '/home/you/.local/share/fieldbook/empty',
       configJson: '/home/you/.config/fieldbook/config.json',
       patchFile: '/home/you/.config/fieldbook/dsh.patch.yml',
       binLink: '/home/you/.local/bin/fieldbook',
+      nodeFolder: '/home/you/.local/share/fieldbook/node',
+      dshFolder: '/home/you/.local/share/fieldbook/dsh',
     })
     expect(paths.nodeDir('24.22.3')).toBe('/home/you/.local/share/fieldbook/node/24.22.3')
     expect(paths.dshDir('0.2.2-rc.5')).toBe('/home/you/.local/share/fieldbook/dsh/0.2.2-rc.5')

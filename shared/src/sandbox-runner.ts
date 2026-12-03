@@ -1,5 +1,6 @@
-// The script dsh runs every sandboxed command through, in place of bwrap: `bin/fieldbook-sandbox` in Fieldbook's
-// home, named by the patch's `sandbox` row (rows.ts).
+// The script dsh runs every sandboxed command through, in place of bwrap. The patch's `sandbox` row (rows.ts) carries
+// it whole, as `/bin/sh -c <script> fieldbook-sandbox`, so there is no file of it that anyone could change: what dsh
+// runs is what dsh's dump shows, and the lockdown check compares that with what this file writes.
 //
 // dsh's own sandbox mounts the whole disk readable (`--ro-bind / /`) and keeps the network, so a command the agent
 // runs could read dsh's credentials file, which holds the Outcrop token, and the run folder, which holds the agent's
@@ -10,53 +11,113 @@
 // dsh calls its runner as `<runner> <dsh's bwrap arguments> -- <command>`. This script puts Fieldbook's own
 // arguments just before the first "--", after every one of dsh's, because a later mount wins over an earlier one:
 //
-// - always: the desktop's and agents' variables unset, a new session (no terminal to type into), no shared IPC, and
-//   an empty /tmp (dsh adds one only when commands may write);
-// - with `ask`: an empty /run as well (the user's and the system's services, and the DNS resolver, which would
-//   otherwise be a way out), and no network;
-// - with `allow`: an empty /run/user, and an empty file over each of the system's service sockets that exist. The
-//   desktop's X11 server stays in reach through its abstract socket, which only a network namespace hides;
+// - always: the desktop's and agents' variables unset, a new session (no terminal to type into), no shared IPC, an
+//   empty /tmp (dsh adds one only when commands may write), and an empty /run, where most of the user's and the
+//   system's services listen (systemd, the session and system buses, docker, libvirt, a VPN's daemon). Only the
+//   folders NixOS and Guix System keep their programs in are mounted again;
+// - with `ask`: no network either;
+// - with `allow`: in /run, what looking up a name takes as well: systemd-resolved's folder, the file /etc/resolv.conf
+//   leads to (NetworkManager's, resolvconf's), and avahi's socket for .local names. The desktop's X11 server stays in
+//   reach through its abstract socket, which only a network namespace hides;
 // - then each of dsh's own mounts that one of those empty folders would hide, again, so that dsh's view of the
 //   project stays as dsh made it;
-// - then, in each folder dsh lets commands write in, the files that make a program outside the sandbox run code,
-//   read-only where they exist: a command that writes `.git/config` (core.fsmonitor) or a git hook gets VS Code's
-//   git extension to run a program of its choosing within seconds. Missing ones are not created;
-// - last, an empty file over the credentials file and an empty folder over the run folder.
+// - then, in each folder dsh lets commands write in, the files and folders that make a program outside the sandbox
+//   run code, read-only and whole where they exist: a command that writes `.git/config` (core.fsmonitor) or a git hook
+//   gets VS Code's git extension to run a program of its choosing within seconds. So commands can read the repository
+//   but not change it (no commit, no new branch: those need an approval). Missing ones are not created, and one that
+//   is a symbolic link is left as it is. Each is opened here and mounted from its file descriptor, after a check that
+//   the descriptor is open on that very file: given a path, bwrap would look it up again, and a link a command put
+//   there (`.vscode -> ../../../run`) would have it mount whatever the link leads to, hidden folders included, where
+//   commands can read it. The descriptors are closed in the sandbox before the command starts;
+// - then /dev/null in place of each socket, outside /run and /tmp, of a service that runs what it is asked to: those
+//   of LXD, Incus, the Guix daemon and Docker Desktop (in the home folder), and those install.json lists, which setup
+//   and `fieldbook doctor` are to fill with what `findReachableSockets` finds on this computer. Each where it is a
+//   socket when the command starts; any other socket outside /run and /tmp stays in reach, one made after the last
+//   search until doctor searches again;
+// - last, each of Fieldbook's own folders as an empty folder: data (the token, the secret of dsh's web UI, every
+//   session's transcript and checkpoints), configuration, state, cache and run (the agent's sign-in URL), with only
+//   Fieldbook's copies of Node and dsh readable in them, which dsh runs its workflow worker in the sandbox with.
+//   Hidden whole, a file in them cannot show up again under a running command when the host replaces it, as one
+//   file mounted alone does.
 //
 // Then it runs bwrap. dsh's arguments at the pin are options and absolute paths, so its first "--" ends them.
+//
+// bwrap 0.4 (Debian 11, Ubuntu 20.04, RHEL 8 and 9) cannot mount a file over a socket, so on such a system with one
+// of those sockets every command fails: setup is to try the script in both settings before it uses it.
 import { posix } from 'node:path'
 import type { CommandsNetwork } from './config.ts'
+import type { FieldbookPaths } from './paths.ts'
 import { shellQuote } from './shell.ts'
 
-/**
- * What the script needs to know. Every path is absolute and is written into the script as it is. The three files
- * and folders must exist whenever dsh runs a command: bwrap cannot mount over a path that is not there (it would
- * have to create it in a read-only tree), so it refuses every command until they do.
- */
+/** What the script needs to know. Every path is absolute and is written into the script as it is. */
 export interface SandboxRunnerOptions {
   /** The bwrap program. */
   readonly bwrapPath: string
-  /** dsh's credentials file. Commands see `emptyFile` in its place. */
-  readonly credentialsFile: string
-  /** The folder dsh is started in. Commands see an empty folder in its place. */
-  readonly runDir: string
   /**
-   * An empty regular file, which the caller creates and keeps empty. (Mounting `/dev/null` instead makes a read
-   * fail with "Permission denied", where an empty file reads as empty.)
+   * Fieldbook's own folders, each of which commands see as an empty folder (`sandboxFolders` says which). One that is
+   * not there when a command starts holds nothing to hide, and is left out for that command.
    */
-  readonly emptyFile: string
+  readonly hiddenFolders: readonly string[]
+  /**
+   * Folders in those that commands may still read, read-only (`sandboxFolders`). Each must be in one of
+   * `hiddenFolders`.
+   */
+  readonly readableFolders: readonly string[]
+  /** The person's home folder, where Docker Desktop keeps its sockets; without it, those two are not looked for. */
+  readonly home?: string | undefined
+  /**
+   * More sockets to hide, as absolute paths: those `findReachableSockets` found on this computer, which setup and
+   * `fieldbook doctor` keep in install.json.
+   */
+  readonly extraSockets?: readonly string[] | undefined
   /** `ask`: commands have no network, and leaving the sandbox for it takes an approval. `allow`: they have it. */
   readonly network: CommandsNetwork
+}
+
+/**
+ * Fieldbook's folders as the sandbox treats them: all hidden (data, configuration, state, cache and run; one inside
+ * another goes with it), and in the data folder Fieldbook's copies of Node and dsh readable. Those are published
+ * software and nothing of the person's, and dsh needs them in the sandbox: it runs its workflow worker there with
+ * that Node and a file of that dsh, and gives commands that Node as DSH_NODE_EXECUTABLE.
+ */
+export function sandboxFolders(paths: FieldbookPaths): Pick<SandboxRunnerOptions, 'hiddenFolders' | 'readableFolders'> {
+  const all = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir, paths.runDir]
+  return {
+    hiddenFolders: all.filter((folder, index) => all.indexOf(folder) === index && !all.some((other) => isInside(folder, other))),
+    readableFolders: [paths.nodeFolder, paths.dshFolder],
+  }
+}
+
+/** Whether `path` is in `folder`, comparing whole names. */
+function isInside(path: string, folder: string): boolean {
+  return path.startsWith(folder.endsWith('/') ? folder : `${folder}/`)
 }
 
 /** Variables that lead a command to a service outside the sandbox: the session bus, the desktop, the key agents. */
 const UNSET_VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO']
 
 /**
- * Sockets of system services that run what they are asked to, outside the sandbox. With `ask` all of /run is
- * hidden; with `allow` these are, each where it exists (a mount needs something to mount over).
+ * Folders in /run that hold the system's programs on NixOS and Guix System, which PATH names there
+ * (/run/current-system/sw/bin, /run/wrappers/bin; /run/current-system/profile/bin, /run/setuid-programs), and the
+ * graphics drivers NixOS puts in /run/opengl-driver. Mounted again, read-only, where they exist, once /run is empty.
  */
-const SERVICE_SOCKETS = ['/run/docker.sock', '/run/containerd/containerd.sock', '/run/podman/podman.sock', '/run/snapd.socket', '/run/snapd-snap.socket', '/run/dbus/system_bus_socket']
+const SYSTEM_PROGRAM_FOLDERS = ['/run/current-system', '/run/wrappers', '/run/setuid-programs', '/run/opengl-driver']
+
+/**
+ * What looking up a name takes in /run, mounted again read-only with `allow`, where it exists: systemd-resolved's
+ * folder, which /etc/resolv.conf most often leads to (its stub listens on 127.0.0.53, and its socket answers
+ * lookups only), and avahi's socket, through which .local names are looked up. Neither runs anything it is asked to.
+ */
+const NAME_LOOKUP = ['/run/systemd/resolve', '/run/avahi-daemon/socket']
+
+/**
+ * Sockets outside /run and /tmp of services that run what they are asked to, outside the sandbox: LXD's and Incus's
+ * (containers given any of the host's folders), and the Guix daemon's (builds; anyone may connect).
+ */
+const SERVICE_SOCKETS = ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus/unix.socket', '/var/guix/daemon-socket/socket']
+
+/** Docker Desktop's sockets, in the home folder. */
+const SERVICE_SOCKETS_IN_HOME = ['.docker/desktop/docker.sock', '.docker/run/docker.sock']
 
 /** bwrap's options that mount a source on a destination writable: the two words after each are the two paths. */
 const WRITABLE_MOUNT_OPTIONS = ['--bind', '--bind-try', '--dev-bind', '--dev-bind-try']
@@ -65,18 +126,48 @@ const WRITABLE_MOUNT_OPTIONS = ['--bind', '--bind-try', '--dev-bind', '--dev-bin
 const READ_ONLY_MOUNT_OPTIONS = ['--ro-bind', '--ro-bind-try']
 
 /**
- * Files and folders of a project that a program outside the sandbox runs code from: git's settings, hooks and
- * submodules' settings (VS Code runs git in every open folder), VS Code's own folder settings and tasks, direnv's
- * `.envrc`, and dev containers. Commands may not change them.
+ * Files and folders of a project that a program outside the sandbox runs code from, each mounted read-only whole:
+ * the repository (`.git`, a folder, or a file in a worktree or a submodule: VS Code runs git in every open folder,
+ * and git runs programs its settings and hooks name), VS Code's own folder settings and tasks, direnv's `.envrc`, dev
+ * containers, and husky's hooks. Whole, because a command can otherwise move a protected file aside or point git
+ * elsewhere (`.git/commondir`), and a folder mounted whole cannot be renamed, nor detached by the host replacing a
+ * file inside it. VS Code's workspace files (`*.code-workspace`) at the top of the folder are added when the script
+ * runs.
  */
-const PROTECTED_IN_PROJECTS = ['.git/config', '.git/hooks', '.git/modules', '.vscode', '.envrc', '.devcontainer']
+const PROTECTED_IN_PROJECTS = ['.git', '.vscode', '.envrc', '.devcontainer', '.devcontainer.json', '.husky']
 
 /**
- * The text of the sandbox script, a POSIX `sh` script.
- * @throws when a path is not absolute or has a line break or a NUL in it, or `network` is neither `ask` nor `allow`.
+ * The file descriptors the script opens those files on: every one a POSIX sh can name (3 to 9) but 7, on which dsh
+ * gives some programs a control channel (SUBPROCESS_CONTROL_FD at the pin). So at most six can be kept read-only;
+ * with more, the command is not run.
+ */
+const DESCRIPTORS = [3, 4, 5, 6, 8, 9]
+
+/**
+ * Where the script looks for readlink, which tells it what a descriptor is open on and where /etc/resolv.conf leads:
+ * the system's folders only, never PATH, where a folder of the project could come first with a program of its own.
+ */
+const READLINK_PATHS = ['/usr/bin/readlink', '/bin/readlink', '/run/current-system/sw/bin/readlink', '/run/current-system/profile/bin/readlink']
+
+/** The name the script runs under, its $0: in its messages and in the list of processes. */
+const SCRIPT_NAME = 'fieldbook-sandbox'
+
+/**
+ * dsh's `runnerCommand` for the script: the system's sh, given the script's text and its name. dsh adds bwrap's
+ * arguments, "--" and the command, which reach the script as its own arguments.
+ * @throws as `sandboxRunnerScript` does.
+ */
+export function sandboxRunnerCommand(options: SandboxRunnerOptions): string[] {
+  return ['/bin/sh', '-c', sandboxRunnerScript(options), SCRIPT_NAME]
+}
+
+/**
+ * The text of the sandbox script, a POSIX `sh` script, for `/bin/sh -c`.
+ * @throws when a path is not absolute or has a line break or a NUL in it, a readable folder is in none of the hidden
+ * ones, or `network` is neither `ask` nor `allow`.
  */
 export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
-  const { bwrapPath, credentialsFile, runDir, emptyFile, network } = options
+  const { bwrapPath, hiddenFolders, readableFolders, home, extraSockets = [], network } = options
   const word = (name: keyof SandboxRunnerOptions, path: string): string => {
     if (typeof path !== 'string' || !posix.isAbsolute(path) || /[\n\r\0]/.test(path)) {
       throw new Error(`sandboxRunnerScript: ${name} must be an absolute path on one line.`)
@@ -84,31 +175,48 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     return shellQuote(path)
   }
   if (network !== 'ask' && network !== 'allow') throw new Error('sandboxRunnerScript: network must be "ask" or "allow".')
-  const empty = word('emptyFile', emptyFile)
-  const credentials = word('credentialsFile', credentialsFile)
-  const run = word('runDir', runDir)
   const bwrap = word('bwrapPath', bwrapPath)
-  // The folders Fieldbook mounts empty, and so the destinations of dsh's mounts that have to be made again after.
-  const hidden = network === 'ask' ? ['/tmp', '/run'] : ['/tmp', '/run/user']
+  const ownFolders = hiddenFolders.map((folder) => word('hiddenFolders', posix.normalize(folder)))
+  const readable = readableFolders.map((folder) => {
+    const quoted = word('readableFolders', posix.normalize(folder))
+    if (!hiddenFolders.some((hiddenFolder) => isInside(posix.normalize(folder), posix.normalize(hiddenFolder)))) {
+      throw new Error('sandboxRunnerScript: each of readableFolders must be in one of hiddenFolders.')
+    }
+    return quoted
+  })
+  if (home !== undefined) word('home', home)
+  const found = extraSockets.map((socket) => word('extraSockets', socket))
+  const builtIn = [...SERVICE_SOCKETS, ...(home === undefined ? [] : SERVICE_SOCKETS_IN_HOME.map((socket) => posix.join(home, socket)))].map(shellQuote)
+  const sockets = [...new Set([...builtIn, ...found])]
+  // The system's folders the script mounts empty, and so the destinations of dsh's mounts to make again after.
+  const emptied = ['/tmp', '/run']
+  const again = (folders: readonly string[]): string[] => folders.flatMap((folder) => ['--ro-bind-try', folder, folder])
   const ours = [
     ...UNSET_VARIABLES.flatMap((name) => ['--unsetenv', name]),
     '--new-session',
     '--unshare-ipc',
-    ...hidden.flatMap((folder) => ['--tmpfs', folder]),
-    ...(network === 'ask' ? ['--unshare-net'] : []),
+    ...emptied.flatMap((folder) => ['--tmpfs', folder]),
+    ...again(SYSTEM_PROGRAM_FOLDERS),
+    ...(network === 'ask' ? ['--unshare-net'] : again(NAME_LOOKUP)),
   ]
   return [
-    '#!/bin/sh',
-    "# Generated by Fieldbook; it writes this file again when a setting changes. dsh runs every sandboxed command",
-    "# through it, as: fieldbook-sandbox <dsh's bwrap arguments> -- <command>. Fieldbook's own arguments go in just",
-    "# before the first \"--\", after dsh's, because a later mount wins over an earlier one: commands get no way to",
+    "# Fieldbook's sandbox script, generated from its config.json and given to dsh in its patch. dsh runs every",
+    `# sandboxed command through it, as: /bin/sh -c <this> ${SCRIPT_NAME} <dsh's bwrap arguments> -- <command>.`,
+    "# Fieldbook's own arguments go in just before the first \"--\", after dsh's, because a later mount wins over an",
     ...(network === 'ask'
-      ? ['# the services of the desktop and the system, no network, no write to the project files that other programs run']
+      ? [
+          "# earlier one. Commands get an empty /run and /tmp (but for the system's program folders), /dev/null for the",
+          '# sockets of the services listed below, no network, the project files that other programs run code from',
+          "# read-only where they exist (and are not links), and Fieldbook's own folders empty but for its copies of",
+          '# Node and dsh.',
+        ]
       : [
-          "# the user's and the system's services (the desktop's X11 server, reached by its abstract socket, stays in",
-          '# reach: only taking the network hides that), no write to the project files that other programs run',
+          "# earlier one. Commands get an empty /run and /tmp (but for the system's program folders and what looking up",
+          '# a name takes), /dev/null for the sockets of the services listed below, the project files that other',
+          "# programs run code from read-only where they exist (and are not links), and Fieldbook's own folders empty",
+          '# but for its copies of Node and dsh.',
+          "# They keep the network, and with it the desktop's X11 server, through its abstract socket.",
         ]),
-    "# code from, an empty file in place of dsh's credentials file and an empty folder in place of the run folder.",
     "IFS=' '",
     "# Where dsh's arguments end; which of its mounts are into a folder made empty below, to be made again; and which",
     '# let commands write, to keep some files in them read-only. Each by the place of its option among the arguments.',
@@ -117,7 +225,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '  j=$((j + 1))',
     '  if [ $at -gt 0 ]; then',
     '    if [ $j = $((at + 2)) ]; then',
-    `      case $a in ${hidden.flatMap((folder) => [folder, `${folder}/*`]).join(' | ')}) again="$again $at" ;; esac`,
+    `      case $a in ${emptied.flatMap((folder) => [folder, `${folder}/*`]).join(' | ')}) again="$again $at" ;; esac`,
     '      if [ $writes = 1 ]; then writable="$writable $at"; fi',
     '      at=0',
     '    fi',
@@ -142,25 +250,71 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     'done',
     'shift',
     'm=$((n - d))',
+    '# readlink says what a link or a descriptor leads to. It is taken from the system\'s folders, never from PATH.',
+    "readlink=''",
+    `for r in ${READLINK_PATHS.join(' ')}; do`,
+    '  if [ -x "$r" ]; then readlink=$r; break; fi',
+    'done',
     `set -- "$@" ${ours.join(' ')}`,
     ...(network === 'allow'
       ? [
-          `for s in ${SERVICE_SOCKETS.join(' ')}; do`,
-          `  if [ -S "$s" ]; then set -- "$@" --ro-bind ${empty} "$s"; fi`,
-          'done',
+          '# And the file /etc/resolv.conf leads to, where that is in /run.',
+          'if [ -n "$readlink" ] && conf=$("$readlink" -f /etc/resolv.conf); then',
+          '  case $conf in /run/*) set -- "$@" --ro-bind-try "$conf" "$conf" ;; esac',
+          'fi',
         ]
       : []),
     '# eval reads only "$@" and ${<number>}, never a path itself, so no path can become part of a command.',
     'for p in $again; do',
     '  eval "set -- \\"\\$@\\" \\"\\${$((m + p))}\\" \\"\\${$((m + p + 1))}\\" \\"\\${$((m + p + 2))}\\""',
     'done',
+    "# The protected files and folders of each folder commands may write in. Each is opened on a descriptor, and mounted",
+    "# from it only if the descriptor is open on that very path, not on what a link there leads to.",
+    "# The descriptors still free, each followed by a space; and the ones used, as the redirections that close them.",
+    `free='${DESCRIPTORS.join(' ')} '; close=''`,
     'for p in $writable; do',
     '  eval "from=\\${$((m + p + 1))}; to=\\${$((m + p + 2))}"',
-    `  for f in ${PROTECTED_IN_PROJECTS.join(' ')}; do`,
-    '    set -- "$@" --ro-bind-try "$from/$f" "$to/$f"',
+    '  # The folder as the kernel names it, without links, which is how readlink names what a descriptor is open on.',
+    '  real=$(cd -P -- "$from" 2>/dev/null && pwd -P) || continue',
+    "  # With VS Code's workspace files at the top of the folder, as they are now (a pattern that matches none stays as it is).",
+    `  for w in ${PROTECTED_IN_PROJECTS.map((name) => `"$real/${name}"`).join(' ')} "$real"/*.code-workspace "$real"/.*.code-workspace; do`,
+    '    # Missing, or a named pipe, which would keep the opening waiting.',
+    '    if [ ! -e "$w" ] || [ -p "$w" ]; then continue; fi',
+    '    if [ -z "$free" ]; then',
+    `      echo 'fieldbook-sandbox: the project has more than ${DESCRIPTORS.length} files and folders to keep read-only (.git, .vscode, .code-workspace files and the like), so the command was not run' >&2`,
+    '      exit 1',
+    '    fi',
+    '    fd=${free%% *}',
+    '    if [ -z "$readlink" ]; then',
+    `      echo 'fieldbook-sandbox: no readlink in the system folders it looks in, so the command was not run' >&2`,
+    '      exit 1',
+    '    fi',
+    '    { eval "command exec $fd<\\"\\$w\\""; } 2>/dev/null || continue',
+    '    if ! opened=$("$readlink" "/proc/$$/fd/$fd"); then',
+    `      echo 'fieldbook-sandbox: readlink failed, so the command was not run' >&2`,
+    '      exit 1',
+    '    fi',
+    '    if [ "$opened" = "$w" ]; then',
+    '      set -- "$@" --ro-bind "/proc/self/fd/$fd" "$to/${w##*/}"',
+    '      close="$close $fd<&-"',
+    '      free=${free#* }',
+    '    else',
+    '      eval "exec $fd<&-"',
+    '    fi',
     '  done',
     'done',
-    `set -- "$@" --ro-bind ${empty} ${credentials} --tmpfs ${run} --`,
+    '# /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp.',
+    `for s in ${sockets.join(' ')}; do`,
+    '  if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi',
+    'done',
+    "# Fieldbook's own folders, each an empty folder (one that is not there has nothing to hide), and in them the",
+    '# copies of Node and dsh that dsh runs its workflow worker with, read-only.',
+    `for f in ${ownFolders.join(' ')}; do`,
+    '  if [ -d "$f" ]; then set -- "$@" --tmpfs "$f"; fi',
+    'done',
+    `set -- "$@"${readable.map((folder) => ` --ro-bind-try ${folder} ${folder}`).join('')} --`,
+    '# The command must not have those descriptors: through them it could change the files as they are outside.',
+    'if [ -n "$close" ]; then set -- "$@" /bin/sh -c "exec$close; exec \\"\\$@\\"" fieldbook-sandbox; fi',
     "# The command's arguments go to the end too, after the \"--\".",
     'i=0',
     'while [ $i -lt $m ]; do',

@@ -31,10 +31,12 @@ export interface InstallRecord {
     readonly pin: string
   }
   /**
-   * The sandbox script (`bin/fieldbook-sandbox`), with the bwrap it runs, where setup found that bwrap works here;
-   * `null` where it does not, and dsh falls back to its own, weaker, sandbox.
+   * The sandbox script's bwrap, where setup found that bwrap works here (the patch then carries the script); `null`
+   * where it does not, and dsh falls back to its own, weaker, sandbox. `extraSockets` are sockets of services for
+   * the script to hide from commands, which setup and `fieldbook doctor` are to fill with what `findReachableSockets`
+   * finds. None when left out.
    */
-  readonly sandbox: { readonly bwrap: string } | null
+  readonly sandbox: { readonly bwrap: string; readonly extraSockets?: readonly string[] } | null
 }
 
 /** install.json is not one this code can read. */
@@ -87,9 +89,17 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
   if (sandbox === null) {
     sandboxRecord = null
   } else {
-    const bwrap = typeof sandbox === 'object' ? (sandbox as Record<string, unknown>)['bwrap'] : undefined
+    const fields = typeof sandbox === 'object' ? (sandbox as Record<string, unknown>) : {}
+    const bwrap = fields['bwrap']
     if (typeof bwrap !== 'string' || !isAbsolute(bwrap)) throw problem('does not say whether the sandbox script is in use, or with which bwrap')
-    sandboxRecord = { bwrap }
+    const extraSockets = fields['extraSockets']
+    if (extraSockets === undefined) {
+      sandboxRecord = { bwrap }
+    } else {
+      const usable = Array.isArray(extraSockets) && extraSockets.every((socket) => typeof socket === 'string' && isAbsolute(socket) && !/[\n\r\0]/.test(socket))
+      if (!usable) throw problem('lists sockets for the sandbox to hide that are not absolute paths on one line')
+      sandboxRecord = { bwrap, extraSockets: extraSockets as string[] }
+    }
   }
   return {
     version: 1,
@@ -104,6 +114,8 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
 export interface PinFiles {
   readonly pinnedRows: readonly PinnedRow[]
   readonly pinnedDefaults: readonly DumpRow[]
+  /** The modules dsh's install asks for and leaves out (`optional-modules.json`): see modules.ts. */
+  readonly optionalModules: readonly string[]
 }
 
 /**
@@ -121,8 +133,8 @@ export async function pinFileHashes(pinDir: string, names: readonly string[] = O
 
 /**
  * Read the pin files from an installed pin folder, after checking every one Fieldbook reads against the SHA-256
- * built into this Fieldbook (pin-hashes.ts). The rows and the default composition are parsed from the very bytes
- * that were checked.
+ * built into this Fieldbook (pin-hashes.ts). The rows, the default composition and the optional modules are parsed
+ * from the very bytes that were checked.
  * @throws PinFilesError when a file is missing or differs; InstallError when one cannot be read.
  */
 export async function readPinFiles(pinDir: string, expected: Readonly<Record<string, string>> = PIN_SHA256): Promise<PinFiles> {
@@ -150,7 +162,11 @@ export async function readPinFiles(pinDir: string, expected: Readonly<Record<str
     return bytes.toString('utf8')
   }
   try {
-    return { pinnedRows: parsePinnedRows(text('rows-web.json')), pinnedDefaults: parsePinnedDefaults(text('dump-default-web.yml')) }
+    const optionalModules: unknown = JSON.parse(text('optional-modules.json'))
+    if (!Array.isArray(optionalModules) || !optionalModules.every((name) => typeof name === 'string' && name !== '' && !name.includes('..'))) {
+      throw new Error('optional-modules.json is not a list of module names')
+    }
+    return { pinnedRows: parsePinnedRows(text('rows-web.json')), pinnedDefaults: parsePinnedDefaults(text('dump-default-web.yml')), optionalModules: optionalModules as string[] }
   } catch (error) {
     throw new InstallError(`Fieldbook's pin files in ${pinDir} cannot be read (${error instanceof Error ? error.message : String(error)}). Run fieldbook setup again.`)
   }

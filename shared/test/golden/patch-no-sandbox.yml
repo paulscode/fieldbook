@@ -152,7 +152,7 @@
 - id: ui-sidebar-terminal
   disabled: true
 
-# reloads dsh's code and its configuration files while it runs, after Fieldbook has checked them; without it a changed file waits for the next start, and its check
+# would watch dsh's code and configuration files and load each change as it happens, after Fieldbook checked them at the start; off, dsh does not watch them, though its own settings still read the configuration files again whenever a setting is changed
 - id: hmr
   disabled: true
 

@@ -1,7 +1,7 @@
 // Writes shared/src/agent/pin-hashes.ts: the SHA-256 of each file of pin/ that Fieldbook reads, built into the core
-// so that the installed pin/ folder can be checked against them before it is used (a changed rows-web.json or
-// dump-default-web.yml would change what the lockdown check accepts; a changed package-lock.json, what setup
-// installs).
+// so that the installed pin/ folder can be checked against them before it is used (a changed rows-web.json,
+// dump-default-web.yml or optional-modules.json would change what the lockdown check accepts; a changed
+// package-lock.json, what setup installs).
 //
 // The build of the fieldbook command runs it first, so a build always carries the hashes of the pin/ it was built
 // from. Run it by hand after moving the pin; a unit test fails while the module and pin/ disagree.
@@ -14,7 +14,7 @@ import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 
 /** The files of pin/ that are hashed: every one Fieldbook reads (README.md is for people). */
-export const PIN_FILES = ['dump-default-web.yml', 'package-lock.json', 'package.json', 'pin.json', 'rows-web.json']
+export const PIN_FILES = ['dump-default-web.yml', 'optional-modules.json', 'package-lock.json', 'package.json', 'pin.json', 'rows-web.json']
 
 const PIN = fileURLToPath(new URL('../pin/', import.meta.url))
 const MODULE = fileURLToPath(new URL('../shared/src/agent/pin-hashes.ts', import.meta.url))

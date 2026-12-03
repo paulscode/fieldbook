@@ -89,12 +89,20 @@ describe('yamlLines: long text', () => {
     for (const read of readBack(text([paragraphs, 'x']))) expect(read).toEqual([paragraphs, 'x'])
   })
 
+  it('keeps the spaces a later line starts with, as a script has them', () => {
+    const script = '#!/bin/sh\nfor a do\n  case $a in\n    --) break ;;\n  esac\n\ndone\n'
+    expect(yamlLines({ script })).toEqual(['script: |', '  #!/bin/sh', '  for a do', '    case $a in', '      --) break ;;', '    esac', '', '  done'])
+    for (const read of readBack(text({ script }))) expect(read).toEqual({ script })
+    // As the patch has it: a list of the arguments of a command, in a mapping.
+    for (const read of readBack(text({ runnerCommand: ['/bin/sh', '-c', script, 'x'] }))) expect(read).toEqual({ runnerCommand: ['/bin/sh', '-c', script, 'x'] })
+  })
+
   it('keeps a short line on one line', () => {
     expect(yamlLines({ prefix: 'You are a coding agent powered by the {{model}} model.' })).toEqual(['prefix: "You are a coding agent powered by the {{model}} model."'])
   })
 
   it.each([
-    ['a line that starts with a space', 'first\n second'],
+    ['a first line that starts with a space', ' first\nsecond'],
     ['a line that ends with a space', 'first \nsecond'],
     ['a first line that is empty', '\nsecond'],
     ['two line breaks at the end', 'first\n\n'],
