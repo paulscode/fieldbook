@@ -309,7 +309,8 @@ describe("dsh's own sessions", () => {
       ['Started a subagent: Reply CHILD_OK', 'done'],
       ['Started a subagent: Reply CHILD_OK', 'failed'],
     ])
-    expect(of(conversation, 'notice')).toEqual([expect.objectContaining({ notice: 'woke', text: 'A subagent finished.' })])
+    // It opened the parent's second turn (dsh records the message once the turn's first step has begun).
+    expect(of(conversation, 'notice')).toEqual([expect.objectContaining({ notice: 'woke', text: 'A subagent finished, so the agent continued.' })])
     expect(replay('dsh/subagent-parent.session.v4.jsonl').activity.subagents).toEqual([expect.objectContaining({ label: expect.any(String) })])
   })
 
@@ -672,12 +673,27 @@ describe('what the recordings do not show', () => {
     ])
   })
 
-  it('says when a background command woke the agent', () => {
+  it('says when a background command woke the agent (dsh records its message after the step begins)', () => {
     const state = projectAll(fresh(), [
       event('turn/start', { turn: 2 }),
+      event('step/start', { turn: 2, step: 1 }),
       event('user/message', { content: [{ type: 'text', text: 'background job bash-1 (bash: npm run build) finished [status: completed, exit code: 0].' }], source: { kind: 'tool-jobs', summary: 'bash npm run build' }, role: 'user', id: 'm9' }),
     ])
     expect(of(state.conversation, 'notice')).toEqual([expect.objectContaining({ notice: 'woke', text: 'A background command finished (`npm run build`), so the agent continued.' })])
+  })
+
+  it('says, by its name, what else opened a turn, and nothing of what dsh adds within one', () => {
+    const state = projectAll(fresh(), [
+      event('turn/start', { turn: 3 }),
+      event('step/start', { turn: 3, step: 1 }),
+      event('user/message', { content: [{ type: 'text', text: 'Now is 10:00.' }], source: { kind: 'cron-thing' }, role: 'user', id: 'm1' }),
+      event('user/message', { content: [{ type: 'text', text: 'Time is 10:01.' }], source: { kind: 'time-context' }, role: 'user', id: 'm2' }),
+      event('turn/end', { turn: 3, reason: { kind: 'completed' } }),
+      event('turn/start', { turn: 4 }),
+      event('step/start', { turn: 4, step: 1 }),
+      event('user/message', { content: [], source: { kind: 'retry' }, role: 'user', id: 'm3' }),
+    ])
+    expect(of(state.conversation, 'notice').map((notice) => notice.text)).toEqual(['A turn began that you did not start (dsh says it came from "cron-thing").', 'The turn the server failed goes on.'])
   })
 
   it('marks a command that went on running after it answered, and finishes it when its job does', () => {

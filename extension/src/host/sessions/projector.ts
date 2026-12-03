@@ -135,6 +135,8 @@ interface TurnMemory {
   readonly usage: TokenCount | undefined
   readonly files: readonly string[]
   readonly retry: Activity['retry']
+  /** Messages the turn has had: the first one is what opened it. */
+  readonly messages: number
 }
 
 interface LiveBlock {
@@ -758,6 +760,7 @@ class Draft {
       usage: undefined,
       files: [],
       retry: undefined,
+      messages: 0,
     }
     this.#remember({ turn })
   }
@@ -811,6 +814,9 @@ class Draft {
     const source = record(data['source'])
     const kind = text(source['kind'])
     const turn = this.#memory.turn
+    // The turn's first message is what opened it (dsh records it after the step's start).
+    const opening = turn !== undefined && turn.messages === 0
+    if (turn !== undefined) this.#remember({ turn: { ...turn, messages: turn.messages + 1 } })
     if (kind === 'user') {
       const { text: typed, chips } = readPrompt(data['content'])
       const id = text(data['id'])
@@ -821,8 +827,16 @@ class Draft {
       this.#put({ kind: 'user', id: `u:${id ?? seq}`, turn: turn?.turn, time, text: typed, chips, steered })
       return
     }
-    if (kind === undefined || !WAKE_SOURCES.has(kind)) return
-    const opening = turn !== undefined && turn.steps === 0
+    if (kind === undefined) return
+    if (kind === 'retry') {
+      if (opening) this.#notice(`n:${text(data['id']) ?? seq}`, 'woke', 'info', 'The turn the server failed goes on.', time)
+      return
+    }
+    if (!WAKE_SOURCES.has(kind)) {
+      // Something else opened a turn: said, by dsh's name for it. Within a turn, such messages are dsh's own context.
+      if (opening) this.#notice(`n:${text(data['id']) ?? seq}`, 'woke', 'info', `A turn began that you did not start (dsh says it came from "${showControls(kind)}").`, time)
+      return
+    }
     const summary = text(source['summary'])
     const content = readPrompt(data['content']).text
     let what: string
