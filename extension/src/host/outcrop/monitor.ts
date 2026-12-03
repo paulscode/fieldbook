@@ -1,0 +1,189 @@
+// Asking the server how it is (PLAN §4.9, §5.1): `/health` every ten seconds while the panel is visible, and not at
+// all while it is hidden; the status endpoint, where `/health` lists it among the server's features, once a second
+// and only while one of this window's requests is in flight. The token goes only into the status request's header:
+// never into a message, a log line or the panel.
+import { getHealth, getStatus, OutcropError } from '@fieldbook/shared'
+import type { OutcropHealth, OutcropStatus } from '@fieldbook/shared'
+import type { ServerFacts } from './phases.ts'
+
+export const HEALTH_EVERY_MS = 10_000
+export const STATUS_EVERY_MS = 1000
+
+export interface MonitorOptions {
+  /** The server's address (config.json's `server.url`). */
+  readonly serverUrl: string
+  /** This computer's token, read when the status endpoint is first asked; `undefined` when there is none. */
+  readonly token: () => Promise<string | undefined>
+  readonly log?: (line: string) => void
+  /** Stand-ins for tests. */
+  readonly getHealth?: typeof getHealth
+  readonly getStatus?: typeof getStatus
+  readonly now?: () => number
+  readonly healthEveryMs?: number
+  readonly statusEveryMs?: number
+}
+
+export class ServerMonitor {
+  readonly #options: MonitorOptions
+  readonly host: string
+  #health: OutcropHealth | undefined
+  #unreachable = false
+  #status: OutcropStatus | null | undefined
+  /** Why the status could not be read: the token refused, say. */
+  #statusError: OutcropError | undefined
+  #nextHealthAt: number | undefined
+  #healthTimer: ReturnType<typeof setTimeout> | undefined
+  #statusTimer: ReturnType<typeof setTimeout> | undefined
+  #visible = false
+  /** The sessions of this window with a request in flight. */
+  #inFlight: readonly string[] = []
+  /** By session: since when the status has shown none of its requests while one was in flight. */
+  readonly #missingSince = new Map<string, number>()
+  readonly #listeners = new Set<() => void>()
+  #disposed = false
+
+  constructor(options: MonitorOptions) {
+    this.#options = options
+    this.host = hostOf(options.serverUrl)
+  }
+
+  /** What the phases need. */
+  get facts(): ServerFacts {
+    return { host: this.host, health: this.#health, unreachable: this.#unreachable, nextCheckAt: this.#unreachable ? this.#nextHealthAt : undefined, status: this.#status }
+  }
+
+  /** The status endpoint's last answer, when it gave one. */
+  get status(): OutcropStatus | null | undefined {
+    return this.#status
+  }
+
+  /** Why the status endpoint refused this computer's token, if it did: §4.12's 401 and 403. */
+  get statusError(): OutcropError | undefined {
+    return this.#statusError
+  }
+
+  missingSince(sessionId: string): number | undefined {
+    return this.#missingSince.get(sessionId)
+  }
+
+  onChange(listener: () => void): () => void {
+    this.#listeners.add(listener)
+    return () => this.#listeners.delete(listener)
+  }
+
+  /** The panel is shown or hidden: `/health` is asked while it is shown, and at once when it appears. */
+  setVisible(visible: boolean): void {
+    if (this.#visible === visible) return
+    this.#visible = visible
+    if (visible) void this.checkHealth()
+    else {
+      clearTimeout(this.#healthTimer)
+      this.#healthTimer = undefined
+    }
+  }
+
+  /** Which of this window's sessions have a request with the server now. */
+  setInFlight(sessionIds: readonly string[]): void {
+    const before = this.#inFlight
+    this.#inFlight = sessionIds
+    for (const id of [...this.#missingSince.keys()]) if (!sessionIds.includes(id)) this.#missingSince.delete(id)
+    if (sessionIds.length > 0 && before.length === 0) void this.#pollStatus()
+    if (sessionIds.length === 0) {
+      clearTimeout(this.#statusTimer)
+      this.#statusTimer = undefined
+    }
+  }
+
+  /** Ask `/health` now ("Try now"), and again in ten seconds while the panel is shown. */
+  async checkHealth(): Promise<void> {
+    clearTimeout(this.#healthTimer)
+    this.#healthTimer = undefined
+    if (this.#disposed) return
+    const every = this.#options.healthEveryMs ?? HEALTH_EVERY_MS
+    try {
+      const health = await (this.#options.getHealth ?? getHealth)(this.#options.serverUrl, { timeoutMs: 5000 })
+      const features = this.#health?.features
+      this.#health = health
+      this.#unreachable = false
+      // A server that gained or lost the status endpoint (an update) is asked again.
+      if (JSON.stringify(features) !== JSON.stringify(health.features)) this.#status = undefined
+    } catch (error) {
+      if (!this.#unreachable) this.#options.log?.(`The server did not answer /health: ${error instanceof Error ? error.message : String(error)}`)
+      this.#unreachable = true
+    }
+    this.#nextHealthAt = this.#now() + every
+    if (this.#visible && !this.#disposed) {
+      this.#healthTimer = setTimeout(() => void this.checkHealth(), every)
+      this.#healthTimer.unref?.()
+    }
+    this.#changed()
+  }
+
+  dispose(): void {
+    this.#disposed = true
+    clearTimeout(this.#healthTimer)
+    clearTimeout(this.#statusTimer)
+    this.#listeners.clear()
+  }
+
+  async #pollStatus(): Promise<void> {
+    clearTimeout(this.#statusTimer)
+    this.#statusTimer = undefined
+    if (this.#disposed || this.#inFlight.length === 0) return
+    // Only a server whose /health lists the endpoint is asked (an older one that lists no features is asked once).
+    if (this.#status !== null && this.#health !== undefined && Array.isArray(this.#health.features) && !this.#health.features.includes('status')) {
+      this.#status = null
+    }
+    if (this.#status !== null && !this.#unreachable) {
+      try {
+        const token = await this.#options.token()
+        if (token === undefined) {
+          this.#status = null
+        } else {
+          this.#status = await (this.#options.getStatus ?? getStatus)(this.#options.serverUrl, token, { health: this.#health, timeoutMs: 3000 })
+          this.#statusError = undefined
+        }
+      } catch (error) {
+        if (error instanceof OutcropError && (error.code === 'unauthorized' || error.code === 'forbidden')) this.#statusError = error
+        // Anything else (a slow answer, a 429) is tried again at the next poll; /health says whether the server is there.
+      }
+    }
+    this.#track()
+    this.#changed()
+    if (this.#status !== null && this.#inFlight.length > 0 && !this.#disposed) {
+      this.#statusTimer = setTimeout(() => void this.#pollStatus(), this.#options.statusEveryMs ?? STATUS_EVERY_MS)
+      this.#statusTimer.unref?.()
+    }
+  }
+
+  /** Note, for each session in flight, whether the status shows a request of its own. */
+  #track(): void {
+    const status = this.#status
+    if (status === null || status === undefined) return
+    const conversations = new Set((status.you.requests ?? []).map((request) => request.conversation))
+    for (const sessionId of this.#inFlight) {
+      if (conversations.has(sessionId)) this.#missingSince.delete(sessionId)
+      else if (!this.#missingSince.has(sessionId)) this.#missingSince.set(sessionId, this.#now())
+    }
+  }
+
+  #now(): number {
+    return this.#options.now?.() ?? Date.now()
+  }
+
+  #changed(): void {
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener()
+      } catch {
+        // A listener's failure is its own.
+      }
+    }
+  }
+}
+
+/** The server's name, as the person wrote it (config.json keeps it so): `ai-server.local`, without scheme or port. */
+export function hostOf(serverUrl: string): string {
+  const match = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/(\[[^\]]*\]|[^:/?#]+)/.exec(serverUrl)
+  return match?.[1]?.replace(/^\[|\]$/g, '') ?? serverUrl
+}
