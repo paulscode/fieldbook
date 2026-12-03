@@ -52,7 +52,7 @@ import { DeadlineError, withDeadline } from './deadline.ts'
 import { providerBaseUrl, runDump, startDsh, verifyRunningDsh } from './dsh.ts'
 import type { CheckResult, DshProgram, VerifyRunning } from './dsh.ts'
 import { agentFiles, isCurrentRecord, readAgentRecord, writeAgentRecord } from './files.ts'
-import { HomeWatch, homeFingerprint, SETTLE_MS, watchedFolders } from './home-watch.ts'
+import { HomeWatch, homeFingerprint, refusedName, SETTLE_MS, watchedFolders } from './home-watch.ts'
 import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './files.ts'
 import { PinFilesError, readInstall, readPinFiles, resolveDshLauncher } from './install.ts'
 import type { InstallRecord, PinFiles } from './install.ts'
@@ -201,6 +201,9 @@ const PRIVACY_CHECK_FAILED = "Fieldbook won't start the agent: a privacy check f
 /** The headline when dsh could not make its configuration dump. */
 const DUMP_FAILED = 'DeepSeek Harness could not read its configuration, so Fieldbook did not start it.'
 
+/** The headline when the watch saw a name the check refuses come into dsh's home while dsh ran or started. */
+const NAME_REFUSED = "Fieldbook stopped the agent: something the privacy check refuses was put into dsh's home while it ran."
+
 /** The headline when a check of dsh's home while dsh ran failed. */
 const HOME_CHECK_FAILED = "Fieldbook stopped the agent: something changed in dsh's home while it ran, and the privacy check of it then failed."
 
@@ -284,6 +287,8 @@ class Supervisor {
   #homeWatch: HomeWatch | undefined
   /** A check of dsh's home is waiting its turn among the checks: another change joins it. */
   #homeCheckWaiting = false
+  /** What the watch has reported since this start began that the check refuses by its name alone, gone or not. */
+  #nameFindings: CheckFinding[] = []
   /** Set while dsh is being stopped because a check failed. */
   #halt: Halt | undefined
   /** The checks while dsh runs, one at a time. */
@@ -474,6 +479,8 @@ class Supervisor {
     if (removed.length > 0) this.#log.note(`left out of dsh's environment: ${removed.join(', ')}`)
     if (proxies.length > 0) this.#log.note(`passed on to the agent's commands: ${proxies.join(', ')}; the server is reached directly`)
 
+    // From before the checks: a name the check refuses, put into dsh's home from here on, counts though it goes again.
+    this.#watchHome()
     const checked = await this.#checkNow(prepared)
     if (this.#stopped) return 'not-started'
     if (!checked.result.ok) {
@@ -539,13 +546,10 @@ class Supervisor {
     this.#readyAt = new Date().toISOString()
     await this.#setState('ready')
     this.#log.note(`DeepSeek Harness ${prepared.dshVersion} is ready (process ${started.child.pid ?? '?'})`)
-    this.#homeWatch = new HomeWatch(
-      watchedFolders(this.#options.paths),
-      { check: () => this.#onHomeChange(), unsettled: (seen) => this.#onHomeUnsettled(seen) },
-      { delayMs: this.#options.homeCheckDelayMs },
-    )
-    // What dsh's start itself changed, or anything else since the checks, is looked at in a moment.
-    this.#homeWatch.startChecks()
+    // What dsh's start itself changed, or anything else since the checks, is looked at in a moment; and a name the
+    // check refuses that came while dsh started stops it now.
+    this.#homeWatch?.startChecks()
+    if (this.#nameFindings.length > 0) void this.#haltDsh('failed', NAME_REFUSED, [...this.#nameFindings])
     return 'ready'
   }
 
@@ -567,7 +571,10 @@ class Supervisor {
         const outcome = await this.#checkOnce(prepared)
         if (this.#stopped || !outcome.result.ok) return { ...outcome, print: before }
         const after = await this.#fingerprint(folders)
-        if (after === before) return { ...outcome, print: after }
+        if (after !== before) continue
+        // What the watch saw come and go meanwhile, which the files the check read no longer showed.
+        if (this.#nameFindings.length > 0) return { result: { ok: false, findings: [...this.#nameFindings, ...outcome.result.findings] }, headline: PRIVACY_CHECK_FAILED, print: after }
+        return { ...outcome, print: after }
       }
     } catch (error) {
       // dsh's home could not be looked at, in time or at all: nothing about it holds.
@@ -697,6 +704,31 @@ class Supervisor {
       }
       await this.#haltDsh('failed', HOME_CHECK_FAILED, checked.result.findings)
     }).catch((error: unknown) => this.#log.note(`could not check dsh's home again: ${messageOf(error)}`))
+  }
+
+  /**
+   * Watch dsh's home for this start: names at once (#onHomeName), and, once dsh is ready, changes (#onHomeChange,
+   * #onHomeUnsettled).
+   */
+  #watchHome(): void {
+    this.#homeWatch?.close()
+    this.#nameFindings = []
+    this.#homeWatch = new HomeWatch(
+      watchedFolders(this.#options.paths),
+      { check: () => this.#onHomeChange(), unsettled: (seen) => this.#onHomeUnsettled(seen), name: (folder, name) => this.#onHomeName(folder, name) },
+      { delayMs: this.#options.homeCheckDelayMs },
+    )
+  }
+
+  /**
+   * A name the watch reported: when the check refuses it, it is kept (the checks of this start fail with it), and dsh,
+   * when it runs, is stopped at once, whether or not the name is still there.
+   */
+  #onHomeName(folder: string, name: string): void {
+    const finding = refusedName(this.#options.paths, folder, name)
+    if (finding === undefined) return
+    if (!this.#nameFindings.some((kept) => kept.message === finding.message) && this.#nameFindings.length < 20) this.#nameFindings.push(finding)
+    if (this.#state === 'ready' && this.#halt === undefined) void this.#haltDsh('failed', NAME_REFUSED, [finding])
   }
 
   /**

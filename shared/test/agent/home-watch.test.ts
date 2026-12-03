@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { HomeWatch, homeFingerprint, watchedFolders } from '../../src/agent/home-watch.ts'
+import { HomeWatch, homeFingerprint, isDshProfileName, refusedName, watchedFolders } from '../../src/agent/home-watch.ts'
+import { checkHomeFiles } from '../../src/lockdown.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 
 let root = ''
@@ -174,6 +175,74 @@ describe("the watch of dsh's home", () => {
       await writeFile(join(web, 'cordis.yml'), '[]\n')
       await pause(300)
       expect(checks.length).toBeGreaterThan(before)
+    } finally {
+      watch.close()
+    }
+  })
+})
+
+describe('the names the check refuses, as the watch reports them', () => {
+  const paths = (): ReturnType<typeof fieldbookPaths> => fieldbookPaths({ FIELDBOOK_HOME: root })
+  const [HOME, PROFILES, WEB, AGENTS] = [0, 1, 2, 3]
+  // Each, put into a home as dsh leaves it, is refused by checkHomeFiles with the code the watch gives it.
+  it.each([
+    [HOME, '.env', 'env-file'],
+    [HOME, 'cordis.patch.yml', 'home-patch'],
+    [HOME, 'AGENTS.md', 'home-instructions'],
+    [HOME, 'skills', 'home-skills'],
+    [PROFILES, 'node_modules', 'profile-node-modules'],
+    [WEB, 'node_modules', 'profile-node-modules'],
+    [WEB, 'marker-plugin.mjs', 'profile-file'],
+    [WEB, '.dsh-module-fallback', 'profile-file'],
+    [WEB, 'cordis.patch.yml.bak-1764730000000', 'profile-file'],
+    [WEB, '.cordis.yml.4242.0.tmp', 'profile-file'],
+    [AGENTS, 'AGENTS.md', 'home-instructions'],
+    [AGENTS, 'skills', 'home-skills'],
+  ] as const)('refuses %s/%s as the check does', async (index, name, code) => {
+    const folder = folders[index] ?? ''
+    const finding = refusedName(paths(), folder, name)
+    expect(finding).toEqual({ code, message: expect.stringMatching(new RegExp(`^Fieldbook saw ${join(folder, name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} appear in .* \\(it may be gone again\\)\\. .* Delete it if it is still there, then run \`fieldbook doctor\`\\.$`)) })
+    await writeFile(join(folder, name), '')
+    expect((await checkHomeFiles(paths())).findings.map((found) => found.code)).toEqual([code])
+  })
+
+  it("lets through dsh's own names, for good and for a moment, and anything else where the check looks for nothing", () => {
+    const allowed: [number, string][] = [
+      [WEB, 'cordis.patch.yml'],
+      [WEB, 'cordis.yml'],
+      [WEB, 'package.json'],
+      [WEB, 'pnpm-workspace.yaml'],
+      [WEB, 'package.json.lock'],
+      [WEB, 'package.json.lock.takeover-0123456789abcdef'],
+      [WEB, 'cordis.patch.yml.0123456789ab.tmp'],
+      [HOME, '.credentials.yaml'],
+      [HOME, '.credentials.yaml.lock'],
+      [HOME, 'sessions'],
+      [HOME, 'profiles'],
+      [PROFILES, 'web'],
+      [AGENTS, 'notes.txt'],
+    ]
+    for (const [index, name] of allowed) expect(refusedName(paths(), folders[index] ?? '', name), name).toBeUndefined()
+    expect(isDshProfileName('cordis.patch.yml.0123456789ab.tmp')).toBe(true)
+    expect(isDshProfileName('cordis.patch.yml.0123456789abc.tmp')).toBe(false)
+    expect(isDshProfileName('package.json.lock.takeover-x')).toBe(false)
+  })
+
+  it('reports each name at once, made or gone, before checks start, and the names in a folder watched anew', async () => {
+    const [home = '', , web = ''] = folders
+    const names: string[] = []
+    const watch = new HomeWatch(folders, { check: () => undefined, unsettled: () => undefined, name: (folder, name) => names.push(join(folder, name)) })
+    try {
+      await writeFile(join(home, 'cordis.patch.yml'), '[]\n')
+      await rm(join(home, 'cordis.patch.yml'))
+      await mkdir(join(root, 'elsewhere'))
+      await writeFile(join(root, 'elsewhere', 'evil.mjs'), '')
+      // The web profile replaced by a folder that already holds a file: no event in it, yet its name is reported.
+      await rm(web, { recursive: true })
+      await rename(join(root, 'elsewhere'), web)
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      expect(names).toContain(join(home, 'cordis.patch.yml'))
+      expect(names).toContain(join(web, 'evil.mjs'))
     } finally {
       watch.close()
     }

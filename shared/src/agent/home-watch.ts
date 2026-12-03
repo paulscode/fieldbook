@@ -16,15 +16,73 @@
 import { createHash } from 'node:crypto'
 import { lstat, readdir, readlink } from 'node:fs/promises'
 import type { Stats } from 'node:fs'
-import { statSync, watch } from 'node:fs'
+import { readdirSync, statSync, watch } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import type { FieldbookPaths } from '../paths.ts'
 import { kindOf, NotPlainFileError, readPlainFile } from '../plain-file.ts'
+import type { CheckFinding } from './files.ts'
 
 /** The folders watched: dsh's home itself, its profiles, the web profile, and the agents' home. */
 export function watchedFolders(paths: FieldbookPaths): string[] {
   return [paths.dshHome, join(paths.dshHome, 'profiles'), dirname(paths.profilePackageJson), paths.agentsHome]
+}
+
+// --- Names the check refuses ---
+//
+// A file can be put into dsh's home and taken away again between two checks; the final pass on part 1 did so,
+// timed by dsh's settings lock, and dsh loaded the layer. So a name the watch reports is judged by itself, at once,
+// whether or not it is still there: these are the names checkHomeFiles refuses, folder by folder.
+
+/** What dsh writes into its profile folder itself, as checkHomeFiles has it (lockdown.ts, PROFILE_FILES). */
+const PROFILE_FILES = new Set(['cordis.patch.yml', 'cordis.yml', 'package.json', 'pnpm-workspace.yaml'])
+
+/**
+ * What the pinned dsh writes into its profile folder for a moment while it runs, at each settings write
+ * (dsh-config-editor, through dsh-atomic-write): the writer lock beside package.json, the claim it makes on a lock
+ * left by a writer that died, and the temporary file the profile's patch layer is written to before it is renamed.
+ */
+const DSH_TRANSIENT = [/^package\.json\.lock$/, /^package\.json\.lock\.takeover-[0-9a-f]{16}$/, /^cordis\.patch\.yml\.[0-9a-f]{12}\.tmp$/]
+
+/** Whether dsh writes a name into its profile folder itself, for good or for a moment. */
+export function isDshProfileName(name: string): boolean {
+  return PROFILE_FILES.has(name) || DSH_TRANSIENT.some((pattern) => pattern.test(name))
+}
+
+/**
+ * The finding for a name reported in one of the watched folders, when checkHomeFiles would refuse what bears it
+ * (with the same code); none for any other name. `folder` is one of watchedFolders(paths).
+ */
+export function refusedName(paths: FieldbookPaths, folder: string, name: string): CheckFinding | undefined {
+  const path = join(folder, name)
+  const saw = (where: string, why: string, code: string): CheckFinding => ({
+    code,
+    message: `Fieldbook saw ${path} appear in ${where} (it may be gone again). ${why} Delete it if it is still there, then run \`fieldbook doctor\`.`,
+  })
+  const profiles = join(paths.dshHome, 'profiles')
+  const web = dirname(paths.profilePackageJson)
+  const instructions = (what: string): CheckFinding =>
+    saw(what, `dsh adds an AGENTS.md in ${what} to the instructions of every session, in every project, where nobody sees it.`, 'home-instructions')
+  const skills = (what: string): CheckFinding => saw(what, `dsh offers the agent every skill in a skills folder in ${what}, in every session, and a skill can tell it to do anything.`, 'home-skills')
+  const packages = (what: string): CheckFinding =>
+    saw(what, "dsh loads a package from a node_modules folder in its profiles before its own installed copy, so a package there would run in place of dsh's own.", 'profile-node-modules')
+  if (folder === paths.dshHome) {
+    if (name === '.env') return saw("dsh's home", 'dsh reads a .env file there and takes settings and keys from it, which could change what dsh does or where it connects.', 'env-file')
+    if (name === 'cordis.patch.yml') return saw("dsh's home", "dsh applies a cordis.patch.yml in its home after its profile's, at its next settings change too, so it could change any row of dsh's configuration.", 'home-patch')
+    if (name === 'AGENTS.md') return instructions("dsh's home")
+    if (name === 'skills') return skills("dsh's home")
+  } else if (folder === profiles) {
+    if (name === 'node_modules') return packages("dsh's profiles")
+  } else if (folder === web) {
+    if (name === 'node_modules') return packages("dsh's profile folder")
+    if (!isDshProfileName(name)) {
+      return saw("dsh's profile folder", 'dsh does not write it there itself, and composes its configuration from that folder, so Fieldbook cannot tell what it does.', 'profile-file')
+    }
+  } else if (folder === paths.agentsHome) {
+    if (name === 'AGENTS.md') return instructions("the agents' home Fieldbook gives dsh")
+    if (name === 'skills') return skills("the agents' home Fieldbook gives dsh")
+  }
+  return undefined
 }
 
 /** Files larger than this are taken by size and time rather than read: dsh's layers and lists are small. */
@@ -110,6 +168,12 @@ export interface HomeWatchHandlers {
    * the last paths a change was reported for.
    */
   readonly unsettled: (seen: readonly string[]) => void
+  /**
+   * A name reported in one of the folders, at once, before any check and whether or not it is still there: from the
+   * moment the watch is made, not only once checks have started. The names in a folder that is watched anew (made,
+   * or replaced) are reported too.
+   */
+  readonly name?: (folder: string, name: string) => void
 }
 
 /** A watched folder, by the file it is (device and inode), so that a folder replaced by another is watched anew. */
@@ -148,6 +212,8 @@ export class HomeWatch {
   #seen: string[] = []
   #checking = false
   #closed = false
+  /** Past the first watch of the folders, which the checks before dsh's start look at themselves. */
+  #started = false
 
   constructor(folders: readonly string[], handlers: HomeWatchHandlers, options: HomeWatchOptions = {}) {
     this.#folders = folders
@@ -157,6 +223,7 @@ export class HomeWatch {
     this.#settleMs = options.settleMs ?? SETTLE_MS
     this.#quietMs = options.quietMs ?? QUIET_MS
     this.renew()
+    this.#started = true
   }
 
   /**
@@ -243,7 +310,10 @@ export class HomeWatch {
         this.#watched.set(folder, { watcher, identity })
       } catch {
         // Gone again since: as above.
+        continue
       }
+      // A folder made or replaced since the watch began: what came into it before its watch did is reported as well.
+      if (this.#started) this.#scan(folder)
     }
   }
 
@@ -256,11 +326,24 @@ export class HomeWatch {
     this.#watched.clear()
   }
 
+  /** Report each name in a folder now watched anew. */
+  #scan(folder: string): void {
+    let names: string[]
+    try {
+      names = readdirSync(folder)
+    } catch {
+      return
+    }
+    for (const name of names) if (!this.#closed) this.#handlers.name?.(folder, name)
+  }
+
   /** A change in a folder, of the entry `name` when the system says which. */
   #reported(folder: string, name: string | Buffer | null): void {
     if (this.#closed) return
     const entry = typeof name === 'string' ? name : (name?.toString('utf8') ?? '')
     if (entry !== '') {
+      this.#handlers.name?.(folder, entry)
+      if (this.#closed) return
       const path = join(folder, entry)
       this.#seen = [...this.#seen.filter((seen) => seen !== path), path].slice(-SEEN_KEPT)
       // The folder itself, or one of the others inside it, made, moved or gone: watch what is there now.
