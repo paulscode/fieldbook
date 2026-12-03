@@ -12,7 +12,9 @@ describe('which files a command runs, of those this session changed', () => {
     const changed = ['package.json', 'src/retry.ts', 'tests/net.test.ts', 'vitest.config.ts', 'README.md']
     expect(changedFilesItRuns('npm install --save-dev vitest', changed)).toEqual(['package.json', 'tests/net.test.ts', 'vitest.config.ts'])
     expect(changedFilesItRuns('npx vitest run', changed)).toEqual(['package.json', 'tests/net.test.ts', 'vitest.config.ts'])
-    expect(changedFilesItRuns('git push origin main', changed)).toEqual([])
+    // git runs hooks, whose managers may be configured in package.json.
+    expect(changedFilesItRuns('git push origin main', changed)).toEqual(['package.json'])
+    expect(changedFilesItRuns('ls -la', changed)).toEqual([])
   })
 
   it('names what other ecosystems run', () => {
@@ -20,6 +22,26 @@ describe('which files a command runs, of those this session changed', () => {
     expect(changedFilesItRuns('make test', ['Makefile', 'src/a.c'])).toEqual(['Makefile'])
     expect(changedFilesItRuns('cargo build', ['Cargo.toml', 'build.rs', 'src/main.rs'])).toEqual(['Cargo.toml', 'build.rs'])
     expect(changedFilesItRuns('pytest -q', ['tests/test_api.py', 'conftest.py', 'api.py'])).toEqual(['conftest.py', 'tests/test_api.py'])
+  })
+
+  it('names what git runs: hooks, its configuration, and the hook managers with theirs', () => {
+    const changed = ['.git/hooks/pre-commit', '.git/config', '.husky/pre-commit', '.pre-commit-config.yaml', 'lefthook.yml', '.lintstagedrc.json', '.gitattributes', 'package.json', 'src/a.ts']
+    const run = ['.git/config', '.git/hooks/pre-commit', '.gitattributes', '.husky/pre-commit', '.lintstagedrc.json', '.pre-commit-config.yaml', 'lefthook.yml', 'package.json']
+    expect(changedFilesItRuns('git commit -m "Fix the retry test"', changed)).toEqual(run)
+    expect(changedFilesItRuns('git push origin main', changed)).toEqual(run)
+    expect(changedFilesItRuns('pre-commit run --all-files', ['.pre-commit-config.yaml', 'src/a.ts'])).toEqual(['.pre-commit-config.yaml'])
+  })
+
+  it('looks inside bash -c, sh -c and eval, and past the shell\'s keywords', () => {
+    expect(programsOf('bash -c "npm install"')).toEqual(['bash', 'npm'])
+    expect(programsOf("sh -ec 'cd app && make'")).toEqual(['sh', 'make'])
+    expect(programsOf('eval "npm install"; eval git commit')).toEqual(['eval', 'npm', 'eval', 'git'])
+    expect(programsOf('if true; then npm install; fi')).toEqual(['true', 'npm'])
+    expect(programsOf('for f in a b; do pytest $f; done')).toEqual(['for', 'pytest'])
+    expect(programsOf('(cd app && npm test) & wait')).toEqual(['npm', 'wait'])
+    expect(changedFilesItRuns('bash -c "npm install"', ['package.json'])).toEqual(['package.json'])
+    expect(changedFilesItRuns('if true; then npm install; fi', ['package.json'])).toEqual(['package.json'])
+    expect(changedFilesItRuns('sh ./build.sh', ['build.sh'])).toEqual(['build.sh'])
   })
 
   it('names a script the command runs by its path', () => {

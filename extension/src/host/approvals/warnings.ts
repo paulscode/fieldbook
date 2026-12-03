@@ -13,6 +13,13 @@ interface Rule {
 
 const TEST_FILES = /(^|\/)(tests?|__tests__|spec)\/|\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)test_[^/]*\.py$|_test\.(py|go)$|(^|\/)conftest\.py$/
 const TEST_CONFIG = /(^|\/)(vitest|jest|playwright|karma|cypress)\.config\.[cm]?[jt]s$|(^|\/)\.mocharc(\.[a-z]+)?$|(^|\/)(pytest\.ini|tox\.ini|noxfile\.py|setup\.cfg)$/
+/**
+ * What git runs: its hooks, and what its configuration names (`core.fsmonitor` and `core.hooksPath`, aliases,
+ * filters and diff drivers, which `.gitattributes` and `.gitmodules` bring in); and the hook managers it runs through
+ * them (husky, pre-commit, lefthook, lint-staged), with their configuration, some of it in package.json.
+ */
+const GIT_FILES =
+  /(^|\/)\.git\/(config|hooks\/[^/]+)$|(^|\/)\.(husky|githooks)\/.+$|(^|\/)\.git(attributes|modules)$|(^|\/)\.pre-commit-(config|hooks)\.ya?ml$|(^|\/)\.?lefthook(-local)?\.ya?ml$|(^|\/)(\.lintstagedrc[^/]*|lint-staged\.config\.[cm]?[jt]s)$|(^|\/)package\.json$/
 
 const RULES: readonly Rule[] = [
   // npm, yarn, pnpm and bun run the scripts of package.json (install runs the lifecycle scripts).
@@ -32,16 +39,28 @@ const RULES: readonly Rule[] = [
   { programs: /^(npm|yarn|pnpm|bun|npx|vitest|jest|mocha|playwright|pytest|py\.test|tox|nox|ctest)$/, files: TEST_FILES },
   { programs: /^(npm|yarn|pnpm|bun|npx|vitest|jest|mocha|playwright|pytest|py\.test|tox|nox)$/, files: TEST_CONFIG },
   { programs: /^(go|cargo)$/, files: TEST_FILES },
+  { programs: /^(git|pre-commit|husky|lefthook|lint-staged)$/, files: GIT_FILES },
 ]
 
-/** Words that start another program rather than being one. */
-const PREFIXES = new Set(['sudo', 'env', 'exec', 'time', 'nice', 'nohup', 'command', 'xargs', 'timeout'])
+/** Words that start another program rather than being one: prefixes, and the shell's own keywords. */
+const PREFIXES = new Set(['sudo', 'env', 'exec', 'time', 'nice', 'nohup', 'command', 'builtin', 'xargs', 'timeout', 'stdbuf', 'doas', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', '!'])
 
-/** The programs a command line starts: the first word of each part, past `cd …`, assignments and prefixes. */
-export function programsOf(command: string): string[] {
+/** Shells, whose `-c` takes a command line of its own. */
+const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|fish)$/
+
+/**
+ * The programs a command line starts: the first word of each part, past `cd …`, assignments, prefixes and the
+ * shell's keywords; and those of the command lines it hands on (`bash -c "…"`, `eval "…"`). Quotes are not
+ * followed: a quoted `;` splits too, which can only find more.
+ */
+export function programsOf(command: string, depth = 0): string[] {
   const programs: string[] = []
-  for (const part of command.split(/&&|\|\||[;|\n]|\$\(|`/)) {
-    const words = part.trim().split(/\s+/).filter((word) => word !== '')
+  for (const part of command.split(/&&|\|\||[;|&\n(){}]|\$\(|`/)) {
+    const words = part
+      .trim()
+      .split(/\s+/)
+      .map((word) => word.replace(/^['"]+|['"]+$/g, ''))
+      .filter((word) => word !== '')
     let index = 0
     while (index < words.length) {
       const word = words[index] ?? ''
@@ -52,10 +71,18 @@ export function programsOf(command: string): string[] {
       break
     }
     const program = words[index]
-    if (program === undefined || program === 'cd') continue
-    programs.push(basename(program))
+    if (program === undefined || program === 'cd' || program === 'fi' || program === 'done' || program === 'esac') continue
+    const name = basename(program)
+    programs.push(name)
     // `python -m pip`, `python -m pytest`: the module is the program.
-    if (/^python[0-9.]*$/.test(basename(program)) && words[index + 1] === '-m' && words[index + 2] !== undefined) programs.push(words[index + 2] ?? '')
+    if (/^python[0-9.]*$/.test(name) && words[index + 1] === '-m' && words[index + 2] !== undefined) programs.push(words[index + 2] ?? '')
+    if (depth >= 3) continue
+    // A command line handed on: what `bash -c` and `eval` run.
+    if (name === 'eval') programs.push(...programsOf(words.slice(index + 1).join(' '), depth + 1))
+    if (SHELLS.test(name)) {
+      const flag = words.findIndex((word, at) => at > index && /^-[A-Za-z]*c[A-Za-z]*$/.test(word))
+      if (flag !== -1) programs.push(...programsOf(words.slice(flag + 1).join(' '), depth + 1))
+    }
   }
   return programs
 }
