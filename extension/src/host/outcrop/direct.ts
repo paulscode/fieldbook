@@ -1,0 +1,152 @@
+// Asking the server directly, never through a proxy. VS Code patches the extension host's `fetch`, and the `http`
+// and `https` modules extensions load, so that their requests go through the proxy VS Code is set to use
+// (`http.proxy`, or the system's): the status request carries this computer's token in its header, and it must reach
+// the server alone. So the monitor's two GETs go through this small HTTP/1.1 client, made on `node:net` and
+// `node:tls`, which VS Code does not patch: one connection per request, closed after the answer.
+import { connect as connectTcp } from 'node:net'
+import type { Socket } from 'node:net'
+import * as tls from 'node:tls'
+
+/** What `fetch` takes and gives, as far as Fieldbook's requests to the server need it. */
+export interface DirectInit {
+  readonly headers: Readonly<Record<string, string>>
+  readonly signal: AbortSignal
+  /** Only `error`: a redirect fails, as `fetch` does with it. */
+  readonly redirect: 'error'
+}
+
+export interface DirectResponse {
+  readonly status: number
+  text(): Promise<string>
+}
+
+/** The most an answer may be: `/health` and the status are a few kilobytes. */
+const MAX_ANSWER_BYTES = 4 * 1024 * 1024
+
+/** A GET to an `http:` or `https:` address, straight to the host it names. */
+export function directFetch(url: URL, init: DirectInit): Promise<DirectResponse> {
+  return new Promise((resolve, reject) => {
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      reject(new TypeError(`Fieldbook asks only http and https addresses, not ${url.protocol}`))
+      return
+    }
+    for (const [name, value] of Object.entries(init.headers)) {
+      if (!/^[A-Za-z0-9-]+$/.test(name) || /[\r\n]/.test(value)) {
+        reject(new TypeError('A header cannot be sent: it has a line break, or its name is not one.'))
+        return
+      }
+    }
+    if (init.signal.aborted) {
+      reject(abortError(init.signal))
+      return
+    }
+    const secure = url.protocol === 'https:'
+    const host = url.hostname.replace(/^\[|\]$/g, '')
+    const port = url.port === '' ? (secure ? 443 : 80) : Number(url.port)
+    const socket: Socket = secure ? tls.connect({ host, port, servername: isIp(host) ? undefined : host, ALPNProtocols: ['http/1.1'], ...certificates() }) : connectTcp({ host, port })
+    const chunks: Buffer[] = []
+    let size = 0
+    let settled = false
+    const finish = (error: Error | undefined, response?: DirectResponse): void => {
+      if (settled) return
+      settled = true
+      init.signal.removeEventListener('abort', onAbort)
+      socket.destroy()
+      if (error !== undefined) reject(error)
+      else if (response !== undefined) resolve(response)
+    }
+    const onAbort = (): void => finish(abortError(init.signal))
+    init.signal.addEventListener('abort', onAbort, { once: true })
+    socket.once(secure ? 'secureConnect' : 'connect', () => {
+      const lines = [`GET ${url.pathname}${url.search} HTTP/1.1`, `Host: ${url.host}`, 'Connection: close', 'Accept-Encoding: identity', 'User-Agent: Fieldbook']
+      for (const [name, value] of Object.entries(init.headers)) lines.push(`${name}: ${value}`)
+      socket.write(`${lines.join('\r\n')}\r\n\r\n`)
+    })
+    /** The answer, once it is whole: at the end of the connection, or as soon as its length says it has all come. */
+    const answered = (ended: boolean): void => {
+      try {
+        const answer = parseAnswer(Buffer.concat(chunks), ended)
+        if (answer === undefined) {
+          if (ended) throw new Error('The connection closed before the whole answer came.')
+          return
+        }
+        if (answer.status >= 300 && answer.status < 400) throw new TypeError(`The server answered with a redirect (HTTP ${answer.status}), which Fieldbook does not follow.`)
+        finish(undefined, { status: answer.status, text: () => Promise.resolve(answer.body) })
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)))
+      }
+    }
+    socket.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > MAX_ANSWER_BYTES) {
+        finish(new Error('The server answered with more than Fieldbook reads.'))
+        return
+      }
+      chunks.push(chunk)
+      answered(false)
+    })
+    socket.once('error', (error) => finish(error))
+    socket.once('end', () => answered(true))
+    socket.once('close', () => answered(true))
+  })
+}
+
+/**
+ * An HTTP/1.1 answer: its status and its body, as text; `undefined` while it is not whole (a body with neither a
+ * length nor chunks is whole only when the connection ends, which the caller knows).
+ */
+export function parseAnswer(raw: Buffer, ended = false): { status: number; body: string } | undefined {
+  const end = raw.indexOf('\r\n\r\n')
+  if (end === -1) return undefined
+  const head = raw.subarray(0, end).toString('latin1').split('\r\n')
+  const status = /^HTTP\/1\.[01] (\d{3})(?: |$)/.exec(head[0] ?? '')
+  if (status === null) throw new Error('The server did not answer in HTTP.')
+  const headers = new Map<string, string>()
+  for (const line of head.slice(1)) {
+    const colon = line.indexOf(':')
+    if (colon > 0) headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim())
+  }
+  let body: Buffer | undefined = raw.subarray(end + 4)
+  const code = Number(status[1])
+  const length = headers.get('content-length')
+  if (/(^|,)\s*chunked\s*$/i.test(headers.get('transfer-encoding') ?? '')) body = unchunk(body)
+  else if (length !== undefined && /^\d+$/.test(length)) body = body.length < Number(length) ? undefined : body.subarray(0, Number(length))
+  else if (!ended && code !== 204 && code !== 304) body = undefined
+  return body === undefined ? undefined : { status: code, body: new TextDecoder('utf-8').decode(body) }
+}
+
+/** A chunked body, put back together; `undefined` while not all of it has come. */
+function unchunk(body: Buffer): Buffer | undefined {
+  const parts: Buffer[] = []
+  let at = 0
+  for (;;) {
+    const lineEnd = body.indexOf('\r\n', at)
+    if (lineEnd === -1) return undefined
+    const size = Number.parseInt(body.subarray(at, lineEnd).toString('latin1').split(';')[0] ?? '', 16)
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error('The server sent an answer Fieldbook cannot read.')
+    if (size === 0) return Buffer.concat(parts)
+    const start = lineEnd + 2
+    if (body.length < start + size + 2) return undefined
+    parts.push(body.subarray(start, start + size))
+    at = start + size + 2
+  }
+}
+
+/** The authorities a certificate may come from: Node's own, any extra ones, and the system's, where Node can say. */
+function certificates(): { ca?: string[] } {
+  const get = (tls as { getCACertificates?: (type: string) => string[] }).getCACertificates
+  if (get === undefined) return {}
+  try {
+    return { ca: [...new Set([...get('default'), ...get('system')])] }
+  } catch {
+    return {}
+  }
+}
+
+function isIp(host: string): boolean {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')
+}
+
+function abortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new DOMException('The request was stopped.', 'AbortError')
+}

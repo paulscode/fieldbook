@@ -25,6 +25,7 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
   let current = folder
   let chosen: string | undefined
   let choices = 0
+  let proxy: string | undefined
   const memory = new Map<string, string | undefined>()
   let saves = 0
   const env: HostEnvironment = {
@@ -36,6 +37,7 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
       return true
     },
     settings: () => ({ ...SETTINGS, ...settings }),
+    proxy: () => proxy,
     offeredChips: (): ContextChip[] => offered,
     selection: async () => ({ text: 'const a = 1', language: 'typescript' }),
     remember: async (key, value) => void memory.set(key, value),
@@ -74,6 +76,9 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
       chosen = path
     },
     choices: () => choices,
+    setProxy: (value: string | undefined) => {
+      proxy = value
+    },
     setFolder: (next: ReturnType<HostEnvironment['folder']>) => {
       current = next
     },
@@ -196,6 +201,18 @@ describe('what keeps the panel from working, in its words (PLAN §4.12)', () => 
     const { host: h } = host({ env })
     h.runDoctor()
     expect(env.terminals).toEqual([{ name: 'Fieldbook doctor', text: "'/home/you/fb-home/bin/fieldbook' doctor", run: true, env: { FIELDBOOK_HOME: '/home/you/fb-home' } }])
+  })
+
+  it("says that VS Code's proxy is not used for the server: in the panel, and with doctor", () => {
+    const env = environment()
+    const { host: h } = host({ env })
+    expect(h.state.privacy).toEqual([])
+    env.setProxy('http://proxy.example:3128')
+    h.environmentChanged()
+    const note = 'VS Code is set to use a proxy (http://proxy.example:3128). Fieldbook does not use it for your server: the panel and the agent reach your server directly. The agent\'s commands may use the proxies set in your environment.'
+    expect(h.state.privacy).toEqual([note])
+    h.runDoctor()
+    expect(env.terminals.at(-1)).toEqual({ name: 'Fieldbook doctor', text: `printf '%s\\n' '${note.replace(/'/g, "'\\''")}'; '/home/you/.local/bin/fieldbook' doctor`, run: true, env: { FIELDBOOK_VSCODE_PROXY: 'http://proxy.example:3128' } })
   })
 })
 

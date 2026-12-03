@@ -33,10 +33,22 @@ export class OutcropError extends Error {
   }
 }
 
+/** What sends a request: `fetch`, or a stand-in with the same shape for the little Fieldbook asks of it. */
+export type Fetcher = (
+  url: URL,
+  init: { readonly headers: Readonly<Record<string, string>>; readonly signal: AbortSignal; readonly redirect: 'error' },
+) => Promise<{ readonly status: number; text(): Promise<string> }>
+
 export interface RequestOptions {
   readonly signal?: AbortSignal | undefined
   /** Ten seconds when left out. */
   readonly timeoutMs?: number | undefined
+  /**
+   * What sends the request; the global `fetch` when left out. VS Code's extension host gives its own: VS Code makes
+   * the global `fetch` there go through the proxy it is set to use, and the server is reached directly, never
+   * through a proxy (a status request carries this computer's token).
+   */
+  readonly fetch?: Fetcher | undefined
 }
 
 /** The origin (`http://name:port`) of a server address such as config.json's `server.url`. */
@@ -67,7 +79,7 @@ export async function getJson(
   let status: number
   let text: string
   try {
-    const response = await fetch(url, { headers: { accept: 'application/json', ...headers }, signal, redirect: 'error' })
+    const response = await (options.fetch ?? fetch)(url, { headers: { accept: 'application/json', ...headers }, signal, redirect: 'error' })
     status = response.status
     text = await response.text()
   } catch (error) {

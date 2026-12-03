@@ -118,7 +118,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       await picked?.run()
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration('fieldbook')) changed()
+      if (event.affectsConfiguration('fieldbook') || event.affectsConfiguration('http.proxy')) changed()
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(changed),
     vscode.workspace.onDidChangeWorkspaceFolders(changed),

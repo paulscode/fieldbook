@@ -529,6 +529,11 @@ export interface PanelState {
   readonly blocker: Blocker | undefined
   /** The folder Fieldbook works on, once there is one. */
   readonly folder: FolderView | undefined
+  /**
+   * What this window's configuration means for where requests go (VS Code's proxy, say), one sentence each: the
+   * panel says it where it introduces itself.
+   */
+  readonly privacy: readonly string[]
   readonly agent: AgentView
   readonly server: ServerView | undefined
   readonly status: StatusLine | undefined

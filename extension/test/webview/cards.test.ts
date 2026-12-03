@@ -134,6 +134,7 @@ describe("the session's mode, in the message box", () => {
     notices: [],
     settings: SETTINGS,
     folder: { path: FOLDER, name: 'project', several: false },
+    privacy: [],
   })
   const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, subscribe: () => () => undefined, onFocus: () => () => undefined, send: () => undefined } }))
 
@@ -166,6 +167,7 @@ describe('the folder, named in the panel', () => {
     notices: [],
     settings: SETTINGS,
     folder: { path: FOLDER, name: 'project', several: false },
+    privacy: [],
   })
   const text = (panel: PanelState): string =>
     renderToStaticMarkup(createElement(App, { host: { state: panel, subscribe: () => () => undefined, onFocus: () => () => undefined, send: () => undefined } }))

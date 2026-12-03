@@ -114,6 +114,13 @@ export class VsCodeEnvironment implements HostEnvironment {
     }
   }
 
+  proxy(): string | undefined {
+    const value = vscode.workspace.getConfiguration('http').get<unknown>('proxy')
+    if (typeof value !== 'string' || value.trim() === '') return undefined
+    // A proxy's address can carry a user and a password: never shown.
+    return value.trim().replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, '$1')
+  }
+
   async openLink(href: string): Promise<void> {
     // VS Code asks the person before it opens a link to a site they have not trusted.
     await vscode.env.openExternal(vscode.Uri.parse(href, true))

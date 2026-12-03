@@ -109,6 +109,11 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
       <div className="empty">
         <p>Ask Fieldbook to read, change or explain the code in this folder.</p>
         <p className="muted">It works in a sandbox: it changes files only in this folder, and asks before anything outside it.</p>
+        {state.privacy.map((note) => (
+          <p key={note} className="muted privacy-note">
+            {note}
+          </p>
+        ))}
       </div>
     )
   }

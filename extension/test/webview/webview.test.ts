@@ -16,6 +16,7 @@ const STATE = {
   notices: [],
   settings: { sendWithEnter: true, showThinking: 'folded' },
   folder: undefined,
+  privacy: [],
 } as PanelState
 
 function page() {

@@ -14,6 +14,7 @@ const BASE: PanelState = {
   notices: [],
   settings: { sendWithEnter: true, showThinking: 'folded' },
   folder: undefined,
+  privacy: [],
 }
 
 /** A panel that keeps what it was sent, as the webview does. */

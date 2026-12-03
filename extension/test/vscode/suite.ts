@@ -2,12 +2,16 @@
 // view registers in the secondary side bar and its page runs under its content security policy, and a message goes
 // from the host to a stand-in for the agent and its answer back to the panel. No agent and no server are used.
 import { strict as assert } from 'node:assert'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { getHealth } from '@fieldbook/shared'
 import * as vscode from 'vscode'
 import { applyPatches, sameValue } from '../../src/shared/bridge.ts'
 import type { HostMessage } from '../../src/shared/bridge.ts'
 import type { PanelState } from '../../src/shared/model.ts'
 import type { FieldbookApi } from '../../src/host/extension.ts'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
+import { directFetch } from '../../src/host/outcrop/direct.ts'
 import { FakeBackend } from '../fake-backend.ts'
 
 const OK: InstallVerdict = {
@@ -107,6 +111,40 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(fake.answers.length, 0)
       await host.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'deny' })
       assert.deepEqual(fake.answers.map((answer) => answer.decision), ['rejected'])
+    },
+  ],
+  [
+    "asks the server straight, never through the proxy VS Code is set to use, and says so in the panel",
+    async () => {
+      const proxied: string[] = []
+      const server = createServer((request, response) => {
+        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'ok', service: 'strata' }))
+        request.resume()
+      })
+      const proxy = createServer((request, response) => {
+        proxied.push(`${request.method ?? ''} ${request.url ?? ''}`)
+        response.writeHead(502).end()
+      })
+      proxy.on('connect', (request: { url?: string }, socket: { destroy(): void }) => {
+        proxied.push(`CONNECT ${request.url ?? ''}`)
+        socket.destroy()
+      })
+      const listen = (one: ReturnType<typeof createServer>): Promise<number> => new Promise((resolve) => one.listen(0, '127.0.0.1', () => resolve((one.address() as AddressInfo).port)))
+      const [serverPort, proxyPort] = await Promise.all([listen(server), listen(proxy)])
+      const http = vscode.workspace.getConfiguration('http')
+      try {
+        await http.update('proxy', `http://127.0.0.1:${proxyPort}`, vscode.ConfigurationTarget.Global)
+        const health = await getHealth(`http://127.0.0.1:${serverPort}`, { fetch: directFetch, timeoutMs: 5000 })
+        assert.equal(health.service, 'strata')
+        assert.deepEqual(proxied, [])
+        const testing = api.testing
+        assert.ok(testing)
+        await until(() => testing.host().state.privacy.some((note) => note.startsWith(`VS Code is set to use a proxy (http://127.0.0.1:${proxyPort}).`)), 'the privacy note')
+      } finally {
+        await http.update('proxy', undefined, vscode.ConfigurationTarget.Global)
+        server.close()
+        proxy.close()
+      }
     },
   ],
   [

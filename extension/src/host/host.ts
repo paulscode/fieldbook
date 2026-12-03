@@ -67,6 +67,8 @@ export interface HostEnvironment {
    */
   confirm(message: string, detail: string, action: string): Promise<boolean>
   openLink(href: string): Promise<void>
+  /** VS Code's own proxy setting (`http.proxy`), with any user and password left out; `undefined` when none is set. */
+  proxy(): string | undefined
   /** A terminal with a command in it: run at once, or typed for the person to run. */
   terminal(name: string, text: string, run: boolean, env: Readonly<Record<string, string>>): void
   command(id: 'openFolder' | 'manageTrust'): Promise<void>
@@ -403,7 +405,11 @@ export class FieldbookHost {
   runDoctor(): void {
     const home = this.#env.settings().home.trim()
     const { paths } = this.#setup.paths(home)
-    this.#env.terminal('Fieldbook doctor', `${shellQuote(paths.binLink)} doctor`, true, home === '' ? {} : { FIELDBOOK_HOME: home })
+    // What only VS Code knows goes with it: its own proxy setting, said first in the terminal and passed on.
+    const proxy = this.#env.proxy()
+    const said = proxy === undefined ? '' : `printf '%s\\n' ${shellQuote(words.proxyNote(proxy, this.#monitor?.host))}; `
+    const env: Record<string, string> = { ...(home === '' ? {} : { FIELDBOOK_HOME: home }), ...(proxy === undefined ? {} : { FIELDBOOK_VSCODE_PROXY: proxy }) }
+    this.#env.terminal('Fieldbook doctor', `${said}${shellQuote(paths.binLink)} doctor`, true, env)
   }
 
   async dispose(): Promise<void> {
@@ -779,6 +785,7 @@ export class FieldbookHost {
       notices: this.#panelNotices(projection?.conversation.sessionId),
       settings: { sendWithEnter: settings.sendWithEnter, showThinking: settings.showThinking },
       folder: folderView(this.#env.folder()),
+      privacy: this.#privacyNotes(),
     }
   }
 
@@ -801,6 +808,12 @@ export class FieldbookHost {
     if (this.#monitor?.facts.notOutcrop === true) notices.push(words.notOutcrop(this.#monitor.host))
     if (conversation?.items.some((item) => item.kind === 'tool' && item.output?.includes('no sandbox backend is usable') === true) === true) notices.push(words.noSandbox())
     return notices
+  }
+
+  /** What this window's configuration means for where requests go: said where the panel introduces itself. */
+  #privacyNotes(): readonly string[] {
+    const proxy = this.#env.proxy()
+    return proxy === undefined ? [] : [words.proxyNote(proxy, this.#monitor?.host)]
   }
 
   #now(): number {

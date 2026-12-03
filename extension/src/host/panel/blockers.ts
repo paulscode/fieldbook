@@ -157,6 +157,12 @@ export function modeNotOffered(label: string, description: string): PanelNotice 
   }
 }
 
+/** VS Code is set to use a proxy, which Fieldbook does not use for the server. */
+export function proxyNote(proxy: string, server: string | undefined): string {
+  const where = server === undefined || server === '' ? 'your server' : server
+  return `VS Code is set to use a proxy (${proxy}). Fieldbook does not use it for your server: the panel and the agent reach ${where} directly. The agent's commands may use the proxies set in your environment.`
+}
+
 export function failedAction(id: string, message: string): PanelNotice {
   return { id: `failed:${id}`, tone: 'error', text: message, actions: [SHOW_LOG] }
 }

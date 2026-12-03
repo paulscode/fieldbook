@@ -36,6 +36,7 @@ function state(conv: Conversation | undefined, extra: Partial<PanelState> = {}):
     notices: [],
     settings: { sendWithEnter: true, showThinking: 'folded' },
     folder: undefined,
+    privacy: [],
     ...extra,
   }
 }

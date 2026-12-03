@@ -1,9 +1,11 @@
 // Asking the server how it is (PLAN §4.9, §5.1): `/health` every ten seconds while the panel is visible, and not at
 // all while it is hidden; the status endpoint, where `/health` lists it among the server's features, once a second
 // and only while one of this window's requests is in flight. The token goes only into the status request's header:
-// never into a message, a log line or the panel.
+// never into a message, a log line or the panel. Both go straight to the server, never through VS Code's proxy
+// (direct.ts says why).
 import { getHealth, getStatus, OutcropError } from '@fieldbook/shared'
-import type { OutcropHealth, OutcropStatus } from '@fieldbook/shared'
+import type { OutcropFetcher, OutcropHealth, OutcropStatus } from '@fieldbook/shared'
+import { directFetch } from './direct.ts'
 import type { ServerFacts } from './phases.ts'
 
 export const HEALTH_EVERY_MS = 10_000
@@ -15,6 +17,8 @@ export interface MonitorOptions {
   /** This computer's token, read when the status endpoint is first asked; `undefined` when there is none. */
   readonly token: () => Promise<string | undefined>
   readonly log?: (line: string) => void
+  /** What sends the requests: straight to the server (`directFetch`) when left out. */
+  readonly fetch?: OutcropFetcher
   /** Stand-ins for tests. */
   readonly getHealth?: typeof getHealth
   readonly getStatus?: typeof getStatus
@@ -47,6 +51,10 @@ export class ServerMonitor {
   constructor(options: MonitorOptions) {
     this.#options = options
     this.host = hostOf(options.serverUrl)
+  }
+
+  get #fetch(): OutcropFetcher {
+    return this.#options.fetch ?? directFetch
   }
 
   /** What the phases need. */
@@ -109,7 +117,7 @@ export class ServerMonitor {
     if (this.#disposed) return
     const every = this.#options.healthEveryMs ?? HEALTH_EVERY_MS
     try {
-      const health = await (this.#options.getHealth ?? getHealth)(this.#options.serverUrl, { timeoutMs: 5000 })
+      const health = await (this.#options.getHealth ?? getHealth)(this.#options.serverUrl, { timeoutMs: 5000, fetch: this.#fetch })
       const features = this.#health?.features
       this.#health = health
       this.#checkedAt = this.#now()
@@ -153,7 +161,7 @@ export class ServerMonitor {
         if (token === undefined) {
           this.#status = null
         } else {
-          this.#status = await (this.#options.getStatus ?? getStatus)(this.#options.serverUrl, token, { health: this.#health, timeoutMs: 3000 })
+          this.#status = await (this.#options.getStatus ?? getStatus)(this.#options.serverUrl, token, { health: this.#health, timeoutMs: 3000, fetch: this.#fetch })
           this.#statusError = undefined
         }
       } catch (error) {

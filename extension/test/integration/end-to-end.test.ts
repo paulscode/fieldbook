@@ -25,6 +25,7 @@ function environment(folder: string, statusBar: string[], dialogs: string[]): Ho
   return {
     folder: () => ({ kind: 'ok', path: folder }),
     chooseFolder: async () => false,
+    proxy: () => undefined,
     settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }),
     offeredChips: () => [],
     selection: async () => undefined,
