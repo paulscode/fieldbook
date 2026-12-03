@@ -940,8 +940,9 @@ class Draft {
     }
     const quiet = !failed && (detail.tool === 'read' || detail.tool === 'edit' || detail.tool === 'todo')
     const output = quiet ? undefined : facts.output.length > OUTPUT_LIMIT ? facts.output.slice(-OUTPUT_LIMIT) : facts.output
-    // A call stopped with its turn ("tool call aborted") did not fail: it was stopped.
-    const state = facts.errorCode === 'ABORTED' ? 'cancelled' : failed ? 'failed' : 'done'
+    // A call stopped with its turn did not fail: it was stopped, whether it had begun ("tool call aborted") or not
+    // ("aborted before dispatch").
+    const state = facts.aborted ? 'cancelled' : failed ? 'failed' : 'done'
     this.#put({
       ...tool,
       state,

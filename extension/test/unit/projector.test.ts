@@ -467,6 +467,18 @@ describe('approvals as they arrive on $events', () => {
     expect(state.conversation).toMatchObject({ cwd: '/home/you/project', workingDirectory: '/home/you/project/sub' })
   })
 
+  it('draws a call stopped with its turn as stopped, whether it had begun or not', () => {
+    for (const [code, text] of [['ABORTED', 'Error: tool call aborted'], ['ABORTED_BEFORE_DISPATCH', 'Error: tool call aborted before dispatch']]) {
+      const state = projectAll(fresh(), [
+        event('turn/start', { turn: 1 }),
+        event('tool/call', { turn: 1, step: 1, callId: 'call_s', name: 'bash', arguments: JSON.stringify({ command: 'sleep 60', description: 'Wait' }) }),
+        event('tool/result', { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'call_s', content: [{ type: 'text', text }], isError: true }, error: { name: 'AbortError', code } }),
+        event('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } }),
+      ])
+      expect(of(state.conversation, 'tool')[0]?.state, code).toBe('cancelled')
+    }
+  })
+
   it('stops being answerable when the turn ends without an answer', () => {
     let state = projectAll(fresh(), turnWithCall('call_4', 'make'))
     state = projectAll(state, [{ kind: 'interaction', interaction: approvalRequest('call_4') }, event('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })])

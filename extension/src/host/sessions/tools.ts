@@ -301,6 +301,8 @@ export interface ResultFacts {
   readonly exitCode: number | undefined
   /** dsh's own name for a failure (`FS_EDIT_NOT_FOUND`, `INVALID_ARGS`, …). */
   readonly errorCode: string | undefined
+  /** dsh stopped the call with its turn: before it began, or while it ran. */
+  readonly aborted: boolean
   /** Where a command ran, as dsh reports it. */
   readonly cwd: string | undefined
 }
@@ -332,6 +334,7 @@ export function resultFacts(data: Record<string, unknown>): ResultFacts {
     found: typeof total === 'number' ? total : Array.isArray(paths) ? paths.length : undefined,
     exitCode: marker === null ? undefined : Number(marker[1]),
     errorCode: typeof error['code'] === 'string' ? error['code'] : undefined,
+    aborted: error['code'] === 'ABORTED' || error['code'] === 'ABORTED_BEFORE_DISPATCH',
     cwd: typeof meta['cwd'] === 'string' && isAbsolute(meta['cwd']) ? meta['cwd'] : undefined,
   }
 }
