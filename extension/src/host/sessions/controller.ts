@@ -120,7 +120,10 @@ export class SessionController {
     await this.#require().setMode(mode)
   }
 
-  /** Continue a turn that was cut off (dsh was started again, or the turn failed): an empty prompt does that. */
+  /**
+   * Continue a turn that failed with an error of the server's: an empty prompt, which dsh takes only then
+   * (`activity.continuable`).
+   */
   async continue(): Promise<void> {
     await this.#require().prompt([])
   }

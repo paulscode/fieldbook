@@ -108,11 +108,12 @@ export function reconnecting(message: string, retryAt: number, now: number): Pan
   }
 }
 
-export function agentRestarted(): PanelNotice {
+/** The open session's last turn was cut off (dsh stopped while it ran, and closed it when it started again). */
+export function turnCutOff(): PanelNotice {
   return {
-    id: 'agent-restarted',
+    id: 'turn-cut-off',
     tone: 'warning',
-    text: 'The agent stopped and was started again. Your session is saved; the turn that was running was cut off.',
+    text: 'The last turn was cut off: the agent stopped while it ran. Your session is saved.',
     actions: [{ id: 'continue', label: 'Continue' }, SHOW_LOG],
   }
 }

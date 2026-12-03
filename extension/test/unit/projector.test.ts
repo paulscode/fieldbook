@@ -692,6 +692,25 @@ describe('what the recordings do not show', () => {
     expect(of(state.conversation, 'tool')[0]).toMatchObject({ state: 'failed', endedAt: 1_500_000, detail: { tool: 'command', background: true, exitCode: 2 } })
   })
 
+  it("follows dsh's continuation rule: an empty prompt continues only a turn the server failed", () => {
+    const failed = (code: string, attempt = true): ProjectorInput[] => [
+      event('turn/start', { turn: 1 }),
+      event('step/start', { turn: 1, step: 1 }),
+      event('user/message', { content: [{ type: 'text', text: 'Hi' }], source: { kind: 'user' }, role: 'user', id: 'm1' }),
+      ...(attempt ? [event('assistant/attempt', { turn: 1, step: 1 })] : []),
+      event('turn/end', { turn: 1, reason: { kind: 'error', error: { code, message: 'x' } } }),
+    ]
+    expect(projectAll(fresh(), failed('RATE_LIMIT')).activity.continuable).toBe(true)
+    expect(projectAll(fresh(), failed('STREAM_CLOSED')).activity.continuable).toBe(true)
+    expect(projectAll(fresh(), failed('AUTH')).activity.continuable).toBe(false)
+    expect(projectAll(fresh(), failed('RATE_LIMIT', false)).activity.continuable).toBe(false)
+    const interrupted = projectAll(fresh(), [event('turn/start', { turn: 1 }), event('turn/end', { turn: 1, reason: { kind: 'interrupted' } })])
+    expect(interrupted.activity).toMatchObject({ continuable: false, lastTurn: { outcome: 'interrupted' } })
+    // dsh's own summary of it, when the turn is before the history shown.
+    const snapshot: FollowSnapshot = { type: 'snapshot', header: { id: 'session-1', cwd: '/home/you/project' } as FollowSnapshot['header'], cursor: 50, events: [], hasMore: true, projections: { conversationContinuation: 48 }, activeAttempt: undefined }
+    expect(project(fresh(), { kind: 'snapshot', snapshot }).activity.continuable).toBe(true)
+  })
+
   it('is pure: the state it was given does not change', () => {
     const before = projectAll(fresh(), turnWithCall('call_p', 'ls'))
     const copy = JSON.parse(JSON.stringify(before.conversation)) as Conversation

@@ -182,18 +182,39 @@ describe('what keeps the panel from working, in its words (PLAN §4.12)', () => 
     expect(blocker(h.state)).toMatchObject({ kind: 'folder-refused', text: 'Fieldbook does not open a session in your home folder itself.' })
   })
 
-  it('the connection lost and the agent started again: says so, and Continue continues the turn', async () => {
+  it('the connection lost and the agent started again: offers Continue only when the open turn was cut off', async () => {
     const { host: h, backend } = host()
     await h.start()
     await h.send('Hello', [])
+    await until(() => h.state.conversation?.running === false && h.state.conversation.items.some((item) => item.kind === 'summary'), 'the answer')
     backend.setState({ kind: 'reconnecting', attempt: 1, message: 'connect ECONNREFUSED', retryAt: Date.now() + 2000 })
     expect(h.state.notices).toEqual([expect.objectContaining({ id: 'agent-reconnecting', text: expect.stringContaining('Trying again in 2 s') })])
     expect(h.state.agent.state).toBe('reconnecting')
+    // Started again, with no turn running in the open session: nothing was cut off.
     backend.setState({ kind: 'ready', dshVersion: '0.2.2-rc.5', restarted: true })
-    expect(h.state.notices).toEqual([expect.objectContaining({ id: 'agent-restarted', text: 'The agent stopped and was started again. Your session is saved; the turn that was running was cut off.' })])
+    expect(h.state.notices).toEqual([])
+    // A turn running when dsh stopped: dsh closes it as interrupted when it starts again.
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    backend.record(sessionId, 'turn/start', { turn: 9 })
+    backend.record(sessionId, 'turn/end', { turn: 9, reason: { kind: 'interrupted' } })
+    expect(h.state.notices).toEqual([expect.objectContaining({ id: 'turn-cut-off', actions: [{ id: 'continue', label: 'Continue' }, { id: 'showLog', label: 'Show log' }] })])
+    // dsh takes an empty prompt only after a failure of the server's: here, Continue is a message.
+    await h.handle({ type: 'action', action: 'continue' })
+    expect(backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'Continue.' }])
+  })
+
+  it('Continue sends the empty prompt dsh continues with, after a failure of the server\'s', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.newSession()
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    backend.record(sessionId, 'turn/start', { turn: 1 })
+    backend.record(sessionId, 'step/start', { turn: 1, step: 1 })
+    backend.record(sessionId, 'user/message', { content: [{ type: 'text', text: 'Hi' }], source: { kind: 'user' }, role: 'user', id: 'm1' })
+    backend.record(sessionId, 'assistant/attempt', { turn: 1, step: 1 })
+    backend.record(sessionId, 'turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'RATE_LIMIT', message: 'HTTP 429' } } })
     await h.handle({ type: 'action', action: 'continue' })
     expect(backend.prompts.at(-1)?.parts).toEqual([])
-    expect(h.state.notices).toEqual([])
   })
 
   it('"Run Doctor" runs fieldbook doctor in a terminal, for the Fieldbook home the settings name', () => {

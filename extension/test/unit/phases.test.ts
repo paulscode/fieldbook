@@ -20,6 +20,7 @@ const IDLE: Activity = {
   retry: undefined,
   compactingSince: undefined,
   lastTurn: undefined,
+  continuable: false,
   lastUsage: undefined,
   subagents: [],
   lastSeq: 10,

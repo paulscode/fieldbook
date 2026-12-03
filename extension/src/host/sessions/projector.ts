@@ -92,6 +92,11 @@ export interface Activity {
   readonly compactingSince: number | undefined
   /** How the last turn ended, and when. */
   readonly lastTurn: { readonly outcome: TurnOutcome; readonly endedAt: number; readonly summaryId: string } | undefined
+  /**
+   * The last turn ended in a failure dsh lets an empty prompt continue (its own rule: the server's error, after the
+   * person's message was taken and an attempt failed). Otherwise, "Continue" is a message of its own.
+   */
+  readonly continuable: boolean
   /** The last request's tokens, as the server counted them: what a follow-up can expect to reuse. */
   readonly lastUsage: TokenCount | undefined
   /** The subagents this session started (from dsh's catalog), by session ID. */
@@ -205,7 +210,22 @@ export interface Memory {
   readonly subagents: readonly { readonly id: string; readonly label: string | undefined }[]
   /** Unknown event types already noted in a turn: `<turn>:<type>` to the notice. */
   readonly unknown: ReadonlyMap<string, string>
+  /** dsh's continuation rule, followed event by event (its `conversationContinuation` projection). */
+  readonly continuation: Continuation
 }
+
+/** What dsh's continuation rule keeps: whether the turn took the person's message, an attempt failed, how it ended. */
+interface Continuation {
+  readonly admitted: boolean
+  readonly failedAttempt: boolean
+  /** The seq of the `turn/end` an empty prompt may continue. */
+  readonly ending: number | undefined
+}
+
+const NO_CONTINUATION: Continuation = { admitted: false, failedAttempt: false, ending: undefined }
+
+/** The failures dsh lets an empty prompt continue (its fixed product policy at the pinned version). */
+const CONTINUABLE_FAILURES = new Set(['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'EMPTY_RESPONSE', 'STREAM_CLOSED'])
 
 // --- The projection ---
 
@@ -236,6 +256,7 @@ export function emptyProjection(start: ProjectionStart): Projection {
     compactingSince: undefined,
     subagents: [],
     unknown: new Map(),
+    continuation: NO_CONTINUATION,
   }
   const conversation: Conversation = {
     sessionId: start.sessionId,
@@ -506,7 +527,7 @@ class Draft {
   #older(events: readonly SessionEvent[], hasMore: boolean): void {
     const known = new Set(this.#memory.events.map((event) => event.seq))
     const all = [...events.filter((event) => !known.has(event.seq)).map(lighten), ...this.#memory.events].sort((a, b) => a.seq - b.seq)
-    const { interactions, live, listedRunning, workdir, permission, planActive } = this.#memory
+    const { interactions, live, listedRunning, workdir, permission, planActive, continuation } = this.#memory
     const { title, thinking, todos } = this.#conversation
     const liveItems = live === undefined ? [] : this.items.filter((item) => live.created.includes(item.id))
     this.#reset(hasMore)
@@ -521,6 +542,7 @@ class Draft {
     if (!seen.has('session/title')) this.#set({ title })
     if (!seen.has('model/selection')) this.#set({ thinking })
     if (!seen.has('todo/write')) this.#set({ todos })
+    this.#remember({ continuation })
     // The reply being written is drawn from the stream, which is not kept: its items as they are now carry on.
     if (live !== undefined) {
       for (const item of liveItems) this.#put(item)
@@ -544,6 +566,8 @@ class Draft {
       const effort = record(record(projections['modelSelection'])['next'])['reasoningEffort']
       this.#set({ thinking: typeof effort === 'string' && effort !== 'off' && effort !== 'none' && effort !== '' })
     }
+    const ending = projections['conversationContinuation']
+    if ('conversationContinuation' in projections) this.#remember({ continuation: { ...NO_CONTINUATION, ending: typeof ending === 'number' ? ending : undefined } })
     // Where the agent works now: a `cd` before the history shown moved it.
     const directory = projections['workingDirectory']
     if (typeof directory === 'string' && directory !== '') this.#workingDirectory(directory)
@@ -565,6 +589,7 @@ class Draft {
     this.#events.push(lighten(event))
     this.#remember({ events: this.#events, lastSeq: event.seq })
     const data = record(event.data)
+    this.#continuation(event.type, data, event.seq)
     switch (event.type) {
       case 'turn/start':
         this.#turnStart(whole(data['turn']), time)
@@ -677,6 +702,40 @@ class Draft {
       default:
         if (!NOT_DRAWN.has(event.type)) this.#unknown(event.type, event.seq, time)
     }
+  }
+
+  /** dsh's continuation rule, as its `conversationContinuation` projection applies it. */
+  #continuation(type: string, data: Record<string, unknown>, seq: number): void {
+    const state = this.#memory.continuation
+    let next = state
+    switch (type) {
+      case 'turn/start':
+        next = NO_CONTINUATION
+        break
+      case 'step/start':
+      case 'assistant/message':
+        if (state.failedAttempt) next = { ...state, failedAttempt: false }
+        break
+      case 'user/message': {
+        const source = text(record(data['source'])['kind'])
+        const content = Array.isArray(data['content']) ? data['content'] : []
+        if (!state.admitted && ((source === 'user' && content.length > 0) || (source === 'retry' && content.length === 0))) next = { ...state, admitted: true }
+        break
+      }
+      case 'assistant/attempt':
+        if (!state.failedAttempt) next = { ...state, failedAttempt: true }
+        break
+      case 'turn/end': {
+        const reason = record(data['reason'])
+        const code = text(record(reason['error'])['code'])
+        const continuable = reason['kind'] === 'error' && code !== undefined && CONTINUABLE_FAILURES.has(code) && state.admitted && state.failedAttempt
+        next = { ...NO_CONTINUATION, ending: continuable ? seq : undefined }
+        break
+      }
+      default:
+        break
+    }
+    if (next !== state) this.#remember({ continuation: next })
   }
 
   #turnStart(turnNumber: number | undefined, time: number): void {
@@ -1411,6 +1470,7 @@ function activityOf(conversation: Conversation, memory: Memory): Activity {
     retry: turn?.retry,
     compactingSince: memory.compactingSince,
     lastTurn: memory.lastTurn,
+    continuable: memory.continuation.ending !== undefined,
     lastUsage: memory.lastUsage,
     subagents: memory.subagents,
     lastSeq: memory.lastSeq,

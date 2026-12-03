@@ -389,8 +389,7 @@ export class FieldbookHost {
         await this.#sendAgain()
         return
       case 'continue':
-        this.#notices.delete('agent-restarted')
-        await this.#controller?.continue()
+        await this.#continue()
         this.#refresh()
         return
       case 'newSession':
@@ -543,7 +542,6 @@ export class FieldbookHost {
     if (state.kind === 'reconnecting' && state.attempt > 0) this.#notices.set('agent-reconnecting', words.reconnecting(state.message, state.retryAt, this.#now()))
     else this.#notices.delete('agent-reconnecting')
     if (state.kind === 'ready') {
-      if (state.restarted) this.#notices.set('agent-restarted', words.agentRestarted())
       const backend = this.#backend
       if (backend !== undefined) void this.#loadSessions(backend).then(() => this.#refresh())
     }
@@ -658,7 +656,7 @@ export class FieldbookHost {
     const last = conversation.items.findLast((item): item is UserItem => item.kind === 'user')
     if (conversation.running) await controller.stop()
     if (last === undefined) {
-      await controller.continue()
+      await this.#continue()
       return
     }
     const resolved = await this.#resolve(last.chips)
@@ -670,6 +668,17 @@ export class FieldbookHost {
    * opens (real paths compared: a link inside the folder to a file outside it is refused); a link is not a way to
    * open anything else.
    */
+  /**
+   * "Continue": an empty prompt where dsh's own rule lets one continue the turn (it ended in a failure of the
+   * server's, after taking the person's message); otherwise a message of its own, "Continue.".
+   */
+  async #continue(): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined) return
+    if (controller.projection.activity.continuable) await controller.continue()
+    else await controller.send([{ type: 'text', text: 'Continue.' }], 'queue')
+  }
+
   async #openFile(path: string, line?: number, endLine?: number): Promise<void> {
     const folder = this.#env.folder()
     if (folder.kind !== 'ok') return
@@ -801,6 +810,9 @@ export class FieldbookHost {
     }
     const statusError = this.#monitor?.statusError
     const conversation = this.#controller?.projection.conversation
+    // Only when the open session's own last turn was cut off: a restart of the agent alone cuts nothing off.
+    const activity = this.#controller?.projection.activity
+    if (activity !== undefined && !activity.running && activity.lastTurn?.outcome === 'interrupted') notices.push(words.turnCutOff())
     const mode = conversation?.mode
     if (mode !== undefined && !offeredModes(this.#env.settings()).some((option) => option.mode === mode)) notices.push(words.modeNotOffered(MODES[mode].label, MODES[mode].description))
     const lastError = conversation?.items.findLast((item) => item.kind === 'summary')
