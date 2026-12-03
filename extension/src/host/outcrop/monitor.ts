@@ -33,6 +33,7 @@ export class ServerMonitor {
   /** Why the status could not be read: the token refused, say. */
   #statusError: OutcropError | undefined
   #nextHealthAt: number | undefined
+  #checkedAt: number | undefined
   #healthTimer: ReturnType<typeof setTimeout> | undefined
   #statusTimer: ReturnType<typeof setTimeout> | undefined
   #visible = false
@@ -52,6 +53,11 @@ export class ServerMonitor {
   get facts(): ServerFacts {
     const trouble = this.#unreachable || this.#notOutcrop
     return { host: this.host, health: this.#health, unreachable: this.#unreachable, notOutcrop: this.#notOutcrop, nextCheckAt: trouble ? this.#nextHealthAt : undefined, status: this.#status }
+  }
+
+  /** When `/health` last answered, in ms since 1970. */
+  get checkedAt(): number | undefined {
+    return this.#checkedAt
   }
 
   /** The status endpoint's last answer, when it gave one. */
@@ -106,6 +112,7 @@ export class ServerMonitor {
       const health = await (this.#options.getHealth ?? getHealth)(this.#options.serverUrl, { timeoutMs: 5000 })
       const features = this.#health?.features
       this.#health = health
+      this.#checkedAt = this.#now()
       this.#unreachable = false
       this.#notOutcrop = health.service !== null && health.service !== 'strata'
       // A server that gained or lost the status endpoint (an update) is asked again.

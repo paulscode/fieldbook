@@ -50,9 +50,16 @@ export type PanelMessage =
 export type Intent =
   /**
    * Send a message. `queue` while a turn runs makes it a turn of its own after that one; `steer` puts it into the
-   * running turn at its next step. With no turn running, both start one.
+   * running turn at its next step. With no turn running, both start one. With no session open, the message starts
+   * one, with `session`'s mode and thinking (the settings' when left out).
    */
-  | { readonly type: 'send'; readonly text: string; readonly chips: readonly ContextChip[]; readonly how: 'queue' | 'steer' }
+  | {
+      readonly type: 'send'
+      readonly text: string
+      readonly chips: readonly ContextChip[]
+      readonly how: 'queue' | 'steer'
+      readonly session?: { readonly mode: Mode; readonly thinking: boolean }
+    }
   /** Stop the running turn. */
   | { readonly type: 'stop' }
   | { readonly type: 'answerApproval'; readonly id: string; readonly decision: ApprovalAnswer }
@@ -250,7 +257,10 @@ function parseIntent(value: unknown): Intent | undefined {
       if (typeof text !== 'string' || text.length > MAX_MESSAGE_LENGTH || (how !== 'queue' && how !== 'steer') || !Array.isArray(chips)) return undefined
       const parsed = chips.map(parseChip)
       if (parsed.length > 50 || parsed.some((chip) => chip === undefined)) return undefined
-      return { type: 'send', text, how, chips: parsed as ContextChip[] }
+      const session = value['session']
+      if (session === undefined) return { type: 'send', text, how, chips: parsed as ContextChip[] }
+      if (!isRecord(session) || !MODES.includes(session['mode'] as Mode) || typeof session['thinking'] !== 'boolean') return undefined
+      return { type: 'send', text, how, chips: parsed as ContextChip[], session: { mode: session['mode'] as Mode, thinking: session['thinking'] } }
     }
     case 'stop':
     case 'loadOlder':

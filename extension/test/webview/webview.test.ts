@@ -87,3 +87,14 @@ describe('the words of the minimal panel', () => {
     expect(duration(59_400)).toBe('59 s')
   })
 })
+
+describe('a first message that starts a session', () => {
+  it("carries the session's mode and thinking, checked like every intent", async () => {
+    const { parsePanelMessage } = await import('../../src/shared/bridge.ts')
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'send', text: 'Hi', chips: [], how: 'queue', session: { mode: 'askBeforeEdits', thinking: true } } })).toEqual({
+      type: 'intent',
+      intent: { type: 'send', text: 'Hi', chips: [], how: 'queue', session: { mode: 'askBeforeEdits', thinking: true } },
+    })
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'send', text: 'Hi', chips: [], how: 'queue', session: { mode: 'yolo', thinking: true } } })).toBeUndefined()
+  })
+})

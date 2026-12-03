@@ -212,6 +212,13 @@ describe('a message, its answer, and an approval, through the host', () => {
     expect(env.links).toEqual(['https://example.com/x'])
   })
 
+  it("starts the session its first message makes with the mode and thinking the panel chose", async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.handle({ type: 'send', text: 'Hello', chips: [], how: 'queue', session: { mode: 'askBeforeEdits', thinking: true } })
+    expect(backend.created).toEqual([{ cwd: '/home/you/project', mode: 'askBeforeEdits', preset: 'fieldbook', thinking: true }])
+  })
+
   it('changes the open session\'s mode', async () => {
     const { host: h } = host()
     await h.start()

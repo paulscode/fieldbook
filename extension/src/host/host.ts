@@ -150,7 +150,7 @@ export class FieldbookHost {
     try {
       switch (intent.type) {
         case 'send':
-          await this.send(intent.text, intent.chips, intent.how)
+          await this.send(intent.text, intent.chips, intent.how, intent.session)
           return
         case 'stop':
           await this.stop()
@@ -185,12 +185,15 @@ export class FieldbookHost {
 
   // --- The host API the panel uses (through intents) ---
 
-  /** Send a message, starting a session in the folder first when none is open. */
-  async send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer' = 'queue'): Promise<void> {
+  /**
+   * Send a message, starting a session in the folder first when none is open: with the mode and thinking the panel
+   * chose for it, or the settings'.
+   */
+  async send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer' = 'queue', session?: { readonly mode: Mode; readonly thinking: boolean }): Promise<void> {
     if (text.trim() === '' && chips.length === 0) return
     await this.start()
     const settings = this.#env.settings()
-    const controller = this.#controller ?? (await this.#create(settings.defaultMode, settings.thinking))
+    const controller = this.#controller ?? (await this.#create(session?.mode ?? settings.defaultMode, session?.thinking ?? settings.thinking))
     if (controller === undefined) return
     if (settings.saveBeforeTurn) await this.#env.saveAll()
     const resolved = await this.#resolve(chips)
@@ -663,7 +666,7 @@ function serverView(monitor: ServerMonitor | undefined): ServerView | undefined 
             ? 'switching'
             : 'ok'
   const status = facts.status ?? undefined
-  return { host: facts.host, state, preset: status?.engine.preset ?? undefined, readsPerSecond: status?.speed.readsTokS ?? undefined, checkedAt: undefined }
+  return { host: facts.host, state, preset: status?.engine.preset ?? undefined, readsPerSecond: status?.speed.readsTokS ?? undefined, checkedAt: monitor.checkedAt }
 }
 
 /** The server's monitor, from config.json and the token in dsh's credentials file. */

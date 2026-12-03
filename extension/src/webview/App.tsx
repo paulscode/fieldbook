@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { KeyboardEvent } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import type { Blocker, ContextChip, PanelNotice, PanelState, StatusLine } from '../shared/model.ts'
+import type { Blocker, ContextChip, Mode, PanelNotice, PanelState, StatusLine } from '../shared/model.ts'
 import type { PanelHost } from './host.ts'
 import { chipLabel, ItemView } from './items.tsx'
 
@@ -139,6 +139,9 @@ function clock(ms: number): string {
 function Composer({ state, host, send }: { state: PanelState; host: PanelHost; send: (intent: Intent) => void }) {
   const [text, setText] = useState('')
   const [removed, setRemoved] = useState<readonly string[]>([])
+  // What a new session gets: chosen here before its first message, the settings' to start with.
+  const [newMode, setNewMode] = useState<Mode>(state.composer.newSession.mode)
+  const [newThinking, setNewThinking] = useState(state.composer.newSession.thinking)
   const box = useRef<HTMLTextAreaElement>(null)
   const running = state.conversation?.running === true
   const offered = state.composer.offered
@@ -149,7 +152,7 @@ function Composer({ state, host, send }: { state: PanelState; host: PanelHost; s
   const chips: ContextChip[] = offered.filter((chip) => !removed.includes(JSON.stringify(chip)))
   const submit = (how: 'queue' | 'steer'): void => {
     if (!state.composer.enabled || (text.trim() === '' && chips.length === 0)) return
-    send({ type: 'send', text, chips, how })
+    send({ type: 'send', text, chips, how, ...(state.conversation === undefined ? { session: { mode: newMode, thinking: newThinking } } : {}) })
     setText('')
   }
   const onKey = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -163,7 +166,9 @@ function Composer({ state, host, send }: { state: PanelState; host: PanelHost; s
       submit('queue')
     }
   }
-  const mode = state.composer.modes.find((option) => option.mode === (state.conversation?.mode ?? state.composer.newSession.mode))
+  const conversation = state.conversation
+  const mode = conversation === undefined ? newMode : (conversation.mode ?? 'edit')
+  const described = state.composer.modes.find((option) => option.mode === mode)
   return (
     <div className="composer">
       {chips.length > 0 ? (
@@ -189,9 +194,30 @@ function Composer({ state, host, send }: { state: PanelState; host: PanelHost; s
         onKeyDown={onKey}
       />
       <div className="composer-row">
-        <span className="muted" title={mode?.description}>
-          {mode?.label ?? ''}
-          {state.conversation === undefined ? (state.composer.newSession.thinking ? ' · thinking on' : ' · thinking off') : state.conversation.thinking ? ' · thinking on' : ' · thinking off'}
+        <span className="composer-choices">
+          <select
+            aria-label="Mode"
+            title={described?.description}
+            value={mode}
+            onChange={(event) => {
+              const chosen = event.target.value as Mode
+              if (conversation === undefined) setNewMode(chosen)
+              else send({ type: 'setMode', mode: chosen })
+            }}
+          >
+            {state.composer.modes.map((option) => (
+              <option key={option.mode} value={option.mode}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          {conversation === undefined ? (
+            <label title="Slower; for problems that need long reasoning. It is chosen for the session when it starts.">
+              <input type="checkbox" checked={newThinking} onChange={(event) => setNewThinking(event.target.checked)} /> Think before each step
+            </label>
+          ) : (
+            <span className="muted">{conversation.thinking ? 'thinking on' : 'thinking off'}</span>
+          )}
         </span>
         <span className="composer-buttons">
           {running ? (
