@@ -1,7 +1,8 @@
 import { createServer } from 'node:http'
-import type { IncomingHttpHeaders, Server } from 'node:http'
+import type { IncomingHttpHeaders, OutgoingHttpHeaders, Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { inspect } from 'node:util'
+import { gzipSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { getHealth, parseHealth } from '../../src/outcrop/health.ts'
 import { OutcropError } from '../../src/outcrop/http.ts'
@@ -47,7 +48,8 @@ const FULL_STATUS = {
 
 interface Answer {
   status: number
-  body: string
+  body: string | Buffer
+  headers?: OutgoingHttpHeaders
 }
 
 let server: Server
@@ -59,8 +61,8 @@ beforeEach(async () => {
   seen.length = 0
   server = createServer((request, response) => {
     seen.push({ path: request.url ?? '', headers: request.headers })
-    const { status, body } = answer(request.url ?? '')
-    response.writeHead(status, { 'content-type': 'application/json' }).end(body)
+    const { status, body, headers } = answer(request.url ?? '')
+    response.writeHead(status, { 'content-type': 'application/json', ...headers }).end(body)
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
@@ -247,5 +249,40 @@ describe('getStatus', () => {
     const error = await failure(() => getStatus(url, token))
     expect(error.code).toBe('bad-token')
     expect(seen).toHaveLength(0)
+  })
+})
+
+describe('what a server sends, bounded', () => {
+  const MiB = 1024 * 1024
+
+  it('stops reading a /health answer larger than 64 KiB', async () => {
+    answer = () => ({ status: 200, body: JSON.stringify(DEV_STACK_HEALTH) + ' '.repeat(64 * 1024) })
+    const error = await failure(() => getHealth(url))
+    expect(error.code).toBe('invalid-answer')
+    expect(error.message).toBe(`${new URL(url).host} answered /health with more than 64 KiB, which no Outcrop server sends, so Fieldbook stopped reading.`)
+  })
+
+  it('counts an answer by its size once decompressed, not on the wire', async () => {
+    // 2 KB on the wire.
+    const bomb = gzipSync(Buffer.from(`{"status":"ok",${' '.repeat(2 * MiB)}"service":"strata"}`))
+    answer = () => ({ status: 200, body: bomb, headers: { 'content-encoding': 'gzip' } })
+    expect((await failure(() => getHealth(url))).code).toBe('invalid-answer')
+    answer = () => ({ status: 200, body: gzipSync(JSON.stringify(DEV_STACK_HEALTH)), headers: { 'content-encoding': 'gzip' } })
+    await expect(getHealth(url)).resolves.toMatchObject({ service: 'strata' })
+  })
+
+  it('reads a status answer of up to 1 MiB', async () => {
+    const full = JSON.stringify(FULL_STATUS)
+    answer = () => ({ status: 200, body: full + ' '.repeat(MiB - full.length) })
+    await expect(getStatus(url, TOKEN)).resolves.toMatchObject({ engine: { preset: 'speed' } })
+    answer = () => ({ status: 200, body: full + ' '.repeat(MiB - full.length + 1) })
+    const error = await failure(() => getStatus(url, TOKEN))
+    expect(error.code).toBe('invalid-answer')
+    expect(error.message).toContain('more than 1 MiB')
+  })
+
+  it('keeps the first 2,000 characters of a message', () => {
+    const error = new OutcropError('http', `${'x'.repeat(5000)} ${TOKEN}`)
+    expect(error.message).toBe(`${'x'.repeat(2000)}… [${5001 + TOKEN.length - 2000} more characters left out]`)
   })
 })

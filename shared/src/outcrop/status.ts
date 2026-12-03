@@ -2,11 +2,18 @@
 // at once and keeps ready, the queue, and this token's own requests and limits.
 //
 // The endpoint is new (Outcrop's side is being built), so what comes back is checked field by field: anything
-// missing or of the wrong type becomes null, and the rest is still usable.
+// missing or of the wrong type becomes null, and the rest is still usable. The token's limits are the exception:
+// there null means no limit, so anything else that is not a limit becomes 'unclear'.
 import type { OutcropHealth } from './health.ts'
 import { getJson, OutcropError, serverOrigin } from './http.ts'
 import type { RequestOptions } from './http.ts'
 import { amount, flag, isObject, objects, record, strings, text, wholeOrNull } from './values.ts'
+
+/**
+ * The most of a status answer this client reads: 1 MiB. Outcrop's is a few KB: it grows with the presets, and with
+ * this token's requests in flight, about 300 bytes each.
+ */
+const MAX_STATUS_BYTES = 1024 * 1024
 
 export interface OutcropStatus {
   readonly server: {
@@ -52,15 +59,22 @@ export interface OutcropStatus {
       /** Seconds since 1970, or null for a token that does not expire (or a missing field). */
       readonly expiresAt: number | null
       readonly networks: readonly string[] | null
-      /** Requests a minute this token may make; null for no limit. */
-      readonly rpm: number | null
-      /** Requests this token may have running at once; null for no limit. */
-      readonly concurrency: number | null
+      /** Requests a minute this token may make. */
+      readonly rpm: TokenLimit
+      /** Requests this token may have running at once. */
+      readonly concurrency: TokenLimit
     }
     readonly requests: readonly OutcropRequest[] | null
   }
   readonly web: { readonly enabled: boolean | null }
 }
+
+/**
+ * One of the token's own limits: a whole number, 0 or more; `null` for no limit, which only an explicit `null` says;
+ * `'unclear'` for anything else (the field missing, or of another type, negative or not whole), which a reader takes
+ * as the most cautious limit there is.
+ */
+export type TokenLimit = number | null | 'unclear'
 
 export interface OutcropPreset {
   readonly name: string | null
@@ -108,7 +122,7 @@ export async function getStatus(serverUrl: string, token: string, options: Statu
   const features = options.health?.features
   if (Array.isArray(features) && !features.includes('status')) return null
   if (!/^[\x21-\x7E]{1,4096}$/.test(token)) throw new OutcropError('bad-token', 'The token cannot be sent: it is empty, or has a character no token has.')
-  const { status, body } = await getJson(new URL('/v1/outcrop/status', origin), { authorization: `Bearer ${token}` }, options, token)
+  const { status, body } = await getJson(new URL('/v1/outcrop/status', origin), { authorization: `Bearer ${token}` }, options, MAX_STATUS_BYTES, token)
   if (status === 404) return null
   if (status === 401) {
     throw new OutcropError('unauthorized', "The server no longer accepts this computer's token. It may have been revoked.", status)
@@ -125,7 +139,10 @@ export async function getStatus(serverUrl: string, token: string, options: Statu
   return parseStatus(body)
 }
 
-/** Read a status answer. Anything missing or of the wrong type becomes `null`. */
+/**
+ * Read a status answer. Anything missing or of the wrong type becomes `null`, except the token's limits, where `null`
+ * means none: there it becomes `'unclear'` ({@link TokenLimit}).
+ */
 export function parseStatus(value: unknown): OutcropStatus {
   const status = record(value)
   const server = record(status['server'])
@@ -172,8 +189,8 @@ export function parseStatus(value: unknown): OutcropStatus {
         scopes: strings(token['scopes']),
         expiresAt: amount(token['expires_at']),
         networks: strings(token['networks']),
-        rpm: wholeOrNull(token['rpm']),
-        concurrency: wholeOrNull(token['concurrency']),
+        rpm: tokenLimit(token['rpm']),
+        concurrency: tokenLimit(token['concurrency']),
       },
       requests: objects(you['requests'], (request) => ({
         rid: text(request['rid']),
@@ -190,4 +207,8 @@ export function parseStatus(value: unknown): OutcropStatus {
     },
     web: { enabled: flag(record(status['web'])['enabled']) },
   }
+}
+
+function tokenLimit(value: unknown): TokenLimit {
+  return value === null ? null : (wholeOrNull(value) ?? 'unclear')
 }

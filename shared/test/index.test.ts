@@ -123,9 +123,7 @@ const PUBLIC_API: string[] = [
   'selectModel',
   'sessionEvents',
   'sessionState',
-  'setSubagentLimit',
   'updateQueue',
-  'updateSettings',
   'waitForSession',
   // outcrop
   'OutcropError',
@@ -169,5 +167,11 @@ const PUBLIC_API: string[] = [
 describe('the package entry point', () => {
   it('exports exactly the public API', () => {
     expect(Object.keys(shared).sort()).toEqual([...PUBLIC_API].sort())
+  })
+
+  // dsh reads its home's configuration again at every settings write: only the supervisor writes settings, with a
+  // check of dsh before and after, and the others ask it (setAgentSubagentLimit).
+  it.each(['setSubagentLimit', 'updateSettings'])("does not offer dsh's settings writer %s", (name) => {
+    expect(Object.keys(shared)).not.toContain(name)
   })
 })

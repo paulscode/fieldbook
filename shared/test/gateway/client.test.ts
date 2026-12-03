@@ -1,6 +1,10 @@
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { createServer as createNetServer } from 'node:net'
 import { inspect } from 'node:util'
+import { gzipSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { GatewayClient } from '../../src/gateway/client.ts'
+import { GatewayClient, MAX_ANSWER_BYTES, MAX_SOCKET_MESSAGE_BYTES } from '../../src/gateway/client.ts'
 import type { StreamHandlers } from '../../src/gateway/client.ts'
 import { GatewayError } from '../../src/gateway/errors.ts'
 import type { Interaction, SessionNotice } from '../../src/gateway/wire.ts'
@@ -410,5 +414,205 @@ describe('the $events stream', () => {
 
   it('gives up when "ready" does not come', async () => {
     expect((await failure(() => client.openEvents({}, { timeoutMs: 100 }))).code).toBe('client/timeout')
+  })
+})
+
+describe('what the agent sends, bounded', () => {
+  let client: GatewayClient
+  beforeEach(async () => {
+    client = await GatewayClient.signIn(gateway.launchUrl)
+  })
+  afterEach(() => {
+    client.close()
+  })
+
+  it('stops reading an answer larger than 32 MiB', async () => {
+    gateway.rpc = () => ({ value: 'x'.repeat(MAX_ANSWER_BYTES) })
+    const error = await failure(() => client.rpc('session/list', { _request: {} }))
+    expect(error.code).toBe('client/too-large')
+    expect(error.message).toBe("session/list: the agent's answer is larger than 32 MiB, so Fieldbook stopped reading it.")
+  })
+
+  it('counts an answer by its size once decompressed, not on the wire', async () => {
+    const gzip = { 'content-type': 'application/json', 'content-encoding': 'gzip' }
+    // 33 KB on the wire.
+    const bomb = gzipSync(Buffer.alloc(MAX_ANSWER_BYTES + 1, ' '))
+    gateway.rpc = () => ({ status: 200, body: bomb, headers: gzip })
+    expect((await failure(() => client.rpc('session/list', { _request: {} }))).code).toBe('client/too-large')
+    gateway.rpc = () => ({ status: 200, body: gzipSync(JSON.stringify({ result: { ok: true, value: 'read' } })), headers: gzip })
+    await expect(client.rpc('session/list', { _request: {} })).resolves.toBe('read')
+  })
+
+  it('follows no redirect, so the call goes nowhere else', async () => {
+    const elsewhere: string[] = []
+    const other = createServer((request, response) => {
+      elsewhere.push(`${request.method} ${request.url}`)
+      request.resume()
+      response.writeHead(200, { 'content-type': 'application/json' }).end('{"result":{"ok":true,"value":"elsewhere"}}')
+    })
+    await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve))
+    try {
+      for (const status of [301, 302, 303, 307, 308]) {
+        gateway.rpc = () => ({ status, body: '', headers: { location: `http://127.0.0.1:${(other.address() as AddressInfo).port}/landing` } })
+        const error = await failure(() => client.rpc('session/prompt', { request: { sessionId: 'session-1', content: [{ type: 'text', text: 'private' }] } }))
+        expect(error.code).toBe('client/http')
+        expect(error.message).toBe('session/prompt: the agent answered with a redirect, which Fieldbook does not follow.')
+      }
+      expect(elsewhere).toEqual([])
+    } finally {
+      other.closeAllConnections()
+      await new Promise((resolve) => other.close(resolve))
+    }
+  })
+
+  it("keeps the first 2,000 characters of dsh's message", async () => {
+    const said = 'y'.repeat(20 * 1024 * 1024)
+    gateway.rpc = () => ({ error: { code: 'session/conflict', message: said } })
+    const error = await failure(() => client.rpc('session/list', { _request: {} }))
+    const note = `… [${'session/list: '.length + said.length - 2000} more characters left out]`
+    expect(error.message.length).toBe(2000 + note.length)
+    expect(error.message.endsWith(`yyy${note}`)).toBe(true)
+  })
+
+  it('asks for no compression on the socket, and closes it on a message larger than 32 MiB, saying why', async () => {
+    gateway.onOpen = ({ streamId }, socket) => gateway.item(streamId, 'x'.repeat(MAX_SOCKET_MESSAGE_BYTES), socket)
+    const stream = await client.openStream('session/follow', {}, recorder())
+    expect(gateway.upgradeRequests[0]?.['sec-websocket-extensions']).toBeUndefined()
+    const end = await stream.done
+    expect(end.kind === 'error' && [end.error.code, end.error.message]).toEqual([
+      'client/disconnected',
+      'The agent sent a message larger than 32 MiB on its stream connection, so Fieldbook closed the connection.',
+    ])
+  })
+})
+
+describe('time limits, however slowly the agent answers', () => {
+  const timers: NodeJS.Timeout[] = []
+  afterEach(() => {
+    for (const timer of timers.splice(0)) clearInterval(timer)
+  })
+
+  /** Writes the start of an answer, then a header line every 20 ms, for ever. */
+  function trickle(socket: { write(text: string): unknown }, firstLine: string): void {
+    socket.write(firstLine)
+    timers.push(setInterval(() => socket.write('X-Slow: yes\r\n'), 20))
+  }
+
+  it('signs in within its time limit', async () => {
+    const slow = createNetServer((socket) => {
+      socket.on('error', () => undefined)
+      trickle(socket, 'HTTP/1.1 303 See Other\r\n')
+    })
+    await new Promise<void>((resolve) => slow.listen(0, '127.0.0.1', resolve))
+    try {
+      const start = Date.now()
+      const error = await failure(() => GatewayClient.signIn(`http://127.0.0.1:${(slow.address() as AddressInfo).port}/?token=${FAKE_TOKEN}`, { timeoutMs: 300 }))
+      expect(error.code).toBe('client/timeout')
+      expect(Date.now() - start).toBeLessThan(2000)
+    } finally {
+      await new Promise((resolve) => slow.close(resolve))
+    }
+  })
+
+  it('opens the socket within its time limit, however slowly the handshake comes', async () => {
+    gateway.answerUpgrade = (socket) => trickle(socket, 'HTTP/1.1 101 Switching Protocols\r\n')
+    const client = await GatewayClient.signIn(gateway.launchUrl)
+    const start = Date.now()
+    const error = await failure(() => client.openStream('session/follow', {}, recorder(), { timeoutMs: 300 }))
+    expect(error.code).toBe('client/timeout')
+    expect(Date.now() - start).toBeLessThan(2000)
+    client.close()
+  })
+
+  it('keeps to its own time limit when it finds the socket being opened by another call', async () => {
+    gateway.answerUpgrade = () => undefined
+    const client = await GatewayClient.signIn(gateway.launchUrl)
+    const first = client.openStream('session/follow', {}, recorder(), { timeoutMs: 30_000 }).catch((error: unknown) => error)
+    await eventually(() => gateway.upgradeRequests.length === 1)
+    const start = Date.now()
+    const error = await failure(() => client.openStream('$events', {}, recorder(), { timeoutMs: 200 }))
+    expect(error.code).toBe('client/timeout')
+    expect(Date.now() - start).toBeLessThan(2000)
+    client.close()
+    // The first call's connection ends with the agent.
+    await gateway.close()
+    expect(await first).toBeInstanceOf(GatewayError)
+    gateway = await FakeGateway.start()
+  })
+
+  it('opens the event stream within its time limit, the connection included', async () => {
+    gateway.upgradeDelayMs = 1500
+    const client = await GatewayClient.signIn(gateway.launchUrl)
+    const start = Date.now()
+    const error = await failure(() => client.openEvents({}, { timeoutMs: 2000 }))
+    expect(error.code).toBe('client/timeout')
+    // The connection took 1.5 s of the 2; waiting another 2 s for "ready" would take 3.5.
+    expect(Date.now() - start).toBeLessThan(3000)
+    client.close()
+  })
+})
+
+describe('what dsh says with a failure, redacted', () => {
+  const COOKIE_VALUE = FAKE_COOKIE.slice(FAKE_COOKIE.indexOf('=') + 1)
+  let client: GatewayClient
+  beforeEach(async () => {
+    client = await GatewayClient.signIn(gateway.launchUrl)
+  })
+  afterEach(() => {
+    client.close()
+  })
+
+  it("takes the launch token and the cookie's value out of a refusal's message, code and details, wherever they are", async () => {
+    gateway.rpc = () => ({
+      error: {
+        code: `gateway/${COOKIE_VALUE}`,
+        message: `no session for ${COOKIE_VALUE}; token: ${FAKE_TOKEN}; ${FAKE_COOKIE}`,
+        details: { cookie: FAKE_COOKIE, [FAKE_TOKEN]: [`Bearer ${FAKE_TOKEN}`, { deeper: `"${COOKIE_VALUE}"` }], count: 3 },
+      },
+    })
+    const error = await failure(() => client.rpc('session/list', { _request: {} }))
+    expectNoSecret(error)
+    expect(error.code).toBe('gateway/<hidden>')
+    expect(error.message).toBe('session/list: no session for <hidden>; token: <hidden>; dsh-auth-TESTTESTcookiename=<hidden>')
+    expect(error.details).toEqual({ cookie: 'dsh-auth-TESTTESTcookiename=<hidden>', '<hidden>': ['Bearer <hidden>', { deeper: '"<hidden>"' }], count: 3 })
+  })
+
+  it("does the same for a stream's failure", async () => {
+    gateway.onOpen = ({ streamId }, socket) => {
+      gateway.send({ type: 'error', streamId, error: { code: FAKE_COOKIE, message: `bad ${FAKE_TOKEN}`, details: { echo: COOKIE_VALUE } } }, socket)
+    }
+    const stream = await client.openStream('session/follow', {}, recorder())
+    const end = await stream.done
+    expectNoSecret(end)
+    expect(end.kind === 'error' && [end.error.code, end.error.message, end.error.details]).toEqual([
+      'dsh-auth-TESTTESTcookiename=<hidden>',
+      'session/follow: bad <hidden>',
+      { echo: '<hidden>' },
+    ])
+  })
+
+  it('and for the text of an answer that is not one', async () => {
+    gateway.rpc = () => ({ status: 500, body: `session ${COOKIE_VALUE} expired` })
+    const error = await failure(() => client.rpc('session/list', { _request: {} }))
+    expect(error.message).toBe('session/list: the agent answered HTTP 500: session <hidden> expired')
+  })
+
+  it('keeps 100 characters of a code, and of the details 16 KiB of text, 16 levels deep', async () => {
+    const levels = 100_000
+    const details = `{"deep":${'['.repeat(levels)}"bottom"${']'.repeat(levels)},"wide":${JSON.stringify(Array.from({ length: 100_000 }, (_, i) => `item ${i}`))},"long":"${'z'.repeat(1_000_000)}"}`
+    gateway.rpc = () => ({ status: 200, body: `{"result":{"ok":false,"error":{"code":"${'x'.repeat(1000)}","message":"refused","details":${details}}}}` })
+    const error = await failure(() => client.rpc('session/list', { _request: {} }))
+    expect(error.code).toBe(`${'x'.repeat(100)}… [900 more characters left out]`)
+    const kept = error.details as { deep: unknown; wide: unknown[] }
+    let arrays = 0
+    let level = kept.deep
+    while (Array.isArray(level)) {
+      arrays += 1
+      level = level[0]
+    }
+    expect([arrays, level]).toEqual([15, '[left out]'])
+    expect(kept.wide.at(-1)).toBe('[left out]')
+    expect(kept).not.toHaveProperty('long')
+    expect(JSON.stringify(kept).length).toBeLessThan(32 * 1024)
   })
 })

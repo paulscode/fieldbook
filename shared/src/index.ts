@@ -114,6 +114,9 @@ export type {
   ToolCall,
   TurnEnd,
 } from './gateway/wire.ts'
+// dsh's settings writers (setSubagentLimit, updateSettings) are not here: dsh reads its home's configuration again
+// at every settings write, so only the supervisor writes settings, with a check of dsh before and after. Others ask
+// it (setAgentSubagentLimit, below).
 export {
   archiveSession,
   cancelTurn,
@@ -131,9 +134,7 @@ export {
   selectModel,
   sessionEvents,
   sessionState,
-  setSubagentLimit,
   updateQueue,
-  updateSettings,
   waitForSession,
 } from './gateway/api.ts'
 export type {
@@ -163,7 +164,7 @@ export type { OutcropErrorCode, RequestOptions as OutcropRequestOptions } from '
 export { getHealth, parseHealth } from './outcrop/health.ts'
 export type { OutcropHealth } from './outcrop/health.ts'
 export { getStatus, parseStatus } from './outcrop/status.ts'
-export type { OutcropPreset, OutcropRequest, OutcropStatus, StatusOptions } from './outcrop/status.ts'
+export type { OutcropPreset, OutcropRequest, OutcropStatus, StatusOptions, TokenLimit } from './outcrop/status.ts'
 export { capacityFromStatus, subagentLimit, UNREPORTED_CAPACITY } from './outcrop/limit.ts'
 export type { ServerCapacity, SubagentLimitDecision, SubagentLimitInput, SubagentSetting } from './outcrop/limit.ts'
 export { agentFiles, readAgentRecord } from './agent/files.ts'

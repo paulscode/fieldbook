@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { LineRedactor, redactSecrets } from '../src/redact.ts'
+import { LineRedactor, REDACT_LIMIT, redactSecrets } from '../src/redact.ts'
 
 const TOKEN = 'TESTTEST_launchtoken-0123456789abcdefghijkl'
+/** A name as dsh gives its cookie: a SHA-256 in base64url, 43 characters. */
+const COOKIE_NAME = 'dsh-auth-TESTTEST_0123456789abcdefghijklmnopqrstuvwx'
 
 describe('redactSecrets', () => {
   it.each([
@@ -9,6 +11,7 @@ describe('redactSecrets', () => {
     [`GET /connect?token=${TOKEN}&interactions=answer`, 'GET /connect?token=<hidden>&interactions=answer'],
     [`"url":"http://127.0.0.1:1/?TOKEN=${TOKEN}"`, '"url":"http://127.0.0.1:1/?TOKEN=<hidden>"'],
     ['cookie: dsh-auth-AbC_d-1=v1.payload.signature; other=1', 'cookie: dsh-auth-AbC_d-1=<hidden>; other=1'],
+    [`set-cookie: ${COOKIE_NAME}=v1.payload.signature; Path=/`, `set-cookie: ${COOKIE_NAME}=<hidden>; Path=/`],
     [`Authorization: Bearer lls_TESTTEST_0123456789`, 'Authorization: Bearer <hidden>'],
     ['nothing secret here: token is a word', 'nothing secret here: token is a word'],
     ['apiKey: lls_TESTTEST_0123456789-abc', 'apiKey: <hidden>'],
@@ -16,6 +19,49 @@ describe('redactSecrets', () => {
     ['a word like walls_x stays', 'a word like walls_x stays'],
   ])('%s', (input, output) => {
     expect(redactSecrets(input)).toBe(output)
+  })
+
+  // Before the cookie's name was bounded, the first of these took 90 s: every "dsh-auth-" was read to the end again.
+  it.each([
+    ['the start of a cookie', 'dsh-auth-'],
+    ['the start of a cookie and a letter', 'dsh-auth-a'],
+    ['a whole cookie', 'dsh-auth-x=v;'],
+    ['the start of a token', 'token='],
+    ['a bearer', 'Bearer '],
+    ['a bearer and many spaces', `Bearer${' '.repeat(500)}"`],
+    ['the start of an Outcrop token', 'lls_'],
+  ])('takes time in proportion to the text: 1 MiB of %s over and over', (_case, unit) => {
+    const text = unit.repeat(Math.ceil(REDACT_LIMIT / unit.length)).slice(0, REDACT_LIMIT)
+    const start = performance.now()
+    redactSecrets(text)
+    expect(performance.now() - start).toBeLessThan(2000)
+  })
+
+  // These compare parts of the result: a failure would otherwise print megabytes.
+  it('reads only the first 1 MiB of a longer text, and says how much it left out', () => {
+    const text = `token=${TOKEN} ${'x'.repeat(REDACT_LIMIT)} lls_TESTTEST_past-the-limit`
+    const note = `… [${text.length - REDACT_LIMIT} more characters left out]`
+    for (const result of [redactSecrets(text), redactSecrets(text, 4 * REDACT_LIMIT)]) {
+      expect(result.slice(0, 18)).toBe('token=<hidden> xxx')
+      expect(result.length).toBe(REDACT_LIMIT - TOKEN.length + '<hidden>'.length + note.length)
+      expect(result.slice(-note.length - 3)).toBe(`xxx${note}`)
+    }
+  })
+
+  it('still hides the part it keeps of a secret that the limit cuts through', () => {
+    const before = 'x'.repeat(REDACT_LIMIT - 'token='.length - 10)
+    const token = redactSecrets(`${before}token=${TOKEN}`)
+    expect(token.startsWith(before)).toBe(true)
+    expect(token.slice(before.length)).toBe(`token=<hidden>… [${TOKEN.length - 10} more characters left out]`)
+    const shorter = before.slice('Bearer    '.length - 'token='.length)
+    const bearer = redactSecrets(`${shorter}Bearer    ${TOKEN}`)
+    expect(bearer.startsWith(shorter)).toBe(true)
+    expect(bearer.slice(shorter.length)).toBe(`Bearer    <hidden>… [${TOKEN.length - 10} more characters left out]`)
+  })
+
+  it('keeps fewer characters when asked to', () => {
+    expect(redactSecrets(`token=${TOKEN} and more`, 12)).toBe(`token=<hidden>… [${TOKEN.length + 3} more characters left out]`)
+    expect(redactSecrets('short', 12)).toBe('short')
   })
 })
 
@@ -42,5 +88,17 @@ describe('LineRedactor', () => {
     out += redactor.push(`${TOKEN.slice(10)} more\nnext line\n`)
     expect(out).toBe('[a line longer than 64 characters was left out]\nnext line\n')
     expect(out).not.toContain(TOKEN.slice(10))
+  })
+
+  it('leaves out a line too long to hold that comes whole, in one chunk', () => {
+    const redactor = new LineRedactor(64)
+    const out = redactor.push(`${'x'.repeat(60)} token=${TOKEN}\n${'y'.repeat(64)}\n`)
+    expect(out).toBe(`[a line longer than 64 characters was left out]\n${'y'.repeat(64)}\n`)
+  })
+
+  it('holds a line of at most 1 MiB, however long it is asked to hold', () => {
+    const redactor = new LineRedactor(4 * REDACT_LIMIT)
+    expect(redactor.push(`${'x'.repeat(REDACT_LIMIT)}\n`) === `${'x'.repeat(REDACT_LIMIT)}\n`).toBe(true)
+    expect(redactor.push(`${'x'.repeat(REDACT_LIMIT + 1)}\nnext\n`)).toBe(`[a line longer than ${REDACT_LIMIT} characters was left out]\nnext\n`)
   })
 })

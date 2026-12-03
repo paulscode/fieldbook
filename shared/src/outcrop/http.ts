@@ -1,4 +1,6 @@
-// Asking an Outcrop server for JSON, with a time limit, and errors that never carry a token.
+// Asking an Outcrop server for JSON, with a time limit and a limit on the answer's size, and errors that never carry
+// a token.
+import { BodyTooLarge, readBody, sizeText } from '../http-body.ts'
 import { redactSecrets } from '../redact.ts'
 
 export type OutcropErrorCode =
@@ -16,10 +18,16 @@ export type OutcropErrorCode =
   | 'forbidden'
   /** Any other HTTP status. */
   | 'http'
-  /** The answer is not JSON, or not an object. */
+  /** The answer is not JSON, not an object, or larger than any Outcrop server sends. */
   | 'invalid-answer'
 
-/** Something went wrong asking an Outcrop server. The message is plain and never contains a token. */
+/** The most of a message an OutcropError keeps. */
+const MAX_MESSAGE_LENGTH = 2000
+
+/**
+ * Something went wrong asking an Outcrop server. The message is plain and never contains a token; of a longer one
+ * only the first 2,000 characters are kept, with a note of how many more there were.
+ */
 export class OutcropError extends Error {
   override name = 'OutcropError'
   readonly code: OutcropErrorCode
@@ -27,7 +35,7 @@ export class OutcropError extends Error {
   readonly status: number | undefined
 
   constructor(code: OutcropErrorCode, message: string, status?: number) {
-    super(redactSecrets(message))
+    super(redactSecrets(message, MAX_MESSAGE_LENGTH))
     this.code = code
     this.status = status
   }
@@ -53,11 +61,15 @@ export function serverOrigin(serverUrl: string): URL {
   return new URL(url.origin)
 }
 
-/** A GET whose answer is a JSON object. */
+/**
+ * A GET whose answer is a JSON object, of at most `maxBytes` (counted after any compression is undone). Redirects are
+ * not followed, and the time limit covers the whole answer, its body included.
+ */
 export async function getJson(
   url: URL,
   headers: Readonly<Record<string, string>>,
   options: RequestOptions,
+  maxBytes: number,
   secret?: string,
 ): Promise<{ status: number; body: unknown }> {
   const timeoutMs = options.timeoutMs ?? 10_000
@@ -69,10 +81,13 @@ export async function getJson(
   try {
     const response = await fetch(url, { headers: { accept: 'application/json', ...headers }, signal, redirect: 'error' })
     status = response.status
-    text = await response.text()
+    text = await readBody(response, maxBytes)
   } catch (error) {
     if (options.signal?.aborted === true) throw new OutcropError('aborted', `Asking ${where}: stopped.`)
     if (timeout.aborted) throw new OutcropError('timeout', `${where} did not answer within ${Math.round(timeoutMs / 1000)} s.`)
+    if (error instanceof BodyTooLarge) {
+      throw new OutcropError('invalid-answer', `${where} answered ${url.pathname} with more than ${sizeText(error.limit)}, which no Outcrop server sends, so Fieldbook stopped reading.`)
+    }
     throw new OutcropError('unreachable', `Can't reach ${where}: ${hidden(describe(error), secret)}`)
   }
   let body: unknown

@@ -1,8 +1,9 @@
 // A small stand-in for dsh's web gateway, enough to test the client against: sign-in with a launch token, calls
 // on /api/<method>, and the mux socket at /api/remote.mux. Each test scripts its answers.
 import { createServer } from 'node:http'
-import type { IncomingMessage, Server, ServerResponse } from 'node:http'
+import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders, Server, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import type { Duplex } from 'node:stream'
 import { WebSocketServer } from 'ws'
 import type WebSocket from 'ws'
 
@@ -13,7 +14,7 @@ export const FAKE_COOKIE = 'dsh-auth-TESTTESTcookiename=v1.TESTTEST-cookie-paylo
 export type RpcReply =
   | { readonly value?: unknown }
   | { readonly error: { readonly code: string; readonly message: string; readonly details?: unknown } }
-  | { readonly status: number; readonly body: string }
+  | { readonly status: number; readonly body: string | Buffer; readonly headers?: OutgoingHttpHeaders }
 
 export interface ReceivedCall {
   readonly method: string
@@ -34,14 +35,21 @@ export class FakeGateway {
   readonly sockets = new Set<WebSocket>()
   /** How many sockets were ever upgraded. */
   upgrades = 0
+  /** The headers of every upgrade request. */
+  readonly upgradeRequests: IncomingHttpHeaders[] = []
   rpc: (method: string, args: unknown) => RpcReply | Promise<RpcReply> = () => ({ value: null })
   /** Called for every `open` frame; the test answers through `send`. */
   onOpen: (frame: { streamId: string; endpoint: string; args: unknown }, socket: WebSocket) => void = () => undefined
   /** Refuse socket upgrades with this status. */
   refuseUpgrade: number | undefined
+  /** Accept socket upgrades only after this long. */
+  upgradeDelayMs = 0
+  /** Answer socket upgrades by hand, for a broken or slow handshake. Closed with the gateway. */
+  answerUpgrade: ((socket: Duplex) => void) | undefined
   #server: Server
   #wss: WebSocketServer
   #port = 0
+  readonly #handMade = new Set<Duplex>()
 
   private constructor(options: FakeGatewayOptions) {
     this.#wss = new WebSocketServer({ noServer: true, autoPong: options.autoPong !== false })
@@ -49,23 +57,42 @@ export class FakeGateway {
       void this.#http(request, response)
     })
     this.#server.on('upgrade', (request, socket, head) => {
+      this.upgradeRequests.push(request.headers)
+      if (this.answerUpgrade !== undefined) {
+        this.#handMade.add(socket)
+        socket.on('error', () => undefined)
+        this.answerUpgrade(socket)
+        return
+      }
       if (request.url !== '/api/remote.mux' || request.headers.cookie !== FAKE_COOKIE || this.refuseUpgrade !== undefined) {
         const status = this.refuseUpgrade ?? 401
         socket.end(`HTTP/1.1 ${status} Refused\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
         return
       }
-      this.#wss.handleUpgrade(request, socket, head, (ws) => {
-        this.upgrades += 1
-        this.sockets.add(ws)
-        ws.on('close', () => this.sockets.delete(ws))
-        ws.on('message', (data: Buffer) => {
-          const frame = JSON.parse(data.toString('utf8')) as Record<string, unknown>
-          this.frames.push(frame)
-          if (frame['type'] === 'open') {
-            const payload = frame['payload'] as { args: unknown }
-            this.onOpen({ streamId: String(frame['streamId']), endpoint: String(frame['endpoint']), args: payload.args }, ws)
-          }
-        })
+      if (this.upgradeDelayMs > 0) {
+        this.#handMade.add(socket)
+        setTimeout(() => {
+          this.#handMade.delete(socket)
+          if (!socket.destroyed) this.#accept(request, socket, head)
+        }, this.upgradeDelayMs)
+        return
+      }
+      this.#accept(request, socket, head)
+    })
+  }
+
+  #accept(request: IncomingMessage, socket: Duplex, head: Buffer): void {
+    this.#wss.handleUpgrade(request, socket, head, (ws) => {
+      this.upgrades += 1
+      this.sockets.add(ws)
+      ws.on('close', () => this.sockets.delete(ws))
+      ws.on('message', (data: Buffer) => {
+        const frame = JSON.parse(data.toString('utf8')) as Record<string, unknown>
+        this.frames.push(frame)
+        if (frame['type'] === 'open') {
+          const payload = frame['payload'] as { args: unknown }
+          this.onOpen({ streamId: String(frame['streamId']), endpoint: String(frame['endpoint']), args: payload.args }, ws)
+        }
       })
     })
   }
@@ -106,6 +133,7 @@ export class FakeGateway {
 
   async close(): Promise<void> {
     for (const socket of this.sockets) socket.terminate()
+    for (const socket of this.#handMade) socket.destroy()
     this.#wss.close()
     this.#server.closeAllConnections()
     await new Promise<void>((resolve) => this.#server.close(() => resolve()))
@@ -134,7 +162,7 @@ export class FakeGateway {
       this.calls.push({ method, args, envelope, headers: request.headers })
       const reply = await this.rpc(method, args)
       if ('status' in reply) {
-        response.writeHead(reply.status).end(reply.body)
+        response.writeHead(reply.status, reply.headers).end(reply.body)
         return
       }
       const result = 'error' in reply ? { ok: false, error: { details: {}, ...reply.error } } : { ok: true, ...('value' in reply ? { value: reply.value } : {}) }

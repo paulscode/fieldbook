@@ -272,12 +272,13 @@ describe('answers that are not what this dsh returns', () => {
 })
 
 describe('listJobs', () => {
-  function streams(script: (handlers: StreamHandlers) => void): GatewayStreams & { opened: unknown[]; closed: number } {
+  function streams(script: (handlers: StreamHandlers) => void, connectMs = 0): GatewayStreams & { opened: unknown[]; closed: number } {
     const fake = {
       opened: [] as unknown[],
       closed: 0,
-      openStream: async (endpoint: string, args: Readonly<Record<string, unknown>>, handlers: StreamHandlers) => {
-        fake.opened.push([endpoint, args])
+      openStream: async (endpoint: string, args: Readonly<Record<string, unknown>>, handlers: StreamHandlers, options?: CallOptions) => {
+        fake.opened.push([endpoint, args, options])
+        if (connectMs > 0) await new Promise((resolve) => setTimeout(resolve, connectMs))
         setTimeout(() => script(handlers), 1)
         return { endpoint, close: () => (fake.closed += 1), done: new Promise(() => undefined) } as unknown as GatewayStream
       },
@@ -300,7 +301,7 @@ describe('listJobs', () => {
       { id: 'bash-1', kind: 'bash', label: 'sleep 8', owner: 'session-1', status: 'running' },
       { id: 'bash-2', kind: 'bash', label: 'make', owner: undefined, status: 'completed' },
     ])
-    expect(gw.opened).toEqual([['job/list', { request: { sessionId: 'session-1' } }]])
+    expect(gw.opened).toEqual([['job/list', { request: { sessionId: 'session-1' } }, { timeoutMs: 15_000 }]])
     expect(gw.closed).toBe(1)
   })
 
@@ -309,6 +310,13 @@ describe('listJobs', () => {
     await expect(listJobs(streams((handlers) => handlers.onEnd?.()), 's')).rejects.toMatchObject({ code: 'client/unexpected-answer' })
     await expect(listJobs(streams((handlers) => handlers.onItem({ type: 'other' })), 's')).rejects.toMatchObject({ code: 'client/unexpected-answer' })
     await expect(listJobs(streams(() => undefined), 's', { timeoutMs: 20 })).rejects.toMatchObject({ code: 'client/timeout' })
+  })
+
+  it('keeps the whole call within its time limit, the connection included', async () => {
+    const start = Date.now()
+    await expect(listJobs(streams(() => undefined, 1000), 's', { timeoutMs: 1500 })).rejects.toMatchObject({ code: 'client/timeout' })
+    // The connection took 1 s of the 1.5; waiting another 1.5 s for the first frame would take 2.5.
+    expect(Date.now() - start).toBeLessThan(2200)
   })
 })
 
