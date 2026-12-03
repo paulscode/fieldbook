@@ -1,0 +1,13 @@
+/* The panel's look: VS Code's own colours and fonts throughout, so every theme (high contrast included) applies. */
+body {
+  margin: 0;
+  padding: 0;
+  color: var(--vscode-foreground);
+  background: var(--vscode-sideBar-background);
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size);
+}
+
+.panel {
+  padding: 8px 12px;
+}

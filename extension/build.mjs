@@ -1,0 +1,52 @@
+// Builds the extension into dist/: the extension host's code (one CommonJS file VS Code loads) and the panel's (one
+// script and one style sheet the webview loads from the extension's own folder, never from anywhere else).
+//
+//   node build.mjs                 a development build, with source maps
+//   node build.mjs --production    what the .vsix carries: minified, no source maps
+import { copyFileSync, mkdirSync, rmSync } from 'node:fs'
+import process from 'node:process'
+import { fileURLToPath, URL } from 'node:url'
+import { build } from 'esbuild'
+
+const here = (path) => fileURLToPath(new URL(path, import.meta.url))
+const production = process.argv.includes('--production')
+
+rmSync(here('./dist'), { recursive: true, force: true })
+mkdirSync(here('./dist'), { recursive: true })
+
+const common = {
+  bundle: true,
+  minify: production,
+  sourcemap: production ? false : 'linked',
+  // The licences of the bundled packages, in a file beside each bundle (dist/*.LEGAL.txt), which the .vsix carries.
+  legalComments: 'linked',
+  logLevel: 'warning',
+}
+
+await Promise.all([
+  build({
+    ...common,
+    entryPoints: [here('./src/host/extension.ts')],
+    outfile: here('./dist/extension.js'),
+    platform: 'node',
+    format: 'cjs',
+    target: 'node22',
+    external: ['vscode', 'bufferutil', 'utf-8-validate'],
+    // ws asks for these native helpers when it is loaded, and Node would look for them in every node_modules folder
+    // above this file: code from outside Fieldbook. ws is told not to ask, as in the fieldbook command's build.
+    define: { 'process.env.WS_NO_BUFFER_UTIL': '"1"', 'process.env.WS_NO_UTF_8_VALIDATE': '"1"' },
+  }),
+  build({
+    ...common,
+    entryPoints: [here('./src/webview/index.tsx')],
+    outfile: here('./dist/webview.js'),
+    platform: 'browser',
+    format: 'iife',
+    target: 'es2022',
+    jsx: 'automatic',
+    define: { 'process.env.NODE_ENV': production ? '"production"' : '"development"' },
+  }),
+]).catch(() => process.exit(1))
+
+// The notice for text Fieldbook copies from DeepSeek Harness (shared/src/presets.ts), which the host bundle may carry.
+copyFileSync(here('../THIRD_PARTY_NOTICES.md'), here('./dist/THIRD_PARTY_NOTICES.md'))

@@ -7,7 +7,8 @@
   "type": "module",
   "workspaces": [
     "shared",
-    "setup/cli"
+    "setup/cli",
+    "extension"
   ],
   "engines": {
     "node": ">=22"
