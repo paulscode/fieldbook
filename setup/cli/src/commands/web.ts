@@ -21,7 +21,7 @@ import { rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
-import { findOrStartAgent } from '@fieldbook/shared'
+import { findOrStartAgent, makeRunFolder } from '@fieldbook/shared'
 import { parseArgs } from '../args.ts'
 import { describeAgentError, EXIT, exitCodeFor, pathsOf, supervisorCommand } from '../context.ts'
 import type { Io } from '../context.ts'
@@ -89,6 +89,8 @@ export async function openInBrowser(launchUrl: string, runDir: string, io: Io, o
   let timer: NodeJS.Timeout | undefined
   try {
     try {
+      // Only in a runtime folder of the person's alone, not a link (run-folder.ts).
+      await makeRunFolder(runDir)
       // `wx`: a new file, never one that is there already, nor a link put in its place.
       writeFileSync(page, redirectPage(address), { mode: 0o600, flag: 'wx' })
       written = true

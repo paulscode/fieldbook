@@ -1,17 +1,31 @@
-// A lock file held for a moment, so that only one process at a time replaces the agent's stale socket file.
+// A lock file held for a moment, so that only one process at a time replaces the agent's stale socket file, or
+// claims agent.where.
 //
-// The lock is a file created exclusively, holding the holder's process ID. A lock whose holder no longer exists is
-// taken over with the same care as dsh's own writer lock (see credentials.ts): whoever removes it first creates a
-// claim file named after the lock's content and looks at the lock again under that claim. Without the claim, two
-// processes could each remove "the dead lock", the second one removing the live lock the first had just made.
+// The lock is a file created exclusively, naming its holder: its process ID, its start time and this boot (from /proc,
+// where there is one). A lock whose holder no longer exists is taken over with the same care as dsh's own writer lock
+// (see credentials.ts): whoever removes it first creates a claim file named after the lock's content and looks at the
+// lock again under that claim. Without the claim, two processes could each remove "the dead lock", the second one
+// removing the live lock the first had just made.
+//
+// The holder is judged by all three: a lock left from before a reboot (agent.where.lock is in the data folder, which
+// outlives one) names a process ID that may since have been given to another process, even to the one looking, and
+// would otherwise never be taken over.
 import { createHash } from 'node:crypto'
 import { readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { isAlive } from './processes.ts'
+import { bootId, isAlive, processStartTime } from './processes.ts'
 
 /** Another process held the lock for longer than the wait. */
 export class LockTimeoutError extends Error {
   override name = 'LockTimeoutError'
+}
+
+/** This process, as a lock names it: `<pid> <start time> <boot id>`, `-` for what cannot be read. */
+let selfLine: Promise<string> | undefined
+
+function holderLine(): Promise<string> {
+  selfLine ??= Promise.all([processStartTime(process.pid), bootId()]).then(([start, boot]) => `${process.pid} ${start ?? '-'} ${boot ?? '-'}\n`)
+  return selfLine
 }
 
 /**
@@ -20,10 +34,11 @@ export class LockTimeoutError extends Error {
  */
 export async function withLock<T>(lock: string, operation: () => Promise<T>, { waitMs = 10_000 }: { waitMs?: number } = {}): Promise<T> {
   const deadline = Date.now() + waitMs
+  const line = await holderLine()
   let delay = 10
   for (;;) {
     try {
-      await writeFile(lock, `${process.pid}\n`, { mode: 0o600, flag: 'wx' })
+      await writeFile(lock, line, { mode: 0o600, flag: 'wx' })
       break
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
@@ -69,17 +84,31 @@ async function removeLockOfExitedHolder(lock: string): Promise<boolean> {
   }
 }
 
-/** A lock without a process ID in it is left by a writer that stopped between creating it and writing it. */
+/** A lock without a holder in it is left by a writer that stopped between creating it and writing it. */
 const UNREADABLE_LOCK_STALE_MS = 30_000
 
 /**
- * Whether a lock's holder is gone: the process it names no longer exists, or it names none and has not changed for
- * half a minute. Anything else counts as still held.
+ * Whether a lock's holder is gone: it was taken in an earlier boot; the process it names no longer exists, or started
+ * at another time than the lock says (its ID was given to another process); or it names none and has not changed for
+ * half a minute. Anything else counts as still held. A lock that names only a process ID (as earlier versions wrote
+ * it) is judged by that alone.
  */
 async function holderExited(lock: string, content: string): Promise<boolean> {
-  if (/^\d+\n$/.test(content)) {
-    const pid = Number(content.trim())
-    return pid !== process.pid && pid > 1 && !isAlive(pid)
+  const holder = /^(\d+)(?: (\d+|-) ([0-9a-f-]+|-))?\n$/.exec(content)
+  if (holder !== null) {
+    const pid = Number(holder[1])
+    const start = holder[2] ?? '-'
+    const boot = holder[3] ?? '-'
+    if (boot !== '-') {
+      const current = await bootId()
+      if (current !== undefined && current !== boot) return true
+    }
+    if (pid <= 1) return false
+    if (start === '-') return pid !== process.pid && !isAlive(pid)
+    if (!isAlive(pid)) return true
+    const now = await processStartTime(pid)
+    // A lock this very process holds is held, whatever the call that took it.
+    return now !== undefined && now !== start
   }
   try {
     return Date.now() - (await stat(lock)).mtimeMs > UNREADABLE_LOCK_STALE_MS

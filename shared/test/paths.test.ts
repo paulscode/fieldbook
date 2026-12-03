@@ -1,4 +1,6 @@
-import { statSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { fieldbookPaths, isOwnRunDir, runDirName } from '../src/paths.ts'
 
@@ -101,6 +103,20 @@ describe('fieldbookPaths', () => {
     expect(fieldbookPaths({ HOME: '/home/you', XDG_RUNTIME_DIR: 'run/user' }, { isPrivateFolder: () => true }).runDir).toBe('/home/you/.local/share/fieldbook/run')
     // The default check looks at the folder: one that does not exist is not usable.
     expect(fieldbookPaths({ HOME: '/home/you', XDG_RUNTIME_DIR: '/nonexistent/runtime' }).runDir).toBe('/home/you/.local/share/fieldbook/run')
+  })
+
+  it('does not follow a link: an XDG_RUNTIME_DIR that is a link to a private folder is not used', () => {
+    const root = mkdtempSync(join(tmpdir(), 'fieldbook-paths-'))
+    try {
+      const real = join(root, 'real')
+      mkdirSync(real, { mode: 0o700 })
+      chmodSync(real, 0o700)
+      symlinkSync(real, join(root, 'link'))
+      expect(fieldbookPaths({ HOME: '/home/you', XDG_RUNTIME_DIR: real }).runDir).toBe(join(real, 'fieldbook-75ddc95322152a48'))
+      expect(fieldbookPaths({ HOME: '/home/you', XDG_RUNTIME_DIR: join(root, 'link') }).runDir).toBe('/home/you/.local/share/fieldbook/run')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('uses the real runtime folder when it qualifies', () => {

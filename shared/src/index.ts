@@ -173,6 +173,7 @@ export { InstallError, PinFilesError, readInstall, readPinFiles, resolveDshLaunc
 export type { DshLauncher, InstallRecord, PinFiles } from './agent/install.ts'
 export { PIN_DIGEST } from './agent/pin-digest.ts'
 export { locateAgent, readWhere, runningElsewhere } from './agent/where.ts'
+export { makeRunFolder } from './agent/run-folder.ts'
 export type { WhereRecord } from './agent/where.ts'
 export { agentConfigHash, dshEnvironment, LEFT_OUT_VARIABLE, STARTED_BY_VARIABLE, supervisorEnvironment } from './agent/launch.ts'
 export type { AgentConfigFacts, DshEnvironment } from './agent/launch.ts'

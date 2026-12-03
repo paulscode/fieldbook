@@ -145,6 +145,7 @@ const PUBLIC_API: string[] = [
   'resolveDshLauncher',
   'writeInstall',
   'locateAgent',
+  'makeRunFolder',
   'readWhere',
   'runningElsewhere',
   'agentConfigHash',

@@ -2,7 +2,7 @@
 // real environment. The one thing read from the disk is whether the runtime folder is the person's own (see
 // PathOptions); tests pass a stand-in for that.
 import { createHash } from 'node:crypto'
-import { statSync } from 'node:fs'
+import { lstatSync } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
 
 /** The environment variables that decide where Fieldbook's files live. `process.env` fits. */
@@ -180,10 +180,13 @@ function nonEmpty(value: string | undefined): string | undefined {
   return value === undefined || value === '' ? undefined : value
 }
 
-/** A folder that belongs to the person running this, mode 0700 exactly. Anything unclear counts as not private. */
+/**
+ * A folder that belongs to the person running this, mode 0700 exactly, and not a link to one. Anything unclear counts
+ * as not private.
+ */
 function isPrivateFolderOnDisk(folder: string): boolean {
   try {
-    const status = statSync(folder)
+    const status = lstatSync(folder)
     return status.isDirectory() && typeof process.getuid === 'function' && status.uid === process.getuid() && (status.mode & 0o777) === 0o700
   } catch {
     return false

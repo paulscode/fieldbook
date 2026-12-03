@@ -28,7 +28,7 @@
 //    always stopped with it; agent.json and the timed leases are removed.
 import type { ChildProcess } from 'node:child_process'
 import { execFile } from 'node:child_process'
-import { chmod, mkdir, rm } from 'node:fs/promises'
+import { mkdir, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -64,6 +64,7 @@ import { withLock } from './lock.ts'
 import { AgentLog } from './log.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
+import { makeRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
 import type { RestartPolicy } from './restart.ts'
 import { checkStartPatch, startPatchIn, writeStartPatch } from './start-patch.ts'
 import { isLive, readWhere, removeWhere, runningElsewhere, writeWhere } from './where.ts'
@@ -316,9 +317,11 @@ class Supervisor {
     // Before anything is made or listened on here: the agent may already run with its files in another folder.
     const before = await runningElsewhere(this.#options.paths)
     if (before !== undefined) return this.#leaveTo(before)
-    await mkdir(this.#files.runDir, { recursive: true, mode: 0o700 })
-    // Fieldbook's own folder: whatever mode it had, only the person may enter it.
-    await chmod(this.#files.runDir, 0o700)
+    // Before anything is made in it: a socket path that is too long, or a runtime folder that is a link or not the
+    // person's alone, is refused with a plain message.
+    const tooLong = socketPathProblem(this.#files.socket)
+    if (tooLong !== undefined) throw new RunFolderError(tooLong)
+    await makeRunFolder(this.#files.runDir)
     await mkdir(this.#files.clientsDir, { recursive: true, mode: 0o700 })
     await mkdir(dirname(this.#files.log), { recursive: true, mode: 0o700 })
     const control = await ControlServer.listen(this.#files.socket, this.#files.socketLock, this.#handlers())

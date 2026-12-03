@@ -165,6 +165,29 @@ describe('the lock around replacing the socket', () => {
     await writeFile(lock, `${process.ppid}\n`)
     await expect(withLock(lock, async () => 'taken', { waitMs: 100 })).rejects.toThrow(LockTimeoutError)
   })
+
+  it.skipIf(process.platform !== 'linux')('names its holder by process ID, start time and boot, and judges a lock by all three', async () => {
+    const boot = (await bootId()) ?? ''
+    const parent = await identityOf(process.ppid)
+    const self = await identityOf(process.pid)
+    // What a holder writes.
+    let written = ''
+    await withLock(lock, async () => {
+      written = await readFile(lock, 'utf8')
+    })
+    expect(written).toBe(`${process.pid} ${self.startTime ?? '-'} ${boot}\n`)
+    // From before a reboot: its process ID now names a live process (this very one, even), and it is taken over.
+    await writeFile(lock, `${process.pid} ${self.startTime ?? '-'} 00000000-0000-0000-0000-000000000000\n`)
+    await expect(withLock(lock, async () => 'taken', { waitMs: 100 })).resolves.toBe('taken')
+    await writeFile(lock, `${process.ppid} ${parent.startTime ?? '-'} 00000000-0000-0000-0000-000000000000\n`)
+    await expect(withLock(lock, async () => 'taken', { waitMs: 100 })).resolves.toBe('taken')
+    // A live process ID that another process had when the lock was taken: taken over.
+    await writeFile(lock, `${process.ppid} 1 ${boot}\n`)
+    await expect(withLock(lock, async () => 'taken', { waitMs: 100 })).resolves.toBe('taken')
+    // The live holder itself, in this boot: held.
+    await writeFile(lock, `${process.ppid} ${parent.startTime ?? '-'} ${boot}\n`)
+    await expect(withLock(lock, async () => 'taken', { waitMs: 100 })).rejects.toThrow(LockTimeoutError)
+  })
 })
 
 describe('processes', () => {

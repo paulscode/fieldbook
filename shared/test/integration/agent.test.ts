@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
+import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { createServer } from 'node:net'
 import { hostname } from 'node:os'
@@ -547,6 +547,31 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     } finally {
       bystander.kill()
     }
+  })
+
+  it('refuses a runtime folder that is a link, client and supervisor alike, and puts nothing where it leads', async () => {
+    const target = await home()
+    const elsewhere = join(target.root, 'elsewhere')
+    mkdirSync(elsewhere, { mode: 0o700 })
+    rmSync(target.paths.runDir, { recursive: true, force: true })
+    symlinkSync(elsewhere, target.paths.runDir)
+    const error = await refused(target)
+    expect(error).toMatchObject({ code: 'start-failed', message: expect.stringContaining(`${target.paths.runDir} is a link (to ${elsewhere}), not a folder.`) })
+    const serve = supervisorFor(target)
+    const direct = spawnSync(serve.command, serve.args, { env: target.env, encoding: 'utf8', timeout: 60_000 })
+    expect(direct.status).not.toBe(0)
+    expect(direct.stderr).toContain(`${target.paths.runDir} is a link (to ${elsewhere}), not a folder.`)
+    expect(readdirSync(elsewhere)).toEqual([])
+  })
+
+  it('takes over a lock on agent.where left from before a reboot, though its process ID is a live process now', async () => {
+    const target = await home()
+    // This very process's ID, as it would be after a reboot that gave it to another process.
+    writeFileSync(agentFiles(target.paths).whereLock, `${process.pid} 1 00000000-0000-0000-0000-000000000000\n`)
+    const started = Date.now()
+    await connect(target)
+    expect(Date.now() - started).toBeLessThan(60_000)
+    expect(existsSync(agentFiles(target.paths).whereLock)).toBe(false)
   })
 
   it('ignores a record from an earlier boot, even when it names a dsh that runs', async () => {

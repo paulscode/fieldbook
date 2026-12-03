@@ -701,10 +701,16 @@ describe('fieldbook web, opening the browser', () => {
     }
   })
 
-  it('says so when the page cannot be written', async () => {
+  it('says so when the page cannot be written, and writes none through a runtime folder that is a link', async () => {
     const out = io(await fakeOpener('browse'))
-    expect(await openInBrowser(LAUNCH_URL, join(home, 'no-such-folder'), out)).toBe(EXIT.failed)
-    expect(out.stderr).toMatch(/^Fieldbook could not write the page that opens the browser, in .*no-such-folder \(.*ENOENT.*\)\. Try fieldbook web --print\.\n$/)
+    await writeFile(join(home, 'a-file'), '')
+    expect(await openInBrowser(LAUNCH_URL, join(home, 'a-file', 'run'), out)).toBe(EXIT.failed)
+    expect(out.stderr).toMatch(/^Fieldbook could not write the page that opens the browser, in .*a-file\/run \(.*EEXIST.*\)\. Try fieldbook web --print\.\n$/)
+    const linked = io(await fakeOpener('browse'))
+    await symlink(runDir, join(home, 'run-link'))
+    expect(await openInBrowser(LAUNCH_URL, join(home, 'run-link'), linked)).toBe(EXIT.failed)
+    expect(linked.stderr).toContain(`run-link is a link (to ${runDir}), not a folder.`)
+    expect(pagesLeft()).toEqual([])
   })
 
   it('writes a page that sends the browser on with a meta refresh and a script, its address escaped for each', () => {

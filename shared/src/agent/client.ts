@@ -13,6 +13,7 @@ import { supervisorEnvironment } from './launch.ts'
 import { takeLease, takeTimedLease } from './leases.ts'
 import { waitForExit } from './processes.ts'
 import type { AgentStatus } from './supervisor.ts'
+import { makeRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
 import { locateAgent } from './where.ts'
 
 export type AgentErrorCode =
@@ -136,7 +137,15 @@ async function signIn(files: AgentFiles, status: AgentStatus, options: FindOrSta
 
 /** Start the supervisor in a session of its own, its output going to the agent's log. */
 async function startSupervisor(files: AgentFiles, options: FindOrStartOptions): Promise<{ exited: boolean }> {
-  await mkdir(files.runDir, { recursive: true, mode: 0o700 })
+  // What the supervisor would refuse, refused here first, so that the message is the reason and not "it stopped".
+  const tooLong = socketPathProblem(files.socket)
+  if (tooLong !== undefined) throw new AgentError('start-failed', tooLong)
+  try {
+    await makeRunFolder(files.runDir)
+  } catch (error) {
+    if (error instanceof RunFolderError) throw new AgentError('start-failed', error.message)
+    throw error
+  }
   await mkdir(dirname(files.log), { recursive: true, mode: 0o700 })
   const log = await open(files.log, 'a', 0o600)
   const state = { exited: false }
