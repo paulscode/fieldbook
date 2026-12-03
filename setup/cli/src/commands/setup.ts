@@ -66,14 +66,14 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
   --yes              answer yes to every question (needed when there is no terminal to ask on).
   --dry-run          say what setup would do; write nothing and start nothing.
 
-Steps, and the exit code when one fails:
-  1  this computer: Linux on x86-64 or arm64, glibc ${GLIBC_NEEDED} or newer, 1.5 GB free, the sandbox   10
-  2  DeepSeek Harness, installed with npm from Fieldbook's lockfile, and Fieldbook's core         11
-  3  the server: it answers as Outcrop                                                          12
-  4  the token: the server accepts it                                                           13
-  5  the configuration: config.json, install.json and DeepSeek Harness's patch                  14
-  6  the check: the privacy check (exit code 4), then the agent answers a first question        15
-  7  the fieldbook command, in ~/.local/bin                                                     16
+Steps, each with its exit code when it fails:
+  10  1. this computer: Linux on x86-64 or arm64, glibc ${GLIBC_NEEDED} or newer, 1.5 GB free, the sandbox
+  11  2. DeepSeek Harness, installed with npm from Fieldbook's lockfile, and Fieldbook's core
+  12  3. the server: it answers as Outcrop
+  13  4. the token: the server accepts it
+  14  5. the configuration: config.json, install.json and DeepSeek Harness's patch
+  15  6. the check: the agent starts and answers a first question (4 when the privacy check fails)
+  16  7. the fieldbook command, in ~/.local/bin
 Exit code 0 means done; 2, the command line was not understood, or setup had a question and no terminal
 to ask on (use --yes); 130, stopped with Ctrl-C.
 `

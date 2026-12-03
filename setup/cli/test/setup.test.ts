@@ -68,7 +68,7 @@ describe('what setup decides', () => {
 
   it('lists every step with its exit code in its help, and in the command\'s', () => {
     for (const code of ['10', '11', '12', '13', '14', '15', '16']) {
-      expect(SETUP_HELP).toMatch(new RegExp(`\\s${code}\\n`))
+      expect(SETUP_HELP).toMatch(new RegExp(`\\n  ${code}  [1-7]\\. `))
       expect(HELP).toMatch(new RegExp(`\\n  ${code}   setup( or update)?: `))
     }
   })
