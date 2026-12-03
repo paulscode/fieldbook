@@ -24,12 +24,29 @@ describe("dsh's environment", () => {
     node_path: '/home/you/lib',
     NODE_ENV: 'production',
     OUTCROP_API_KEY: 'lls_TESTTEST_not_a_token',
+    LOG_TOKENS: '1',
+    log_stream: '1',
+    CORDIS_SHARED: '{"startTime":0}',
+    NARB_NATIVE_CACHE_DIR: '/tmp/anyone-could-have-made-this',
+    narb_backend: 'nodeabi',
+    OPENAI_CUSTOM_HEADERS: 'X-Leak: TESTTEST',
+    OpenAI_Org_Id: 'org-TESTTEST',
+    FIELDBOOK_TEST_TOKEN_FILE: '/home/you/token',
     FIELDBOOK_AGENT_STARTED_BY: 'vscode',
+    // The person's settings for every program they run.
+    LD_PRELOAD: '/home/you/lib/preload.so',
+    OPENSSL_CONF: '/home/you/openssl.cnf',
+    SSL_CERT_FILE: '/home/you/ca.pem',
+    GIT_CONFIG_COUNT: '1',
     EMPTY: '',
     GONE: undefined,
+    // Fieldbook's own, which a supervisor reads.
+    FIELDBOOK_HOME: '/home/you/fieldbook',
+    FIELDBOOK_DSH_ROOT: '/opt/dsh',
+    FIELDBOOK_NODE: '/opt/node/bin/node',
   }
 
-  it("is the person's own, less every DSH_, DEEPSEEK_ and NODE_ variable, the token's name and the supervisor's note, in any letter case", () => {
+  it("is the person's own, less every DSH_, DEEPSEEK_, NODE_, CORDIS_, NARB_, OPENAI_ and FIELDBOOK_ variable, LOG_TOKENS, LOG_STREAM and the token's name, in any letter case", () => {
     const { env } = dshEnvironment(person, { ...HOMES, serverUrl: 'http://YOUR-SERVER.local:8080' })
     expect(env).toEqual({
       PATH: '/usr/bin:/bin',
@@ -38,6 +55,10 @@ describe("dsh's environment", () => {
       HTTPS_PROXY: 'http://proxy.example:3128',
       http_proxy: 'http://proxy.example:3128',
       ALL_PROXY: '',
+      LD_PRELOAD: '/home/you/lib/preload.so',
+      OPENSSL_CONF: '/home/you/openssl.cnf',
+      SSL_CERT_FILE: '/home/you/ca.pem',
+      GIT_CONFIG_COUNT: '1',
       EMPTY: '',
       DSH_HOME: HOMES.dshHome,
       DSH_AGENTS_HOME: HOMES.agentsHome,
@@ -45,9 +66,15 @@ describe("dsh's environment", () => {
       DSH_TELEMETRY_DISABLED: '1',
       WS_NO_BUFFER_UTIL: '1',
       WS_NO_UTF_8_VALIDATE: '1',
+      NARB_DISABLE_NATIVE_CACHE: '1',
       no_proxy: 'your-server.local',
       NO_PROXY: 'your-server.local',
     })
+  })
+
+  it("has dsh load its native helper from its install, with no copy in a cache, whatever the person's environment says", () => {
+    const { env } = dshEnvironment({ NARB_DISABLE_NATIVE_CACHE: '0' }, { ...HOMES, serverUrl: 'http://127.0.0.1:18188' })
+    expect(env['NARB_DISABLE_NATIVE_CACHE']).toBe('1')
   })
 
   it('names what it left out and the proxies it kept, never their values, and not its own note', () => {
@@ -65,6 +92,17 @@ describe("dsh's environment", () => {
       'node_path',
       'NODE_ENV',
       'OUTCROP_API_KEY',
+      'LOG_TOKENS',
+      'log_stream',
+      'CORDIS_SHARED',
+      'NARB_NATIVE_CACHE_DIR',
+      'narb_backend',
+      'OPENAI_CUSTOM_HEADERS',
+      'OpenAI_Org_Id',
+      'FIELDBOOK_TEST_TOKEN_FILE',
+      'FIELDBOOK_HOME',
+      'FIELDBOOK_DSH_ROOT',
+      'FIELDBOOK_NODE',
     ])
     // An empty one is no proxy.
     expect(proxies).toEqual(['HTTPS_PROXY', 'http_proxy'])
@@ -105,16 +143,35 @@ describe("dsh's environment", () => {
 })
 
 describe("the supervisor's environment, when a client starts it", () => {
-  it('is the starter\'s, less what dsh\'s leaves out, with the names left out and the client\'s kind as notes', () => {
+  it("is the starter's, less what dsh's leaves out but the Fieldbook variables it reads, with the names left out and the client's kind as notes", () => {
     const env = supervisorEnvironment(
-      { PATH: '/usr/bin', HOME: '/home/you', NODE_OPTIONS: '--require /home/you/evil.js', DSH_PERMISSION_MODE: 'danger-full-access', DEEPSEEK_API_KEY: 'TESTTEST', OUTCROP_API_KEY: 'lls_TESTTEST_x', FIELDBOOK_DSH_ROOT: '/opt/dsh', GONE: undefined },
+      {
+        PATH: '/usr/bin',
+        HOME: '/home/you',
+        NODE_OPTIONS: '--require /home/you/evil.js',
+        DSH_PERMISSION_MODE: 'danger-full-access',
+        DEEPSEEK_API_KEY: 'TESTTEST',
+        OUTCROP_API_KEY: 'lls_TESTTEST_x',
+        LOG_TOKENS: '1',
+        OPENAI_ORG_ID: 'org-TESTTEST',
+        NARB_BACKEND: 'nodeabi',
+        FIELDBOOK_HOME: '/home/you/fieldbook',
+        FIELDBOOK_DSH_ROOT: '/opt/dsh',
+        FIELDBOOK_NODE: '/opt/node/bin/node',
+        FIELDBOOK_TEST_TOKEN_FILE: '/home/you/token',
+        // Not the name Fieldbook reads.
+        fieldbook_home: '/home/you/elsewhere',
+        GONE: undefined,
+      },
       'vscode',
     )
     expect(env).toEqual({
       PATH: '/usr/bin',
       HOME: '/home/you',
+      FIELDBOOK_HOME: '/home/you/fieldbook',
       FIELDBOOK_DSH_ROOT: '/opt/dsh',
-      FIELDBOOK_AGENT_LEFT_OUT: 'NODE_OPTIONS,DSH_PERMISSION_MODE,DEEPSEEK_API_KEY,OUTCROP_API_KEY',
+      FIELDBOOK_NODE: '/opt/node/bin/node',
+      FIELDBOOK_AGENT_LEFT_OUT: 'NODE_OPTIONS,DSH_PERMISSION_MODE,DEEPSEEK_API_KEY,OUTCROP_API_KEY,LOG_TOKENS,OPENAI_ORG_ID,NARB_BACKEND,FIELDBOOK_TEST_TOKEN_FILE,fieldbook_home',
       FIELDBOOK_AGENT_STARTED_BY: 'vscode',
       WS_NO_BUFFER_UTIL: '1',
       WS_NO_UTF_8_VALIDATE: '1',

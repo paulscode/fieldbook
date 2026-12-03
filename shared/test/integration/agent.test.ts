@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { request } from 'node:http'
 import { createServer } from 'node:net'
 import { hostname } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -15,6 +16,7 @@ import { GatewayClient } from '../../src/gateway/client.ts'
 import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
 import { loadConfig } from '../../src/config.ts'
+import { readCookieSecret, readToken } from '../../src/credentials.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
@@ -99,6 +101,33 @@ function usableBwrap(): { bwrap: string } | { why: string } {
 }
 
 const BWRAP = usableBwrap()
+
+/**
+ * What a browser gets for dsh's sign-in URL: a cookie, `dsh-auth-<…>=<…>`, for the address it was given at. Kept in
+ * memory only.
+ */
+async function browserCookie(launchUrl: string): Promise<string> {
+  const response = await fetch(launchUrl, { redirect: 'manual' })
+  await response.body?.cancel()
+  const cookie = response.headers
+    .getSetCookie()
+    .map((header) => (header.split(';', 1)[0] ?? '').trim())
+    .find((pair) => pair.startsWith('dsh-auth-'))
+  if (cookie === undefined) throw new Error(`dsh gave no cookie (HTTP ${response.status})`)
+  return cookie
+}
+
+/** The HTTP status of dsh's page at a port on this computer, asked with these headers, Host among them. */
+function getFrom(port: number, headers: Readonly<Record<string, string>>): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const asked = request({ host: '127.0.0.1', port, path: '/', method: 'GET', headers }, (response) => {
+      response.resume()
+      resolve(response.statusCode ?? 0)
+    })
+    asked.on('error', reject)
+    asked.end()
+  })
+}
 
 /** The events of a session, oldest first, read through the gateway. */
 async function eventsOf(gw: GatewayClient, sessionId: string): Promise<SessionEvent[]> {
@@ -289,7 +318,8 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     gw.close()
   })
 
-  it('keeps DSH_, DeepSeek and NODE_ variables from the supervisor and dsh, passes proxies to its commands but reaches the server directly, and keeps the sandbox', async () => {
+  it('keeps DSH_, DeepSeek, NODE_, CORDIS_, NARB_, OPENAI_ and LOG_ variables from the supervisor and dsh, and FIELDBOOK_ ones from dsh, passes the rest and proxies to its commands but reaches the server directly, and keeps the sandbox', async () => {
+    if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
     const target = await home({
       DSH_PERMISSION_MODE: 'danger-full-access',
       DEEPSEEK_API_KEY: 'TESTTEST-not-a-key',
@@ -298,6 +328,18 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
       // Any Node given this would stop at once: neither the supervisor nor dsh may get it.
       NODE_OPTIONS: '--require=/nonexistent/fieldbook-test-must-not-load.cjs',
       NODE_TLS_REJECT_UNAUTHORIZED: '0',
+      // dsh's yaml would print what it reads (its credentials too), the OpenAI library would add headers to every
+      // request to the server, dsh's plugin loader would read state, and its native helper's loader a folder.
+      LOG_TOKENS: '1',
+      LOG_STREAM: '1',
+      OPENAI_CUSTOM_HEADERS: 'X-Fieldbook-Test: TESTTEST',
+      OPENAI_ORG_ID: 'org-TESTTEST',
+      OPENAI_BASE_URL: 'http://192.0.2.1/v1',
+      CORDIS_SHARED: '{"startTime":0}',
+      NARB_NATIVE_CACHE_DIR: '/nonexistent/fieldbook-test-narb',
+      // The person's settings for every program they run: the agent gets them too.
+      GIT_AUTHOR_NAME: 'Fieldbook Test',
+      SSL_CERT_DIR: '/etc/ssl/certs',
       // A proxy that leads nowhere: the agent's commands get it, and the server must be reached around it.
       HTTPS_PROXY: 'http://192.0.2.1:3128',
       HTTP_PROXY: 'http://192.0.2.1:3128',
@@ -306,19 +348,40 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     const connection = await connect(target)
     const environ = readFileSync(`/proc/${connection.status.dshPid ?? 0}/environ`, 'utf8').split('\0')
     const supervisorEnviron = readFileSync(`/proc/${connection.status.supervisorPid}/environ`, 'utf8').split('\0')
-    for (const name of ['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'OUTCROP_API_KEY', 'NODE_OPTIONS', 'NODE_TLS_REJECT_UNAUTHORIZED']) {
+    // FIELDBOOK_TEST_TOKEN_FILE is the test runner's, and so the home's.
+    const leftOutOfBoth = [
+      'DSH_PERMISSION_MODE',
+      'DEEPSEEK_API_KEY',
+      'DEEPSEEK_BASE_URL',
+      'OUTCROP_API_KEY',
+      'NODE_OPTIONS',
+      'NODE_TLS_REJECT_UNAUTHORIZED',
+      'LOG_TOKENS',
+      'LOG_STREAM',
+      'OPENAI_CUSTOM_HEADERS',
+      'OPENAI_ORG_ID',
+      'OPENAI_BASE_URL',
+      'CORDIS_SHARED',
+      'NARB_NATIVE_CACHE_DIR',
+      'FIELDBOOK_TEST_TOKEN_FILE',
+    ]
+    for (const name of leftOutOfBoth) {
       expect(environ.filter((entry) => entry.startsWith(`${name}=`))).toEqual([])
       expect(supervisorEnviron.filter((entry) => entry.startsWith(`${name}=`))).toEqual([])
     }
+    // dsh has no Fieldbook variable at all; the supervisor keeps the ones it reads.
+    expect(environ.filter((entry) => entry.startsWith('FIELDBOOK_'))).toEqual([])
+    expect(supervisorEnviron).toEqual(expect.arrayContaining([`FIELDBOOK_HOME=${target.root}`, `FIELDBOOK_DSH_ROOT=${settings.dshRoot}`]))
+    for (const entries of [environ, supervisorEnviron]) expect(entries).toEqual(expect.arrayContaining(['GIT_AUTHOR_NAME=Fieldbook Test', 'SSL_CERT_DIR=/etc/ssl/certs']))
     // ws, in both, uses its own JavaScript rather than a native helper Node would look for outside the pin.
     for (const entries of [environ, supervisorEnviron]) expect(entries).toEqual(expect.arrayContaining(['WS_NO_BUFFER_UTIL=1', 'WS_NO_UTF_8_VALIDATE=1']))
+    expect(environ).toContain('NARB_DISABLE_NATIVE_CACHE=1')
     // The supervisor has the names, never the values, to report; dsh has neither.
     const leftOut = supervisorEnviron.find((entry) => entry.startsWith('FIELDBOOK_AGENT_LEFT_OUT='))?.split('=')[1]?.split(',')
-    expect(leftOut).toEqual(expect.arrayContaining(['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'OUTCROP_API_KEY', 'NODE_OPTIONS']))
-    expect(environ.filter((entry) => entry.startsWith('FIELDBOOK_AGENT_'))).toEqual([])
+    expect(leftOut).toEqual(expect.arrayContaining(leftOutOfBoth))
     expect(environ).toContain('HTTPS_PROXY=http://192.0.2.1:3128')
     const reported = (await agentStatus(target.paths))?.environment
-    expect(reported?.removed).toEqual(expect.arrayContaining(['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'OUTCROP_API_KEY', 'NODE_OPTIONS', 'NODE_TLS_REJECT_UNAUTHORIZED']))
+    expect(reported?.removed).toEqual(expect.arrayContaining([...leftOutOfBoth, 'FIELDBOOK_HOME', 'FIELDBOOK_DSH_ROOT']))
     expect(reported?.proxies).toEqual(expect.arrayContaining(['HTTPS_PROXY', 'HTTP_PROXY']))
     expect((await readAgentRecord(agentFiles(target.paths).record))?.environment).toEqual(reported)
     const log = readFileSync(agentFiles(target.paths).log, 'utf8')
@@ -349,6 +412,84 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect((await eventsOf(gw, sessionId)).flatMap((event) => turnEndOf(event)?.kind ?? [])).toEqual(['completed'])
     follow.close()
     gw.close()
+  })
+
+  it('never writes the secret dsh signs its cookies with into the log, though LOG_TOKENS and LOG_STREAM ask dsh to print what it reads', async () => {
+    const target = await home({ LOG_TOKENS: '1', LOG_STREAM: '1' })
+    const connection = await connect(target)
+    const secret = await readCookieSecret(target.paths.credentialsFile)
+    if (secret === undefined) throw new Error('dsh made no cookie secret')
+    // Started again by the same supervisor, dsh reads its credentials file, the secret in it, as it starts: with
+    // either variable, it would print it.
+    process.kill(connection.status.dshPid ?? 0, 'SIGKILL')
+    await eventually(async () => {
+      const status = await agentStatus(target.paths)
+      return status?.state === 'ready' && status.restarts === 1
+    }, 60_000, 'dsh to be started again')
+    const environ = readFileSync(`/proc/${(await agentStatus(target.paths))?.dshPid ?? 0}/environ`, 'utf8').split('\0')
+    expect(environ.filter((entry) => /^LOG_(TOKENS|STREAM)=/i.test(entry))).toEqual([])
+    const log = readFileSync(agentFiles(target.paths).log, 'utf8')
+    // As booleans and counts: a failure must not print the secret either.
+    expect(log.includes(secret)).toBe(false)
+    expect(log.split('\n').length).toBeLessThan(200)
+  })
+
+  it('has dsh sign its cookies with a new secret at each start: a cookie from before a restart no longer signs in, and the token stays', async () => {
+    if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
+    const target = await home()
+    const port = (launchUrl: string): number => Number(new URL(launchUrl).port)
+    const first = await connect(target)
+    const secrets = [await readCookieSecret(target.paths.credentialsFile)]
+    // What a browser keeps once it has opened the sign-in URL: a cookie for that address, good there for 30 days.
+    const address = new URL(first.launchUrl).host
+    const cookie = await browserCookie(first.launchUrl)
+    expect(await getFrom(port(first.launchUrl), { host: address, cookie })).toBe(200)
+    expect(await getFrom(port(first.launchUrl), { host: address })).toBe(401)
+
+    // dsh started again by the same supervisor. Anything on this computer can send the new dsh the old address as the
+    // Host, with the old cookie: signed with the same secret, that signed in.
+    process.kill(first.status.dshPid ?? 0, 'SIGKILL')
+    await eventually(async () => {
+      const status = await agentStatus(target.paths)
+      return status?.state === 'ready' && status.restarts === 1
+    }, 60_000, 'dsh to be started again')
+    const second = await connect(target)
+    secrets.push(await readCookieSecret(target.paths.credentialsFile))
+    expect(await getFrom(port(second.launchUrl), { host: address, cookie })).toBe(401)
+
+    // The agent stopped, and started again.
+    expect(await stopAgent(target.paths, { force: true })).toBe('stopped')
+    for (const held of connections.splice(0)) await held.dispose()
+    const third = await connect(target)
+    secrets.push(await readCookieSecret(target.paths.credentialsFile))
+    expect(await getFrom(port(third.launchUrl), { host: address, cookie })).toBe(401)
+    expect(await getFrom(port(third.launchUrl), { host: new URL(third.launchUrl).host, cookie: await browserCookie(third.launchUrl) })).toBe(200)
+
+    // Three secrets, none of them in the log; the token as it was. As booleans: a failure must not print them.
+    expect(secrets.every((secret) => secret !== undefined) && new Set(secrets).size === 3).toBe(true)
+    const log = readFileSync(agentFiles(target.paths).log, 'utf8')
+    expect(secrets.some((secret) => secret !== undefined && log.includes(secret))).toBe(false)
+    expect((await readToken(target.paths.credentialsFile)) === readFileSync(settings.tokenFile, 'utf8').trim()).toBe(true)
+  })
+
+  it('has dsh load its native helper from its install, and write no copy of it into the temporary folder', async () => {
+    if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
+    // As dsh ships, its loader would copy the helper into a cache in the temporary folder, or wherever this says.
+    const target = await home({ NARB_DISABLE_NATIVE_CACHE: '0' })
+    const temporary = join(target.root, 'tmp')
+    mkdirSync(temporary)
+    target.env['TMPDIR'] = temporary
+    const connection = await connect(target)
+    const dshPid = connection.status.dshPid ?? 0
+    expect(readFileSync(`/proc/${dshPid}/environ`, 'utf8').split('\0')).toContain('NARB_DISABLE_NATIVE_CACHE=1')
+    const mapped = readFileSync(`/proc/${dshPid}/maps`, 'utf8')
+      .split('\n')
+      .map((line) => line.split(/\s+/).slice(5).join(' '))
+      .filter((file) => file.endsWith('.node'))
+    const install = realpathSync(settings.dshRoot)
+    expect(mapped.some((file) => file.includes('/node-addon-require-builtin-'))).toBe(true)
+    expect(mapped.filter((file) => !file.startsWith(`${install}/`))).toEqual([])
+    expect(readdirSync(temporary).filter((name) => name.startsWith('node-addon-native-custom-loader'))).toEqual([])
   })
 
   it("stops the dsh of a supervisor that was killed, and nothing that is not this home's dsh", async () => {

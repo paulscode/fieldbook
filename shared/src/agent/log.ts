@@ -1,6 +1,10 @@
-// run/agent.log: dsh's output and the supervisor's own notes, with every token redacted, capped in size.
+// run/agent.log: dsh's output and the supervisor's own notes, with every token redacted, and every value it is told
+// to hide (the secret dsh signs its sign-in cookies with), capped in size.
 import { appendFileSync, renameSync, statSync } from 'node:fs'
-import { LineRedactor, redactSecrets } from '../redact.ts'
+import { LineRedactor, REDACTED, redactSecrets } from '../redact.ts'
+
+/** The shortest value {@link AgentLog.hide} takes: hiding a shorter one could blank out ordinary words. */
+const SHORTEST_HIDDEN = 16
 
 export interface AgentLogOptions {
   /** The log is moved to `<file>.1` (replacing the one before) when it would grow past this. 5 MB when left out. */
@@ -18,6 +22,8 @@ export class AgentLog {
   readonly #maxBytes: number
   readonly #echo: ((line: string) => void) | undefined
   readonly #dsh = new LineRedactor()
+  /** Values never written: {@link hide}. */
+  readonly #hidden = new Set<string>()
   /** The newest of dsh's output, redacted, for the checks that read it. */
   #tail = ''
   #size: number
@@ -33,9 +39,19 @@ export class AgentLog {
     }
   }
 
+  /**
+   * Never write this value: from now on, wherever it is in dsh's output or in a note, {@link REDACTED} is written
+   * instead, and the tail has it so too. For a secret known only by its value, such as the one dsh signs its sign-in
+   * cookies with. A value of fewer than 16 characters, or with a line break in it, is not taken: dsh's output is
+   * looked at a whole line at a time.
+   */
+  hide(value: string): void {
+    if (value.length >= SHORTEST_HIDDEN && !value.includes('\n')) this.#hidden.add(value)
+  }
+
   /** A note of the supervisor's own. */
   note(message: string): void {
-    this.#write(`${new Date().toISOString()} supervisor: ${redactSecrets(message)}\n`)
+    this.#write(`${new Date().toISOString()} supervisor: ${this.#withoutHidden(redactSecrets(message))}\n`)
   }
 
   /** Output of dsh, in chunks as they come; written a whole line at a time once redacted. */
@@ -58,7 +74,16 @@ export class AgentLog {
     this.#tail = ''
   }
 
-  #writeDsh(lines: string): void {
+  /** The text with every hidden value in it replaced. */
+  #withoutHidden(text: string): string {
+    let result = text
+    for (const value of this.#hidden) result = result.replaceAll(value, REDACTED)
+    return result
+  }
+
+  /** Whole lines of dsh's, already redacted of tokens. */
+  #writeDsh(redacted: string): void {
+    const lines = this.#withoutHidden(redacted)
     if (lines === '') return
     this.#tail = (this.#tail + lines).slice(-64 * 1024)
     const stamp = new Date().toISOString()

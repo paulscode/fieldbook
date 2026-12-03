@@ -130,7 +130,7 @@ describe('starting the supervisor', () => {
     expect(command.env).toEqual({ FIELDBOOK_HOME: home, PATH: '/usr/bin' })
   })
 
-  it('takes dsh and Node from the environment when it names them', () => {
+  it('takes dsh and Node from the environment when it names them, run from source as here (the built command does not)', () => {
     expect(overrides({})).toEqual({ dshRoot: undefined, nodePath: undefined })
     expect(overrides({ FIELDBOOK_DSH_ROOT: '/opt/dsh' })).toEqual({ dshRoot: '/opt/dsh', nodePath: process.execPath })
     expect(overrides({ FIELDBOOK_DSH_ROOT: '/opt/dsh', FIELDBOOK_NODE: '/opt/node' })).toEqual({ dshRoot: '/opt/dsh', nodePath: '/opt/node' })
@@ -801,11 +801,18 @@ describe('what status says', () => {
     idleSince: null,
   }
 
+  /** The line that says the rest of the person's environment applies, there whatever the agent was given. */
+  const REST = '\n  The rest of your environment applies to the agent as to anything you run, including LD_*, OPENSSL_*, SSL_CERT_* and GIT_* variables.'
+  /** The end of a text, as long as what it should end with: a failure shows both. */
+  const end = (text: string, expected: string): string => text.slice(-expected.length)
+
   it('describes the agent in each state', () => {
     expect(describeAgent(undefined)).toBe('Agent: not running. It starts when VS Code or `fieldbook run` needs it.')
-    expect(describeAgent(ready)).toMatch(
-      /^Agent: running since .+ \(DeepSeek Harness 0\.2\.2-rc\.5\), started by vscode: its commands get that environment; 1 session running, 2 background commands; 3 clients\.\n {2}It was started again once after stopping unexpectedly\.$/,
+    const running = describeAgent(ready)
+    expect(running).toMatch(
+      /^Agent: running since .+ \(DeepSeek Harness 0\.2\.2-rc\.5\), started by vscode: its commands get that environment; 1 session running, 2 background commands; 3 clients\.\n {2}It was started again once after stopping unexpectedly\.\n/,
     )
+    expect(end(running, `once after stopping unexpectedly.${REST}`)).toBe(`once after stopping unexpectedly.${REST}`)
     expect(
       describeAgent({
         ...ready,
@@ -816,16 +823,17 @@ describe('what status says', () => {
     expect(describeAgent({ ...ready, state: 'starting' })).toBe('Agent: starting (DeepSeek Harness 0.2.2-rc.5).')
     // What a check found to look at, without stopping the agent.
     const warning = { code: 'ancestor-node-modules', warning: true, message: '/home/you/node_modules is a node_modules folder above dsh\'s install.' }
-    expect(describeAgent({ ...ready, restarts: 0, warnings: [warning] })).toMatch(/; 3 clients\.\n {2}Warning: \/home\/you\/node_modules is a node_modules folder above dsh's install\.$/)
+    const warned = `; 3 clients.${REST}\n  Warning: /home/you/node_modules is a node_modules folder above dsh's install.`
+    expect(end(describeAgent({ ...ready, restarts: 0, warnings: [warning] }), warned)).toBe(warned)
     expect(
       describeAgent({ ...ready, state: 'failed', lastError: { message: 'A check failed.', findings: [{ code: 'env-file', message: 'A .env.' }, warning], at: '' } }),
     ).toBe("Agent: not running. A check failed.\n  - A .env.\n  - Warning: /home/you/node_modules is a node_modules folder above dsh's install.")
-    expect(describeAgent({ ...ready, restarts: 0, environment: { removed: ['NODE_OPTIONS'], proxies: [] } })).toMatch(
-      /\n {2}NODE_OPTIONS from your environment is not passed to the agent\.$/,
-    )
-    expect(describeAgent({ ...ready, restarts: 0, environment: { removed: ['NODE_OPTIONS', 'NODE_ENV', 'DSH_PERMISSION_MODE'], proxies: ['HTTPS_PROXY', 'no_proxy'] } })).toMatch(
-      /\n {2}NODE_OPTIONS, NODE_ENV and DSH_PERMISSION_MODE from your environment are not passed to the agent\.\n {2}The agent's commands use your proxy \(HTTPS_PROXY and no_proxy\); the server is reached directly\.$/,
-    )
+    const one = `; 3 clients.\n  NODE_OPTIONS from your environment is not passed to the agent.${REST}`
+    expect(end(describeAgent({ ...ready, restarts: 0, environment: { removed: ['NODE_OPTIONS'], proxies: [] } }), one)).toBe(one)
+    const three = `; 3 clients.\n  NODE_OPTIONS, NODE_ENV and DSH_PERMISSION_MODE from your environment are not passed to the agent.${REST}\n  The agent's commands use your proxy (HTTPS_PROXY and no_proxy); the server is reached directly.`
+    expect(end(describeAgent({ ...ready, restarts: 0, environment: { removed: ['NODE_OPTIONS', 'NODE_ENV', 'DSH_PERMISSION_MODE'], proxies: ['HTTPS_PROXY', 'no_proxy'] } }), three)).toBe(three)
+    // Only for an agent that runs: the other states say nothing of its environment.
+    expect(describeAgent({ ...ready, state: 'starting' })).not.toContain('The rest of your environment')
   })
 
   it('describes the server and its status', () => {

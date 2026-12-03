@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
-import { CredentialsError, readToken, removeToken, TOKEN_REF, writeToken } from '../src/credentials.ts'
+import { COOKIE_SECRET_RECORD, CredentialsError, readCookieSecret, readToken, removeCookieSecret, removeToken, TOKEN_REF, writeToken } from '../src/credentials.ts'
 import { shellQuote } from '../src/shell.ts'
 
 // Obviously not real.
@@ -169,7 +169,7 @@ somethingNew:
     ['references that are text', `version: 1\nrefs: ${OLD_TOKEN}\n`, /its "refs" section is not a mapping/],
   ])('leaves a file with %s as it is, and says why without quoting it', async (_name, text, why) => {
     await existing(text)
-    for (const action of [() => writeToken(file, TOKEN), () => removeToken(file), () => readToken(file)]) {
+    for (const action of [() => writeToken(file, TOKEN), () => removeToken(file), () => readToken(file), () => readCookieSecret(file), () => removeCookieSecret(file)]) {
       const error = await failure(action)
       expect(error.code).toBe('not-understood')
       expect(error.message).toMatch(why)
@@ -237,6 +237,90 @@ describe('readToken', () => {
   })
 })
 
+describe('readCookieSecret', () => {
+  it("returns the secret dsh signs its sign-in cookies with, from dsh's own record", async () => {
+    expect(COOKIE_SECRET_RECORD).toBe('client-connection/browser-session')
+    await existing(AS_DSH_WRITES_IT)
+    expect(await readCookieSecret(file)).toBe(COOKIE_SECRET)
+  })
+
+  it.each([
+    ['there is no file', undefined],
+    ['the file is empty', ''],
+    ['there are no records', `version: 1\nrefs:\n  ${TOKEN_REF}: ${OLD_TOKEN}\n`],
+    ['the records are empty', 'version: 1\nrecords: {}\n'],
+    ['the records hold only others', 'version: 1\nrecords:\n  plugin/other: { kind: grant, payload: { version: 1, secret: not-this-one } }\n'],
+    ['the record has no payload', `version: 1\nrecords:\n  ${COOKIE_SECRET_RECORD}: { kind: grant }\n`],
+    ['its secret is not text', `version: 1\nrecords:\n  ${COOKIE_SECRET_RECORD}: { kind: grant, payload: { version: 1, secret: 12345 } }\n`],
+  ])('returns nothing when %s', async (_name, text) => {
+    if (text !== undefined) await existing(text)
+    expect(await readCookieSecret(file)).toBeUndefined()
+  })
+
+  it('refuses a file others can read, as readToken does, without quoting it', async () => {
+    await existing(AS_DSH_WRITES_IT, 0o640)
+    const error = await failure(() => readCookieSecret(file))
+    expect(error.code).toBe('readable-by-others')
+    expectNoSecret(error)
+  })
+})
+
+describe('removeCookieSecret', () => {
+  it("removes dsh's cookie record and nothing else: the token stays", async () => {
+    await existing(AS_DSH_WRITES_IT)
+    expect(await removeCookieSecret(file)).toBe(true)
+    expect(await readCookieSecret(file)).toBeUndefined()
+    expect(await readToken(file)).toBe(OLD_TOKEN)
+    expect(await readFile(file, 'utf8')).toBe(`version: 1\nrefs:\n  ${TOKEN_REF}: ${OLD_TOKEN}\nrecords: {}\n`)
+    expect((await stat(file)).mode & 0o777).toBe(0o600)
+    expect(await readdir(join(folder, 'dsh-home'))).toEqual(['.credentials.yaml'])
+  })
+
+  it('keeps every other record, key and comment as it was', async () => {
+    const before = `# Written by dsh. Do not share.
+version: 1
+refs:
+  ${TOKEN_REF}: ${OLD_TOKEN} # the server
+records:
+  client-connection/browser-session: { kind: grant, payload: { version: 1, secret: ${COOKIE_SECRET} } }
+  plugin/big: { kind: grant, payload: { serial: 12345678901234567890 } }
+somethingNew:
+  - kept: true
+`
+    await existing(before)
+    expect(await removeCookieSecret(file)).toBe(true)
+    expect(await readFile(file, 'utf8')).toBe(before.replace(/^ {2}client-connection\/browser-session: .*\n/m, ''))
+  })
+
+  it("takes the comment above the record with it, as dsh does, and leaves the next record's", async () => {
+    await existing(`version: 1\nrecords:\n  # dsh's own\n  ${COOKIE_SECRET_RECORD}:\n    kind: grant\n    payload: { version: 1, secret: ${COOKIE_SECRET} }\n  # a plugin's\n  plugin/other:\n    kind: grant\n    payload: 1\n`)
+    expect(await removeCookieSecret(file)).toBe(true)
+    expect(await readFile(file, 'utf8')).toBe("version: 1\nrecords:\n  # a plugin's\n  plugin/other:\n    kind: grant\n    payload: 1\n")
+  })
+
+  it('says there was nothing to remove, and changes nothing', async () => {
+    expect(await removeCookieSecret(file)).toBe(false)
+    await expect(stat(join(folder, 'dsh-home'))).rejects.toThrow(/ENOENT/)
+    for (const text of [`version: 1\nrefs:\n  ${TOKEN_REF}: ${OLD_TOKEN}\n`, 'version: 1\nrecords: {}\n', 'version: 1\nrecords:\n  plugin/other: { kind: grant, payload: 1 }\n', '']) {
+      await existing(text)
+      const before = (await stat(file)).ino
+      expect(await removeCookieSecret(file)).toBe(false)
+      expect((await stat(file)).ino).toBe(before)
+      expect(await readFile(file, 'utf8')).toBe(text)
+    }
+  })
+
+  it('lets dsh make a record again, and removes that one too', async () => {
+    await existing(AS_DSH_WRITES_IT)
+    await removeCookieSecret(file)
+    // As dsh writes one when it starts and finds none.
+    await writeFile(file, `version: 1\nrefs:\n  ${TOKEN_REF}: ${OLD_TOKEN}\nrecords:\n  ${COOKIE_SECRET_RECORD}:\n    kind: grant\n    payload:\n      version: 1\n      secret: TESTTEST-a-later-secret-0123456789abcdefgh\n`)
+    expect(await readCookieSecret(file)).toBe('TESTTEST-a-later-secret-0123456789abcdefgh')
+    expect(await removeCookieSecret(file)).toBe(true)
+    expect(await readCookieSecret(file)).toBeUndefined()
+  })
+})
+
 describe('removeToken', () => {
   it('removes the token and nothing else', async () => {
     await existing(AS_DSH_WRITES_IT)
@@ -284,7 +368,7 @@ describe("the writer lock, shared with dsh's own writes", () => {
     await existing(AS_DSH_WRITES_IT)
     // This test's own process is certainly running.
     await writeFile(lock(), `${process.pid}\n`)
-    for (const action of [() => writeToken(file, TOKEN, { lockWaitMs: 80 }), () => removeToken(file, { lockWaitMs: 80 })]) {
+    for (const action of [() => writeToken(file, TOKEN, { lockWaitMs: 80 }), () => removeToken(file, { lockWaitMs: 80 }), () => removeCookieSecret(file, { lockWaitMs: 80 })]) {
       const started = Date.now()
       const error = await failure(action)
       expect(error.code).toBe('locked')

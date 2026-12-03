@@ -5,7 +5,9 @@ import type { FieldbookConfig } from '../config.ts'
 import { TOKEN_REF } from '../credentials.ts'
 
 /**
- * Variables that could reconfigure dsh, by the start of their name, in any letter case.
+ * Variables left out by the start of their name, in any letter case: families that change what dsh does at the pin,
+ * and Fieldbook's own. With those REMOVED_NAMES names, they are all that dsh's environment leaves out of the person's:
+ * every other variable is passed on (dshEnvironment).
  * - `DSH_` is dsh's own (`DSH_PERMISSION_MODE` set to `danger-full-access` removes the sandbox from new sessions as
  *   dsh ships).
  * - `DEEPSEEK_` is every DeepSeek variable dsh reads at the pin: `DEEPSEEK_API_KEY` (dsh-llm-deepseek-api-key,
@@ -15,8 +17,19 @@ import { TOKEN_REF } from '../credentials.ts'
  * - `NODE_` is Node's own: `NODE_OPTIONS` can load any code into dsh, and `NODE_TLS_REJECT_UNAUTHORIZED`,
  *   `NODE_EXTRA_CA_CERTS` and `NODE_PATH` change what it trusts and loads. What Fieldbook decides for Node goes on
  *   the command line instead (`--use-system-ca`). The agent's commands lose them too, `NODE_ENV` among them.
+ * - `CORDIS_` is dsh's plugin framework's: its loader takes `CORDIS_SHARED` as JSON state handed down by whatever
+ *   started it.
+ * - `NARB_` is the loader of dsh's native helper (NATIVE_HELPER_FROM_INSTALL): `NARB_NATIVE_CACHE_DIR`,
+ *   `NARB_DISABLE_NATIVE_CACHE`, `NARB_BACKEND`, `NARB_DISABLE_OPTIONAL_PACKAGE` and `NARB_DISABLE_LOCAL_BUILD`
+ *   choose which file it loads, and from where. Fieldbook sets its own.
+ * - `OPENAI_` is the OpenAI library's, which sends dsh's prompts to the server: `OPENAI_CUSTOM_HEADERS`,
+ *   `OPENAI_ORG_ID` and `OPENAI_PROJECT_ID` add headers to every request, for the server to see, `OPENAI_LOG` logs
+ *   the requests, and `OPENAI_BASE_URL`, `OPENAI_API_KEY` and the others are defaults for whatever the code that makes
+ *   a client leaves out.
+ * - `FIELDBOOK_` is Fieldbook's own, and dsh reads none of them. A supervisor keeps those it reads
+ *   (SUPERVISOR_VARIABLES).
  */
-export const REMOVED_PREFIXES: readonly string[] = ['DSH_', 'DEEPSEEK_', 'NODE_']
+export const REMOVED_PREFIXES: readonly string[] = ['DSH_', 'DEEPSEEK_', 'NODE_', 'CORDIS_', 'NARB_', 'OPENAI_', 'FIELDBOOK_']
 
 /**
  * ws (dsh's gateway, and Fieldbook's client of it) asks for the native helpers bufferutil and utf-8-validate when it
@@ -25,6 +38,18 @@ export const REMOVED_PREFIXES: readonly string[] = ['DSH_', 'DEEPSEEK_', 'NODE_'
  * use its own JavaScript instead, and are set over whatever the person's environment says.
  */
 export const WS_WITHOUT_NATIVE_HELPERS: Readonly<Record<string, string>> = { WS_NO_BUFFER_UTIL: '1', WS_NO_UTF_8_VALIDATE: '1' }
+
+/**
+ * dsh loads one native helper of its own when it starts, node-addon-require-builtin, through
+ * node-addon-native-custom-loader. As dsh ships, that loader first copies the helper into a cache,
+ * `$TMPDIR/node-addon-native-custom-loader-<uid>/native-cache` unless NARB_NATIVE_CACHE_DIR names another folder: it
+ * makes the folder with the default mode, never checks who owns it, and loads the copy once its digest matches the
+ * original, so in a shared /tmp another user who made that folder first could put their own code in its place between
+ * the check and the load. With NARB_DISABLE_NATIVE_CACHE=1 the loader loads the helper from dsh's install, where npm
+ * put it, and writes nothing anywhere. (The cache is there so that an install's files can be replaced while dsh runs,
+ * which only Windows prevents.) Set over whatever the person's environment says.
+ */
+export const NATIVE_HELPER_FROM_INSTALL: Readonly<Record<string, string>> = { NARB_DISABLE_NATIVE_CACHE: '1' }
 
 /** Proxy variables, passed on for the agent's commands; the server itself is never reached through them. */
 const PROXY_NAMES: readonly string[] = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']
@@ -41,17 +66,32 @@ export const STARTED_BY_VARIABLE = 'FIELDBOOK_AGENT_STARTED_BY'
  */
 export const LEFT_OUT_VARIABLE = 'FIELDBOOK_AGENT_LEFT_OUT'
 
-/** Fieldbook's own notes to the supervisor: never passed on, and not the person's to be told about. */
+/**
+ * Fieldbook's own notes to the supervisor: never passed on, and not the person's to be told about. Their names start
+ * with `FIELDBOOK_`, so dsh never gets them.
+ */
 const NOTES: readonly string[] = [STARTED_BY_VARIABLE, LEFT_OUT_VARIABLE]
 
 /**
- * Variables removed by name. The Outcrop token's name is one: dsh looks a credential up in its credentials file
- * first and in the environment after, so a stray variable of that name would become the token whenever the file
- * has none, and the commands the agent runs would see it. The supervisor's own notes are the others.
+ * The Fieldbook variables that a supervisor a client starts keeps, because it reads them: `FIELDBOOK_HOME`, where
+ * Fieldbook's folders are, so that it serves the home its client asked for; and `FIELDBOOK_DSH_ROOT` and
+ * `FIELDBOOK_NODE`, the dsh and Node to run instead of install.json's, which only Fieldbook run from source reads (the
+ * built command ignores them). Its notes are its client's to set. dsh gets none of them.
  */
-export const REMOVED_NAMES: readonly string[] = [TOKEN_REF, ...NOTES]
+const SUPERVISOR_VARIABLES: readonly string[] = ['FIELDBOOK_HOME', 'FIELDBOOK_DSH_ROOT', 'FIELDBOOK_NODE']
 
-/** Whether a variable, by its name in upper case, is one that could reconfigure dsh. */
+/**
+ * Variables removed by name, in any letter case.
+ * - The Outcrop token's name: dsh looks a credential up in its credentials file first and in the environment after,
+ *   so a stray variable of that name would become the token whenever the file has none, and the commands the agent
+ *   runs would see it.
+ * - `LOG_TOKENS` and `LOG_STREAM`: with either set, the yaml library dsh reads its files with prints what it reads,
+ *   every token or every part of a document, to dsh's output, which goes into agent.log. Its credentials file is one
+ *   of those files, with the token and the secret dsh signs its sign-in cookies with.
+ */
+export const REMOVED_NAMES: readonly string[] = [TOKEN_REF, 'LOG_TOKENS', 'LOG_STREAM']
+
+/** Whether a variable, by its name in upper case, is one that REMOVED_PREFIXES or REMOVED_NAMES leaves out. */
 function isLeftOut(upper: string): boolean {
   return REMOVED_PREFIXES.some((prefix) => upper.startsWith(prefix)) || REMOVED_NAMES.includes(upper)
 }
@@ -82,11 +122,19 @@ export interface DshEnvironment {
 }
 
 /**
- * dsh's environment: the person's own, because the agent's commands need it (PATH, language, their tools), minus
- * anything that could reconfigure dsh; then Fieldbook's own settings. Proxy variables are kept, for the agent's
- * commands; the server's host is added to `no_proxy` and `NO_PROXY` last, so that nothing inherited can take it out
- * and the server is never reached through a proxy. What was left out includes what the client that started the
- * supervisor had already left out of the supervisor's environment (LEFT_OUT_VARIABLE).
+ * dsh's environment: the person's own, because the agent's commands need it (PATH, language, their tools), less the
+ * variables REMOVED_PREFIXES and REMOVED_NAMES name, in any letter case: every `DSH_`, `DEEPSEEK_`, `NODE_`,
+ * `CORDIS_`, `NARB_`, `OPENAI_` and `FIELDBOOK_` variable, `LOG_TOKENS`, `LOG_STREAM` and the token's name; then
+ * Fieldbook's own settings. Proxy variables are kept, for the agent's commands; the server's host is added to
+ * `no_proxy` and `NO_PROXY` last, so that nothing inherited can take it out and the server is never reached through a
+ * proxy. What was left out includes what the client that started the supervisor had already left out of the
+ * supervisor's environment (LEFT_OUT_VARIABLE).
+ *
+ * Nothing else is left out, and some of what stays changes dsh as it changes any program the person runs:
+ * `LD_PRELOAD` and the other `LD_` variables can load code into it, `OPENSSL_CONF` and the other `OPENSSL_` ones
+ * change how its OpenSSL is set up, `SSL_CERT_FILE` and `SSL_CERT_DIR` which certificates it (over HTTPS) and the
+ * programs it runs trust, and `GIT_` ones such as `GIT_CONFIG_COUNT` what git does when dsh or a command runs it. They
+ * are the person's settings for everything they run, and apply to the agent as to the rest; its status says so.
  */
 export function dshEnvironment(base: Readonly<Record<string, string | undefined>>, options: DshEnvironmentOptions): DshEnvironment {
   const env: Record<string, string> = {}
@@ -108,7 +156,7 @@ export function dshEnvironment(base: Readonly<Record<string, string | undefined>
   env['DSH_AGENTS_HOME'] = options.agentsHome
   env['DSH_TELEMETRY_MODE'] = 'DISABLED'
   env['DSH_TELEMETRY_DISABLED'] = '1'
-  Object.assign(env, WS_WITHOUT_NATIVE_HELPERS)
+  Object.assign(env, WS_WITHOUT_NATIVE_HELPERS, NATIVE_HELPER_FROM_INSTALL)
   // dsh reads the lower-case one first; each keeps what it had, starting from the other when it had nothing.
   const host = serverHostName(options.serverUrl)
   const lower = base['no_proxy']
@@ -120,10 +168,10 @@ export function dshEnvironment(base: Readonly<Record<string, string | undefined>
 
 /**
  * The environment of a supervisor that a client starts: the starter's, less what dsh's leaves out, for the same
- * reasons, and because the supervisor is a Node program too (NODE_OPTIONS would load code into it); and ws without
- * its native helpers, as for dsh. The names left out, never their values, go with it in LEFT_OUT_VARIABLE, so that
- * its status still says what the agent does not get; the client's kind goes in STARTED_BY_VARIABLE. Notes inherited
- * from another start are dropped.
+ * reasons, and because the supervisor is a Node program too (NODE_OPTIONS would load code into it), but with the
+ * Fieldbook variables it reads (SUPERVISOR_VARIABLES); and ws without its native helpers, as for dsh. The names left
+ * out, never their values, go with it in LEFT_OUT_VARIABLE, so that its status still says what the agent does not get;
+ * the client's kind goes in STARTED_BY_VARIABLE. Notes inherited from another start are dropped.
  */
 export function supervisorEnvironment(base: Readonly<Record<string, string | undefined>>, client: string): Record<string, string> {
   const env: Record<string, string> = {}
@@ -132,7 +180,7 @@ export function supervisorEnvironment(base: Readonly<Record<string, string | und
     if (value === undefined) continue
     const upper = name.toUpperCase()
     if (NOTES.includes(upper)) continue
-    if (isLeftOut(upper)) {
+    if (isLeftOut(upper) && !SUPERVISOR_VARIABLES.includes(name)) {
       removed.push(name)
       continue
     }

@@ -202,6 +202,39 @@ describe('the agent log', () => {
     expect(log.tail).toBe('')
   })
 
+  it('never writes a value it was told to hide: in dsh\'s output however it is cut, in a note, in the tail or the echo', async () => {
+    const file = join(folder, 'agent.log')
+    const echoed: string[] = []
+    const log = new AgentLog(file, { echo: (line) => echoed.push(line) })
+    // Before it is known, a value is written as it is; nothing written earlier is rewritten.
+    const secret = 'TESTTEST-cookie-secret-0123456789abcdefghijkl'
+    log.note(`before: ${secret}`)
+    log.hide(secret)
+    // As the yaml library prints a file's tokens with LOG_TOKENS: one line each.
+    const output = `| "secret"\n| "${secret}"\nsecret: ${secret}, again ${secret}\n`
+    for (let at = 0; at < output.length; at += 7) log.dshOutput(output.slice(at, at + 7))
+    log.dshOutput(`and an unfinished line ${secret.slice(0, 20)}`)
+    log.dshOutput(`${secret.slice(20)}`)
+    log.flushDsh()
+    log.note(`a note that quotes it: ${secret}`)
+    const text = await readFile(file, 'utf8')
+    expect(text.split(secret).length - 1).toBe(1)
+    expect(text).toContain(`supervisor: before: ${secret}\n`)
+    expect(text).toMatch(/dsh: \| "<hidden>"\n.* dsh: secret: <hidden>, again <hidden>\n.* dsh: and an unfinished line <hidden>\n.* supervisor: a note that quotes it: <hidden>\n$/)
+    expect(log.tail).not.toContain(secret)
+    expect(log.tail).toContain('| "<hidden>"')
+    expect(echoed.slice(1).join('\n')).not.toContain(secret)
+  })
+
+  it('does not take a value too short to be a secret, or one with a line break', async () => {
+    const file = join(folder, 'agent.log')
+    const log = new AgentLog(file)
+    log.hide('fifteen-letters')
+    log.hide('TESTTEST-a-secret-of-a\nline-and-a-half')
+    log.note('fifteen-letters; TESTTEST-a-secret-of-a')
+    expect(await readFile(file, 'utf8')).toMatch(/supervisor: fifteen-letters; TESTTEST-a-secret-of-a\n$/)
+  })
+
   it('moves itself aside at its size limit, keeping one old file', async () => {
     const file = join(folder, 'agent.log')
     const log = new AgentLog(file, { maxBytes: 200 })
