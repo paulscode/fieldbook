@@ -87,7 +87,7 @@ export class FakeBackend implements AgentBackend {
     const session = this.#sessions.get(sessionId)
     if (session === undefined) throw new Error(`No session ${sessionId}.`)
     session.handlers.push(handlers)
-    const preset = session.mode === 'askBeforeEdits' ? 'read-only' : 'workspace-write'
+    const preset = presetOf(session.mode)
     handlers.onSnapshot({
       type: 'snapshot',
       header: { id: sessionId, cwd: session.cwd, createdAt: Date.now(), agentPreset: 'fieldbook', parentSession: undefined, origin: undefined },
@@ -110,7 +110,7 @@ export class FakeBackend implements AgentBackend {
       setMode: async (mode) => {
         this.modes.push(mode)
         session.mode = mode
-        this.#emit(session, 'permission/preset', { preset: mode === 'askBeforeEdits' ? 'read-only' : 'workspace-write' })
+        this.#emit(session, 'permission/preset', { preset: presetOf(mode) })
       },
       setThinking: async () => undefined,
       goal: async () => undefined,
@@ -121,6 +121,13 @@ export class FakeBackend implements AgentBackend {
         session.handlers.splice(session.handlers.indexOf(handlers), 1)
       },
     }
+  }
+
+  /** Something dsh records in a session, as another client might make it happen. */
+  record(sessionId: string, type: string, data: unknown): void {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    this.#emit(session, type, data)
   }
 
   /** dsh asks whether a command may leave the sandbox, in a turn of its own. */
@@ -198,6 +205,11 @@ export class FakeBackend implements AgentBackend {
   #stream(session: FakeSession, frame: AssistantStreamFrame): void {
     for (const handlers of [...session.handlers]) handlers.onStream(frame)
   }
+}
+
+/** dsh's permission preset for a mode. */
+function presetOf(mode: Mode): string {
+  return mode === 'askBeforeEdits' ? 'read-only' : mode === 'fullAccess' ? 'danger-full-access' : 'workspace-write'
 }
 
 function subscribe<T>(listeners: Set<(value: T) => void>, listener: (value: T) => void): Disposable {

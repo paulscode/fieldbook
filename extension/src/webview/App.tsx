@@ -3,12 +3,13 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { KeyboardEvent } from 'react'
 import type { Intent } from '../shared/bridge.ts'
+import { MODES } from '../shared/model.ts'
 import type { Blocker, ContextChip, Mode, PanelNotice, PanelState, StatusLine } from '../shared/model.ts'
 import type { PanelHost } from './host.ts'
 import { chipLabel, itemElementId, ItemView } from './items.tsx'
 
 export function App({ host }: { host: PanelHost }) {
-  const state = useSyncExternalStore(host.subscribe, () => host.state)
+  const state = useSyncExternalStore(host.subscribe, () => host.state, () => host.state)
   if (state === undefined) return <main className="panel muted">Fieldbook is starting…</main>
   const send = (intent: Intent): void => host.send(intent)
   if (state.blocker !== undefined) return <BlockerView blocker={state.blocker} send={send} />
@@ -173,8 +174,10 @@ function Composer({ state, host, send }: { state: PanelState; host: PanelHost; s
     }
   }
   const conversation = state.conversation
-  const mode = conversation === undefined ? newMode : (conversation.mode ?? 'edit')
+  // The session's own mode, as dsh says: one the panel does not offer is drawn as such, in red.
+  const mode = conversation === undefined ? newMode : conversation.mode
   const described = state.composer.modes.find((option) => option.mode === mode)
+  const unoffered = mode !== undefined && described === undefined
   return (
     <div className="composer">
       {chips.length > 0 ? (
@@ -203,14 +206,26 @@ function Composer({ state, host, send }: { state: PanelState; host: PanelHost; s
         <span className="composer-choices">
           <select
             aria-label="Mode"
-            title={described?.description}
-            value={mode}
+            className={unoffered ? 'mode-unoffered' : undefined}
+            title={mode === undefined ? "The session's mode is not known yet." : MODES[mode].description}
+            value={mode ?? ''}
             onChange={(event) => {
-              const chosen = event.target.value as Mode
+              const chosen = state.composer.modes.find((option) => option.mode === event.target.value)?.mode
+              if (chosen === undefined) return
               if (conversation === undefined) setNewMode(chosen)
               else send({ type: 'setMode', mode: chosen })
             }}
           >
+            {mode === undefined ? (
+              <option value="" disabled>
+                Mode not known yet
+              </option>
+            ) : null}
+            {unoffered ? (
+              <option value={mode} disabled>
+                {MODES[mode].label} (not offered here)
+              </option>
+            ) : null}
             {state.composer.modes.map((option) => (
               <option key={option.mode} value={option.mode}>
                 {option.label}

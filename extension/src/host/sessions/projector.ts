@@ -464,9 +464,7 @@ class Draft {
         this.#remember({ cwd: snapshot.header.cwd, workdir: snapshot.header.cwd })
         this.#set({ cwd: snapshot.header.cwd, workingDirectory: snapshot.header.cwd })
       }
-      // Where the agent works now, as dsh's summary says: a `cd` before the history shown moved it.
-      const current = snapshot.projections['workingDirectory']
-      if (typeof current === 'string' && current !== '') this.#workingDirectory(current)
+      this.#summary(snapshot.projections)
     }
     for (const event of snapshot.events) if (event.seq > this.#memory.lastSeq) this.#event(event)
     const active = snapshot.activeAttempt
@@ -488,20 +486,47 @@ class Draft {
   #older(events: readonly SessionEvent[], hasMore: boolean): void {
     const known = new Set(this.#memory.events.map((event) => event.seq))
     const all = [...events.filter((event) => !known.has(event.seq)).map(lighten), ...this.#memory.events].sort((a, b) => a.seq - b.seq)
-    const { interactions, live, listedRunning, workdir } = this.#memory
+    const { interactions, live, listedRunning, workdir, permission, planActive } = this.#memory
+    const { title, thinking, todos } = this.#conversation
     const liveItems = live === undefined ? [] : this.items.filter((item) => live.created.includes(item.id))
     this.#reset(hasMore)
     this.#remember({ listedRunning })
-    // The working folder now does not change for reading further back.
-    if (workdir !== undefined) this.#workingDirectory(workdir)
+    // What the session is now does not change for reading further back. What no event read again sets came from
+    // dsh's summary (a snapshot's projections), and stays as it is.
+    const seen = new Set(all.map((event) => event.type))
+    if (!seen.has('working-directory/change') && workdir !== undefined) this.#workingDirectory(workdir)
     for (const event of all) this.#event(event)
-    if (workdir !== undefined) this.#workingDirectory(workdir)
+    if (!seen.has('permission/preset')) this.#remember({ permission })
+    if (!seen.has('plan/mode')) this.#remember({ planActive })
+    if (!seen.has('session/title')) this.#set({ title })
+    if (!seen.has('model/selection')) this.#set({ thinking })
+    if (!seen.has('todo/write')) this.#set({ todos })
     // The reply being written is drawn from the stream, which is not kept: its items as they are now carry on.
     if (live !== undefined) {
       for (const item of liveItems) this.#put(item)
       this.#remember({ live })
     }
     for (const interaction of interactions.values()) this.#interaction(interaction)
+  }
+
+  /**
+   * What dsh's summary of the session says it is now (a snapshot's projections): its mode, title, thinking and
+   * working folder, which the events shown may not reach back to. The snapshot's own events, applied after, end the same.
+   */
+  #summary(projections: Readonly<Record<string, unknown>>): void {
+    const permission = record(projections['permissions'])['currentValue']
+    if (typeof permission === 'string') this.#remember({ permission })
+    const plan = record(projections['plan'])['active']
+    if (typeof plan === 'boolean') this.#remember({ planActive: plan })
+    const title = projections['title']
+    if (typeof title === 'string') this.#set({ title })
+    if ('modelSelection' in projections) {
+      const effort = record(record(projections['modelSelection'])['next'])['reasoningEffort']
+      this.#set({ thinking: typeof effort === 'string' && effort !== 'off' && effort !== 'none' && effort !== '' })
+    }
+    // Where the agent works now: a `cd` before the history shown moved it.
+    const directory = projections['workingDirectory']
+    if (typeof directory === 'string' && directory !== '') this.#workingDirectory(directory)
   }
 
   #reset(hasOlder: boolean): void {

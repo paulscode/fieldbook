@@ -329,6 +329,12 @@ span.link:focus-visible {
   border: 1px solid var(--vscode-dropdown-border, transparent);
 }
 
+/* A mode the panel does not offer (set elsewhere): drawn in red, never as one it offers. */
+.composer-choices select.mode-unoffered {
+  color: var(--vscode-errorForeground);
+  border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground));
+}
+
 .composer-buttons {
   display: flex;
   gap: 6px;

@@ -136,6 +136,16 @@ export function approvalElsewhere(sessionId: string, cwd: string | undefined): P
   return { id: `elsewhere:${sessionId}`, tone: 'info', text: `A session in ${where} is waiting for your OK.`, actions: [] }
 }
 
+/** The open session is in a mode the panel does not offer (it was set elsewhere): said in red, with what it means. */
+export function modeNotOffered(label: string, description: string): PanelNotice {
+  return {
+    id: 'mode-not-offered',
+    tone: 'error',
+    text: `This session is in ${label}, which Fieldbook does not offer here. ${description} Choose another mode to leave it.`,
+    actions: [],
+  }
+}
+
 export function failedAction(id: string, message: string): PanelNotice {
   return { id: `failed:${id}`, tone: 'error', text: message, actions: [SHOW_LOG] }
 }

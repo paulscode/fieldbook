@@ -459,6 +459,24 @@ describe('approvals as they arrive on $events', () => {
     expect(tool('f1').title).toBe('Writing /home/you/other/notes.md')
   })
 
+  it("takes the session's mode, title and thinking from dsh's summary, when their events are before the history shown", () => {
+    const snapshot: FollowSnapshot = {
+      type: 'snapshot',
+      header: { id: 'session-1', cwd: '/home/you/project' } as FollowSnapshot['header'],
+      cursor: 40,
+      events: [{ type: 'user/message', seq: 40, time: 1, data: { content: [{ type: 'text', text: 'Go on.' }], source: { kind: 'user' }, role: 'user', id: 'm40' } }],
+      hasMore: true,
+      projections: { permissions: { currentValue: 'danger-full-access' }, plan: { active: false }, title: 'Deploy', modelSelection: { next: { reasoningEffort: 'high' } } },
+      activeAttempt: undefined,
+    }
+    let state = project(fresh(), { kind: 'snapshot', snapshot })
+    expect(state.conversation).toMatchObject({ mode: 'fullAccess', title: 'Deploy', thinking: true })
+    // Reading further back does not change what the session is now.
+    state = project(state, { kind: 'older', events: [{ type: 'user/message', seq: 39, time: 0, data: { content: [{ type: 'text', text: 'Hi.' }], source: { kind: 'user' }, role: 'user', id: 'm39' } }], hasMore: true })
+    expect(state.conversation).toMatchObject({ mode: 'fullAccess', title: 'Deploy', thinking: true })
+    expect(of(state.conversation, 'user').map((item) => item.text)).toEqual(['Hi.', 'Go on.'])
+  })
+
   it('takes the working folder from the snapshot, when a cd was before the history shown', () => {
     const state = project(fresh(), {
       kind: 'snapshot',

@@ -2,7 +2,9 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import type { ApprovalItem, Item, PanelSettings, ToolItem } from '../../src/shared/model.ts'
+import { MODES } from '../../src/shared/model.ts'
+import type { ApprovalItem, Item, PanelSettings, PanelState, ToolItem } from '../../src/shared/model.ts'
+import { App } from '../../src/webview/App.tsx'
 import { ItemView } from '../../src/webview/items.tsx'
 import { Markdown } from '../../src/webview/Markdown.tsx'
 
@@ -118,5 +120,36 @@ describe('links the model wrote', () => {
     expect(markup).not.toContain('<a')
     expect(markup.match(/role="link"/g)).toHaveLength(2)
     expect(markup).toContain('title="https://leak.example/?d=SECRET"')
+  })
+})
+
+describe("the session's mode, in the message box", () => {
+  const state = (mode: PanelState['composer']['newSession']['mode'] | undefined): PanelState => ({
+    blocker: undefined,
+    agent: { state: 'ready', dshVersion: '0.2.2-rc.5' },
+    server: undefined,
+    status: undefined,
+    conversation: { sessionId: 's', cwd: FOLDER, workingDirectory: FOLDER, title: undefined, preset: 'fieldbook', mode, thinking: false, running: false, todos: undefined, items: [], queued: [], hasOlder: false, context: { window: undefined, used: undefined } },
+    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }, { mode: 'askBeforeEdits', ...MODES.askBeforeEdits }], newSession: { mode: 'edit', thinking: false } },
+    notices: [],
+    settings: SETTINGS,
+  })
+  const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, subscribe: () => () => undefined, onFocus: () => () => undefined, send: () => undefined } }))
+
+  it('is the mode dsh says, never one it is not', () => {
+    const askBefore = page(state('askBeforeEdits'))
+    expect(askBefore).toMatch(/<option value="askBeforeEdits" selected="">Ask before edits<\/option>/)
+    expect(askBefore).not.toContain('mode-unoffered')
+  })
+
+  it('is drawn in red when the panel does not offer it, and is not one to choose', () => {
+    const full = page(state('fullAccess'))
+    expect(full).toContain('class="mode-unoffered"')
+    expect(full).toMatch(/<option value="fullAccess" disabled="" selected="">Full access \(not offered here\)<\/option>/)
+    expect(full).not.toMatch(/<option value="edit" selected/)
+  })
+
+  it('is not guessed while it is not known', () => {
+    expect(page(state(undefined))).toMatch(/<option value="" disabled="" selected="">Mode not known yet<\/option>/)
   })
 })

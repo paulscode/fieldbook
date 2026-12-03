@@ -232,6 +232,23 @@ describe('a message, its answer, and an approval, through the host', () => {
     expect(h.state.notices).toEqual([expect.objectContaining({ text: 'A session in another folder is waiting for your OK.' })])
   })
 
+  it("draws the session's own mode, and says so in red when the panel does not offer it", async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.newSession()
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    expect(h.state.conversation?.mode).toBe('edit')
+    expect(h.state.notices).toEqual([])
+    // Another client switched it to Full access, which this panel does not offer.
+    backend.record(sessionId, 'permission/preset', { preset: 'danger-full-access' })
+    expect(h.state.conversation?.mode).toBe('fullAccess')
+    expect(h.state.notices).toEqual([expect.objectContaining({ id: 'mode-not-offered', tone: 'error', text: expect.stringMatching(/^This session is in Full access, which Fieldbook does not offer here\./) })])
+    await h.handle({ type: 'setMode', mode: 'edit' })
+    expect(h.state.conversation?.mode).toBe('edit')
+    expect(h.state.notices).toEqual([])
+    await h.dispose()
+  })
+
   it('sends only the chips it offered, and only files really inside the folder', async () => {
     const { host: h, backend } = host()
     await h.start()

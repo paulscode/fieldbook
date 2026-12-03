@@ -713,6 +713,8 @@ export class FieldbookHost {
     }
     const statusError = this.#monitor?.statusError
     const conversation = this.#controller?.projection.conversation
+    const mode = conversation?.mode
+    if (mode !== undefined && !offeredModes(this.#env.settings()).some((option) => option.mode === mode)) notices.push(words.modeNotOffered(MODES[mode].label, MODES[mode].description))
     const lastError = conversation?.items.findLast((item) => item.kind === 'summary')
     if (statusError !== undefined) notices.push(words.tokenRefused(statusError.code === 'forbidden'))
     else if (lastError?.kind === 'summary' && lastError.error?.startsWith("The server no longer accepts this computer's token") === true) notices.push(words.tokenRefused(false))
