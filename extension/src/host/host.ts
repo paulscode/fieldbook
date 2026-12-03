@@ -126,6 +126,8 @@ export class FieldbookHost {
   readonly #offered = new Set<string>()
   /** Files the person picked to attach to the next message. */
   #picked: ContextChip[] = []
+  /** The message being sent: the next waits for it. */
+  #sending: Promise<void> = Promise.resolve()
   #visible = false
   #starting: Promise<void> | undefined
   #ticker: ReturnType<typeof setInterval> | undefined
@@ -275,9 +277,16 @@ export class FieldbookHost {
 
   /**
    * Send a message, starting a session in the folder first when none is open: with the mode and thinking the panel
-   * chose for it, or the settings'.
+   * chose for it, or the settings'. Messages go one after the other, in the order sent: two sent at once start one
+   * session, not two.
    */
-  async send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer' = 'queue', session?: { readonly mode: Mode; readonly thinking: boolean }): Promise<void> {
+  send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer' = 'queue', session?: { readonly mode: Mode; readonly thinking: boolean }): Promise<void> {
+    const sent = this.#sending.then(() => this.#send(text, chips, how, session))
+    this.#sending = sent.catch(() => undefined)
+    return sent
+  }
+
+  async #send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer', session: { readonly mode: Mode; readonly thinking: boolean } | undefined): Promise<void> {
     if (text.trim() === '' && chips.length === 0) return
     // Only what the host offered: a page can name any file, and a chip sends what it names to the model.
     const offered = chips.filter((chip) => this.#offered.has(chipKey(chip)))

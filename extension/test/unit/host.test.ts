@@ -579,6 +579,15 @@ describe('a message, its answer, and an approval, through the host', () => {
     }
   })
 
+  it('sends two quick messages one after the other, into one new session', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await Promise.all([h.handle({ type: 'send', text: 'First', chips: [], how: 'queue' }), h.handle({ type: 'send', text: 'Second', chips: [], how: 'queue' })])
+    expect(backend.created).toHaveLength(1)
+    expect(backend.prompts.map((prompt) => prompt.parts)).toEqual([[{ type: 'text', text: 'First' }], [{ type: 'text', text: 'Second' }]])
+    await h.dispose()
+  })
+
   it("starts the session its first message makes with the mode and thinking the panel chose", async () => {
     const { host: h, backend } = host()
     await h.start()
