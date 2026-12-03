@@ -289,6 +289,14 @@ export interface SummaryItem extends ItemBase {
   readonly error: string | undefined
 }
 
+/** A message waiting to be taken by the agent. */
+export interface QueuedMessage {
+  readonly id: string
+  readonly text: string
+  readonly chips: readonly ContextChip[]
+  readonly steering: boolean
+}
+
 /** One session's conversation. */
 export interface Conversation {
   readonly sessionId: string
@@ -304,6 +312,11 @@ export interface Conversation {
   /** The agent's to-do list, while it has one. */
   readonly todos: readonly Todo[] | undefined
   readonly items: readonly Item[]
+  /**
+   * Messages sent while a turn ran, waiting: `steering` ones go into the running turn at its next step, the others
+   * become turns of their own after it. They leave this list when the agent takes them.
+   */
+  readonly queued: readonly QueuedMessage[]
   /** Older history exists that is not shown yet. */
   readonly hasOlder: boolean
   /** The model's context window, and how much of it the last request took (both in tokens). */

@@ -1,0 +1,521 @@
+// The projector, on recorded sessions: the pinned dsh's own frames from Phase 0 (the real model on the test servers,
+// and Outcrop's dev stack) and dsh's own session fixtures. test/fixtures/README.md says where each comes from.
+import { readdirSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+import type { AssistantStreamFrame, FollowSnapshot, Interaction, SessionEvent, StreamChunk } from '@fieldbook/shared'
+import { emptyProjection, interactionFor, project, projectAll } from '../../src/host/sessions/projector.ts'
+import type { Projection, ProjectorInput } from '../../src/host/sessions/projector.ts'
+import type { ApprovalItem, Conversation, Item, SummaryItem, TextItem, ThinkingItem, ToolItem } from '../../src/shared/model.ts'
+import { followHeader, followInputs, readText, sessionLogInputs } from '../recordings.ts'
+
+const FIXTURES = fileURLToPath(new URL('../fixtures/', import.meta.url))
+
+function recording(name: string): { start: { sessionId: string; cwd: string | undefined }; inputs: ProjectorInput[] } {
+  const text = readText(`${FIXTURES}${name}`)
+  if (name.endsWith('frames.jsonl')) {
+    const inputs = followInputs(text)
+    return { start: followHeader(inputs), inputs }
+  }
+  const log = sessionLogInputs(text)
+  return { start: { sessionId: log.sessionId, cwd: log.cwd }, inputs: log.inputs }
+}
+
+function replay(name: string): Projection {
+  const { start, inputs } = recording(name)
+  return projectAll(emptyProjection(start), inputs)
+}
+
+/** Every state the projection passes through. */
+function states(name: string): Projection[] {
+  const { start, inputs } = recording(name)
+  const all: Projection[] = []
+  let state = emptyProjection(start)
+  for (const input of inputs) {
+    state = project(state, input)
+    all.push(state)
+  }
+  return all
+}
+
+const of = <K extends Item['kind']>(conversation: Conversation, kind: K): Extract<Item, { kind: K }>[] =>
+  conversation.items.filter((item): item is Extract<Item, { kind: K }> => item.kind === kind)
+
+const RECORDINGS = [
+  ...readdirSync(FIXTURES).filter((name) => name.endsWith('.jsonl')),
+  ...readdirSync(`${FIXTURES}dsh`).map((name) => `dsh/${name}`),
+]
+
+describe('every recorded session in the repository', () => {
+  it.each(RECORDINGS)('%s projects without an error, and leaves nothing half done', (name) => {
+    let final: Projection | undefined
+    for (const state of states(name)) {
+      const ids = state.conversation.items.map((item) => item.id)
+      expect(new Set(ids).size).toBe(ids.length)
+      final = state
+    }
+    const conversation = (final as Projection).conversation
+    expect(conversation.running).toBe(false)
+    for (const item of conversation.items) {
+      if (item.kind === 'text' || item.kind === 'thinking') expect(item.streaming).toBe(false)
+      if (item.kind === 'tool') expect(['done', 'failed', 'cancelled']).toContain(item.state)
+      if (item.kind === 'notice') expect(item.notice).not.toBe('unknown')
+    }
+    expect(of(conversation, 'summary').length).toBeGreaterThan(0)
+  })
+})
+
+describe('a turn with an approval: the real model asks to use the network (thinking on)', () => {
+  const final = replay('network-approval.frames.jsonl')
+  const conversation = final.conversation
+
+  it('joins the approval to the call it is about, and shows exactly what runs', () => {
+    const [approval] = of(conversation, 'approval')
+    const [tool] = of(conversation, 'tool')
+    expect(approval).toMatchObject({
+      callId: tool?.callId,
+      toolName: 'bash',
+      subject: 'curl -sS http://YOUR-SERVER.local:8080/health',
+      subjectShown: 'curl -sS http://YOUR-SERVER.local:8080/health',
+      fullAccess: true,
+      cwd: '/home/you/project',
+      reason: 'The task requires network access to fetch the health status JSON from the local server.',
+      state: 'allowed',
+      answerable: false,
+    })
+    // The card comes right after the call it is about.
+    expect(conversation.items.indexOf(approval as Item)).toBe(conversation.items.indexOf(tool as Item) + 1)
+  })
+
+  it('runs the command once it is allowed, and the answer follows', () => {
+    const [tool] = of(conversation, 'tool')
+    expect(tool).toMatchObject({ title: '$ curl -sS http://YOUR-SERVER.local:8080/health', state: 'done', detail: { tool: 'command', exitCode: 0, fullAccess: true } })
+    expect(tool?.output).toContain('"service":"strata"')
+    expect(of(conversation, 'text').at(-1)?.text).toContain('The health endpoint returned')
+  })
+
+  it('says the session thinks, and folds the thinking with how long it took', () => {
+    expect(conversation.thinking).toBe(true)
+    const thinking = of(conversation, 'thinking')
+    expect(thinking).toHaveLength(2)
+    for (const item of thinking) expect(item.durationMs).toBeGreaterThan(1000)
+  })
+
+  it('waits for the person while the approval is open, then not', () => {
+    const all = states('network-approval.frames.jsonl')
+    const waiting = all.filter((state) => state.activity.waitingApproval)
+    expect(waiting.length).toBeGreaterThan(0)
+    expect(waiting.every((state) => of(state.conversation, 'approval')[0]?.state === 'waiting')).toBe(true)
+    expect(all.at(-1)?.activity.waitingApproval).toBe(false)
+  })
+
+  it('sums the turn in one line, with what the server reused', () => {
+    expect(of(conversation, 'summary')).toEqual([
+      expect.objectContaining({ id: 's:1', outcome: 'completed', steps: 2, tokens: { read: 3860, reused: 3905, written: 317 }, filesChanged: [] }),
+    ])
+    expect(conversation.context).toEqual({ window: 262144, used: 3984 })
+  })
+})
+
+describe('edits with thinking off', () => {
+  const conversation = replay('edit-thinking-off.frames.jsonl').conversation
+
+  it('has no thinking, and a card for each call by its kind', () => {
+    expect(conversation.thinking).toBe(false)
+    expect(of(conversation, 'thinking')).toEqual([])
+    expect(of(conversation, 'tool').map((tool) => [tool.detail.tool, tool.title])).toEqual([
+      ['search', 'Looked for files "**/*"'],
+      ['read', 'Read config.json'],
+      ['search', 'Searched for "3000"'],
+      ['edit', 'Edited config.json'],
+      ['read', 'Read README.md'],
+      ['edit', 'Edited README.md'],
+      ['search', 'Searched for "8080|3000"'],
+    ])
+  })
+
+  it('counts the lines each edit changed, and lists the files the turn changed', () => {
+    const edits = of(conversation, 'tool').filter((tool) => tool.detail.tool === 'edit')
+    expect(edits.map((tool) => tool.detail)).toEqual([
+      expect.objectContaining({ path: '/home/you/project/config.json', added: 1, removed: 1, created: false }),
+      expect.objectContaining({ path: '/home/you/project/README.md', added: 1, removed: 1, created: false }),
+    ])
+    expect(edits.every((tool) => tool.output === undefined)).toBe(true)
+    expect(of(conversation, 'summary')[0]?.filesChanged).toEqual(['config.json', 'README.md'])
+  })
+
+  it('keeps what searches found', () => {
+    const searches = of(conversation, 'tool').filter((tool) => tool.detail.tool === 'search')
+    expect(searches.map((tool) => (tool.detail.tool === 'search' ? tool.detail.found : undefined))).toEqual([16, 2, 2])
+  })
+})
+
+describe('tool errors', () => {
+  const conversation = replay('tool-errors.frames.jsonl').conversation
+
+  it('marks a failed call, says why, and carries on', () => {
+    const tools = of(conversation, 'tool')
+    expect(tools[0]).toMatchObject({ state: 'failed', detail: { tool: 'search' } })
+    expect(tools[0]?.output).toContain('grep search failed')
+    expect(tools[1]).toMatchObject({ state: 'failed', title: '$ ls -la' })
+    expect(tools[1]?.output).toContain('missing required property "description"')
+    expect(tools.slice(2).every((tool) => tool.state === 'done')).toBe(true)
+    expect(of(conversation, 'summary')[0]?.outcome).toBe('completed')
+  })
+})
+
+describe('the mode, thinking switched on, and a turn stopped while it was written (Outcrop dev stack)', () => {
+  const all = states('mode-thinking-cancel.frames.jsonl')
+  const conversation = (all.at(-1) as Projection).conversation
+
+  it('follows the mode as dsh records it', () => {
+    expect(all.some((state) => state.conversation.mode === 'askBeforeEdits')).toBe(true)
+    expect(conversation.mode).toBe('edit')
+    expect(of(conversation, 'tool')[0]).toMatchObject({ state: 'failed', title: 'Could not edit math.js' })
+  })
+
+  it('follows thinking switched on for the session', () => {
+    expect(all[0]?.conversation.thinking).toBe(false)
+    expect(conversation.thinking).toBe(true)
+  })
+
+  it('keeps what was written when the turn was stopped, marked as cut off', () => {
+    const last = conversation.items.slice(-2)
+    expect(last[0]).toMatchObject({ kind: 'text', interrupted: true, streaming: false })
+    expect((last[0] as TextItem).text).toMatch(/^tok0 tok1 tok2/)
+    expect(last[1]).toMatchObject({ kind: 'summary', outcome: 'stopped', reason: 'aborted:user' })
+  })
+})
+
+describe('a reply drawn live, then committed', () => {
+  it('grows the same items chunk by chunk, and ends exactly as the log alone draws it', () => {
+    for (const name of ['network-approval.frames.jsonl', 'edit-thinking-off.frames.jsonl', 'tool-errors.frames.jsonl', 'mode-thinking-cancel.frames.jsonl']) {
+      const { start, inputs } = recording(name)
+      const live = projectAll(emptyProjection(start), inputs)
+      const logOnly = projectAll(emptyProjection(start), inputs.filter((input) => input.kind !== 'stream'))
+      expect(live.conversation).toEqual(logOnly.conversation)
+    }
+  })
+
+  it('shows text and thinking while they are written, and the status knows which', () => {
+    const all = states('network-approval.frames.jsonl')
+    const thinkingLive = all.find((state) => of(state.conversation, 'thinking').some((item) => item.streaming && item.text.length > 10))
+    expect(thinkingLive?.activity.writing?.block).toBe('thinking')
+    expect(thinkingLive?.activity.requestInFlight).toBe(true)
+    const textLive = all.find((state) => of(state.conversation, 'text').some((item) => item.streaming && item.text.length > 10))
+    expect(textLive?.activity.writing?.block).toBe('text')
+    const preparing = all.find((state) => of(state.conversation, 'tool').some((item) => item.state === 'preparing'))
+    expect(preparing?.activity.writing).toMatchObject({ block: 'tool-call', toolName: 'bash' })
+    const running = all.find((state) => state.activity.runningTool !== undefined)
+    expect(running?.activity.runningTool?.title).toBe('$ curl -sS http://YOUR-SERVER.local:8080/health')
+    expect(running?.activity.requestInFlight).toBe(false)
+  })
+})
+
+describe('a follow that joins a reply being written', () => {
+  it('draws what was written before it joined, skips what it already has, and ends as a whole replay does', () => {
+    const { start, inputs } = recording('network-approval.frames.jsonl')
+    const whole = projectAll(emptyProjection(start), inputs)
+    // Cut the recording in the middle of the second reply's text.
+    const starts = inputs.flatMap((input, at) => (input.kind === 'stream' && input.frame.type === 'start' ? [at] : []))
+    const second = starts[1] as number
+    const attempt = (inputs[second] as { frame: Extract<AssistantStreamFrame, { type: 'start' }> }).frame
+    const chunks = inputs.slice(second + 1).flatMap((input) => (input.kind === 'stream' && input.frame.type === 'chunk' ? [input.frame] : []))
+    const cut = chunks.findIndex((chunk) => chunk.chunk.type === 'text-delta') + 5
+    const cutAt = inputs.indexOf(inputs.find((input) => input.kind === 'stream' && input.frame === chunks[cut]) as ProjectorInput)
+    const before = inputs.slice(0, cutAt)
+    const events = before.flatMap((input): SessionEvent[] => (input.kind === 'event' ? [input.event] : input.kind === 'snapshot' ? [...input.snapshot.events] : []))
+    const first = inputs[0] as { snapshot: FollowSnapshot }
+    const snapshot: FollowSnapshot = {
+      ...first.snapshot,
+      cursor: events.at(-1)?.seq ?? 0,
+      events,
+      activeAttempt: { attemptId: attempt.attemptId, turn: attempt.turn, step: attempt.step, nextIndex: cut, chunks: chunks.slice(0, cut).map((frame) => frame.chunk) },
+    }
+    // The live frames go on from the cut; the two before it arrive again, as they can on a real socket.
+    const after = [...inputs.slice(cutAt - 2, cutAt).filter((input) => input.kind === 'stream'), ...inputs.slice(cutAt)]
+    const joined = emptyProjection(start)
+    const atJoin = project(joined, { kind: 'snapshot', snapshot })
+    const text = of(atJoin.conversation, 'text').at(-1)
+    expect(text?.streaming).toBe(true)
+    expect(text?.text.length).toBeGreaterThan(0)
+    const final = projectAll(atJoin, after)
+    expect(final.conversation).toEqual(whole.conversation)
+  })
+})
+
+describe('a follow opened again after the connection was lost', () => {
+  it('takes only what is new from the new snapshot', () => {
+    const { start, inputs } = recording('edit-thinking-off.frames.jsonl')
+    const whole = projectAll(emptyProjection(start), inputs)
+    const half = Math.floor(inputs.length / 2)
+    let state = projectAll(emptyProjection(start), inputs.slice(0, half))
+    const events = inputs.flatMap((input): SessionEvent[] => (input.kind === 'event' ? [input.event] : input.kind === 'snapshot' ? [...input.snapshot.events] : []))
+    const first = inputs[0] as { snapshot: FollowSnapshot }
+    state = project(state, { kind: 'snapshot', snapshot: { ...first.snapshot, events, cursor: events.at(-1)?.seq ?? 0, activeAttempt: undefined } })
+    expect(state.conversation).toEqual(whole.conversation)
+  })
+})
+
+describe('older history, paged in', () => {
+  it('draws the same conversation as reading it all at once', () => {
+    const { start, inputs } = recording('mode-thinking-cancel.frames.jsonl')
+    const events = inputs.flatMap((input): SessionEvent[] => (input.kind === 'event' ? [input.event] : input.kind === 'snapshot' ? [...input.snapshot.events] : []))
+    const first = inputs[0] as { snapshot: FollowSnapshot }
+    const whole = project(emptyProjection(start), { kind: 'snapshot', snapshot: { ...first.snapshot, events, hasMore: false, activeAttempt: undefined } })
+    const middle = events.findIndex((event) => event.type === 'turn/start' && (event.data as { turn: number }).turn === 2)
+    let state = project(emptyProjection(start), { kind: 'snapshot', snapshot: { ...first.snapshot, events: events.slice(middle), hasMore: true, activeAttempt: undefined } })
+    expect(state.conversation.hasOlder).toBe(true)
+    expect(of(state.conversation, 'user')).toHaveLength(2)
+    state = project(state, { kind: 'older', events: events.slice(0, middle), hasMore: false })
+    expect(state.conversation).toEqual(whole.conversation)
+  })
+})
+
+describe("dsh's own sessions", () => {
+  it('a turn cancelled while the answer was written', () => {
+    const conversation = replay('dsh/cancel-mid-answer.session.v4.jsonl').conversation
+    expect(of(conversation, 'text')).toEqual([expect.objectContaining({ text: 'partial', interrupted: true })])
+    expect(of(conversation, 'summary')[0]).toMatchObject({ outcome: 'stopped', reason: 'aborted:user' })
+  })
+
+  it('an escalation refused', () => {
+    const conversation = replay('dsh/escalation-rejected.session.v4.jsonl').conversation
+    expect(of(conversation, 'approval')[0]).toMatchObject({ state: 'denied', fullAccess: true, reason: 'the user asked to write a file outside the workspace' })
+    expect(of(conversation, 'tool')[0]).toMatchObject({ state: 'failed' })
+  })
+
+  it('a session that starts a subagent hears when it finishes', () => {
+    const conversation = replay('dsh/subagent-parent.session.v4.jsonl').conversation
+    expect(of(conversation, 'tool').map((tool) => [tool.title, tool.state])).toEqual([
+      ['Started a subagent: Reply CHILD_OK', 'done'],
+      ['Started a subagent: Reply CHILD_OK', 'failed'],
+    ])
+    expect(of(conversation, 'notice')).toEqual([expect.objectContaining({ notice: 'woke', text: 'A subagent finished.' })])
+    expect(replay('dsh/subagent-parent.session.v4.jsonl').activity.subagents).toEqual([expect.objectContaining({ label: expect.any(String) })])
+  })
+
+  it("a subagent's own session", () => {
+    const conversation = replay('dsh/subagent-child.session.1.v4.jsonl').conversation
+    expect(of(conversation, 'user')[0]?.text).toMatch(/^Reply with exactly CHILD_OK/)
+    expect(of(conversation, 'text').map((item) => item.text)).toEqual(['CHILD_OK'])
+  })
+
+  it('a request tried again', () => {
+    const all = states('dsh/retry.session.v4.jsonl')
+    expect(all.some((state) => state.activity.retry?.attempt === 1 && state.activity.retry.of === 2)).toBe(true)
+    expect(of((all.at(-1) as Projection).conversation, 'notice')).toEqual([expect.objectContaining({ notice: 'retry', text: "The server didn't answer. Trying again (1 of 2)." })])
+  })
+
+  it('a conversation summarised to fit', () => {
+    const conversation = replay('dsh/compaction.session.v4.jsonl').conversation
+    expect(of(conversation, 'notice')).toEqual([expect.objectContaining({ notice: 'compaction' })])
+  })
+})
+
+// --- Made-up input, for what the recordings do not have ---
+
+let seq = 0
+const event = (type: string, data: unknown): ProjectorInput => ({ kind: 'event', event: { type, seq: seq++, time: 1_000_000 + seq * 1000, data } })
+const frame = (value: AssistantStreamFrame): ProjectorInput => ({ kind: 'stream', frame: value })
+const chunk = (attemptId: string, index: number, value: StreamChunk): ProjectorInput => frame({ type: 'chunk', attemptId, index, time: 2_000_000 + index, chunk: value })
+const fresh = (): Projection => emptyProjection({ sessionId: 'session-1', cwd: '/home/you/project' })
+
+function turnWithCall(callId: string, command: string): ProjectorInput[] {
+  return [
+    event('turn/start', { turn: 1 }),
+    event('step/start', { turn: 1, step: 1 }),
+    event('user/message', { content: [{ type: 'text', text: 'Install it.' }], source: { kind: 'user' }, role: 'user', id: 'm1' }),
+    event('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: callId, name: 'bash', arguments: JSON.stringify({ command, description: 'Install', sandbox_permissions: 'danger-full-access', justification: 'It needs the network.' }) }] } }),
+    event('tool/call', { turn: 1, step: 1, callId, name: 'bash', arguments: JSON.stringify({ command, description: 'Install', sandbox_permissions: 'danger-full-access', justification: 'It needs the network.' }) }),
+  ]
+}
+
+const approvalRequest = (callId: string, eventId = 'ev-1'): Interaction => ({ kind: 'approval', eventId, sessionId: 'session-1', toolName: 'bash', callId, reason: 'escalate sandbox to danger-full-access: It needs the network.', displayReason: undefined })
+
+describe('approvals as they arrive on $events', () => {
+  it('can be answered here while they wait, whichever comes first, the request or the log', () => {
+    for (const requestFirst of [true, false]) {
+      let state = projectAll(fresh(), turnWithCall('call_1', 'npm install'))
+      const asked = event('approval/asked', { id: 'ap1', toolName: 'bash', callId: 'call_1', reason: 'escalate sandbox to danger-full-access: It needs the network.' })
+      state = requestFirst ? projectAll(state, [{ kind: 'interaction', interaction: approvalRequest('call_1') }, asked]) : projectAll(state, [asked, { kind: 'interaction', interaction: approvalRequest('call_1') }])
+      const approvals = of(state.conversation, 'approval')
+      expect(approvals).toHaveLength(1)
+      expect(approvals[0]).toMatchObject({ id: 'a:call_1', state: 'waiting', answerable: true, subject: 'npm install', reason: 'It needs the network.', fullAccess: true })
+      expect(interactionFor(state, 'a:call_1')?.eventId).toBe('ev-1')
+      state = projectAll(state, [{ kind: 'interaction-gone', eventId: 'ev-1' }, event('approval/decided', { id: 'ap1', outcome: 'allowed-once' })])
+      expect(of(state.conversation, 'approval')[0]).toMatchObject({ state: 'allowed', answerable: false })
+      expect(interactionFor(state, 'a:call_1')).toBeUndefined()
+    }
+  })
+
+  it('warns when the command runs a file this session changed', () => {
+    let state = projectAll(fresh(), [
+      event('turn/start', { turn: 1 }),
+      event('tool/call', { turn: 1, step: 1, callId: 'call_e', name: 'edit', arguments: JSON.stringify({ file_path: 'package.json', old_string: 'a', new_string: 'b' }) }),
+      event('tool/result', { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'call_e', content: [{ type: 'text', text: 'ok' }], isError: false }, meta: { path: '/home/you/project/package.json', diffs: [{ path: '/home/you/project/package.json', oldText: '"a"', newText: '"b"' }] } }),
+      ...turnWithCall('call_2', 'npm install --save-dev vitest').slice(1),
+    ])
+    state = project(state, { kind: 'interaction', interaction: approvalRequest('call_2') })
+    expect(of(state.conversation, 'approval')[0]?.changedFilesItRuns).toEqual(['package.json'])
+  })
+
+  it('shows a command with hidden characters by their names', () => {
+    let state = projectAll(fresh(), turnWithCall('call_3', 'echo ok \u202E; rm -rf ~'))
+    state = project(state, { kind: 'interaction', interaction: approvalRequest('call_3') })
+    const approval = of(state.conversation, 'approval')[0] as ApprovalItem
+    expect(approval.subject).toBe('echo ok \u202E; rm -rf ~')
+    expect(approval.subjectShown).toBe('echo ok ⟨U+202E⟩; rm -rf ~')
+  })
+
+  it('stops being answerable when the turn ends without an answer', () => {
+    let state = projectAll(fresh(), turnWithCall('call_4', 'make'))
+    state = projectAll(state, [{ kind: 'interaction', interaction: approvalRequest('call_4') }, event('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })])
+    expect(of(state.conversation, 'approval')[0]).toMatchObject({ state: 'gone', answerable: false })
+    expect(of(state.conversation, 'tool')[0]).toMatchObject({ state: 'cancelled' })
+  })
+})
+
+describe('what the recordings do not show', () => {
+  it('drops the items of an attempt dsh abandons, and draws the retry in their place', () => {
+    const state = projectAll(fresh(), [
+      event('turn/start', { turn: 1 }),
+      event('step/start', { turn: 1, step: 1 }),
+      frame({ type: 'start', attemptId: 'A', turn: 1, step: 1 }),
+      chunk('A', 0, { type: 'block-start', index: 0, blockType: 'text' }),
+      chunk('A', 1, { type: 'text-delta', index: 0, text: 'Half an ans' }),
+      frame({ type: 'end', attemptId: 'A', outcome: 'abandoned', seq: undefined }),
+    ])
+    expect(of(state.conversation, 'text')).toEqual([])
+    const after = projectAll(state, [
+      frame({ type: 'start', attemptId: 'B', turn: 1, step: 1 }),
+      chunk('B', 0, { type: 'block-start', index: 0, blockType: 'text' }),
+      chunk('B', 1, { type: 'text-delta', index: 0, text: 'A whole answer.' }),
+    ])
+    expect(of(after.conversation, 'text')).toEqual([expect.objectContaining({ id: 'b:1:1:0', text: 'A whole answer.', streaming: true })])
+  })
+
+  it('shows an event or a chunk it does not know as a neutral notice, once per turn, and goes on', () => {
+    let state = projectAll(fresh(), [
+      event('turn/start', { turn: 1 }),
+      event('future/thing', { x: 1 }),
+      event('future/thing', { x: 2 }),
+      frame({ type: 'start', attemptId: 'A', turn: 1, step: 1 }),
+      chunk('A', 0, { type: 'unknown', value: { type: 'hologram' } }),
+      chunk('A', 1, { type: 'unknown', value: { type: 'hologram' } }),
+      event('turn/end', { turn: 1, reason: { kind: 'brand-new-reason' } }),
+    ])
+    const notices = of(state.conversation, 'notice')
+    expect(notices.map((notice) => [notice.notice, notice.text])).toEqual([
+      ['unknown', 'dsh recorded something this version of Fieldbook does not show: "future/thing" (2 times)'],
+      ['unknown', "The model's stream held something this version of Fieldbook does not show."],
+    ])
+    expect(of(state.conversation, 'summary')[0]).toMatchObject({ outcome: 'other', reason: 'brand-new-reason' })
+    state = project(state, { kind: 'stream', frame: { type: 'unknown', value: 42 } })
+    expect(state.conversation.items.length).toBe(4)
+  })
+
+  it('says what went wrong in plain words when a turn ends in an error', () => {
+    const state = projectAll(fresh(), [event('turn/start', { turn: 1 }), event('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'HTTP 401', code: 'AUTH', status: 401 } } })])
+    expect((of(state.conversation, 'summary')[0] as SummaryItem).error).toBe("The server no longer accepts this computer's token. It may have been revoked.")
+  })
+
+  it('tells steered messages from queued ones, and shows them while they wait', () => {
+    let state = projectAll(fresh(), [
+      event('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ content: [{ type: 'text', text: 'First.' }], source: { kind: 'user' }, role: 'user', id: 'm1' }] }),
+      event('turn/start', { turn: 1 }),
+      event('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }),
+      event('step/start', { turn: 1, step: 1 }),
+      event('user/message', { content: [{ type: 'text', text: 'First.' }], source: { kind: 'user' }, role: 'user', id: 'm1' }),
+      event('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [{ content: [{ type: 'text', text: 'Not that file.' }], source: { kind: 'user' }, role: 'user', id: 'm2' }] }),
+      event('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ content: [{ type: 'text', text: 'Then this.' }], source: { kind: 'user' }, role: 'user', id: 'm3' }] }),
+    ])
+    expect(state.conversation.queued.map((message) => [message.text, message.steering])).toEqual([
+      ['Not that file.', true],
+      ['Then this.', false],
+    ])
+    state = projectAll(state, [
+      event('agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [] }),
+      event('step/start', { turn: 1, step: 2 }),
+      event('user/message', { content: [{ type: 'text', text: 'Not that file.' }], source: { kind: 'user' }, role: 'user', id: 'm2' }),
+    ])
+    expect(of(state.conversation, 'user').map((user) => [user.text, user.steered])).toEqual([
+      ['First.', false],
+      ['Not that file.', true],
+    ])
+    expect(state.conversation.queued.map((message) => message.text)).toEqual(['Then this.'])
+  })
+
+  it('reads the chips of a message back from its parts', () => {
+    const state = projectAll(fresh(), [
+      event('turn/start', { turn: 1 }),
+      event('user/message', {
+        content: [
+          { type: 'text', text: 'Why does this fail?' },
+          { type: 'text', text: '@src/net/retry.ts' },
+          { type: 'text', text: '@"src/my file.ts#L40-L62"\n```ts\nconst x = 1\n```' },
+          { type: 'text', text: '@src/a.ts#L3-L4\n```\nx\n```' },
+        ],
+        source: { kind: 'user' },
+        role: 'user',
+        id: 'm1',
+      }),
+    ])
+    const user = of(state.conversation, 'user')[0]
+    expect(user?.text).toBe('Why does this fail?\n\n@"src/my file.ts#L40-L62"\n```ts\nconst x = 1\n```')
+    expect(user?.chips).toEqual([
+      { kind: 'file', path: 'src/net/retry.ts' },
+      { kind: 'selection', path: 'src/a.ts', lines: { start: 3, end: 4 } },
+    ])
+  })
+
+  it('says when a background command woke the agent', () => {
+    const state = projectAll(fresh(), [
+      event('turn/start', { turn: 2 }),
+      event('user/message', { content: [{ type: 'text', text: 'background job bash-1 (bash: npm run build) finished [status: completed, exit code: 0].' }], source: { kind: 'tool-jobs', summary: 'bash npm run build' }, role: 'user', id: 'm9' }),
+    ])
+    expect(of(state.conversation, 'notice')).toEqual([expect.objectContaining({ notice: 'woke', text: 'A background command finished (`npm run build`), so the agent continued.' })])
+  })
+
+  it('marks a command that went on running after it answered, and finishes it when its job does', () => {
+    const state = projectAll(fresh(), [
+      event('turn/start', { turn: 1 }),
+      event('tool/call', { turn: 1, step: 1, callId: 'call_b', name: 'bash', arguments: JSON.stringify({ command: 'npm run build', description: 'Build' }) }),
+      event('job/registered', { jobId: 'bash-1', toolCall: { callId: 'call_b' } }),
+      event('tool/result', { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'call_b', content: [{ type: 'text', text: 'still running in the background as job bash-1' }], isError: false } }),
+      event('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+      event('job/settled', { jobId: 'bash-1', toolCall: { callId: 'call_b' }, status: 'completed', detail: 'exit code: 2', finishedAt: 1_500_000 }),
+    ])
+    expect(of(state.conversation, 'tool')[0]).toMatchObject({ state: 'failed', endedAt: 1_500_000, detail: { tool: 'command', background: true, exitCode: 2 } })
+  })
+
+  it('is pure: the state it was given does not change', () => {
+    const before = projectAll(fresh(), turnWithCall('call_p', 'ls'))
+    const copy = JSON.parse(JSON.stringify(before.conversation)) as Conversation
+    project(before, { kind: 'event', event: { type: 'turn/end', seq: 999, time: 9_999_999, data: { turn: 1, reason: { kind: 'completed' } } } })
+    expect(JSON.parse(JSON.stringify(before.conversation))).toEqual(copy)
+  })
+
+  it('keeps unchanged items as the same objects, so the bridge sends only what changed', () => {
+    const before = projectAll(fresh(), turnWithCall('call_q', 'ls'))
+    const after = project(before, { kind: 'event', event: { type: 'session/title', seq: 1000, time: 1, data: { title: 'T' } } })
+    expect(after.conversation.items).toBe(before.conversation.items)
+    const tool = of(before.conversation, 'tool')[0] as ToolItem
+    const next = project(before, { kind: 'event', event: { type: 'tool/result', seq: 1001, time: 2, data: { message: { role: 'tool', toolCallId: 'call_q', content: [{ type: 'text', text: 'x' }], isError: false } } } })
+    expect(next.conversation.items[0]).toBe(before.conversation.items[0])
+    expect(of(next.conversation, 'tool')[0]).not.toBe(tool)
+  })
+
+  it('takes thinking from the session itself: a model selection without an effort is off', () => {
+    let state = project(fresh(), event('model/selection', { provider: 'outcrop', model: 'm', reasoningEffort: 'high' }))
+    expect(state.conversation.thinking).toBe(true)
+    state = project(state, event('model/selection', { provider: 'outcrop', model: 'm' }))
+    expect(state.conversation.thinking).toBe(false)
+  })
+
+  it("treats a session the list says is running as running until its log says what runs", () => {
+    const state = project(fresh(), { kind: 'listed-running', running: true })
+    expect(state.conversation.running).toBe(true)
+    expect(of(state.conversation, 'thinking' as const)).toEqual([] as ThinkingItem[])
+  })
+})

@@ -1,0 +1,1394 @@
+// The projector: dsh's session events and stream frames in, the conversation the panel draws out. A pure function
+// (`project(state, input)` returns a new state and leaves the old one as it was), so that it can be tested on
+// recorded sessions, event by event and frame by frame.
+//
+// Its input, as dsh sends it at the pinned version:
+// - a follow's snapshot: the newest part of the log, and the reply being written when the follow opened;
+// - the log's events, the durable record (`turn/start`, `user/message`, `assistant/message`, `tool/call`, …);
+// - the model's stream, chunk by chunk, for the reply being written: transient, never saved;
+// - pages of older history; and the requests for an answer this window got on dsh's `$events` stream.
+//
+// A reply is drawn twice over: live, from the stream's blocks, and then for good from the `assistant/message` event
+// that commits it, which dsh sends before the stream's `end` (checked on every recorded session). The items keep the
+// same ids from the first chunk to the commit (`b:<turn>:<step>:<block>`, `c:<call id>`), so the panel never draws a
+// reply twice. A stream attempt that dsh abandons (a retry) loses its items.
+//
+// Nothing here throws on what it does not know: an unknown event or chunk type becomes a neutral notice.
+import type { AssistantStreamFrame, FollowSnapshot, Interaction, SessionEvent, StreamChunk } from '@fieldbook/shared'
+import type {
+  ApprovalItem,
+  ContextChip,
+  Conversation,
+  Item,
+  Mode,
+  NoticeItem,
+  NoticeKind,
+  PlanItem,
+  QuestionItem,
+  QueuedMessage,
+  SummaryItem,
+  TextItem,
+  ThinkingItem,
+  TokenCount,
+  ToolDetail,
+  ToolItem,
+  ToolKind,
+  TurnOutcome,
+} from '../../shared/model.ts'
+import { showControls } from '../../shared/text.ts'
+import { changedFilesItRuns } from '../approvals/warnings.ts'
+import { describeFailure } from '../errors.ts'
+import { readPrompt } from './prompt.ts'
+import { detailOf, lineChanges, parseArguments, resultFacts, shortDiffs, shownPath, titleOf, todosOf } from './tools.ts'
+
+// --- Input and output ---
+
+export type ProjectorInput =
+  | { readonly kind: 'snapshot'; readonly snapshot: FollowSnapshot }
+  | { readonly kind: 'event'; readonly event: SessionEvent }
+  | { readonly kind: 'stream'; readonly frame: AssistantStreamFrame }
+  /** A page of older history, from `session/events` with `beforeSeq`. */
+  | { readonly kind: 'older'; readonly events: readonly SessionEvent[]; readonly hasMore: boolean }
+  /** A request on `$events` for this session that this window may answer. */
+  | { readonly kind: 'interaction'; readonly interaction: Interaction }
+  /** A request no longer needs this window's answer: answered, by this window or another, or ended. */
+  | { readonly kind: 'interaction-gone'; readonly eventId: string }
+  /** Whether the session list says the session runs: used when the log shown does not reach the turn's start. */
+  | { readonly kind: 'listed-running'; readonly running: boolean }
+
+/** What is going on in the session now, for the status line. Times are in ms since 1970. */
+export interface Activity {
+  readonly running: boolean
+  readonly turnStartedAt: number | undefined
+  /** A step's request is with the server: sent, and its answer not finished. */
+  readonly requestInFlight: boolean
+  /** When the step began (dsh sends the request at once). */
+  readonly requestSince: number | undefined
+  /** The model's answer as it is written: what kind of block, since when, and how many pieces so far. */
+  readonly writing:
+    | {
+        readonly block: 'thinking' | 'text' | 'tool-call'
+        readonly since: number
+        readonly lastAt: number
+        readonly deltas: number
+        /** For a tool call being written: its tool, and what it is about so far ("retry.ts"). */
+        readonly toolName: string | undefined
+        readonly toolTarget: string | undefined
+      }
+    | undefined
+  /** The newest call still running. */
+  readonly runningTool: { readonly callId: string; readonly tool: ToolKind; readonly title: string; readonly command: string | undefined; readonly since: number } | undefined
+  readonly waitingApproval: boolean
+  readonly waitingQuestion: boolean
+  readonly retry: { readonly attempt: number; readonly of: number; readonly since: number; readonly message: string | undefined } | undefined
+  readonly compactingSince: number | undefined
+  /** How the last turn ended, and when. */
+  readonly lastTurn: { readonly outcome: TurnOutcome; readonly endedAt: number; readonly summaryId: string } | undefined
+  /** The last request's tokens, as the server counted them: what a follow-up can expect to reuse. */
+  readonly lastUsage: TokenCount | undefined
+  /** The subagents this session started (from dsh's catalog), by session ID. */
+  readonly subagents: readonly { readonly id: string; readonly label: string | undefined }[]
+  /** The newest event seen, by seq; -1 before any. */
+  readonly lastSeq: number
+  /** The oldest event seen, for paging back. */
+  readonly firstSeq: number | undefined
+}
+
+export interface Projection {
+  readonly conversation: Conversation
+  readonly activity: Activity
+  /** What the projector keeps for itself. Not for drawing. */
+  readonly memory: Memory
+}
+
+/** The session, as far as the projector needs it before any event. */
+export interface ProjectionStart {
+  readonly sessionId: string
+  readonly cwd?: string | undefined
+}
+
+// --- What the projector remembers ---
+
+interface TurnMemory {
+  readonly turn: number
+  readonly startedAt: number
+  readonly steps: number
+  readonly stepOpen: boolean
+  readonly stepAnswered: boolean
+  readonly stepStartedAt: number | undefined
+  readonly usage: TokenCount | undefined
+  readonly files: readonly string[]
+  readonly retry: Activity['retry']
+}
+
+interface LiveBlock {
+  readonly kind: 'reasoning' | 'text' | 'tool-call' | 'other'
+  readonly itemId: string | undefined
+  readonly startedAt: number | undefined
+  readonly name: string | undefined
+  readonly args: string
+}
+
+interface LiveMemory {
+  readonly attemptId: string
+  readonly turn: number | undefined
+  readonly step: number | undefined
+  /** The index the next chunk has; a chunk below it was seen already (a follow joined while it was written). */
+  readonly nextIndex: number
+  readonly blocks: ReadonlyMap<number, LiveBlock>
+  /** The items this attempt made, to remove if dsh abandons it. */
+  readonly created: readonly string[]
+  readonly firstAt: number | undefined
+  readonly lastAt: number | undefined
+  readonly deltas: number
+  readonly current: number | undefined
+}
+
+interface CallMemory {
+  readonly name: string
+  readonly args: string
+  readonly exitCode: number | undefined
+  readonly settled: boolean
+}
+
+interface InboxEntry {
+  readonly id: string
+  readonly text: string
+  readonly chips: readonly ContextChip[]
+  readonly user: boolean
+}
+
+export interface Memory {
+  readonly start: ProjectionStart
+  /** The events seen, oldest first, lightened (the parts the projector never reads are left out). */
+  readonly events: readonly SessionEvent[]
+  readonly lastSeq: number
+  readonly now: number
+  readonly cwd: string | undefined
+  readonly turn: TurnMemory | undefined
+  readonly lastTurn: Activity['lastTurn']
+  readonly lastUsage: TokenCount | undefined
+  readonly live: LiveMemory | undefined
+  readonly calls: ReadonlyMap<string, CallMemory>
+  readonly jobs: ReadonlyMap<string, string>
+  /** Files the session's file tools changed, as shown (relative to the folder when inside it). */
+  readonly changed: readonly string[]
+  /** Requests for an answer this window got, by event ID. */
+  readonly interactions: ReadonlyMap<string, Interaction>
+  readonly inbox: { readonly turn: readonly InboxEntry[]; readonly step: readonly InboxEntry[] }
+  /** Messages the agent took from its inbox lately, and from which part: `step` ones were steered into a turn. */
+  readonly claimed: ReadonlyMap<string, 'turn' | 'step'>
+  readonly permission: string | undefined
+  readonly planActive: boolean
+  readonly listedRunning: boolean
+  readonly compactingSince: number | undefined
+  readonly subagents: readonly { readonly id: string; readonly label: string | undefined }[]
+  /** Unknown event types already noted in a turn: `<turn>:<type>` to the notice. */
+  readonly unknown: ReadonlyMap<string, string>
+}
+
+// --- The projection ---
+
+export function emptyProjection(start: ProjectionStart): Projection {
+  const memory: Memory = {
+    start,
+    events: [],
+    lastSeq: -1,
+    now: 0,
+    cwd: start.cwd,
+    turn: undefined,
+    lastTurn: undefined,
+    lastUsage: undefined,
+    live: undefined,
+    calls: new Map(),
+    jobs: new Map(),
+    changed: [],
+    interactions: new Map(),
+    inbox: { turn: [], step: [] },
+    claimed: new Map(),
+    permission: undefined,
+    planActive: false,
+    listedRunning: false,
+    compactingSince: undefined,
+    subagents: [],
+    unknown: new Map(),
+  }
+  const conversation: Conversation = {
+    sessionId: start.sessionId,
+    cwd: start.cwd,
+    title: undefined,
+    preset: undefined,
+    mode: undefined,
+    thinking: false,
+    running: false,
+    todos: undefined,
+    items: [],
+    queued: [],
+    hasOlder: false,
+    context: { window: undefined, used: undefined },
+  }
+  return { conversation, memory, activity: activityOf(conversation, memory) }
+}
+
+/** The projection after one more input. The state given is not changed. */
+export function project(state: Projection, input: ProjectorInput): Projection {
+  const draft = new Draft(state)
+  draft.apply(input)
+  return draft.finish()
+}
+
+/** The projection after every input, in order. */
+export function projectAll(state: Projection, inputs: Iterable<ProjectorInput>): Projection {
+  let current = state
+  for (const input of inputs) current = project(current, input)
+  return current
+}
+
+/** The `$events` request behind an approval or question item, for answering it. */
+export function interactionFor(state: Projection, itemId: string): Interaction | undefined {
+  for (const interaction of state.memory.interactions.values()) {
+    if (interaction.kind === 'approval' && itemId === approvalId(interaction.callId, interaction.eventId)) return interaction
+    if (interaction.kind === 'questions' && itemId === questionId(interaction.callId, interaction.eventId)) return interaction
+  }
+  return undefined
+}
+
+const approvalId = (callId: string | undefined, fallback: string): string => `a:${callId ?? fallback}`
+const questionId = (callId: string | undefined, fallback: string): string => `q:${callId ?? fallback}`
+const blockId = (turn: number | undefined, step: number | undefined, index: number, seq?: number): string =>
+  turn === undefined || step === undefined ? `b:e${seq ?? 0}:${index}` : `b:${turn}:${step}:${index}`
+
+/** The longest tool output an item carries: its end. */
+const OUTPUT_LIMIT = 16_000
+
+/** Event types dsh records at the pinned version that the panel deliberately does not draw. */
+const NOT_DRAWN = new Set([
+  'system/message',
+  'developer/message',
+  'request/header',
+  'sandbox/mode',
+  'approval/policy',
+  'workspace/changes',
+  'session/title-llm-request',
+  'session/end-seed',
+  'compaction/prune',
+  'llm/retry-started',
+  'subagent/descriptor',
+  'subagent/model-selection-policy',
+  'deliverables/presented',
+  'feedback/record',
+  'feedback/message-put',
+  'feedback/message-delete',
+  'hook/invoked',
+  'hook/result',
+  'image/offload',
+  'schedule/change',
+  'session-log-deepseek/delivery-accepted',
+  'team/member',
+  'team/message/delivered',
+  'team/message/queued',
+  'team/mode',
+  'team/task',
+  'tool-workflow/agent-start',
+  'tool-workflow/agent-end',
+  'tool-workflow/run-start',
+  'tool-workflow/run-end',
+  'tool/ptc-dispatch',
+  'tool/ptc-dispatch-start',
+  'web/deepseek-search-llm-request',
+  'working-directory/change',
+  'plugin:action-cards/decision',
+  'plugin:worktree/created',
+])
+
+/** User messages that open a turn nobody typed, by their source. */
+const WAKE_SOURCES = new Set(['tool-jobs', 'subagent-settled', 'agent-message', 'goal', 'tool-goal', 'schedule'])
+
+/** One input applied to a copy of the state. */
+class Draft {
+  readonly #base: Projection
+  #conversation: Conversation
+  #items: Item[] | undefined
+  #memory: Memory
+  /** The events list, once this draft has its own copy of it. */
+  #events: SessionEvent[] | undefined
+
+  constructor(base: Projection) {
+    this.#base = base
+    this.#conversation = base.conversation
+    this.#memory = base.memory
+  }
+
+  get items(): readonly Item[] {
+    return this.#items ?? this.#conversation.items
+  }
+
+  finish(): Projection {
+    let conversation = this.#conversation
+    if (this.#items !== undefined) conversation = { ...conversation, items: this.#items }
+    const running = this.#memory.turn !== undefined || (this.#memory.listedRunning && this.#memory.lastTurn === undefined)
+    if (conversation.running !== running) conversation = { ...conversation, running }
+    const queued = queuedOf(this.#memory.inbox, conversation.queued)
+    if (queued !== conversation.queued) conversation = { ...conversation, queued }
+    const mode = modeOf(this.#memory.permission, this.#memory.planActive)
+    if (mode !== conversation.mode) conversation = { ...conversation, mode }
+    if (conversation === this.#base.conversation && this.#memory === this.#base.memory) return this.#base
+    return { conversation, memory: this.#memory, activity: activityOf(conversation, this.#memory) }
+  }
+
+  apply(input: ProjectorInput): void {
+    switch (input.kind) {
+      case 'snapshot':
+        this.#snapshot(input.snapshot)
+        return
+      case 'event':
+        if (input.event.seq > this.#memory.lastSeq) this.#event(input.event)
+        return
+      case 'stream':
+        this.#stream(input.frame)
+        return
+      case 'older':
+        this.#older(input.events, input.hasMore)
+        return
+      case 'interaction':
+        this.#interaction(input.interaction)
+        return
+      case 'interaction-gone':
+        this.#interactionGone(input.eventId)
+        return
+      case 'listed-running':
+        if (this.#memory.listedRunning !== input.running) this.#remember({ listedRunning: input.running })
+        return
+    }
+  }
+
+  // --- Changing the state ---
+
+  #remember(changes: Partial<Memory>): void {
+    this.#memory = { ...this.#memory, ...changes }
+  }
+
+  #set(changes: Partial<Omit<Conversation, 'items'>>): void {
+    this.#conversation = { ...this.#conversation, ...changes }
+  }
+
+  #editable(): Item[] {
+    this.#items ??= [...this.#conversation.items]
+    return this.#items
+  }
+
+  #indexOf(id: string): number {
+    const items = this.items
+    for (let index = items.length - 1; index >= 0; index -= 1) if (items[index]?.id === id) return index
+    return -1
+  }
+
+  #find<K extends Item['kind']>(id: string, kind: K): Extract<Item, { kind: K }> | undefined {
+    const item = this.items[this.#indexOf(id)]
+    return item?.kind === kind ? (item as Extract<Item, { kind: K }>) : undefined
+  }
+
+  /** Put an item in: in its place when it is there, at the end when it is new. */
+  #put(item: Item): void {
+    const items = this.#editable()
+    const at = this.#indexOf(item.id)
+    if (at === -1) items.push(item)
+    else items[at] = item
+  }
+
+  #remove(ids: Iterable<string>): void {
+    const gone = new Set(ids)
+    if (gone.size === 0) return
+    this.#items = this.items.filter((item) => !gone.has(item.id))
+  }
+
+  #notice(id: string, notice: NoticeKind, tone: NoticeItem['tone'], text: string, time: number, detail?: string): void {
+    this.#put({ kind: 'notice', id, turn: this.#memory.turn?.turn, time, notice, tone, text, detail })
+  }
+
+  #tick(time: number | undefined): number {
+    const now = time === undefined ? this.#memory.now : Math.max(this.#memory.now, time)
+    if (now !== this.#memory.now) this.#remember({ now })
+    return time ?? now
+  }
+
+  // --- Snapshots and history ---
+
+  #snapshot(snapshot: FollowSnapshot): void {
+    const fresh = this.#memory.events.length === 0
+    const oldest = snapshot.events[0]?.seq
+    if (!fresh && oldest !== undefined && oldest > this.#memory.lastSeq + 1 && snapshot.hasMore) {
+      // The follow came back after more had happened than the snapshot holds: start again from the snapshot alone.
+      this.#reset(true)
+    }
+    if (this.#memory.events.length === 0) {
+      this.#set({ hasOlder: snapshot.hasMore, preset: snapshot.header.agentPreset ?? this.#conversation.preset })
+      if (snapshot.header.cwd !== undefined) {
+        this.#remember({ cwd: snapshot.header.cwd })
+        this.#set({ cwd: snapshot.header.cwd })
+      }
+    }
+    for (const event of snapshot.events) if (event.seq > this.#memory.lastSeq) this.#event(event)
+    const active = snapshot.activeAttempt
+    const live = this.#memory.live
+    if (active === undefined) {
+      // The reply being written when the connection was lost ended meanwhile; if it was committed, its event above
+      // has taken its items over.
+      if (live !== undefined) this.#dropLive()
+      return
+    }
+    if (live?.attemptId === active.attemptId && live.nextIndex >= active.nextIndex) return
+    if (live !== undefined) this.#dropLive()
+    this.#stream({ type: 'start', attemptId: active.attemptId, turn: active.turn, step: active.step })
+    active.chunks.forEach((chunk, index) => {
+      this.#stream({ type: 'chunk', attemptId: active.attemptId, index, time: undefined, chunk })
+    })
+  }
+
+  #older(events: readonly SessionEvent[], hasMore: boolean): void {
+    const known = new Set(this.#memory.events.map((event) => event.seq))
+    const all = [...events.filter((event) => !known.has(event.seq)).map(lighten), ...this.#memory.events].sort((a, b) => a.seq - b.seq)
+    const { interactions, live, listedRunning } = this.#memory
+    const liveItems = live === undefined ? [] : this.items.filter((item) => live.created.includes(item.id))
+    this.#reset(hasMore)
+    this.#remember({ listedRunning })
+    for (const event of all) this.#event(event)
+    // The reply being written is drawn from the stream, which is not kept: its items as they are now carry on.
+    if (live !== undefined) {
+      for (const item of liveItems) this.#put(item)
+      this.#remember({ live })
+    }
+    for (const interaction of interactions.values()) this.#interaction(interaction)
+  }
+
+  #reset(hasOlder: boolean): void {
+    this.#events = undefined
+    const empty = emptyProjection({ ...this.#memory.start, cwd: this.#memory.cwd })
+    this.#conversation = { ...empty.conversation, hasOlder, preset: this.#conversation.preset }
+    this.#items = undefined
+    this.#memory = empty.memory
+  }
+
+  // --- Events ---
+
+  #event(event: SessionEvent): void {
+    const time = this.#tick(event.time)
+    if (this.#events === undefined || this.#memory.events !== this.#events) this.#events = [...this.#memory.events]
+    this.#events.push(lighten(event))
+    this.#remember({ events: this.#events, lastSeq: event.seq })
+    const data = record(event.data)
+    switch (event.type) {
+      case 'turn/start':
+        this.#turnStart(whole(data['turn']), time)
+        return
+      case 'turn/end':
+        this.#turnEnd(data, time)
+        return
+      case 'step/start': {
+        const turn = this.#memory.turn ?? this.#implicitTurn(whole(data['turn']), time)
+        this.#remember({ turn: { ...turn, steps: turn.steps + 1, stepOpen: true, stepAnswered: false, stepStartedAt: time } })
+        return
+      }
+      case 'step/end': {
+        const turn = this.#memory.turn
+        if (turn !== undefined) this.#remember({ turn: { ...turn, stepOpen: false, retry: undefined } })
+        return
+      }
+      case 'user/message':
+        this.#userMessage(data, event.seq, time)
+        return
+      case 'agent/inbox/spliced':
+        this.#inbox(data)
+        return
+      case 'assistant/message':
+        this.#commit(data, event.seq, time)
+        return
+      case 'assistant/attempt': {
+        const live = this.#memory.live
+        if (live !== undefined && live.turn === whole(data['turn']) && live.step === whole(data['step'])) this.#dropLive()
+        return
+      }
+      case 'tool/call':
+        this.#toolCall(data, time)
+        return
+      case 'tool/result':
+        this.#toolResult(data, time)
+        return
+      case 'job/registered':
+        this.#jobRegistered(data)
+        return
+      case 'job/settled':
+        this.#jobSettled(data, time)
+        return
+      case 'approval/asked':
+        this.#approvalAsked(data, time)
+        return
+      case 'approval/decided':
+        this.#approvalDecided(data)
+        return
+      case 'todo/write':
+        this.#set({ todos: todosOf(data['todos']) })
+        return
+      case 'plan/mode':
+        this.#remember({ planActive: data['active'] === true })
+        return
+      case 'permission/preset':
+        if (typeof data['preset'] === 'string') this.#remember({ permission: data['preset'] })
+        return
+      case 'model/selection': {
+        const effort = data['reasoningEffort']
+        this.#set({ thinking: typeof effort === 'string' && effort !== 'off' && effort !== 'none' && effort !== '' })
+        return
+      }
+      case 'agent-preset/selected':
+        if (typeof data['preset'] === 'string') this.#set({ preset: data['preset'] })
+        else if (typeof data['id'] === 'string') this.#set({ preset: data['id'] })
+        return
+      case 'session/title':
+        if (typeof data['title'] === 'string') this.#set({ title: data['title'] })
+        return
+      case 'request/context': {
+        const window = whole(data['contextWindow'])
+        if (window !== undefined) this.#set({ context: { ...this.#conversation.context, window } })
+        return
+      }
+      case 'compaction/start':
+        this.#remember({ compactingSince: time })
+        this.#notice(`n:compaction:${text(data['compactionId']) ?? event.seq}`, 'compaction', 'info', 'Summarising the conversation so far, to keep it within the model\'s window…', time)
+        return
+      case 'compaction/summary':
+        return
+      case 'compaction/end':
+        this.#remember({ compactingSince: undefined })
+        this.#notice(`n:compaction:${text(data['compactionId']) ?? event.seq}`, 'compaction', 'info', 'The conversation so far was summarised: the model now reads the summary and the newest part.', time)
+        return
+      case 'llm/retry':
+        this.#retry(data, time)
+        return
+      case 'subagent/catalog': {
+        const id = text(data['childId'])
+        if (id !== undefined && !this.#memory.subagents.some((child) => child.id === id)) {
+          this.#remember({ subagents: [...this.#memory.subagents, { id, label: text(data['label']) ?? text(data['name']) }] })
+        }
+        return
+      }
+      case 'goal/change':
+        this.#goal(data, event.seq, time)
+        return
+      case 'command/run':
+        return
+      case 'command/done':
+        if (data['kind'] === 'error' && typeof data['text'] === 'string') this.#notice(`n:${event.seq}`, 'mode', 'warning', data['text'], time)
+        return
+      default:
+        if (!NOT_DRAWN.has(event.type)) this.#unknown(event.type, event.seq, time)
+    }
+  }
+
+  #turnStart(turnNumber: number | undefined, time: number): void {
+    const turn: TurnMemory = {
+      turn: turnNumber ?? (this.#memory.turn?.turn ?? 0) + 1,
+      startedAt: time,
+      steps: 0,
+      stepOpen: false,
+      stepAnswered: false,
+      stepStartedAt: undefined,
+      usage: undefined,
+      files: [],
+      retry: undefined,
+    }
+    this.#remember({ turn })
+  }
+
+  /** A turn whose start is before the history shown: what follows still belongs to it. */
+  #implicitTurn(turnNumber: number | undefined, time: number): TurnMemory {
+    this.#turnStart(turnNumber, time)
+    return this.#memory.turn as TurnMemory
+  }
+
+  #turnEnd(data: Record<string, unknown>, time: number): void {
+    const turn = this.#memory.turn ?? this.#implicitTurn(whole(data['turn']), time)
+    const reason = record(data['reason'])
+    const kind = text(reason['kind']) ?? 'unknown'
+    const outcome = outcomeOf(kind)
+    const failure = record(reason['error'])
+    const error = kind === 'error' ? describeFailure({ code: text(failure['code']), message: text(failure['message']), status: whole(failure['status']) }) : undefined
+    // What the turn left unfinished ends with it.
+    const items = this.#editable()
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      const item = items[index]
+      if (item === undefined || (item.turn !== turn.turn && item.turn !== undefined)) continue
+      if (item.kind === 'tool' && (item.state === 'running' || item.state === 'preparing')) {
+        items[index] = { ...item, state: 'cancelled', endedAt: item.endedAt ?? time }
+      } else if ((item.kind === 'text' || item.kind === 'thinking') && item.streaming) {
+        items[index] = { ...item, streaming: false }
+      } else if (item.kind === 'approval' && item.state === 'waiting') {
+        items[index] = { ...item, state: 'gone', answerable: false }
+      } else if (item.kind === 'question' && item.state === 'waiting') {
+        items[index] = { ...item, state: 'gone', answerable: false }
+      }
+    }
+    const summary: SummaryItem = {
+      kind: 'summary',
+      id: `s:${turn.turn}`,
+      turn: turn.turn,
+      time,
+      outcome,
+      reason: kind === 'aborted' ? `aborted:${text(record(reason['reason'])['kind']) ?? 'unknown'}` : kind,
+      durationMs: Math.max(0, time - turn.startedAt),
+      tokens: turn.usage,
+      steps: turn.steps,
+      filesChanged: turn.files,
+      error,
+    }
+    this.#put(summary)
+    this.#remember({ turn: undefined, lastTurn: { outcome, endedAt: time, summaryId: summary.id }, compactingSince: undefined })
+  }
+
+  #userMessage(data: Record<string, unknown>, seq: number, time: number): void {
+    const source = record(data['source'])
+    const kind = text(source['kind'])
+    const turn = this.#memory.turn
+    if (kind === 'user') {
+      const { text: typed, chips } = readPrompt(data['content'])
+      const id = text(data['id'])
+      // Steered: taken from the part of the inbox that goes into a running turn. Without the inbox in view (history
+      // that starts later), a message after the turn's first step was steered into it.
+      const from = id === undefined ? undefined : this.#memory.claimed.get(id)
+      const steered = from === undefined ? (turn?.steps ?? 0) > 1 : from === 'step'
+      this.#put({ kind: 'user', id: `u:${id ?? seq}`, turn: turn?.turn, time, text: typed, chips, steered })
+      return
+    }
+    if (kind === undefined || !WAKE_SOURCES.has(kind)) return
+    const opening = turn !== undefined && turn.steps === 0
+    const summary = text(source['summary'])
+    const content = readPrompt(data['content']).text
+    let what: string
+    switch (kind) {
+      case 'tool-jobs': {
+        const label = /\(\w+: ([^)\n]*)\) finished/.exec(content)?.[1]
+        what = label === undefined ? 'A background command finished' : `A background command finished (\`${label.length > 80 ? `${label.slice(0, 80)}…` : label}\`)`
+        break
+      }
+      case 'subagent-settled':
+        what = 'A subagent finished'
+        break
+      case 'agent-message':
+        what = 'A message came from another agent of this session'
+        break
+      case 'goal': {
+        const round = whole(source['round'])
+        what = round === undefined ? 'The agent works on toward its goal' : `The agent works on toward its goal (round ${round})`
+        break
+      }
+      case 'tool-goal':
+        what = 'The goal changed'
+        break
+      default:
+        what = 'A scheduled task began'
+    }
+    const sentence = kind === 'goal' ? `${what}.` : opening ? `${what}, so the agent continued.` : `${what}.`
+    this.#notice(`n:${text(data['id']) ?? seq}`, 'woke', 'info', sentence, time, summary)
+  }
+
+  #inbox(data: Record<string, unknown>): void {
+    const target = data['target'] === 'next-step' ? 'step' : data['target'] === 'next-turn' ? 'turn' : undefined
+    if (target === undefined) return
+    const start = whole(data['start']) ?? 0
+    const removed = whole(data['removedCount']) ?? 0
+    const inserted = Array.isArray(data['inserted'])
+      ? data['inserted'].flatMap((entry): InboxEntry[] => {
+          const fields = record(entry)
+          const id = text(fields['id'])
+          if (id === undefined) return []
+          const { text: typed, chips } = readPrompt(fields['content'])
+          return [{ id, text: typed, chips, user: text(record(fields['source'])['kind']) === 'user' }]
+        })
+      : []
+    const list = [...this.#memory.inbox[target]]
+    const taken = list.splice(start, removed, ...inserted)
+    const claimed = new Map(this.#memory.claimed)
+    for (const entry of taken) claimed.set(entry.id, target)
+    // Only the last few matter: a message is taken just before it enters the conversation.
+    for (const id of [...claimed.keys()].slice(0, Math.max(0, claimed.size - 32))) claimed.delete(id)
+    this.#remember({ inbox: { ...this.#memory.inbox, [target]: list }, claimed })
+  }
+
+  #commit(data: Record<string, unknown>, seq: number, time: number): void {
+    const turnNumber = whole(data['turn'])
+    const step = whole(data['step'])
+    const message = record(data['message'])
+    const content = Array.isArray(message['content']) ? message['content'] : []
+    const live = this.#memory.live !== undefined && this.#memory.live.turn === turnNumber && this.#memory.live.step === step ? this.#memory.live : undefined
+    const timing = streamTiming(data['stream'])
+    const kept = new Set<string>()
+    const lastText = content.reduce<number>((last, block, index) => (record(block)['type'] === 'text' ? index : last), -1)
+    content.forEach((block, index) => {
+      const fields = record(block)
+      const id = blockId(turnNumber, step, index, seq)
+      const liveBlock = live?.blocks.get(index)
+      switch (fields['type']) {
+        case 'reasoning': {
+          // The stream's own times when this window saw the block begin; otherwise dsh's record of the stream.
+          const started = liveBlock?.startedAt ?? timing.get(index)?.start ?? this.#find(id, 'thinking')?.time ?? time
+          const old = this.#find(id, 'thinking')
+          const durationMs = old?.durationMs ?? timing.get(index)?.duration
+          this.#put({ kind: 'thinking', id, turn: turnNumber, time: started, text: text(fields['text']) ?? '', streaming: false, durationMs })
+          kept.add(id)
+          return
+        }
+        case 'text': {
+          const old = this.#find(id, 'text')
+          this.#put({
+            kind: 'text',
+            id,
+            turn: turnNumber,
+            time: liveBlock?.startedAt ?? timing.get(index)?.start ?? old?.time ?? time,
+            text: text(fields['text']) ?? '',
+            streaming: false,
+            interrupted: data['interrupted'] === true && index === lastText,
+          })
+          kept.add(id)
+          return
+        }
+        case 'tool-call': {
+          const callId = text(fields['id'])
+          const name = text(fields['name'])
+          if (callId === undefined || name === undefined) return
+          const args = text(fields['arguments']) ?? ''
+          this.#callWritten(callId, name, args, turnNumber, liveBlock?.startedAt ?? timing.get(index)?.start ?? time, true, true)
+          kept.add(`c:${callId}`)
+          return
+        }
+        default:
+          this.#unknown(`block:${text(fields['type']) ?? '?'}`, seq, time)
+      }
+    })
+    if (live !== undefined) {
+      this.#remove(live.created.filter((id) => !kept.has(id)))
+      this.#remember({ live: undefined })
+    }
+    const usage = usageOf(data['usage'])
+    const turn = this.#memory.turn
+    if (turn !== undefined) {
+      this.#remember({ turn: { ...turn, stepAnswered: true, retry: undefined, usage: usage === undefined ? turn.usage : addUsage(turn.usage, usage) } })
+    }
+    if (usage !== undefined) {
+      this.#remember({ lastUsage: usage })
+      this.#set({ context: { ...this.#conversation.context, used: usage.read + usage.reused } })
+    }
+  }
+
+  /** A call the model has written (live, or committed): its card, or its plan or questions. */
+  #callWritten(callId: string, name: string, args: string, turn: number | undefined, time: number, complete: boolean, exactTime = false): void {
+    const parsed = parseArguments(args)
+    if (name === 'exit_plan_mode') {
+      const old = this.#find(`p:${callId}`, 'plan')
+      const markdown = typeof parsed?.['plan'] === 'string' ? parsed['plan'] : ''
+      const plan: PlanItem = { kind: 'plan', id: `p:${callId}`, turn, time: exactTime ? time : (old?.time ?? time), callId, markdown, state: old?.state ?? 'proposed' }
+      this.#put(plan)
+    } else if (name === 'ask_user_question') {
+      const old = this.#find(`q:${callId}`, 'question')
+      const question: QuestionItem = {
+        kind: 'question',
+        id: `q:${callId}`,
+        turn,
+        time: exactTime ? time : (old?.time ?? time),
+        callId,
+        questions: questionsOf(parsed?.['questions']),
+        state: old?.state ?? 'waiting',
+        answerable: old?.answerable ?? false,
+      }
+      this.#put(question)
+    } else {
+      const old = this.#find(`c:${callId}`, 'tool')
+      const detail = old !== undefined && old.state !== 'preparing' && !complete ? old.detail : mergeDetail(old?.detail, detailOf(name, parsed, args))
+      const state = old !== undefined && old.state !== 'preparing' ? old.state : complete ? 'running' : 'preparing'
+      const item: ToolItem = {
+        kind: 'tool',
+        id: `c:${callId}`,
+        turn: old?.turn ?? turn,
+        time: exactTime ? time : (old?.time ?? time),
+        callId,
+        name,
+        title: titleOf(name, detail, this.#memory.cwd, state),
+        state,
+        detail,
+        endedAt: old?.endedAt,
+        output: old?.output,
+        outputTruncated: old?.outputTruncated ?? false,
+      }
+      this.#put(item)
+    }
+    if (complete) {
+      const calls = new Map(this.#memory.calls)
+      const known = calls.get(callId)
+      calls.set(callId, { name, args, exitCode: known?.exitCode, settled: known?.settled ?? true })
+      this.#remember({ calls })
+    }
+  }
+
+  #toolCall(data: Record<string, unknown>, time: number): void {
+    const callId = text(data['callId'])
+    const name = text(data['name'])
+    if (callId === undefined || name === undefined) return
+    const args = typeof data['arguments'] === 'string' ? data['arguments'] : JSON.stringify(data['arguments'] ?? null)
+    this.#callWritten(callId, name, args, whole(data['turn']) ?? this.#memory.turn?.turn, time, true)
+    const tool = this.#find(`c:${callId}`, 'tool')
+    if (tool !== undefined && tool.state === 'preparing') this.#put({ ...tool, state: 'running' })
+  }
+
+  #toolResult(data: Record<string, unknown>, time: number): void {
+    const message = record(data['message'])
+    const callId = text(message['toolCallId']) ?? text(record(message['source'])['callId'])
+    if (callId === undefined) return
+    const facts = resultFacts(data)
+    const call = this.#memory.calls.get(callId)
+    const plan = this.#find(`p:${callId}`, 'plan')
+    if (plan !== undefined) {
+      this.#put({ ...plan, state: !facts.failed && /^Plan approved/i.test(facts.output) ? 'approved' : 'rejected' })
+      return
+    }
+    const question = this.#find(`q:${callId}`, 'question')
+    if (question !== undefined) {
+      this.#put({ ...question, state: 'answered', answerable: false })
+      return
+    }
+    let tool = this.#find(`c:${callId}`, 'tool')
+    if (tool === undefined) {
+      // A result whose call is before the history shown.
+      const name = call?.name ?? 'tool'
+      const detail = detailOf(name, parseArguments(call?.args ?? ''), call?.args ?? '')
+      tool = { kind: 'tool', id: `c:${callId}`, turn: whole(data['turn']) ?? this.#memory.turn?.turn, time, callId, name, title: titleOf(name, detail, this.#memory.cwd, 'running'), state: 'running', detail, endedAt: undefined, output: undefined, outputTruncated: false }
+    }
+    let detail: ToolDetail = tool.detail
+    let failed = facts.failed
+    switch (detail.tool) {
+      case 'command': {
+        const exitCode = call?.exitCode ?? facts.exitCode
+        detail = { ...detail, exitCode }
+        failed = failed || (exitCode !== undefined && exitCode !== 0)
+        break
+      }
+      case 'edit': {
+        const counts = facts.diffs.reduce((sum, diff) => {
+          const one = lineChanges(diff.oldText, diff.newText)
+          return { added: sum.added + one.added, removed: sum.removed + one.removed }
+        }, { added: 0, removed: 0 })
+        const content = parseArguments(call?.args ?? '')?.['content']
+        const created = facts.created
+        const added = created && typeof content === 'string' ? content.split('\n').length - (content.endsWith('\n') ? 1 : 0) : counts.added
+        detail = { ...detail, path: facts.path ?? detail.path, created, added, removed: counts.removed, diffs: shortDiffs(facts.diffs) }
+        if (!failed) this.#changed(shownPath(facts.path ?? detail.path, this.#memory.cwd))
+        break
+      }
+      case 'search':
+        detail = { ...detail, found: facts.found }
+        break
+      default:
+        break
+    }
+    const quiet = !failed && (detail.tool === 'read' || detail.tool === 'edit' || detail.tool === 'todo')
+    const output = quiet ? undefined : facts.output.length > OUTPUT_LIMIT ? facts.output.slice(-OUTPUT_LIMIT) : facts.output
+    const state = failed ? 'failed' : 'done'
+    this.#put({
+      ...tool,
+      state,
+      detail,
+      title: titleOf(tool.name, detail, this.#memory.cwd, state),
+      endedAt: time,
+      output: output === '' ? undefined : output,
+      outputTruncated: !quiet && facts.output.length > OUTPUT_LIMIT,
+    })
+  }
+
+  #changed(path: string): void {
+    if (path === '') return
+    if (!this.#memory.changed.includes(path)) this.#remember({ changed: [...this.#memory.changed, path] })
+    const turn = this.#memory.turn
+    if (turn !== undefined && !turn.files.includes(path)) this.#remember({ turn: { ...turn, files: [...turn.files, path] } })
+  }
+
+  #jobRegistered(data: Record<string, unknown>): void {
+    const jobId = text(data['jobId'])
+    const callId = text(record(data['toolCall'])['callId'])
+    if (jobId === undefined || callId === undefined) return
+    this.#remember({ jobs: new Map([...this.#memory.jobs, [jobId, callId]]) })
+    const call = this.#memory.calls.get(callId)
+    if (call !== undefined) this.#remember({ calls: new Map([...this.#memory.calls, [callId, { ...call, settled: false }]]) })
+  }
+
+  #jobSettled(data: Record<string, unknown>, time: number): void {
+    const callId = text(record(data['toolCall'])['callId']) ?? this.#memory.jobs.get(text(data['jobId']) ?? '')
+    if (callId === undefined) return
+    const code = /exit code: (-?\d+)/.exec(text(data['detail']) ?? '')
+    const exitCode = code === null ? undefined : Number(code[1])
+    const calls = new Map(this.#memory.calls)
+    const call = calls.get(callId)
+    if (call !== undefined) calls.set(callId, { ...call, exitCode: exitCode ?? call.exitCode, settled: true })
+    this.#remember({ calls })
+    const tool = this.#find(`c:${callId}`, 'tool')
+    if (tool === undefined || tool.detail.tool !== 'command') return
+    if (tool.state === 'done' || tool.state === 'failed' || tool.state === 'cancelled') {
+      // It went on running after its call had answered: a background command, now finished.
+      const failed = text(data['status']) === 'failed' || (exitCode !== undefined && exitCode !== 0)
+      this.#put({ ...tool, detail: { ...tool.detail, background: true, exitCode: exitCode ?? tool.detail.exitCode }, state: failed ? 'failed' : 'done', endedAt: whole(data['finishedAt']) ?? time })
+    }
+  }
+
+  #approvalAsked(data: Record<string, unknown>, time: number): void {
+    const callId = text(data['callId'])
+    const id = approvalId(callId, text(data['id']) ?? `${time}`)
+    const old = this.#find(id, 'approval')
+    const toolName = text(data['toolName']) ?? old?.toolName ?? 'tool'
+    const live = [...this.#memory.interactions.values()].some((interaction) => interaction.kind === 'approval' && approvalId(interaction.callId, interaction.eventId) === id)
+    this.#put(this.#approvalItem(id, callId, toolName, text(data['reason']), old?.time ?? time, old?.state ?? 'waiting', live || (old?.answerable ?? false)))
+  }
+
+  #approvalItem(id: string, callId: string | undefined, toolName: string, reason: string | undefined, time: number, state: ApprovalItem['state'], answerable: boolean): ApprovalItem {
+    const call = callId === undefined ? undefined : this.#memory.calls.get(callId)
+    const args = parseArguments(call?.args ?? '')
+    const command = typeof args?.['command'] === 'string' ? args['command'] : undefined
+    const path = typeof args?.['file_path'] === 'string' ? args['file_path'] : undefined
+    const subject = command ?? path ?? call?.args ?? ''
+    const justification = typeof args?.['justification'] === 'string' ? args['justification'] : undefined
+    const said = justification ?? reason?.replace(/^escalate sandbox to [a-z-]+:\s*/i, '')
+    const fullAccess = args?.['sandbox_permissions'] === 'danger-full-access' || /^escalate sandbox to danger-full-access/i.test(reason ?? '')
+    return {
+      kind: 'approval',
+      id,
+      turn: this.#memory.turn?.turn,
+      time,
+      callId,
+      toolName,
+      subject,
+      subjectShown: showControls(subject),
+      fullAccess,
+      cwd: this.#memory.cwd,
+      reason: said === undefined || said === '' ? undefined : showControls(said),
+      changedFilesItRuns: command === undefined ? [] : changedFilesItRuns(command, this.#memory.changed),
+      state,
+      answerable: state === 'waiting' && answerable,
+    }
+  }
+
+  #approvalDecided(data: Record<string, unknown>): void {
+    const decided = text(data['id'])
+    const outcome = text(data['outcome'])
+    const asked = this.#memory.events.findLast((event) => event.type === 'approval/asked' && text(record(event.data)['id']) === decided)
+    const callId = asked === undefined ? undefined : text(record(asked.data)['callId'])
+    const item = this.#find(approvalId(callId, decided ?? ''), 'approval')
+    if (item === undefined) return
+    this.#put({ ...item, state: outcome === 'allowed-once' || outcome === 'allowed' ? 'allowed' : outcome === 'rejected' ? 'denied' : 'gone', answerable: false })
+  }
+
+  #retry(data: Record<string, unknown>, time: number): void {
+    const failure = record(data['failure'])
+    const attempt = whole(data['retry']) ?? 1
+    const of = whole(data['maxRetries']) ?? attempt
+    const message = describeFailure({ code: text(failure['code']), message: text(failure['message']), status: whole(failure['status']) })
+    const turn = this.#memory.turn
+    if (turn !== undefined) this.#remember({ turn: { ...turn, retry: { attempt, of, since: time, message } } })
+    const id = `n:retry:${whole(data['turn']) ?? turn?.turn ?? 0}:${whole(data['step']) ?? turn?.steps ?? 0}`
+    this.#notice(id, 'retry', 'warning', `The server didn't answer. Trying again (${attempt} of ${of}).`, time, message)
+  }
+
+  #goal(data: Record<string, unknown>, seq: number, time: number): void {
+    const goal = record(data['goal'])
+    const objective = text(goal['objective'])
+    const operation = text(data['operation'])
+    if (objective === undefined || operation === undefined) return
+    const said: Record<string, string> = { create: 'Goal set', complete: 'Goal reached', pause: 'Goal paused', resume: 'Goal resumed', clear: 'Goal cleared' }
+    this.#notice(`n:${seq}`, 'woke', 'info', `${said[operation] ?? 'Goal changed'}: ${objective}`, time)
+  }
+
+  #unknown(type: string, seq: number, time: number): void {
+    const key = `${this.#memory.turn?.turn ?? '-'}:${type}`
+    const existing = this.#memory.unknown.get(key)
+    const old = existing === undefined ? undefined : this.#find(existing, 'notice')
+    const count = old === undefined ? 1 : Number(/\((\d+) times\)$/.exec(old.text)?.[1] ?? '1') + 1
+    const id = old?.id ?? `n:unknown:${seq}`
+    this.#notice(id, 'unknown', 'info', `dsh recorded something this version of Fieldbook does not show: "${type}"${count > 1 ? ` (${count} times)` : ''}`, old?.time ?? time)
+    if (existing === undefined) this.#remember({ unknown: new Map([...this.#memory.unknown, [key, id]]) })
+  }
+
+  // --- The stream ---
+
+  #stream(frame: AssistantStreamFrame): void {
+    switch (frame.type) {
+      case 'start': {
+        if (this.#memory.live !== undefined && this.#memory.live.attemptId !== frame.attemptId) this.#dropLive()
+        if (this.#memory.live?.attemptId === frame.attemptId) return
+        this.#remember({
+          live: { attemptId: frame.attemptId, turn: frame.turn, step: frame.step, nextIndex: 0, blocks: new Map(), created: [], firstAt: undefined, lastAt: undefined, deltas: 0, current: undefined },
+        })
+        return
+      }
+      case 'chunk': {
+        const live = this.#memory.live
+        if (live === undefined || live.attemptId !== frame.attemptId || frame.index < live.nextIndex) return
+        const time = this.#tick(frame.time)
+        this.#remember({ live: { ...live, nextIndex: frame.index + 1, firstAt: live.firstAt ?? frame.time, lastAt: frame.time ?? live.lastAt } })
+        this.#chunk(frame.chunk, time, frame.time)
+        return
+      }
+      case 'end': {
+        const live = this.#memory.live
+        if (live === undefined || live.attemptId !== frame.attemptId) return
+        if (frame.outcome === 'abandoned') {
+          this.#dropLive()
+          return
+        }
+        // Committed: its event came first and took the items over; anything left stops being written.
+        for (const id of live.created) {
+          const item = this.items[this.#indexOf(id)]
+          if ((item?.kind === 'text' || item?.kind === 'thinking') && item.streaming) this.#put({ ...item, streaming: false })
+        }
+        this.#remember({ live: undefined })
+        return
+      }
+      case 'unknown':
+        this.#unknown('stream frame', this.#memory.lastSeq, this.#memory.now)
+        return
+    }
+  }
+
+  #chunk(chunk: StreamChunk, time: number, exact: number | undefined): void {
+    const live = this.#memory.live
+    if (live === undefined) return
+    switch (chunk.type) {
+      case 'block-start': {
+        const kind = chunk.blockType === 'reasoning' || chunk.blockType === 'text' || chunk.blockType === 'tool-call' ? chunk.blockType : 'other'
+        const block: LiveBlock = { kind, itemId: undefined, startedAt: exact, name: undefined, args: '' }
+        this.#setBlock(chunk.index, block, kind === 'other' ? live.current : chunk.index)
+        if (kind === 'reasoning' || kind === 'text') this.#ensureTextItem(chunk.index, kind, time)
+        return
+      }
+      case 'text-delta':
+      case 'reasoning-delta': {
+        const kind = chunk.type === 'text-delta' ? 'text' : 'reasoning'
+        if (live.blocks.get(chunk.index) === undefined) this.#setBlock(chunk.index, { kind, itemId: undefined, startedAt: exact, name: undefined, args: '' }, chunk.index)
+        const id = this.#ensureTextItem(chunk.index, kind, time)
+        const item = this.items[this.#indexOf(id)]
+        if (item?.kind === 'text' || item?.kind === 'thinking') this.#put({ ...item, text: item.text + chunk.text })
+        this.#countDelta(chunk.index)
+        return
+      }
+      case 'tool-call-delta': {
+        const block = live.blocks.get(chunk.index) ?? { kind: 'tool-call', itemId: undefined, startedAt: exact, name: undefined, args: '' }
+        const name = block.name ?? chunk.name ?? 'tool'
+        const args = block.args + chunk.argumentsDelta
+        const itemId = name === 'exit_plan_mode' ? `p:${chunk.id}` : name === 'ask_user_question' ? `q:${chunk.id}` : `c:${chunk.id}`
+        const isNew = this.#indexOf(itemId) === -1
+        this.#setBlock(chunk.index, { ...block, kind: 'tool-call', name, args, itemId }, chunk.index)
+        this.#callWritten(chunk.id, name, args, live.turn, block.startedAt ?? time, false)
+        if (isNew) this.#created(itemId)
+        this.#countDelta(chunk.index)
+        return
+      }
+      case 'block-end': {
+        const block = live.blocks.get(chunk.index)
+        if (block?.itemId === undefined) return
+        const item = this.items[this.#indexOf(block.itemId)]
+        if (item?.kind === 'thinking') {
+          const durationMs = exact !== undefined && block.startedAt !== undefined ? Math.max(0, exact - block.startedAt) : undefined
+          this.#put({ ...item, streaming: false, durationMs })
+        } else if (item?.kind === 'text') {
+          this.#put({ ...item, streaming: false })
+        }
+        return
+      }
+      case 'usage':
+      case 'finish':
+        return
+      case 'unknown': {
+        const id = `n:${live.attemptId}:unknown`
+        if (this.#indexOf(id) === -1) this.#notice(id, 'unknown', 'info', 'The model\'s stream held something this version of Fieldbook does not show.', time)
+        return
+      }
+    }
+  }
+
+  #setBlock(index: number, block: LiveBlock, current: number | undefined): void {
+    const live = this.#memory.live
+    if (live === undefined) return
+    const blocks = new Map(live.blocks)
+    blocks.set(index, block)
+    this.#remember({ live: { ...live, blocks, current } })
+  }
+
+  #countDelta(index: number): void {
+    const live = this.#memory.live
+    if (live !== undefined) this.#remember({ live: { ...live, deltas: live.deltas + 1, current: index } })
+  }
+
+  #created(id: string): void {
+    const live = this.#memory.live
+    if (live !== undefined && !live.created.includes(id)) this.#remember({ live: { ...live, created: [...live.created, id] } })
+  }
+
+  /** The item a reasoning or text block draws into, made when it is not there yet. */
+  #ensureTextItem(index: number, kind: 'reasoning' | 'text', time: number): string {
+    const live = this.#memory.live as LiveMemory
+    const block = live.blocks.get(index)
+    const id = blockId(live.turn, live.step, index)
+    if (block !== undefined && block.itemId !== id) this.#setBlock(index, { ...block, itemId: id }, index)
+    if (this.#indexOf(id) !== -1) return id
+    const item: ThinkingItem | TextItem =
+      kind === 'reasoning'
+        ? { kind: 'thinking', id, turn: live.turn, time, text: '', streaming: true, durationMs: undefined }
+        : { kind: 'text', id, turn: live.turn, time, text: '', streaming: true, interrupted: false }
+    this.#put(item)
+    this.#created(id)
+    return id
+  }
+
+  /** The attempt being written ends without a commit: what it drew goes. */
+  #dropLive(): void {
+    const live = this.#memory.live
+    if (live === undefined) return
+    this.#remove(live.created)
+    this.#remember({ live: undefined })
+  }
+
+  // --- Requests for an answer ---
+
+  #interaction(interaction: Interaction): void {
+    const interactions = new Map(this.#memory.interactions)
+    interactions.set(interaction.eventId, interaction)
+    this.#remember({ interactions })
+    if (interaction.kind === 'approval') {
+      const id = approvalId(interaction.callId, interaction.eventId)
+      const old = this.#find(id, 'approval')
+      if (old !== undefined) {
+        if (old.state === 'waiting') this.#put({ ...old, answerable: true })
+        return
+      }
+      this.#put(this.#approvalItem(id, interaction.callId, interaction.toolName, interaction.reason, this.#memory.now, 'waiting', true))
+    } else if (interaction.kind === 'questions') {
+      const id = questionId(interaction.callId, interaction.eventId)
+      const old = this.#find(id, 'question')
+      const questions = interaction.questions.map((question) => ({
+        id: question.id,
+        question: question.question,
+        header: question.header,
+        options: question.options,
+        multiSelect: question.multiSelect,
+      }))
+      this.#put(
+        old !== undefined
+          ? { ...old, answerable: old.state === 'waiting', questions: old.questions.length > 0 ? old.questions : questions }
+          : { kind: 'question', id, turn: this.#memory.turn?.turn, time: this.#memory.now, callId: interaction.callId, questions, state: 'waiting', answerable: true },
+      )
+    }
+  }
+
+  #interactionGone(eventId: string): void {
+    const interaction = this.#memory.interactions.get(eventId)
+    if (interaction === undefined) return
+    const interactions = new Map(this.#memory.interactions)
+    interactions.delete(eventId)
+    this.#remember({ interactions })
+    if (interaction.kind === 'approval') {
+      const item = this.#find(approvalId(interaction.callId, interaction.eventId), 'approval')
+      if (item !== undefined) this.#put({ ...item, answerable: false })
+    } else if (interaction.kind === 'questions') {
+      const item = this.#find(questionId(interaction.callId, interaction.eventId), 'question')
+      if (item !== undefined) this.#put({ ...item, answerable: false })
+    }
+  }
+}
+
+// --- Helpers ---
+
+function activityOf(conversation: Conversation, memory: Memory): Activity {
+  const turn = memory.turn
+  const live = memory.live
+  let runningTool: Activity['runningTool']
+  let waitingApproval = false
+  let waitingQuestion = false
+  if (conversation.running) {
+    for (let index = conversation.items.length - 1; index >= 0; index -= 1) {
+      const item = conversation.items[index]
+      if (item === undefined) continue
+      if (turn !== undefined && item.turn !== undefined && item.turn < turn.turn) break
+      if (item.kind === 'tool' && item.state === 'running' && runningTool === undefined) {
+        runningTool = { callId: item.callId, tool: item.detail.tool, title: item.title, command: item.detail.tool === 'command' ? item.detail.command : undefined, since: item.time }
+      }
+      if (item.kind === 'approval' && item.state === 'waiting') waitingApproval = true
+      if (item.kind === 'question' && item.state === 'waiting') waitingQuestion = true
+    }
+  }
+  let writing: Activity['writing']
+  const block = live?.current === undefined ? undefined : live.blocks.get(live.current)
+  if (live !== undefined && block !== undefined && block.kind !== 'other' && live.firstAt !== undefined) {
+    const target = block.kind === 'tool-call' ? (parseArguments(block.args)?.['file_path'] ?? toolTargetOf(block.args)) : undefined
+    writing = {
+      block: block.kind === 'reasoning' ? 'thinking' : block.kind,
+      since: block.startedAt ?? live.firstAt,
+      lastAt: live.lastAt ?? live.firstAt,
+      deltas: live.deltas,
+      toolName: block.name,
+      toolTarget: typeof target === 'string' ? target : undefined,
+    }
+  }
+  return {
+    running: conversation.running,
+    turnStartedAt: turn?.startedAt,
+    requestInFlight: turn !== undefined && turn.stepOpen && !turn.stepAnswered,
+    requestSince: turn?.stepStartedAt,
+    writing,
+    runningTool,
+    waitingApproval,
+    waitingQuestion,
+    retry: turn?.retry,
+    compactingSince: memory.compactingSince,
+    lastTurn: memory.lastTurn,
+    lastUsage: memory.lastUsage,
+    subagents: memory.subagents,
+    lastSeq: memory.lastSeq,
+    firstSeq: memory.events[0]?.seq,
+  }
+}
+
+function toolTargetOf(args: string): string | undefined {
+  const match = /"(?:file_path|path|command|pattern)"\s*:\s*"([^"\\]{1,200})/.exec(args)
+  return match?.[1]
+}
+
+function queuedOf(inbox: Memory['inbox'], previous: readonly QueuedMessage[]): readonly QueuedMessage[] {
+  const next: QueuedMessage[] = [
+    ...inbox.step.filter((entry) => entry.user).map((entry) => ({ id: entry.id, text: entry.text, chips: entry.chips, steering: true })),
+    ...inbox.turn.filter((entry) => entry.user).map((entry) => ({ id: entry.id, text: entry.text, chips: entry.chips, steering: false })),
+  ]
+  const same = next.length === previous.length && next.every((entry, index) => {
+    const old = previous[index]
+    return old !== undefined && old.id === entry.id && old.text === entry.text && old.steering === entry.steering
+  })
+  return same ? previous : next
+}
+
+function modeOf(permission: string | undefined, planActive: boolean): Mode | undefined {
+  if (planActive) return 'plan'
+  switch (permission) {
+    case 'workspace-write':
+      return 'edit'
+    case 'read-only':
+      return 'askBeforeEdits'
+    case 'danger-full-access':
+      return 'fullAccess'
+    default:
+      return undefined
+  }
+}
+
+function outcomeOf(kind: string): TurnOutcome {
+  switch (kind) {
+    case 'completed':
+      return 'completed'
+    case 'aborted':
+      return 'stopped'
+    case 'error':
+      return 'error'
+    case 'max-tokens':
+      return 'max-tokens'
+    case 'blocked':
+      return 'blocked'
+    case 'interrupted':
+    case 'forked':
+      return 'interrupted'
+    default:
+      return 'other'
+  }
+}
+
+function usageOf(value: unknown): TokenCount | undefined {
+  const usage = record(value)
+  const read = whole(usage['inputTokens'])
+  const written = whole(usage['outputTokens'])
+  if (read === undefined || written === undefined) return undefined
+  return { read, reused: whole(usage['cacheReadTokens']) ?? 0, written }
+}
+
+function addUsage(total: TokenCount | undefined, more: TokenCount): TokenCount {
+  return total === undefined ? more : { read: total.read + more.read, reused: total.reused + more.reused, written: total.written + more.written }
+}
+
+function questionsOf(value: unknown): QuestionItem['questions'] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((entry, index) => {
+    const fields = record(entry)
+    const question = text(fields['question'])
+    if (question === undefined) return []
+    const options = Array.isArray(fields['options'])
+      ? fields['options'].flatMap((option) => {
+          const label = text(record(option)['label'])
+          return label === undefined ? [] : [{ label, description: text(record(option)['description']) }]
+        })
+      : []
+    return [{ id: text(fields['id']) ?? `${index}`, question, header: text(fields['header']), options, multiSelect: fields['multiSelect'] === true }]
+  })
+}
+
+/** A finished call's details, keeping what the result added when the call is written again. */
+function mergeDetail(old: ToolDetail | undefined, next: ToolDetail): ToolDetail {
+  if (old === undefined || old.tool !== next.tool) return next
+  if (old.tool === 'command' && next.tool === 'command') return { ...next, exitCode: old.exitCode, background: old.background || next.background }
+  return next
+}
+
+/** When each block of a committed reply began, and how long it took, from dsh's timed compact stream. */
+function streamTiming(value: unknown): Map<number, { start: number; duration: number | undefined }> {
+  const timing = new Map<number, { start: number; end: number; explicit: boolean }>()
+  if (!Array.isArray(value)) return new Map()
+  for (const entry of value) {
+    const fields = record(entry)
+    if (fields['type'] === 'chunk') {
+      const chunk = record(fields['chunk'])
+      const index = whole(chunk['index'])
+      const time = finite(fields['time'])
+      if (index === undefined || time === undefined) continue
+      const known = timing.get(index)
+      if (chunk['type'] === 'block-start') timing.set(index, { start: time, end: known?.end ?? time, explicit: known?.explicit ?? false })
+      if (chunk['type'] === 'block-end') timing.set(index, { start: known?.start ?? time, end: time, explicit: true })
+      continue
+    }
+    const index = whole(fields['index'])
+    const time0 = finite(fields['time0'])
+    if (index === undefined || time0 === undefined) continue
+    const gaps = Array.isArray(fields['dt']) ? fields['dt'].reduce<number>((sum, gap) => sum + (typeof gap === 'number' ? gap : 0), 0) : 0
+    const known = timing.get(index)
+    timing.set(index, { start: Math.min(known?.start ?? time0, time0), end: known?.explicit === true ? known.end : Math.max(known?.end ?? 0, time0 + gaps), explicit: known?.explicit ?? false })
+  }
+  return new Map([...timing].map(([index, { start, end }]) => [index, { start, duration: Math.max(0, end - start) }]))
+}
+
+/** An event as the projector keeps it: the parts it never reads (prompts, tool lists, failed attempts) left out. */
+function lighten(event: SessionEvent): SessionEvent {
+  switch (event.type) {
+    case 'request/header':
+    case 'system/message':
+    case 'developer/message':
+      return { ...event, data: {} }
+    case 'assistant/attempt':
+      return { ...event, data: {} }
+    default:
+      return event
+  }
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
+}
+
+function whole(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined
+}
+
+function finite(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}

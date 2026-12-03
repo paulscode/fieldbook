@@ -17,6 +17,7 @@ function conversation(items: readonly Item[], extra: Partial<Conversation> = {})
     running: true,
     todos: undefined,
     items,
+    queued: [],
     hasOlder: false,
     context: { window: undefined, used: undefined },
     ...extra,
