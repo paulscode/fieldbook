@@ -75,6 +75,11 @@ const PUBLIC_API: string[] = [
   // modules
   'checkModuleFolders',
   'optionalModulesOf',
+  // pin
+  'lockfileDigest',
+  'lockfileEntries',
+  'PIN_FILES',
+  'pinDigest',
   // sockets
   'findReachableSockets',
   // shell
