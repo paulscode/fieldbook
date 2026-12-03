@@ -35,6 +35,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { writeFileAtomic } from '../atomic.ts'
 import { loadConfig } from '../config.ts'
 import type { FieldbookConfig } from '../config.ts'
+import { readCookieSecret } from '../credentials.ts'
 import { listJobs, listSessions, setSubagentLimit } from '../gateway/api.ts'
 import { GatewayClient } from '../gateway/client.ts'
 import { checkDump, checkHomeFiles, checkProfileBundles } from '../lockdown.ts'
@@ -449,6 +450,7 @@ class Supervisor {
     if (removed.length > 0) this.#log.note(`left out of dsh's environment: ${removed.join(', ')}`)
     if (proxies.length > 0) this.#log.note(`passed on to the agent's commands: ${proxies.join(', ')}; the server is reached directly`)
 
+    await this.#hideCookieSecret()
     const checked = await this.#checkNow(prepared)
     if (this.#stopped) return 'not-started'
     if (!checked.result.ok) {
@@ -484,6 +486,8 @@ class Supervisor {
       this.#log.note(this.#lastError.message)
       return this.#stopped ? 'not-started' : 'start-failed'
     }
+    // Ready: dsh has made its cookie secret, if it found none.
+    await this.#hideCookieSecret()
 
     let gateway: GatewayClient | undefined
     let check: CheckResult
@@ -518,6 +522,20 @@ class Supervisor {
     // What dsh's start itself changed, or anything else since the checks, is looked at in a moment.
     this.#homeWatch.nudge()
     return 'ready'
+  }
+
+  /**
+   * Have the log hide the secret dsh signs its sign-in cookies with, as dsh's credentials file holds it now, so that
+   * whatever prints it, the log never holds it. Before each start of dsh (the first at the supervisor's start), and
+   * once dsh is ready, since dsh makes a new one when it starts and finds none.
+   */
+  async #hideCookieSecret(): Promise<void> {
+    try {
+      const secret = await readCookieSecret(this.#options.paths.credentialsFile)
+      if (secret !== undefined) this.#log.hide(secret)
+    } catch (error) {
+      this.#log.note(`could not read the secret dsh signs its sign-in cookies with, to keep it out of this log: ${messageOf(error)}`)
+    }
   }
 
   // --- The checks of what dsh would compose now: before a start, and while it runs ---

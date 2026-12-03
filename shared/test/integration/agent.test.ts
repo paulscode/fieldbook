@@ -15,6 +15,7 @@ import { GatewayClient } from '../../src/gateway/client.ts'
 import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
 import { loadConfig } from '../../src/config.ts'
+import { readCookieSecret } from '../../src/credentials.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
@@ -289,7 +290,8 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     gw.close()
   })
 
-  it('keeps DSH_, DeepSeek and NODE_ variables from the supervisor and dsh, passes proxies to its commands but reaches the server directly, and keeps the sandbox', async () => {
+  it('keeps DSH_, DeepSeek, NODE_, CORDIS_, NARB_, OPENAI_ and LOG_ variables from the supervisor and dsh, and FIELDBOOK_ ones from dsh, passes the rest and proxies to its commands but reaches the server directly, and keeps the sandbox', async () => {
+    if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
     const target = await home({
       DSH_PERMISSION_MODE: 'danger-full-access',
       DEEPSEEK_API_KEY: 'TESTTEST-not-a-key',
@@ -298,6 +300,18 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
       // Any Node given this would stop at once: neither the supervisor nor dsh may get it.
       NODE_OPTIONS: '--require=/nonexistent/fieldbook-test-must-not-load.cjs',
       NODE_TLS_REJECT_UNAUTHORIZED: '0',
+      // dsh's yaml would print what it reads (its credentials too), the OpenAI library would add headers to every
+      // request to the server, dsh's plugin loader would read state, and its native helper's loader a folder.
+      LOG_TOKENS: '1',
+      LOG_STREAM: '1',
+      OPENAI_CUSTOM_HEADERS: 'X-Fieldbook-Test: TESTTEST',
+      OPENAI_ORG_ID: 'org-TESTTEST',
+      OPENAI_BASE_URL: 'http://192.0.2.1/v1',
+      CORDIS_SHARED: '{"startTime":0}',
+      NARB_NATIVE_CACHE_DIR: '/nonexistent/fieldbook-test-narb',
+      // The person's settings for every program they run: the agent gets them too.
+      GIT_AUTHOR_NAME: 'Fieldbook Test',
+      SSL_CERT_DIR: '/etc/ssl/certs',
       // A proxy that leads nowhere: the agent's commands get it, and the server must be reached around it.
       HTTPS_PROXY: 'http://192.0.2.1:3128',
       HTTP_PROXY: 'http://192.0.2.1:3128',
@@ -306,19 +320,40 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     const connection = await connect(target)
     const environ = readFileSync(`/proc/${connection.status.dshPid ?? 0}/environ`, 'utf8').split('\0')
     const supervisorEnviron = readFileSync(`/proc/${connection.status.supervisorPid}/environ`, 'utf8').split('\0')
-    for (const name of ['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'OUTCROP_API_KEY', 'NODE_OPTIONS', 'NODE_TLS_REJECT_UNAUTHORIZED']) {
+    // FIELDBOOK_TEST_TOKEN_FILE is the test runner's, and so the home's.
+    const leftOutOfBoth = [
+      'DSH_PERMISSION_MODE',
+      'DEEPSEEK_API_KEY',
+      'DEEPSEEK_BASE_URL',
+      'OUTCROP_API_KEY',
+      'NODE_OPTIONS',
+      'NODE_TLS_REJECT_UNAUTHORIZED',
+      'LOG_TOKENS',
+      'LOG_STREAM',
+      'OPENAI_CUSTOM_HEADERS',
+      'OPENAI_ORG_ID',
+      'OPENAI_BASE_URL',
+      'CORDIS_SHARED',
+      'NARB_NATIVE_CACHE_DIR',
+      'FIELDBOOK_TEST_TOKEN_FILE',
+    ]
+    for (const name of leftOutOfBoth) {
       expect(environ.filter((entry) => entry.startsWith(`${name}=`))).toEqual([])
       expect(supervisorEnviron.filter((entry) => entry.startsWith(`${name}=`))).toEqual([])
     }
+    // dsh has no Fieldbook variable at all; the supervisor keeps the ones it reads.
+    expect(environ.filter((entry) => entry.startsWith('FIELDBOOK_'))).toEqual([])
+    expect(supervisorEnviron).toEqual(expect.arrayContaining([`FIELDBOOK_HOME=${target.root}`, `FIELDBOOK_DSH_ROOT=${settings.dshRoot}`]))
+    for (const entries of [environ, supervisorEnviron]) expect(entries).toEqual(expect.arrayContaining(['GIT_AUTHOR_NAME=Fieldbook Test', 'SSL_CERT_DIR=/etc/ssl/certs']))
     // ws, in both, uses its own JavaScript rather than a native helper Node would look for outside the pin.
     for (const entries of [environ, supervisorEnviron]) expect(entries).toEqual(expect.arrayContaining(['WS_NO_BUFFER_UTIL=1', 'WS_NO_UTF_8_VALIDATE=1']))
+    expect(environ).toContain('NARB_DISABLE_NATIVE_CACHE=1')
     // The supervisor has the names, never the values, to report; dsh has neither.
     const leftOut = supervisorEnviron.find((entry) => entry.startsWith('FIELDBOOK_AGENT_LEFT_OUT='))?.split('=')[1]?.split(',')
-    expect(leftOut).toEqual(expect.arrayContaining(['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'OUTCROP_API_KEY', 'NODE_OPTIONS']))
-    expect(environ.filter((entry) => entry.startsWith('FIELDBOOK_AGENT_'))).toEqual([])
+    expect(leftOut).toEqual(expect.arrayContaining(leftOutOfBoth))
     expect(environ).toContain('HTTPS_PROXY=http://192.0.2.1:3128')
     const reported = (await agentStatus(target.paths))?.environment
-    expect(reported?.removed).toEqual(expect.arrayContaining(['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'OUTCROP_API_KEY', 'NODE_OPTIONS', 'NODE_TLS_REJECT_UNAUTHORIZED']))
+    expect(reported?.removed).toEqual(expect.arrayContaining([...leftOutOfBoth, 'FIELDBOOK_HOME', 'FIELDBOOK_DSH_ROOT']))
     expect(reported?.proxies).toEqual(expect.arrayContaining(['HTTPS_PROXY', 'HTTP_PROXY']))
     expect((await readAgentRecord(agentFiles(target.paths).record))?.environment).toEqual(reported)
     const log = readFileSync(agentFiles(target.paths).log, 'utf8')
@@ -349,6 +384,26 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect((await eventsOf(gw, sessionId)).flatMap((event) => turnEndOf(event)?.kind ?? [])).toEqual(['completed'])
     follow.close()
     gw.close()
+  })
+
+  it('never writes the secret dsh signs its cookies with into the log, though LOG_TOKENS and LOG_STREAM ask dsh to print what it reads', async () => {
+    const target = await home({ LOG_TOKENS: '1', LOG_STREAM: '1' })
+    const connection = await connect(target)
+    const secret = await readCookieSecret(target.paths.credentialsFile)
+    if (secret === undefined) throw new Error('dsh made no cookie secret')
+    // Started again by the same supervisor, dsh reads its credentials file, the secret in it, as it starts: with
+    // either variable, it would print it.
+    process.kill(connection.status.dshPid ?? 0, 'SIGKILL')
+    await eventually(async () => {
+      const status = await agentStatus(target.paths)
+      return status?.state === 'ready' && status.restarts === 1
+    }, 60_000, 'dsh to be started again')
+    const environ = readFileSync(`/proc/${(await agentStatus(target.paths))?.dshPid ?? 0}/environ`, 'utf8').split('\0')
+    expect(environ.filter((entry) => /^LOG_(TOKENS|STREAM)=/i.test(entry))).toEqual([])
+    const log = readFileSync(agentFiles(target.paths).log, 'utf8')
+    // As booleans and counts: a failure must not print the secret either.
+    expect(log.includes(secret)).toBe(false)
+    expect(log.split('\n').length).toBeLessThan(200)
   })
 
   it('has dsh load its native helper from its install, and write no copy of it into the temporary folder', async () => {

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
-import { CredentialsError, readToken, removeToken, TOKEN_REF, writeToken } from '../src/credentials.ts'
+import { COOKIE_SECRET_RECORD, CredentialsError, readCookieSecret, readToken, removeToken, TOKEN_REF, writeToken } from '../src/credentials.ts'
 import { shellQuote } from '../src/shell.ts'
 
 // Obviously not real.
@@ -169,7 +169,7 @@ somethingNew:
     ['references that are text', `version: 1\nrefs: ${OLD_TOKEN}\n`, /its "refs" section is not a mapping/],
   ])('leaves a file with %s as it is, and says why without quoting it', async (_name, text, why) => {
     await existing(text)
-    for (const action of [() => writeToken(file, TOKEN), () => removeToken(file), () => readToken(file)]) {
+    for (const action of [() => writeToken(file, TOKEN), () => removeToken(file), () => readToken(file), () => readCookieSecret(file)]) {
       const error = await failure(action)
       expect(error.code).toBe('not-understood')
       expect(error.message).toMatch(why)
@@ -233,6 +233,34 @@ describe('readToken', () => {
     const error = await failure(() => readToken(file))
     expect(error.code).toBe('not-understood')
     expect(error.message).toContain(`its ${TOKEN_REF} entry is not text`)
+    expectNoSecret(error)
+  })
+})
+
+describe('readCookieSecret', () => {
+  it("returns the secret dsh signs its sign-in cookies with, from dsh's own record", async () => {
+    expect(COOKIE_SECRET_RECORD).toBe('client-connection/browser-session')
+    await existing(AS_DSH_WRITES_IT)
+    expect(await readCookieSecret(file)).toBe(COOKIE_SECRET)
+  })
+
+  it.each([
+    ['there is no file', undefined],
+    ['the file is empty', ''],
+    ['there are no records', `version: 1\nrefs:\n  ${TOKEN_REF}: ${OLD_TOKEN}\n`],
+    ['the records are empty', 'version: 1\nrecords: {}\n'],
+    ['the records hold only others', 'version: 1\nrecords:\n  plugin/other: { kind: grant, payload: { version: 1, secret: not-this-one } }\n'],
+    ['the record has no payload', `version: 1\nrecords:\n  ${COOKIE_SECRET_RECORD}: { kind: grant }\n`],
+    ['its secret is not text', `version: 1\nrecords:\n  ${COOKIE_SECRET_RECORD}: { kind: grant, payload: { version: 1, secret: 12345 } }\n`],
+  ])('returns nothing when %s', async (_name, text) => {
+    if (text !== undefined) await existing(text)
+    expect(await readCookieSecret(file)).toBeUndefined()
+  })
+
+  it('refuses a file others can read, as readToken does, without quoting it', async () => {
+    await existing(AS_DSH_WRITES_IT, 0o640)
+    const error = await failure(() => readCookieSecret(file))
+    expect(error.code).toBe('readable-by-others')
     expectNoSecret(error)
   })
 })

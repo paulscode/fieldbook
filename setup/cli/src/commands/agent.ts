@@ -90,8 +90,9 @@ export function describeAgent(found: AgentStatus | undefined): string {
 }
 
 /**
- * What the agent's environment does not have of the starter's, and the proxies it does: so that the person knows why
- * their own NODE_OPTIONS, say, does not apply to the agent's commands, and that those commands use their proxy.
+ * What the agent's environment does not have of the starter's, that it has the rest, and the proxies it uses: so that
+ * the person knows why their own NODE_OPTIONS, say, does not apply to the agent's commands, that their LD_PRELOAD or
+ * GIT_ settings do, and that those commands use their proxy.
  */
 function describeEnvironment(found: AgentStatus): string {
   const removed = found.environment?.removed ?? []
@@ -100,6 +101,7 @@ function describeEnvironment(found: AgentStatus): string {
   if (removed.length > 0) {
     lines.push(`  ${list(removed)} from your environment ${removed.length === 1 ? 'is' : 'are'} not passed to the agent.`)
   }
+  lines.push('  The rest of your environment applies to the agent as to anything you run, including LD_*, OPENSSL_*, SSL_CERT_* and GIT_* variables.')
   if (proxies.length > 0) {
     lines.push(`  The agent's commands use your proxy (${list(proxies)}); the server is reached directly.`)
   }
