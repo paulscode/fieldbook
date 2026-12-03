@@ -4,6 +4,8 @@ import { agentCommand } from './commands/agent.ts'
 import { doctorCommand } from './commands/doctor.ts'
 import { runCommand } from './commands/run.ts'
 import { setupCommand } from './commands/setup.ts'
+import { uninstallCommand } from './commands/uninstall.ts'
+import { updateCommand } from './commands/update.ts'
 import { statusCommand } from './commands/status.ts'
 import { webCommand } from './commands/web.ts'
 import { EXIT, VERSION } from './context.ts'
@@ -18,6 +20,11 @@ Usage:
   fieldbook doctor [--report] [--json] [--question]
       Check everything Fieldbook needs, one line each, with what to do about what is not right.
       --report  also write it, secrets taken out, to a file in Fieldbook's state folder
+  fieldbook update [--dry-run]
+      Check that what is installed is what this Fieldbook's pin says, and repair what is missing or damaged.
+  fieldbook uninstall [--purge] [--revoke-token | --keep-token] [--yes] [--dry-run]
+      Remove Fieldbook from this computer. Sessions are kept unless --purge; on a server that can, it offers to
+      revoke this computer's token first.
   fieldbook run "task" [--cwd DIR] [--think] [--chat]
       Do one task in a folder (this one unless --cwd says otherwise), through the shared agent.
       The answer is printed as it is written; each tool call is a line on stderr. When the agent asks
@@ -44,12 +51,12 @@ Exit codes:
   4    a privacy check failed, so the agent was not started
   5    agent serve: the agent is already running
   10   setup: this computer cannot run Fieldbook (system, architecture, glibc, free space, Node)
-  11   setup: DeepSeek Harness or Fieldbook's core could not be installed
+  11   setup or update: DeepSeek Harness or Fieldbook's core could not be installed, or Node is damaged
   12   setup: the server could not be found, is not Outcrop, or not over HTTPS when that was asked
   13   setup: there is no token, or the server refused it
   14   setup: the configuration could not be written
   15   setup: the agent did not start, or the server did not answer its first question
-  16   setup: the fieldbook command could not be installed
+  16   setup or update: the fieldbook command could not be installed
   130  stopped with Ctrl-C
 `
 
@@ -70,6 +77,10 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
         return await setupCommand(rest, io)
       case 'doctor':
         return await doctorCommand(rest, io)
+      case 'update':
+        return await updateCommand(rest, io)
+      case 'uninstall':
+        return await uninstallCommand(rest, io)
       case 'run':
         return await runCommand(rest, io)
       case 'status':

@@ -15,6 +15,28 @@ export function questionFolder(paths: FieldbookPaths): string {
   return join(paths.cacheDir, 'first-question')
 }
 
+/**
+ * The folder in dsh's sessions/ that holds the sessions of a project folder, as the pinned dsh names it
+ * (dsh-session-persistence-jsonl, projectKey): separators become one "-", other characters than letters, digits and
+ * ".", "_", "-" become "~" and four hex digits, between "--" and "--". uninstall removes the questions' sessions by it,
+ * when it keeps the person's; were a later dsh to name them otherwise, it would find nothing to remove.
+ */
+export function dshProjectKey(cwd: string): string {
+  let readable = ''
+  let separators = false
+  for (let index = 0; index < cwd.length; index += 1) {
+    const ch = cwd.charAt(index)
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separators) readable += '-'
+      separators = true
+    } else {
+      readable += /^[A-Za-z0-9._-]$/.test(ch) ? ch : `~${cwd.charCodeAt(index).toString(16).toUpperCase().padStart(4, '0')}`
+      separators = false
+    }
+  }
+  return `--${(readable.replace(/^-+/, '') || 'root').slice(0, 251)}--`
+}
+
 export interface Answered {
   /** From the question sent to the answer's end. */
   readonly seconds: number
