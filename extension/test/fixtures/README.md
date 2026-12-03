@@ -16,7 +16,8 @@ chunk by chunk. Recorded against Outcrop: by Fieldbook's spike in Phase 0, and b
 | `joined-mid-answer.frames.jsonl` | A second window follows a session while its answer is written: the snapshot carries the answer so far, and the stream goes on from there | Outcrop's dev stack, by `test/integration/backend.test.ts` with `FIELDBOOK_RECORD_FIXTURES=1` |
 
 Phase 0's were made fit for the repository by a script: the project's folder is `/home/you/project`, the user's name
-`you`, and the server `YOUR-SERVER.local`; the system prompt and the tools' descriptions are replaced by a short note
+`you`, the server `YOUR-SERVER.local`, and every time dsh told the model is given in UTC (`withoutTimeZone` in
+`test/recordings.ts`; the contract test writes its own so too); the system prompt and the tools' descriptions are replaced by a short note
 (the projector never reads them). Streamed pieces were cleaned as the text they make up, then split again into as many
 pieces as before, so a name cannot survive split across two of them. Then each was checked for tokens, cookies,
 addresses and names. The contract test writes its own with the test project's folder as `/home/you/project`; it runs

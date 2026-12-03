@@ -2,9 +2,12 @@
 // 0's evaluation (/mnt/Black/fieldbook-test/spike/eval on the development workstation) and dsh's own snapshot
 // fixtures (its source at the pinned tag: snapshots/). Each must project without an error and leave nothing half
 // done. The repository's own fixtures are always tested (projector.test.ts).
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { emptyProjection, project } from '../../src/host/sessions/projector.ts'
-import { findRecordings, followHeader, followInputs, readText, sessionLogInputs } from '../recordings.ts'
+import { findRecordings, followHeader, followInputs, readText, sessionLogInputs, withoutTimeZone } from '../recordings.ts'
 
 const folders = (process.env['FIELDBOOK_RECORDINGS'] ?? '').split(':').filter((folder) => folder !== '')
 const found = folders.length === 0 ? { follows: [], logs: [] } : findRecordings(folders)
@@ -33,6 +36,20 @@ describe.skipIf(folders.length === 0)('every recorded session in FIELDBOOK_RECOR
     for (const item of items) {
       if (item.kind === 'text' || item.kind === 'thinking') expect(item.streaming).toBe(false)
       if (item.kind === 'tool') expect(item.state === 'running' || item.state === 'preparing').toBe(false)
+    }
+  })
+})
+
+describe("the repository's own recordings", () => {
+  it('give every time dsh told the model in UTC, and name no time zone: where they were made is not in them', () => {
+    expect(withoutTimeZone('now: 2026-12-02T08:25:50-06:00[America/Chicago]\nBrowser time zone for this request: America/Chicago.')).toBe(
+      'now: 2026-12-02T14:25:50+00:00[UTC]\nBrowser time zone for this request: UTC.',
+    )
+    expect(withoutTimeZone('"clientTimeZone":"America/Argentina/Buenos_Aires"')).toBe('"clientTimeZone":"UTC"')
+    const fixtures = fileURLToPath(new URL('../fixtures/', import.meta.url))
+    for (const name of readdirSync(fixtures).filter((file) => file.endsWith('.jsonl'))) {
+      const text = readFileSync(join(fixtures, name), 'utf8')
+      expect(withoutTimeZone(text), name).toBe(text)
     }
   })
 })

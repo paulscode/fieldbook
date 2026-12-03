@@ -17,7 +17,7 @@ import { GATEWAY_CAPABILITIES, GatewayBackend } from '../../src/host/backend/gat
 import { emptyProjection, projectAll } from '../../src/host/sessions/projector.ts'
 import type { Projection, ProjectorInput } from '../../src/host/sessions/projector.ts'
 import type { Conversation, Item } from '../../src/shared/model.ts'
-import { followInputs } from '../recordings.ts'
+import { followInputs, withoutTimeZone } from '../recordings.ts'
 
 vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 })
 
@@ -312,7 +312,7 @@ describe.skipIf(settings === undefined)('the gateway adapter, against the pinned
     expect(opening?.kind === 'snapshot' && (opening.snapshot.activeAttempt?.nextIndex ?? 0) > 0).toBe(true)
     expect(project()).toEqual(a)
     if (process.env['FIELDBOOK_RECORD_FIXTURES'] === '1') {
-      const lines = raw.map((value) => JSON.stringify({ type: 'item', streamId: 'follow-1', value }).split(home.project).join('/home/you/project'))
+      const lines = raw.map((value) => withoutTimeZone(JSON.stringify({ type: 'item', streamId: 'follow-1', value }).split(home.project).join('/home/you/project')))
       writeFileSync(new URL('../fixtures/joined-mid-answer.frames.jsonl', import.meta.url), `${lines.join('\n')}\n`)
     }
     ;((await joined) as { close(): void }).close()

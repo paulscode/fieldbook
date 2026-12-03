@@ -11,6 +11,21 @@ import { join } from 'node:path'
 import { parseFollowFrame, parseSessionEvent } from '@fieldbook/shared'
 import type { ProjectorInput } from '../src/host/sessions/projector.ts'
 
+/**
+ * A recording's text with the recording computer's time zone taken out, which says where it was made: dsh tells the
+ * model the time as `2026-12-02T08:25:50-06:00[America/Chicago]`, and the zone by name (`clientTimeZone`, "Browser
+ * time zone for this request: …"). Each such time is written as the same moment in UTC
+ * (`2026-12-02T14:25:50+00:00[UTC]`), and each zone's name as `UTC`.
+ */
+export function withoutTimeZone(text: string): string {
+  return text
+    .replace(/(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-]\d{2}:\d{2})\[[A-Za-z_+\-/0-9]+\]/g, (_match, local: string, offset: string) => {
+      const utc = new Date(`${local}${offset}`).toISOString().replace(/\.\d{3}Z$/, '')
+      return `${utc}+00:00[UTC]`
+    })
+    .replace(/\b(Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific|Etc)\/[A-Za-z_]+(\/[A-Za-z_]+)?\b/g, 'UTC')
+}
+
 /** The inputs of a follow recording, in order. */
 export function followInputs(text: string): ProjectorInput[] {
   const inputs: ProjectorInput[] = []
