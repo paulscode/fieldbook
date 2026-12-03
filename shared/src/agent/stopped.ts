@@ -1,6 +1,7 @@
-// "Stopped on purpose": the person stopped the agent (`fieldbook agent stop`), or Fieldbook's update or uninstall
-// did, and no VS Code window is to start it again by itself until the person says so ("Start the agent", or any
-// command that starts it). A small file in the runtime folder: it goes at log-out with the agent's other files.
+// "Stopped on purpose": the person stopped the agent (`fieldbook agent stop`, which leaves this word before it stops
+// it), and no VS Code window is to start it again by itself until the person says so ("Start the agent", or any
+// command that starts it). Fieldbook's update and uninstall do not leave it yet. A small file in the runtime folder:
+// it goes at log-out with the agent's other files.
 //
 // Whatever starts a supervisor clears it (the supervisor itself, once it serves); a window that finds it, and no
 // agent running, says the agent is stopped instead of starting it.
@@ -12,7 +13,7 @@ import type { FieldbookPaths } from '../paths.ts'
 export interface StoppedOnPurpose {
   /** When, in ms since 1970. */
   readonly at: number
-  /** What stopped it, in the person's words: `fieldbook agent stop`, `fieldbook update`, `fieldbook uninstall`. */
+  /** What stopped it, in the person's words: `fieldbook agent stop`. */
   readonly by: string
 }
 

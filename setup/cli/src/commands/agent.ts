@@ -44,9 +44,16 @@ async function start(io: Io): Promise<number> {
 async function stop(io: Io, force: boolean): Promise<number> {
   try {
     if (!force) io.err('Waiting up to a minute for running sessions to finish…\n')
-    const outcome = await stopAgent(pathsOf(io), { force, timeoutMs: 60_000 })
-    // VS Code windows do not start it again by themselves: each says it is stopped, and offers to start it.
+    // Before the stop, so that no window starts the agent again between the stop and the word: each then says it is
+    // stopped, and offers to start it. Taken back if the stop fails.
     await markStoppedOnPurpose(pathsOf(io), 'fieldbook agent stop')
+    let outcome: Awaited<ReturnType<typeof stopAgent>>
+    try {
+      outcome = await stopAgent(pathsOf(io), { force, timeoutMs: 60_000 })
+    } catch (error) {
+      await clearStoppedOnPurpose(pathsOf(io))
+      throw error
+    }
     io.out(outcome === 'stopped' ? 'The agent has stopped. VS Code windows will not start it again until you start it.\n' : 'The agent is not running. VS Code windows will not start it until you start it.\n')
     return EXIT.ok
   } catch (error) {

@@ -2,7 +2,7 @@ import { realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AgentError, checkSessionFolder, fieldbookPaths } from '@fieldbook/shared'
+import { AgentError, checkSessionFolder, fieldbookPaths, readStoppedOnPurpose } from '@fieldbook/shared'
 import type { AgentStatus } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parseArgs, UsageError } from '../src/args.ts'
@@ -207,3 +207,13 @@ describe('what status says', () => {
     expect(describeStatus(undefined, "The server no longer accepts this computer's token.")).toBe("  Its status for this computer: The server no longer accepts this computer's token.")
   })
 })
+
+describe('fieldbook agent stop', () => {
+  it('leaves word that VS Code windows are not to start the agent again, even when none runs', async () => {
+    const captured = io()
+    expect(await main(['agent', 'stop', '--force'], captured)).toBe(EXIT.ok)
+    expect(captured.stdout).toBe('The agent is not running. VS Code windows will not start it until you start it.\n')
+    expect(await readStoppedOnPurpose(fieldbookPaths({ FIELDBOOK_HOME: home }))).toMatchObject({ by: 'fieldbook agent stop' })
+  })
+})
+
