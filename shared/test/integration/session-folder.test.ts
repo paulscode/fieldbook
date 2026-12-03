@@ -41,7 +41,8 @@ describe.skipIf(SKIPPED !== undefined)(`checkSessionFolder through bind mounts${
 
   beforeAll(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-mounts-')))
-    for (const folder of [[home(), '.local', 'share', 'fieldbook', 'dsh-home'], [home(), '.local', 'bin'], [home(), 'projects', 'app']]) mkdirSync(join(...folder), { recursive: true })
+    // The folder of projects is a git repository: dsh takes it as the project, whatever is above the test's folder.
+    for (const folder of [[home(), '.local', 'share', 'fieldbook', 'dsh-home'], [home(), '.local', 'bin'], [home(), 'projects', 'app'], [home(), 'projects', '.git']]) mkdirSync(join(...folder), { recursive: true })
     // The places the mounts go: bwrap needs them there, in a tree it shows read-only.
     for (const alias of ['alias-data', 'alias-home', 'alias-local', 'alias-projects', 'alias-run']) mkdirSync(at(alias))
     writeFileSync(
@@ -73,5 +74,20 @@ describe.skipIf(SKIPPED !== undefined)(`checkSessionFolder through bind mounts${
     const result = spawnSync(String(BWRAP), ['--ro-bind', '/', '/', '--dev', '/dev', ...mounts, '--', process.execPath, at('check.mts'), home(), ...folders], { encoding: 'utf8', timeout: 30_000 })
     expect(result.stderr).toBe('')
     expect(JSON.parse(result.stdout)).toEqual(['fieldbook-folder', 'home-folder', 'fieldbook-folder', 'ok', 'system-folder'])
+  })
+
+  it("refuses a folder in the home folder's repository and the SSH folder, shown elsewhere, and accepts a project with a .git of its own", () => {
+    // A second home folder, a git repository of dotfiles, with an SSH folder, notes, and a project of its own.
+    const dotfiles = at('dotfiles')
+    for (const folder of [['.git'], ['.ssh'], ['notes'], ['projects', 'app', '.git']]) mkdirSync(join(dotfiles, ...folder), { recursive: true })
+    for (const alias of ['alias-dotfiles', 'alias-ssh']) mkdirSync(at(alias))
+    const mounts = [
+      ['--bind', dotfiles, at('alias-dotfiles')],
+      ['--bind', join(dotfiles, '.ssh'), at('alias-ssh')],
+    ].flat()
+    const folders = [at('alias-dotfiles', 'notes'), at('alias-ssh'), at('alias-dotfiles', 'projects', 'app')]
+    const result = spawnSync(String(BWRAP), ['--ro-bind', '/', '/', '--dev', '/dev', ...mounts, '--', process.execPath, at('check.mts'), dotfiles, ...folders], { encoding: 'utf8', timeout: 30_000 })
+    expect(result.stderr).toBe('')
+    expect(JSON.parse(result.stdout)).toEqual(['home-repository', 'protected-folder', 'ok'])
   })
 })

@@ -13,6 +13,18 @@ network, so the model runs on your own hardware. It has two parts:
 
 **Status:** early. Nothing here is ready to use yet.
 
+## DeepSeek Harness's own web UI
+
+`fieldbook web` opens DeepSeek Harness's own web UI, served by the shared agent, in your browser, signed in as you.
+Your browser keeps two things from it: the sign-in address, in its history, and a sign-in cookie, for 30 days. While
+the agent runs, either lets whoever uses that browser use the agent as you. The cookie is for the agent's address,
+whose port is a new one each time the agent starts; a later start that happens to get the same port accepts it again.
+`fieldbook web --print` prints the address instead, for a browser of your choosing.
+
+The address never goes on a command line, where other users of this computer could read it. The browser is given a
+page in Fieldbook's runtime folder, which only you can enter; the page sends it on, and is deleted once the browser
+has read it. A browser confined as a snap may not be allowed to read that page: then use `fieldbook web --print`.
+
 ## License
 
 MIT

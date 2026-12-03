@@ -1,4 +1,9 @@
 // fieldbook status: the server's health, its status when it offers one, and the agent's state, in plain words.
+//
+// For a server reached over HTTPS, the command's own requests trust the certificates dsh does: dsh is started with
+// Node's --use-system-ca, so it trusts Node's own list and the system's store. The command then says what dsh would
+// find.
+import tls from 'node:tls'
 import { agentStatus, getHealth, getStatus, loadConfig, OutcropError, readToken } from '@fieldbook/shared'
 import type { OutcropHealth, OutcropStatus } from '@fieldbook/shared'
 import { parseArgs } from '../args.ts'
@@ -6,7 +11,12 @@ import { EXIT, pathsOf } from '../context.ts'
 import type { Io } from '../context.ts'
 import { describeAgent } from './agent.ts'
 
-export async function statusCommand(argv: readonly string[], io: Io): Promise<number> {
+export interface StatusOptions {
+  /** The certificates of the system's store: `tls.getCACertificates('system')`. A test gives its own. */
+  readonly systemCertificates?: () => readonly string[]
+}
+
+export async function statusCommand(argv: readonly string[], io: Io, options: StatusOptions = {}): Promise<number> {
   const args = parseArgs(argv, ['json'])
   const paths = pathsOf(io)
   const config = await loadConfig(paths.configJson)
@@ -15,6 +25,7 @@ export async function statusCommand(argv: readonly string[], io: Io): Promise<nu
     return EXIT.notSetUp
   }
   const server = config.server.url
+  if (new URL(server).protocol === 'https:') trustSystemCertificates(options.systemCertificates)
   let health: OutcropHealth | undefined
   let healthError: string | undefined
   try {
@@ -69,4 +80,26 @@ export function describeStatus(status: OutcropStatus | null | undefined, error: 
     status.queue.running === null ? null : `${status.queue.running} running, ${status.queue.waiting ?? 0} waiting`,
   ].filter((fact) => fact !== null)
   return `  Its status: ${facts.length === 0 ? 'nothing it could tell' : facts.join('; ')}.`
+}
+
+/**
+ * Make every TLS connection this process makes from now on (fetch's among them) trust what Node trusts with
+ * --use-system-ca, as dsh does: Node's own certificates and those of the system's store. Node cannot turn that flag on
+ * once it runs, so the same list is made the default (tls.setDefaultCACertificates). What NODE_EXTRA_CA_CERTS would
+ * add is left out, as it is for dsh, which is started without that variable. A store that cannot be read adds nothing;
+ * a list Node refuses leaves its defaults as they were.
+ * @param system - the system store's certificates; `tls.getCACertificates('system')` when left out.
+ */
+export function trustSystemCertificates(system: () => readonly string[] = () => tls.getCACertificates('system')): void {
+  let certificates: readonly string[]
+  try {
+    certificates = system()
+  } catch {
+    certificates = []
+  }
+  try {
+    tls.setDefaultCACertificates([...tls.getCACertificates('bundled'), ...certificates])
+  } catch {
+    // Node keeps the list it had.
+  }
 }
