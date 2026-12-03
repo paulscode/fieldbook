@@ -4,8 +4,8 @@
 #
 # It starts a fresh VM from a cloud image with QEMU and KVM (an overlay disk: the image is not changed), with a
 # cloud-init seed and an SSH key of its own, and in the VM:
-#   1. installs bubblewrap and git with the system's package manager (unless --no-bwrap), and makes a project folder
-#      outside the home folder;
+#   1. installs git and bubblewrap (not with --no-bwrap) with the system's package manager, where the image lacks
+#      them, and makes a project folder outside the home folder;
 #   2. lists the home folder;
 #   3. unpacks the release bundle and runs ./setup.sh --server URL --token-file TOKEN --yes (and --fix-sandbox when
 #      asked), and checks that its output says the server answered, and what it says of the sandbox (--expect-sandbox);

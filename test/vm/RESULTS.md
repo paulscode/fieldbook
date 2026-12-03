@@ -48,6 +48,23 @@ the slowest).
 - An earlier round on the bundle of commit 2eb0805 passed on the same six; the times above are from the round on
   the final bundle.
 
+## arm64, emulated (optional)
+
+Ubuntu 24.04.5 for arm64, under QEMU's full-system emulation (no KVM; 4 threads), with `--arch aarch64` and the
+same bundle as the runs above. It did not pass, for want of speed, in two tries:
+
+- The first try, with bubblewrap, spent over 20 minutes in the image's own `apt-get update` (the test's
+  preparation, not Fieldbook) and was stopped there.
+- The second, without bubblewrap (so no packages to install), started in 700 s. `setup.sh` downloaded Node for
+  arm64, checked it against the pinned arm64 SHA-256 and unpacked it; setup's first five steps passed (npm installed
+  DeepSeek Harness, with its arm64 packages, in 982 s) and so did the privacy check, with dsh's own configuration
+  dump on arm64. Then the agent was not ready within setup's two-minute wait, so setup stopped with exit code 15, and
+  again when run a second time; the `fieldbook` command (step 7) was not installed, so doctor, run and uninstall could
+  not run. The run took 39 minutes.
+
+So the arm64 parts of the bootstrap and the install work under emulation; whether the agent starts, and everything
+after it, is still to be run on arm64 hardware.
+
 ## Not covered here
 
 - A real Outcrop server: HTTPS, the status endpoint (preset and speeds) and a token revoking itself. The dev stack
