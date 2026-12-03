@@ -46,6 +46,8 @@ export interface Todo {
 export interface Action {
   readonly id: ActionId
   readonly label: string
+  /** What it acts on, when it needs saying: the session `openSession` opens. */
+  readonly target?: string | undefined
 }
 
 /** What a button asks the host to do. */
@@ -69,6 +71,8 @@ export type ActionId =
   | 'newSession'
   /** Choose the folder Fieldbook works on, in a workspace with several. */
   | 'chooseFolder'
+  /** Open another session of this folder in the panel (its `target`): one waiting for an answer, say. */
+  | 'openSession'
 
 // --- The conversation ---
 

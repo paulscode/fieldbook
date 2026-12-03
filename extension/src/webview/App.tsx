@@ -79,7 +79,7 @@ function Notices({ notices, send }: { notices: readonly PanelNotice[]; send: (in
         <div key={notice.id} className={`notice ${notice.tone}`} role={notice.tone === 'error' ? 'alert' : undefined}>
           <span>{notice.text}</span>
           {notice.actions.map((action) => (
-            <button key={action.id} type="button" className="link" onClick={() => send({ type: 'action', action: action.id })}>
+            <button key={action.id} type="button" className="link" onClick={() => send({ type: 'action', action: action.id, ...(action.target === undefined ? {} : { target: action.target }) })}>
               {action.label}
             </button>
           ))}

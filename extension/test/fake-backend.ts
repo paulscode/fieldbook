@@ -22,6 +22,8 @@ interface FakeSession {
   readonly id: string
   readonly cwd: string
   readonly handlers: SessionHandlers[]
+  /** Everything recorded: a follow opened later gets it in its snapshot, as dsh's does. */
+  readonly log: SessionEvent[]
   seq: number
   turn: number
   mode: Mode
@@ -79,7 +81,12 @@ export class FakeBackend implements AgentBackend {
   async createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle> {
     this.created.push(options)
     const id = `session-fake-${this.#next++}`
-    this.#sessions.set(id, { id, cwd: options.cwd, handlers: [], seq: 0, turn: 0, mode: options.mode })
+    const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode }
+    this.#sessions.set(id, session)
+    this.#emit(session, 'permission/preset', { preset: presetOf(options.mode) })
+    // As dsh does: every client hears of a new session.
+    const [summary] = (await this.listSessions()).filter((session) => session.sessionId === id)
+    if (summary !== undefined) for (const listener of [...this.#changes]) listener({ kind: 'added', session: summary })
     return this.openSession(id, handlers)
   }
 
@@ -87,12 +94,11 @@ export class FakeBackend implements AgentBackend {
     const session = this.#sessions.get(sessionId)
     if (session === undefined) throw new Error(`No session ${sessionId}.`)
     session.handlers.push(handlers)
-    const preset = presetOf(session.mode)
     handlers.onSnapshot({
       type: 'snapshot',
       header: { id: sessionId, cwd: session.cwd, createdAt: Date.now(), agentPreset: 'fieldbook', parentSession: undefined, origin: undefined },
-      cursor: session.seq,
-      events: [{ type: 'permission/preset', seq: session.seq++, time: Date.now(), data: { preset } }],
+      cursor: session.seq - 1,
+      events: [...session.log],
       hasMore: false,
       projections: {},
       activeAttempt: undefined,
@@ -199,6 +205,7 @@ export class FakeBackend implements AgentBackend {
 
   #emit(session: FakeSession, type: string, data: unknown): void {
     const event: SessionEvent = { type, seq: session.seq++, time: Date.now(), data }
+    session.log.push(event)
     for (const handlers of [...session.handlers]) handlers.onEvent(event)
   }
 

@@ -49,6 +49,15 @@ function roundTrip(before: PanelState, after: PanelState): ReturnType<typeof dif
   return patches
 }
 
+describe('a button that says what it acts on', () => {
+  it('carries its target, checked like every intent', () => {
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'action', action: 'openSession', target: 'session-1' } })).toEqual({ type: 'intent', intent: { type: 'action', action: 'openSession', target: 'session-1' } })
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'action', action: 'chooseFolder' } })).toEqual({ type: 'intent', intent: { type: 'action', action: 'chooseFolder' } })
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'action', action: 'openSession', target: 42 } })).toBeUndefined()
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'action', action: 'openSession', target: 'x'.repeat(201) } })).toBeUndefined()
+  })
+})
+
 describe('patches between host and panel', () => {
   it('sends nothing when nothing changed, even when the host made new objects', () => {
     const a = state(conversation([text('a', 'Hello')]))

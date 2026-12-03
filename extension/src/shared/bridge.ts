@@ -70,8 +70,8 @@ export type Intent =
   | { readonly type: 'openFile'; readonly path: string; readonly line?: number; readonly endLine?: number }
   /** Open a link the model wrote, through VS Code's own prompt for external links. */
   | { readonly type: 'openLink'; readonly href: string }
-  /** A button of a blocker, a notice or the status line. */
-  | { readonly type: 'action'; readonly action: ActionId }
+  /** A button of a blocker, a notice or the status line, with what it acts on when it says. */
+  | { readonly type: 'action'; readonly action: ActionId; readonly target?: string | undefined }
   /** Show older history. */
   | { readonly type: 'loadOlder' }
 
@@ -230,7 +230,23 @@ export function sameValue(a: unknown, b: unknown): boolean {
 // --- Reading what the panel sends ---
 
 const MODES: readonly Mode[] = ['edit', 'askBeforeEdits', 'plan', 'fullAccess']
-const ACTIONS: readonly ActionId[] = ['install', 'update', 'openFolder', 'manageTrust', 'runDoctor', 'showLog', 'retry', 'tryNow', 'sendAgain', 'continue', 'newSession']
+/** Every action a button may ask for: the compiler checks that none is missing. */
+const ACTION_SET = {
+  install: true,
+  update: true,
+  openFolder: true,
+  manageTrust: true,
+  runDoctor: true,
+  showLog: true,
+  retry: true,
+  tryNow: true,
+  sendAgain: true,
+  continue: true,
+  newSession: true,
+  chooseFolder: true,
+  openSession: true,
+} as const satisfies Record<ActionId, true>
+const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
 
 /** The longest message the person can send through the panel, in characters. */
 export const MAX_MESSAGE_LENGTH = 200_000
@@ -294,7 +310,10 @@ function parseIntent(value: unknown): Intent | undefined {
     }
     case 'action': {
       const action = value['action']
-      return ACTIONS.includes(action as ActionId) ? { type: 'action', action: action as ActionId } : undefined
+      const target = value['target']
+      if (!ACTIONS.includes(action as ActionId)) return undefined
+      if (target === undefined) return { type: 'action', action: action as ActionId }
+      return typeof target === 'string' && target.length <= 200 ? { type: 'action', action: action as ActionId, target } : undefined
     }
     default:
       return undefined

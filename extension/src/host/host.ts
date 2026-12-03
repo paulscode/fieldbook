@@ -133,6 +133,8 @@ export class FieldbookHost {
   #sessionFolder: string | undefined
   /** The Fieldbook home the connection was made for. */
   #backendHome: string | undefined
+  /** The folder's real path: dsh names sessions' folders by theirs. */
+  #folderReal: string | undefined
   readonly #unsubscribe: (() => void)[] = []
 
   constructor(setup: HostSetup) {
@@ -236,7 +238,7 @@ export class FieldbookHost {
           await this.#openLink(intent.href)
           return
         case 'action':
-          await this.act(intent.action)
+          await this.act(intent.action, intent.target)
           return
         case 'loadOlder':
           await this.#controller?.loadOlder()
@@ -343,8 +345,8 @@ export class FieldbookHost {
     return this.#env.confirm(dialog.message, dialog.detail, dialog.action)
   }
 
-  /** A button of a blocker, a notice or the status line. */
-  async act(action: ActionId): Promise<void> {
+  /** A button of a blocker, a notice or the status line; `target` is what it acts on, when it says. */
+  async act(action: ActionId, target?: string): Promise<void> {
     const paths = this.#paths
     const home = this.#env.settings().home.trim()
     const env: Record<string, string> = home === '' ? {} : { FIELDBOOK_HOME: home }
@@ -398,7 +400,26 @@ export class FieldbookHost {
       case 'chooseFolder':
         await this.#chooseFolder()
         return
+      case 'openSession':
+        await this.#openOther(target)
+        return
     }
+  }
+
+  /** Open another session of this folder in the panel: only one the agent lists, in this folder. */
+  async #openOther(sessionId: string | undefined): Promise<void> {
+    const listed = sessionId === undefined ? undefined : this.#sessions.get(sessionId)
+    if (sessionId === undefined || listed === undefined || !this.#inFolder(listed.cwd)) {
+      this.#env.log.warn(`Not opened: ${sessionId ?? 'no session'} is not a session of this folder.`)
+      return
+    }
+    if (sessionId !== this.#controller?.sessionId) await this.#open(sessionId)
+  }
+
+  /** A session's folder (dsh names it by its real path) is the one the panel works on. */
+  #inFolder(cwd: string | undefined): boolean {
+    const folder = this.#env.folder()
+    return cwd !== undefined && folder.kind === 'ok' && (cwd === folder.path || cwd === this.#folderReal)
   }
 
   /** "Fieldbook: Run Doctor": `fieldbook doctor` in a terminal. */
@@ -436,6 +457,7 @@ export class FieldbookHost {
       return
     }
     this.#blockedFor = undefined
+    this.#folderReal = await realPathOf(folder.path)
     const { paths, env } = this.#setup.paths(this.#env.settings().home)
     this.#paths = paths
     const install = await this.#setup.findInstall(paths, env)
@@ -806,7 +828,8 @@ export class FieldbookHost {
       const sessionId = request.interaction.sessionId
       if (sessionId === openSession || elsewhere.has(sessionId)) continue
       elsewhere.add(sessionId)
-      notices.push(words.approvalElsewhere(sessionId, this.#sessions.get(sessionId)?.cwd))
+      const cwd = this.#sessions.get(sessionId)?.cwd
+      notices.push(words.approvalElsewhere(sessionId, cwd, this.#inFolder(cwd)))
     }
     const statusError = this.#monitor?.statusError
     const conversation = this.#controller?.projection.conversation

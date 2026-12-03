@@ -284,7 +284,24 @@ describe('a message, its answer, and an approval, through the host', () => {
 
     const other = await backend.createSession({ cwd: '/home/you/other', mode: 'edit', preset: 'fieldbook', thinking: false }, { onSnapshot: () => undefined, onEvent: () => undefined, onStream: () => undefined })
     backend.askApproval(other.sessionId, 'make deploy')
-    expect(h.state.notices).toEqual([expect.objectContaining({ text: 'A session in another folder is waiting for your OK.' })])
+    expect(h.state.notices).toEqual([expect.objectContaining({ text: 'A session in /home/you/other is waiting for your OK.', actions: [] })])
+  })
+
+  it("offers to open another session of this folder that waits for an answer, and opens it with its card", async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.send('Hello', [])
+    const first = h.state.conversation?.sessionId
+    const other = await backend.createSession({ cwd: '/home/you/project', mode: 'edit', preset: 'fieldbook', thinking: false }, { onSnapshot: () => undefined, onEvent: () => undefined, onStream: () => undefined })
+    backend.askApproval(other.sessionId, 'make deploy')
+    expect(h.state.notices).toEqual([expect.objectContaining({ text: 'Another session in this folder is waiting for your OK.', actions: [{ id: 'openSession', label: 'Open', target: other.sessionId }] })])
+    // A page can name any session: only one of this folder is opened.
+    await h.handle({ type: 'action', action: 'openSession', target: 'session-of-someone-else' })
+    expect(h.state.conversation?.sessionId).toBe(first)
+    await h.handle({ type: 'action', action: 'openSession', target: other.sessionId })
+    expect(h.state.conversation?.sessionId).toBe(other.sessionId)
+    expect(h.state.conversation?.items.find((item) => item.kind === 'approval')).toMatchObject({ state: 'waiting', answerable: true, subject: 'make deploy' })
+    expect(h.state.notices).toEqual([])
   })
 
   it('in a workspace with several folders, asks which one, names it, and moves when another is chosen', async () => {
