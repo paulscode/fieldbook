@@ -1,0 +1,438 @@
+// What the panel draws: the conversation of one session, and everything around it (the agent, the server, the
+// status line, what stops the panel from working). The extension host builds it; the webview only draws it.
+//
+// Plain data only: it crosses to the webview as JSON. Every list is in the order it is drawn. Every item has an id
+// that is the same each time the same session events are read, so the panel can keep what it has drawn (a card
+// opened, a scroll position) while the host replaces or extends the item.
+
+// --- Small shared pieces ---
+
+/**
+ * What a session may change without asking.
+ * - `edit`: "Edit this folder" (dsh's `workspace-write`), the default.
+ * - `askBeforeEdits`: "Ask before edits" (dsh's `read-only`).
+ * - `plan` and `fullAccess` exist in dsh and in Fieldbook's design, and are not offered by the MVP.
+ */
+export type Mode = 'edit' | 'askBeforeEdits' | 'plan' | 'fullAccess'
+
+/** Lines of a file, 1-based and inclusive. */
+export interface LineRange {
+  readonly start: number
+  readonly end: number
+}
+
+/** Something sent with a message, drawn as a chip. Paths are relative to the session's folder, or absolute. */
+export type ContextChip =
+  | { readonly kind: 'file'; readonly path: string }
+  | { readonly kind: 'selection'; readonly path: string; readonly lines: LineRange }
+  | { readonly kind: 'image'; readonly name: string }
+
+/** One entry of the agent's to-do list. */
+export interface Todo {
+  readonly content: string
+  /** `pending`, `in_progress`, `completed`, or newer. */
+  readonly status: string
+}
+
+/** A button: what it does, and what it says. */
+export interface Action {
+  readonly id: ActionId
+  readonly label: string
+}
+
+/** What a button asks the host to do. */
+export type ActionId =
+  /** Open a terminal with the command that installs Fieldbook's agent. */
+  | 'install'
+  /** Open a terminal with the command that updates it. */
+  | 'update'
+  | 'openFolder'
+  | 'manageTrust'
+  | 'runDoctor'
+  | 'showLog'
+  /** Connect to the agent again, now. */
+  | 'retry'
+  /** Ask the server again, now. */
+  | 'tryNow'
+  /** Stop the turn and send its message again. */
+  | 'sendAgain'
+  /** Continue a session whose turn was cut off. */
+  | 'continue'
+  | 'newSession'
+
+// --- The conversation ---
+
+export type Item = UserItem | ThinkingItem | TextItem | ToolItem | ApprovalItem | QuestionItem | PlanItem | NoticeItem | SummaryItem
+
+interface ItemBase {
+  /** Unique in the conversation, and stable: the same events always give the same id. */
+  readonly id: string
+  /** dsh's turn number; `undefined` for what happened outside a turn. */
+  readonly turn: number | undefined
+  /** When it began, in milliseconds since 1970 (by this computer's clock: dsh runs here). */
+  readonly time: number
+}
+
+/** A message from the person. */
+export interface UserItem extends ItemBase {
+  readonly kind: 'user'
+  readonly text: string
+  /** What was attached. */
+  readonly chips: readonly ContextChip[]
+  /** Sent into a turn that was already running ("Steer"), rather than as a turn of its own. */
+  readonly steered: boolean
+}
+
+/** The model's thinking before a step. Folded by default to "Thought for 14 s". */
+export interface ThinkingItem extends ItemBase {
+  readonly kind: 'thinking'
+  readonly text: string
+  /** Still being written: drawn live, in a dimmer style. */
+  readonly streaming: boolean
+  /** How long it took, from dsh's timing of the stream; `undefined` while it runs or when dsh kept no timing. */
+  readonly durationMs: number | undefined
+}
+
+/** What the model wrote to the person: Markdown. */
+export interface TextItem extends ItemBase {
+  readonly kind: 'text'
+  readonly text: string
+  readonly streaming: boolean
+  /** The turn was stopped while this was written: it ends where it was cut off. */
+  readonly interrupted: boolean
+}
+
+/** The kinds of tool call the panel draws differently. */
+export type ToolKind = 'command' | 'read' | 'search' | 'edit' | 'todo' | 'job' | 'web' | 'other'
+
+/**
+ * - `preparing`: the model is still writing the call.
+ * - `running`: dsh is running it (or it waits for an approval: see the approval item with the same `callId`).
+ * - `done`, `failed`: it finished. A command that exits with another code than 0 has `failed`.
+ * - `cancelled`: the turn ended before it finished.
+ */
+export type ToolState = 'preparing' | 'running' | 'done' | 'failed' | 'cancelled'
+
+/** A change a file tool made: the changed part of the file before and after (not the whole file). */
+export interface FileDiff {
+  readonly path: string
+  readonly oldText: string
+  readonly newText: string
+}
+
+/** What the panel knows of a call, by kind. */
+export type ToolDetail =
+  | {
+      readonly tool: 'command'
+      /** The command line, exactly as the model wrote it. */
+      readonly command: string
+      /** The model's own one-line description of it. */
+      readonly description: string | undefined
+      /** The model asked to run it outside the sandbox (an approval decides). */
+      readonly fullAccess: boolean
+      readonly exitCode: number | undefined
+      /** It went on running after its turn, or was started in the background. */
+      readonly background: boolean
+    }
+  | { readonly tool: 'read'; readonly path: string; readonly lines: LineRange | undefined }
+  | {
+      readonly tool: 'search'
+      /** What was looked for: a pattern of text, or of file names. */
+      readonly pattern: string
+      /** Where, when the model said. */
+      readonly path: string | undefined
+      /** How many matches or files, when the tool said. */
+      readonly found: number | undefined
+    }
+  | {
+      readonly tool: 'edit'
+      readonly path: string
+      readonly added: number
+      readonly removed: number
+      /** The file did not exist before. */
+      readonly created: boolean
+      /** The parts that changed; empty while running, or for a new file. Long texts are cut short (`…`). */
+      readonly diffs: readonly FileDiff[]
+    }
+  | { readonly tool: 'todo'; readonly todos: readonly Todo[] }
+  | { readonly tool: 'job'; readonly jobId: string | undefined }
+  | { readonly tool: 'web'; readonly query: string | undefined; readonly url: string | undefined }
+  | {
+      readonly tool: 'other'
+      /** The arguments as the model wrote them, cut short when long. */
+      readonly arguments: string
+    }
+
+/** One tool call: one line until opened. */
+export interface ToolItem extends ItemBase {
+  readonly kind: 'tool'
+  /** dsh's ID for the call; an approval names its call by it. */
+  readonly callId: string
+  /** The tool's name in dsh: `bash`, `read`, `edit`, … */
+  readonly name: string
+  /** One line saying what it does: "$ npm test", "Read src/retry.ts", "Edited src/net/retry.ts". */
+  readonly title: string
+  readonly state: ToolState
+  readonly detail: ToolDetail
+  /** When it finished. */
+  readonly endedAt: number | undefined
+  /** What the tool answered, or why it failed: its end, when long (`outputTruncated`). */
+  readonly output: string | undefined
+  readonly outputTruncated: boolean
+}
+
+/**
+ * - `waiting`: nobody has answered yet. Nothing is approved in the person's absence and nothing times out.
+ * - `allowed`, `denied`: answered (here, in another window, or before this window opened).
+ * - `gone`: it no longer needs an answer, and dsh did not record one (the turn ended first).
+ */
+export type ApprovalState = 'waiting' | 'allowed' | 'denied' | 'gone'
+
+/**
+ * dsh asks whether a call may leave the sandbox. The card shows exactly what will run. There is deliberately no
+ * "always allow" for such a call: an approved command runs whatever the project's scripts say at that moment.
+ */
+export interface ApprovalItem extends ItemBase {
+  readonly kind: 'approval'
+  /** The call it is about: the tool item with the same `callId`. */
+  readonly callId: string | undefined
+  /** The tool's name in dsh: `bash` for a command, or a file tool. */
+  readonly toolName: string
+  /** What will happen, exactly: the command line, or the path a file tool will change. */
+  readonly subject: string
+  /** The same, with control and bidirectional characters made visible (`⟨U+202E⟩`): what the card shows. */
+  readonly subjectShown: string
+  /** It runs outside the sandbox: with the network, and every file the person can change. */
+  readonly fullAccess: boolean
+  /** The folder it runs in. */
+  readonly cwd: string | undefined
+  /** Why, in the agent's own words (to be labelled as such), with control characters made visible. */
+  readonly reason: string | undefined
+  /** Files this session changed that the command will run: a package manifest's scripts, a Makefile, tests. */
+  readonly changedFilesItRuns: readonly string[]
+  readonly state: ApprovalState
+  /** This window can answer it now. Every window hears of an approval; the first answer settles it everywhere. */
+  readonly answerable: boolean
+}
+
+/** One question the agent asks. */
+export interface Question {
+  readonly id: string
+  readonly question: string
+  readonly header: string | undefined
+  readonly options: readonly { readonly label: string; readonly description: string | undefined }[]
+  readonly multiSelect: boolean
+}
+
+/** The agent asks the person (`ask_user_question`). Drawn by the full panel, not the MVP's. */
+export interface QuestionItem extends ItemBase {
+  readonly kind: 'question'
+  readonly callId: string | undefined
+  readonly questions: readonly Question[]
+  readonly state: 'waiting' | 'answered' | 'gone'
+  readonly answerable: boolean
+}
+
+/** A plan the agent presents for approval (plan mode's `exit_plan_mode`). */
+export interface PlanItem extends ItemBase {
+  readonly kind: 'plan'
+  readonly callId: string | undefined
+  /** The plan, in Markdown. */
+  readonly markdown: string
+  readonly state: 'proposed' | 'approved' | 'rejected'
+}
+
+/**
+ * - `woke`: a turn nobody typed began (a background command finished, a subagent finished, a goal round).
+ * - `compaction`: dsh summarised the conversation to keep it inside the model's window.
+ * - `retry`: a request to the server failed and is tried again.
+ * - `error`: a turn ended with an error.
+ * - `unknown`: dsh recorded something this version of Fieldbook does not know. It is shown, never hidden.
+ */
+export type NoticeKind = 'woke' | 'compaction' | 'retry' | 'error' | 'mode' | 'unknown'
+
+/** Something that happened, on one line. */
+export interface NoticeItem extends ItemBase {
+  readonly kind: 'notice'
+  readonly notice: NoticeKind
+  readonly tone: 'info' | 'warning' | 'error'
+  readonly text: string
+  /** More, shown on request. */
+  readonly detail: string | undefined
+}
+
+/** How a turn ended. `other` is a reason this version of Fieldbook does not know (`SummaryItem.reason` names it). */
+export type TurnOutcome = 'completed' | 'stopped' | 'error' | 'max-tokens' | 'blocked' | 'interrupted' | 'other'
+
+/** Tokens a turn's requests read and wrote, as the server counted them. */
+export interface TokenCount {
+  /** Read new: not found in the server's cache. */
+  readonly read: number
+  /** Reused from the server's cache: why a follow-up is fast. */
+  readonly reused: number
+  readonly written: number
+}
+
+/** The line under a finished turn: "1 file changed · 3 min 12 s · read 1,900 new tokens (18,200 reused) · wrote 640". */
+export interface SummaryItem extends ItemBase {
+  readonly kind: 'summary'
+  readonly outcome: TurnOutcome
+  /** dsh's own name for how the turn ended. */
+  readonly reason: string
+  readonly durationMs: number | undefined
+  readonly tokens: TokenCount | undefined
+  /** The model's steps in the turn: one request each. */
+  readonly steps: number
+  /** Files the agent's file tools changed in the turn. Changes made by commands are not seen (that needs checkpoints). */
+  readonly filesChanged: readonly string[]
+  /** For `error`: what went wrong, in plain words where Fieldbook knows them. */
+  readonly error: string | undefined
+}
+
+/** One session's conversation. */
+export interface Conversation {
+  readonly sessionId: string
+  readonly cwd: string | undefined
+  readonly title: string | undefined
+  /** The agent preset the session was created with (Fieldbook's: `fieldbook`, `fieldbook-chat`, …). */
+  readonly preset: string | undefined
+  readonly mode: Mode | undefined
+  /** The model thinks before each step. Off unless chosen. */
+  readonly thinking: boolean
+  /** A turn is running. */
+  readonly running: boolean
+  /** The agent's to-do list, while it has one. */
+  readonly todos: readonly Todo[] | undefined
+  readonly items: readonly Item[]
+  /** Older history exists that is not shown yet. */
+  readonly hasOlder: boolean
+  /** The model's context window, and how much of it the last request took (both in tokens). */
+  readonly context: { readonly window: number | undefined; readonly used: number | undefined }
+}
+
+// --- Around the conversation ---
+
+/**
+ * What keeps the panel from working, drawn instead of the conversation with its way out. In the words of PLAN
+ * §4.12; `details` lists what a check found, one line each.
+ */
+export interface Blocker {
+  readonly kind: BlockerKind
+  readonly title: string
+  readonly text: string
+  readonly details: readonly string[]
+  readonly actions: readonly Action[]
+}
+
+export type BlockerKind =
+  | 'not-installed'
+  | 'needs-update'
+  | 'untested-version'
+  | 'install-broken'
+  | 'no-folder'
+  | 'untrusted'
+  | 'folder-refused'
+  | 'agent-failed'
+  | 'agent-unreachable'
+
+/** Where the connection to Fieldbook's agent stands. */
+export interface AgentView {
+  /**
+   * - `off`: not connected, and not trying (the panel has not been shown, or something blocks it).
+   * - `starting`: finding the agent, or starting it, and signing in.
+   * - `reconnecting`: the connection was lost; trying again.
+   */
+  readonly state: 'off' | 'starting' | 'ready' | 'reconnecting' | 'failed'
+  readonly dshVersion: string | undefined
+}
+
+/** The server, as `/health` and the status endpoint describe it. */
+export interface ServerView {
+  /** Its name as the person knows it: `ai-server.local`. */
+  readonly host: string
+  /**
+   * - `unknown`: not asked yet. `ok`: answering. `loading`: loading its model. `switching`: changing presets.
+   * - `unreachable`: nothing answers. `not-outcrop`: something answers that is not Outcrop, or Outcrop is starting.
+   */
+  readonly state: 'unknown' | 'ok' | 'loading' | 'switching' | 'unreachable' | 'not-outcrop'
+  /** The preset it runs, when its status says: `speed`. */
+  readonly preset: string | undefined
+  /** Tokens of prompt it reads each second, as it measured. */
+  readonly readsPerSecond: number | undefined
+  /** When it was last asked, in ms since 1970. */
+  readonly checkedAt: number | undefined
+}
+
+/** The phases of a turn, PLAN §4.4. */
+export type Phase =
+  | 'server-off'
+  | 'model-loading'
+  | 'switching'
+  | 'queued'
+  | 'waiting-server'
+  | 'reading'
+  | 'thinking'
+  | 'writing'
+  | 'preparing-tool'
+  | 'running-tool'
+  | 'waiting-you'
+  | 'waiting-subagent'
+  | 'retrying'
+  | 'compacting'
+  | 'lost-request'
+  | 'done'
+
+/** The status line: what is happening, always, while something is. */
+export interface StatusLine {
+  readonly phase: Phase
+  /** In the words of PLAN §4.4, without the clock. */
+  readonly text: string
+  /** The clock: the panel adds the time since this (`· 0:18`), in ms since 1970. */
+  readonly since: number | undefined
+  /** For a bar: how much of how much (tokens read of the prompt, say). */
+  readonly progress: { readonly done: number; readonly total: number } | undefined
+  /** A second line: "You can keep working. You'll be told when it's done." */
+  readonly note: string | undefined
+  readonly tone: 'info' | 'warning' | 'error'
+  readonly actions: readonly Action[]
+}
+
+/** The message box. */
+export interface Composer {
+  /** A message can be sent now (a turn running takes one too: it is queued). */
+  readonly enabled: boolean
+  readonly placeholder: string
+  /** What the editor offers to attach: the open file, the selection. The person can remove each. */
+  readonly offered: readonly ContextChip[]
+  /** The modes the panel offers, in order. */
+  readonly modes: readonly { readonly mode: Mode; readonly label: string; readonly description: string }[]
+  /** What a new session gets, from the settings. */
+  readonly newSession: { readonly mode: Mode; readonly thinking: boolean }
+}
+
+/** A notice about the panel rather than the conversation: another folder's session waits for an OK, say. */
+export interface PanelNotice {
+  readonly id: string
+  readonly tone: 'info' | 'warning' | 'error'
+  readonly text: string
+  readonly actions: readonly Action[]
+}
+
+/** Settings that change how the panel draws. */
+export interface PanelSettings {
+  readonly sendWithEnter: boolean
+  readonly showThinking: 'folded' | 'open' | 'hidden'
+}
+
+/** Everything the panel draws. */
+export interface PanelState {
+  /** When set, the panel draws this alone. */
+  readonly blocker: Blocker | undefined
+  readonly agent: AgentView
+  readonly server: ServerView | undefined
+  readonly status: StatusLine | undefined
+  readonly conversation: Conversation | undefined
+  readonly composer: Composer
+  readonly notices: readonly PanelNotice[]
+  readonly settings: PanelSettings
+}

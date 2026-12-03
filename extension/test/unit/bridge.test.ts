@@ -1,0 +1,158 @@
+import { describe, expect, it } from 'vitest'
+import { applyPatches, diffConversation, diffState, parsePanelMessage, sameValue } from '../../src/shared/bridge.ts'
+import type { Conversation, Item, PanelState, TextItem } from '../../src/shared/model.ts'
+
+function text(id: string, value: string, streaming = true): TextItem {
+  return { kind: 'text', id, turn: 1, time: 1000, text: value, streaming, interrupted: false }
+}
+
+function conversation(items: readonly Item[], extra: Partial<Conversation> = {}): Conversation {
+  return {
+    sessionId: 'session-1',
+    cwd: '/home/you/project',
+    title: undefined,
+    preset: 'fieldbook',
+    mode: 'edit',
+    thinking: false,
+    running: true,
+    todos: undefined,
+    items,
+    hasOlder: false,
+    context: { window: undefined, used: undefined },
+    ...extra,
+  }
+}
+
+function state(conv: Conversation | undefined, extra: Partial<PanelState> = {}): PanelState {
+  return {
+    blocker: undefined,
+    agent: { state: 'ready', dshVersion: '0.2.2-rc.5' },
+    server: undefined,
+    status: undefined,
+    conversation: conv,
+    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [], newSession: { mode: 'edit', thinking: false } },
+    notices: [],
+    settings: { sendWithEnter: true, showThinking: 'folded' },
+    ...extra,
+  }
+}
+
+function roundTrip(before: PanelState, after: PanelState): ReturnType<typeof diffState> {
+  const patches = diffState(before, after)
+  // Through JSON, as postMessage carries them.
+  const carried = JSON.parse(JSON.stringify(patches)) as typeof patches
+  expect(sameValue(applyPatches(before, carried), after)).toBe(true)
+  return patches
+}
+
+describe('patches between host and panel', () => {
+  it('sends nothing when nothing changed, even when the host made new objects', () => {
+    const a = state(conversation([text('a', 'Hello')]))
+    const b = state(conversation([text('a', 'Hello')]))
+    expect(diffState(a, b)).toEqual([])
+  })
+
+  it('grows a streaming text by appending only what is new', () => {
+    const a = state(conversation([text('a', 'Hel')]))
+    const b = state(conversation([text('a', 'Hello, wor')]))
+    expect(roundTrip(a, b)).toEqual([{ op: 'append', id: 'a', text: 'lo, wor' }])
+  })
+
+  it('replaces an item whose other fields changed with its text', () => {
+    const a = state(conversation([text('a', 'Hello')]))
+    const b = state(conversation([text('a', 'Hello, world', false)]))
+    expect(roundTrip(a, b)).toEqual([{ op: 'upsert', item: text('a', 'Hello, world', false), index: 0 }])
+  })
+
+  it('inserts, removes and moves items to where the host has them', () => {
+    const a = state(conversation([text('a', '1'), text('b', '2'), text('c', '3'), text('d', '4')]))
+    const b = state(conversation([text('c', '3'), text('x', 'new'), text('a', '1'), text('d', '4+')]))
+    const patches = roundTrip(a, b)
+    expect(patches).toContainEqual({ op: 'remove', id: 'b' })
+    expect(patches).toContainEqual({ op: 'append', id: 'd', text: '+' })
+  })
+
+  it('round-trips random edits', () => {
+    let seed = 7
+    const random = (n: number): number => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31
+      return seed % n
+    }
+    let current = state(conversation([]))
+    for (let round = 0; round < 300; round += 1) {
+      const items = [...(current.conversation?.items ?? [])] as TextItem[]
+      const change = random(5)
+      if (change === 0 || items.length === 0) items.splice(random(items.length + 1), 0, text(`i${round}`, `t${round}`))
+      else if (change === 1) items.splice(random(items.length), 1)
+      else if (change === 2) {
+        const at = random(items.length)
+        const item = items[at] as TextItem
+        items[at] = { ...item, text: `${item.text}+${round}` }
+      } else if (change === 3) {
+        const [moved] = items.splice(random(items.length), 1)
+        if (moved !== undefined) items.splice(random(items.length + 1), 0, moved)
+      } else {
+        const at = random(items.length)
+        const item = items[at] as TextItem
+        items[at] = { ...item, streaming: !item.streaming }
+      }
+      const next = state(conversation(items, { running: random(2) === 0, title: random(3) === 0 ? `T${round}` : undefined }), {
+        status: random(2) === 0 ? undefined : { phase: 'writing', text: 'Writing', since: round, progress: undefined, note: undefined, tone: 'info', actions: [] },
+      })
+      roundTrip(current, next)
+      current = next
+    }
+  })
+
+  it('replaces the conversation whole when the session changes', () => {
+    const a = state(conversation([text('a', 'x')]))
+    const b = state(conversation([text('a', 'x')], { sessionId: 'session-2' }))
+    expect(roundTrip(a, b)).toEqual([{ op: 'conversation', value: b.conversation }])
+    expect(roundTrip(b, state(undefined))).toEqual([{ op: 'conversation', value: undefined }])
+  })
+
+  it("sends the conversation's own fields without its items", () => {
+    const a = state(conversation([text('a', 'x')]))
+    const b = state(conversation([text('a', 'x')], { running: false, title: 'Fix the test' }))
+    const [patch] = roundTrip(a, b)
+    expect(patch?.op).toBe('meta')
+    expect(patch !== undefined && 'value' in patch && patch.value !== undefined && 'items' in patch.value).toBe(false)
+  })
+})
+
+describe("what the panel sends is checked before the host acts on it", () => {
+  it('reads every intent it knows', () => {
+    expect(parsePanelMessage({ type: 'ready' })).toEqual({ type: 'ready' })
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'send', text: 'Fix it', how: 'queue', chips: [{ kind: 'file', path: 'src/a.ts' }] } })).toEqual({
+      type: 'intent',
+      intent: { type: 'send', text: 'Fix it', how: 'queue', chips: [{ kind: 'file', path: 'src/a.ts' }] },
+    })
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'answerApproval', id: 'call_1', decision: 'allow-once' } })?.type).toBe('intent')
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'openFile', path: 'src/a.ts', line: 3 } })).toEqual({ type: 'intent', intent: { type: 'openFile', path: 'src/a.ts', line: 3 } })
+  })
+
+  it('refuses anything else', () => {
+    for (const bad of [
+      null,
+      'ready',
+      { type: 'other' },
+      { type: 'intent', intent: { type: 'send', text: 1, how: 'queue', chips: [] } },
+      { type: 'intent', intent: { type: 'send', text: 'x', how: 'now', chips: [] } },
+      { type: 'intent', intent: { type: 'send', text: 'x', how: 'queue', chips: [{ kind: 'selection', path: 'a', lines: { start: 3, end: 1 } }] } },
+      { type: 'intent', intent: { type: 'answerApproval', id: 'x', decision: 'always' } },
+      { type: 'intent', intent: { type: 'newSession', mode: 'yolo', thinking: false } },
+      { type: 'intent', intent: { type: 'openFile', path: '', line: 1 } },
+      { type: 'intent', intent: { type: 'openFile', path: 'a', line: 0 } },
+      { type: 'intent', intent: { type: 'action', action: 'rm -rf' } },
+    ]) {
+      expect(parsePanelMessage(bad)).toBeUndefined()
+    }
+  })
+})
+
+describe('diffConversation', () => {
+  it('is empty for the same conversation', () => {
+    const c = conversation([text('a', 'x')])
+    expect(diffConversation(c, c)).toEqual([])
+  })
+})
