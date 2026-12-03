@@ -5,7 +5,8 @@
 // could change what keeps the agent in check: dsh's configuration and home, config.json, the `fieldbook` command. One
 // in the home folder could change the person's settings and keys as well, and the system's folders are not projects.
 // So such a folder is refused before a session is created in it: `fieldbook run` asks here first, and the extension
-// is to. (A session made in dsh's own web UI is not checked: Fieldbook does not offer that UI, and does not see it.)
+// is to. (A session made in dsh's own web UI, which `fieldbook web` opens, is not checked: dsh makes it there without
+// asking Fieldbook.)
 //
 // A folder can be reached by more than one path. Each folder is compared as written and as the kernel finds it, with
 // the links in it followed, so that a link to the home folder or to one of Fieldbook's is refused like the folder.

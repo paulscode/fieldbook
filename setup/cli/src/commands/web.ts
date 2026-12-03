@@ -1,9 +1,11 @@
 // fieldbook web: open DeepSeek Harness's own web UI, served by the shared agent, in the browser.
 //
-// The sign-in URL is a secret, and it never goes on a command line: any program of the person's (the agent's own file
-// tools among them) can read another's command line in /proc. So the browser is opened on a one-time address of a
-// small server here, which answers exactly one request, with a redirect to the sign-in URL, and then closes.
-// `--print` prints the sign-in URL instead.
+// The sign-in URL is a secret, and it never goes on a command line, which every user of this computer can read in
+// /proc (unless /proc is mounted with hidepid). The browser is opened instead on the address of a small server here,
+// with a random path: it redirects the first request for that path to the sign-in URL and answers any other with
+// 404, and it closes after that first request, when xdg-open fails, or after two minutes. That address does go on
+// xdg-open's command line (and on the browser's, when xdg-open starts it): another user of this computer who reads it
+// there and asks before the browser does gets the redirect instead. `--print` prints the sign-in URL instead.
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
