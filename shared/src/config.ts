@@ -1,9 +1,9 @@
 // config.json: the one thing a person (or setup, or the panel) decides. dsh's configuration is generated from it.
 // It holds no secrets: the token lives in dsh's credentials file.
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
 import { isIPv4, isIPv6 } from 'node:net'
 import { writeFileAtomic } from './atomic.ts'
+import { NotPlainFileError, readPlainFile } from './plain-file.ts'
 
 /** The layout of `config.json` this code reads and writes. */
 export const CONFIG_VERSION = 1
@@ -329,16 +329,25 @@ function shownName(field: string): string {
 // --- The file ---
 
 /**
+ * The most config.json may hold for Fieldbook to read it: a few hundred bytes are written there. It is read only as
+ * a plain file (a link to one included, for a person who keeps their settings elsewhere), without waiting on
+ * anything else at its path (plain-file.ts).
+ */
+const CONFIG_LIMIT = 1024 * 1024
+
+/**
  * Read and check `config.json`.
  * @returns the configuration, or `undefined` when the file does not exist (setup has not run).
- * @throws ConfigError when the file is not JSON or not a valid configuration.
+ * @throws ConfigError when the file is not a plain file Fieldbook reads, not JSON or not a valid configuration.
  */
 export async function loadConfig(file: string): Promise<FieldbookConfig | undefined> {
   let text: string
   try {
-    text = await readFile(file, 'utf8')
+    const bytes = await readPlainFile(file, { maxBytes: CONFIG_LIMIT, followLink: true })
+    if (bytes === undefined) return undefined
+    text = bytes.toString('utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    if (error instanceof NotPlainFileError) throw new ConfigError([{ field: '', message: error.tooLarge ? `It is ${error.found}.` : `It is ${error.found}, not a plain file.` }], file)
     throw error
   }
   let value: unknown

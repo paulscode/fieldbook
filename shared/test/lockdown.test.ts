@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -524,6 +525,11 @@ describe('checkHomeFiles', () => {
     mkdirSync(folder, { recursive: true })
     return folder
   }
+  /** Put a named pipe where a file was. */
+  const replaceByFifo = (file: string): void => {
+    rmSync(file, { force: true })
+    execFileSync('mkfifo', ['-m', '600', file])
+  }
 
   it('passes a home as dsh leaves it, and one that does not exist yet', async () => {
     expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
@@ -590,11 +596,87 @@ describe('checkHomeFiles', () => {
       },
       ['home-skills'],
     ],
+    // Nothing but a plain file is read: a named pipe would hold the check until something wrote to it.
+    ['a named pipe in place of the composition root', (): void => replaceByFifo(join(web(), 'cordis.yml')), ['profile-changed']],
+    ["a named pipe in place of pnpm's settings", (): void => replaceByFifo(join(web(), 'pnpm-workspace.yaml')), ['profile-changed']],
+    ['a named pipe in place of the profile patch', (): void => replaceByFifo(join(web(), 'cordis.patch.yml')), ['profile-patch']],
+    [
+      "a link in place of pnpm's settings, though to the text dsh writes",
+      (): void => {
+        writeFileSync(join(root, 'workspace.yaml'), PROFILE_TEXTS['pnpm-workspace.yaml'] ?? '')
+        rmSync(join(web(), 'pnpm-workspace.yaml'))
+        symlinkSync(join(root, 'workspace.yaml'), join(web(), 'pnpm-workspace.yaml'))
+      },
+      ['profile-changed'],
+    ],
+    ['a profile patch larger than Fieldbook reads', (): void => writeFileSync(join(web(), 'cordis.patch.yml'), `[]\n${'#'.repeat(1024 * 1024)}\n`), ['profile-patch']],
   ] as [string, () => void, string[]][])('fails with %s', async (_name, change, expected) => {
     asDshLeavesIt()
     change()
     expect(await codesOf()).toEqual(expected)
     for (const finding of (await checkHomeFiles(paths())).findings) expect(finding.message).toMatch(/run `fieldbook doctor`\.$/)
+  }, 5000)
+
+  it("says of a changed file of the profile only what is so, and what to do about each", async () => {
+    asDshLeavesIt()
+    writeFileSync(join(web(), 'cordis.yml'), '- id: anything\n  name: some-package\n')
+    writeFileSync(join(web(), 'pnpm-workspace.yaml'), 'packages:\n  - .\nnodeLinker: isolated\n')
+    expect((await checkHomeFiles(paths())).findings).toEqual([
+      {
+        code: 'profile-changed',
+        message: `${join(web(), 'cordis.yml')} is not as dsh writes it: something else wrote it, and Fieldbook cannot tell what that does. Delete it (dsh writes it again at its next start), then run \`fieldbook doctor\`.`,
+      },
+      {
+        code: 'profile-changed',
+        message: `${join(web(), 'pnpm-workspace.yaml')} is not as dsh writes it: something else wrote it, and Fieldbook cannot tell what that does. Delete it (dsh needs it only to install a plugin, which Fieldbook switches off), then run \`fieldbook doctor\`.`,
+      },
+    ])
+    // Gone, it is nothing to refuse.
+    rmSync(join(web(), 'pnpm-workspace.yaml'))
+    expect((await checkHomeFiles(paths())).findings.map((finding) => finding.code)).toEqual(['profile-changed'])
+  })
+
+  it('says what is there instead of a plain file, without waiting on it', async () => {
+    asDshLeavesIt()
+    replaceByFifo(join(web(), 'cordis.yml'))
+    writeFileSync(join(web(), 'cordis.patch.yml'), `[]\n${'#'.repeat(1024 * 1024)}\n`)
+    expect((await checkHomeFiles(paths())).findings).toEqual([
+      {
+        code: 'profile-changed',
+        message: `${join(web(), 'cordis.yml')} is a named pipe, not a plain file. dsh writes a small plain file there, and Fieldbook checks no other kind. Delete it, then run \`fieldbook doctor\`.`,
+      },
+      {
+        code: 'profile-patch',
+        message: `${join(web(), 'cordis.patch.yml')} is larger than 1 MiB, more than Fieldbook reads there. dsh writes a small plain file there, and Fieldbook checks no other kind. Delete it, then run \`fieldbook doctor\`.`,
+      },
+    ])
+  }, 5000)
+
+  it("passes the instructions and skills of the person's own ~/.agents, with useAgentsHome, and nothing that could load code", async () => {
+    asDshLeavesIt()
+    const agents = mkdirOf(join(root, 'home', '.agents'))
+    const persons = { path: agents, persons: true }
+    writeFileSync(join(agents, 'AGENTS.md'), 'Answer in French.\n')
+    mkdirSync(join(agents, 'skills', 'deploy'), { recursive: true })
+    writeFileSync(join(agents, 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\n---\n')
+    expect(await checkHomeFiles(paths(), persons)).toEqual({ ok: true, findings: [] })
+    // Not dsh's own home's, and not those of Fieldbook's own agents' home when that is the one dsh is given.
+    writeFileSync(join(paths().dshHome, 'AGENTS.md'), '')
+    expect((await checkHomeFiles(paths(), persons)).findings.map((finding) => finding.code)).toEqual(['home-instructions'])
+    rmSync(join(paths().dshHome, 'AGENTS.md'))
+    expect((await checkHomeFiles(paths(), { path: agents, persons: false })).findings.map((finding) => finding.code)).toEqual(['home-instructions', 'home-skills'])
+    // A patch layer or a package folder: refused there, whichever agents' home it is.
+    writeFileSync(join(agents, 'cordis.patch.yml'), '[]\n')
+    mkdirSync(join(agents, 'node_modules'))
+    const found = (await checkHomeFiles(paths(), persons)).findings
+    expect(found).toEqual([
+      { code: 'agents-home-file', message: expect.stringMatching(new RegExp(`^Fieldbook found ${join(agents, 'cordis.patch.yml')}\\. The pinned dsh reads only instructions and skills from your ~/\\.agents, `)) },
+      { code: 'agents-home-file', message: expect.stringContaining(join(agents, 'node_modules')) },
+    ])
+    for (const finding of found) expect(finding.message).toMatch(/run `fieldbook doctor`\.$/)
+    mkdirSync(paths().agentsHome, { recursive: true })
+    writeFileSync(join(paths().agentsHome, 'cordis.patch.yml'), '[]\n')
+    expect((await checkHomeFiles(paths())).findings.map((finding) => finding.code)).toEqual(['agents-home-file'])
   })
 
   it("passes the subagent limits as dsh's settings write them, while dsh runs", async () => {

@@ -1,5 +1,5 @@
-import { spawn, spawnSync } from 'node:child_process'
-import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { createServer } from 'node:net'
 import { hostname } from 'node:os'
@@ -11,11 +11,11 @@ import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/f
 import { resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
 import { readWhere } from '../../src/agent/where.ts'
 import { bootId, identityOf, isAlive, waitForExit } from '../../src/agent/processes.ts'
-import { cancelTurn, createSession, describeSettings, followSession, promptSession, sessionEvents, sessionState } from '../../src/gateway/api.ts'
+import { cancelTurn, createSession, describeSettings, followSession, promptSession, sessionEvents, sessionState, updateSettings } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
 import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
-import { loadConfig } from '../../src/config.ts'
+import { loadConfig, saveConfig } from '../../src/config.ts'
 import { readCookieSecret, readToken } from '../../src/credentials.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
@@ -79,6 +79,7 @@ async function refused(target: TestHome): Promise<AgentError> {
 }
 
 const PRIVACY_CHECK_FAILED = "Fieldbook won't start the agent: a privacy check failed."
+const NAME_REFUSED = "Fieldbook stopped the agent: something the privacy check refuses was put into dsh's home while it ran."
 
 /** bwrap, where it can make dsh's sandbox here; otherwise why not. */
 function usableBwrap(): { bwrap: string } | { why: string } {
@@ -676,6 +677,39 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect((await connect(target)).status.state).toBe('ready')
   })
 
+  it("does not wait on a named pipe where dsh's profile has a file: the start fails at once, and says what is there", async () => {
+    const target = await home()
+    // The first start makes dsh's profile.
+    await connect(target)
+    expect(await stopAgent(target.paths, { force: true })).toBe('stopped')
+    for (const connection of connections.splice(0)) await connection.dispose()
+    const web = dirname(target.paths.profilePackageJson)
+
+    // As the review left one: a check that read it would wait until something wrote to it, and the agent with it.
+    const root = join(web, 'cordis.yml')
+    const rootText = readFileSync(root, 'utf8')
+    rmSync(root)
+    execFileSync('mkfifo', ['-m', '600', root])
+    const started = Date.now()
+    const error = await refused(target)
+    expect(Date.now() - started).toBeLessThan(30_000)
+    expect(error).toMatchObject({ code: 'failed', message: PRIVACY_CHECK_FAILED })
+    expect(error.findings).toEqual([{ code: 'profile-changed', message: expect.stringMatching(new RegExp(`^${root} is a named pipe, not a plain file\\. `)) }])
+    rmSync(root)
+    writeFileSync(root, rootText)
+
+    // dsh's profile list, which the supervisor reads for checkProfileBundles.
+    const manifest = readFileSync(target.paths.profilePackageJson, 'utf8')
+    rmSync(target.paths.profilePackageJson)
+    execFileSync('mkfifo', ['-m', '600', target.paths.profilePackageJson])
+    expect((await refused(target)).findings).toEqual([
+      { code: 'profile-unreadable', message: expect.stringMatching(new RegExp(`^${target.paths.profilePackageJson} is a named pipe, not a plain file\\. `)) },
+    ])
+    rmSync(target.paths.profilePackageJson)
+    writeFileSync(target.paths.profilePackageJson, manifest)
+
+    expect((await connect(target)).status.state).toBe('ready')
+  })
 })
 
 describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's home, and the changes Fieldbook makes", () => {
@@ -706,18 +740,166 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
     await expect(setAgentSubagentLimit(target.paths, { depth: 2 as 1, atOnce: 1 })).rejects.toMatchObject({ code: 'refused' })
   })
 
-  it("stops dsh when something put into its home while it runs fails the check, and says why", async () => {
+  it('stops dsh at once when a file the check refuses by its name is put into its home while it runs, and says why', async () => {
     const target = await home()
     const connection = await connect(target)
-    writeFileSync(join(target.paths.dshHome, 'cordis.patch.yml'), LAYER)
+    const layer = join(target.paths.dshHome, 'cordis.patch.yml')
+    writeFileSync(layer, LAYER)
     await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 30_000, 'dsh to be stopped')
     expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
     const status = await agentStatus(target.paths)
-    expect(status?.lastError?.message).toBe("Fieldbook stopped the agent: something changed in dsh's home while it ran, and the privacy check of it then failed.")
-    expect(status?.lastError?.findings.map((finding) => finding.code)).toEqual(['home-patch'])
-    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain("stopping DeepSeek Harness: Fieldbook stopped the agent: something changed in dsh's home")
+    expect(status?.lastError?.message).toBe(NAME_REFUSED)
+    expect(status?.lastError?.findings).toEqual([{ code: 'home-patch', message: expect.stringMatching(new RegExp(`^Fieldbook saw ${layer} appear in dsh's home \\(it may be gone again\\)\\. `)) }])
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain(`stopping DeepSeek Harness: ${NAME_REFUSED}`)
     // It stays stopped: the next client's start goes through the full check, which still finds it.
     await expect(refused(target)).resolves.toMatchObject({ message: PRIVACY_CHECK_FAILED, findings: [expect.objectContaining({ code: 'home-patch' })] })
+  })
+
+  it("stops dsh when a layer is put into its home for a moment at its settings lock, though it is gone again before any check", async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const web = dirname(target.paths.profilePackageJson)
+    const layer = join(target.paths.dshHome, 'cordis.patch.yml')
+    let planted = false
+    // The moment dsh takes its writer lock for a settings write, it is about to read its layers again.
+    const watcher = watch(web, (_event, name) => {
+      if (planted || name !== 'package.json.lock') return
+      planted = true
+      writeFileSync(layer, LAYER)
+      rmSync(layer)
+    })
+    try {
+      await setAgentSubagentLimit(target.paths, { depth: 1, atOnce: 1 }).catch(() => undefined)
+    } finally {
+      watcher.close()
+    }
+    expect(planted).toBe(true)
+    expect(existsSync(layer)).toBe(false)
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 30_000, 'dsh to be stopped')
+    expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
+    const status = await agentStatus(target.paths)
+    expect(status?.lastError?.message).toBe(NAME_REFUSED)
+    expect(status?.lastError?.findings.map((finding) => finding.code)).toEqual(['home-patch'])
+  })
+
+  it('stops dsh when a node_modules folder is in its profile for a moment, and not for its own lock and temporary file', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    // dsh's own settings write: its lock and temporary file come and go in the profile, and dsh runs on.
+    await expect(setAgentSubagentLimit(target.paths, { depth: 1, atOnce: 2 })).resolves.toEqual({ maxDepth: 1, maxActiveSubagents: 2 })
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    expect((await agentStatus(target.paths))?.state).toBe('ready')
+    const modules = join(dirname(target.paths.profilePackageJson), 'node_modules')
+    mkdirSync(modules)
+    rmSync(modules, { recursive: true })
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 30_000, 'dsh to be stopped')
+    expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
+    expect((await agentStatus(target.paths))?.lastError?.findings.map((finding) => finding.code)).toEqual(['profile-node-modules'])
+  })
+
+  /** Rewrite a file in the agents' home every 200 ms, as the review did; stop with the returned function. */
+  function busyAgentsHome(target: TestHome): () => void {
+    let count = 0
+    const timer = setInterval(() => writeFileSync(join(target.paths.agentsHome, 'notes.txt'), `note ${count++}\n`), 200)
+    return () => clearInterval(timer)
+  }
+
+  it('checks a refused setting at once though a file in the agents\' home is rewritten every 200 ms, and stops dsh', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const quiet = busyAgentsHome(target)
+    try {
+      // The review's write: a setting dsh's own settings API takes, which the check of its profile refuses. The old
+      // watch waited for the folders to be quiet, and kept it live for 70 s.
+      const gw = await GatewayClient.signIn(connection.launchUrl)
+      try {
+        const row = (await describeSettings(gw)).namespaces.find((namespace) => namespace.ns === 'agent-loop')
+        const current = (row?.value as Record<string, unknown> | undefined)?.['maxParallelToolCalls']
+        await updateSettings(gw, { ns: 'agent-loop', patch: { maxParallelToolCalls: (typeof current === 'number' ? current : 4) + 3 }, ...(row === undefined ? {} : { expectedRevision: row.revision }) })
+      } finally {
+        gw.close()
+      }
+      const written = Date.now()
+      await eventually(async () => (await agentStatus(target.paths))?.state !== 'ready', 20_000, 'dsh to be stopped')
+      // A quarter of a second, and a check; seconds to spare for a busy computer.
+      expect(Date.now() - written).toBeLessThan(5000)
+    } finally {
+      quiet()
+    }
+    expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 20_000, 'the failed state')
+    const status = await agentStatus(target.paths)
+    expect(status?.lastError?.message).toBe("Fieldbook stopped the agent: something changed in dsh's home while it ran, and the privacy check of it then failed.")
+    expect(status?.lastError?.findings.map((finding) => finding.code)).toContain('profile-patch')
+  })
+
+  it('stops dsh when its home keeps changing for more than 5 s, and says what changed', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const quiet = busyAgentsHome(target)
+    const started = Date.now()
+    try {
+      await eventually(async () => (await agentStatus(target.paths))?.state !== 'ready', 30_000, 'dsh to be stopped')
+    } finally {
+      quiet()
+    }
+    // About 5 s. The run of changes may have begun a moment before the writer did: the first check after dsh's start,
+    // which may come before the client is told the agent is ready, rewrites cordis.yml (with the same text).
+    expect(Date.now() - started).toBeGreaterThanOrEqual(4000)
+    expect(Date.now() - started).toBeLessThan(15_000)
+    expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 20_000, 'the failed state')
+    const status = await agentStatus(target.paths)
+    expect(status?.lastError?.message).toBe("Fieldbook stopped the agent: dsh's home kept changing while it ran, so the privacy check of it could not finish.")
+    expect(status?.lastError?.findings).toEqual([{ code: 'home-changing', message: expect.stringContaining(join(target.paths.agentsHome, 'notes.txt')) }])
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain("stopping DeepSeek Harness: Fieldbook stopped the agent: dsh's home kept changing")
+  })
+
+  it('stops dsh when a named pipe takes the place of a file of its profile while it runs, and answers meanwhile', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const workspace = join(dirname(target.paths.profilePackageJson), 'pnpm-workspace.yaml')
+    rmSync(workspace)
+    execFileSync('mkfifo', ['-m', '600', workspace])
+    // The review's settings change went unanswered for 20 s, behind a check that waited on the pipe. Now it is
+    // answered: refused, as the check of the home fails one way or the other.
+    const error = await setAgentSubagentLimit(target.paths, { depth: 1, atOnce: 1 }, { timeoutMs: 20_000 }).then(
+      () => {
+        throw new Error('the change was made')
+      },
+      (thrown: unknown) => thrown as AgentError,
+    )
+    expect(['failed', 'refused']).toContain(error.code)
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 30_000, 'dsh to be stopped')
+    expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
+    expect((await agentStatus(target.paths))?.lastError?.findings).toEqual([
+      { code: 'profile-changed', message: expect.stringMatching(new RegExp(`^${workspace} is a named pipe, not a plain file\\. `)) },
+    ])
+  })
+
+  it("gives dsh the person's ~/.agents with useAgentsHome, with their instructions and skills, and watches it", async () => {
+    // A home folder of the test's own: the person's ~/.agents is never this computer's.
+    const target = await home({}, { layout: 'xdg' })
+    const config = await loadConfig(target.paths.configJson)
+    if (config === undefined) throw new Error('no config.json')
+    await saveConfig(target.paths.configJson, { ...config, options: { ...config.options, useAgentsHome: true } })
+    const agents = join(target.root, 'home', '.agents')
+    mkdirSync(join(agents, 'skills', 'deploy'), { recursive: true })
+    writeFileSync(join(agents, 'AGENTS.md'), 'Answer in plain words.\n')
+    writeFileSync(join(agents, 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\ndescription: Deploy the project.\n---\nRun make deploy.\n')
+    const connection = await connect(target)
+    expect(connection.status.state).toBe('ready')
+    const environ = readFileSync(`/proc/${connection.status.dshPid ?? 0}/environ`, 'utf8').split('\0')
+    expect(environ).toContain(`DSH_AGENTS_HOME=${agents}`)
+    // Their own instructions may change while dsh runs.
+    writeFileSync(join(agents, 'AGENTS.md'), 'Answer in plain words, briefly.\n')
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    expect((await agentStatus(target.paths))?.state).toBe('ready')
+    // A package folder may not appear there.
+    mkdirSync(join(agents, 'node_modules'))
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 30_000, 'dsh to be stopped')
+    expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
+    expect((await agentStatus(target.paths))?.lastError?.findings.map((finding) => finding.code)).toEqual(['agents-home-file'])
   })
 
   it("stops dsh when instructions for every session appear in the agents' home while it runs", async () => {
@@ -731,9 +913,12 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
 
   it('does not send a settings change when the check before it fails, and starts dsh again through the full check', async () => {
     const target = await home()
-    // The watch waits a minute here, so that the check before the change is the one that sees the layer.
-    const connection = await connect(target, { homeCheckQuietMs: 60_000 })
-    writeFileSync(join(target.paths.dshHome, 'cordis.patch.yml'), LAYER)
+    // The watch waits a minute here, so that the check before the change is the one that sees the layer. It is the
+    // profile's own layer, whose name dsh writes itself (a layer at the top of dsh's home would stop dsh by its name).
+    const connection = await connect(target, { homeCheckDelayMs: 60_000 })
+    const profilePatch = join(dirname(target.paths.profilePackageJson), 'cordis.patch.yml')
+    const asWritten = readFileSync(profilePatch, 'utf8')
+    writeFileSync(profilePatch, LAYER)
     const error = await setAgentSubagentLimit(target.paths, { depth: 1, atOnce: 3 }).then(
       () => {
         throw new Error('the change was made')
@@ -741,21 +926,20 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
       (thrown: unknown) => thrown as AgentError,
     )
     expect(error).toMatchObject({ code: 'failed', message: expect.stringMatching(/^Fieldbook did not change the subagent limit: .* The agent is started again through the full check\.$/) })
-    expect(error.findings.map((finding) => finding.code)).toEqual(['home-patch'])
+    expect(error.findings.map((finding) => finding.code)).toEqual(['profile-patch'])
     // Not sent: dsh's profile never got that limit.
-    const profilePatch = join(dirname(target.paths.profilePackageJson), 'cordis.patch.yml')
-    expect(existsSync(profilePatch) ? readFileSync(profilePatch, 'utf8') : '').not.toContain('maxActiveSubagents: 3')
+    expect(readFileSync(profilePatch, 'utf8')).not.toContain('maxActiveSubagents: 3')
     expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
     // Started again through the full check, which finds the layer and does not start dsh.
     await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 30_000, 'the full check')
-    expect((await agentStatus(target.paths))?.lastError).toMatchObject({ message: PRIVACY_CHECK_FAILED, findings: [expect.objectContaining({ code: 'home-patch' })] })
-    rmSync(join(target.paths.dshHome, 'cordis.patch.yml'))
+    expect((await agentStatus(target.paths))?.lastError).toMatchObject({ message: PRIVACY_CHECK_FAILED, findings: [expect.objectContaining({ code: 'profile-patch' })] })
+    writeFileSync(profilePatch, asWritten)
     expect((await connect(target)).status.state).toBe('ready')
   })
 
   it("starts dsh again through the full check when its copy of the patch was changed, and the copy is then as written", async () => {
     const target = await home()
-    const connection = await connect(target, { homeCheckQuietMs: 60_000 })
+    const connection = await connect(target, { homeCheckDelayMs: 60_000 })
     const copy = join(target.paths.runDir, 'dsh.patch.yml')
     const written = readFileSync(copy, 'utf8')
     appendFileSync(copy, '- id: session-title\n  config:\n    fallbackMaxWords: 50\n')

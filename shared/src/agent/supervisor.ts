@@ -28,7 +28,7 @@
 //    always stopped with it; agent.json and the timed leases are removed.
 import type { ChildProcess } from 'node:child_process'
 import { execFile } from 'node:child_process'
-import { access, chmod, mkdir, readFile, rm } from 'node:fs/promises'
+import { chmod, mkdir, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -38,24 +38,27 @@ import type { FieldbookConfig } from '../config.ts'
 import { readCookieSecret, removeCookieSecret } from '../credentials.ts'
 import { listJobs, listSessions, setSubagentLimit } from '../gateway/api.ts'
 import { GatewayClient } from '../gateway/client.ts'
-import { checkDump, checkHomeFiles, checkProfileBundles } from '../lockdown.ts'
+import { checkDump, checkHomeFiles, checkProfileBundles, PROFILE_FILE_LIMIT } from '../lockdown.ts'
 import { checkModuleFolders } from '../modules.ts'
 import type { ModuleFolderInput } from '../modules.ts'
 import { generatePatch } from '../patch.ts'
 import type { FieldbookPaths } from '../paths.ts'
+import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import { redactSecrets } from '../redact.ts'
 import { sandboxFolders } from '../sandbox-runner.ts'
 import type { SandboxRunnerOptions } from '../sandbox-runner.ts'
 import { ControlRefusal, ControlServer } from './control.ts'
 import type { ControlAnswer, ControlHandler } from './control.ts'
+import { DeadlineError, withDeadline } from './deadline.ts'
 import { providerBaseUrl, runDump, startDsh, verifyRunningDsh } from './dsh.ts'
 import type { CheckResult, DshProgram, VerifyRunning } from './dsh.ts'
 import { agentFiles, isCurrentRecord, readAgentRecord, writeAgentRecord } from './files.ts'
-import { HomeWatch, homeFingerprint, watchedFolders } from './home-watch.ts'
+import { HomeWatch, homeFingerprint, refusedName, SETTLE_MS, watchedFolders } from './home-watch.ts'
 import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './files.ts'
 import { PinFilesError, readInstall, readPinFiles, resolveDshLauncher } from './install.ts'
 import type { InstallRecord, PinFiles } from './install.ts'
-import { agentConfigHash, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
+import { agentConfigHash, agentsHomeFor, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
+import type { AgentsHome } from './launch.ts'
 import { liveLeases, removeTimedLeases } from './leases.ts'
 import { withLock } from './lock.ts'
 import { AgentLog } from './log.ts'
@@ -93,10 +96,10 @@ export interface ServeAgentOptions {
   /** The longest a `stop` without force waits for running sessions. Ten minutes when left out. */
   readonly maxStopWaitMs?: number
   /**
-   * How long dsh's home must be quiet after a change, while dsh runs, before it is checked again. Half a second when
-   * left out.
+   * How soon after a change in dsh's home, while dsh runs, it is checked again; later changes join that check and do
+   * not put it off. A quarter of a second when left out (home-watch.ts, CHECK_DELAY_MS).
    */
-  readonly homeCheckQuietMs?: number
+  readonly homeCheckDelayMs?: number
   readonly restartPolicy?: RestartPolicy
   /** Also hand each log line to this (a supervisor run in a terminal). */
   readonly echo?: (line: string) => void
@@ -176,6 +179,8 @@ interface Prepared {
   readonly sandbox: Omit<SandboxRunnerOptions, 'network'> | undefined
   /** Where Node would look for a module dsh's install leaves out: checkModuleFolders. */
   readonly modules: ModuleFolderInput
+  /** The agents' home dsh is given (DSH_AGENTS_HOME): Fieldbook's own, or the person's ~/.agents (useAgentsHome). */
+  readonly agentsHome: AgentsHome
   readonly dshVersion: string
   readonly nodeVersion: string
   readonly configHash: string
@@ -200,6 +205,27 @@ const PRIVACY_CHECK_FAILED = "Fieldbook won't start the agent: a privacy check f
 /** The headline when dsh could not make its configuration dump. */
 const DUMP_FAILED = 'DeepSeek Harness could not read its configuration, so Fieldbook did not start it.'
 
+/** The headline when the watch saw a name the check refuses come into dsh's home while dsh ran or started. */
+const NAME_REFUSED = "Fieldbook stopped the agent: something the privacy check refuses was put into dsh's home while it ran."
+
+/** The headline when a check of dsh's home while dsh ran failed. */
+const HOME_CHECK_FAILED = "Fieldbook stopped the agent: something changed in dsh's home while it ran, and the privacy check of it then failed."
+
+/**
+ * The steps of a start and of the checks that have no deadline of their own, and theirs: a step that does not finish
+ * in time is a failed check that names it (DeadlineError). Each takes milliseconds at most; the dump, which runs
+ * dsh, has 60 s; dsh's start, its sign-in and the questions to it have theirs (readyTimeoutMs, 15 s each).
+ */
+const STEPS = {
+  prepare: { step: "reading Fieldbook's configuration and what is installed (config.json, install.json, the pin files)", ms: 30_000 },
+  fingerprint: { step: "looking at what is in dsh's home", ms: 10_000 },
+  files: { step: "the check of the files in dsh's home, its profile and the module folders", ms: 10_000 },
+  copy: { step: "the check of dsh's copy of the patch", ms: 10_000 },
+} as const
+
+/** How long dsh's configuration dump may take. */
+const DUMP_MS = 60_000
+
 /** The outcome of the checks of what dsh would compose now. */
 interface CheckNow {
   readonly result: CheckResult
@@ -207,6 +233,8 @@ interface CheckNow {
   readonly headline: string
   /** The fingerprint of dsh's home the result holds for. */
   readonly print: string
+  /** The check could not finish: dsh's home kept changing while it ran (`home-changing`). */
+  readonly changing?: boolean
 }
 
 /** dsh stopped on purpose, because a check failed while it ran: what to do once it has gone, and why. */
@@ -261,6 +289,10 @@ class Supervisor {
   /** The fingerprint of dsh's home as last checked and passed. */
   #checkedPrint: string | undefined
   #homeWatch: HomeWatch | undefined
+  /** A check of dsh's home is waiting its turn among the checks: another change joins it. */
+  #homeCheckWaiting = false
+  /** What the watch has reported since this start began that the check refuses by its name alone, gone or not. */
+  #nameFindings: CheckFinding[] = []
   /** Set while dsh is being stopped because a check failed. */
   #halt: Halt | undefined
   /** The checks while dsh runs, one at a time. */
@@ -435,10 +467,11 @@ class Supervisor {
     await this.#setState('starting')
     let prepared: Prepared
     try {
-      prepared = await this.#prepare()
+      prepared = await withDeadline(STEPS.prepare.step, STEPS.prepare.ms, () => this.#prepare())
     } catch (error) {
       // Pin files that are not the ones built in are a failed check, not a setup that is missing.
       if (error instanceof PinFilesError) await this.#fail(PRIVACY_CHECK_FAILED, [{ code: 'pin-files', message: messageOf(error) }])
+      else if (error instanceof DeadlineError) await this.#fail(PRIVACY_CHECK_FAILED, [timeoutFinding(error)])
       else await this.#fail(messageOf(error), [{ code: 'not-set-up', message: messageOf(error) }])
       return 'not-started'
     }
@@ -451,6 +484,8 @@ class Supervisor {
     if (proxies.length > 0) this.#log.note(`passed on to the agent's commands: ${proxies.join(', ')}; the server is reached directly`)
 
     await this.#renewCookieSecret()
+    // From before the checks: a name the check refuses, put into dsh's home from here on, counts though it goes again.
+    this.#watchHome(prepared)
     const checked = await this.#checkNow(prepared)
     if (this.#stopped) return 'not-started'
     if (!checked.result.ok) {
@@ -518,9 +553,10 @@ class Supervisor {
     this.#readyAt = new Date().toISOString()
     await this.#setState('ready')
     this.#log.note(`DeepSeek Harness ${prepared.dshVersion} is ready (process ${started.child.pid ?? '?'})`)
-    this.#homeWatch = new HomeWatch(watchedFolders(this.#options.paths), () => void this.#onHomeChange(), { quietMs: this.#options.homeCheckQuietMs })
-    // What dsh's start itself changed, or anything else since the checks, is looked at in a moment.
-    this.#homeWatch.nudge()
+    // What dsh's start itself changed, or anything else since the checks, is looked at in a moment; and a name the
+    // check refuses that came while dsh started stops it now.
+    this.#homeWatch?.startChecks()
+    if (this.#nameFindings.length > 0) void this.#haltDsh('failed', NAME_REFUSED, [...this.#nameFindings])
     return 'ready'
   }
 
@@ -559,21 +595,32 @@ class Supervisor {
    * The files in dsh's home and its profile (and the sandbox script, where it is used); dsh's copy of the patch; the
    * dump of its configuration with that copy, and the lockdown check of it; then the files and the copy once more,
    * last, since dsh reads a .env and looks for modules only when it starts, which the dump does not do. All of it
-   * again when dsh's home changed while it was checked, so that the result holds for what is there.
+   * again when dsh's home changed while it was checked, so that a result that passes holds for what is there; a
+   * failure stands as it is, changed or not, since what it found was there. After three rounds that the home changed
+   * in, the check could not finish (`changing`).
    */
   async #checkNow(prepared: Prepared): Promise<CheckNow> {
-    const folders = watchedFolders(this.#options.paths)
-    for (let round = 0; round < 3; round += 1) {
-      const before = await homeFingerprint(folders)
-      const outcome = await this.#checkOnce(prepared)
-      if (this.#stopped) return { ...outcome, print: before }
-      const after = await homeFingerprint(folders)
-      if (after === before) return { ...outcome, print: after }
+    const folders = watchedFolders(this.#options.paths, prepared.agentsHome.path)
+    try {
+      for (let round = 0; round < 3; round += 1) {
+        const before = await this.#fingerprint(folders)
+        const outcome = await this.#checkOnce(prepared)
+        if (this.#stopped || !outcome.result.ok) return { ...outcome, print: before }
+        const after = await this.#fingerprint(folders)
+        if (after !== before) continue
+        // What the watch saw come and go meanwhile, which the files the check read no longer showed.
+        if (this.#nameFindings.length > 0) return { result: { ok: false, findings: [...this.#nameFindings, ...outcome.result.findings] }, headline: PRIVACY_CHECK_FAILED, print: after }
+        return { ...outcome, print: after }
+      }
+    } catch (error) {
+      // dsh's home could not be looked at, in time or at all: nothing about it holds.
+      return { result: { ok: false, findings: [stepFinding(error, "The privacy check could not look at what is in dsh's home")] }, headline: PRIVACY_CHECK_FAILED, print: '' }
     }
     return {
       result: { ok: false, findings: [{ code: 'home-changing', message: "dsh's home kept changing while Fieldbook checked it, so the check could not finish. Something is writing there." }] },
       headline: PRIVACY_CHECK_FAILED,
       print: '',
+      changing: true,
     }
   }
 
@@ -584,10 +631,13 @@ class Supervisor {
     if (!files.ok) return failed(files.findings)
     const copy = await this.#checkCopy(prepared)
     if (copy.length > 0) return failed(copy)
-    const dump = await runDump(prepared.dump, { signal: this.#stopping.signal })
+    const dumpStarted = Date.now()
+    const dump = await runDump(prepared.dump, { timeoutMs: DUMP_MS, signal: this.#stopping.signal })
     if (dump.exitCode !== 0) {
       const said = redactSecrets(dump.stderr.trim()).slice(-2000)
-      return failed([{ code: 'dump-failed', message: `dsh --dump-config ended with ${dump.exitCode === null ? 'no exit code (stopped)' : `exit code ${dump.exitCode}`}${said === '' ? '' : `: ${said}`}` }], DUMP_FAILED)
+      const ended =
+        dump.exitCode !== null ? `ended with exit code ${dump.exitCode}` : Date.now() - dumpStarted >= DUMP_MS ? `did not finish within ${DUMP_MS / 1000} s` : 'ended with no exit code (stopped)'
+      return failed([{ code: 'dump-failed', message: `dsh --dump-config ${ended}${said === '' ? '' : `: ${said}`}` }], DUMP_FAILED)
     }
     let verdict: CheckResult
     try {
@@ -630,9 +680,14 @@ class Supervisor {
 
   /** dsh's copy of the patch for this start, as written. */
   async #checkCopy(prepared: Prepared): Promise<CheckFinding[]> {
-    return checkStartPatch(prepared.startPatch, prepared.patch).catch((error: unknown) => [
-      { code: 'check-failed', message: `The privacy check could not read ${prepared.startPatch}: ${messageOf(error)}` },
+    return withDeadline(STEPS.copy.step, STEPS.copy.ms, () => checkStartPatch(prepared.startPatch, prepared.patch)).catch((error: unknown) => [
+      stepFinding(error, `The privacy check could not read ${prepared.startPatch}`),
     ])
+  }
+
+  /** The fingerprint of dsh's home, in time. @throws DeadlineError, or what the file system said. */
+  #fingerprint(folders: readonly string[]): Promise<string> {
+    return withDeadline(STEPS.fingerprint.step, STEPS.fingerprint.ms, () => homeFingerprint(folders))
   }
 
   /** Run the checks while dsh runs one at a time. */
@@ -643,22 +698,35 @@ class Supervisor {
   }
 
   /**
-   * dsh's home may have changed while dsh runs: when its fingerprint is not the one last checked, check again, and
-   * stop dsh if that fails twice a second apart (dsh writes its own settings through a lock file and a temporary
-   * file in its profile, which a check that falls in the middle of the write would count).
+   * dsh's home may have changed while dsh runs (the watch calls this soon after a change, and every 30 s): when its
+   * fingerprint is not the one last checked, check it again, and stop dsh if that fails. A check that falls in the
+   * middle of dsh's own settings write finds its lock file and temporary file in the profile (`profile-file`): a
+   * failure with such a finding is made again a second later, any other stops dsh at once. A check that could not
+   * finish because the home kept changing is made again soon; the watch stops dsh when the changes do not stop
+   * (#onHomeUnsettled). One check waits its turn at a time: changes meanwhile join it.
    */
-  async #onHomeChange(): Promise<void> {
-    await this.#serial(async () => {
+  #onHomeChange(): void {
+    if (this.#homeCheckWaiting) return
+    this.#homeCheckWaiting = true
+    this.#serial(async () => {
+      this.#homeCheckWaiting = false
       const prepared = this.#prepared
-      if (this.#state !== 'ready' || prepared === undefined || this.#halt !== undefined) return
-      const print = await homeFingerprint(watchedFolders(this.#options.paths))
-      if (print === this.#checkedPrint) return
-      let checked = await this.#checkNow(prepared)
-      if (!checked.result.ok && !this.#stopped) {
-        await sleep(1000)
+      const watch = this.#homeWatch
+      if (this.#state !== 'ready' || prepared === undefined || watch === undefined || this.#halt !== undefined) return
+      let checked: CheckNow
+      try {
+        const print = await this.#fingerprint(watchedFolders(this.#options.paths, prepared.agentsHome.path))
+        if (print === this.#checkedPrint) return
         checked = await this.#checkNow(prepared)
+        if (!checked.result.ok && checked.result.findings.some((finding) => finding.code === 'profile-file') && !this.#stopped) {
+          await sleep(1000)
+          checked = await this.#checkNow(prepared)
+        }
+      } catch (error) {
+        // A check that could not be made is a check that failed: dsh does not go on unchecked.
+        checked = { result: { ok: false, findings: [stepFinding(error, "The privacy check could not look at what is in dsh's home")] }, headline: PRIVACY_CHECK_FAILED, print: '' }
       }
-      this.#homeWatch?.renew()
+      watch.renew()
       if (this.#stopped || this.#state !== 'ready' || this.#prepared !== prepared) return
       if (checked.result.ok) {
         this.#checkedPrint = checked.print
@@ -666,8 +734,56 @@ class Supervisor {
         this.#log.note("dsh's home changed while it ran; checked again, and the check passed")
         return
       }
-      await this.#haltDsh('failed', "Fieldbook stopped the agent: something changed in dsh's home while it ran, and the privacy check of it then failed.", checked.result.findings)
+      if (checked.changing === true) {
+        watch.nudge()
+        return
+      }
+      await this.#haltDsh('failed', HOME_CHECK_FAILED, checked.result.findings)
     }).catch((error: unknown) => this.#log.note(`could not check dsh's home again: ${messageOf(error)}`))
+  }
+
+  /**
+   * Watch dsh's home for this start: names at once (#onHomeName), and, once dsh is ready, changes (#onHomeChange,
+   * #onHomeUnsettled).
+   */
+  #watchHome(prepared: Prepared): void {
+    this.#homeWatch?.close()
+    this.#nameFindings = []
+    this.#homeWatch = new HomeWatch(
+      watchedFolders(this.#options.paths, prepared.agentsHome.path),
+      {
+        check: () => this.#onHomeChange(),
+        unsettled: (seen) => this.#onHomeUnsettled(seen),
+        name: (folder, name) => this.#onHomeName(folder, name, prepared.agentsHome),
+      },
+      { delayMs: this.#options.homeCheckDelayMs },
+    )
+  }
+
+  /**
+   * A name the watch reported: when the check refuses it, it is kept (the checks of this start fail with it), and dsh,
+   * when it runs, is stopped at once, whether or not the name is still there.
+   */
+  #onHomeName(folder: string, name: string, agentsHome: AgentsHome): void {
+    const finding = refusedName(this.#options.paths, folder, name, agentsHome)
+    if (finding === undefined) return
+    if (!this.#nameFindings.some((kept) => kept.message === finding.message) && this.#nameFindings.length < 20) this.#nameFindings.push(finding)
+    if (this.#state === 'ready' && this.#halt === undefined) void this.#haltDsh('failed', NAME_REFUSED, [finding])
+  }
+
+  /**
+   * dsh's home kept changing while dsh ran, with no pause in which a check of it could finish. dsh reads its
+   * configuration files again at every settings change, so it is stopped.
+   */
+  #onHomeUnsettled(seen: readonly string[]): void {
+    if (this.#state !== 'ready' || this.#halt !== undefined) return
+    const seconds = Math.round(SETTLE_MS / 1000)
+    void this.#haltDsh('failed', `Fieldbook stopped the agent: dsh's home kept changing while it ran, so the privacy check of it could not finish.`, [
+      {
+        code: 'home-changing',
+        message: `dsh's home kept changing for more than ${seconds} s while dsh ran${seen.length === 0 ? '' : ` (the last changes: ${seen.join(', ')})`}, with no pause in which a check of it could finish. dsh reads its configuration files there again at every settings change, so Fieldbook does not let it run unchecked. Stop what keeps writing there, then start the agent again.`,
+      },
+    ])
   }
 
   /**
@@ -711,7 +827,8 @@ class Supervisor {
     await writeStartPatch(startPatch, patch)
     await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
     await mkdir(paths.agentsHome, { recursive: true, mode: 0o700 })
-    const { env, removed, proxies } = dshEnvironment(environment, { dshHome: paths.dshHome, agentsHome: paths.agentsHome, serverUrl: config.server.url })
+    const homes = { dshHome: paths.dshHome, agentsHome: paths.agentsHome, useAgentsHome: config.options.useAgentsHome }
+    const { env, removed, proxies } = dshEnvironment(environment, { ...homes, serverUrl: config.server.url })
     const command = { nodePath: installed.nodePath, launcher: installed.launcher, patchFile: startPatch, serverUrl: config.server.url }
     return {
       web: { ...dshWebCommand(command), cwd: paths.runDir, env },
@@ -723,6 +840,7 @@ class Supervisor {
       providerBaseUrl: providerBaseUrl(config, patchOptions),
       sandbox,
       modules: { dshRoot: installed.dshRoot, nodePath: installed.nodePath, home, optionalModules: pin.optionalModules },
+      agentsHome: agentsHomeFor(environment, homes),
       dshVersion: installed.version,
       nodeVersion: installed.nodeVersion,
       configHash: agentConfigHash({ config, dshVersion: installed.version, nodeVersion: installed.nodeVersion, patch }),
@@ -749,14 +867,16 @@ class Supervisor {
   async #checkFiles(prepared: Prepared): Promise<CheckResult> {
     const { paths } = this.#options
     try {
-      const findings: CheckFinding[] = [...(await checkHomeFiles(paths)).findings]
-      if (await exists(paths.profilePackageJson)) findings.push(...checkProfileBundles(await readFile(paths.profilePackageJson, 'utf8')).findings)
-      findings.push(...(await checkModuleFolders(prepared.modules)).findings)
-      // A warning does not stop the start: a check that passes hands its warnings on (#takeWarnings), and a failure's
-      // findings keep them.
-      return { ok: findings.every((finding) => finding.warning === true), findings }
+      return await withDeadline(STEPS.files.step, STEPS.files.ms, async () => {
+        const findings: CheckFinding[] = [...(await checkHomeFiles(paths, prepared.agentsHome)).findings]
+        findings.push(...(await profileBundleFindings(paths.profilePackageJson)))
+        findings.push(...(await checkModuleFolders(prepared.modules)).findings)
+        // A warning does not stop the start: a check that passes hands its warnings on (#takeWarnings), and a
+        // failure's findings keep them.
+        return { ok: findings.every((finding) => finding.warning === true), findings }
+      })
     } catch (error) {
-      return { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not read Fieldbook's files: ${messageOf(error)}` }] }
+      return { ok: false, findings: [stepFinding(error, "The privacy check could not read Fieldbook's files")] }
     }
   }
 
@@ -1076,14 +1196,37 @@ function messageOf(error: unknown): string {
   return redactSecrets(error instanceof Error ? error.message : String(error))
 }
 
-/** Whether a file is there. */
-async function exists(file: string): Promise<boolean> {
-  try {
-    await access(file)
-    return true
-  } catch {
-    return false
+/** The finding for a step of the checks that ran out of time. */
+function timeoutFinding(error: DeadlineError): CheckFinding {
+  return {
+    code: 'check-timeout',
+    message: `${error.message} The privacy check cannot pass without it, so dsh does not run. A file system that does not answer, or a very busy computer, can cause this: start the agent again, and run \`fieldbook doctor\` if it happens again.`,
   }
+}
+
+/** The finding for a step of the checks that failed: ran out of time, or could not be made (`what`, and why). */
+function stepFinding(error: unknown, what: string): CheckFinding {
+  return error instanceof DeadlineError ? timeoutFinding(error) : { code: 'check-failed', message: `${what}: ${messageOf(error)}` }
+}
+
+/**
+ * The check of dsh's profile list (checkProfileBundles), read as a plain file of at most PROFILE_FILE_LIMIT bytes,
+ * not a link: none when there is none yet (dsh makes it at its first start).
+ */
+async function profileBundleFindings(file: string): Promise<CheckFinding[]> {
+  let manifest: Buffer | undefined
+  try {
+    manifest = await readPlainFile(file, { maxBytes: PROFILE_FILE_LIMIT })
+  } catch (error) {
+    if (!(error instanceof NotPlainFileError)) throw error
+    return [
+      {
+        code: 'profile-unreadable',
+        message: `${error.message} dsh writes its profile list there as a small plain file, and Fieldbook checks no other kind, so it cannot tell which bundles dsh would load. Delete it (dsh writes it again, with its own bundles and no packages, at its next start), then run \`fieldbook doctor\`.`,
+      },
+    ]
+  }
+  return manifest === undefined ? [] : [...checkProfileBundles(manifest.toString('utf8')).findings]
 }
 
 function untilAborted(signal: AbortSignal): Promise<void> {

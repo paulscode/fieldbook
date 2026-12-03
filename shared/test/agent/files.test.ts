@@ -1,4 +1,5 @@
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -177,6 +178,31 @@ describe('install.json', () => {
     await expect(resolveDshLauncher(folder)).rejects.toThrow(InstallError)
     await expect(resolveDshLauncher(join(folder, 'nowhere'))).rejects.toThrow(/not installed/)
   })
+
+  // Read only as plain files, so that a named pipe in place of one does not hold the start up.
+  it('reads install.json, the pin files and dsh\'s package.json only as plain files, and says what is there instead', async () => {
+    const file = join(folder, 'install.json')
+    execFileSync('mkfifo', ['-m', '600', file])
+    await expect(readInstall(file)).rejects.toThrow(new InstallError(`${file} is a named pipe, not a plain file. Run fieldbook setup again.`))
+    await rm(file)
+    // A link to one is followed: a person may keep their files elsewhere.
+    await writeInstall(join(folder, 'elsewhere.json'), INSTALL)
+    await symlink(join(folder, 'elsewhere.json'), file)
+    await expect(readInstall(file)).resolves.toEqual(INSTALL)
+
+    const repoPin = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'pin')
+    const pin = join(folder, 'pin')
+    await cp(repoPin, pin, { recursive: true })
+    await rm(join(pin, 'rows-web.json'))
+    execFileSync('mkfifo', ['-m', '600', join(pin, 'rows-web.json')])
+    await expect(readPinFiles(pin)).rejects.toThrow(PinFilesError)
+    await expect(readPinFiles(pin)).rejects.toThrow(`Fieldbook's pin files in ${pin} are not as setup installs them: ${join(pin, 'rows-web.json')} is a named pipe, not a plain file. Run fieldbook setup again.`)
+
+    const packageDir = join(folder, 'node_modules', '@deepseek-ai', 'dsh')
+    await mkdir(packageDir, { recursive: true })
+    execFileSync('mkfifo', ['-m', '600', join(packageDir, 'package.json')])
+    await expect(resolveDshLauncher(folder)).rejects.toThrow(new InstallError(`DeepSeek Harness is not installed in ${folder} as setup installs it: ${join(packageDir, 'package.json')} is a named pipe, not a plain file. Run fieldbook setup.`))
+  }, 5000)
 })
 
 describe('the agent log', () => {
