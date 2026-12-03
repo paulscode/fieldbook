@@ -13,6 +13,9 @@ export const EXIT = {
   notSetUp: 3,
   checkFailed: 4,
   alreadyRunning: 5,
+  diskFull: 6,
+  noPermission: 7,
+  setupDamaged: 8,
   cancelled: 130,
 } as const
 
@@ -65,7 +68,12 @@ export function supervisorCommand(io: Io): SupervisorCommand {
 export function exitCodeFor(error: unknown): number {
   if (!(error instanceof AgentError)) return EXIT.failed
   if (error.code !== 'failed') return EXIT.failed
+  // The supervisor could not prepare the start: each kind of failure has its own code (prepare-failure.ts).
   if (error.findings.some((finding) => finding.code === 'not-set-up')) return EXIT.notSetUp
+  if (error.findings.some((finding) => finding.code === 'disk-full')) return EXIT.diskFull
+  if (error.findings.some((finding) => finding.code === 'no-permission')) return EXIT.noPermission
+  if (error.findings.some((finding) => finding.code === 'setup-damaged')) return EXIT.setupDamaged
+  if (error.findings.some((finding) => finding.code === 'prepare-failed')) return EXIT.failed
   if (error.findings.some((finding) => finding.code === 'keeps-stopping')) return EXIT.failed
   return EXIT.checkFailed
 }

@@ -80,7 +80,7 @@ describe('the command line', () => {
     const help = io()
     expect(await main(['--help'], help)).toBe(EXIT.ok)
     expect(help.stdout).toBe(HELP)
-    for (const line of ['0    done', '2    the command line was not understood', '3    Fieldbook is not set up on this computer', '4    a privacy check failed', '130  stopped with Ctrl-C']) {
+    for (const line of ['0    done', '2    the command line was not understood', '3    Fieldbook is not set up on this computer', '4    a privacy check failed', '6    the disk is full', '7    Fieldbook may not read or write', "8    Fieldbook's setup files", '130  stopped with Ctrl-C']) {
       expect(HELP).toContain(line)
     }
     expect(await main([], io())).toBe(EXIT.usage)
@@ -140,6 +140,12 @@ describe('starting the supervisor', () => {
     expect(exitCodeFor(new AgentError('failed', 'x', [{ code: 'not-set-up', message: 'x' }]))).toBe(EXIT.notSetUp)
     expect(exitCodeFor(new AgentError('failed', 'a privacy check failed', [{ code: 'providers', message: 'another provider' }]))).toBe(EXIT.checkFailed)
     expect(exitCodeFor(new AgentError('failed', 'x', [{ code: 'keeps-stopping', message: 'y' }]))).toBe(EXIT.failed)
+    // What kept the supervisor from preparing a start: each its own code, none of them "not set up".
+    expect(exitCodeFor(new AgentError('failed', 'x', [{ code: 'disk-full', message: 'x' }]))).toBe(6)
+    expect(exitCodeFor(new AgentError('failed', 'x', [{ code: 'no-permission', message: 'x' }]))).toBe(7)
+    expect(exitCodeFor(new AgentError('failed', 'x', [{ code: 'setup-damaged', message: 'x' }]))).toBe(8)
+    expect(exitCodeFor(new AgentError('failed', 'x', [{ code: 'prepare-failed', message: 'x' }]))).toBe(EXIT.failed)
+    expect(new Set(Object.values(EXIT)).size).toBe(Object.values(EXIT).length)
     expect(exitCodeFor(new AgentError('timeout', 'x'))).toBe(EXIT.failed)
     expect(exitCodeFor(new Error('x'))).toBe(EXIT.failed)
     expect(describeAgentError(new AgentError('failed', "Fieldbook won't start the agent: a privacy check failed.", [{ code: 'providers', message: 'Another provider is configured.' }]))).toBe(

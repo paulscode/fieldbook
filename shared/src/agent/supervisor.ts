@@ -67,6 +67,7 @@ import { liveLeases, removeTimedLeases } from './leases.ts'
 import { withLock } from './lock.ts'
 import { AgentLog } from './log.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
+import { NotSetUp, prepareFailure } from './prepare-failure.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
 import { makeRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
 import type { RestartPolicy } from './restart.ts'
@@ -260,9 +261,6 @@ interface Halt {
   readonly message: string
   readonly findings: readonly CheckFinding[]
 }
-
-/** Something stands in the way of starting dsh that a check cannot fix: Fieldbook is not set up. */
-class NotSetUp extends Error {}
 
 class Supervisor {
   readonly #options: ServeAgentOptions
@@ -513,7 +511,11 @@ class Supervisor {
       // Pin files that are not the ones built in are a failed check, not a setup that is missing.
       if (error instanceof PinFilesError) await this.#fail(PRIVACY_CHECK_FAILED, [{ code: 'pin-files', message: messageOf(error) }])
       else if (error instanceof DeadlineError) await this.#fail(PRIVACY_CHECK_FAILED, [timeoutFinding(error)])
-      else await this.#fail(messageOf(error), [{ code: 'not-set-up', message: messageOf(error) }])
+      else {
+        // Not set up, a full disk, no permission, damaged setup files, or else: each says so in its own words.
+        const { headline, finding } = prepareFailure(error)
+        await this.#fail(headline, [finding])
+      }
       return 'not-started'
     }
     this.#dshVersion = prepared.dshVersion

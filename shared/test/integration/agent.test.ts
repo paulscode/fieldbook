@@ -648,6 +648,31 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     }
   })
 
+  it('says what kept it from preparing a start: damaged setup files, or a file it may not write; not "not set up"', async () => {
+    const target = await home()
+    const install = readFileSync(target.paths.installJson, 'utf8')
+    writeFileSync(target.paths.installJson, '{ half')
+    const damaged = await refused(target)
+    expect(damaged).toMatchObject({ code: 'failed', message: 'Fieldbook could not start the agent: its setup files are damaged.' })
+    expect(damaged.findings).toEqual([{ code: 'setup-damaged', message: `${target.paths.installJson} is not JSON. Run fieldbook setup again.` }])
+    await stopAgent(target.paths, { force: true })
+    writeFileSync(target.paths.installJson, install)
+    // The configuration folder, where the patch is written before each start, readable but not writable.
+    chmodSync(target.paths.configDir, 0o500)
+    try {
+      const denied = await refused(target)
+      expect(denied).toMatchObject({ code: 'failed', message: 'Fieldbook could not start the agent: it may not read or write one of its own files.' })
+      expect(denied.findings.map((finding) => finding.code)).toEqual(['no-permission'])
+      expect(denied.findings[0]?.message).toContain(`${target.paths.configDir}`)
+    } finally {
+      chmodSync(target.paths.configDir, 0o700)
+    }
+    await stopAgent(target.paths, { force: true })
+    rmSync(target.paths.configJson)
+    const missing = await refused(target)
+    expect(missing.findings.map((finding) => finding.code)).toEqual(['not-set-up'])
+  })
+
   it("does not run dsh at all when its home has a .env, says why, and a later attempt starts afresh", async () => {
     const target = await home()
     mkdirSync(target.paths.dshHome, { recursive: true })

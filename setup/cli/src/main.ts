@@ -39,6 +39,9 @@ Exit codes:
   3    Fieldbook is not set up on this computer
   4    a privacy check failed, so the agent was not started
   5    agent serve: the agent is already running
+  6    the disk is full (or your disk quota is used up), so the agent was not started
+  7    Fieldbook may not read or write one of its own files or folders, so the agent was not started
+  8    Fieldbook's setup files (config.json, install.json, what it installed) are damaged: run fieldbook setup again
   130  stopped with Ctrl-C, SIGTERM or SIGHUP
 `
 
