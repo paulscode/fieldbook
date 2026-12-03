@@ -139,6 +139,8 @@ export class FieldbookHost {
   #backendHome: string | undefined
   /** The folder's real path: dsh names sessions' folders by theirs. */
   #folderReal: string | undefined
+  /** A folder dsh refused to open a session in, and what the panel says about it. */
+  #refused: { readonly folder: string; readonly blocker: NonNullable<PanelState['blocker']> } | undefined
   readonly #unsubscribe: (() => void)[] = []
 
   constructor(setup: HostSetup) {
@@ -194,6 +196,12 @@ export class FieldbookHost {
       return
     }
     if (this.#blocker !== undefined && (this.#blocker.kind === 'no-folder' || this.#blocker.kind === 'untrusted' || this.#blocker.kind === 'choose-folder') && folder.kind !== this.#blockedFor) {
+      this.#starting = undefined
+      void this.start()
+    } else if (this.#refused !== undefined && (folder.kind !== 'ok' || folder.path !== this.#refused.folder)) {
+      // Another folder: the one refused no longer stops the panel.
+      this.#refused = undefined
+      this.#blocker = undefined
       this.#starting = undefined
       void this.start()
     }
@@ -505,6 +513,7 @@ export class FieldbookHost {
       return
     }
     this.#blockedFor = undefined
+    if (this.#refused?.folder === folder.path) return this.#block(this.#refused.blocker)
     this.#folderReal = await realPathOf(folder.path)
     const { paths, env } = this.#setup.paths(this.#env.settings().home)
     this.#paths = paths
@@ -686,7 +695,12 @@ export class FieldbookHost {
       controller = await SessionController.create(backend, { cwd: folder.path, mode, preset: 'fieldbook' satisfies PresetId, thinking }, () => this.#refresh())
     } catch (error) {
       if (error instanceof FolderRefusedError) {
-        this.#block(words.folderRefused(error.message))
+        // Nothing works in this folder: the connection and the server's checks stop, and the blocker stays until
+        // another folder is open.
+        const blocker = words.folderRefused(error.message)
+        this.#refused = { folder: folder.path, blocker }
+        await this.#disconnect()
+        this.#block(blocker)
         return undefined
       }
       throw error

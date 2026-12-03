@@ -4,12 +4,13 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { fieldbookPaths } from '@fieldbook/shared'
+import { fieldbookPaths, parseHealth } from '@fieldbook/shared'
 import type { ContextChip, PanelState } from '../../src/shared/model.ts'
 import { FolderRefusedError } from '../../src/host/backend/AgentBackend.ts'
 import { FieldbookHost } from '../../src/host/host.ts'
 import type { HostEnvironment, HostSettings, HostSetup } from '../../src/host/host.ts'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
+import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
 import { FakeBackend } from '../fake-backend.ts'
 
 const SETTINGS: HostSettings = { defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }
@@ -186,6 +187,46 @@ describe('what keeps the panel from working, in its words (PLAN §4.12)', () => 
     await h.start()
     await h.send('Hello', [])
     expect(blocker(h.state)).toMatchObject({ kind: 'folder-refused', text: 'Fieldbook does not open a session in your home folder itself.' })
+  })
+
+  it('a refused folder: the connection and the server checks stop, and the blocker stays until another folder is open', async () => {
+    const env = environment({ kind: 'ok', path: '/home/you' })
+    const backends: FakeBackend[] = []
+    const monitors: ServerMonitor[] = []
+    const h = new FieldbookHost({
+      environment: env.env,
+      paths: () => ({ paths: fieldbookPaths({ HOME: '/home/you' }), env: { HOME: '/home/you' } }),
+      findInstall: async () => OK,
+      backend: () => {
+        const backend = new FakeBackend()
+        backend.createSession = async () => {
+          throw new FolderRefusedError('Fieldbook does not open a session in your home folder itself.')
+        }
+        backends.push(backend)
+        return backend
+      },
+      monitor: async () => {
+        const monitor = new ServerMonitor({ serverUrl: 'http://ai-server.local:8080', token: async () => undefined, getHealth: async () => parseHealth({ status: 'ok', service: 'strata' }) })
+        monitors.push(monitor)
+        return monitor
+      },
+    })
+    await h.send('Hello', [])
+    expect(blocker(h.state)?.kind).toBe('folder-refused')
+    expect(backends.map((backend) => backend.disposed)).toEqual([true])
+    // Shown again: still refused, and nothing is started for it.
+    h.setVisible(false)
+    h.setVisible(true)
+    await until(() => h.state.blocker !== undefined, 'the blocker')
+    await h.start()
+    expect(blocker(h.state)?.kind).toBe('folder-refused')
+    expect(backends).toHaveLength(1)
+    expect(monitors).toHaveLength(1)
+    // Another folder: the panel starts again there.
+    env.setFolder({ kind: 'ok', path: '/home/you/project' })
+    h.environmentChanged()
+    await until(() => h.state.blocker === undefined && backends.length === 2, 'the start in the other folder')
+    await h.dispose()
   })
 
   it('the connection lost and the agent started again: offers Continue only when the open turn was cut off', async () => {
