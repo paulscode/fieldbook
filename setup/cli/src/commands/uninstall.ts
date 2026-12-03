@@ -17,6 +17,7 @@ import { removeEmptyFolders } from '../folders.ts'
 import { processesIn, stopProcesses } from '../processes.ts'
 import { dshProjectKey, questionFolder } from '../question.ts'
 import { Report, tilde } from '../report.ts'
+import { APPARMOR_FILE } from '../sandbox.ts'
 
 export const UNINSTALL_HELP = `fieldbook uninstall: remove Fieldbook from this computer
 
@@ -104,7 +105,13 @@ async function uninstall(io: Io, options: UninstallOptions): Promise<number> {
   for (const line of removed) report.ok(line)
   report.say('')
   if (keepSessions) report.say(`Kept: your sessions, in ${tilde(sessions, env)}. fieldbook setup uses them again; to remove them, delete that folder.`)
-  else report.say("Nothing of Fieldbook's is left on this computer.")
+  else report.say("None of Fieldbook's files are left.")
+  // A change to the system itself, which only sudo can undo: said, not done.
+  if (existsSync(APPARMOR_FILE)) {
+    report.say(
+      `The AppArmor profile for bwrap in ${APPARMOR_FILE} stays (fieldbook setup --fix-sandbox adds it, and other programs may use bwrap). To remove it: sudo apparmor_parser -R ${APPARMOR_FILE} && sudo rm ${APPARMOR_FILE}`,
+    )
+  }
   if (revoked === 'kept') report.say("This computer's token still works on the server: revoke it in the Outcrop console (Tokens) if nothing else uses it.")
   return EXIT.ok
 }

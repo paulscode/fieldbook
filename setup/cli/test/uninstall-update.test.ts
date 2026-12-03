@@ -132,7 +132,7 @@ describe('fieldbook uninstall', () => {
     expect(revoked).toEqual([`Bearer ${TOKEN}`])
     expect(out.stdout).toContain('✓ Revoked this computer\'s token on the server ("your-laptop")')
     expect(readdirSync(join(root, 'fb'))).toEqual([])
-    expect(out.stdout).toMatch(/Nothing of Fieldbook's is left on this computer\.\n$/)
+    expect(out.stdout).toMatch(/None of Fieldbook's files are left\.\n/)
     expect(out.stdout).not.toContain(TOKEN)
   })
 
