@@ -13,7 +13,10 @@ Usage:
   fieldbook run "task" [--cwd DIR] [--think] [--chat]
       Do one task in a folder (this one unless --cwd says otherwise), through the shared agent.
       The answer is printed as it is written; each tool call is a line on stderr. When the agent asks
-      to leave its sandbox, you are asked y/N (refused when there is no terminal). Ctrl-C stops the turn.
+      to leave its sandbox, you are asked y/N, with the command in full (refused when there is no
+      terminal). It ends when the session is idle: a background command or a subagent the agent
+      started, and the turn it starts when it finishes, are followed too. Ctrl-C, SIGTERM and SIGHUP
+      stop the turn; with no turn running, or a second time, they leave at once.
       --think   think before each step (slower; rarely needed)
       --chat    no tools: only answer from what is in the task
   fieldbook status [--json]
@@ -36,7 +39,7 @@ Exit codes:
   3    Fieldbook is not set up on this computer
   4    a privacy check failed, so the agent was not started
   5    agent serve: the agent is already running
-  130  stopped with Ctrl-C
+  130  stopped with Ctrl-C, SIGTERM or SIGHUP
 `
 
 export async function main(argv: readonly string[], io: Io): Promise<number> {

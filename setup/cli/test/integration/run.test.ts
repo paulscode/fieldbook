@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { agentStatus, stopAgent } from '@fieldbook/shared'
-import { eventually, integrationSettings, linkedDsh, makeHome } from '../../../../shared/test/integration/helpers.ts'
+import { eventually, integrationSettings, linkedDsh, makeHome, scripted } from '../../../../shared/test/integration/helpers.ts'
 import type { TestHome } from '../../../../shared/test/integration/helpers.ts'
 
 // Each test starts or drives dsh, which takes seconds; on a busy machine, more.
@@ -98,6 +98,52 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
     })
     expect(result.code).toBe(130)
     expect(result.stderr).toContain('Stopping the turn')
+    await eventually(async () => (await agentStatus(home.paths))?.sessionsRunning === 0, 30_000, 'the session to stop running')
+  })
+
+  it('shows the control characters of tool calls and of the answer, rather than pass them to the terminal', async () => {
+    // A raw escape in the call's arguments (JSON's \u001b), and a command whose output, which the fake engine's
+    // answer repeats, holds an escape sequence and a right-to-left override.
+    const call = scripted('bash', { description: 'Print', command: "echo \u001b[2J; printf 'a\\033[31mred\\342\\200\\256b\\n'" })
+    const result = await fieldbook(['run', `Print it. ${call}`])
+    expect(result.code).toBe(0)
+    expect(result.stderr).toBe("→ bash: echo \\x1b[2J; printf 'a\\033[31mred\\342\\200\\256b\\n'\n")
+    expect(result.stdout).toContain('a\\x1b[31mred\\u202eb')
+    for (const unshown of ['\u001b', '\u009b', '\u202e']) expect(`${result.stdout}${result.stderr}`).not.toContain(unshown)
+  })
+
+  it('follows the session while a background command runs, and the turn it starts when it finishes, whose approval is handled too', async () => {
+    // The command prints a scripted call, so the turn its notice starts asks for an approval. The command is written
+    // so that its own text, which dsh shows in the notice too, holds no call.
+    const later = JSON.stringify({ description: 'Later', command: 'echo later-turn', sandbox_permissions: 'danger-full-access', justification: 'A later turn.' })
+    const call = scripted('bash', { description: 'Build', command: `sleep 3; printf '[[%s bash %s%s\\n' call '${later}' ']]'`, run_in_background: true })
+    const result = await fieldbook(['run', `Start it. ${call}`])
+    expect(result.code).toBe(0)
+    const lines = result.stderr.split('\n')
+    expect(lines[0]).toMatch(/^→ bash: sleep 3; printf/)
+    expect(lines.slice(1)).toEqual([
+      'A background command the agent started has finished.',
+      '→ bash: echo later-turn',
+      'Denied: bash asked to run outside the sandbox (the agent says: A later turn.). There is no terminal to ask on; run fieldbook run in a terminal to answer such requests.',
+      '',
+    ])
+    // Two answers: the first turn's, about the command started, and the later turn's, about the refusal.
+    expect(result.stdout).toMatch(/^Answer from the tools \[1\]\. saw: .*started.*\n(.*\n)*Answer from the tools \[1\]\. saw: .*\n$/)
+    expect(result.stdout).not.toContain('later-turn\n')
+    await eventually(async () => (await agentStatus(home.paths))?.sessionsRunning === 0, 30_000, 'the session to be idle')
+  })
+
+  it.each(['SIGTERM', 'SIGHUP'] as const)('stops the turn on %s, as on Ctrl-C, and exits 130', async (signal) => {
+    let sent = false
+    const result = await fieldbook(['run', 'Wait. [[call bash {"description":"Wait","command":"sleep 60"}]]'], (stderr, child) => {
+      if (!sent && stderr.includes('→ bash: sleep 60')) {
+        sent = true
+        child.kill(signal)
+      }
+    })
+    expect(result.code).toBe(130)
+    // After SIGHUP the terminal is gone, and nothing more is written to it.
+    expect(result.stderr).toBe(signal === 'SIGHUP' ? '→ bash: sleep 60\n' : '→ bash: sleep 60\nStopping the turn (SIGTERM)…\n')
     await eventually(async () => (await agentStatus(home.paths))?.sessionsRunning === 0, 30_000, 'the session to stop running')
   })
 

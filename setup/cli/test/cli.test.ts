@@ -2,12 +2,15 @@ import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough, Writable } from 'node:stream'
 import { AgentError, checkSessionFolder, fieldbookPaths } from '@fieldbook/shared'
 import type { AgentStatus } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { FakeGateway } from '../../../shared/test/gateway/fake-gateway.ts'
 import { parseArgs, UsageError } from '../src/args.ts'
 import { describeAgent } from '../src/commands/agent.ts'
-import { describeToolCall } from '../src/commands/run.ts'
+import { approvalQuestion, deniedNote, describeToolCall, followRun, visible } from '../src/commands/run.ts'
+import type { RunTiming } from '../src/commands/run.ts'
 import { describeServer, describeStatus } from '../src/commands/status.ts'
 import { openInBrowser, redirectPage } from '../src/commands/web.ts'
 import { describeAgentError, EXIT, exitCodeFor, overrides, supervisorCommand } from '../src/context.ts'
@@ -175,6 +178,14 @@ describe('fieldbook run', () => {
     }
   })
 
+  it('names a folder it cannot use with the characters a terminal would act on written out', async () => {
+    const { saveConfig, defaultConfig } = await import('@fieldbook/shared')
+    await saveConfig(fieldbookPaths({ FIELDBOOK_HOME: home }).configJson, defaultConfig('http://127.0.0.1:18188'))
+    const out = io()
+    expect(await main(['run', '--cwd', join(home, 'a\u202eb\u001b[2J'), 'do something'], out)).toBe(EXIT.usage)
+    expect(out.stderr).toBe(`${join(home, 'a\\u202eb\\x1b[2J')} is not a folder.\n`)
+  })
+
   it("refuses a folder in the home folder's git repository, which dsh would take as the project, and ~/.ssh", async () => {
     const { saveConfig, defaultConfig } = await import('@fieldbook/shared')
     const paths = fieldbookPaths({ FIELDBOOK_HOME: home })
@@ -197,6 +208,390 @@ describe('fieldbook run', () => {
       expect(await main(['run', '--cwd', cwd, 'do something'], out)).toBe(EXIT.failed)
       expect(out.stderr).toBe(`${verdict.message}\n`)
     }
+  })
+})
+
+/** A stream that keeps what is written to it, as a terminal's screen would. */
+function captured(): Writable & { text: string } {
+  const stream = new Writable({
+    write(chunk: Buffer | string, _encoding, done) {
+      stream.text += chunk.toString()
+      done()
+    },
+  }) as Writable & { text: string }
+  stream.text = ''
+  return stream
+}
+
+/**
+ * dsh's gateway as fieldbook run sees it, scripted by each test on the fake gateway: one session (ROOT) and what its
+ * follow, its event stream, the session list, the job list and the session logs say.
+ */
+class ScriptedAgent {
+  static readonly ROOT = 'session-root'
+  readonly gateway: FakeGateway
+  #eventsStream = ''
+  #followStream = ''
+  #seq = 0
+  #chunk = 0
+  /** The rows session/list answers with. */
+  sessions: Record<string, unknown>[] = [{ sessionId: ScriptedAgent.ROOT, running: false, agentAvailable: true }]
+  /** The rows job/list answers with. */
+  jobs: Record<string, unknown>[] = []
+  /** The events session/events answers with, by session. */
+  readonly logs = new Map<string, Record<string, unknown>[]>()
+  readonly answers: { eventId: unknown; outcome: unknown }[] = []
+  cancels = 0
+  onPrompt: () => void = () => undefined
+  onCancel: () => void = () => undefined
+  onAnswer: (eventId: unknown) => void = () => undefined
+
+  private constructor(gateway: FakeGateway) {
+    this.gateway = gateway
+    gateway.rpc = (method, args) => {
+      const request = (args as { request?: Record<string, unknown> } | undefined)?.request
+      switch (method) {
+        case 'session/create':
+          return { value: { sessionId: ScriptedAgent.ROOT, agentPreset: 'fieldbook' } }
+        case 'session/prompt':
+          setTimeout(() => this.onPrompt(), 10)
+          return { value: { accepted: true } }
+        case 'session/cancel':
+          this.cancels += 1
+          setTimeout(() => this.onCancel(), 10)
+          return { value: { accepted: true } }
+        case 'session/list':
+          return { value: { items: this.sessions } }
+        case 'session/events': {
+          const address = request?.['address'] as Record<string, unknown> | undefined
+          const id = String(address?.['sessionId'] ?? address?.['childSessionId'])
+          return { value: { records: (this.logs.get(id) ?? []).map((event) => ({ type: 'event', event })), cursor: 99, hasMore: false } }
+        }
+        case '$events/result': {
+          const { eventId, outcome } = args as { eventId: unknown; outcome: unknown }
+          this.answers.push({ eventId, outcome })
+          setTimeout(() => this.onAnswer(eventId), 10)
+          return { value: null }
+        }
+        default:
+          return { value: null }
+      }
+    }
+    gateway.onOpen = (frame, socket) => {
+      if (frame.endpoint === '$events') {
+        this.#eventsStream = frame.streamId
+        gateway.item(frame.streamId, { type: 'ready', clientId: 'client-1' }, socket)
+      } else if (frame.endpoint === 'session/follow') {
+        this.#followStream = frame.streamId
+        gateway.item(frame.streamId, { type: 'snapshot', header: { id: ScriptedAgent.ROOT }, cursor: 0, records: [] }, socket)
+      } else if (frame.endpoint === 'job/list') {
+        gateway.item(frame.streamId, { type: 'rows', jobs: this.jobs }, socket)
+      }
+    }
+  }
+
+  static async start(): Promise<ScriptedAgent> {
+    return new ScriptedAgent(await FakeGateway.start())
+  }
+
+  /** An event of the session's log, on its follow. */
+  event(type: string, data: unknown): void {
+    this.#seq += 1
+    this.gateway.item(this.#followStream, { type: 'event', event: { type, seq: this.#seq, time: Date.now(), data } })
+  }
+
+  /** Text the model writes, on the follow. */
+  text(text: string): void {
+    this.gateway.item(this.#followStream, {
+      type: 'assistant-stream',
+      frame: { type: 'chunk', attemptId: 'attempt-1', index: this.#chunk++, chunk: { type: 'text-delta', index: 0, text } },
+    })
+  }
+
+  toolCall(callId: string, name: string, args: Readonly<Record<string, unknown>>): void {
+    this.event('tool/call', { name, callId, arguments: JSON.stringify(args) })
+  }
+
+  turnEnd(kind = 'completed'): void {
+    this.event('turn/end', { turn: 1, reason: { kind } })
+  }
+
+  /** An approval request on the event stream, from a session. */
+  ask(eventId: string, request: Readonly<Record<string, unknown>>, sessionId = ScriptedAgent.ROOT): void {
+    this.gateway.item(this.#eventsStream, { type: 'waterfall', event: 'approval/request', eventId, agentId: sessionId, request })
+  }
+
+  /** The request needs no answer from this client any more. */
+  withdraw(eventId: string): void {
+    this.gateway.item(this.#eventsStream, { type: 'cancel', eventId })
+  }
+
+  close(): Promise<void> {
+    return this.gateway.close()
+  }
+}
+
+describe('fieldbook run, following the session', () => {
+  const ROOT = 'session-root'
+  const CHILD = 'session-child'
+  const OPTIONS = { task: 'Do it.', cwd: '/home/you/project', think: false, chat: false }
+  const FAST = { pollMs: 20, quietMs: 150, stopWaitMs: 300 }
+  let agent: ScriptedAgent
+
+  beforeEach(async () => {
+    agent = await ScriptedAgent.start()
+  })
+  afterEach(async () => {
+    await agent.close()
+  })
+
+  /** A run against the scripted agent, with a terminal of the test's own: `interactive` asks there. */
+  function start(interactive: boolean, timing: Partial<RunTiming> = FAST) {
+    const out = io()
+    const terminal = { input: new PassThrough(), output: captured() }
+    const signals = fakeSignals()
+    const running = followRun(agent.gateway.launchUrl, OPTIONS, 'model', { ...out, interactive }, { signals, terminal, timing })
+    return { out, terminal, signals, running }
+  }
+
+  it('asks an approval with the whole command, found by its call, and the reason labelled as the agent’s; nothing printed can act on the terminal', async () => {
+    const long = `echo start ${'x'.repeat(300)}\necho \u001b]0;a title\u0007 \u202eend`
+    agent.onPrompt = () => {
+      agent.event('turn/start', { turn: 1 })
+      agent.toolCall('call-1', 'bash', { description: 'Fetch', command: long, workdir: '/home/you/project/sub', sandbox_permissions: 'danger-full-access', justification: 'Needs the network.' })
+      agent.ask('approval-1', { toolName: 'bash', callId: 'call-1', reason: 'escalate sandbox to danger-full-access: Needs the network.\u001b[2J\u001b[H', displayReason: { en: 'Allow this operation with danger-full-access permissions: Needs the network.' } })
+    }
+    agent.onAnswer = () => {
+      agent.text('Done: \u001b[31mred\u001b[0m and \u202eevil\r\n')
+      agent.turnEnd()
+    }
+    const { out, terminal, running } = start(true)
+    await until(() => terminal.output.text.includes('Allow this once? [y/N] '))
+    expect(terminal.output.text).toBe(
+      [
+        'bash asks to run outside the sandbox, where it could change any of your files and use the network:',
+        `  echo start ${'x'.repeat(300)}`,
+        '  echo \\x1b]0;a title\\x07 \\u202eend',
+        '  (in /home/you/project/sub)',
+        'The agent says: Needs the network.\\x1b[2J\\x1b[H',
+        'Allow this once? [y/N] ',
+      ].join('\n'),
+    )
+    terminal.input.write('y\n')
+    expect(await running).toBe(EXIT.ok)
+    expect(agent.answers).toEqual([{ eventId: 'approval-1', outcome: { kind: 'result', value: 'allowed-once' } }])
+    expect(out.stdout).toBe('Done: \\x1b[31mred\\x1b[0m and \\u202eevil\\x0d\n')
+    expect(out.stderr).toBe(`→ bash: echo start ${'x'.repeat(120 - 'echo start '.length - 3)}...\n`)
+    // Nothing that a terminal would act on is left: showing it again changes nothing.
+    for (const text of [out.stdout, out.stderr, terminal.output.text]) expect(visible(text)).toBe(text)
+  })
+
+  it('at Ctrl-C during the question, stops the turn and says so, answering nothing', async () => {
+    agent.onPrompt = () => {
+      agent.event('turn/start', { turn: 1 })
+      agent.toolCall('call-1', 'bash', { command: 'make install', sandbox_permissions: 'danger-full-access', justification: 'It installs.' })
+      agent.ask('approval-1', { toolName: 'bash', callId: 'call-1', reason: 'escalate sandbox to danger-full-access: It installs.' })
+    }
+    agent.onCancel = () => agent.turnEnd('aborted')
+    const { out, terminal, signals, running } = start(true)
+    await until(() => terminal.output.text.endsWith('Allow this once? [y/N] '))
+    signals.send('SIGINT')
+    expect(await running).toBe(EXIT.cancelled)
+    expect(agent.cancels).toBe(1)
+    expect(agent.answers).toEqual([])
+    // readline ends the question's line as it stops asking.
+    expect(terminal.output.text).toMatch(/Allow this once\? \[y\/N\] \r\n$/)
+    expect(out.stderr).toBe('→ bash: make install\nStopping the turn… (Ctrl-C again to leave without waiting)\n')
+  })
+
+  it('stops asking when another client answers first', async () => {
+    agent.onPrompt = () => {
+      agent.event('turn/start', { turn: 1 })
+      agent.toolCall('call-1', 'bash', { command: 'make install', sandbox_permissions: 'danger-full-access', justification: 'It installs.' })
+      agent.ask('approval-1', { toolName: 'bash', callId: 'call-1', reason: 'escalate sandbox to danger-full-access: It installs.' })
+    }
+    const { out, terminal, running } = start(true)
+    await until(() => terminal.output.text.endsWith('Allow this once? [y/N] '))
+    agent.withdraw('approval-1')
+    await until(() => out.stderr.includes('(answered elsewhere, or withdrawn)'))
+    agent.text('Installed.\n')
+    agent.turnEnd()
+    expect(await running).toBe(EXIT.ok)
+    expect(agent.answers).toEqual([])
+  })
+
+  it('stops the turn on SIGTERM and SIGHUP, then ends; and ends anyway when the turn does not stop', async () => {
+    for (const [signal, stops] of [
+      ['SIGTERM', true],
+      ['SIGHUP', true],
+      ['SIGTERM', false],
+    ] as const) {
+      agent.onPrompt = () => {
+        agent.event('turn/start', { turn: 1 })
+        agent.toolCall('call-1', 'bash', { command: 'sleep 60' })
+      }
+      agent.onCancel = () => {
+        if (stops) agent.turnEnd('aborted')
+      }
+      const cancels = agent.cancels
+      const { out, signals, running } = start(false)
+      await until(() => out.stderr.includes('→ bash: sleep 60'))
+      const sent = Date.now()
+      signals.send(signal)
+      expect(await running).toBe(EXIT.cancelled)
+      expect(agent.cancels).toBe(cancels + 1)
+      if (!stops) expect(Date.now() - sent).toBeGreaterThanOrEqual(FAST.stopWaitMs - 20)
+      // After SIGHUP the terminal is gone: nothing more is written to it.
+      expect(out.stderr).toBe(signal === 'SIGHUP' ? '→ bash: sleep 60\n' : `→ bash: sleep 60\nStopping the turn (${signal})…\n`)
+    }
+  })
+
+  it('follows the session while a background command runs, and the turn it starts when it finishes, whose approvals are asked too', async () => {
+    agent.onPrompt = () => {
+      agent.event('turn/start', { turn: 1 })
+      agent.toolCall('call-1', 'bash', { command: 'sleep 5; echo built', run_in_background: true })
+      agent.event('job/registered', { jobId: 'job-1', owner: ROOT })
+      agent.jobs = [{ id: 'job-1', kind: 'bash', label: 'sleep 5', owner: ROOT, status: 'running' }]
+      agent.text('Started the build.')
+      agent.turnEnd()
+      setTimeout(() => {
+        agent.jobs = [{ id: 'job-1', kind: 'bash', label: 'sleep 5', owner: ROOT, status: 'completed' }]
+        agent.event('job/settled', { jobId: 'job-1', owner: ROOT, status: 'completed' })
+        // dsh wakes the idle session a moment later, with the command's notice.
+        setTimeout(() => {
+          agent.event('turn/start', { turn: 2 })
+          agent.event('user/message', { source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job job-1 finished' }] })
+          agent.toolCall('call-2', 'bash', { command: 'make publish', sandbox_permissions: 'danger-full-access', justification: 'Publishes it.' })
+          agent.ask('approval-2', { toolName: 'bash', callId: 'call-2', reason: 'escalate sandbox to danger-full-access: Publishes it.' })
+        }, 60)
+      }, 300)
+    }
+    agent.onAnswer = () => {
+      agent.text('Not published.\n')
+      agent.turnEnd()
+    }
+    const { out, running } = start(false)
+    expect(await running).toBe(EXIT.ok)
+    expect(out.stdout).toBe('Started the build.\nNot published.\n')
+    expect(out.stderr).toBe(
+      [
+        '→ bash: sleep 5; echo built',
+        'A background command the agent started has finished.',
+        '→ bash: make publish',
+        'Denied: bash asked to run outside the sandbox (the agent says: Publishes it.). There is no terminal to ask on; run fieldbook run in a terminal to answer such requests.',
+        '',
+      ].join('\n'),
+    )
+    expect(agent.answers).toEqual([{ eventId: 'approval-2', outcome: { kind: 'result', value: 'rejected' } }])
+  })
+
+  it("asks a subagent's approvals, with the command from its own log, and follows the session until the subagent is done", async () => {
+    agent.onPrompt = () => {
+      agent.event('turn/start', { turn: 1 })
+      agent.toolCall('call-1', 'subagent', { description: 'Deploy it', prompt: 'Deploy the site.' })
+      agent.sessions = [
+        { sessionId: ROOT, running: false, agentAvailable: true },
+        { sessionId: CHILD, parentSessionId: ROOT, origin: 'subagent', running: true, agentAvailable: true },
+      ]
+      agent.logs.set(CHILD, [{ type: 'tool/call', seq: 4, time: 1, data: { name: 'bash', callId: 'child-call', arguments: JSON.stringify({ description: 'Deploy', command: 'make deploy' }) } }])
+      agent.text('Asked a subagent.\n')
+      agent.turnEnd()
+      setTimeout(() => agent.ask('approval-c', { toolName: 'bash', callId: 'child-call', reason: 'escalate sandbox to danger-full-access: Deploys.' }, CHILD), 50)
+    }
+    agent.onAnswer = () => {
+      agent.sessions = [
+        { sessionId: ROOT, running: false, agentAvailable: true },
+        { sessionId: CHILD, parentSessionId: ROOT, origin: 'subagent', running: false, agentAvailable: true },
+      ]
+      setTimeout(() => {
+        agent.event('turn/start', { turn: 2 })
+        agent.event('user/message', { source: { kind: 'subagent-settled' }, content: [] })
+        agent.text('The subagent did not deploy.\n')
+        agent.turnEnd()
+      }, 30)
+    }
+    const { out, terminal, running } = start(true)
+    await until(() => terminal.output.text.endsWith('Allow this once? [y/N] '))
+    expect(terminal.output.text).toBe(
+      "A subagent's bash asks to run outside the sandbox, where it could change any of your files and use the network:\n  make deploy\nThe agent says: Deploys.\nAllow this once? [y/N] ",
+    )
+    terminal.input.write('n\n')
+    expect(await running).toBe(EXIT.ok)
+    expect(agent.answers).toEqual([{ eventId: 'approval-c', outcome: { kind: 'result', value: 'rejected' } }])
+    expect(out.stdout).toBe('Asked a subagent.\nThe subagent did not deploy.\n')
+    expect(out.stderr).toBe('→ subagent: Deploy it\nA subagent has finished.\n')
+  })
+
+  it('ends as soon as a turn ends with nothing left running, and leaves other sessions’ approvals alone', async () => {
+    agent.onPrompt = () => {
+      agent.event('turn/start', { turn: 1 })
+      agent.ask('approval-other', { toolName: 'bash', callId: 'x', reason: 'escalate sandbox to danger-full-access: Not yours.' }, 'session-of-another-window')
+      setTimeout(() => {
+        agent.text('Hello.\n')
+        agent.turnEnd()
+      }, 100)
+    }
+    const { out, terminal, running } = start(true, { pollMs: 20, quietMs: 60_000 })
+    const started = Date.now()
+    expect(await running).toBe(EXIT.ok)
+    expect(Date.now() - started).toBeLessThan(5000)
+    expect(out.stdout).toBe('Hello.\n')
+    expect(terminal.output.text).toBe('')
+    expect(agent.answers).toEqual([])
+  })
+
+  it('leaves at once on Ctrl-C when no turn runs, saying that what the session started goes on', async () => {
+    agent.onPrompt = () => {
+      agent.event('turn/start', { turn: 1 })
+      agent.toolCall('call-1', 'bash', { command: 'sleep 600', run_in_background: true })
+      agent.event('job/registered', { jobId: 'job-1', owner: ROOT })
+      agent.jobs = [{ id: 'job-1', kind: 'bash', label: 'sleep 600', owner: ROOT, status: 'running' }]
+      agent.turnEnd()
+    }
+    const { out, signals, running } = start(false)
+    await until(() => out.stderr.includes('→ bash: sleep 600'))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    signals.send('SIGINT')
+    expect(await running).toBe(EXIT.cancelled)
+    expect(agent.cancels).toBe(0)
+    expect(out.stderr).toBe(
+      '→ bash: sleep 600\nFieldbook stops following the session. What it started keeps running in the agent, and the session carries on when it finishes: fieldbook web shows it.\n',
+    )
+  })
+
+  it('says how a turn ended that did not finish, and exits 1', async () => {
+    agent.onPrompt = () => {
+      agent.event('turn/start', { turn: 1 })
+      agent.event('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'The server \u001b[2Jfailed.', code: 'llm/failed' } } })
+    }
+    const { out, running } = start(false)
+    expect(await running).toBe(EXIT.failed)
+    expect(out.stderr).toBe('The turn ended in an error: The server \\x1b[2Jfailed. (llm/failed)\n')
+  })
+})
+
+describe('what fieldbook run prints', () => {
+  it('writes out control characters and the marks that reorder text, keeping newlines and tabs', () => {
+    expect(visible('a\u001b[2Jb\rc\u0007d\u0000e\u007f\u009b\u061c\u200e\u200f\u202a\u202e\u2066\u2069\tf\ng')).toBe(
+      'a\\x1b[2Jb\\x0dc\\x07d\\x00e\\x7f\\x9b\\u061c\\u200e\\u200f\\u202a\\u202e\\u2066\\u2069\tf\ng',
+    )
+    expect(visible('plain text, émigré, 日本語, emoji 👩‍💻')).toBe('plain text, émigré, 日本語, emoji 👩‍💻')
+  })
+
+  it('shows a call it cannot find, and an approval that is not an escalation, plainly', () => {
+    const interaction = { kind: 'approval', eventId: 'e', sessionId: 's', toolName: 'write', callId: 'c', reason: 'A hook wants to know.', displayReason: undefined } as const
+    expect(approvalQuestion(interaction, undefined)).toBe(
+      "write asks for your approval:\n  (Fieldbook could not find what it would run: say no unless you know.)\nThe agent says: A hook wants to know.\nAllow this once? [y/N] ",
+    )
+    expect(deniedNote({ ...interaction, reason: 'escalate sandbox to workspace-write: Writes a file.' }, true)).toBe(
+      "Denied: a subagent's write asked for workspace-write access (the agent says: Writes a file.). There is no terminal to ask on; run fieldbook run in a terminal to answer such requests.",
+    )
+    expect(deniedNote(interaction)).toBe(
+      'Denied: write asked for approval (the agent says: A hook wants to know.). There is no terminal to ask on; run fieldbook run in a terminal to answer such requests.',
+    )
+    expect(approvalQuestion({ ...interaction, reason: 'escalate sandbox to workspace-write: Writes a file.' }, { name: 'write', callId: 'c', arguments: '{"file_path":"/x","content":"a\\nb"}' })).toBe(
+      'write asks for workspace-write access:\n  {\n    "file_path": "/x",\n    "content": "a\\nb"\n  }\nThe agent says: Writes a file.\nAllow this once? [y/N] ',
+    )
   })
 })
 
@@ -276,6 +671,7 @@ describe('fieldbook web, opening the browser', () => {
     expect(pagesLeft()).toEqual([])
     const idle = io(await fakeOpener('idle'))
     expect(await openInBrowser(LAUNCH_URL, runDir, idle, { waitMs: 300 })).toBe(EXIT.failed)
+    await until(() => existsSync(report))
     expect(idle.stderr).toBe('The browser did not open the page (a browser confined as a snap may not be allowed to read it where Fieldbook keeps it). Try fieldbook web --print.\n')
     expect(pagesLeft()).toEqual([])
     const missing = io({ PATH: join(home, 'nothing-here') })
@@ -289,7 +685,8 @@ describe('fieldbook web, opening the browser', () => {
       const out = io(await fakeOpener('idle'))
       const signals = fakeSignals()
       const opening = openInBrowser(LAUNCH_URL, runDir, out, { signals })
-      await until(() => pagesLeft().length === 1 && signals.listening === 1)
+      // The stand-in xdg-open has run, and written its report, before the signal comes.
+      await until(() => pagesLeft().length === 1 && signals.listening === 1 && existsSync(report))
       const address = /location\.replace\("([^"]+)"\)/.exec(readFileSync(join(runDir, pagesLeft()[0] ?? ''), 'utf8'))?.[1] ?? ''
       signals.send(signal)
       expect(await opening).toBe(EXIT.cancelled)

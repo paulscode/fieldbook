@@ -1,6 +1,11 @@
 // The fieldbook command starts here: the real process's input and output, then main.
 import { main } from './main.ts'
 
+// A terminal that has been closed (SIGHUP) or a pipe whose reader has gone makes writes fail. What is left to say is
+// lost, but the command carries on to its end (fieldbook run stops its turn first) instead of dying on the error.
+process.stdout.on('error', () => undefined)
+process.stderr.on('error', () => undefined)
+
 const code = await main(process.argv.slice(2), {
   out: (text) => process.stdout.write(text),
   err: (text) => process.stderr.write(text),
