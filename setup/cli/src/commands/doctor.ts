@@ -122,6 +122,9 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: { readon
 
   const pin = await readOwnPin(coreSource(io.script).pinDir).catch(() => undefined)
   if (install !== undefined) checks.push(await installCheck(install, pin))
+  else if (checks.length === 0) {
+    checks.push(check('install', 'fail', `Fieldbook is not installed here: ${tilde(paths.installJson, env)} is missing, so the privacy check and the sandbox cannot be checked.`, "Run setup.sh from Fieldbook's release bundle, or fieldbook setup."))
+  }
 
   if (configError !== undefined) checks.push(check('config', 'fail', configError, 'Correct it, or run fieldbook setup again to write it anew.'))
   else if (config === undefined) checks.push(check('config', 'fail', `${tilde(paths.configJson, env)} is missing.`, 'Run fieldbook setup again.'))

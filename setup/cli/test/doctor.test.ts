@@ -116,6 +116,13 @@ describe('fieldbook doctor', () => {
     expect(out.stdout).not.toContain(TOKEN)
   })
 
+  it('says that Fieldbook is not installed when only config.json is there', async () => {
+    await saveConfig(paths.configJson, defaultConfig(url))
+    const out = io()
+    expect(await main(['doctor'], out)).toBe(EXIT.failed)
+    expect(out.stdout).toMatch(/✗ Fieldbook is not installed here: .*install\.json is missing, so the privacy check and the sandbox cannot be checked\.\n/)
+  })
+
   it('says a refused token is refused, and what to do', async () => {
     await setUp(null, 'lls_TESTTEST_not_the_one')
     const out = io()
