@@ -534,7 +534,10 @@ class Setup {
       agent = await findOrStartAgent(this.#paths, { supervisor: { command: plan.nodePath, args: [core.file, 'agent', 'serve'], env: this.#supervisorEnv() }, client: 'setup' })
     } catch (error) {
       const code = exitCodeFor(error) === EXIT.checkFailed ? EXIT.checkFailed : EXIT.verify
-      throw new StepFailed(code, `The agent did not start: ${describeAgentError(error)}`, [`Its log is ${tilde(this.#paths.agentLog, this.#io.env)}.`])
+      const said = describeAgentError(error)
+      // A timeout or a failed start names the log already; a failed check does not.
+      const log = said.includes(this.#paths.agentLog) ? [] : [`Its log is ${tilde(this.#paths.agentLog, this.#io.env)}.`]
+      throw new StepFailed(code, `The agent did not start: ${said}`, log)
     }
     try {
       report.ok(`The agent is running (DeepSeek Harness ${agent.status.versions.dsh ?? '?'})`)
