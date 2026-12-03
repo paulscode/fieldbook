@@ -347,6 +347,11 @@
   config:
     default: fieldbook
 
+# Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)
+- insert:
+    - id: fieldbook-guard
+      name: "/home/you/.local/share/fieldbook/core/dsh-plugins/fieldbook-guard.mjs"
+
 - insert:
     - id: preset-fieldbook
       name: "@deepseek-ai/dsh-agent-preset"

@@ -1581,6 +1581,8 @@
         disabled: !!js '!ctx.get(''profileContext'')'
   disabled: true
 # == /home/YOU/.config/fieldbook/dsh.patch.yml
+- id: fieldbook-guard
+  name: file:///home/YOU/.local/share/fieldbook/core/dsh-plugins/fieldbook-guard.mjs
 - id: preset-fieldbook
   name: '@deepseek-ai/dsh-agent-preset'
   config:

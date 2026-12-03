@@ -17,6 +17,7 @@
 import type { Dirent } from 'node:fs'
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type { FieldbookConfig } from './config.ts'
 import { parseConfig } from './config.ts'
 import { DumpError, dumpRow, parseDump } from './dump.ts'
@@ -25,7 +26,7 @@ import type { FieldbookPaths } from './paths.ts'
 import { ALL_PRESET_IDS, PRESET_PACKAGE } from './presets.ts'
 import { redactSecrets } from './redact.ts'
 import { allRules, patchModel, PROVIDER_ID } from './rows.ts'
-import type { InsertedRow, PatchOptions, RowRule } from './rows.ts'
+import type { InsertedPlugin, InsertedRow, PatchOptions, RowRule } from './rows.ts'
 import { isMapping, JsExpression, sameValue } from './values.ts'
 import type { DumpValue } from './values.ts'
 
@@ -73,6 +74,10 @@ export type LockdownCode =
   // checkDump and checkRunning: the agent presets
   /** One of Fieldbook's presets is missing. */
   | 'preset-missing'
+  /** Fieldbook's guard plugin is not in dsh's configuration. */
+  | 'guard-missing'
+  /** Fieldbook's guard plugin is not as Fieldbook wrote it: another module, switched off, or with keys of its own. */
+  | 'guard-differs'
   /** One of Fieldbook's presets is not as Fieldbook wrote it. */
   | 'preset-differs'
   /** An agent preset that is not Fieldbook's is offered. */
@@ -228,7 +233,8 @@ export interface DumpCheckInput extends PatchOptions {
  * condition; a row with a configuration must be on and have exactly that configuration); a provider other than
  * Outcrop exists, or Outcrop's address is not the configured server's; the default model or preset is not
  * Fieldbook's; the sandbox policy, the approval policy, the permission presets or the sandbox runner are not the
- * ones stated; one of Fieldbook's presets is missing or changed, or any other preset is on; any row is neither one
+ * ones stated; Fieldbook's guard is not there exactly as inserted, by its path, and on; one of Fieldbook's presets is
+ * missing or changed, or any other preset is on; any row is neither one
  * the pinned dsh ships (by id and name) nor one of Fieldbook's; any key of any other row, inside groups too, is not
  * exactly as the pinned dsh ships it (a `!!js` expression compared by its text), but for the subagent limits that
  * Fieldbook changes while dsh runs; a pinned row is missing; or a row of a package that can reach the network runs.
@@ -236,7 +242,7 @@ export interface DumpCheckInput extends PatchOptions {
  * pinned lists do not agree: all Fieldbook's own mistakes, not findings about dsh.
  */
 export function checkDump(input: DumpCheckInput): LockdownResult {
-  const model = patchModel(parseConfig(input.config), { appVersion: input.appVersion, sandboxRunner: input.sandboxRunner })
+  const model = patchModel(parseConfig(input.config), { appVersion: input.appVersion, sandboxRunner: input.sandboxRunner, guardPlugin: input.guardPlugin })
   const defaults = pinnedDefaultsById(input.pinnedDefaults, input.pinnedRows)
   const findings: Finding[] = stderrFindings(input.stderr)
 
@@ -262,10 +268,11 @@ export function checkDump(input: DumpCheckInput): LockdownResult {
 
   const rules = allRules(model)
   for (const rule of rules) findings.push(...ruleFindings(rule, byId.get(rule.id)))
+  for (const plugin of model.plugins) findings.push(...pluginFindings(plugin, byId.get(plugin.id)))
   for (const inserted of model.inserted) findings.push(...insertedFindings(inserted, byId.get(inserted.id)))
 
   const stated = new Map<string, RowRule>(rules.map((rule) => [rule.id, rule]))
-  const ours = new Set<string>(model.inserted.map((row) => row.id))
+  const ours = new Set<string>([...model.plugins.map((plugin) => plugin.id), ...model.inserted.map((row) => row.id)])
   for (const { row, off, group } of placed) {
     if (row.id !== undefined && ours.has(row.id)) continue
     const pinned = row.id === undefined ? undefined : defaults.get(row.id)
@@ -593,6 +600,36 @@ function providerFindings(rule: ConfigRule, found: DumpValue | undefined): Findi
 /** A mapping in what Fieldbook states (rows.ts), as opposed to one found in the dump. */
 function isStatedMapping(value: unknown): value is { readonly [key: string]: unknown } {
   return isRecord(value) && !(value instanceof JsExpression)
+}
+
+/**
+ * Fieldbook's own plugin: the row that names its module, at exactly that path (dsh shows it as a file: URL), on, and
+ * with nothing Fieldbook did not write: no configuration, no group, no other key.
+ */
+function pluginFindings(plugin: InsertedPlugin, entries: readonly Placed[] | undefined): Finding[] {
+  const expected = pathToFileURL(plugin.path).href
+  if (entries === undefined || entries.length === 0) {
+    return [
+      {
+        code: 'guard-missing',
+        row: plugin.id,
+        message: `Fieldbook's guard (row "${plugin.id}", ${clip(plugin.path)}) is not in dsh's configuration, so dsh's file tools would change the files other programs run without asking.`,
+      },
+    ]
+  }
+  const [entry] = entries
+  if (entry === undefined || entries.length > 1) return []
+  const { row } = entry
+  const problems = [
+    ...(row.name === expected ? [] : [`it loads ${shown(row.name)}, not ${shown(expected)}`]),
+    ...(certainlyOn(row) ? [] : [`it ${notOnText(row.disabled)}`]),
+    ...(row.disabled === undefined || !certainlyOn(row) ? [] : [`it has disabled: ${shown(row.disabled)}, which Fieldbook did not write`]),
+    ...(row.group === undefined ? [] : [`it has group: ${shown(row.group)}, which Fieldbook did not write`]),
+    ...(row.config === undefined ? [] : [`it has config: ${shown(row.config)}, which Fieldbook did not write`]),
+    ...Object.entries(row.extra).map(([key, value]) => `it has ${clip(key)}: ${shown(value)}, which Fieldbook did not write`),
+  ]
+  if (problems.length === 0) return []
+  return [{ code: 'guard-differs', row: plugin.id, message: `Fieldbook's guard (row "${plugin.id}") is not as Fieldbook wrote it: ${problems.join('; ')}.` }]
 }
 
 function insertedFindings(inserted: InsertedRow, entries: readonly Placed[] | undefined): Finding[] {

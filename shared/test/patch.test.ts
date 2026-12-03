@@ -15,7 +15,9 @@ import { JsExpression } from '../src/values.ts'
 const CONFIG = defaultConfig('YOUR-SERVER.local')
 // What the sandbox script is made for, for a person whose home folder is /home/you.
 const RUNNER = { bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(fieldbookPaths({ HOME: '/home/you' }, { isPrivateFolder: () => false })), home: '/home/you' }
-const OPTIONS: PatchOptions = { appVersion: '0.1.0', sandboxRunner: RUNNER }
+// Fieldbook's guard plugin, where the core would install it for that person.
+const GUARD = '/home/you/.local/share/fieldbook/core/dsh-plugins/fieldbook-guard.mjs'
+const OPTIONS: PatchOptions = { appVersion: '0.1.0', sandboxRunner: RUNNER, guardPlugin: GUARD }
 
 function withOptions(options: Partial<FieldbookConfig['options']>): FieldbookConfig {
   return { ...CONFIG, options: { ...CONFIG.options, ...options } }
@@ -49,7 +51,8 @@ describe('the generated patch, byte for byte', () => {
     ['patch-allow.yml', withOptions({ commandsNetwork: 'allow' }), OPTIONS],
     ['patch-no-images.yml', { ...CONFIG, model: { ...CONFIG.model, images: false } }, OPTIONS],
     ['patch-https.yml', { ...CONFIG, server: { url: 'https://YOUR-SERVER.local' } }, OPTIONS],
-    ['patch-no-sandbox.yml', CONFIG, { appVersion: '0.1.0' }],
+    // Without a sandbox script (no usable bwrap), but with the guard, as on such a computer.
+    ['patch-no-sandbox.yml', CONFIG, { appVersion: '0.1.0', guardPlugin: GUARD }],
   ]
   it.each(golden)('%s', (name, config, options) => {
     const file = fileURLToPath(new URL(`./golden/${name}`, import.meta.url))
@@ -68,7 +71,7 @@ describe('the generated patch, byte for byte', () => {
     } as FieldbookConfig
     const first = generatePatch(CONFIG, OPTIONS)
     expect(generatePatch(CONFIG, OPTIONS)).toBe(first)
-    expect(generatePatch(shuffled, { sandboxRunner: RUNNER, appVersion: '0.1.0' })).toBe(first)
+    expect(generatePatch(shuffled, { guardPlugin: GUARD, sandboxRunner: RUNNER, appVersion: '0.1.0' })).toBe(first)
     expect(generatePatch(structuredClone(CONFIG), { ...OPTIONS })).toBe(first)
   })
 
@@ -101,16 +104,17 @@ describe('the generated patch, byte for byte', () => {
 describe('the generated patch, as dsh reads it', () => {
   const patch = generatePatch(CONFIG, OPTIONS)
 
-  it('is exactly the rows of the model: each rule once, in order, then one insert', () => {
+  it("is exactly the rows of the model: each rule once, in order, then one insert for each of Fieldbook's plugins and one for its presets", () => {
     const model = patchModel(CONFIG, OPTIONS)
     const expected = [
       ...allRules(model).map((rule) => ('off' in rule ? { id: rule.id, disabled: true } : { id: rule.id, config: rule.config })),
+      ...model.plugins.map((plugin) => ({ insert: [{ id: plugin.id, name: plugin.path }] })),
       { insert: model.inserted },
     ]
     expect(entries(patch)).toEqual(expected)
   })
 
-  it('states the rows in the order of the plan: provider, lockdown, panel, sandbox and limits, presets', () => {
+  it('states the rows in the order of the plan: provider, lockdown, panel, sandbox and limits, the guard, presets', () => {
     expect(entries(patch).map((candidate) => candidate.id ?? 'insert')).toEqual([
       'llm-pi-ai',
       'agent-default-model',
@@ -122,6 +126,7 @@ describe('the generated patch, as dsh reads it', () => {
       'sandbox',
       'goal',
       'agent-preset-registry',
+      'insert',
       'insert',
     ])
   })
@@ -239,10 +244,22 @@ describe('the generated patch, as dsh reads it', () => {
     expect(entries(patch).filter((candidate) => candidate.id === 'tool-working-directory')).toEqual([])
   })
 
+  it("adds Fieldbook's guard plugin by its path, with its reason above it, and no configuration", () => {
+    const inserts = entries(patch).filter((candidate) => candidate.insert !== undefined)
+    expect(inserts).toHaveLength(2)
+    expect(inserts[0]).toEqual({ insert: [{ id: 'fieldbook-guard', name: GUARD }] })
+    expect(patch).toContain(`# Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)\n- insert:\n    - id: fieldbook-guard\n      name: "${GUARD}"\n`)
+    // Without it, no guard row; a path that is not absolute is refused.
+    expect(entries(generatePatch(CONFIG, { ...OPTIONS, guardPlugin: undefined })).filter((candidate) => candidate.insert !== undefined)).toHaveLength(1)
+    for (const guardPlugin of ['', 'dsh-plugins/fieldbook-guard.mjs', '/home/you/a\nb.mjs']) {
+      expect(() => generatePatch(CONFIG, { ...OPTIONS, guardPlugin }), guardPlugin).toThrow(/guardPlugin must be the absolute path/)
+    }
+  })
+
   it('adds every preset exactly once, each with its rows', () => {
     const inserts = entries(patch).filter((candidate) => candidate.insert !== undefined)
-    expect(inserts).toHaveLength(1)
-    const rows = inserts[0]?.insert ?? []
+    expect(inserts).toHaveLength(2)
+    const rows = inserts[1]?.insert ?? []
     expect(rows.map((row) => row.id)).toEqual(ALL_PRESET_IDS.map((id) => `preset-${id}`))
     expect(rows.map((row) => row.config.id)).toEqual([...ALL_PRESET_IDS])
     for (const [index, id] of ALL_PRESET_IDS.entries()) {
