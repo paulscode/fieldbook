@@ -114,6 +114,12 @@ export const NOT_FOR_THIS_PANEL: readonly RowRule[] = [
     "runs git add --all in the session's folder at every turn's start, outside any sandbox, so git would run whatever a .git/config written there names (core.fsmonitor, a filter) with the person's rights; Fieldbook's own checkpoints take its place",
   ),
   off('ui-deliverables', "the pane of dsh's own web UI that shows a turn's changes: it needs workspace-changes, and would not load without it"),
+  set(
+    'connection',
+    // A patch replaces a row's whole configuration, so dsh's own list of trusted hosts is restated as dsh has it.
+    { trustedHosts: new JsExpression('ctx.webStartup.trustedHosts'), cookieMaxAgeDays: 1 },
+    "dsh's sign-in cookie lasts one day, not dsh's 30, so that a copied cookie opens dsh for no longer",
+  ),
   set('session-query-sqlite', { path: ':memory:', openAt: 'first-search' }, 'session search, which is off as shipped'),
 ]
 

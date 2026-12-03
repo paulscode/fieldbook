@@ -187,6 +187,7 @@ describe('the generated patch, as dsh reads it', () => {
 
   it('sets the other rows exactly so', () => {
     expect(entry(patch, 'web-runtime').config).toEqual({ openBrowser: false, printUrl: true, publicUrl: new JsExpression('ctx.webStartup.publicUrl'), surfaceContext: false })
+    expect(entry(patch, 'connection').config).toEqual({ trustedHosts: new JsExpression('ctx.webStartup.trustedHosts'), cookieMaxAgeDays: 1 })
     expect(entry(patch, 'session-query-sqlite').config).toEqual({ path: ':memory:', openAt: 'first-search' })
     expect(entry(patch, 'goal').config).toEqual({ defaultMaxGoalRounds: 12 })
     expect(entry(patch, 'agent-preset-registry').config).toEqual({ default: 'fieldbook' })
@@ -219,7 +220,11 @@ describe('the generated patch, as dsh reads it', () => {
   })
 
   it("writes dsh's expressions with dsh's tag, and nothing else as an expression", () => {
-    expect(patch.split('\n').filter((line) => line.includes('!!js'))).toEqual(['    publicUrl: !!js "ctx.webStartup.publicUrl"', '    workspaceRoot: !!js "process.cwd()"'])
+    expect(patch.split('\n').filter((line) => line.includes('!!js'))).toEqual([
+      '    publicUrl: !!js "ctx.webStartup.publicUrl"',
+      '    trustedHosts: !!js "ctx.webStartup.trustedHosts"',
+      '    workspaceRoot: !!js "process.cwd()"',
+    ])
   })
 
   it('leaves the subagent row alone, so its limits can change while dsh runs', () => {

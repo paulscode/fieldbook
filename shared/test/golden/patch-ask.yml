@@ -176,6 +176,12 @@
 - id: ui-deliverables
   disabled: true
 
+# dsh's sign-in cookie lasts one day, not dsh's 30, so that a copied cookie opens dsh for no longer
+- id: connection
+  config:
+    trustedHosts: !!js "ctx.webStartup.trustedHosts"
+    cookieMaxAgeDays: 1
+
 # session search, which is off as shipped
 - id: session-query-sqlite
   config:

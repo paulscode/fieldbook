@@ -1,9 +1,9 @@
 // The pinned dsh, started with Fieldbook's patch against an Outcrop dev stack whose engine follows the tool calls a
 // prompt scripts ("[[call <tool> <json>]]"). It shows that dsh works as Fieldbook configures it (the hot-reload rows
-// and workspace-changes switched off among the rest): a session runs a tool call and answers, a command that leaves
-// the sandbox asks first, the event stream carries the approval, the subagent limits Fieldbook sets while dsh runs
-// take effect, and dsh's own settings cannot change a row the patch states. Then the checks before and after a start
-// pass.
+// and workspace-changes switched off among the rest, the sign-in cookie good for a day): a session runs a tool call
+// and answers, a command that leaves the sandbox asks first, the event stream carries the approval, the subagent
+// limits Fieldbook sets while dsh runs take effect, and dsh's own settings cannot change a row the patch states. Then
+// the checks before and after a start pass.
 //
 // Needs FIELDBOOK_DSH_ROOT (the pinned dsh), FIELDBOOK_TEST_SERVER (the dev stack's address, for example
 // http://127.0.0.1:18188) and FIELDBOOK_TEST_TOKEN_FILE (a file holding a token for it, which the test copies
@@ -60,6 +60,8 @@ function messageText(data: WebSocket.RawData): string {
 }
 
 interface Gateway {
+  /** How long the sign-in cookie lasts, in seconds, as dsh set it. */
+  readonly cookieMaxAge: string | undefined
   rpc(method: string, args: unknown): Promise<unknown>
   open(endpoint: string, args: unknown, onFrame: (frame: { type: string; value?: unknown }) => void): void
   close(): void
@@ -68,7 +70,8 @@ interface Gateway {
 /** A minimal client of dsh's web gateway: sign in with the launch URL's token, then calls and streams. */
 async function connect(launchUrl: string, onEvent: (event: Record<string, unknown>, answer: (outcome: unknown) => Promise<unknown>) => void): Promise<Gateway> {
   const signIn = await fetch(launchUrl, { redirect: 'manual' })
-  const cookie = (signIn.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+  const setCookie = signIn.headers.get('set-cookie') ?? ''
+  const cookie = setCookie.split(';', 1)[0] ?? ''
   const origin = new URL(launchUrl).origin
   const rpc = async (method: string, args: unknown): Promise<unknown> => {
     const response = await fetch(`${origin}/api/${method}`, {
@@ -108,7 +111,7 @@ async function connect(launchUrl: string, onEvent: (event: Record<string, unknow
       onEvent(value, (outcome) => rpc('$events/result', { clientId, eventId: value['eventId'], outcome }))
     })
   })
-  return { rpc, open, close: () => socket.close() }
+  return { cookieMaxAge: /;\s*Max-Age=(\d+)/i.exec(setCookie)?.[1], rpc, open, close: () => socket.close() }
 }
 
 describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's patch${SKIPPED === undefined ? '' : ` (skipped: ${SKIPPED})`}`, () => {
@@ -176,7 +179,7 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
   })
 
-  it('starts with the hot-reload rows switched off, and passes the checks after a start', async () => {
+  it('starts with the hot-reload rows switched off and a cookie good for a day, and passes the checks after a start', async () => {
     const started = spawn(process.execPath, [DSH, 'web', '--patch', patchFile(), '--no-open', '--port', '0'], { cwd: paths().runDir, env: env(), stdio: ['ignore', 'pipe', 'pipe'] })
     child = started
     const launchUrl = await new Promise<string>((resolve, reject) => {
@@ -202,6 +205,7 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
       approvals.push(`${String(event['event'])}:${request?.toolName ?? ''}`)
       if (event['event'] === 'approval/request') void answer({ kind: 'result', value: 'allowed-once' })
     })
+    expect(gateway.cookieMaxAge).toBe(String(24 * 60 * 60))
     const presets = await gateway.rpc('agentPresets/list', {})
     const catalog = await gateway.rpc('session/modelCatalog', {})
     expect(checkRunning({ presets, providers: catalog, output })).toEqual({ ok: true, findings: [] })

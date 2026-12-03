@@ -785,12 +785,15 @@
 # == @deepseek-ai/dsh-web-app
 - id: modules
   name: '@deepseek-ai/dsh-client-modules'
+# == @deepseek-ai/dsh-web-app, patched by /home/YOU/.config/fieldbook/dsh.patch.yml
 - id: connection
   name: '@deepseek-ai/dsh-client-connection'
   inject:
     - webStartup
   config:
     trustedHosts: !!js ctx.webStartup.trustedHosts
+    cookieMaxAgeDays: 1
+# == @deepseek-ai/dsh-web-app
 - id: file-upload
   name: '@deepseek-ai/dsh-client-file-upload'
 - id: api-remotes
