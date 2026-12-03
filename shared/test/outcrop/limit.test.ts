@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { capacityFromStatus, subagentLimit } from '../../src/outcrop/limit.ts'
-import type { ServerCapacity, SubagentSetting } from '../../src/outcrop/limit.ts'
+import type { ServerCapacity, SubagentLimitDecision, SubagentSetting } from '../../src/outcrop/limit.ts'
 import { parseStatus } from '../../src/outcrop/status.ts'
+import type { TokenLimit } from '../../src/outcrop/status.ts'
 
-function server(atOnce: number, keptReady = 1, othersRunning = 0, tokenConcurrency: number | null = null): ServerCapacity {
+function server(atOnce: number, keptReady = 1, othersRunning: number | 'unclear' = 0, tokenConcurrency: TokenLimit = null): ServerCapacity {
   return { atOnce, keptReady, othersRunning, tokenConcurrency }
 }
 
@@ -128,6 +129,42 @@ const TABLE: Row[] = [
     "This computer's token allows one request at once, and 1 session is running here, so sessions do not start subagents for now.",
   ],
   ["a number is the person's choice, whatever others run", 1, server(1, 1, 5), 1, 1, 1, 'You allow one subagent at a time. This server keeps one conversation ready: each time the work passes between the agent and a subagent, the prompt is read again.'],
+  [
+    'auto when the server does not say how busy it is',
+    'auto',
+    server(4, 1, 'unclear'),
+    1,
+    0,
+    0,
+    'This server answers 4 conversations at once but did not say how many of them are busy now, so sessions do not start subagents for now.',
+  ],
+  [
+    'a number, when the server does not say how busy it is',
+    2,
+    server(1, 1, 'unclear'),
+    1,
+    1,
+    2,
+    'You allow 2 subagents at a time. This server keeps one conversation ready: each time the work passes between the agent and a subagent, the prompt is read again.',
+  ],
+  [
+    "auto when the token's limit is unclear",
+    'auto',
+    server(4, 1, 0, 'unclear'),
+    1,
+    0,
+    0,
+    "This server did not say clearly how many requests this computer's token may make at once, so Fieldbook counts one: sessions do not start subagents for now.",
+  ],
+  [
+    "a number when the token's limit is unclear",
+    3,
+    server(1, 1, 0, 'unclear'),
+    1,
+    0,
+    0,
+    "This server did not say clearly how many requests this computer's token may make at once, so Fieldbook counts one: sessions do not start subagents for now.",
+  ],
 ]
 
 describe('subagentLimit', () => {
@@ -164,13 +201,93 @@ describe('capacityFromStatus', () => {
       queue: { running: 3, waiting: 2 },
       you: {
         token: { concurrency: 2 },
-        requests: [{ phase: 'reading' }, { phase: 'answering' }, { phase: 'queued' }, { phase: 'held' }],
+        requests: [
+          { rid: 'r1', phase: 'reading' },
+          { rid: 'r2', phase: 'answering' },
+          { rid: 'r3', phase: 'queued' },
+          { rid: 'r4', phase: 'held' },
+        ],
       },
     })
     expect(capacityFromStatus(status)).toEqual({ atOnce: 4, keptReady: 5, othersRunning: 1, tokenConcurrency: 2 })
   })
 
-  it('counts what the status leaves out as the plan does: one at a time, one kept ready, nobody else', () => {
-    expect(capacityFromStatus(parseStatus({}))).toEqual({ atOnce: 1, keptReady: 1, othersRunning: 0, tokenConcurrency: null })
+  it("counts each of this token's requests once, and one listed without its ID as someone else's", () => {
+    const requests = [{ rid: 'r1', phase: 'thinking' }, { rid: 'r1', phase: 'thinking' }, { rid: 'r1', phase: 'answering' }, { phase: 'reading' }, { rid: 7, phase: 'reading' }]
+    const status = parseStatus({ conversations: { at_once: 4 }, queue: { running: 3 }, you: { token: { concurrency: null }, requests } })
+    expect(capacityFromStatus(status)).toMatchObject({ othersRunning: 2 })
+  })
+
+  it("takes only an explicit null as no limit on the token's requests", () => {
+    const capacity = (token: unknown): ServerCapacity | null => capacityFromStatus(parseStatus({ you: { token } }))
+    expect(capacity({ concurrency: null })?.tokenConcurrency).toBeNull()
+    expect(capacity({ concurrency: 0 })?.tokenConcurrency).toBe(0)
+    expect(capacity({ concurrency: 3 })?.tokenConcurrency).toBe(3)
+    for (const token of [{}, { concurrency: '3' }, { concurrency: 2.5 }, { concurrency: -1 }, { concurrency: true }, { concurrency: [3] }, 'none']) {
+      expect(capacity(token)?.tokenConcurrency).toBe('unclear')
+    }
+  })
+
+  it('counts what the status leaves out as the cautious case: one at a time, one kept ready, all busy, the token unclear', () => {
+    expect(capacityFromStatus(parseStatus({}))).toEqual({ atOnce: 1, keptReady: 1, othersRunning: 'unclear', tokenConcurrency: 'unclear' })
+  })
+})
+
+// The review's malformed answers (and what Fieldbook allowed for each before): none of them allows more than the
+// same answer, well formed, would.
+describe('the rule, from what a server answers', () => {
+  /** A server answering 8 conversations at once, running this token's one request, its token allowing 2 at once. */
+  function answer(change: { readonly queue?: unknown; readonly you?: unknown; readonly token?: unknown } = {}): unknown {
+    return {
+      conversations: { at_once: 8, kept_ready: 2 },
+      queue: 'queue' in change ? change.queue : { running: 1, waiting: 0 },
+      you: 'you' in change ? change.you : { token: 'token' in change ? change.token : { concurrency: 2 }, requests: [{ rid: 'r1', phase: 'thinking' }] },
+    }
+  }
+
+  function decide(value: unknown, setting: SubagentSetting = 'auto'): SubagentLimitDecision {
+    return subagentLimit({ setting, server: capacityFromStatus(parseStatus(value)), sessionsRunning: 1 })
+  }
+
+  const UNCLEAR_TOKEN = "This server did not say clearly how many requests this computer's token may make at once, so Fieldbook counts one: sessions do not start subagents for now."
+
+  it('allows what a well-formed answer allows', () => {
+    expect(decide(answer())).toMatchObject({ depth: 1, atOnce: 1 })
+    expect(decide(answer({ token: { concurrency: null } }))).toMatchObject({ depth: 1, atOnce: 7 })
+    expect(decide(answer({ token: { concurrency: null }, queue: { running: 3 } }))).toMatchObject({ depth: 1, atOnce: 5 })
+  })
+
+  it.each([
+    ['as text (was 7 at once)', { token: { concurrency: '2' } }],
+    ['"0" (was 7)', { token: { concurrency: '0' } }],
+    ['2.5 (was 7)', { token: { concurrency: 2.5 } }],
+    ['-1 (was 7)', { token: { concurrency: -1 } }],
+    ['an object (was 7)', { token: { concurrency: { max: 2 } } }],
+    ['left out (was 7)', { token: { rpm: 60 } }],
+    ['left out with the whole token (was 6)', { you: { requests: [] } }],
+  ])("allows none when the token's limit is %s", (_case, change) => {
+    expect(decide(answer(change))).toEqual({ depth: 0, atOnce: 0, reason: UNCLEAR_TOKEN })
+    expect(decide(answer(change), 4)).toEqual({ depth: 0, atOnce: 0, reason: UNCLEAR_TOKEN })
+  })
+
+  it.each([
+    ['as text (was 7 at once)', { queue: { running: '3' } }],
+    ['2.5 (was 7)', { queue: { running: 2.5 } }],
+    ['-3 (was 7)', { queue: { running: -3 } }],
+    ['1e308 (was 7)', { queue: { running: 1e308 } }],
+    ['null (was 7)', { queue: { running: null } }],
+    ['left out (was 7)', { queue: { waiting: 0 } }],
+    ['left out with the whole queue (was 7)', { queue: 'busy' }],
+  ])('allows none on auto when the count of running requests is %s', (_case, change) => {
+    expect(decide(answer({ ...change, token: { concurrency: null } }))).toEqual({
+      depth: 0,
+      atOnce: 0,
+      reason: 'This server answers 8 conversations at once but did not say how many of them are busy now, so sessions do not start subagents for now.',
+    })
+  })
+
+  it("counts this token's request once when the answer lists it three times (was 7 at once)", () => {
+    const you = { token: { concurrency: null }, requests: [1, 2, 3].map(() => ({ rid: 'r1', phase: 'thinking' })) }
+    expect(decide(answer({ you, queue: { running: 3 } }))).toMatchObject({ depth: 1, atOnce: 5 })
   })
 })

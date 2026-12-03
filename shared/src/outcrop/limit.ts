@@ -9,9 +9,12 @@
 // - The token's own limit counts too: nothing plans for more requests at once than the token may make, because the
 //   server refuses the extra one at once.
 // - A server without the status endpoint counts as answering one at a time and keeping one ready.
+// - What a status leaves out, or sends in a form it should not have, counts as the cautious case: one conversation at
+//   a time, one kept ready, all of them busy, the token one request at a time. Only an explicit `null` for the token's
+//   limit means that it has none.
 // - dsh's limit applies to each session's own tree, so with several sessions running each gets the total divided by
 //   the number running, rounded down.
-import type { OutcropStatus } from './status.ts'
+import type { OutcropStatus, TokenLimit } from './status.ts'
 
 /** The person's setting. */
 export type SubagentSetting = 'auto' | 'off' | number
@@ -22,10 +25,16 @@ export interface ServerCapacity {
   readonly atOnce: number
   /** How many conversations can take turns without their prompts being read again. */
   readonly keptReady: number
-  /** Other people's requests (other tokens, other apps) running now. */
-  readonly othersRunning: number
-  /** How many requests this computer's token may have at once; `null` for no limit. */
-  readonly tokenConcurrency: number | null
+  /**
+   * Other people's requests (other tokens, other apps) running now; `'unclear'` when the server did not say how many
+   * requests it runs, which counts as all of its conversations busy.
+   */
+  readonly othersRunning: number | 'unclear'
+  /**
+   * How many requests this computer's token may have at once: `null` for no limit; `'unclear'` when the server did not
+   * say clearly, which counts as one.
+   */
+  readonly tokenConcurrency: TokenLimit
 }
 
 export interface SubagentLimitInput {
@@ -49,9 +58,13 @@ export interface SubagentLimitDecision {
 /** How a server that does not report its capacity is counted. */
 export const UNREPORTED_CAPACITY: ServerCapacity = { atOnce: 1, keptReady: 1, othersRunning: 0, tokenConcurrency: null }
 
+/** The phases of one of this token's requests while the engine works on it. */
+const RUNNING_PHASES: ReadonlySet<string | null> = new Set(['reading', 'thinking', 'answering'])
+
 /**
  * The subagent limit for each session.
- * @throws TypeError for a setting or count that is not a whole number, 0 or more.
+ * @throws TypeError for a setting or count that is not a whole number, 0 or more (where `'unclear'`, or `null` for
+ * the token's limit, is not what it is).
  */
 export function subagentLimit(input: SubagentLimitInput): SubagentLimitDecision {
   const { setting } = input
@@ -60,8 +73,8 @@ export function subagentLimit(input: SubagentLimitInput): SubagentLimitDecision 
   if (input.server !== null) {
     checkCount('atOnce', input.server.atOnce)
     checkCount('keptReady', input.server.keptReady)
-    checkCount('othersRunning', input.server.othersRunning)
-    if (input.server.tokenConcurrency !== null) checkCount('tokenConcurrency', input.server.tokenConcurrency)
+    if (input.server.othersRunning !== 'unclear') checkCount('othersRunning', input.server.othersRunning)
+    if (input.server.tokenConcurrency !== null && input.server.tokenConcurrency !== 'unclear') checkCount('tokenConcurrency', input.server.tokenConcurrency)
   }
   if (setting === 'off') return none('Subagents are off in your settings.')
   if (setting === 0) return none('Your settings allow no subagents.')
@@ -69,23 +82,35 @@ export function subagentLimit(input: SubagentLimitInput): SubagentLimitDecision 
   const reported = input.server !== null
   const server = input.server ?? UNREPORTED_CAPACITY
   const sessions = Math.max(1, input.sessionsRunning)
+  // What the server did not say clearly counts as the cautious case: all of its conversations busy, and the token
+  // allowing one request at a time (the parent's).
+  const busyUnclear = server.othersRunning === 'unclear'
+  const tokenUnclear = server.tokenConcurrency === 'unclear'
+  const othersRunning = server.othersRunning === 'unclear' ? server.atOnce : server.othersRunning
+  const tokenConcurrency = server.tokenConcurrency === 'unclear' ? 1 : server.tokenConcurrency
 
-  const wanted = setting === 'auto' ? server.atOnce - sessions - server.othersRunning : setting
-  const tokenRoom = server.tokenConcurrency === null ? Number.POSITIVE_INFINITY : server.tokenConcurrency - sessions
+  const wanted = setting === 'auto' ? server.atOnce - sessions - othersRunning : setting
+  const tokenRoom = tokenConcurrency === null ? Number.POSITIVE_INFINITY : tokenConcurrency - sessions
   const total = Math.max(0, Math.min(wanted, tokenRoom))
   const each = Math.floor(total / sessions)
   const tokenLimits = tokenRoom < wanted
-  const tokenNote = `this computer's token allows ${count(server.tokenConcurrency ?? 0, 'request')} at once`
+  const tokenNote = `this computer's token allows ${count(tokenConcurrency ?? 0, 'request')} at once`
 
   if (each === 0) {
     if (setting === 'auto' && !reported) {
       return none('This server does not say how many conversations it answers at once, so Fieldbook counts it as one at a time: new sessions do not start subagents.')
     }
     if (setting === 'auto' && server.atOnce <= 1) return none('This server answers one conversation at a time, so new sessions do not start subagents.')
+    if (tokenUnclear) {
+      return none("This server did not say clearly how many requests this computer's token may make at once, so Fieldbook counts one: sessions do not start subagents for now.")
+    }
+    if (setting === 'auto' && busyUnclear) {
+      return none(`This server answers ${count(server.atOnce, 'conversation')} at once but did not say how many of them are busy now, so sessions do not start subagents for now.`)
+    }
     if (tokenLimits) return none(`${upperFirst(tokenNote)}, and ${running(sessions)} here, so sessions do not start subagents for now.`)
     if (setting === 'auto' && wanted <= 0) {
       return none(
-        `This server answers ${count(server.atOnce, 'conversation')} at once, and all of them are busy now (${count(sessions, 'session')} here, ${count(server.othersRunning, 'request')} from others), so sessions do not start subagents for now.`,
+        `This server answers ${count(server.atOnce, 'conversation')} at once, and all of them are busy now (${count(sessions, 'session')} here, ${count(othersRunning, 'request')} from others), so sessions do not start subagents for now.`,
       )
     }
     const room = setting === 'auto' ? `This server has room for ${count(total, 'more conversation')}` : `You allow ${count(setting, 'subagent')} at a time`
@@ -94,7 +119,7 @@ export function subagentLimit(input: SubagentLimitInput): SubagentLimitDecision 
 
   const subagents = `${count(each, 'subagent')} at a time`
   if (setting === 'auto') {
-    const busy = sessions + server.othersRunning
+    const busy = sessions + othersRunning
     const who = sessions === 1 ? 'this session' : `each of the ${sessions} sessions running here`
     const token = tokenLimits ? `, and ${tokenNote}` : ''
     const reason = `This server answers ${count(server.atOnce, 'conversation')} at once and ${busy === 1 ? '1 is' : `${busy} are`} running${token}, so ${who} may run ${subagents}.`
@@ -107,14 +132,26 @@ export function subagentLimit(input: SubagentLimitInput): SubagentLimitDecision 
   return { depth: 1, atOnce: each, reason: `${allowed}. ${readiness(reported, server.keptReady, sessions)}` }
 }
 
-/** The server's capacity from its status; `null` when it has no status endpoint. */
+/**
+ * The server's capacity from its status; `null` when it has no status endpoint.
+ *
+ * What the status leaves out, or sends malformed, counts as the cautious case: one conversation at a time
+ * (`at_once`), one kept ready (`kept_ready`), all of them busy when it does not say how many requests it runs
+ * (`queue.running`), and the token's limit unclear (`you.token.concurrency`, where only an explicit `null` means no
+ * limit). Of this token's own requests, each running one is counted once, by its ID; one listed without an ID counts
+ * as someone else's.
+ */
 export function capacityFromStatus(status: OutcropStatus | null): ServerCapacity | null {
   if (status === null) return null
-  const yoursRunning = (status.you.requests ?? []).filter((request) => request.phase === 'reading' || request.phase === 'thinking' || request.phase === 'answering').length
+  const yours = new Set<string>()
+  for (const request of status.you.requests ?? []) {
+    if (request.rid !== null && RUNNING_PHASES.has(request.phase)) yours.add(request.rid)
+  }
+  const running = status.queue.running
   return {
     atOnce: status.conversations.atOnce ?? UNREPORTED_CAPACITY.atOnce,
     keptReady: status.conversations.keptReady ?? UNREPORTED_CAPACITY.keptReady,
-    othersRunning: Math.max(0, (status.queue.running ?? 0) - yoursRunning),
+    othersRunning: running === null ? 'unclear' : Math.max(0, running - yours.size),
     tokenConcurrency: status.you.token.concurrency,
   }
 }
