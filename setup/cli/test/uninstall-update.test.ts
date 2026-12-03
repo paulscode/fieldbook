@@ -103,8 +103,9 @@ async function installed(): Promise<void> {
 }
 
 describe("dsh's name for a project's sessions folder", () => {
-  it('is what the pinned dsh wrote for the question folder, and escapes what is not plain', () => {
-    expect(dshProjectKey('/mnt/Black/fieldbook-test/tmp/setup-work/fh1/cache/first-question')).toBe('--mnt-Black-fieldbook-test-tmp-setup-work-fh1-cache-first-question--')
+  // As the pinned dsh named the question's folder in a run of setup (dsh-session-persistence-jsonl, projectKey).
+  it('is what the pinned dsh writes for the question folder, and escapes what is not plain', () => {
+    expect(dshProjectKey('/home/you/.cache/fieldbook/first-question')).toBe('--home-you-.cache-fieldbook-first-question--')
     expect(dshProjectKey('/home/you/my project//x')).toBe('--home-you-my~0020project-x--')
     expect(dshProjectKey('/')).toBe('--root--')
   })
