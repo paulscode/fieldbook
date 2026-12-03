@@ -6,7 +6,7 @@ import { agentFiles } from '../../src/agent/files.ts'
 import { identityOf } from '../../src/agent/processes.ts'
 import { isLive, locateAgent, parseWhere, readWhere, removeWhere, runningElsewhere, thisMachine, writeWhere } from '../../src/agent/where.ts'
 import type { WhereRecord } from '../../src/agent/where.ts'
-import { fieldbookPaths } from '../../src/paths.ts'
+import { fieldbookPaths, runDirName } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
 
 const linux = process.platform === 'linux'
@@ -35,7 +35,7 @@ async function recordOfThisProcess(runDir: string): Promise<WhereRecord> {
 
 describe('agent.where', () => {
   it('is in the data folder, the same for every session; the runtime folders differ', () => {
-    expect(withRuntime.runDir).toBe(join(root, 'runtime', 'fieldbook'))
+    expect(withRuntime.runDir).toBe(join(root, 'runtime', runDirName(withRuntime.dataDir)))
     expect(withoutRuntime.runDir).toBe(join(withoutRuntime.dataDir, 'run'))
     expect(agentFiles(withRuntime).where).toBe(agentFiles(withoutRuntime).where)
     expect(agentFiles(withRuntime).where).toBe(join(withRuntime.dataDir, 'agent.where'))

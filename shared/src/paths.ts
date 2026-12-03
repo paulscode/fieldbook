@@ -1,8 +1,9 @@
 // Where Fieldbook keeps its files. Every path is a function of an environment object, so nothing here reads the
 // real environment. The one thing read from the disk is whether the runtime folder is the person's own (see
 // PathOptions); tests pass a stand-in for that.
+import { createHash } from 'node:crypto'
 import { statSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 
 /** The environment variables that decide where Fieldbook's files live. `process.env` fits. */
 export interface PathEnvironment {
@@ -48,8 +49,9 @@ export interface FieldbookPaths {
   readonly agentsHome: string
   /**
    * The runtime folder: where the running agent keeps its files, and the folder dsh is started in (never a
-   * project). `$XDG_RUNTIME_DIR/fieldbook` when that folder is the person's own, so that it is on this computer's
-   * own disk and gone after a reboot; otherwise `run` in the Fieldbook home. Mode 0700.
+   * project). `$XDG_RUNTIME_DIR/fieldbook-<tag>` when that folder is the person's own, so that it is on this
+   * computer's own disk and gone after a reboot, with the tag of this Fieldbook home's data folder (runDirName), so
+   * that two homes of one person never share it; otherwise `run` in the Fieldbook home. Mode 0700.
    */
   readonly runDir: string
   /** Where the running agent is: process IDs, versions, state. Never its sign-in URL. Mode 0600. */
@@ -104,14 +106,35 @@ export function fieldbookPaths(env: PathEnvironment, options: PathOptions = {}):
   }
   const runtime = env.XDG_RUNTIME_DIR
   const isPrivate = options.isPrivateFolder ?? isPrivateFolderOnDisk
+  const dataDir = join(xdgBase(env.XDG_DATA_HOME, join(home, '.local', 'share')), 'fieldbook')
   return layout({
-    dataDir: join(xdgBase(env.XDG_DATA_HOME, join(home, '.local', 'share')), 'fieldbook'),
+    dataDir,
     configDir: join(xdgBase(env.XDG_CONFIG_HOME, join(home, '.config')), 'fieldbook'),
     stateDir: join(xdgBase(env.XDG_STATE_HOME, join(home, '.local', 'state')), 'fieldbook'),
     cacheDir: join(xdgBase(env.XDG_CACHE_HOME, join(home, '.cache')), 'fieldbook'),
     binDir: join(home, '.local', 'bin'),
-    runtimeDir: runtime !== undefined && isAbsolute(runtime) && isPrivate(runtime) ? join(runtime, 'fieldbook') : undefined,
+    runtimeDir: runtime !== undefined && isAbsolute(runtime) && isPrivate(runtime) ? join(runtime, runDirName(dataDir)) : undefined,
   })
+}
+
+/**
+ * The name of a Fieldbook home's runtime folder in `$XDG_RUNTIME_DIR`: `fieldbook-` and the first 16 hex digits of
+ * the SHA-256 of its data folder, as written (no link resolved: the name is worked out without looking at the disk).
+ * One person's homes then each have their own folder there, and so their own agent: 16 hex digits are 64 bits, so
+ * that two folders of one person never get the same name by chance, and the agent's socket path stays well inside
+ * the limit of a socket's path (`/run/user/1000/fieldbook-0123456789abcdef/agent.sock` is 52 bytes).
+ */
+export function runDirName(dataDir: string): string {
+  return `fieldbook-${createHash('sha256').update(dataDir).digest('hex').slice(0, 16)}`
+}
+
+/**
+ * Whether a folder is one that fieldbookPaths gives for this Fieldbook home, whatever the XDG_RUNTIME_DIR: `run` in
+ * its data folder, or a folder named runDirName of its data folder. A folder that a record names is trusted only then.
+ */
+export function isOwnRunDir(paths: Pick<FieldbookPaths, 'dataDir'>, folder: string): boolean {
+  if (!isAbsolute(folder)) return false
+  return folder === join(paths.dataDir, 'run') || (basename(folder) === runDirName(paths.dataDir) && folder === join(folder, '.'))
 }
 
 interface BaseFolders {

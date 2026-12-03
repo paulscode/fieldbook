@@ -785,6 +785,7 @@ describe('what status says', () => {
   const ready: AgentStatus = {
     state: 'ready',
     supervisorPid: 4242,
+    dataDir: '/home/you/.local/share/fieldbook',
     dshPid: 4243,
     startedBy: 'vscode',
     environment: { removed: [], proxies: [] },

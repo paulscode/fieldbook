@@ -11,14 +11,14 @@ import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/f
 import { resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
 import { readWhere } from '../../src/agent/where.ts'
 import { bootId, identityOf, isAlive, waitForExit } from '../../src/agent/processes.ts'
-import { cancelTurn, createSession, describeSettings, followSession, promptSession, sessionEvents, sessionState, updateSettings } from '../../src/gateway/api.ts'
+import { cancelTurn, createSession, describeSettings, listSessions, followSession, promptSession, sessionEvents, sessionState, updateSettings } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
 import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
 import { loadConfig, saveConfig } from '../../src/config.ts'
 import { readCookieSecret, readToken } from '../../src/credentials.ts'
 import { generatePatch } from '../../src/patch.ts'
-import { fieldbookPaths } from '../../src/paths.ts'
+import { fieldbookPaths, runDirName } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
 import { eventually, integrationSettings, linkedDsh, makeHome, REPO_PIN, scripted, supervisorFor, testInstall } from './helpers.ts'
 import type { HomeOptions, TestHome } from './helpers.ts'
@@ -519,6 +519,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
           state: 'ready',
           host: hostname(),
           bootId: (await bootId()) ?? null,
+          dataDir: target.paths.dataDir,
           supervisor: { pid: 2147483646, startTime: '1' },
           dsh: { pid, startTime },
           startedBy: 'cli',
@@ -958,8 +959,8 @@ describe.skipIf(settings === undefined)('the shared agent, for clients whose XDG
   it('is one agent: clients starting it at the same moment from both folders get the same one, and a supervisor from the other folder steps back', async () => {
     const target = await home({}, { layout: 'xdg' })
     const other = otherSession(target)
-    expect(other.paths.runDir).toBe(join(target.root, 'runtime-b', 'fieldbook'))
-    expect(target.paths.runDir).toBe(join(target.root, 'runtime', 'fieldbook'))
+    expect(other.paths.runDir).toBe(join(target.root, 'runtime-b', runDirName(target.paths.dataDir)))
+    expect(target.paths.runDir).toBe(join(target.root, 'runtime', runDirName(target.paths.dataDir)))
     expect(other.paths.dataDir).toBe(target.paths.dataDir)
 
     const [first, second] = await Promise.all([connect(target), connectFrom(other, target)])
@@ -987,6 +988,47 @@ describe.skipIf(settings === undefined)('the shared agent, for clients whose XDG
     // Either client stops it; the record goes with it.
     expect(await stopAgent(losing.paths, { force: true })).toBe('stopped')
     expect(existsSync(agentFiles(target.paths).where)).toBe(false)
+  })
+
+  it('gives two Fieldbook homes that share XDG_RUNTIME_DIR an agent each, each with its own dsh home', async () => {
+    const first = await home({}, { layout: 'xdg' })
+    const runtime = first.env['XDG_RUNTIME_DIR'] ?? ''
+    const second = await home({}, { layout: 'xdg', runtimeDir: runtime })
+    expect(second.paths.dataDir).not.toBe(first.paths.dataDir)
+    expect(first.paths.runDir).toBe(join(runtime, runDirName(first.paths.dataDir)))
+    expect(second.paths.runDir).toBe(join(runtime, runDirName(second.paths.dataDir)))
+    expect(second.paths.runDir).not.toBe(first.paths.runDir)
+    const [one, two] = await Promise.all([connect(first), connect(second)])
+    expect(two.status.supervisorPid).not.toBe(one.status.supervisorPid)
+    expect(two.status.dshPid).not.toBe(one.status.dshPid)
+    expect(one.status.dataDir).toBe(first.paths.dataDir)
+    expect(two.status.dataDir).toBe(second.paths.dataDir)
+    expect(await readAgentRecord(agentFiles(second.paths).record)).toMatchObject({ dataDir: second.paths.dataDir, supervisor: { pid: two.status.supervisorPid } })
+    // Each agent has its own sessions: one made through one agent is not the other's.
+    const made: string[] = []
+    for (const [connection, target] of [
+      [one, first],
+      [two, second],
+    ] as const) {
+      const gw = await GatewayClient.signIn(connection.launchUrl)
+      try {
+        made.push((await createSession(gw, { cwd: target.project })).sessionId)
+      } finally {
+        gw.close()
+      }
+    }
+    for (const [index, connection] of [one, two].entries()) {
+      const gw = await GatewayClient.signIn(connection.launchUrl)
+      try {
+        const ids = (await listSessions(gw)).map((session) => session.sessionId)
+        expect(ids).toContain(made[index])
+        expect(ids).not.toContain(made[1 - index])
+      } finally {
+        gw.close()
+      }
+    }
+    expect(await stopAgent(second.paths, { force: true })).toBe('stopped')
+    expect((await agentStatus(first.paths))?.supervisorPid).toBe(one.status.supervisorPid)
   })
 
   it("does not start dsh with a native helper for ws planted in the home folder's module folders, which the supervisor does not load either", async () => {

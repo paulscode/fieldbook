@@ -129,6 +129,8 @@ export type ServeOutcome =
 export interface AgentStatus {
   readonly state: AgentState
   readonly supervisorPid: number
+  /** The data folder of the Fieldbook home this supervisor serves; clients of another home refuse it. */
+  readonly dataDir: string | null
   readonly dshPid: number | null
   /** The kind of client that started the agent; every command the agent runs gets its environment. */
   readonly startedBy: string | null
@@ -954,6 +956,7 @@ class Supervisor {
       state,
       host: this.#machine.host,
       bootId: this.#machine.bootId,
+      dataDir: this.#options.paths.dataDir,
       supervisor: this.#self,
       dsh: this.#dsh === undefined ? null : this.#dshIdentity,
       startedBy: this.#options.startedBy ?? null,
@@ -1033,7 +1036,7 @@ class Supervisor {
 
   #handlers(): Record<string, ControlHandler> {
     return {
-      ping: () => ({ supervisorPid: process.pid, state: this.#state }),
+      ping: () => ({ supervisorPid: process.pid, state: this.#state, dataDir: this.#options.paths.dataDir }),
       status: async (): Promise<ControlAnswer> => ({ ...(await this.#status()) }),
       signin: () => this.#signIn(),
       stop: async (request) => this.#stopRequest(request),
@@ -1098,6 +1101,7 @@ class Supervisor {
     return {
       state: this.#state,
       supervisorPid: process.pid,
+      dataDir: this.#options.paths.dataDir,
       dshPid: this.#dsh?.pid ?? null,
       startedBy: this.#options.startedBy ?? null,
       environment: this.#environment,

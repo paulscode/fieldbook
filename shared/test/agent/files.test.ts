@@ -27,6 +27,7 @@ const RECORD: AgentRecord = {
   state: 'ready',
   host: 'your-computer',
   bootId: '0b5e6a4c-5a3e-4f7e-9d3a-0123456789ab',
+  dataDir: '/home/you/.local/share/fieldbook',
   supervisor: { pid: 4242, startTime: '1234567' },
   dsh: { pid: 4243, startTime: '1234580' },
   startedBy: 'vscode',
@@ -359,6 +360,7 @@ describe('the status answer', () => {
       ok: true,
       state: 'ready',
       supervisorPid: 4242,
+      dataDir: '/home/you/.local/share/fieldbook',
       dshPid: 4243,
       startedBy: 'vscode',
       environment: { removed: ['NODE_OPTIONS', 7], proxies: ['HTTPS_PROXY'] },
@@ -377,6 +379,7 @@ describe('the status answer', () => {
     expect(parseAgentStatus(answer)).toEqual({
       state: 'ready',
       supervisorPid: 4242,
+      dataDir: '/home/you/.local/share/fieldbook',
       dshPid: 4243,
       startedBy: 'vscode',
       environment: { removed: ['NODE_OPTIONS'], proxies: ['HTTPS_PROXY'] },

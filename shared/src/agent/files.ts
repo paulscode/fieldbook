@@ -1,6 +1,6 @@
 // The shared agent's files, and `agent.json`, which says what the agent is.
 //
-// In the runtime folder (paths.runDir: $XDG_RUNTIME_DIR/fieldbook, or run/ in the Fieldbook home), mode 0700:
+// In the runtime folder (paths.runDir: $XDG_RUNTIME_DIR/fieldbook-<tag>, or run/ in the Fieldbook home), mode 0700:
 //   agent.json         mode 0600: the processes, versions, state and last error. Never dsh's sign-in URL: the
 //                      agent's own file tools can read any file the person can, and the URL would let the model sign
 //                      in to the agent. Clients get the URL from the control socket instead.
@@ -101,6 +101,11 @@ export interface AgentRecord {
   /** The computer, and its boot: a record from another computer (a shared home folder) or an earlier boot is stale. */
   readonly host: string
   readonly bootId: string | null
+  /**
+   * The data folder of the Fieldbook home the supervisor serves, as its paths have it. A client of another home (two
+   * homes that once shared a runtime folder, or a record that leads elsewhere) refuses that supervisor.
+   */
+  readonly dataDir: string | null
   readonly supervisor: ProcessIdentity
   /** dsh, once started: the next supervisor stops it if this one died without doing so. */
   readonly dsh: ProcessIdentity | null
@@ -169,6 +174,7 @@ export function parseAgentRecord(value: unknown): AgentRecord | undefined {
     state: state as AgentState,
     host: value['host'],
     bootId: textOrNull(value['bootId']),
+    dataDir: textOrNull(value['dataDir']),
     supervisor,
     dsh: parseIdentity(value['dsh']) ?? null,
     startedBy: textOrNull(value['startedBy']),

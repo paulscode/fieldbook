@@ -21,7 +21,7 @@ describe("sandboxFolders: Fieldbook's folders, as the sandbox treats them", () =
       readableFolders: ['/home/YOU/.local/share/fieldbook/node', '/home/YOU/.local/share/fieldbook/dsh'],
     })
     const withRuntime = sandboxFolders(fieldbookPaths({ HOME: '/home/YOU', XDG_RUNTIME_DIR: '/run/user/1000' }, { isPrivateFolder: () => true }))
-    expect(withRuntime.hiddenFolders).toEqual(['/home/YOU/.local/share/fieldbook', '/home/YOU/.config/fieldbook', '/home/YOU/.local/state/fieldbook', '/home/YOU/.cache/fieldbook', '/run/user/1000/fieldbook'])
+    expect(withRuntime.hiddenFolders).toEqual(['/home/YOU/.local/share/fieldbook', '/home/YOU/.config/fieldbook', '/home/YOU/.local/state/fieldbook', '/home/YOU/.cache/fieldbook', '/run/user/1000/fieldbook-650282d85dbe9507'])
     expect(sandboxFolders(fieldbookPaths({ FIELDBOOK_HOME: '/srv/fb' }))).toEqual({
       hiddenFolders: ['/srv/fb/data', '/srv/fb/config', '/srv/fb/state', '/srv/fb/cache'],
       readableFolders: ['/srv/fb/data/node', '/srv/fb/data/dsh'],

@@ -75,6 +75,12 @@ export interface HomeOptions {
    * (XDG_RUNTIME_DIR, mode 0700), which decides where the agent's files go.
    */
   readonly layout?: 'fieldbook-home' | 'xdg'
+  /**
+   * With `xdg`: this XDG_RUNTIME_DIR instead of a new one, and data, configuration and state folders of this home's
+   * own (XDG_DATA_HOME, XDG_CONFIG_HOME, XDG_STATE_HOME in it): another Fieldbook home of the same person, in the same
+   * session.
+   */
+  readonly runtimeDir?: string
 }
 
 /** The variables that move Fieldbook's folders, which an `xdg` home sets itself. */
@@ -84,11 +90,19 @@ export async function makeHome(settings: IntegrationSettings, extraEnv: NodeJS.P
   const root = mkdtempSync(join(tmpdir(), 'fieldbook-it-'))
   let env: NodeJS.ProcessEnv
   if (options.layout === 'xdg') {
-    const runtime = join(root, 'runtime')
-    mkdirSync(runtime, { mode: 0o700 })
-    chmodSync(runtime, 0o700)
+    let runtime = options.runtimeDir
+    if (runtime === undefined) {
+      runtime = join(root, 'runtime')
+      mkdirSync(runtime, { mode: 0o700 })
+      chmodSync(runtime, 0o700)
+    }
     env = { ...process.env, ...extraEnv, HOME: join(root, 'home'), XDG_RUNTIME_DIR: runtime, FIELDBOOK_DSH_ROOT: settings.dshRoot }
     for (const name of FOLDER_VARIABLES.filter((variable) => variable !== 'XDG_RUNTIME_DIR')) delete env[name]
+    if (options.runtimeDir !== undefined) {
+      env['XDG_DATA_HOME'] = join(root, 'data')
+      env['XDG_CONFIG_HOME'] = join(root, 'config')
+      env['XDG_STATE_HOME'] = join(root, 'state')
+    }
   } else {
     env = { ...process.env, ...extraEnv, FIELDBOOK_HOME: root, FIELDBOOK_DSH_ROOT: settings.dshRoot }
   }

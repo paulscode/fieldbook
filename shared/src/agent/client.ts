@@ -2,7 +2,7 @@
 // the control socket; hold a lease while in use; ask for its status; stop it. The agent is looked for where
 // agent.where says it runs, which may be another runtime folder than this process's own (where.ts).
 import { spawn } from 'node:child_process'
-import { mkdir, open } from 'node:fs/promises'
+import { mkdir, open, realpath } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { FieldbookPaths } from '../paths.ts'
@@ -28,6 +28,8 @@ export type AgentErrorCode =
   | 'refused'
   /** Nothing answered: no agent is running. */
   | 'not-running'
+  /** The supervisor that answered serves another Fieldbook home. */
+  | 'other-home'
 
 export class AgentError extends Error {
   override name = 'AgentError'
@@ -89,7 +91,7 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
   let files = await locateAgent(paths)
   const timeoutMs = options.timeoutMs ?? 120_000
   const deadline = Date.now() + timeoutMs
-  let status = await askStatus(files)
+  let status = await askStatus(paths, files)
   if (status !== undefined && (status.state === 'failed' || status.state === 'stopping')) {
     if (status.state === 'failed') await askControl(files.socket, { type: 'stop', force: true }).catch(() => undefined)
     await waitForExit(status.supervisorPid, 30_000)
@@ -101,7 +103,7 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
   for (;;) {
     if (options.signal?.aborted === true) throw new AgentError('aborted', 'Stopped waiting for the agent.')
     files = await locateAgent(paths)
-    status = await askStatus(files)
+    status = await askStatus(paths, files)
     if (status?.state === 'ready') {
       const connection = await signIn(files, status, options)
       if (connection !== undefined) return connection
@@ -168,7 +170,7 @@ export async function stopAgent(
   { force = false, timeoutMs = 60_000 }: { force?: boolean; timeoutMs?: number } = {},
 ): Promise<'stopped' | 'not-running'> {
   const files = await locateAgent(paths)
-  const status = await askStatus(files)
+  const status = await askStatus(paths, files)
   if (status === undefined) return 'not-running'
   let answer
   try {
@@ -199,6 +201,7 @@ export async function setAgentSubagentLimit(
   { timeoutMs = 120_000 }: { timeoutMs?: number } = {},
 ): Promise<{ maxDepth: number; maxActiveSubagents: number }> {
   const files = await locateAgent(paths)
+  if ((await askStatus(paths, files)) === undefined) throw new AgentError('not-running', 'The agent is not running.')
   let answer
   try {
     answer = await askControl(files.socket, { type: 'subagent-limit', depth: limit.depth, atOnce: limit.atOnce }, { timeoutMs })
@@ -218,10 +221,14 @@ export async function setAgentSubagentLimit(
 
 /** The agent's status, or `undefined` when no supervisor answers. */
 export async function agentStatus(paths: FieldbookPaths, { timeoutMs = 10_000 }: { timeoutMs?: number } = {}): Promise<AgentStatus | undefined> {
-  return askStatus(await locateAgent(paths), timeoutMs)
+  return askStatus(paths, await locateAgent(paths), timeoutMs)
 }
 
-async function askStatus(files: AgentFiles, timeoutMs = 10_000): Promise<AgentStatus | undefined> {
+/**
+ * The status of the supervisor that answers in `files`' runtime folder, or `undefined` when none does.
+ * @throws AgentError `other-home` when it serves another Fieldbook home than `paths`'.
+ */
+async function askStatus(paths: FieldbookPaths, files: AgentFiles, timeoutMs = 10_000): Promise<AgentStatus | undefined> {
   let answer
   try {
     answer = await askControl(files.socket, { type: 'status' }, { timeoutMs })
@@ -229,7 +236,21 @@ async function askStatus(files: AgentFiles, timeoutMs = 10_000): Promise<AgentSt
     if (error instanceof AgentUnreachableError) return undefined
     throw error
   }
-  return answer['ok'] === true ? parseAgentStatus(answer) : undefined
+  const status = answer['ok'] === true ? parseAgentStatus(answer) : undefined
+  if (status !== undefined && !(status.dataDir !== null && (await sameFolder(status.dataDir, paths.dataDir)))) {
+    throw new AgentError(
+      'other-home',
+      `The agent that answers in ${files.runDir} (supervisor ${status.supervisorPid}) serves another Fieldbook home, whose data folder is ${status.dataDir ?? 'not said'}; this one's is ${paths.dataDir}. Fieldbook does not use another home's agent. Stop that agent with that home's fieldbook agent stop, then try again.`,
+    )
+  }
+  return status
+}
+
+/** Whether two paths name the same folder: as written, or once links are resolved. */
+async function sameFolder(one: string, other: string): Promise<boolean> {
+  if (one === other) return true
+  const [a, b] = await Promise.all([realpath(one).catch(() => undefined), realpath(other).catch(() => undefined)])
+  return a !== undefined && a === b
 }
 
 const STATES: readonly AgentState[] = ['starting', 'ready', 'restarting', 'failed', 'stopping']
@@ -247,6 +268,7 @@ export function parseAgentStatus(value: Readonly<Record<string, unknown>>): Agen
   return {
     state: state as AgentState,
     supervisorPid,
+    dataDir: text(value['dataDir']),
     dshPid: isPid(value['dshPid']) ? value['dshPid'] : null,
     startedBy: text(value['startedBy']),
     environment: parseEnvironmentReport(value['environment']),
