@@ -13,6 +13,10 @@ below; without them it is skipped and says why.
 | `FIELDBOOK_TEST_TOKEN_FILE` | A file holding a token for that server, mode 0600. It is read by path, copied into throwaway dsh homes and never printed | the same, but the sandbox tests |
 | `FIELDBOOK_DSH_RUN_DIR` | Optional: an empty folder for the dump test's dsh to start in; a new one in the temporary folder when unset. Never this repository: dsh reads a `.env` in the folder it starts in | `lockdown.dump.test.ts` |
 
+The extension's own tests in VS Code (`extension/test/vscode`) need neither dsh nor a server: `xvfb-run -a npm run
+test:vscode --workspace extension` downloads VS Code into `extension/.vscode-test/` and runs it with a throwaway
+profile, extensions folder and workspace, under `xvfb-run` so that no window opens on the display.
+
 `FIELDBOOK_RECORDINGS` is read by `npm test` itself: folders (separated by `:`) of recorded dsh sessions, every one of
 which the extension's projector must read without an error (`extension/test/fixtures/README.md`). Without it that
 test is skipped; the recordings in the repository are always tested.

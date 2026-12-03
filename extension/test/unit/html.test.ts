@@ -26,10 +26,15 @@ describe("the panel's page", () => {
     expect(() => contentSecurityPolicy(SOURCE, first)).not.toThrow()
   })
 
+  it("takes VS Code's own source list, quoted keywords and all", () => {
+    expect(contentSecurityPolicy("'self' https://*.vscode-cdn.net", newNonce())).toContain("style-src 'self' https://*.vscode-cdn.net; ")
+  })
+
   it('refuses a nonce or a source that could change the policy', () => {
     expect(() => contentSecurityPolicy(SOURCE, "x'; script-src *")).toThrow()
     expect(() => contentSecurityPolicy(`${SOURCE}; script-src *`, newNonce())).toThrow()
     expect(() => contentSecurityPolicy('', newNonce())).toThrow()
+    expect(() => contentSecurityPolicy(`${SOURCE}, script-src *`, newNonce())).toThrow()
   })
 
   it('carries the policy, the style sheet and the one script with its nonce', () => {

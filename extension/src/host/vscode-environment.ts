@@ -2,31 +2,9 @@
 // selection, files and links, terminals, the status bar.
 import { relative, isAbsolute } from 'node:path'
 import * as vscode from 'vscode'
-import type { ContextChip, Mode } from '../shared/model.ts'
+import type { ContextChip } from '../shared/model.ts'
 import type { HostEnvironment, HostSettings } from './host.ts'
-
-const MODES: readonly Mode[] = ['edit', 'askBeforeEdits']
-
-/** Read the `fieldbook.*` settings, for a folder; anything not valid is the default. */
-export function readSettings(configuration: Pick<vscode.WorkspaceConfiguration, 'get'>): HostSettings {
-  const mode = configuration.get<string>('defaultMode')
-  const showThinking = configuration.get<string>('showThinking')
-  const flag = (key: string, fallback: boolean): boolean => {
-    const value = configuration.get<unknown>(key)
-    return typeof value === 'boolean' ? value : fallback
-  }
-  const home = configuration.get<unknown>('home')
-  return {
-    defaultMode: MODES.includes(mode as Mode) ? (mode as Mode) : 'edit',
-    thinking: configuration.get<string>('thinking') === 'on',
-    attachOpenFile: flag('attachOpenFile', true),
-    attachSelection: flag('attachSelection', true),
-    saveBeforeTurn: flag('saveBeforeTurn', true),
-    sendWithEnter: flag('sendWithEnter', true),
-    showThinking: showThinking === 'open' || showThinking === 'hidden' ? showThinking : 'folded',
-    home: typeof home === 'string' ? home : '',
-  }
-}
+import { readSettings } from './settings.ts'
 
 export class VsCodeEnvironment implements HostEnvironment {
   readonly #context: vscode.ExtensionContext
@@ -49,7 +27,8 @@ export class VsCodeEnvironment implements HostEnvironment {
   }
 
   settings(): HostSettings {
-    return readSettings(vscode.workspace.getConfiguration('fieldbook', vscode.workspace.workspaceFolders?.[0]))
+    const configuration = vscode.workspace.getConfiguration('fieldbook', vscode.workspace.workspaceFolders?.[0])
+    return readSettings((key) => configuration.get<unknown>(key))
   }
 
   offeredChips(): readonly ContextChip[] {

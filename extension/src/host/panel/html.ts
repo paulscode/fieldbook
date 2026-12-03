@@ -26,7 +26,9 @@ export function newNonce(): string {
  */
 export function contentSecurityPolicy(cspSource: string, nonce: string): string {
   if (!/^[A-Za-z0-9_-]{16,}$/.test(nonce)) throw new Error('A nonce is at least 16 base64url characters.')
-  if (/[;'"\r\n]/.test(cspSource) || cspSource.trim() === '') throw new Error('The webview gave a source expression this page cannot use.')
+  // VS Code's own source list ("'self' https://*.vscode-cdn.net" at 1.106) may hold quoted keywords; nothing in it
+  // may end the directive or start another policy.
+  if (/[;,\r\n"]/.test(cspSource) || cspSource.trim() === '') throw new Error('The webview gave a source expression this page cannot use.')
   return [
     "default-src 'none'",
     `script-src 'nonce-${nonce}'`,
