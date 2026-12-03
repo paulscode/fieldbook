@@ -17,6 +17,9 @@ below; without them it is skipped and says why.
 which the extension's projector must read without an error (`extension/test/fixtures/README.md`). Without it that
 test is skipped; the recordings in the repository are always tested.
 
+`FIELDBOOK_RECORD_FIXTURES=1` with the integration tests makes the extension's contract test write the recording it
+makes of a second window joining an answer being written (`extension/test/fixtures/joined-mid-answer.frames.jsonl`).
+
 `TMPDIR` must be a folder outside `/tmp`. The test homes and their projects go there, Fieldbook opens no
 session in `/tmp`, and dsh's sandbox shows commands an empty `/tmp`. The sandbox tests, and the session-folder
 test with bind mounts, also need a `bwrap` that can make its namespaces here. Some agent tests link dsh's install

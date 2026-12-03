@@ -244,6 +244,22 @@ describe('a follow that joins a reply being written', () => {
   })
 })
 
+describe('a follow recorded joining an answer while it was written (another window, the dev stack)', () => {
+  it('draws what was written before it joined, then the rest, as the log alone draws it', () => {
+    const { start, inputs } = recording('joined-mid-answer.frames.jsonl')
+    const [opening] = inputs
+    expect(opening?.kind === 'snapshot' && (opening.snapshot.activeAttempt?.nextIndex ?? 0) > 0).toBe(true)
+    const atJoin = project(emptyProjection(start), opening as ProjectorInput)
+    const [live] = of(atJoin.conversation, 'text')
+    expect(live).toMatchObject({ streaming: true })
+    expect(live?.text).toMatch(/^tok0 tok1 tok2/)
+    const final = projectAll(atJoin, inputs.slice(1))
+    const logOnly = projectAll(emptyProjection(start), inputs.filter((input) => input.kind !== 'stream').map((input) => (input.kind === 'snapshot' ? { ...input, snapshot: { ...input.snapshot, activeAttempt: undefined } } : input)))
+    expect(final.conversation).toEqual(logOnly.conversation)
+    expect(of(final.conversation, 'text')).toEqual([expect.objectContaining({ streaming: false, interrupted: false })])
+  })
+})
+
 describe('a follow opened again after the connection was lost', () => {
   it('takes only what is new from the new snapshot', () => {
     const { start, inputs } = recording('edit-thinking-off.frames.jsonl')

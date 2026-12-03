@@ -1,0 +1,346 @@
+// The AgentBackend over dsh's web gateway, at the pinned version: the shared gateway client and its calls, through
+// one connection that comes back by itself after the agent restarts or the socket drops.
+import { realpath } from 'node:fs/promises'
+import {
+  cancelTurn,
+  checkSessionFolder,
+  createSession,
+  executeCommand,
+  followSession,
+  forkSession,
+  listSessions,
+  modelCatalog,
+  promptSession,
+  renameSession,
+  selectModel,
+  sessionEvents,
+  setAgentSubagentLimit,
+} from '@fieldbook/shared'
+import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { Mode } from '../../shared/model.ts'
+import { FolderRefusedError } from './AgentBackend.ts'
+import type {
+  AgentBackend,
+  ApprovalRequest,
+  BackendCapabilities,
+  Disposable,
+  GoalAction,
+  NewSession,
+  QuestionRequest,
+  SessionHandle,
+  SessionHandlers,
+} from './AgentBackend.ts'
+import { AgentConnection } from './connection.ts'
+import type { ConnectionState, LiveConnection, OpenedAgent } from './connection.ts'
+
+/** Everything the gateway does at the pin, and this adapter drives. */
+export const GATEWAY_CAPABILITIES: BackendCapabilities = {
+  streaming: true,
+  history: true,
+  steer: true,
+  perSessionMode: true,
+  planReview: true,
+  questions: true,
+  fork: true,
+  compact: true,
+  goals: true,
+  subagents: true,
+}
+
+/** dsh's permission presets for Fieldbook's modes. Plan is read-only with dsh's plan mode on. */
+const PERMISSION: Readonly<Record<Mode, string>> = {
+  edit: 'workspace-write',
+  askBeforeEdits: 'read-only',
+  plan: 'read-only',
+  fullAccess: 'danger-full-access',
+}
+
+export interface GatewayBackendOptions {
+  readonly paths: FieldbookPaths
+  /** The environment the paths come from: its HOME is the home folder the session-folder rule refuses. */
+  readonly env: PathEnvironment
+  /** How to open the agent: `openAgent` with this window's supervisor command. */
+  readonly open: (signal: AbortSignal) => Promise<OpenedAgent>
+  readonly log?: (line: string) => void
+  /** Waits between connection attempts, in ms. */
+  readonly delays?: readonly number[]
+}
+
+export class GatewayBackend implements AgentBackend {
+  readonly capabilities = GATEWAY_CAPABILITIES
+  readonly #options: GatewayBackendOptions
+  readonly #connection: AgentConnection
+  readonly #sessionListeners = new Set<(change: SessionNotice) => void>()
+  readonly #approvalListeners = new Set<(request: ApprovalRequest) => void>()
+  readonly #questionListeners = new Set<(request: QuestionRequest) => void>()
+  readonly #otherListeners = new Set<(request: OtherInteraction) => void>()
+  readonly #goneListeners = new Set<(eventId: string) => void>()
+  /** Requests delivered on the current `$events` stream and not yet gone. */
+  readonly #pending = new Set<string>()
+  readonly #followers = new Set<Follower>()
+
+  constructor(options: GatewayBackendOptions) {
+    this.#options = options
+    this.#connection = new AgentConnection({
+      open: options.open,
+      log: options.log,
+      delays: options.delays,
+      events: {
+        onNotice: (notice) => {
+          for (const listener of [...this.#sessionListeners]) listener(notice)
+        },
+        onInteraction: (interaction, channel) => {
+          this.#pending.add(interaction.eventId)
+          if (interaction.kind === 'approval') {
+            const request: ApprovalRequest = { interaction, answer: (decision) => channel.answerApproval(interaction.eventId, decision) }
+            for (const listener of [...this.#approvalListeners]) listener(request)
+          } else if (interaction.kind === 'questions') {
+            const request: QuestionRequest = {
+              interaction,
+              answer: (answers) => channel.answerQuestions(interaction.eventId, answers),
+              decline: (message) => channel.decline(interaction.eventId, message),
+            }
+            for (const listener of [...this.#questionListeners]) listener(request)
+          } else {
+            for (const listener of [...this.#otherListeners]) listener(interaction)
+          }
+        },
+        onCancel: (eventId) => this.#gone(eventId),
+      },
+      onReady: (live, again) => {
+        if (!again) return
+        // What the old event stream delivered is void: dsh delivers what still waits to the new one.
+        for (const eventId of [...this.#pending]) this.#gone(eventId)
+        for (const follower of this.#followers) follower.restart(live.client)
+      },
+    })
+  }
+
+  get state(): ConnectionState {
+    return this.#connection.state
+  }
+
+  onState(listener: (state: ConnectionState) => void): Disposable {
+    return { dispose: this.#connection.onState(listener) }
+  }
+
+  async connect(): Promise<{ dshVersion: string | undefined }> {
+    await this.#connection.start()
+    const state = this.#connection.state
+    return { dshVersion: state.kind === 'ready' ? state.dshVersion : undefined }
+  }
+
+  retry(): void {
+    this.#connection.retryNow()
+  }
+
+  async listSessions(filter: { readonly cwd?: string } = {}): Promise<SessionSummary[]> {
+    const all = await this.#call((client) => listSessions(client))
+    return filter.cwd === undefined ? all : all.filter((session) => session.cwd === filter.cwd)
+  }
+
+  onSessionsChanged(listener: (change: SessionNotice) => void): Disposable {
+    return subscribe(this.#sessionListeners, listener)
+  }
+
+  async createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle> {
+    // The session-folder rule, on the folder as the kernel finds it (links followed): a session in the home folder,
+    // a system folder, /tmp, or one of Fieldbook's own could rewrite what keeps the agent in check.
+    let folder: string
+    try {
+      folder = await realpath(options.cwd)
+    } catch {
+      throw new FolderRefusedError(`Fieldbook cannot open a session in ${JSON.stringify(options.cwd)}: the folder cannot be found.`)
+    }
+    const check = checkSessionFolder(folder, this.#options.paths, this.#options.env)
+    if (!check.ok) throw new FolderRefusedError(check.message)
+    const { sessionId } = await this.#call((client) => createSession(client, { cwd: folder, agentPreset: options.preset }))
+    const handle = await this.openSession(sessionId, handlers)
+    // A new session starts in "Edit this folder" with thinking off: change only what differs.
+    if (options.mode !== 'edit') await handle.setMode(options.mode)
+    if (options.thinking) await handle.setThinking(true)
+    return handle
+  }
+
+  async openSession(sessionId: string, handlers: SessionHandlers): Promise<SessionHandle> {
+    const follower = new Follower(sessionId, handlers, this.#options.log)
+    this.#followers.add(follower)
+    const client = this.#client()
+    try {
+      await follower.start(client)
+    } catch (error) {
+      this.#followers.delete(follower)
+      this.#connection.report(error)
+      throw error
+    }
+    const call = <T>(work: (client: GatewayClient) => Promise<T>): Promise<T> => this.#call(work)
+    const command = async (line: string): Promise<void> => {
+      const outcome = await call((client) => executeCommand(client, sessionId, line))
+      if (outcome.kind !== 'success') throw new Error(outcome.text ?? `dsh did not run ${line.split(' ', 1)[0] ?? 'the command'}.`)
+    }
+    return {
+      sessionId,
+      history: async (beforeSeq) => {
+        const page = await call((client) => sessionEvents(client, sessionId, beforeSeq === undefined ? { maxMessages: 50 } : { beforeSeq, maxMessages: 50 }))
+        return { events: page.events, more: page.hasMore }
+      },
+      prompt: async (content, options) => {
+        await call((client) => promptSession(client, { sessionId, content, mode: options?.how ?? 'queue' }))
+      },
+      cancel: () => call((client) => cancelTurn(client, sessionId)),
+      setMode: async (mode) => {
+        await command(`/permission ${PERMISSION[mode]}`)
+        if (mode === 'plan' && !follower.planActive) await command('/plan')
+        if (mode !== 'plan' && follower.planActive) await command('/plan off')
+      },
+      setThinking: async (on) => {
+        const catalog = await call((client) => modelCatalog(client))
+        const model = catalog.default?.model
+        if (model === undefined) throw new Error('The agent has no model to choose: its configuration names none.')
+        await call((client) => selectModel(client, { sessionId, model, thinking: on, ...(catalog.default === undefined ? {} : { provider: catalog.default.provider }) }))
+      },
+      goal: (action: GoalAction) => command(action.kind === 'create' ? `/goal ${action.objective}` : `/goal ${action.kind}`),
+      rename: async (title) => {
+        await call((client) => renameSession(client, sessionId, title))
+      },
+      fork: async (atSeq) => (await call((client) => forkSession(client, sessionId, atSeq))).sessionId,
+      compact: () => command('/compact'),
+      close: () => {
+        this.#followers.delete(follower)
+        follower.close()
+      },
+    }
+  }
+
+  onApproval(listener: (request: ApprovalRequest) => void): Disposable {
+    return subscribe(this.#approvalListeners, listener)
+  }
+
+  onQuestion(listener: (request: QuestionRequest) => void): Disposable {
+    return subscribe(this.#questionListeners, listener)
+  }
+
+  onOtherRequest(listener: (request: OtherInteraction) => void): Disposable {
+    return subscribe(this.#otherListeners, listener)
+  }
+
+  onRequestGone(listener: (eventId: string) => void): Disposable {
+    return subscribe(this.#goneListeners, listener)
+  }
+
+  async setSubagentLimit(limit: { readonly depth: 0 | 1; readonly atOnce: number }): Promise<void> {
+    // Through the supervisor, never by a settings write of this window's own: the supervisor checks dsh's files
+    // around every setting it writes.
+    await setAgentSubagentLimit(this.#options.paths, limit)
+  }
+
+  async dispose(): Promise<void> {
+    for (const follower of this.#followers) follower.close()
+    this.#followers.clear()
+    await this.#connection.dispose()
+  }
+
+  /** The connection's event channel, while there is one. For tests and diagnostics. */
+  get events(): EventChannel | undefined {
+    return this.#connection.live?.events
+  }
+
+  #gone(eventId: string): void {
+    if (!this.#pending.delete(eventId)) return
+    for (const listener of [...this.#goneListeners]) listener(eventId)
+  }
+
+  #client(): GatewayClient {
+    const live: LiveConnection | undefined = this.#connection.live
+    if (live === undefined) throw new Error(this.#notConnected())
+    return live.client
+  }
+
+  #notConnected(): string {
+    const state = this.#connection.state
+    switch (state.kind) {
+      case 'failed':
+        return state.message
+      case 'reconnecting':
+        return `Fieldbook is not connected to its agent just now (${state.message}). It is trying again.`
+      default:
+        return 'Fieldbook is not connected to its agent yet.'
+    }
+  }
+
+  /** One call on the connection; a failure that means the connection is gone makes it connect again. */
+  async #call<T>(work: (client: GatewayClient) => Promise<T>): Promise<T> {
+    try {
+      return await work(this.#client())
+    } catch (error) {
+      this.#connection.report(error)
+      throw error
+    }
+  }
+}
+
+/** One session's follow stream, opened again on each new connection. */
+class Follower {
+  readonly sessionId: string
+  readonly #handlers: SessionHandlers
+  readonly #log: ((line: string) => void) | undefined
+  #stream: GatewayStream | undefined
+  #closed = false
+  /** Plan mode, as the session's log last said. */
+  planActive = false
+
+  constructor(sessionId: string, handlers: SessionHandlers, log: ((line: string) => void) | undefined) {
+    this.sessionId = sessionId
+    this.#handlers = handlers
+    this.#log = log
+  }
+
+  async start(client: GatewayClient): Promise<void> {
+    this.#stream = await followSession(client, this.sessionId, {
+      onFrame: (frame) => {
+        if (this.#closed) return
+        switch (frame.type) {
+          case 'snapshot':
+            for (const event of frame.events) this.#note(event.type, event.data)
+            this.#handlers.onSnapshot(frame)
+            return
+          case 'event':
+            this.#note(frame.event.type, frame.event.data)
+            this.#handlers.onEvent(frame.event)
+            return
+          case 'assistant-stream':
+            this.#handlers.onStream(frame.frame)
+            return
+          case 'unknown':
+            return
+        }
+      },
+      onError: (error) => {
+        // A lost socket is the connection's to handle: it follows again once it is back.
+        if (error.code !== 'client/disconnected') this.#log?.(`Following ${this.sessionId} stopped: ${error.message}`)
+      },
+    })
+  }
+
+  restart(client: GatewayClient): void {
+    if (this.#closed) return
+    this.#stream?.close()
+    this.start(client).catch((error: unknown) => {
+      this.#log?.(`Could not follow ${this.sessionId} again: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }
+
+  close(): void {
+    this.#closed = true
+    this.#stream?.close()
+  }
+
+  #note(type: string, data: unknown): void {
+    if (type === 'plan/mode' && typeof data === 'object' && data !== null) this.planActive = (data as { active?: unknown }).active === true
+  }
+}
+
+function subscribe<T>(listeners: Set<(value: T) => void>, listener: (value: T) => void): Disposable {
+  listeners.add(listener)
+  return { dispose: () => listeners.delete(listener) }
+}

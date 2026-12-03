@@ -890,7 +890,8 @@ class Draft {
     }
     const quiet = !failed && (detail.tool === 'read' || detail.tool === 'edit' || detail.tool === 'todo')
     const output = quiet ? undefined : facts.output.length > OUTPUT_LIMIT ? facts.output.slice(-OUTPUT_LIMIT) : facts.output
-    const state = failed ? 'failed' : 'done'
+    // A call stopped with its turn ("tool call aborted") did not fail: it was stopped.
+    const state = facts.errorCode === 'ABORTED' ? 'cancelled' : failed ? 'failed' : 'done'
     this.#put({
       ...tool,
       state,
