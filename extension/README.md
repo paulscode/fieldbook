@@ -4,8 +4,8 @@ A chat panel in the secondary side bar that drives the DeepSeek Harness installe
 VS Code (one chosen among several in a multi-root workspace). It reopens the session the folder last had, in any
 window.
 
-**Status:** the MVP, and the first of the daily-driver features (PLAN Phase 4): the sessions list, plan mode with
-its review, questions, and messages that wait. Not released yet.
+**Status:** the MVP, and the first half of the daily-driver features (PLAN Phase 4): the sessions list, plan mode
+with its review, questions, messages that wait, and what each turn changed with Review and Undo. Not released yet.
 
 What it holds to, where the code does it:
 
@@ -56,6 +56,49 @@ What it holds to, where the code does it:
   Questions take several answers at once, words of one's own, or none (declined); dsh's questions do not time out
   as Fieldbook configures it.
 
+## What each turn changed: Review and Undo
+
+Fieldbook's agent (its supervisor, not a window) keeps checkpoints: a snapshot of the session's folder when each turn
+begins and when it ends, whoever started the turn (this window, another, `fieldbook run`, dsh's own page, a background
+command finishing, a subagent settling). From them:
+
+- **The turn summary** says what the turn changed in the folder however it changed it (a file tool, `sed`, a
+  formatter): "3 files changed (+42 −7)", each file with its lines; a file opens in VS Code's diff editor, before the
+  turn and now. An edit card's **Diff** does the same for its file.
+- **Review** opens VS Code's multi-file diff editor: the files before the turn on the left (read-only), the live files
+  on the right (still editable). "Fieldbook: Review Changes" opens the last turn that changed files.
+- **Undo** puts the files the turn changed back as they were before it, and removes the files it made, once VS Code's
+  own dialog has said what will happen: first which of them changed after the turn ("You changed retry.ts after this
+  turn. Undo will discard that too."), then what is put back and what is removed. The conversation is not rewound:
+  the next message carries a line telling the agent what was undone. **Undo and branch** also starts a new session
+  from the conversation before that turn. "Fieldbook: Undo Last Turn" undoes the last turn that changed files.
+- **Sessions that overlap:** when another session (or a subagent of it) ran in the same folder during the turn, or a
+  background command of another session was still running at its end, a change a command made cannot be told apart.
+  Undo then lists those files in VS Code's own list, none ticked; a file changed by the other session's file tools is
+  named as its. A session and the subagents it started are one turn.
+- **Files other programs run** (`.git/config` and hooks, `.vscode/`, `.envrc`, `.devcontainer/`, `.husky/`, a
+  workspace file, or a new `.git` folder) are named in a warning line of the summary with Review and Undo. Undo never
+  writes into `.git`: the dialog says what changed there.
+- **Unsaved editors** are saved before a turn this window starts (`fieldbook.saveBeforeTurn`), and the snapshot is
+  asked for just before the message goes (a few seconds at most: a turn is never held up for it).
+
+Limits, said where they bite: files `.gitignore` leaves out are not covered; files over 5 MB (config.json's
+`checkpoints.maxFileMB`) are left out and named; a folder with more than 200,000 files is not covered; a folder's
+first snapshot reads every file, and is taken in the background when the panel opens it; a turn whose snapshot of its
+start finished after its first tool began (one nobody sent from this window, on a slow disk) says that its first
+changes may not be undone. Undo waits until nothing runs in the folder. Checkpoints are deleted with their session,
+and pruned after 30 days (`checkpoints.keepDays`); `checkpoints.enabled: false` turns them off. Without git (2.25 or
+newer), undo is off and the panel says so.
+
+How it is kept safe: the snapshots are a git repository of Fieldbook's own per folder, in its state folder
+(`~/.local/state/fieldbook/checkpoints/`, which the agent's commands cannot see), with the project as its work tree.
+git runs with an environment made from nothing and its configuration on its command line: nothing in the project (its
+`.git/config`, hooks, `.gitattributes` drivers, a repository nested in it) or in the agent's environment can make it
+run anything (`shared/src/checkpoints/git.ts`). The project's own `.git` is never read as a repository, nor written.
+Undo writes as you, so it refuses a path with a `.git` part or outside the folder, follows no link (a file that became
+a link is replaced, not written through; a folder on the way that became one is refused), and does nothing it has not
+said first.
+
 ## How it is built
 
 ```
@@ -74,6 +117,8 @@ src/host/             the extension host (Node)
                       the sessions list (list.ts), the sessions seen (seen.ts), the Markdown export (export.ts)
   outcrop/            /health and the status endpoint, asked straight (no proxy); the status line's phases
   approvals/          VS Code's dialog before an approval, protected files, which changed files a command runs
+  checkpoints/        what each turn changed, in the panel's words: the summary's line, its warnings and limits, the
+                      undo dialog, the note the next message carries
   paths.ts            what is inside the folder, by name and by real path
   panel/              the page and its security policy, the bridge's host end, blockers in plain words
 src/webview/          the panel (React): its bridge end, the cards, the status line and its live regions, the message
