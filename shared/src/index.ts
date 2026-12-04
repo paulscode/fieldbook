@@ -167,6 +167,8 @@ export type {
   WaitRequest,
   WaitResult,
 } from './gateway/api.ts'
+export { capGoal, changeGoal, createGoal, getGoal, GOAL_ROUND_LIMIT, parseGoalState } from './gateway/goals.ts'
+export type { GoalPhase, GoalRef, GoalState } from './gateway/goals.ts'
 export { OutcropError } from './outcrop/http.ts'
 export { safeText } from './outcrop/values.ts'
 export type { Fetcher as OutcropFetcher, FetcherInit as OutcropFetcherInit, OutcropErrorCode, RequestOptions as OutcropRequestOptions, ServerTrust } from './outcrop/http.ts'
