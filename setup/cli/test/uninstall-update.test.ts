@@ -352,6 +352,14 @@ describe('fieldbook update', () => {
     expect(help.stdout).toBe(UPDATE_HELP)
   })
 
+  it("runs no Node but Fieldbook's own copy, whatever install.json names", async () => {
+    await saveConfig(paths.configJson, defaultConfig('YOUR-SERVER.local'))
+    await writeInstall(paths.installJson, { version: 1, node: { path: process.execPath, version: '24.22.3' }, dsh: { root: paths.dshDir('0.2.2-rc.5'), version: '0.2.2-rc.5' }, core: { pin: join(paths.dataDir, 'core', '0.1.0', 'pin'), guard: join(paths.dataDir, 'core', '0.1.0', 'dsh-plugins', 'fieldbook-guard.mjs') }, sandbox: null })
+    const out = io()
+    expect(await main(['update'], out)).toBe(EXIT.install)
+    expect(out.stdout).toMatch(/✗ install\.json names a Node that is not Fieldbook's own copy \(.*\), so update runs nothing with it\.\n {5}Run setup\.sh/)
+  })
+
   it('puts back the core, DeepSeek Harness, the command and the patch where they are missing, and then has nothing to do', async () => {
     // A private Node whose npm installs the lockfile's packages as npm ci would, and nothing else of the home.
     const nodeDir = paths.nodeDir('24.22.3')

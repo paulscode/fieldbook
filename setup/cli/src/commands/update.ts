@@ -12,7 +12,7 @@
 //      that its next start uses the new versions;
 //   5. removing the old versions once nothing uses them, and a new Node, which today only setup.sh can install.
 import { readFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { agentStatus, canonicalJson, clearStoppedOnPurpose, makeRunFolder, markStoppedOnPurpose, planStart, readInstall, stopAgent, writeFileAtomic, writeInstall } from '@fieldbook/shared'
 import type { FieldbookPaths, InstallRecord } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
@@ -77,6 +77,17 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
   }
   const repaired: string[] = []
 
+  // Node: it runs npm here, so only Fieldbook's own copy of it, where setup.sh puts it.
+  let ownNode = false
+  try {
+    ownNode = install.node.path === join(paths.nodeDir(install.node.version), 'bin', 'node')
+  } catch {
+    // A version that is no folder's name: no copy of Fieldbook's.
+  }
+  if (!ownNode) {
+    report.fail(`install.json names a Node that is not Fieldbook's own copy (${install.node.path}), so update runs nothing with it.`, "Run setup.sh from Fieldbook's release bundle again: it writes install.json anew.")
+    return EXIT.install
+  }
   // Node: it runs this, so it cannot be put right from here.
   const nodeProblems = install.node.version === pin.node.version ? await checkNodeFiles(dirname(dirname(install.node.path)), nodeFilesSha256(pin)) : [`it is ${install.node.version}, and the pin says ${pin.node.version}`]
   if (nodeProblems !== undefined && nodeProblems.length > 0) {
