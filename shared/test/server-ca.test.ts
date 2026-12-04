@@ -28,7 +28,13 @@ const made =
   (writeFileSync(at('san.cnf'), 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n'), true) &&
   openssl('x509', '-req', '-in', at('server.csr'), '-CA', at('ca.pem'), '-CAkey', at('ca.key'), '-CAcreateserial', '-out', at('server.pem'), '-days', '1', '-extfile', at('san.cnf')) &&
   openssl('x509', '-req', '-in', at('server.csr'), '-CA', at('other.pem'), '-CAkey', at('other.key'), '-CAcreateserial', '-out', at('public.pem'), '-days', '1', '-extfile', at('san.cnf')) &&
-  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('limited.key'), '-out', at('limited.pem'), '-days', '2', '-subj', '/CN=Limited authority, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:your-server.local,permitted;DNS:.lan,permitted;IP:192.0.2.10/255.255.255.255,permitted;IP:fd00::/ffff:ffff:ffff:ffff::') &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('limited.key'), '-out', at('limited.pem'), '-days', '2', '-subj', '/CN=Limited authority, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:your-server.local,permitted;DNS:your-server,permitted;DNS:localhost,permitted;IP:127.0.0.1/255.255.255.255,permitted;IP:192.0.2.10/255.255.255.255,permitted;IP:fd00::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff') &&
+  // What a hostile server could send with a pairing (as the adversarial review made them): top-level names and two
+  // halves of every IPv4 address; one-bit masks that cover every address; a name with a leading dot.
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('tld.key'), '-out', at('tld.pem'), '-days', '2', '-subj', '/CN=TLD, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:com,permitted;DNS:org,permitted;DNS:net,permitted;DNS:io,permitted;DNS:local,permitted;IP:127.0.0.1/255.255.255.255,permitted;IP:0.0.0.0/128.0.0.0,permitted;IP:128.0.0.0/128.0.0.0') &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('oddmask.key'), '-out', at('oddmask.pem'), '-days', '2', '-subj', '/CN=Odd mask, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:outcrop.test,permitted;IP:0.0.0.0/0.0.0.1,permitted;IP:0.0.0.1/0.0.0.1') &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('dotted.key'), '-out', at('dotted.pem'), '-days', '2', '-subj', '/CN=Dotted, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:.test,permitted;IP:127.0.0.1/255.255.255.255') &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('wildcard.key'), '-out', at('wildcard.pem'), '-days', '2', '-subj', '/CN=Wider, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:your-server.local,permitted;DNS:lan,permitted;IP:192.0.2.0/255.255.255.0') &&
   openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('dnsonly.key'), '-out', at('dnsonly.pem'), '-days', '2', '-subj', '/CN=DNS only, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:your-server.local') &&
   openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('notcritical.key'), '-out', at('notcritical.pem'), '-days', '2', '-subj', '/CN=Not critical, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=permitted;DNS:your-server.local,permitted;IP:192.0.2.10/255.255.255.255')
 const read = (name: string): string => readFileSync(at(name), 'utf8')
@@ -111,12 +117,33 @@ describe.skipIf(!made)('the authority Fieldbook keeps', () => {
 })
 
 describe.skipIf(!made)('name constraints', () => {
-  it("count an authority as limited to the server only where they are critical, permit both names and addresses, and include the server's host", () => {
+  it("count an authority as limited to the server only where they name the server's own names exactly and single addresses, marked critical", () => {
     const limited = parseServerCa(read('limited.pem'))
-    expect(nameConstraintsOf(limited.der)).toMatchObject({ critical: true, dns: ['your-server.local', '.lan'] })
-    for (const host of ['your-server.local', 'YOUR-SERVER.local', 'box.lan', '192.0.2.10', '[fd00::1]', '[fd00:0:0:0:ffff::2]']) expect(isLimitedTo(limited, host), host).toBe(true)
-    for (const host of ['evil.example', 'local', 'xyour-server.local', '192.0.2.11', '[fd01::1]', '[::1]']) expect(isLimitedTo(limited, host), host).toBe(false)
-    // No constraints, constraints on names alone (any address left open), or not marked critical: not limited.
+    expect(nameConstraintsOf(limited.der)).toMatchObject({ critical: true, dns: ['your-server.local', 'your-server', 'localhost'] })
+    // Reached by its name, the names Outcrop's console writes (the name, its first label with and without .local,
+    // localhost) are the server's own.
+    for (const host of ['your-server.local', 'YOUR-SERVER.local', 'your-server']) expect(isLimitedTo(limited, host), host).toBe(true)
+    // Reached as localhost, the authority's other names are not this host's.
+    expect(isLimitedTo(limited, 'localhost')).toBe(false)
+    for (const host of ['evil.example', 'other.local', 'xyour-server.local', 'box.your-server.local']) expect(isLimitedTo(limited, host), host).toBe(false)
+    // Reached by an address, its names cannot be told from the address: only localhost may stand beside it.
+    for (const host of ['192.0.2.10', '127.0.0.1', '[fd00::1]']) expect(isLimitedTo(limited, host), host).toBe(false)
+    expect(isLimitedTo(parseServerCa(read('ca.pem')), '127.0.0.1')).toBe(false)
+  })
+
+  it('refuses top-level names, names with a leading dot, other names, ranges of addresses and odd masks, as hostile servers made them', () => {
+    for (const [name, hosts] of [
+      ['tld.pem', ['localhost', 'x.local', '127.0.0.1', 'registry.npmjs.org', '8.8.8.8']],
+      ['oddmask.pem', ['outcrop.test', '127.0.0.1', '8.8.8.8']],
+      ['dotted.pem', ['outcrop.test', 'x.test', '127.0.0.1']],
+      ['wildcard.pem', ['your-server.local', '192.0.2.10']],
+    ] as const) {
+      for (const host of hosts) expect(isLimitedTo(parseServerCa(read(name)), host), `${name} ${host}`).toBe(false)
+    }
+    expect(nameConstraintsOf(parseServerCa(read('tld.pem')).der)?.dns).toEqual(['com', 'org', 'net', 'io', 'local'])
+  })
+
+  it('counts none limited without constraints, with constraints on names alone, or not marked critical', () => {
     for (const name of ['ca.pem', 'dnsonly.pem', 'notcritical.pem']) expect(isLimitedTo(parseServerCa(read(name)), 'your-server.local'), name).toBe(false)
     expect(nameConstraintsOf(parseServerCa(read('ca.pem')).der)).toBeUndefined()
   })

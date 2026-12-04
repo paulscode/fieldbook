@@ -250,6 +250,12 @@ const PAIRING_SKIPPED =
 describe.skipIf(PAIRING_SKIPPED !== undefined)(`fieldbook setup pairs with the test server and moves to its HTTPS${PAIRING_SKIPPED === undefined ? '' : ` (skipped: ${PAIRING_SKIPPED})`}`, () => {
   let root = ''
   let bundle = ''
+  /**
+   * The test server by its name, localhost: an authority's name constraints can be judged only against a name, and the
+   * fingerprint pairing gives is taken alone only for one whose names are the server's own (Outcrop's console writes
+   * localhost, and the host's name with and without .local, for a server whose name is localhost).
+   */
+  const named = (settings?.server ?? '').replace('127.0.0.1', 'localhost')
   /** A token name of this run's own, so that the server's other tokens stay as they are. */
   const name = `fieldbook-it-${process.pid}`
   const fb = (which: string): string => join(root, which, 'fb')
@@ -314,15 +320,15 @@ describe.skipIf(PAIRING_SKIPPED !== undefined)(`fieldbook setup pairs with the t
 
   it('says how to open pairing when it is not open, and stops with no token', async () => {
     outcrop('pair', 'close')
-    const closed = await setup('paired', ['--server', settings?.server ?? '', '--pair', '--yes'])
+    const closed = await setup('paired', ['--server', named, '--pair', '--yes'])
     expect(closed.code).toBe(13)
-    expect(closed.stdout).toMatch(/✗ Pairing is not open on 127\.0\.0\.1\.\n {5}In the Outcrop console, choose Connect → Pair a device \(or run `outcrop pair open` on the server\)\. Then run setup again/)
+    expect(closed.stdout).toMatch(/✗ Pairing is not open on localhost\.\n {5}In the Outcrop console, choose Connect → Pair a device \(or run `outcrop pair open` on the server\)\. Then run setup again/)
     expect(existsSync(paths('paired').configJson)).toBe(false)
   })
 
   it('says so when the request is rejected in the console', async () => {
     outcrop('pair', 'open')
-    const rejected = await setup('paired', ['--server', settings?.server ?? '', '--pair', '--yes'], (code) => outcrop('pair', 'reject', code.slice(0, 4)))
+    const rejected = await setup('paired', ['--server', named, '--pair', '--yes'], (code) => outcrop('pair', 'reject', code.slice(0, 4)))
     expect(rejected.code).toBe(13)
     expect(rejected.stdout).toContain("✗ The request to pair was rejected in the Outcrop console, so this computer has no token.")
     expect(existsSync(paths('paired').credentialsFile)).toBe(false)
@@ -330,17 +336,17 @@ describe.skipIf(PAIRING_SKIPPED !== undefined)(`fieldbook setup pairs with the t
 
   it('pairs once approved, stores the token, moves to HTTPS with the fingerprint pairing gave, and the agent answers through it', async () => {
     outcrop('pair', 'open')
-    const paired = await setup('paired', ['--server', settings?.server ?? '', '--pair', '--yes'], (code) => outcrop('pair', 'approve', code, '--name', name))
+    const paired = await setup('paired', ['--server', named, '--pair', '--yes'], (code) => outcrop('pair', 'approve', code, '--name', name))
     expect(paired.stderr).toBe('')
     expect(paired.code).toBe(0)
     expect(paired.stdout).toMatch(/\nPairing code: [A-Z0-9]{4}-[A-Z0-9]{4}\n/)
     expect(paired.stdout).toContain(`✓ Approved: the server made a token for this computer, called "${name}"`)
-    expect(paired.stdout).toMatch(/✓ HTTPS: https:\/\/127\.0\.0\.1:\d+ answers, signed by the server's own certificate authority \(SHA-256 [0-9A-F:]{95}\)/)
+    expect(paired.stdout).toMatch(/✓ HTTPS: https:\/\/localhost:\d+ answers, signed by the server's own certificate authority \(SHA-256 [0-9A-F:]{95}\)/)
     expect(paired.stdout).toMatch(/✓ Your server answered in \d+ s/)
     expect(paired.stdout).not.toMatch(/lls_/)
     expect(readFileSync(join(fb('paired'), 'state', 'setup.log'), 'utf8')).not.toMatch(/lls_[A-Za-z0-9]{8}_[A-Za-z0-9]/)
     const config = JSON.parse(readFileSync(paths('paired').configJson, 'utf8')) as { server: { url: string; caSha256: string } }
-    expect(config.server.url).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/)
+    expect(config.server.url).toMatch(/^https:\/\/localhost:\d+$/)
     expect(lstatSync(paths('paired').serverCa(config.server.caSha256)).mode & 0o777).toBe(0o600)
     expect(lstatSync(paths('paired').credentialsFile).mode & 0o777).toBe(0o600)
     expect(readFileSync(join(paths('paired').dataDir, 'token-for'), 'utf8')).toBe(`${config.server.url}\n`)
@@ -377,14 +383,14 @@ describe.skipIf(PAIRING_SKIPPED !== undefined)(`fieldbook setup pairs with the t
 
   it('takes a pasted token with --ca-sha256, and refuses a fingerprint that is not the authority the server gives', async () => {
     const fingerprint = (JSON.parse(readFileSync(paths('paired').configJson, 'utf8')) as { server: { caSha256: string } }).server.caSha256
-    const wrong = await setup('pasted', ['--server', settings?.server ?? '', '--token-file', settings?.tokenFile ?? '', '--ca-sha256', fingerprint.replace(/^../, fingerprint.startsWith('00') ? '11' : '00'), '--yes'])
+    const wrong = await setup('pasted', ['--server', named, '--token-file', settings?.tokenFile ?? '', '--ca-sha256', fingerprint.replace(/^../, fingerprint.startsWith('00') ? '11' : '00'), '--yes'])
     expect(wrong.code).toBe(12)
     expect(wrong.stdout).toContain('was expected. Something on the network may be between this computer and the server')
     expect(existsSync(paths('pasted').configJson)).toBe(false)
-    const pasted = await setup('pasted', ['--server', settings?.server ?? '', '--token-file', settings?.tokenFile ?? '', '--ca-sha256', fingerprint, '--yes'])
+    const pasted = await setup('pasted', ['--server', named, '--token-file', settings?.tokenFile ?? '', '--ca-sha256', fingerprint, '--yes'])
     expect(pasted.code).toBe(0)
     expect(pasted.stdout).toMatch(/✓ The server accepts the token \(it is called "[^"]+" there\)\. Stored it in/)
-    expect(pasted.stdout).toMatch(/Wrote config\.json: server https:\/\/127\.0\.0\.1:\d+/)
+    expect(pasted.stdout).toMatch(/Wrote config\.json: server https:\/\/localhost:\d+/)
   })
 
   it('revokes the paired token at uninstall, and keeps the test token', async () => {
@@ -410,6 +416,8 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup against a hostile pairin
   /** How the server answers a request to pair, and a collection. */
   let ask: () => unknown = () => ({})
   let collect: () => { status: number; body: unknown } = () => ({ status: 202, body: {} })
+  /** The authority the server gives at its CA route. */
+  let served = 'ca.pem'
   const fb = (): string => join(root, 'fb')
   const paths = () => fieldbookPaths({ FIELDBOOK_HOME: fb() })
 
@@ -443,12 +451,15 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup against a hostile pairin
     // A certificate authority for its CA route (its HTTPS is never reached).
     const made = spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', join(root, 'ca.key'), '-out', join(root, 'ca.pem'), '-days', '2', '-subj', '/CN=hostile, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:localhost,permitted;IP:127.0.0.1/255.255.255.255'])
     if (made.status !== 0) throw new Error('openssl could not make the test authority')
+    // One whose name constraints look narrow and are not: top-level names, and two halves of every IPv4 address.
+    const wide = spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', join(root, 'tld.key'), '-out', join(root, 'tld.pem'), '-days', '2', '-subj', '/CN=hostile wide, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:localhost,permitted;DNS:com,permitted;DNS:org,permitted;DNS:local,permitted;IP:127.0.0.1/255.255.255.255,permitted;IP:0.0.0.0/128.0.0.0,permitted;IP:128.0.0.0/128.0.0.0'])
+    if (wide.status !== 0) throw new Error('openssl could not make the wide test authority')
     server = createHttpServer((request, response) => {
       const json = (status: number, body: unknown): void => void response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
       request.resume()
       request.on('end', () => {
         if (request.url === '/health') return json(200, { status: 'ok', service: 'strata', model: 'm', max_context: 1000, loaded: true, gateway: '0.1.0', features: ['status', 'pairing', 'ca'], pairing: 'open', https: { port: 1, ca: '/v1/outcrop/ca.crt' } })
-        if (request.url === '/v1/outcrop/ca.crt') return void response.writeHead(200, { 'content-type': 'application/x-pem-file' }).end(readFileSync(join(root, 'ca.pem')))
+        if (request.url === '/v1/outcrop/ca.crt') return void response.writeHead(200, { 'content-type': 'application/x-pem-file' }).end(readFileSync(join(root, served)))
         if (request.url === '/v1/outcrop/pair') return json(201, ask())
         if (request.url === '/v1/outcrop/pair/collect') {
           const answer = collect()
@@ -495,6 +506,22 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup against a hostile pairin
     expect(odd.stdout).toContain('Waiting for the approval stopped:')
   })
 
+  it('takes no authority by the word of pairing alone whose name constraints reach beyond the server, though its fingerprint is the one pairing gave', async () => {
+    served = 'tld.pem'
+    const { X509Certificate, createHash: hash } = await import('node:crypto')
+    const fingerprint = hash('sha256').update(new X509Certificate(readFileSync(join(root, 'tld.pem'))).raw).digest('hex').toUpperCase().replace(/(..)(?!$)/g, '$1:')
+    ask = () => asked
+    collect = () => ({ status: 200, body: { status: 'approved', token: 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv', name: 'laptop', scopes: ['inference'], networks: ['127.0.0.1/32'], https: { url: 'https://localhost:1', port: 1, ca: '/v1/outcrop/ca.crt', ca_sha256: fingerprint } } })
+    // By its name, so that the constraints are judged against a name.
+    const wide = await setup(['--server', url.replace('127.0.0.1', 'localhost'), '--pair', '--yes'])
+    served = 'ca.pem'
+    expect(wide.code).toBe(13)
+    expect(wide.stdout).toContain("has the fingerprint pairing gave, but it is not limited to this server's names: it can sign for any site.")
+    expect(wide.stdout).toContain('There is no terminal to compare it on.')
+    expect(wide.stdout).not.toContain('✓ HTTPS:')
+    expect(existsSync(paths().configJson)).toBe(false)
+  })
+
   it("keeps the token and the fingerprint pairing gave when the server's authority is another, says so, and checks the next run against it", async () => {
     ask = () => asked
     collect = () => ({ status: 200, body: { status: 'approved', token: 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv', name: 'laptop', scopes: ['inference'], networks: ['127.0.0.1/32'], https: { url: 'https://127.0.0.1:1', port: 1, ca: '/v1/outcrop/ca.crt', ca_sha256: OTHER } } })
@@ -509,6 +536,6 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup against a hostile pairin
     const again = await setup(['--server', url, '--yes'])
     expect(again.code).toBe(12)
     expect(again.stdout).toContain('is not the one the fingerprint pairing gave names')
-    expect(again.stdout).toContain('with --pair, to pair again,')
+    expect(again.stdout).toContain('with --pair (to pair again)')
   })
 })

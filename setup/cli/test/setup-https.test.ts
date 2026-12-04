@@ -4,7 +4,7 @@
 // console makes its own, or open, as a StartOS root is. The pairing itself is tested in
 // shared/test/outcrop/pairing.test.ts, and from first run to an answer through dsh in test/integration/setup.test.ts.
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
@@ -18,6 +18,7 @@ import type { Asker } from '../src/ask.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
+import { staleServerCas } from '../src/commands/setup.ts'
 import { main } from '../src/main.ts'
 import { UNLIMITED_NOTE } from '../src/server.ts'
 import { writeTokenCa, writeTokenHost } from '../src/token-host.ts'
@@ -201,7 +202,7 @@ describe.skipIf(!made)(`fieldbook setup, with a server that offers HTTPS with it
     const mismatch = io()
     expect(await main(['setup', '--dry-run'], mismatch)).toBe(EXIT.server)
     expect(mismatch.stdout).toContain(`✗ The certificate authority 127.0.0.1 sent is not the one the fingerprint pairing gave names: its fingerprint is ${fingerprint('limited')}, and ${OTHER} was expected.`)
-    expect(mismatch.stdout).toContain('then run fieldbook setup again with --pair, to pair again,')
+    expect(mismatch.stdout).toContain('then run fieldbook setup again with --pair (to pair again)')
     // A run that paired and stopped before config.json leaves the token's own note of its server: checked the same.
     rmSync(join(root, 'fb', 'config', 'config.json'))
     const noConfig = io()
@@ -342,9 +343,14 @@ describe.skipIf(!made)(`fieldbook setup, with a server that offers HTTPS with it
     const paths = earlier()
     await saveConfig(paths.configJson, defaultConfig(http))
     writeFileSync(join(paths.configDir, 'server-ca.pem'), 'left by an earlier run\n')
+    // A folder of that name is not Fieldbook's file: left alone.
+    mkdirSync(join(paths.configDir, 'server-ca-0123456789abcdef.pem'))
+    symlinkSync('/nonexistent', join(paths.configDir, 'server-ca-fedcba9876543210.pem'))
+    expect((await staleServerCas(paths.configDir, undefined)).sort()).toEqual([join(paths.configDir, 'server-ca-fedcba9876543210.pem'), join(paths.configDir, 'server-ca.pem')].sort())
     const out = io()
     expect(await main(['setup', '--dry-run', '--http', '--token-file', 'token'], out)).toBe(EXIT.ok)
     expect(out.stdout).toContain(`Would remove ${join(paths.configDir, 'server-ca.pem')}: that certificate authority is no longer used.`)
     expect(existsSync(join(paths.configDir, 'server-ca.pem'))).toBe(true)
+    expect(out.stdout).not.toContain('server-ca-0123456789abcdef.pem')
   })
 })

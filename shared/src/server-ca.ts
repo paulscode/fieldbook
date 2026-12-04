@@ -258,10 +258,13 @@ export function nameConstraintsOf(der: Uint8Array): NameConstraints | undefined 
 }
 
 /**
- * Whether a certificate authority can sign only for a narrow set of names that includes this server's host: name
- * constraints marked critical that permit DNS names and addresses (so that neither kind is left open), none of them
- * everything (an empty name, a /0), and among them the host the server is reached at. Outcrop's console makes its
- * authority so; a StartOS root is not, and signs for anything.
+ * Whether a certificate authority can sign for nothing but this server: name constraints marked critical, permitting
+ * both names and addresses (so that neither kind is left open), in which every address is a single one (a /32 or a
+ * /128) and every name is one of the server's own, exactly as Outcrop's console writes them: the host itself, its
+ * first label, that label with `.local`, or `localhost`; never a name with a leading dot or a wildcard, nor any other
+ * name, a domain (a top-level one such as `com` among them) covering every name below it. The host must be among them.
+ * Reached by an address, the server's names cannot be told from its address, so only `localhost` may be named beside
+ * the addresses. A StartOS root, or anything wider, is not limited: the person compares its fingerprint instead.
  * @param host - the server's host as a URL gives it: a name, an IPv4 address, or an IPv6 address in brackets.
  */
 export function isLimitedTo(ca: { readonly der: Uint8Array }, host: string): boolean {
@@ -272,17 +275,16 @@ export function isLimitedTo(ca: { readonly der: Uint8Array }, host: string): boo
     return false
   }
   if (constraints === undefined || !constraints.critical || constraints.dns.length === 0 || constraints.ips.length === 0) return false
-  if (constraints.dns.some((name) => name.replace(/^\./, '') === '')) return false
-  if (constraints.ips.some((range) => range.mask.every((byte) => byte === 0))) return false
-  const bare = host.replace(/^\[|\]$/g, '').toLowerCase()
+  // Every address range a single address.
+  if (!constraints.ips.every((range) => (range.mask.length === 4 || range.mask.length === 16) && range.mask.length === range.address.length && range.mask.every((byte) => byte === 0xff))) return false
+  const bare = host.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '')
   const address = addressBytes(bare)
-  if (address !== undefined) {
-    return constraints.ips.some((range) => range.address.length === address.length && address.every((byte, index) => (byte & (range.mask[index] ?? 0)) === ((range.address[index] ?? 0) & (range.mask[index] ?? 0))))
-  }
-  return constraints.dns.some((name) => {
-    const permitted = name.replace(/^\./, '')
-    return bare === permitted || bare.endsWith(`.${permitted}`)
-  })
+  const first = bare.split('.')[0] ?? ''
+  const own = address !== undefined ? new Set(['localhost']) : new Set([bare, first, `${first}.local`, 'localhost'])
+  // Every name one of the server's own, exactly.
+  if (!constraints.dns.every((name) => /^[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(name) && own.has(name))) return false
+  if (address !== undefined) return constraints.ips.some((range) => range.address.length === address.length && address.every((byte, index) => byte === range.address[index]))
+  return constraints.dns.includes(bare)
 }
 
 /** An IPv4 or IPv6 address as bytes; `undefined` for a name. */

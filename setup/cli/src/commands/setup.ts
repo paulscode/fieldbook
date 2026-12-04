@@ -5,7 +5,7 @@
 // is there before it writes, and dsh's patch is generated from config.json, never edited. With --dry-run it says what
 // it would do, and writes and starts nothing. Every step that fails ends the run with its own exit code.
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, rm } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -528,7 +528,7 @@ class Setup {
     try {
       ca = await fetchServerCa(server.url, { timeoutMs: 10_000 })
     } catch (error) {
-      throw new StepFailed(code, `${host} offers HTTPS, but Fieldbook could not fetch the certificate authority that signs it: ${error instanceof Error ? error.message : String(error)} ${this.#pairedStored ? nothing : ''}`.trim(), [
+      throw new StepFailed(code, `${host} offers HTTPS, but Fieldbook could not fetch the certificate authority that signs it: ${sentence(error)}${this.#pairedStored ? ` ${nothing}` : ''}`, [
         `Run fieldbook setup again in a moment; or keep plain HTTP: --server ${host} --http.`,
       ])
     }
@@ -541,7 +541,7 @@ class Setup {
     } else if (expected !== undefined && expected.from !== 'kept') {
       const named = expected.from === 'pairing' ? 'the fingerprint pairing gave' : 'the fingerprint given with --ca-sha256'
       throw new StepFailed(code, `The certificate authority ${host} sent is not the one ${named} names: its fingerprint is ${ca.sha256}, and ${expected.sha256} was expected. Something on the network may be between this computer and the server. ${nothing}`, [
-        `Compare the fingerprint on the console's Connect page (HTTPS for apps), or what \`outcrop console ca\` prints on the server, then run fieldbook setup again${expected.from === 'pairing' ? ' with --pair, to pair again,' : ''}; or keep plain HTTP: --server ${host} --http.`,
+        `Compare the fingerprint on the console's Connect page (HTTPS for apps), or what \`outcrop console ca\` prints on the server, then run fieldbook setup again${expected.from === 'pairing' ? ' with --pair (to pair again)' : ''}; or keep plain HTTP: --server ${host} --http.`,
       ])
     } else if (expected !== undefined) {
       report.warn(`The server's certificate authority has changed: Fieldbook kept one with the fingerprint ${expected.sha256}, and ${host} now gives ${ca.sha256}.`)
@@ -574,7 +574,7 @@ class Setup {
     try {
       health = await outcropHealth(httpsUrl, true, trust)
     } catch (error) {
-      throw new StepFailed(code, `${httpsUrl} does not answer over HTTPS with the server's certificate authority: ${error instanceof Error ? error.message : String(error)}${this.#pairedStored ? ` ${nothing}` : ''}`, [
+      throw new StepFailed(code, `${httpsUrl} does not answer over HTTPS with the server's certificate authority: ${sentence(error)}${this.#pairedStored ? ` ${nothing}` : ''}`, [
         `Run fieldbook setup again in a moment; or keep plain HTTP: --server ${host} --http.`,
       ])
     }
@@ -1204,12 +1204,22 @@ export function modelOf(server: ServerFound, status: OutcropStatus | null, fallb
 }
 
 /** The files of server certificate authorities in the config folder (server-ca-*.pem, server-ca.pem) but `keep`. */
-async function staleServerCas(configDir: string, keep: string | undefined): Promise<string[]> {
+export async function staleServerCas(configDir: string, keep: string | undefined): Promise<string[]> {
   const names = await readdir(configDir).catch(() => [] as string[])
-  return names
-    .filter((name) => /^server-ca(-[0-9a-f]{16})?\.pem$/.test(name))
-    .map((name) => join(configDir, name))
-    .filter((file) => file !== keep)
+  const stale: string[] = []
+  for (const name of names) {
+    const file = join(configDir, name)
+    if (!/^server-ca(-[0-9a-f]{16})?\.pem$/.test(name) || file === keep) continue
+    // Only what Fieldbook writes there, a plain file (or a link in its place, removed as a link): never a folder.
+    const found = await lstat(file).catch(() => undefined)
+    if (found !== undefined && (found.isFile() || found.isSymbolicLink())) stale.push(file)
+  }
+  return stale
+}
+
+/** An error's message as a sentence: with its full stop. */
+function sentence(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).replace(/\.?\s*$/, '.')
 }
 
 /** Whether two addresses name the same host, whatever their scheme and port. */

@@ -96,9 +96,11 @@ for any site. Setup uses it by default, without putting anything in the system's
 - It fetches the authority from the server and trusts it only once its SHA-256 fingerprint matches one that came
   another way: the one given with `--ca-sha256`, or, at a terminal, the one you compare with the console's Connect
   page (HTTPS for apps) or with what `outcrop console ca` prints on the server; or the one pairing gives, but only
-  for an authority whose name constraints (marked critical, for names and addresses both) keep it to this server.
-  Then it checks that the server answers over HTTPS with it, before it writes anything. An authority that is not
-  limited so, setup says plainly.
+  for an authority whose name constraints (marked critical) permit single addresses alone (/32, /128) and no names
+  but the server's own, exactly as Outcrop's console writes them: the name you gave, its first label, that label
+  with `.local`, and `localhost`. A server reached by its address has no name to judge them by, so there you compare
+  the fingerprint. Then setup checks that the server answers over HTTPS with the authority, before it writes
+  anything. An authority that is not limited so, setup says plainly.
 - It keeps the authority beside `config.json`, in `server-ca-<the start of its fingerprint>.pem` (readable by you
   alone), with its fingerprint, and the server's plain HTTP address, in `config.json`. The check before every start of
   the agent refuses an authority file that is not the one `config.json` names, or that others may change.
