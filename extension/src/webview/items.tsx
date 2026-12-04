@@ -1,0 +1,723 @@
+// The conversation's items, one component each (PLAN §4.2, §4.5). Every card is drawn from the host's item alone;
+// what a button does is an intent the host checks.
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { KeyboardEvent, RefObject } from 'react'
+import type { Intent } from '../shared/bridge.ts'
+import type { ApprovalItem, ContextChip, FileDiff, Item, NoticeItem, PanelSettings, PlanItem, ProposedChange, QuestionItem, SummaryItem, TextItem, ThinkingItem, Todo, ToolItem, UserItem } from '../shared/model.ts'
+import { count, duration, turnFigures } from '../shared/summary.ts'
+import { showControls } from '../shared/text.ts'
+import { Markdown } from './Markdown.tsx'
+import { baseName, exploredTitle, lineDiff } from './view.ts'
+import type { Row } from './view.ts'
+
+type Send = (intent: Intent) => void
+
+/** `folder` is the session's folder: a command that runs elsewhere says where. */
+export function ItemView({ item, send, settings, folder }: { item: Item; send: Send; settings: PanelSettings; folder: string | undefined }) {
+  switch (item.kind) {
+    case 'user':
+      return <UserMessage item={item} />
+    case 'thinking':
+      return settings.showThinking === 'hidden' ? null : <Thinking item={item} open={settings.showThinking === 'open'} />
+    case 'text':
+      return <Answer item={item} send={send} />
+    case 'tool':
+      return <ToolCard item={item} folder={folder} send={send} />
+    case 'approval':
+      return <ApprovalCard item={item} send={send} />
+    case 'notice':
+      return <Notice item={item} />
+    case 'summary':
+      return <Summary item={item} send={send} />
+    case 'question':
+      return <QuestionCard item={item} send={send} />
+    case 'plan':
+      return <PlanCard item={item} send={send} />
+  }
+}
+
+/** A row of the conversation: one item, or reads and searches drawn as one line. */
+export function RowView({ row, send, settings, folder }: { row: Row; send: Send; settings: PanelSettings; folder: string | undefined }) {
+  if (row.kind === 'item') return <ItemView item={row.item} send={send} settings={settings} folder={folder} />
+  return <Explored row={row} send={send} settings={settings} folder={folder} />
+}
+
+/** What a row is, for a screen reader moving through the conversation. */
+export function rowLabel(row: Row): string {
+  if (row.kind === 'explored') return exploredTitle(row.tools)
+  const item = row.item
+  switch (item.kind) {
+    case 'user':
+      return `You, ${timeOfDay(item.time)}`
+    case 'thinking':
+      return 'Thinking'
+    case 'text':
+      return "The agent's answer"
+    case 'tool':
+      return item.title
+    case 'approval':
+      return approvalHeading(item)
+    case 'question':
+      return 'The agent asks'
+    case 'plan':
+      return "The agent's plan"
+    case 'notice':
+      return item.text
+    case 'summary':
+      return 'The turn ended'
+  }
+}
+
+/** The id of an item's element in the page, for scrolling to it. */
+export function itemElementId(id: string): string {
+  return `fieldbook-item-${id}`
+}
+
+export function chipLabel(chip: ContextChip): string {
+  const name = chip.kind === 'image' ? chip.name : baseName(chip.path)
+  if (chip.kind !== 'selection') return name
+  return chip.lines.start === chip.lines.end ? `${name} ${chip.lines.start}` : `${name} ${chip.lines.start}–${chip.lines.end}`
+}
+
+/** What a chip is, in full: for its tooltip and for a screen reader. */
+export function chipDescription(chip: ContextChip): string {
+  if (chip.kind === 'image') return `The picture ${chip.name}`
+  if (chip.kind === 'file') return `The file ${chip.path}`
+  return chip.lines.start === chip.lines.end ? `Line ${chip.lines.start} of ${chip.path}` : `Lines ${chip.lines.start} to ${chip.lines.end} of ${chip.path}`
+}
+
+/** 14:02, in the person's own way of writing a time. */
+export function timeOfDay(time: number): string {
+  return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(new Date(time))
+}
+
+function UserMessage({ item }: { item: UserItem }) {
+  return (
+    <div className="user">
+      <div className="who">
+        <span>You{item.steered ? ', into the running turn' : ''}</span>
+        <time className="muted" dateTime={new Date(item.time).toISOString()}>
+          {timeOfDay(item.time)}
+        </time>
+      </div>
+      <div className="user-text">{item.text}</div>
+      {item.chips.length > 0 ? (
+        <ul className="chips" aria-label="Sent with it">
+          {item.chips.map((chip, index) => (
+            <li key={index} className="chip" title={chipDescription(chip)}>
+              {chipLabel(chip)}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  )
+}
+
+/** Folded to "Thought for 14 s"; while it is written, shown live in a dimmer style, so a long think is never a frozen panel. */
+function Thinking({ item, open }: { item: ThinkingItem; open: boolean }) {
+  if (item.streaming) {
+    return (
+      <div className="thinking live">
+        <div className="thinking-label">Thinking…</div>
+        <div className="thinking-text">{item.text}</div>
+      </div>
+    )
+  }
+  const seconds = item.durationMs === undefined ? undefined : Math.max(1, Math.round(item.durationMs / 1000))
+  return (
+    <details className="thinking" open={open}>
+      <summary>{seconds === undefined ? 'Thought' : `Thought for ${seconds} s`}</summary>
+      <div className="thinking-text">{item.text}</div>
+    </details>
+  )
+}
+
+function Answer({ item, send }: { item: TextItem; send: Send }) {
+  return (
+    <div className={item.streaming ? 'answer live' : 'answer'}>
+      <Markdown text={item.text} send={send} />
+      {item.interrupted ? <div className="muted">Stopped here.</div> : null}
+    </div>
+  )
+}
+
+// --- Tool calls ---
+
+const STATE_WORDS: Readonly<Record<ToolItem['state'], string>> = { preparing: 'preparing', running: 'running', done: 'done', failed: 'failed', cancelled: 'stopped' }
+
+/** "failed · 9 s", "+6 −2", "passed · 8 s": what a tool line says after its title. */
+export function toolFacts(item: ToolItem): string {
+  const detail = item.detail
+  const facts: string[] = []
+  if (detail.tool === 'command' && detail.background) facts.push('in the background')
+  if (detail.tool === 'command' && detail.exitCode !== undefined && detail.exitCode !== 0) facts.push(`exit ${detail.exitCode}`)
+  if (detail.tool === 'edit' && item.state === 'done') facts.push(detail.created ? `new file, ${count(detail.added)} lines` : `+${detail.added} −${detail.removed}`)
+  if (detail.tool === 'search' && detail.found !== undefined) facts.push(`${count(detail.found)} found`)
+  if (detail.tool === 'todo') {
+    const done = detail.todos.filter((todo) => todo.status === 'completed').length
+    facts.push(`${done} of ${detail.todos.length} done`)
+  }
+  if (item.errorCode !== undefined) facts.push(item.errorCode)
+  facts.push(detail.tool === 'command' && item.state === 'done' ? 'passed' : STATE_WORDS[item.state])
+  if (item.endedAt !== undefined) facts.push(duration(Math.max(0, item.endedAt - item.time)))
+  return facts.join(' · ')
+}
+
+/** The file a tool card can open in the editor (the host opens it only inside the folder), with its lines. */
+function fileOf(item: ToolItem): { path: string; line?: number; endLine?: number } | undefined {
+  const detail = item.detail
+  if (detail.tool === 'edit') return { path: detail.path }
+  if (detail.tool === 'read') return detail.lines === undefined ? { path: detail.path } : { path: detail.path, line: detail.lines.start, endLine: detail.lines.end }
+  return undefined
+}
+
+/** One line until opened: a command opens to its output, an edit to what it changed, a read to what it read. */
+function ToolCard({ item, folder, send }: { item: ToolItem; folder: string | undefined; send: Send }) {
+  const [open, setOpen] = useState(item.following)
+  const body = useId()
+  // "Show output": the card opens on what the command writes.
+  useEffect(() => {
+    if (item.following) setOpen(true)
+  }, [item.following])
+  const detail = item.detail
+  // A file change that has not run yet (it may wait for an approval) shows what it asks to change.
+  const proposed = detail.tool === 'edit' && item.state !== 'done' && item.state !== 'failed' ? detail.proposed : undefined
+  const diffs = detail.tool === 'edit' ? detail.diffs : []
+  const file = fileOf(item)
+  const more = item.output !== undefined || proposed !== undefined || diffs.length > 0 || file !== undefined || (detail.tool === 'todo' && detail.todos.length > 0) || (detail.tool === 'other' && detail.arguments !== '') || (detail.tool === 'command' && detail.description !== undefined)
+  const facts = toolFacts(item)
+  const line = (
+    <>
+      <span className="tool-title">{item.title}</span>
+      <span className="tool-facts">{facts}</span>
+    </>
+  )
+  return (
+    <div className={`tool ${item.state}`}>
+      {more ? (
+        <button type="button" className="tool-line" aria-expanded={open} aria-controls={open ? body : undefined} onClick={() => setOpen(!open)}>
+          <span className="disclosure" aria-hidden="true">
+            {open ? '▾' : '▸'}
+          </span>
+          {line}
+        </button>
+      ) : (
+        <div className="tool-line">
+          <span className="disclosure" aria-hidden="true" />
+          {line}
+        </div>
+      )}
+      {detail.tool === 'command' && detail.runsIn !== undefined && detail.runsIn !== folder ? (
+        <div className={detail.outsideFolder ? 'tool-where warning' : 'tool-where'}>
+          In <bdi>{showControls(detail.runsIn)}</bdi>
+          {detail.outsideFolder ? ": outside this session's folder" : ''}
+        </div>
+      ) : null}
+      {open ? (
+        <div className="tool-body" id={body}>
+          {detail.tool === 'command' && detail.description !== undefined ? (
+            <div className="muted">
+              <bdi>{showControls(detail.description)}</bdi>
+            </div>
+          ) : null}
+          {file !== undefined ? (
+            <button type="button" className="link" onClick={() => send({ type: 'openFile', ...file })}>
+              Open <bdi>{showControls(baseName(file.path))}</bdi>
+              {file.line === undefined ? '' : file.endLine === undefined || file.endLine === file.line ? ` at line ${file.line}` : `, lines ${file.line}–${file.endLine}`}
+            </button>
+          ) : null}
+          {detail.tool === 'todo' ? <TodoList todos={detail.todos} /> : null}
+          {detail.tool === 'other' && detail.arguments !== '' ? (
+            <pre className="tool-output" role="group" tabIndex={0} aria-label="What the model asked for">
+              {detail.arguments}
+            </pre>
+          ) : null}
+          {proposed !== undefined ? <ChangeView change={proposed} /> : null}
+          {diffs.map((diff, index) => (
+            <DiffView key={index} diff={diff} />
+          ))}
+          {item.output !== undefined ? (
+            <pre className="tool-output" role="group" tabIndex={0} aria-label={item.state === 'failed' ? 'Why it failed' : 'Its output'}>
+              {item.outputTruncated ? '…\n' : ''}
+              {item.output}
+            </pre>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/** Reads and searches that came one after another: one line, "Explored 8 files", that opens to each. */
+function Explored({ row, send, settings, folder }: { row: Extract<Row, { kind: 'explored' }>; send: Send; settings: PanelSettings; folder: string | undefined }) {
+  const [open, setOpen] = useState(false)
+  const body = useId()
+  const running = row.tools.some((tool) => tool.state === 'running' || tool.state === 'preparing')
+  const failed = row.tools.filter((tool) => tool.state === 'failed').length
+  const facts = [running ? 'running' : 'done', ...(failed > 0 ? [`${failed} failed`] : [])].join(' · ')
+  return (
+    <div className="tool explored">
+      <button type="button" className="tool-line" aria-expanded={open} aria-controls={open ? body : undefined} onClick={() => setOpen(!open)}>
+        <span className="disclosure" aria-hidden="true">
+          {open ? '▾' : '▸'}
+        </span>
+        <span className="tool-title">{exploredTitle(row.tools)}</span>
+        <span className="tool-facts">{facts}</span>
+      </button>
+      {open ? (
+        <div className="tool-body explored-body" id={body}>
+          {row.items.map((item) => (
+            <ItemView key={item.id} item={item} send={send} settings={settings} folder={folder} />
+          ))}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/** A change a file tool made, line by line: removed lines marked −, added ones +, as well as coloured. */
+function DiffView({ diff }: { diff: FileDiff }) {
+  const lines = lineDiff(diff.oldText, diff.newText)
+  return (
+    <figure className="diff">
+      <figcaption className="muted">
+        <bdi>{showControls(diff.path)}</bdi>
+      </figcaption>
+      <pre role="group" tabIndex={0} aria-label={`What changed in ${showControls(baseName(diff.path))}`}>
+        {lines.map((line, index) => (
+          <span key={index} className={`diff-line ${line.op}`}>
+            <span className="diff-mark" aria-hidden="true">
+              {line.op === 'added' ? '+' : line.op === 'removed' ? '−' : ' '}
+            </span>
+            {line.op === 'same' ? null : <span className="visually-hidden">{line.op === 'added' ? 'added: ' : 'removed: '}</span>}
+            {line.text}
+            {'\n'}
+          </span>
+        ))}
+      </pre>
+    </figure>
+  )
+}
+
+const TODO_MARKS: Readonly<Record<string, string>> = { completed: '✓', in_progress: '◐', pending: '○' }
+const TODO_WORDS: Readonly<Record<string, string>> = { completed: 'done', in_progress: 'in progress', pending: 'to do' }
+
+/** The agent's to-do list: ✓ done, ◐ in progress, ○ to do. */
+export function TodoList({ todos, label }: { todos: readonly Todo[]; label?: string }) {
+  return (
+    <ul className="todos" aria-label={label}>
+      {todos.map((todo, index) => (
+        <li key={index} className={`todo ${todo.status}`}>
+          <span className="todo-mark" aria-hidden="true">
+            {TODO_MARKS[todo.status] ?? '·'}
+          </span>
+          <span>
+            <bdi>{showControls(todo.content)}</bdi>
+          </span>
+          <span className="visually-hidden">, {TODO_WORDS[todo.status] ?? todo.status}</span>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+// --- What waits for the person ---
+
+function approvalHeading(item: ApprovalItem): string {
+  const command = item.toolName === 'bash'
+  return item.fullAccess
+    ? command
+      ? 'The agent wants to run a command outside the sandbox'
+      : 'The agent wants to change a file outside the sandbox'
+    : item.change !== undefined
+      ? `The agent asks to ${item.change.kind === 'write' ? 'write' : 'change'} a file`
+      : `The agent asks to use ${item.toolName}`
+}
+
+/** What an approval is about, in one sentence: for the live region that announces a card as it arrives. */
+export function approvalAnnouncement(item: ApprovalItem): string {
+  return `${approvalHeading(item)}. The card is in the conversation; nothing runs until you answer.`
+}
+
+/** A card's buttons do nothing for this long after they appear: a click meant for what was there is not an answer. */
+export const ARM_MS = 600
+
+/**
+ * After a first answer is sent, the card's buttons and keys do nothing more until the host changes the card, or for
+ * this long: a double click, or a key held down, is one answer. (The host keeps it to one of VS Code's dialogs as
+ * well.) Once it has passed with the card unchanged (its dialog cancelled, say), the card can be answered again.
+ */
+export const LATCH_MS = 2000
+
+/**
+ * Whether a card can be answered now: `ready` (the host says it can be) for ARM_MS without a change to `what` it shows.
+ * Counted from when the card becomes answerable here, not from when it appeared: a card that waited for its call, or
+ * for another window, arms only once its buttons are there.
+ */
+export function useArmed(ready: boolean, what: string): boolean {
+  const [armed, setArmed] = useState<string | undefined>(undefined)
+  const key = ready ? what : undefined
+  useEffect(() => {
+    setArmed(undefined)
+    if (key === undefined) return
+    const timer = setTimeout(() => setArmed(key), ARM_MS)
+    return () => clearTimeout(timer)
+  }, [key])
+  return key !== undefined && armed === key
+}
+
+/** One answer per gesture: `once(send)` sends, then nothing more until `item` changes or LATCH_MS has passed. */
+export function useLatch(item: object): (send: () => void) => void {
+  const sent = useRef<{ item: object; at: number } | undefined>(undefined)
+  return (send) => {
+    const last = sent.current
+    if (last !== undefined && last.item === item && Date.now() - last.at < LATCH_MS) return
+    sent.current = { item, at: Date.now() }
+    send()
+  }
+}
+
+/**
+ * When a card stops waiting while the focus is on one of its controls (they go, or are disabled), the focus goes to the
+ * card itself rather than to nowhere: the keyboard stays where it was, and Esc and Tab go on from there.
+ */
+function useFocusKept(card: RefObject<HTMLElement | null>, waiting: boolean): void {
+  // Read before React takes the controls away: whether the focus was in the card.
+  const held = useRef(false)
+  if (card.current !== null) held.current = card.current.contains(document.activeElement) && document.activeElement !== card.current
+  useLayoutEffect(() => {
+    if (waiting || !held.current) return
+    const active = document.activeElement
+    if (active === null || active === document.body || (card.current?.contains(active) === true && active.matches(':disabled'))) card.current?.focus()
+  }, [waiting, card])
+}
+
+/**
+ * The letter of an approval's key (Alt+A, Alt+D): by the character typed, so that AZERTY's Alt+Q is not Alt+A; by the
+ * key's place only when what it typed is not a plain Latin letter (macOS's Alt+A types å).
+ */
+export function approvalKey(event: { readonly key: string; readonly code: string }): 'a' | 'd' | undefined {
+  const typed = /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() : event.code === 'KeyA' ? 'a' : event.code === 'KeyD' ? 'd' : undefined
+  return typed === 'a' || typed === 'd' ? typed : undefined
+}
+
+/**
+ * The approval card (PLAN §4.5): the call as the model wrote it (a command line with every character outside printable
+ * ASCII as its code point and every line break marked, or a file and the change asked for), where it runs, Fieldbook's
+ * warnings (the files this session changed that the command runs), and after them the agent's reason, framed as its
+ * own words. What a command then runs (a project's scripts) the card names where it can, never in full. Neither
+ * button takes the focus when the card appears; a click in the first moments its buttons are there does nothing, nor
+ * one in the first moments after what it shows changed (`useArmed`); a double click or a held key sends one answer
+ * (`useLatch`); and the message box's Enter never answers it: its keys (Alt+A, Alt+D) work only with the focus inside
+ * the card. Allow once, for a call that leaves the sandbox or changes a protected file, only asks for VS Code's own
+ * dialog. There is no "always allow".
+ */
+function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
+  const headingId = useId()
+  const card = useRef<HTMLDivElement>(null)
+  const command = item.toolName === 'bash'
+  const heading = approvalHeading(item)
+  const answered = item.state === 'allowed' ? 'Allowed once.' : item.state === 'denied' ? 'Denied.' : item.state === 'gone' ? 'No longer needed: the turn ended first.' : undefined
+  // Answerable only as the host says: it got the request and knows the call.
+  const canAnswer = answered === undefined && item.callKnown && item.answerable
+  const armed = useArmed(canAnswer, JSON.stringify([item.subjectShown, item.runsIn, item.path, item.realPath, item.outsideFolder, item.fullAccess, item.change, item.confirmation, item.changedFilesItRuns]))
+  const once = useLatch(item)
+  useFocusKept(card, canAnswer)
+  const answer = (decision: 'allow-once' | 'deny'): void => {
+    if (!armed || !canAnswer) return
+    once(() => send({ type: 'answerApproval', id: item.id, decision }))
+  }
+  const onKey = (event: KeyboardEvent<HTMLElement>): void => {
+    if (!event.altKey || event.ctrlKey || event.metaKey || !canAnswer) return
+    const key = approvalKey(event)
+    if (key === undefined) return
+    event.preventDefault()
+    if (event.repeat) return
+    answer(key === 'a' ? 'allow-once' : 'deny')
+  }
+  const where = (path: string, label: string) => (
+    <div className="approval-where">
+      {label} <bdi>{showControls(path)}</bdi>
+      {item.realPath !== undefined ? (
+        <>
+          {' '}
+          (really <bdi>{showControls(item.realPath)}</bdi>)
+        </>
+      ) : null}
+    </div>
+  )
+  return (
+    <div role="group" ref={card} tabIndex={-1} id={itemElementId(item.id)} className={`approval ${item.state}${item.fullAccess ? ' full-access' : ''}`} aria-labelledby={headingId} onKeyDown={onKey}>
+      <h3 className="approval-heading" id={headingId}>
+        {heading}
+      </h3>
+      {item.fullAccess ? <div className="approval-warning">⚠ With full access: the network, and every file you can change</div> : null}
+      {item.subjectLines > 1 ? (
+        <div className="approval-lines">
+          {command ? 'The command' : 'It'} has {item.subjectLines} lines:
+        </div>
+      ) : null}
+      {/* Its own scroll, so that a long command cannot push the card's heading, or its buttons, out of view. */}
+      <pre className="approval-subject" role="group" tabIndex={0} aria-label={command ? 'The command' : 'What it changes'}>
+        {command ? `$ ${item.subjectShown}` : item.subjectShown}
+      </pre>
+      {item.runsIn !== undefined ? where(item.runsIn, 'In') : null}
+      {item.path !== undefined && (item.path !== item.subject || item.realPath !== undefined) ? where(item.path, 'The file') : null}
+      {item.outsideFolder ? <div className="approval-warning">⚠ {command ? 'It runs' : 'The file is'} outside this session's folder</div> : null}
+      {item.background ? <div className="approval-where">It keeps running in the background once allowed.</div> : null}
+      {item.change !== undefined ? <ChangeView change={item.change} /> : null}
+      {item.changedFilesItRuns.map((path) => (
+        <div key={path} className="approval-changed">
+          ⚠ This session changed <bdi>{path}</bdi>, which this command runs
+        </div>
+      ))}
+      {/* The agent's own words come after everything Fieldbook says, framed as the agent's: they can say anything. */}
+      {item.reason !== undefined ? (
+        <figure className="approval-reason">
+          <figcaption className="muted">The agent's reason, in its own words (Fieldbook has not checked it):</figcaption>
+          <blockquote>
+            <bdi>{item.reason}</bdi>
+          </blockquote>
+        </figure>
+      ) : null}
+      {answered !== undefined ? (
+        <div className="approval-answered">{answered}</div>
+      ) : !item.callKnown ? (
+        <div className="approval-unknown">Fieldbook has not seen the call this is about yet, so what it would run is not known: it can be answered once it has.</div>
+      ) : item.answerable ? (
+        <>
+          <div className="approval-actions">
+            <button
+              type="button"
+              aria-keyshortcuts="Alt+A"
+              title={item.confirmation === undefined ? 'Alt+A, with the focus in this card' : 'VS Code asks you to confirm, with what will run'}
+              onClick={() => answer('allow-once')}
+            >
+              {item.confirmation === undefined ? 'Allow once' : 'Allow once…'}
+              <kbd className="key">Alt+A</kbd>
+            </button>
+            <button type="button" className="secondary" aria-keyshortcuts="Alt+D" title="Alt+D, with the focus in this card" onClick={() => answer('deny')}>
+              Deny
+              <kbd className="key">Alt+D</kbd>
+            </button>
+          </div>
+          {item.confirmation !== undefined ? (
+            <div className="muted approval-confirm">
+              {item.confirmation === 'full-access' ? 'It leaves the sandbox: ' : 'It changes a file other programs run on their own: '}
+              VS Code asks you to confirm, with what will run.
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <div className="muted">Waiting for an answer in another window.</div>
+      )}
+    </div>
+  )
+}
+
+/** The change a file tool asks to make: what it replaces and with what, or the file's whole new content. */
+export function ChangeView({ change }: { change: ProposedChange }) {
+  const lines = (n: number): string => (n === 1 ? '1 line' : `${n} lines`)
+  const cut = (characters: number) => (characters > 0 ? <div className="change-cut">…and {count(characters)} more characters, not shown here.</div> : null)
+  if (change.kind === 'write') {
+    return (
+      <div className="change">
+        <div className="change-label">The whole file becomes ({lines(change.newLines)}):</div>
+        <pre className="change-new" role="group" tabIndex={0} aria-label="The new content">
+          {change.newText}
+        </pre>
+        {cut(change.newCut)}
+      </div>
+    )
+  }
+  return (
+    <div className="change">
+      <div className="change-label">
+        Replace{change.replaceAll ? ' every match of' : ''} ({lines(change.oldLines)}):
+      </div>
+      <pre className="change-old" role="group" tabIndex={0} aria-label="What it replaces">
+        {change.oldText}
+      </pre>
+      {cut(change.oldCut)}
+      <div className="change-label">With ({lines(change.newLines)}):</div>
+      <pre className="change-new" role="group" tabIndex={0} aria-label="What it puts in its place">
+        {change.newText}
+      </pre>
+      {cut(change.newCut)}
+    </div>
+  )
+}
+
+/**
+ * The agent's questions: each with its options (one, or several when it says so) and room for an answer of one's
+ * own. The turn waits for them: Send answers them, Decline tells the agent no answer is coming. Its buttons are armed
+ * and latched as an approval's are: a click in their first moments does nothing, and a double click is one answer.
+ */
+function QuestionCard({ item, send }: { item: QuestionItem; send: Send }) {
+  const [chosen, setChosen] = useState<Readonly<Record<string, { readonly options: readonly number[]; readonly text: string }>>>({})
+  const headingId = useId()
+  const card = useRef<HTMLDivElement>(null)
+  const choiceOf = (id: string) => chosen[id] ?? { options: [], text: '' }
+  // A question left without an answer is skipped (dsh tells the agent so); at least one is answered.
+  const ready = item.questions.some((question) => {
+    const choice = choiceOf(question.id)
+    return choice.options.length > 0 || choice.text.trim() !== ''
+  })
+  const done = item.state === 'answered' ? 'Answered.' : item.state === 'gone' ? 'No longer needed: the turn ended first.' : undefined
+  const canAnswer = done === undefined && item.answerable
+  const armed = useArmed(canAnswer, JSON.stringify(item.questions))
+  const once = useLatch(item)
+  useFocusKept(card, canAnswer)
+  const act = (intent: Intent): void => {
+    if (!armed || !canAnswer) return
+    once(() => send(intent))
+  }
+  return (
+    <div role="group" ref={card} tabIndex={-1} id={itemElementId(item.id)} className={`question ${item.state}`} aria-labelledby={headingId}>
+      <h3 className="approval-heading" id={headingId}>
+        The agent asks
+      </h3>
+      {item.questions.map((question) => {
+        const choice = choiceOf(question.id)
+        const pick = (index: number, on: boolean): void => {
+          const options = question.multiSelect ? (on ? [...choice.options, index] : choice.options.filter((other) => other !== index)) : on ? [index] : []
+          setChosen({ ...chosen, [question.id]: { ...choice, options } })
+        }
+        return (
+          <fieldset key={question.id} className="question-one" disabled={!canAnswer}>
+            <legend>
+              {question.header !== undefined ? <span className="muted">{question.header}: </span> : null}
+              <bdi>{question.question}</bdi>
+            </legend>
+            {question.detail !== undefined ? <div className="muted">{question.detail}</div> : null}
+            {question.multiSelect && question.options.length > 0 ? <div className="muted">Choose any that apply.</div> : null}
+            {question.options.map((option, index) => (
+              <label key={index} className="question-option">
+                <input
+                  type={question.multiSelect ? 'checkbox' : 'radio'}
+                  name={`${item.id}:${question.id}`}
+                  checked={choice.options.includes(index)}
+                  onChange={(event) => pick(index, event.target.checked)}
+                />{' '}
+                <bdi>{option.label}</bdi>
+                {option.description !== undefined ? <span className="muted"> · {option.description}</span> : null}
+              </label>
+            ))}
+            <input
+              type="text"
+              className="question-text"
+              aria-label={question.options.length > 0 ? 'Another answer' : 'Your answer'}
+              placeholder={question.options.length > 0 ? 'Or answer in your own words' : 'Your answer'}
+              value={choice.text}
+              onChange={(event) => setChosen({ ...chosen, [question.id]: { ...choice, text: event.target.value } })}
+            />
+          </fieldset>
+        )
+      })}
+      {done !== undefined ? (
+        <div className="approval-answered">{done}</div>
+      ) : item.answerable ? (
+        <div className="approval-actions">
+          <button
+            type="button"
+            disabled={!ready}
+            onClick={() => act({ type: 'answerQuestion', id: item.id, answers: item.questions.map((question) => ({ id: question.id, options: choiceOf(question.id).options, text: choiceOf(question.id).text })) })}
+          >
+            Send answer
+          </button>
+          <button type="button" className="secondary" onClick={() => act({ type: 'declineQuestion', id: item.id })}>
+            Decline
+          </button>
+        </div>
+      ) : (
+        <div className="muted">Waiting for an answer in another window.</div>
+      )}
+    </div>
+  )
+}
+
+const PLAN_WORDS: Readonly<Record<PlanItem['state'], string>> = { proposed: 'Not decided yet', approved: 'Approved', rejected: 'Not approved: the agent keeps planning' }
+
+function PlanCard({ item, send }: { item: PlanItem; send: Send }) {
+  const headingId = useId()
+  return (
+    <div role="group" className={`plan ${item.state}`} aria-labelledby={headingId}>
+      <h3 className="approval-heading" id={headingId}>
+        The agent's plan
+      </h3>
+      <Markdown text={item.markdown} send={send} />
+      <div className="muted">{PLAN_WORDS[item.state]}</div>
+    </div>
+  )
+}
+
+const TONE_MARKS: Readonly<Record<NoticeItem['tone'], string>> = { info: 'ℹ', warning: '⚠', error: '✕' }
+
+/** Something that happened, on one line; more on request. */
+function Notice({ item }: { item: NoticeItem }) {
+  const mark = (
+    <span className="tone-mark" aria-hidden="true">
+      {TONE_MARKS[item.tone]}
+    </span>
+  )
+  if (item.detail === undefined) {
+    return (
+      <div className={`notice ${item.tone}`}>
+        {mark}
+        <span>{item.text}</span>
+      </div>
+    )
+  }
+  return (
+    <details className={`notice ${item.tone}`}>
+      <summary>
+        {mark}
+        <span>{item.text}</span>
+      </summary>
+      <pre className="notice-detail">{item.detail}</pre>
+    </details>
+  )
+}
+
+/** "1 file changed · 3 min 12 s · read 1,900 new tokens (18,200 reused) · wrote 640" */
+export function summaryText(item: SummaryItem): string {
+  return turnFigures({ files: item.filesChanged.length, durationMs: item.durationMs, tokens: item.tokens })
+}
+
+const OUTCOME_WORDS: Readonly<Record<SummaryItem['outcome'], string>> = {
+  completed: '',
+  stopped: 'Stopped',
+  error: 'Ended with an error',
+  'max-tokens': 'Stopped: the answer reached its length limit',
+  blocked: 'Stopped: blocked',
+  interrupted: 'Cut off',
+  other: '',
+}
+
+/** The line under a finished turn, with the files it changed: each opens in the editor. */
+function Summary({ item, send }: { item: SummaryItem; send: Send }) {
+  const outcome = item.outcome === 'other' ? `Ended (${item.reason})` : OUTCOME_WORDS[item.outcome]
+  return (
+    <div className={`summary ${item.outcome}`}>
+      <div className="summary-line">
+        {outcome !== '' ? <span className="summary-outcome">{outcome}</span> : null}
+        <span>{summaryText(item)}</span>
+      </div>
+      {item.filesChanged.length > 0 ? (
+        <ul className="summary-files" aria-label="Files it changed">
+          {item.filesChanged.map((path) => (
+            <li key={path}>
+              <button type="button" className="link" title={path} onClick={() => send({ type: 'openFile', path })}>
+                {path}
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {item.error !== undefined ? <div className="summary-error">{item.error}</div> : null}
+    </div>
+  )
+}
+
+export { duration }

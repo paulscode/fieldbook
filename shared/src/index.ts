@@ -162,7 +162,7 @@ export type {
   WaitResult,
 } from './gateway/api.ts'
 export { OutcropError } from './outcrop/http.ts'
-export type { OutcropErrorCode, RequestOptions as OutcropRequestOptions } from './outcrop/http.ts'
+export type { Fetcher as OutcropFetcher, OutcropErrorCode, RequestOptions as OutcropRequestOptions } from './outcrop/http.ts'
 export { getHealth, parseHealth } from './outcrop/health.ts'
 export type { OutcropHealth } from './outcrop/health.ts'
 export { getStatus, parseStatus } from './outcrop/status.ts'

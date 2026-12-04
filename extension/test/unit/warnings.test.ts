@@ -1,0 +1,67 @@
+import { describe, expect, it } from 'vitest'
+import { changedFilesItRuns, programsOf } from '../../src/host/approvals/warnings.ts'
+
+describe('which files a command runs, of those this session changed', () => {
+  it('finds the programs a command line starts', () => {
+    expect(programsOf('cd app && NODE_ENV=test npm install --save-dev vitest | tee log')).toEqual(['npm', 'tee'])
+    expect(programsOf('sudo -E make install; ./scripts/build.sh')).toEqual(['make', 'build.sh'])
+    expect(programsOf('python3 -m pip install -e .')).toEqual(['python3', 'pip'])
+  })
+
+  it("names a package manifest for npm, yarn and pnpm, and the tests for a test run", () => {
+    const changed = ['package.json', 'src/retry.ts', 'tests/net.test.ts', 'vitest.config.ts', 'README.md']
+    expect(changedFilesItRuns('npm install --save-dev vitest', changed)).toEqual(['package.json', 'tests/net.test.ts', 'vitest.config.ts'])
+    expect(changedFilesItRuns('npx vitest run', changed)).toEqual(['package.json', 'tests/net.test.ts', 'vitest.config.ts'])
+    // git runs hooks, whose managers may be configured in package.json.
+    expect(changedFilesItRuns('git push origin main', changed)).toEqual(['package.json'])
+    expect(changedFilesItRuns('ls -la', changed)).toEqual([])
+  })
+
+  it('names what other ecosystems run', () => {
+    expect(changedFilesItRuns('pip install -r requirements.txt', ['requirements.txt', 'setup.py', 'app.py'])).toEqual(['requirements.txt', 'setup.py'])
+    expect(changedFilesItRuns('make test', ['Makefile', 'src/a.c'])).toEqual(['Makefile'])
+    expect(changedFilesItRuns('cargo build', ['Cargo.toml', 'build.rs', 'src/main.rs'])).toEqual(['Cargo.toml', 'build.rs'])
+    expect(changedFilesItRuns('pytest -q', ['tests/test_api.py', 'conftest.py', 'api.py'])).toEqual(['conftest.py', 'tests/test_api.py'])
+  })
+
+  it('names what git runs: hooks, its configuration, and the hook managers with theirs', () => {
+    const changed = ['.git/hooks/pre-commit', '.git/config', '.husky/pre-commit', '.pre-commit-config.yaml', 'lefthook.yml', '.lintstagedrc.json', '.gitattributes', 'package.json', 'src/a.ts']
+    const run = ['.git/config', '.git/hooks/pre-commit', '.gitattributes', '.husky/pre-commit', '.lintstagedrc.json', '.pre-commit-config.yaml', 'lefthook.yml', 'package.json']
+    expect(changedFilesItRuns('git commit -m "Fix the retry test"', changed)).toEqual(run)
+    expect(changedFilesItRuns('git push origin main', changed)).toEqual(run)
+    expect(changedFilesItRuns('pre-commit run --all-files', ['.pre-commit-config.yaml', 'src/a.ts'])).toEqual(['.pre-commit-config.yaml'])
+  })
+
+  it('looks inside bash -c, sh -c and eval, and past the shell\'s keywords', () => {
+    expect(programsOf('bash -c "npm install"')).toEqual(['bash', 'npm'])
+    expect(programsOf("sh -ec 'cd app && make'")).toEqual(['sh', 'make'])
+    expect(programsOf('eval "npm install"; eval git commit')).toEqual(['eval', 'npm', 'eval', 'git'])
+    expect(programsOf('if true; then npm install; fi')).toEqual(['true', 'npm'])
+    expect(programsOf('for f in a b; do pytest $f; done')).toEqual(['for', 'pytest'])
+    expect(programsOf('(cd app && npm test) & wait')).toEqual(['npm', 'wait'])
+    expect(changedFilesItRuns('bash -c "npm install"', ['package.json'])).toEqual(['package.json'])
+    expect(changedFilesItRuns('if true; then npm install; fi', ['package.json'])).toEqual(['package.json'])
+    expect(changedFilesItRuns('sh ./build.sh', ['build.sh'])).toEqual(['build.sh'])
+  })
+
+  it('finds the program past a prefix and its options, and past a backslash', () => {
+    const changed = ['.git/hooks/pre-commit', 'package.json', 'Makefile']
+    for (const [command, runs] of [
+      ['timeout 60 git commit -m x', ['.git/hooks/pre-commit', 'package.json']],
+      ['nice -n 5 make', ['Makefile']],
+      ['sudo -u me make install', ['Makefile']],
+      ['\\git commit -m x', ['.git/hooks/pre-commit', 'package.json']],
+      ['env -i PATH=/usr/bin git commit', ['.git/hooks/pre-commit', 'package.json']],
+      ['xargs -n 1 make', ['Makefile']],
+      ['time -p make', ['Makefile']],
+      ['timeout -s KILL 5m npm install', ['package.json']],
+    ] as const) {
+      expect(changedFilesItRuns(command, changed), command).toEqual(runs)
+    }
+  })
+
+  it('names a script the command runs by its path', () => {
+    expect(changedFilesItRuns('bash scripts/deploy.sh --prod', ['scripts/deploy.sh', 'scripts/other.sh'])).toEqual(['scripts/deploy.sh'])
+    expect(changedFilesItRuns('./build.sh', ['build.sh'])).toEqual(['build.sh'])
+  })
+})

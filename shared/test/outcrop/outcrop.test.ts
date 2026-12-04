@@ -281,6 +281,25 @@ describe('what a server sends, bounded', () => {
     expect(error.message).toContain('more than 1 MiB')
   })
 
+  it('holds a fetch given in its place to the same limits, and tells it the method and the limit', async () => {
+    const asked: { method: string; maxBytes: number }[] = []
+    const textOnly = (body: string) => async (_url: URL, init: { method: string; maxBytes: number }) => {
+      asked.push({ method: init.method, maxBytes: init.maxBytes })
+      return { status: 200, text: () => Promise.resolve(body) }
+    }
+    await expect(getHealth(url, { fetch: textOnly(JSON.stringify(DEV_STACK_HEALTH)) })).resolves.toMatchObject({ service: 'strata' })
+    expect(asked).toEqual([{ method: 'GET', maxBytes: 64 * 1024 }])
+    const tooLong = await failure(() => getHealth(url, { fetch: textOnly(JSON.stringify(DEV_STACK_HEALTH) + ' '.repeat(64 * 1024)) }))
+    expect(tooLong.code).toBe('invalid-answer')
+    expect(tooLong.message).toContain('more than 64 KiB')
+    const stopped = await failure(() => getHealth(url, { fetch: () => Promise.resolve({ status: 200, tooLarge: true, text: () => Promise.resolve('') }) }))
+    expect(stopped.code).toBe('invalid-answer')
+    // One that gives the body as it streams is read only as far as the limit.
+    answer = () => ({ status: 200, body: JSON.stringify(DEV_STACK_HEALTH) + ' '.repeat(64 * 1024) })
+    const streamed = await failure(() => getHealth(url, { fetch: (address, init) => fetch(address, init) }))
+    expect(streamed.code).toBe('invalid-answer')
+  })
+
   it('keeps the first 2,000 characters of a message', () => {
     const error = new OutcropError('http', `${'x'.repeat(5000)} ${TOKEN}`)
     expect(error.message).toBe(`${'x'.repeat(2000)}… [${5001 + TOKEN.length - 2000} more characters left out]`)

@@ -72,6 +72,7 @@ import type { RestartPolicy } from './restart.ts'
 import { startPatchIn, writeStartPatch } from './start-patch.ts'
 import { isLive, readWhere, removeWhere, runningElsewhere, writeWhere } from './where.ts'
 import type { WhereRecord } from './where.ts'
+import { clearStoppedOnPurpose } from './stopped.ts'
 
 export interface ServeAgentOptions {
   readonly paths: FieldbookPaths
@@ -324,6 +325,8 @@ class Supervisor {
     }
     this.#control = control
     this.#log.note(`supervisor ${process.pid} started${this.#options.startedBy === undefined ? '' : ` by ${this.#options.startedBy}`}, with its files in ${this.#files.runDir}`)
+    // Started again, by whatever: it was stopped on purpose no longer.
+    await clearStoppedOnPurpose(this.#options.paths).catch(() => undefined)
 
     const onSignal = (): void => this.#stop('signal')
     const signals: NodeJS.Signals[] = this.#options.handleSignals === true ? ['SIGTERM', 'SIGINT', 'SIGHUP'] : []

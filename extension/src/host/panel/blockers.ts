@@ -1,0 +1,190 @@
+// What the panel says when something keeps it from working, in the words of PLAN §4.12: what happened, in the
+// person's terms, and the next step as a button.
+import type { CheckFinding } from '@fieldbook/shared'
+import type { Action, Blocker, PanelNotice } from '../../shared/model.ts'
+
+const INSTALL: Action = { id: 'install', label: 'Install' }
+const CHECK_AGAIN: Action = { id: 'checkAgain', label: 'Check again' }
+const OPEN_FOLDER: Action = { id: 'openFolder', label: 'Open Folder' }
+const MANAGE_TRUST: Action = { id: 'manageTrust', label: 'Manage Workspace Trust' }
+const RUN_DOCTOR: Action = { id: 'runDoctor', label: 'Run doctor' }
+const SHOW_LOG: Action = { id: 'showLog', label: 'Show log' }
+const RETRY: Action = { id: 'retry', label: 'Try again' }
+const CHOOSE_FOLDER: Action = { id: 'chooseFolder', label: 'Choose a folder' }
+
+// What the install needs is checked again each time the panel is shown, and on "Check again".
+
+export function notInstalled(): Blocker {
+  return {
+    kind: 'not-installed',
+    title: "The agent isn't installed yet.",
+    text: "Fieldbook runs DeepSeek Harness, an open-source coding agent, on this computer. Fieldbook's setup installs it, connects it to your Outcrop server and checks it. Install opens a terminal with what to run.",
+    details: [],
+    actions: [INSTALL, CHECK_AGAIN],
+  }
+}
+
+/**
+ * The agent has an older DeepSeek Harness than this extension works with. Fieldbook's update does not move to
+ * another version yet: the setup of the matching release does.
+ */
+export function needsUpdate(installed: string, wanted: string): Blocker {
+  return {
+    kind: 'needs-update',
+    title: `This version of the extension needs DeepSeek Harness ${wanted}; Fieldbook's agent has ${installed}.`,
+    text: "Run the setup from the Fieldbook release that matches this extension (./setup.sh in its bundle): it installs that version beside the one you have. Fieldbook's update command does not move to another version yet. Then choose Check again.",
+    details: [],
+    actions: [CHECK_AGAIN, RUN_DOCTOR],
+  }
+}
+
+export function untestedVersion(installed: string, wanted: string): Blocker {
+  return {
+    kind: 'untested-version',
+    title: 'This combination has not been tested.',
+    text: `Fieldbook's agent has DeepSeek Harness ${installed}, and this version of the extension was tested with ${wanted} only. Install the extension that came with your Fieldbook, or the Fieldbook release that matches this extension (./setup.sh in its bundle). Then choose Check again.`,
+    details: [],
+    actions: [CHECK_AGAIN, RUN_DOCTOR],
+  }
+}
+
+export function installBroken(message: string): Blocker {
+  return { kind: 'install-broken', title: "Fieldbook's install is not complete.", text: message, details: [], actions: [INSTALL, CHECK_AGAIN, RUN_DOCTOR] }
+}
+
+export function noFolder(): Blocker {
+  return { kind: 'no-folder', title: 'Open a folder to start.', text: 'Fieldbook works on the folder you have open.', details: [], actions: [OPEN_FOLDER] }
+}
+
+export function chooseFolder(count: number): Blocker {
+  return {
+    kind: 'choose-folder',
+    title: 'Choose the folder Fieldbook works on.',
+    text: `This workspace has ${count} folders. Fieldbook works on one at a time: its sessions start there, and its sandbox lets it change files only there.`,
+    details: [],
+    actions: [CHOOSE_FOLDER],
+  }
+}
+
+export function untrusted(): Blocker {
+  return {
+    kind: 'untrusted',
+    title: "Fieldbook is off in folders you haven't trusted.",
+    text: "A project's own instructions go straight to the model, and the agent runs commands in the folder. Trust the folder to use Fieldbook here.",
+    details: [],
+    actions: [MANAGE_TRUST],
+  }
+}
+
+export function folderRefused(message: string): Blocker {
+  return { kind: 'folder-refused', title: 'Fieldbook does not work in this folder.', text: message, details: [], actions: [OPEN_FOLDER] }
+}
+
+/**
+ * Findings that are not about what dsh is configured to do: Fieldbook is not set up, or dsh kept stopping. Every
+ * other finding comes from a check of dsh's configuration, its home or its install (the lockdown check, PLAN §3.4).
+ */
+const NOT_PRIVACY = new Set(['not-set-up', 'keeps-stopping'])
+
+/**
+ * The agent will not start until something is fixed. A failed privacy check is said as such, with each finding in
+ * words; anything else (not set up, dsh kept stopping) with the supervisor's own message.
+ */
+/** The agent was stopped on purpose (`fieldbook agent stop`, update, uninstall): it starts again only when asked. */
+export function agentStopped(message: string): Blocker {
+  return {
+    kind: 'agent-stopped',
+    title: 'The agent is stopped.',
+    text: `${message} Start it when you want to use Fieldbook here.`,
+    details: [],
+    actions: [{ id: 'startAgent', label: 'Start the agent' }, SHOW_LOG],
+  }
+}
+
+export function agentFailed(message: string, findings: readonly CheckFinding[]): Blocker {
+  const problems = findings.filter((finding) => finding.warning !== true)
+  const privacy = problems.some((finding) => !NOT_PRIVACY.has(finding.code))
+  const details = problems.map((finding) => finding.message).filter((line) => line !== message)
+  return {
+    kind: 'agent-failed',
+    title: privacy ? "Fieldbook won't start the agent: a privacy check failed." : "Fieldbook's agent could not start.",
+    text: privacy ? 'Fieldbook checks what the agent is configured to do before it starts it, and found the following. Run doctor to see every check.' : message,
+    details,
+    actions: [RUN_DOCTOR, SHOW_LOG, RETRY],
+  }
+}
+
+/** The connection was lost and is being made again. */
+export function reconnecting(message: string, retryAt: number, now: number): PanelNotice {
+  const seconds = Math.max(1, Math.round((retryAt - now) / 1000))
+  return {
+    id: 'agent-reconnecting',
+    tone: 'warning',
+    text: `Fieldbook lost its connection to the agent (${message}). Trying again in ${seconds} s.`,
+    actions: [{ id: 'retry', label: 'Try now' }, SHOW_LOG],
+  }
+}
+
+/** The open session's last turn was cut off (dsh stopped while it ran, and closed it when it started again). */
+export function turnCutOff(): PanelNotice {
+  return {
+    id: 'turn-cut-off',
+    tone: 'warning',
+    text: 'The last turn was cut off: the agent stopped while it ran. Your session is saved.',
+    actions: [{ id: 'continue', label: 'Continue' }, SHOW_LOG],
+  }
+}
+
+export function tokenRefused(forbidden: boolean): PanelNotice {
+  return {
+    id: 'token-refused',
+    tone: 'error',
+    text: forbidden
+      ? "The server refused this computer's token from this address. A token can be limited to one network; if this computer has moved, connect it again."
+      : "The server no longer accepts this computer's token. It may have been revoked.",
+    actions: [{ id: 'install', label: 'Connect again' }, RUN_DOCTOR],
+  }
+}
+
+export function notOutcrop(host: string): PanelNotice {
+  return { id: 'not-outcrop', tone: 'warning', text: `The server at ${host} is on, but Outcrop isn't answering yet.`, actions: [{ id: 'tryNow', label: 'Try again' }] }
+}
+
+export function noSandbox(): PanelNotice {
+  return {
+    id: 'no-sandbox',
+    tone: 'error',
+    text: "Commands can't run here: this system won't let the sandbox start. Run doctor to see what to change (one command).",
+    actions: [RUN_DOCTOR],
+  }
+}
+
+/** An approval for a session of another folder: this window shows a notice, the window with that folder the card. */
+/** Another session waits for an answer: one of this folder's can be opened here; another folder's is answered there. */
+export function approvalElsewhere(sessionId: string, cwd: string | undefined, here: boolean, what: 'OK' | 'answer' = 'OK'): PanelNotice {
+  if (here) {
+    return { id: `elsewhere:${sessionId}`, tone: 'warning', text: `Another session in this folder is waiting for your ${what}.`, actions: [{ id: 'openSession', label: 'Open', target: sessionId }] }
+  }
+  const where = cwd === undefined ? 'another folder' : cwd
+  return { id: `elsewhere:${sessionId}`, tone: 'info', text: `A session in ${where} is waiting for your ${what}.`, actions: [] }
+}
+
+/** The open session is in a mode the panel does not offer (it was set elsewhere): said in red, with what it means. */
+export function modeNotOffered(label: string, description: string): PanelNotice {
+  return {
+    id: 'mode-not-offered',
+    tone: 'error',
+    text: `This session is in ${label}, which Fieldbook does not offer here. ${description} Choose another mode to leave it.`,
+    actions: [],
+  }
+}
+
+/** VS Code is set to use a proxy, which Fieldbook does not use for the server. */
+export function proxyNote(proxy: string, server: string | undefined): string {
+  const where = server === undefined || server === '' ? 'your server' : server
+  return `VS Code is set to use a proxy (${proxy}). Fieldbook does not use it for your server: the panel and the agent reach ${where} directly. The agent's commands may use the proxies set in your environment.`
+}
+
+export function failedAction(id: string, message: string): PanelNotice {
+  return { id: `failed:${id}`, tone: 'error', text: message, actions: [SHOW_LOG] }
+}

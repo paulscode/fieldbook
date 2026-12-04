@@ -2,6 +2,7 @@ import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { AgentError, findOrStartAgent } from '../../src/agent/client.ts'
 import { clearStoppedOnPurpose, markStoppedOnPurpose, readStoppedOnPurpose, stoppedOnPurposePath } from '../../src/agent/stopped.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
@@ -34,5 +35,12 @@ describe('the agent stopped on purpose', () => {
     await markStoppedOnPurpose(paths, 'x')
     await writeFile(stoppedOnPurposePath(paths), 'not json')
     expect(await readStoppedOnPurpose(paths)).toEqual({ at: 0, by: 'Fieldbook' })
+  })
+
+  it('keeps a client that respects it from starting the agent, and says why', async () => {
+    await markStoppedOnPurpose(paths, 'fieldbook agent stop')
+    const started = findOrStartAgent(paths, { supervisor: { command: '/nonexistent/fieldbook', args: ['agent', 'serve'] }, client: 'vscode', respectStop: true, timeoutMs: 2000 })
+    await expect(started).rejects.toMatchObject({ code: 'stopped', message: 'The agent was stopped (fieldbook agent stop), and Fieldbook does not start it again by itself.' })
+    await expect(started).rejects.toBeInstanceOf(AgentError)
   })
 })

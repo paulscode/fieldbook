@@ -21,7 +21,7 @@ export class BodyTooLarge extends Error {
  * @throws BodyTooLarge once the body passes `maxBytes`; the rest is not read, and the transfer is stopped. A failure
  * while reading (the request's signal, a broken connection) is thrown as it is.
  */
-export async function readBody(response: Response, maxBytes: number): Promise<string> {
+export async function readBody(response: { readonly body: ReadableStream<Uint8Array> | null }, maxBytes: number): Promise<string> {
   if (response.body === null) return ''
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
