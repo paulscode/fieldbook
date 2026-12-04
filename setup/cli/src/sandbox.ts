@@ -4,7 +4,7 @@
 //
 // Nothing here changes the system but fixApparmor, which runs two commands with sudo, and only when asked to.
 import { spawnSync } from 'node:child_process'
-import { accessSync, constants, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -125,7 +125,7 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
       // ended meanwhile), and bwrap then fails on its path, which says nothing of the setting.
       let tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', 'true'])
       if (tried.status !== 0) tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', 'true'])
-      if (tried.status !== 0 && !namesASocket(tried.stderr, sockets.sockets, homeOf(env))) unusable[network] = firstLine(tried.stderr) || `it ended with exit code ${tried.status ?? 'none'}`
+      if (tried.status !== 0 && !vanishedSocket(tried.stderr, sockets.sockets, homeOf(env))) unusable[network] = firstLine(tried.stderr) || `it ended with exit code ${tried.status ?? 'none'}`
     }
     const kind = Object.keys(unusable).length === SETTINGS.length ? 'script' : 'works'
     return { kind, bwrap, version, extraSockets: sockets.sockets, socketsComplete: sockets.complete, socketsStopped: sockets.stopped, unusable, detail: undefined }
@@ -173,11 +173,26 @@ export function socketsToKeep(before: readonly string[], found: { readonly socke
 }
 
 /**
- * Whether bwrap's words name a socket the script hides: one in the list, or one in the home's ssh and gpg folders. A
- * failure on such a path is a socket that went while the script ran, not a setting the sandbox cannot give.
+ * Whether a failure of the script, tried twice, says nothing of the setting: bwrap failed on a socket the script hides
+ * (a listed one, or one in the home's ssh and gpg folders) that went while it ran. Only where the path bwrap names is
+ * no longer there, or bwrap could not find it ("No such file", "Can't mkdir parents"). One that fails again on a path
+ * still there (bubblewrap 0.4 cannot mount a file over a socket) counts, as any other failure does.
  */
-export function namesASocket(stderr: string, sockets: readonly string[], home: string | undefined): boolean {
-  return sockets.some((socket) => stderr.includes(socket)) || (home !== undefined && (stderr.includes(`${home}/.ssh/`) || stderr.includes(`${home}/.gnupg/`)))
+export function vanishedSocket(stderr: string, sockets: readonly string[], home: string | undefined, exists: (path: string) => boolean = existsOrLink): boolean {
+  const hidden = (path: string): boolean => sockets.includes(path) || (home !== undefined && (path.startsWith(`${home}/.ssh/`) || path.startsWith(`${home}/.gnupg/`)))
+  const named = [...sockets.filter((socket) => stderr.includes(socket)), ...[...stderr.matchAll(/(\/[^\s:'"]+)/g)].map((match) => (match[1] ?? '').replace(/^\/(newroot|oldroot)(?=\/)/, ''))].filter(hidden)
+  if (named.length === 0) return false
+  if (/No such file|Can't mkdir parents/.test(stderr)) return true
+  return named.some((path) => !exists(path))
+}
+
+function existsOrLink(path: string): boolean {
+  try {
+    lstatSync(path)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** What install.json records for a finding: the script where it works, and otherwise why there is none. */

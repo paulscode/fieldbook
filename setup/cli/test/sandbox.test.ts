@@ -13,7 +13,7 @@ import {
   describeSandbox,
   dshBwrapArguments,
   findBwrap,
-  namesASocket,
+  vanishedSocket,
   sandboxRecordOf,
   socketsToKeep,
   systemBwrap,
@@ -48,10 +48,20 @@ describe('the sockets kept in install.json after a search', () => {
 })
 
 describe('a failed try of the sandbox script', () => {
-  it("counts against the setting only where bwrap's words name no socket the script hides: one may go while it runs", () => {
-    expect(namesASocket("bwrap: Can't create file at /srv/app/x.sock: No such file or directory", ['/srv/app/x.sock'], '/home/you')).toBe(true)
-    expect(namesASocket("bwrap: Can't create file at /home/you/.ssh/cm-x: No such file", [], '/home/you')).toBe(true)
-    expect(namesASocket('bwrap: No permissions to create new namespace', ['/srv/app/x.sock'], '/home/you')).toBe(false)
+  it('says nothing of the setting only where the socket bwrap names went meanwhile', () => {
+    const gone = (): boolean => false
+    const there = (): boolean => true
+    // Went: not there now, or bwrap could not find it.
+    expect(vanishedSocket("bwrap: Can't bind mount /oldroot/dev/null on /newroot/srv/app/x.sock: Operation not permitted", ['/srv/app/x.sock'], '/home/you', gone)).toBe(true)
+    expect(vanishedSocket("bwrap: Can't create file at /home/you/.ssh/cm-x: No such file or directory", [], '/home/you', there)).toBe(true)
+    expect(vanishedSocket("bwrap: Can't mkdir parents for /home/you/.ssh/cm/abc: No such file", [], '/home/you', there)).toBe(true)
+    expect(vanishedSocket("bwrap: Can't bind mount /oldroot/dev/null on /newroot/home/you/.ssh/cm-y: Operation not permitted", [], '/home/you', gone)).toBe(true)
+    expect(vanishedSocket("bwrap: Can't bind mount /oldroot/dev/null on /newroot/home/you/.ssh/cm-y: Operation not permitted", [], '/home/you', there)).toBe(false)
+    // Still there, failing again: bubblewrap 0.4, which cannot mount a file over a socket. It counts.
+    expect(vanishedSocket("bwrap: Can't bind mount /oldroot/dev/null on /newroot/srv/app/x.sock: Not a directory", ['/srv/app/x.sock'], '/home/you', there)).toBe(false)
+    // Another failure, naming no socket it hides.
+    expect(vanishedSocket('bwrap: No permissions to create new namespace', ['/srv/app/x.sock'], '/home/you', gone)).toBe(false)
+    expect(vanishedSocket("bwrap: Can't find source path /usr/lib/x: No such file or directory", ['/srv/app/x.sock'], '/home/you', gone)).toBe(false)
   })
 })
 
