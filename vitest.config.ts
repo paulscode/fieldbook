@@ -4,7 +4,7 @@ import { configDefaults, defineConfig } from 'vitest/config'
 // have their own config in test/.
 export default defineConfig({
   test: {
-    include: ['shared/test/**/*.test.ts', 'setup/cli/test/**/*.test.ts', 'extension/test/unit/**/*.test.ts', 'extension/test/webview/**/*.test.ts'],
+    include: ['shared/test/**/*.test.ts', 'setup/cli/test/**/*.test.ts', 'extension/test/unit/**/*.test.ts', 'extension/test/webview/**/*.test.ts', 'test/eval/**/*.test.ts'],
     exclude: [...configDefaults.exclude, '**/test/integration/**'],
     environment: 'node',
   },
