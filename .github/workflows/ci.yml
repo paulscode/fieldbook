@@ -58,8 +58,16 @@ on:
 permissions:
   contents: read
 
+# bash with -e and -o pipefail for every step (GitHub's default for a step with no shell named has no pipefail): a
+# failure on the left of a pipe, `vitest | tee`, fails the step. test/workflow.test.ts holds every step with a pipe to it.
+defaults:
+  run:
+    shell: bash
+
+# A new run of a branch or pull request cancels the one before it. A pull request's label other than heavy-ci starts
+# a run with no job in it, which must not cancel a heavy run going on: it has a group of its own.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'heavy-ci') && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -292,7 +300,7 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends strace bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --unshare-all --ro-bind / / true && echo "bwrap works"
-          strace -V | head -n 1
+          strace -V | sed -n 1p
           echo "ptrace scope: $(cat /proc/sys/kernel/yama/ptrace_scope 2> /dev/null || echo none)"
       - name: The user's own systemd, as on a desktop, where dsh puts each command in a scope of it
         run: |
@@ -317,6 +325,7 @@ jobs:
         with:
           ref: ${{ env.OUTCROP_REF }}
       - name: The privacy test (it must not skip itself)
+        shell: bash
         run: |
           npx vitest run --config test/vitest.integration.config.ts shared/test/integration/privacy.test.ts 2>&1 | tee "$RUNNER_TEMP/privacy.log"
           if grep -q '(skipped: ' "$RUNNER_TEMP/privacy.log"; then echo "the privacy test skipped itself here"; exit 1; fi
@@ -365,7 +374,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils genisoimage openssh-client
-          qemu-system-x86_64 --version | head -n 1
+          qemu-system-x86_64 --version | sed -n 1p
       - uses: ./.github/actions/pinned-node
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -380,7 +389,9 @@ jobs:
         name: The image's pinned checksum, for the cache's key
         env:
           IMAGE: ${{ matrix.image }}
-        run: echo "sum=$(awk -v n="$IMAGE" '$1 == n { print $5 }' test/vm/image.sh)" >> "$GITHUB_OUTPUT"
+        run: |
+          sum=$(test/vm/image.sh --checksum "$IMAGE")
+          echo "sum=$sum" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/images
