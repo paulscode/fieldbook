@@ -137,7 +137,9 @@ describe.skipIf(SKIPPED !== undefined)(`the agent's connections, traced${SKIPPED
     const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80))
     const name = url.hostname.replace(/^\[|\]$/g, '')
     const hosts = [name, ...(await lookup(name, { all: true })).map((found) => found.address)]
-    const judged = judgeTrace(trace, { hosts, port }, home.root)
+    // The Node the install names, which the supervisor runs dsh and the sandbox's forwarder with: this test's own.
+    const install = JSON.parse(readFileSync(home.paths.installJson, 'utf8')) as { node?: { path?: string } }
+    const judged = judgeTrace(trace, { hosts, port }, home.root, { nodePaths: [process.execPath, ...(install.node?.path === undefined ? [] : [install.node.path])] })
     // The whole trace, for a look when it fails, in the temporary folder: the home goes with the test.
     if (judged.refused.length > 0) writeFileSync(join(home.root, '..', `privacy-trace-${process.pid}.txt`), trace)
     expect(judged.refused.map((contact) => contact.line)).toEqual([])

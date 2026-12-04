@@ -1,14 +1,16 @@
 // The privacy test's rules (integration/connection-trace.ts) on lines as strace 6.8 writes them, with the options of
 // TRACE_OPTIONS: real ones from traces of the agent, and lines made to fool a reader that searches rather than parses.
 import { describe, expect, it } from 'vitest'
-import { addressesOf, addressOf, callsOf, judgeTrace, programRefused, resolvedPort, startsUnit, TRACE_OPTIONS } from './integration/connection-trace.ts'
+import { addressesOf, addressOf, callsOf, judgeTrace, optionsOf, programRefused, resolvedAddress, resolvedPort, setsNetwork, startsUnit, TRACE_OPTIONS } from './integration/connection-trace.ts'
 
 const SERVER = { hosts: ['127.0.0.1'], port: 18188 }
 const OWN = '/t/fieldbook-it-X'
 const uid = process.getuid?.() ?? 0
 
+const NODE = '/opt/node/bin/node'
+
 function judged(...lines: string[]): { allowed: string[]; refused: string[]; toServer: number } {
-  const result = judgeTrace(lines.join('\n'), SERVER, OWN)
+  const result = judgeTrace(lines.join('\n'), SERVER, OWN, { nodePaths: [NODE] })
   return { allowed: result.allowed.map((contact) => contact.line), refused: result.refused.map((contact) => contact.line), toServer: result.toServer }
 }
 
@@ -76,6 +78,7 @@ describe("the privacy test's reading of a trace", () => {
       '2 listen(21<TCP:[127.0.0.1:35093]>, 511) = 0',
       '1 connect(26<TCP:[2]>, {sa_family=AF_INET, sin_port=htons(35093), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)',
       `1 connect(21<UNIX-STREAM:[3]>, {sa_family=AF_UNIX, sun_path="${OWN}/data/run/agent.sock"}, 110) = 0`,
+      '5 execve("/usr/bin/systemd-run", ["systemd-run", "--user", "--scope", "--quiet", "--", "node"], 0x7ffd /* 9 vars */) = 0',
       `5 connect(3<UNIX-STREAM:[4,@"dbf2/bus/systemd-run/"]>, {sa_family=AF_UNIX, sun_path="/run/user/${uid}/systemd/private"}, 33) = 0`,
       '5 bind(3<UNIX-STREAM:[4]>, {sa_family=AF_UNIX, sun_path=@"ddacdb655d34c5aa/bus/systemd-run/"}, 36) = 0',
       '6 connect(3<UNIX-STREAM:[5]>, {sa_family=AF_UNIX, sun_path="/var/run/nscd/socket"}, 110) = -1 ENOENT (No such file or directory)',
@@ -84,6 +87,7 @@ describe("the privacy test's reading of a trace", () => {
       '6 connect(5<UDP:[8]>, {sa_family=AF_UNSPEC, sa_data="\\0\\0"}, 16) = 0',
     ]
     expect(judged(...lines)).toEqual({ allowed: lines.filter((line) => !line.includes(' listen(')), refused: [], toServer: 1 })
+    expect(resolvedAddress('21<TCP:[127.0.0.1:35093]>')).toEqual({ host: '127.0.0.1', port: 35093 })
   })
 
   it("refuses another machine, a port nobody traced opened, a name server, a running nscd, and another program's sockets", () => {
@@ -166,5 +170,73 @@ describe("the privacy test's reading of a trace", () => {
     expect(judged(...node).refused).toEqual([])
     expect(judged(...thread).refused).toEqual([])
     expect(judged(...other).refused).toEqual([other[1]])
+  })
+
+  // The cases below are the final review's (G to P), made into tests.
+
+  it('allows io_uring to the Node programs it is told of alone, not to any program named node (G)', () => {
+    const impostor = ['1 execve("/t/own/project/node", ["./node"], 0x0 /* 3 vars */) = 0', '1 io_uring_setup(8, {flags=0}) = 3']
+    expect(judged(...impostor).refused).toEqual([impostor[1]])
+    const real = ['1 execve("/opt/node/bin/node", ["node"], 0x0 /* 3 vars */) = 0', '1 io_uring_setup(8, {flags=0}) = 3']
+    expect(judged(...real).refused).toEqual([])
+    expect(judgeTrace(real.join('\n'), SERVER, OWN).refused).toHaveLength(1)
+  })
+
+  it("lets only systemd-run and systemctl reach the user's systemd, whatever another program sends there (H, I, J)", () => {
+    const connect = `1 connect(3<UNIX-STREAM:[5]>, {sa_family=AF_UNIX, sun_path="/run/user/${uid}/systemd/private"}, 33) = 0`
+    // A program of its own, writing to it with write() (not traced), or splitting the method, or a decoy scope.
+    const python = ['1 execve("/usr/bin/python3", ["python3"], 0x0) = 0', connect]
+    expect(judged(...python).refused).toEqual([connect])
+    const split = [connect, '1 sendmsg(3<UNIX-STREAM:[5]>, {msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="StartTrans", iov_len=10}, {iov_base="ientUnit\\0evil.service", iov_len=20}], msg_iovlen=2, msg_controllen=0, msg_flags=0}, 0) = 30']
+    expect(judged(...split).refused).toContain(connect)
+    const decoy = [connect, '1 sendmsg(3<UNIX-STREAM:[5]>, {msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="StartTransientUnit\\0\\x7fs\\0decoy.scope\\0evil.service", iov_len=40}], msg_iovlen=1, msg_controllen=0, msg_flags=0}, 0) = 40']
+    expect(judged(...decoy).refused).toContain(connect)
+    // The program at the time of the connect counts, not the one it ran later.
+    const before = [connect, '1 execve("/usr/bin/systemctl", ["systemctl", "--user", "show", "x.scope"], 0x0) = 0']
+    expect(judged(...before).refused).toEqual([connect])
+    const tool = ['1 execve("/usr/bin/systemctl", ["systemctl", "--user", "show", "x.scope"], 0x0) = 0', connect]
+    expect(judged(...tool).refused).toEqual([])
+  })
+
+  it("reads systemd-run's own options only, up to its command (L)", () => {
+    expect(optionsOf(['systemd-run', '--user', '/bin/echo', '--scope'])).toEqual(['--user'])
+    expect(optionsOf(['systemd-run', '--user', '--scope', '--', 'x', '--y'])).toEqual(['--user', '--scope'])
+    expect(programRefused('/usr/bin/systemd-run', ['systemd-run', '--user', '/bin/echo', '--scope'])).toMatch(/without --user --scope/)
+    const line = '1 execve("/usr/bin/systemd-run", ["systemd-run", "--user", "/bin/echo", "--scope"], 0x0) = 0'
+    expect(judged(line).refused).toEqual([line])
+  })
+
+  it('counts only a setns into a network namespace as a move to another (M)', () => {
+    expect(setsNetwork(['5</proc/1/ns/mnt>', 'CLONE_NEWNS'])).toBe(false)
+    expect(setsNetwork(['5</proc/1/ns/net>', 'CLONE_NEWNET'])).toBe(true)
+    expect(setsNetwork(['5</proc/1/ns/net>', '0'])).toBe(true)
+    expect(setsNetwork(['5<net:[4026531840]>', '0'])).toBe(true)
+    expect(setsNetwork(['5<mnt:[4026531841]>', '0'])).toBe(false)
+    const mount = ['1 setns(5</proc/1/ns/mnt>, CLONE_NEWNS) = 0', '1 bind(3<TCP:[1]>, {sa_family=AF_INET, sin_port=htons(6379), sin_addr=inet_addr("127.0.0.1")}, 16) = 0', '1 connect(4<TCP:[2]>, {sa_family=AF_INET, sin_port=htons(6379), sin_addr=inet_addr("127.0.0.1")}, 16) = 0']
+    expect(judged(...mount).refused).toEqual([mount[2]])
+  })
+
+  it('takes a PID used again for the process the latest clone made, not for one that had it before (N)', () => {
+    const reused = [
+      '50 connect(4<TCP:[2]>, {sa_family=AF_INET, sin_port=htons(3128), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+      '1 clone(child_stack=NULL, flags=CLONE_NEWNET|SIGCHLD) = 50',
+      '50 bind(21<TCP:[1]>, {sa_family=AF_INET, sin_port=htons(3128), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+      '50 connect(5<TCP:[3]>, {sa_family=AF_INET, sin_port=htons(3128), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+    ]
+    expect(judged(...reused).refused).toEqual([reused[0]])
+  })
+
+  it('keys own ports by address too: a port bound on one loopback address is not another\'s', () => {
+    const lines = [...SANDBOX, FORWARDER, '102 connect(22<TCP:[1]>, {sa_family=AF_INET, sin_port=htons(3128), sin_addr=inet_addr("127.0.0.2")}, 16) = 0']
+    expect(judged(...lines).refused).toEqual([lines[5]])
+    const any = [...SANDBOX, '102 bind(21<TCP:[1]>, {sa_family=AF_INET, sin_port=htons(9000), sin_addr=inet_addr("0.0.0.0")}, 16) = 0', '102 connect(22<TCP:[2]>, {sa_family=AF_INET, sin_port=htons(9000), sin_addr=inet_addr("127.0.0.2")}, 16) = 0']
+    expect(judged(...any).refused).toEqual([])
+  })
+
+  it('takes a clone3 into a network namespace as one (O), and keeps a Unix socket bound in a sandbox there (P)', () => {
+    const clone3 = ['1 clone3({flags=CLONE_NEWNET|CLONE_NEWUSER, exit_signal=SIGCHLD, stack=NULL, stack_size=0}, 88) = 9', '9 bind(21<TCP:[1]>, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0', '1 connect(4<TCP:[2]>, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0']
+    expect(judged(...clone3).refused).toEqual([clone3[2]])
+    const unix = [...SANDBOX, '102 bind(3<UNIX-STREAM:[1]>, {sa_family=AF_UNIX, sun_path="/tmp/.X11-unix/X0"}, 20) = 0', '1 connect(4<UNIX-STREAM:[2]>, {sa_family=AF_UNIX, sun_path="/tmp/.X11-unix/X0"}, 20) = 0', '102 connect(5<UNIX-STREAM:[3]>, {sa_family=AF_UNIX, sun_path="/tmp/.X11-unix/X0"}, 20) = 0']
+    expect(judged(...unix).refused).toEqual([unix[5]])
   })
 })

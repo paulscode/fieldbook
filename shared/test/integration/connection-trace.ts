@@ -7,28 +7,34 @@
 // description, cannot pass for an address. A call strace split in two (<unfinished ...>, <... resumed>) is joined.
 //
 // Every process is placed in its network namespace, from the clone() that made it (CLONE_NEWNET: a namespace of its
-// own, as bwrap's --unshare-net makes for a command in the sandbox) or an unshare() or setns() it made; a loopback
-// address means a different place in each. --pidns-translation gives the PIDs of children made in a sandbox's PID
+// own, as bwrap's --unshare-net makes for a command in the sandbox; a PID used again is each time the process the
+// latest clone made) or an unshare() or setns() into another network namespace it made; a loopback address, and a
+// path in a sandbox's own /tmp and /run, mean a different place in each. --pidns-translation gives the PIDs of children made in a sandbox's PID
 // namespace as strace sees them.
 //
 // Each address a traced process gives the kernel (connect, bind, sendto, sendmsg, sendmmsg) must be one of:
 //   - the test server's, from this computer's own network namespace: the only machine Fieldbook may talk to;
-//   - a loopback port of the traced processes' own, in the same namespace: in this computer's, one that strace saw
-//     them listen on (-yy names the address of a socket in strace's own namespace only); in a sandbox's, one bound
-//     there (the proxy's forwarder on 3128, for the command beside it);
-//   - a Unix socket in the test's own folder, or one a traced process bound;
+//   - a loopback address and port of the traced processes' own, in the same namespace: in this computer's, one that
+//     strace saw them listen on (-yy names the address of a socket in strace's own namespace only); in a sandbox's,
+//     one bound there (the proxy's forwarder on 3128, for the command beside it);
+//   - a Unix socket in the test's own folder, or one a traced process bound in the same namespace;
 //   - an abstract socket a traced process bound in the same namespace;
 //   - one of ALLOWED_UNIX below, each with its reason; nscd's and the session bus's only where the connection fails;
+//     the user's systemd only from systemd-run and systemctl themselves (the program the process ran then, by its
+//     path as the system resolves it), whose own options are judged below;
 //   - the kernel itself over netlink, AF_UNSPEC (which takes an address away), or an unnamed socket's own end.
 // A bind that failed names nothing. And besides addresses:
 //   - what is sent over any socket must not ask systemd to start a unit (StartUnit and the like), nor a transient unit
 //     other than a scope (dsh asks for a .scope per command: the command stays dsh's child, and in the trace); a
 //     .service would run outside the trace;
-//   - systemd-run only with --user --scope, systemctl only to read (show, status, is-active, ...), and no D-Bus client
-//     programs (busctl, dbus-send, gdbus);
-//   - io_uring_setup only by Node, whose libuv sets up rings for files and for its own event loop and submits no
-//     connect through them: a ring set up by anything else could reach the network where strace does not see it.
+//   - systemd-run only with --user --scope among its own options (before its command), systemctl only to read (show,
+//     status, is-active, ...), and no D-Bus client programs (busctl, dbus-send, gdbus);
+//   - io_uring_setup only by the Node programs the test names (its own and the install's), whose libuv sets up rings
+//     for files and for its own event loop and submits no connect through them: a ring set up by anything else could
+//     reach the network where strace does not see it.
 // Anything else is refused.
+
+import { realpathSync } from 'node:fs'
 
 /**
  * Unix sockets outside the test's folder that a process may try, and why each is not a way out. A connection to one
@@ -222,11 +228,14 @@ export function addressesOf(call: Pick<Call, 'name' | 'args'>): string[] {
   }
 }
 
-/** The port of a socket strace could name, in its own network namespace (-yy): `21<TCP:[127.0.0.1:35093]>`. */
-export function resolvedPort(descriptor: string | undefined): number | undefined {
-  const found = /^\d+<TCP(?:v6)?:\[(?:\[[^\]]*\]|[^\]:]+):(\d+)\]>$/.exec(descriptor ?? '')
-  return found === null ? undefined : Number(found[1])
+/** The address of a socket strace could name, in its own network namespace (-yy): `21<TCP:[127.0.0.1:35093]>`. */
+export function resolvedAddress(descriptor: string | undefined): { host: string; port: number } | undefined {
+  const found = /^\d+<TCP(?:v6)?:\[(?:\[([^\]]*)\]|([^\]:]+)):(\d+)\]>$/.exec(descriptor ?? '')
+  return found === null ? undefined : { host: found[1] ?? found[2] ?? '', port: Number(found[3]) }
 }
+
+/** Its port only. */
+export const resolvedPort = (descriptor: string | undefined): number | undefined => resolvedAddress(descriptor)?.port
 
 /** D-Bus methods that start or restart a unit of systemd's: what they start runs outside the trace. */
 const STARTS_UNIT = /(?:^|[^A-Za-z])((?:Start|Restart|TryRestart|ReloadOrRestart|ReloadOrTryRestart|Reload)Unit(?:Replace|WithFlags)?|EnqueueUnitJob|EnqueueMarkedJobs|StartTransientUnit)(?![A-Za-z])/g
@@ -246,16 +255,53 @@ export function startsUnit(line: string): string | undefined {
 
 const READ_ONLY_SYSTEMCTL = new Set(['show', 'status', 'is-active', 'is-failed', 'is-enabled', 'list-units', 'cat'])
 
+/** A program's options: its arguments up to the first that is not one (or `--`), where its command begins. */
+export function optionsOf(argv: readonly string[]): string[] {
+  const options: string[] = []
+  for (const arg of argv.slice(1)) {
+    if (arg === '--' || !arg.startsWith('-')) break
+    options.push(arg)
+  }
+  return options
+}
+
 /** Why a program started is not allowed, or nothing. */
 export function programRefused(program: string, argv: readonly string[]): string | undefined {
   const name = program.split('/').pop() ?? ''
   if (['busctl', 'dbus-send', 'gdbus', 'dbus-launch', 'qdbus'].includes(name)) return `runs ${name}, a D-Bus client`
-  if (name === 'systemd-run' && !(argv.includes('--user') && argv.includes('--scope'))) return 'runs systemd-run without --user --scope'
+  if (name === 'systemd-run') {
+    // Its own options only: a --scope in the command it runs is that command's.
+    const options = optionsOf(argv)
+    if (!(options.includes('--user') && options.includes('--scope'))) return 'runs systemd-run without --user --scope'
+  }
   if (name === 'systemctl') {
     const verb = argv.slice(1).find((arg) => !arg.startsWith('-'))
     if (verb === undefined || !READ_ONLY_SYSTEMCTL.has(verb)) return `runs systemctl ${verb ?? ''}, which changes something`
   }
   return undefined
+}
+
+/** A path as the system resolves it, links followed; as it is where it cannot be resolved here. */
+function resolved(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
+/** The only programs that may reach the user's systemd: systemd's own tools, as installed. */
+const SYSTEMD_TOOLS = ['/usr/bin/systemd-run', '/usr/bin/systemctl', '/bin/systemd-run', '/bin/systemctl']
+const USER_SYSTEMD = `/run/user/${process.getuid?.() ?? 0}/systemd/private`
+
+/**
+ * Whether a call's setns() moves the process to another network namespace: with CLONE_NEWNET, or with no type and a
+ * descriptor of a network namespace (`5</proc/1/ns/net>`, `5<net:[4026531840]>`).
+ */
+export function setsNetwork(args: readonly string[]): boolean {
+  const type = args[1] ?? ''
+  if (/CLONE_NEWNET/.test(type)) return true
+  return (type === '0' || type === '') && /(?:\/ns\/net>|<net:\[)/.test(args[0] ?? '')
 }
 
 /** A quoted string of strace's, unquoted (its escapes kept). */
@@ -267,6 +313,11 @@ interface Lineage {
   readonly newNet: boolean
 }
 
+export interface JudgeOptions {
+  /** The Node programs the agent runs (its install's, the tests'): the only ones whose io_uring rings are allowed. */
+  readonly nodePaths?: readonly string[]
+}
+
 export interface Judged {
   readonly allowed: readonly Contact[]
   readonly refused: readonly Contact[]
@@ -275,59 +326,62 @@ export interface Judged {
 }
 
 /** Judge a trace by the rules at the top of this file. `ownFolder` is the test's folder. */
-export function judgeTrace(trace: string, server: { readonly hosts: readonly string[]; readonly port: number }, ownFolder: string): Judged {
+export function judgeTrace(trace: string, server: { readonly hosts: readonly string[]; readonly port: number }, ownFolder: string, options: JudgeOptions = {}): Judged {
   const calls = callsOf(trace)
-  // Who made whom, and where each process's network namespace and program changed.
-  const lineage = new Map<string, Lineage>()
+  const nodes = new Set((options.nodePaths ?? []).map(resolved))
+  const tools = new Set(SYSTEMD_TOOLS.map(resolved))
+  // Who made whom (a PID may be used again: each process by the clone that made it, the latest before the call), and
+  // where each process's network namespace and program changed.
+  const lineage = new Map<string, Lineage[]>()
   const netChanges = new Map<string, number[]>()
   const execs = new Map<string, { index: number; program: string }[]>()
   for (const call of calls) {
     if (['clone', 'clone3', 'fork', 'vfork'].includes(call.name) && call.result !== undefined && call.result > 0) {
-      lineage.set(String(call.result), { parent: call.pid, index: call.index, newNet: /CLONE_NEWNET/.test(call.args.join(',')) })
+      const child = String(call.result)
+      lineage.set(child, [...(lineage.get(child) ?? []), { parent: call.pid, index: call.index, newNet: /CLONE_NEWNET/.test(call.args.join(',')) }])
     }
-    if ((call.name === 'unshare' && /CLONE_NEWNET/.test(call.args[0] ?? '') && call.result === 0) || (call.name === 'setns' && call.result === 0)) {
+    if ((call.name === 'unshare' && /CLONE_NEWNET/.test(call.args[0] ?? '') && call.result === 0) || (call.name === 'setns' && call.result === 0 && setsNetwork(call.args))) {
       netChanges.set(call.pid, [...(netChanges.get(call.pid) ?? []), call.index])
     }
     if (call.name === 'execve' && call.result === 0) execs.set(call.pid, [...(execs.get(call.pid) ?? []), { index: call.index, program: unquote(call.args[0]) }])
   }
+  const madeAt = (pid: string, index: number): Lineage | undefined => (lineage.get(pid) ?? []).filter((made) => made.index < index).pop()
   const netnsAt = (pid: string, index: number, depth = 0): string => {
-    const changed = (netChanges.get(pid) ?? []).filter((at) => at < index)
+    const made = madeAt(pid, index)
+    // Only what happened since the process was made: before, the PID was another's.
+    const changed = (netChanges.get(pid) ?? []).filter((at) => at < index && at > (made?.index ?? -1))
     if (changed.length > 0) return `${pid}@${changed[changed.length - 1] ?? 0}`
-    const made = lineage.get(pid)
     if (made === undefined || depth > 10_000) return 'host'
-    return made.newNet ? `${pid}@new` : netnsAt(made.parent, made.index, depth + 1)
+    return made.newNet ? `${pid}@${made.index}` : netnsAt(made.parent, made.index, depth + 1)
   }
   const programAt = (pid: string, index: number, depth = 0): string => {
-    const ran = (execs.get(pid) ?? []).filter((exec) => exec.index < index)
+    const made = madeAt(pid, index)
+    const ran = (execs.get(pid) ?? []).filter((exec) => exec.index < index && exec.index > (made?.index ?? -1))
     if (ran.length > 0) return ran[ran.length - 1]?.program ?? ''
-    const made = lineage.get(pid)
     if (made === undefined || depth > 10_000) return ''
     return programAt(made.parent, made.index, depth + 1)
   }
 
-  // The traced processes' own sockets: loopback ports by namespace, and the Unix and abstract sockets bound.
-  const ports = new Map<string, Set<number>>()
-  const own = (netns: string): Set<number> => {
-    let set = ports.get(netns)
-    if (set === undefined) ports.set(netns, (set = new Set()))
-    return set
-  }
-  const boundPaths = new Set<string>()
+  // The traced processes' own sockets, each in its namespace: loopback addresses and ports, and the Unix and abstract
+  // sockets bound (a sandbox's /tmp and /run are its own, so a path bound there is not this computer's).
+  const owned = new Set<string>()
   for (const call of calls) {
     if (call.result !== 0) continue
     const netns = netnsAt(call.pid, call.index)
     if (call.name === 'listen' && netns === 'host') {
-      const port = resolvedPort(call.args[0])
-      if (port !== undefined) own('host').add(port)
+      const address = resolvedAddress(call.args[0])
+      if (address !== undefined) owned.add(`inet:host:${address.host}:${address.port}`)
     }
     if (call.name === 'bind') {
       const address = addressOf(call.args[1])
-      // In a sandbox's namespace strace cannot name a socket's address, so the port it was bound to stands for it.
-      if (address?.kind === 'inet' && netns !== 'host' && (address.port ?? 0) > 0) own(netns).add(address.port ?? 0)
-      if (address?.kind === 'unix') boundPaths.add(`unix:${address.path ?? ''}`)
-      if (address?.kind === 'abstract') boundPaths.add(`abstract:${netns}:${address.path ?? ''}`)
+      // In a sandbox's namespace strace cannot name a socket's address, so the address it was bound to stands for it.
+      if (address?.kind === 'inet' && netns !== 'host' && (address.port ?? 0) > 0) owned.add(`inet:${netns}:${address.host ?? ''}:${address.port ?? 0}`)
+      if (address?.kind === 'unix' || address?.kind === 'abstract') owned.add(`${address.kind}:${netns}:${address.path ?? ''}`)
     }
   }
+  /** Whether a loopback address and port is one the processes of that namespace listen on, or on every address. */
+  const ownPort = (netns: string, host: string, port: number): boolean =>
+    [host, host.includes(':') ? '::' : '0.0.0.0', '::'].some((listening) => owned.has(`inet:${netns}:${listening}:${port}`))
 
   const loopback = (host: string | undefined): boolean => host !== undefined && (/^127\./.test(host) || host === '::1')
   const allowed: Contact[] = []
@@ -341,7 +395,7 @@ export function judgeTrace(trace: string, server: { readonly hosts: readonly str
     const base = { pid: call.pid, call: call.name, ok: call.result !== undefined && call.result >= 0, netns, line: call.line }
     if (call.name === 'io_uring_setup') {
       const program = programAt(call.pid, call.index)
-      judge({ ...base, kind: 'io_uring', path: program, why: 'sets up an io_uring ring, through which it could reach the network unseen' }, (program.split('/').pop() ?? '') === 'node')
+      judge({ ...base, kind: 'io_uring', path: program, why: 'sets up an io_uring ring, through which it could reach the network unseen' }, program !== '' && nodes.has(resolved(program)))
       continue
     }
     if (call.name === 'execve') {
@@ -368,13 +422,15 @@ export function judgeTrace(trace: string, server: { readonly hosts: readonly str
           toServer += 1
           judge(contact, true)
         } else {
-          judge(contact, loopback(address.host) && (ports.get(netns)?.has(address.port ?? -1) ?? false))
+          judge(contact, loopback(address.host) && ownPort(netns, address.host ?? '', address.port ?? -1))
         }
       } else if (address.kind === 'unix') {
         const path = address.path ?? ''
-        judge(contact, path.startsWith(`${ownFolder}/`) || boundPaths.has(`unix:${path}`) || (ALLOWED_UNIX[path] !== undefined && (!ONLY_FAILED.has(path) || !contact.ok)))
+        // The user's systemd, for systemd's own tools alone: what they ask of it is what their options say (above).
+        const listed = ALLOWED_UNIX[path] !== undefined && (!ONLY_FAILED.has(path) || !contact.ok) && (path !== USER_SYSTEMD || tools.has(resolved(programAt(call.pid, call.index))))
+        judge(contact, path.startsWith(`${ownFolder}/`) || owned.has(`unix:${netns}:${path}`) || listed)
       } else if (address.kind === 'abstract') {
-        judge(contact, boundPaths.has(`abstract:${netns}:${address.path ?? ''}`))
+        judge(contact, owned.has(`abstract:${netns}:${address.path ?? ''}`))
       } else {
         judge(contact, address.kind === 'netlink' || address.kind === 'unspec' || address.kind === 'unnamed')
       }
