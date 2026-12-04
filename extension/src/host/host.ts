@@ -261,6 +261,9 @@ export class FieldbookHost {
     this.#visible = visible
     this.#monitor?.setVisible(visible)
     if (visible) void this.start()
+    // Shown again: dsh's list, and what other windows deleted or archived meanwhile, read again.
+    const backend = this.#backend
+    if (visible && backend !== undefined && backend.state.kind === 'ready') void this.#loadSessions(backend).then(() => this.#refresh())
     this.#refresh()
   }
 
@@ -626,7 +629,7 @@ export class FieldbookHost {
         query,
         state: 'done',
         more: found.hasMore,
-        matches: found.matches.filter((match) => !this.#deleted.has(match.sessionId)).map((match) => ({ id: match.sessionId, snippet: showControls(match.snippet.replace(/\s+/g, ' ').trim()) })),
+        matches: found.matches.filter((match) => !this.#isDeleted(match.sessionId)).map((match) => ({ id: match.sessionId, snippet: showControls(match.snippet.replace(/\s+/g, ' ').trim()) })),
       }
     } catch (error) {
       if (asked !== this.#searchAsked) return
@@ -642,11 +645,19 @@ export class FieldbookHost {
    */
   #listed(sessionId: string): SessionSummary | undefined {
     const listed = this.#sessions.get(sessionId)
-    if (listed === undefined || this.#deleted.has(sessionId)) {
+    if (listed === undefined || this.#isDeleted(sessionId)) {
       this.#env.log.warn(`Not done: ${sessionId} is not one of the agent's sessions.`)
       return undefined
     }
     return listed
+  }
+
+  /**
+   * Deleted, here or in another window: what this window last read, and what VS Code's global storage says now (another
+   * window may have deleted it since this one last read its list).
+   */
+  #isDeleted(sessionId: string): boolean {
+    return this.#deleted.has(sessionId) || parseIds(this.#env.recall(DELETED_KEY)).includes(sessionId)
   }
 
   /**

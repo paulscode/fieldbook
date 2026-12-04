@@ -1329,3 +1329,33 @@ describe('a session deleted, and what the reviews found', () => {
     expect(h.state.sessions.search).toMatchObject({ state: 'done', more: true })
   })
 })
+
+describe('what the final pass found', () => {
+  const FOLDER = '/home/you/project'
+
+  it('refuses a session another window deleted though this one never read its list again, and hides it from search', async () => {
+    const env = environment()
+    const { host: h, backend } = host({ env })
+    const id = backend.addSession({ cwd: FOLDER, title: 'Gone' })
+    backend.found.set('gone', [{ sessionId: id, snippet: 'gone' }])
+    await h.start()
+    env.answerDialogs(true)
+    // Another window deletes it: only VS Code's global storage says so; this host reads no list meanwhile.
+    env.memory.set('fieldbook.deletedSessions', JSON.stringify([id]))
+    await h.handle({ type: 'branchSession', id })
+    await h.handle({ type: 'renameSession', id, title: 'Back' })
+    await h.handle({ type: 'exportSession', id })
+    await h.handle({ type: 'archiveSession', id, archived: false })
+    expect(backend.forks).toEqual([])
+    expect(env.documents).toEqual([])
+    expect(backend.archiveCalls).toEqual([])
+    await h.handle({ type: 'searchSessions', query: 'gone' })
+    expect(h.state.sessions.search?.matches).toEqual([])
+    // Shown again, the panel reads the list again: the session is gone from it too.
+    h.setVisible(true)
+    await until(() => !h.state.sessions.rows.some((row) => row.id === id), 'the list read again')
+    await h.dispose()
+  })
+
+})
+
