@@ -305,5 +305,6 @@ instead, such as `~/projects/app`.
 
 `setup/cli/` is the core, the `fieldbook` command; `setup/linux/setup.sh` is the bootstrap (POSIX `sh`, checked by
 `npm run lint:sh`, which needs `shellcheck` on `PATH`, or named by `SHELLCHECK`). `scripts/pin-node-files.mjs` writes
-into the pin the SHA-256 of the list of files of each Linux Node archive, when the pin moves to another Node. `npm run build:setup` builds the bundle, `npm test` runs the unit tests,
+into the pin the SHA-256 of the list of files of each Linux Node archive, when the pin moves to another Node. `npm run build:setup` builds the bundle (its folder made by `scripts/setup-folder.mjs`, which the extension's build uses
+too, for the copy of setup its first run runs), `npm test` runs the unit tests,
 and `test/vm/` holds the clean-machine tests.
