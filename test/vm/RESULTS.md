@@ -1,5 +1,11 @@
 # Clean-machine test results
 
+## The bundle of commit 9a59db4 (the sockets in a list the sandbox reads at each command's start)
+
+The bundle of commit 9a59db4 (SHA-256 `9e76104f…2e39`): Ubuntu 24.04.5 (kernel 6.8.0-147, bubblewrap 0.9.0) with
+`--fix-sandbox` passed on 2026-12-04 (setup 46 s, doctor 12 s, run 1 s, setup again 4 s, "Nothing changed",
+uninstall 11 s, 103 s in all; the home folder as before).
+
 ## The bundle of commit b1eea0a (after the final review)
 
 The bundle of commit b1eea0a (SHA-256 `9e413882…1462`), whose `--fix-sandbox` runs `/usr/bin/tee` and
