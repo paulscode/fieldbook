@@ -159,11 +159,17 @@ What it holds to, where the code does it:
   in the message after its mention (`@src/retry.ts` and a fence); a larger one, one that is not text, or a folder is
   named only, and the model reads the parts it needs with its own tools. A selection always goes in.
 - **What is read, and what never is:** only a regular file whose real path is inside the session's folder, through a
-  descriptor opened on that real path without following a link at its end and checked again once open; never a file
-  outside the folder, by a link or a path. A file whose name says it may hold secrets (`.env` and its kind, keys,
-  `.npmrc`, `credentials…`, `secrets…`: `context/secrets.ts`; by the name alone) is never offered by itself (the open
-  file, the selection in it): it goes only when the person attaches it (@ File, "Add File to Fieldbook", "Add
-  Selection to Fieldbook").
+  descriptor opened on that real path without following a link at its end, and read only when the kernel's own name
+  for what was opened (`/proc/self/fd/<fd>`) is inside the folder's real path: a folder on the way swapped for a link
+  meanwhile (which a command of the agent's can do, again and again) gets nothing of the outside file read. A selection
+  and the quick fix's lines are taken from a document the editor has open, never read from the disk. Never a file
+  outside the folder, by a link or a path. A file whose name says it may hold secrets (`.env` and its other spellings,
+  keys, `.npmrc`, `credentials…`, `secrets…`, client secrets, Terraform's variables and state, and any file in a
+  folder such as `secrets/`, `.kube/`, `.docker/`, `.ssh/`: `context/secrets.ts`; `.env.example` and its kind are
+  ordinary) is never offered by itself (the open file, the selection in it), nor is a file whose real path's name is
+  one (a link named innocently) or that has other names (hard links): it goes only when the person attaches it (@
+  File, "Add File to Fieldbook", "Add Selection to Fieldbook"). By the name alone: a secret in a file named otherwise
+  is not found.
 - **The message box's "More" menu**, and "Fieldbook: Insert @-Mention": the problems VS Code reports in the open file
   or in the folder (`@problems`: only files of the folder, errors first, at most 100, each message cut at 600
   characters); the uncommitted changes (`@changes`, `git diff HEAD` from VS Code's own Git: Fieldbook runs no git of
@@ -220,7 +226,9 @@ What it holds to, where the code does it:
 
 - **The limit follows the server** (PLAN §3.4): `fieldbook.subagents` is `auto` (only as far as the server answers
   more conversations at once than are running: none on a server that answers one at a time, or that does not say),
-  `off`, or a number (that many at one time, taking turns); the token's own limit counts too, and with several of
+  `off`, or a number (that many at one time, taking turns; above 8, dsh's own most, 8). It, `fieldbook.goals` and
+  `fieldbook.workflows` are read from the person's own settings only: a workspace's or folder's value, which a
+  repository could carry, is not. The token's own limit counts too, and with several of
   this computer's sessions running each gets its share. Fieldbook sets it in the running agent through its
   supervisor (which checks dsh's files around the write) once it has stayed the same a moment, and again after the
   agent starts again. The model's tools name no setting: nothing it does changes the limit. Each window sets the limit
@@ -228,7 +236,9 @@ What it holds to, where the code does it:
 - **New sessions get the subagent tools only when the limit allows one**, and the workflow tool with them when
   `fieldbook.workflows` is on. dsh's limit then applies at each delegation: one past it is refused with dsh's own
   message ("subagent limit reached"), depth 0 with "exceeds maxDepth 0". Before the server's status has been read
-  (nothing ran since the panel opened), `auto` counts as a server that does not say: no subagent tools.
+  (nothing ran since the panel opened), `auto` counts as a server that does not say, and a number counts the token as
+  allowing one request at a time: no subagent tools. A limit the agent did not take is said in the panel. The token's
+  limit of requests a minute is in the server's details, and the panel warns when the open session nears it.
 - **The server's details** (its chip) say what the setting means on this server and why ("Subagents: none. This
   server answers one conversation at a time, …"), and what workflows do. A subagent's session is listed under the
   session that started it; while one works the status line says "Waiting for a subagent".
@@ -250,7 +260,8 @@ What it holds to, where the code does it:
 ## Notifications and the badge
 
 - When the panel is hidden (`fieldbook.notify`: `never`, `whenHidden`, `always`), a notification of VS Code's own says
-  that a session of this workspace finished a turn (once none of its subagents works), or needs an OK or an answer,
+  that a session of this workspace finished a turn (once none of its subagents works, and its goal, if it has one, does
+  not go on to another round), or needs an OK or an answer, told once on this computer though several windows see it,
   with Show (the panel, and the session). A turn the agent began itself is told the same; the conversation says what
   began it. Its words are Fieldbook's, with at most the session's title, kept to letters, digits, spaces and plain
   punctuation and cut at 48 characters, so that no link, icon or Markdown of the model's is drawn.
