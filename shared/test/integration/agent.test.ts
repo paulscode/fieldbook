@@ -1231,9 +1231,12 @@ describe.skipIf(settings === undefined || 'why' in BWRAP)(`the shared agent with
 
       const connection = await connect(target)
       // The patch carries the script whole, for dsh to run with sh: there is no file of it that anything could change.
+      // The sockets found are in the list it reads at each command's start, which the supervisor wrote before it.
       const patch = readFileSync(paths.patchFile, 'utf8')
       expect(patch).toContain(`    runnerCommand:\n      - "/bin/sh"\n      - "-c"\n      - |\n        # Fieldbook's sandbox script`)
-      expect(patch).toContain(listed)
+      expect(patch).not.toContain(listed)
+      expect(patch).toContain(join(paths.dataDir, 'hidden-sockets'))
+      expect(readFileSync(join(paths.dataDir, 'hidden-sockets'), 'utf8')).toBe(`${listed}\n`)
       const gw = await GatewayClient.signIn(connection.launchUrl)
       const { sessionId } = await createSession(gw, { cwd: target.project })
       // dsh's own sandbox would show the credentials file, with the token in it; the script shows none of Fieldbook's,
