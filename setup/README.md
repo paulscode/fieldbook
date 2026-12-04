@@ -81,12 +81,13 @@ the project's `.git` and editor settings read-only, and have no network of their
 
 ### Commands and the network
 
-`config.json`'s `options.commandsNetwork` says how commands reach the network. `fieldbook setup --network per-site`,
-`every-site` or `off` sets it and records it as your choice (`commandsNetworkChosen`), which setup then keeps wherever
-the sandbox can give it; a value you write by hand is kept the same way once you also set
-`"commandsNetworkChosen": true`. Without a choice of yours setup uses its default, "Ask per site": an install from
-before it had "Off" as setup's default, and setup moves it to "Ask per site" and says so. "Allowed" becomes "Every
-site", chosen or not, wherever the sandbox can do that.
+`config.json`'s `options.commandsNetwork` says how commands reach the network now. `fieldbook setup --network
+per-site`, `every-site` or `off` records your choice apart, as `options.commandsNetworkChosen` (`"off"` is written
+`"ask"`; you can set it by hand too), and at every run setup works out `commandsNetwork` from it and from what the
+sandbox can do then: your choice where it can, "Off" where the proxy cannot run, "Allowed" where the sandbox cannot
+keep commands off the network at all. Your choice itself is never changed: once the sandbox can give it, it is what
+you get. Without a choice setup uses its default, "Ask per site": an install from before it had "Off" as setup's
+default, and setup moves it to "Ask per site" and says so; "Allowed" becomes "Every site".
 
 - **Ask per site** (`per-site`, the default where the sandbox works): the agent's supervisor offers each command an
   HTTP and HTTPS proxy, and its environment names it (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their lower-case
@@ -105,11 +106,13 @@ site", chosen or not, wherever the sandbox can do that.
 - **Allowed** (`allow`): commands keep the network as dsh ships it, and with it your desktop's X11 server, through its
   abstract socket, which only the sandbox's own network hides. Only where the sandbox cannot take the network away.
 
-How long answers last: until the session is deleted, the setting changes, or the agent's supervisor stops (they are
-kept in its memory only). dsh unloading a session it has not used for a while, or being started again, keeps them. A
-site denied is refused from then on without being looked up. With nothing to ask (no window open and no `fieldbook
-run`) a site is refused after 30 seconds, and one nobody answers after ten minutes; either is asked again next time.
-`fieldbook run` without a terminal refuses a site this once, and keeps nothing. A command often gives up waiting
+How long answers last: until the session is deleted in Fieldbook, the setting changes, or the agent's supervisor
+stops (they are kept in its memory only). dsh unloading a session it has not used for a while, or being started
+again, keeps them; a session deleted outside Fieldbook (in dsh's own web page, say) keeps them until the supervisor
+stops. A site denied is refused from then on without being looked up. With nothing to ask (no window open and no
+`fieldbook run` on a terminal) a site is refused after 30 seconds, and one nobody answers after ten minutes; either is
+asked again next time. `fieldbook run` without a terminal cannot answer: while a window is open it leaves the question
+to the window, and otherwise refuses the site this once, keeping nothing. A command often gives up waiting
 before you answer (dsh stops a command after two minutes by default, and some tools sooner, pip after 15 seconds):
 run it again once you have answered.
 
@@ -122,8 +125,10 @@ at the addresses the question showed; an address there written as an address is 
 address in another form (`10.1`, `0x7f.1`). An answer for a host on your local network allows those addresses only: if
 its name later leads to the internet, you are asked again ("Every site" lets the internet through). The proxy looks a
 name up once per connection and connects only to an address it judged, so a name's DNS cannot lead an allowed site to
-this computer, or to your network unasked. At most two lookups run at once for a session's commands, and three for
-all of them; past that a connection is refused (503) rather than kept waiting. Each session's commands get a socket of
+this computer, or to your network unasked. Connections that want the same name at once share one lookup; at most two
+lookups run at once for a session's commands, and three for all of them, each counted until the system's resolver has
+answered, so that names that never answer cannot take the threads the agent's own work needs. A connection with no
+lookup free waits for one, up to ten seconds, and is refused (503) after that. Each session's commands get a socket of
 the proxy of their own, chosen by the sandbox script from the session dsh names for the command, outside the sandbox:
 one session cannot use another's answers. Limits per session: 64 connections at once, 16 GiB through it, and a
 connection closed after five minutes with nothing sent (not while it waits for your answer).
