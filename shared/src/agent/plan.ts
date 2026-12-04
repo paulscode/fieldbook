@@ -129,7 +129,7 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
   const pin = await readPinFiles(pinDir)
   // The home folder, for the sockets Docker Desktop keeps there: as this environment has it.
   const home = env['HOME'] !== undefined && isAbsolute(env['HOME']) ? env['HOME'] : undefined
-  const sandbox = sandboxRunnerFor(paths, install?.sandbox ?? null, config.options.commandsNetwork, home)
+  const sandbox = sandboxRunnerFor(paths, install?.sandbox ?? null, config.options.commandsNetwork, home, nodePath)
   // dsh loads the guard from a copy of its own in the data folder, never from where it is installed.
   const guardPlugin = guardCopyIn(paths.dataDir)
   const patchOptions = { appVersion, sandboxRunner: sandbox, guardPlugin }

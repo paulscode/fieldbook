@@ -12,12 +12,16 @@ import { fieldbookPaths } from '../src/paths.ts'
 import { sandboxFolders, sandboxRunnerCommand } from '../src/sandbox-runner.ts'
 import { JsExpression } from '../src/values.ts'
 
-const CONFIG = defaultConfig('YOUR-SERVER.local')
+// "Off": the setting the fixtures and the golden files were made with.
+const CONFIG = { ...defaultConfig('YOUR-SERVER.local'), options: { commandsNetwork: 'ask' as const, useAgentsHome: false } }
 // What the sandbox script is made for, for a person whose home folder is /home/you.
 const RUNNER = { bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(fieldbookPaths({ HOME: '/home/you' }, { isPrivateFolder: () => false })), home: '/home/you' }
 // Fieldbook's guard plugin, where the core would install it for that person.
 const GUARD = '/home/you/.local/share/fieldbook/core/dsh-plugins/fieldbook-guard.mjs'
 const OPTIONS: PatchOptions = { appVersion: '0.1.0', sandboxRunner: RUNNER, guardPlugin: GUARD }
+// The same with the proxy's folder and Node, for "Ask per site" and "Every site".
+const PROXY = { socketsDir: '/home/you/.local/share/fieldbook/proxy', nodePath: '/home/you/.local/share/fieldbook/node/24.22.3/bin/node' }
+const PROXY_OPTIONS: PatchOptions = { ...OPTIONS, sandboxRunner: { ...RUNNER, proxy: PROXY } }
 
 function withOptions(options: Partial<FieldbookConfig['options']>): FieldbookConfig {
   return { ...CONFIG, options: { ...CONFIG.options, ...options } }
@@ -49,6 +53,8 @@ describe('the generated patch, byte for byte', () => {
   const golden: [name: string, config: FieldbookConfig, options: PatchOptions][] = [
     ['patch-ask.yml', CONFIG, OPTIONS],
     ['patch-allow.yml', withOptions({ commandsNetwork: 'allow' }), OPTIONS],
+    ['patch-per-site.yml', withOptions({ commandsNetwork: 'per-site' }), PROXY_OPTIONS],
+    ['patch-every-site.yml', withOptions({ commandsNetwork: 'every-site' }), PROXY_OPTIONS],
     ['patch-no-images.yml', { ...CONFIG, model: { ...CONFIG.model, images: false } }, OPTIONS],
     ['patch-https.yml', { ...CONFIG, server: { url: 'https://YOUR-SERVER.local' } }, OPTIONS],
     // Without a sandbox script (no usable bwrap), but with the guard, as on such a computer.

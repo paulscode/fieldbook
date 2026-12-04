@@ -25,7 +25,8 @@ const PROFILE_TEXTS: Readonly<Record<string, string>> = Object.fromEntries(
 )
 const PINNED = parsePinnedRows(readFileSync(new URL('../../pin/rows-web.json', import.meta.url), 'utf8'))
 const PINNED_DEFAULTS = parsePinnedDefaults(readFileSync(new URL('../../pin/dump-default-web.yml', import.meta.url), 'utf8'))
-const CONFIG = defaultConfig('YOUR-SERVER.local')
+// "Off": the setting the fixtures and the golden files were made with.
+const CONFIG = { ...defaultConfig('YOUR-SERVER.local'), options: { commandsNetwork: 'ask' as const, useAgentsHome: false } }
 const RUNNER = FIXTURE_RUNNER
 const GUARD = FIXTURE_GUARD
 /** The guard's row in the good dump. */

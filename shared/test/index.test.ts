@@ -11,6 +11,7 @@ const PUBLIC_API: string[] = [
   'readPlainFile',
   // config
   'canonicalJson',
+  'COMMANDS_NETWORK_SETTINGS',
   'CONFIG_VERSION',
   'ConfigError',
   'configHash',
@@ -23,6 +24,7 @@ const PUBLIC_API: string[] = [
   'parseConfig',
   'saveConfig',
   'ServerAddressError',
+  'throughProxy',
   'validateConfig',
   // credentials
   'CredentialsError',
@@ -69,6 +71,8 @@ const PUBLIC_API: string[] = [
   'PLAN_MODE_SECTION',
   'PRESET_PACKAGE',
   'presetIdFor',
+  'PROXY_EVERY_SITE_SENTENCE',
+  'PROXY_NETWORK_SENTENCE',
   'presetPlugins',
   'presetRowId',
   'SUBAGENT_WAIT_SENTENCE',
@@ -88,7 +92,12 @@ const PUBLIC_API: string[] = [
   'guardPluginDigest',
   'writeGuardCopy',
   // sandbox-runner
+  'FORWARDER',
   'hiddenByRule',
+  'PROXY_PORT',
+  'PROXY_SOCKET',
+  'PROXY_URL',
+  'PROXY_VARIABLES',
   'sandboxFolders',
   'sandboxRunnerCommand',
   'sandboxRunnerScript',
@@ -173,6 +182,7 @@ const PUBLIC_API: string[] = [
   'readInstall',
   'readPinFiles',
   'resolveDshLauncher',
+  'proxySocketsDir',
   'sandboxRunnerFor',
   'writeInstall',
   'checkSocketsFile',
@@ -225,6 +235,13 @@ const PUBLIC_API: string[] = [
   'MAX_UNDO_PATHS',
   'checkpointSettingsOf',
   'DEFAULT_CHECKPOINT_SETTINGS',
+  // the network proxy's questions
+  'answerNetworkQuestion',
+  'networkQuestions',
+  'parseNetworkQuestion',
+  'POLL_WAIT_MS',
+  'watchNetworkQuestions',
+  'siteLabel',
 ]
 
 describe('the package entry point', () => {

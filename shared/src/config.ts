@@ -8,8 +8,26 @@ import { NotPlainFileError, readPlainFile } from './plain-file.ts'
 /** The layout of `config.json` this code reads and writes. */
 export const CONFIG_VERSION = 1
 
-/** Whether a command the agent runs may use the network without asking first. */
-export type CommandsNetwork = 'ask' | 'allow'
+/**
+ * "Commands and the network": how a command the agent runs reaches the network (PLAN §4.5).
+ * - `per-site` ("Ask per site", the default where the sandbox works): commands have no network of their own; the
+ *   supervisor offers them an HTTP(S) proxy that asks the person the first time a session reaches each site.
+ * - `every-site` ("Every site"): the same proxy, which lets every site on the internet through without asking; a
+ *   host on the local network is still asked about by name, and this computer and the cloud's metadata addresses
+ *   are never reached.
+ * - `ask` ("Off"): commands have no network at all; one that needs it asks to run outside the sandbox.
+ * - `allow` ("Allowed"): commands keep the network as dsh ships it, and with it the desktop's abstract sockets. What
+ *   is left where the sandbox cannot take the network away; setup replaces it with `every-site` where it can.
+ */
+export type CommandsNetwork = 'per-site' | 'every-site' | 'ask' | 'allow'
+
+/** Every setting of "Commands and the network", in the order they are offered. */
+export const COMMANDS_NETWORK_SETTINGS: readonly CommandsNetwork[] = ['per-site', 'every-site', 'ask', 'allow']
+
+/** Whether a setting gives commands the network through Fieldbook's proxy. */
+export function throughProxy(network: CommandsNetwork): network is 'per-site' | 'every-site' {
+  return network === 'per-site' || network === 'every-site'
+}
 
 export interface FieldbookConfig {
   readonly version: 1
@@ -49,7 +67,7 @@ export interface CheckpointOptions {
 
 export const DEFAULT_MODEL: FieldbookConfig['model'] = { id: 'qwen3.8-flash-next', contextWindow: 262144, images: true }
 
-export const DEFAULT_OPTIONS: FieldbookConfig['options'] = { commandsNetwork: 'ask', useAgentsHome: false }
+export const DEFAULT_OPTIONS: FieldbookConfig['options'] = { commandsNetwork: 'per-site', useAgentsHome: false }
 
 /** The port Outcrop listens on when an address given without `https://` names none. */
 export const DEFAULT_SERVER_PORT = 8080
@@ -286,8 +304,8 @@ export function validateConfig(value: unknown): ConfigValidation {
       reportUnknownKeys(givenOptions, ['commandsNetwork', 'useAgentsHome'], 'options', report)
       const { commandsNetwork, useAgentsHome } = givenOptions
       if (commandsNetwork !== undefined) {
-        if (commandsNetwork === 'ask' || commandsNetwork === 'allow') options.commandsNetwork = commandsNetwork
-        else report('options.commandsNetwork', `options.commandsNetwork must be "ask" or "allow" (found ${shown(commandsNetwork)}).`)
+        if (COMMANDS_NETWORK_SETTINGS.includes(commandsNetwork as CommandsNetwork)) options.commandsNetwork = commandsNetwork as CommandsNetwork
+        else report('options.commandsNetwork', `options.commandsNetwork must be "per-site", "every-site", "ask" or "allow" (found ${shown(commandsNetwork)}).`)
       }
       if (useAgentsHome !== undefined) {
         if (typeof useAgentsHome === 'boolean') options.useAgentsHome = useAgentsHome

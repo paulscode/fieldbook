@@ -64,7 +64,8 @@ describe('planStart', () => {
     mkdirSync(paths.configDir, { recursive: true })
     writeFileSync(paths.patchFile, '- {id: llm-deepseek, disabled: false}\n')
     const plan = await planStart({ paths, appVersion: '0.1.0', env: ENV })
-    const sandbox = { bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets') }
+    // "Ask per site", the default: with the proxy's folder, and the Node that runs dsh for its forwarder.
+    const sandbox = { bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets'), proxy: { socketsDir: join(paths.dataDir, 'proxy'), nodePath: plan.nodePath } }
     expect(plan.sandbox).toEqual(sandbox)
     // The guard dsh loads is its own copy, in the data folder; the one installed with the core is checked.
     expect(plan.patch).toBe(generatePatch(config, { appVersion: '0.1.0', sandboxRunner: sandbox, guardPlugin: join(paths.dataDir, 'guard', 'fieldbook-guard.mjs') }))

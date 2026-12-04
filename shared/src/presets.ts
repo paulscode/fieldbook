@@ -104,6 +104,22 @@ export const NETWORK_SENTENCE =
   'Commands run in a sandbox with no network access. When a command needs the network (installing packages, fetching a URL, pushing to a remote), run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.'
 
 /**
+ * What commands can reach, for sessions whose commands have no network but Fieldbook's proxy ("Ask per site"): that
+ * the proxy is there and already set, that a site may wait for the person's answer, that a refusal is to be taken as
+ * it is, and how to ask for the full-access approval when a tool ignores proxy settings. Not yet tested with the real
+ * model; change it only with a new test once it is.
+ */
+export const PROXY_NETWORK_SENTENCE =
+  'Commands run in a sandbox whose only network is an HTTP and HTTPS proxy, already set in their environment (HTTP_PROXY, HTTPS_PROXY): tools that use it, such as npm, pip, curl and git over HTTPS, work through it. The first time a session reaches a site, the user is asked whether to allow it, so such a command may wait for that answer. A site the user did not allow gets an HTTP 403 from the proxy that says why: do not try to reach it another way. A tool that ignores proxy settings (ssh, git over ssh, a database client, any other direct connection) has no network at all; when it needs one, run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.'
+
+/**
+ * The same, for "Every site": sites on the internet go through without a question; hosts on the local network still
+ * need the user's answer. Not yet tested with the real model.
+ */
+export const PROXY_EVERY_SITE_SENTENCE =
+  'Commands run in a sandbox whose only network is an HTTP and HTTPS proxy, already set in their environment (HTTP_PROXY, HTTPS_PROXY): tools that use it, such as npm, pip, curl and git over HTTPS, reach sites on the internet through it. A host on the local network needs the user\'s permission, so such a command may wait for that answer; this computer itself (localhost) is never reached through it. A site that is refused gets an HTTP 403 from the proxy that says why: do not try to reach it another way. A tool that ignores proxy settings (ssh, git over ssh, a database client, any other direct connection) has no network at all; when it needs one, run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.'
+
+/**
  * What to do when a command needs to change the repository, for sessions whose commands run through Fieldbook's
  * sandbox script: it shows commands the project's `.git` read-only, so a commit, a new branch or a stash fails inside
  * the sandbox. The wording is to be tested with the real model; change it only with a new test.
@@ -164,6 +180,8 @@ const COMMAND_COMPACT = plugin('command-compact', '@deepseek-ai/dsh-command-comp
 export interface PresetSettings {
   /** Commands run in a sandbox without network and must ask to leave it; the agent is told how. */
   readonly commandsAskForNetwork: boolean
+  /** Commands reach the network only through Fieldbook's proxy, with this setting; the agent is told so, and how to ask. */
+  readonly commandsThroughProxy?: 'per-site' | 'every-site' | undefined
   /** Commands run through Fieldbook's sandbox script, which shows them the project's `.git` read-only. */
   readonly gitReadOnly: boolean
 }
@@ -188,7 +206,13 @@ export function presetPlugins(id: PresetId, settings: PresetSettings): PluginRow
     FILE_LINKS_SENTENCE,
     ...(subagents ? [SUBAGENT_WAIT_SENTENCE] : []),
     ...(settings.gitReadOnly ? [GIT_READ_ONLY_SENTENCE] : []),
-    ...(settings.commandsAskForNetwork ? [NETWORK_SENTENCE] : []),
+    ...(settings.commandsThroughProxy === 'per-site'
+      ? [PROXY_NETWORK_SENTENCE]
+      : settings.commandsThroughProxy === 'every-site'
+        ? [PROXY_EVERY_SITE_SENTENCE]
+        : settings.commandsAskForNetwork
+          ? [NETWORK_SENTENCE]
+          : []),
   ].join('\n\n')
   return [
     plugin('persona', '@deepseek-ai/dsh-persona', { prefix: AGENT_PERSONA_PREFIX, suffix }),

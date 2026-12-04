@@ -1,0 +1,317 @@
+// One session's proxy: an HTTP proxy on a unix socket of its own, which the sandbox script mounts into each of that
+// session's commands (sandbox-runner.ts), and a forwarder in the command's own empty network hands it what the
+// command sends to 127.0.0.1:3128. So which session a connection belongs to is decided by which socket it arrives on,
+// which the script chose from the session ID dsh gave it, outside the sandbox: a command cannot reach another
+// session's socket, since the folder they are in is hidden from commands.
+//
+// It understands two requests: HTTP CONNECT (`CONNECT host:443`), for HTTPS and anything else in a tunnel, and a
+// plain HTTP request in absolute form (`GET http://host/path`), which it sends on with its hop-by-hop headers taken out
+// and `Host` set to the address's host. Each asks the policy first (policy.ts), which may ask the person; refused, the
+// command gets a status (403, 502, 503 or 504) with the reason in words, and a header `X-Fieldbook-Proxy` naming it.
+//
+// Limits, per session: MAX_CONNECTIONS connections at once (one more is refused with 503); MAX_BYTES through it in
+// all, both ways (then every connection is closed, and new ones refused, until the session is over); and each
+// connection closed after IDLE_MS with nothing sent either way. When the session ends, or dsh or the supervisor
+// stops, every connection is closed at once.
+import { chmod, lstat, rm } from 'node:fs/promises'
+import { createServer, request as httpRequest } from 'node:http'
+import type { IncomingMessage, OutgoingHttpHeaders, Server, ServerResponse } from 'node:http'
+import { connect as netConnect } from 'node:net'
+import type { Socket } from 'node:net'
+import type { Duplex } from 'node:stream'
+import type { NetworkPolicy, Verdict } from './policy.ts'
+import { connectSite, httpTarget } from './sites.ts'
+import type { Site } from './sites.ts'
+
+/** The most connections a session's commands may have open through the proxy at once. */
+export const MAX_CONNECTIONS = 64
+
+/** The most bytes a session's commands may send and receive through the proxy, together: 16 GiB. */
+export const MAX_BYTES = 16 * 1024 ** 3
+
+/** A connection with nothing sent either way for this long is closed: five minutes. */
+export const IDLE_MS = 5 * 60_000
+
+/** How long connecting to a site may take. */
+const CONNECT_MS = 15_000
+
+/** How long a client may take to send a request's headers. */
+const HEADERS_MS = 30_000
+
+/** Headers that belong to one hop, never sent on (RFC 9110 §7.6.1), with those a proxy alone reads. */
+const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'proxy-authenticate', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
+
+export interface SessionProxyOptions {
+  readonly socketPath: string
+  /** The session whose commands the socket is for. */
+  readonly sessionId: string
+  readonly policy: NetworkPolicy
+  /** Connect to an address: tests stand in for it. */
+  readonly connect?: (address: string, port: number) => Socket
+  readonly limits?: { readonly maxConnections?: number; readonly maxBytes?: number; readonly idleMs?: number }
+  readonly log?: (line: string) => void
+}
+
+export class SessionProxy {
+  readonly sessionId: string
+  readonly socketPath: string
+  readonly #options: SessionProxyOptions
+  readonly #server: Server
+  readonly #clients = new Set<Socket>()
+  readonly #upstreams = new Set<Socket>()
+  readonly #closing = new AbortController()
+  #bytes = 0
+  #overLimit = false
+
+  private constructor(options: SessionProxyOptions) {
+    this.#options = options
+    this.sessionId = options.sessionId
+    this.socketPath = options.socketPath
+    this.#server = createServer({ maxHeaderSize: 16 * 1024, headersTimeout: HEADERS_MS, requestTimeout: 0, keepAliveTimeout: 5000 })
+    this.#server.on('connection', (socket: Socket) => this.#accept(socket))
+    this.#server.on('connect', (req: IncomingMessage, socket: Duplex, head: Buffer) => void this.#tunnel(req, socket as Socket, head))
+    this.#server.on('request', (req: IncomingMessage, res: ServerResponse) => void this.#forward(req, res))
+    this.#server.on('clientError', (_error, socket: Duplex) => {
+      if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+      else socket.destroy()
+    })
+  }
+
+  /**
+   * Listen on the session's socket: whatever socket is at its path first is removed (a socket of an earlier
+   * supervisor's); anything else there is refused.
+   */
+  static async listen(options: SessionProxyOptions): Promise<SessionProxy> {
+    try {
+      const found = await lstat(options.socketPath)
+      if (!found.isSocket()) throw new Error(`${options.socketPath} is there and is not a socket.`)
+      await rm(options.socketPath, { force: true })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    const proxy = new SessionProxy(options)
+    await new Promise<void>((resolve, reject) => {
+      proxy.#server.once('error', reject)
+      proxy.#server.listen(options.socketPath, () => {
+        proxy.#server.off('error', reject)
+        resolve()
+      })
+    })
+    await chmod(options.socketPath, 0o600)
+    return proxy
+  }
+
+  /** Bytes sent and received through it so far, and the connections open now. */
+  get stats(): { readonly bytes: number; readonly connections: number } {
+    return { bytes: this.#bytes, connections: this.#clients.size }
+  }
+
+  /** Stop listening (the socket file goes), and close every connection at once. */
+  async close(): Promise<void> {
+    this.#closing.abort()
+    const closed = new Promise<void>((resolve) => this.#server.close(() => resolve()))
+    for (const socket of [...this.#clients, ...this.#upstreams]) socket.destroy()
+    await closed
+    await rm(this.socketPath, { force: true }).catch(() => undefined)
+  }
+
+  get #limits(): { maxConnections: number; maxBytes: number; idleMs: number } {
+    const limits = this.#options.limits
+    return { maxConnections: limits?.maxConnections ?? MAX_CONNECTIONS, maxBytes: limits?.maxBytes ?? MAX_BYTES, idleMs: limits?.idleMs ?? IDLE_MS }
+  }
+
+  #accept(socket: Socket): void {
+    const { maxConnections, idleMs } = this.#limits
+    if (this.#closing.signal.aborted || this.#overLimit || this.#clients.size >= maxConnections) {
+      const reason = this.#overLimit
+        ? "This session's commands have sent and received as much through Fieldbook's proxy as it allows, so it takes no more connections."
+        : `This session's commands already have ${maxConnections} connections open through Fieldbook's proxy, which is as many as it allows.`
+      socket.on('error', () => undefined)
+      socket.end(refusalText(503, 'busy', reason))
+      return
+    }
+    this.#clients.add(socket)
+    socket.once('close', () => this.#clients.delete(socket))
+    socket.on('error', () => socket.destroy())
+    socket.setTimeout(idleMs, () => socket.destroy())
+    this.#meter(socket)
+  }
+
+  /** Count the bytes a socket receives; over the limit, everything closes. */
+  #meter(socket: Socket): void {
+    socket.on('data', (chunk: Buffer) => {
+      this.#bytes += chunk.length
+      if (this.#bytes > this.#limits.maxBytes && !this.#overLimit) {
+        this.#overLimit = true
+        this.#options.log?.(`network: session ${this.sessionId} passed ${this.#limits.maxBytes} bytes through the proxy; its connections are closed`)
+        for (const open of [...this.#clients, ...this.#upstreams]) open.destroy()
+      }
+    })
+  }
+
+  /** Ask the policy, with a signal that aborts when the client goes or the proxy closes. */
+  async #decide(client: Socket, site: Site): Promise<Verdict> {
+    const gone = new AbortController()
+    const onClose = (): void => gone.abort()
+    client.once('close', onClose)
+    try {
+      return await this.#options.policy.check(this.sessionId, site, AbortSignal.any([gone.signal, this.#closing.signal]))
+    } finally {
+      client.off('close', onClose)
+    }
+  }
+
+  /** Connect to the first of the addresses that answers. */
+  async #connectUpstream(addresses: readonly string[], port: number): Promise<Socket | undefined> {
+    for (const address of addresses) {
+      if (this.#closing.signal.aborted) return undefined
+      const socket = await new Promise<Socket | undefined>((resolve) => {
+        const upstream = this.#options.connect?.(address, port) ?? netConnect({ host: address, port, allowHalfOpen: true })
+        const timer = setTimeout(() => {
+          upstream.destroy()
+          resolve(undefined)
+        }, CONNECT_MS)
+        upstream.once('connect', () => {
+          clearTimeout(timer)
+          resolve(upstream)
+        })
+        upstream.once('error', () => {
+          clearTimeout(timer)
+          upstream.destroy()
+          resolve(undefined)
+        })
+      })
+      if (socket !== undefined) {
+        this.#upstreams.add(socket)
+        socket.once('close', () => this.#upstreams.delete(socket))
+        socket.on('error', () => socket.destroy())
+        socket.setTimeout(this.#limits.idleMs, () => socket.destroy())
+        this.#meter(socket)
+        return socket
+      }
+    }
+    return undefined
+  }
+
+  async #tunnel(req: IncomingMessage, client: Socket, head: Buffer): Promise<void> {
+    const site = connectSite(req.url ?? '')
+    if (site === undefined) {
+      client.end(refusalText(400, 'bad-request', 'Fieldbook\'s proxy takes CONNECT host:port, with a host name or an IP address and a port.'))
+      return
+    }
+    const verdict = await this.#decide(client, site)
+    if (client.destroyed) return
+    if (!verdict.ok) {
+      client.end(refusalText(verdict.status, verdict.code, verdict.reason))
+      return
+    }
+    const upstream = await this.#connectUpstream(verdict.addresses, site.port)
+    if (client.destroyed) {
+      upstream?.destroy()
+      return
+    }
+    if (upstream === undefined) {
+      client.end(refusalText(502, 'unreachable', `Fieldbook's proxy could not connect to ${site.host} on port ${site.port}.`))
+      return
+    }
+    client.write('HTTP/1.1 200 Connection established\r\n\r\n')
+    if (head.length > 0) upstream.write(head)
+    client.pipe(upstream)
+    upstream.pipe(client)
+    client.once('close', () => upstream.destroy())
+    upstream.once('close', () => client.destroy())
+  }
+
+  async #forward(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const client = req.socket
+    const target = httpTarget(req.url ?? '')
+    if (target === undefined) {
+      respond(res, 400, 'bad-request', "This is Fieldbook's proxy for the agent's commands: it takes CONNECT host:port, or a request for an http:// address in full.")
+      return
+    }
+    const { site, path } = target
+    const verdict = await this.#decide(client, site)
+    if (client.destroyed) return
+    if (!verdict.ok) {
+      respond(res, verdict.status, verdict.code, verdict.reason)
+      return
+    }
+    const upstream = await this.#connectUpstream(verdict.addresses, site.port)
+    if (client.destroyed) {
+      upstream?.destroy()
+      return
+    }
+    if (upstream === undefined) {
+      respond(res, 502, 'unreachable', `Fieldbook's proxy could not connect to ${site.host} on port ${site.port}.`)
+      return
+    }
+    const headers: OutgoingHttpHeaders = {}
+    const named = connectionHeaders(req.headers['connection'])
+    for (let index = 0; index + 1 < req.rawHeaders.length; index += 2) {
+      const name = req.rawHeaders[index] ?? ''
+      const lower = name.toLowerCase()
+      if (HOP_BY_HOP.has(lower) || named.has(lower) || lower === 'host') continue
+      const value = req.rawHeaders[index + 1] ?? ''
+      const before = headers[name]
+      headers[name] = before === undefined ? value : [...(Array.isArray(before) ? before : [String(before)]), value]
+    }
+    headers['Host'] = site.port === 80 ? hostForHeader(site.host) : `${hostForHeader(site.host)}:${site.port}`
+    headers['Connection'] = 'close'
+    const outgoing = httpRequest({ method: req.method, path, headers, setHost: false, createConnection: () => upstream })
+    outgoing.on('response', (incoming) => {
+      const back: [string, string][] = []
+      const backNamed = connectionHeaders(incoming.headers['connection'])
+      for (let index = 0; index + 1 < incoming.rawHeaders.length; index += 2) {
+        const name = incoming.rawHeaders[index] ?? ''
+        const lower = name.toLowerCase()
+        if (HOP_BY_HOP.has(lower) || backNamed.has(lower)) continue
+        back.push([name, incoming.rawHeaders[index + 1] ?? ''])
+      }
+      res.writeHead(incoming.statusCode ?? 502, incoming.statusMessage, back.flat())
+      incoming.pipe(res)
+      incoming.on('error', () => res.destroy())
+    })
+    outgoing.on('error', () => {
+      if (!res.headersSent) respond(res, 502, 'unreachable', `${site.host} closed the connection before it answered.`)
+      else res.destroy()
+    })
+    req.pipe(outgoing)
+    res.once('close', () => upstream.destroy())
+  }
+}
+
+function hostForHeader(host: string): string {
+  return host.includes(':') ? `[${host}]` : host
+}
+
+/** The headers a Connection header names, which belong to that hop too. */
+function connectionHeaders(value: string | string[] | undefined): Set<string> {
+  const text = Array.isArray(value) ? value.join(',') : (value ?? '')
+  return new Set(text.split(',').map((name) => name.trim().toLowerCase()).filter((name) => name !== ''))
+}
+
+const STATUS_TEXT: Readonly<Record<number, string>> = { 400: 'Bad Request', 403: 'Forbidden', 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout' }
+
+/** A refusal as a whole HTTP response, for a socket the HTTP server no longer manages (CONNECT, and connections refused). */
+export function refusalText(status: number, code: string, reason: string): string {
+  const body = `${reason}\n`
+  return [
+    `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? 'Error'}`,
+    'Content-Type: text/plain; charset=utf-8',
+    `X-Fieldbook-Proxy: ${code}`,
+    `Content-Length: ${Buffer.byteLength(body)}`,
+    'Connection: close',
+    '',
+    body,
+  ].join('\r\n')
+}
+
+function respond(res: ServerResponse, status: number, code: string, reason: string): void {
+  if (res.headersSent) {
+    res.destroy()
+    return
+  }
+  const body = `${reason}\n`
+  res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Fieldbook-Proxy': code, 'Content-Length': Buffer.byteLength(body), Connection: 'close' })
+  res.end(body)
+}

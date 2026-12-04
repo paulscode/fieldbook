@@ -226,7 +226,7 @@ async function answer(line: string, handlers: Readonly<Record<string, ControlHan
 export async function askControl(
   socketPath: string,
   request: Readonly<Record<string, unknown>> & { readonly type: string },
-  { timeoutMs = 5000 }: { timeoutMs?: number } = {},
+  { timeoutMs = 5000, signal }: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<ControlAnswer> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(socketPath)
@@ -242,6 +242,11 @@ export async function askControl(
       else resolve(outcome)
     }
     const timer = setTimeout(() => finish(new AgentUnreachableError(`The agent did not answer within ${Math.round(timeoutMs / 1000)} s.`)), timeoutMs)
+    // Given up by the caller: the connection closes, and the request is answered as one that could not be made.
+    const onAbort = (): void => finish(new AgentUnreachableError('The request was given up.'))
+    if (signal?.aborted === true) onAbort()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    socket.once('close', () => signal?.removeEventListener('abort', onAbort))
     socket.on('connect', () => socket.write(`${JSON.stringify({ ...request, id: 1 })}\n`))
     socket.on('data', (chunk: string) => {
       buffer += chunk

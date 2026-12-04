@@ -215,7 +215,7 @@
         sandbox: danger-full-access
         approval: never
 
-# every sandboxed command runs through Fieldbook's script, written out here: it hides Fieldbook's folders and the services in /run and /tmp from the command, keeps the project's repository and editor settings read-only, and takes the network away when commands must ask for it
+# every sandboxed command runs through Fieldbook's script, written out here: it hides Fieldbook's folders and the services in /run and /tmp from the command, keeps the project's repository and editor settings read-only, and takes the network away unless commands are allowed it, leaving them only Fieldbook's proxy where it is on
 - id: sandbox
   config:
     runnerCommand:

@@ -111,16 +111,19 @@ describe('checkSandbox', () => {
     const bwrap = fakeBwrap(`case " $* " in *" --unshare-net "*) exit 0 ;; esac\necho "bwrap: Can't create file at /run/x.sock: No such file or directory" >&2\nexit 1`)
     const found = await checkSandbox({ paths: paths(), env: env(), bwrap, socketTimeMs: 2000 })
     expect(found.kind).toBe('works')
-    expect(found.unusable).toEqual({ allow: "bwrap: Can't create file at /run/x.sock: No such file or directory" })
+    // This stand-in runs no command, so the proxy's try hears nothing back through it: those settings fail too, and
+    // say so (the real proxy is tried under the real bwrap in the integration tests).
+    const unheard = "the command in the sandbox could not reach Fieldbook's proxy (exit code 0)"
+    expect(found.unusable).toEqual({ allow: "bwrap: Can't create file at /run/x.sock: No such file or directory", 'per-site': unheard, 'every-site': unheard })
     expect(canAsk(found)).toBe(true)
-    expect(sandboxRecordOf(found, 'x')).toEqual({ sandbox: { bwrap, extraSockets: found.extraSockets, unusable: { allow: found.unusable.allow } }, sandboxProblem: undefined })
+    expect(sandboxRecordOf(found, 'x')).toEqual({ sandbox: { bwrap, extraSockets: found.extraSockets, unusable: found.unusable }, sandboxProblem: undefined })
   })
 
   it('says the script is not usable when it fails in both settings', async () => {
     mkdirSync(join(root, 'home'))
     const bwrap = fakeBwrap(`case " $* " in *" --tmpfs /run "*) echo 'bwrap: no' >&2; exit 1 ;; esac\nexit 0`)
     const found = await checkSandbox({ paths: paths(), env: env(), bwrap, socketTimeMs: 2000 })
-    expect(found).toMatchObject({ kind: 'script', unusable: { ask: 'bwrap: no', allow: 'bwrap: no' } })
+    expect(found).toMatchObject({ kind: 'script', unusable: { ask: 'bwrap: no', allow: 'bwrap: no', 'per-site': 'bwrap: no', 'every-site': 'bwrap: no' } })
     expect(canAsk(found)).toBe(false)
     expect(sandboxRecordOf(found, 'what was found')).toEqual({ sandbox: null, sandboxProblem: { kind: 'script', message: 'what was found' } })
   })
@@ -130,9 +133,11 @@ describe('what a finding means, in words', () => {
   it('says the sandbox works, and what "Allowed" would lose where bubblewrap cannot run its script', () => {
     expect(describeSandbox(WORKS, undefined)).toEqual({
       ok: true,
-      headline: "The sandbox works (bubblewrap 0.9.0): commands the agent runs write only in the project folder, cannot see Fieldbook's files or your desktop session, and ask before using the network.",
+      headline: "The sandbox works (bubblewrap 0.9.0): commands the agent runs write only in the project folder, cannot see Fieldbook's files or your desktop session, and reach the network only through Fieldbook's proxy, which asks you for each site, or not at all.",
       lines: [],
     })
+    const noProxy = describeSandbox({ ...WORKS, unusable: { 'per-site': 'bwrap: y', 'every-site': 'bwrap: y' } }, undefined)
+    expect(noProxy.lines).toEqual(['This computer\'s sandbox cannot give commands Fieldbook\'s proxy (bwrap: y), so "Commands and the network" is "Off" here: a command that needs the network asks to run outside the sandbox.'])
     const old = describeSandbox({ ...WORKS, version: '0.4.0', unusable: { allow: 'bwrap: x' } }, undefined)
     expect(old.ok).toBe(true)
     expect(old.lines.join(' ')).toMatch(/"Allowed", this bwrap cannot run Fieldbook's script \(bwrap: x\)/)

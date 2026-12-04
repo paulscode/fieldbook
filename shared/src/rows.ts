@@ -187,7 +187,7 @@ function sandboxAndLimits(config: FieldbookConfig, options: PatchOptions): RowRu
               runnerCommand: sandboxRunnerCommand({ ...options.sandboxRunner, network: config.options.commandsNetwork }),
               runnerFailureSignatures: ['bwrap: '],
             },
-            "every sandboxed command runs through Fieldbook's script, written out here: it hides Fieldbook's folders and the services in /run and /tmp from the command, keeps the project's repository and editor settings read-only, and takes the network away when commands must ask for it",
+            "every sandboxed command runs through Fieldbook's script, written out here: it hides Fieldbook's folders and the services in /run and /tmp from the command, keeps the project's repository and editor settings read-only, and takes the network away unless commands are allowed it, leaving them only Fieldbook's proxy where it is on",
           ),
         ]),
     set('goal', { defaultMaxGoalRounds: 12 }, "dsh's default is 256 unattended rounds"),
@@ -254,6 +254,8 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
   // The agent is told to ask for the network only when something takes the network away, and for changes to the
   // repository only when the sandbox script makes it read-only.
   const commandsAskForNetwork = config.options.commandsNetwork === 'ask' && runner !== undefined
+  const network = config.options.commandsNetwork
+  const commandsThroughProxy = runner !== undefined && (network === 'per-site' || network === 'every-site') ? network : undefined
   const gitReadOnly = runner !== undefined
   return {
     sections: [
@@ -276,7 +278,7 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
     inserted: ALL_PRESET_IDS.map((id) => ({
       id: presetRowId(id),
       name: PRESET_PACKAGE,
-      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, gitReadOnly }) },
+      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, commandsThroughProxy, gitReadOnly }) },
     })),
   }
 }

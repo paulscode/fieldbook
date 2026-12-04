@@ -3,12 +3,13 @@
 // there is for Ubuntu 24.04 and later, whose AppArmor stops bwrap from making its namespace: a profile for bwrap.
 //
 // Nothing here changes the system but fixApparmor, which runs two commands with sudo, and only when asked to.
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { createServer } from 'node:net'
 import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
-import { findReachableSockets, hiddenByRule, sandboxFolders, sandboxRunnerCommand, searchRoots, shellQuote } from '@fieldbook/shared'
+import { findReachableSockets, hiddenByRule, PROXY_PORT, sandboxFolders, sandboxRunnerCommand, searchRoots, shellQuote, throughProxy } from '@fieldbook/shared'
 import type { CommandsNetwork, FieldbookPaths, SandboxProblem, SandboxProblemKind, SandboxRecord, SocketSearchResult } from '@fieldbook/shared'
 
 /** bwrap's own arguments as dsh 0.2.2-rc.5 builds them for `workspace-write` (dsh-sandbox-local, bwrapProfileArgs). */
@@ -28,7 +29,7 @@ const PROBE_TIMEOUT_MS = 15_000
 /** Where the AppArmor profile for bwrap goes. */
 export const APPARMOR_FILE = '/etc/apparmor.d/bwrap'
 
-const SETTINGS: readonly CommandsNetwork[] = ['ask', 'allow']
+const SETTINGS: readonly CommandsNetwork[] = ['ask', 'allow', 'per-site', 'every-site']
 
 /** What the check found. */
 export interface SandboxFinding {
@@ -59,6 +60,8 @@ export interface SandboxCheckOptions {
   readonly bwrap?: string | null
   /** Where to look for sockets besides the home folder, instead of every file system (tests: overrides). */
   readonly socketRoots?: readonly string[] | undefined
+  /** The Node the proxy's forwarder runs with in the sandbox: Fieldbook's own; this process's when left out. */
+  readonly nodePath?: string | undefined
 }
 
 /**
@@ -119,7 +122,13 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
     }
     const sockets = await searchSockets(paths, env, options.socketTimeMs, options.socketRoots)
     const unusable: Partial<Record<CommandsNetwork, string>> = {}
+    const nodePath = options.nodePath ?? process.execPath
     for (const network of SETTINGS) {
+      if (throughProxy(network)) {
+        const why = await tryProxy(bwrap, paths, env, sockets.sockets, workspace, network, nodePath)
+        if (why !== undefined) unusable[network] = why
+        continue
+      }
       const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), extraSockets: sockets.sockets, network })
       // Tried twice before it counts: a socket the script saw can go before bwrap mounts over it (a program that
       // ended meanwhile), and bwrap then fails on its path, which says nothing of the setting.
@@ -132,6 +141,60 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
   } finally {
     rmSync(workspace, { recursive: true, force: true })
   }
+}
+
+/** What the try of the proxy's way through the sandbox hears back, through the forwarder and a socket of its own. */
+const PROXY_TRY_WORD = 'fieldbook-proxy-ok'
+
+/**
+ * Try the script with the proxy, as a command of a session would run: a socket of the try's own stands for the
+ * supervisor's, in a folder of its own, and a command in the sandbox connects to the forwarder's port and must hear
+ * that socket's word. So bwrap mounting a socket, the forwarder running with Fieldbook's Node, and the port are all
+ * tried. Twice before it counts, as for the other settings.
+ * @returns why it does not work, or `undefined` when it does.
+ */
+async function tryProxy(bwrap: string, paths: FieldbookPaths, env: NodeJS.ProcessEnv, sockets: readonly string[], workspace: string, network: CommandsNetwork, nodePath: string): Promise<string | undefined> {
+  const folder = mkdtempSync(join(tmpdir(), 'fbp-'))
+  const sessionId = 'fieldbook-check'
+  const server = createServer((connection) => connection.end(PROXY_TRY_WORD))
+  try {
+    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(join(folder, sessionId), resolve))
+    const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), extraSockets: sockets, network, proxy: { socketsDir: folder, nodePath } })
+    const command = [nodePath, '-e', `require('node:net').connect(${PROXY_PORT},'127.0.0.1').on('data',(d)=>{process.stdout.write(d);process.exit(0)}).on('error',()=>process.exit(3))`]
+    let why: string | undefined
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const tried = await runAsync(shell, [...script, ...dshBwrapArguments(workspace), '--', ...command], { ...process.env, DSH_SESSION_ID: sessionId })
+      if (tried.status === 0 && tried.stdout === PROXY_TRY_WORD) return undefined
+      if (tried.status !== 0 && vanishedSocket(tried.stderr, sockets, homeOf(env))) return undefined
+      why = firstLine(tried.stderr) || `the command in the sandbox could not reach Fieldbook's proxy (exit code ${tried.status ?? 'none'})`
+    }
+    return why
+  } catch (error) {
+    return `the try could not be made: ${error instanceof Error ? error.message : String(error)}`
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    rmSync(folder, { recursive: true, force: true })
+  }
+}
+
+/** Run a program, while this process goes on (it serves the try's socket). */
+function runAsync(command: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { env, cwd: tmpdir(), stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk))
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk))
+    const timer = setTimeout(() => child.kill('SIGKILL'), PROBE_TIMEOUT_MS)
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      resolve({ status: null, stdout, stderr: error.message })
+    })
+    child.on('close', (status) => {
+      clearTimeout(timer)
+      resolve({ status, stdout, stderr })
+    })
+  })
 }
 
 /**
@@ -209,6 +272,21 @@ export function canAsk(finding: SandboxFinding): boolean {
 
 // --- What a finding means, in words (PLAN §3.6) ---
 
+/** A setting of "Commands and the network", in the words setup and doctor say it in. */
+export function commandsNetworkWords(network: CommandsNetwork): string {
+  switch (network) {
+    case 'per-site':
+      return 'commands reach the network only through Fieldbook\'s proxy, which asks you for each site ("Ask per site")'
+    case 'every-site':
+      return 'commands reach every site on the internet through Fieldbook\'s proxy, and ask for hosts on your network ("Every site")'
+    case 'ask':
+      return 'commands have no network, and ask to run outside the sandbox when they need it ("Off")'
+    case 'allow':
+      return 'commands may use the network ("Allowed")'
+  }
+}
+
+
 /** What happens without the sandbox script: dsh's own sandbox, and what it does not do. */
 export const WEAKER_SANDBOX =
   "Fieldbook works without it: DeepSeek Harness falls back to its own, weaker sandbox, in which commands the agent runs still write only in the project folder, but can use the network, reach your desktop session and read Fieldbook's token."
@@ -243,13 +321,19 @@ export function describeSandbox(finding: SandboxFinding, install: string | undef
       }
       return {
         ok: true,
-        headline: `The sandbox works${version}: commands the agent runs write only in the project folder, cannot see Fieldbook's files or your desktop session, and ask before using the network.`,
-        lines:
-          finding.unusable.allow === undefined
+        headline: `The sandbox works${version}: commands the agent runs write only in the project folder, cannot see Fieldbook's files or your desktop session, and reach the network only through Fieldbook's proxy, which asks you for each site, or not at all.`,
+        lines: [
+          ...(finding.unusable['per-site'] === undefined
+            ? []
+            : [
+                `This computer's sandbox cannot give commands Fieldbook's proxy (${finding.unusable['per-site']}), so "Commands and the network" is "Off" here: a command that needs the network asks to run outside the sandbox.`,
+              ]),
+          ...(finding.unusable.allow === undefined
             ? []
             : [
                 `With "Commands and the network" set to "Allowed", this bwrap cannot run Fieldbook's script (${finding.unusable.allow}), so DeepSeek Harness's own sandbox would be used then, which does not hide Fieldbook's files or your desktop session from commands. bubblewrap 0.5 or newer can.`,
-              ],
+              ]),
+        ],
       }
     }
     case 'apparmor':

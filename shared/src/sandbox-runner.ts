@@ -16,6 +16,16 @@
 //   system's services listen (systemd, the session and system buses, docker, libvirt, a VPN's daemon). Only the
 //   folders NixOS and Guix System keep their programs in are mounted again;
 // - with `ask`: no network either;
+// - with `per-site` and `every-site`: no network either, but Fieldbook's proxy (proxy/network.ts): the supervisor
+//   keeps a unix socket for each dsh session in the proxy folder of the data folder, and the script mounts the one of
+//   the session dsh names in DSH_SESSION_ID (which dsh sets for each command, and the model cannot) into the sandbox,
+//   at PROXY_SOCKET. Before the command starts, a forwarder (FORWARDER, run with Fieldbook's own Node, which commands
+//   see read-only) listens on 127.0.0.1:PROXY_PORT in the command's own network and hands each connection to that
+//   socket; and the command's environment names it as its proxy (PROXY_VARIABLES). The forwarder decides nothing: the
+//   supervisor, behind the socket, decides what each connection may reach, so a command that stopped it or put
+//   something else on its port could reach nothing more. Which session's answers count is which socket the script
+//   chose, outside the sandbox: a command cannot reach another session's socket. A session whose socket is not there
+//   (the supervisor has not heard of it yet) runs its command with no network, and says so;
 // - with `allow`: in /run, what looking up a name takes as well: systemd-resolved's folder, the file /etc/resolv.conf
 //   leads to (NetworkManager's, resolvconf's), and avahi's socket for .local names. The desktop's X11 server stays in
 //   reach through its abstract socket, which only a network namespace hides;
@@ -79,9 +89,59 @@ export interface SandboxRunnerOptions {
    * the patch, and so the agent's configuration, changing. Read only where it is a plain file, not a link.
    */
   readonly socketsFile?: string | undefined
-  /** `ask`: commands have no network, and leaving the sandbox for it takes an approval. `allow`: they have it. */
+  /**
+   * `ask`: commands have no network, and leaving the sandbox for it takes an approval. `allow`: they have it.
+   * `per-site` and `every-site`: they have none of their own, only the supervisor's proxy (`proxy`).
+   */
   readonly network: CommandsNetwork
+  /**
+   * For `per-site` and `every-site`: the folder of the sessions' proxy sockets (proxySocketsDir, in the data folder),
+   * and the Node the forwarder runs with (Fieldbook's own, readable in the sandbox).
+   */
+  readonly proxy?: { readonly socketsDir: string; readonly nodePath: string } | undefined
 }
+
+/** Where a command finds its session's proxy socket, in the sandbox (in /run, which the script empties). */
+export const PROXY_SOCKET = '/run/fieldbook-proxy.sock'
+
+/** The port the forwarder listens on, in each command's own network. */
+export const PROXY_PORT = 3128
+
+/** The proxy's address, as a command is given it. */
+export const PROXY_URL = `http://127.0.0.1:${PROXY_PORT}`
+
+/**
+ * What a command's environment says of proxies when it has Fieldbook's: every variable tools read for an HTTP(S)
+ * proxy, in both cases, npm's own two, Node's switch that has its http, https and fetch use them (Node 24), and only
+ * this computer's own names and addresses as the ones reached directly (a server the command started itself).
+ */
+export const PROXY_VARIABLES: readonly (readonly [string, string])[] = [
+  ['HTTP_PROXY', PROXY_URL],
+  ['HTTPS_PROXY', PROXY_URL],
+  ['ALL_PROXY', PROXY_URL],
+  ['http_proxy', PROXY_URL],
+  ['https_proxy', PROXY_URL],
+  ['all_proxy', PROXY_URL],
+  ['npm_config_proxy', PROXY_URL],
+  ['npm_config_https_proxy', PROXY_URL],
+  ['NO_PROXY', 'localhost,127.0.0.1,::1'],
+  ['no_proxy', 'localhost,127.0.0.1,::1'],
+  ['NODE_USE_ENV_PROXY', '1'],
+]
+
+/**
+ * The forwarder, run in the sandbox as `node -e FORWARDER <socket>`: it listens on 127.0.0.1:PROXY_PORT, hands each
+ * connection to the socket, both ways, and says "ready" on its standard output once it listens, then lets go of it
+ * (so that the script, which waits for that word, goes on while it keeps running). Plain JavaScript with Node's own
+ * modules, no quote of either kind (it goes into the script in single quotes).
+ */
+export const FORWARDER = [
+  "const fs=require(`node:fs`),net=require(`node:net`),path=process.argv[1];",
+  "const server=net.createServer({allowHalfOpen:true},(c)=>{const u=net.connect({path,allowHalfOpen:true});",
+  "c.on(`error`,()=>u.destroy());u.on(`error`,()=>c.destroy());c.pipe(u);u.pipe(c)});",
+  "server.on(`error`,()=>process.exit(1));",
+  "server.listen(" + String(PROXY_PORT) + ",`127.0.0.1`,()=>{fs.writeSync(1,`ready`);fs.closeSync(1);fs.openSync(`/dev/null`,`w`)});",
+].join('')
 
 /**
  * Fieldbook's folders as the sandbox treats them: all hidden (data, configuration, state, cache and run; one inside
@@ -228,7 +288,11 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     }
     return shellQuote(path)
   }
-  if (network !== 'ask' && network !== 'allow') throw new Error('sandboxRunnerScript: network must be "ask" or "allow".')
+  if (!(['ask', 'allow', 'per-site', 'every-site'] as const).includes(network)) throw new Error('sandboxRunnerScript: network must be "per-site", "every-site", "ask" or "allow".')
+  const proxied = network === 'per-site' || network === 'every-site'
+  if (proxied && options.proxy === undefined) throw new Error('sandboxRunnerScript: per-site and every-site need the proxy folder and the Node to run the forwarder with.')
+  const proxyFolder = proxied && options.proxy !== undefined ? word('proxy', posix.normalize(options.proxy.socketsDir)) : undefined
+  const forwarderNode = proxied && options.proxy !== undefined ? word('proxy', options.proxy.nodePath) : undefined
   const bwrap = word('bwrapPath', bwrapPath)
   const ownFolders = hiddenFolders.map((folder) => word('hiddenFolders', posix.normalize(folder)))
   const readable = readableFolders.map((folder) => {
@@ -258,18 +322,24 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '--unshare-ipc',
     ...emptied.flatMap((folder) => ['--tmpfs', folder]),
     ...again(SYSTEM_PROGRAM_FOLDERS),
-    ...(network === 'ask' ? ['--unshare-net'] : again(NAME_LOOKUP)),
+    ...(network === 'allow' ? again(NAME_LOOKUP) : ['--unshare-net']),
   ]
   return [
     "# Fieldbook's sandbox script, generated from its config.json and given to dsh in its patch. dsh runs every",
     `# sandboxed command through it, as: /bin/sh -c <this> ${SCRIPT_NAME} <dsh's bwrap arguments> -- <command>.`,
     "# Fieldbook's own arguments go in just before the first \"--\", after dsh's, because a later mount wins over an",
-    ...(network === 'ask'
+    ...(network !== 'allow'
       ? [
           "# earlier one. Commands get an empty /run and /tmp (but for the system's program folders), /dev/null for the",
           '# sockets of the services listed below, no network, the project files that other programs run code from',
           "# read-only where they exist (and are not links), and Fieldbook's own folders empty but for its copies of",
           '# Node and dsh.',
+          ...(proxied
+            ? [
+                "# Their only way to the network is Fieldbook's proxy: their session's socket of it, mounted at",
+                `# ${PROXY_SOCKET}, and a forwarder on 127.0.0.1:${PROXY_PORT} in their own network, which their proxy variables name.`,
+              ]
+            : []),
         ]
       : [
           "# earlier one. Commands get an empty /run and /tmp (but for the system's program folders and what looking up",
@@ -429,9 +499,37 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     `for f in ${ownFolders.join(' ')}; do`,
     '  if [ -d "$f" ]; then set -- "$@" --tmpfs "$f"; fi',
     'done',
-    `set -- "$@"${readable.map((folder) => ` --ro-bind-try ${folder} ${folder}`).join('')} --`,
-    '# The command must not have those descriptors: through them it could change the files as they are outside.',
-    'if [ -n "$close" ]; then set -- "$@" /bin/sh -c "exec$close; exec \\"\\$@\\"" fieldbook-sandbox; fi',
+    `set -- "$@"${readable.map((folder) => ` --ro-bind-try ${folder} ${folder}`).join('')}${proxied ? '' : ' --'}`,
+    ...(proxyFolder === undefined || forwarderNode === undefined
+      ? []
+      : [
+          "# The session's socket of Fieldbook's proxy, by the session ID dsh gave this command (a name of letters, digits,",
+          "# - and _ only), where it is a socket and not a link; and the variables that make it the command's proxy.",
+          "proxy=''",
+          'case ${DSH_SESSION_ID-} in',
+          "  '' | *[!A-Za-z0-9_-]*) ;;",
+          '  *)',
+          `    s=${proxyFolder}/$DSH_SESSION_ID`,
+          '    if [ ${#DSH_SESSION_ID} -le 64 ] && [ -S "$s" ] && [ ! -L "$s" ]; then',
+          '      proxy=$s',
+          `      set -- "$@" --ro-bind "$s" ${PROXY_SOCKET}${PROXY_VARIABLES.map(([name, value]) => ` --setenv ${name} ${shellQuote(value)}`).join('')}`,
+          '    else',
+          `      echo "fieldbook-sandbox: Fieldbook's network proxy is not open for this session yet, so this command has no network" >&2`,
+          '    fi',
+          '    ;;',
+          'esac',
+          'set -- "$@" --',
+        ]),
+    ...(proxyFolder === undefined || forwarderNode === undefined
+      ? ['# The command must not have those descriptors: through them it could change the files as they are outside.', 'if [ -n "$close" ]; then set -- "$@" /bin/sh -c "exec$close; exec \\"\\$@\\"" fieldbook-sandbox; fi']
+      : [
+          '# The command must not have those descriptors: through them it could change the files as they are outside.',
+          "# With the proxy, the forwarder starts first, with Fieldbook's Node and none of the command's descriptors but",
+          '# 0 to 2 (its own output only until it says "ready"); without it, the command runs with no network, and says so.',
+          'if [ -n "$proxy" ]; then',
+          `  set -- "$@" /bin/sh -c "exec$close"'; r=$(NODE_OPTIONS= NODE_USE_ENV_PROXY= "$1" -e "$2" ${PROXY_SOCKET} </dev/null 2>/dev/null 7>&- &); shift 2; if [ "$r" != ready ]; then echo "fieldbook-sandbox: Fieldbook'"'"'s network proxy could not start in the sandbox, so this command has no network" >&2; fi; exec "$@"' fieldbook-sandbox ${forwarderNode} ${shellQuote(FORWARDER)}`,
+          'elif [ -n "$close" ]; then set -- "$@" /bin/sh -c "exec$close; exec \\"\\$@\\"" fieldbook-sandbox; fi',
+        ]),
     "# The command's arguments go to the end too, after the \"--\".",
     'i=0',
     'while [ $i -lt $m ]; do',

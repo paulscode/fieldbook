@@ -44,7 +44,7 @@ import { checkNodeFiles } from '../node-files.ts'
 import { askFirstQuestion } from '../question.ts'
 import { redacted, Report, tilde } from '../report.ts'
 import type { Mark } from '../report.ts'
-import { checkSandbox, describeSandbox, LONG_SOCKET_SEARCH_MS, socketsToKeep } from '../sandbox.ts'
+import { checkSandbox, commandsNetworkWords, describeSandbox, LONG_SOCKET_SEARCH_MS, socketsToKeep } from '../sandbox.ts'
 import { tokenIsFor } from '../token-host.ts'
 import { architectureName, freeSpace, gitVersion, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW } from '../system.ts'
 
@@ -149,7 +149,7 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
 
   if (configError !== undefined) checks.push(check('config', 'fail', configError, 'Correct it, or run fieldbook setup again to write it anew.'))
   else if (config === undefined) checks.push(check('config', 'fail', `${tilde(paths.configJson, env)} is missing.`, 'Run fieldbook setup again.'))
-  else checks.push(check('config', 'ok', `config.json is valid: server ${config.server.url}, ${config.options.commandsNetwork === 'ask' ? 'commands ask before using the network' : 'commands may use the network ("Allowed")'}`))
+  else checks.push(check('config', 'ok', `config.json is valid: server ${config.server.url}, ${commandsNetworkWords(config.options.commandsNetwork)}`))
 
   // The token and the server.
   let token: string | undefined
@@ -366,15 +366,15 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
   const checks: DoctorCheck[] = []
   if (install.sandbox === null) {
     if (found.kind === 'works') {
-      checks.push(check('sandbox', 'warn', `The sandbox works now, and Fieldbook does not use it yet${found.version === undefined ? '' : ` (bubblewrap ${found.version})`}.`, 'Run fieldbook setup again to use it: commands then ask before using the network.'))
+      checks.push(check('sandbox', 'warn', `The sandbox works now, and Fieldbook does not use it yet${found.version === undefined ? '' : ` (bubblewrap ${found.version})`}.`, 'Run fieldbook setup again to use it: commands then reach the network only through Fieldbook\'s proxy, which asks you for each site.'))
     } else {
-      const setting = config?.options.commandsNetwork === 'ask' ? ['config.json says commands ask before using the network, but without the sandbox nothing keeps them off it.'] : []
+      const setting = config !== undefined && config.options.commandsNetwork !== 'allow' ? ['config.json says commands reach the network only as "Commands and the network" allows, but without the sandbox nothing keeps them off it.'] : []
       checks.push(check('sandbox', 'warn', words.headline, ...words.lines, ...setting))
     }
     return checks
   }
   // install.json says the script is in use: it must still work, with the setting config.json has.
-  const setting = config?.options.commandsNetwork ?? 'ask'
+  const setting = config?.options.commandsNetwork ?? 'per-site'
   const recordedUsable = install.sandbox.unusable?.[setting] === undefined
   const usableNow = found.kind === 'works' && found.unusable[setting] === undefined
   if (recordedUsable && !usableNow) {

@@ -110,7 +110,7 @@ describe('fieldbook doctor', () => {
     await setUp()
     const out = io()
     expect(await main(['doctor'], out)).toBe(EXIT.failed)
-    expect(out.stdout).toContain(`✓ config.json is valid: server ${url}, commands ask before using the network\n`)
+    expect(out.stdout).toContain(`✓ config.json is valid: server ${url}, commands reach the network only through Fieldbook's proxy, which asks you for each site ("Ask per site")\n`)
     expect(out.stdout).toContain('✓ The server accepts this computer\'s token (it is called "your-laptop" there, and may use: inference)\n')
     expect(out.stdout).toContain(`✓ The server answers: ${url}, Outcrop (gateway 0.1.0, model qwen3.8-flash-next), over plain HTTP; preset speed; it reads about 198 tokens a second and writes about 44\n`)
     // The install is not there: that matters, and says what to do.
