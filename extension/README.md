@@ -24,10 +24,11 @@ What it holds to, where the code does it:
   can send it anything they can read. "Allow for this session" is allowed only in VS Code's own dialog, made from the
   host's copy of the question (`approvals/sites.ts`); Deny needs none. Answers last until you forget one, the session
   is deleted, the setting changes, or the agent stops. "Sites this session", folded below the cards, lists the open
-  session's answers; "Forget" takes one back with no dialog, for a site in the host's own copy of the list only
-  (`approvals/session-sites.ts`), since it allows nothing: the site is asked about again, with the card and its
-  dialog, and the agent closes the connections a forgotten allowance let through. With no window and no `fieldbook run` following the questions, the agent
-  refuses the site after a while, and asks again next time.
+  session's answers; "Forget" takes one back with no dialog, for a site in the host's own copy of the list, of the
+  session open, only (`approvals/session-sites.ts`), since it allows nothing the setting did not: with "Ask per site"
+  the site is asked about again, with the card and its dialog; with "Every site" a site on the internet then goes
+  through without asking. The agent closes the connections a forgotten allowance let through. With no window and no
+  `fieldbook run` following the questions, the agent refuses the site after a while, and asks again next time.
 - The page has no connection of its own and draws no picture; a link has no address it could follow by itself: the
   host opens a web link only after VS Code's dialog has shown its whole address, and a file only inside the folder.
 - The server is asked straight, never through VS Code's proxy (`outcrop/direct.ts`).
