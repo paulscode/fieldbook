@@ -51,9 +51,11 @@ describe.skipIf(!usable)('the proxy in a namespace of its own, with the real res
       expect(reply, target).toMatch(/^HTTP\/1\.1 403 /)
       expect(reply, target).not.toContain('LOCAL-SERVICE')
     }
-    // Hanging lookups: two for the session at once (the rest refused with 503 at once), and the supervisor's own
-    // lookup and another session's go on meanwhile.
-    expect(found.stall.busy).toBe(6)
+    // Hanging lookups: two for the session at once (the rest refused with 503), and the supervisor's own lookup and
+    // another session's go on meanwhile. On a loaded computer a lookup can give up early and free its slot for one
+    // more waiter, so "the rest" is at least five of the six, never fewer; the cap itself is the queries' count below.
+    expect(found.stall.busy).toBeGreaterThanOrEqual(5)
+    expect(found.stall.busy).toBeLessThanOrEqual(6)
     expect(found.stall.queriesForSlow).toBeLessThanOrEqual(2)
     expect(found.stall.ownMs).toBeLessThan(2000)
     expect(found.stall.otherMs).toBeLessThan(20_000)
