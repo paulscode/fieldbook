@@ -11,7 +11,7 @@ import type { NewSession, QuestionRequest, SessionHandle } from '../../src/host/
 import { openAgent } from '../../src/host/backend/connection.ts'
 import { GatewayBackend } from '../../src/host/backend/gateway-backend.ts'
 import { FieldbookHost } from '../../src/host/host.ts'
-import type { HostEnvironment } from '../../src/host/host.ts'
+import type { HostEnvironment, HostSettings } from '../../src/host/host.ts'
 import { emptyProjection, projectAll } from '../../src/host/sessions/projector.ts'
 import type { Projection, ProjectorInput } from '../../src/host/sessions/projector.ts'
 import type { Conversation, Item, PanelState } from '../../src/shared/model.ts'
@@ -126,7 +126,7 @@ export interface HostSuite {
 }
 
 /** Start a host for the suite this is called in (with `beforeAll` and `afterAll`): it connects as the panel shows. */
-export function useHost(settings: IntegrationSettings | undefined): HostSuite {
+export function useHost(settings: IntegrationSettings | undefined, hostSettings: Partial<HostSettings> = {}): HostSuite {
   let home: TestHome | undefined
   let host: FieldbookHost | undefined
   const documents: string[] = []
@@ -136,7 +136,7 @@ export function useHost(settings: IntegrationSettings | undefined): HostSuite {
     chooseFolder: async () => false,
     pickFile: async () => undefined,
     proxy: () => undefined,
-    settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '', goals: false, subagents: 'auto', workflows: false, notify: 'whenHidden', sessionBudgetTokens: 60_000 }),
+    settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '', goals: false, subagents: 'auto', workflows: false, notify: 'whenHidden', sessionBudgetTokens: 60_000, ...hostSettings }),
     offeredChips: () => [],
     selection: async () => undefined,
     remember: async (key, value) => void memory.set(key, value),
