@@ -3,7 +3,7 @@
 // Nothing here changes the system: it reads, writes in its own folder, and connects to a port it opens itself.
 import { spawn, spawnSync } from 'node:child_process'
 import type { StdioOptions } from 'node:child_process'
-import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import type { Server } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
@@ -564,19 +564,28 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect(result).toEqual({ status: 0, stdout: '', stderr: '' })
   })
 
-  it("hides the sockets in the list the script reads when each command starts, as the list is then", async () => {
+  it("hides the sockets in the list the script reads when each command starts, as the list is then, and runs nothing without it", async () => {
     const list = join(root, 'hidden-sockets')
     const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home: homeFolder(), socketsFile: list, network: 'ask' })
     const reach = [process.execPath, '-e', "const s = require('net').connect(process.argv[1]); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => { console.log(e.code) })"]
+    const tryIt = (): Promise<Run> => run(shell, [...rest, ...dshArguments(project()), '--', ...reach, foundSocket()])
     // Not in the list (nor the script): reached. Then added to the list, with the script as it was: hidden.
-    expect((await run(shell, [...rest, ...dshArguments(project()), '--', ...reach, foundSocket()])).stdout).toBe('connected\n')
+    writeFileSync(list, '', { mode: 0o600 })
+    expect((await tryIt()).stdout).toBe('connected\n')
     writeFileSync(list, `/nowhere/gone.sock\n${foundSocket()}`, { mode: 0o600 })
-    expect((await run(shell, [...rest, ...dshArguments(project()), '--', ...reach, foundSocket()])).stdout).toBe('ECONNREFUSED\n')
-    // A list that is a link is not read.
+    expect((await tryIt()).stdout).toBe('ECONNREFUSED\n')
+    // Without the list as a plain file it can read, no command runs: missing, a link, or unreadable.
+    const refused = { status: 126, stdout: '', stderr: 'fieldbook-sandbox: the list of sockets to hide from commands is missing or cannot be read, so the command was not run: run fieldbook doctor\n' }
     rmSync(list)
+    expect(await tryIt()).toEqual(refused)
     writeFileSync(join(root, 'elsewhere-list'), `${foundSocket()}\n`)
     symlinkSync(join(root, 'elsewhere-list'), list)
-    expect((await run(shell, [...rest, ...dshArguments(project()), '--', ...reach, foundSocket()])).stdout).toBe('connected\n')
+    expect(await tryIt()).toEqual(refused)
+    rmSync(list)
+    writeFileSync(list, `${foundSocket()}\n`, { mode: 0o600 })
+    chmodSync(list, 0o000)
+    if (process.getuid?.() !== 0) expect(await tryIt()).toEqual(refused)
+    rmSync(list)
   })
 
   it('ask: a connection to a port on this computer fails', async () => {

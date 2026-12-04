@@ -319,6 +319,22 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
           'fi',
         ]
       : []),
+    ...(listFile === undefined
+      ? []
+      : [
+          "# The sockets found on this computer, as Fieldbook's list of them is when the command starts, one a line: read",
+          '# once, from a descriptor opened after the checks, before the descriptors below are used. Without the list, as',
+          '# a plain file this can read, the command does not run: it would have the sockets in it in its reach.',
+          '# (A shell leaves at once when exec cannot open a file: the -r before it says so first; either way, nothing runs.)',
+          `if [ -L ${listFile} ] || [ ! -f ${listFile} ] || [ ! -r ${listFile} ] || ! { exec 3< ${listFile}; } 2>/dev/null; then`,
+          `  echo 'fieldbook-sandbox: the list of sockets to hide from commands is missing or cannot be read, so the command was not run: run fieldbook doctor' >&2`,
+          '  exit 126',
+          'fi',
+          "while IFS= read -r s <&3 || [ -n \"$s\" ]; do",
+          '  case $s in /*) if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi ;; esac',
+          'done',
+          'exec 3<&-',
+        ]),
     '# eval reads only "$@" and ${<number>}, never a path itself, so no path can become part of a command.',
     'for p in $again; do',
     '  eval "set -- \\"\\$@\\" \\"\\${$((m + p))}\\" \\"\\${$((m + p + 1))}\\" \\"\\${$((m + p + 2))}\\""',
@@ -362,16 +378,6 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     `for s in ${sockets.join(' ')}; do`,
     '  if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi',
     'done',
-    ...(listFile === undefined
-      ? []
-      : [
-          "# And those found on this computer, as Fieldbook's list of them is when the command starts: one a line.",
-          `if [ -f ${listFile} ] && [ ! -L ${listFile} ]; then`,
-          "  while IFS= read -r s || [ -n \"$s\" ]; do",
-          '    case $s in /*) if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi ;; esac',
-          `  done < ${listFile}`,
-          'fi',
-        ]),
     ...(sshFolder === undefined || gpgFolder === undefined
       ? []
       : [

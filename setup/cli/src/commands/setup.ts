@@ -512,7 +512,6 @@ class Setup {
     if (added > 0 && !this.#options.dryRun) {
       try {
         await writeInstall(this.#paths.installJson, record)
-        await writeSocketsFile(this.#paths, record.sandbox?.extraSockets ?? [])
       } catch (error) {
         throw new StepFailed(EXIT.config, `install.json could not be written: ${error instanceof Error ? error.message : String(error)}`)
       }
@@ -522,6 +521,11 @@ class Setup {
       report.note(`Would add ${added === 1 ? 'a socket' : `${added} sockets`} to those the sandbox hides.`)
     } else {
       await this.#write('install.json', sameRecord, 'what is installed, and where', () => writeInstall(this.#paths.installJson, record), this.#paths.installJson)
+    }
+    // The list the sandbox script reads at each command's start, which refuses to run a command without it: there
+    // before anything starts the agent (the supervisor writes it again before each start).
+    if (!this.#options.dryRun && record.sandbox !== null) {
+      for (const dropped of await writeSocketsFile(this.#paths, record.sandbox.extraSockets)) this.#log?.line(`   | left out of the list of sockets, not being a path on one line: ${JSON.stringify(dropped)}`)
     }
 
     const home = env['HOME']
