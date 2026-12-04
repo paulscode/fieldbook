@@ -276,6 +276,9 @@ export class FieldbookHost {
         case 'pickFile':
           await this.#pickFile()
           return
+        case 'unreadable':
+          this.#env.log.warn(`The panel could not read what Fieldbook sent it (at ${intent.where}), and asked for all of it again.`)
+          return
       }
     } catch (error) {
       this.#env.log.error(`${intent.type}: ${message(error)}`)

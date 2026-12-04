@@ -7,7 +7,7 @@
 // `diffState` and `applyPatches` are each other's inverse: `applyPatches(a, diffState(a, b))` equals `b`. The host
 // diffs what it sent last against what it has now; the panel applies. Text being written grows by `append` patches,
 // a few characters each, so a long answer is not sent again with every token.
-import { isConversation, isConversationMeta, isItem, isPanelState, isString, STATE_FIELDS } from './check.ts'
+import { failed, isConversation, isConversationMeta, isItem, isPanelState, isString, STATE_FIELDS, whereItFails } from './check.ts'
 import type { ActionId, ContextChip, Conversation, Item, Mode, PanelState } from './model.ts'
 
 // --- Host to panel ---
@@ -95,6 +95,11 @@ export type Intent =
   | { readonly type: 'loadOlder' }
   /** Pick a file of the folder to attach (VS Code's own picker): it joins what the message box offers. */
   | { readonly type: 'pickFile' }
+  /**
+   * The page could not read a message of the host's, and asks for the whole state again: `where` says which field
+   * (`state.conversation.items[3].state`), by its name alone, for the log.
+   */
+  | { readonly type: 'unreadable'; readonly where: string }
 
 /** One question's answer, as the panel sends it. */
 export interface QuestionChoice {
@@ -273,28 +278,41 @@ export function sameValue(a: unknown, b: unknown): boolean {
 // --- Reading what the host sends ---
 
 /**
- * A message from the host, checked field by field against the model (check.ts); `undefined` for anything else. The
- * page applies nothing it cannot read, and asks for the whole state again instead.
+ * A message from the host, checked field by field against the model (check.ts): the message, or where it does not
+ * have the model's shape (`state.conversation.items[3].state`: names only, fit for a log). The page applies nothing it
+ * cannot read, and asks for the whole state again instead.
  */
-export function parseHostMessage(value: unknown): HostMessage | undefined {
-  if (!isRecord(value)) return undefined
+export function readHostMessage(value: unknown): { readonly message: HostMessage } | { readonly problem: string } {
+  if (!isRecord(value)) return { problem: '(not an object)' }
   switch (value['type']) {
     case 'focus':
-      return { type: 'focus' }
+      return { message: { type: 'focus' } }
     case 'state': {
       const seq = value['seq']
-      const state = value['state']
-      return isSeq(seq) && isPanelState(state) ? { type: 'state', seq, state } : undefined
+      if (!isSeq(seq)) return { problem: 'seq' }
+      const problem = whereItFails(isPanelState, value['state'])
+      return problem === undefined ? { message: { type: 'state', seq, state: value['state'] as PanelState } } : { problem: `state.${problem}` }
     }
     case 'patch': {
       const seq = value['seq']
       const patches = value['patches']
-      if (!isSeq(seq) || !Array.isArray(patches) || !patches.every(isPatch)) return undefined
-      return { type: 'patch', seq, patches }
+      if (!isSeq(seq)) return { problem: 'seq' }
+      if (!Array.isArray(patches)) return { problem: 'patches' }
+      for (const [index, patch] of patches.entries()) {
+        const problem = whereItFails(isPatch, patch)
+        if (problem !== undefined) return { problem: `patches[${index}].${problem}` }
+      }
+      return { message: { type: 'patch', seq, patches: patches as Patch[] } }
     }
     default:
-      return undefined
+      return { problem: 'type' }
   }
+}
+
+/** The message, when the host's message has the model's shape (`readHostMessage`). */
+export function parseHostMessage(value: unknown): HostMessage | undefined {
+  const read = readHostMessage(value)
+  return 'message' in read ? read.message : undefined
 }
 
 function isSeq(value: unknown): value is number {
@@ -306,20 +324,22 @@ function isPatch(value: unknown): value is Patch {
   switch (value['op']) {
     case 'set': {
       const key = value['key']
-      return typeof key === 'string' && Object.hasOwn(STATE_FIELDS, key) && STATE_FIELDS[key as TopKey](value['value'])
+      if (typeof key !== 'string' || !Object.hasOwn(STATE_FIELDS, key)) return failed('key')
+      return STATE_FIELDS[key as TopKey](value['value']) || failed(`value(${key})`)
     }
     case 'conversation':
-      return value['value'] === undefined || isConversation(value['value'])
+      return value['value'] === undefined || isConversation(value['value']) || failed('value')
     case 'meta':
-      return isConversationMeta(value['value'])
+      return isConversationMeta(value['value']) || failed('value')
     case 'upsert':
-      return isItem(value['item']) && typeof value['index'] === 'number' && Number.isSafeInteger(value['index']) && value['index'] >= 0
+      if (!isItem(value['item'])) return failed('item')
+      return (typeof value['index'] === 'number' && Number.isSafeInteger(value['index']) && value['index'] >= 0) || failed('index')
     case 'append':
-      return isString(value['id']) && isString(value['text'])
+      return (isString(value['id']) && isString(value['text'])) || failed('text')
     case 'remove':
-      return isString(value['id'])
+      return isString(value['id']) || failed('id')
     default:
-      return false
+      return failed('op')
   }
 }
 
@@ -428,6 +448,10 @@ function parseIntent(value: unknown): Intent | undefined {
       const endLine = value['endLine']
       if (!isShortText(path) || !isOptionalLine(line) || !isOptionalLine(endLine)) return undefined
       return { type: 'openFile', path, ...(line === undefined ? {} : { line }), ...(endLine === undefined ? {} : { endLine }) }
+    }
+    case 'unreadable': {
+      const where = value['where']
+      return typeof where === 'string' && /^[\w .()[\]-]{1,300}$/.test(where) ? { type: 'unreadable', where } : undefined
     }
     case 'openLink': {
       const href = value['href']

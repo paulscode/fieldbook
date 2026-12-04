@@ -47,6 +47,25 @@ import type {
 
 export type Guard<T> = (value: unknown) => value is T
 
+/**
+ * Where the last check that failed found what it did not expect: field names and places in lists, innermost last
+ * (`conversation.items[3].state`). Names of the model only, never what the value was: it is fit for a log.
+ */
+let failedAt: string[] = []
+
+/** Checks `value`, and says where it failed: `undefined` when it did not. */
+export function whereItFails(guard: Guard<unknown>, value: unknown): string | undefined {
+  failedAt = []
+  if (guard(value)) return undefined
+  return failedAt.join('').replace(/^\./, '') || '(the whole)'
+}
+
+/** Notes that the check failed at `step`, below the steps noted already. */
+export function failed(step: string): false {
+  failedAt.unshift(step)
+  return false
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -60,7 +79,7 @@ export function optional<T>(guard: Guard<T>): Guard<T | undefined> {
 }
 
 export function arrayOf<T>(guard: Guard<T>): Guard<readonly T[]> {
-  return (value): value is readonly T[] => Array.isArray(value) && value.every((each) => guard(each))
+  return (value): value is readonly T[] => Array.isArray(value) && value.every((each, index) => guard(each) || failed(`[${index}]`))
 }
 
 export function oneOf<const T extends string>(...values: readonly T[]): Guard<T> {
@@ -70,7 +89,7 @@ export function oneOf<const T extends string>(...values: readonly T[]): Guard<T>
 /** An object with every field of `T` as its guard says. Fields it does not name are let through: they are not drawn. */
 export function record<T>(fields: { readonly [K in keyof T]-?: Guard<T[K]> }): Guard<T> {
   const entries = Object.entries(fields) as [string, Guard<unknown>][]
-  return (value): value is T => isRecord(value) && entries.every(([key, guard]) => guard(value[key]))
+  return (value): value is T => isRecord(value) && entries.every(([key, guard]) => guard(value[key]) || failed(`.${key}`))
 }
 
 /** One of several shapes, told apart by the string in `tag`. */
@@ -78,7 +97,7 @@ export function tagged<T>(tag: string, shapes: Readonly<Record<string, Guard<T>>
   return (value): value is T => {
     if (!isRecord(value)) return false
     const kind = value[tag]
-    if (typeof kind !== 'string' || !Object.hasOwn(shapes, kind)) return false
+    if (typeof kind !== 'string' || !Object.hasOwn(shapes, kind)) return failed(`.${tag}`)
     return (shapes[kind] as Guard<T>)(value)
   }
 }

@@ -1,10 +1,11 @@
 // What the panel does as time passes, with the page's clock moved on rather than waited for: an answer sent is one
 // answer until its latch ends, and a key held down is never another; a thinking switch the host did not act on can be
-// asked for again.
+// asked for again; a page that could not read the host asks again, and says so meanwhile.
 import { expect, test } from '@playwright/test'
 import type { Page } from '@playwright/test'
 import type { PanelState } from '../../src/shared/model.ts'
 import { THINKING_PENDING_MS } from '../../src/webview/Composer.tsx'
+import { RESYNC_RETRY_MS } from '../../src/webview/host.ts'
 import { ARM_MS, LATCH_MS } from '../../src/webview/items.tsx'
 import { approval, base, conversation, finishedTurn, fixture } from './fixtures.ts'
 import { openPanel } from './harness.ts'
@@ -58,4 +59,38 @@ test('a thinking switch the host failed the same way twice (nothing in the state
   await page.clock.fastForward(THINKING_PENDING_MS + 100)
   await choice.click()
   expect(await ofType(panel, 'setThinking')).toHaveLength(2)
+})
+
+test("a state the page cannot read: it says so with the log a click away, tells the host where, asks again later, and recovers", async ({ page }) => {
+  const panel = await panelWith(page, fixture('done'))
+  const done = fixture('done')
+  const broken = { ...done, status: { ...(done.status as NonNullable<PanelState['status']>), phase: 'brand-new-phase' } }
+  await panel.raw({ type: 'state', seq: 5, state: broken as never })
+  const alert = page.getByRole('alert').filter({ hasText: 'The panel could not read what Fieldbook sent.' })
+  await expect(alert).toBeVisible()
+  // What it drew before stays.
+  await expect(page.locator('.title')).toHaveText('Fix the flaky retry test')
+  expect(await ofType(panel, 'unreadable')).toEqual([{ type: 'unreadable', where: 'state.status.phase' }])
+  await alert.getByRole('button', { name: 'Show log' }).click()
+  expect(await ofType(panel, 'action')).toEqual([{ type: 'action', action: 'showLog' }])
+  // The state sent again is refused too: nothing after it is applied, and the page does not ask at once again...
+  await panel.raw({ type: 'state', seq: 6, state: broken as never })
+  await panel.raw({ type: 'patch', seq: 7, patches: [{ op: 'set', key: 'notices', value: [{ id: 'x', tone: 'warning', text: 'New notice arrives', actions: [] }] }] })
+  const resyncs = async () => (await panel.posted()).filter((message) => message.type === 'resync').length
+  expect(await resyncs()).toBe(1)
+  await expect(page.locator('.panel-notices')).toHaveCount(0)
+  // ...but after a while it does.
+  await page.clock.fastForward(RESYNC_RETRY_MS + 100)
+  await expect.poll(resyncs).toBe(2)
+  await panel.raw({ type: 'state', seq: 8, state: fixture('running-tool') })
+  await expect(alert).toHaveCount(0)
+  await expect(page.locator('.status-text code')).toHaveText('npm test -- net.test.ts')
+})
+
+test('a first state the page cannot read: it says so rather than that Fieldbook is starting', async ({ page }) => {
+  const panel = await openPanel(page, DARK, { clock: 'running' })
+  await panel.raw({ type: 'state', seq: 1, state: { nonsense: true } as never })
+  await expect(page.getByRole('alert')).toContainText('The panel could not read what Fieldbook sent.')
+  await expect(page.getByText('Fieldbook is starting…')).toHaveCount(0)
+  expect((await panel.posted()).filter((message) => message.type === 'resync')).toHaveLength(1)
 })

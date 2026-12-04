@@ -1,7 +1,7 @@
 // The panel's end of the bridge: it keeps the state the host sent, applies the patches in order, asks for the whole
 // state again when it misses one or gets a message it cannot read, and sends the person's intents. Nothing here reaches the network: the page has no
 // connection of any kind (its content security policy allows none).
-import { applyPatches, parseHostMessage } from '../shared/bridge.ts'
+import { applyPatches, readHostMessage } from '../shared/bridge.ts'
 import type { Intent, PanelMessage } from '../shared/bridge.ts'
 import type { PanelState } from '../shared/model.ts'
 
@@ -14,11 +14,17 @@ declare function acquireVsCodeApi(): VsCodeApi
 export interface PanelHost {
   /** The state, once the host has sent it. */
   readonly state: PanelState | undefined
+  /** The last message of the host's could not be read, and no whole state has been since: the panel says so. */
+  readonly unreadable: boolean
   subscribe(listener: () => void): () => void
   /** Put the focus in the message box: asked by the host ("Fieldbook: Focus Message Box"). */
   onFocus(listener: () => void): () => void
   send(intent: Intent): void
 }
+
+/** How long the page waits for the whole state it asked for before it asks again; twice as long each time, up to the most. */
+export const RESYNC_RETRY_MS = 5000
+const RESYNC_RETRY_MAX_MS = 60_000
 
 /** VS Code's own channel to the host. It can be had only once per page. */
 function vsCodePost(): (message: PanelMessage) => void {
@@ -38,25 +44,54 @@ export function connectPanel(
   const changed = (): void => {
     for (const listener of [...listeners]) listener()
   }
-  // Asked for the whole state, and not had it yet: asked once, however many messages it cannot use arrive meanwhile.
+  // Asked for the whole state, and not had it yet: asked once, however many messages it cannot use arrive meanwhile,
+  // and asked again after a while (longer each time) if what comes still cannot be read, or nothing comes.
   let resyncing = false
+  let unreadable = false
+  let reported = false
+  let wait = RESYNC_RETRY_MS
+  let retry: ReturnType<typeof setTimeout> | undefined
   const resync = (): void => {
     if (resyncing) return
     resyncing = true
     post({ type: 'resync' })
+    retry = setTimeout(() => {
+      retry = undefined
+      if (!resyncing) return
+      resyncing = false
+      reported = false
+      wait = Math.min(wait * 2, RESYNC_RETRY_MAX_MS)
+      resync()
+    }, wait)
   }
   listen((data) => {
-    const message = parseHostMessage(data)
-    if (message === undefined) {
-      // A message of the host's that does not have the model's shape is not applied, nor anything after it.
+    const read = readHostMessage(data)
+    if ('problem' in read) {
+      // A message of the host's that does not have the model's shape is not applied, nor anything after it. The host
+      // is told where (a field's name, never its value), for its log; the page says it could not read it.
       const type = typeof data === 'object' && data !== null ? (data as { type?: unknown }).type : undefined
-      if (type === 'state' || type === 'patch') resync()
+      if (type !== 'state' && type !== 'patch') return
+      if (!reported) {
+        reported = true
+        post({ type: 'intent', intent: { type: 'unreadable', where: read.problem.slice(0, 300) } })
+      }
+      if (!unreadable) {
+        unreadable = true
+        changed()
+      }
+      resync()
       return
     }
+    const message = read.message
     if (message.type === 'state') {
       state = message.state
       seq = message.seq
       resyncing = false
+      unreadable = false
+      reported = false
+      wait = RESYNC_RETRY_MS
+      if (retry !== undefined) clearTimeout(retry)
+      retry = undefined
       changed()
     } else if (message.type === 'patch') {
       if (state === undefined || resyncing || message.seq !== seq + 1) {
@@ -75,6 +110,9 @@ export function connectPanel(
   return {
     get state() {
       return state
+    },
+    get unreadable() {
+      return unreadable
     },
     subscribe(listener) {
       listeners.add(listener)

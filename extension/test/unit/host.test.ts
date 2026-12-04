@@ -24,6 +24,7 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
   const dialogs: { message: string; detail: string; action: string }[] = []
   let confirmAnswer = false
   let dialogGate: Promise<void> | undefined
+  const warnings: string[] = []
   let offered: ContextChip[] = [{ kind: 'file', path: 'src/a.ts' }]
   let current = folder
   let chosen: string | undefined
@@ -60,7 +61,7 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     saveAll: async () => void (saves += 1),
     statusBar: () => undefined,
     setContext: () => undefined,
-    log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+    log: { info: () => undefined, warn: (line: string) => void warnings.push(line), error: () => undefined },
   }
   return {
     env,
@@ -70,6 +71,7 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     links,
     memory,
     dialogs,
+    warnings,
     saves: () => saves,
     answerDialogs: (answer: boolean) => {
       confirmAnswer = answer
@@ -783,6 +785,13 @@ describe('a message, its answer, and an approval, through the host', () => {
     await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
     expect(env.dialogs).toHaveLength(2)
     expect(backend.answers.map((answer) => answer.decision)).toEqual(['allowed-once'])
+  })
+
+  it('logs where the panel could not read what it was sent', async () => {
+    const { host: h, env } = host()
+    await h.start()
+    await h.handle({ type: 'unreadable', where: 'state.conversation.items[3].state' })
+    expect(env.warnings).toContain('The panel could not read what Fieldbook sent it (at state.conversation.items[3].state), and asked for all of it again.')
   })
 
   it('denies without a dialog', async () => {

@@ -17,21 +17,44 @@ export const ESC_WINDOW_MS = 3000
 
 export function App({ host }: { host: PanelHost }) {
   const state = useSyncExternalStore(host.subscribe, () => host.state, () => host.state)
+  const unreadable = useSyncExternalStore(host.subscribe, () => host.unreadable, () => host.unreadable)
+  const send = (intent: Intent): void => host.send(intent)
   if (state === undefined) {
     return (
       <main className="panel">
-        <p className="muted" role="status">
-          Fieldbook is starting…
-        </p>
+        {unreadable ? (
+          <Unreadable send={send} />
+        ) : (
+          <p className="muted" role="status">
+            Fieldbook is starting…
+          </p>
+        )}
       </main>
     )
   }
-  const send = (intent: Intent): void => host.send(intent)
   if (state.blocker !== undefined) return <BlockerView blocker={state.blocker} send={send} />
-  return <Panel state={state} host={host} send={send} />
+  return <Panel state={state} host={host} send={send} unreadable={unreadable} />
 }
 
-function Panel({ state, host, send }: { state: PanelState; host: PanelHost; send: (intent: Intent) => void }) {
+/**
+ * The host sent what the page could not read: it has asked for all of it again, and says so meanwhile, with what it
+ * last drew left as it was (or nothing, before the first state).
+ */
+function Unreadable({ send }: { send: (intent: Intent) => void }) {
+  return (
+    <div className="notice error unreadable" role="alert">
+      <span className="tone-mark" aria-hidden="true">
+        ✕
+      </span>
+      <span>The panel could not read what Fieldbook sent. It has asked again.</span>
+      <button type="button" className="link" onClick={() => send({ type: 'action', action: 'showLog' })}>
+        Show log
+      </button>
+    </div>
+  )
+}
+
+function Panel({ state, host, send, unreadable }: { state: PanelState; host: PanelHost; send: (intent: Intent) => void; unreadable: boolean }) {
   const [text, setText] = useState('')
   const [newMode, setNewMode] = useState<Mode>(state.composer.newSession.mode)
   const [newThinking, setNewThinking] = useState(state.composer.newSession.thinking)
@@ -93,6 +116,7 @@ function Panel({ state, host, send }: { state: PanelState; host: PanelHost; send
     <main className="panel">
       <h1 className="visually-hidden">Fieldbook</h1>
       <Header state={state} send={send} />
+      {unreadable ? <Unreadable send={send} /> : null}
       <Notices notices={state.notices} send={send} />
       {state.conversation === undefined || state.conversation.items.length === 0 ? <Empty state={state} start={start} /> : <ConversationView state={state} send={send} />}
       <footer className="dock">

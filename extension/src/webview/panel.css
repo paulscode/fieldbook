@@ -230,6 +230,11 @@ kbd.key {
   overflow-wrap: anywhere;
 }
 
+.unreadable {
+  flex-shrink: 0;
+  margin: 6px 12px 0;
+}
+
 .notice.warning {
   border-left-color: var(--vscode-editorWarning-foreground, var(--vscode-contrastBorder));
 }

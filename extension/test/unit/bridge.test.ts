@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyPatches, diffConversation, diffState, parseHostMessage, parsePanelMessage, sameValue } from '../../src/shared/bridge.ts'
+import { applyPatches, diffConversation, diffState, parseHostMessage, parsePanelMessage, readHostMessage, sameValue } from '../../src/shared/bridge.ts'
 import type { Conversation, Item, PanelState, TextItem } from '../../src/shared/model.ts'
 
 function text(id: string, value: string, streaming = true): TextItem {
@@ -194,6 +194,28 @@ describe('what the host sends is checked before the page applies it', () => {
       null,
     ]
     for (const message of bad) expect(parseHostMessage(carried(message)), JSON.stringify(message)).toBeUndefined()
+  })
+})
+
+describe('where a message of the host does not have the shape of the model', () => {
+  it('is named by its fields and places alone, never by what was there', () => {
+    const good = state(conversation([text('x', 'Hi')]))
+    const at = (message: unknown) => {
+      const read = readHostMessage(JSON.parse(JSON.stringify(message)))
+      return 'problem' in read ? read.problem : undefined
+    }
+    expect(at({ type: 'state', seq: 1, state: good })).toBeUndefined()
+    expect(at({ type: 'state', seq: 1, state: { ...good, conversation: { ...good.conversation, items: [text('x', 'Hi'), { ...text('y', 'SECRET'), streaming: 'SECRET' }] } } })).toBe('state.conversation.items[1].streaming')
+    expect(at({ type: 'state', seq: 1, state: { ...good, conversation: { ...good.conversation, items: [{ kind: 'SECRET', id: 'x' }] } } })).toBe('state.conversation.items[0].kind')
+    expect(at({ type: 'patch', seq: 2, patches: [{ op: 'append', id: 'x', text: 'a' }, { op: 'set', key: 'settings', value: { sendWithEnter: 'SECRET', showThinking: 'folded' } }] })).toBe('patches[1].value(settings).sendWithEnter')
+    expect(at({ type: 'patch', seq: 2, patches: [{ op: 'SECRET' }] })).toBe('patches[0].op')
+    expect(at({ type: 'state', seq: -1, state: good })).toBe('seq')
+  })
+
+  it('reaches the host as an intent it reads like any other', () => {
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'unreadable', where: 'patches[1].value(settings).sendWithEnter' } })).toEqual({ type: 'intent', intent: { type: 'unreadable', where: 'patches[1].value(settings).sendWithEnter' } })
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'unreadable', where: 'a "quoted" value' } })).toBeUndefined()
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'unreadable', where: 'x'.repeat(301) } })).toBeUndefined()
   })
 })
 
