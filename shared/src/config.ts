@@ -30,6 +30,21 @@ export interface FieldbookConfig {
     /** Let dsh read skills and instructions from `~/.agents`. */
     readonly useAgentsHome: boolean
   }
+  /**
+   * Undo's snapshots (PLAN §4.6), when the file says anything of them; their defaults otherwise. The supervisor reads
+   * them when it takes a snapshot, so they are not part of what dsh is started with (configHash leaves them out).
+   */
+  readonly checkpoints?: CheckpointOptions
+}
+
+/** config.json's `checkpoints`: each key optional. */
+export interface CheckpointOptions {
+  /** Take snapshots at all. On by default. */
+  readonly enabled?: boolean
+  /** Files larger than this many megabytes (MiB) are left out of snapshots. 5 by default. */
+  readonly maxFileMB?: number
+  /** Checkpoints older than this many days are pruned. 30 by default. */
+  readonly keepDays?: number
 }
 
 export const DEFAULT_MODEL: FieldbookConfig['model'] = { id: 'qwen3.8-flash-next', contextWindow: 262144, images: true }
@@ -208,7 +223,7 @@ export function validateConfig(value: unknown): ConfigValidation {
   if (!isRecord(value)) {
     return { ok: false, problems: [{ field: '', message: 'The configuration must be a JSON object.' }] }
   }
-  reportUnknownKeys(value, ['version', 'server', 'model', 'options'], '', report)
+  reportUnknownKeys(value, ['version', 'server', 'model', 'options', 'checkpoints'], '', report)
 
   if (value['version'] === undefined) {
     report('version', `version is missing. This Fieldbook reads version ${CONFIG_VERSION}.`)
@@ -281,8 +296,33 @@ export function validateConfig(value: unknown): ConfigValidation {
     }
   }
 
+  let checkpoints: CheckpointOptions | undefined
+  const givenCheckpoints = value['checkpoints']
+  if (givenCheckpoints !== undefined) {
+    if (!isRecord(givenCheckpoints)) {
+      report('checkpoints', 'checkpoints must be an object.')
+    } else {
+      reportUnknownKeys(givenCheckpoints, ['enabled', 'maxFileMB', 'keepDays'], 'checkpoints', report)
+      const { enabled, maxFileMB, keepDays } = givenCheckpoints
+      const found: { enabled?: boolean; maxFileMB?: number; keepDays?: number } = {}
+      if (enabled !== undefined) {
+        if (typeof enabled === 'boolean') found.enabled = enabled
+        else report('checkpoints.enabled', `checkpoints.enabled must be true or false (found ${shown(enabled)}).`)
+      }
+      if (maxFileMB !== undefined) {
+        if (typeof maxFileMB === 'number' && Number.isFinite(maxFileMB) && maxFileMB > 0 && maxFileMB <= 1024) found.maxFileMB = maxFileMB
+        else report('checkpoints.maxFileMB', `checkpoints.maxFileMB must be a number of megabytes above 0, at most 1024 (found ${shown(maxFileMB)}).`)
+      }
+      if (keepDays !== undefined) {
+        if (typeof keepDays === 'number' && Number.isSafeInteger(keepDays) && keepDays >= 1 && keepDays <= 3650) found.keepDays = keepDays
+        else report('checkpoints.keepDays', `checkpoints.keepDays must be a whole number of days, 1 or more (found ${shown(keepDays)}).`)
+      }
+      checkpoints = found
+    }
+  }
+
   if (problems.length > 0) return { ok: false, problems }
-  return { ok: true, config: { version: CONFIG_VERSION, server: { url }, model, options } }
+  return { ok: true, config: { version: CONFIG_VERSION, server: { url }, model, options, ...(checkpoints === undefined ? {} : { checkpoints }) } }
 }
 
 /**
@@ -404,5 +444,8 @@ export function canonicalJson(value: unknown): string {
  * @returns a SHA-256 in hexadecimal.
  */
 export function configHash(config: FieldbookConfig, extra: unknown = null): string {
-  return createHash('sha256').update(canonicalJson({ config, extra })).digest('hex')
+  // The checkpoint settings change nothing of dsh's: a change to them does not ask for a restart.
+  const { checkpoints, ...rest } = config
+  void checkpoints
+  return createHash('sha256').update(canonicalJson({ config: rest, extra })).digest('hex')
 }
