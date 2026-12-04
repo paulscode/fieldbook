@@ -2635,6 +2635,8 @@ export class FieldbookHost {
     const backend = this.#backend
     const folder = this.#env.folder()
     if (backend === undefined || folder.kind !== 'ok') return undefined
+    // The subagent tools follow the server's status: asked once now when nothing has read it yet.
+    if (kind === 'agent' && this.#monitor !== undefined && this.#monitor.facts.status === undefined) await this.#monitor.refreshStatus().catch(() => undefined)
     const preset: PresetId = kind === 'chat' ? CHAT_PRESET_ID : this.#presetFor(goals)
     let controller: SessionController
     try {
