@@ -1,6 +1,9 @@
 // The first run and the privacy panel in the host: when the panel shows the first run instead of a blocker, what the
-// page's intents can and cannot do there, Start, "Connect again", and the privacy panel's lines from a check.
-import { OutcropError, parseHealth } from '@fieldbook/shared'
+// page's intents can and cannot do there, Start (and the walkthrough it opens), "Connect again", and the privacy panel's lines from a check.
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { defaultConfig, fieldbookPaths, OutcropError, parseHealth, saveConfig } from '@fieldbook/shared'
 import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
 import { describe, expect, it } from 'vitest'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
@@ -100,6 +103,48 @@ describe('the first run in the host', () => {
     await h.host.handle({ type: 'setupFinish' })
     expect(h.host.state.firstRun).toBeDefined()
     await h.host.dispose()
+  })
+
+  it("opens VS Code's walkthrough when the first run's Start is taken, and not before, nor when the host starts", async () => {
+    const home = mkdtempSync(join(tmpdir(), 'fieldbook-walkthrough-'))
+    try {
+      const paths = fieldbookPaths({ HOME: home })
+      let connected = false
+      const h = harness({
+        setup: {
+          paths: () => ({ paths, env: { HOME: home } }),
+          findInstall: async () => OK,
+          spawnSetup: (args, env, stdinLine) => {
+            connected = true
+            return fakeSetup([], [
+              { type: 'step', step: 5, title: 'The configuration' },
+              { type: 'server', url: 'http://your-server.local:8080', model: 'm', context: 131072 },
+              { type: 'privacy', ok: true },
+              { type: 'answered', seconds: 24, preset: 'speed' },
+            ])(args, env, stdinLine)
+          },
+          exists: async () => ({ installed: true, connected, recorded: true }),
+          setupHealth: async () => parseHealth({ status: 'ok', service: 'strata', features: ['status'] }),
+        },
+      })
+      await h.host.start()
+      expect(h.commands).not.toContain('walkthrough')
+      await saveConfig(paths.configJson, defaultConfig('http://your-server.local:8080'))
+      h.answer = true
+      await h.host.handle({ type: 'setupConnect', server: 'your-server.local', network: 'per-site', webSearch: false })
+      await h.host.handle({ type: 'setupToken', token: TOKEN })
+      expect(h.host.state.firstRun?.ready).toBe(true)
+      expect(h.commands).not.toContain('walkthrough')
+      await h.host.handle({ type: 'setupFinish' })
+      expect(h.host.state.firstRun).toBeUndefined()
+      expect(h.commands.filter((id) => id === 'walkthrough')).toHaveLength(1)
+      // A Start the page sends again opens nothing more: the first run is gone.
+      await h.host.handle({ type: 'setupFinish' })
+      expect(h.commands.filter((id) => id === 'walkthrough')).toHaveLength(1)
+      await h.host.dispose()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 
   it('opens the first run at its server step for "Connect again" (a token refused), not a terminal', async () => {

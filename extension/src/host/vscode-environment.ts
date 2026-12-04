@@ -6,6 +6,7 @@ import type { ContextChip } from '../shared/model.ts'
 import type { Problem } from './context/problems.ts'
 import { MAX_IMAGE_BYTES } from './context/images.ts'
 import type { HostEnvironment, HostSettings, ReviewFile } from './host.ts'
+import { WALKTHROUGH } from './host.ts'
 import { realPathOf } from './paths.ts'
 import { PERSON_ONLY, proxyShown, readSettings } from './settings.ts'
 
@@ -369,8 +370,9 @@ export class VsCodeEnvironment implements HostEnvironment {
     terminal.sendText(text, run)
   }
 
-  async command(id: 'openFolder' | 'manageTrust' | 'showPanel'): Promise<void> {
-    await vscode.commands.executeCommand(id === 'openFolder' ? 'workbench.action.files.openFolder' : id === 'manageTrust' ? 'workbench.trust.manage' : 'fieldbook.panel.focus')
+  async command(id: 'openFolder' | 'manageTrust' | 'showPanel' | 'walkthrough'): Promise<void> {
+    if (id === 'walkthrough') await openWalkthrough()
+    else await vscode.commands.executeCommand(id === 'openFolder' ? 'workbench.action.files.openFolder' : id === 'manageTrust' ? 'workbench.trust.manage' : 'fieldbook.panel.focus')
   }
 
   showLog(): void {
@@ -430,3 +432,11 @@ interface GitRepository {
 
 /** Git's status of a new file it does not track, in VS Code's Git API. */
 const UNTRACKED = 7
+
+/**
+ * Open "How Fieldbook works", VS Code's own walkthrough (package.json's `walkthroughs`): from the first run's Start and
+ * from the palette only, beside the editor, never by itself at start-up.
+ */
+export async function openWalkthrough(): Promise<void> {
+  await vscode.commands.executeCommand('workbench.action.openWalkthrough', WALKTHROUGH, false)
+}

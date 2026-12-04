@@ -296,7 +296,7 @@ describe('the check of a running dsh', () => {
     expect(await codes({ deepseek: { baseURL: BASE_URL } })).toEqual(['provider-not-only-outcrop', 'provider-base-url'])
     expect(await codes(undefined)).toEqual(['running-unreadable'])
     const moved = runningProviderFindings(settingsWith({ outcrop: { baseURL: 'http://someone:secret@192.0.2.1/v1' } }), BASE_URL)
-    expect(moved[0]?.message).toBe(`The running dsh sends prompts to "http://…@192.0.2.1/v1", not to "${BASE_URL}", the server in config.json.`)
+    expect(moved[0]?.message).toBe(`The running DeepSeek Harness sends prompts to "http://…@192.0.2.1/v1", not to "${BASE_URL}", the server in config.json.`)
   })
 
   it('takes the address from the patch Fieldbook generates for config.json', () => {

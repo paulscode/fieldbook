@@ -169,7 +169,8 @@ export interface HostEnvironment {
   terminal(name: string, text: string, run: boolean, env: Readonly<Record<string, string>>): void
   /** "Show details" of the first run: setup's own words, line by line, in an output channel of their own. */
   readonly setupDetails?: { line(text: string): void; show(): void }
-  command(id: 'openFolder' | 'manageTrust' | 'showPanel'): Promise<void>
+  /** One of VS Code's commands: open a folder, manage trust, show the panel, or open Fieldbook's walkthrough. */
+  command(id: 'openFolder' | 'manageTrust' | 'showPanel' | 'walkthrough'): Promise<void>
   showLog(): void
   saveAll(): Promise<void>
   /**
@@ -210,6 +211,12 @@ export interface ReviewFile {
   /** Why the right side is not the file itself (a link): shown there instead, read-only. */
   readonly note?: string
 }
+
+/**
+ * "How Fieldbook works", VS Code's walkthrough of what differs from Claude Code, by the id VS Code gives it: the
+ * extension's id (publisher.name), then its id in package.json's `walkthroughs`.
+ */
+export const WALKTHROUGH = 'paulscode.fieldbook#howItWorks'
 
 /** What the host is built from. Tests give stand-ins. */
 export interface HostSetup {
@@ -1974,7 +1981,7 @@ export class FieldbookHost {
       return
     }
     if (answer === 'busy') {
-      this.#notice({ id: 'restart-agent', tone: 'info', text: BUSY_TEXT, actions: [{ id: 'restartAgent', label: 'Restart agent' }] })
+      this.#notice({ id: 'restart-agent', tone: 'info', text: BUSY_TEXT, actions: [{ id: 'restartAgent', label: 'Restart the agent' }] })
       return
     }
     this.#notices.delete('restart-agent')
@@ -3201,6 +3208,8 @@ export class FieldbookHost {
     // The agent may run with what setup changed: the connection is made again from the files as they are now.
     await this.#disconnect()
     this.#refresh()
+    // What works differently from Claude Code (the sandbox, the status line, undo): VS Code's walkthrough, once, here.
+    void this.#env.command('walkthrough').catch((error: unknown) => this.#env.log.warn(`The walkthrough did not open: ${message(error)}`))
     await this.start()
   }
 
@@ -3353,15 +3362,15 @@ export class FieldbookHost {
     const conversation = this.#controller?.projection.conversation
     // Only when the open session's own last turn was cut off: a restart of the agent alone cuts nothing off.
     const activity = this.#controller?.projection.activity
-    if (activity !== undefined && !activity.running && activity.lastTurn?.outcome === 'interrupted') notices.push(words.turnCutOff())
+    if (activity !== undefined && !activity.running && (activity.lastTurn?.outcome === 'interrupted' || activity.lastTurn?.outcome === 'forked')) notices.push(words.turnCutOff(activity.lastTurn.outcome))
     const mode = conversation?.mode
     const offered = mode !== undefined && offeredModes(this.#env.settings()).some((option) => option.mode === mode)
     // Full access is said at the top, in red, for as long as the session is in it.
     if (mode === 'fullAccess') notices.unshift(words.fullAccessOn(offered))
     else if (mode !== undefined && !offered) notices.push(words.modeNotOffered(MODES[mode].label, MODES[mode].description))
     const web = this.#webSearchView()
-    if (web?.state === 'restart') notices.push({ id: 'web-restart', tone: 'info', text: RESTART_TEXT, actions: [{ id: 'restartAgent', label: 'Restart agent' }] })
-    else if (web?.state === 'no-scope') notices.push({ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart agent' }] })
+    if (web?.state === 'restart') notices.push({ id: 'web-restart', tone: 'info', text: RESTART_TEXT, actions: [{ id: 'restartAgent', label: 'Restart the agent' }] })
+    else if (web?.state === 'no-scope') notices.push({ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart the agent' }] })
     const lastError = conversation?.items.findLast((item) => item.kind === 'summary')
     if (statusError !== undefined) notices.push(words.tokenRefused(statusError.code === 'forbidden'))
     else if (lastError?.kind === 'summary' && lastError.error?.startsWith("The server no longer accepts this computer's token") === true) notices.push(words.tokenRefused(false))

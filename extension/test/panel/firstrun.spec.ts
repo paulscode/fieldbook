@@ -118,7 +118,7 @@ test('says the check in plain words, then how it works here, and starts with Sta
     '✓Done: Your prompts and the token go to it over HTTPS',
     '✓Done: This computer\'s token works (it is called “pauls-laptop” on the server, and may use the model)',
     '✓Done: Nothing is configured to leave your network',
-    '✓Done: The sandbox works, and commands ask before reaching each new site',
+    '✓Done: The sandbox works, and commands ask before reaching each new site (Ask per site)',
     '✓Done: A test question was answered in 24 s (the first one is the slow one)',
   ])
   await expect(page.getByRole('region', { name: 'How it works here' })).toContainText('Fieldbook works inside a sandbox. It can read your files and run commands. It can change files only in this folder; to change anything outside it, it has to ask you first. Its commands ask you before they reach each new site on the network. What a turn changed can be undone.')
@@ -170,4 +170,33 @@ test('offers Cancel and Show details while the check runs', async ({ page }) => 
   await step.getByRole('button', { name: 'Cancel' }).click()
   await step.getByRole('button', { name: 'Show details' }).click()
   expect(await panel.intents()).toEqual([{ type: 'setupCancel' }, { type: 'action', action: 'showSetupDetails' }])
+})
+
+test('says each step as it changes, once, and not the steps that did not', async ({ page }) => {
+  const panel = await panelWith(page, fixture('first-run-new'))
+  // What the live region is given, each time.
+  await page.evaluate(() => {
+    const said: string[] = []
+    ;(window as unknown as { __said: string[] }).__said = said
+    const region = document.querySelector('.first-run [role="status"]')
+    if (region === null) throw new Error('no live region')
+    if (region.textContent !== '') said.push(region.textContent ?? '')
+    new MutationObserver(() => said.push(region.textContent ?? '')).observe(region, { childList: true, subtree: true, characterData: true })
+  })
+  for (const name of ['first-run-installing', 'first-run-connect', 'first-run-pairing', 'first-run-checking', 'first-run-ready']) {
+    await panel.state(fixture(name))
+    await page.locator('main').waitFor()
+  }
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __said: string[] }).__said.at(-1))).toContain('Everything is set up.')
+  const said = (await page.evaluate(() => (window as unknown as { __said: string[] }).__said)).filter((text) => text !== '')
+  const all = said.join(' ')
+  const count = (words: string): number => all.split(words).length - 1
+  // The first drawing said every step; afterwards only what changed.
+  expect(count('Check: to do.')).toBeLessThanOrEqual(1)
+  expect(count('Install the agent: done.')).toBe(1)
+  expect(count('Connect your server: to do.')).toBeLessThanOrEqual(1)
+  expect(count('Code W X Y Z - 1 2 3 4.')).toBe(1)
+  expect(count('Check: in progress.')).toBe(1)
+  expect(count('Everything is set up.')).toBe(1)
+  expect(said.at(-1)).toBe('Check: done. Everything is set up.')
 })

@@ -50,7 +50,7 @@ export function compactDialog(used: number | undefined, readsPerSecond: number |
     message: 'Compact this conversation now?',
     detail: [
       `The server reads ${size} and writes a summary of it, which can take a few minutes; the session then goes on from the summary and its newest part, which the server reads again.`,
-      'The agent loses the middle of long tool results it read before (it reads them again when it needs them). dsh also compacts by itself when a session nears the model\'s limit.',
+      'The agent loses the middle of long tool results it read before (it reads them again when it needs them). The agent also compacts by itself when a session nears the model\'s limit.',
     ].join('\n\n'),
     action: 'Compact now',
   }

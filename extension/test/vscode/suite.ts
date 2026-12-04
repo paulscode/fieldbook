@@ -77,6 +77,33 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
+    'its walkthrough is registered, with commands that exist; it opens from its command, not by itself',
+    async () => {
+      const extension = vscode.extensions.getExtension('paulscode.fieldbook')
+      const manifest = extension?.packageJSON as { contributes: { walkthroughs: { id: string; steps: { id: string; description: string }[] }[] } }
+      const walkthrough = manifest.contributes.walkthroughs.find((each) => each.id === 'howItWorks')
+      assert.ok(walkthrough, 'the walkthrough is in the manifest VS Code read')
+      assert.deepEqual(walkthrough.steps.map((step) => step.id), ['sandbox', 'network', 'status', 'undo'])
+      const commands = await vscode.commands.getCommands(true)
+      assert.ok(commands.includes('fieldbook.showWalkthrough'), 'fieldbook.showWalkthrough is registered')
+      for (const step of walkthrough.steps) {
+        for (const match of step.description.matchAll(/\(command:([\w.]+)\)/g)) assert.ok(commands.includes(match[1] ?? ''), `${step.id}: ${match[1] ?? ''} is registered`)
+      }
+      // Activated, nothing opened it: no editor is open (the profile starts with none).
+      const tabs = (): vscode.Tab[] => vscode.window.tabGroups.all.flatMap((group) => group.tabs)
+      assert.equal(tabs().length, 0, `no editor opened by itself: ${tabs().map((tab) => tab.label).join(', ')}`)
+      await vscode.commands.executeCommand('fieldbook.showWalkthrough')
+      await until(() => tabs().length === 1, "the walkthrough's editor")
+      // VS Code's own page of walkthroughs (not a file, nor a webview of Fieldbook's). Which walkthrough it shows is not
+      // told to extensions: its tab is "Welcome" whichever it is, Fieldbook's included (seen on the screen under xvfb).
+      // The manifest's id, which the command opens, is checked against the extension's id in walkthrough.test.ts.
+      const opened = tabs()[0]
+      assert.equal(opened?.label, 'Welcome')
+      assert.equal(opened?.input, undefined)
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors')
+    },
+  ],
+  [
     'its view opens in the secondary side bar, and its page runs and asks for the state',
     async () => {
       const testing = api.testing

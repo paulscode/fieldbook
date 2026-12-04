@@ -192,9 +192,9 @@ export function privacyLines(facts: PrivacyFacts): PrivacyLine[] {
     tone: facts.fullAccessOffered ? 'warning' : 'plain',
   })
 
-  lines.push(checkedLine('reports', 'Reports to DeepSeek', check, (finding) => finding.row !== undefined && REPORT_ROWS.has(finding.row), "dsh's telemetry rows are off, and its telemetry is off by environment too"))
-  lines.push(checkedLine('upload', 'Session upload to DeepSeek', check, (finding) => finding.row !== undefined && UPLOAD_ROWS.has(finding.row), "dsh's session upload row is off"))
-  lines.push(checkedLine('providers', 'Other model providers', check, (finding) => PROVIDER_CODES.has(finding.code), 'Outcrop, at the address above, is the only provider dsh has', 'none'))
+  lines.push(checkedLine('reports', 'Reports to DeepSeek', check, (finding) => finding.row !== undefined && REPORT_ROWS.has(finding.row), "DeepSeek Harness's telemetry is turned off, in its settings and in its environment"))
+  lines.push(checkedLine('upload', 'Session upload to DeepSeek', check, (finding) => finding.row !== undefined && UPLOAD_ROWS.has(finding.row), "DeepSeek Harness's session upload is turned off"))
+  lines.push(checkedLine('providers', 'Other model providers', check, (finding) => PROVIDER_CODES.has(finding.code), 'Outcrop, at the address above, is the only model provider DeepSeek Harness has', 'none'))
 
   const proxy = facts.vscodeProxy === undefined ? '' : ` VS Code is set to use a proxy (${showControls(facts.vscodeProxy)}); Fieldbook does not use it for your server.`
   lines.push({
@@ -214,7 +214,7 @@ export function privacyLines(facts: PrivacyFacts): PrivacyLine[] {
 function commandsLine(config: FieldbookConfig | undefined, install: InstallRecord | undefined, paths: FieldbookPaths | undefined, installedAt: number | undefined): PrivacyLine {
   const label = 'Agent commands'
   if (config === undefined) return { id: 'commands', label, value: 'not configured', detail: undefined, tone: 'error' }
-  if (install === undefined || paths === undefined) return { id: 'commands', label, value: 'not known: install.json is not there', detail: 'Run fieldbook setup: it says what the sandbox can do here.', tone: 'error' }
+  if (install === undefined || paths === undefined) return { id: 'commands', label, value: "not known: setup's record of this install is missing", detail: 'Run fieldbook setup: it says what the sandbox can do here.', tone: 'error' }
   const found = installedAt === undefined ? '' : ` As setup found the sandbox on ${new Date(installedAt).toISOString().slice(0, 10)}.`
   const hidden = "cannot read Fieldbook's token or reach your desktop session"
   const setting = config.options.commandsNetwork
@@ -225,7 +225,7 @@ function commandsLine(config: FieldbookConfig | undefined, install: InstallRecor
       id: 'commands',
       label,
       value: "can use the network, reach your desktop session and read Fieldbook's token",
-      detail: `${why}: dsh's own, weaker sandbox keeps their writes in this folder only. fieldbook doctor says how to change that.${found}`,
+      detail: `${why}: DeepSeek Harness's own, weaker sandbox keeps their writes in this folder only. fieldbook doctor says how to change that.${found}`,
       tone: 'warning',
     }
   }

@@ -13,7 +13,7 @@ describe('the subagent limit', () => {
   it('follows the server with Auto: none on a server that answers one conversation at a time, or does not say', () => {
     expect(decide('auto', status(1, 2), 1)).toMatchObject({ depth: 0, atOnce: 0 })
     expect(subagentsLine('auto', decide('auto', status(1, 2), 1))).toBe(
-      'Subagents: none. This server answers one conversation at a time, so new sessions do not start subagents. Set fieldbook.subagents to a number to allow them anyway: they then take turns with the agent.',
+      'Subagents: none. This server answers one conversation at a time, so new sessions do not start subagents. Set "Fieldbook: Subagents" in your settings to a number to allow them anyway: they then take turns with the agent.',
     )
     expect(decide('auto', null, 1)).toMatchObject({ depth: 0, atOnce: 0 })
     expect(decide('auto', undefined, 1)).toMatchObject({ depth: 0, atOnce: 0 })

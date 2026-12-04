@@ -347,10 +347,33 @@ function DiffView({ diff }: { diff: FileDiff }) {
 const TODO_MARKS: Readonly<Record<string, string>> = { completed: '✓', in_progress: '◐', pending: '○' }
 const TODO_WORDS: Readonly<Record<string, string>> = { completed: 'done', in_progress: 'in progress', pending: 'to do' }
 
+/**
+ * Whether an element's content is taller than the element (it scrolls): such an area is put in the Tab order, named,
+ * so that the keyboard can scroll it too. Looked at again whenever it or what it holds changes size.
+ */
+export function useOverflowing(element: RefObject<HTMLElement | null>): boolean {
+  const [overflowing, setOverflowing] = useState(false)
+  useEffect(() => {
+    const target = element.current
+    if (target === null) return
+    const look = (): void => setOverflowing(target.scrollHeight > target.clientHeight + 1)
+    look()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(look)
+    observer.observe(target)
+    for (const child of target.children) observer.observe(child)
+    return () => observer.disconnect()
+  }, [element])
+  return overflowing
+}
+
 /** The agent's to-do list: ✓ done, ◐ in progress, ○ to do. */
 export function TodoList({ todos, label }: { todos: readonly Todo[]; label?: string }) {
+  // In the dock, the list scrolls on its own when the dock is crowded: the keyboard can scroll it then.
+  const list = useRef<HTMLUListElement>(null)
+  const overflowing = useOverflowing(list)
   return (
-    <ul className="todos" aria-label={label}>
+    <ul ref={list} className="todos" aria-label={label} tabIndex={overflowing ? 0 : undefined}>
       {todos.map((todo, index) => (
         <li key={index} className={`todo ${todo.status}`}>
           <span className="todo-mark" aria-hidden="true">
@@ -847,6 +870,7 @@ const OUTCOME_WORDS: Readonly<Record<SummaryItem['outcome'], string>> = {
   'max-tokens': 'Stopped: the answer reached its length limit',
   blocked: 'Stopped: blocked',
   interrupted: 'Cut off',
+  forked: 'Cut off: the session was branched while it ran',
   other: '',
 }
 

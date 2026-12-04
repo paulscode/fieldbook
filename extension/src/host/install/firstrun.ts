@@ -755,9 +755,9 @@ export function checkLines(facts: RunFacts, asked: Connection): CheckLine[] {
   if (facts.sandbox !== undefined || facts.network !== undefined) {
     const setting = facts.network?.setting
     if (facts.sandbox?.ok === false || setting === 'allow') lines.push({ mark: 'warn', text: `${facts.sandbox?.headline ?? 'The sandbox cannot keep commands off the network here.'} Commands may use the network.` })
-    else if (setting === 'per-site') lines.push({ mark: 'ok', text: 'The sandbox works, and commands ask before reaching each new site' })
-    else if (setting === 'every-site') lines.push({ mark: 'ok', text: 'The sandbox works; commands reach every site on the internet without asking, as you chose' })
-    else if (setting === 'ask') lines.push({ mark: 'ok', text: 'The sandbox works, and commands have no network: they ask before using it' })
+    else if (setting === 'per-site') lines.push({ mark: 'ok', text: 'The sandbox works, and commands ask before reaching each new site (Ask per site)' })
+    else if (setting === 'every-site') lines.push({ mark: 'ok', text: 'The sandbox works; commands reach every site on the internet without asking, as you chose (Every site)' })
+    else if (setting === 'ask') lines.push({ mark: 'ok', text: 'The sandbox works, and commands have no network: they ask before using it (Off)' })
     if (setting !== undefined && facts.network?.chosen !== null && facts.network?.chosen !== undefined && facts.network.chosen !== setting && setting !== 'allow') {
       lines.push({ mark: 'warn', text: "This computer's sandbox cannot give the network setting you chose; setup used what it can, and keeps your choice for when it can." })
     }

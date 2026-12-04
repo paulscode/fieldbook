@@ -163,17 +163,17 @@ export function runningProviderFindings(described: unknown, baseUrl: string): Ch
   const row = namespaces.find((namespace) => isRecord(namespace) && namespace['ns'] === 'llm-pi-ai')
   const providers = isRecord(row) && isRecord(row['value']) ? row['value']['providers'] : undefined
   if (!isRecord(providers)) {
-    return [{ code: 'running-unreadable', row: 'llm-pi-ai', message: "dsh's settings (settings/describe) do not show its model providers, so Fieldbook cannot tell where it sends prompts." }]
+    return [{ code: 'running-unreadable', row: 'llm-pi-ai', message: "DeepSeek Harness's settings (settings/describe) do not show its model providers, so Fieldbook cannot tell where it sends prompts." }]
   }
   const findings: CheckFinding[] = []
   const others = Object.keys(providers).filter((name) => name !== PROVIDER_ID)
   if (others.length > 0) {
-    findings.push({ code: 'provider-not-only-outcrop', row: 'llm-pi-ai', message: `The running dsh has model providers besides Outcrop: ${others.map(shown).join(', ')}. A session could be given one of them and send your code and prompts there.` })
+    findings.push({ code: 'provider-not-only-outcrop', row: 'llm-pi-ai', message: `The running DeepSeek Harness has model providers besides Outcrop: ${others.map(shown).join(', ')}. A session could be given one of them and send your code and prompts there.` })
   }
   const outcrop = providers[PROVIDER_ID]
   const found = isRecord(outcrop) ? outcrop['baseURL'] : undefined
   if (found !== baseUrl) {
-    findings.push({ code: 'provider-base-url', row: 'llm-pi-ai', message: `The running dsh sends prompts to ${shown(found)}, not to ${shown(baseUrl)}, the server in config.json.` })
+    findings.push({ code: 'provider-base-url', row: 'llm-pi-ai', message: `The running DeepSeek Harness sends prompts to ${shown(found)}, not to ${shown(baseUrl)}, the server in config.json.` })
   }
   return findings
 }

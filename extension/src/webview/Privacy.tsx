@@ -1,6 +1,7 @@
 // The privacy panel (PLAN §4.10): where your work goes, as this computer's configuration and the lockdown check say
 // it now, each line as the host made it from what it read and checked. "Check again" asks the host to read and check
 // again; while it does, the lines stay, marked as being checked, and a check that failed is said above them.
+import { useEffect, useRef } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import type { PrivacyLine, PrivacyView } from '../shared/model.ts'
 
@@ -15,6 +16,12 @@ export function checkedWhen(at: number, now: number): string {
 }
 
 export function Privacy({ view, send }: { view: PrivacyView; send: (intent: Intent) => void }) {
+  // Opened, it starts at its heading for the keyboard and a screen reader, unless the focus is somewhere already.
+  const heading = useRef<HTMLHeadingElement>(null)
+  useEffect(() => {
+    const active = document.activeElement
+    if (active === null || active === document.body) heading.current?.focus()
+  }, [])
   const outcome =
     view.check === 'passed'
       ? 'The privacy check passed: nothing is configured to leave your network.'
@@ -24,10 +31,21 @@ export function Privacy({ view, send }: { view: PrivacyView; send: (intent: Inte
           ? 'The privacy check could not run:'
           : undefined
   return (
-    <main className="panel privacy-panel" aria-busy={view.checking}>
+    <main
+      className="panel privacy-panel"
+      aria-busy={view.checking}
+      onKeyDown={(event) => {
+        // Esc closes it, as it closes the sessions list and the panel's menus.
+        if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing) return
+        event.preventDefault()
+        send({ type: 'showPrivacy', show: false })
+      }}
+    >
       <header className="privacy-head">
-        <h1>Where your work goes</h1>
-        <button type="button" className="secondary" onClick={() => send({ type: 'showPrivacy', show: false })}>
+        <h1 ref={heading} tabIndex={-1}>
+          Where your work goes
+        </h1>
+        <button type="button" className="secondary" aria-keyshortcuts="Escape" onClick={() => send({ type: 'showPrivacy', show: false })}>
           Close
         </button>
       </header>

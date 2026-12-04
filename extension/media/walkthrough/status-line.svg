@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 480 300" role="img" aria-labelledby="title">
+  <title id="title">The bottom of Fieldbook's panel while a turn runs: the to-do list, the status line saying "Reading the prompt: about 3,300 of 12,200 tokens, about 45 s left, 0:18" with a bar a quarter full, the message box, and the row with the mode, the server and the context.</title>
+  <style>
+    text { font-family: var(--vscode-font-family, sans-serif); font-size: 13px; fill: var(--vscode-foreground, #cccccc); }
+    .muted { fill: var(--vscode-descriptionForeground, #9d9d9d); }
+    .note { font-size: 12px; fill: var(--vscode-textLink-foreground, #4daafc); }
+    .box { fill: var(--vscode-input-background, #313131); stroke: var(--vscode-input-border, #3c3c3c); }
+    .panel { fill: var(--vscode-sideBar-background, #181818); stroke: var(--vscode-panel-border, #2b2b2b); }
+    .track { fill: var(--vscode-input-background, #313131); }
+    .done { fill: var(--vscode-progressBar-background, #0078d4); }
+    .line { stroke: var(--vscode-textLink-foreground, #4daafc); stroke-width: 1; }
+  </style>
+  <rect class="panel" x="0.5" y="0.5" width="300" height="299" rx="3"/>
+  <text x="14" y="28" class="muted">✓ Reproduce   ✓ Find the cause</text>
+  <text x="14" y="48">○ Add a regression test</text>
+  <text x="14" y="82">Reading the prompt: about 3,300 of</text>
+  <text x="14" y="100">12,200 tokens · about 45 s left · 0:18</text>
+  <rect class="track" x="14" y="110" width="272" height="5"/>
+  <rect class="done" x="14" y="110" width="74" height="5"/>
+  <text x="14" y="136" class="muted">You can keep working. You'll be told</text>
+  <text x="14" y="152" class="muted">when it's done.</text>
+  <rect class="box" x="14.5" y="166.5" width="272" height="62" rx="2"/>
+  <text x="24" y="188" class="muted">Ask Fieldbook…</text>
+  <rect class="box" x="14.5" y="240.5" width="110" height="22" rx="2"/>
+  <text x="22" y="256">Edit this folder ▾</text>
+  <rect class="box" x="134.5" y="240.5" width="40" height="22" rx="2"/>
+  <text x="141" y="256">Stop</text>
+  <text x="14" y="284" class="muted">● speed · context 18%</text>
+  <line class="line" x1="290" y1="38" x2="312" y2="38"/>
+  <text x="316" y="42" class="note">the agent's to-do list</text>
+  <line class="line" x1="290" y1="92" x2="312" y2="92"/>
+  <text x="316" y="88" class="note">what is happening,</text>
+  <text x="316" y="104" class="note">with its numbers</text>
+  <line class="line" x1="290" y1="144" x2="312" y2="144"/>
+  <text x="316" y="148" class="note">after 30 s</text>
+  <line class="line" x1="180" y1="251" x2="312" y2="251"/>
+  <text x="316" y="255" class="note">always in view</text>
+  <line class="line" x1="160" y1="280" x2="312" y2="280"/>
+  <text x="316" y="276" class="note">the server, and how</text>
+  <text x="316" y="292" class="note">full the context is</text>
+</svg>

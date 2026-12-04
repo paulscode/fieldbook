@@ -274,6 +274,7 @@ kbd.key {
 }
 
 .blocker {
+  overflow-wrap: anywhere;
   padding: 12px;
   gap: 8px;
   height: auto;
@@ -956,6 +957,18 @@ button.tool-line:hover:not(:disabled) {
   border-top: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border, transparent));
 }
 
+/*
+ * While a site's card waits, it is what the person must see: the dock may take three quarters of the view, and the
+ * conversation gives way down to a tenth (it scrolls; nothing of it waits on the person then but the card).
+ */
+.panel:has(> .dock > .site-cards) > .conversation {
+  min-height: 10vh;
+}
+
+.panel > .dock:has(> .site-cards) {
+  max-height: 75vh;
+}
+
 .dock > .todos {
   flex: 0 20 auto;
   min-height: 1.4em;
@@ -966,7 +979,41 @@ button.tool-line:hover:not(:disabled) {
 
 .dock > .site-cards {
   flex: 0 100 auto;
-  min-height: 4em;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/*
+ * The first card is never a scroll away: its own words (what is asked, the local network, the warning) scroll above
+ * its buttons, down to two lines, and its heading and buttons stay. The other cards scroll below it, down to two lines.
+ */
+.site {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.site > .approval-heading,
+.site > .approval-actions,
+.site-more > .site {
+  flex-shrink: 0;
+}
+
+.site-more {
+  flex: 0 1 auto;
+  min-height: 2.8em;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.site-words {
+  flex: 0 1 auto;
+  min-height: 2.8em;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -1022,9 +1069,14 @@ button.tool-line:hover:not(:disabled) {
   flex-shrink: 0;
 }
 
+/*
+ * It gives way first through its own parts (the chips, the messages waiting, the cost line); squeezed further, on a
+ * tiny or zoomed side bar, it scrolls rather than draw its rows over the message box.
+ */
 .dock > .composer {
   flex: 0 1 auto;
   min-height: 0;
+  overflow-y: auto;
 }
 
 /*
@@ -1035,6 +1087,10 @@ button.tool-line:hover:not(:disabled) {
 .panel-notices,
 .dock > .todos,
 .dock > .site-cards,
+.dock > .composer,
+.site,
+.site-more,
+.site-words,
 .dock > .session-sites,
 .queued,
 .box .chips,
@@ -1111,6 +1167,14 @@ button.tool-line:hover:not(:disabled) {
   background: var(--vscode-progressBar-background, var(--vscode-focusBorder));
 }
 
+/* Where the system forces its own colours (Windows' high contrast), a background is taken away: the bar keeps one. */
+@media (forced-colors: active) {
+  .bar-done {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+}
+
 .composer {
   display: flex;
   flex-direction: column;
@@ -1132,8 +1196,9 @@ button.tool-line:hover:not(:disabled) {
   white-space: pre-wrap;
 }
 
+/* The message box keeps its height: its chips scroll on their own, and the composer gives way elsewhere first. */
 .box {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -1186,6 +1251,7 @@ button.tool-line:hover:not(:disabled) {
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
+  max-width: 100%;
 }
 
 .composer-row.facts {
@@ -1530,7 +1596,8 @@ button.danger {
   overflow-wrap: anywhere;
 }
 
-.queued-actions {
+/* Each button whole, and the row of them wrapped between buttons where the side bar is narrow. */
+.queued-actions .link {
   white-space: nowrap;
 }
 

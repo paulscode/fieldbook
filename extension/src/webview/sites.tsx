@@ -7,10 +7,11 @@
 // Below them, "Sites this session": what the open session's commands were allowed or denied, each with "Forget", which
 // takes the answer back so that the site is asked about again (a card) the next time a command reaches it. Forgetting
 // allows nothing, so it asks for no dialog; allowing is the card's, with its dialog, as the first time.
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import type { AnsweredSiteView, PanelNotice, SessionSitesView, SiteQuestionView } from '../shared/model.ts'
-import { useArmed, useLatch } from './items.tsx'
+import { useArmed, useLatch, useOverflowing } from './items.tsx'
 
 type Send = (intent: Intent) => void
 
@@ -31,13 +32,25 @@ export function siteWords(site: SiteQuestionView): { readonly title: string; rea
   }
 }
 
+/**
+ * The cards, the first whole: its words scroll on their own where the dock has no room for them all, and its heading
+ * and buttons stay in view. The others wait below it, in an area that scrolls, until the first is answered.
+ */
 export function SiteCards({ sites, send }: { sites: readonly SiteQuestionView[]; send: Send }) {
-  if (sites.length === 0) return null
+  const box = useRef<HTMLDivElement>(null)
+  useLeastHeight(box, sites.length === 0 ? '' : JSON.stringify(sites))
+  const [first, ...rest] = sites
+  if (first === undefined) return null
   return (
-    <div className="site-cards">
-      {sites.map((site) => (
-        <SiteCard key={site.id} site={site} send={send} />
-      ))}
+    <div className="site-cards" ref={box}>
+      <SiteCard key={first.id} site={first} send={send} />
+      {rest.length > 0 ? (
+        <div className="site-more" role="group" aria-label={rest.length === 1 ? 'One more site waits' : `${rest.length} more sites wait`}>
+          {rest.map((site) => (
+            <SiteCard key={site.id} site={site} send={send} />
+          ))}
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -47,6 +60,8 @@ function SiteCard({ site, send }: { site: SiteQuestionView; send: Send }) {
   const words = siteWords(site)
   const armed = useArmed(true, JSON.stringify([site.label, site.lan, site.addresses, site.subagent, site.session, site.lookedUp, site.allowedAsInternet]))
   const once = useLatch(site)
+  const body = useRef<HTMLDivElement>(null)
+  const overflowing = useOverflowing(body)
   const answer = (allow: boolean): void => {
     if (!armed) return
     once(() => send({ type: 'answerSite', id: site.id, allow }))
@@ -56,16 +71,19 @@ function SiteCard({ site, send }: { site: SiteQuestionView; send: Send }) {
       <h3 className="approval-heading" id={headingId}>
         <bdi>{words.title}</bdi>
       </h3>
-      <div className="approval-where">
-        <bdi>{words.line}</bdi>
-      </div>
-      {words.lan !== undefined ? (
-        <div className="approval-changed">
-          <bdi>{words.lan}</bdi>
+      {/* Its words scroll on their own where the dock has no room for them all, so that its buttons stay in view. */}
+      <div ref={body} className="site-words" {...(overflowing ? { role: 'group', tabIndex: 0, 'aria-label': 'What it asks, and what allowing it means' } : {})}>
+        <div className="approval-where">
+          <bdi>{words.line}</bdi>
         </div>
-      ) : null}
-      {words.checked !== undefined ? <div className="muted">{words.checked}</div> : null}
-      <div className="approval-warning">{words.warning}</div>
+        {words.lan !== undefined ? (
+          <div className="approval-changed">
+            <bdi>{words.lan}</bdi>
+          </div>
+        ) : null}
+        {words.checked !== undefined ? <div className="muted">{words.checked}</div> : null}
+        <div className="approval-warning">{words.warning}</div>
+      </div>
       <div className="approval-actions">
         <button type="button" title="VS Code asks you to confirm" onClick={() => answer(true)}>
           Allow for this session
@@ -76,6 +94,61 @@ function SiteCard({ site, send }: { site: SiteQuestionView; send: Send }) {
       </div>
     </div>
   )
+}
+
+/**
+ * The least the first card, and the cards' area, may be given: the first card's heading, buttons and the first two
+ * lines of its words (or all of them, when they are fewer), and two lines of the cards after it; but never more than
+ * the dock has room for beside what else it must show whole (the status line, the message box and its rows), so that
+ * the page never scrolls and the message box and Stop stay in view. Where the room is less, the card scrolls as a whole
+ * instead. CSS alone cannot say it: a scrolling area's content counts in full towards what holds it. Looked at again
+ * whenever the cards, their words or anything in the dock changes size.
+ */
+function useLeastHeight(box: RefObject<HTMLDivElement | null>, key: string): void {
+  useLayoutEffect(() => {
+    const cards = box.current
+    if (key === '' || cards === null) return
+    const px = (value: string): number => Number.parseFloat(value) || 0
+    const least = (element: Element): number => px(getComputedStyle(element).minHeight)
+    const look = (): void => {
+      const card = cards.querySelector<HTMLElement>(':scope > .site')
+      const words = card?.querySelector<HTMLElement>(':scope > .site-words')
+      if (card === null || card === undefined || words === null || words === undefined) return
+      const more = cards.querySelector<HTMLElement>(':scope > .site-more')
+      const gap = px(getComputedStyle(cards).rowGap)
+      // What the card holds, each as tall as it is but its words, and its own gaps, padding and border.
+      const style = getComputedStyle(card)
+      const parts = [...card.children].map((child) => (child === words ? Math.min(words.scrollHeight, least(words)) : (child as HTMLElement).offsetHeight))
+      const edges = px(style.paddingTop) + px(style.paddingBottom) + px(style.borderTopWidth) + px(style.borderBottomWidth)
+      const whole = Math.ceil(parts.reduce((sum, part) => sum + part, 0) + px(style.rowGap) * Math.max(0, parts.length - 1) + edges)
+      const below = more === null ? 0 : Math.ceil(gap + Math.min(more.scrollHeight, least(more)))
+      // The dock's room: its own limit, less its padding, its gaps and what its other parts need (those that give way
+      // down to their own least, the others whole).
+      const dock = cards.parentElement
+      let room = Infinity
+      if (dock !== null) {
+        const outer = getComputedStyle(dock)
+        const others = [...dock.children].filter((child) => child !== cards && getComputedStyle(child).position !== 'absolute') as HTMLElement[]
+        const need = others.reduce((sum, child) => sum + (child.matches('.todos, .session-sites') ? least(child) : child.scrollHeight), 0)
+        const limit = outer.maxHeight === 'none' ? Infinity : px(outer.maxHeight)
+        room = Math.max(0, Math.floor(limit - px(outer.paddingTop) - px(outer.paddingBottom) - px(outer.borderTopWidth) - px(outer.borderBottomWidth) - px(outer.rowGap) * others.length - need))
+      }
+      // However little the room, the card keeps its buttons' row whole: its heading and words then scroll above them.
+      const actions = card.querySelector<HTMLElement>(':scope > .approval-actions')
+      const floor = Math.ceil((actions?.offsetHeight ?? 0) + edges)
+      const first = Math.max(floor, Math.min(whole, room - below))
+      const all = Math.max(first, Math.min(whole + below, room))
+      if (card.style.minHeight !== `${first}px`) card.style.minHeight = `${first}px`
+      if (cards.style.minHeight !== `${all}px`) cards.style.minHeight = `${all}px`
+    }
+    look()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(look)
+    observer.observe(cards)
+    for (const element of cards.querySelectorAll(':scope > .site, :scope > .site > *, :scope > .site > .site-words > *, :scope > .site-more')) observer.observe(element)
+    if (cards.parentElement !== null) for (const element of [cards.parentElement, ...cards.parentElement.children]) if (element !== cards) observer.observe(element)
+    return () => observer.disconnect()
+  }, [box, key])
 }
 
 /** What a site of "Sites this session" was answered, in words. */

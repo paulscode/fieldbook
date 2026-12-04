@@ -941,7 +941,7 @@ class Draft {
     }
     if (!WAKE_SOURCES.has(kind)) {
       // Something else opened a turn: said, by dsh's name for it. Within a turn, such messages are dsh's own context.
-      if (opening) this.#notice(`n:${text(data['id']) ?? seq}`, 'woke', 'info', `A turn began that you did not start (dsh says it came from "${showControls(kind)}").`, time)
+      if (opening) this.#notice(`n:${text(data['id']) ?? seq}`, 'woke', 'info', `A turn began that you did not start (the agent says it came from "${showControls(kind)}").`, time)
       return
     }
     if (kind === 'goal') this.#goalRound(source)
@@ -1426,7 +1426,7 @@ class Draft {
     const old = existing === undefined ? undefined : this.#find(existing, 'notice')
     const count = old === undefined ? 1 : Number(/\((\d+) times\)$/.exec(old.text)?.[1] ?? '1') + 1
     const id = old?.id ?? `n:unknown:${seq}`
-    this.#notice(id, 'unknown', 'info', `dsh recorded something this version of Fieldbook does not show: "${type}"${count > 1 ? ` (${count} times)` : ''}`, old?.time ?? time)
+    this.#notice(id, 'unknown', 'info', `The agent recorded something this version of Fieldbook does not show: "${type}"${count > 1 ? ` (${count} times)` : ''}`, old?.time ?? time)
     if (existing === undefined) this.#remember({ unknown: new Map([...this.#memory.unknown, [key, id]]) })
   }
 
@@ -1808,8 +1808,9 @@ function outcomeOf(kind: string): TurnOutcome {
     case 'blocked':
       return 'blocked'
     case 'interrupted':
-    case 'forked':
       return 'interrupted'
+    case 'forked':
+      return 'forked'
     default:
       return 'other'
   }
@@ -1934,7 +1935,7 @@ export function goalBlocked(goal: GoalMemory): string | undefined {
   if (goal.phase !== 'blocked' || reason === undefined) return undefined
   if (reason.code === 'round-limit') return `it ran its ${goal.maxGoalRounds} ${goal.maxGoalRounds === 1 ? 'round' : 'rounds'}, its limit.`
   if (reason.code === 'model-reported') return `the agent says it cannot go on: "${showControls(reason.message)}"`
-  return `dsh stopped it (${showControls(reason.code)}): ${showControls(reason.message)}`
+  return `the agent stopped it (${showControls(reason.code)}): ${showControls(reason.message)}`
 }
 
 /** The goal, as the panel draws it: none once complete. */

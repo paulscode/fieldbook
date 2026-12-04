@@ -464,3 +464,62 @@ test('thinking cannot be switched while a turn runs, and says why to a screen re
   await panelWith(page, fixture('empty'))
   await expect(page.locator('.thinking-cost')).toHaveCount(0)
 })
+
+test('Esc closes the privacy panel, as it closes the sessions list; the focus then goes to the message box', async ({ page }) => {
+  const panel = await panelWith(page, fixture('privacy-passed'))
+  await page.getByRole('button', { name: 'Check again' }).focus()
+  await page.keyboard.press('Escape')
+  expect((await panel.intents()).at(-1)).toEqual({ type: 'showPrivacy', show: false })
+  await expect(page.getByRole('button', { name: 'Close' })).toHaveAttribute('aria-keyshortcuts', 'Escape')
+  // The host closes it: the panel is drawn again, and the keyboard is not sent back to the top of the page.
+  const { privacyPanel: _privacy, ...closed } = fixture('privacy-passed')
+  await panel.state(closed)
+  await expect(page.getByRole('textbox', { name: 'Message to Fieldbook' })).toBeFocused()
+  // That Esc closed the panel, and nothing else.
+  await expect(page.getByText('Press Esc again')).toHaveCount(0)
+})
+
+test('a sessions list closed by Esc, by Close or by opening a session gives the focus back to the title that opens it', async ({ page }) => {
+  const panel = await panelWith(page, fixture('sessions'))
+  const title = page.locator('.title-button')
+  const search = page.getByRole('textbox', { name: 'Find a session by its title or its words' })
+  const { sessions: _shown, ...rest } = fixture('sessions')
+  const closed: PanelState = { ...rest, sessions: { ...fixture('sessions').sessions, shown: false } }
+  await expect(search).toBeFocused()
+  await page.keyboard.press('Escape')
+  await panel.state(closed)
+  await expect(title).toBeFocused()
+  // Again, with Close.
+  await page.keyboard.press('Enter')
+  await panel.state(fixture('sessions'))
+  await expect(search).toBeFocused()
+  await page.locator('.sessions-head').getByRole('button', { name: 'Close' }).focus()
+  await page.keyboard.press('Enter')
+  await panel.state(closed)
+  await expect(title).toBeFocused()
+  // And a session opened from the keyboard.
+  await panel.state(fixture('sessions'))
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  expect((await panel.intents()).at(-1)).toMatchObject({ type: 'openSession' })
+  await panel.state(closed)
+  await expect(title).toBeFocused()
+  // Where the person put the focus meanwhile, it stays.
+  await panel.state(fixture('sessions'))
+  await page.getByRole('textbox', { name: 'Message to Fieldbook' }).focus()
+  await panel.state(closed)
+  await expect(page.getByRole('textbox', { name: 'Message to Fieldbook' })).toBeFocused()
+})
+
+test('the privacy panel, opened, starts at its heading; the focus somewhere already stays there', async ({ page }) => {
+  const panel = await panelWith(page, fixture('done'))
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+  await panel.state(fixture('privacy-passed'))
+  await expect(page.getByRole('heading', { name: 'Where your work goes' })).toBeFocused()
+  // Tab goes on from there, to its buttons.
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Close' })).toBeFocused()
+  // Drawn again (Check again's answer), it does not take the focus back.
+  await panel.state({ ...fixture('privacy-passed') })
+  await expect(page.getByRole('button', { name: 'Close' })).toBeFocused()
+})

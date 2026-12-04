@@ -4,11 +4,11 @@ A chat panel in the secondary side bar that drives the DeepSeek Harness installe
 VS Code (one chosen among several in a multi-root workspace). It reopens the session the folder last had, in any
 window.
 
-**Status:** the MVP, and the daily-driver features of PLAN Phase 4 so far: the sessions list, plan mode with its
-review, questions, messages that wait, what each turn changed with Review and Undo, chats, web search per folder, the
-Full access mode behind its setting, always-allow rules for edits; context with its cost, goals, subagents that
-follow the server, the context meter, notifications and workspaces of several folders; and of Phase 5, the first run in
-the panel and the privacy panel. Not released yet.
+**Status:** not released yet. It has the panel and its sessions list, plan mode with its review, questions, messages
+that wait, what each turn changed with Review and Undo, chats, web search per folder, the Full access mode behind its
+setting, always-allow rules for edits; context with its cost, goals, subagents that follow the server, the context
+meter, notifications and workspaces of several folders; the first run in the panel, the privacy panel, and a
+walkthrough of what works differently from Claude Code.
 
 What it holds to, where the code does it:
 
@@ -93,7 +93,15 @@ there, and only the ones still needed can be done: a computer where setup ran in
   search is on is said, with how to fix it), nothing is configured to leave your network, the sandbox and the network
   setting, and how long the test question took; Cancel and Show details while it runs. Then the one screen on how it
   works here, which says what commands may do with the network as setup left it (asking per site, every site, no
-  network, or, without a sandbox, the network and the desktop session), and **Start**.
+  network, or, without a sandbox, the network and the desktop session), and **Start**, which opens the walkthrough.
+- **The walkthrough, "How Fieldbook works"** (VS Code's own, `contributes.walkthroughs`, media in
+  `media/walkthrough/`): the three things that work differently from Claude Code, a step each: commands run in a
+  sandbox (what they can and cannot do), "Commands and the network", the status line, and Review and Undo, with the
+  commands each step names as buttons (Privacy, Open the Panel, Review Changes, Undo Last Turn). It opens from the
+  first run's Start and from "Fieldbook: How Fieldbook Works", never by itself at start-up (VS Code itself may open it
+  once when the extension is installed, as it does any extension's walkthrough unless
+  `workbench.welcomePage.walkthroughs.openOnInstall` is off). Its pictures are drawn here, in the theme's colours, from
+  made-up data.
 - **The window closing mid-pairing**: the extension host's end closes setup's stdin, which setup takes as a stop while
   it waits for the approval (nothing is stored; a token approved meanwhile is revoked by the server after two minutes)
   or while npm installs; and the host stops setup's process group when it is disposed. A stopped install or pairing is
@@ -200,7 +208,7 @@ blocker says when that fails), and what the server does with what it is sent.
   - At the pin, dsh connects to a preset's MCP server when it loads the preset, once for each of the six presets with
     web search, when it starts, whether or not a session uses them. So the web tools are in those presets only while
     config.json's `options.webSearch` is on: the panel turns it on with the first folder (restarting the agent when
-    nothing runs, and otherwise saying so, with **Restart agent**), and off when no folder has web search on. Off, the
+    nothing runs, and otherwise saying so, with **Restart the agent**), and off when no folder has web search on. Off, the
     presets with web search are the same as the ones without, and dsh never contacts the endpoint. `fieldbook setup`
     keeps it as it is. While it is on, each start of the agent waits up to 5 s for the endpoint (`startupTimeoutMs`), so
     a server whose endpoint does not answer makes every start of the agent up to 5 s longer; a refused token is tried

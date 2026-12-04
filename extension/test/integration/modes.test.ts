@@ -178,7 +178,7 @@ describe.skipIf(settings === undefined)('Full access and always-allow rules, thr
     /**
      * The agent started again in place of the one that ran (by its supervisor), and the panel connected to it: on a busy
      * machine a session may still have been running when the panel asked (the agent then refuses to stop, and the panel
-     * offers Restart agent), so it is asked again until it has, within a generous limit.
+     * offers Restart the agent), so it is asked again until it has, within a generous limit.
      */
     const restarted = async (previous: number | undefined): Promise<void> => {
       await eventually(

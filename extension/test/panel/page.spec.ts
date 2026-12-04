@@ -241,6 +241,38 @@ test('nothing moves: no animation runs, with reduced motion asked for or not', a
   }
 })
 
+test('with reduced motion asked for, no state has a transition, an animation or a smooth scroll anywhere', async ({ page }) => {
+  const panel = await openPanel(page, DARK, { reducedMotion: true })
+  const moving: string[] = []
+  for (const each of FIXTURES) {
+    await panel.state(each.state)
+    const found = await page.evaluate(() =>
+      [...document.querySelectorAll('*')].flatMap((element) => {
+        const style = getComputedStyle(element)
+        const timed = (value: string): boolean => value.split(',').some((part) => Number.parseFloat(part) > 0)
+        const what: string[] = []
+        if (timed(style.transitionDuration)) what.push(`transition ${style.transitionProperty}`)
+        if (style.animationName !== 'none' && timed(style.animationDuration)) what.push(`animation ${style.animationName}`)
+        if (style.scrollBehavior === 'smooth') what.push('smooth scrolling')
+        return what.map((words) => `${element.tagName.toLowerCase()}.${element.className}: ${words}`)
+      }),
+    )
+    moving.push(...found.map((line) => `${each.name}: ${line}`))
+  }
+  expect(moving).toEqual([])
+})
+
+test("where the system forces its own colours, the server's reading bar still shows how much is read", async ({ page }) => {
+  const panel = await openPanel(page, DARK)
+  await page.emulateMedia({ forcedColors: 'active' })
+  await panel.state(fixture('reading'))
+  const done = page.locator('.bar-done')
+  await expect(done).toHaveCount(1)
+  const [bar, track] = await Promise.all([done.evaluate((element) => getComputedStyle(element).backgroundColor), page.locator('.bar').evaluate((element) => getComputedStyle(element).backgroundColor)])
+  expect(bar).not.toBe('rgba(0, 0, 0, 0)')
+  expect(bar).not.toBe(track)
+})
+
 test('until the host speaks, the page says it is starting, and asks for the state', async ({ page }) => {
   const panel = await openPanel(page, DARK)
   await expect(page.getByRole('status')).toHaveText('Fieldbook is starting…')

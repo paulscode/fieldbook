@@ -83,4 +83,4 @@ export const RESTART_TEXT = "Web search is on for this folder. Fieldbook's agent
 export const NO_SCOPE_TEXT = "This computer's token doesn't include web search."
 
 /** What the panel says when the agent could not be restarted because something runs. */
-export const BUSY_TEXT = "Fieldbook's agent was not restarted: a session is running, here or in another window. Choose Restart agent once it has finished."
+export const BUSY_TEXT = "Fieldbook's agent was not restarted: a session is running, here or in another window. Choose Restart the agent once it has finished."

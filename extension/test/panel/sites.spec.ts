@@ -86,17 +86,63 @@ test('stays in view, its buttons within reach, however long the conversation', a
   // fractional heights), and the page itself does not scroll.
   await expect(page.locator('.dock > .site-cards .approval-heading')).toBeInViewport({ ratio: 0.9 })
   expect(await page.evaluate(() => document.documentElement.scrollHeight > innerHeight || scrollY !== 0)).toBe(false)
-  // Its buttons: in view where the dock has room for the whole card; where it has not (the font's words take more
-  // lines: CI's runners have no "Ubuntu" font, and draw the panel in DejaVu Sans), a scroll of the card's own area
-  // away, as an approval card's are on a short side bar (safety.spec.ts). Stop stays in view either way.
-  for (const name of ['Allow for this session', 'Deny']) {
-    const button = page.getByRole('button', { name })
-    await button.scrollIntoViewIfNeeded()
-    await expect(button).toBeInViewport()
-    expect(await page.evaluate(() => scrollY)).toBe(0)
-  }
+  // Its buttons, with nothing scrolled: where the dock has no room for all its words, they scroll on their own, and
+  // the buttons stay (below, in DejaVu Sans). Stop stays in view.
+  for (const name of ['Allow for this session', 'Deny']) await expect(page.getByRole('button', { name })).toBeInViewport()
   await expect(page.getByRole('button', { name: 'Stop' })).toBeInViewport()
 })
+
+/** A font wider than Ubuntu's, as on Debian or Fedora without it (and on CI's runners): DejaVu Sans, by name. */
+const DEJAVU = { ...DARK, variables: { ...DARK.variables, '--vscode-font-family': '"DejaVu Sans"' } }
+
+for (const name of ['site-question', 'site-question-other-session', 'site-questions-lan']) {
+  test(`${name}, in DejaVu Sans at 320×700: the card's heading and buttons are in view with nothing scrolled, its warning a scroll of its words away and never under the buttons`, async ({ page }) => {
+    const panel = await openPanel(page, DEJAVU)
+    // The font is there to be used: its words are not as wide as the monospace fallback's.
+    expect(
+      await page.evaluate(() => {
+        const context = document.createElement('canvas').getContext('2d')
+        if (context === null) return false
+        const words = 'Allow registry.npmjs.org for this session?'
+        context.font = '13px "DejaVu Sans", monospace'
+        const dejavu = context.measureText(words).width
+        context.font = '13px monospace'
+        return dejavu !== context.measureText(words).width
+      }),
+      'DejaVu Sans is installed',
+    ).toBe(true)
+    const state = fixture(name)
+    const items = Array.from({ length: 12 }, () => finishedTurn()).flat().map((item, index) => ({ ...item, id: `${item.id}:${index}` }))
+    await panel.state({ ...state, conversation: conversation(items, { running: true }) })
+    await settle(page)
+    expect(await page.evaluate(() => getComputedStyle(document.querySelector('.site') ?? document.body).fontFamily)).toBe('"DejaVu Sans"')
+    mkdirSync(SHOTS, { recursive: true })
+    await page.screenshot({ path: join(SHOTS, `${name}-dejavu--dark--320x700.png`) })
+    const card = page.locator('.site').first()
+    await expect(card.locator('.approval-heading')).toBeInViewport({ ratio: 0.9 })
+    // Nothing scrolled, in the dock or the page: the buttons are where the eye and the pointer find them.
+    for (const button of ['Allow for this session', 'Deny']) {
+      await expect(card.getByRole('button', { name: button })).toBeInViewport()
+      // Not cut by the area around it, nor covered: what is at its middle is the button.
+      expect(await card.getByRole('button', { name: button }).evaluate((element) => {
+        const box = element.getBoundingClientRect()
+        return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === element
+      }), button).toBe(true)
+    }
+    expect(await page.evaluate(() => scrollY === 0 && document.documentElement.scrollHeight <= innerHeight && [...document.querySelectorAll('.site-cards, .site, .site-words')].every((element) => element.scrollTop === 0))).toBe(true)
+    await expect(page.getByRole('button', { name: 'Stop' })).toBeInViewport()
+    // The warning is among the card's words, which scroll on their own above the buttons: reached by scrolling them (by
+    // the keyboard too, when they scroll), never drawn under the buttons.
+    const words = card.locator('.site-words')
+    const warning = card.locator('.approval-warning')
+    if (await words.evaluate((element) => element.scrollHeight > element.clientHeight)) await expect(words).toHaveAttribute('tabindex', '0')
+    await words.evaluate((element) => element.scrollTo({ top: element.scrollHeight }))
+    await expect(warning).toBeInViewport()
+    const actions = await card.locator('.approval-actions').boundingBox()
+    for (const box of [await words.boundingBox(), await warning.boundingBox()]) expect((box?.y ?? Infinity) + (box?.height ?? 0)).toBeLessThanOrEqual((actions?.y ?? 0) + 0.5)
+    expect(await axe(page)).toEqual([])
+  })
+}
 
 test('goes once the host no longer has the question', async ({ page }) => {
   const panel = await panelWith(page, fixture('site-question'))

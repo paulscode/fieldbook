@@ -25,6 +25,7 @@ export function App({ host }: { host: PanelHost }) {
   const state = useSyncExternalStore(host.subscribe, () => host.state, () => host.state)
   const unreadable = useSyncExternalStore(host.subscribe, () => host.unreadable, () => host.unreadable)
   const send = (intent: Intent): void => host.send(intent)
+  useFocusKept(state)
   if (state === undefined) {
     return (
       <main className="panel">
@@ -43,6 +44,29 @@ export function App({ host }: { host: PanelHost }) {
   if (state.firstRun !== undefined) return <FirstRun view={state.firstRun} send={send} />
   if (state.blocker !== undefined) return <BlockerView blocker={state.blocker} send={send} />
   return <Panel state={state} host={host} send={send} unreadable={unreadable} />
+}
+
+/**
+ * Where the focus goes when what had it is taken away, so that the keyboard does not start again from the top of the
+ * page: from a closed privacy panel to the message box (the panel's own place to start), and from a closed sessions
+ * list (Esc, Close, or a session opened) to the title that opens it. Only when the focus was lost with what closed:
+ * never taken from where the person put it.
+ */
+function useFocusKept(state: PanelState | undefined): void {
+  const before = useRef<{ readonly privacy: boolean; readonly sessions: boolean } | undefined>(undefined)
+  const privacy = state?.privacyPanel !== undefined
+  const sessions = state?.sessions.shown === true
+  useEffect(() => {
+    const was = before.current
+    before.current = { privacy, sessions }
+    if (was === undefined) return
+    const active = document.activeElement
+    if (active !== null && active !== document.body) return
+    // The first of these that is there.
+    const go = (...selectors: string[]): void => selectors.map((selector) => document.querySelector<HTMLElement>(selector)).find((element) => element !== null)?.focus()
+    if (was.privacy && !privacy) go('.sessions-search', '.composer textarea:not(:disabled)', '.title-button', 'main button')
+    else if (was.sessions && !sessions && !privacy) go('.title-button')
+  }, [privacy, sessions])
 }
 
 /**
