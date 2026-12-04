@@ -25,10 +25,20 @@ export interface FieldbookApi {
     readonly messages: { readonly sent: HostMessage[]; readonly received: unknown[] }
     /** Whether the panel's view is in sight, as VS Code says. */
     visible(): boolean
+    /**
+     * "Fieldbook: Show Sessions"' picker while it is open: the session it has active, as VS Code reports it (none until
+     * the picker is on the screen).
+     */
+    sessionsPicker(): { readonly active: string | undefined } | undefined
+    /** What the extension remembers under a key for every window (VS Code's global storage), as it reads it now. */
+    recall(key: string): string | undefined
   }
 }
 
 let current: { host: FieldbookHost } | undefined
+
+/** "Fieldbook: Show Sessions"' picker while it is open, with the session VS Code says is active in it. */
+let sessionsPicker: { readonly active: string | undefined } | undefined
 
 export function activate(context: vscode.ExtensionContext): FieldbookApi {
   const log = vscode.window.createOutputChannel('Fieldbook', { log: true })
@@ -130,7 +140,25 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
           detail: row.updatedAt === undefined ? undefined : new Date(row.updatedAt).toLocaleString(),
           id: row.id,
         }))
-      const picked = await vscode.window.showQuickPick(items, { title: 'Fieldbook: the sessions of this folder', placeHolder: 'Type to find a session by its title', matchOnDescription: true })
+      const picker = vscode.window.createQuickPick<(typeof items)[number]>()
+      picker.title = 'Fieldbook: the sessions of this folder'
+      picker.placeholder = 'Type to find a session by its title'
+      picker.matchOnDescription = true
+      // The panel is revealed just before: its taking the focus as it shows must not close the picker.
+      picker.ignoreFocusOut = true
+      picker.items = items
+      const picked = await new Promise<(typeof items)[number] | undefined>((resolve) => {
+        picker.onDidAccept(() => resolve(picker.selectedItems[0] ?? picker.activeItems[0]))
+        picker.onDidHide(() => resolve(undefined))
+        // What the picker shows as active, as VS Code reports it: known once it is on the screen. For the tests.
+        picker.onDidChangeActive((active) => {
+          sessionsPicker = { active: active[0]?.id }
+        })
+        sessionsPicker = { active: undefined }
+        picker.show()
+      })
+      sessionsPicker = undefined
+      picker.dispose()
       if (picked !== undefined) await state.host.handle({ type: 'openSession', id: picked.id })
     }),
     vscode.commands.registerCommand('fieldbook.switchMode', async () => {
@@ -182,6 +210,8 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       },
       messages,
       visible: () => visible,
+      sessionsPicker: () => sessionsPicker,
+      recall: (key) => environment.recall(key),
     },
   }
 }
