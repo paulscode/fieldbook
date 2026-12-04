@@ -19,7 +19,11 @@
 # Then it stops the VM and deletes its disk, seed and key (--keep keeps them). Each step's output, its time and the two
 # lists go to a log folder; the last line says how it went.
 #
-# The token is read in the VM through a folder of this computer shared read-only over 9p (--share), never copied.
+# The token is read in the VM through a folder of this computer shared read-only over 9p (--share), never copied. The
+# test user in the VM has this user's ID, so that the share's files read in the VM as they do here.
+#
+# --boot-only checks the image and this script's part alone, with nothing reaching out of the VM (QEMU's restrict=on):
+# it boots, mounts the share, checks the token file is readable there, and stops, without setup.
 
 # The commands given to guest() are run in the VM by its own shell, which expands what is in them: on purpose.
 # shellcheck disable=SC2016,SC2029
@@ -32,7 +36,8 @@ usage() {
   cat <<'EOF'
 Usage: test/vm/run.sh --image IMAGE --bundle BUNDLE.tar.gz --share FOLDER (--token PATH | --approve PROGRAM)
                       --server URL --dir DIR [--name NAME] [--port PORT] [--fix-sandbox] [--no-bwrap]
-                      [--expect-sandbox WHAT] [--arch x86_64 | aarch64] [--keep]
+                      [--expect-sandbox WHAT] [--arch x86_64 | aarch64] [--memory MB] [--cpus N]
+                      [--boot-only] [--keep]
 
   --image IMAGE       a cloud image (qcow2) with cloud-init; it is not changed
   --bundle FILE       the release bundle, dist/fieldbook-setup-<version>-linux.tar.gz (npm run build:setup)
@@ -49,11 +54,16 @@ Usage: test/vm/run.sh --image IMAGE --bundle BUNDLE.tar.gz --share FOLDER (--tok
   --expect-sandbox W  what setup must say of the sandbox: works, apparmor, missing, or any (the default)
   --arch ARCH         the image's architecture: x86_64 (the default; with KVM), or aarch64 (emulated, much
                       slower; it needs the AAVMF firmware, /usr/share/AAVMF/AAVMF_CODE.fd and AAVMF_VARS.fd)
+  --memory MB         the VM's memory (6144 by default)
+  --cpus N            the VM's processors (4 by default)
+  --boot-only         boot, mount the share and stop, with no network out of the VM and no setup: a check of the
+                      image and of this script, with no --bundle or --server needed
   --keep              keep the VM running, with its disk, when it ends
 EOF
 }
 
 image='' bundle='' share='' token='' approve='' server='' dir='' name='' port=2240 fix='' bwrap=yes expect=any arch=x86_64 keep=no
+memory=6144 cpus=4 boot_only=no
 while [ $# -gt 0 ]; do
   case $1 in
     --image) image=$2; shift 2 ;;
@@ -69,17 +79,22 @@ while [ $# -gt 0 ]; do
     --no-bwrap) bwrap=no; shift ;;
     --expect-sandbox) expect=$2; shift 2 ;;
     --arch) arch=$2; shift 2 ;;
+    --memory) memory=$2; shift 2 ;;
+    --cpus) cpus=$2; shift 2 ;;
+    --boot-only) boot_only=yes; shift ;;
     --keep) keep=yes; shift ;;
     -h | --help) usage; exit 0 ;;
     *) echo "run.sh: $1 is not an option of this script." >&2; usage >&2; exit 2 ;;
   esac
 done
-for required in image bundle share server dir; do
+required_options='image bundle share server dir'
+[ "$boot_only" = no ] || required_options='image share dir'
+for required in $required_options; do
   if [ -z "${!required}" ]; then echo "run.sh: --$required is needed." >&2; usage >&2; exit 2; fi
 done
-if [ -z "$token" ] && [ -z "$approve" ]; then echo "run.sh: --token or --approve is needed." >&2; usage >&2; exit 2; fi
+if [ "$boot_only" = no ] && [ -z "$token" ] && [ -z "$approve" ]; then echo "run.sh: --token or --approve is needed." >&2; usage >&2; exit 2; fi
 [ -f "$image" ] || { echo "run.sh: there is no image $image." >&2; exit 2; }
-[ -f "$bundle" ] || { echo "run.sh: there is no bundle $bundle (npm run build:setup makes it)." >&2; exit 2; }
+[ "$boot_only" = yes ] || [ -f "$bundle" ] || { echo "run.sh: there is no bundle $bundle (npm run build:setup makes it)." >&2; exit 2; }
 [ -z "$token" ] || [ -f "$share/$token" ] || { echo "run.sh: there is no token file $share/$token." >&2; exit 2; }
 name=${name:-$(basename "$image" | sed 's/\.[^.]*$//')}
 image=$(realpath "$image")
@@ -107,10 +122,15 @@ trap finish EXIT
 
 # The VM: an overlay on the image, a seed with this run's key, user networking with SSH forwarded, the share read-only.
 ssh-keygen -q -t ed25519 -N '' -C "fieldbook-vm-test" -f "$key"
+# The test user has this user's ID where that is an ordinary user's (1000 and above), for the share's files.
+uid=$(id -u)
+uid_line=''
+[ "$uid" -ge 1000 ] && uid_line="uid: $uid"
 cat > "$work/user-data" <<EOF
 #cloud-config
 users:
   - name: tester
+    $uid_line
     sudo: ALL=(ALL) NOPASSWD:ALL
     shell: /bin/bash
     lock_passwd: true
@@ -122,8 +142,10 @@ EOF
 printf 'instance-id: fieldbook-%s-%s\nlocal-hostname: fieldbook-test\n' "$name" "$stamp" > "$work/meta-data"
 genisoimage -quiet -output "$work/seed.iso" -volid cidata -joliet -rock "$work/user-data" "$work/meta-data"
 qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$work/disk.qcow2" 24G
-common=(-m 6144 -smp 4 -display none -drive "file=$work/disk.qcow2,if=virtio"
-  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22" -device "virtio-net-pci,netdev=n0"
+restrict=''
+[ "$boot_only" = no ] || restrict=',restrict=on'
+common=(-m "$memory" -smp "$cpus" -display none -drive "file=$work/disk.qcow2,if=virtio"
+  -netdev "user,id=n0$restrict,hostfwd=tcp:127.0.0.1:$port-:22" -device "virtio-net-pci,netdev=n0"
   -virtfs "local,path=$share,mount_tag=share,security_model=none,readonly=on"
   -serial "file:$logs/console.log" -daemonize -pidfile "$work/pid")
 case $arch in
@@ -163,6 +185,18 @@ until guest true 2> /dev/null; do
 done
 guest 'cloud-init status --wait > /dev/null 2>&1 || true'
 note "up after $((SECONDS - started)) s: $(guest '. /etc/os-release && echo "$PRETTY_NAME, kernel $(uname -r)"')"
+
+if [ "$boot_only" = yes ]; then
+  step prepare "set -e
+    test \"\$(id -u)\" = $uid || [ $uid -lt 1000 ]
+    sudo mkdir -p /mnt/share
+    sudo mount -t 9p -o trans=virtio,version=9p2000.L,ro share /mnt/share
+    ${token:+test -r /mnt/share/$token}
+    echo 'the share is mounted'"
+  if [ "$code" = 0 ]; then note "PASSED: booted, the share mounted, as user $uid. Logs: $logs"; exit 0; fi
+  note "FAILED: the VM booted, but the share or the user is not as expected (prepare.txt). Logs: $logs"
+  exit 1
+fi
 
 # 1. What the test needs that is not Fieldbook's: bubblewrap and git, the share, a project folder outside the home.
 # Each as its program and its package; only those missing are installed, so an image that has them needs no package

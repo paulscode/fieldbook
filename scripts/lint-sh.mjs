@@ -1,6 +1,6 @@
 // npm run lint:sh: shellcheck on Fieldbook's shell scripts, setup/linux/setup.sh and scripts/ci-local.sh as POSIX sh
-// (setup.sh runs on any Linux's /bin/sh) and test/vm/run.sh. shellcheck is the one from PATH, or the file SHELLCHECK
-// names; without either, this says how to get it, and fails, rather than pass without checking.
+// (setup.sh runs on any Linux's /bin/sh), test/vm/run.sh and test/vm/image.sh. shellcheck is the one from PATH, or the
+// file SHELLCHECK names; without either, this says how to get it, and fails, rather than pass without checking.
 import { spawnSync } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
 import { delimiter, join } from 'node:path'
@@ -35,6 +35,7 @@ for (const [file, shell] of [
   ['setup/linux/setup.sh', 'sh'],
   ['scripts/ci-local.sh', 'sh'],
   ['test/vm/run.sh', undefined],
+  ['test/vm/image.sh', undefined],
 ]) {
   const run = spawnSync(shellcheck, [...(shell === undefined ? [] : [`--shell=${shell}`]), join(REPO, file)], { stdio: 'inherit' })
   if (run.status !== 0) failed = true
