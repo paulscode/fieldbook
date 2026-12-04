@@ -20,7 +20,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { FieldbookConfig } from './config.ts'
 import { parseConfig } from './config.ts'
-import { DumpError, dumpRow, parseDump } from './dump.ts'
+import { DumpError, dumpRow, parseDump, parseDumpMappings } from './dump.ts'
 import type { DumpRow } from './dump.ts'
 import type { FieldbookPaths } from './paths.ts'
 import { NotPlainFileError, readPlainFile } from './plain-file.ts'
@@ -773,14 +773,16 @@ const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
 
 /**
  * The other row the profile's patch layer may hold: dsh's record of the default model, which it writes there whenever
- * a session's model is chosen (session/selectModel saves the choice as the default for new sessions). Only naming the
- * provider and model config.json configures, and nothing else: Fieldbook's patch sets that row too, and ranks above
- * the profile's, so such a row changes nothing dsh composes. dsh never writes a reasoning effort there while
+ * a session's model is chosen (session/selectModel saves the choice as the default for new sessions). Only naming
+ * Outcrop's provider, with any model (the server's model changes with its preset, and config.json's with the next run
+ * of setup, while the row keeps what dsh wrote), and nothing else: Fieldbook's patch sets that row too, and ranks
+ * above the profile's, so such a row changes nothing dsh composes, whatever model it names (the dump check of the
+ * composed configuration says so, and an integration test proves it). dsh never writes a reasoning effort there while
  * Fieldbook's patch sets the row: its settings write refuses a value the patch overrides.
  */
 const DEFAULT_MODEL_ROW = { id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model' }
 
-/** The default model config.json configures: the provider and model the profile's default-model row may name. */
+/** The default model config.json configures: the provider the profile's default-model row may name (with any model). */
 export interface ConfiguredModel {
   readonly provider: string
   readonly model: string
@@ -802,8 +804,8 @@ export interface ConfiguredModel {
  * - `profiles/web/package.json`: the bundles and packages of the profile; checkProfileBundles checks it.
  * - `profiles/web/cordis.yml` and `pnpm-workspace.yaml`: must be exactly as dsh writes them.
  * - `profiles/web/cordis.patch.yml`, where dsh's settings write: may hold the subagent limits and, given `model`, a
- *   default-model row naming exactly that provider and model (dsh writes it when a session's model is chosen), and
- *   nothing else.
+ *   default-model row naming exactly that provider, with any model (dsh writes it when a session's model is chosen),
+ *   and nothing else.
  * - anything else in `profiles/web`, and a `node_modules` anywhere in the profiles: refused (dsh would load a
  *   package from there before its own).
  * - `.credentials.yaml` (Fieldbook's token), `sessions/`, `storages/`, `dsh-runtimes/`, `cache/`: dsh's state and
@@ -900,22 +902,28 @@ export async function checkHomeFiles(
 /**
  * The profile's patch layer, where dsh's settings write: an empty list as dsh makes it; the subagent row with whole
  * numbers for its two limits, which Fieldbook sets while dsh runs; and, given `model`, the default-model row naming
- * exactly that provider and model (DEFAULT_MODEL_ROW). Anything else could change a row unseen.
+ * that provider (DEFAULT_MODEL_ROW). Anything else could change a row unseen. A row's `name` is read as written: one
+ * that is not text (a number, `~`, an expression) is refused, not taken for none.
  */
 function profilePatchFindings(file: string, text: string, model: ConfiguredModel | undefined): Finding[] {
   const finding = (what: string): Finding => ({
     code: 'profile-patch',
-    message: `${file} ${what}, where only the subagent limits Fieldbook sets, and dsh's record of the default model config.json names, belong. dsh applies it after its bundles, so it could change dsh's configuration. Remove what is not those from that file, then run \`fieldbook doctor\`.`,
+    message: `${file} ${what}, where only the subagent limits Fieldbook sets, and dsh's record of the default model of Outcrop's provider, belong. dsh applies it after its bundles, so it could change dsh's configuration. Remove what is not those from that file, then run \`fieldbook doctor\`.`,
   })
-  let rows: DumpRow[]
+  let mappings: ReturnType<typeof parseDumpMappings>
   try {
-    rows = parseDump(text)
+    mappings = parseDumpMappings(text)
   } catch {
     return [finding('cannot be read as a list of rows')]
   }
   const findings: Finding[] = []
-  for (const row of rows) {
+  for (const { mapping, origin } of mappings) {
+    const row = dumpRow(mapping, origin)
     const keys = Object.keys(row.extra)
+    if (Object.hasOwn(mapping, 'name') && typeof mapping['name'] !== 'string') {
+      findings.push(finding(`gives ${row.id === undefined ? 'a row' : `the row ${shown(row.id)}`} a name that is not text (${shown(mapping['name'] ?? null)})`))
+      continue
+    }
     if (row.id === DEFAULT_MODEL_ROW.id && model !== undefined) {
       findings.push(...defaultModelFindings(row, model, finding))
       continue
@@ -940,7 +948,8 @@ function profilePatchFindings(file: string, text: string, model: ConfiguredModel
 
 /**
  * The default-model row of the profile's patch layer, as dsh writes it: its id, its package's name or none, and a
- * configuration of exactly the configured provider and model; no reasoning effort, no other key, not switched off.
+ * configuration of exactly the configured provider and a model, any, as text; no reasoning effort, no other key, not
+ * switched off.
  */
 function defaultModelFindings(row: DumpRow, model: ConfiguredModel, finding: (what: string) => Finding): Finding[] {
   const extra = [...(row.disabled === undefined ? [] : ['disabled']), ...(row.group === undefined ? [] : ['group']), ...Object.keys(row.extra)]
@@ -950,9 +959,8 @@ function defaultModelFindings(row: DumpRow, model: ConfiguredModel, finding: (wh
   if (!isMapping(config)) return [finding('sets a configuration of the default-model row that is not a mapping')]
   const others = Object.keys(config).filter((key) => key !== 'provider' && key !== 'model')
   if (others.length > 0) return [finding(`sets ${others.map((key) => `config.${key}`).join(', ')} of the default-model row`)]
-  if (config['provider'] !== model.provider || config['model'] !== model.model) {
-    return [finding(`names ${shown(config['provider'] ?? null)} and ${shown(config['model'] ?? null)} in the default-model row, not the provider and model config.json configures`)]
-  }
+  if (config['provider'] !== model.provider) return [finding(`names the provider ${shown(config['provider'] ?? null)} in the default-model row, not ${shown(model.provider)}`)]
+  if (typeof config['model'] !== 'string' || config['model'] === '') return [finding(`names ${shown(config['model'] ?? null)} as the model in the default-model row, which is not a model's name`)]
   return []
 }
 

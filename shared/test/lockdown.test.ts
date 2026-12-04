@@ -714,7 +714,7 @@ describe('checkHomeFiles', () => {
     expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
   })
 
-  it("passes dsh's record of the configured default model, as it writes it when a session's model is chosen, and nothing else in that row", async () => {
+  it("passes dsh's record of a default model of Outcrop's provider, whichever model, as it writes it when a session's model is chosen, and nothing else in that row", async () => {
     asDshLeavesIt()
     const model = { provider: 'outcrop', model: 'qwen3.8-flash-next' }
     const template = PROFILE_TEXTS['cordis.patch.yml']?.replace('[]\n', '') ?? ''
@@ -735,14 +735,22 @@ describe('checkHomeFiles', () => {
     }
     const file = join(web(), 'cordis.patch.yml')
     const message = (what: string): string =>
-      `${file} ${what}, where only the subagent limits Fieldbook sets, and dsh's record of the default model config.json names, belong. dsh applies it after its bundles, so it could change dsh's configuration. Remove what is not those from that file, then run \`fieldbook doctor\`.`
-    expect(await refused(asWritten.replace('qwen3.8-flash-next', 'other-model'))).toEqual([message('names "outcrop" and "other-model" in the default-model row, not the provider and model config.json configures')])
-    expect(await refused(asWritten.replace('provider: outcrop', 'provider: deepseek'))).toEqual([message('names "deepseek" and "qwen3.8-flash-next" in the default-model row, not the provider and model config.json configures')])
+      `${file} ${what}, where only the subagent limits Fieldbook sets, and dsh's record of the default model of Outcrop's provider, belong. dsh applies it after its bundles, so it could change dsh's configuration. Remove what is not those from that file, then run \`fieldbook doctor\`.`
+    // Another model of Outcrop's (the server's, before its preset or config.json changed): Fieldbook's row outranks it.
+    withRow(asWritten.replace('qwen3.8-flash-next', 'other-model'))
+    expect(await checkHomeFiles(paths(), undefined, model)).toEqual({ ok: true, findings: [] })
+    expect(await refused(asWritten.replace('provider: outcrop', 'provider: deepseek'))).toEqual([message('names the provider "deepseek" in the default-model row, not "outcrop"')])
+    expect(await refused(asWritten.replace('model: qwen3.8-flash-next', 'model: 5'))).toEqual([message('names 5 as the model in the default-model row, which is not a model\'s name')])
+    // A name that is not text is not taken for no name: here and in the subagent row.
+    for (const name of ['5', 'true', '~', '!!js "x"', '[a]']) {
+      expect(await refused(asWritten.replace('"@deepseek-ai/dsh-agent-default-model"', name))).toEqual([expect.stringContaining(`${file} gives the row "agent-default-model" a name that is not text (`)])
+      expect(await refused(`- id: subagent\n  name: ${name}\n  config:\n    maxDepth: 0\n`)).toEqual([expect.stringContaining(`${file} gives the row "subagent" a name that is not text (`)])
+    }
     expect(await refused(`${asWritten}    reasoningEffort: high\n`)).toEqual([message('sets config.reasoningEffort of the default-model row')])
     expect(await refused(asWritten.replace('  config:', '  disabled: true\n  config:'))).toEqual([message('sets disabled on the default-model row')])
     expect(await refused(asWritten.replace('"@deepseek-ai/dsh-agent-default-model"', 'other-package'))).toEqual([message('names the package "other-package" for the default-model row')])
     expect(await refused('- id: agent-default-model\n  config: !!js "x"\n')).toEqual([message('sets a configuration of the default-model row that is not a mapping')])
-    expect(await refused('- id: agent-default-model\n  config:\n    provider: outcrop\n')).toEqual([message('names "outcrop" and null in the default-model row, not the provider and model config.json configures')])
+    expect(await refused('- id: agent-default-model\n  config:\n    provider: outcrop\n')).toEqual([message("names null as the model in the default-model row, which is not a model's name")])
   })
 
   it('says what it found, why it matters and what to do', async () => {

@@ -805,7 +805,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     const changed = await refused(target)
     expect(changed.message).toBe(PRIVACY_CHECK_FAILED)
     expect(changed.findings.map((finding) => finding.code)).toEqual(['profile-patch'])
-    expect(changed.findings[0]?.message).toContain("where only the subagent limits Fieldbook sets, and dsh's record of the default model config.json names, belong")
+    expect(changed.findings[0]?.message).toContain("where only the subagent limits Fieldbook sets, and dsh's record of the default model of Outcrop's provider, belong")
     // agent.json keeps the findings, for doctor and the panel.
     expect((await readAgentRecord(agentFiles(target.paths).record))?.failure?.findings).toEqual(changed.findings)
     rmSync(layer)

@@ -62,6 +62,15 @@ const JS_EXPRESSION: ScalarTag = {
  * or is not a list of mappings. Nothing is guessed: a dump that cannot be read in full is not read at all.
  */
 export function parseDump(text: string): DumpRow[] {
+  return parseDumpMappings(text).map(({ mapping, origin }) => dumpRow(mapping, origin))
+}
+
+/**
+ * Parse a dump into its rows' mappings, exactly as they are written (a `name` that is not text stays what it is), each
+ * with where it comes from: for a check that must see what dumpRow leaves out.
+ * @throws DumpError as parseDump does.
+ */
+export function parseDumpMappings(text: string): { readonly mapping: { readonly [key: string]: DumpValue }; readonly origin: string | undefined }[] {
   const document = parseDocument(text, {
     customTags: [JS_EXPRESSION],
     merge: false,
@@ -99,7 +108,7 @@ export function parseDump(text: string): DumpRow[] {
     if (!isMapping(value)) throw new DumpError(`Row ${index + 1} of dsh's configuration dump is not a mapping.`)
     const node = list.items[index]
     const start = isNode(node) && node.range ? node.range[0] : 0
-    return dumpRow(value, origins.findLast((origin) => origin.offset < start)?.label)
+    return { mapping: value, origin: origins.findLast((origin) => origin.offset < start)?.label }
   })
 }
 

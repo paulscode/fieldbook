@@ -180,6 +180,19 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     expect(check(`${limits}    other: true\n`)).toEqual(['row-changed'])
   })
 
+  it("composes Fieldbook's default model whatever model dsh's record of the default model names in the profile's patch", () => {
+    for (const model of [base.model.id, 'another-model-of-the-server', 'qwen3:0.6b']) {
+      const record = `- id: agent-default-model\n  name: "@deepseek-ai/dsh-agent-default-model"\n  config:\n    provider: outcrop\n    model: ${JSON.stringify(model)}\n`
+      const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }), record)
+      expect(result).toMatchObject({ status: 0 })
+      const found = checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD })
+      expect(found, model).toEqual({ ok: true, findings: [] })
+      // The composed row is Fieldbook's: config.json's model.
+      expect(result.stdout).toContain(`- id: agent-default-model\n  name: '@deepseek-ai/dsh-agent-default-model'\n  config:\n    provider: outcrop\n    model: ${base.model.id}\n`)
+      expect(result.stdout).not.toContain('another-model-of-the-server')
+    }
+  })
+
   it('still prints exactly the fixture the unit tests use, and writes exactly the profile list they use', () => {
     const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }))
     expect(result.status).toBe(0)
