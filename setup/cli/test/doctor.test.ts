@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { defaultConfig, fieldbookPaths, readInstall, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { DOCTOR_HELP } from '../src/commands/doctor.ts'
+import { DOCTOR_HELP, runChecks } from '../src/commands/doctor.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
@@ -136,6 +136,17 @@ describe('fieldbook doctor', () => {
     expect(missing.stdout).toContain(`Fieldbook's guard, ${guard}, is missing.`)
   })
 
+  it('warns, on a line of its own, when the data folder is on a network file system, as the agent does', async () => {
+    await setUp()
+    const local = await runChecks(io(), paths, { question: false, fileSystemOf: async () => undefined })
+    expect(local.checks.find((entry) => entry.id === 'data-folder')).toMatchObject({ mark: 'ok', headline: expect.stringContaining('is not on a network file system') })
+    const shared = await runChecks(io(), paths, { question: false, fileSystemOf: async () => 'NFS' })
+    const line = shared.checks.find((entry) => entry.id === 'data-folder')
+    expect(line).toMatchObject({ mark: 'warn', headline: expect.stringMatching(new RegExp(`^Fieldbook's data folder, ${paths.dataDir}, is on a network file system \\(NFS\\)\\.`)) })
+    // A warning: it does not make doctor fail by itself, and no other line repeats it.
+    expect(shared.checks.filter((entry) => [entry.headline, ...entry.lines].some((text) => text.includes('network file system')))).toEqual([line])
+  })
+
   it('says that Fieldbook is not installed when only config.json is there', async () => {
     await saveConfig(paths.configJson, defaultConfig(url))
     const out = io()
@@ -157,7 +168,7 @@ describe('fieldbook doctor', () => {
     await main(['doctor', '--json'], json)
     const parsed = JSON.parse(json.stdout) as { ok: boolean; checks: { id: string; mark: string }[] }
     expect(parsed.ok).toBe(false)
-    expect(parsed.checks.map((entry) => entry.id)).toEqual(expect.arrayContaining(['install', 'config', 'token', 'server', 'agent', 'proxy', 'git']))
+    expect(parsed.checks.map((entry) => entry.id)).toEqual(expect.arrayContaining(['install', 'config', 'token', 'server', 'agent', 'proxy', 'data-folder', 'git']))
     const report = io()
     await main(['doctor', '--report'], report)
     const [file] = readdirSync(paths.stateDir).filter((name) => name.startsWith('doctor-'))

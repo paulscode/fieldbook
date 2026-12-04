@@ -106,9 +106,10 @@ instead, such as `~/projects/app`.
 
 ## Checking, repairing, removing
 
-- `fieldbook doctor` checks everything, one line each: the install, `config.json`, the token, the server (its preset
-  and speeds, where it reports them), the privacy check, the sandbox, the agent, a proxy, free space and git. Each
-  line marked ✗ says what to do; `--report` writes the same, with secrets taken out, to a file you can share.
+- `fieldbook doctor` checks everything, one line each: the install (Fieldbook's guard plugin included), `config.json`,
+  the token, the server (its preset and speeds, where it reports them), the privacy check, the sandbox, the agent, a
+  proxy, free space, whether the data folder is on a network file system, and git. Each line marked ✗ says what to
+  do; `--report` writes the same, with secrets taken out, to a file you can share.
 - `fieldbook update` checks that what is installed is what this Fieldbook's pin says, and installs again what is
   missing or damaged.
 - `fieldbook uninstall` stops the agent and removes the command, Node, DeepSeek Harness, Fieldbook's core, the

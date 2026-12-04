@@ -1,7 +1,7 @@
 // Whether Fieldbook's data folder is on a network file system. agent.where and the locks that keep one agent per
 // Fieldbook home tell a live supervisor by its process on this computer: a home on NFS or SMB, used from two
 // computers at once, can have an agent on each, each with a dsh on the one dsh home. The supervisor warns of it in its
-// status (a finding with `warning`); `fieldbook doctor` should report it too.
+// status (a finding with `warning`), and `fieldbook doctor` reports it on a line of its own.
 import { statfs } from 'node:fs/promises'
 import type { CheckFinding } from './files.ts'
 

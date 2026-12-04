@@ -44,6 +44,8 @@ const PUBLIC_API: string[] = [
   // paths
   'fieldbookPaths',
   'isOwnRunDir',
+  'networkFileSystemFindings',
+  'networkFileSystemOf',
   'clearStoppedOnPurpose',
   'markStoppedOnPurpose',
   'readStoppedOnPurpose',

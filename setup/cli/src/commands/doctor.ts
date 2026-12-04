@@ -1,6 +1,6 @@
 // fieldbook doctor: every check of Fieldbook on this computer, one line each, green or not, with what to do about
 // each that is not (PLAN §4.12): the install, config.json, the token, the server, the privacy check, the sandbox, the
-// agent, a proxy, free space and git. With --report the same goes to a file in the state folder, secrets taken out.
+// agent, a proxy, free space, a data folder on a network file system, and git. With --report the same goes to a file in the state folder, secrets taken out.
 //
 // It changes nothing but one thing: the sockets the sandbox hides, which it looks for again and keeps in install.json
 // (setup found them first). It starts nothing, unless --question asks it to put a question to the server.
@@ -19,6 +19,7 @@ import {
   getHealth,
   getStatus,
   loadConfig,
+  networkFileSystemFindings,
   makeRunFolder,
   OutcropError,
   planStart,
@@ -99,8 +100,18 @@ function check(id: string, mark: Mark, headline: string, ...lines: readonly stri
   return { id, mark, headline, lines }
 }
 
+/** What runChecks takes besides the command line's choices. */
+export interface CheckOptions {
+  readonly question: boolean
+  /** Which network file system a folder is on (networkFileSystemOf, by default): tests stand in for a network one. */
+  readonly fileSystemOf?: (folder: string) => Promise<string | undefined>
+}
+
+/** The warning the data folder's own line gives (network-fs.ts): not repeated in the other checks' warnings. */
+const NETWORK_FILE_SYSTEM = 'network-file-system'
+
 /** Every check, in order; those that need what an earlier one could not find say so instead. */
-export async function runChecks(io: Io, paths: FieldbookPaths, options: { readonly question: boolean }): Promise<Found> {
+export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOptions): Promise<Found> {
   const env = io.env
   const checks: DoctorCheck[] = []
   const secrets: string[] = []
@@ -184,6 +195,13 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: { readon
         : check('space', 'ok', `${sizeText(space.bytes)} free in ${tilde(space.measured, env)}`),
     )
   }
+  // The supervisor's own detection, as its status warns of it (network-fs.ts).
+  const [shared] = await networkFileSystemFindings(paths.dataDir, options.fileSystemOf)
+  checks.push(
+    shared === undefined
+      ? check('data-folder', 'ok', `Fieldbook's data folder is not on a network file system (${tilde(paths.dataDir, env)})`)
+      : check('data-folder', 'warn', shared.message),
+  )
   const git = gitVersion(env)
   checks.push(git === undefined ? check('git', 'warn', "git is not installed: Fieldbook's undo needs it.", `Install it: ${installCommand(osRelease(), 'git') ?? "install the package git with your system's package manager"}.`) : check('git', 'ok', `git ${git} (Fieldbook's undo uses it)`))
   return { checks, secrets }
@@ -280,7 +298,7 @@ async function lockdownCheck(io: Io, paths: FieldbookPaths): Promise<{ plan: Sta
   try {
     await writeFileAtomic(copy, plan.patch, { mode: 0o600 })
     const checked = await checkPlan(paths, plan, copy)
-    const warnings = checked.result.findings.filter((finding) => finding.warning === true).map((finding) => `Worth a look: ${finding.message}`)
+    const warnings = checked.result.findings.filter((finding) => finding.warning === true && finding.code !== NETWORK_FILE_SYSTEM).map((finding) => `Worth a look: ${finding.message}`)
     if (checked.result.ok) return { plan, check: check('privacy', 'ok', "Nothing is configured to leave your network: the privacy check of DeepSeek Harness's configuration passed", ...warnings) }
     const failures = checked.result.findings.filter((finding) => finding.warning !== true).map((finding) => `- ${finding.message}`)
     return {
@@ -346,7 +364,7 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
 /** The agent: not running is fine; running, its own checks; failed, why. */
 async function agentCheck(paths: FieldbookPaths, status: AgentStatus | undefined, plan: StartPlan | undefined): Promise<DoctorCheck> {
   if (status === undefined) return check('agent', 'ok', 'The agent is not running; it starts when VS Code or fieldbook run needs it')
-  const warnings = status.warnings.map((warning) => `Worth a look: ${warning.message}`)
+  const warnings = status.warnings.filter((warning) => warning.code !== NETWORK_FILE_SYSTEM).map((warning) => `Worth a look: ${warning.message}`)
   switch (status.state) {
     case 'failed':
       return check('agent', 'fail', `The agent is not running: ${status.lastError?.message ?? 'it could not start.'}`, ...(status.lastError?.findings ?? []).map((finding) => `- ${finding.message}`), `Its log is ${paths.agentLog}.`)
