@@ -14,7 +14,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { FakeGateway } from '../../../shared/test/gateway/fake-gateway.ts'
 import { parseArgs, UsageError } from '../src/args.ts'
 import { describeAgent } from '../src/commands/agent.ts'
-import { approvalQuestion, deniedNote, describeToolCall, followRun, visible } from '../src/commands/run.ts'
+import { approvalQuestion, deniedNote, describeToolCall, followRun, siteDeniedNote, siteQuestion, visible } from '../src/commands/run.ts'
+import type { SiteQuestions } from '../src/commands/run.ts'
+import type { NetworkQuestion } from '@fieldbook/shared'
 import type { RunTiming } from '../src/commands/run.ts'
 import { describeServer, describeStatus, statusCommand, trustSystemCertificates } from '../src/commands/status.ts'
 import { openInBrowser, redirectPage } from '../src/commands/web.ts'
@@ -413,6 +415,130 @@ describe('fieldbook run, following the session', () => {
     // readline ends the question's line as it stops asking.
     expect(terminal.output.text).toMatch(/Allow this once\? \[y\/N\] \r\n$/)
     expect(out.stderr).toBe('→ bash: make install\nStopping the turn… (Ctrl-C again to leave without waiting)\n')
+  })
+
+  describe("the network proxy's questions", () => {
+    const question = (id: string, more: Partial<NetworkQuestion> = {}): NetworkQuestion => ({
+      id,
+      sessionId: ROOT,
+      askingSessionId: ROOT,
+      folder: '/home/you/project',
+      host: 'registry.npmjs.org',
+      port: 443,
+      label: 'registry.npmjs.org',
+      lan: false,
+      addresses: ['104.16.0.34'],
+      askedAt: '2026-12-04T00:00:00.000Z',
+      ...more,
+    })
+    /** The supervisor's questions, as the test sets them, and the answers given. */
+    function sites(): SiteQuestions & { set(questions: readonly NetworkQuestion[]): void; readonly answers: { id: string; allow: boolean }[]; watching: boolean } {
+      let listener: ((questions: readonly NetworkQuestion[]) => void) | undefined
+      const fake = {
+        answers: [] as { id: string; allow: boolean }[],
+        watching: false,
+        watch(onQuestions: (questions: readonly NetworkQuestion[]) => void) {
+          listener = onQuestions
+          fake.watching = true
+          return () => {
+            fake.watching = false
+          }
+        },
+        async answer(id: string, allow: boolean) {
+          fake.answers.push({ id, allow })
+        },
+        set(questions: readonly NetworkQuestion[]) {
+          listener?.(questions)
+        },
+      }
+      return fake
+    }
+    function startWith(interactive: boolean, fake: SiteQuestions) {
+      const out = io()
+      const terminal = { input: new PassThrough(), output: captured() }
+      const running = followRun(agent.gateway.launchUrl, OPTIONS, 'model', { ...out, interactive }, { signals: fakeSignals(), terminal, timing: FAST, sites: fake })
+      return { out, terminal, running }
+    }
+
+    it("asks on the terminal for a site this session's command reaches, says what allowing it means, and gives the answer", async () => {
+      const fake = sites()
+      agent.onPrompt = () => {
+        agent.event('turn/start', { turn: 1 })
+        agent.toolCall('call-1', 'bash', { command: 'npm install' })
+        fake.set([question('q1'), question('other-session', { sessionId: 'someone-else' })])
+      }
+      const { terminal, running } = startWith(true, fake)
+      await until(() => terminal.output.text.endsWith('Allow registry.npmjs.org for this session? [y/N] '))
+      expect(terminal.output.text).toBe(
+        [
+          "A command wants to reach registry.npmjs.org through Fieldbook's proxy.",
+          "Once a site is allowed, this session's commands can send it anything they can read, your files included, until the session ends.",
+          'Allow registry.npmjs.org for this session? [y/N] ',
+        ].join('\n'),
+      )
+      terminal.input.write('y\n')
+      await until(() => fake.answers.length > 0)
+      fake.set([])
+      agent.turnEnd()
+      expect(await running).toBe(EXIT.ok)
+      // Another session's question is not asked here.
+      expect(fake.answers).toEqual([{ id: 'q1', allow: true }])
+      expect(fake.watching).toBe(false)
+    })
+
+    it("says a host is on the local network, and a subagent's command, and takes anything but yes as no", async () => {
+      const fake = sites()
+      const lan = question('q2', { askingSessionId: CHILD, host: 'nas.local', port: 5000, label: 'nas.local:5000', lan: true, addresses: ['192.168.1.20'] })
+      expect(siteQuestion(lan, true)).toBe(
+        [
+          "A command of a subagent wants to reach nas.local:5000 through Fieldbook's proxy.",
+          'It is on your local network (192.168.1.20). Allow it only if you know this computer.',
+          "Once a site is allowed, this session's commands can send it anything they can read, your files included, until the session ends.",
+          'Allow nas.local:5000 for this session? [y/N] ',
+        ].join('\n'),
+      )
+      agent.onPrompt = () => {
+        agent.event('turn/start', { turn: 1 })
+        fake.set([lan])
+      }
+      const { terminal, running } = startWith(true, fake)
+      await until(() => terminal.output.text.endsWith('[y/N] '))
+      terminal.input.write('\n')
+      await until(() => fake.answers.length > 0)
+      agent.turnEnd()
+      expect(await running).toBe(EXIT.ok)
+      expect(fake.answers).toEqual([{ id: 'q2', allow: false }])
+    })
+
+    it('denies a site, saying so, when there is no terminal to ask on', async () => {
+      const fake = sites()
+      agent.onPrompt = () => {
+        agent.event('turn/start', { turn: 1 })
+        fake.set([question('q3', { label: 'example.com:80', host: 'example.com', port: 80 })])
+      }
+      const { out, running } = startWith(false, fake)
+      await until(() => fake.answers.length > 0)
+      agent.turnEnd()
+      expect(await running).toBe(EXIT.ok)
+      expect(fake.answers).toEqual([{ id: 'q3', allow: false }])
+      expect(out.stderr).toContain(siteDeniedNote(question('q3', { label: 'example.com:80' })))
+      expect(out.stderr).toContain("Denied: a command asked to reach example.com:80 through Fieldbook's proxy. There is no terminal to ask on")
+    })
+
+    it('stops asking a site that no longer waits (answered in a window, or over), and answers nothing', async () => {
+      const fake = sites()
+      agent.onPrompt = () => {
+        agent.event('turn/start', { turn: 1 })
+        fake.set([question('q4')])
+      }
+      const { out, terminal, running } = startWith(true, fake)
+      await until(() => terminal.output.text.endsWith('[y/N] '))
+      fake.set([])
+      await until(() => out.stderr.includes('(answered elsewhere, or no longer waiting)'))
+      agent.turnEnd()
+      expect(await running).toBe(EXIT.ok)
+      expect(fake.answers).toEqual([])
+    })
   })
 
   it('stops asking when another client answers first', async () => {

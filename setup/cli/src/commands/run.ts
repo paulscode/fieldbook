@@ -12,6 +12,11 @@
 // stop the turn that is running, and the run ends once it has stopped; a second one ends the run at once, and so does
 // the first when no turn is running (what the session started keeps running in the agent). The exit code says how the
 // last turn ended.
+//
+// With "Ask per site", the first time a command of the session (or of a subagent of it) reaches a site through
+// Fieldbook's proxy, the supervisor asks; the question comes here as another y/N, "Allow registry.npmjs.org for this
+// session?", in the same queue as approvals. Without a terminal it is denied, with a note. Following the questions is
+// also what tells the supervisor someone is there to ask.
 import { existsSync, realpathSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
@@ -28,8 +33,10 @@ import {
   GatewayError,
   listJobs,
   listSessions,
+  answerNetworkQuestion,
   loadConfig,
   promptSession,
+  watchNetworkQuestions,
   selectModel,
   sessionEvents,
   toolCallOf,
@@ -42,6 +49,7 @@ import type {
   FollowFrame,
   GatewayStream,
   Interaction,
+  NetworkQuestion,
   SessionAddress,
   SessionEvent,
   SessionSummary,
@@ -68,6 +76,15 @@ export interface RunDeps {
   /** Where an approval is asked and answered: process.stderr and process.stdin. */
   readonly terminal?: Terminal
   readonly timing?: Partial<RunTiming>
+  /** The network proxy's questions: followed and answered through the supervisor's control socket, by default. */
+  readonly sites?: SiteQuestions
+}
+
+/** How a run follows the proxy's questions and answers them. */
+export interface SiteQuestions {
+  /** Follow the questions waiting, each time they change. @returns a function that stops following. */
+  watch(onQuestions: (questions: readonly NetworkQuestion[]) => void): () => void
+  answer(id: string, allow: boolean): Promise<unknown>
 }
 
 export interface Terminal {
@@ -123,7 +140,11 @@ export async function run(options: RunOptions, io: Io, deps: RunDeps = {}): Prom
     return exitCodeFor(error)
   }
   try {
-    return await followRun(agent.launchUrl, { ...options, cwd: folder }, config.model.id, io, deps)
+    const sites: SiteQuestions = deps.sites ?? {
+      watch: (onQuestions) => watchNetworkQuestions(paths, { onQuestions }),
+      answer: (id, allow) => answerNetworkQuestion(paths, id, allow),
+    }
+    return await followRun(agent.launchUrl, { ...options, cwd: folder }, config.model.id, io, { ...deps, sites })
   } finally {
     await agent.dispose()
   }
@@ -201,12 +222,21 @@ class RunSession {
   /** The approval being asked now, and how to stop asking it: with `elsewhere` (no longer asked) or `stopping`. */
   #current: { eventId: string; stop: AbortController } | undefined
   #stopListening: () => void = () => undefined
+  /** Stops following the proxy's questions. */
+  #stopSites: () => void = () => undefined
+  /** The proxy's questions already queued or asked, and those still waiting at the supervisor. */
+  readonly #sitesSeen = new Set<string>()
+  #sitesWaiting = new Set<string>()
+  /** The proxy's question being asked now, and how to stop asking it. */
+  #currentSite: { id: string; stop: AbortController } | undefined
+  readonly #sites: SiteQuestions | undefined
 
   constructor(io: Io, deps: RunDeps) {
     this.#io = io
     this.#signals = deps.signals ?? processSignals
     this.#terminal = deps.terminal ?? { input: process.stdin, output: process.stderr }
     this.#timing = { ...TIMING, ...deps.timing }
+    this.#sites = deps.sites
     this.#ending = new Promise((resolve) => {
       this.#settle = resolve
     })
@@ -229,6 +259,7 @@ class RunSession {
     if (this.#leaving) return EXIT.cancelled
     this.#sessionId = sessionId
     this.#tree.set(sessionId, undefined)
+    if (this.#sites !== undefined) this.#stopSites = this.#sites.watch((questions) => this.#siteQuestions(questions))
     if (options.think) await selectModel(gw, { sessionId, model, thinking: true })
     let opened: () => void = () => undefined
     const snapshot = new Promise<void>((resolve) => {
@@ -255,6 +286,8 @@ class RunSession {
 
   close(): void {
     this.#stopListening()
+    this.#stopSites()
+    this.#currentSite?.stop.abort('stopping')
     this.#settled = true
     this.#over.abort()
     this.#current?.stop.abort('stopping')
@@ -504,6 +537,41 @@ class RunSession {
     }
   }
 
+  // --- The network proxy's questions ---
+
+  /** The questions waiting at the supervisor: those of this session (its subagents' come as its own) are asked here. */
+  #siteQuestions(questions: readonly NetworkQuestion[]): void {
+    this.#sitesWaiting = new Set(questions.map((question) => question.id))
+    // One no longer waiting (answered elsewhere, or over) is no longer asked.
+    if (this.#currentSite !== undefined && !this.#sitesWaiting.has(this.#currentSite.id)) this.#currentSite.stop.abort('elsewhere')
+    for (const question of questions) {
+      if (question.sessionId !== this.#sessionId || this.#sitesSeen.has(question.id)) continue
+      this.#sitesSeen.add(question.id)
+      this.#questions.push(() => this.#site(question))
+    }
+    void this.#askNext()
+  }
+
+  async #site(question: NetworkQuestion): Promise<void> {
+    if (this.#settled || !this.#sitesWaiting.has(question.id) || this.#sites === undefined) return
+    const subagent = question.askingSessionId !== question.sessionId
+    if (!this.#io.interactive) {
+      this.#note(siteDeniedNote(question, subagent))
+      await this.#sites.answer(question.id, false).catch(() => undefined)
+      return
+    }
+    const stop = new AbortController()
+    this.#currentSite = { id: question.id, stop }
+    if (this.#io.sharedTerminal) this.#endLine()
+    const allowed = await askYesNo(siteQuestion(question, subagent), stop.signal, this.#terminal, () => this.#interrupt('SIGINT'))
+    this.#currentSite = undefined
+    if (allowed === undefined) {
+      if (stop.signal.reason === 'elsewhere') this.#note('(answered elsewhere, or no longer waiting)')
+      return
+    }
+    await this.#sites.answer(question.id, allowed).catch(() => this.#note('Fieldbook could not give the agent that answer: the command was not let through.'))
+  }
+
   async #askNext(): Promise<void> {
     if (this.#asking) return
     this.#asking = true
@@ -516,6 +584,8 @@ class RunSession {
 
   /** Stop asking the question that is open, if any (readline ends its line): the run is stopping or ending. */
   #stopAsking(): void {
+    this.#currentSite?.stop.abort('stopping')
+    this.#currentSite = undefined
     if (this.#current === undefined) return
     this.#current.stop.abort('stopping')
     this.#current = undefined
@@ -646,6 +716,22 @@ export function approvalQuestion(interaction: ApprovalInteraction, call: ToolCal
         ? `${who} asks for your approval:`
         : `${who} asks for ${visible(mode)} access:`
   return [asks, ...callLines(call).map((line) => `  ${line}`), `The agent says: ${agentSays(interaction)}`, 'Allow this once? [y/N] '].join('\n')
+}
+
+/** The question for a site a command reaches through Fieldbook's proxy, as asked on the terminal. */
+export function siteQuestion(question: NetworkQuestion, subagent = false): string {
+  const label = visible(question.label)
+  return [
+    `${subagent ? 'A command of a subagent' : 'A command'} wants to reach ${label} through Fieldbook's proxy.`,
+    ...(question.lan ? [`It is on your local network (${question.addresses.map(visible).join(', ')}). Allow it only if you know this computer.`] : []),
+    "Once a site is allowed, this session's commands can send it anything they can read, your files included, until the session ends.",
+    `Allow ${label} for this session? [y/N] `,
+  ].join('\n')
+}
+
+/** The note for a site refused because there is no terminal to ask on. */
+export function siteDeniedNote(question: NetworkQuestion, subagent = false): string {
+  return `Denied: ${subagent ? 'a command of a subagent' : 'a command'} asked to reach ${visible(question.label)} through Fieldbook's proxy. There is no terminal to ask on; run fieldbook run in a terminal to answer such requests.`
 }
 
 /** The note for an approval refused because there is no terminal to ask on. */
