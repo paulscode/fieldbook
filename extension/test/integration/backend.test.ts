@@ -98,8 +98,26 @@ describe.skipIf(settings === undefined)('the gateway adapter, against the pinned
 
   it('connects to the agent it started, and claims only what these tests show it doing', async () => {
     await expect(backend.connect()).resolves.toEqual({ dshVersion: '0.2.2-rc.5' })
-    expect(backend.capabilities).toEqual({ streaming: true, history: true, steer: true, perSessionMode: true, planReview: true, questions: true, fork: true, compact: false, goals: false, subagents: false, search: true, archive: true, deleteSessions: true })
+    expect(backend.capabilities).toEqual({ streaming: true, history: true, steer: true, perSessionMode: true, planReview: true, questions: true, fork: true, compact: false, goals: false, subagents: false, search: true, archive: true, deleteSessions: true, checkpoints: true })
     expect(GATEWAY_CAPABILITIES).toBe(backend.capabilities)
+  })
+
+  it("asks the agent for a turn's snapshots, and gives what the turn changed and a file as it was", async () => {
+    const session = await newSession()
+    const sessionId = session.handle.sessionId
+    expect(await backend.checkpointBefore(sessionId, 30_000)).toBe('taken')
+    await session.handle.prompt([{ type: 'text', text: `Write it. ${scripted('write', { file_path: 'from-adapter.txt', content: 'adapter\n' })}` }])
+    const conversation = await turnEnds(session)
+    const turn = of(conversation, 'summary')[0]?.turn ?? -1
+    let found: Awaited<ReturnType<typeof backend.turnCheckpoints>> | undefined
+    await eventually(async () => {
+      found = await backend.turnCheckpoints(conversation.cwd ?? home.project, sessionId)
+      return found.turns.some((record) => record.turn === turn && record.state === 'done')
+    }, 30_000, 'the checkpoint')
+    expect(found?.availability.available).toBe(true)
+    expect(found?.turns.find((record) => record.turn === turn)?.files.map((file) => file.path)).toEqual(['from-adapter.txt'])
+    expect(await backend.checkpointFile(conversation.cwd ?? home.project, sessionId, turn, 'math.js')).toEqual(Buffer.from('export function add(a, b) {\n  return a + b\n}\n'))
+    session.handle.close()
   })
 
   it('reads a session\'s earlier history in pages, oldest last', async () => {

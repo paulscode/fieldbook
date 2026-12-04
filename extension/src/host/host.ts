@@ -1131,7 +1131,7 @@ export class FieldbookHost {
       if (!(await this.#env.confirm(dialog.message, dialog.detail, branch ? 'Undo and branch' : 'Undo'))) return
       const outcome = await backend.undoTurn(folder, sessionId, turn, plan.token, [...ticked])
       if (outcome.failed.length > 0) {
-        const failures = outcome.failed.slice(0, 5).map((failure) => `${shownPath(failure.path)}: ${failure.why}`)
+        const failures = outcome.failed.slice(0, 5).map((failure) => `${shownPath(failure.path)}: ${showControls(failure.why)}`)
         this.#notice({ id: 'checkpoint', tone: 'warning', text: `Undo could not put back ${outcome.failed.length === 1 ? 'a file' : `${outcome.failed.length} files`}: ${failures.join(' ')}`, actions: [{ id: 'showLog', label: 'Show log' }] })
         this.#env.log.warn(`Undo of turn ${turn}: ${outcome.failed.map((failure) => `${JSON.stringify(failure.path)}: ${failure.why}`).join('; ')}`)
       } else {
