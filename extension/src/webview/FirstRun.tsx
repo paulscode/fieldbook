@@ -417,27 +417,33 @@ function HowItWorks({ works, send }: { works: FirstRunView['works']; send: (inte
   )
 }
 
-/** Said once each: a step's change, and the code to approve as it comes. The countdown is not read out. */
+/**
+ * Said once each: every step's state when the first run is drawn, then only what changed (a step's state, the code to
+ * approve as it comes, everything set up), not the steps that did not. The countdown is not read out.
+ */
 function FirstRunAnnouncer({ view }: { view: FirstRunView }) {
-  const said = [
+  const parts = [
     `Install the agent: ${STATE_WORDS[view.install.state]}.`,
     `Connect your server: ${STATE_WORDS[view.connect.state]}.`,
     view.connect.pairing === undefined ? '' : `Approve this computer in your Outcrop console. Code ${view.connect.pairing.code.split('').join(' ')}.`,
     `Check: ${STATE_WORDS[view.check.state]}.`,
     view.ready ? 'Everything is set up.' : '',
   ]
-    .filter((part) => part !== '')
-    .join(' ')
-  const [text, setText] = useState('')
-  const last = useRef('')
+  const key = parts.join('\u0000')
+  const [said, setSaid] = useState({ text: '', count: 0 })
+  const last = useRef<readonly string[] | undefined>(undefined)
+  const now = useRef(parts)
+  now.current = parts
   useEffect(() => {
-    if (said === last.current) return
-    last.current = said
-    setText(said)
-  }, [said])
+    const before = last.current
+    const after = now.current
+    last.current = after
+    const changed = after.filter((part, index) => part !== '' && (before === undefined || before[index] !== part))
+    if (changed.length > 0) setSaid((was) => ({ text: changed.join(' '), count: was.count + 1 }))
+  }, [key])
   return (
     <div className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
-      {text}
+      {said.text === '' ? null : <span key={said.count}>{said.text}</span>}
     </div>
   )
 }
