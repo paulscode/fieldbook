@@ -25,6 +25,12 @@ node test/eval/run.ts --server http://YOUR-SERVER.local:8080 --token-file ~/outc
   `--approve rejected` refuses every request to approve (allowed once by default); `--timeout SECONDS` per task
   (1500); `--keep` keeps each task's home and project to look at.
 
+**The checks run what the model wrote, on this computer, outside any sandbox.** They run the project's tests and
+CLI with Node (`node --test`, `node src/cli.js`), and the model wrote that code: a model that misbehaves, or a server
+that answers as one, gets to run code as you. Run the evaluation only on a computer, or in a throwaway account or
+virtual machine, that you are fine with that code reaching, and never with this checkout's credentials or anything
+else of value in reach. The runner's own `--self-check` runs only the reference solutions.
+
 Each task gets a throwaway Fieldbook home set up as setup sets one up (with Fieldbook's sandbox script where bwrap
 can make its sandbox here), its own agent, a new session in a project the task builds, and one prompt. Nobody answers
 questions or the proxy's network questions: the run declines them. Once nothing runs any more (no turn, nothing
@@ -35,7 +41,8 @@ request.
 ## Results
 
 Into `--out`: by default `internal_docs/eval/<time>/` of this repository, which git ignores; the runner refuses any
-other folder inside the repository. Results are kept there, never committed: they name the servers.
+other folder inside the repository, links followed (`results-folder.ts`). Results are kept there, never committed:
+they name the servers.
 
 - `run.json`: the run (Fieldbook's commit, dsh's version, the sandbox, the options, the codebase's commit);
 - `summary.json`: every task's result, written after each task;

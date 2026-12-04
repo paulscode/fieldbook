@@ -15,7 +15,7 @@ import type { IncomingMessage, Server } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
-import { delimiter, join, relative, resolve } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { findOrStartAgent, stopAgent } from '../../shared/src/agent/client.ts'
@@ -27,6 +27,7 @@ import type { EventChannel } from '../../shared/src/gateway/client.ts'
 import type { SessionEvent } from '../../shared/src/gateway/wire.ts'
 import { makeHome, supervisorFor, testInstall } from '../../shared/test/integration/helpers.ts'
 import type { TestHome } from '../../shared/test/integration/helpers.ts'
+import { resultsFolderProblem } from './results-folder.ts'
 import { changedFiles, DEFAULT_TASKS, outsideAllowed, TASKS } from './tasks.ts'
 import type { Context, RunFacts, Task, Verdict } from './tasks.ts'
 
@@ -180,8 +181,8 @@ async function evaluate(): Promise<void> {
   const temporary = realpathSync(tmpdir())
   if (temporary === '/tmp' || temporary.startsWith('/tmp/')) fail("set TMPDIR to a folder outside /tmp: the tasks' projects go there, and Fieldbook opens no session in /tmp")
   const out = resolve(options.out ?? join(REPO, 'internal_docs', 'eval', new Date().toISOString().replace(/[:.]/g, '-')))
-  const inRepo = relative(REPO, out)
-  if (!inRepo.startsWith('..') && !inRepo.startsWith('internal_docs')) fail(`${out} is in the repository: results go to internal_docs/ (ignored by git) or outside it`)
+  const problem = resultsFolderProblem(REPO, out)
+  if (problem !== undefined) fail(problem)
   mkdirSync(out, { recursive: true })
   const ca = options['ca-file'] === undefined ? undefined : readFileSync(options['ca-file'])
   const { version } = await resolveDshLauncher(dshRoot)
@@ -392,7 +393,8 @@ async function countingProxy(target: URL, ca: Buffer | undefined, counted: Count
       const started = Date.now()
       const send = target.protocol === 'https:' ? httpsRequest : httpRequest
       const onward = send(
-        { host: target.hostname, port: target.port || (target.protocol === 'https:' ? 443 : 80), path: req.url, method: req.method, headers: { ...req.headers, host: target.host }, ...(ca === undefined ? {} : { ca }) },
+        // URL keeps an IPv6 address in its brackets; a request takes it without.
+        { host: target.hostname.replace(/^\[(.*)\]$/, '$1'), port: target.port || (target.protocol === 'https:' ? 443 : 80), path: req.url, method: req.method, headers: { ...req.headers, host: target.host }, ...(ca === undefined ? {} : { ca }) },
         (answer) => {
           res.writeHead(answer.statusCode ?? 502, answer.headers)
           let tail = ''
@@ -409,7 +411,7 @@ async function countingProxy(target: URL, ca: Buffer | undefined, counted: Count
       )
       onward.on('error', () => res.destroy())
       onward.end(body)
-    })
+    }).catch(() => res.destroy())
   })
   await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', () => resolve()))
   return proxy
