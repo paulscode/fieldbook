@@ -9,6 +9,7 @@ import { mkdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { GUARD_PLUGIN_SHA256, guardPluginDigest, PIN_DIGEST, pinDigest, shellQuote, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
+import { NODE_TRUST_VARIABLES } from './context.ts'
 
 /** What pin.json says: the dsh and Node versions, and Node's archive for each platform. */
 export interface PinJson {
@@ -108,6 +109,8 @@ export function launcherText(nodePath: string, coreFile: string, fieldbookHome: 
     LAUNCHER_MARK,
     "# It runs Fieldbook's core with Fieldbook's own copy of Node. fieldbook uninstall removes it.",
     ...(fieldbookHome === undefined ? [] : [`FIELDBOOK_HOME=${shellQuote(fieldbookHome)}`, 'export FIELDBOOK_HOME']),
+    '# Node reads these when it starts: none of them is to change what Fieldbook trusts or runs.',
+    `unset ${NODE_TRUST_VARIABLES.join(' ')}`,
     `exec ${shellQuote(nodePath)} ${shellQuote(coreFile)} "$@"`,
     '',
   ].join('\n')

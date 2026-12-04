@@ -1,7 +1,8 @@
 // What setup, doctor, update and uninstall print: numbered steps, and under them one line per finding, marked as done
 // (✓), to look at (!) or failed (✗), with what to do on the lines after it. Every line also goes to the command's log,
-// when it has one, with secrets taken out.
-import { redactSecrets } from '@fieldbook/shared'
+// when it has one, with secrets taken out. No line carries a character a terminal acts on (safeText): some of what is
+// said comes from the server, or from a file.
+import { redactSecrets, safeText } from '@fieldbook/shared'
 import type { Io } from './context.ts'
 
 export type Mark = 'ok' | 'warn' | 'fail'
@@ -66,18 +67,19 @@ export class Report {
 
   /** Only to the log: what the person does not need to read, but a report of a problem does. */
   detail(text: string): void {
-    for (const line of text.split('\n')) this.#log?.line(`   | ${line}`)
+    for (const line of safeText(text, { newlines: true }).split('\n')) this.#log?.line(`   | ${line}`)
   }
 
   #marked(mark: Mark, text: string, more: readonly string[]): void {
     const symbol = this.#colour ? `${COLOURS[mark]}${SYMBOLS[mark]}${RESET}` : SYMBOLS[mark]
-    const [first = '', ...rest] = text.split('\n')
+    const [first = '', ...rest] = safeText(text, { newlines: true }).split('\n')
     this.#io.out(`   ${symbol} ${first}\n`)
     this.#log?.line(`   ${SYMBOLS[mark]} ${first}`)
     this.more(...rest, ...more)
   }
 
-  #print(text: string): void {
+  #print(raw: string): void {
+    const text = safeText(raw, { newlines: true })
     this.#io.out(`${text}\n`)
     for (const line of text.split('\n')) this.#log?.line(line)
   }

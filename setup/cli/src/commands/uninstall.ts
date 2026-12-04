@@ -38,6 +38,7 @@ import { MADE_FOLDERS_FILE, onlyOuter, readMadeFolders, removeEmptyFolders } fro
 import { processesIn, stopProcesses } from '../processes.ts'
 import { dshProjectKey, questionFolder } from '../question.ts'
 import { Report, tilde } from '../report.ts'
+import { TOKEN_FOR_FILE, tokenIsFor } from '../token-host.ts'
 import { APPARMOR_FILE } from '../sandbox.ts'
 
 export const UNINSTALL_HELP = `fieldbook uninstall: remove Fieldbook from this computer
@@ -218,6 +219,17 @@ async function settleToken(io: Io, report: Report, paths: FieldbookPaths, config
     return 'kept'
   }
   const server = config.server.url
+  // The token goes only to the server it was stored for (token-host.ts).
+  const fits = await tokenIsFor(paths, server, server)
+  if (!fits.ok) {
+    const elsewhere = `this computer's token was stored for ${fits.storedFor ?? 'another server'}, and config.json names ${server}`
+    if (options.token === 'revoke') {
+      report.fail(`The token was not revoked: ${elsewhere}. Nothing was removed.`, 'Revoke it in the Outcrop console (Tokens) of the server it is for, then run fieldbook uninstall --keep-token.')
+      return 'stop'
+    }
+    report.note(`The token cannot be revoked from here: ${elsewhere}.`)
+    return 'kept'
+  }
   const health = await getHealth(server, { timeoutMs: 10_000 }).catch(() => undefined)
   if (health === undefined || !canRevokeItself(health)) {
     const cannot = health === undefined ? `${server} does not answer` : `${server} cannot revoke a token at the token's own request`
@@ -288,7 +300,7 @@ async function stopEverything(report: Report, paths: FieldbookPaths, options: Un
  * write that was stopped left (`<name>.<hex>.tmp`) goes too.
  */
 const OWN_ENTRIES = {
-  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'install.json', MADE_FOLDERS_FILE, 'agent.where', 'agent.where.lock'],
+  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, 'agent.where', 'agent.where.lock'],
   config: ['config.json', 'dsh.patch.yml'],
   state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*'],
   cache: ['npm', 'first-question', 'node-v*'],

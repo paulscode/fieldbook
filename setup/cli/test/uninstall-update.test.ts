@@ -318,6 +318,16 @@ describe('fieldbook uninstall', () => {
     expect(revoked).toEqual([])
   })
 
+  it('sends the token to revoke only to the server it was stored for', async () => {
+    await installed()
+    features = ['status', 'self-revoke']
+    writeFileSync(join(paths.dataDir, 'token-for'), 'your-server.local\n')
+    const out = io()
+    expect(await main(['uninstall', '--revoke-token', '--yes'], out)).toBe(EXIT.failed)
+    expect(out.stdout).toMatch(/✗ The token was not revoked: this computer's token was stored for your-server\.local, and config\.json names http:\/\/127\.0\.0\.1:\d+\. Nothing was removed\./)
+    expect(revoked).toEqual([])
+  })
+
   it('says how to remove the AppArmor profile only where setup wrote it', async () => {
     await installed()
     const out = io()

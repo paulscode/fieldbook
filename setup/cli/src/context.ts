@@ -52,6 +52,21 @@ export interface Io {
   readonly asker?: Asker
 }
 
+/**
+ * Node's variables that change what it trusts over HTTPS, or load code into it: none of the person's environment is
+ * to decide whether the token goes to a server whose certificate is not checked (NODE_TLS_REJECT_UNAUTHORIZED=0), or
+ * which authorities vouch for one (NODE_EXTRA_CA_CERTS), or what runs in Fieldbook (NODE_OPTIONS). Node reads the last
+ * two when it starts, so the launcher and setup.sh unset them before they start it; the first it reads at each
+ * connection, so the command takes it out at its start too (withoutNodeTrust), and nothing it starts inherits any.
+ */
+export const NODE_TRUST_VARIABLES = ['NODE_TLS_REJECT_UNAUTHORIZED', 'NODE_OPTIONS', 'NODE_EXTRA_CA_CERTS'] as const
+
+/** Take Node's trust variables (NODE_TRUST_VARIABLES) out of an environment, in place: the process's own, at its start. */
+export function withoutNodeTrust(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  for (const name of NODE_TRUST_VARIABLES) delete env[name]
+  return env
+}
+
 export function pathsOf(io: Io): FieldbookPaths {
   return fieldbookPaths(io.env)
 }

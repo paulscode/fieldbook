@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_MODEL, parseHealth, parseStatus } from '@fieldbook/shared'
+import { DEFAULT_MODEL, fieldbookPaths, parseHealth, parseStatus, writeToken } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { commandsNetwork, modelOf, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
 import { EXIT } from '../src/context.ts'
@@ -79,10 +79,14 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
   let url = ''
   let root = ''
   let bundle = ''
+  /** The Authorization header of each request the server had, or "-". */
+  const authorizations: string[] = []
+  let health: Record<string, unknown> = HEALTH
 
   beforeAll(async () => {
     server = createServer((request, response) => {
-      if (request.url === '/health') return void response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(HEALTH))
+      authorizations.push(request.headers.authorization ?? '-')
+      if (request.url === '/health') return void response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(health))
       if (request.url === '/v1/models') {
         const ok = request.headers.authorization === `Bearer ${TOKEN}`
         return void response.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' }).end(ok ? '{"data":[{"id":"qwen3.8-flash-next"}]}' : '{}')
@@ -98,6 +102,8 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
   })
 
   beforeEach(() => {
+    authorizations.length = 0
+    health = HEALTH
     root = mkdtempSync(join(tmpdir(), 'fieldbook-setup-'))
     // The release bundle as setup.sh runs it: the core, with its pin and Fieldbook's guard plugin beside it.
     bundle = join(root, 'bundle')
@@ -210,6 +216,32 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     const again = io()
     expect(await main(['setup', '--server', url, '--token-file', 'token', '--yes'], again)).toBe(EXIT.system)
     expect(again.stdout).toMatch(/✗ Node 24\.22\.3 is not installed/)
+  })
+
+  it('sends the stored token only to the server it was stored for, and asks for that one\'s own otherwise', async () => {
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fb') })
+    await writeToken(paths.credentialsFile, TOKEN)
+    mkdirSync(paths.dataDir, { recursive: true })
+    writeFileSync(join(paths.dataDir, 'token-for'), 'your-server.local\n')
+    writeFileSync(join(paths.dataDir, 'made-folders'), '')
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--server', url], out)).toBe(EXIT.token)
+    expect(out.stdout).toMatch(/✗ This computer's token was stored for your-server\.local, so Fieldbook does not send it to 127\.0\.0\.1\.\n {5}Give the token for 127\.0\.0\.1: --token-file FILE/)
+    expect(authorizations.every((header) => header === '-')).toBe(true)
+    // Stored for this one, it is used.
+    writeFileSync(join(paths.dataDir, 'token-for'), '127.0.0.1\n')
+    const again = io()
+    expect(await main(['setup', '--dry-run', '--server', url], again)).toBe(EXIT.ok)
+    expect(again.stdout).toContain("✓ The server accepts this computer's token; it is stored in")
+  })
+
+  it("shows none of the control characters the server's answers hold", async () => {
+    health = { ...HEALTH, model: 'qwen\u001b]0;TITLE\u0007\u001b[2K\rFAKE‮LINE' }
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token'], out)).toBe(EXIT.ok)
+    expect(out.stdout).toContain('model qwen]0;TITLE[2KFAKE<U+202E>LINE')
+    // eslint-disable-next-line no-control-regex -- the characters that must not be there
+    expect(out.stdout).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f‮]/)
   })
 
   it('stops when the pin beside the core is not the one it was built with', async () => {

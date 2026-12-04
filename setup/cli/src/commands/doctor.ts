@@ -41,6 +41,7 @@ import { askFirstQuestion } from '../question.ts'
 import { redacted, Report, tilde } from '../report.ts'
 import type { Mark } from '../report.ts'
 import { checkSandbox, describeSandbox } from '../sandbox.ts'
+import { tokenIsFor } from '../token-host.ts'
 import { architectureName, freeSpace, gitVersion, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW } from '../system.ts'
 
 export const DOCTOR_HELP = `fieldbook doctor: check everything Fieldbook needs, one line each, with what to do about what is not right
@@ -153,6 +154,14 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
     tokenProblem = check('token', 'fail', error instanceof CredentialsError ? error.message : messageOf(error))
   }
   if (token !== undefined) secrets.push(token)
+  // The token goes only to the server it was stored for (token-host.ts).
+  if (token !== undefined && config !== undefined) {
+    const fits = await tokenIsFor(paths, config.server.url, config.server.url)
+    if (!fits.ok) {
+      tokenProblem = check('token', 'fail', `This computer's token was stored for ${fits.storedFor ?? 'another server'}, and config.json names ${config.server.url}: Fieldbook does not send it there.`, `Give it that server's own token: fieldbook setup --server ${config.server.url} --token-file FILE.`)
+      token = undefined
+    }
+  }
   let health: OutcropHealth | undefined
   let status: OutcropStatus | null = null
   if (config !== undefined) {

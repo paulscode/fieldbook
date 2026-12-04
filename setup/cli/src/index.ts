@@ -1,6 +1,10 @@
 // The fieldbook command starts here: the real process's input and output, then main.
 import * as tls from 'node:tls'
+import { withoutNodeTrust } from './context.ts'
 import { main } from './main.ts'
+
+// No variable of the person's decides what this process, or anything it starts, trusts over HTTPS (context.ts).
+withoutNodeTrust(process.env)
 
 // A terminal that has been closed (SIGHUP) or a pipe whose reader has gone makes writes fail. What is left to say is
 // lost, but the command carries on to its end (fieldbook run stops its turn first) instead of dying on the error.

@@ -45,6 +45,7 @@ import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders,
 import { checkDshInstall, DSH_DOWNLOAD, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
+import { hostOf, readTokenHost, tokenIsFor, writeTokenHost } from '../token-host.ts'
 import { NO_LOG, Report, tilde } from '../report.ts'
 import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, describeSandbox, fixApparmor, realBwrap, sandboxRecordOf } from '../sandbox.ts'
 import type { SandboxFinding } from '../sandbox.ts'
@@ -354,7 +355,8 @@ class Setup {
     try {
       found = await findServer(given, scheme)
     } catch (error) {
-      if (error instanceof ServerAddressError || error instanceof ServerProblem) throw new StepFailed(EXIT.server, error.message)
+      if (error instanceof ServerProblem) throw new StepFailed(EXIT.server, error.message, error.fix)
+      if (error instanceof ServerAddressError) throw new StepFailed(EXIT.server, error.message)
       throw error
     }
     report.ok(`${found.url} is ${describeFound(found.health)}`)
@@ -377,12 +379,20 @@ class Setup {
     }
     let token: string
     let from: 'file' | 'stored' | 'typed'
+    // The stored token goes only to the server it was stored for (token-host.ts).
+    const storedFits = stored === undefined ? undefined : await tokenIsFor(this.#paths, server.url, (await this.#currentConfig())?.server.url)
     if (this.#options.tokenFile !== undefined) {
       token = await readTokenFile(this.#options.tokenFile)
       from = 'file'
-    } else if (stored !== undefined) {
+    } else if (stored !== undefined && storedFits?.ok === true) {
       token = stored
       from = 'stored'
+    } else if (stored !== undefined) {
+      const other = `This computer's token was stored for ${storedFits?.storedFor ?? 'another server'}, so Fieldbook does not send it to ${hostOf(server.url) ?? server.url}.`
+      if (!this.#io.interactive) throw new StepFailed(EXIT.token, other, [`Give the token for ${hostOf(server.url) ?? server.url}: --token-file FILE, a file with the token alone on one line. Make one in its Outcrop console (Tokens).`])
+      report.note(other)
+      token = await this.#asker().hidden(`Paste this computer's token for ${hostOf(server.url) ?? server.url} (made in its Outcrop console, under Tokens; it is not shown): `)
+      from = 'typed'
     } else {
       if (!this.#io.interactive) throw new StepFailed(EXIT.token, 'This computer has no token for the server.', ['Give one: --token-file FILE, a file with the token alone on one line. Make one in the Outcrop console (Tokens).'])
       token = await this.#asker().hidden('Paste this computer\'s token for the server (made in the Outcrop console, under Tokens; it is not shown): ')
@@ -413,12 +423,15 @@ class Setup {
     const accepted = `The server accepts ${from === 'stored' ? "this computer's token" : 'the token'}${name === null || name === undefined ? '' : ` (it is called "${name}" there)`}`
     const changed = token !== stored
     if (!changed) {
+      // A home set up before setup noted which server its token is for: noted now.
+      if (!this.#options.dryRun && (await readTokenHost(this.#paths)) === undefined) await writeTokenHost(this.#paths, server.url)
       report.ok(`${accepted}; it is stored in ${tilde(this.#paths.credentialsFile, env)}`)
     } else if (this.#options.dryRun) {
       report.ok(`${accepted}. Would store it in ${tilde(this.#paths.credentialsFile, env)}.`)
     } else {
       try {
         await writeToken(this.#paths.credentialsFile, token)
+        await writeTokenHost(this.#paths, server.url)
       } catch (error) {
         if (!(error instanceof CredentialsError)) throw error
         throw new StepFailed(EXIT.token, error.message)

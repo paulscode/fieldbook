@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as tls from 'node:tls'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { describeFound, findServer, httpsTwin, ServerProblem } from '../src/server.ts'
+import { withoutNodeTrust } from '../src/context.ts'
+import { describeFound, findServer, HTTPS_FIX, httpsTwin, ServerProblem } from '../src/server.ts'
 
 // Every server here is this test's own, on a port the system picks: Outcrop's own ports (8080, 8443) are never
 // asked, since another program may have them.
@@ -88,6 +89,39 @@ describe('findServer', () => {
     } finally {
       tls.setDefaultCACertificates(before)
     }
+  })
+})
+
+describe("what the server says, and what this computer trusts", () => {
+  it.skipIf(certificate === undefined)("says what to do when HTTPS does not work, and NODE_TLS_REJECT_UNAUTHORIZED does not make an untrusted certificate do", async () => {
+    const env: NodeJS.ProcessEnv = { NODE_TLS_REJECT_UNAUTHORIZED: '0', NODE_OPTIONS: '--require /tmp/x.js', NODE_EXTRA_CA_CERTS: '/tmp/ca.pem', KEPT: 'yes' }
+    expect(withoutNodeTrust(env)).toEqual({ KEPT: 'yes' })
+    if (certificate === undefined) return
+    // A server of its own: no connection to it is open from before.
+    const fresh = await listen(createHttpsServer({ key: readFileSync(join(folder, 'k')), cert: certificate }, outcrop))
+    const before = process.env['NODE_TLS_REJECT_UNAUTHORIZED']
+    process.env['NODE_TLS_REJECT_UNAUTHORIZED'] = '0'
+    withoutNodeTrust(process.env)
+    try {
+      const error = await findServer(`https://${fresh}`, 'https').catch((thrown: unknown) => thrown)
+      expect(error).toBeInstanceOf(ServerProblem)
+      expect((error as ServerProblem).fix).toEqual([HTTPS_FIX])
+      expect(HTTPS_FIX).toMatch(/trust it \(the Outcrop console's Connect page shows how\).*or use plain HTTP: --http/)
+    } finally {
+      if (before !== undefined) process.env['NODE_TLS_REJECT_UNAUTHORIZED'] = before
+    }
+  })
+
+  it('shows none of the control characters a server puts in its answer', async () => {
+    const hostile = await listen(
+      createServer((_request, response) =>
+        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ...HEALTH, model: 'qwen\u001b]0;TITLE\u0007\u001b[2K\rFAKE\u202eLINE', gateway: '0.1.0\u009b31m' })),
+      ),
+    )
+    const found = await findServer(`http://${hostile}`, 'http')
+    expect(found.health.model).toBe('qwen]0;TITLE[2KFAKE<U+202E>LINE')
+    // eslint-disable-next-line no-control-regex -- the characters that must not be there
+    expect(describeFound(found.health)).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202e]/)
   })
 })
 

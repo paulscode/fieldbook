@@ -163,6 +163,7 @@ export type {
   WaitResult,
 } from './gateway/api.ts'
 export { OutcropError } from './outcrop/http.ts'
+export { safeText } from './outcrop/values.ts'
 export type { OutcropErrorCode, RequestOptions as OutcropRequestOptions } from './outcrop/http.ts'
 export { getHealth, parseHealth } from './outcrop/health.ts'
 export type { OutcropHealth } from './outcrop/health.ts'

@@ -174,13 +174,15 @@ describe("Fieldbook's core in the home, and the launcher", () => {
     await expect(installCore(paths, source, '0.1.0', { dryRun: false })).rejects.toThrow(/guard plugin is missing from/)
   })
 
-  it("runs the core with the private Node, sets FIELDBOOK_HOME where it is used, and is known by its first lines", () => {
+  it("runs the core with the private Node, without Node's trust variables, sets FIELDBOOK_HOME where it is used, and is known by its first lines", () => {
     const plain = launcherText('/home/you/.local/share/fieldbook/node/24.22.3/bin/node', '/home/you/.local/share/fieldbook/core/0.1.0/fieldbook.js', undefined)
     expect(plain).toBe(
       [
         '#!/bin/sh',
         "# Fieldbook's command, written by fieldbook setup.",
         "# It runs Fieldbook's core with Fieldbook's own copy of Node. fieldbook uninstall removes it.",
+        '# Node reads these when it starts: none of them is to change what Fieldbook trusts or runs.',
+        'unset NODE_TLS_REJECT_UNAUTHORIZED NODE_OPTIONS NODE_EXTRA_CA_CERTS',
         "exec '/home/you/.local/share/fieldbook/node/24.22.3/bin/node' '/home/you/.local/share/fieldbook/core/0.1.0/fieldbook.js' \"$@\"",
         '',
       ].join('\n'),

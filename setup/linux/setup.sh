@@ -43,6 +43,9 @@ if [ ! -f "$core" ] || [ ! -f "$here/pin/pin.json" ]; then
   fail 27 "$here is not a whole Fieldbook release bundle (fieldbook.js and pin/ belong beside setup.sh). Unpack the bundle again."
 fi
 
+# Node reads these when it starts: none of them is to change what Fieldbook trusts over HTTPS, or what it runs.
+unset NODE_OPTIONS NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED
+
 dry_run=no
 for arg in "$@"; do
   case $arg in

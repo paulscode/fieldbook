@@ -25,10 +25,20 @@ export interface ServerFound {
   readonly httpNote: string | undefined
 }
 
-/** The server could not be used: not found, not Outcrop, or not over HTTPS when that was asked. */
+/** The server could not be used: not found, not Outcrop, or not over HTTPS when that was asked. `fix`: what to do. */
 export class ServerProblem extends Error {
   override name = 'ServerProblem'
+  readonly fix: readonly string[]
+
+  constructor(message: string, fix: readonly string[] = []) {
+    super(message)
+    this.fix = fix
+  }
 }
+
+/** What to do when HTTPS does not work: most often, this computer does not trust the server's certificate yet. */
+export const HTTPS_FIX = "If this computer does not trust the server's certificate yet, trust it (the Outcrop console's Connect page shows how), then run setup again; or use plain HTTP: --http."
+
 
 export interface FindServerOptions {
   /** The certificates an HTTPS address is checked against: the system's, today. */
@@ -55,14 +65,14 @@ export async function findServer(given: string, scheme: SchemeChoice, options: F
   if (scheme === 'http') return { url, health, httpNote: 'Using plain HTTP, as asked (--http): the token and your prompts cross the network unencrypted.' }
   const candidate = (options.twin ?? httpsTwin)(url)
   if (candidate === undefined) {
-    if (scheme === 'https') throw new ServerProblem(`Fieldbook does not know an HTTPS address of ${host}. Give it: fieldbook setup --server https://NAME:PORT (the port the console's Connect page shows).`)
+    if (scheme === 'https') throw new ServerProblem(`Fieldbook does not know an HTTPS address of ${host}.`, ["Give it: fieldbook setup --server https://NAME:PORT (the port the console's Connect page shows); or use plain HTTP: --http."])
     return { url, health, httpNote: `Using plain HTTP: Fieldbook knows no HTTPS address of ${host}. The token and your prompts cross your network unencrypted; to use HTTPS, give its HTTPS address with --server https://NAME:PORT.` }
   }
   try {
     return { url: candidate, health: await outcropHealth(candidate, true), httpNote: undefined }
   } catch (error) {
     const why = error instanceof Error ? error.message : String(error)
-    if (scheme === 'https') throw new ServerProblem(`${candidate} does not work over HTTPS from this computer: ${why}`)
+    if (scheme === 'https') throw new ServerProblem(`${candidate} does not work over HTTPS from this computer: ${why}`, [HTTPS_FIX])
     return {
       url,
       health,
@@ -90,9 +100,8 @@ export async function outcropHealth(url: string, https: boolean): Promise<Outcro
     const host = new URL(url).host
     if (error instanceof OutcropError && (error.code === 'unreachable' || error.code === 'timeout')) {
       throw new ServerProblem(
-        https
-          ? error.message
-          : `${error.message} Is the server on, and is this computer on the same network? Check the name: it is the one in your Outcrop console's address.`,
+        https ? error.message : `${error.message} Is the server on, and is this computer on the same network? Check the name: it is the one in your Outcrop console's address.`,
+        https ? [HTTPS_FIX] : [],
       )
     }
     if (error instanceof OutcropError) throw new ServerProblem(`${host} answers, but not as an Outcrop server: ${error.message}`)

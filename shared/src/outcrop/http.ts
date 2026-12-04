@@ -2,6 +2,7 @@
 // a token.
 import { BodyTooLarge, readBody, sizeText } from '../http-body.ts'
 import { redactSecrets } from '../redact.ts'
+import { safeText } from './values.ts'
 
 export type OutcropErrorCode =
   /** The server's address is not one Fieldbook can ask. */
@@ -35,7 +36,7 @@ export class OutcropError extends Error {
   readonly status: number | undefined
 
   constructor(code: OutcropErrorCode, message: string, status?: number) {
-    super(redactSecrets(message, MAX_MESSAGE_LENGTH))
+    super(safeText(redactSecrets(message, MAX_MESSAGE_LENGTH), { newlines: true }))
     this.code = code
     this.status = status
   }

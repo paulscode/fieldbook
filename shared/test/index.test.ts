@@ -142,6 +142,7 @@ const PUBLIC_API: string[] = [
   'waitForSession',
   // outcrop
   'OutcropError',
+  'safeText',
   'getHealth',
   'parseHealth',
   'getStatus',
