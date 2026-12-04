@@ -110,7 +110,7 @@ export async function outcropHealth(url: string, https: boolean, trust?: ServerT
   } catch (error) {
     const host = new URL(url).host
     if (error instanceof OutcropError && error.code === 'certificate' && trust !== undefined) {
-      throw new ServerProblem(`${error.message} Fieldbook trusts the certificate authority it keeps for ${host}, and the server's certificate is not signed by it.`, [changedCaFix(new URL(url).hostname)])
+      throw new ServerProblem(`${error.message.replace(/\.?$/, '.')} Fieldbook trusts the certificate authority it keeps for ${host}, and the server's certificate is not signed by it.`, [changedCaFix(new URL(url).hostname)])
     }
     if (error instanceof OutcropError && (error.code === 'unreachable' || error.code === 'timeout' || error.code === 'certificate')) {
       throw new ServerProblem(
