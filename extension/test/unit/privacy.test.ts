@@ -22,6 +22,8 @@ function facts(extra: Partial<PrivacyFacts> = {}): PrivacyFacts {
     config: config('https://your-server.local:8443', {}, 'AB:CD'),
     configProblem: undefined,
     install: INSTALL,
+    installedAt: Date.UTC(2026, 11, 3),
+    paths: fieldbookPaths({ FIELDBOOK_HOME: '/home/you/fb' }),
     address: { kind: 'private', why: 'your network' },
     check: { state: 'passed', findings: [] },
     webFolders: 0,
@@ -67,7 +69,10 @@ describe('the privacy panel', () => {
     const commands = (options: Partial<FieldbookConfig['options']>, install: InstallRecord = INSTALL) => line(privacyLines(facts({ config: config('https://s.local', options), install })), 'commands')
     expect(commands({ commandsNetwork: 'every-site' })).toMatchObject({ value: expect.stringMatching(/^reach every site on the internet without asking/), tone: 'warning' })
     expect(commands({ commandsNetwork: 'ask' })?.value).toMatch(/^no network · /)
-    expect(commands({ commandsNetwork: 'allow' })).toMatchObject({ value: 'can use the network, and reach your desktop session', tone: 'warning' })
+    expect(commands({ commandsNetwork: 'allow' })).toMatchObject({ value: "can use the network, and reach your desktop session · cannot read Fieldbook's token or reach your desktop session", tone: 'warning' })
+    expect(commands({ commandsNetwork: 'ask' })?.detail).toContain('As setup found the sandbox on 2026-12-03.')
+    // A setting the script failed with, and no fallback: dsh's own sandbox, said as no sandbox of Fieldbook's.
+    expect(commands({ commandsNetwork: 'ask' }, { ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [], unusable: { ask: 'bwrap: no' } } })).toMatchObject({ value: "can use the network, reach your desktop session and read Fieldbook's token", tone: 'warning' })
     // A proxy setting this sandbox cannot give falls back to no network, as the agent does.
     expect(commands({ commandsNetwork: 'per-site' }, { ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [], unusable: { 'per-site': 'old bwrap' } } })?.value).toMatch(/^no network · /)
     const none = commands({ commandsNetwork: 'per-site' }, { ...INSTALL, sandbox: null, sandboxProblem: { kind: 'apparmor', message: 'AppArmor stops bwrap' } })
@@ -104,6 +109,10 @@ describe('the privacy panel', () => {
     expect(await addressReach('ai.example', async () => ['10.0.0.2', '93.184.216.34'])).toEqual({ kind: 'public', addresses: ['93.184.216.34'] })
     expect(await addressReach('ai-server.local', async () => [])).toEqual({ kind: 'private', why: 'a .local name, on your network' })
     expect(await addressReach('ai.example', async () => Promise.reject(new Error('no')))).toEqual({ kind: 'unknown', why: 'its name could not be looked up here' })
+    // A link-local, metadata or documentation address is no network of the person's: said, and in amber.
+    expect(await addressReach('169.254.169.254')).toEqual({ kind: 'unknown', why: "it leads to a link-local address (where clouds' metadata services answer): 169.254.169.254" })
+    expect(await addressReach('ai.example', async () => ['192.0.2.7'])).toMatchObject({ kind: 'unknown' })
+    expect(line(privacyLines(facts({ address: { kind: 'unknown', why: 'it leads to a reserved address: 240.0.0.1' } })), 'model')?.tone).toBe('warning')
   })
 
   it('says the check could not run where Fieldbook is not installed, and starts nothing', async () => {
