@@ -12,7 +12,7 @@ import type { PanelHost } from './host.ts'
 import { itemElementId, rowLabel, RowView, TodoList } from './items.tsx'
 import type { CardContext } from './items.tsx'
 import { actionIntent, Announcer, Status } from './status.tsx'
-import { baseName, rowsOf, serverWords, speedLine } from './view.ts'
+import { aboutDuration, baseName, rowsOf, serverWords, speedLine } from './view.ts'
 
 /** How long the first Esc waits for the second before a running turn is stopped. */
 export const ESC_WINDOW_MS = 3000
@@ -308,7 +308,7 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
     if (waiting === undefined) end.current?.scrollIntoView({ block: 'end' })
   }, [count, lastText, waiting, prepended])
   if (conversation === undefined) return null
-  const context: CardContext = { sessionId: conversation.sessionId, running: conversation.running, branch: state.sessions.can.branch }
+  const context: CardContext = { sessionId: conversation.sessionId, running: conversation.running, reread: rereadTime(state), branch: state.sessions.can.branch }
   const tabbable = rows.some((row) => row.id === current) ? current : rows.at(-1)?.id
   const onKey = (event: KeyboardEvent<HTMLDivElement>): void => {
     const target = event.target as HTMLElement
@@ -423,4 +423,11 @@ function useOlderPages(
     return () => observer.disconnect()
   }, [older, scroller, hasOlder, firstId])
   return { loading, prepended, ask: () => ask.current() }
+}
+
+/** How long the server would take to read the open conversation again ("2 min"), from its own measured speed. */
+export function rereadTime(state: PanelState): string | undefined {
+  const used = state.conversation?.context.used
+  const speed = state.server?.readsPerSecond
+  return used === undefined || used <= 0 || speed === undefined || speed <= 0 ? undefined : aboutDuration(used / speed)
 }

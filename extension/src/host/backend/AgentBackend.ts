@@ -62,6 +62,8 @@ export interface QuestionRequest {
   readonly interaction: QuestionsInteraction
   answer(answers: readonly QuestionAnswer[]): Promise<void>
   decline(message: string): Promise<void>
+  /** Set them aside as dsh's own page does: a plan review so ends its turn, and the session stays in plan mode. */
+  dismiss(): Promise<void>
 }
 
 /** What a new session is made with. dsh fixes the preset for the session's life; mode and thinking can change. */

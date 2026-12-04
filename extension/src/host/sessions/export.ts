@@ -147,3 +147,13 @@ function time(ms: number): string {
   const date = new Date(ms)
   return `${date.toISOString().slice(0, 10)} ${String(date.getUTCHours()).padStart(2, '0')}:${String(date.getUTCMinutes()).padStart(2, '0')} UTC`
 }
+
+/**
+ * A plan as a Markdown document of its own (the plan card's "Open the plan as a document"): its words as the model
+ * wrote them, to read, keep or edit; but no picture loads and no HTML is drawn in VS Code's preview (a picture's mark
+ * and every `<` are escaped), and every hidden character is named.
+ */
+export function planDocument(markdown: string): string {
+  const inert = showControls(markdown).replace(/!\[/g, '!\\[').replace(/</g, '&lt;')
+  return `${inert.trimEnd()}\n`
+}

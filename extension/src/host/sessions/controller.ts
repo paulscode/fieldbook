@@ -126,6 +126,15 @@ export class SessionController {
     return true
   }
 
+  /** Set the questions (or the plan's review) an item shows aside, as dsh's own page does. */
+  async dismissQuestion(itemId: string): Promise<boolean> {
+    const request = this.#questionRequest(itemId)
+    if (request === undefined) return false
+    this.requestGone(request.interaction.eventId)
+    await request.dismiss()
+    return true
+  }
+
   /** Change, remove, or steer a message waiting in the session's inbox. */
   async updateQueue(itemId: string, action: QueueAction): Promise<void> {
     await this.#require().updateQueue(itemId, action)

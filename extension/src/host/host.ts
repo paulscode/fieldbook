@@ -5,7 +5,7 @@
 import { access } from 'node:fs/promises'
 import { basename, isAbsolute, relative, resolve } from 'node:path'
 import { clearStoppedOnPurpose, loadConfig, readToken, shellQuote } from '@fieldbook/shared'
-import type { FieldbookPaths, OtherInteraction, PresetId, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { FieldbookPaths, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { MODES } from '../shared/model.ts'
 import { showControls } from '../shared/text.ts'
@@ -18,6 +18,7 @@ import type {
   Mode,
   PanelNotice,
   PanelState,
+  PlanDecision,
   ServerView,
   SessionStatus,
   SessionsView,
@@ -36,7 +37,7 @@ import { isProtectedPath } from './approvals/protected.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
-import { conversationMarkdown } from './sessions/export.ts'
+import { conversationMarkdown, planDocument } from './sessions/export.ts'
 import { sessionRows, withDescendants } from './sessions/list.ts'
 import { approvalSource, editedQueued, emptyProjection, interactionFor, project, turnEndSeq } from './sessions/projector.ts'
 import { SeenSessions } from './sessions/seen.ts'
@@ -120,15 +121,40 @@ export interface HostSetup {
   readonly now?: () => number
 }
 
-/** The modes the MVP offers, with the words the panel shows (PLAN §4.5). */
-export const MVP_MODES: Composer['modes'] = [
+/** The modes the panel always offers, with the words it shows (PLAN §4.5). */
+export const BASE_MODES: Composer['modes'] = [
   { mode: 'edit', ...MODES.edit },
   { mode: 'askBeforeEdits', ...MODES.askBeforeEdits },
+  { mode: 'plan', ...MODES.plan },
 ]
 
 /** The modes offered with these settings: Full access only when the person's own settings allow it. */
 export function offeredModes(settings: HostSettings): Composer['modes'] {
-  return settings.allowFullAccess ? [...MVP_MODES, { mode: 'fullAccess', ...MODES.fullAccess }] : MVP_MODES
+  return settings.allowFullAccess ? [...BASE_MODES, { mode: 'fullAccess', ...MODES.fullAccess }] : BASE_MODES
+}
+
+/**
+ * The mode a plan is carried out in, here or in a new session: the mode new sessions get, unless that is Plan itself,
+ * then "Edit this folder".
+ */
+export function modeAfterPlan(settings: HostSettings): Mode {
+  return settings.defaultMode === 'plan' ? 'edit' : settings.defaultMode
+}
+
+/** Fieldbook's own words for a session that carries out a plan: the plan follows, quoted, as the agent's. */
+export const PLAN_PROMPT = 'Carry out the plan below, which the agent wrote in an earlier session and I chose to carry out.'
+
+/**
+ * The prompt a session that carries out a plan starts with: Fieldbook's one line, then the plan quoted line by line,
+ * named as the agent's. The person wrote none of the plan's words: they are never sent as theirs.
+ */
+export function planPrompt(plan: string): PromptPart[] {
+  const quoted = plan
+    .trim()
+    .split('\n')
+    .map((line) => (line === '' ? '>' : `> ${line}`))
+    .join('\n')
+  return [{ type: 'text', text: `${PLAN_PROMPT}\n\nThe agent's plan, as it wrote it:\n\n${quoted}` }]
 }
 
 /** Where the sessions deleted here are remembered (dsh lists them until it next starts), and the sessions seen. */
@@ -324,6 +350,9 @@ export class FieldbookHost {
         case 'unreadable':
           this.#env.log.warn(`The panel could not read what Fieldbook sent it (at ${intent.where}), and asked for all of it again.`)
           return
+        case 'answerPlan':
+          await this.answerPlan(intent.id, intent.decision, intent.feedback)
+          return
         case 'editQueued':
           await this.#updateQueued(intent.id, 'edit', intent.text)
           return
@@ -360,6 +389,9 @@ export class FieldbookHost {
           return
         case 'deleteSession':
           await this.deleteSession(intent.id)
+          return
+        case 'openPlan':
+          await this.#openPlan(intent.id)
           return
       }
     } catch (error) {
@@ -460,7 +492,7 @@ export class FieldbookHost {
     const controller = this.#controller
     if (controller === undefined) return
     const interaction = interactionFor(controller.projection, itemId)
-    if (interaction?.kind !== 'questions') {
+    if (interaction?.kind !== 'questions' || interaction.questions.some((question) => question.planReview !== undefined)) {
       this.#env.log.warn(`The question ${itemId} can no longer be answered here.`)
       return
     }
@@ -478,8 +510,75 @@ export class FieldbookHost {
     if (!(await controller.answerQuestion(itemId, answers))) this.#env.log.warn(`The question ${itemId} can no longer be answered here.`)
   }
 
+  /**
+   * Answer a plan's review (PLAN §4.5). The labels dsh takes, and the plan a new session starts from, come from the
+   * host's own copy of dsh's request; the page names the item and the choice only.
+   * - `newSession` (the default button): this review is set aside (dsh then ends the turn, and the session stays in
+   *   plan mode, where it reads nothing again), and a new session in the mode plans are carried out in starts from the
+   *   plan, thinking as this one does.
+   * - `here`: this session goes to that mode, and the plan is approved: the agent carries it out from its next step,
+   *   which reads the conversation again (the system prompt changes).
+   * - `keepPlanning`: the agent revises the plan, with the person's words when they gave some.
+   */
+  async answerPlan(itemId: string, decision: PlanDecision, feedback?: string): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined) return
+    const interaction = interactionFor(controller.projection, itemId)
+    const item = controller.projection.conversation.items.find((candidate) => candidate.id === itemId)
+    const review = interaction?.kind === 'questions' ? interaction.questions.find((question) => question.planReview !== undefined) : undefined
+    if (item?.kind !== 'plan' || !item.answerable || item.state !== 'proposed' || review?.planReview === undefined) {
+      this.#env.log.warn(`The plan ${itemId} can no longer be answered here.`)
+      if (item?.kind === 'plan') this.#notice(words.failedAction('plan', 'That plan can no longer be answered here: it was answered already, or its turn ended. Nothing was changed.'))
+      return
+    }
+    const approve = review.planReview.approve
+    const settings = this.#env.settings()
+    const after = modeAfterPlan(settings)
+    switch (decision) {
+      case 'here': {
+        if (!(await this.#acceptMode(after, false))) return
+        // The answer first: the mode changes only once the plan is approved here (another window may have answered).
+        // dsh applies the mode at once, and ends plan mode before the plan's first step.
+        if (!(await controller.answerQuestion(itemId, [{ id: review.id, selected: [approve] }]))) {
+          this.#notice(words.failedAction('plan', 'The plan could not be approved here: it was answered already, or its turn ended. The mode stays as it was.'))
+          return
+        }
+        await controller.setMode(after)
+        return
+      }
+      case 'keepPlanning': {
+        const other = review.options.find((option) => option.label !== approve)?.label
+        const words = feedback?.trim() ?? ''
+        const answer: QuestionAnswer = { id: review.id, selected: other === undefined ? [] : [other], ...(words === '' ? {} : { custom: words }) }
+        if (!(await controller.answerQuestion(itemId, [answer]))) this.#env.log.warn(`The plan ${itemId} can no longer be answered here.`)
+        return
+      }
+      case 'newSession': {
+        if (!(await this.#acceptMode(after, true))) return
+        // The host's copy of the plan, as dsh asked about it: not what the page drew.
+        const plan = review.detail ?? ''
+        const thinking = controller.projection.conversation.thinking
+        if (!(await controller.dismissQuestion(itemId))) {
+          this.#env.log.warn(`The plan ${itemId} can no longer be answered here.`)
+          return
+        }
+        const next = await this.#create(after, thinking)
+        if (next === undefined) return
+        await next.send(planPrompt(plan), 'queue')
+        return
+      }
+    }
+  }
+
   /** Decline the questions an item shows: the agent is told the person chose not to answer. */
   async declineQuestion(itemId: string): Promise<void> {
+    const controller = this.#controller
+    const interaction = controller === undefined ? undefined : interactionFor(controller.projection, itemId)
+    // A plan's review is answered by its own three answers (answerPlan), never declined as questions are.
+    if (interaction?.kind === 'questions' && interaction.questions.some((question) => question.planReview !== undefined)) {
+      this.#env.log.warn(`The plan ${itemId} is answered by its own buttons, not declined.`)
+      return
+    }
     const declined = await this.#controller?.declineQuestion(itemId, 'The user chose not to answer these questions. Do not ask them again; go on without the answers, or stop and say what you need.')
     if (declined !== true) this.#env.log.warn(`The question ${itemId} can no longer be answered here.`)
   }
@@ -693,6 +792,13 @@ export class FieldbookHost {
       if (this.#search !== undefined) this.#search = { ...this.#search, matches: this.#search.matches.filter((match) => !this.#deleted.has(match.id)) }
       this.#refresh()
     }
+  }
+
+  /** A plan of the open conversation, as a Markdown document of its own: the host's copy, made inert. */
+  async #openPlan(itemId: string): Promise<void> {
+    const item = this.#controller?.projection.conversation.items.find((candidate) => candidate.id === itemId)
+    if (item?.kind !== 'plan') return
+    await this.#env.openDocument(planDocument(item.markdown), 'markdown')
   }
 
   /**
@@ -1083,6 +1189,7 @@ export class FieldbookHost {
           interaction: asked.interaction,
           answer: (answers) => this.#answered(eventId, () => asked.answer(answers)),
           decline: (message) => this.#answered(eventId, () => asked.decline(message)),
+          dismiss: () => this.#answered(eventId, () => asked.dismiss()),
         }
         this.#pendingQuestions.set(eventId, request)
         if (request.interaction.sessionId === this.#controller?.sessionId) this.#controller.addQuestion(request)

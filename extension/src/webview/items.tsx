@@ -3,7 +3,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import type { ApprovalItem, ContextChip, FileDiff, Item, NoticeItem, PanelSettings, PlanItem, ProposedChange, QuestionItem, SummaryItem, TextItem, ThinkingItem, Todo, ToolItem, UserItem } from '../shared/model.ts'
+import type { ApprovalItem, ContextChip, FileDiff, Item, NoticeItem, PanelSettings, PlanDecision, PlanItem, ProposedChange, QuestionItem, SummaryItem, TextItem, ThinkingItem, Todo, ToolItem, UserItem } from '../shared/model.ts'
 import { count, duration, turnFigures } from '../shared/summary.ts'
 import { showControls } from '../shared/text.ts'
 import { Markdown } from './Markdown.tsx'
@@ -18,11 +18,13 @@ export interface CardContext {
   readonly sessionId: string | undefined
   /** A turn runs. */
   readonly running: boolean
+  /** How long the server would take to read this conversation again ("1 min"), when it can be said. */
+  readonly reread: string | undefined
   /** A branch can be made from the end of a turn. */
   readonly branch: boolean
 }
 
-const NO_CONTEXT: CardContext = { sessionId: undefined, running: false, branch: false }
+const NO_CONTEXT: CardContext = { sessionId: undefined, running: false, reread: undefined, branch: false }
 
 /** `folder` is the session's folder: a command that runs elsewhere says where. */
 export function ItemView({ item, send, settings, folder, context = NO_CONTEXT }: { item: Item; send: Send; settings: PanelSettings; folder: string | undefined; context?: CardContext }) {
@@ -44,7 +46,7 @@ export function ItemView({ item, send, settings, folder, context = NO_CONTEXT }:
     case 'question':
       return <QuestionCard item={item} send={send} />
     case 'plan':
-      return <PlanCard item={item} send={send} />
+      return <PlanCard item={item} send={send} context={context} />
   }
 }
 
@@ -72,7 +74,7 @@ export function rowLabel(row: Row): string {
     case 'question':
       return 'The agent asks'
     case 'plan':
-      return "The agent's plan"
+      return item.title === undefined ? "The agent's plan" : `The agent's plan: ${item.title}`
     case 'notice':
       return item.text
     case 'summary':
@@ -649,17 +651,94 @@ function QuestionCard({ item, send }: { item: QuestionItem; send: Send }) {
   )
 }
 
-const PLAN_WORDS: Readonly<Record<PlanItem['state'], string>> = { proposed: 'Not decided yet', approved: 'Approved', rejected: 'Not approved: the agent keeps planning' }
+const PLAN_WORDS: Readonly<Record<PlanItem['state'], string>> = {
+  proposed: 'Not decided yet.',
+  approved: 'Approved: the agent carries it out in this session.',
+  rejected: 'Sent back: the agent keeps planning.',
+  'set-aside': 'Not carried out in this session, which stays in plan mode.',
+}
 
-function PlanCard({ item, send }: { item: PlanItem; send: Send }) {
+/**
+ * A plan to review (PLAN §4.2, §4.5): the plan, and three answers. "Do it in a new session" comes first: a fresh
+ * session starts from the plan and reads a few hundred tokens, where "Do it here" has the server read this whole
+ * conversation again (the system prompt changes when plan mode ends), and says how long that takes. "Keep planning"
+ * sends the agent back to it, with the person's words when they give some. As an approval's buttons: none has the
+ * focus when the card appears, a click in their first moments does nothing, and a double click is one answer.
+ */
+function PlanCard({ item, send, context }: { item: PlanItem; send: Send; context: CardContext }) {
   const headingId = useId()
+  const card = useRef<HTMLDivElement>(null)
+  const [feedback, setFeedback] = useState('')
+  const [giving, setGiving] = useState(false)
+  const canAnswer = item.state === 'proposed' && item.answerable
+  const armed = useArmed(canAnswer, item.markdown)
+  const once = useLatch(item)
+  useFocusKept(card, canAnswer)
+  const answer = (decision: PlanDecision): void => {
+    if (!armed || !canAnswer) return
+    const words = feedback.trim()
+    once(() => send(decision === 'keepPlanning' && words !== '' ? { type: 'answerPlan', id: item.id, decision, feedback: words } : { type: 'answerPlan', id: item.id, decision }))
+  }
+  const hereCost = context.reread === undefined ? 'The server reads this conversation again first.' : `The server reads this conversation again first: about ${context.reread}.`
+  const hereId = useId()
   return (
-    <div role="group" className={`plan ${item.state}`} aria-labelledby={headingId}>
+    <div role="group" ref={card} tabIndex={-1} id={itemElementId(item.id)} className={`plan ${item.state}`} aria-labelledby={headingId}>
       <h3 className="approval-heading" id={headingId}>
-        The agent's plan
+        {item.title === undefined ? "The agent's plan" : <>The agent's plan: <bdi>{item.title}</bdi></>}
       </h3>
-      <Markdown text={item.markdown} send={send} />
-      <div className="muted">{PLAN_WORDS[item.state]}</div>
+      <div className="plan-text" role="group" tabIndex={0} aria-label="The plan">
+        {/* Every link's target and every reference definition shown: nothing in it goes unread before it is approved. */}
+        <Markdown text={item.markdown} send={send} reveal={true} />
+      </div>
+      <button type="button" className="link plan-document" onClick={() => send({ type: 'openPlan', id: item.id })}>
+        Open the plan as a document
+      </button>
+      {canAnswer ? (
+        <>
+          <div className="approval-actions">
+            <button type="button" title="A new session, in the mode new sessions get, starts from this plan: it reads a few hundred tokens, not this conversation" onClick={() => answer('newSession')}>
+              Do it in a new session
+            </button>
+            <button type="button" className="secondary" aria-describedby={hereId} onClick={() => answer('here')}>
+              Do it here
+            </button>
+            <button type="button" className="secondary" aria-expanded={giving} onClick={() => (giving ? answer('keepPlanning') : setGiving(true))}>
+              Keep planning
+            </button>
+          </div>
+          <div className="muted" id={hereId}>
+            Do it here: {hereCost}
+          </div>
+          {giving ? (
+            <label className="plan-feedback">
+              What to change (optional)
+              <textarea
+                rows={2}
+                value={feedback}
+                maxLength={20_000}
+                onChange={(event) => setFeedback(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    // This Esc closes the box: it is not the first of two that stop the turn.
+                    event.preventDefault()
+                    event.stopPropagation()
+                    setGiving(false)
+                  }
+                }}
+              />
+              <span className="approval-actions">
+                <button type="button" onClick={() => answer('keepPlanning')}>
+                  Send back to planning
+                </button>
+              </span>
+            </label>
+          ) : null}
+        </>
+      ) : item.state === 'proposed' ? (
+        <div className="muted">{context.running ? 'Waiting for an answer in another window.' : PLAN_WORDS.proposed}</div>
+      ) : (
+        <div className="approval-answered">{PLAN_WORDS[item.state]}</div>
+      )}
     </div>
   )
 }

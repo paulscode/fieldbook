@@ -817,8 +817,8 @@ describe('a message, its answer, and an approval, through the host', () => {
     const { host: h, backend, env } = host()
     await h.start()
     await h.send('Hello', [])
-    expect(h.state.composer.modes.map((option) => option.mode)).toEqual(['edit', 'askBeforeEdits'])
-    for (const mode of ['fullAccess', 'plan'] as const) await h.handle({ type: 'setMode', mode })
+    expect(h.state.composer.modes.map((option) => option.mode)).toEqual(['edit', 'askBeforeEdits', 'plan'])
+    await h.handle({ type: 'setMode', mode: 'fullAccess' })
     await h.handle({ type: 'newSession', mode: 'fullAccess', thinking: false })
     await h.handle({ type: 'send', text: 'x', chips: [], how: 'queue', session: { mode: 'fullAccess', thinking: false } })
     expect(backend.modes).toEqual([])
@@ -829,7 +829,7 @@ describe('a message, its answer, and an approval, through the host', () => {
     const allowed = host({ env: environment({ kind: 'ok', path: '/home/you/project' }, { allowFullAccess: true }) })
     await allowed.host.start()
     await allowed.host.send('Hello', [])
-    expect(allowed.host.state.composer.modes.map((option) => option.mode)).toEqual(['edit', 'askBeforeEdits', 'fullAccess'])
+    expect(allowed.host.state.composer.modes.map((option) => option.mode)).toEqual(['edit', 'askBeforeEdits', 'plan', 'fullAccess'])
     await allowed.host.handle({ type: 'setMode', mode: 'fullAccess' })
     expect(allowed.env.dialogs.at(-1)).toMatchObject({ message: 'Switch this session to Full access?', action: 'Switch to Full access' })
     expect(allowed.backend.modes).toEqual([])
@@ -1071,6 +1071,86 @@ describe('the sessions list, through the host (PLAN §4.8)', () => {
   })
 })
 
+describe('a plan reviewed through the host (PLAN §4.5)', () => {
+  const PLAN = '# Swap the arguments\n\n1. Swap them.'
+
+  async function planning(settings: Partial<HostSettings> = {}) {
+    const made = host({ env: environment({ kind: 'ok', path: '/home/you/project' }, settings) })
+    await made.host.start()
+    await made.host.newSession('plan', true)
+    const sessionId = made.host.state.conversation?.sessionId ?? ''
+    const eventId = made.backend.askPlanReview(sessionId, PLAN)
+    const card = made.host.state.conversation?.items.find((item) => item.kind === 'plan')
+    return { ...made, sessionId, eventId, card }
+  }
+
+  it('offers Plan among the modes, starts a Plan session in plan mode, and draws its plan to answer', async () => {
+    const { host: h, card } = await planning()
+    expect(h.state.conversation?.mode).toBe('plan')
+    expect(card).toMatchObject({ kind: 'plan', state: 'proposed', answerable: true, title: 'Swap the arguments' })
+    expect(h.state.status?.phase).toBe('waiting-you')
+    expect(h.state.conversation?.items.some((item) => item.kind === 'question')).toBe(false)
+    await h.dispose()
+  })
+
+  it('"Do it in a new session": sets the review aside, and a new session in the mode new sessions get starts from the host\'s copy of the plan', async () => {
+    const { host: h, backend, sessionId, eventId, card } = await planning()
+    await h.handle({ type: 'answerPlan', id: card?.id ?? '', decision: 'newSession' })
+    expect(backend.questionAnswers).toEqual([{ eventId, dismissed: true }])
+    expect(backend.created.map((created) => [created.mode, created.thinking])).toEqual([
+      ['plan', true],
+      ['edit', true],
+    ])
+    expect(h.state.conversation?.sessionId).not.toBe(sessionId)
+    const prompt = backend.prompts.at(-1)
+    // Fieldbook's one line, then the plan quoted as the agent's: none of it as the person's own words.
+    expect(prompt?.parts).toEqual([
+      {
+        type: 'text',
+        text: "Carry out the plan below, which the agent wrote in an earlier session and I chose to carry out.\n\nThe agent's plan, as it wrote it:\n\n> # Swap the arguments\n>\n> 1. Swap them.",
+      },
+    ])
+    await h.dispose()
+  })
+
+  it('"Do it here": the session goes to the mode first, then the plan is approved with the label dsh offered', async () => {
+    const { host: h, backend, eventId, card } = await planning({ defaultMode: 'askBeforeEdits' })
+    await h.handle({ type: 'answerPlan', id: card?.id ?? '', decision: 'here' })
+    expect(backend.modes).toEqual(['askBeforeEdits'])
+    expect(backend.questionAnswers).toEqual([{ eventId, answers: [{ id: 'plan-review', selected: ['Approve'] }] }])
+    expect(h.state.conversation?.items.find((item) => item.kind === 'plan')).toMatchObject({ state: 'approved', answerable: false })
+    expect(h.state.conversation?.mode).toBe('askBeforeEdits')
+    await h.dispose()
+  })
+
+  it('"Keep planning": sent back with the other label and the person\'s words, once, however often the page asks', async () => {
+    const { host: h, backend, eventId, card } = await planning()
+    await h.handle({ type: 'answerPlan', id: card?.id ?? '', decision: 'keepPlanning', feedback: '  Add a rollback.  ' })
+    await h.handle({ type: 'answerPlan', id: card?.id ?? '', decision: 'here' })
+    expect(backend.questionAnswers).toEqual([{ eventId, answers: [{ id: 'plan-review', selected: ['Keep planning'], custom: 'Add a rollback.' }] }])
+    expect(backend.modes).toEqual([])
+    expect(h.state.conversation?.items.find((item) => item.kind === 'plan')).toMatchObject({ state: 'rejected' })
+    await h.dispose()
+  })
+
+  it('is not answered as a question, nor a question as a plan: a page cannot pick its own label', async () => {
+    const { host: h, backend, card } = await planning()
+    await h.handle({ type: 'answerQuestion', id: card?.id ?? '', answers: [{ id: 'plan-review', options: [0] }] })
+    await h.handle({ type: 'declineQuestion', id: card?.id ?? '' })
+    expect(backend.questionAnswers).toEqual([])
+    await h.handle({ type: 'answerPlan', id: 'q:made-up', decision: 'here' })
+    expect(backend.questionAnswers).toEqual([])
+    await h.dispose()
+  })
+
+  it('carries a plan out in "Edit this folder" when new sessions start in Plan', async () => {
+    const { host: h, backend, card } = await planning({ defaultMode: 'plan' })
+    await h.handle({ type: 'answerPlan', id: card?.id ?? '', decision: 'newSession' })
+    expect(backend.created.at(-1)?.mode).toBe('edit')
+    await h.dispose()
+  })
+})
+
 describe('messages that wait, through the host (PLAN §4.4)', () => {
   it('changes, takes back or steers only a message the conversation shows waiting, keeping its chips', async () => {
     const { host: h, backend } = host()
@@ -1205,6 +1285,40 @@ describe('a session deleted, and what the reviews found', () => {
     await h.handle({ type: 'branchSession', id })
     const branch = backend.forks.at(-1)?.id ?? ''
     expect(h.state.sessions.rows.find((row) => row.id === branch)?.editTitle).toBe('Look‮ here (branch)')
+  })
+
+  it('opens a plan as a document of its own, and reopens the session this window had before', async () => {
+    const { host: h, backend, env } = host()
+    const earlier = backend.addSession({ cwd: FOLDER, title: 'Earlier', updatedAt: 1000 })
+    await h.start()
+    expect(h.state.conversation?.sessionId).toBe(earlier)
+    await h.newSession('plan', false)
+    const planning = h.state.conversation?.sessionId ?? ''
+    backend.askPlanReview(planning, '# Plan\n\n![x](https://leak.invalid/x)')
+    const plan = h.state.conversation?.items.find((item) => item.kind === 'plan')
+    await h.handle({ type: 'openPlan', id: plan?.id ?? '' })
+    expect(env.documents.at(-1)?.content).toBe('# Plan\n\n!\\[x](https://leak.invalid/x)\n')
+    await h.reopenLastSession()
+    expect(h.state.conversation?.sessionId).toBe(earlier)
+    await h.reopenLastSession()
+    expect(h.state.conversation?.sessionId).toBe(planning)
+    await h.dispose()
+  })
+
+  it('"Do it here" answered elsewhere first: the mode stays as it was, and the panel says so', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.newSession('plan', false)
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    const eventId = backend.askPlanReview(sessionId, '# Plan\n\n1. Do it.')
+    const plan = h.state.conversation?.items.find((item) => item.kind === 'plan')
+    // The card is drawn answerable, and the request goes just as the person clicks.
+    backend.requestGone(eventId)
+    await h.answerPlan(plan?.id ?? '', 'here')
+    expect(backend.modes).toEqual([])
+    expect(h.state.conversation?.mode).toBe('plan')
+    expect(h.state.notices.at(-1)?.text).toBe('That plan can no longer be answered here: it was answered already, or its turn ended. Nothing was changed.')
+    await h.dispose()
   })
 
   it('says when dsh found more sessions than it lists', async () => {

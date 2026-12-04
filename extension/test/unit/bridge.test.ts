@@ -256,6 +256,9 @@ describe('the intents of the sessions list, plans and waiting messages', () => {
 
   it('reads each, with exactly its fields', () => {
     const good: unknown[] = [
+      { type: 'answerPlan', id: 'p:1:1:call_1', decision: 'newSession' },
+      { type: 'answerPlan', id: 'p:1:1:call_1', decision: 'here' },
+      { type: 'answerPlan', id: 'p:1:1:call_1', decision: 'keepPlanning', feedback: 'Add a rollback.' },
       { type: 'editQueued', id: 'm1', text: 'Then run it twice.' },
       { type: 'removeQueued', id: 'm1' },
       { type: 'steerQueued', id: 'm1' },
@@ -276,6 +279,10 @@ describe('the intents of the sessions list, plans and waiting messages', () => {
 
   it('refuses what is not one: a decision it does not know, words for a plan sent anywhere but back, empty titles and edits, long searches', () => {
     for (const bad of [
+      { type: 'answerPlan', id: 'p:1', decision: 'approve' },
+      { type: 'answerPlan', id: 'p:1', decision: 'here', feedback: 'do it' },
+      { type: 'answerPlan', id: '', decision: 'here' },
+      { type: 'answerPlan', id: 'p:1', decision: 'keepPlanning', feedback: 3 },
       { type: 'editQueued', id: 'm1', text: '   ' },
       { type: 'editQueued', id: 'm1' },
       { type: 'removeQueued' },

@@ -11,7 +11,8 @@
  * What a session may change without asking.
  * - `edit`: "Edit this folder" (dsh's `workspace-write`), the default.
  * - `askBeforeEdits`: "Ask before edits" (dsh's `read-only`).
- * - `plan` and `fullAccess` exist in dsh and in Fieldbook's design, and are not offered by the MVP.
+ * - `plan`: "Plan" (dsh's `read-only` with its plan mode on): it explores and writes a plan, which the person reviews.
+ * - `fullAccess`: "Full access" (dsh's `danger-full-access`), offered only when the person's own settings allow it.
  */
 export type Mode = 'edit' | 'askBeforeEdits' | 'plan' | 'fullAccess'
 
@@ -336,14 +337,31 @@ export interface QuestionItem extends ItemBase {
   readonly answerable: boolean
 }
 
-/** A plan the agent presents for approval (plan mode's `exit_plan_mode`). */
+/**
+ * How a plan's review ended.
+ * - `proposed`: not decided yet.
+ * - `approved`: "Do it": the agent carries it out in this session, which leaves plan mode.
+ * - `rejected`: "Keep planning": the agent revises it, with the person's words when they gave some.
+ * - `set-aside`: neither, in this session: the turn ended there and the session stays in plan mode ("Do it in a new
+ *   session", or dsh's own page dismissed the review).
+ */
+export type PlanState = 'proposed' | 'approved' | 'rejected' | 'set-aside'
+
+/** A plan the agent presents for review (plan mode's `exit_plan_mode`), and the turn waits for the person. */
 export interface PlanItem extends ItemBase {
   readonly kind: 'plan'
   readonly callId: string | undefined
-  /** The plan, in Markdown. */
+  /** The plan's own name, its first heading, with its hidden characters named; `undefined` when it has none. */
+  readonly title: string | undefined
+  /** The plan, in Markdown, as the model wrote it (drawn through the sanitizer, as all the model's Markdown is). */
   readonly markdown: string
-  readonly state: 'proposed' | 'approved' | 'rejected'
+  readonly state: PlanState
+  /** This window can answer the review now: it got dsh's request for it. */
+  readonly answerable: boolean
 }
+
+/** How the person answers a plan's review. */
+export type PlanDecision = 'here' | 'newSession' | 'keepPlanning'
 
 /**
  * - `woke`: a turn nobody typed began (a background command finished, a subagent finished, a goal round).

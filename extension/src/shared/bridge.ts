@@ -8,7 +8,7 @@
 // diffs what it sent last against what it has now; the panel applies. Text being written grows by `append` patches,
 // a few characters each, so a long answer is not sent again with every token.
 import { failed, isConversation, isConversationMeta, isItem, isPanelState, isString, STATE_FIELDS, whereItFails } from './check.ts'
-import type { ActionId, ContextChip, Conversation, Item, Mode, PanelState } from './model.ts'
+import type { ActionId, ContextChip, Conversation, Item, Mode, PanelState, PlanDecision } from './model.ts'
 
 // --- Host to panel ---
 
@@ -91,6 +91,8 @@ export type Intent =
    * whole address and the person chose to open it.
    */
   | { readonly type: 'openLink'; readonly href: string }
+  /** Open a plan of the open conversation as a Markdown document of its own, to read, keep or edit. */
+  | { readonly type: 'openPlan'; readonly id: string }
   /** A button of a blocker, a notice or the status line, with what it acts on when it says. */
   | { readonly type: 'action'; readonly action: ActionId; readonly target?: string | undefined }
   /** Show older history. */
@@ -102,6 +104,13 @@ export type Intent =
    * (`state.conversation.items[3].state`), by its name alone, for the log.
    */
   | { readonly type: 'unreadable'; readonly where: string }
+  /**
+   * Answer the review of the plan an item shows: carry it out here (`here`: the session leaves plan mode for the mode
+   * new sessions get, and the agent goes on), in a new session that starts from the plan (`newSession`: this turn ends,
+   * and this session stays in plan mode), or keep planning, with the person's words for the agent when they give some.
+   * The plan the new session gets is the host's own copy.
+   */
+  | { readonly type: 'answerPlan'; readonly id: string; readonly decision: PlanDecision; readonly feedback?: string | undefined }
   /** Change the words of a message waiting to be taken (its id, from the conversation's `queued`). */
   | { readonly type: 'editQueued'; readonly id: string; readonly text: string }
   /** Take a waiting message back before the agent takes it. */
@@ -496,11 +505,20 @@ function parseIntent(value: unknown): Intent | undefined {
       const href = value['href']
       return isShortText(href) ? { type: 'openLink', href } : undefined
     }
+    case 'answerPlan': {
+      const id = value['id']
+      const decision = value['decision']
+      const feedback = value['feedback']
+      if (!isShortText(id) || (decision !== 'here' && decision !== 'newSession' && decision !== 'keepPlanning')) return undefined
+      if (feedback === undefined) return { type: 'answerPlan', id, decision }
+      return typeof feedback === 'string' && feedback.length <= 20_000 && decision === 'keepPlanning' ? { type: 'answerPlan', id, decision, feedback } : undefined
+    }
     case 'editQueued': {
       const id = value['id']
       const text = value['text']
       return isShortText(id) && typeof text === 'string' && text.trim() !== '' && text.length <= MAX_MESSAGE_LENGTH ? { type: 'editQueued', id, text } : undefined
     }
+    case 'openPlan':
     case 'removeQueued':
     case 'steerQueued':
     case 'openSession':

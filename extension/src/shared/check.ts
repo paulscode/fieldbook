@@ -27,6 +27,7 @@ import type {
   PanelState,
   Phase,
   PlanItem,
+  PlanState,
   ProposedChange,
   Question,
   QuestionItem,
@@ -203,7 +204,15 @@ const isQuestion = record<Question>({
   multiSelect: isBoolean,
 })
 const isQuestionItem = record<QuestionItem>({ ...base, kind: oneOf('question'), callId: optional(isString), questions: arrayOf(isQuestion), state: oneOf('waiting', 'answered', 'gone'), answerable: isBoolean })
-const isPlan = record<PlanItem>({ ...base, kind: oneOf('plan'), callId: optional(isString), markdown: isString, state: oneOf('proposed', 'approved', 'rejected') })
+const isPlan = record<PlanItem>({
+  ...base,
+  kind: oneOf('plan'),
+  callId: optional(isString),
+  title: optional(isString),
+  markdown: isString,
+  state: oneOf<PlanState>('proposed', 'approved', 'rejected', 'set-aside'),
+  answerable: isBoolean,
+})
 const isNoticeItem = record<NoticeItem>({
   ...base,
   kind: oneOf('notice'),

@@ -1,8 +1,10 @@
 // What the panel works out from the state to draw it: rows, line diffs, what a screen reader is told, numbers in words.
 import { describe, expect, it } from 'vitest'
 import type { Item, PanelSettings, ToolItem } from '../../src/shared/model.ts'
-import { keyAction } from '../../src/webview/Composer.tsx'
+import { keyAction, modeSwitchCost } from '../../src/webview/Composer.tsx'
 import { rowFacts } from '../../src/webview/Sessions.tsx'
+import { NO_SESSIONS } from '../../src/shared/model.ts'
+import type { PanelState } from '../../src/shared/model.ts'
 import { approvalKey } from '../../src/webview/items.tsx'
 import { ago, clock, contextMeter, exploredTitle, finishedSentences, lineDiff, rowsOf, speedLine, spoken, statusLead, statusParts, statusWords, tokensShort } from '../../src/webview/view.ts'
 
@@ -155,5 +157,23 @@ describe('the sessions list, in words', () => {
     const row = { id: 'a', title: 'A', editTitle: 'A', folderName: 'other', inFolder: false, status: 'waiting' as const, updatedAt: NOW - 12 * 60_000, unread: true, current: false, archived: true, parentId: undefined }
     expect(rowFacts(row, NOW, true)).toBe('needs you · 12 min ago · unread · archived · in other')
     expect(rowFacts({ ...row, status: 'running', unread: false, archived: false }, NOW, false)).toBe('running')
+  })
+})
+
+describe('a switch into or out of Plan mode', () => {
+  const state = (mode: 'edit' | 'plan', items: number, used: number | undefined): PanelState =>
+    ({
+      server: { host: 'h', state: 'ok', preset: undefined, readsPerSecond: 200, checkedAt: undefined },
+      conversation: { sessionId: 's', cwd: '/p', workingDirectory: '/p', title: undefined, preset: undefined, mode, thinking: false, running: false, todos: undefined, items: Array.from({ length: items }, (_, index) => ({ kind: 'notice', id: `n${index}`, turn: 1, time: 0, notice: 'mode', tone: 'info', text: 'x', detail: undefined })), queued: [], hasOlder: false, context: { window: 262_144, used } },
+      sessions: NO_SESSIONS,
+    }) as unknown as PanelState
+
+  it('says what it costs before it happens, only with a conversation to read again, and only to or from Plan', () => {
+    expect(modeSwitchCost(state('edit', 3, 24_000), 'plan')).toBe('Plan mode makes the server read this conversation again at the next step: about 2 min.')
+    expect(modeSwitchCost(state('plan', 3, 24_000), 'edit')).toBe('Leaving plan mode makes the server read this conversation again at the next step: about 2 min.')
+    expect(modeSwitchCost(state('plan', 3, undefined), 'edit')).toBe('Leaving plan mode makes the server read this conversation again at the next step.')
+    expect(modeSwitchCost(state('edit', 3, 24_000), 'askBeforeEdits')).toBeUndefined()
+    expect(modeSwitchCost(state('edit', 0, 24_000), 'plan')).toBeUndefined()
+    expect(modeSwitchCost(state('plan', 3, 24_000), 'plan')).toBeUndefined()
   })
 })

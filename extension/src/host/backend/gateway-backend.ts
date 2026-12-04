@@ -41,14 +41,14 @@ import type { ConnectionState, LiveConnection, OpenedAgent } from './connection.
 
 /**
  * What this adapter does, and its contract tests show it doing against the pinned dsh: no more. dsh at the pin does
- * the rest too (plan review, fork, compact, goals, subagent limits); each is claimed once it is driven and tested.
+ * the rest too (compact, goals, subagent limits); each is claimed once it is driven and tested.
  */
 export const GATEWAY_CAPABILITIES: BackendCapabilities = {
   streaming: true,
   history: true,
   steer: true,
   perSessionMode: true,
-  planReview: false,
+  planReview: true,
   questions: true,
   fork: true,
   compact: false,
@@ -123,6 +123,7 @@ export class GatewayBackend implements AgentBackend {
               interaction,
               answer: (answers) => channel.answerQuestions(interaction.eventId, answers),
               decline: (message) => channel.decline(interaction.eventId, message),
+              dismiss: () => channel.dismiss(interaction.eventId),
             }
             for (const listener of [...this.#questionListeners]) listener(request)
           } else {
@@ -418,6 +419,9 @@ class Follower {
           if (this.#closed) return
           switch (frame.type) {
             case 'snapshot': {
+              // dsh's summary says whether plan mode is on, when the events shown begin after it was switched.
+              const plan = frame.projections['plan']
+              if (typeof plan === 'object' && plan !== null && typeof (plan as { active?: unknown }).active === 'boolean') this.planActive = (plan as { active: boolean }).active
               for (const event of frame.events) this.#note(event.type, event.data)
               this.#handlers.onSnapshot(frame)
               return

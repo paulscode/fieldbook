@@ -12,6 +12,7 @@ import type { Components } from 'react-markdown'
 import rehypeSanitize from 'rehype-sanitize'
 import remarkGfm from 'remark-gfm'
 import type { Intent } from '../shared/bridge.ts'
+import { showControls } from '../shared/text.ts'
 
 /** A file link's target: a path, and lines from `#L24` or `#L24-L30`. */
 export function fileTarget(href: string): { path: string; line?: number; endLine?: number } | undefined {
@@ -72,7 +73,45 @@ function ModelHeading({ level, children }: { level: number; children: ReactNode 
   )
 }
 
-export function Markdown({ text, send }: { text: string; send: (intent: Intent) => void }) {
+/** A node of the Markdown tree remark makes, as far as {@link revealTargets} reads it. */
+interface MdNode {
+  type: string
+  url?: string
+  title?: string | null
+  label?: string | null
+  identifier?: string
+  value?: string
+  children?: MdNode[]
+}
+
+/**
+ * Everything a reader would not see, shown where it is: each link's and picture's target (and title) after it, and
+ * each reference definition (`[note]: https://… "words"`), which Markdown never draws, on a line of its own. For what
+ * the person is asked to approve (a plan), where words hidden in a link's target would otherwise go unread. Each is
+ * drawn as code, with its hidden characters named.
+ */
+export function revealTargets() {
+  const shown = (url: string | undefined, title: string | null | undefined): string => showControls(`${url ?? ''}${title === undefined || title === null || title === '' ? '' : ` "${title}"`}`)
+  const walk = (node: MdNode): void => {
+    const children = node.children
+    if (children === undefined) return
+    for (let index = 0; index < children.length; index += 1) {
+      const child = children[index] as MdNode
+      if (child.type === 'definition') {
+        children[index] = { type: 'paragraph', children: [{ type: 'inlineCode', value: `[${showControls(child.label ?? child.identifier ?? '')}]: ${shown(child.url, child.title)}` }] }
+        continue
+      }
+      walk(child)
+      if (child.type === 'link' || child.type === 'image') {
+        children.splice(index + 1, 0, { type: 'text', value: ' ' }, { type: 'inlineCode', value: `⟨${shown(child.url, child.title)}⟩` })
+        index += 2
+      }
+    }
+  }
+  return (tree: MdNode): void => walk(tree)
+}
+
+export function Markdown({ text, send, reveal = false }: { text: string; send: (intent: Intent) => void; reveal?: boolean }) {
   const open = (href: string): void => {
     if (/^https?:\/\//i.test(href)) {
       send({ type: 'openLink', href })
@@ -115,7 +154,7 @@ export function Markdown({ text, send }: { text: string; send: (intent: Intent) 
   }
   return (
     <div className="markdown">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rawAsText, rehypeSanitize]} components={components}>
+      <ReactMarkdown remarkPlugins={reveal ? [remarkGfm, revealTargets] : [remarkGfm]} rehypePlugins={[rawAsText, rehypeSanitize]} components={components}>
         {text}
       </ReactMarkdown>
     </div>

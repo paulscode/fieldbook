@@ -382,7 +382,7 @@ const keyOf = (turn: number | undefined, step: number | undefined, callId: strin
 /** The item a call is drawn as: a plan, questions, or a tool card. */
 const callItemId = (name: string, key: string): string => (name === 'exit_plan_mode' ? `p:${key}` : name === 'ask_user_question' ? `q:${key}` : `c:${key}`)
 /** The call key in an item's id (`c:<key>`, `a:<key>`, …); `undefined` for an item no call is known for (`a:x:…`). */
-const callKeyOf = (itemId: string): string | undefined => (itemId.startsWith('a:x:') || itemId.startsWith('q:x:') ? undefined : itemId.slice(2))
+const callKeyOf = (itemId: string): string | undefined => (itemId.startsWith('a:x:') || itemId.startsWith('q:x:') || itemId.startsWith('p:x:') ? undefined : itemId.slice(2))
 const blockId = (turn: number | undefined, step: number | undefined, index: number, seq?: number): string =>
   turn === undefined || step === undefined ? `b:e${seq ?? 0}:${index}` : `b:${turn}:${step}:${index}`
 
@@ -861,6 +861,8 @@ class Draft {
         items[index] = { ...item, state: 'gone', answerable: false }
       } else if (item.kind === 'question' && item.state === 'waiting') {
         items[index] = { ...item, state: 'gone', answerable: false }
+      } else if (item.kind === 'plan' && item.state === 'proposed') {
+        items[index] = { ...item, state: 'set-aside', answerable: false }
       }
     }
     const summary: SummaryItem = {
@@ -1061,6 +1063,7 @@ class Draft {
     if (item === undefined) return undefined
     if (item.kind === 'tool' && item.state !== 'running') return undefined
     if (item.kind === 'question' && item.state !== 'waiting') return undefined
+    if (item.kind === 'plan' && item.state !== 'proposed') return undefined
     return key
   }
 
@@ -1089,7 +1092,7 @@ class Draft {
     if (name === 'exit_plan_mode') {
       const old = this.#find(id, 'plan')
       const markdown = typeof parsed?.['plan'] === 'string' ? parsed['plan'] : ''
-      const plan: PlanItem = { kind: 'plan', id, turn, time: exactTime ? time : (old?.time ?? time), callId, markdown, state: old?.state ?? 'proposed' }
+      const plan: PlanItem = { kind: 'plan', id, turn, time: exactTime ? time : (old?.time ?? time), callId, title: planTitle(markdown), markdown, state: old?.state ?? 'proposed', answerable: old?.answerable ?? false }
       this.#put(plan)
     } else if (name === 'ask_user_question') {
       const old = this.#find(id, 'question')
@@ -1137,7 +1140,8 @@ class Draft {
       for (const [eventId, interaction] of this.#memory.interactions) {
         const joined = this.#memory.requestItems.get(eventId)
         if (interaction.kind === 'other' || joined === undefined || callKeyOf(joined) !== undefined) continue
-        if (interaction.callId === callId || (interaction.kind === 'questions' && interaction.callId === undefined && name === 'ask_user_question')) this.#interaction(interaction)
+        const named = interaction.kind === 'questions' ? (interaction.callId ?? reviewedCall(interaction)) : interaction.callId
+        if (named === callId || (interaction.kind === 'questions' && named === undefined && name === 'ask_user_question')) this.#interaction(interaction)
       }
     }
     return key
@@ -1164,7 +1168,10 @@ class Draft {
     const call = this.#memory.calls.get(key)
     const plan = this.#find(`p:${key}`, 'plan')
     if (plan !== undefined) {
-      this.#put({ ...plan, state: !facts.failed && /^Plan approved/i.test(facts.output) ? 'approved' : 'rejected' })
+      // dsh's own words for each ending (dsh-plan-mode): approved; dismissed (the turn ends, plan mode stays); and
+      // otherwise a failure the model reads, "keep planning" among them.
+      const state = facts.failed ? 'rejected' : /^Plan approved/i.test(facts.output) ? 'approved' : /dismissed the plan review/i.test(facts.output) ? 'set-aside' : 'rejected'
+      this.#put({ ...plan, state, answerable: false })
       return
     }
     const question = this.#find(`q:${key}`, 'question')
@@ -1521,8 +1528,14 @@ class Draft {
     const interactions = new Map(this.#memory.interactions)
     interactions.set(interaction.eventId, interaction)
     this.#remember({ interactions })
-    const key = interaction.kind === 'questions' && interaction.callId === undefined ? this.#askingCall(interaction) : this.#runningCall(interaction.callId)
-    const prefix = interaction.kind === 'approval' ? 'a' : 'q'
+    const review = interaction.kind === 'questions' ? reviewOf(interaction) : undefined
+    const key =
+      review !== undefined
+        ? this.#runningCall(review.callId)
+        : interaction.kind === 'questions' && interaction.callId === undefined
+          ? this.#askingCall(interaction)
+          : this.#runningCall(interaction.callId)
+    const prefix = interaction.kind === 'approval' ? 'a' : review !== undefined ? 'p' : 'q'
     const id = key === undefined ? `${prefix}:x:${interaction.eventId}` : `${prefix}:${key}`
     const previous = this.#memory.requestItems.get(interaction.eventId)
     if (previous !== undefined && previous !== id) this.#remove([previous])
@@ -1534,6 +1547,15 @@ class Draft {
         return
       }
       this.#put(this.#approvalItem(id, key, interaction.callId, interaction.toolName, interaction.reason, this.#memory.now, 'waiting', true))
+    } else if (review !== undefined) {
+      // A plan's review: the plan's card answers it. Before this window has seen the call, the request's own copy of
+      // the plan is drawn, so that it can be read and answered.
+      const old = this.#find(id, 'plan')
+      this.#put(
+        old !== undefined
+          ? { ...old, answerable: old.state === 'proposed' }
+          : { kind: 'plan', id, turn: this.#memory.turn?.turn, time: this.#memory.now, callId: review.callId, title: planTitle(review.plan), markdown: review.plan, state: 'proposed', answerable: true },
+      )
     } else if (interaction.kind === 'questions') {
       const old = this.#find(id, 'question')
       const questions = interaction.questions.map((question) => ({
@@ -1563,7 +1585,7 @@ class Draft {
     this.#remember({ interactions, requestItems })
     if (id === undefined) return
     const item = this.items[this.#indexOf(id)]
-    if (item?.kind === 'approval' || item?.kind === 'question') this.#put({ ...item, answerable: false })
+    if (item?.kind === 'approval' || item?.kind === 'question' || item?.kind === 'plan') this.#put({ ...item, answerable: false })
   }
 }
 
@@ -1587,6 +1609,7 @@ function activityOf(conversation: Conversation, memory: Memory): Activity {
       }
       if (item.kind === 'approval' && item.state === 'waiting') waitingApproval = true
       if (item.kind === 'question' && item.state === 'waiting') waitingQuestion = true
+      if (item.kind === 'plan' && item.state === 'proposed' && item.answerable) waitingQuestion = true
     }
   }
   let writing: Activity['writing']
@@ -1654,6 +1677,30 @@ export function editedQueued(state: Projection, id: string, words: string): read
     return readPrompt([{ type: 'text', text: '' }, { type: 'text', text: said }]).chips.length > 0 ? [{ type: 'text' as const, text: said }] : []
   })
   return [{ type: 'text', text: words }, ...chips]
+}
+
+/** A plan review's request: the call it is about (dsh names it in the review's intent) and the plan it shows. */
+function reviewOf(interaction: QuestionsInteraction): { readonly callId: string | undefined; readonly plan: string } | undefined {
+  const question = interaction.questions.find((candidate) => candidate.planReview !== undefined)
+  if (question === undefined) return undefined
+  return { callId: interaction.callId ?? reviewedCall(interaction), plan: question.detail ?? '' }
+}
+
+function reviewedCall(interaction: QuestionsInteraction): string | undefined {
+  for (const question of interaction.questions) {
+    const callId = text(record(question.intent)['callId'])
+    if (question.planReview !== undefined && callId !== undefined && callId !== '') return callId
+  }
+  return undefined
+}
+
+/** A plan's own name: its first Markdown heading, with its hidden characters named. */
+export function planTitle(markdown: string): string | undefined {
+  for (const line of markdown.split('\n')) {
+    const match = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line)
+    if (match?.[1] !== undefined) return showControls(match[1])
+  }
+  return undefined
 }
 
 function queuedOf(inbox: Memory['inbox'], previous: readonly QueuedMessage[]): readonly QueuedMessage[] {

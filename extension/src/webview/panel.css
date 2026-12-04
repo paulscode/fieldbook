@@ -1325,6 +1325,27 @@ button.danger {
   color: var(--vscode-errorForeground);
 }
 
+/* --- Plans, waiting messages, a switch of mode --- */
+
+.plan-text {
+  position: relative;
+  max-height: 40vh;
+  overflow-y: auto;
+  padding: 4px 6px;
+  background: var(--vscode-textBlockQuote-background, transparent);
+  border-left: 3px solid var(--vscode-textBlockQuote-border, var(--vscode-widget-border, transparent));
+}
+
+.plan.proposed {
+  border-color: var(--vscode-inputValidation-warningBorder, var(--vscode-editorWarning-foreground, var(--vscode-contrastBorder)));
+}
+
+.plan-feedback {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .plan-feedback textarea,
 .queued-edit {
   width: 100%;
@@ -1338,6 +1359,10 @@ button.danger {
 
 .queued-actions {
   white-space: nowrap;
+}
+
+.mode-cost {
+  flex-shrink: 0;
 }
 
 .summary-branch {

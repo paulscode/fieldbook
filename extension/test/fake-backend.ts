@@ -12,7 +12,7 @@ const CAPABILITIES: BackendCapabilities = {
   history: true,
   steer: true,
   perSessionMode: true,
-  planReview: false,
+  planReview: true,
   questions: true,
   fork: true,
   compact: false,
@@ -46,7 +46,7 @@ export class FakeBackend implements AgentBackend {
   readonly prompts: { readonly sessionId: string; readonly parts: readonly PromptPart[]; readonly how: string }[] = []
   readonly answers: { readonly eventId: string; readonly decision: ApprovalDecision }[] = []
   /** What questions were answered with, or the message they were declined with. */
-  readonly questionAnswers: { readonly eventId: string; readonly answers?: readonly QuestionAnswer[]; readonly declined?: string }[] = []
+  readonly questionAnswers: { readonly eventId: string; readonly answers?: readonly QuestionAnswer[]; readonly declined?: string; readonly dismissed?: true }[] = []
   /** Every change asked of a waiting message, in order. */
   readonly queueUpdates: { readonly sessionId: string; readonly itemId: string; readonly action: QueueAction }[] = []
   readonly archived = new Set<string>()
@@ -198,6 +198,8 @@ export class FakeBackend implements AgentBackend {
     const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode, title: undefined, updatedAt: Date.now(), running: false, parent: undefined }
     this.#sessions.set(id, session)
     this.#emit(session, 'permission/preset', { preset: presetOf(options.mode) })
+    if (options.mode === 'plan') this.#emit(session, 'plan/mode', { active: true })
+    if (options.thinking) this.#emit(session, 'model/selection', { model: 'fake', reasoningEffort: 'high' })
     // As dsh does: every client hears of a new session.
     const [summary] = (await this.listSessions()).filter((session) => session.sessionId === id)
     if (summary !== undefined) for (const listener of [...this.#changes]) listener({ kind: 'added', session: summary })
@@ -229,8 +231,11 @@ export class FakeBackend implements AgentBackend {
       },
       setMode: async (mode) => {
         this.modes.push(mode)
+        const wasPlan = session.mode === 'plan'
         session.mode = mode
         this.#emit(session, 'permission/preset', { preset: presetOf(mode) })
+        if (mode === 'plan' && !wasPlan) this.#emit(session, 'plan/mode', { active: true })
+        if (mode !== 'plan' && wasPlan) this.#emit(session, 'plan/mode', { active: false })
       },
       setThinking: async (on) => {
         this.thinking.push(on)
@@ -309,6 +314,11 @@ export class FakeBackend implements AgentBackend {
     return eventId
   }
 
+  /** A request this window got is gone (another window answered it): this one is told, as dsh tells it. */
+  requestGone(eventId: string): void {
+    for (const listener of [...this.#gone]) listener(eventId)
+  }
+
   /** Another client (a second window) answers a request first: this one is told it is gone, as dsh tells it. */
   answerElsewhere(eventId: string, decision: ApprovalDecision): void {
     const settle = this.#settle.get(eventId)
@@ -349,6 +359,64 @@ export class FakeBackend implements AgentBackend {
       decline: async (message) => {
         this.questionAnswers.push({ eventId, declined: message })
         settle(`Error: ${message}`, true)
+      },
+      dismiss: async () => {
+        this.questionAnswers.push({ eventId, dismissed: true })
+        settle('Error: the user cancelled ask_user_question', true)
+      },
+    }
+    for (const listener of [...this.#questionListeners]) listener(request)
+    return eventId
+  }
+
+  /**
+   * The agent, in plan mode, presents a plan (`exit_plan_mode`) and dsh asks for its review, as dsh-plan-mode does at
+   * the pin: one question, `plan-review`, with Approve and Keep planning. Settled as dsh settles it.
+   */
+  askPlanReview(sessionId: string, plan: string): string {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.turn += 1
+    const turn = session.turn
+    const callId = `call_fake_${this.#next++}`
+    this.#emit(session, 'turn/start', { turn })
+    this.#emit(session, 'tool/call', { turn, step: 1, callId, name: 'exit_plan_mode', arguments: JSON.stringify({ plan }) })
+    const eventId = `event-${this.#next++}`
+    const settle = (text: string, failed: boolean, planOff: boolean): void => {
+      this.#emit(session, 'tool/result', { turn, step: 1, message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text }], isError: failed } })
+      if (planOff) this.#emit(session, 'plan/mode', { active: false })
+      this.#emit(session, 'turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    const questions: QuestionsInteraction['questions'] = [
+      {
+        id: 'plan-review',
+        question: 'Approve this plan and leave plan mode?',
+        detail: plan,
+        header: 'Plan review',
+        options: [
+          { label: 'Approve', description: 'Leave plan mode; the plan is carried out from the next step.' },
+          { label: 'Keep planning', description: 'Stay in plan mode; feedback goes back to the model.' },
+        ],
+        multiSelect: false,
+        planReview: { approve: 'Approve' },
+        intent: { kind: 'plan-review', approve: 'Approve', callId },
+      },
+    ]
+    const request: QuestionRequest = {
+      interaction: { kind: 'questions', eventId, sessionId, questions, callId: undefined },
+      answer: async (answers) => {
+        this.questionAnswers.push({ eventId, answers })
+        const answer = answers[0]
+        const approved = answer?.selected.length === 1 && answer.selected[0] === 'Approve' && answer.custom === undefined
+        settle(approved ? 'Plan approved — plan mode exited; carry out the plan starting with your next step.' : `Error: The user chose to keep planning; their feedback: ${answer?.custom ?? ''}`, !approved, approved)
+      },
+      decline: async (message) => {
+        this.questionAnswers.push({ eventId, declined: message })
+        settle(`Error: ${message}`, true, false)
+      },
+      dismiss: async () => {
+        this.questionAnswers.push({ eventId, dismissed: true })
+        settle('The user dismissed the plan review to reply in their own words; plan mode remains active.', false, false)
       },
     }
     for (const listener of [...this.#questionListeners]) listener(request)
@@ -419,7 +487,7 @@ export class FakeBackend implements AgentBackend {
 
 /** dsh's permission preset for a mode. */
 function presetOf(mode: Mode): string {
-  return mode === 'askBeforeEdits' ? 'read-only' : mode === 'fullAccess' ? 'danger-full-access' : 'workspace-write'
+  return mode === 'askBeforeEdits' || mode === 'plan' ? 'read-only' : mode === 'fullAccess' ? 'danger-full-access' : 'workspace-write'
 }
 
 function subscribe<T>(listeners: Set<(value: T) => void>, listener: (value: T) => void): Disposable {

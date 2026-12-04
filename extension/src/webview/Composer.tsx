@@ -67,6 +67,8 @@ export function Composer({
   steer?: RefObject<() => void>
 }) {
   const [removed, setRemoved] = useState<readonly string[]>([])
+  /** A switch into or out of Plan mode, waiting for its cost to be read and the switch confirmed. */
+  const [asking, setAsking] = useState<Mode | undefined>(undefined)
   const running = state.conversation?.running === true
   const offered = state.composer.offered
   const offeredKey = JSON.stringify(offered)
@@ -116,8 +118,10 @@ export function Composer({
   }
   const keys = sendKeys(state.settings.sendWithEnter)
   const queued = state.conversation?.queued ?? []
+  const cost = asking === undefined ? undefined : modeSwitchCost(state, asking)
   return (
     <div className="composer">
+      {asking !== undefined && cost !== undefined ? <ModeCost to={asking} cost={cost} send={send} done={() => setAsking(undefined)} /> : null}
       {queued.length > 0 ? (
         // Its own scroll, so that a long message pasted does not push the message box and Stop out of view.
         <ul className="queued" aria-label="Waiting to be sent">
@@ -158,7 +162,7 @@ export function Composer({
       </div>
       <div className="composer-row">
         <span className="composer-choices">
-          <ModeChoice state={state} send={send} newSession={newSession} />
+          <ModeChoice state={state} send={send} newSession={newSession} ask={setAsking} />
           <button type="button" className="secondary" title="Attach a file of this folder (or type @)" aria-label="Attach a file" onClick={() => send({ type: 'pickFile' })}>
             @ File
           </button>
@@ -293,8 +297,22 @@ export interface NewSession {
   readonly setThinking: (thinking: boolean) => void
 }
 
+/**
+ * Switching a session into Plan mode, or out of it, changes the system prompt: the server reads the whole conversation
+ * again at the next step. With a conversation to read, the switch is said with its cost first (PLAN §4.5); otherwise,
+ * or between the other modes, it happens at once.
+ */
+export function modeSwitchCost(state: PanelState, to: Mode): string | undefined {
+  const conversation = state.conversation
+  if (conversation === undefined || conversation.items.length === 0 || conversation.mode === to || (to !== 'plan' && conversation.mode !== 'plan')) return undefined
+  const used = conversation.context.used
+  const speed = state.server?.readsPerSecond
+  const time = used === undefined || used <= 0 || speed === undefined || speed <= 0 ? '' : `: about ${aboutDuration(used / speed)}`
+  return `${to === 'plan' ? 'Plan mode' : 'Leaving plan mode'} makes the server read this conversation again at the next step${time}.`
+}
+
 /** The session's own mode, as dsh says: one the panel does not offer is drawn as such, in red, and not to be chosen. */
-function ModeChoice({ state, send, newSession }: { state: PanelState; send: Send; newSession: NewSession }) {
+function ModeChoice({ state, send, newSession, ask }: { state: PanelState; send: Send; newSession: NewSession; ask: (mode: Mode) => void }) {
   const conversation = state.conversation
   const mode = conversation === undefined ? newSession.mode : conversation.mode
   const described = state.composer.modes.find((option) => option.mode === mode)
@@ -310,6 +328,7 @@ function ModeChoice({ state, send, newSession }: { state: PanelState; send: Send
         const chosen = state.composer.modes.find((option) => option.mode === event.target.value)?.mode
         if (chosen === undefined) return
         if (conversation === undefined) newSession.setMode(chosen)
+        else if (modeSwitchCost(state, chosen) !== undefined) ask(chosen)
         else send({ type: 'setMode', mode: chosen })
       }}
     >
@@ -329,6 +348,41 @@ function ModeChoice({ state, send, newSession }: { state: PanelState; send: Send
         </option>
       ))}
     </select>
+  )
+}
+
+/** The cost of a switch into or out of Plan mode, said before it happens, with the switch and a way back. */
+function ModeCost({ to, cost, send, done }: { to: Mode; cost: string; send: Send; done: () => void }) {
+  const go = useRef<HTMLButtonElement>(null)
+  useEffect(() => go.current?.focus(), [])
+  return (
+    <div
+      className="mode-cost notice warning"
+      role="group"
+      aria-label="Change the mode"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return
+        event.preventDefault()
+        event.stopPropagation()
+        done()
+      }}
+    >
+      <span>{cost}</span>
+      <button
+        ref={go}
+        type="button"
+        className="link"
+        onClick={() => {
+          send({ type: 'setMode', mode: to })
+          done()
+        }}
+      >
+        Switch to {MODES[to].label}
+      </button>
+      <button type="button" className="link" onClick={done}>
+        Keep the mode
+      </button>
+    </div>
   )
 }
 

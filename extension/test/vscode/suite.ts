@@ -207,6 +207,23 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
+    'Plan is a mode to choose, a session exported as Markdown opens in an editor, and the folder remembers its session for every window',
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      assert.deepEqual(host.state.composer.modes.map((mode) => mode.mode), ['edit', 'askBeforeEdits', 'plan'])
+      const sessionId = host.state.conversation?.sessionId ?? ''
+      await host.handle({ type: 'exportSession', id: sessionId })
+      await until(() => vscode.window.activeTextEditor?.document.languageId === 'markdown' && vscode.window.activeTextEditor.document.isUntitled, 'the export in an editor')
+      assert.match(vscode.window.activeTextEditor?.document.getText() ?? '', /^# An earlier session\n/)
+      await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor')
+      // Restarted (another window, as far as the host can tell): the same session opens again.
+      testing.restart({ backend: () => fake, findInstall: async () => OK, monitor: async () => undefined })
+      await until(() => testing.host().state.conversation?.sessionId === sessionId, 'the session reopened')
+    },
+  ],
+  [
     '"Fieldbook: Run Doctor" runs fieldbook doctor in a terminal: the fieldbook command of the Fieldbook home in use',
     async () => {
       // A Fieldbook home of the test's own, whose fieldbook command only notes that it ran: never the tester's own.

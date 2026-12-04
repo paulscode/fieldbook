@@ -148,15 +148,18 @@
           "type": "string",
           "enum": [
             "edit",
-            "askBeforeEdits"
+            "askBeforeEdits",
+            "plan"
           ],
           "enumItemLabels": [
             "Edit this folder",
-            "Ask before edits"
+            "Ask before edits",
+            "Plan"
           ],
           "enumDescriptions": [
             "Changes files in this folder and runs commands in the sandbox. Asks before changing anything outside it.",
-            "Reads and explores freely. Asks before every change. Slower: each change is an extra round trip to the server."
+            "Reads and explores freely. Asks before every change. Slower: each change is an extra round trip to the server.",
+            "Explores and writes a plan, and changes nothing until you approve it. Its plan is carried out in a new session, in \"Edit this folder\"."
           ],
           "default": "edit",
           "scope": "resource",
