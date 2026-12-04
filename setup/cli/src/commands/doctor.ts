@@ -57,6 +57,9 @@ Usage: fieldbook doctor [--report] [--json] [--question]
   --question  also put a short question to the server through the agent, as setup does, and say how long the
               answer took; never while a session of this computer is running
 
+Whether Node and DeepSeek Harness are whole is told by the lists of their files made when they were installed: they
+find damage, not a change made by a program running as you, which could change a list too.
+
 Exit code 0 when everything that matters works (lines marked ! are worth a look, but do not count); 1 when
 something does not; 3 when Fieldbook is not set up on this computer.
 `
@@ -271,7 +274,7 @@ async function installCheck(install: InstallRecord, pin: PinJson | undefined): P
   if (problems.length > 0) return check('install', 'fail', 'The install is not as Fieldbook put it.', ...problems, ...fixes)
   const installed = `Fieldbook ${install.core.version ?? VERSION}, Node ${install.node.version}, DeepSeek Harness ${install.dsh.version}`
   if (nodeProblems === undefined) {
-    return check('install', 'warn', `Installed as pinned: ${installed}. Whether Node is whole cannot be told: ${nodeDir} has no list of its files, which setup.sh writes when it unpacks Node.`)
+    return check('install', 'warn', `Installed as pinned: ${installed}. Whether Node is whole cannot be told: ${nodeDir} has no list of its files, which setup.sh writes when it unpacks Node.`, "Run setup.sh from Fieldbook's release bundle again: it unpacks Node anew, with the list.")
   }
   return check('install', 'ok', `Installed as pinned, and whole: ${installed}`)
 }

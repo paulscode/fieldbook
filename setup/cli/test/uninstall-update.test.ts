@@ -370,6 +370,17 @@ describe('fieldbook update', () => {
     expect(help.stdout).toBe(UPDATE_HELP)
   })
 
+  it("warns, and says to run setup.sh again, when Node's list of files is gone", async () => {
+    const nodeDir = paths.nodeDir('24.22.3')
+    mkdirSync(join(nodeDir, 'bin'), { recursive: true })
+    symlinkSync(process.execPath, join(nodeDir, 'bin', 'node'))
+    await saveConfig(paths.configJson, defaultConfig('YOUR-SERVER.local'))
+    await writeInstall(paths.installJson, { version: 1, node: { path: join(nodeDir, 'bin', 'node'), version: '24.22.3' }, dsh: { root: paths.dshDir('0.2.2-rc.5'), version: '0.2.2-rc.5' }, core: { pin: join(paths.dataDir, 'core', '0.1.0', 'pin'), guard: join(paths.dataDir, 'core', '0.1.0', 'dsh-plugins', 'fieldbook-guard.mjs') }, sandbox: null })
+    const out = io()
+    await main(['update', '--dry-run'], out)
+    expect(out.stdout).toMatch(/! Whether Node 24\.22\.3 is whole cannot be told: it has no list of its files\.\n {5}Run setup\.sh from Fieldbook's release bundle again/)
+  })
+
   it("runs no Node but Fieldbook's own copy, whatever install.json names", async () => {
     await saveConfig(paths.configJson, defaultConfig('YOUR-SERVER.local'))
     await writeInstall(paths.installJson, { version: 1, node: { path: process.execPath, version: '24.22.3' }, dsh: { root: paths.dshDir('0.2.2-rc.5'), version: '0.2.2-rc.5' }, core: { pin: join(paths.dataDir, 'core', '0.1.0', 'pin'), guard: join(paths.dataDir, 'core', '0.1.0', 'dsh-plugins', 'fieldbook-guard.mjs') }, sandbox: null })

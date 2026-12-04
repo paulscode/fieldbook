@@ -31,6 +31,7 @@ It checks Fieldbook's Node, DeepSeek Harness, Fieldbook's core, pin files and gu
 DeepSeek Harness's patch, and installs again what is missing or changed: every file of Node and of DeepSeek Harness
 against the lists of them made when they were installed (Node's, the one Fieldbook was built with), the rest against
 what is built into Fieldbook. The agent is stopped first if what it runs is replaced and no session is running.
+The lists find damage, not a change made by a program running as you, which could change a list too.
 
   --dry-run   say what would be repaired; change nothing
 
@@ -94,7 +95,9 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
     report.fail(`Fieldbook's copy of Node is not as the pin says: ${nodeProblems.join(' ')}`, "Run setup.sh from Fieldbook's release bundle again: it installs Node anew, then everything else.")
     return EXIT.install
   }
-  report.ok(`Node ${install.node.version}${nodeProblems === undefined ? ' (whether it is whole cannot be told: it has no list of its files)' : ', whole'}`)
+  if (nodeProblems === undefined) {
+    report.warn(`Whether Node ${install.node.version} is whole cannot be told: it has no list of its files.`, "Run setup.sh from Fieldbook's release bundle again: it unpacks Node anew, with the list.")
+  } else report.ok(`Node ${install.node.version}, whole`)
 
   // The core and its pin files, exactly as built.
   let core

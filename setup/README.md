@@ -134,6 +134,9 @@ instead, such as `~/projects/app`.
   missing or changed: every file of Node against the list of its files Fieldbook was built with, every file of
   DeepSeek Harness against the list made when npm had installed it, and Fieldbook's core, its pin files and its guard
   against the digests built into the core. Node it cannot install from here (it runs on it): it says to run setup.sh.
+  The DeepSeek Harness list is in its own folder: it finds damage, not a change made by a program running as you,
+  which could change the list too (Node's list is vouched for by what Fieldbook was built with; the core and its pin
+  are as safe as the folder they are in).
 - `fieldbook uninstall` stops the agent and removes the command, Node, DeepSeek Harness, Fieldbook's core, the
   configuration, the logs and the downloads: only the files and folders Fieldbook names in its own folders, never
   anything through a link; whatever else is there stays, and it says what. Your sessions are kept unless `--purge`.
