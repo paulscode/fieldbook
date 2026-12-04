@@ -961,7 +961,7 @@ export const MODES_AND_RULES: readonly Fixture[] = [
   {
     name: 'web-search-no-scope',
     about: "web search on, but the server does not let this computer's token use it",
-    state: base({ composer: { ...base().composer, webSearch: { on: true, state: 'no-scope', ask: true } }, notices: [{ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [] }] }),
+    state: base({ composer: { ...base().composer, webSearch: { on: true, state: 'no-scope', ask: true } }, notices: [{ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart agent' }] }] }),
   },
   {
     name: 'web-tools',

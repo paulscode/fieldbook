@@ -11,7 +11,7 @@
 // window closing); and the privacy panel's check runs against the install.
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -128,6 +128,8 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
       health: directHealth,
       confirm: async (message) => {
         dialogs.push(message)
+        // Where the prompts go: yes, the server the test named. The other dialogs are answered in turn.
+        if (message.startsWith('Send your prompts and code to ')) return true
         return answers.shift() ?? false
       },
       details: { line: (text) => void details.push(text) },
@@ -143,6 +145,12 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     const built = spawnSync(process.execPath, [join(REPO, 'scripts', 'build-setup.mjs')], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`the build of the bundle failed: ${built.stderr}`)
     bundle = join(REPO, 'dist', 'fieldbook-setup-0.1.0-linux')
+    // The extension's own copy of setup, built from its folder as `npm run build --workspace extension` builds it, is
+    // the release bundle's, byte for byte.
+    const extension = spawnSync(process.execPath, [join(REPO, 'extension', 'build.mjs')], { cwd: join(REPO, 'extension'), encoding: 'utf8' })
+    if (extension.status !== 0) throw new Error(`the build of the extension failed: ${extension.stderr}`)
+    const differ = spawnSync('diff', ['-r', bundle, join(REPO, 'extension', 'dist', 'setup')], { encoding: 'utf8' })
+    if (differ.status !== 0) throw new Error(`the extension's copy of setup is not the release bundle's: ${differ.stdout}`)
     mkdirSync(join(tmpdir(), 's66'), { recursive: true })
     root = mkdtempSync(join(tmpdir(), 's66', 'firstrun-'))
     mkdirSync(join(root, 'home'))
@@ -151,7 +159,9 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     mkdirSync(join(fb(), 'cache'), { mode: 0o700 })
     writeFileSync(join(fb(), 'data', 'made-folders'), `${fb()}\n`, { mode: 0o600 })
     copyFileSync(ARCHIVE, join(fb(), 'cache', ARCHIVE_NAME))
-    symlinkSync(NPM_CACHE ?? '', join(fb(), 'cache', 'npm'))
+    // A copy of npm's cache of the home's own: two setups run at once here, and must not touch the shared one.
+    const copied = spawnSync('cp', ['-a', NPM_CACHE ?? '', join(fb(), 'cache', 'npm')])
+    if (copied.status !== 0) throw new Error("npm's cache could not be copied")
     token = readFileSync(settings.tokenFile, 'utf8').trim()
     front = await pairingFront(settings.server, token)
   })
@@ -164,11 +174,18 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     rmSync(root, { recursive: true, force: true })
   })
 
-  it("installs the agent with setup's own steps, and ticks the step", async () => {
+  it("installs the agent with setup's own steps, and ticks the step; a second window's install at once is told another runs", async () => {
     const run = firstRun()
+    const other = firstRun()
     expect(run.view().install.state).toBe('todo')
-    await run.install()
+    const first = run.install()
+    // The second window's starts once the first holds the lock (it took it before it touched Node).
+    for (let tries = 0; tries < 300 && !existsSync(join(fb(), 'data', 'setup.lock')); tries += 1) await new Promise((resolve) => setTimeout(resolve, 50))
+    await other.install()
+    expect(other.view().install).toMatchObject({ state: 'failed', problem: { text: expect.stringMatching(/^Fieldbook's setup is running already \(process \d+\), in another window or a terminal\./) } })
+    await first
     expect(run.view().install).toMatchObject({ state: 'done' })
+    expect(existsSync(join(fb(), 'data', 'setup.lock'))).toBe(false)
     expect(await whatExists(paths())).toEqual({ installed: true, connected: false, recorded: false })
     expect(details.join('\n')).toMatch(/Using the Node archive downloaded before/)
     expect(details.join('\n')).toMatch(/✓ Installed DeepSeek Harness 0\.2\.2-rc\.5/)
@@ -189,6 +206,7 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     expect(code, `${JSON.stringify(run.view())}\n${details.slice(-40).join('\n')}`).toBe('TEST-0001')
     await connecting
     expect(dialogs).toContain("Turn on web search for Fieldbook's agent?")
+    expect(dialogs).toContain('Send your prompts and code to 127.0.0.1?')
     expect(front.asked.at(-1)?.wants).toEqual(['inference', 'web'])
     const view = run.view()
     expect(view.check.lines.filter((line) => line.mark === 'fail')).toEqual([])
@@ -204,6 +222,7 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
 
   it("connects to the test server itself with a pasted token, which goes only to setup's stdin", async () => {
     const run = firstRun()
+    const before = details.length
     await run.connect(settings?.server ?? '', 'ask', false)
     expect(run.view().connect).toMatchObject({ how: 'paste', state: 'todo' })
     await run.token(token)
@@ -216,6 +235,8 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     expect(config?.options.commandsNetworkChosen).toBe('ask')
     expect(config?.options.webSearch).toBeUndefined()
     expect(details.join('\n')).not.toContain(token)
+    // The agent the pairing left running, idle, was stopped before setup wrote its home, and started again after.
+    expect(details.slice(before).join('\n')).toContain('Stopped the agent, which nothing used, while setup writes its configuration and checks it')
   })
 
   it('stops a pairing on Cancel, and stores nothing', async () => {
