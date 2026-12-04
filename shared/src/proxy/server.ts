@@ -13,7 +13,9 @@
 // all, both ways (then every connection is closed, and new ones refused, until the session is over); and each
 // connection closed after IDLE_MS with nothing sent either way. When the session ends, or dsh or the supervisor
 // stops, every connection is closed at once.
+import { closeSync, constants, openSync } from 'node:fs'
 import { chmod, lstat, rm } from 'node:fs/promises'
+import { basename, dirname } from 'node:path'
 import { createServer, request as httpRequest } from 'node:http'
 import type { IncomingMessage, OutgoingHttpHeaders, Server, ServerResponse } from 'node:http'
 import { connect as netConnect } from 'node:net'
@@ -31,6 +33,9 @@ export const MAX_BYTES = 16 * 1024 ** 3
 
 /** A connection with nothing sent either way for this long is closed: five minutes. */
 export const IDLE_MS = 5 * 60_000
+
+/** The longest path a unix socket can be made at on Linux, in bytes, its final NUL left out. */
+const MAX_SOCKET_PATH = 107
 
 /** How long connecting to a site may take. */
 const CONNECT_MS = 15_000
@@ -90,13 +95,22 @@ export class SessionProxy {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
     const proxy = new SessionProxy(options)
-    await new Promise<void>((resolve, reject) => {
-      proxy.#server.once('error', reject)
-      proxy.#server.listen(options.socketPath, () => {
-        proxy.#server.off('error', reject)
-        resolve()
+    // A socket's path holds 107 bytes at most, and a session's in a long data folder can be longer: then it is made
+    // through the folder's descriptor, /proc/self/fd/N/<name>, which is short, and names the same place.
+    const long = Buffer.byteLength(options.socketPath) > MAX_SOCKET_PATH
+    const folder = long ? openSync(dirname(options.socketPath), constants.O_RDONLY | constants.O_DIRECTORY) : undefined
+    try {
+      const at = folder === undefined ? options.socketPath : `/proc/self/fd/${folder}/${basename(options.socketPath)}`
+      await new Promise<void>((resolve, reject) => {
+        proxy.#server.once('error', reject)
+        proxy.#server.listen(at, () => {
+          proxy.#server.off('error', reject)
+          resolve()
+        })
       })
-    })
+    } finally {
+      if (folder !== undefined) closeSync(folder)
+    }
     await chmod(options.socketPath, 0o600)
     return proxy
   }
