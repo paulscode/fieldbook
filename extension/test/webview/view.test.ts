@@ -1,7 +1,7 @@
 // What the panel works out from the state to draw it: rows, line diffs, what a screen reader is told, numbers in words.
 import { describe, expect, it } from 'vitest'
 import type { Item, PanelSettings, ToolItem } from '../../src/shared/model.ts'
-import { clock, contextMeter, exploredTitle, finishedSentences, lineDiff, rowsOf, speedLine, spoken, tokensShort } from '../../src/webview/view.ts'
+import { clock, contextMeter, exploredTitle, finishedSentences, lineDiff, rowsOf, speedLine, spoken, statusLead, statusParts, statusWords, tokensShort } from '../../src/webview/view.ts'
 
 const FOLDED: PanelSettings = { sendWithEnter: true, showThinking: 'folded' }
 
@@ -78,6 +78,23 @@ describe('what a screen reader is told of an answer being written', () => {
 
   it('leaves out the marks of Markdown', () => {
     expect(spoken('## Fixed\n\nThe **timer** is cleared in `finally`. See [retry.ts](src/retry.ts).')).toBe('Fixed The timer is cleared in finally . See retry.ts.')
+  })
+})
+
+describe('the status line', () => {
+  it('draws what is between backticks as code, whole, with its hidden characters named', () => {
+    expect(statusParts('Running `npm test`')).toEqual({ before: 'Running ', code: 'npm test', after: '' })
+    expect(statusParts('Running `echo `date``')).toEqual({ before: 'Running ', code: 'echo `date`', after: '' })
+    expect(statusParts('Running `rm \u202Ex`')).toEqual({ before: 'Running ', code: 'rm ⟨U+202E⟩x', after: '' })
+    expect(statusParts("Waiting for a subagent: \u202Ereading")).toEqual({ before: 'Waiting for a subagent: ⟨U+202E⟩reading', code: undefined, after: '' })
+    expect(statusWords('Running `npm test`')).toBe('Running npm test')
+  })
+
+  it('is announced again when its lead words change, not when its numbers move', () => {
+    expect(statusLead('Reading the prompt: about 12,400 of 20,100 tokens')).toBe(statusLead('Reading the prompt: about 15,000 of 20,100 tokens'))
+    expect(statusLead('Reading the prompt: about 12,400 of 20,100 tokens')).not.toBe(statusLead('The server is reading this conversation again: about 9,000 of 31,000 tokens'))
+    expect(statusLead("Can't reach ai-server.local. Trying again in 10 s")).toBe(statusLead("Can't reach ai-server.local. Trying again in 9 s"))
+    expect(statusLead('Writing · 38 tokens a second')).toBe(statusLead('Writing'))
   })
 })
 

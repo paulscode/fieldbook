@@ -857,6 +857,14 @@ button.tool-line:hover:not(:disabled) {
   border-left-color: var(--vscode-errorForeground);
 }
 
+.status-text code {
+  font-family: var(--vscode-editor-font-family, monospace);
+  background: var(--vscode-textCodeBlock-background, transparent);
+  padding: 0 2px;
+  border-radius: 2px;
+  overflow-wrap: anywhere;
+}
+
 .status-clock {
   font-variant-numeric: tabular-nums;
 }

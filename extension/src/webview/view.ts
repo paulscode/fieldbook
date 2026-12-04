@@ -1,5 +1,6 @@
 // What the panel works out from the state to draw it: no decisions, only presentation. Pure, so it is tested alone.
 import type { Item, PanelSettings, ServerView, ToolItem } from '../shared/model.ts'
+import { showControls } from '../shared/text.ts'
 
 // --- The conversation's rows ---
 
@@ -110,6 +111,35 @@ export function lineDiff(before: string, after: string): DiffLine[] {
   while (i < a.length) lines.push({ op: 'removed', text: a[i++] as string })
   while (j < b.length) lines.push({ op: 'added', text: b[j++] as string })
   return lines
+}
+
+// --- The status line ---
+
+/**
+ * The status line's text in its parts: what phases.ts writes between backticks (the command of "Running `npm test`")
+ * is drawn as code. From the first backtick to the last, so that a command with backticks of its own stays whole. The
+ * line carries what the model chose (a command, a file's name, a subagent's label): hidden characters are named.
+ */
+export function statusParts(text: string): { readonly before: string; readonly code: string | undefined; readonly after: string } {
+  const first = text.indexOf('`')
+  const last = text.lastIndexOf('`')
+  if (first === -1 || last <= first + 1) return { before: showControls(text), code: undefined, after: '' }
+  return { before: showControls(text.slice(0, first)), code: showControls(text.slice(first + 1, last)), after: showControls(text.slice(last + 1)) }
+}
+
+/** The status line as it is said: its code without the backticks. */
+export function statusWords(text: string): string {
+  const parts = statusParts(text)
+  return parts.code === undefined ? parts.before : `${parts.before}${parts.code}${parts.after}`
+}
+
+/**
+ * What of the status line is announced when it changes: its phase, its tone, its buttons, and its words up to the
+ * first colon or `·` with the numbers left out. "The server is reading this conversation again" is said when the
+ * reading of the prompt turns into it; the numbers that move every second are not.
+ */
+export function statusLead(text: string): string {
+  return (text.split(/[:·]/, 1)[0] ?? '').replace(/\d[\d,.]*/g, '#').trim()
 }
 
 // --- What a screen reader is told ---

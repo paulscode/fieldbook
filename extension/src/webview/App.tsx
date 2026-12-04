@@ -255,7 +255,7 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
             className="row"
             tabIndex={row.id === tabbable ? 0 : -1}
             aria-posinset={index + 1}
-            aria-setsize={rows.length}
+            aria-setsize={conversation.hasOlder ? -1 : rows.length}
             aria-label={rowLabel(row)}
             onFocus={(event) => {
               if (event.target === event.currentTarget) setCurrent(row.id)
