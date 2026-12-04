@@ -12,7 +12,7 @@ import { findGit } from './git.ts'
 import type { GitTool } from './git.ts'
 import { foldersOf, restoreFiles } from './restore.ts'
 import type { RestoreStep } from './restore.ts'
-import { shadowLayout, ShadowRepo, SnapshotError } from './store.ts'
+import { MAX_FILES, shadowLayout, ShadowRepo, SnapshotError } from './store.ts'
 import type { SnapshotRecord } from './store.ts'
 import type { CheckpointAvailability, CheckpointProblem, TurnCheckpoint, UndoOutcome, UndoPlan } from './types.ts'
 
@@ -42,6 +42,12 @@ const MAX_TURNS = 2000
 /** A snapshot no turn uses is let go once it is this old (a window's "before" whose turn never came). */
 const LOOSE_SNAPSHOT_MS = 60 * 60_000
 
+/** The most a folder's state file may hold, in bytes. */
+export const MAX_STATE_BYTES = 8 * 1024 * 1024
+
+/** How long a folder found to have too many files is not looked at again. */
+const TOO_MANY_MS = 10 * 60_000
+
 /** A turn's record, as the state file keeps it. */
 export interface TurnRecord {
   readonly sessionId: string
@@ -57,7 +63,7 @@ export interface TurnRecord {
   others: string[]
   otherSessions: number
   backgroundCommands: boolean
-  view: Pick<TurnCheckpoint, 'files' | 'filesTotal' | 'added' | 'removed' | 'protectedGit' | 'newRepos' | 'skipped'> | null
+  view: (Pick<TurnCheckpoint, 'files' | 'filesTotal' | 'added' | 'removed' | 'protectedGit' | 'newRepos' | 'skipped'> & { readonly protectedFiles?: readonly string[] }) | null
   undoneAt: number | null
 }
 
@@ -72,18 +78,20 @@ interface FolderState {
 export interface CheckpointServiceOptions {
   /** `<state folder>/checkpoints`. */
   readonly root: string
-  /** The PATH git is looked for in. */
-  readonly pathVariable: string | undefined
   /** config.json's checkpoint settings, read again each time. */
   readonly settings: () => Promise<CheckpointSettings>
   /** Why sessions are not opened in a folder (the session-folder rule), or `undefined` when they may be. */
   readonly refusal: (folder: string) => string | undefined
-  /** Whether a session runs in the folder now: undo waits until none does. */
-  readonly runningIn?: (folder: string) => boolean
+  /**
+   * Why undo must wait in a folder: a session, a subagent or a background command runs in it, in a folder above it or
+   * in one inside it. `undefined` when nothing does.
+   */
+  readonly busyIn?: (folder: string) => Promise<string | undefined>
   readonly log: (line: string) => void
-  /** Look for git again after this long, when it was not found. */
-  readonly gitRetryMs?: number
-  readonly findGit?: typeof findGit
+  /** The most files a snapshot takes: MAX_FILES, by default (tests make it small). */
+  readonly maxFiles?: number
+  /** How git is found (findGit, by default). */
+  readonly findGit?: () => Promise<GitTool | undefined>
 }
 
 /** A request the service declines, with a code for the control socket. */
@@ -105,6 +113,8 @@ class Folder {
   #queue: Promise<unknown> = Promise.resolve()
   /** The first snapshot, while it is being taken: later ones wait for it. */
   firstSnapshot: Promise<unknown> | undefined
+  /** Until when the folder is known to have too many files: snapshots are refused at once meanwhile. */
+  tooManyUntil = 0
 
   constructor(repo: ShadowRepo, state: FolderState) {
     this.repo = repo
@@ -119,37 +129,52 @@ class Folder {
 
   async save(): Promise<void> {
     if (this.state.turns.length > MAX_TURNS) this.state.turns = this.state.turns.slice(-MAX_TURNS)
+    // At most MAX_STATE_BYTES: the oldest turns go first, and the snapshots only they used with them at the next prune.
+    while (this.state.turns.length > 1 && Buffer.byteLength(JSON.stringify(this.state)) > MAX_STATE_BYTES) this.state.turns = this.state.turns.slice(Math.ceil(this.state.turns.length / 10))
     await this.repo.writeState(this.state)
   }
 }
 
 export class CheckpointService {
   readonly #options: CheckpointServiceOptions
-  #git: { tool: GitTool | undefined; at: number } | undefined
+  #git: GitTool | undefined
   readonly #folders = new Map<string, Promise<Folder>>()
+  /** Snapshots the tracker still holds (a turn's start not yet recorded, a window's "before"): never let go. */
+  readonly #pins = new Map<string, number>()
 
   constructor(options: CheckpointServiceOptions) {
     this.#options = options
   }
 
-  /** git, found once (and looked for again a while after it was not). */
+  /** git, found once; looked for again each time it is asked for while it is missing (installed meanwhile). */
   async gitTool(): Promise<GitTool | undefined> {
-    const retryMs = this.#options.gitRetryMs ?? 10 * 60_000
-    if (this.#git === undefined || (this.#git.tool === undefined && Date.now() - this.#git.at > retryMs)) {
-      const tool = await (this.#options.findGit ?? findGit)(this.#options.pathVariable)
-      this.#git = { tool, at: Date.now() }
-      if (tool === undefined) this.#options.log('checkpoints are off: git 2.25 or newer was not found on the PATH')
+    if (this.#git === undefined) {
+      this.#git = await (this.#options.findGit ?? (() => findGit()))()
+      if (this.#git === undefined) this.#options.log('checkpoints are off: git 2.25 or newer was not found in the system\'s folders')
     }
-    return this.#git.tool
+    return this.#git
+  }
+
+  /** Keep a snapshot from being let go until it is unpinned. */
+  pin(id: string): void {
+    this.#pins.set(id, (this.#pins.get(id) ?? 0) + 1)
+  }
+
+  unpin(id: string): void {
+    const count = (this.#pins.get(id) ?? 0) - 1
+    if (count > 0) this.#pins.set(id, count)
+    else this.#pins.delete(id)
   }
 
   /** Whether checkpoints work for a folder (a session's, as dsh names it), and why not. */
   async availability(folder: string): Promise<CheckpointAvailability> {
     const settings = await this.#options.settings()
     if (!settings.enabled) return { available: false, problem: 'off', message: 'Checkpoints are turned off in Fieldbook\'s configuration (config.json, "checkpoints").' }
-    if ((await this.gitTool()) === undefined) return { available: false, problem: 'no-git', message: 'Undo is off: it needs git (2.25 or newer).' }
+    const tool = await this.gitTool()
+    if (tool === undefined) return { available: false, problem: 'no-git', message: 'Undo is off: it needs git (2.25 or newer).' }
     const real = await realFolder(folder)
     if (real === undefined) return { available: false, problem: 'failed', message: 'The folder cannot be found.' }
+    if (CheckpointService.relativePath(real, tool.path) !== undefined) return { available: false, problem: 'no-git', message: 'The git Fieldbook found is inside this folder, so it does not run it here.' }
     const refused = this.#options.refusal(real)
     if (refused !== undefined) return { available: false, problem: 'folder-refused', message: refused }
     return { available: true, problem: null, message: null }
@@ -183,12 +208,21 @@ export class CheckpointService {
    * @throws SnapshotError
    */
   async snapshot(folder: string): Promise<SnapshotRecord> {
-    const settings = await this.#options.settings()
     const opened = await this.#folder(folder)
     return opened.serial(async () => {
+      // Each time: the setting may have been turned off since the folder was opened.
+      const settings = await this.#options.settings()
+      if (!settings.enabled) throw new SnapshotError('off', 'Checkpoints are turned off in Fieldbook\'s configuration (config.json, "checkpoints").')
+      if (Date.now() < opened.tooManyUntil) throw new SnapshotError('too-many-files', `This folder has more than ${MAX_FILES.toLocaleString('en-US')} files that .gitignore does not leave out, more than checkpoints take.`)
       const first = !(await opened.repo.hasIndex())
       const started = Date.now()
-      const record = await opened.repo.snapshot({ maxFileBytes: settings.maxFileBytes })
+      let record: SnapshotRecord
+      try {
+        record = await opened.repo.snapshot({ maxFileBytes: settings.maxFileBytes, maxFiles: this.#options.maxFiles })
+      } catch (error) {
+        if (error instanceof SnapshotError && error.problem === 'too-many-files') opened.tooManyUntil = Date.now() + TOO_MANY_MS
+        throw error
+      }
       if (first) this.#options.log(`checkpoints: first snapshot of ${opened.state.folder} took ${Math.round((Date.now() - started) / 1000)} s`)
       opened.state.snapshots.push(record)
       await opened.save()
@@ -205,18 +239,38 @@ export class CheckpointService {
     const availability = await this.availability(folder)
     if (!availability.available) return availability
     const opened = await this.#folder(folder)
-    if (await opened.repo.hasIndex()) return { state: 'ready' }
-    opened.firstSnapshot ??= this.snapshot(folder).catch((error: unknown) => this.#options.log(`checkpoints: the first snapshot of ${opened.state.folder} failed: ${messageOf(error)}`))
+    // Its index appears while the first snapshot is taken: ready only once that has finished.
+    if (opened.firstSnapshot === undefined && opened.state.snapshots.length > 0) return { state: 'ready' }
+    if (opened.firstSnapshot === undefined) {
+      const first = this.snapshot(folder)
+        .then(() => undefined)
+        .catch((error: unknown) => this.#options.log(`checkpoints: the first snapshot of ${opened.state.folder} failed: ${messageOf(error)}`))
+        .finally(() => {
+          if (opened.firstSnapshot === first) opened.firstSnapshot = undefined
+        })
+      opened.firstSnapshot = first
+    }
     return { state: 'preparing' }
   }
 
-  /** A turn began: its record says so (`running`), until it ends. */
-  async openTurn(folder: string, sessionId: string, turn: number, startedAt: number): Promise<void> {
+  /**
+   * A turn began: its record says so (`running`), until it ends. Its snapshot of the start is recorded with it as soon
+   * as it is taken, so that nothing lets it go meanwhile (a forget, a prune).
+   */
+  async openTurn(folder: string, sessionId: string, turn: number, startedAt: number, before?: Promise<SnapshotRecord | SnapshotError>): Promise<void> {
     const opened = await this.#folder(folder).catch(() => undefined)
     if (opened === undefined) return
     await opened.serial(async () => {
       if (findTurn(opened.state, sessionId, turn) !== undefined) return
       opened.state.turns.push(newRecord(sessionId, turn, startedAt))
+      await opened.save()
+    })
+    const taken = await before
+    if (taken === undefined || taken instanceof SnapshotError) return
+    await opened.serial(async () => {
+      const record = findTurn(opened.state, sessionId, turn)
+      if (record === undefined || record.before !== null) return
+      record.before = taken.id
       await opened.save()
     })
   }
@@ -264,13 +318,15 @@ export class CheckpointService {
         record.after = input.after.id
         try {
           const { raw, numstat } = await opened.repo.diff(input.before.tree, input.after.tree)
-          const listed = changedFiles(raw, numstat)
           const skipped = [...new Set([...input.before.skipped, ...input.after.skipped])].sort()
+          const protectedPrefixes = [...new Set([...(input.before.protectedPrefixes ?? []), ...(input.after.protectedPrefixes ?? [])])]
+          const listed = changedFiles(raw, numstat, { skipped: new Set(skipped), protectedPrefixes })
           record.view = {
             files: listed.files,
             filesTotal: listed.total,
             added: listed.added,
             removed: listed.removed,
+            protectedFiles: listed.protected,
             protectedGit: changedGitFiles(input.before.git, input.after.git),
             newRepos: newRepositories(input.before.nested, input.after.nested),
             skipped,
@@ -346,6 +402,7 @@ export class CheckpointService {
       protectedGit: changedGitFiles(before.git, after.git),
       newRepos: newRepositories(before.nested, after.nested),
       late: record.late,
+      protectedPrefixes: [...new Set([...(before.protectedPrefixes ?? []), ...(after.protectedPrefixes ?? []), ...(now.protectedPrefixes ?? [])])],
     })
     return { ...plan, changes: raw }
   }
@@ -357,9 +414,7 @@ export class CheckpointService {
    */
   async undo(folder: string, sessionId: string, turn: number, token: string, extra: readonly string[]): Promise<UndoOutcome> {
     const opened = await this.#folder(folder)
-    if (this.#options.runningIn?.(opened.state.folder) === true) {
-      throw new CheckpointRefusal('running', 'A session is running in this folder: undo waits until nothing runs there, so that no command changes a file while it is put back.')
-    }
+    await this.#refuseWhileBusy(opened)
     const { record, before, after } = this.#complete(opened, sessionId, turn)
     const now = await this.snapshot(folder)
     const settings = await this.#options.settings()
@@ -388,12 +443,20 @@ export class CheckpointService {
         }
       }
       const foldersBefore = foldersOf(await this.#treePaths(opened, before.tree))
-      const done = await restoreFiles(opened.state.folder, steps, foldersBefore)
+      // Asked again just before the writes: the snapshot and the plan may have taken minutes.
+      await this.#refuseWhileBusy(opened)
+      const done = await restoreFiles(opened.state.folder, steps, { foldersBefore, turnStartedAt: before.startedAt })
       record.undoneAt = Date.now()
       await opened.save()
       this.#options.log(`checkpoints: undid turn ${record.turn} of ${record.sessionId} in ${opened.state.folder}: ${done.restored.length} restored, ${done.deleted.length} removed, ${done.failed.length + failed.length} failed`)
       return { restored: done.restored, deleted: done.deleted, failed: [...failed, ...done.failed] }
     })
+  }
+
+  /** @throws CheckpointRefusal `running` while anything runs in the folder, above it or inside it. */
+  async #refuseWhileBusy(opened: Folder): Promise<void> {
+    const busy = await this.#options.busyIn?.(opened.state.folder)
+    if (busy !== undefined) throw new CheckpointRefusal('running', `${busy} Undo waits until nothing runs there, so that no command changes a file while it is put back.`)
   }
 
   async #treePaths(opened: Folder, tree: string): Promise<string[]> {
@@ -405,14 +468,21 @@ export class CheckpointService {
     const ids = new Set(sessionIds)
     let forgotten = 0
     for (const opened of await this.#allFolders()) {
-      forgotten += await opened.serial(async () => {
+      const outcome = await opened.serial(async () => {
         const kept = opened.state.turns.filter((record) => !ids.has(record.sessionId))
         const gone = opened.state.turns.length - kept.length
-        if (gone === 0) return 0
+        if (gone === 0) return { gone, empty: false }
         opened.state.turns = kept
+        // No turn left, and nothing held: the whole shadow folder goes, its index (the folder's copies) with it.
+        if (kept.length === 0 && !this.#holds(opened)) {
+          await opened.repo.remove()
+          return { gone, empty: true }
+        }
         await this.#letGo(opened, 0)
-        return gone
+        return { gone, empty: false }
       })
+      if (outcome.empty) this.#folders.delete(opened.state.folder)
+      forgotten += outcome.gone
     }
     return forgotten
   }
@@ -425,9 +495,10 @@ export class CheckpointService {
       const empty = await opened.serial(async () => {
         opened.state.turns = opened.state.turns.filter((record) => (record.endedAt ?? record.startedAt) >= cutoff)
         await this.#letGo(opened, LOOSE_SNAPSHOT_MS)
-        return opened.state.turns.length === 0 && opened.state.snapshots.every((snapshot) => snapshot.doneAt < cutoff)
+        return opened.state.turns.length === 0 && !this.#holds(opened) && opened.state.snapshots.every((snapshot) => snapshot.doneAt < cutoff)
       })
-      const gone = !(await exists(opened.state.folder))
+      // A folder that is not there now (a disk not mounted) keeps its checkpoints until they are old enough to go anyway.
+      const gone = !(await exists(opened.state.folder)) && opened.state.turns.length === 0 && !this.#holds(opened)
       if (empty || gone) {
         await opened.serial(() => opened.repo.remove())
         this.#folders.delete(opened.state.folder)
@@ -439,8 +510,7 @@ export class CheckpointService {
   /** Drop the snapshots no turn uses (older than `minAgeMs`), and what only they held. */
   async #letGo(opened: Folder, minAgeMs: number): Promise<void> {
     const used = new Set(opened.state.turns.flatMap((record) => [record.before, record.after]).filter((id): id is string => id !== null))
-    const latest = opened.state.snapshots.at(-1)?.id
-    const loose = opened.state.snapshots.filter((snapshot) => !used.has(snapshot.id) && snapshot.id !== latest && Date.now() - snapshot.doneAt >= minAgeMs)
+    const loose = opened.state.snapshots.filter((snapshot) => !used.has(snapshot.id) && !this.#pins.has(snapshot.id) && Date.now() - snapshot.doneAt >= minAgeMs)
     if (loose.length > 0) {
       const ids = new Set(loose.map((snapshot) => snapshot.id))
       opened.state.snapshots = opened.state.snapshots.filter((snapshot) => !ids.has(snapshot.id))
@@ -448,6 +518,11 @@ export class CheckpointService {
       await opened.repo.collect()
     }
     await opened.save()
+  }
+
+  /** Whether the tracker holds a snapshot of this folder, or a turn of it is still open. */
+  #holds(opened: Folder): boolean {
+    return opened.state.snapshots.some((snapshot) => this.#pins.has(snapshot.id)) || opened.state.turns.some((record) => record.endedAt === null)
   }
 
   /** Every folder with a shadow repository under the root, opened. */
@@ -542,6 +617,7 @@ export function viewOf(record: TurnRecord): TurnCheckpoint {
     filesTotal: view?.filesTotal ?? 0,
     added: view?.added ?? 0,
     removed: view?.removed ?? 0,
+    protectedFiles: view?.protectedFiles ?? (view?.files ?? []).filter((file) => file.protected).map((file) => file.path),
     protectedGit: view?.protectedGit ?? [],
     newRepos: view?.newRepos ?? [],
     skipped: view?.skipped ?? [],

@@ -368,6 +368,12 @@ describe('a turn that ended, with what it changed in the folder', () => {
     expect(markup).toContain('<li>A file larger than 5 MB is not covered: data.bin.</li>')
   })
 
+  it('warns of files other programs run though the turn changed no file of the folder, and says undo leaves .git', () => {
+    const markup = card({ ...CHANGES, files: [], filesTotal: 0, added: 0, removed: 0, protected: ['.git/config'] })
+    expect(markup).toContain('It changed a file other programs run on their own: <bdi>.git/config</bdi>. Undo never changes .git: look at it yourself.')
+    expect(markup).not.toContain('>Undo<')
+  })
+
   it('says while the snapshot of its end is taken, and why there is none, and lists what the file tools changed without one', () => {
     expect(card({ ...CHANGES, state: 'running', files: [], filesTotal: 0 })).toContain('Taking the snapshot of its end…')
     const none = card({ ...CHANGES, state: 'unavailable', files: [], filesTotal: 0, notes: ['No checkpoint: undo needs git.'] })

@@ -484,9 +484,16 @@ export class FakeBackend implements AgentBackend {
     return this.#sessions.get(sessionId)?.running === true ? 'running' : 'taken'
   }
 
-  async prepareCheckpoints(folder: string): Promise<void> {
+  /** What the next answers to "prepare" say, in turn; `ready` once they are used up. */
+  readonly preparing: ('ready' | 'preparing' | 'off')[] = []
+
+  async prepareCheckpoints(folder: string): Promise<'ready' | 'preparing' | 'off'> {
     this.prepared.push(folder)
+    return this.preparing.shift() ?? 'ready'
   }
+
+  /** Forgets that fail, before one succeeds. */
+  failForget = 0
 
   async turnCheckpoints(_folder: string, sessionId: string): Promise<{ availability: CheckpointAvailability; turns: TurnCheckpoint[] }> {
     return { availability: this.checkpointAvailability, turns: this.checkpointAvailability.available ? [...(this.checkpoints.get(sessionId) ?? [])] : [] }
@@ -530,6 +537,10 @@ export class FakeBackend implements AgentBackend {
   }
 
   async forgetCheckpoints(sessionIds: readonly string[]): Promise<void> {
+    if (this.failForget > 0) {
+      this.failForget -= 1
+      throw new Error('The agent is not running.')
+    }
     this.forgotten.push(...sessionIds)
     for (const id of sessionIds) this.checkpoints.delete(id)
   }

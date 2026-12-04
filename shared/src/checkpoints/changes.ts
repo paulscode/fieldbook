@@ -66,17 +66,34 @@ export function parseNumstat(fields: readonly string[]): Map<string, { added: nu
 }
 
 /** The changed files of a turn, with their line counts, and the totals. */
-export function changedFiles(raw: readonly RawChange[], numstat: ReadonlyMap<string, { added: number | null; removed: number | null }>): { files: ChangedFile[]; total: number; added: number; removed: number } {
+export function changedFiles(
+  raw: readonly RawChange[],
+  numstat: ReadonlyMap<string, { added: number | null; removed: number | null }>,
+  { skipped = new Set<string>(), protectedPrefixes = [] }: { readonly skipped?: ReadonlySet<string>; readonly protectedPrefixes?: readonly string[] } = {},
+): { files: ChangedFile[]; total: number; added: number; removed: number; protected: string[] } {
   let added = 0
   let removed = 0
+  let total = 0
   const files: ChangedFile[] = []
+  const flagged: string[] = []
   for (const change of raw) {
+    // A file left out of either snapshot for its size: its "change" is only that it crossed the limit.
+    if (skipped.has(change.path)) continue
+    total += 1
     const counts = numstat.get(change.path) ?? { added: null, removed: null }
     added += counts.added ?? 0
     removed += counts.removed ?? 0
-    if (files.length < MAX_LISTED) files.push({ path: change.path, status: change.status, added: counts.added, removed: counts.removed, protected: isProtectedRelative(change.path) })
+    const isProtected = isProtectedRelative(change.path) || isUnderAny(change.path, protectedPrefixes)
+    // Every protected change, however many files the turn changed: the list below is cut, this one is not.
+    if (isProtected && flagged.length < MAX_LISTED) flagged.push(change.path)
+    if (files.length < MAX_LISTED) files.push({ path: change.path, status: change.status, added: counts.added, removed: counts.removed, protected: isProtected })
   }
-  return { files, total: raw.length, added, removed }
+  return { files, total, added, removed, protected: flagged }
+}
+
+/** Whether a path is one of these folders or files, or inside one. */
+export function isUnderAny(path: string, prefixes: readonly string[]): boolean {
+  return prefixes.some((prefix) => prefix !== '' && (path === prefix || path.startsWith(`${prefix}/`)))
 }
 
 /** The project's own .git files whose fingerprint differs between two snapshots, or that came or went. */
@@ -105,6 +122,7 @@ export function unavailableTurn(sessionId: string, turn: number, startedAt: numb
     filesTotal: 0,
     added: 0,
     removed: 0,
+    protectedFiles: [],
     protectedGit: [],
     newRepos: [],
     skipped: [],
@@ -129,8 +147,13 @@ export interface Attribution {
 /** Whose change a file is: the turn's, unless others ran meanwhile; then by the file tools, or uncertain. */
 export function ownerOf(path: string, attribution: Attribution): UndoEntry['owner'] {
   const overlapped = attribution.otherSessions > 0 || attribution.backgroundCommands
-  if (!overlapped || attribution.own.has(path)) return 'turn'
-  return attribution.others.has(path) ? 'other' : 'uncertain'
+  if (!overlapped) return 'turn'
+  const own = attribution.own.has(path)
+  const others = attribution.others.has(path)
+  // Both sessions' file tools changed it: neither alone can be said to have.
+  if (own && others) return 'uncertain'
+  if (own) return 'turn'
+  return others ? 'other' : 'uncertain'
 }
 
 /**
@@ -151,6 +174,8 @@ export function undoPlan(input: {
   readonly protectedGit: readonly string[]
   readonly newRepos: readonly string[]
   readonly late: boolean
+  /** Folders or files the project's git configuration names for hooks or includes, in the folder. */
+  readonly protectedPrefixes?: readonly string[]
 }): UndoPlan {
   const entries: UndoEntry[] = []
   const notRestorable: { path: string; why: string }[] = []
@@ -175,7 +200,7 @@ export function undoPlan(input: {
       action: change.before === undefined ? 'delete' : 'restore',
       owner: ownerOf(path, input.attribution),
       changedSince,
-      protected: isProtectedRelative(path),
+      protected: isProtectedRelative(path) || isUnderAny(path, input.protectedPrefixes ?? []),
     })
   }
   const overlap = input.attribution.otherSessions > 0 || input.attribution.backgroundCommands ? { sessions: input.attribution.otherSessions, backgroundCommands: input.attribution.backgroundCommands } : null

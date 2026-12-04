@@ -222,6 +222,7 @@ const PUBLIC_API: string[] = [
   'undoTurn',
   'isProtectedRelative',
   'isSafeRelative',
+  'MAX_UNDO_PATHS',
   'checkpointSettingsOf',
   'DEFAULT_CHECKPOINT_SETTINGS',
 ]

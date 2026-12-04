@@ -5,7 +5,7 @@ import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { AgentUnreachableError, askControl, ControlRefusal, ControlServer, probeSocket } from '../../src/agent/control.ts'
+import { AgentUnreachableError, askControl, ControlRefusal, ControlServer, MAX_LINE_BYTES, probeSocket } from '../../src/agent/control.ts'
 import type { ControlHandler } from '../../src/agent/control.ts'
 import { providerBaseUrl, runningProviderFindings, verifyRunningDsh } from '../../src/agent/dsh.ts'
 import { LockTimeoutError, withLock } from '../../src/agent/lock.ts'
@@ -160,7 +160,7 @@ describe('the control socket', () => {
       })
       connection.on('close', () => resolve(text))
       connection.on('error', () => resolve(text))
-      connection.write('x'.repeat(70 * 1024))
+      connection.write('x'.repeat(MAX_LINE_BYTES + 1024))
     })
     expect(JSON.parse(reply)).toMatchObject({ ok: false, error: { code: 'too-long' } })
   })

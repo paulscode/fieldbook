@@ -42,6 +42,11 @@ export interface TurnCheckpoint {
   /** Lines, over every text file. */
   readonly added: number
   readonly removed: number
+  /**
+   * Every file it changed that other programs run what is in (not cut short as `files` is): under .vscode, .envrc, a
+   * workspace file, or a folder the project's git configuration names for its hooks or includes.
+   */
+  readonly protectedFiles: readonly string[]
   /** Files of the project's own .git it changed: `.git/config`, `.git/hooks/pre-commit`. Undo leaves these. */
   readonly protectedGit: readonly string[]
   /** Folders that became repositories of their own (a new `.git`) during the turn. */

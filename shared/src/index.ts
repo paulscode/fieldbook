@@ -207,6 +207,7 @@ export type { AgentConnection, AgentErrorCode, FindOrStartOptions, SupervisorCom
 export { checkpointBefore, checkpointFile, CheckpointRequestError, forgetCheckpoints, parseTurnCheckpoint, parseUndoPlan, prepareCheckpoints, turnCheckpoints, undoPlan, undoTurn } from './checkpoints/client.ts'
 export type { ChangedFile, CheckpointAvailability, CheckpointProblem, TurnCheckpoint, UndoEntry, UndoOutcome, UndoPlan } from './checkpoints/types.ts'
 export { isProtectedRelative, isSafeRelative } from './checkpoints/changes.ts'
+export { MAX_UNDO_PATHS } from './agent/control.ts'
 export { checkpointSettingsOf, DEFAULT_CHECKPOINT_SETTINGS } from './checkpoints/service.ts'
 export type { CheckpointSettings } from './checkpoints/service.ts'
 export type { CheckpointOptions } from './config.ts'

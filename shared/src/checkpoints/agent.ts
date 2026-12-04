@@ -16,17 +16,19 @@ import type { SessionSummary } from '../gateway/wire.ts'
 import { followSession } from '../gateway/api.ts'
 import type { FieldbookPaths, PathEnvironment } from '../paths.ts'
 import { checkSessionFolder } from '../session-folder.ts'
-import { ControlRefusal } from '../agent/control.ts'
+import { ControlRefusal, MAX_UNDO_PATHS } from '../agent/control.ts'
 import type { ControlAnswer, ControlHandler } from '../agent/control.ts'
 import { CheckpointRefusal, CheckpointService, checkpointSettingsOf, DEFAULT_CHECKPOINT_SETTINGS, realFolder } from './service.ts'
 import { SnapshotError } from './store.ts'
-import { TurnTracker } from './tracker.ts'
+import { related, TurnTracker } from './tracker.ts'
 
 /** How often old checkpoints are pruned while the agent runs. */
 const PRUNE_EVERY_MS = 24 * 60 * 60_000
 
 /** The longest list of paths an undo request may name. */
-const MAX_EXTRA = 5000
+/** The most paths an undo request may name, each at most MAX_PATH_BYTES: together within the socket's line (control.ts). */
+const MAX_EXTRA = MAX_UNDO_PATHS
+const MAX_PATH_BYTES = 4096
 
 export interface AgentCheckpointsOptions {
   readonly paths: FieldbookPaths
@@ -50,7 +52,6 @@ export class AgentCheckpoints {
     this.#options = options
     this.service = new CheckpointService({
       root: join(options.paths.stateDir, 'checkpoints'),
-      pathVariable: options.env['PATH'],
       settings: async () => {
         try {
           return checkpointSettingsOf((await loadConfig(options.paths.configJson))?.checkpoints)
@@ -62,7 +63,7 @@ export class AgentCheckpoints {
         const check = checkSessionFolder(folder, options.paths, options.env as PathEnvironment)
         return check.ok ? undefined : check.message
       },
-      runningIn: (folder) => this.#tracker?.runningIn(folder) ?? false,
+      busyIn: (folder) => this.#busyIn(folder),
       log: options.log,
     })
   }
@@ -150,7 +151,8 @@ export class AgentCheckpoints {
         }, 2000).unref()
       })
       await this.#refreshSessions(true)
-      for (const session of this.#sessions.values()) if (session.running) void tracker.status(session.sessionId, true, { late: true })
+      // What runs now: taken up (late), followed again; what stopped while the stream was closed, stopped.
+      await tracker.resync(new Set([...this.#sessions.values()].filter((session) => session.running).map((session) => session.sessionId)))
     } catch (error) {
       this.#options.log(`checkpoints: could not follow dsh's sessions, so turns get no snapshots until it is ready again: ${messageOf(error)}`)
     }
@@ -209,8 +211,11 @@ export class AgentCheckpoints {
     }
   }
 
-  /** Whether another session in the folder (not this one, nor a subagent of it) has a background command running. */
-  async #backgroundElsewhere(gateway: GatewayClient, folder: string, root: string): Promise<boolean> {
+  /**
+   * Whether a session other than `except` (and its subagents), in the folder or one inside or above it, has a
+   * background command running: `true`, `false`, or `unknown` when dsh did not say.
+   */
+  async #jobsIn(gateway: GatewayClient, folder: string, except: string | undefined, limit: number): Promise<boolean | 'unknown'> {
     const rootOf = (session: SessionSummary): string => {
       let at: SessionSummary | undefined = session
       for (let depth = 0; at?.parentSessionId !== undefined && depth < 8; depth += 1) at = this.#sessions.get(at.parentSessionId) ?? undefined
@@ -220,14 +225,38 @@ export class AgentCheckpoints {
     const realOf = new Map<string, string | undefined>()
     for (const cwd of new Set([...this.#sessions.values()].flatMap((session) => (session.cwd === undefined ? [] : [session.cwd])))) realOf.set(cwd, await realFolder(cwd))
     const others = [...this.#sessions.values()]
-      .filter((session) => session.cwd !== undefined && (session.cwd === folder || realOf.get(session.cwd) === folder) && rootOf(session) !== root)
+      .filter((session) => session.cwd !== undefined && related(realOf.get(session.cwd) ?? session.cwd, folder) && (except === undefined || rootOf(session) !== except))
       .sort((one, other) => (other.updatedAt ?? 0) - (one.updatedAt ?? 0))
-      .slice(0, 12)
+      .slice(0, limit)
+    let unknown = false
     for (const session of others) {
-      const jobs = await listJobs(gateway, session.sessionId, { timeoutMs: 5000 }).catch(() => [])
+      let jobs
+      try {
+        jobs = await listJobs(gateway, session.sessionId, { timeoutMs: 5000 })
+      } catch {
+        unknown = true
+        continue
+      }
       if (jobs.some((job) => job.status === 'running' || job.status === 'stopping')) return true
     }
-    return false
+    return unknown ? 'unknown' : false
+  }
+
+  async #backgroundElsewhere(gateway: GatewayClient, folder: string, root: string): Promise<boolean> {
+    return (await this.#jobsIn(gateway, folder, root, 12)) === true
+  }
+
+  /** Why undo must wait in a folder now, or `undefined`: sessions and background commands, in it, above or inside it. */
+  async #busyIn(folder: string): Promise<string | undefined> {
+    const tracker = this.#tracker
+    const gateway = this.#gateway
+    if (tracker === undefined || gateway === undefined) return 'The agent is not ready, so Fieldbook cannot tell whether a command runs in this folder.'
+    if (tracker.runningIn(folder)) return 'A session runs in this folder, or in a folder inside or above it.'
+    await this.#refreshSessions(true)
+    const jobs = await this.#jobsIn(gateway, folder, undefined, 50)
+    if (jobs === true) return 'A background command of a session runs in this folder, or in a folder inside or above it.'
+    if (jobs === 'unknown') return 'The agent did not say whether a background command runs in this folder.'
+    return undefined
   }
 
   /** The control socket's checkpoint requests. */
@@ -263,7 +292,7 @@ export class AgentCheckpoints {
       'checkpoint-undo-plan': guarded(async (request) => ({ plan: await service.undoPlan(folderOf(request), text(request, 'sessionId'), turnOf(request)) })),
       'checkpoint-undo': guarded(async (request) => {
         const extra = request['extra']
-        if (!Array.isArray(extra) || extra.length > MAX_EXTRA || !extra.every((path) => typeof path === 'string')) throw new ControlRefusal('bad-request', 'extra is a list of paths.')
+        if (!Array.isArray(extra) || extra.length > MAX_EXTRA || !extra.every((path) => typeof path === 'string' && Buffer.byteLength(path) <= MAX_PATH_BYTES)) throw new ControlRefusal('bad-request', 'extra is a list of paths.')
         return { outcome: await service.undo(folderOf(request), text(request, 'sessionId'), turnOf(request), text(request, 'token'), extra as string[]) }
       }),
       'checkpoint-forget': guarded(async (request) => {

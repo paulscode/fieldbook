@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { changedFiles, changedGitFiles, newRepositories } from '../../src/checkpoints/changes.ts'
-import { findGit, gitConfigArgs, gitEnvironment, isRecentEnough } from '../../src/checkpoints/git.ts'
+import { findGit, GIT_FOLDERS, gitConfigArgs, gitEnvironment, isRecentEnough, isTrustedPath } from '../../src/checkpoints/git.ts'
 import type { GitTool } from '../../src/checkpoints/git.ts'
 import { INFO_ATTRIBUTES, ShadowRepo } from '../../src/checkpoints/store.ts'
 
@@ -21,7 +21,7 @@ beforeEach(async () => {
   project = join(base, 'project')
   root = join(base, 'state', 'checkpoints')
   await mkdir(project)
-  const found = await findGit(process.env['PATH'])
+  const found = await findGit()
   if (found === undefined) throw new Error('These tests need git 2.25 or newer on the PATH.')
   tool = found
 })
@@ -62,12 +62,28 @@ describe('git', () => {
     for (const setting of ['core.hooksPath=/s/hooks', 'core.fsmonitor=false', 'core.attributesFile=/dev/null', 'protocol.allow=never', 'submodule.recurse=false', 'safe.directory=/p']) expect(args).toContain(setting)
   })
 
-  it('looks for git only in absolute folders of the PATH, and wants 2.25 or newer', async () => {
+  it('looks for git only in the system\'s folders, never on the PATH, takes none others could replace, and wants 2.25 or newer', async () => {
     const bin = join(base, 'bin')
     await mkdir(bin)
     await writeFile(join(bin, 'git'), '#!/bin/sh\necho "git version 2.20.1"\n', { mode: 0o755 })
-    expect(await findGit(`relative/bin:${bin}`)).toBeUndefined()
-    expect(await findGit(`.:${bin}`, { run: async () => '2.43.0' })).toEqual({ path: join(bin, 'git'), version: '2.43.0' })
+    // Never from the PATH: a project's own bin/git, first on it, is not looked at.
+    const saved = process.env['PATH']
+    process.env['PATH'] = `${bin}:${saved ?? ''}`
+    try {
+      expect((await findGit())?.path).not.toBe(join(bin, 'git'))
+    } finally {
+      process.env['PATH'] = saved
+    }
+    // Only one nobody else can replace, and not an older one.
+    const trusted = async (): Promise<boolean> => true
+    expect(await findGit({ folders: [bin], run: async () => '2.43.0', trusted })).toEqual({ path: join(bin, 'git'), version: '2.43.0' })
+    expect(await findGit({ folders: [bin], trusted })).toBeUndefined()
+    expect(await findGit({ folders: [bin], run: async () => '2.43.0', trusted: async () => false })).toBeUndefined()
+    await chmod(bin, 0o777)
+    expect(await isTrustedPath(join(bin, 'git'))).toBe(false)
+    await chmod(bin, 0o755)
+    expect(await isTrustedPath('/usr/bin/git')).toBe(true)
+    expect(GIT_FOLDERS).toEqual(['/usr/bin', '/bin', '/run/current-system/sw/bin', '/run/current-system/profile/bin'])
     expect(isRecentEnough('2.25.0')).toBe(true)
     expect(isRecentEnough('2.24.9')).toBe(false)
     expect(isRecentEnough('3.0.0')).toBe(true)
@@ -194,13 +210,28 @@ describe('ShadowRepo', () => {
     const after = await repo.snapshot({ maxFileBytes: 1024 * 1024 })
     expect(newRepositories(before.nested, after.nested)).toEqual(['made'])
     expect(await readdir(marks)).toEqual([])
+    // And the trap was armed: a git command that looks into the nested repository (status, which no snapshot runs,
+    // after an add that takes the repository in) runs what its configuration names.
+    const control = { PATH: '/usr/bin:/bin', HOME: base, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_INDEX_FILE: join(base, 'control-index') }
+    const shadowGit = (...args: string[]): void => {
+      try {
+        execFileSync('git', [`--git-dir=${repo.layout.repo}`, `--work-tree=${project}`, ...args], { env: control, stdio: 'ignore' })
+      } catch {
+        // What matters is what ran.
+      }
+    }
+    shadowGit('add', 'vendor/lib')
+    await writeFile(join(nested, 'x.c'), 'int y;\n')
+    shadowGit('status', '--porcelain')
+    expect(await readdir(marks)).toEqual(['nested-fsmonitor'])
   })
 
   it('fingerprints the project\'s .git/config and hooks, reading them as bytes only', async () => {
     projectGit('init', '-q')
     const repo = await ShadowRepo.open(tool, root, project)
     const before = await repo.snapshot({ maxFileBytes: 1024 })
-    expect(Object.keys(before.git)).toEqual(['.git/config'])
+    expect(Object.keys(before.git)).toContain('.git/config')
+    expect(before.git['.git']).toBe('folder')
     projectGit('config', 'core.fsmonitor', 'echo planted')
     await writeFile(join(project, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\n', { mode: 0o755 })
     const after = await repo.snapshot({ maxFileBytes: 1024 })
@@ -242,5 +273,78 @@ describe('ShadowRepo', () => {
     expect(snapshot.unreadable).toBe(true)
     expect(await repo.paths(snapshot.tree)).toContain('ok.txt')
     await chmod(join(project, 'secret.txt'), 0o600)
+  })
+
+  it('flags a .git made by the turn whose commondir names a folder of the project, and what changes in .git but its objects and refs', async () => {
+    await writeFile(join(project, 'a'), 'a')
+    const repo = await ShadowRepo.open(tool, root, project)
+    const before = await repo.snapshot({ maxFileBytes: 1024 })
+    await mkdir(join(project, '.git'))
+    await writeFile(join(project, '.git', 'commondir'), '../docs/theme\n')
+    await writeFile(join(project, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    const made = await repo.snapshot({ maxFileBytes: 1024 })
+    expect(changedGitFiles(before.git, made.git)).toEqual(['.git', '.git/commondir'])
+    await mkdir(join(project, '.git', 'objects', 'ab'), { recursive: true })
+    await writeFile(join(project, '.git', 'objects', 'ab', 'cd'), 'object')
+    await writeFile(join(project, '.git', 'HEAD'), 'ref: refs/heads/other\n')
+    await writeFile(join(project, '.git', 'config.worktree'), '[core]\n')
+    await mkdir(join(project, '.git', 'info'))
+    await writeFile(join(project, '.git', 'info', 'attributes'), '* filter=x\n')
+    const later = await repo.snapshot({ maxFileBytes: 1024 })
+    expect(changedGitFiles(made.git, later.git)).toEqual(['.git/config.worktree', '.git/info/attributes'])
+  })
+
+  it('flags a folder the snapshot held files of that became a repository of its own, and runs nothing of it', async () => {
+    const marks = join(base, 'marks')
+    await mkdir(marks)
+    await mkdir(join(project, 'sub'))
+    await writeFile(join(project, 'sub', 'f'), 'tracked\n')
+    const repo = await ShadowRepo.open(tool, root, project)
+    const before = await repo.snapshot({ maxFileBytes: 1024 })
+    execFileSync('git', ['init', '-q'], { cwd: join(project, 'sub') })
+    execFileSync('git', ['config', 'core.fsmonitor', `touch ${marks}/fsmonitor; false`], { cwd: join(project, 'sub') })
+    await writeFile(join(project, 'sub', 'f'), 'changed\n')
+    const after = await repo.snapshot({ maxFileBytes: 1024 })
+    expect(newRepositories(before.nested, after.nested)).toEqual(['sub'])
+    expect(await readdir(marks)).toEqual([])
+  })
+
+  it('names what the project\'s git configuration points hooks and includes at, inside the folder and outside it', async () => {
+    projectGit('init', '-q')
+    projectGit('config', 'core.hooksPath', '.githooks')
+    projectGit('config', 'include.path', '../shared.gitconfig')
+    const outside = join(base, 'outside-hooks')
+    await mkdir(outside)
+    projectGit('config', 'includeIf.gitdir:/x/.path', join(outside, 'extra.gitconfig'))
+    await writeFile(join(outside, 'extra.gitconfig'), '[core]\n')
+    const repo = await ShadowRepo.open(tool, root, project)
+    const before = await repo.snapshot({ maxFileBytes: 1024 })
+    expect(before.protectedPrefixes).toEqual(['.githooks', 'shared.gitconfig'])
+    await writeFile(join(outside, 'extra.gitconfig'), '[core]\n\tfsmonitor = evil\n')
+    await mkdir(join(project, '.githooks'))
+    await writeFile(join(project, '.githooks', 'pre-commit'), '#!/bin/sh\n')
+    const after = await repo.snapshot({ maxFileBytes: 1024 })
+    expect(changedGitFiles(before.git, after.git)).toEqual([`outside:${join(outside, 'extra.gitconfig')}`])
+    const { raw, numstat } = await repo.diff(before.tree, after.tree)
+    expect(changedFiles(raw, numstat, { protectedPrefixes: after.protectedPrefixes }).protected).toEqual(['.githooks/pre-commit'])
+  })
+
+  it('lets go of files the index holds that .gitignore now leaves out, before it counts', async () => {
+    await mkdir(join(project, 'node_modules'))
+    for (let index = 0; index < 30; index += 1) await writeFile(join(project, 'node_modules', `m${index}.js`), 'x')
+    await writeFile(join(project, 'app.js'), 'app')
+    const repo = await ShadowRepo.open(tool, root, project)
+    await repo.snapshot({ maxFileBytes: 1024, maxFiles: 40 })
+    await writeFile(join(project, '.gitignore'), 'node_modules/\n')
+    for (let index = 30; index < 50; index += 1) await writeFile(join(project, 'node_modules', `m${index}.js`), 'x')
+    const after = await repo.snapshot({ maxFileBytes: 1024, maxFiles: 40 })
+    expect(await repo.paths(after.tree)).toEqual(['.gitignore', 'app.js'])
+  })
+
+  it('stops reading at the most files it takes, and says the folder has too many', async () => {
+    for (let index = 0; index < 12; index += 1) await writeFile(join(project, `f${index}`), 'x')
+    const repo = await ShadowRepo.open(tool, root, project)
+    await expect(repo.snapshot({ maxFileBytes: 1024, maxFiles: 10 })).rejects.toMatchObject({ problem: 'too-many-files' })
+    expect((await repo.snapshot({ maxFileBytes: 1024, maxFiles: 20 })).tree).toMatch(/^[0-9a-f]{40}$/)
   })
 })

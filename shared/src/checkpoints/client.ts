@@ -146,6 +146,7 @@ export function parseTurnCheckpoint(value: unknown): TurnCheckpoint | undefined 
     filesTotal: count(value['filesTotal']),
     added: count(value['added']),
     removed: count(value['removed']),
+    protectedFiles: strings(value['protectedFiles']),
     protectedGit: strings(value['protectedGit']),
     newRepos: strings(value['newRepos']),
     skipped: strings(value['skipped']),

@@ -252,6 +252,7 @@ const tests: [string, () => Promise<void>][] = [
           filesTotal: 2,
           added: 1,
           removed: 2,
+          protectedFiles: [],
           protectedGit: [],
           newRepos: [],
           skipped: [],

@@ -3,7 +3,8 @@
 // it back; with sessions that overlap, a subagent, a folder that is not a repository, and one that tries to make git run
 // something.
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { shadowKey } from '../../src/checkpoints/store.ts'
+import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { findOrStartAgent, setAgentSubagentLimit, stopAgent } from '../../src/agent/client.ts'
@@ -193,6 +194,21 @@ describe.skipIf(settings === undefined)('checkpoints, against the pinned dsh', (
     expect(readdirSync(marks)).toEqual([])
   })
 
+  it('refuses an undo while a background command of another session runs in a folder inside this one', async () => {
+    const { sessionId } = await createSession(gw, { cwd: home.project })
+    await send(sessionId, `Write. ${scripted('write', { file_path: 'undo-me.txt', content: 'x\n' })}`)
+    await idle(sessionId)
+    await done(home.project, sessionId, 1)
+    const inner = join(home.project, 'inner')
+    mkdirSync(inner, { recursive: true })
+    const other = await createSession(gw, { cwd: inner })
+    await send(other.sessionId, `Start it. ${scripted('bash', { description: 'Slow', command: 'sleep 20', run_in_background: true })}`)
+    await idle(other.sessionId)
+    const plan = await undoPlan(home.paths, home.project, sessionId, 1)
+    await expect(undoTurn(home.paths, home.project, sessionId, 1, plan.token, [])).rejects.toMatchObject({ code: 'running' })
+    expect(readdirSync(home.project)).toContain('undo-me.txt')
+  })
+
   it("forgets a session's checkpoints when it is deleted", async () => {
     const { sessionId } = await createSession(gw, { cwd: home.project })
     await send(sessionId, `Write. ${scripted('write', { file_path: 'forget.txt', content: 'x\n' })}`)
@@ -207,20 +223,20 @@ describe.skipIf(settings === undefined)('checkpoints, against the pinned dsh', (
     await send(sessionId, `Write. ${scripted('write', { file_path: 'old.txt', content: 'x\n' })}`)
     await idle(sessionId)
     await done(home.project, sessionId, 1)
-    // Make it forty days old, and keep a week.
-    const config = JSON.parse(readFileSync(home.paths.configJson, 'utf8')) as Record<string, unknown>
-    writeFileSync(home.paths.configJson, JSON.stringify({ ...config, checkpoints: { keepDays: 7 } }))
-    const root = join(home.paths.stateDir, 'checkpoints')
-    const [key] = readdirSync(root)
-    const stateFile = join(root, key ?? '', 'state.json')
-    const state = JSON.parse(readFileSync(stateFile, 'utf8')) as { turns: { sessionId: string; startedAt: number; endedAt: number | null }[] }
-    const old = Date.now() - 40 * 24 * 60 * 60_000
-    for (const turn of state.turns) if (turn.sessionId === sessionId) Object.assign(turn, { startedAt: old, endedAt: old })
-    writeFileSync(stateFile, JSON.stringify(state))
+    // With the agent stopped (nothing writes the state meanwhile): make it forty days old, and keep a week.
     events.close()
     gw.close()
     await agent.dispose()
     await stopAgent(home.paths, { force: true })
+    const config = JSON.parse(readFileSync(home.paths.configJson, 'utf8')) as Record<string, unknown>
+    writeFileSync(home.paths.configJson, JSON.stringify({ ...config, checkpoints: { keepDays: 7 } }))
+    const root = join(home.paths.stateDir, 'checkpoints')
+    // This folder's shadow repository (others' are there too: a session in a folder inside it).
+    const stateFile = join(root, shadowKey(realpathSync(home.project)), 'state.json')
+    const state = JSON.parse(readFileSync(stateFile, 'utf8')) as { turns: { sessionId: string; startedAt: number; endedAt: number | null }[] }
+    const old = Date.now() - 40 * 24 * 60 * 60_000
+    for (const turn of state.turns) if (turn.sessionId === sessionId) Object.assign(turn, { startedAt: old, endedAt: old })
+    writeFileSync(stateFile, JSON.stringify(state))
     agent = await findOrStartAgent(home.paths, { supervisor: supervisorFor(home), client: 'cli' })
     gw = await GatewayClient.signIn(agent.launchUrl)
     events = await gw.openEvents({})

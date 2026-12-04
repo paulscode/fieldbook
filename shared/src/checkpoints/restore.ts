@@ -1,17 +1,22 @@
 // Undo's writes into the project (PLAN §4.6): as the person, outside the sandbox, so with care.
 //
 // - Only paths isSafeRelative accepts: inside the folder by their name, no `..`, never a `.git` part.
-// - No link is followed. Every folder on the way is looked at (lstat) and must be a real folder, not a link; one that
-//   is missing is made, and looked at again. The file itself is written to a new name beside it (created exclusively,
-//   so not through anything already there) and renamed over it: a link that was there is replaced, not written
-//   through. A file to remove is unlinked (a link is removed, never what it leads to); a folder there is refused.
-// - What is left open: between the look at a folder on the way and the rename, a command running at that moment could
-//   put a link in its place. The supervisor refuses an undo while a session runs in the folder, so that no command of
-//   the agent's runs then.
+// - Every name is resolved once, and no link is followed. The folder is opened (O_DIRECTORY|O_NOFOLLOW), then each
+//   folder on the way is opened the same way inside the one before it, through that folder's open descriptor
+//   (`/proc/self/fd/<fd>/<name>`): a folder swapped for a link at any moment makes the open fail (ELOOP), and a folder
+//   renamed elsewhere meanwhile is still the one held open, never a path string looked up again. What is done to the
+//   file itself is done to its name inside the held folder: a new file made there exclusively (O_CREAT|O_EXCL|
+//   O_NOFOLLOW), then renamed over the name, so a link that was there is replaced, not written through; a file to
+//   remove is unlinked by its name (a link is removed, never what it leads to); a folder there is refused.
+// - A folder emptied by a removal is removed too only when the turn proved it made it: it was not a folder of the
+//   snapshot before the turn, and the file system says it was born after the turn began.
+// - The supervisor refuses an undo while any session or background command runs in the folder, above it or inside it,
+//   and asks again just before these writes (service.ts).
+// Linux only: it needs /proc/self/fd.
 import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
-import { chmod, lstat, mkdir, open, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises'
-import { join } from 'node:path'
+import { lstat, mkdir, open, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import { isSafeRelative } from './changes.ts'
 import type { TreeEntry } from './changes.ts'
 
@@ -26,23 +31,34 @@ export interface RestoreResult {
   readonly failed: { path: string; why: string }[]
 }
 
+export interface RestoreOptions {
+  /** The folders (relative) of the snapshot before the turn. */
+  readonly foldersBefore: ReadonlySet<string>
+  /** When the turn began (its snapshot before it began): a folder born after it, emptied, is removed. */
+  readonly turnStartedAt: number
+}
+
 /** A path undo will not write, with why, in words. */
 class Refused extends Error {}
+
+const DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
+
+/** A name inside a folder held open: the kernel goes from the descriptor, never from a path looked up again. */
+function inside(handle: FileHandle, name: string): string {
+  return `/proc/self/fd/${handle.fd}/${name}`
+}
 
 /**
  * Put files back, one at a time; a failure of one does not stop the others.
  * @param folder - the folder's real path.
- * @param foldersBefore - the folders (relative) that existed at the turn's start: a folder emptied by removing what the
- *   turn created is removed too only when it is not among them.
  */
-export async function restoreFiles(folder: string, steps: readonly RestoreStep[], foldersBefore: ReadonlySet<string>): Promise<RestoreResult> {
+export async function restoreFiles(folder: string, steps: readonly RestoreStep[], options: RestoreOptions): Promise<RestoreResult> {
   const result: RestoreResult = { restored: [], deleted: [], failed: [] }
   for (const step of steps) {
     try {
       if (!isSafeRelative(step.path)) throw new Refused('Its name is not one Fieldbook writes.')
       if (step.action === 'delete') {
-        await removeOne(folder, step.path, foldersBefore)
-        result.deleted.push(step.path)
+        if (await removeOne(folder, step.path, options)) result.deleted.push(step.path)
       } else {
         await writeOne(folder, step.path, step.entry, step.content)
         result.restored.push(step.path)
@@ -54,96 +70,140 @@ export async function restoreFiles(folder: string, steps: readonly RestoreStep[]
   return result
 }
 
-/** Every folder from the top to the file's own, each a real folder; missing ones made when `make`. */
-async function walkFolders(folder: string, parts: readonly string[], make: boolean): Promise<string> {
-  let at = folder
-  const top = await lstat(folder)
-  if (!top.isDirectory()) throw new Refused('The folder is no longer a folder.')
-  for (const part of parts) {
-    at = join(at, part)
-    let status
-    try {
-      status = await lstat(at)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || !make) throw error
-      await mkdir(at, { mode: 0o755 })
-      status = await lstat(at)
+/** Open a folder inside one held open, not through a link; make it first when it is missing and `make`. */
+async function openFolder(parent: FileHandle, name: string, make: boolean): Promise<FileHandle | undefined> {
+  try {
+    return await open(inside(parent, name), DIRECTORY)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ELOOP' || code === 'ENOTDIR') {
+      const link = await lstat(inside(parent, name)).then(
+        (status) => status.isSymbolicLink(),
+        () => false,
+      )
+      throw new Refused(link ? `${name} on its way is a link: Fieldbook does not write through links.` : `${name} on its way is not a folder.`)
     }
-    if (status.isSymbolicLink()) throw new Refused(`${part} on its way is a link now: Fieldbook does not write through links.`)
-    if (!status.isDirectory()) throw new Refused(`${part} on its way is not a folder now.`)
+    if (code !== 'ENOENT') throw error
+    if (!make) return undefined
   }
-  return at
+  await mkdir(inside(parent, name), { mode: 0o755 }).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  })
+  return openFolder(parent, name, false)
+}
+
+/**
+ * Every folder from the top to the file's own, each held open; missing ones made when `make`.
+ * @returns the handles, the top first; `undefined` when a folder is missing and not to be made.
+ */
+async function walk(folder: string, parts: readonly string[], make: boolean): Promise<FileHandle[] | undefined> {
+  let top: FileHandle
+  try {
+    top = await open(folder, DIRECTORY)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ELOOP' || code === 'ENOTDIR') throw new Refused('The folder is no longer a folder.')
+    throw error
+  }
+  const held = [top]
+  try {
+    for (const part of parts) {
+      const next = await openFolder(held.at(-1) as FileHandle, part, make)
+      if (next === undefined) {
+        await closeAll(held)
+        return undefined
+      }
+      held.push(next)
+    }
+    return held
+  } catch (error) {
+    await closeAll(held)
+    throw error
+  }
+}
+
+async function closeAll(handles: readonly FileHandle[]): Promise<void> {
+  for (const handle of handles) await handle.close().catch(() => undefined)
 }
 
 async function writeOne(folder: string, path: string, entry: TreeEntry, content: Buffer): Promise<void> {
   const parts = path.split('/')
   const name = parts.pop() ?? ''
-  const parent = await walkFolders(folder, parts, true)
-  const target = join(parent, name)
-  let existing
+  if (entry.mode !== '120000' && entry.mode !== '100644' && entry.mode !== '100755') throw new Refused('It is not a file or a link.')
+  const held = await walk(folder, parts, true)
+  if (held === undefined) throw new Refused('Its folder could not be made.')
+  const parent = held.at(-1) as FileHandle
   try {
-    existing = await lstat(target)
-  } catch {
-    existing = undefined
-  }
-  if (existing?.isDirectory() === true) throw new Refused('A folder is there now.')
-  const temp = join(parent, `.${name.slice(0, 40)}.fieldbook-undo-${randomBytes(6).toString('hex')}`)
-  try {
-    if (entry.mode === '120000') {
-      await symlink(content.toString('utf8'), temp)
-    } else if (entry.mode === '100644' || entry.mode === '100755') {
-      // Created new, never opened through what is there: O_EXCL with O_CREAT fails on a link as on a file.
-      const handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
-      try {
-        await handle.writeFile(content)
-        await handle.sync()
-      } finally {
-        await handle.close()
-      }
-      const executable = entry.mode === '100755'
-      // The file's own permissions when it is still a plain file, with the executable bits as they were before the
-      // turn; otherwise those a new file gets.
-      const base = existing?.isFile() === true ? existing.mode & 0o666 : 0o644 & ~process.umask()
-      await chmod(temp, executable ? base | ((base & 0o444) >> 2) : base)
-    } else {
-      throw new Refused('It is not a file or a link.')
+    const target = inside(parent, name)
+    let existing
+    try {
+      existing = await lstat(target)
+    } catch {
+      existing = undefined
     }
-    await rename(temp, target)
-  } catch (error) {
-    await rm(temp, { force: true }).catch(() => undefined)
-    throw error
+    if (existing?.isDirectory() === true) throw new Refused('A folder is there now.')
+    const temp = inside(parent, `.${name.slice(0, 40)}.fieldbook-undo-${randomBytes(6).toString('hex')}`)
+    try {
+      if (entry.mode === '120000') {
+        await symlink(content.toString('utf8'), temp)
+      } else {
+        // Created new, never opened through what is there: O_EXCL with O_CREAT fails on a link as on a file.
+        const handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+        try {
+          await handle.writeFile(content)
+          // The file's own permissions when it is still a plain file, with the executable bits as they were before
+          // the turn; otherwise those a new file gets.
+          const base = existing?.isFile() === true ? existing.mode & 0o666 : 0o644 & ~process.umask()
+          await handle.chmod(entry.mode === '100755' ? base | ((base & 0o444) >> 2) : base)
+          await handle.sync()
+        } finally {
+          await handle.close()
+        }
+      }
+      await rename(temp, target)
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => undefined)
+      throw error
+    }
+  } finally {
+    await closeAll(held)
   }
 }
 
-async function removeOne(folder: string, path: string, foldersBefore: ReadonlySet<string>): Promise<void> {
+/** @returns whether there was something to remove. */
+async function removeOne(folder: string, path: string, options: RestoreOptions): Promise<boolean> {
   const parts = path.split('/')
   const name = parts.pop() ?? ''
-  let parent: string
+  const held = await walk(folder, parts, false)
+  // Its folder is gone: so is the file.
+  if (held === undefined) return false
   try {
-    parent = await walkFolders(folder, parts, false)
-  } catch (error) {
-    // Its folder is gone: so is the file.
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-    throw error
-  }
-  const target = join(parent, name)
-  let status
-  try {
-    status = await lstat(target)
-  } catch {
-    return
-  }
-  if (status.isDirectory()) throw new Refused('A folder is there now.')
-  await unlink(target)
-  // The folders the turn made for it, emptied now.
-  for (let depth = parts.length; depth > 0; depth -= 1) {
-    const relative = parts.slice(0, depth).join('/')
-    if (foldersBefore.has(relative)) break
+    const parent = held.at(-1) as FileHandle
+    let status
     try {
-      await rmdir(join(folder, relative))
+      status = await lstat(inside(parent, name))
     } catch {
-      break
+      return false
     }
+    if (status.isDirectory()) throw new Refused('A folder is there now.')
+    await unlink(inside(parent, name))
+    // The folders the turn made for it, emptied now: each removed by its name in the folder held above it.
+    for (let depth = parts.length; depth > 0; depth -= 1) {
+      const relative = parts.slice(0, depth).join('/')
+      const self = held[depth] as FileHandle
+      const above = held[depth - 1] as FileHandle
+      if (options.foldersBefore.has(relative)) break
+      const born = (await self.stat()).birthtimeMs
+      if (!(born > 0 && born >= options.turnStartedAt)) break
+      try {
+        await rmdir(inside(above, parts[depth - 1] ?? ''))
+      } catch {
+        break
+      }
+    }
+    return true
+  } finally {
+    await closeAll(held)
   }
 }
 

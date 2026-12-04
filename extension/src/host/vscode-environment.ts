@@ -65,7 +65,13 @@ export class VsCodeEnvironment implements HostEnvironment {
   /** The two sides of a file's diff: before the turn, and the file now (an empty document when it is gone). */
   #sides(file: ReviewFile): [vscode.Uri, vscode.Uri] {
     const before = this.#beforeUri(file.label, file.before)
-    const now = file.exists ? vscode.Uri.file(file.path) : this.#beforeUri(`${file.label} (removed)`, async () => undefined)
+    const note = file.note
+    const now =
+      note !== undefined
+        ? this.#beforeUri(`${file.label} (a link)`, async () => new TextEncoder().encode(`${note}\n`))
+        : file.exists
+          ? vscode.Uri.file(file.path)
+          : this.#beforeUri(`${file.label} (removed)`, async () => undefined)
     return [before, now]
   }
 

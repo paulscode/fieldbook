@@ -256,8 +256,14 @@ export class GatewayBackend implements AgentBackend {
     }
   }
 
-  async prepareCheckpoints(folder: string): Promise<void> {
-    await prepareCheckpoints(this.#options.paths, folder).catch((error: unknown) => this.#options.log?.(`Checkpoints could not be prepared: ${error instanceof Error ? error.message : String(error)}`))
+  async prepareCheckpoints(folder: string): Promise<'ready' | 'preparing' | 'off'> {
+    try {
+      const answer = await prepareCheckpoints(this.#options.paths, folder)
+      return 'state' in answer ? answer.state : 'off'
+    } catch (error) {
+      this.#options.log?.(`Checkpoints could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
+      return 'off'
+    }
   }
 
   turnCheckpoints(folder: string, sessionId: string): Promise<{ availability: CheckpointAvailability; turns: TurnCheckpoint[] }> {

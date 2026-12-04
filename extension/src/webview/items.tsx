@@ -835,13 +835,13 @@ function Summary({ item, send, context }: { item: SummaryItem; send: Send; conte
         {outcome !== '' ? <span className="summary-outcome">{outcome}</span> : null}
         <span>{summaryText(item, changes)}</span>
         {done?.undone === true ? <span className="summary-undone">undone</span> : null}
-        {done !== undefined && done.protected.length > 0 ? null : actions}
+        {changes?.state === 'done' && changes.protected.length > 0 ? null : actions}
       </div>
-      {done !== undefined && done.protected.length > 0 ? (
+      {changes?.state === 'done' && changes.protected.length > 0 ? (
         <div className="summary-warning" role="note">
           <span aria-hidden="true">⚠ </span>
-          It changed {done.protected.length === 1 ? 'a file' : 'files'} other programs run on their own:{' '}
-          <bdi>{done.protected.join(', ')}</bdi>. {actions}
+          It changed {changes.protected.length === 1 ? 'a file' : 'files'} other programs run on their own:{' '}
+          <bdi>{changes.protected.join(', ')}</bdi>. {done !== undefined ? actions : 'Undo never changes .git: look at it yourself.'}
         </div>
       ) : null}
       {done !== undefined ? (

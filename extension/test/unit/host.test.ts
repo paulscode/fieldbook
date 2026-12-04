@@ -9,7 +9,7 @@ import type { TurnCheckpoint } from '@fieldbook/shared'
 import { parseHostMessage } from '../../src/shared/bridge.ts'
 import type { ContextChip, PanelState } from '../../src/shared/model.ts'
 import { FolderRefusedError } from '../../src/host/backend/AgentBackend.ts'
-import { FieldbookHost } from '../../src/host/host.ts'
+import { FieldbookHost, PREPARING_TEXT } from '../../src/host/host.ts'
 import type { HostEnvironment, ReviewFile, HostSettings, HostSetup } from '../../src/host/host.ts'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
 import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
@@ -1522,6 +1522,7 @@ describe('what each turn changed: the turn summary, Review and Undo (PLAN §4.6)
       filesTotal: 3,
       added: 42,
       removed: 7,
+      protectedFiles: [],
       protectedGit: [],
       newRepos: [],
       skipped: [],
@@ -1599,6 +1600,7 @@ describe('what each turn changed: the turn summary, Review and Undo (PLAN §4.6)
           { path: 'a‮b\nc.ts', status: 'modified', added: 1, removed: 1, protected: false },
         ],
         filesTotal: 2,
+        protectedFiles: ['.vscode/tasks.json'],
         protectedGit: ['.git/config'],
         newRepos: ['vendor/lib'],
         skipped: ['data.bin'],
@@ -1689,11 +1691,11 @@ describe('what each turn changed: the turn summary, Review and Undo (PLAN §4.6)
     expect(dialog?.message).toBe('Undo the 2 changes this turn made to files?')
     expect(dialog?.action).toBe('Undo')
     expect(dialog?.detail.split('\n\n')).toEqual([
-      'You changed src/retry.ts after this turn. Undo will discard that too.',
-      'Put back as before the turn: src/retry.ts.',
-      'Removed, as the turn made it: src/new.ts.',
-      'Not put back: data.bin (It is larger than the size checkpoints keep).',
-      'The turn changed .git/config. Undo never writes into .git: look at it yourself.',
+      'You changed “src/retry.ts” after this turn. Undo will discard that too.',
+      'Put back as before the turn: “src/retry.ts”.',
+      'Removed, as the turn made it: “src/new.ts”.',
+      'Not put back: “data.bin” (It is larger than the size checkpoints keep).',
+      'The turn changed “.git/config”. Undo never writes into .git: look at it yourself.',
       'Files .gitignore leaves out, and files over 5 MB, are not covered. The conversation is not rewound: your next message tells the agent what was undone.',
     ])
     // Not confirmed: nothing undone.
@@ -1741,7 +1743,7 @@ describe('what each turn changed: the turn summary, Review and Undo (PLAN §4.6)
     expect(env.dialogs).toEqual([])
     env.willTick([1])
     await h.handle({ type: 'undoTurn', turn: 1, branch: false })
-    expect(env.dialogs.at(-1)?.detail).toContain('Left as they are (not ticked): theirs.ts.')
+    expect(env.dialogs.at(-1)?.detail).toContain('Left as they are (not ticked): “theirs.ts”.')
     expect(backend.undos).toEqual([{ sessionId, turn: 1, token: 't1', extra: ['$(alert) unknown.ts'] }])
     await h.dispose()
   })
@@ -1799,6 +1801,90 @@ describe('what each turn changed: the turn summary, Review and Undo (PLAN §4.6)
     await h.handle({ type: 'deleteSession', id })
     expect(env.dialogs.at(-1)?.detail).toContain('Its checkpoints go too, so its turns can no longer be undone.')
     expect(backend.forgotten).toEqual([id, child])
+    await h.dispose()
+  })
+
+  it("says while a folder's first snapshot is taken in the background, until it is done", async () => {
+    const env = environment()
+    const backend = new FakeBackend()
+    backend.preparing.push('preparing', 'preparing')
+    const { host: h } = host({ env, backend })
+    await h.start()
+    await h.send('Hello.', [])
+    await until(() => h.state.notices.some((notice) => notice.id === 'checkpoints-preparing'), 'the notice')
+    expect(h.state.notices.find((notice) => notice.id === 'checkpoints-preparing')?.text).toBe(PREPARING_TEXT)
+    await new Promise((resolve) => setTimeout(resolve, 6000))
+    expect(h.state.notices.some((notice) => notice.id === 'checkpoints-preparing')).toBe(false)
+    expect(backend.prepared.length).toBe(3)
+    await h.dispose()
+  }, 15_000)
+
+  it('asks the agent again for a deleted session\'s checkpoints to go, until it does', async () => {
+    const env = environment()
+    const { host: h, backend } = host({ env })
+    const id = backend.addSession({ cwd: '/home/you/project', title: 'To go' })
+    await h.start()
+    // The agent does not take it: at the delete, nor when the list is read again just after.
+    backend.failForget = 2
+    env.answerDialogs(true)
+    await h.handle({ type: 'deleteSession', id })
+    await until(() => backend.failForget === 0, 'the second try')
+    expect(backend.forgotten).toEqual([])
+    expect(h.state.notices.some((notice) => notice.id === 'checkpoints-forget')).toBe(true)
+    // Another window, or this one when it connects again: asked again, and done.
+    const later = host({ env, backend })
+    await later.host.start()
+    await until(() => backend.forgotten.includes(id), 'the forget asked again')
+    expect(env.memory.get('fieldbook.forgetCheckpoints')).toBeUndefined()
+    await h.dispose()
+    await later.host.dispose()
+  })
+
+  it("never opens a link's target as the editable side of Review: it says what the link is instead", async () => {
+    const base = await mkdtemp(join(tmpdir(), 'fieldbook-review-link-'))
+    try {
+      const outside = join(base, 'outside.txt')
+      await writeFile(outside, 'secret elsewhere\n')
+      const folder = join(base, 'project')
+      await mkdir(folder)
+      await symlink(outside, join(folder, 'notes.txt'))
+      const env = environment({ kind: 'ok', path: folder })
+      const { host: h, backend } = host({ env })
+      await h.start()
+      await h.send('Change it.', [])
+      const sessionId = h.state.conversation?.sessionId ?? ''
+      backend.checkpoints.set(sessionId, [checkpoint(sessionId, 1, { files: [{ path: 'notes.txt', status: 'type', added: null, removed: null, protected: false }], filesTotal: 1 })])
+      await until(() => h.state.checkpoints?.turns.length === 1, 'the checkpoint')
+      await h.handle({ type: 'reviewTurn', turn: 1 })
+      expect(env.reviews.at(-1)?.files).toEqual([{ path: join(folder, 'notes.txt'), label: 'notes.txt', exists: false, before: undefined }])
+      await h.dispose()
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps asking while the snapshot of a turn\'s end is taken, however long it takes', async () => {
+    const { h, backend, sessionId } = await ran(1, (id, turn) => checkpoint(id, turn, { state: 'running', endedAt: null }))
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    backend.checkpoints.set(sessionId, [checkpoint(sessionId, 1)])
+    await until(() => h.state.checkpoints?.turns[0]?.state === 'done', 'the record done')
+    await h.dispose()
+  })
+
+  it('refuses more ticked files than one undo takes, and undoes nothing', async () => {
+    const { h, backend, env, sessionId } = await ran(1)
+    const entries = Array.from({ length: 120 }, (_, index) => ({ path: `f${index}`, action: 'restore' as const, owner: 'uncertain' as const, changedSince: false, protected: false }))
+    backend.undoPlans.set(`${sessionId}:1`, { sessionId, turn: 1, token: 't', entries, notRestorable: [], protectedGit: [], newRepos: [], late: false, overlap: { sessions: 1, backgroundCommands: false } })
+    env.willTick(entries.map((_, index) => index))
+    await h.handle({ type: 'undoTurn', turn: 1, branch: false })
+    expect(backend.undos).toEqual([])
+    expect(h.state.notices.at(-1)?.text).toBe('Undo takes at most 100 ticked files at once; 120 were ticked. Nothing was undone.')
+    await h.dispose()
+  })
+
+  it('names protected changes in the summary even when the turn changed no file of the folder', async () => {
+    const { h } = await ran(1, (id, turn) => checkpoint(id, turn, { files: [], filesTotal: 0, added: 0, removed: 0, protectedGit: ['.git/config'] }))
+    expect(h.state.checkpoints?.turns[0]?.protected).toEqual(['.git/config'])
     await h.dispose()
   })
 })

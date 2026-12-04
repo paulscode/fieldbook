@@ -13,7 +13,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, readdir, readFile, readlink, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import { GitError, nulFields, runGit } from './git.ts'
 import type { GitTool, ShadowLayout } from './git.ts'
@@ -52,6 +52,11 @@ export interface SnapshotRecord {
   readonly git: Readonly<Record<string, string>>
   /** Some files could not be read (no permission): they are as they were in the snapshot before. */
   readonly unreadable: boolean
+  /**
+   * Folders or files in the folder that the project's git configuration names for its hooks (core.hooksPath) or
+   * includes (include.path): what is under them is run, or read as configuration, by the project's own git.
+   */
+  readonly protectedPrefixes?: readonly string[]
 }
 
 /** A snapshot could not be taken, for a reason the panel names. */
@@ -131,7 +136,7 @@ export class ShadowRepo {
    * Take a snapshot of the folder.
    * @throws SnapshotError `too-many-files`, or `failed` (git failed, or did not finish in time).
    */
-  async snapshot({ maxFileBytes, signal }: { readonly maxFileBytes: number; readonly signal?: AbortSignal }): Promise<SnapshotRecord> {
+  async snapshot({ maxFileBytes, signal, maxFiles = MAX_FILES }: { readonly maxFileBytes: number; readonly signal?: AbortSignal; readonly maxFiles?: number }): Promise<SnapshotRecord> {
     const startedAt = Date.now()
     const first = !(await this.hasIndex())
     const timeoutMs = first ? FIRST_SNAPSHOT_MS : SNAPSHOT_MS
@@ -140,16 +145,18 @@ export class ShadowRepo {
     // Only the supervisor uses this repository, one command at a time: a lock left is from a git that was killed.
     await rm(`${this.layout.index}.lock`, { force: true })
     try {
+      // Files the index holds that .gitignore now leaves out (node_modules installed before the line that ignores it):
+      // out of the index, before anything is counted or taken.
+      const ignored = nulFields((await this.#git(['ls-files', '-z', '--cached', '--ignored', '--exclude-standard'], { timeoutMs: left(), signal, maxFields: maxFiles })).stdout)
+      if (ignored.length > 0) await this.#git(['update-index', '-z', '--force-remove', '--stdin'], { input: `${ignored.join('\0')}\0`, timeoutMs: left(), signal })
       // What .gitignore leaves in that the index does not hold yet; a folder that is a repository of its own comes
-      // as `name/`, and is never handed to git.
-      const untracked = nulFields((await this.#git(['ls-files', '-z', '--others', '--exclude-standard'], { timeoutMs: left(), signal })).stdout)
+      // as `name/`, and is never handed to git. The listing stops at MAX_FILES.
+      const untracked = nulFields((await this.#git(['ls-files', '-z', '--others', '--exclude-standard'], { timeoutMs: left(), signal, maxFields: maxFiles })).stdout)
       const nested = untracked.filter((path) => path.endsWith('/')).map((path) => path.slice(0, -1))
       const newFiles = untracked.filter((path) => !path.endsWith('/'))
-      if (newFiles.length + (await this.#indexCount()) > MAX_FILES) {
-        throw new SnapshotError('too-many-files', `This folder has more than ${MAX_FILES.toLocaleString('en-US')} files that .gitignore does not leave out, more than checkpoints take.`)
-      }
+      if (newFiles.length + (await this.#indexCount()) > maxFiles) throw tooManyFiles()
       // Files the index holds that changed (or went): with the new ones, the only ones whose size may have changed.
-      const modified = nulFields((await this.#git(['ls-files', '-z', '--modified'], { timeoutMs: left(), signal })).stdout)
+      const modified = nulFields((await this.#git(['ls-files', '-z', '--modified'], { timeoutMs: left(), signal, maxFields: maxFiles })).stdout)
       const big = await this.#tooLarge([...newFiles, ...modified], maxFileBytes)
       const modifiedSet = new Set(modified)
       const bigTracked = big.filter((path) => modifiedSet.has(path))
@@ -166,22 +173,46 @@ export class ShadowRepo {
       })
       const tree = (await this.#git(['write-tree'], { timeoutMs: left(), signal })).stdout.toString('utf8').trim()
       if (!/^[0-9a-f]{40,64}$/.test(tree)) throw new SnapshotError('failed', 'git did not name the snapshot it made.')
+      // A folder the snapshot holds files of that became a repository of its own: git lists none of those as `name/`.
+      const folders = nulFields((await this.#git(['ls-tree', '-r', '-d', '-z', '--name-only', '--full-tree', tree], { timeoutMs: left(), signal, maxFields: maxFiles })).stdout)
+      const nestedTracked = await this.#repositoriesAmong(folders)
       const id = snapshotId()
       await this.#git(['update-ref', `refs/fieldbook/${id}`, tree], { timeoutMs: left(), signal })
+      const { prints, prefixes } = await gitFingerprints(this.layout.folder)
       return {
         id,
         tree,
         startedAt,
         doneAt: Date.now(),
         skipped: big.slice(0, MAX_NAMED),
-        nested: nested.slice(0, MAX_NAMED),
-        git: await gitFingerprints(this.layout.folder),
+        nested: [...new Set([...nested, ...nestedTracked])].sort().slice(0, MAX_NAMED),
+        git: prints,
         unreadable: added.code !== 0,
+        protectedPrefixes: prefixes,
       }
     } catch (error) {
       if (error instanceof SnapshotError) throw error
+      if (error instanceof GitError && error.code === 'too-many') throw tooManyFiles()
       throw new SnapshotError('failed', error instanceof GitError ? `The snapshot failed: ${error.message}` : `The snapshot failed: ${error instanceof Error ? error.message : String(error)}`)
     }
+  }
+
+  /** Of these folders (relative), those with a `.git` in them, looked at without following links. */
+  async #repositoriesAmong(folders: readonly string[]): Promise<string[]> {
+    const found: string[] = []
+    const queue = [...folders]
+    const worker = async (): Promise<void> => {
+      for (let folder = queue.pop(); folder !== undefined; folder = queue.pop()) {
+        try {
+          await lstat(join(this.layout.folder, folder, '.git'))
+          found.push(folder)
+        } catch {
+          // None there.
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: 16 }, worker))
+    return found
   }
 
   /** How many entries the index holds (its header says), 0 without one. */
@@ -286,6 +317,10 @@ export class ShadowRepo {
 
 const SNAPSHOT_ID = /^[0-9a-z]{1,12}-[0-9a-f]{12}$/
 
+function tooManyFiles(): SnapshotError {
+  return new SnapshotError('too-many-files', `This folder has more than ${MAX_FILES.toLocaleString('en-US')} files that .gitignore does not leave out, more than checkpoints take.`)
+}
+
 function snapshotId(): string {
   return `${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`
 }
@@ -299,32 +334,122 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
+/** The most entries of the project's .git fingerprinted. */
+const MAX_GIT_ENTRIES = 2000
+
+/** Folders of a .git whose changes are the repository's ordinary work: its objects, refs and their logs. */
+const ORDINARY_FOLDERS = new Set(['objects', 'refs', 'logs'])
+
 /**
- * Fingerprints of the project's own .git files that other programs run what is in (A11): its config and every hook,
- * or `.git` itself when it is a file (it names where the repository is) or a link. Read as bytes (a link by where it
- * leads), never as configuration; nothing is written there.
+ * Files of a .git that change as git is used and that nothing runs or reads as configuration: its index, what HEAD and
+ * the other `*_HEAD` files name, packed refs, the messages of a commit or merge, and lock files.
  */
-export async function gitFingerprints(folder: string): Promise<Record<string, string>> {
+function isOrdinaryGitFile(name: string): boolean {
+  return name === 'index' || name === 'HEAD' || name.endsWith('_HEAD') || name === 'packed-refs' || name === 'COMMIT_EDITMSG' || name === 'MERGE_MSG' || name === 'SQUASH_MSG' || name === 'MERGE_MODE' || name.endsWith('.lock')
+}
+
+/**
+ * Fingerprints of the project's own .git, read as bytes (a link by where it leads), never as a repository; nothing is
+ * written there. `.git` itself (a folder, a file naming where the repository is, or a link), and every file in it but
+ * the repository's ordinary work (isOrdinaryGitFile, ORDINARY_FOLDERS): its config, config.worktree, commondir, gitdir,
+ * hooks, info/, a submodule's or worktree's config. And what its config names for hooks (core.hooksPath) and includes
+ * (include.path, includeIf.*.path): inside the folder, as `prefixes` (the snapshot's diff flags what changed under
+ * them); outside it, fingerprinted here.
+ */
+export async function gitFingerprints(folder: string): Promise<{ prints: Record<string, string>; prefixes: string[] }> {
   const prints: Record<string, string> = {}
+  const prefixes: string[] = []
   const dotGit = join(folder, '.git')
   const top = await fingerprint(dotGit)
-  if (top === undefined) return prints
-  if (top !== 'folder') {
-    prints['.git'] = top
+  if (top === undefined) return { prints, prefixes }
+  prints['.git'] = top
+  if (top !== 'folder') return { prints, prefixes }
+  let count = 0
+  const walk = async (at: string, name: string, depth: number): Promise<void> => {
+    let entries: string[]
+    try {
+      entries = (await readdir(at)).sort()
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (count >= MAX_GIT_ENTRIES) return
+      const path = join(at, entry)
+      const shown = `${name}/${entry}`
+      const print = await fingerprint(path)
+      if (print === undefined) continue
+      if (print === 'folder') {
+        if (!ORDINARY_FOLDERS.has(entry) && depth < 6) await walk(path, shown, depth + 1)
+        continue
+      }
+      if (isOrdinaryGitFile(entry) || entry.endsWith('.sample')) continue
+      count += 1
+      prints[shown] = print
+    }
+  }
+  await walk(dotGit, '.git', 0)
+  for (const file of ['config', 'config.worktree']) {
+    for (const named of await namedByConfig(join(dotGit, file), folder, dotGit)) {
+      const inside = relativeInside(folder, named)
+      if (inside !== undefined) prefixes.push(inside)
+      else for (const [key, print] of Object.entries(await fingerprintsUnder(named))) prints[`outside:${key}`] = print
+    }
+  }
+  return { prints, prefixes: [...new Set(prefixes)].sort() }
+}
+
+/** What a git config file names for hooks and includes, as absolute paths; read as text, never by git. */
+async function namedByConfig(file: string, folder: string, dotGit: string): Promise<string[]> {
+  let text: string
+  try {
+    const status = await lstat(file)
+    if (!status.isFile() || status.size > GIT_FILE_BYTES) return []
+    text = await readFile(file, 'utf8')
+  } catch {
+    return []
+  }
+  const named: string[] = []
+  let section = ''
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/[;#].*$/, '').trim()
+    const header = /^\[\s*([A-Za-z0-9.-]+)/.exec(line)
+    if (header !== null) {
+      section = (header[1] ?? '').toLowerCase()
+      continue
+    }
+    const pair = /^([A-Za-z][A-Za-z0-9-]*)\s*=\s*(.*)$/.exec(line)
+    if (pair === null) continue
+    const key = (pair[1] ?? '').toLowerCase()
+    const value = (pair[2] ?? '').replace(/^"(.*)"$/, '$1').trim()
+    if (value === '' || value.startsWith('~')) continue
+    if (section === 'core' && key === 'hookspath') named.push(isAbsolute(value) ? value : join(folder, value))
+    if ((section === 'include' || section === 'includeif') && key === 'path') named.push(isAbsolute(value) ? value : join(dotGit, value))
+  }
+  return named.slice(0, 20)
+}
+
+/** A path inside the folder, relative, `/` between parts; `undefined` when it is not inside it. */
+function relativeInside(folder: string, path: string): string | undefined {
+  const inside = relative(folder, path)
+  if (inside === '' || inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return undefined
+  return inside.split(sep).join('/')
+}
+
+/** Fingerprints of a file, or of the files of a folder (not below it), by their absolute paths. */
+async function fingerprintsUnder(path: string): Promise<Record<string, string>> {
+  const print = await fingerprint(path)
+  if (print === undefined) return {}
+  if (print !== 'folder') return { [path]: print }
+  const prints: Record<string, string> = {}
+  let entries: string[] = []
+  try {
+    entries = (await readdir(path)).sort().slice(0, MAX_HOOKS)
+  } catch {
     return prints
   }
-  const config = await fingerprint(join(dotGit, 'config'))
-  if (config !== undefined && config !== 'folder') prints['.git/config'] = config
-  let hooks: string[] = []
-  try {
-    if ((await lstat(join(dotGit, 'hooks'))).isDirectory()) hooks = (await readdir(join(dotGit, 'hooks'))).sort().slice(0, MAX_HOOKS)
-  } catch {
-    hooks = []
-  }
-  for (const hook of hooks) {
-    if (hook.endsWith('.sample')) continue
-    const print = await fingerprint(join(dotGit, 'hooks', hook))
-    if (print !== undefined && print !== 'folder') prints[`.git/hooks/${hook}`] = print
+  for (const entry of entries) {
+    const each = await fingerprint(join(path, entry))
+    if (each !== undefined && each !== 'folder') prints[join(path, entry)] = each
   }
   return prints
 }

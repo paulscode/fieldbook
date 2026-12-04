@@ -28,7 +28,7 @@ beforeEach(async () => {
   settings = { ...DEFAULT_CHECKPOINT_SETTINGS }
   running = new Set()
   notes.length = 0
-  service = new CheckpointService({ root, pathVariable: process.env['PATH'], settings: async () => settings, refusal: () => undefined, runningIn: (folder) => running.has(folder), log: (line) => notes.push(line) })
+  service = new CheckpointService({ root, settings: async () => settings, refusal: () => undefined, busyIn: async (folder) => (running.has(folder) ? 'A session runs in this folder.' : undefined), log: (line) => notes.push(line) })
 })
 afterEach(async () => {
   await rm(base, { recursive: true, force: true })
@@ -44,6 +44,14 @@ async function turn(sessionId: string, number: number, change: () => Promise<voi
   return { before, after }
 }
 
+describe('whose change a file is', () => {
+  it('is nobody\'s alone when both sessions\' file tools changed it', async () => {
+    const { ownerOf } = await import('../../src/checkpoints/changes.ts')
+    const attribution = { otherSessions: 1, backgroundCommands: false, own: new Set(['both', 'mine']), others: new Set(['both', 'theirs']) }
+    expect(['both', 'mine', 'theirs', 'nobody'].map((path) => ownerOf(path, attribution))).toEqual(['uncertain', 'turn', 'other', 'uncertain'])
+  })
+})
+
 describe('settings', () => {
   it('fills in what config.json leaves out', () => {
     expect(checkpointSettingsOf(undefined)).toEqual({ enabled: true, maxFileBytes: 5 * 1024 * 1024, keepDays: 30 })
@@ -56,10 +64,10 @@ describe('CheckpointService', () => {
     settings = { ...settings, enabled: false }
     expect((await service.availability(project)).problem).toBe('off')
     settings = { ...settings, enabled: true }
-    const noGit = new CheckpointService({ root, pathVariable: '/nowhere', settings: async () => settings, refusal: () => undefined, log: () => undefined, findGit: async () => undefined })
+    const noGit = new CheckpointService({ root, settings: async () => settings, refusal: () => undefined, log: () => undefined, findGit: async () => undefined })
     expect(await noGit.availability(project)).toEqual({ available: false, problem: 'no-git', message: 'Undo is off: it needs git (2.25 or newer).' })
     await expect(noGit.snapshot(project)).rejects.toBeInstanceOf(SnapshotError)
-    const refusing = new CheckpointService({ root, pathVariable: process.env['PATH'], settings: async () => settings, refusal: () => 'Not in your home folder.', log: () => undefined })
+    const refusing = new CheckpointService({ root, settings: async () => settings, refusal: () => 'Not in your home folder.', log: () => undefined })
     expect((await refusing.availability(project)).problem).toBe('folder-refused')
     expect((await service.availability(project)).available).toBe(true)
   })
@@ -264,11 +272,19 @@ describe('CheckpointService', () => {
     expect(notes.some((note) => note.includes('removed the shadow repository'))).toBe(true)
   })
 
-  it('removes the shadow repository of a folder that no longer exists', async () => {
+  it('keeps the checkpoints of a folder that is not there now (a disk not mounted) until they are old enough to go', async () => {
     await turn('s', 1, async () => writeFile(join(project, 'a'), '1'))
     await rm(project, { recursive: true })
-    const fresh = new CheckpointService({ root, pathVariable: process.env['PATH'], settings: async () => settings, refusal: () => undefined, log: () => undefined })
+    const fresh = new CheckpointService({ root, settings: async () => settings, refusal: () => undefined, log: () => undefined })
     await fresh.prune()
+    expect(await readdir(root)).toHaveLength(1)
+    const realNow = Date.now
+    Date.now = () => realNow() + 31 * 24 * 60 * 60_000
+    try {
+      await fresh.prune()
+    } finally {
+      Date.now = realNow
+    }
     expect(await readdir(root)).toEqual([])
   })
 
@@ -278,5 +294,113 @@ describe('CheckpointService', () => {
     // The next snapshot waits for it, in line.
     await service.snapshot(project)
     expect(await service.prepare(project)).toEqual({ state: 'ready' })
+  })
+
+  it("never lets go of a running turn's start, nor a snapshot the tracker holds, when another session is forgotten", async () => {
+    await writeFile(join(project, 'a.txt'), 'one\n')
+    await turn('X', 1, async () => writeFile(join(project, 'x.txt'), 'x\n'))
+    // Session Y begins a turn now: its start is recorded with the turn as soon as it is taken.
+    await writeFile(join(project, 'a.txt'), 'two\n')
+    const y0 = service.snapshot(project)
+    await service.openTurn(project, 'Y', 1, Date.now(), y0)
+    // A window's "before" the tracker holds.
+    const held = await service.snapshot(project)
+    service.pin(held.id)
+    await writeFile(join(project, 'b.txt'), 'b\n')
+    await service.snapshot(project)
+    expect(await service.forget(['X'])).toBe(1)
+    await writeFile(join(project, 'y.txt'), 'y\n')
+    const y1 = await service.snapshot(project)
+    await service.closeTurn({ folder: project, sessionId: 'Y', turn: 1, startedAt: Date.now(), endedAt: Date.now(), before: await y0, after: y1, late: false, attribution: NOBODY })
+    const [record] = (await service.turns(project, 'Y')).turns
+    expect(record).toMatchObject({ state: 'done', problem: null })
+    expect(record?.files.map((file) => file.path)).toEqual(['b.txt', 'y.txt'])
+    expect((await service.fileAt(project, 'Y', 1, 'before', 'a.txt'))?.content.toString()).toBe('two\n')
+    // The held one is still there to be used.
+    await service.openTurn(project, 'Z', 1, Date.now(), Promise.resolve(held))
+    await service.closeTurn({ folder: project, sessionId: 'Z', turn: 1, startedAt: 1, endedAt: 2, before: held, after: y1, late: false, attribution: NOBODY })
+    expect((await service.fileAt(project, 'Z', 1, 'before', 'a.txt'))?.content.toString()).toBe('two\n')
+  })
+
+  it("removes the whole shadow folder, and every copy of the deleted session's files, when no turn is left", async () => {
+    await turn('gone', 1, async () => writeFile(join(project, 'secret.txt'), 'TOP-SECRET-VALUE\n'))
+    await rm(join(project, 'secret.txt'))
+    await service.snapshot(project)
+    expect(await service.forget(['gone'])).toBe(1)
+    expect(await readdir(root)).toEqual([])
+  })
+
+  it('honours the off switch at every snapshot, in a folder already open', async () => {
+    await service.snapshot(project)
+    settings = { ...settings, enabled: false }
+    await expect(service.snapshot(project)).rejects.toMatchObject({ problem: 'off' })
+  })
+
+  it('leaves files that crossed the size limit out of what a turn changed, and its numbers', async () => {
+    settings = { ...settings, maxFileBytes: 100 }
+    await writeFile(join(project, 'grows.txt'), 'small\n')
+    await writeFile(join(project, 'small.txt'), 'a\n')
+    await turn('s', 1, async () => {
+      await writeFile(join(project, 'grows.txt'), 'x\n'.repeat(200))
+      await writeFile(join(project, 'small.txt'), 'b\n')
+    })
+    const [record] = (await service.turns(project, 's')).turns
+    expect(record).toMatchObject({ filesTotal: 1, added: 1, removed: 1, skipped: ['grows.txt'] })
+    expect(record?.files.map((file) => file.path)).toEqual(['small.txt'])
+  })
+
+  it('names every protected file a turn changed, however many files it changed', async () => {
+    await turn('s', 1, async () => {
+      for (let index = 0; index < 2100; index += 1) await writeFile(join(project, `f${String(index).padStart(4, '0')}`), 'x')
+      await mkdir(join(project, '.vscode'))
+      await writeFile(join(project, '.vscode', 'tasks.json'), '{}')
+    })
+    const [record] = (await service.turns(project, 's')).turns
+    expect(record?.filesTotal).toBe(2101)
+    expect(record?.files).toHaveLength(2000)
+    expect(record?.protectedFiles).toEqual(['.vscode/tasks.json'])
+  })
+
+  it('keeps its state file within its size, dropping the oldest turns', async () => {
+    const { MAX_STATE_BYTES } = await import('../../src/checkpoints/service.ts')
+    const big = 'p'.repeat(4000)
+    const own = new Set(Array.from({ length: 1000 }, (_, index) => `${big}${index}`))
+    for (let index = 1; index <= 4; index += 1) await turn('s', index, async () => writeFile(join(project, 'a'), String(index)), { otherSessions: 1, backgroundCommands: false, own, others: new Set() })
+    const size = (await readFile(join(root, (await readdir(root))[0] ?? '', 'state.json'))).length
+    expect(size).toBeLessThanOrEqual(MAX_STATE_BYTES)
+    expect((await service.turns(project, 's')).turns.map((record) => record.turn).at(-1)).toBe(4)
+  })
+
+  it('looks for git again each time it is asked while it is missing', async () => {
+    let found = false
+    const later = new CheckpointService({ root, settings: async () => settings, refusal: () => undefined, log: () => undefined, findGit: async () => (found ? { path: '/usr/bin/git', version: '2.43.0' } : undefined) })
+    expect((await later.availability(project)).problem).toBe('no-git')
+    found = true
+    expect((await later.availability(project)).available).toBe(true)
+  })
+
+  it('asks again whether anything runs in the folder just before it writes, and writes nothing if something does', async () => {
+    await writeFile(join(project, 'a'), 'before\n')
+    await turn('s', 1, async () => writeFile(join(project, 'a'), 'after\n'))
+    const plan = await service.undoPlan(project, 's', 1)
+    let asked = 0
+    const checking = new CheckpointService({
+      root,
+      settings: async () => settings,
+      refusal: () => undefined,
+      log: () => undefined,
+      busyIn: async () => ((asked += 1) > 1 ? 'A background command runs in this folder.' : undefined),
+    })
+    await expect(checking.undo(project, 's', 1, plan.token, [])).rejects.toMatchObject({ code: 'running' })
+    expect(asked).toBe(2)
+    expect(await readFile(join(project, 'a'), 'utf8')).toBe('after\n')
+  })
+
+  it('remembers a folder has too many files for a while, without reading it again', async () => {
+    for (let index = 0; index < 12; index += 1) await writeFile(join(project, `f${index}`), 'x')
+    const small = new CheckpointService({ root, settings: async () => settings, refusal: () => undefined, log: () => undefined, maxFiles: 10 })
+    await expect(small.snapshot(project)).rejects.toMatchObject({ problem: 'too-many-files' })
+    for (let index = 0; index < 12; index += 1) await rm(join(project, `f${index}`))
+    await expect(small.snapshot(project)).rejects.toMatchObject({ problem: 'too-many-files' })
   })
 })

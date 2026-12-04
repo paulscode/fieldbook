@@ -16,12 +16,13 @@
 //   when configuration defines it, and none is defined anywhere git reads here. As well, the repository's
 //   info/attributes, which outranks every .gitattributes, unsets filter, diff, merge, text, eol, ident and
 //   working-tree-encoding for every path, so that a file is stored byte for byte as it is on disk.
-// - A folder inside the project that is a repository of its own (a nested .git) is never handed to git: git opens it
-//   to read its HEAD, and with it its configuration, whose core.fsmonitor it then runs (shown: store.ts keeps such
-//   folders out of every command, and the tests plant one).
+// - A folder inside the project that is a repository of its own (a nested .git) is never handed to git: a git command
+//   that looks into one (status does, which a snapshot never runs) reads its configuration and runs its core.fsmonitor
+//   (shown in the tests). store.ts keeps such folders out of every command, and reports them.
+// - git itself is taken only from the system's folders (GIT_FOLDERS), by a real path nobody else can write to.
 import { spawn } from 'node:child_process'
-import { access, constants } from 'node:fs/promises'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { access, constants, lstat, realpath } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 
 /** The oldest git with what the snapshots use (`git add --pathspec-from-file`). */
 export const OLDEST_GIT: readonly [number, number] = [2, 25]
@@ -48,7 +49,7 @@ export interface ShadowLayout {
   readonly home: string
 }
 
-export type GitErrorCode = 'timeout' | 'failed' | 'too-large' | 'spawn'
+export type GitErrorCode = 'timeout' | 'failed' | 'too-large' | 'too-many' | 'spawn'
 
 export class GitError extends Error {
   override name = 'GitError'
@@ -64,24 +65,45 @@ export class GitError extends Error {
 }
 
 /**
- * Find git: the first `git` that can be run in one of the PATH's absolute folders (a relative folder, which would be
- * looked up from wherever the supervisor runs, is passed over), at OLDEST_GIT or newer.
- * @returns the program, or `undefined` when there is none, or only an older one.
+ * The only folders git is taken from: the system's own, as the sandbox script takes readlink (sandbox-runner.ts). Never
+ * the PATH of whoever started the agent, which a project's own bin/ or node_modules/.bin may lead.
  */
-export async function findGit(pathVariable: string | undefined, { run = gitVersion }: { run?: (path: string) => Promise<string | undefined> } = {}): Promise<GitTool | undefined> {
-  const folders = (pathVariable ?? '').split(delimiter).filter((folder) => folder !== '' && isAbsolute(folder))
-  for (const folder of folders.length === 0 ? ['/usr/bin', '/bin'] : folders) {
-    const path = join(folder, 'git')
+export const GIT_FOLDERS: readonly string[] = ['/usr/bin', '/bin', '/run/current-system/sw/bin', '/run/current-system/profile/bin']
+
+/**
+ * Find git: the first `git` in GIT_FOLDERS that can be run, at OLDEST_GIT or newer, by its real path, when that path
+ * and every folder above it belong to root or to the person and nobody else can write to them.
+ * @returns the program, or `undefined` when there is none (or only an older one, or one others could replace).
+ */
+export async function findGit({ folders = GIT_FOLDERS, run = gitVersion, trusted = isTrustedPath }: { folders?: readonly string[]; run?: (path: string) => Promise<string | undefined>; trusted?: (path: string) => Promise<boolean> } = {}): Promise<GitTool | undefined> {
+  for (const folder of folders) {
+    let path: string
     try {
+      path = await realpath(join(folder, 'git'))
       await access(path, constants.X_OK)
     } catch {
       continue
     }
+    if (!(await trusted(path))) continue
     const version = await run(path)
     if (version !== undefined && isRecentEnough(version)) return { path, version }
-    return undefined
   }
   return undefined
+}
+
+/** Whether a real path and every folder above it belong to root or to this person, and only the owner can write them. */
+export async function isTrustedPath(path: string): Promise<boolean> {
+  const uid = process.getuid?.()
+  for (let at = path; ; at = dirname(at)) {
+    try {
+      const status = await lstat(at)
+      if (status.uid !== 0 && status.uid !== uid) return false
+      if ((status.mode & 0o022) !== 0 && !status.isSymbolicLink()) return false
+    } catch {
+      return false
+    }
+    if (at === dirname(at)) return true
+  }
 }
 
 /** Whether `2.43.0` (or `2.43.0.windows.1`) is OLDEST_GIT or newer. */
@@ -179,6 +201,8 @@ export interface RunOptions {
   /** Exit codes that are not a failure; `[0]` when left out. */
   readonly okCodes?: readonly number[]
   readonly signal?: AbortSignal
+  /** The most NUL-separated fields it may write; more, and it is killed (`too-many`), without reading the rest. */
+  readonly maxFields?: number
   /** Without --git-dir and --work-tree: for `init`, which is given the repository's path itself. */
   readonly noRepository?: boolean
 }
@@ -213,6 +237,7 @@ export function runGit(tool: GitTool, layout: ShadowLayout, args: readonly strin
     }
     const chunks: Buffer[] = []
     let size = 0
+    let fields = 0
     let stderr = ''
     let failure: GitError | undefined
     let settled = false
@@ -228,6 +253,13 @@ export function runGit(tool: GitTool, layout: ShadowLayout, args: readonly strin
       if (size > maxBytes) {
         kill(new GitError('too-large', `git ${args[0] ?? ''} wrote more than ${Math.round(maxBytes / 1024 / 1024)} MB.`))
         return
+      }
+      if (options.maxFields !== undefined) {
+        for (const byte of chunk) if (byte === 0) fields += 1
+        if (fields > options.maxFields) {
+          kill(new GitError('too-many', `git ${args[0] ?? ''} listed more than ${options.maxFields} names.`))
+          return
+        }
       }
       chunks.push(chunk)
     })

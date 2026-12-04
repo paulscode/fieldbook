@@ -45,7 +45,10 @@ export function turnChanges(record: TurnCheckpoint, canBranch: boolean, maxFileM
     const who = record.overlap.sessions > 0 ? (record.overlap.sessions === 1 ? 'Another session ran in this folder meanwhile' : `${record.overlap.sessions} other sessions ran in this folder meanwhile`) : 'A background command of another session was still running'
     notes.push(`${who}: a change a command made cannot be told apart, so undo asks about those files.`)
   }
-  const protectedFiles = [...record.files.filter((file) => file.protected).map((file) => file.path), ...record.protectedGit, ...record.newRepos.map((folder) => `${folder}/.git`)].map(shownPath)
+  // Every protected change, of the whole turn (not only the files listed), shown up to a screenful.
+  const allProtected = [...record.protectedFiles, ...record.protectedGit, ...record.newRepos.map((folder) => `${folder}/.git`)]
+  const protectedFiles = allProtected.slice(0, LISTED_FILES).map(shownPath)
+  if (allProtected.length > LISTED_FILES) protectedFiles.push(`and ${allProtected.length - LISTED_FILES} more`)
   return {
     turn: record.turn,
     state: record.state,
@@ -82,8 +85,9 @@ export function checkpointsView(availability: CheckpointAvailability, turns: rea
   return { off: offText(availability), turns: turns.map((record) => turnChanges(record, branchable(record.turn), maxFileMB)) }
 }
 
+/** Names for a dialog, each quoted so that where one ends is plain whatever its characters. */
 function names(paths: readonly string[]): string {
-  const shown = paths.slice(0, NAMED).map(shownPath)
+  const shown = paths.slice(0, NAMED).map((path) => `“${shownPath(path)}”`)
   return paths.length > NAMED ? `${shown.join(', ')} and ${paths.length - NAMED} more` : shown.join(', ')
 }
 
@@ -116,7 +120,7 @@ export function undoDialog(plan: UndoPlan, ticked: ReadonlySet<string>, options:
   const protectedChosen = chosen.filter((entry) => entry.protected).map((entry) => entry.path)
   if (protectedChosen.length > 0) lines.push(`Among them, files other programs run what is in: ${names(protectedChosen)}.`)
   if (left.length > 0) lines.push(`Left as they are (not ticked): ${names(left.map((entry) => entry.path))}.`)
-  if (plan.notRestorable.length > 0) lines.push(`Not put back: ${plan.notRestorable.slice(0, NAMED).map((item) => `${shownPath(item.path)} (${item.why.replace(/\.$/, '')})`).join('; ')}.`)
+  if (plan.notRestorable.length > 0) lines.push(`Not put back: ${plan.notRestorable.slice(0, NAMED).map((item) => `“${shownPath(item.path)}” (${item.why.replace(/\.$/, '')})`).join('; ')}.`)
   if (plan.protectedGit.length > 0) lines.push(`The turn changed ${names(plan.protectedGit)}. Undo never writes into .git: look at ${plan.protectedGit.length === 1 ? 'it' : 'them'} yourself.`)
   if (plan.newRepos.length > 0) lines.push(`It made ${plan.newRepos.length === 1 ? 'a repository' : 'repositories'} of ${plan.newRepos.length === 1 ? 'its' : 'their'} own (a .git folder): ${names(plan.newRepos)}. Undo leaves ${plan.newRepos.length === 1 ? 'it' : 'them'}.`)
   if (plan.late) lines.push('The snapshot before this turn was finished after its first tool had begun: what it changed first may not be undone.')

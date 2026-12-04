@@ -180,8 +180,12 @@ export interface AgentBackend {
    * @returns what the agent said: `taken`, `running` (the next turn begins where the running one ends), or why not.
    */
   checkpointBefore(sessionId: string, timeoutMs: number): Promise<string>
-  /** Have the agent take a folder's first snapshot in the background, if it has none. Never fails. */
-  prepareCheckpoints(folder: string): Promise<void>
+  /**
+   * Have the agent take a folder's first snapshot in the background, if it has none. Never fails.
+   * @returns `preparing` while that first snapshot is being taken; `ready`; `off` when checkpoints do not work there or
+   * the agent did not say.
+   */
+  prepareCheckpoints(folder: string): Promise<'ready' | 'preparing' | 'off'>
   /** A session's turns' checkpoints in its folder, and whether checkpoints work there. */
   turnCheckpoints(folder: string, sessionId: string): Promise<{ readonly availability: CheckpointAvailability; readonly turns: readonly TurnCheckpoint[] }>
   /** A file (relative to the folder) as it was when a turn began; `undefined` when it did not exist then. */

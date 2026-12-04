@@ -89,3 +89,11 @@ test('Review and Undo are reached with the keyboard, and Enter asks the host', a
   await page.keyboard.press('Enter')
   expect(await panel.intents()).toEqual([{ type: 'undoTurn', turn: 2, branch: false }])
 })
+
+test('warns of a change to .git though the turn changed no file of the folder', async ({ page }) => {
+  const state = fixture('changes-protected')
+  const turns = state.checkpoints?.turns ?? []
+  await panelWith(page, { ...state, checkpoints: { off: undefined, turns: turns.map((turn) => ({ ...turn, files: [], filesTotal: 0, added: 0, removed: 0, protected: ['.git/config'] })) } })
+  await expect(page.locator('.summary-warning')).toContainText('It changed a file other programs run on their own: .git/config. Undo never changes .git: look at it yourself.')
+  await expect(page.getByRole('button', { name: 'Undo', exact: true })).toHaveCount(0)
+})

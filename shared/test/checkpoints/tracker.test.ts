@@ -25,6 +25,10 @@ function setup(sessions: Record<string, { cwd: string; parent?: string }>) {
   const snapshots: string[] = []
   const opened: string[] = []
   const closed: Closed[] = []
+  /** The snapshots the tracker holds now (pinned), with how often. */
+  const pins = new Map<string, number>()
+  /** The start snapshot each opened turn's record got. */
+  const recordedBefore = new Map<string, string>()
   const follows = new Map<string, (events: readonly SessionEvent[]) => void>()
   const followed: string[] = []
   let failNext = false
@@ -51,8 +55,16 @@ function setup(sessions: Record<string, { cwd: string; parent?: string }>) {
       snapshots.push(`${id}@${folder}`)
       return { id, tree: 'a'.repeat(40), startedAt: clock, doneAt: clock + 10, skipped: [], nested: [], git: {}, unreadable: false } satisfies SnapshotRecord
     },
-    openTurn: async (folder, sessionId, turn) => {
+    openTurn: async (folder, sessionId, turn, _startedAt, before) => {
       opened.push(`${sessionId}#${turn}@${folder}`)
+      const taken = await before
+      if (taken !== undefined && !(taken instanceof SnapshotError)) recordedBefore.set(`${sessionId}#${turn}`, taken.id)
+    },
+    pin: (id) => void pins.set(id, (pins.get(id) ?? 0) + 1),
+    unpin: (id) => {
+      const count = (pins.get(id) ?? 0) - 1
+      if (count > 0) pins.set(id, count)
+      else pins.delete(id)
     },
     closeTurn: async (input) => {
       closed.push({
@@ -75,6 +87,8 @@ function setup(sessions: Record<string, { cwd: string; parent?: string }>) {
   const emit = (id: string, ...events: SessionEvent[]): void => follows.get(id)?.(events)
   return {
     tracker,
+    pins,
+    recordedBefore,
     snapshots,
     opened,
     closed,
@@ -228,6 +242,62 @@ describe('TurnTracker', () => {
     await t.tracker.status('s1', false)
     await t.tracker.settled()
     expect(t.closed[0]?.before).toBe('error:too-many-files')
+  })
+
+  it('holds the snapshots no record has yet (a stretch\'s start, a window\'s before), and lets each go once a record has it', async () => {
+    const t = setup({ s1: { cwd: '/p' } })
+    expect(await t.tracker.before('s1')).toEqual({ state: 'taken' })
+    await t.tracker.settled()
+    expect([...t.pins.keys()]).toEqual(['snap1'])
+    await t.tracker.status('s1', true)
+    t.emit('s1', t.event('turn/start', { turn: 1 }))
+    await t.tracker.settled()
+    // The turn's record has its start as soon as the turn opens: no longer held.
+    expect(t.recordedBefore.get('s1#1')).toBe('snap1')
+    expect([...t.pins.keys()]).toEqual([])
+    t.emit('s1', t.event('turn/end', { turn: 1 }))
+    await t.tracker.settled()
+    // Its end is the next turn's start: held until that turn's record has it, or the stretch ends.
+    expect([...t.pins.keys()]).toEqual(['snap2'])
+    await t.tracker.status('s1', false)
+    await t.tracker.settled()
+    expect([...t.pins.keys()]).toEqual([])
+  })
+
+  it('opens the turn running when it began watching late, as late, from the follow\'s snapshot however old its start', async () => {
+    const t = setup({ s1: { cwd: '/p' } })
+    await t.tracker.status('s1', true, { late: true })
+    t.emit('s1', t.event('turn/start', { turn: 3 }, t.now() - 600_000), t.event('turn/end', { turn: 3 }, t.now() - 590_000), t.event('turn/start', { turn: 4 }, t.now() - 10_000))
+    t.tick(5000)
+    t.emit('s1', t.event('turn/end', { turn: 4 }))
+    await t.tracker.status('s1', false)
+    await t.tracker.settled()
+    expect(t.closed.map((c) => [c.turn, c.late])).toEqual([[4, true]])
+  })
+
+  it('after its event stream is opened again: a session that stopped meanwhile has stopped, one that runs is followed again', async () => {
+    const t = setup({ s1: { cwd: '/p' }, s2: { cwd: '/q' } })
+    await t.tracker.status('s1', true)
+    await t.tracker.status('s2', true)
+    expect(t.tracker.runningIn('/p')).toBe(true)
+    await t.tracker.resync(new Set(['s2']))
+    expect(t.tracker.runningIn('/p')).toBe(false)
+    expect(t.tracker.runningIn('/q')).toBe(true)
+  })
+
+  it('counts sessions in a folder and one inside it as overlapping, and Undo waits for either', async () => {
+    const t = setup({ a: { cwd: '/p' }, b: { cwd: '/p/sub' } })
+    await t.tracker.status('a', true)
+    t.emit('a', t.event('turn/start', { turn: 1 }))
+    await t.tracker.status('b', true)
+    t.emit('b', t.event('turn/start', { turn: 1 }), t.event('tool/result', { meta: { diffs: [{ path: '/p/sub/x.ts' }] } }), t.event('turn/end', { turn: 1 }))
+    await t.tracker.status('b', false)
+    expect(t.tracker.runningIn('/p/sub')).toBe(true)
+    t.emit('a', t.event('turn/end', { turn: 1 }))
+    await t.tracker.status('a', false)
+    await t.tracker.settled()
+    expect(t.closed.find((c) => c.sessionId === 'a')).toMatchObject({ otherSessions: 1, others: ['sub/x.ts'] })
+    expect(t.closed.find((c) => c.sessionId === 'b')).toMatchObject({ otherSessions: 1, own: ['x.ts'] })
   })
 
   it('reads the paths a file tool changed', () => {
