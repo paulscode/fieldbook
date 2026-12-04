@@ -6,7 +6,21 @@
 import { existsSync } from 'node:fs'
 import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { agentStatus, canRevokeItself, getHealth, isOwnRunDir, loadConfig, readInstall, readToken, readWhere, revokeToken, stopAgent } from '@fieldbook/shared'
+import {
+  agentStatus,
+  canRevokeItself,
+  clearStoppedOnPurpose,
+  getHealth,
+  isOwnRunDir,
+  loadConfig,
+  makeRunFolder,
+  markStoppedOnPurpose,
+  readInstall,
+  readToken,
+  readWhere,
+  revokeToken,
+  stopAgent,
+} from '@fieldbook/shared'
 import type { FieldbookConfig, FieldbookPaths, InstallRecord } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { Cancelled, terminalAsker } from '../ask.ts'
@@ -176,7 +190,11 @@ async function stopEverything(io: Io, report: Report, paths: FieldbookPaths, opt
     }
     if (options.dryRun) report.note('Would stop the agent.')
     else {
-      await stopAgent(paths, { force: true, timeoutMs: 0 }).catch(() => undefined)
+      // Word that it was stopped on purpose first (stopped.ts), so that no VS Code window starts it again while its
+      // files are removed; taken back if the stop fails. The runtime folder, the word with it, goes at the end.
+      await makeRunFolder(paths.runDir)
+      await markStoppedOnPurpose(paths, 'fieldbook uninstall')
+      await stopAgent(paths, { force: true, timeoutMs: 0 }).catch(async () => clearStoppedOnPurpose(paths))
       report.ok('Stopped the agent')
     }
   }

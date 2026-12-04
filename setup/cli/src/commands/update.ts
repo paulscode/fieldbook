@@ -13,7 +13,7 @@
 //   5. removing the old versions once nothing uses them, and a new Node, which today only setup.sh can install.
 import { readFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
-import { agentStatus, canonicalJson, planStart, readInstall, stopAgent, writeFileAtomic, writeInstall } from '@fieldbook/shared'
+import { agentStatus, canonicalJson, clearStoppedOnPurpose, makeRunFolder, markStoppedOnPurpose, planStart, readInstall, stopAgent, writeFileAtomic, writeInstall } from '@fieldbook/shared'
 import type { FieldbookPaths, InstallRecord } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
@@ -176,12 +176,24 @@ function say(report: Report, dryRun: boolean, what: string, repaired: string[]):
   else report.ok(`Repaired ${what}`)
 }
 
-/** Stop the agent where no session runs in it. @returns whether it is stopped (or was not running). */
+/**
+ * Stop the agent where no session runs in it, leaving word that it was stopped on purpose (stopped.ts) before the stop,
+ * so that no VS Code window starts it again by itself with what is being repaired; the word is taken back if the stop
+ * fails.
+ * @returns whether it is stopped (or was not running).
+ */
 async function stopIfIdle(paths: FieldbookPaths, report: Report): Promise<boolean> {
   const status = await agentStatus(paths).catch(() => undefined)
   if (status === undefined) return true
   if (status.state === 'ready' && status.sessionsRunning !== 0) return false
-  await stopAgent(paths, { timeoutMs: 0 }).catch(() => undefined)
-  report.note('Stopped the agent; it starts again with the repaired files when it is next needed.')
+  await makeRunFolder(paths.runDir)
+  await markStoppedOnPurpose(paths, 'fieldbook update')
+  try {
+    await stopAgent(paths, { timeoutMs: 0 })
+  } catch {
+    await clearStoppedOnPurpose(paths)
+    return false
+  }
+  report.note('Stopped the agent. VS Code windows do not start it again by themselves: Start the agent there, or fieldbook run, starts it with the repaired files.')
   return true
 }

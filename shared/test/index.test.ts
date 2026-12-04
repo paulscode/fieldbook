@@ -44,6 +44,10 @@ const PUBLIC_API: string[] = [
   // paths
   'fieldbookPaths',
   'isOwnRunDir',
+  'clearStoppedOnPurpose',
+  'markStoppedOnPurpose',
+  'readStoppedOnPurpose',
+  'stoppedOnPurposePath',
   // presets
   'AGENT_PERSONA_PREFIX',
   'AGENT_PRESET_CHOICES',

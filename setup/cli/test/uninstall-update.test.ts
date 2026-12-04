@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defaultConfig, fieldbookPaths, readInstall, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
+import { agentFiles, defaultConfig, fieldbookPaths, makeRunFolder, readInstall, readStoppedOnPurpose, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { UNINSTALL_HELP } from '../src/commands/uninstall.ts'
@@ -15,6 +15,7 @@ import type { Io } from '../src/context.ts'
 import { launcherText, PIN_COPY } from '../src/core.ts'
 import { main } from '../src/main.ts'
 import { dshProjectKey, questionFolder } from '../src/question.ts'
+import { ControlServer } from '../../../shared/src/agent/control.ts'
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
 const REPO_GUARD = fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))
@@ -105,6 +106,30 @@ async function installed(): Promise<void> {
   })
 }
 
+/**
+ * A stand-in for a running agent with no session, on this home's socket: what its `stop` saw of the word that the agent
+ * was stopped on purpose, when it was asked to stop.
+ */
+async function standInAgent(): Promise<{ stoppedBy: (string | undefined)[]; close: () => Promise<void> }> {
+  const seen: (string | undefined)[] = []
+  await makeRunFolder(paths.runDir)
+  const files = agentFiles(paths)
+  const server: ControlServer | 'already-running' = await ControlServer.listen(files.socket, files.socketLock, {
+    ping: () => ({ supervisorPid: 4242 }),
+    status: () => ({ state: 'ready', supervisorPid: 4242, startedAt: '2026-12-03T10:00:00.000Z', dataDir: paths.dataDir, sessionsRunning: 0, jobsRunning: 0 }),
+    stop: async () => {
+      seen.push((await readStoppedOnPurpose(paths))?.by)
+      setImmediate(() => {
+        if (server instanceof ControlServer) void server.close()
+      })
+      return { stopping: true }
+    },
+  })
+  if (!(server instanceof ControlServer)) throw new Error('a supervisor already listens')
+  const listening = server
+  return { stoppedBy: seen, close: () => listening.close() }
+}
+
 describe("dsh's name for a project's sessions folder", () => {
   // As the pinned dsh named the question's folder in a run of setup (dsh-session-persistence-jsonl, projectKey).
   it('is what the pinned dsh writes for the question folder, and escapes what is not plain', () => {
@@ -126,6 +151,19 @@ describe('fieldbook uninstall', () => {
     expect(out.stdout).toMatch(/Kept: your sessions, in .*sessions\. fieldbook setup uses them again/)
     expect(out.stdout).toMatch(/This computer's token still works on the server/)
     expect(revoked).toEqual([])
+  })
+
+  it('stops a running agent, leaving word first that it was stopped on purpose, so that no window starts it again', async () => {
+    await installed()
+    const agent = await standInAgent()
+    try {
+      const out = io()
+      expect(await main(['uninstall', '--keep-token'], out)).toBe(EXIT.ok)
+      expect(agent.stoppedBy).toEqual(['fieldbook uninstall'])
+      expect(out.stdout).toContain('✓ Stopped the agent')
+    } finally {
+      await agent.close().catch(() => undefined)
+    }
   })
 
   it('with --purge, leaves nothing of Fieldbook\'s; and revokes the token first where the server can and it is asked to', async () => {
@@ -198,8 +236,17 @@ for (const [path, entry] of Object.entries(lock.packages)) {
     )
     await saveConfig(paths.configJson, defaultConfig('YOUR-SERVER.local'))
     await writeInstall(paths.installJson, { version: 1, node: { path: join(nodeDir, 'bin', 'node'), version: '24.22.3' }, dsh: { root: paths.dshDir('0.2.2-rc.5'), version: '0.2.2-rc.5' }, core: { pin: join(paths.dataDir, 'core', '0.1.0', 'pin'), guard: join(paths.dataDir, 'core', '0.1.0', 'dsh-plugins', 'fieldbook-guard.mjs') }, sandbox: null })
+    // An agent with no session runs: update stops it, leaving word first that it was stopped on purpose.
+    const agent = await standInAgent()
     const out = io()
-    expect(await main(['update'], out)).toBe(EXIT.ok)
+    try {
+      expect(await main(['update'], out)).toBe(EXIT.ok)
+    } finally {
+      await agent.close().catch(() => undefined)
+    }
+    expect(agent.stoppedBy).toEqual(['fieldbook update'])
+    expect(await readStoppedOnPurpose(paths)).toMatchObject({ by: 'fieldbook update' })
+    expect(out.stdout).toContain('VS Code windows do not start it again by themselves')
     expect(out.stdout).toContain("✓ Repaired Fieldbook's core 0.1.0 and its pin files")
     expect(out.stdout).toContain('✓ Repaired DeepSeek Harness 0.2.2-rc.5')
     expect(out.stdout).toMatch(/✓ Repaired the fieldbook command/)
