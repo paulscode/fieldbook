@@ -4,15 +4,17 @@ A chat panel in the secondary side bar that drives the DeepSeek Harness installe
 VS Code (one chosen among several in a multi-root workspace). It reopens the session the folder last had, in any
 window.
 
-**Status:** the MVP, and the first half of the daily-driver features (PLAN Phase 4): the sessions list, plan mode
-with its review, questions, messages that wait, and what each turn changed with Review and Undo. Not released yet.
+**Status:** the MVP, and of the daily-driver features (PLAN Phase 4): the sessions list, plan mode with its review,
+questions, messages that wait, what each turn changed with Review and Undo, chats, web search per folder, the Full
+access mode behind its setting, and always-allow rules for edits. Not released yet.
 
 What it holds to, where the code does it:
 
 - An approval that leaves the sandbox, or changes a file other programs run (`.git`, `.vscode`, `.envrc`, …), is
   allowed only in VS Code's own dialog, which shows the host's copy of the call (`approvals/confirm.ts`); the panel's
   button only asks for it. The host takes only the modes it offers, Full access only behind its setting and that
-  dialog, and only the chips it offered, for files really inside the folder.
+  dialog, and only the chips it offered, for files really inside the folder. An always-allow rule, and web search for a
+  folder, are made only in VS Code's own dialog too; the page's buttons only ask for it.
 - The page has no connection of its own and draws no picture; a link has no address it could follow by itself: the
   host opens a web link only after VS Code's dialog has shown its whole address, and a file only inside the folder.
 - The server is asked straight, never through VS Code's proxy (`outcrop/direct.ts`).
@@ -55,6 +57,61 @@ What it holds to, where the code does it:
   the running turn.
   Questions take several answers at once, words of one's own, or none (declined); dsh's questions do not time out
   as Fieldbook configures it.
+
+## Chats, web search, Full access, always-allow rules
+
+- **A chat** ("New Chat" beside "New Session" in the view's title, "start a chat" in an empty session, or
+  "Fieldbook: New Chat") is a session of Fieldbook's chat preset, which has no tools at all: the model's requests
+  carry no tool, and a call it makes anyway is answered by dsh with "unknown tool" and runs nothing (shown at the pin,
+  `shared/test/integration/chat.test.ts`). dsh's own composition gives every session its `working_directory` tool from
+  a row of its own; Fieldbook's patch switches that row off and puts the tool in each agent preset instead. A chat has
+  no mode (it is made read-only all the same), takes a selection but no file named by its path (it has nothing to read
+  it with), and gets no web search. **Explain** (on a selection, from the editor's context menu, or "Fieldbook:
+  Explain") opens a new chat with "Explain this code." and that selection, to the character, from a file of this
+  folder: not the open file, not the chips the panel offers. Where the server keeps one conversation ready (or does not
+  say), a chat begun while another session runs says what it costs that session: a re-read at its next step.
+- **Web search** is per folder: the 🌐 switch under the message box, or "Fieldbook: Turn Web Search On or Off for This
+  Folder". On is asked in VS Code's own dialog, which says what it gives the model (web_search and open_page, through
+  your server, called without asking) and what a page can do; off is at once. New agent sessions in the folder then
+  get the preset with web search (`fieldbook-x`, …): Outcrop's two tools from the configured server's `/tools/mcp`,
+  with this computer's own token, named in dsh's configuration by reference and filled in by dsh from its credentials
+  file. Sessions already started keep their tools, chats never get them. The folders are kept in VS Code's global
+  storage, not in a VS Code setting, so that a repository's `.vscode/settings.json` cannot turn web search on for
+  itself (a change from PLAN §4.11's `webSearch` setting). The lockdown check allows that one MCP server, at that
+  address and with that token reference, in those presets, and no other anywhere.
+  - At the pin, dsh connects to a preset's MCP server when it loads the preset, once for each of the six presets with
+    web search, when it starts, whether or not a session uses them. So the web tools are in those presets only while
+    config.json's `options.webSearch` is on: the panel turns it on with the first folder (restarting the agent when
+    nothing runs, and otherwise saying so, with **Restart agent**), and off when no folder has web search on. Off, the
+    presets with web search are the same as the ones without, and dsh never contacts the endpoint.
+  - The server must let the token use the web tools (its `web` scope) and have Internet access on; its status says
+    whether it does, and the panel says when it does not, with what to do. A token without the scope gets the
+    presets' web tools refused at the endpoint: the session works without them. Pairing that asks for
+    `["inference","web"]` belongs to setup's pairing (branch `client-pairing`, not merged here).
+  - What a search or a page returns is a tool's result: the model reads it as it reads a file, and its card says it
+    came from the web and can say anything. dsh's own MCP resource tools (`list_mcp_resources`, …) come with any MCP
+    client; they reach the same server.
+- **Full access** is offered only with `fieldbook.allowFullAccess` (off, and machine-scoped: a folder's settings cannot
+  turn it on), and each switch to it, or start in it, is confirmed in VS Code's own dialog, which says what it allows:
+  dsh's `danger-full-access` preset for that one session, no sandbox and no question (commands reach the network, the
+  desktop session and every file you can; the file tools may change any file but those other programs run, which with
+  nobody asked they may not change at all; Undo covers the folder only; rules do not apply). While a session is in it
+  the panel says so at its top, in red, with **Leave Full access** (no dialog: it narrows), and the status bar says
+  "Full access". A plan is never carried out in it. A session left in it (from dsh's own page, or before the setting
+  was turned off) takes no message while the setting does not offer it. dsh's lockdown rows are unchanged: Full access
+  is a session's permission preset, which the patch states as dsh ships it.
+- **Always-allow rules** cover edits only (A13): a change the agent's file tools ask to make (dsh's `edit` or `write`
+  asking to leave the read-only sandbox for `workspace-write`), in "Ask before edits", to one plain file of the
+  session's folder, reached through no link, that other programs do not run (`.git`, `.vscode`, … — the guard's list).
+  Never a command, never a change outside the folder or to the full-access sandbox, never in another mode. The card of
+  such a change has **Always allow this file…**, which only asks for VS Code's own dialog, where the rule is made (and
+  that change allowed). Then, whenever a session in that folder is in "Ask before edits" and the file tools ask to
+  change that file, the window that has the session open answers "Allow once" for the person, looking at the file on
+  disk first, and the card says "Allowed by your rule". dsh has no such thing at the pin (its approvals are one-shot),
+  so the rule is Fieldbook's: an approval of a session no window has open waits until one opens it. Rules are kept in
+  VS Code's global storage, outside every project (the agent's sandboxed commands write only the project folder), are
+  not made in a folder that holds VS Code's own storage, and are listed and removed with "Fieldbook: Manage
+  Always-Allow Rules" (VS Code's own list; removing asks nothing).
 
 ## What each turn changed: Review and Undo
 
@@ -129,7 +186,9 @@ src/host/             the extension host (Node)
   sessions/           the projector (events and stream to the conversation), the open session, prompts and chips;
                       the sessions list (list.ts), the sessions seen (seen.ts), the Markdown export (export.ts)
   outcrop/            /health and the status endpoint, asked straight (no proxy); the status line's phases
-  approvals/          VS Code's dialog before an approval, protected files, which changed files a command runs
+  approvals/          VS Code's dialog before an approval, protected files, which changed files a command runs; the
+                      always-allow rules (rules.ts)
+  web-search.ts       which folders have web search on, and the words of its dialog and notices
   checkpoints/        what each turn changed, in the panel's words: the summary's line, its warnings and limits, the
                       undo dialog, the note the next message carries
   paths.ts            what is inside the folder, by name and by real path
