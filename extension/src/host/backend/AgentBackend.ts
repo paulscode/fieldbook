@@ -84,7 +84,10 @@ export interface SessionHandlers {
 /** One session, followed. */
 export interface SessionHandle {
   readonly sessionId: string
-  /** The page of history before an event (its seq), newest page first; `more` when older pages exist. */
+  /**
+   * The page of history before an event (its seq), newest page first; `more` when older pages exist. A page begins
+   * where a turn does, unless that turn alone is longer than a page.
+   */
   history(beforeSeq?: number): Promise<{ readonly events: readonly SessionEvent[]; readonly more: boolean }>
   /** Send a message: a turn of its own (`queue`, the default), or into the running turn at its next step (`steer`). */
   prompt(content: readonly PromptPart[], options?: { readonly how?: 'queue' | 'steer' }): Promise<void>

@@ -16,7 +16,7 @@ import {
   sessionEvents,
   setAgentSubagentLimit,
 } from '@fieldbook/shared'
-import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import { FolderRefusedError } from './AgentBackend.ts'
 import type {
@@ -49,6 +49,12 @@ export const GATEWAY_CAPABILITIES: BackendCapabilities = {
   goals: false,
   subagents: false,
 }
+
+/**
+ * How much history a follow's snapshot and each older page hold: whole turns, at least a screenful of messages, at
+ * most a few hundred (a turn longer than that is cut where the messages run out).
+ */
+export const HISTORY_PAGE: { readonly maxMessages: number; readonly turnWindow: TurnWindow } = { maxMessages: 200, turnWindow: { minMessages: 30, minTurns: 1 } }
 
 /** dsh's permission presets for Fieldbook's modes. Plan is read-only with dsh's plan mode on. */
 const PERMISSION: Readonly<Record<Mode, string>> = {
@@ -184,7 +190,7 @@ export class GatewayBackend implements AgentBackend {
     return {
       sessionId,
       history: async (beforeSeq) => {
-        const page = await call((client) => sessionEvents(client, sessionId, beforeSeq === undefined ? { maxMessages: 50 } : { beforeSeq, maxMessages: 50 }))
+        const page = await call((client) => sessionEvents(client, sessionId, beforeSeq === undefined ? HISTORY_PAGE : { beforeSeq, ...HISTORY_PAGE }))
         return { events: page.events, more: page.hasMore }
       },
       prompt: async (content, options) => {
@@ -322,30 +328,37 @@ class Follower {
   }
 
   async start(client: GatewayClient): Promise<void> {
-    this.#stream = await followSession(client, this.sessionId, {
-      onFrame: (frame) => {
-        if (this.#closed) return
-        switch (frame.type) {
-          case 'snapshot':
-            for (const event of frame.events) this.#note(event.type, event.data)
-            this.#handlers.onSnapshot(frame)
-            return
-          case 'event':
-            this.#note(frame.event.type, frame.event.data)
-            this.#handlers.onEvent(frame.event)
-            return
-          case 'assistant-stream':
-            this.#handlers.onStream(frame.frame)
-            return
-          case 'unknown':
-            return
-        }
+    this.#stream = await followSession(
+      client,
+      this.sessionId,
+      {
+        onFrame: (frame) => {
+          if (this.#closed) return
+          switch (frame.type) {
+            case 'snapshot': {
+              for (const event of frame.events) this.#note(event.type, event.data)
+              this.#handlers.onSnapshot(frame)
+              return
+            }
+            case 'event':
+              this.#note(frame.event.type, frame.event.data)
+              this.#handlers.onEvent(frame.event)
+              return
+            case 'assistant-stream':
+              this.#handlers.onStream(frame.frame)
+              return
+            case 'unknown':
+              return
+          }
+        },
+        onError: (error) => {
+          // A lost socket is the connection's to handle: it follows again once it is back.
+          if (error.code !== 'client/disconnected') this.#log?.(`Following ${this.sessionId} stopped: ${error.message}`)
+        },
       },
-      onError: (error) => {
-        // A lost socket is the connection's to handle: it follows again once it is back.
-        if (error.code !== 'client/disconnected') this.#log?.(`Following ${this.sessionId} stopped: ${error.message}`)
-      },
-    })
+      // The snapshot begins where a turn does: a turn that ran while no window watched is drawn whole when it opens.
+      HISTORY_PAGE,
+    )
   }
 
   restart(client: GatewayClient): void {

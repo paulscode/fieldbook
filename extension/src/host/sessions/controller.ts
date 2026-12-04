@@ -157,8 +157,17 @@ export class SessionController {
     await this.#require().prompt([])
   }
 
-  /** Show the page of history before what is shown. */
-  async loadOlder(): Promise<void> {
+  /** Show the page of history before what is shown: one page at a time, however often the panel asks. */
+  loadOlder(): Promise<void> {
+    this.#loading ??= this.#loadOlder().finally(() => {
+      this.#loading = undefined
+    })
+    return this.#loading
+  }
+
+  #loading: Promise<void> | undefined
+
+  async #loadOlder(): Promise<void> {
     const before = this.#projection.activity.firstSeq
     if (!this.#projection.conversation.hasOlder || before === undefined) return
     const page = await this.#require().history(before)
