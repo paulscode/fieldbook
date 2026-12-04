@@ -101,7 +101,9 @@ async function runSuite(vscodeExecutablePath, suite, extraEnv = {}, options = {}
       vscodeExecutablePath,
       extensionDevelopmentPath: extension,
       extensionTestsPath: join(extension, 'out', suite),
-      extensionTestsEnv: { FIELDBOOK_TEST_NODE: process.execPath, FIELDBOOK_TEST_SCRATCH: root, ...extraEnv },
+      // The suites with stand-ins get a Fieldbook home of their own: what the host reads of Fieldbook's files (whether
+      // it is set up, the privacy panel's configuration) is never the tester's.
+      extensionTestsEnv: { FIELDBOOK_TEST_NODE: process.execPath, FIELDBOOK_TEST_SCRATCH: root, ...(options.homeOfItsOwn === true ? { FIELDBOOK_HOME: join(root, 'fieldbook-home') } : {}), ...extraEnv },
       launchArgs: [
         workspace,
         `--user-data-dir=${join(root, 'user-data')}`,
@@ -132,8 +134,8 @@ function canIsolate() {
 if (inside) {
   // In the network namespace: VS Code is already there, and the suites are built.
   const path = process.env['FIELDBOOK_VSCODE_PATH'] ?? ''
-  const first = await runSuite(path, 'vscode-suite.js')
-  const second = await runSuite(path, 'vscode-roots-suite.js', {}, { severalFolders: true })
+  const first = await runSuite(path, 'vscode-suite.js', {}, { homeOfItsOwn: true })
+  const second = await runSuite(path, 'vscode-roots-suite.js', {}, { severalFolders: true, homeOfItsOwn: true })
   process.exitCode = first && second ? 0 : 1
 } else {
   await buildSuites()
@@ -152,13 +154,13 @@ if (inside) {
     ok = result.status === 0
   } else {
     process.stdout.write('No network namespace here (unshare): the suites run with the quiet profile alone.\n')
-    ok = await runSuite(vscodeExecutablePath, 'vscode-suite.js')
-    ok = (await runSuite(vscodeExecutablePath, 'vscode-roots-suite.js', {}, { severalFolders: true })) && ok
+    ok = await runSuite(vscodeExecutablePath, 'vscode-suite.js', {}, { homeOfItsOwn: true })
+    ok = (await runSuite(vscodeExecutablePath, 'vscode-roots-suite.js', {}, { severalFolders: true, homeOfItsOwn: true })) && ok
   }
   const integration = ['FIELDBOOK_DSH_ROOT', 'FIELDBOOK_TEST_SERVER', 'FIELDBOOK_TEST_TOKEN_FILE'].every((name) => (process.env[name] ?? '') !== '')
   if (integration) {
     process.stdout.write('The gateway suite: the real adapter, the pinned dsh and the dev stack.\n')
-    ok = (await runSuite(vscodeExecutablePath, 'vscode-gateway-suite.js', { FIELDBOOK_REPOSITORY: repository })) && ok
+    ok = (await runSuite(vscodeExecutablePath, 'vscode-gateway-suite.js', { FIELDBOOK_REPOSITORY: repository }, { homeOfItsOwn: true })) && ok
   } else {
     process.stdout.write('Skipping the gateway suite: set FIELDBOOK_DSH_ROOT, FIELDBOOK_TEST_SERVER and FIELDBOOK_TEST_TOKEN_FILE.\n')
   }

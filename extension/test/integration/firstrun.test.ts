@@ -1,0 +1,258 @@
+// The first run in the panel (PLAN §4.3), end to end, from an empty throwaway home: the setup the extension carries
+// (the release bundle's setup.sh and core, built from this repository) installs Node and DeepSeek Harness, then
+// connects, as the panel's first run drives it. Nothing is downloaded: Node's archive is put where a download would have
+// left it (FIELDBOOK_TEST_NODE_ARCHIVE, or the pinned archive beside the Node that runs the tests), and npm installs
+// offline from npm's cache (npm_config_cache), as setup/cli/test/integration/setup.test.ts does.
+//
+// The test server (Outcrop's dev stack) cannot pair; a stand-in in front of it can: it adds pairing to /health,
+// answers the pairing requests as Outcrop does (it approves with the test server's own token), and passes everything
+// else to the test server, so that the agent's first question is answered by it. Then the same home connects to the
+// test server itself with a pasted token; a pairing is stopped by Cancel, and another by the end of setup's stdin (the
+// window closing); and the privacy panel's check runs against the install.
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer, request as httpRequest } from 'node:http'
+import type { IncomingMessage, Server, ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { fieldbookPaths, loadConfig, readToken, stopAgent } from '@fieldbook/shared'
+import { integrationSettings } from '../../../shared/test/integration/helpers.ts'
+import { processesIn, stopProcesses } from '../../../setup/cli/src/processes.ts'
+import { directHealth, FirstRun, setupEnvironment, spawnSetup, whatExists } from '../../src/host/install/firstrun.ts'
+import type { FirstRunEnvironment } from '../../src/host/install/firstrun.ts'
+import { addressReach, privacyLines, readPrivacyFiles, runPrivacyCheck } from '../../src/host/privacy.ts'
+
+vi.setConfig({ testTimeout: 900_000, hookTimeout: 600_000 })
+
+const REPO = fileURLToPath(new URL('../../../', import.meta.url))
+const PIN = JSON.parse(readFileSync(join(REPO, 'pin', 'pin.json'), 'utf8')) as { node: { version: string; files: Record<string, { file: string; sha256: string }> } }
+const ARCH = process.arch === 'arm64' ? 'linux-arm64' : 'linux-x64'
+const ARCHIVE_NAME = PIN.node.files[ARCH]?.file ?? ''
+const ARCHIVE = process.env['FIELDBOOK_TEST_NODE_ARCHIVE'] ?? join(dirname(dirname(dirname(process.execPath))), ARCHIVE_NAME)
+const NPM_CACHE = process.env['npm_config_cache']
+const settings = integrationSettings()
+
+function why(): string | undefined {
+  if (settings === undefined) return 'the integration settings are not there'
+  if (process.platform !== 'linux') return "the first run's setup is for Linux"
+  if (NPM_CACHE === undefined || NPM_CACHE === '') return "set npm_config_cache to npm's cache, which holds the pin's packages: npm installs from it offline"
+  if (!existsSync(ARCHIVE) || createHash('sha256').update(readFileSync(ARCHIVE)).digest('hex') !== PIN.node.files[ARCH]?.sha256) return `set FIELDBOOK_TEST_NODE_ARCHIVE to the pinned Node archive, ${ARCHIVE_NAME}`
+  return undefined
+}
+const SKIPPED = why()
+
+/** The stand-in for an Outcrop that can pair, in front of the test server. */
+interface PairingFront {
+  readonly url: string
+  /** What each request to pair asked for. */
+  readonly asked: { name: string; wants: string[] }[]
+  /** Whether a collection approves (with the test server's token) or keeps waiting. */
+  approve: boolean
+  close(): Promise<void>
+}
+
+async function pairingFront(upstream: string, token: string): Promise<PairingFront> {
+  const target = new URL(upstream)
+  const requests = new Map<string, { secret: string; name: string; polls: number }>()
+  const state = { approve: true, asked: [] as { name: string; wants: string[] }[] }
+  const json = (response: ServerResponse, status: number, body: unknown): void => void response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+  const body = (request: IncomingMessage): Promise<Record<string, unknown>> =>
+    new Promise((resolve) => {
+      let text = ''
+      request.on('data', (chunk: Buffer) => (text += chunk.toString()))
+      request.on('end', () => resolve(JSON.parse(text === '' ? '{}' : text) as Record<string, unknown>))
+    })
+  const server: Server = createServer((request, response) => {
+    void (async () => {
+      if (request.url === '/health') {
+        const upstreamHealth = await fetch(new URL('/health', upstream)).then((answer) => answer.json() as Promise<Record<string, unknown>>)
+        return json(response, 200, { ...upstreamHealth, features: [...((upstreamHealth['features'] as string[] | undefined) ?? []), 'pairing'], pairing: 'open', https: null })
+      }
+      if (request.url === '/v1/outcrop/pair' && request.method === 'POST') {
+        const asked = await body(request)
+        const name = String(asked['name'])
+        state.asked.push({ name, wants: (asked['wants'] as string[] | undefined) ?? [] })
+        const id = randomBytes(8).toString('hex')
+        requests.set(id, { secret: randomBytes(16).toString('hex'), name, polls: 0 })
+        return json(response, 201, { id, code: 'TEST-0001', secret: requests.get(id)?.secret, name, wants: asked['wants'], expires_in: 600, poll_s: 1 })
+      }
+      if (request.url === '/v1/outcrop/pair/collect' && request.method === 'POST') {
+        const asked = await body(request)
+        const pending = requests.get(String(asked['id']))
+        if (pending === undefined || pending.secret !== asked['secret']) return json(response, 404, { error: { code: 'not_found' } })
+        pending.polls += 1
+        if (!state.approve || pending.polls < 2) return json(response, 202, { status: 'pending', expires_in: 590, poll_s: 1 })
+        requests.delete(String(asked['id']))
+        return json(response, 200, { token, token_id: 't1', name: pending.name, scopes: ['inference', 'web'], networks: [], expires_at: null, replaced: null, https: null })
+      }
+      // Everything else, as it is, to the test server: the model's answers stream through.
+      const forward = httpRequest({ host: target.hostname, port: target.port, path: request.url, method: request.method, headers: { ...request.headers, host: target.host } }, (answer) => {
+        response.writeHead(answer.statusCode ?? 502, answer.headers)
+        answer.pipe(response)
+      })
+      forward.on('error', () => response.destroy())
+      request.pipe(forward)
+    })()
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  return Object.assign(state, {
+    url,
+    close: async () => {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    },
+  }) as PairingFront
+}
+
+describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empty home${SKIPPED === undefined ? '' : ` (skipped: ${SKIPPED})`}`, () => {
+  let root = ''
+  let bundle = ''
+  let front: PairingFront
+  let token = ''
+  const fb = (): string => join(root, 'fb')
+  const paths = () => fieldbookPaths({ FIELDBOOK_HOME: fb() })
+  const env = (): NodeJS.ProcessEnv => setupEnvironment({ PATH: '/usr/bin:/bin', HOME: join(root, 'home'), FIELDBOOK_HOME: fb(), TMPDIR: tmpdir(), LANG: 'C.UTF-8', npm_config_offline: 'true' })
+  const details: string[] = []
+  const dialogs: string[] = []
+
+  function firstRun(answers: boolean[] = []): FirstRun {
+    const environment: FirstRunEnvironment = {
+      paths: paths(),
+      env: env(),
+      spawn: spawnSetup(join(bundle, 'setup.sh')),
+      health: directHealth,
+      confirm: async (message) => {
+        dialogs.push(message)
+        return answers.shift() ?? false
+      },
+      details: { line: (text) => void details.push(text) },
+      now: () => Date.now(),
+      changed: () => undefined,
+      log: { info: () => undefined, warn: () => undefined },
+    }
+    return new FirstRun(environment, { installed: existsSync(paths().binLink), connected: false, recorded: false })
+  }
+
+  beforeAll(async () => {
+    if (settings === undefined) return
+    const built = spawnSync(process.execPath, [join(REPO, 'scripts', 'build-setup.mjs')], { encoding: 'utf8' })
+    if (built.status !== 0) throw new Error(`the build of the bundle failed: ${built.stderr}`)
+    bundle = join(REPO, 'dist', 'fieldbook-setup-0.1.0-linux')
+    mkdirSync(join(tmpdir(), 's66'), { recursive: true })
+    root = mkdtempSync(join(tmpdir(), 's66', 'firstrun-'))
+    mkdirSync(join(root, 'home'))
+    // Where setup.sh would have left its download, in a home an earlier run of setup made; and npm's cache.
+    mkdirSync(join(fb(), 'data'), { recursive: true, mode: 0o700 })
+    mkdirSync(join(fb(), 'cache'), { mode: 0o700 })
+    writeFileSync(join(fb(), 'data', 'made-folders'), `${fb()}\n`, { mode: 0o600 })
+    copyFileSync(ARCHIVE, join(fb(), 'cache', ARCHIVE_NAME))
+    symlinkSync(NPM_CACHE ?? '', join(fb(), 'cache', 'npm'))
+    token = readFileSync(settings.tokenFile, 'utf8').trim()
+    front = await pairingFront(settings.server, token)
+  })
+
+  afterAll(async () => {
+    await front?.close()
+    if (root === '') return
+    await stopAgent(paths(), { force: true }).catch(() => undefined)
+    await stopProcesses((await processesIn(paths())).map((entry) => entry.pid))
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  it("installs the agent with setup's own steps, and ticks the step", async () => {
+    const run = firstRun()
+    expect(run.view().install.state).toBe('todo')
+    await run.install()
+    expect(run.view().install).toMatchObject({ state: 'done' })
+    expect(await whatExists(paths())).toEqual({ installed: true, connected: false, recorded: false })
+    expect(details.join('\n')).toMatch(/Using the Node archive downloaded before/)
+    expect(details.join('\n')).toMatch(/✓ Installed DeepSeek Harness 0\.2\.2-rc\.5/)
+    expect(existsSync(paths().configJson)).toBe(false)
+  })
+
+  it('pairs through the server named, asking for the web tools with web search on, and the server answers the first question', async () => {
+    const run = firstRun([true])
+    expect(run.view().install).toMatchObject({ state: 'done' })
+    let code: string | undefined
+    const connecting = run.connect(front.url, 'per-site', true)
+    // The code the host shows comes from setup, as Outcrop gave it. A first connection looks for sockets for up to a
+    // minute before it reaches the server (setup's step 1, with no install.json from before).
+    for (let tries = 0; tries < 3000 && code === undefined; tries += 1) {
+      code = run.view().connect.pairing?.code
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    expect(code, `${JSON.stringify(run.view())}\n${details.slice(-40).join('\n')}`).toBe('TEST-0001')
+    await connecting
+    expect(dialogs).toContain("Turn on web search for Fieldbook's agent?")
+    expect(front.asked.at(-1)?.wants).toEqual(['inference', 'web'])
+    const view = run.view()
+    expect(view.check.lines.filter((line) => line.mark === 'fail')).toEqual([])
+    expect(view).toMatchObject({ ready: true, connect: { state: 'done' }, check: { state: 'done' } })
+    expect(view.check.lines.map((line) => line.text)).toContain('Nothing is configured to leave your network')
+    expect(view.check.lines.some((line) => /^A test question was answered in \d+ s/.test(line.text))).toBe(true)
+    const config = await loadConfig(paths().configJson)
+    expect(config?.server.url).toBe(front.url)
+    expect(config?.options.webSearch).toBe(true)
+    expect(await readToken(paths().credentialsFile)).toBe(token)
+    expect(details.join('\n')).not.toContain(token)
+  })
+
+  it("connects to the test server itself with a pasted token, which goes only to setup's stdin", async () => {
+    const run = firstRun()
+    await run.connect(settings?.server ?? '', 'ask', false)
+    expect(run.view().connect).toMatchObject({ how: 'paste', state: 'todo' })
+    await run.token(token)
+    const view = run.view()
+    expect(view.check.lines.filter((line) => line.mark === 'fail')).toEqual([])
+    expect(view.ready).toBe(true)
+    expect(JSON.stringify(view)).not.toContain(token)
+    const config = await loadConfig(paths().configJson)
+    expect(config?.server.url).toBe(new URL(settings?.server ?? '').origin)
+    expect(config?.options.commandsNetworkChosen).toBe('ask')
+    expect(config?.options.webSearch).toBeUndefined()
+    expect(details.join('\n')).not.toContain(token)
+  })
+
+  it('stops a pairing on Cancel, and stores nothing', async () => {
+    front.approve = false
+    const run = firstRun()
+    const connecting = run.connect(front.url, 'per-site', false)
+    for (let tries = 0; tries < 3000 && run.view().connect.pairing === undefined; tries += 1) await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(run.view().connect.pairing?.code).toBe('TEST-0001')
+    run.cancel()
+    await connecting
+    expect(run.view().connect).toMatchObject({ state: 'todo', problem: { text: expect.stringMatching(/^Stopped\. Nothing was stored/) } })
+    // What the last connection wrote is as it was.
+    expect((await loadConfig(paths().configJson))?.server.url).toBe(new URL(settings?.server ?? '').origin)
+  })
+
+  it('stops a pairing when the window goes: the end of its stdin', async () => {
+    front.approve = false
+    const child = spawn('/bin/sh', [join(bundle, 'setup.sh'), '--server', front.url, '--pair', '--yes', '--events'], { env: env(), stdio: ['pipe', 'pipe', 'pipe'] })
+    let out = ''
+    child.stdout.on('data', (chunk: Buffer) => (out += chunk.toString()))
+    child.stderr.resume()
+    for (let tries = 0; tries < 3000 && !out.includes('"type":"pairing"'); tries += 1) await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(out).toContain('"code":"TEST-0001"')
+    child.stdin.end()
+    const code = await new Promise<number | null>((resolve) => child.on('close', resolve))
+    expect(code).toBe(130)
+    expect(out).toContain('{"type":"done","code":130}')
+  })
+
+  it("passes the privacy panel's check against the install, and says where the server is", async () => {
+    const files = await readPrivacyFiles(paths())
+    const check = await runPrivacyCheck(paths(), env())
+    expect(check.state).toBe('passed')
+    const host = new URL(files.config?.server.url ?? '').hostname
+    const lines = privacyLines({ ...files, address: await addressReach(host), check, webFolders: 0, webHere: false, fullAccessOffered: false, vscodeProxy: undefined })
+    expect(lines.find((line) => line.id === 'model')?.value).toBe(`${host} (this computer) · plain HTTP`)
+    for (const id of ['reports', 'upload']) expect(lines.find((line) => line.id === id)).toMatchObject({ value: 'off', tone: 'plain' })
+    expect(lines.find((line) => line.id === 'providers')).toMatchObject({ value: 'none', tone: 'plain' })
+  })
+})

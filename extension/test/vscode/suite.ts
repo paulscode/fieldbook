@@ -2,6 +2,7 @@
 // view registers in the secondary side bar and its page runs under its content security policy, and a message goes
 // from the host to a stand-in for the agent and its answer back to the panel. No agent and no server are used.
 import { strict as assert } from 'node:assert'
+import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -15,6 +16,7 @@ import type { PanelState } from '../../src/shared/model.ts'
 import type { FieldbookApi } from '../../src/host/extension.ts'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
 import { directFetch } from '../../src/host/outcrop/direct.ts'
+import type { SetupChild } from '../../src/host/install/firstrun.ts'
 import { FakeBackend } from '../fake-backend.ts'
 
 const OK: InstallVerdict = {
@@ -22,6 +24,9 @@ const OK: InstallVerdict = {
   record: { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g' }, sandbox: null },
   supervisor: { command: '/nonexistent/fieldbook', args: ['agent', 'serve'] },
 }
+
+/** Fieldbook as a person's computer has it once set up: the first run is not shown (the suites use a home of their own). */
+const SET_UP = async (): Promise<{ installed: boolean; connected: boolean; recorded: boolean }> => ({ installed: true, connected: true, recorded: true })
 
 async function until(check: () => boolean, what: string, timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
@@ -66,7 +71,7 @@ const tests: [string, () => Promise<void>][] = [
     'its commands are registered',
     async () => {
       const commands = await vscode.commands.getCommands(true)
-      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.showSessions', 'fieldbook.sessionsList', 'fieldbook.reopenLastSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus', 'fieldbook.newChat', 'fieldbook.explain', 'fieldbook.manageRules', 'fieldbook.toggleWebSearch']) {
+      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.showSessions', 'fieldbook.sessionsList', 'fieldbook.reopenLastSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus', 'fieldbook.newChat', 'fieldbook.explain', 'fieldbook.manageRules', 'fieldbook.toggleWebSearch', 'fieldbook.showPrivacy']) {
         assert.ok(commands.includes(id), `${id} is registered`)
       }
     },
@@ -76,7 +81,7 @@ const tests: [string, () => Promise<void>][] = [
     async () => {
       const testing = api.testing
       assert.ok(testing)
-      testing.restart({ backend: () => fake, findInstall: async () => OK, monitor: async () => undefined })
+      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined })
       await vscode.commands.executeCommand('fieldbook.panel.focus')
       // The page's script ran (under the policy: only a script with the page's nonce runs) and said it is ready.
       await until(() => testing.messages.received.some((message) => (message as { type?: string }).type === 'ready'), "the page's ready")
@@ -265,7 +270,7 @@ const tests: [string, () => Promise<void>][] = [
         return Date.now() - since >= 1000
       }, 'the session remembered', 60_000)
       // Restarted (another window, as far as the host can tell): the same session opens again.
-      testing.restart({ backend: () => fake, findInstall: async () => OK, monitor: async () => undefined })
+      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined })
       await until(() => testing.host().state.conversation?.sessionId === sessionId, 'the session reopened', 60_000)
     },
   ],
@@ -338,7 +343,7 @@ const tests: [string, () => Promise<void>][] = [
     async () => {
       const testing = api.testing
       assert.ok(testing)
-      testing.restart({ backend: () => fake, findInstall: async () => OK, monitor: async () => undefined })
+      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined })
       const host = testing.host()
       await until(() => host.state.agent.state === 'ready', 'the host')
       const extension = vscode.extensions.getExtension('paulscode.fieldbook')
@@ -528,7 +533,7 @@ const tests: [string, () => Promise<void>][] = [
       writeFileSync(join(home, 'bin', 'fieldbook'), `#!/bin/sh\nprintf '%s\\n' "$*" > ${shellQuote(ran)}\n`, { mode: 0o755 })
       const testing = api.testing
       assert.ok(testing)
-      testing.restart({ backend: () => fake, findInstall: async () => OK, monitor: async () => undefined, paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }) })
+      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined, paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }) })
       const before = vscode.window.terminals.length
       await vscode.commands.executeCommand('fieldbook.runDoctor')
       await until(() => vscode.window.terminals.some((terminal) => terminal.name === 'Fieldbook doctor'), 'the terminal')
@@ -536,6 +541,74 @@ const tests: [string, () => Promise<void>][] = [
       await until(() => existsSync(ran), 'the fieldbook command to run', 30_000)
       assert.equal(readFileSync(ran, 'utf8'), 'doctor\n')
       for (const terminal of vscode.window.terminals) terminal.dispose()
+    },
+  ],
+  [
+    "the first run is drawn where Fieldbook is not set up, with the setup the extension carries, and Install runs it with setup's own options",
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      // The extension carries the release bundle's setup: setup.sh, the core and its pin. Its help runs, offline.
+      const carried = join(vscode.extensions.getExtension('paulscode.fieldbook')?.extensionPath ?? '', 'dist', 'setup')
+      for (const file of ['setup.sh', 'fieldbook.js', join('pin', 'pin.json'), join('pin', 'package-lock.json')]) assert.ok(existsSync(join(carried, file)), `dist/setup/${file}`)
+      const help = spawnSync('/bin/sh', [join(carried, 'setup.sh'), '--help'], { encoding: 'utf8' })
+      assert.equal(help.status, 0)
+      assert.match(help.stdout, /--install-only/)
+      // A stand-in for setup.sh, which ends at once: what Install runs it with.
+      const runs: (readonly string[])[] = []
+      const spawnSetup = (args: readonly string[]): SetupChild => {
+        runs.push(args)
+        return { onLine: () => undefined, stop: () => undefined, exited: Promise.resolve(0) }
+      }
+      const home = join(process.env['FIELDBOOK_TEST_SCRATCH'] ?? tmpdir(), 'first-run-home')
+      testing.restart({
+        backend: () => fake,
+        findInstall: async () => ({ kind: 'not-installed' }),
+        monitor: async () => undefined,
+        paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }),
+        spawnSetup,
+      })
+      await vscode.commands.executeCommand('fieldbook.panel.focus')
+      await until(() => panelState(testing.messages.sent)?.firstRun !== undefined, 'the first run in the panel')
+      const drawn = panelState(testing.messages.sent)
+      assert.equal(drawn?.blocker, undefined)
+      assert.equal(drawn?.firstRun?.install.state, 'todo')
+      await testing.host().handle({ type: 'setupInstall' })
+      assert.deepEqual(runs, [['--install-only', '--yes', '--events']])
+      await until(() => panelState(testing.messages.sent)?.firstRun?.install.state === 'done', 'the install ticked in the panel')
+      // "Every site" widens what commands may reach: asked in VS Code's own dialog, which VS Code refuses while its
+      // tests run, so nothing runs.
+      await testing.host().handle({ type: 'setupConnect', server: 'your-server.local', network: 'every-site', webSearch: false })
+      assert.equal(runs.length, 1)
+      assert.ok(testing.dialogs.some((dialog) => dialog === "Let the agent's commands reach every site on the internet without asking?"), 'the dialog was asked for')
+    },
+  ],
+  [
+    "Privacy is in the view's menu and the palette, and opens the privacy panel with what was read and checked",
+    async () => {
+      const extension = vscode.extensions.getExtension('paulscode.fieldbook')
+      const manifest = extension?.packageJSON as { contributes: { menus: Record<string, { command: string; when?: string; group?: string }[]> } }
+      const entry = manifest.contributes.menus['view/title']?.find((item) => item.command === 'fieldbook.showPrivacy')
+      assert.ok(entry, "Privacy is in the view's menu")
+      assert.equal(entry.when, 'view == fieldbook.panel')
+      // Not a button of the title: in its "…" menu.
+      assert.ok(entry.group !== undefined && !entry.group.startsWith('navigation'))
+      const testing = api.testing
+      assert.ok(testing)
+      // A Fieldbook home of the test's own, not set up: never the tester's own configuration.
+      const home = join(process.env['FIELDBOOK_TEST_SCRATCH'] ?? tmpdir(), 'privacy-home')
+      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined, paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }) })
+      await vscode.commands.executeCommand('fieldbook.showPrivacy')
+      await until(() => panelState(testing.messages.sent)?.privacyPanel?.checkedAt !== undefined, 'the privacy panel drawn')
+      const drawn = panelState(testing.messages.sent)?.privacyPanel
+      assert.ok(drawn)
+      // Not set up: said in the lines, and the check could not run; nothing claims "off".
+      assert.equal(drawn.check, 'not-run')
+      assert.equal(drawn.lines.find((line) => line.id === 'model')?.value, 'not configured')
+      assert.equal(drawn.lines.find((line) => line.id === 'reports')?.value, 'not confirmed')
+      assert.deepEqual(drawn.lines.map((line) => line.label), ['The model', 'Web search', 'Agent commands', "The agent's tools", 'Reports to DeepSeek', 'Session upload to DeepSeek', 'Other model providers', 'This extension'])
+      await testing.host().handle({ type: 'showPrivacy', show: false })
+      await until(() => panelState(testing.messages.sent)?.privacyPanel === undefined, 'the privacy panel closed')
     },
   ],
 ]
