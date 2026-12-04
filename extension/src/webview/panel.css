@@ -1027,3 +1027,14 @@ button.tool-line:hover:not(:disabled) {
     scroll-behavior: auto !important;
   }
 }
+
+.facts-left {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.thinking-cost {
+  font-size: 0.9em;
+}

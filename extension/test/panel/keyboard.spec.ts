@@ -293,3 +293,29 @@ test('a question is answered from the keyboard', async ({ page }) => {
   await page.getByRole('button', { name: 'Send answer' }).press('Enter')
   expect(await panel.intents()).toEqual([{ type: 'answerQuestion', id: card.id, answers: [{ id: 'q1', options: [1], text: 'and keep it fast' }] }])
 })
+
+test("an open session's thinking is one click away, and the cost of the switch is said beside it, once", async ({ page }) => {
+  const panel = await panelWith(page, fixture('done'))
+  const choice = page.getByRole('checkbox', { name: 'Think before each step' })
+  await expect(choice).toBeVisible()
+  await expect(choice).not.toBeChecked()
+  const cost = page.locator('.thinking-cost')
+  await expect(cost).toHaveText('Turning thinking on makes the server read this conversation again: about 4 min.')
+  await expect(choice).toHaveAccessibleDescription('Turning thinking on makes the server read this conversation again: about 4 min.')
+  await choice.focus()
+  await page.keyboard.press('Space')
+  expect(await panel.intents()).toEqual([{ type: 'setThinking', on: true }])
+  // Said once: the page does not decide that it is on; the host's state says so when dsh has switched.
+  await expect(cost).toHaveCount(0)
+  const done = fixture('done')
+  await panel.patch([{ op: 'meta', value: { ...(({ items: _items, ...meta }) => meta)(done.conversation as NonNullable<PanelState['conversation']>), thinking: true } }])
+  await expect(choice).toBeChecked()
+  await expect(cost).toHaveCount(0)
+})
+
+test('thinking cannot be switched while a turn runs, and a new session chooses it with its first message', async ({ page }) => {
+  await panelWith(page, running())
+  await expect(page.getByRole('checkbox', { name: 'Think before each step' })).toBeDisabled()
+  await panelWith(page, fixture('empty'))
+  await expect(page.locator('.thinking-cost')).toHaveCount(0)
+})

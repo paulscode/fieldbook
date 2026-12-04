@@ -7,7 +7,7 @@ import type { Intent } from '../shared/bridge.ts'
 import { MODES } from '../shared/model.ts'
 import type { ContextChip, Mode, PanelState, ServerView } from '../shared/model.ts'
 import { chipDescription, chipLabel } from './items.tsx'
-import { contextMeter, serverWords, speedLine } from './view.ts'
+import { aboutDuration, contextMeter, serverWords, speedLine } from './view.ts'
 
 type Send = (intent: Intent) => void
 
@@ -117,9 +117,13 @@ export function Composer({ state, send, draft, box, newSession }: { state: Panel
         </span>
       </div>
       <div className="composer-row facts">
-        <ServerChip server={state.server} state={state} send={send} newSession={newSession} />
+        <span className="facts-left">
+          <ServerChip server={state.server} state={state} send={send} />
+          <ThinkingChoice state={state} send={send} newSession={newSession} />
+        </span>
         <ContextMeter state={state} />
       </div>
+      <ThinkingCost state={state} />
     </div>
   )
 }
@@ -173,17 +177,13 @@ function ModeChoice({ state, send, newSession }: { state: PanelState; send: Send
 
 const DOT_WORDS: Readonly<Record<ServerView['state'], string>> = { unknown: 'unknown', ok: 'ok', loading: 'busy', switching: 'busy', unreachable: 'down', 'not-outcrop': 'down' }
 
-/**
- * "speed · thinking off": what the server runs and whether this session thinks (§4.9), with the server's state as a
- * dot. It opens to the server's details and the doctor. For a new session, thinking is chosen here before it starts.
- */
-function ServerChip({ server, state, send, newSession }: { server: ServerView | undefined; state: PanelState; send: Send; newSession: NewSession }) {
+/** "speed": what the server runs (§4.9), with its state as a dot. It opens to the server's details and the doctor. */
+function ServerChip({ server, state, send }: { server: ServerView | undefined; state: PanelState; send: Send }) {
   const [open, setOpen] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   const details = useId()
   const conversation = state.conversation
-  const thinking = conversation === undefined ? undefined : conversation.thinking ? 'thinking on' : 'thinking off'
-  const label = [server?.preset ?? server?.host, thinking].filter((part) => part !== undefined).join(' · ')
+  const label = server?.preset ?? server?.host
   const close = (): void => {
     setOpen(false)
     button.current?.focus()
@@ -205,13 +205,6 @@ function ServerChip({ server, state, send, newSession }: { server: ServerView | 
           </span>
           {label}
         </button>
-      ) : thinking !== undefined ? (
-        <span className="muted">{thinking}</span>
-      ) : null}
-      {conversation === undefined ? (
-        <label className="thinking-choice" title="Slower; for problems that need long reasoning. It is chosen for the session when it starts.">
-          <input type="checkbox" checked={newSession.thinking} onChange={(event) => newSession.setThinking(event.target.checked)} /> Think before each step
-        </label>
       ) : null}
       {open && server !== undefined ? (
         <div
@@ -232,7 +225,7 @@ function ServerChip({ server, state, send, newSession }: { server: ServerView | 
           {speedLine(server) !== undefined ? <div className="muted">{speedLine(server)}</div> : null}
           {conversation !== undefined ? (
             <div className="muted">
-              This session {conversation.thinking ? 'thinks' : 'does not think'} before each step. It was chosen when the session started.
+              This session {conversation.thinking ? 'thinks' : 'does not think'} before each step.
             </div>
           ) : null}
           {server.checkedAt !== undefined ? <div className="muted">Last asked at {new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(server.checkedAt))}</div> : null}
@@ -255,6 +248,86 @@ function ServerChip({ server, state, send, newSession }: { server: ServerView | 
         </div>
       ) : null}
     </span>
+  )
+}
+
+/**
+ * "Think before each step": off by default (faster), one click to turn on for a harder task. For a new session it is
+ * chosen with its first message; for the open one, the host switches it between turns (it says why it will not while
+ * one runs). The server reuses nothing of the conversation across the switch: `ThinkingCost` says so beside it.
+ */
+function ThinkingChoice({ state, send, newSession }: { state: PanelState; send: Send; newSession: NewSession }) {
+  const conversation = state.conversation
+  const switched = useSwitched()
+  if (conversation === undefined) {
+    return (
+      <label className="thinking-choice" title="Slower: the model thinks before each step. For problems that need long reasoning.">
+        <input type="checkbox" checked={newSession.thinking} onChange={(event) => newSession.setThinking(event.target.checked)} /> Think before each step
+      </label>
+    )
+  }
+  const running = conversation.running
+  const costShown = thinkingCost(state) !== undefined
+  return (
+    <label className="thinking-choice" title={running ? 'Thinking can be changed between turns.' : 'Slower: the model thinks before each step. For problems that need long reasoning.'}>
+      <input
+        type="checkbox"
+        checked={conversation.thinking}
+        disabled={running || !state.composer.enabled}
+        aria-describedby={costShown ? COST_ID : undefined}
+        onChange={(event) => {
+          switched.note(conversation.sessionId)
+          send({ type: 'setThinking', on: event.target.checked })
+        }}
+      />{' '}
+      Think before each step
+    </label>
+  )
+}
+
+/** The cost line's id: there is one at a time. */
+const COST_ID = 'fieldbook-thinking-cost'
+
+/** Sessions whose thinking the person has switched from this page: the cost line is said once per session. */
+const switchedSessions = new Set<string>()
+const switchListeners = new Set<() => void>()
+function useSwitched(): { note: (sessionId: string) => void } {
+  return {
+    note: (sessionId) => {
+      switchedSessions.add(sessionId)
+      for (const listener of [...switchListeners]) listener()
+    },
+  }
+}
+
+/**
+ * "Turning thinking on makes the server read this conversation again: about 4 min." Said beside the choice until it is
+ * first used in the session, and only once there is a conversation to read again.
+ */
+export function thinkingCost(state: PanelState): string | undefined {
+  const conversation = state.conversation
+  if (conversation === undefined || switchedSessions.has(conversation.sessionId)) return undefined
+  const used = conversation.context.used
+  if (conversation.items.length === 0 || used === undefined || used <= 0) return undefined
+  const speed = state.server?.readsPerSecond
+  const time = speed === undefined || speed <= 0 ? '' : `: about ${aboutDuration(used / speed)}`
+  return `Turning thinking ${conversation.thinking ? 'off' : 'on'} makes the server read this conversation again${time}.`
+}
+
+function ThinkingCost({ state }: { state: PanelState }) {
+  const [, redraw] = useState(0)
+  useEffect(() => {
+    const listener = (): void => redraw((n) => n + 1)
+    switchListeners.add(listener)
+    return () => {
+      switchListeners.delete(listener)
+    }
+  }, [])
+  const cost = thinkingCost(state)
+  return cost === undefined ? null : (
+    <div className="muted thinking-cost" id={COST_ID}>
+      {cost}
+    </div>
   )
 }
 
