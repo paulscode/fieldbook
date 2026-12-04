@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { HomeWatch, homeFingerprint, isDshProfileName, refusedName, watchedFolders } from '../../src/agent/home-watch.ts'
+import { HomeWatch, homeFingerprint, isDshProfileName, refusedName, waitForDshWrite, watchedFolders } from '../../src/agent/home-watch.ts'
 import { checkHomeFiles } from '../../src/lockdown.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 
@@ -268,5 +268,41 @@ describe('the names the check refuses, as the watch reports them', () => {
     } finally {
       watch.close()
     }
+  })
+})
+
+describe("waiting for dsh's settings write to end", () => {
+  const web = (): string => folders[2] ?? ''
+
+  it('is over at once when none of the names dsh writes for a moment is there', async () => {
+    await writeFile(join(web(), 'cordis.patch.yml'), '[]\n')
+    await expect(waitForDshWrite(web(), Date.now() + 5000)).resolves.toBe(true)
+    await expect(waitForDshWrite(join(root, 'nowhere'), Date.now() + 5000)).resolves.toBe(true)
+  })
+
+  it('waits for its lock and temporary file to go, though that takes longer than a second', async () => {
+    const lock = join(web(), 'package.json.lock')
+    const temp = join(web(), 'cordis.patch.yml.0123456789ab.tmp')
+    await writeFile(lock, '4242\n')
+    await writeFile(temp, '[]\n')
+    const ended = vi.fn()
+    const waiting = waitForDshWrite(web(), Date.now() + 10_000).then((over) => (ended(), over))
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    expect(ended).not.toHaveBeenCalled()
+    await rename(temp, join(web(), 'cordis.patch.yml'))
+    expect(ended).not.toHaveBeenCalled()
+    await rm(lock)
+    await expect(waiting).resolves.toBe(true)
+  })
+
+  it('gives up on a lock still there at the deadline, and at once beside a name dsh does not write there', async () => {
+    await writeFile(join(web(), 'package.json.lock'), '4242\n')
+    const start = Date.now()
+    await expect(waitForDshWrite(web(), start + 300)).resolves.toBe(false)
+    expect(Date.now() - start).toBeGreaterThanOrEqual(290)
+    await writeFile(join(web(), 'marker-plugin.mjs'), '')
+    const again = Date.now()
+    await expect(waitForDshWrite(web(), again + 5000)).resolves.toBe(false)
+    expect(Date.now() - again).toBeLessThan(1000)
   })
 })

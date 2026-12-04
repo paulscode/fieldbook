@@ -50,7 +50,40 @@ const DSH_TRANSIENT = [/^package\.json\.lock$/, /^package\.json\.lock\.takeover-
 
 /** Whether dsh writes a name into its profile folder itself, for good or for a moment. */
 export function isDshProfileName(name: string): boolean {
-  return PROFILE_FILES.has(name) || DSH_TRANSIENT.some((pattern) => pattern.test(name))
+  return PROFILE_FILES.has(name) || isDshTransientName(name)
+}
+
+/** Whether dsh writes a name into its profile folder only for a moment, while it writes its settings. */
+export function isDshTransientName(name: string): boolean {
+  return DSH_TRANSIENT.some((pattern) => pattern.test(name))
+}
+
+/** How often waitForDshWrite looks at the profile folder again. */
+const WRITE_POLL_MS = 25
+
+/**
+ * Wait for dsh's settings write under way in its profile folder (`folder`) to end, until `deadline` (a time, as from
+ * Date.now()) at most: until no name dsh writes there for a moment is left. dsh holds its writer lock only while it
+ * writes and reloads, a few tens of milliseconds, longer on a busy computer.
+ * @returns true when none is left (or none was there); false when one is still there at the deadline, or when the
+ * folder holds a name that dsh does not write there at all (`node_modules` aside, which is no write of dsh's either):
+ * then there is nothing of dsh's to wait for.
+ */
+export async function waitForDshWrite(folder: string, deadline: number): Promise<boolean> {
+  for (;;) {
+    let names: string[]
+    try {
+      names = await readdir(folder)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true
+      throw error
+    }
+    if (names.some((name) => !isDshProfileName(name))) return false
+    if (!names.some(isDshTransientName)) return true
+    const left = deadline - Date.now()
+    if (left <= 0) return false
+    await new Promise((resolve) => setTimeout(resolve, Math.min(WRITE_POLL_MS, left)))
+  }
 }
 
 /**
