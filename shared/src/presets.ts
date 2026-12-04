@@ -131,19 +131,23 @@ export const NETWORK_SENTENCE =
 
 /**
  * What commands can reach, for sessions whose commands have no network but Fieldbook's proxy ("Ask per site"): that
- * the proxy is there and already set, that a site may wait for the person's answer, that a refusal is to be taken as
- * it is, and how to ask for the full-access approval when a tool ignores proxy settings. Not yet tested with the real
- * model; change it only with a new test once it is.
+ * the proxy is there and already set, that a site may wait for the person's answer, what a 403 and a 504 mean, that
+ * either is to be taken as it is, and how to ask for the full-access approval when a tool ignores proxy settings. The
+ * wording was tested with the real model; change it only with a new test. A refusal reaches the model mostly as a bare
+ * 403 (npm and curl over CONNECT show nothing of the proxy's words), so the sentence says what it means: told only
+ * not to "reach it another way", the model tried other registries and mirrors, ran the command again and asked for
+ * full access; and "time out: then run it again" kept it re-running npm when nobody answered.
  */
 export const PROXY_NETWORK_SENTENCE =
-  'Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use. The user is asked the first time each site is reached, so a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.'
+  'Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use. The user is asked the first time each site is reached, so a command may wait for the answer. A 403 from the proxy means the site was refused, most often by the user; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user which site the task needs. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.'
 
 /**
  * The same, for "Every site": sites on the internet go through without a question; hosts on the local network still
- * need the user's answer. Not yet tested with the real model.
+ * need the user's answer. A 403 here is also a site that cannot be reached (a name that does not resolve, an address
+ * never reached). Tested with the real model, like the sentence above, on a fetch from a name that does not resolve.
  */
 export const PROXY_EVERY_SITE_SENTENCE =
-  'Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user\'s answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.'
+  'Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user\'s answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.'
 
 /**
  * What to do when a command needs to change the repository, for sessions whose commands run through Fieldbook's

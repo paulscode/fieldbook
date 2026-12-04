@@ -427,7 +427,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -514,7 +514,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -607,7 +607,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -716,7 +716,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -829,7 +829,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -946,7 +946,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -1088,7 +1088,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -1175,7 +1175,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -1268,7 +1268,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -1377,7 +1377,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -1490,7 +1490,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
@@ -1607,7 +1607,7 @@
 
                 The project's .git folder is read-only to commands. To commit, change branches or otherwise change the repository, run the git command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.
 
-                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
+                Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user's answer, so such a command may wait for it. A 403 from the proxy means the site was refused or cannot be reached; a 504, or a command that times out, that the user did not answer. Either way, stop: do not run the command again, and do not try a mirror, another registry or site, a proxy setting or "danger-full-access" instead; tell the user what failed. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.
           - id: agent-instructions
             name: "@deepseek-ai/dsh-agent-instructions"
             config:
