@@ -292,7 +292,7 @@
         for r in /usr/bin/readlink /bin/readlink /run/current-system/sw/bin/readlink /run/current-system/profile/bin/readlink; do
           if [ -x "$r" ]; then readlink=$r; break; fi
         done
-        set -- "$@" --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY --unsetenv GPG_AGENT_INFO --new-session --unshare-ipc --tmpfs /tmp --tmpfs /run --ro-bind-try /run/current-system /run/current-system --ro-bind-try /run/wrappers /run/wrappers --ro-bind-try /run/setuid-programs /run/setuid-programs --ro-bind-try /run/opengl-driver /run/opengl-driver --ro-bind-try /run/systemd/resolve /run/systemd/resolve --ro-bind-try /run/avahi-daemon/socket /run/avahi-daemon/socket
+        set -- "$@" --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY --unsetenv GPG_AGENT_INFO --unsetenv NODE_EXTRA_CA_CERTS --new-session --unshare-ipc --tmpfs /tmp --tmpfs /run --ro-bind-try /run/current-system /run/current-system --ro-bind-try /run/wrappers /run/wrappers --ro-bind-try /run/setuid-programs /run/setuid-programs --ro-bind-try /run/opengl-driver /run/opengl-driver --ro-bind-try /run/systemd/resolve /run/systemd/resolve --ro-bind-try /run/avahi-daemon/socket /run/avahi-daemon/socket
         # And the file /etc/resolv.conf leads to, where that is in /run.
         if [ -n "$readlink" ] && conf=$("$readlink" -f /etc/resolv.conf); then
           case $conf in /run/*) set -- "$@" --ro-bind-try "$conf" "$conf" ;; esac

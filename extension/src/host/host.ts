@@ -4,7 +4,7 @@
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, isSafeRelative, loadConfig, MAX_UNDO_PATHS, readToken, shellQuote } from '@fieldbook/shared'
+import { CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, isSafeRelative, loadConfig, MAX_UNDO_PATHS, readToken, serverTrustOf, shellQuote } from '@fieldbook/shared'
 import type { CheckpointAvailability, FieldbookPaths, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, TurnCheckpoint } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { MODES } from '../shared/model.ts'
@@ -2186,11 +2186,14 @@ function serverView(monitor: ServerMonitor | undefined): ServerView | undefined 
   return { host: facts.host, state, preset: status?.engine.preset ?? undefined, readsPerSecond: status?.speed.readsTokS ?? undefined, checkedAt: monitor.checkedAt }
 }
 
-/** The server's monitor, from config.json and the token in dsh's credentials file. */
+/**
+ * The server's monitor, from config.json, the token in dsh's credentials file, and the server's own certificate
+ * authority where config.json names one (trusted for the server's origin alone).
+ */
 async function defaultMonitor(paths: FieldbookPaths): Promise<ServerMonitor | undefined> {
   const config = await loadConfig(paths.configJson)
   if (config === undefined) return undefined
-  return new ServerMonitor({ serverUrl: config.server.url, token: () => readToken(paths.credentialsFile) })
+  return new ServerMonitor({ serverUrl: config.server.url, token: () => readToken(paths.credentialsFile), trust: () => serverTrustOf(paths, config) })
 }
 
 function message(error: unknown): string {

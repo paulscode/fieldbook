@@ -2,6 +2,7 @@
 import { AgentError, fieldbookPaths, STARTED_BY_VARIABLE } from '@fieldbook/shared'
 import type { FieldbookPaths, SupervisorCommand } from '@fieldbook/shared'
 import type { Asker } from './ask.ts'
+import type { Signals } from './signals.ts'
 
 /** Fieldbook's version, as the patch and the status report it. */
 export const VERSION = '0.1.0'
@@ -50,6 +51,10 @@ export interface Io {
   readonly colour?: boolean
   /** How questions are asked, where `interactive`; the terminal's when left out. */
   readonly asker?: Asker
+  /** Where Ctrl-C, SIGTERM and SIGHUP come from while setup waits for a pairing's approval: the process's when left out. */
+  readonly signals?: Signals
+  /** The computer's host name, which setup asks to pair under: the system's when left out. */
+  readonly hostName?: string
 }
 
 /**

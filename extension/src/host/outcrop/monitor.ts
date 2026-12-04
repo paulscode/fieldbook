@@ -4,7 +4,7 @@
 // never into a message, a log line or the panel. Both go straight to the server, never through VS Code's proxy
 // (direct.ts says why).
 import { getHealth, getStatus, OutcropError } from '@fieldbook/shared'
-import type { OutcropFetcher, OutcropHealth, OutcropStatus } from '@fieldbook/shared'
+import type { OutcropFetcher, OutcropHealth, OutcropStatus, ServerTrust } from '@fieldbook/shared'
 import { directFetch } from './direct.ts'
 import type { ServerFacts } from './phases.ts'
 
@@ -19,6 +19,12 @@ export interface MonitorOptions {
   readonly log?: (line: string) => void
   /** What sends the requests: straight to the server (`directFetch`) when left out. */
   readonly fetch?: OutcropFetcher
+  /**
+   * The server's own certificate authority, for its origin alone (config.json's caSha256, server-ca.pem), read before
+   * each request: setup may have replaced it. It throws when the file is not the one config.json names, and the server
+   * then counts as not reached, with the reason in the log.
+   */
+  readonly trust?: () => Promise<ServerTrust | undefined>
   /** Stand-ins for tests. */
   readonly getHealth?: typeof getHealth
   readonly getStatus?: typeof getStatus
@@ -117,7 +123,8 @@ export class ServerMonitor {
     if (this.#disposed) return
     const every = this.#options.healthEveryMs ?? HEALTH_EVERY_MS
     try {
-      const health = await (this.#options.getHealth ?? getHealth)(this.#options.serverUrl, { timeoutMs: 5000, fetch: this.#fetch })
+      const trust = await this.#options.trust?.()
+      const health = await (this.#options.getHealth ?? getHealth)(this.#options.serverUrl, { timeoutMs: 5000, fetch: this.#fetch, trust })
       const features = this.#health?.features
       this.#health = health
       this.#checkedAt = this.#now()
@@ -161,7 +168,8 @@ export class ServerMonitor {
         if (token === undefined) {
           this.#status = null
         } else {
-          this.#status = await (this.#options.getStatus ?? getStatus)(this.#options.serverUrl, token, { health: this.#health, timeoutMs: 3000, fetch: this.#fetch })
+          const trust = await this.#options.trust?.()
+          this.#status = await (this.#options.getStatus ?? getStatus)(this.#options.serverUrl, token, { health: this.#health, timeoutMs: 3000, fetch: this.#fetch, trust })
           this.#statusError = undefined
         }
       } catch (error) {

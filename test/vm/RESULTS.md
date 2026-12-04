@@ -1,5 +1,23 @@
 # Clean-machine test results
 
+## The bundle of commit ea92b65 (after the reviews of pairing and HTTPS)
+
+The bundle of commit ea92b65 (SHA-256 `829109c5…00e2`): Ubuntu 24.04.5 (kernel 6.8.0-147, bubblewrap 0.9.0) with
+`--fix-sandbox`, paired (`--approve`) against the same dev stack, whose console authority is name-constrained to the
+server's names and `10.0.2.2`: passed on 2026-12-04. Setup took the fingerprint pairing gave for that limited authority
+and moved to HTTPS, saying who trusts it (setup 65 s, doctor 4 s, run 3 s, setup again 5 s, "Nothing changed",
+uninstall 12 s, revoking the paired token, 126 s in all; the home folder as before).
+
+## The bundle of commit 8180f40 (pairing, and HTTPS with the server's own certificate authority)
+
+The bundle of commit 8180f40 (SHA-256 `5f38dc3e…443f`): Ubuntu 24.04.5 (kernel 6.8.0-147, bubblewrap 0.9.0) with
+`--fix-sandbox`, paired (`--approve`, no token given) against Outcrop's dev stack of its pairing branch on the host,
+with an HTTPS port and its console's certificate authority made to name `10.0.2.2` too, and `10.0.2.2` among the
+gateway's names: passed on 2026-12-04. Setup printed the code, it was approved on the host, the token came to the VM,
+and setup moved to `https://10.0.2.2:PORT` with the fingerprint pairing gave; doctor said HTTPS with the server's own
+authority; the task was answered through the agent over it; uninstall revoked the paired token (setup 59 s, doctor 6
+s, run 1 s, setup again 6 s, "Nothing changed", uninstall 11 s, 157 s in all; the home folder as before).
+
 ## The bundle of commit 9a59db4 (the sockets in a list the sandbox reads at each command's start)
 
 The bundle of commit 9a59db4 (SHA-256 `9e76104f…2e39`): Ubuntu 24.04.5 (kernel 6.8.0-147, bubblewrap 0.9.0) with

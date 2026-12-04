@@ -18,7 +18,8 @@ agent starts. It has two parts:
 
 - Linux on x86-64 or arm64, with glibc 2.28 or newer. Tested on Ubuntu 22.04 and 24.04, Debian 12 and 13, and Fedora
   45.
-- An Outcrop server on your network, and a token for this computer (made in its console, under Tokens).
+- An Outcrop server on your network, where you can approve this computer (pairing, in its console or with `outcrop
+  pair`), or a token for it made in the console under Tokens.
 - 1.5 GB free, and `curl` or `wget`, `tar`, `xz` and `sha256sum`. `git` for undo, and `bubblewrap` for the sandbox
   that keeps the agent's commands in the project folder and off the network until you allow it.
 
@@ -32,8 +33,10 @@ tar -xzf dist/fieldbook-setup-0.1.0-linux.tar.gz && cd fieldbook-setup-0.1.0-lin
 ./setup.sh --server YOUR-SERVER.local
 ```
 
-It asks for the token (or give it with `--token-file FILE`), installs everything in `~/.local/share/fieldbook`, and
-ends by asking your server a first question: "Your server answered in 24 s (the first question is the slow one)."
+It pairs this computer with the server (it shows a code; you approve it in the Outcrop console), or asks for a token
+(or give it with `--token-file FILE`); moves to the server's HTTPS once the fingerprint of its certificate authority is
+confirmed, never putting it in the system's store (`setup/README.md`, "HTTPS", says who then trusts it); installs everything in
+`~/.local/share/fieldbook`; and ends by asking your server a first question: "Your server answered in 24 s (the first question is the slow one)."
 
 ## Use, check, remove
 
