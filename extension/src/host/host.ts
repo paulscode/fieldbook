@@ -169,7 +169,8 @@ export interface HostEnvironment {
   terminal(name: string, text: string, run: boolean, env: Readonly<Record<string, string>>): void
   /** "Show details" of the first run: setup's own words, line by line, in an output channel of their own. */
   readonly setupDetails?: { line(text: string): void; show(): void }
-  command(id: 'openFolder' | 'manageTrust' | 'showPanel'): Promise<void>
+  /** One of VS Code's commands: open a folder, manage trust, show the panel, or open Fieldbook's walkthrough. */
+  command(id: 'openFolder' | 'manageTrust' | 'showPanel' | 'walkthrough'): Promise<void>
   showLog(): void
   saveAll(): Promise<void>
   /**
@@ -210,6 +211,12 @@ export interface ReviewFile {
   /** Why the right side is not the file itself (a link): shown there instead, read-only. */
   readonly note?: string
 }
+
+/**
+ * "How Fieldbook works", VS Code's walkthrough of what differs from Claude Code, by the id VS Code gives it: the
+ * extension's id (publisher.name), then its id in package.json's `walkthroughs`.
+ */
+export const WALKTHROUGH = 'paulscode.fieldbook#howItWorks'
 
 /** What the host is built from. Tests give stand-ins. */
 export interface HostSetup {
@@ -3201,6 +3208,8 @@ export class FieldbookHost {
     // The agent may run with what setup changed: the connection is made again from the files as they are now.
     await this.#disconnect()
     this.#refresh()
+    // What works differently from Claude Code (the sandbox, the status line, undo): VS Code's walkthrough, once, here.
+    void this.#env.command('walkthrough').catch((error: unknown) => this.#env.log.warn(`The walkthrough did not open: ${message(error)}`))
     await this.start()
   }
 

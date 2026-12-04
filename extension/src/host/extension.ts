@@ -14,7 +14,7 @@ import { findInstall, pathsFor } from './install/find.ts'
 import { spawnSetup } from './install/firstrun.ts'
 import { PanelBridge, rejectedForLog } from './panel/bridge.ts'
 import { FieldbookView, VIEW_ID } from './panel/view.ts'
-import { problemOf, VsCodeEnvironment } from './vscode-environment.ts'
+import { openWalkthrough, problemOf, VsCodeEnvironment } from './vscode-environment.ts'
 
 /** What the extension gives other code: only its own tests, when VS Code runs them. */
 export interface FieldbookApi {
@@ -267,6 +267,8 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       await reveal()
       await state.host.showPrivacy(true)
     }),
+    // "How Fieldbook Works": the walkthrough of what differs from Claude Code (the sandbox, the status line, undo).
+    vscode.commands.registerCommand('fieldbook.showWalkthrough', () => openWalkthrough()),
     vscode.commands.registerCommand('fieldbook.showLog', () => log.show()),
     vscode.commands.registerCommand('fieldbook.updateAgent', () => state.host.handle({ type: 'action', action: 'update' })),
     vscode.commands.registerCommand('fieldbook.statusMenu', async () => {

@@ -93,7 +93,15 @@ there, and only the ones still needed can be done: a computer where setup ran in
   search is on is said, with how to fix it), nothing is configured to leave your network, the sandbox and the network
   setting, and how long the test question took; Cancel and Show details while it runs. Then the one screen on how it
   works here, which says what commands may do with the network as setup left it (asking per site, every site, no
-  network, or, without a sandbox, the network and the desktop session), and **Start**.
+  network, or, without a sandbox, the network and the desktop session), and **Start**, which opens the walkthrough.
+- **The walkthrough, "How Fieldbook works"** (VS Code's own, `contributes.walkthroughs`, media in
+  `media/walkthrough/`): the three things that work differently from Claude Code, a step each: commands run in a
+  sandbox (what they can and cannot do), "Commands and the network", the status line, and Review and Undo, with the
+  commands each step names as buttons (Privacy, Open the Panel, Review Changes, Undo Last Turn). It opens from the
+  first run's Start and from "Fieldbook: How Fieldbook Works", never by itself at start-up (VS Code itself may open it
+  once when the extension is installed, as it does any extension's walkthrough unless
+  `workbench.welcomePage.walkthroughs.openOnInstall` is off). Its pictures are drawn here, in the theme's colours, from
+  made-up data.
 - **The window closing mid-pairing**: the extension host's end closes setup's stdin, which setup takes as a stop while
   it waits for the approval (nothing is stored; a token approved meanwhile is revoked by the server after two minutes)
   or while npm installs; and the host stops setup's process group when it is disposed. A stopped install or pairing is

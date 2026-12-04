@@ -168,6 +168,12 @@
         "icon": "$(shield)"
       },
       {
+        "command": "fieldbook.showWalkthrough",
+        "title": "How Fieldbook Works",
+        "category": "Fieldbook",
+        "icon": "$(book)"
+      },
+      {
         "command": "fieldbook.runDoctor",
         "title": "Run Doctor",
         "category": "Fieldbook"
@@ -257,6 +263,62 @@
         }
       ]
     },
+    "walkthroughs": [
+      {
+        "id": "howItWorks",
+        "title": "How Fieldbook works",
+        "description": "Three things that work differently from Claude Code: the sandbox, the status line, and undo.",
+        "steps": [
+          {
+            "id": "sandbox",
+            "title": "Commands run in a sandbox",
+            "description": "The agent runs commands without asking each time: the sandbox keeps them to this folder. It can read your files; it asks you before it changes anything outside this folder.\n[Show Privacy](command:fieldbook.showPrivacy)",
+            "media": {
+              "markdown": "media/walkthrough/sandbox.md"
+            },
+            "completionEvents": [
+              "onCommand:fieldbook.showPrivacy"
+            ]
+          },
+          {
+            "id": "network",
+            "title": "Commands and the network",
+            "description": "With \"Ask per site\", the first time a command reaches a site, the panel asks: \"Allow registry.npmjs.org for this session?\" Once allowed, that session's commands can send the site anything they can read.\n[Show Privacy](command:fieldbook.showPrivacy)",
+            "media": {
+              "markdown": "media/walkthrough/network.md"
+            },
+            "completionEvents": [
+              "onCommand:fieldbook.showPrivacy"
+            ]
+          },
+          {
+            "id": "status",
+            "title": "The status line says what the server is doing",
+            "description": "Your own server can take a minute to read a long prompt. While a turn runs, the line above the message box says what is happening, with numbers: \"Reading the prompt: about 3,300 of 12,200 tokens · about 45 s left\". Esc twice, or Stop, stops the turn.\n[Open the Panel](command:fieldbook.focus)",
+            "media": {
+              "svg": "media/walkthrough/status-line.svg",
+              "altText": "The bottom of the panel while a turn runs: the to-do list, the status line with its numbers and bar, the message box, and the mode, the server and the context."
+            },
+            "completionEvents": [
+              "onView:fieldbook.panel"
+            ]
+          },
+          {
+            "id": "undo",
+            "title": "Review and undo what a turn changed",
+            "description": "Fieldbook takes a snapshot of the folder when each turn starts and ends. Review shows every file the turn changed, before and now; Undo puts them back as they were, after VS Code's own dialog says what will happen. It needs git.\n[Review Changes](command:fieldbook.reviewChanges)\n[Undo Last Turn](command:fieldbook.undoLastTurn)",
+            "media": {
+              "svg": "media/walkthrough/undo.svg",
+              "altText": "A finished turn: an edit card with Diff, and the turn summary \"1 file changed\" with Review and Undo."
+            },
+            "completionEvents": [
+              "onCommand:fieldbook.reviewChanges",
+              "onCommand:fieldbook.undoLastTurn"
+            ]
+          }
+        ]
+      }
+    ],
     "configuration": {
       "title": "Fieldbook",
       "properties": {
