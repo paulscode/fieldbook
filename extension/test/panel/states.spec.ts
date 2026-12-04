@@ -1,11 +1,13 @@
-// Every state of PLAN §4.4, §4.5 and §4.12, drawn from fixtures: a screenshot of each in light, dark and high
-// contrast, at a narrow side bar's width and a wide one's; axe finds nothing; nothing overflows sideways; the page
-// asks for nothing but its own files, and breaks none of its policy.
+// Every state of the fixtures (PLAN §4.4, §4.5 and §4.12), drawn: what it says (the status line, a blocker's title
+// and text, each notice), a screenshot of each in light, dark and high contrast, at a narrow side bar's width and a
+// wide one's; axe finds nothing; nothing overflows sideways; the page asks for nothing but its own files, and breaks
+// none of its policy.
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test } from '@playwright/test'
 import type { Page } from '@playwright/test'
+import { statusWords } from '../../src/webview/view.ts'
 import { FIXTURES } from './fixtures.ts'
 import { openPanel, settle, SHOTS, WIDTHS } from './harness.ts'
 import { THEMES } from './themes.ts'
@@ -28,6 +30,17 @@ for (const theme of THEMES) {
           const panel = await openPanel(page, theme)
           await panel.state(each.state)
           await settle(page)
+          // What it says, as the host wrote it.
+          const blocker = each.state.blocker
+          if (blocker !== undefined) {
+            await expect(page.locator('.blocker-text h1')).toHaveText(blocker.title)
+            await expect(page.locator('.blocker-text p')).toHaveText(blocker.text)
+          } else {
+            if (each.state.status !== undefined) await expect(page.locator('.status-text')).toContainText(statusWords(each.state.status.text))
+            const notices = page.locator('.panel-notices > .notice')
+            await expect(notices).toHaveCount(each.state.notices.length)
+            for (const [index, notice] of each.state.notices.entries()) await expect(notices.nth(index)).toContainText(notice.text)
+          }
           await page.screenshot({ path: join(SHOTS, `${each.name}--${theme.name}--${size.name}.png`) })
           expect(await axe(page)).toEqual([])
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)

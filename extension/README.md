@@ -37,8 +37,10 @@ src/webview/          the panel (React): its bridge end, the cards, the status l
                       box and the row under it, sanitized Markdown; view.ts works out rows, diffs and words
 test/unit             pure code, recorded sessions, the host with stand-ins (npm test, from the repository root)
 test/webview          the panel's own logic, and its cards drawn by React (to static markup)
-test/panel            the panel in headless Chromium with a scripted host: every state from fixtures, screenshots in
-                      three themes at two widths, axe, the keyboard, the page's security (npm run test:panel)
+test/panel            the panel in headless Chromium with a scripted host: each fixture (a state of every phase,
+                      card and blocker, with the status lines phases.ts writes) checked for its words and drawn in
+                      three themes at two widths, axe, the keyboard, the live regions, the page's security, and
+                      what the model could try through it (npm run test:panel)
 test/integration      against the pinned dsh and Outcrop's dev stack (npm run test:integration)
 test/vscode           the extension in VS Code itself: with stand-ins, offline; and with the real adapter and agent
 test/fixtures         recorded sessions (README.md there says where each comes from)

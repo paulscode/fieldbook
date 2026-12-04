@@ -1,8 +1,13 @@
 // The panel's states, as the host would send them: every phase of a turn (PLAN §4.4), the approval card and the
 // questions in each of their states (§4.5), and what the panel says when something goes wrong (§4.12). The words of
-// blockers, notices and errors come from the host's own functions; the status lines are in the words phases.ts writes.
+// blockers, notices and errors come from the host's own functions; the status lines are phases.ts's own, from the
+// activity and server facts each phase comes from.
+import { parseHealth, parseStatus } from '@fieldbook/shared'
 import { describeFailure } from '../../src/host/errors.ts'
+import { statusLine } from '../../src/host/outcrop/phases.ts'
+import type { ServerFacts } from '../../src/host/outcrop/phases.ts'
 import * as words from '../../src/host/panel/blockers.ts'
+import type { Activity } from '../../src/host/sessions/projector.ts'
 import { MODES } from '../../src/shared/model.ts'
 import type { ApprovalItem, Conversation, Item, NoticeItem, PanelState, QuestionItem, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
@@ -205,9 +210,57 @@ export function base(extra: Partial<PanelState> = {}): PanelState {
   }
 }
 
-function status(phase: StatusLine['phase'], text: string, extra: Partial<StatusLine> = {}): StatusLine {
-  return { phase, text, since: undefined, progress: undefined, note: undefined, tone: 'info', actions: [], ...extra }
+// --- The status line, as phases.ts writes it from what the server and dsh say ---
+
+/** A session doing nothing. */
+const IDLE: Activity = {
+  running: false,
+  turnStartedAt: undefined,
+  requestInFlight: false,
+  requestSince: undefined,
+  writing: undefined,
+  runningTool: undefined,
+  waitingApproval: false,
+  waitingQuestion: false,
+  retry: undefined,
+  compactingSince: undefined,
+  lastTurn: undefined,
+  usualWaitMs: undefined,
+  continuable: false,
+  lastUsage: undefined,
+  subagents: [],
+  lastSeq: 10,
+  firstSeq: 0,
 }
+
+/** A turn whose step's request went to the server `seconds` ago. */
+const asking = (seconds: number, extra: Partial<Activity> = {}): Partial<Activity> => ({ running: true, turnStartedAt: secondsAgo(seconds + 2), requestInFlight: true, requestSince: secondsAgo(seconds), ...extra })
+
+const HEALTH = parseHealth({ status: 'ok', service: 'strata', loaded: true, gateway: '0.1.0', features: ['status'] })
+
+/** The server's status, with this session's request in it. */
+function outcrop(request: Record<string, unknown>): ServerFacts['status'] {
+  return parseStatus({ server: { version: '0.1.0', features: ['status'] }, speed: { reads_tok_s: 200, writes_tok_s: 40 }, you: { requests: [{ conversation: 'session-1', ...request }] } })
+}
+
+/** The status line phases.ts writes for this activity and this server. */
+function phase(activity: Partial<Activity>, facts: { server?: Partial<ServerFacts>; subagents?: { id: string; label: string | undefined; since: number | undefined }[]; missingSince?: number } = {}): StatusLine {
+  const line = statusLine({
+    now: NOW,
+    server: { host: HOST, health: HEALTH, unreachable: false, notOutcrop: false, nextCheckAt: undefined, status: undefined, ...facts.server },
+    activity: { ...IDLE, ...activity },
+    sessionId: 'session-1',
+    subagentsRunning: facts.subagents ?? [],
+    missingSince: facts.missingSince,
+  })
+  if (line === undefined) throw new Error('phases.ts has no status line for this')
+  return line
+}
+
+const WAITING_OK = phase({ running: true, waitingApproval: true })
+const WAITING_ANSWER = phase({ running: true, waitingQuestion: true })
+const figures = { files: 1, durationMs: 192_000, tokens: { read: 1900, reused: 18_200, written: 640 } }
+const ended = (outcome: NonNullable<Activity['lastTurn']>['outcome'], extra: Partial<NonNullable<Activity['lastTurn']>> = {}): Partial<Activity> => ({ lastTurn: { outcome, endedAt: secondsAgo(10), summaryId: 's', figures, error: undefined, ...extra } })
 
 /** A turn running: the finished turn above, and the next one's message and what it has done so far. */
 function running(items: readonly Item[], line: StatusLine, extra: Partial<Conversation> = {}, state: Partial<PanelState> = {}): PanelState {
@@ -251,41 +304,41 @@ export const TURN: readonly Fixture[] = [
     about: 'the server does not answer',
     state: base({
       server: UNREACHABLE,
-      status: status('server-off', `Can't reach ${HOST}. Trying again in 10 s`, { tone: 'warning', note: 'Is the server on, and is this computer on the same network?', actions: [{ id: 'tryNow', label: 'Try now' }] }),
+      status: phase(ended('completed'), { server: { unreachable: true, health: undefined, nextCheckAt: NOW + 10_000 } }),
       conversation: conversation(finishedTurn()),
     }),
   },
-  { name: 'model-loading', about: 'the server loads its model', state: running([], status('model-loading', 'The server is loading its model…', { since: secondsAgo(12) }), {}, { server: { host: HOST, state: 'loading', preset: 'speed', readsPerSecond: undefined, checkedAt: secondsAgo(1) } }) },
-  { name: 'switching', about: 'the server switches presets', state: running([], status('switching', "The server is switching presets. Requests wait until it's done", { since: secondsAgo(42), note: "You can keep working. You'll be told when it's done." }), {}, { server: { host: HOST, state: 'switching', preset: undefined, readsPerSecond: undefined, checkedAt: secondsAgo(1) } }) },
-  { name: 'queued', about: 'the server answers another request first', state: running([], status('queued', 'Waiting: the server is answering another request (1 ahead of you)', { since: secondsAgo(9) })) },
+  { name: 'model-loading', about: 'the server loads its model', state: running([], phase(asking(12), { server: { health: { ...HEALTH, status: 'loading', loaded: false } } }), {}, { server: { host: HOST, state: 'loading', preset: 'speed', readsPerSecond: undefined, checkedAt: secondsAgo(1) } }) },
+  { name: 'switching', about: 'the server switches presets', state: running([], phase(asking(42), { server: { status: outcrop({ phase: 'held' }) } }), {}, { server: { host: HOST, state: 'switching', preset: undefined, readsPerSecond: undefined, checkedAt: secondsAgo(1) } }) },
+  { name: 'queued', about: 'the server answers another request first', state: running([], phase(asking(9), { server: { status: outcrop({ phase: 'queued', ahead: 1 }) } })) },
   {
     name: 'reading',
     about: 'the server reads the prompt, with a bar',
-    state: running([], status('reading', 'Reading the prompt: about 12,400 of 20,100 tokens · about 40 s left', { since: secondsAgo(64), progress: { done: 12_400, total: 20_100 }, note: "You can keep working. You'll be told when it's done." })),
+    state: running([], phase(asking(64), { server: { status: outcrop({ phase: 'reading', prompt_tokens: 20_100, reading_for_s: 62 }) } })),
   },
   {
     name: 'reading-again',
     about: 'the server lost its cache and reads the conversation again',
-    state: running([], status('reading', 'The server is reading this conversation again: about 9,000 of 31,000 tokens · about 2 min left', { since: secondsAgo(46), progress: { done: 9000, total: 31_000 }, note: "You can keep working. You'll be told when it's done." })),
+    state: running([], phase(asking(46, { lastUsage: { read: 400, reused: 30_000, written: 200 } }), { server: { status: outcrop({ phase: 'reading', prompt_tokens: 31_000, reading_for_s: 45 }) } })),
   },
-  { name: 'waiting-no-status', about: 'an older Outcrop: queued and reading are one line', state: running([], status('waiting-server', 'Waiting for the server · usually about 1 min here', { since: secondsAgo(35), note: "You can keep working. You'll be told when it's done." })) },
+  { name: 'waiting-no-status', about: 'an older Outcrop: queued and reading are one line', state: running([], phase(asking(35, { usualWaitMs: 60_000 }), { server: { status: null } })) },
   {
     name: 'thinking',
     about: 'the model thinks, live and dimmer',
-    state: running([thinking('A regression test needs the timer to be observable. Fake timers would let the test advance time past the last attempt and check that', { turn: 2, streaming: true, durationMs: undefined })], status('thinking', 'Thinking', { since: secondsAgo(18) }), { thinking: true }),
+    state: running([thinking('A regression test needs the timer to be observable. Fake timers would let the test advance time past the last attempt and check that', { turn: 2, streaming: true, durationMs: undefined })], phase(asking(20, { writing: { block: 'thinking', since: secondsAgo(18), lastAt: secondsAgo(0), deltas: 90, measuredSince: secondsAgo(18), toolName: undefined, toolTarget: undefined } })), { thinking: true }),
   },
   {
     name: 'writing',
     about: 'the answer is written',
-    state: running([thinking('Fake timers, then check no timer is left.', { turn: 2, durationMs: 6000 }), answer("I'll add a test that uses fake timers and checks that no timer is left after the last attempt", { turn: 2, streaming: true })], status('writing', 'Writing · 38 tokens a second', { since: secondsAgo(3) }), { thinking: true }),
+    state: running([thinking('Fake timers, then check no timer is left.', { turn: 2, durationMs: 6000 }), answer("I'll add a test that uses fake timers and checks that no timer is left after the last attempt", { turn: 2, streaming: true })], phase(asking(12, { writing: { block: 'text', since: secondsAgo(3), lastAt: secondsAgo(0), deltas: 115, measuredSince: secondsAgo(3), toolName: undefined, toolTarget: undefined } })), { thinking: true }),
   },
-  { name: 'preparing-tool', about: 'a tool call is written', state: running([answer('Adding the test now.', { turn: 2 })], status('preparing-tool', 'Preparing an edit to net.test.ts…', { since: secondsAgo(2) })) },
+  { name: 'preparing-tool', about: 'a tool call is written', state: running([answer('Adding the test now.', { turn: 2 })], phase(asking(5, { writing: { block: 'tool-call', since: secondsAgo(2), lastAt: secondsAgo(0), deltas: 20, measuredSince: secondsAgo(2), toolName: 'edit', toolTarget: 'tests/net.test.ts' } }))) },
   {
     name: 'running-tool',
     about: 'a command runs, with Show output; a message is queued and another steers',
     state: running(
       [command('npm test -- net.test.ts', { turn: 2, state: 'running', endedAt: undefined, time: secondsAgo(12) }, { exitCode: undefined })],
-      status('running-tool', 'Running `npm test -- net.test.ts`', { since: secondsAgo(12), actions: [{ id: 'showOutput', label: 'Show output', target: 'c:x' }] }),
+      phase({ running: true, runningTool: { callId: 'x', itemId: 'c:x', tool: 'command', title: '$ npm test -- net.test.ts', command: 'npm test -- net.test.ts', since: secondsAgo(12), jobId: 'job-1' } }),
       {
         queued: [
           { id: 'm1', text: 'Then run the whole suite once.', chips: [], steering: false },
@@ -294,31 +347,31 @@ export const TURN: readonly Fixture[] = [
       },
     ),
   },
-  { name: 'waiting-subagent', about: 'a subagent works', state: running([answer('A subagent is reading the gateway code while I wait.', { turn: 2 })], status('waiting-subagent', "Waiting for a subagent: reading the gateway's code", { since: secondsAgo(130), note: "You can keep working. You'll be told when it's done." })) },
+  { name: 'waiting-subagent', about: 'a subagent works', state: running([answer('A subagent is reading the gateway code while I wait.', { turn: 2 })], phase({ running: true }, { subagents: [{ id: 'child-1', label: "reading the gateway's code", since: secondsAgo(130) }] })) },
   {
     name: 'retrying',
     about: 'the server did not answer and is asked again',
-    state: running([notice('retry', 'warning', "The server didn't answer. Trying again (2 of 5).", 'connect ECONNREFUSED 192.0.2.10:443')], status('retrying', "The server didn't answer. Trying again (2 of 5)", { since: secondsAgo(4), tone: 'warning' })),
+    state: running([notice('retry', 'warning', "The server didn't answer. Trying again (2 of 5).", 'connect ECONNREFUSED 192.0.2.10:443')], phase(asking(30, { retry: { attempt: 2, of: 5, since: secondsAgo(4), message: undefined } }))),
   },
-  { name: 'compacting', about: 'dsh summarises the conversation', state: running([notice('compaction', 'info', "The conversation was summarised to keep it within the model's window.")], status('compacting', "Summarising the conversation so far, to keep it within the model's window", { since: secondsAgo(21) }), { context: { window: 262_144, used: 231_000 } }) },
-  { name: 'lost-request', about: 'the server no longer has the request', state: running([], status('lost-request', 'The server is no longer working on this request', { since: secondsAgo(41), tone: 'warning', actions: [{ id: 'sendAgain', label: 'Send again' }] })) },
+  { name: 'compacting', about: 'dsh summarises the conversation', state: running([notice('compaction', 'info', "The conversation was summarised to keep it within the model's window.")], phase({ running: true, compactingSince: secondsAgo(21) }), { context: { window: 262_144, used: 231_000 } }) },
+  { name: 'lost-request', about: 'the server no longer has the request', state: running([], phase(asking(80), { server: { status: outcrop({ phase: 'reading' }) }, missingSince: secondsAgo(41) })) },
   {
     name: 'done',
     about: 'a finished turn, as drawn in §4.2',
-    state: base({ conversation: conversation(finishedTurn()), status: status('done', 'Done · 1 file changed · 3 min 12 s · read 1,900 new tokens (18,200 reused) · wrote 640'), composer: { ...base().composer, offered: [{ kind: 'selection', path: 'src/net/retry.ts', lines: { start: 40, end: 62 } }] } }),
+    state: base({ conversation: conversation(finishedTurn()), status: phase(ended('completed')), composer: { ...base().composer, offered: [{ kind: 'selection', path: 'src/net/retry.ts', lines: { start: 40, end: 62 } }] } }),
   },
   {
     name: 'stopped',
     about: 'a turn stopped while it wrote',
     state: base({
       conversation: conversation([...finishedTurn().slice(0, 3), answer('The backoff timer is never cleared when the', { interrupted: true }), summary({ outcome: 'stopped', reason: 'cancelled', filesChanged: [], durationMs: 41_000, tokens: undefined })]),
-      status: status('done', 'Stopped · 41 s'),
+      status: phase(ended('stopped', { figures: { files: 0, durationMs: 41_000, tokens: undefined } })),
     }),
   },
   {
     name: 'woke',
     about: 'a background command woke the agent: unprompted activity is never silent',
-    state: running([notice('woke', 'info', 'A background command finished (npm run build), so the agent continued.'), answer('The build finished without errors.', { turn: 2, streaming: true })], status('writing', 'Writing', { since: secondsAgo(1) })),
+    state: running([notice('woke', 'info', 'A background command finished (npm run build), so the agent continued.'), answer('The build finished without errors.', { turn: 2, streaming: true })], phase(asking(3, { writing: { block: 'text', since: secondsAgo(1), lastAt: secondsAgo(0), deltas: 1, measuredSince: undefined, toolName: undefined, toolTarget: undefined } }))),
   },
   {
     name: 'thinking-open',
@@ -352,7 +405,7 @@ const PROTECTED_EDIT = approval({
 
 /** The approval card and the questions, in each of their states (§4.5). */
 export const SAFETY: readonly Fixture[] = [
-  { name: 'approval-full-access', about: 'a command that leaves the sandbox: confirmed in VS Code\'s own dialog', state: running([approval()], status('waiting-you', 'Waiting for your OK', { tone: 'warning' })) },
+  { name: 'approval-full-access', about: 'a command that leaves the sandbox: confirmed in VS Code\'s own dialog', state: running([approval()], WAITING_OK) },
   {
     name: 'approval-ask-before-edits',
     about: 'Ask before edits: a change to a file, answered here',
@@ -371,11 +424,11 @@ export const SAFETY: readonly Fixture[] = [
           confirmation: undefined,
         }),
       ],
-      status('waiting-you', 'Waiting for your OK', { tone: 'warning' }),
+      WAITING_OK,
       { mode: 'askBeforeEdits' },
     ),
   },
-  { name: 'approval-protected-file', about: 'a change to a file other programs run (.vscode): confirmed in VS Code\'s own dialog', state: running([PROTECTED_EDIT], status('waiting-you', 'Waiting for your OK', { tone: 'warning' }), { mode: 'askBeforeEdits' }) },
+  { name: 'approval-protected-file', about: 'a change to a file other programs run (.vscode): confirmed in VS Code\'s own dialog', state: running([PROTECTED_EDIT], WAITING_OK, { mode: 'askBeforeEdits' }) },
   {
     name: 'approval-hidden-characters',
     about: 'a long command with hidden characters, run outside the folder, really elsewhere, in the background',
@@ -393,11 +446,11 @@ export const SAFETY: readonly Fixture[] = [
           changedFilesItRuns: ['package.json', 'Makefile'],
         }),
       ],
-      status('waiting-you', 'Waiting for your OK', { tone: 'warning' }),
+      WAITING_OK,
     ),
   },
-  { name: 'approval-call-unknown', about: 'an approval whose call this window has not seen: not answerable', state: running([approval({ callKnown: false, answerable: false, toolItemId: undefined, subject: '', subjectShown: '', runsIn: undefined, changedFilesItRuns: [], reason: undefined })], status('waiting-you', 'Waiting for your OK', { tone: 'warning' })) },
-  { name: 'approval-other-window', about: 'an approval this window cannot answer: it waits for another', state: running([approval({ answerable: false })], status('waiting-you', 'Waiting for your OK', { tone: 'warning' })) },
+  { name: 'approval-call-unknown', about: 'an approval whose call this window has not seen: not answerable', state: running([approval({ callKnown: false, answerable: false, toolItemId: undefined, subject: '', subjectShown: '', runsIn: undefined, changedFilesItRuns: [], reason: undefined })], WAITING_OK) },
+  { name: 'approval-other-window', about: 'an approval this window cannot answer: it waits for another', state: running([approval({ answerable: false })], WAITING_OK) },
   {
     name: 'approval-answered',
     about: 'approvals allowed, denied, and no longer needed',
@@ -405,7 +458,7 @@ export const SAFETY: readonly Fixture[] = [
       conversation: conversation([...finishedTurn(), approval({ state: 'allowed', answerable: false }), approval({ state: 'denied', answerable: false, subject: 'curl -s https://example.com', subjectShown: 'curl -s https://example.com', changedFilesItRuns: [] }), approval({ state: 'gone', answerable: false, changedFilesItRuns: [] })]),
     }),
   },
-  { name: 'question', about: 'the agent asks: options and an answer of one\'s own', state: running([question()], status('waiting-you', 'Waiting for your answer', { tone: 'warning' })) },
+  { name: 'question', about: 'the agent asks: options and an answer of one\'s own', state: running([question()], WAITING_ANSWER) },
   {
     name: 'question-several',
     about: 'several questions, one with several answers allowed; then answered',
@@ -419,7 +472,7 @@ export const SAFETY: readonly Fixture[] = [
           ],
         }),
       ],
-      status('waiting-you', 'Waiting for your answer', { tone: 'warning' }),
+      WAITING_ANSWER,
     ),
   },
   {
@@ -476,14 +529,14 @@ export const ERRORS: readonly Fixture[] = [
   {
     name: 'not-outcrop',
     about: 'something answers that is not Outcrop',
-    state: base({ server: { host: HOST, state: 'not-outcrop', preset: undefined, readsPerSecond: undefined, checkedAt: secondsAgo(3) }, status: status('server-off', "The server is on, but Outcrop isn't answering yet. Trying again in 7 s", { tone: 'warning', actions: [{ id: 'tryNow', label: 'Try now' }] }), notices: [words.notOutcrop(HOST)] }),
+    state: base({ server: { host: HOST, state: 'not-outcrop', preset: undefined, readsPerSecond: undefined, checkedAt: secondsAgo(3) }, status: phase({}, { server: { notOutcrop: true, health: undefined, nextCheckAt: NOW + 7000 } }), notices: [words.notOutcrop(HOST)] }),
   },
   {
     name: 'turn-error-429',
     about: "the token's own limit: the turn stopped, Send again",
     state: base({
       conversation: conversation([...finishedTurn(), user('And the backoff test?', { turn: 2 }), notice('error', 'error', failure(undefined, 429)), summary({ turn: 2, outcome: 'error', reason: 'error', filesChanged: [], tokens: undefined, durationMs: 15_000, error: failure(undefined, 429) })]),
-      status: status('done', failure(undefined, 429), { tone: 'error', actions: [{ id: 'sendAgain', label: 'Send again' }] }),
+      status: phase(ended('error', { error: { text: failure(undefined, 429), sendAgain: true } })),
     }),
   },
   {
@@ -497,7 +550,7 @@ export const ERRORS: readonly Fixture[] = [
         notice('unknown', 'info', 'dsh recorded something this version of Fieldbook does not know: team/vote.', '{"type":"team/vote","seq":812}'),
         summary({ turn: 4, outcome: 'max-tokens', reason: 'max_tokens', filesChanged: [], tokens: { read: 300, reused: 21_000, written: 8192 } }),
       ]),
-      status: status('done', failure('EMPTY_RESPONSE'), { tone: 'error', actions: [{ id: 'sendAgain', label: 'Send again' }] }),
+      status: phase(ended('error', { error: { text: failure('EMPTY_RESPONSE'), sendAgain: true } })),
       composer: { ...base().composer, offered: [] },
     }),
   },
