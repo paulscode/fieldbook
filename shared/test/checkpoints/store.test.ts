@@ -347,4 +347,30 @@ describe('ShadowRepo', () => {
     await expect(repo.snapshot({ maxFileBytes: 1024, maxFiles: 10 })).rejects.toMatchObject({ problem: 'too-many-files' })
     expect((await repo.snapshot({ maxFileBytes: 1024, maxFiles: 20 })).tree).toMatch(/^[0-9a-f]{40}$/)
   })
+
+  it('reads a setting on the line of its section, and names the programs in the folder the project\'s config runs', async () => {
+    projectGit('init', '-q')
+    const config = join(project, '.git', 'config')
+    await writeFile(config, `${await readFile(config, 'utf8')}[core] hooksPath = .githooks\n[include] path = ../inc.cfg\n[filter "lfs"]\n\tclean = ./tools/clean.sh %f\n[alias]\n\tx = "!scripts/x.sh --y"\n\ty = status\n[core]\n\tfsmonitor = .git-fsm/run\n[diff "bin"]\n\ttextconv = /usr/bin/hexdump\n`)
+    const repo = await ShadowRepo.open(tool, root, project)
+    const snapshot = await repo.snapshot({ maxFileBytes: 1024 })
+    expect(snapshot.protectedPrefixes).toEqual(['.git-fsm/run', '.githooks', 'inc.cfg', 'scripts/x.sh', 'tools/clean.sh'])
+    expect(Object.keys(snapshot.git).filter((key) => key.startsWith('outside:'))).toEqual(['outside:/usr/bin/hexdump'])
+  })
+
+  it("trusts a root folder others may write to only when it is sticky, as NixOS's /nix/store is", async () => {
+    const stat = (uid: number, mode: number, directory = true) => ({ uid, mode, isDirectory: () => directory, isSymbolicLink: () => false })
+    const tree: Record<string, ReturnType<typeof stat>> = { '/': stat(0, 0o40755), '/nix': stat(0, 0o40755), '/nix/store': stat(0, 0o41775), '/nix/store/abc-git': stat(0, 0o40555), '/nix/store/abc-git/git': stat(0, 0o100555, false) }
+    const look = async (path: string) => {
+      const found = tree[path]
+      if (found === undefined) throw new Error('none')
+      return found
+    }
+    expect(await isTrustedPath('/nix/store/abc-git/git', { look })).toBe(true)
+    tree['/nix/store'] = stat(0, 0o40775)
+    expect(await isTrustedPath('/nix/store/abc-git/git', { look })).toBe(false)
+    tree['/nix/store'] = stat(0, 0o41775)
+    tree['/nix/store/abc-git/git'] = stat(0, 0o100777, false)
+    expect(await isTrustedPath('/nix/store/abc-git/git', { look })).toBe(false)
+  })
 })

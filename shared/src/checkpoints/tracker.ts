@@ -115,9 +115,13 @@ export class TurnTracker {
   readonly #closing = new Set<Promise<void>>()
   #closed = false
 
-  constructor(host: TrackerHost, sink: TrackerSink) {
+  readonly #freshMs: number
+
+  /** @param freshMs - how long a window's "before" waits for its turn before it is let go (BEFORE_FRESH_MS). */
+  constructor(host: TrackerHost, sink: TrackerSink, { freshMs = BEFORE_FRESH_MS }: { freshMs?: number } = {}) {
     this.#host = host
     this.#sink = sink
+    this.#freshMs = freshMs
   }
 
   #now(): number {
@@ -179,7 +183,7 @@ export class TurnTracker {
     if (run === undefined) {
       const pending = this.#pendingBefore.get(family.root)
       this.#pendingBefore.delete(family.root)
-      const fresh = !family.child && pending !== undefined && at - pending.at <= BEFORE_FRESH_MS
+      const fresh = !family.child && pending !== undefined && at - pending.at <= this.#freshMs
       // The window's snapshot passes to the stretch, still held; a stale one is let go.
       if (pending !== undefined && !fresh) this.#release(pending.snapshot)
       const before = fresh ? pending.snapshot : this.#snapshot(family.folder)
@@ -221,13 +225,15 @@ export class TurnTracker {
     return new Set([...this.#running.values()].filter((member) => related(member.folder, folder)).map((member) => member.root))
   }
 
-  /** A snapshot of the folder, held (pinned in the service) until released. */
+  /**
+   * A snapshot of the folder, held (pinned in the service) until released. The service pins it in the folder's own
+   * queue, as it is taken: a forget or a prune queued behind it never sees it unpinned.
+   */
   #snapshot(folder: string): Snapshot {
-    const taken = this.#sink.snapshot(folder).catch((error: unknown) => (error instanceof SnapshotError ? error : new SnapshotError('failed', messageOf(error))))
-    this.#hold(taken)
-    return taken
+    return this.#sink.snapshot(folder, { pin: true }).catch((error: unknown) => (error instanceof SnapshotError ? error : new SnapshotError('failed', messageOf(error))))
   }
 
+  /** One more hold on a snapshot already held (pinned once when taken): only ever added to a pinned one. */
   #hold(snapshot: Snapshot): void {
     void snapshot.then((record) => {
       if (!(record instanceof SnapshotError)) this.#sink.pin(record.id)
@@ -386,8 +392,26 @@ export class TurnTracker {
     const previous = this.#pendingBefore.get(sessionId)
     if (previous !== undefined) this.#release(previous.snapshot)
     this.#pendingBefore.set(sessionId, { at: this.#now(), snapshot })
+    // A "before" whose turn never comes (the message was not sent, say) is let go once it is too old to be used.
+    setTimeout(() => {
+      if (this.#pendingBefore.get(sessionId)?.snapshot !== snapshot) return
+      this.#pendingBefore.delete(sessionId)
+      this.#release(snapshot)
+    }, this.#freshMs).unref?.()
     const taken = await snapshot
     return taken instanceof SnapshotError ? { state: 'failed', error: taken } : { state: 'taken' }
+  }
+
+  /** Sessions deleted: the "before" a window took for them, not used yet, is let go. */
+  async forget(sessionIds: readonly string[]): Promise<void> {
+    for (const sessionId of sessionIds) {
+      const pending = this.#pendingBefore.get(sessionId)
+      if (pending === undefined) continue
+      this.#pendingBefore.delete(sessionId)
+      this.#release(pending.snapshot)
+      // The release runs first: it was attached to the same snapshot before this wait.
+      await pending.snapshot
+    }
   }
 
   /** Whether a session (or a subagent of one) runs in a folder now, or in one inside or above it. */

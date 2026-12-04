@@ -1627,7 +1627,7 @@ describe('what each turn changed: the turn summary, Review and Undo (PLAN §4.6)
     await h.start()
     await h.send('Hello.', [])
     await until(() => h.state.notices.some((notice) => notice.id === 'checkpoints-off'), 'the notice')
-    expect(h.state.notices.find((notice) => notice.id === 'checkpoints-off')?.text).toBe('Undo is off: it needs git. Install it (on Ubuntu: sudo apt install git), then open the panel again.')
+    expect(h.state.notices.find((notice) => notice.id === 'checkpoints-off')?.text).toBe("Undo is off: it needs git. Install it with your system's package manager, then open the panel again.")
     expect(h.state.checkpoints?.off).toMatch(/^Undo is off: it needs git/)
     await h.dispose()
   })
@@ -1754,6 +1754,10 @@ describe('what each turn changed: the turn summary, Review and Undo (PLAN §4.6)
     backend.undoRefusal = 'changed'
     await h.handle({ type: 'undoTurn', turn: 1, branch: false })
     expect(h.state.notices.at(-1)?.text).toBe('Nothing was undone: Files of this turn changed since the undo was shown. Look at it again.')
+    // Its answer lost: the undo may have run, and the notice says to look.
+    backend.undoRefusal = 'not-running'
+    await h.handle({ type: 'undoTurn', turn: 1, branch: false })
+    expect(h.state.notices.at(-1)?.text).toBe("Fieldbook lost the agent's answer, so the files may have been undone or not: look with Review before you undo again. (The agent did not answer within 300 s.)")
     // A turn that waits for an approval runs.
     backend.askApproval(sessionId, 'curl example.org')
     await until(() => h.state.conversation?.running === true, 'the session to run')

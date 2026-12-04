@@ -105,7 +105,7 @@ How it is kept safe: the snapshots are a git repository of Fieldbook's own per f
 git runs with an environment made from nothing and its configuration on its command line: nothing in the project (its
 `.git/config`, hooks, `.gitattributes` drivers, a repository nested in it) or in the agent's environment can make it
 run anything (`shared/src/checkpoints/git.ts`). The project's own `.git` is never read as a repository, nor written.
-git is taken only from the system's folders (`/usr/bin`, `/bin`, and NixOS's), by a real path that only root or you
+git is taken only from the system's folders (`/usr/bin`, `/bin`, and NixOS's), by a real path that only root or you (or, in a sticky folder of root's such as `/nix/store`, its owner)
 can write to, never from the PATH a project's `bin/` could lead. Undo writes as you, so it refuses a path with a
 `.git` part or outside the folder, resolves each folder on the way once and holds it open (a folder swapped for a link
 at any moment is refused, never followed), replaces a file that became a link rather than writing through it, removes

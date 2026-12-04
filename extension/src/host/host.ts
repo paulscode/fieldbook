@@ -4,7 +4,7 @@
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, isSafeRelative, loadConfig, MAX_UNDO_PATHS, readToken, shellQuote } from '@fieldbook/shared'
+import { CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, isSafeRelative, loadConfig, MAX_UNDO_PATHS, readToken, shellQuote } from '@fieldbook/shared'
 import type { CheckpointAvailability, FieldbookPaths, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, TurnCheckpoint } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { MODES } from '../shared/model.ts'
@@ -1197,7 +1197,11 @@ export class FieldbookHost {
       const note = undoNote(turn, outcome)
       if (note !== undefined) this.#undoNotes.set(sessionId, [...(this.#undoNotes.get(sessionId) ?? []), note])
     } catch (error) {
-      this.#notice({ id: 'checkpoint', tone: 'warning', text: `Nothing was undone: ${showControls(message(error))}`, actions: [] })
+      // The agent refused (nothing was written), or its answer was lost (the undo may have run to its end without it).
+      const refused = error instanceof CheckpointRequestError && error.code !== 'not-running'
+      const text = refused ? `Nothing was undone: ${showControls(message(error))}` : `Fieldbook lost the agent's answer, so the files may have been undone or not: look with Review before you undo again. (${showControls(message(error))})`
+      this.#notice({ id: 'checkpoint', tone: 'warning', text, actions: [] })
+      if (!refused) await this.#loadCheckpoints()
     } finally {
       this.#undoing.delete(key)
     }

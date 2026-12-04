@@ -38,6 +38,12 @@ export interface RestoreOptions {
   readonly turnStartedAt: number
 }
 
+/**
+ * The deepest a path undo writes may be, in folders: each folder on the way is held open while it writes, and the
+ * supervisor that does it is shared, so a path deeper than this is refused rather than allowed to use up its files.
+ */
+export const MAX_DEPTH = 512
+
 /** A path undo will not write, with why, in words. */
 class Refused extends Error {}
 
@@ -57,6 +63,7 @@ export async function restoreFiles(folder: string, steps: readonly RestoreStep[]
   for (const step of steps) {
     try {
       if (!isSafeRelative(step.path)) throw new Refused('Its name is not one Fieldbook writes.')
+      if (step.path.split('/').length - 1 > MAX_DEPTH) throw new Refused(`It is more than ${MAX_DEPTH} folders deep, deeper than undo goes.`)
       if (step.action === 'delete') {
         if (await removeOne(folder, step.path, options)) result.deleted.push(step.path)
       } else {
@@ -193,8 +200,7 @@ async function removeOne(folder: string, path: string, options: RestoreOptions):
       const self = held[depth] as FileHandle
       const above = held[depth - 1] as FileHandle
       if (options.foldersBefore.has(relative)) break
-      const born = (await self.stat()).birthtimeMs
-      if (!(born > 0 && born >= options.turnStartedAt)) break
+      if (!bornAfter(await self.stat(), options.turnStartedAt)) break
       try {
         await rmdir(inside(above, parts[depth - 1] ?? ''))
       } catch {
@@ -212,6 +218,15 @@ function errorText(error: unknown): string {
   if (code === 'EACCES' || code === 'EPERM') return 'no permission.'
   if (code === 'ENOSPC') return 'the disk is full.'
   return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Whether the file system says a folder was born after a time. Only a real birth time proves it: where there is none
+ * (0, or the change time put in its place where statx is not available), it was not.
+ */
+export function bornAfter(status: { readonly birthtimeMs: number; readonly ctimeMs: number }, time: number): boolean {
+  const born = status.birthtimeMs
+  return born > 0 && born !== status.ctimeMs && born >= time
 }
 
 /** The folders (relative) that hold the paths of a tree: every parent of every path. */

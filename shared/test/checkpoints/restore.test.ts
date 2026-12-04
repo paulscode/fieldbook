@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { restoreFiles } from '../../src/checkpoints/restore.ts'
+import { bornAfter, MAX_DEPTH, restoreFiles } from '../../src/checkpoints/restore.ts'
 
 const EXCHANGE = fileURLToPath(new URL('../fixtures/exchange.py', import.meta.url))
 let base = ''
@@ -60,5 +60,22 @@ describe('restoreFiles', () => {
     const result = await restoreFiles(project, [{ path: 'old/f', action: 'delete' }, { path: 'new/deep/f', action: 'delete' }], { foldersBefore: new Set(), turnStartedAt })
     expect(result.deleted).toEqual(['old/f', 'new/deep/f'])
     expect((await readdir(project)).sort()).toEqual(['d', 'old'])
+  })
+
+  it('refuses a path deeper than it goes, and leaves nothing held open', async () => {
+    const before = (await readdir('/proc/self/fd')).length
+    const deep = [...Array.from({ length: MAX_DEPTH + 1 }, () => 'a'), 'f'].join('/')
+    const result = await restoreFiles(project, [{ path: deep, action: 'restore', entry: { mode: '100644', oid: 'x' }, content: Buffer.from('x') }], { foldersBefore: new Set(), turnStartedAt: 0 })
+    expect(result.failed[0]?.why).toBe(`It is more than ${MAX_DEPTH} folders deep, deeper than undo goes.`)
+    const fine = [...Array.from({ length: 40 }, () => 'b'), 'f'].join('/')
+    expect((await restoreFiles(project, [{ path: fine, action: 'restore', entry: { mode: '100644', oid: 'x' }, content: Buffer.from('x') }], { foldersBefore: new Set(), turnStartedAt: 0 })).restored).toEqual([fine])
+    expect((await readdir('/proc/self/fd')).length).toBe(before)
+  })
+
+  it('takes a folder as born after the turn only on a real birth time', () => {
+    expect(bornAfter({ birthtimeMs: 2000, ctimeMs: 3000 }, 1000)).toBe(true)
+    expect(bornAfter({ birthtimeMs: 0, ctimeMs: 3000 }, 1000)).toBe(false)
+    expect(bornAfter({ birthtimeMs: 3000, ctimeMs: 3000 }, 1000)).toBe(false)
+    expect(bornAfter({ birthtimeMs: 500, ctimeMs: 3000 }, 1000)).toBe(false)
   })
 })

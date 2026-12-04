@@ -225,25 +225,27 @@ export class AgentCheckpoints {
     const realOf = new Map<string, string | undefined>()
     for (const cwd of new Set([...this.#sessions.values()].flatMap((session) => (session.cwd === undefined ? [] : [session.cwd])))) realOf.set(cwd, await realFolder(cwd))
     const others = [...this.#sessions.values()]
-      .filter((session) => session.cwd !== undefined && related(realOf.get(session.cwd) ?? session.cwd, folder) && (except === undefined || rootOf(session) !== except))
+      // Only a session whose agent dsh has loaded can have a command running: the others are not asked.
+      .filter((session) => session.agentAvailable && session.cwd !== undefined && related(realOf.get(session.cwd) ?? session.cwd, folder) && (except === undefined || rootOf(session) !== except))
       .sort((one, other) => (other.updatedAt ?? 0) - (one.updatedAt ?? 0))
-      .slice(0, limit)
+    // Every one of them, at once; more than `limit`, and dsh is not asked: it cannot be told in time.
+    if (others.length > limit) return 'unknown'
     let unknown = false
-    for (const session of others) {
-      let jobs
-      try {
-        jobs = await listJobs(gateway, session.sessionId, { timeoutMs: 5000 })
-      } catch {
-        unknown = true
-        continue
-      }
-      if (jobs.some((job) => job.status === 'running' || job.status === 'stopping')) return true
-    }
+    const answers = await Promise.all(
+      others.map((session) =>
+        listJobs(gateway, session.sessionId, { timeoutMs: 5000 }).catch(() => {
+          unknown = true
+          return []
+        }),
+      ),
+    )
+    if (answers.some((jobs) => jobs.some((job) => job.status === 'running' || job.status === 'stopping'))) return true
     return unknown ? 'unknown' : false
   }
 
   async #backgroundElsewhere(gateway: GatewayClient, folder: string, root: string): Promise<boolean> {
-    return (await this.#jobsIn(gateway, folder, root, 12)) === true
+    // Not answered: counted as running, so that the turn's files are asked about rather than taken as its own.
+    return (await this.#jobsIn(gateway, folder, root, 50)) !== false
   }
 
   /** Why undo must wait in a folder now, or `undefined`: sessions and background commands, in it, above or inside it. */
@@ -255,7 +257,7 @@ export class AgentCheckpoints {
     await this.#refreshSessions(true)
     const jobs = await this.#jobsIn(gateway, folder, undefined, 50)
     if (jobs === true) return 'A background command of a session runs in this folder, or in a folder inside or above it.'
-    if (jobs === 'unknown') return 'The agent did not say whether a background command runs in this folder.'
+    if (jobs === 'unknown') return 'The agent did not say whether a background command runs in this folder (or more than 50 sessions are loaded there, above it and inside it).'
     return undefined
   }
 
@@ -298,6 +300,8 @@ export class AgentCheckpoints {
       'checkpoint-forget': guarded(async (request) => {
         const ids = request['sessionIds']
         if (!Array.isArray(ids) || ids.length > 1000 || !ids.every((id) => typeof id === 'string')) throw new ControlRefusal('bad-request', 'sessionIds is a list of session IDs.')
+        // A window's "before" for one of them is let go first, so that nothing of theirs is held.
+        await this.#tracker?.forget(ids as string[])
         return { forgotten: await service.forget(ids as string[]) }
       }),
     }

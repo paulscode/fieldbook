@@ -1,5 +1,6 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
+import { CheckpointRequestError } from '@fieldbook/shared'
 import type { CheckpointAvailability, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionMatch, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
@@ -526,7 +527,7 @@ export class FakeBackend implements AgentBackend {
     if (this.undoRefusal !== undefined) {
       const code = this.undoRefusal
       this.undoRefusal = undefined
-      throw Object.assign(new Error(code === 'changed' ? 'Files of this turn changed since the undo was shown. Look at it again.' : 'A session is running in this folder.'), { code })
+      throw new CheckpointRequestError(code, code === 'changed' ? 'Files of this turn changed since the undo was shown. Look at it again.' : code === 'not-running' ? 'The agent did not answer within 300 s.' : 'A session is running in this folder.')
     }
     this.undos.push({ sessionId, turn, token, extra })
     const plan = await this.undoPlan('', sessionId, turn)

@@ -9,6 +9,7 @@ import type { CheckpointSettings } from '../../src/checkpoints/service.ts'
 import { SnapshotError } from '../../src/checkpoints/store.ts'
 import type { SnapshotRecord } from '../../src/checkpoints/store.ts'
 import type { Attribution } from '../../src/checkpoints/changes.ts'
+import { TurnTracker } from '../../src/checkpoints/tracker.ts'
 
 let base = ''
 let project = ''
@@ -402,5 +403,72 @@ describe('CheckpointService', () => {
     await expect(small.snapshot(project)).rejects.toMatchObject({ problem: 'too-many-files' })
     for (let index = 0; index < 12; index += 1) await rm(join(project, `f${index}`))
     await expect(small.snapshot(project)).rejects.toMatchObject({ problem: 'too-many-files' })
+  })
+
+  it("pins a window's before in the folder's queue as it is taken: a forget queued right behind it keeps it", async () => {
+    await turn('X', 1, async () => writeFile(join(project, 'x'), 'x'))
+    const tracker = new TurnTracker(
+      {
+        sessionInfo: async () => ({ cwd: project, parentSessionId: undefined }),
+        follow: async (_id, handlers) => {
+          follow = handlers.onEvents
+          return { close: () => undefined }
+        },
+        backgroundCommandsElsewhere: async () => false,
+        log: () => undefined,
+      },
+      service,
+    )
+    let follow: (events: readonly { type: string; seq: number; time: number; data: unknown }[]) => void = () => undefined
+    const pending = tracker.before('Y')
+    await new Promise((resolve) => setImmediate(resolve))
+    const forgot = service.forget(['X'])
+    expect(await pending).toEqual({ state: 'taken' })
+    expect(await forgot).toBe(1)
+    expect(await readdir(root)).toHaveLength(1)
+    await tracker.status('Y', true)
+    const now = Date.now()
+    follow([{ seq: 1, time: now, type: 'turn/start', data: { turn: 1 } }])
+    await writeFile(join(project, 'y'), 'y')
+    follow([{ seq: 2, time: now + 1, type: 'turn/end', data: { turn: 1 } }])
+    await tracker.status('Y', false)
+    await tracker.settled()
+    expect((await service.turns(project, 'Y')).turns).toMatchObject([{ state: 'done', problem: null }])
+    await tracker.close()
+  })
+
+  it("lets go of a window's before when its session is forgotten, and when it waits too long, so nothing of it stays", async () => {
+    const host = { sessionInfo: async () => ({ cwd: project, parentSessionId: undefined }), follow: async () => ({ close: () => undefined }), backgroundCommandsElsewhere: async () => false, log: () => undefined }
+    await turn('S1', 1, async () => writeFile(join(project, '.env'), 'API_KEY=sk-live-PINNED-SECRET\n'))
+    const tracker = new TurnTracker(host, service)
+    expect(await tracker.before('S1')).toEqual({ state: 'taken' })
+    await rm(join(project, '.env'))
+    await tracker.forget(['S1'])
+    expect(await service.forget(['S1'])).toBe(1)
+    expect(await readdir(root)).toEqual([])
+    // And one whose turn never comes is let go once it is too old to be used.
+    await turn('S2', 1, async () => writeFile(join(project, 'a'), 'a'))
+    const quick = new TurnTracker(host, service, { freshMs: 50 })
+    expect(await quick.before('S2')).toEqual({ state: 'taken' })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(await service.forget(['S2'])).toBe(1)
+    expect(await readdir(root)).toEqual([])
+  })
+
+  it('cuts one huge turn\'s record to its size, and never pushes the other turns out for it', async () => {
+    for (let index = 1; index <= 3; index += 1) await turn('PERSON', index, async () => writeFile(join(project, 'a.txt'), `a${index}\n`))
+    const ctl = '\u0001'.repeat(240)
+    const deep = join(project, ctl, ctl, ctl)
+    await mkdir(deep, { recursive: true })
+    await turn('MODEL', 1, async () => {
+      for (let index = 0; index < 2000; index += 1) await writeFile(join(deep, `${String(index).padStart(4, '0')}${ctl}`), '')
+    })
+    expect((await service.turns(project, 'PERSON')).turns.map((record) => record.turn)).toEqual([1, 2, 3])
+    const [hostile] = (await service.turns(project, 'MODEL')).turns
+    expect(hostile?.filesTotal).toBe(2000)
+    expect(hostile?.files.length).toBeLessThan(2000)
+    const { MAX_TURN_BYTES } = await import('../../src/checkpoints/service.ts')
+    const state = JSON.parse(await readFile(join(root, (await readdir(root))[0] ?? '', 'state.json'), 'utf8')) as { turns: { sessionId: string }[] }
+    for (const record of state.turns) expect(Buffer.byteLength(JSON.stringify(record))).toBeLessThanOrEqual(MAX_TURN_BYTES)
   })
 })

@@ -45,7 +45,7 @@ function setup(sessions: Record<string, { cwd: string; parent?: string }>) {
     now: () => clock,
   }
   const sink: TrackerSink = {
-    snapshot: async (folder) => {
+    snapshot: async (folder, options) => {
       if (failNext) {
         failNext = false
         throw new SnapshotError('too-many-files', 'Too many.')
@@ -53,6 +53,7 @@ function setup(sessions: Record<string, { cwd: string; parent?: string }>) {
       taken += 1
       const id = `snap${taken}`
       snapshots.push(`${id}@${folder}`)
+      if (options?.pin === true) pins.set(id, (pins.get(id) ?? 0) + 1)
       return { id, tree: 'a'.repeat(40), startedAt: clock, doneAt: clock + 10, skipped: [], nested: [], git: {}, unreadable: false } satisfies SnapshotRecord
     },
     openTurn: async (folder, sessionId, turn, _startedAt, before) => {

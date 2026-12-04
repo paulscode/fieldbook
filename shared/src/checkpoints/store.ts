@@ -388,6 +388,7 @@ export async function gitFingerprints(folder: string): Promise<{ prints: Record<
     }
   }
   await walk(dotGit, '.git', 0)
+  capPrints(prints)
   for (const file of ['config', 'config.worktree']) {
     for (const named of await namedByConfig(join(dotGit, file), folder, dotGit)) {
       const inside = relativeInside(folder, named)
@@ -396,6 +397,23 @@ export async function gitFingerprints(folder: string): Promise<{ prints: Record<
     }
   }
   return { prints, prefixes: [...new Set(prefixes)].sort() }
+}
+
+/** The most bytes of fingerprints a snapshot records by name; the rest are folded into one, so a change still shows. */
+const MAX_PRINT_BYTES = 64 * 1024
+
+function capPrints(prints: Record<string, string>): void {
+  let size = 0
+  const rest = createHash('sha256')
+  let folded = false
+  for (const key of Object.keys(prints).sort()) {
+    size += key.length + (prints[key]?.length ?? 0)
+    if (size <= MAX_PRINT_BYTES) continue
+    rest.update(`${key}\0${prints[key] ?? ''}\0`)
+    delete prints[key]
+    folded = true
+  }
+  if (folded) prints['.git/(the rest)'] = rest.digest('hex')
 }
 
 /** What a git config file names for hooks and includes, as absolute paths; read as text, never by git. */
@@ -411,11 +429,13 @@ async function namedByConfig(file: string, folder: string, dotGit: string): Prom
   const named: string[] = []
   let section = ''
   for (const raw of text.split('\n')) {
-    const line = raw.replace(/[;#].*$/, '').trim()
-    const header = /^\[\s*([A-Za-z0-9.-]+)/.exec(line)
+    // A comment ends a line, unless it is inside quotes (a command may hold a # or a ;).
+    let line = (raw.includes('"') ? raw : raw.replace(/[;#].*$/, '')).trim()
+    // A section's header, and whatever setting follows it on the same line.
+    const header = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"(?:[^"\\]|\\.)*")?\s*\]\s*(.*)$/.exec(line)
     if (header !== null) {
       section = (header[1] ?? '').toLowerCase()
-      continue
+      line = header[2] ?? ''
     }
     const pair = /^([A-Za-z][A-Za-z0-9-]*)\s*=\s*(.*)$/.exec(line)
     if (pair === null) continue
@@ -423,9 +443,29 @@ async function namedByConfig(file: string, folder: string, dotGit: string): Prom
     const value = (pair[2] ?? '').replace(/^"(.*)"$/, '$1').trim()
     if (value === '' || value.startsWith('~')) continue
     if (section === 'core' && key === 'hookspath') named.push(isAbsolute(value) ? value : join(folder, value))
-    if ((section === 'include' || section === 'includeif') && key === 'path') named.push(isAbsolute(value) ? value : join(dotGit, value))
+    else if ((section === 'include' || section === 'includeif') && key === 'path') named.push(isAbsolute(value) ? value : join(dotGit, value))
+    else if (isProgramSetting(section, key, value)) {
+      // The program a setting runs, when it is named by a path (git runs it from the top of the work tree).
+      const program = (value.startsWith('!') ? value.slice(1) : value).trim().split(/\s+/)[0]?.replace(/^['"]|['"]$/g, '') ?? ''
+      if (program.includes('/')) named.push(isAbsolute(program) ? program : join(folder, program))
+    }
   }
-  return named.slice(0, 20)
+  return named.slice(0, 40)
+}
+
+/** A setting of a git config file whose value is a program git runs. */
+function isProgramSetting(section: string, key: string, value: string): boolean {
+  if (section === 'alias') return value.startsWith('!')
+  if (section === 'filter') return key === 'clean' || key === 'smudge' || key === 'process'
+  if (section === 'diff') return key === 'textconv' || key === 'command'
+  if (section === 'merge') return key === 'driver'
+  if (section === 'core') return ['fsmonitor', 'sshcommand', 'editor', 'pager', 'askpass', 'gitproxy'].includes(key)
+  if (section === 'credential') return key === 'helper'
+  if (section === 'sequence') return key === 'editor'
+  if (section === 'gpg' || section.startsWith('gpg.')) return key === 'program'
+  if (section === 'ssh') return key === 'command'
+  if (section === 'pager' || section === 'web' || section === 'browser' || section === 'man' || section === 'difftool' || section === 'mergetool') return key === 'cmd' || key === 'path'
+  return false
 }
 
 /** A path inside the folder, relative, `/` between parts; `undefined` when it is not inside it. */

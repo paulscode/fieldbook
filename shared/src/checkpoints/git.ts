@@ -92,13 +92,16 @@ export async function findGit({ folders = GIT_FOLDERS, run = gitVersion, trusted
 }
 
 /** Whether a real path and every folder above it belong to root or to this person, and only the owner can write them. */
-export async function isTrustedPath(path: string): Promise<boolean> {
+export async function isTrustedPath(path: string, { look = lstat }: { look?: (path: string) => Promise<{ uid: number; mode: number; isDirectory(): boolean; isSymbolicLink(): boolean }> } = {}): Promise<boolean> {
   const uid = process.getuid?.()
   for (let at = path; ; at = dirname(at)) {
     try {
-      const status = await lstat(at)
+      const status = await look(at)
       if (status.uid !== 0 && status.uid !== uid) return false
-      if ((status.mode & 0o022) !== 0 && !status.isSymbolicLink()) return false
+      // A folder others may write to is trusted only when it is root's and sticky: then nobody can remove or replace
+      // what another put there. NixOS's /nix/store is so (root:nixbld, mode 1775): its builders add, never replace.
+      const stickyRoot = status.isDirectory() && status.uid === 0 && (status.mode & 0o1000) !== 0
+      if ((status.mode & 0o022) !== 0 && !status.isSymbolicLink() && !(stickyRoot && at !== path)) return false
     } catch {
       return false
     }

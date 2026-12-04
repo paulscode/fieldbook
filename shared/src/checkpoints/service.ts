@@ -45,6 +45,30 @@ const LOOSE_SNAPSHOT_MS = 60 * 60_000
 /** The most a folder's state file may hold, in bytes. */
 export const MAX_STATE_BYTES = 8 * 1024 * 1024
 
+/** The most one turn's record may hold, in bytes: its lists are cut to fit (its counts stay whole). */
+export const MAX_TURN_BYTES = 256 * 1024
+
+/** Cut a turn's lists, halving the longest first, until its record fits MAX_TURN_BYTES. */
+export function capTurn(record: TurnRecord): void {
+  const size = (): number => Buffer.byteLength(JSON.stringify(record))
+  for (let round = 0; round < 200 && size() > MAX_TURN_BYTES; round += 1) {
+    const view = record.view
+    const lists: [number, () => void][] = [
+      [view?.files.length ?? 0, () => view !== null && (record.view = { ...view, files: view.files.slice(0, Math.floor(view.files.length / 2)) })],
+      [record.own.length, () => (record.own = record.own.slice(0, Math.floor(record.own.length / 2)))],
+      [record.others.length, () => (record.others = record.others.slice(0, Math.floor(record.others.length / 2)))],
+      [view?.skipped.length ?? 0, () => view !== null && (record.view = { ...view, skipped: view.skipped.slice(0, Math.floor(view.skipped.length / 2)) })],
+      [view?.protectedFiles?.length ?? 0, () => view !== null && (record.view = { ...view, protectedFiles: (view.protectedFiles ?? []).slice(0, Math.floor((view.protectedFiles ?? []).length / 2)) })],
+      [view?.protectedGit.length ?? 0, () => view !== null && (record.view = { ...view, protectedGit: view.protectedGit.slice(0, Math.floor(view.protectedGit.length / 2)) })],
+      [view?.newRepos.length ?? 0, () => view !== null && (record.view = { ...view, newRepos: view.newRepos.slice(0, Math.floor(view.newRepos.length / 2)) })],
+    ]
+    // The file list goes first; the protected files, which the warning names, last.
+    const cut = lists.find(([length]) => length > 0)
+    if (cut === undefined) break
+    cut[1]()
+  }
+}
+
 /** How long a folder found to have too many files is not looked at again. */
 const TOO_MANY_MS = 10 * 60_000
 
@@ -129,8 +153,17 @@ class Folder {
 
   async save(): Promise<void> {
     if (this.state.turns.length > MAX_TURNS) this.state.turns = this.state.turns.slice(-MAX_TURNS)
-    // At most MAX_STATE_BYTES: the oldest turns go first, and the snapshots only they used with them at the next prune.
-    while (this.state.turns.length > 1 && Buffer.byteLength(JSON.stringify(this.state)) > MAX_STATE_BYTES) this.state.turns = this.state.turns.slice(Math.ceil(this.state.turns.length / 10))
+    // At most MAX_STATE_BYTES: first the largest turns' lists of files go (their counts and protected files stay), and
+    // only when every list is gone do the oldest turns.
+    let size = Buffer.byteLength(JSON.stringify(this.state))
+    while (size > MAX_STATE_BYTES) {
+      const listed = this.state.turns.filter((record) => (record.view?.files.length ?? 0) > 0)
+      const largest = listed.sort((one, other) => Buffer.byteLength(JSON.stringify(other.view?.files)) - Buffer.byteLength(JSON.stringify(one.view?.files)))[0]
+      if (largest !== undefined && largest.view !== null) largest.view = { ...largest.view, files: [] }
+      else if (this.state.turns.length > 1) this.state.turns = this.state.turns.slice(1)
+      else break
+      size = Buffer.byteLength(JSON.stringify(this.state))
+    }
     await this.repo.writeState(this.state)
   }
 }
@@ -207,7 +240,7 @@ export class CheckpointService {
    * every file, and may take minutes), later ones wait for it.
    * @throws SnapshotError
    */
-  async snapshot(folder: string): Promise<SnapshotRecord> {
+  async snapshot(folder: string, { pin = false }: { readonly pin?: boolean } = {}): Promise<SnapshotRecord> {
     const opened = await this.#folder(folder)
     return opened.serial(async () => {
       // Each time: the setting may have been turned off since the folder was opened.
@@ -225,6 +258,8 @@ export class CheckpointService {
       }
       if (first) this.#options.log(`checkpoints: first snapshot of ${opened.state.folder} took ${Math.round((Date.now() - started) / 1000)} s`)
       opened.state.snapshots.push(record)
+      // Pinned here, in the folder's queue, before anything queued behind it (a forget, a prune) can look.
+      if (pin) this.pin(record.id)
       await opened.save()
       return record
     })
@@ -336,6 +371,9 @@ export class CheckpointService {
           record.message = `What the turn changed could not be worked out: ${messageOf(error)}`
         }
       }
+      // One turn's record, however many and however long the names it changed, is never so large that keeping the
+      // state file within its size would push other turns out.
+      capTurn(record)
       await opened.save()
     })
   }
