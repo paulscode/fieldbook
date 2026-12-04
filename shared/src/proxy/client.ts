@@ -71,7 +71,7 @@ export async function networkQuestions(paths: FieldbookPaths, after: number | un
  */
 export async function answerNetworkQuestion(paths: FieldbookPaths, id: string, allow: boolean): Promise<'allowed' | 'denied' | 'gone'> {
   const files = await locateAgent(paths)
-  const answer = await askControl(files.socket, { type: 'network-answer', id, allow }, { timeoutMs: 10_000 })
+  const answer = await askControl(files.socket, { type: 'network-answer', questionId: id, allow }, { timeoutMs: 10_000 })
   const outcome = answer['outcome']
   return answer['ok'] === true && (outcome === 'allowed' || outcome === 'denied') ? outcome : 'gone'
 }

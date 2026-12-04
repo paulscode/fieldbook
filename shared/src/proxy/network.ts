@@ -3,7 +3,7 @@
 // what each may reach, and the control socket's requests that bring its questions to the person:
 //
 //   network-questions {after?, waitMs?}  → {mode, version, questions: NetworkQuestion[]}   (a long poll)
-//   network-answer    {id, allow}        → {outcome: allowed | denied | gone}
+//   network-answer    {questionId, allow} → {outcome: allowed | denied | gone}
 //   network-sites     {sessionId}        → {sites: SiteAnswer[]}
 //
 // A session's socket is opened as soon as the supervisor hears of the session (dsh's `api-session/added`, a status or
@@ -30,9 +30,6 @@ import { SessionProxy } from './server.ts'
 
 /** A session ID the sandbox script takes as the name of a socket: letters, digits, `-` and `_`, at most 64. */
 export const SESSION_SOCKET_NAME = /^[A-Za-z0-9_-]{1,64}$/
-
-/** The longest path a unix socket can have on Linux, in bytes, its final NUL left out. */
-const MAX_SOCKET_PATH = 107
 
 /** The most sessions with a socket open at once; past it, the one heard of longest ago is closed. */
 const MAX_SOCKETS = 512
@@ -167,8 +164,8 @@ export class AgentNetwork {
     if (known !== undefined) return known
     if (this.#gateway === undefined) return Promise.resolve(undefined)
     const path = this.socketOf(sessionId)
-    if (!SESSION_SOCKET_NAME.test(sessionId) || Buffer.byteLength(path) > MAX_SOCKET_PATH) {
-      this.#options.log(`network: session ${JSON.stringify(sessionId.slice(0, 80))} gets no proxy: its socket would be ${path}, which is not a name or not a path a socket can have; its commands have no network`)
+    if (!SESSION_SOCKET_NAME.test(sessionId)) {
+      this.#options.log(`network: session ${JSON.stringify(sessionId.slice(0, 80))} gets no proxy: its ID is not a name the sandbox script takes for a socket; its commands have no network`)
       const none = Promise.resolve(undefined)
       this.#proxies.set(sessionId, none)
       return none
@@ -275,9 +272,10 @@ export function networkHandlers(network: AgentNetwork | undefined): Record<strin
       return { mode: network.policy.mode, version, questions }
     },
     'network-answer': (request): ControlAnswer => {
-      const id = request['id']
+      // Not `id`: that is the request's own, on the control socket.
+      const id = request['questionId']
       const allow = request['allow']
-      if (typeof id !== 'string' || id === '' || id.length > 100 || typeof allow !== 'boolean') throw new ControlRefusal('bad-request', 'An answer names a question by its id, and says allow: true or false.')
+      if (typeof id !== 'string' || id === '' || id.length > 100 || typeof allow !== 'boolean') throw new ControlRefusal('bad-request', 'An answer names a question by its questionId, and says allow: true or false.')
       if (network === undefined) return { outcome: 'gone' }
       return { outcome: network.policy.answer(id, allow) }
     },
