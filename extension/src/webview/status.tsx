@@ -107,8 +107,9 @@ function Bar({ done, total }: { done: number; total: number }) {
 /**
  * The live regions, out of sight. The status line is announced once when its phase, its tone or its lead words change
  * (`statusLead`), not as its numbers move; the answer being written, a finished sentence at a time, after saying once
- * that the words are the agent's; an approval or a question, once it waits for an answer here, assertively; a notice
- * that is not an error (an error is an alert of its own), once.
+ * that the words are the agent's; an approval or a question, assertively, once it waits (whether or not this window
+ * can answer it), and once more, in a sentence, when it becomes answerable here; a notice that is not an error (an
+ * error is an alert of its own), once for each thing it says.
  */
 export function Announcer({ state, escArmed }: { state: PanelState; escArmed: boolean }) {
   const status = state.status
@@ -198,40 +199,50 @@ function useSentences(conversation: Conversation | undefined): Said {
 }
 
 /**
- * "The agent wants to run a command outside the sandbox…": each card that waits for the person, once. Several that
- * arrive together are said together; each time is a new node, so that the same words for a second card are said too.
+ * "The agent wants to run a command outside the sandbox…": each card that waits for the person, once, and once more,
+ * in a short sentence, if it could not be answered here then and can now (its call became known, or the request
+ * reached this window). Several that arrive together are said together; each time is a new node, so that the same
+ * words for a second card are said too.
  */
 function useArrivals(conversation: Conversation | undefined): Said {
-  const announced = useRef(new Set<string>())
+  // Each card that waits, and whether it could be answered here when it was last said.
+  const announced = useRef(new Map<string, boolean>())
   const [said, setSaid] = useState<Said>({ text: '', count: 0 })
   const items = conversation?.items
   useEffect(() => {
     if (items === undefined) return
     const words: string[] = []
     for (const item of items) {
-      if ((item.kind !== 'approval' && item.kind !== 'question') || item.state !== 'waiting' || announced.current.has(item.id)) continue
-      announced.current.add(item.id)
-      if (item.kind === 'approval') words.push(item.callKnown ? approvalAnnouncement(item) : 'The agent asks for your OK. Fieldbook has not seen the call yet.')
-      else words.push(`The agent asks you ${item.questions.length === 1 ? 'a question' : `${item.questions.length} questions`}. The card is in the conversation.`)
+      if ((item.kind !== 'approval' && item.kind !== 'question') || item.state !== 'waiting') continue
+      const answerable = item.answerable && (item.kind === 'question' || item.callKnown)
+      const before = announced.current.get(item.id)
+      announced.current.set(item.id, answerable)
+      if (before === undefined) {
+        if (item.kind === 'approval') words.push(item.callKnown ? approvalAnnouncement(item) : 'The agent asks for your OK. Fieldbook has not seen the call yet.')
+        else words.push(`The agent asks you ${item.questions.length === 1 ? 'a question' : `${item.questions.length} questions`}. The card is in the conversation.`)
+      } else if (!before && answerable) words.push(item.kind === 'approval' ? 'The card can be answered here now.' : 'The questions can be answered here now.')
     }
     if (words.length > 0) setSaid((before) => ({ text: words.join(' '), count: before.count + 1 }))
   }, [items])
   return said
 }
 
-/** The panel's notices that are not errors (an error is an alert of its own), each once while it shows: "Another session in this folder is waiting for your OK." */
+/** The panel's notices that are not errors (an error is an alert of its own), each once while it shows what it says: "Another session in this folder is waiting for your OK." */
 function useNotices(notices: readonly PanelNotice[]): Said {
+  // By what each says: a notice whose words change under the same id is said again.
   const announced = useRef(new Set<string>())
   const [said, setSaid] = useState<Said>({ text: '', count: 0 })
   useEffect(() => {
     const words: string[] = []
+    const showing = new Set(notices.map((notice) => `${notice.id}\u0000${notice.text}`))
     for (const notice of notices) {
-      if (notice.tone === 'error' || announced.current.has(notice.id)) continue
-      announced.current.add(notice.id)
+      const key = `${notice.id}\u0000${notice.text}`
+      if (notice.tone === 'error' || announced.current.has(key)) continue
+      announced.current.add(key)
       words.push(notice.text)
     }
     // A notice that went away is said again if it comes back.
-    for (const id of [...announced.current]) if (!notices.some((notice) => notice.id === id)) announced.current.delete(id)
+    for (const key of [...announced.current]) if (!showing.has(key)) announced.current.delete(key)
     if (words.length > 0) setSaid((before) => ({ text: words.join(' '), count: before.count + 1 }))
   }, [notices])
   return said

@@ -152,6 +152,28 @@ test('a notice that is not an error is announced once, when it comes', async ({ 
   await expect(log).toHaveText(info.text)
 })
 
+test('a notice whose words change is said again', async ({ page }) => {
+  const panel = await openPanel(page, DARK)
+  await panel.state(fixture('done'))
+  const log = page.getByRole('log', { name: 'Notices' })
+  await panel.patch([{ op: 'set', key: 'notices', value: [{ id: 'n', tone: 'warning', text: 'Connecting again in 8 s.', actions: [] }] }])
+  await expect(log).toHaveText('Connecting again in 8 s.')
+  await panel.patch([{ op: 'set', key: 'notices', value: [{ id: 'n', tone: 'warning', text: 'The agent is not answering.', actions: [] }] }])
+  await expect(log).toHaveText('The agent is not answering.')
+})
+
+test('a card that could not be answered here is said again, in a sentence, when it can', async ({ page }) => {
+  const panel = await openPanel(page, DARK)
+  const items = finishedTurn()
+  await panel.state(base({ conversation: conversation(items, { running: true }) }))
+  const assertive = page.locator('[aria-live="assertive"]')
+  const card = approval({ callKnown: false, answerable: false })
+  await panel.patch([{ op: 'upsert', item: card, index: items.length }])
+  await expect(assertive).toHaveText('The agent asks for your OK. Fieldbook has not seen the call yet.')
+  await panel.patch([{ op: 'upsert', item: { ...card, callKnown: true, answerable: true }, index: items.length }])
+  await expect(assertive).toHaveText('The card can be answered here now.')
+})
+
 test('cards that wait are each announced: two in one patch together, and a second with the same words as the first', async ({ page }) => {
   const panel = await openPanel(page, DARK)
   const items = finishedTurn()
