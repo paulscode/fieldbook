@@ -9,9 +9,12 @@
 #            compared byte for byte, the extension's .vsix
 #   panel    the extension's Playwright panel tests (Chromium)
 # With --heavy, also those GitHub runs on request:
-#   integration  npm run test:integration against the pinned dsh and an Outcrop server
+#   integration  npm run test:integration against the pinned dsh and an Outcrop server (the contract tests among them)
+#   privacy      the privacy test alone, the agent's connections traced with strace; it must not skip itself
 #   vscode       the extension's tests in VS Code, under xvfb-run -a (the gateway suite too, with the server)
-# The clean-machine test (test/vm/run.sh) is not among them: it needs KVM, and runs by hand (test/vm/README.md).
+# The integration and privacy jobs are the gate for moving the dsh pin. The clean-machine test (test/vm/run.sh), which
+# GitHub runs as setup-matrix, is not among them: its virtual machines take long, and it runs by hand here
+# (test/vm/README.md).
 #
 # It uses the variables the tests use (test/README.md): FIELDBOOK_DSH_ROOT (without it, the pin is installed with
 # npm ci into a folder of the run, from npm's cache when offline), FIELDBOOK_TEST_SERVER and FIELDBOOK_TEST_TOKEN_FILE
@@ -174,6 +177,18 @@ install_dsh() {
   test -x "$RUN/dsh/node_modules/.bin/dsh"
 }
 
+# The privacy test, which must run here rather than skip itself (without strace, say).
+privacy_test() {
+  out=$(npx vitest run --config test/vitest.integration.config.ts shared/test/integration/privacy.test.ts 2>&1)
+  status=$?
+  printf '%s\n' "$out"
+  [ "$status" = 0 ] || return 1
+  if printf '%s\n' "$out" | grep -q '(skipped: '; then
+    echo 'the privacy test skipped itself'
+    return 1
+  fi
+}
+
 server_answers() {
   # shellcheck disable=SC2016 # JavaScript, not the shell's
   node -e '
@@ -219,6 +234,15 @@ if [ "$heavy" = 1 ]; then
     refuse tests 'no dsh or no server'
   fi
 
+  job privacy
+  if ! command -v strace > /dev/null 2>&1; then
+    refuse tests 'strace is not installed (CI installs it: apt-get install strace)'
+  elif [ -n "${FIELDBOOK_DSH_ROOT:-}" ] && [ "$server_ok" = 1 ]; then
+    step tests privacy_test
+  else
+    refuse tests 'no dsh or no server'
+  fi
+
   job vscode
   version=${FIELDBOOK_VSCODE_VERSION:-1.106.3}
   if ! command -v xvfb-run > /dev/null 2>&1; then
@@ -236,7 +260,7 @@ printf '\n%-12s %-12s %-5s %6s  %s\n' JOB STEP STATUS SECONDS NOTE
 while IFS="$(printf '\t')" read -r j s st sec n; do
   printf '%-12s %-12s %-5s %6s  %s\n' "$j" "$s" "$st" "$sec" "$n"
 done < "$SUMMARY"
-[ "$heavy" = 1 ] || printf '(the heavy jobs, integration and vscode, run with --heavy)\n'
+[ "$heavy" = 1 ] || printf '(the heavy jobs, integration, privacy and vscode, run with --heavy)\n'
 
 if [ "$failed" = 0 ] && [ "$keep" = 0 ]; then
   rm -rf "$RUN"
