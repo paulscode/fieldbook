@@ -115,6 +115,15 @@ test("combining marks the model wrote stay inside its answer, and the agent's re
   await drawCard([...finishedTurn(), approval({ id: plain.id, reason: `Needed.${above}`, changedFilesItRuns: ['package.json'] })])
   expect((await page.locator('.approval-changed').screenshot()).equals(warning)).toBe(true)
   for (const selector of ['.answer', '.markdown', '.approval-reason blockquote']) expect(await page.locator(selector).first().evaluate((element) => getComputedStyle(element).overflowY), selector).toBe('clip')
+  // A question's option, with marks stacked below its letters, over the option after it: drawn the same.
+  const options = (first: string) => question({ id: 'q:marks', questions: [{ id: 'q1', header: undefined, question: 'Which one?', detail: undefined, options: [{ label: first, description: undefined }, { label: 'jest', description: undefined }], multiSelect: false }] })
+  const drawOption = async (first: string) => {
+    await panelWith(page, withItems([...finishedTurn(), options(first)]))
+    await page.locator('.question').scrollIntoViewIfNeeded()
+    await settle(page)
+    return page.locator('.question-option').nth(1).screenshot()
+  }
+  expect((await drawOption(`vitest${below.repeat(12)}`)).equals(await drawOption('vitest'))).toBe(true)
 })
 
 test("the model's headings sit below the cards' own: an answer cannot pose as a card in the list of headings", async ({ page }) => {

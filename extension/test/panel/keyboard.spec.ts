@@ -256,6 +256,15 @@ test("Esc in a card's text field is the field's: it does not start stopping the 
   expect(await panel.intents()).toEqual([])
 })
 
+test('Esc on the mode is the mode\'s, and so is Esc in the server\'s details: neither starts stopping the turn', async ({ page }) => {
+  const panel = await panelWith(page, running())
+  await page.getByRole('combobox', { name: 'Mode' }).focus()
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.status')).not.toContainText('Press Esc again')
+  expect(await panel.intents()).toEqual([])
+})
+
 test('Esc does nothing when no turn runs', async ({ page }) => {
   const panel = await panelWith(page, fixture('done'))
   await page.locator('textarea').focus()

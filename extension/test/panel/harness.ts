@@ -71,9 +71,10 @@ export interface Panel {
 
 /**
  * The panel's page, with a theme, its clock fixed at NOW (timers still run), and the page's own files served. It
- * waits for the page to say it is ready.
+ * waits for the page to say it is ready. With `clock: 'running'` the clock starts at NOW and runs, and a test can move
+ * it on (`page.clock.fastForward`): Date.now() and the page's timers with it.
  */
-export async function openPanel(page: Page, theme: Theme, options: { reducedMotion?: boolean } = {}): Promise<Panel> {
+export async function openPanel(page: Page, theme: Theme, options: { reducedMotion?: boolean; clock?: 'fixed' | 'running' } = {}): Promise<Panel> {
   const refused: string[] = []
   await page.route('**/*', async (route) => {
     const url = route.request().url().replace('file+.', 'file%2B.')
@@ -107,7 +108,8 @@ export async function openPanel(page: Page, theme: Theme, options: { reducedMoti
     { variables: theme.variables, bodyClass: theme.bodyClass, themeName: theme.name },
   )
   await page.emulateMedia({ colorScheme: theme.colorScheme, reducedMotion: options.reducedMotion === true ? 'reduce' : 'no-preference' })
-  await page.clock.setFixedTime(NOW)
+  if (options.clock === 'running') await page.clock.install({ time: NOW })
+  else await page.clock.setFixedTime(NOW)
   await page.goto(PAGE_URL)
   await page.waitForFunction(() => (window as unknown as PageGlobals).__posted.some((message) => message.type === 'ready'))
   let seq = 0
