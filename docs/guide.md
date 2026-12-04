@@ -55,7 +55,8 @@ so this computer needs the internet once, to install. After that, Fieldbook talk
 
 There are three ways in. They end in the same place, so pick the one that suits you.
 
-Fieldbook is not published yet. Until it is, you build the two pieces from this repository, with Node 24:
+Fieldbook has no release yet. Until there is one, you build its two pieces (the setup bundle and the extension) from
+this repository yourself, with Node 24; once a release exists, you download them instead and skip this step:
 
 ```sh
 npm ci
@@ -84,7 +85,8 @@ appears in the secondary side bar, on the right, beside Chat. You can drag it el
    - **3. Check.** Fieldbook checks everything and says what it found, in plain words: the server answers, HTTPS or
      plain HTTP, this computer's token works, nothing is configured to leave your network, the sandbox works, and how
      long a first test question took. The first question is the slow one.
-4. Read the short "How it works here" and click **Start**.
+4. Read the short "How it works here" and click **Start**. VS Code then opens the walkthrough "How Fieldbook works"
+   (below).
 
 If setup has already been run on this computer (in a terminal), the panel ticks the steps that are done and shows only
 what is left.
@@ -122,6 +124,19 @@ with it filled in.
 3. Install the extension. Its panel finds what setup installed.
 
 You can also skip the token and pair instead: answer yes to pairing, and approve the computer in the console (below).
+
+### The walkthrough: how Fieldbook works
+
+"How Fieldbook works" is a short walkthrough on VS Code's Welcome page, about the three things that work differently
+from Claude Code: the sandbox, the status line, and undo. Its four steps:
+
+1. **Commands run in a sandbox**: they stay in this folder, and the agent asks before it changes anything outside it.
+2. **Commands and the network**: with "Ask per site", the panel asks the first time a command reaches a site.
+3. **The status line says what the server is doing**, with numbers, and how to stop a turn.
+4. **Review and undo what a turn changed.**
+
+It opens by itself after the first run's **Start**. Open it again at any time with **Fieldbook: How Fieldbook
+Works**.
 
 ## Connect to your server
 
@@ -216,8 +231,9 @@ since you last looked. Subagents appear under the session that started them.
   with **Restore**), and **Delete…** (VS Code asks first; it removes the session's files and its undo history).
 - **Fieldbook: Reopen Last Session** opens the session this window had before.
 
-The panel reopens the session each folder last had. If the agent stopped while a turn ran, it says "The last turn was
-cut off" and offers **Continue**.
+The panel reopens the session each folder last had. If a turn was cut off, because the agent stopped while it ran or
+the session was branched while it ran, the panel says so ("Your session is saved; that turn was cut off.") and offers
+**Continue**.
 
 ### Modes
 
@@ -365,6 +381,8 @@ fieldbook setup --network off           # Off
 With "Ask per site", a card appears above the status line: "Allow registry.npmjs.org for this session?"
 
 - **Allow for this session** opens VS Code's own dialog; confirm there. **Deny** needs no dialog.
+- When several sites wait, the first card is shown whole and the others below it ("One more site waits"). Where the
+  panel is short, a card's words scroll on their own, so its heading and buttons stay in view.
 - Fieldbook does not look the name up until you allow it (a lookup alone could leak what a command put in the name).
   Once you allow it, Fieldbook checks where it leads: a name that leads into your own network is asked about again,
   with its addresses; one that leads to this computer is refused.
@@ -572,14 +590,15 @@ fails, it says so at the top with what it found, and the agent will not start un
 | **Web search** | Off, or which folders have it on, and that queries go through your Outcrop server to the search engines. |
 | **Agent commands** | How commands may use the network: "ask before each new site", "reach every site on the internet without asking", "no network", or, where the sandbox cannot start, "can use the network, reach your desktop session and read Fieldbook's token". |
 | **The agent's tools** | "can read any file you can, and change files in this folder". Amber when your settings offer Full access. |
-| **Reports to DeepSeek** | "off": DeepSeek Harness's telemetry is switched off, and the check confirms it. |
-| **Session upload to DeepSeek** | "off": its session upload is switched off, and confirmed. |
-| **Other model providers** | "none": Outcrop, at the address above, is the only one. |
+| **Reports to DeepSeek** | "off": DeepSeek Harness's telemetry is turned off, in its settings and in its environment, as the check confirms. |
+| **Session upload to DeepSeek** | "off": DeepSeek Harness's session upload is turned off, as the check confirms. |
+| **Other model providers** | "none": Outcrop, at the address above, is the only model provider DeepSeek Harness has. |
 | **This extension** | Talks only to your server and to the agent on this computer. Installing and updating also download from nodejs.org and registry.npmjs.org. |
 | **Last checked** | When it last looked. |
 
 A line the check vouches for says "not confirmed" when the check failed or could not run, and "not as Fieldbook set it"
 when the check found something wrong there. What the panel cannot see: what your server does with what it is sent.
+**Close**, or Esc, goes back to the conversation.
 
 ## Settings
 
@@ -639,6 +658,7 @@ All commands are under "Fieldbook:" in the Command Palette (Ctrl+Shift+P).
 | Review Changes · Undo Last Turn | For the last turn that changed files. |
 | Manage Always-Allow Rules | Lists the rules, and removes them. |
 | Privacy | Opens the Privacy panel. |
+| How Fieldbook Works | Opens the walkthrough. |
 | Run Doctor | Runs `fieldbook doctor` in a terminal. |
 | Show Log | Opens the Fieldbook output channel. |
 | Check and Repair Fieldbook's Agent (fieldbook update) | Runs `fieldbook update` in a terminal. |
@@ -693,7 +713,8 @@ The `fieldbook` command in a terminal has more: `fieldbook run "task"` does one 
 | The model answered with nothing. | It happens. | Send the message again. |
 | This session no longer fits in the model's window. | The conversation is too long. | **Continue in a new session**. |
 | The server could not summarise this long session. | Compacting failed. | **Continue in a new session**. |
-| The last turn was cut off: the agent stopped while it ran. | The agent stopped mid-turn. Your session is saved. | **Continue**. |
+| The agent stopped while this session's last turn ran, and was started again. Your session is saved; that turn was cut off. | The agent stopped mid-turn. | **Continue** (or **Show log** to see why). |
+| This session was branched while its last turn ran, which cut that turn off. Your session is saved. | A branch was made from this session while a turn ran. | **Continue**. |
 | Commands can't run here: this system won't let the sandbox start. | The sandbox is refused. | **Run doctor**: it says what to change (usually one command, see [above](#the-sandbox-on-ubuntu-2404-and-later)). |
 | Undo is off: it needs git. | `git` is not installed. | Install it (`sudo apt install git`), then open the panel again. |
 | Fieldbook is working in a session; try again when it finishes. | Setup would change what a running session uses. | Wait for the session to finish. (In a terminal, setup stops with exit code 18.) |
