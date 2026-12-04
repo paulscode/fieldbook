@@ -16,6 +16,17 @@ below; without them it is skipped and says why.
 | `FIELDBOOK_TEST_TOKEN_FILE` | A file holding a token for that server, mode 0600. It is read by path, copied into throwaway dsh homes and never printed | the same, but the sandbox tests |
 | `FIELDBOOK_DSH_RUN_DIR` | Optional: an empty folder for the dump test's dsh to start in; a new one in the temporary folder when unset. Never this repository: dsh reads a `.env` in the folder it starts in | `lockdown.dump.test.ts` |
 
+The extension's own tests in VS Code (`extension/test/vscode`) need neither dsh nor a server: `xvfb-run -a npm run
+test:vscode --workspace extension` downloads VS Code into `extension/.vscode-test/` and runs it with a throwaway
+profile, extensions folder and workspace, under `xvfb-run` so that no window opens on the display.
+
+`FIELDBOOK_RECORDINGS` is read by `npm test` itself: folders (separated by `:`) of recorded dsh sessions, every one of
+which the extension's projector must read without an error (`extension/test/fixtures/README.md`). Without it that
+test is skipped; the recordings in the repository are always tested.
+
+`FIELDBOOK_RECORD_FIXTURES=1` with the integration tests makes the extension's contract test write the recording it
+makes of a second window joining an answer being written (`extension/test/fixtures/joined-mid-answer.frames.jsonl`).
+
 `TMPDIR` must be a folder outside `/tmp`. The test homes and their projects go there, Fieldbook opens no
 session in `/tmp`, and dsh's sandbox shows commands an empty `/tmp`. The sandbox tests, and the session-folder
 test with bind mounts, also need a `bwrap` that can make its namespaces here. Some agent tests link dsh's install

@@ -1,0 +1,110 @@
+// The host's end of the bridge: it keeps what the panel was last sent, and sends what changed, batched, so that a
+// model writing 40 tokens a second costs the panel 20 to 30 small messages a second rather than 40 whole states.
+import { diffState, parsePanelMessage } from '../../shared/bridge.ts'
+import type { HostMessage, Intent } from '../../shared/bridge.ts'
+import type { PanelState } from '../../shared/model.ts'
+
+/** How long changes are collected before they are sent: between 30 and 50 ms, as the design asks. */
+export const BATCH_MS = 40
+
+export interface BridgeOptions {
+  /** Where the panel's messages go; `false` (or a rejection) when the page has gone. */
+  readonly post: (message: HostMessage) => PromiseLike<boolean>
+  /** What the panel asks for. */
+  readonly onIntent: (intent: Intent) => void
+  /** A message from the panel that is not one Fieldbook sends: logged, never acted on. */
+  readonly onRejected?: (message: unknown) => void
+  readonly batchMs?: number
+}
+
+export class PanelBridge {
+  readonly #options: BridgeOptions
+  /** What the panel has, as far as the host knows; `undefined` until it has said `ready`. */
+  #sent: PanelState | undefined
+  #current: PanelState
+  #seq = 0
+  #timer: ReturnType<typeof setTimeout> | undefined
+
+  constructor(initial: PanelState, options: BridgeOptions) {
+    this.#current = initial
+    this.#options = options
+  }
+
+  /** The state the host has now. */
+  get state(): PanelState {
+    return this.#current
+  }
+
+  /** The panel's page is there and says it is ready: it gets the whole state. */
+  get attached(): boolean {
+    return this.#sent !== undefined
+  }
+
+  /** The state changed. The panel hears of it within one batch. */
+  update(state: PanelState): void {
+    this.#current = state
+    if (this.#sent === undefined || this.#timer !== undefined) return
+    this.#timer = setTimeout(() => this.flush(), this.#options.batchMs ?? BATCH_MS)
+  }
+
+  /** Send what changed now, rather than at the end of the batch. */
+  flush(): void {
+    clearTimeout(this.#timer)
+    this.#timer = undefined
+    const sent = this.#sent
+    if (sent === undefined) return
+    const patches = diffState(sent, this.#current)
+    if (patches.length === 0) return
+    this.#sent = this.#current
+    this.#seq += 1
+    this.#send({ type: 'patch', seq: this.#seq, patches })
+  }
+
+  /** A message from the panel's page. */
+  receive(message: unknown): void {
+    const parsed = parsePanelMessage(message)
+    if (parsed === undefined) {
+      this.#options.onRejected?.(message)
+      return
+    }
+    if (parsed.type === 'ready' || parsed.type === 'resync') {
+      this.#sendState()
+      return
+    }
+    this.#options.onIntent(parsed.intent)
+  }
+
+  /** Ask the panel to put the focus in the message box. */
+  focus(): void {
+    if (this.#sent !== undefined) this.#send({ type: 'focus' })
+  }
+
+  /** The page went away; the next one starts with the whole state. */
+  detach(): void {
+    clearTimeout(this.#timer)
+    this.#timer = undefined
+    this.#sent = undefined
+  }
+
+  #sendState(): void {
+    clearTimeout(this.#timer)
+    this.#timer = undefined
+    this.#sent = this.#current
+    this.#seq += 1
+    this.#send({ type: 'state', seq: this.#seq, state: this.#current })
+  }
+
+  #send(message: HostMessage): void {
+    const failed = (): void => {
+      // The page is gone (or going): it starts again from the whole state when it says ready.
+      this.detach()
+    }
+    try {
+      void Promise.resolve(this.#options.post(message)).then((delivered) => {
+        if (!delivered) failed()
+      }, failed)
+    } catch {
+      failed()
+    }
+  }
+}

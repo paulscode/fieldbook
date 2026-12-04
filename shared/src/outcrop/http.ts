@@ -42,10 +42,43 @@ export class OutcropError extends Error {
   }
 }
 
+/**
+ * What sends a request: `fetch`, or a stand-in with the same shape for the little Fieldbook asks of it. The answer is
+ * read with the same limit either way: from `body` as it streams when the stand-in gives one, from `text()` when not;
+ * a stand-in that reads the answer itself should stop once it passes `maxBytes`, and say so with `tooLarge`.
+ */
+export type Fetcher = (
+  url: URL,
+  init: {
+    readonly method: 'GET' | 'DELETE'
+    readonly headers: Readonly<Record<string, string>>
+    readonly signal: AbortSignal
+    readonly redirect: 'error'
+    /** The most of the answer's body the caller takes, in bytes. */
+    readonly maxBytes: number
+  },
+) => Promise<FetcherResponse>
+
+/** What a Fetcher answers. */
+export interface FetcherResponse {
+  readonly status: number
+  text(): Promise<string>
+  /** The body as it streams, when there is one to read: what `fetch` gives. */
+  readonly body?: ReadableStream<Uint8Array> | null
+  /** The answer was larger than `maxBytes`, and the stand-in stopped reading it. */
+  readonly tooLarge?: boolean
+}
+
 export interface RequestOptions {
   readonly signal?: AbortSignal | undefined
   /** Ten seconds when left out. */
   readonly timeoutMs?: number | undefined
+  /**
+   * What sends the request; the global `fetch` when left out. VS Code's extension host gives its own: VS Code makes
+   * the global `fetch` there go through the proxy it is set to use, and the server is reached directly, never
+   * through a proxy (a status request carries this computer's token).
+   */
+  readonly fetch?: Fetcher | undefined
 }
 
 /** The origin (`http://name:port`) of a server address such as config.json's `server.url`. */
@@ -97,9 +130,17 @@ export async function requestJson(
   let status: number
   let text: string
   try {
-    const response = await fetch(url, { method, headers: { accept: 'application/json', ...headers }, signal, redirect: 'error' })
+    const send: Fetcher = options.fetch ?? fetch
+    const response = await send(url, { method, headers: { accept: 'application/json', ...headers }, signal, redirect: 'error', maxBytes })
     status = response.status
-    text = await readBody(response, maxBytes)
+    if (response.tooLarge === true) throw new BodyTooLarge(maxBytes)
+    if (response.body === undefined) {
+      // A stand-in without a body to stream is held to the limit too, once its text has come.
+      text = await response.text()
+      if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new BodyTooLarge(maxBytes)
+    } else {
+      text = await readBody({ body: response.body }, maxBytes)
+    }
   } catch (error) {
     if (options.signal?.aborted === true) throw new OutcropError('aborted', `Asking ${where}: stopped.`)
     if (timeout.aborted) throw new OutcropError('timeout', `${where} did not answer within ${Math.round(timeoutMs / 1000)} s.`)

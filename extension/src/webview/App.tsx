@@ -1,0 +1,326 @@
+// The panel (PLAN §4.2): what blocks it, or the session's title, the conversation, the to-do list, the status line and
+// the message box. Everything it draws comes from the host's state; everything it does is an intent sent to the host.
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import type { KeyboardEvent } from 'react'
+import type { Intent } from '../shared/bridge.ts'
+import type { Blocker, ContextChip, Mode, PanelNotice, PanelState } from '../shared/model.ts'
+import { showControls } from '../shared/text.ts'
+import { Composer } from './Composer.tsx'
+import type { NewSession } from './Composer.tsx'
+import type { PanelHost } from './host.ts'
+import { itemElementId, rowLabel, RowView, TodoList } from './items.tsx'
+import { actionIntent, Announcer, Status } from './status.tsx'
+import { baseName, rowsOf, serverWords, speedLine } from './view.ts'
+
+/** How long the first Esc waits for the second before a running turn is stopped. */
+export const ESC_WINDOW_MS = 3000
+
+export function App({ host }: { host: PanelHost }) {
+  const state = useSyncExternalStore(host.subscribe, () => host.state, () => host.state)
+  const unreadable = useSyncExternalStore(host.subscribe, () => host.unreadable, () => host.unreadable)
+  const send = (intent: Intent): void => host.send(intent)
+  if (state === undefined) {
+    return (
+      <main className="panel">
+        {unreadable ? (
+          <Unreadable send={send} />
+        ) : (
+          <p className="muted" role="status">
+            Fieldbook is starting…
+          </p>
+        )}
+      </main>
+    )
+  }
+  if (state.blocker !== undefined) return <BlockerView blocker={state.blocker} send={send} />
+  return <Panel state={state} host={host} send={send} unreadable={unreadable} />
+}
+
+/**
+ * The host sent what the page could not read: it has asked for all of it again, and says so meanwhile, with what it
+ * last drew left as it was (or nothing, before the first state).
+ */
+function Unreadable({ send }: { send: (intent: Intent) => void }) {
+  return (
+    <div className="notice error unreadable" role="alert">
+      <span className="tone-mark" aria-hidden="true">
+        ✕
+      </span>
+      <span>The panel could not read what Fieldbook sent. It has asked again.</span>
+      <button type="button" className="link" onClick={() => send({ type: 'action', action: 'showLog' })}>
+        Show log
+      </button>
+    </div>
+  )
+}
+
+function Panel({ state, host, send, unreadable }: { state: PanelState; host: PanelHost; send: (intent: Intent) => void; unreadable: boolean }) {
+  const [text, setText] = useState('')
+  const [newMode, setNewMode] = useState<Mode>(state.composer.newSession.mode)
+  const [newThinking, setNewThinking] = useState(state.composer.newSession.thinking)
+  const [escArmed, setEscArmed] = useState(false)
+  const box = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => host.onFocus(() => box.current?.focus()), [host])
+  const running = state.conversation?.running === true
+  // Esc asks before it stops ("Press Esc again to stop the turn"), because a slip costs minutes here.
+  useEffect(() => {
+    if (!escArmed) return
+    const timer = setTimeout(() => setEscArmed(false), ESC_WINDOW_MS)
+    return () => clearTimeout(timer)
+  }, [escArmed])
+  useEffect(() => {
+    if (!running) setEscArmed(false)
+  }, [running])
+  // On the window, so that Esc works wherever the focus is (on the page itself once a card's buttons are gone, say).
+  const escape = useRef({ running, escArmed, send })
+  escape.current = { running, escArmed, send }
+  useEffect(() => {
+    const onKey = (event: globalThis.KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing || !escape.current.running) return
+      // Esc in a field of its own (a card's answer, the mode) belongs to that field; the message box's is the panel's.
+      const target = event.target
+      if (target instanceof HTMLElement && target !== box.current && target.matches('input:not([type="checkbox"]):not([type="radio"]), select, textarea')) return
+      event.preventDefault()
+      if (escape.current.escArmed) {
+        setEscArmed(false)
+        escape.current.send({ type: 'stop' })
+      } else setEscArmed(true)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+  const newSession: NewSession = { mode: newMode, thinking: newThinking, setMode: setNewMode, setThinking: setNewThinking }
+  // A starting point fills an empty box; with words in it already, it goes in where the caret is.
+  const caret = useRef<number | undefined>(undefined)
+  const start = (words: string): void => {
+    const element = box.current
+    if (text.trim() === '' || element === null) {
+      setText(words)
+      caret.current = words.length
+    } else {
+      const at = element.selectionStart ?? text.length
+      const before = text.slice(0, at)
+      const after = text.slice(element.selectionEnd ?? at)
+      const inserted = `${before !== '' && !/\s$/.test(before) ? ' ' : ''}${words}${after !== '' && !/^\s/.test(after) ? ' ' : ''}`
+      setText(before + inserted + after)
+      caret.current = before.length + inserted.length
+    }
+    element?.focus()
+  }
+  useLayoutEffect(() => {
+    if (caret.current === undefined) return
+    box.current?.setSelectionRange(caret.current, caret.current)
+    caret.current = undefined
+  }, [text])
+  return (
+    <main className="panel">
+      <h1 className="visually-hidden">Fieldbook</h1>
+      <Header state={state} send={send} />
+      {unreadable ? <Unreadable send={send} /> : null}
+      <Notices notices={state.notices} send={send} />
+      {state.conversation === undefined || state.conversation.items.length === 0 ? <Empty state={state} start={start} /> : <ConversationView state={state} send={send} />}
+      <footer className="dock">
+        {state.conversation?.todos !== undefined && state.conversation.todos.length > 0 ? <TodoList todos={state.conversation.todos} label="The agent's to-do list" /> : null}
+        <Status line={state.status} agent={state.agent} send={send} escArmed={escArmed} />
+        <Composer state={state} send={send} draft={{ text, setText }} box={box} newSession={newSession} />
+      </footer>
+      <Announcer state={state} escArmed={escArmed} />
+    </main>
+  )
+}
+
+function BlockerView({ blocker, send }: { blocker: Blocker; send: (intent: Intent) => void }) {
+  return (
+    <main className="panel blocker">
+      <div role="alert" className="blocker-text">
+        <h1>{blocker.title}</h1>
+        <p>{blocker.text}</p>
+      </div>
+      {blocker.details.length > 0 ? (
+        <ul className="blocker-details">
+          {blocker.details.map((detail, index) => (
+            <li key={index}>{detail}</li>
+          ))}
+        </ul>
+      ) : null}
+      <div className="actions">
+        {blocker.actions.map((action, index) => (
+          <button key={`${action.id}:${action.target ?? ''}`} type="button" className={index === 0 ? '' : 'secondary'} onClick={() => send(actionIntent(action))}>
+            {action.label}
+          </button>
+        ))}
+      </div>
+    </main>
+  )
+}
+
+/** The session's title; the folder Fieldbook works on, where the agent works when it moved elsewhere, and a way to choose another. */
+function Header({ state, send }: { state: PanelState; send: (intent: Intent) => void }) {
+  const folder = state.folder
+  const conversation = state.conversation
+  const working = conversation?.workingDirectory
+  const cwd = conversation?.cwd
+  return (
+    <header className="panel-head">
+      <h2 className="title">{conversation === undefined ? 'New session' : <bdi>{conversation.title ?? 'Untitled session'}</bdi>}</h2>
+      {folder !== undefined ? (
+        <div className="folder-line muted">
+          <span title={folder.path}>
+            Folder: <bdi>{showControls(folder.name)}</bdi>
+          </span>
+          {working !== undefined && cwd !== undefined && working !== cwd ? (
+            <span className="folder-working" title={working}>
+              {' '}
+              · the agent works in <bdi>{showControls(working)}</bdi>
+            </span>
+          ) : null}
+          {folder.several ? (
+            <button type="button" className="link" onClick={() => send({ type: 'action', action: 'chooseFolder' })}>
+              Change
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </header>
+  )
+}
+
+const NOTICE_MARKS: Readonly<Record<PanelNotice['tone'], string>> = { info: 'ℹ', warning: '⚠', error: '✕' }
+
+function Notices({ notices, send }: { notices: readonly PanelNotice[]; send: (intent: Intent) => void }) {
+  if (notices.length === 0) return null
+  return (
+    <div className="panel-notices">
+      {notices.map((notice) => (
+        <div key={notice.id} className={`notice ${notice.tone}`} role={notice.tone === 'error' ? 'alert' : undefined}>
+          <span className="tone-mark" aria-hidden="true">
+            {NOTICE_MARKS[notice.tone]}
+          </span>
+          <span>{notice.text}</span>
+          {notice.actions.map((action) => (
+            <button key={`${action.id}:${action.target ?? ''}`} type="button" className="link" onClick={() => send(actionIntent(action))}>
+              {action.label}
+            </button>
+          ))}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** Starting points drawn from what the editor offers: they fill an empty box, and send nothing by themselves. */
+function starters(offered: readonly ContextChip[]): string[] {
+  const file = offered.find((chip) => chip.kind === 'file')
+  const selection = offered.find((chip) => chip.kind === 'selection')
+  const words: string[] = []
+  if (file !== undefined) words.push('Explain this file.')
+  if (selection !== undefined) words.push('Find a bug in the selection.')
+  const named = file ?? selection
+  if (named !== undefined) words.push(`Write tests for ${showControls(baseName(named.path))}.`)
+  if (words.length === 0) words.push("Explain how this folder's code is laid out.")
+  return words
+}
+
+/** An empty session: starting points, the server's state, and one line about speed from its own measured figure. */
+function Empty({ state, start }: { state: PanelState; start: (words: string) => void }) {
+  const server = state.server
+  const speed = speedLine(server)
+  return (
+    <section className="empty" aria-label="Starting points">
+      <p>Ask Fieldbook to read, change or explain the code in this folder.</p>
+      <ul className="starters">
+        {starters(state.composer.offered).map((words) => (
+          <li key={words}>
+            <button type="button" className="secondary starter" disabled={!state.composer.enabled} onClick={() => start(words)}>
+              {words.replace(/\.$/, '')}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {server !== undefined ? (
+        <p className="muted">
+          <span className={`dot ${server.state === 'ok' ? 'ok' : server.state === 'unknown' ? 'unknown' : server.state === 'loading' || server.state === 'switching' ? 'busy' : 'down'}`} aria-hidden="true" /> The server, {server.host}: {serverWords(server)}
+          {server.preset !== undefined ? ` · ${server.preset}` : ''}
+        </p>
+      ) : null}
+      {speed !== undefined ? <p className="muted">{speed}</p> : null}
+      <p className="muted">It works in a sandbox: it changes files only in this folder, and asks before anything outside it.</p>
+      {state.privacy.map((note) => (
+        <p key={note} className="muted privacy-note">
+          {note}
+        </p>
+      ))}
+    </section>
+  )
+}
+
+/**
+ * The conversation, as a feed: each row an article, one of them in the Tab order; Page Up and Page Down (or Alt+Up
+ * and Alt+Down) move between them, Home and End to the first and last. A card that waits for the person is brought
+ * into view from its top (its heading and what it is about, not just its buttons), and the conversation stays there
+ * while it waits; otherwise it follows its end. The focus is never moved by what arrives.
+ */
+function ConversationView({ state, send }: { state: PanelState; send: (intent: Intent) => void }) {
+  const end = useRef<HTMLDivElement>(null)
+  const feed = useRef<HTMLDivElement>(null)
+  const conversation = state.conversation
+  const items = conversation?.items
+  const rows = useMemo(() => (items === undefined ? [] : rowsOf(items, state.settings)), [items, state.settings])
+  const [current, setCurrent] = useState<string | undefined>(undefined)
+  const count = items?.length ?? 0
+  const last = items?.at(-1)
+  const lastText = last !== undefined && (last.kind === 'text' || last.kind === 'thinking') ? last.text.length : 0
+  const waiting = items?.findLast((item) => (item.kind === 'approval' || item.kind === 'question') && item.state === 'waiting')?.id
+  const busy = items?.some((item) => (item.kind === 'text' || item.kind === 'thinking') && item.streaming) === true
+  useEffect(() => {
+    if (waiting !== undefined) document.getElementById(itemElementId(waiting))?.scrollIntoView({ block: 'start' })
+  }, [waiting])
+  useEffect(() => {
+    if (waiting === undefined) end.current?.scrollIntoView({ block: 'end' })
+  }, [count, lastText, waiting])
+  if (conversation === undefined) return null
+  const tabbable = rows.some((row) => row.id === current) ? current : rows.at(-1)?.id
+  const onKey = (event: KeyboardEvent<HTMLDivElement>): void => {
+    const target = event.target as HTMLElement
+    if (target.getAttribute('role') !== 'article' && !(event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))) return
+    const articles = [...(feed.current?.querySelectorAll<HTMLElement>(':scope > [role="article"]') ?? [])]
+    const at = articles.findIndex((article) => article.contains(target))
+    if (at === -1) return
+    let next: number | undefined
+    if (event.key === 'PageDown' || (event.altKey && event.key === 'ArrowDown')) next = Math.min(articles.length - 1, at + 1)
+    else if (event.key === 'PageUp' || (event.altKey && event.key === 'ArrowUp')) next = Math.max(0, at - 1)
+    else if (event.key === 'Home' && target.getAttribute('role') === 'article') next = 0
+    else if (event.key === 'End' && target.getAttribute('role') === 'article') next = articles.length - 1
+    if (next === undefined) return
+    event.preventDefault()
+    articles[next]?.focus()
+  }
+  return (
+    <div className="conversation">
+      {conversation.hasOlder ? (
+        <button type="button" className="link older" onClick={() => send({ type: 'loadOlder' })}>
+          Show earlier messages
+        </button>
+      ) : null}
+      <div className="feed" role="feed" aria-label="The conversation" aria-busy={busy} ref={feed} onKeyDown={onKey}>
+        {rows.map((row, index) => (
+          <div
+            key={row.id}
+            role="article"
+            className="row"
+            tabIndex={row.id === tabbable ? 0 : -1}
+            aria-posinset={index + 1}
+            aria-setsize={conversation.hasOlder ? -1 : rows.length}
+            aria-label={rowLabel(row)}
+            onFocus={(event) => {
+              if (event.target === event.currentTarget) setCurrent(row.id)
+            }}
+          >
+            <RowView row={row} send={send} settings={state.settings} folder={conversation.cwd} />
+          </div>
+        ))}
+      </div>
+      <div ref={end} />
+    </div>
+  )
+}

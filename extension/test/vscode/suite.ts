@@ -1,0 +1,223 @@
+// The extension in VS Code itself (run by run.mjs with @vscode/test-electron, under xvfb-run): it activates, its
+// view registers in the secondary side bar and its page runs under its content security policy, and a message goes
+// from the host to a stand-in for the agent and its answer back to the panel. No agent and no server are used.
+import { strict as assert } from 'node:assert'
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { AddressInfo } from 'node:net'
+import { fieldbookPaths, getHealth, shellQuote } from '@fieldbook/shared'
+import * as vscode from 'vscode'
+import { applyPatches, sameValue } from '../../src/shared/bridge.ts'
+import type { HostMessage } from '../../src/shared/bridge.ts'
+import type { PanelState } from '../../src/shared/model.ts'
+import type { FieldbookApi } from '../../src/host/extension.ts'
+import type { InstallVerdict } from '../../src/host/install/find.ts'
+import { directFetch } from '../../src/host/outcrop/direct.ts'
+import { FakeBackend } from '../fake-backend.ts'
+
+const OK: InstallVerdict = {
+  kind: 'ok',
+  record: { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g' }, sandbox: null },
+  supervisor: { command: '/nonexistent/fieldbook', args: ['agent', 'serve'] },
+}
+
+async function until(check: () => boolean, what: string, timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+}
+
+/** What the panel's page has: the last whole state it was sent, with the patches after it applied. */
+function panelState(sent: readonly HostMessage[]): PanelState | undefined {
+  let state: PanelState | undefined
+  for (const message of sent) {
+    if (message.type === 'state') state = message.state
+    else if (message.type === 'patch' && state !== undefined) state = applyPatches(state, message.patches)
+  }
+  return state
+}
+
+let api: FieldbookApi
+const fake = new FakeBackend()
+
+const tests: [string, () => Promise<void>][] = [
+  [
+    'the extension is there, not active until it is needed, and activates without starting anything',
+    async () => {
+      const extension = vscode.extensions.getExtension<FieldbookApi>('paulscode.fieldbook')
+      assert.ok(extension, 'the extension paulscode.fieldbook is installed')
+      // Nothing of Fieldbook's was used yet: VS Code has not loaded it.
+      assert.equal(extension.isActive, false)
+      api = await extension.activate()
+      assert.ok(api.testing, 'the extension gives its tests their hooks in test mode')
+      // Activated, it has started nothing: no agent, no connection, no check of the install.
+      const state = api.testing.host().state
+      assert.equal(state.agent.state, 'off')
+      assert.equal(state.blocker, undefined)
+      assert.equal(state.server, undefined)
+      assert.equal(api.testing.visible(), false)
+    },
+  ],
+  [
+    'its commands are registered',
+    async () => {
+      const commands = await vscode.commands.getCommands(true)
+      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.stop', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus']) {
+        assert.ok(commands.includes(id), `${id} is registered`)
+      }
+    },
+  ],
+  [
+    'its view opens in the secondary side bar, and its page runs and asks for the state',
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      testing.restart({ backend: () => fake, findInstall: async () => OK, monitor: async () => undefined })
+      await vscode.commands.executeCommand('fieldbook.panel.focus')
+      // The page's script ran (under the policy: only a script with the page's nonce runs) and said it is ready.
+      await until(() => testing.messages.received.some((message) => (message as { type?: string }).type === 'ready'), "the page's ready")
+      await until(() => testing.messages.sent.some((message) => message.type === 'state'), 'the state sent to the page')
+      // Showing the panel started the host: it connected to the stand-in for the agent.
+      await until(() => fake.state.kind === 'ready', 'the connection')
+      // The view is in the secondary side bar: closing that bar hides it, and opening the bar shows it again.
+      await until(() => testing.visible(), 'the view in sight')
+      await vscode.commands.executeCommand('workbench.action.closeAuxiliaryBar')
+      await until(() => !testing.visible(), 'the view hidden with the secondary side bar')
+      await vscode.commands.executeCommand('workbench.action.toggleAuxiliaryBar')
+      await until(() => testing.visible(), 'the view shown with the secondary side bar')
+    },
+  ],
+  [
+    'a message goes to the agent and its answer comes back to the panel',
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      await host.handle({ type: 'send', text: 'Hello from the test', chips: [], how: 'queue' })
+      await until(() => host.state.conversation?.items.some((item) => item.kind === 'summary') === true, 'the answer')
+      assert.equal(fake.prompts.length, 1)
+      assert.deepEqual(fake.prompts[0]?.parts, [{ type: 'text', text: 'Hello from the test' }])
+      // The page has what the host has: the whole state once, then patches.
+      // (The same data: a patch may leave the keys of an object in another order, which the page does not see.)
+      await until(() => sameValue(panelState(testing.messages.sent), host.state), 'the panel to catch up')
+      const items = panelState(testing.messages.sent)?.conversation?.items ?? []
+      assert.deepEqual(items.map((item) => item.kind), ['user', 'text', 'summary'])
+      assert.equal(items[1]?.kind === 'text' ? items[1].text : undefined, 'You said: Hello from the test')
+      assert.ok(!testing.messages.received.some((message) => (message as { type?: string }).type === 'resync'), 'the page never lost track of the patches')
+    },
+  ],
+  [
+    'an approval shows a card in the panel, and its answer goes back to the agent',
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      const sessionId = host.state.conversation?.sessionId ?? ''
+      fake.askApproval(sessionId, 'npm install')
+      await until(() => panelState(testing.messages.sent)?.conversation?.items.some((item) => item.kind === 'approval' && item.answerable) === true, 'the card in the panel')
+      const card = host.state.conversation?.items.find((item) => item.kind === 'approval')
+      assert.equal(card?.kind === 'approval' ? card.confirmation : undefined, 'full-access')
+      // "Allow once" on a card that leaves the sandbox only asks for VS Code's own dialog, which VS Code refuses to
+      // show while its tests run: nothing is answered.
+      await host.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
+      assert.equal(fake.answers.length, 0)
+      await host.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'deny' })
+      assert.deepEqual(fake.answers.map((answer) => answer.decision), ['rejected'])
+    },
+  ],
+  [
+    "asks the server straight, never through the proxy VS Code is set to use, and says so in the panel",
+    async () => {
+      const proxied: string[] = []
+      const server = createServer((request, response) => {
+        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'ok', service: 'strata' }))
+        request.resume()
+      })
+      const proxy = createServer((request, response) => {
+        proxied.push(`${request.method ?? ''} ${request.url ?? ''}`)
+        response.writeHead(502).end()
+      })
+      proxy.on('connect', (request: { url?: string }, socket: { destroy(): void }) => {
+        proxied.push(`CONNECT ${request.url ?? ''}`)
+        socket.destroy()
+      })
+      const listen = (one: ReturnType<typeof createServer>): Promise<number> => new Promise((resolve) => one.listen(0, '127.0.0.1', () => resolve((one.address() as AddressInfo).port)))
+      const [serverPort, proxyPort] = await Promise.all([listen(server), listen(proxy)])
+      const http = vscode.workspace.getConfiguration('http')
+      try {
+        await http.update('proxy', `http://127.0.0.1:${proxyPort}`, vscode.ConfigurationTarget.Global)
+        const health = await getHealth(`http://127.0.0.1:${serverPort}`, { fetch: directFetch, timeoutMs: 5000 })
+        assert.equal(health.service, 'strata')
+        assert.deepEqual(proxied, [])
+        const testing = api.testing
+        assert.ok(testing)
+        await until(() => testing.host().state.privacy.some((note) => note.startsWith(`VS Code is set to use a proxy (http://127.0.0.1:${proxyPort}).`)), 'the privacy note')
+      } finally {
+        await http.update('proxy', undefined, vscode.ConfigurationTarget.Global)
+        server.close()
+        proxy.close()
+      }
+    },
+  ],
+  [
+    '"@ File" picks a file of the folder in VS Code\'s own picker, and offers it',
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      // Files that sort before math.js and are not to be listed: one through a link, one files.exclude leaves out.
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
+      symlinkSync(join(workspace, 'math.js'), join(workspace, 'a-linked.js'))
+      writeFileSync(join(workspace, 'a-skipped.log'), 'x\n')
+      await vscode.workspace.getConfiguration('files').update('exclude', { '**/*.log': true }, vscode.ConfigurationTarget.Global)
+      const picking = host.handle({ type: 'pickFile' })
+      // The picker lists math.js first: accepting the first item attaches it.
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem')
+      await picking
+      await until(() => host.state.composer.offered.some((chip) => chip.kind === 'file' && chip.path === 'math.js'), 'the file offered')
+      assert.equal(host.state.composer.offered.some((chip) => chip.kind === 'file' && chip.path.startsWith('a-')), false)
+      await vscode.workspace.getConfiguration('files').update('exclude', undefined, vscode.ConfigurationTarget.Global)
+    },
+  ],
+  [
+    '"Fieldbook: Run Doctor" runs fieldbook doctor in a terminal: the fieldbook command of the Fieldbook home in use',
+    async () => {
+      // A Fieldbook home of the test's own, whose fieldbook command only notes that it ran: never the tester's own.
+      const home = join(process.env['FIELDBOOK_TEST_SCRATCH'] ?? tmpdir(), 'doctor-home')
+      const ran = join(home, 'ran.txt')
+      mkdirSync(join(home, 'bin'), { recursive: true })
+      writeFileSync(join(home, 'bin', 'fieldbook'), `#!/bin/sh\nprintf '%s\\n' "$*" > ${shellQuote(ran)}\n`, { mode: 0o755 })
+      const testing = api.testing
+      assert.ok(testing)
+      testing.restart({ backend: () => fake, findInstall: async () => OK, monitor: async () => undefined, paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }) })
+      const before = vscode.window.terminals.length
+      await vscode.commands.executeCommand('fieldbook.runDoctor')
+      await until(() => vscode.window.terminals.some((terminal) => terminal.name === 'Fieldbook doctor'), 'the terminal')
+      assert.equal(vscode.window.terminals.length, before + 1)
+      await until(() => existsSync(ran), 'the fieldbook command to run', 30_000)
+      assert.equal(readFileSync(ran, 'utf8'), 'doctor\n')
+      for (const terminal of vscode.window.terminals) terminal.dispose()
+    },
+  ],
+]
+
+/** The entry point @vscode/test-electron calls in the extension host. */
+export async function run(): Promise<void> {
+  const failures: string[] = []
+  for (const [name, test] of tests) {
+    try {
+      await test()
+      console.log(`  ✓ ${name}`)
+    } catch (error) {
+      failures.push(name)
+      console.log(`  ✗ ${name}\n    ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`)
+    }
+  }
+  console.log(`${tests.length - failures.length} passed, ${failures.length} failed`)
+  if (failures.length > 0) throw new Error(`${failures.length} of the extension's tests in VS Code failed: ${failures.join('; ')}`)
+}

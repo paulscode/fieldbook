@@ -1,0 +1,116 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { OutcropError, parseHealth, parseStatus } from '@fieldbook/shared'
+import type { OutcropHealth, OutcropStatus } from '@fieldbook/shared'
+import { hostOf, ServerMonitor } from '../../src/host/outcrop/monitor.ts'
+
+describe('asking the server how it is', () => {
+  let health: OutcropHealth | Error
+  let status: OutcropStatus | null | Error
+  let healthAsked = 0
+  let statusAsked = 0
+  let tokensSent: string[] = []
+  let monitor: ServerMonitor
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    health = parseHealth({ status: 'ok', service: 'strata', features: ['status'] })
+    status = parseStatus({ you: { requests: [{ conversation: 'session-1', phase: 'queued', ahead: 1 }] } })
+    healthAsked = 0
+    statusAsked = 0
+    tokensSent = []
+    monitor = new ServerMonitor({
+      serverUrl: 'http://YOUR-SERVER.local:8080',
+      token: async () => 'lls_TESTTEST_token',
+      getHealth: async () => {
+        healthAsked += 1
+        if (health instanceof Error) throw health
+        return health
+      },
+      getStatus: async (_url, token) => {
+        statusAsked += 1
+        tokensSent.push(token)
+        if (status instanceof Error) throw status
+        return status
+      },
+      now: () => Date.now(),
+    })
+  })
+
+  afterEach(() => {
+    monitor.dispose()
+    vi.useRealTimers()
+  })
+
+  it('asks /health every ten seconds while the panel is shown, and not while it is hidden', async () => {
+    monitor.setVisible(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(healthAsked).toBe(1)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(healthAsked).toBe(2)
+    monitor.setVisible(false)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(healthAsked).toBe(2)
+    monitor.setVisible(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(healthAsked).toBe(3)
+  })
+
+  it('says when the server cannot be reached, and when it will try again', async () => {
+    health = new OutcropError('unreachable', "Can't reach YOUR-SERVER.local:8080")
+    monitor.setVisible(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(monitor.facts).toMatchObject({ host: 'YOUR-SERVER.local', unreachable: true, nextCheckAt: Date.now() + 10_000 })
+  })
+
+  it('asks the status endpoint once a second only while a request is in flight, with the token in the header alone', async () => {
+    monitor.setVisible(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(statusAsked).toBe(0)
+    monitor.setInFlight(['session-1'])
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(statusAsked).toBe(4)
+    expect(tokensSent.every((token) => token === 'lls_TESTTEST_token')).toBe(true)
+    monitor.setInFlight([])
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(statusAsked).toBe(4)
+  })
+
+  it('never asks a server whose /health does not list the status endpoint', async () => {
+    health = parseHealth({ status: 'ok', features: ['self-revoke'] })
+    monitor.setVisible(true)
+    await vi.advanceTimersByTimeAsync(0)
+    monitor.setInFlight(['session-1'])
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(statusAsked).toBe(0)
+    expect(monitor.facts.status).toBeNull()
+  })
+
+  it('notes since when the status has shown no request of a session in flight', async () => {
+    monitor.setVisible(true)
+    await vi.advanceTimersByTimeAsync(0)
+    monitor.setInFlight(['session-1'])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(monitor.missingSince('session-1')).toBeUndefined()
+    status = parseStatus({ you: { requests: [] } })
+    const lost = Date.now() + 1000
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(monitor.missingSince('session-1')).toBe(lost)
+    status = parseStatus({ you: { requests: [{ conversation: 'session-1', phase: 'reading' }] } })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(monitor.missingSince('session-1')).toBeUndefined()
+  })
+
+  it('keeps the refusal of the token, for the panel to say so', async () => {
+    status = new OutcropError('unauthorized', "The server no longer accepts this computer's token. It may have been revoked.", 401)
+    monitor.setVisible(true)
+    await vi.advanceTimersByTimeAsync(0)
+    monitor.setInFlight(['session-1'])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(monitor.statusError?.code).toBe('unauthorized')
+  })
+
+  it("names the server as the person knows it", () => {
+    expect(hostOf('http://YOUR-SERVER.local:8080')).toBe('YOUR-SERVER.local')
+    expect(hostOf('https://[fd00::1]:8443')).toBe('fd00::1')
+  })
+})

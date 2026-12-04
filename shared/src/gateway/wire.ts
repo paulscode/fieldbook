@@ -361,6 +361,8 @@ export interface SessionEvent {
   readonly seq: number
   readonly time: number
   readonly data: unknown
+  /** How dsh put the event on the session's surface (`append`, …), when it says. */
+  readonly surfaceOp?: string | undefined
 }
 
 /** @returns the event, or `undefined` when the value is not one. */
@@ -370,7 +372,8 @@ export function parseSessionEvent(value: unknown): SessionEvent | undefined {
   const seq = whole(value['seq'])
   const time = finite(value['time'])
   if (type === undefined || seq === undefined || time === undefined) return undefined
-  return { type, seq, time, data: value['data'] }
+  const surfaceOp = nonEmpty(value['surfaceOp'])
+  return surfaceOp === undefined ? { type, seq, time, data: value['data'] } : { type, seq, time, data: value['data'], surfaceOp }
 }
 
 /** The events of a history page or snapshot (`[{type: 'event', event}]`), leaving out anything else. */

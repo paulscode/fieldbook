@@ -1,0 +1,142 @@
+// The one interface the rest of the extension uses to drive the agent (PLAN §3.5). It hides which of dsh's surfaces
+// is in use, and says what that surface can do, so that the panel hides or disables what is missing instead of
+// needing a second design. The gateway adapter (gateway-backend.ts) is the only implementation today.
+import type {
+  ApprovalDecision,
+  ApprovalInteraction,
+  AssistantStreamFrame,
+  FollowSnapshot,
+  OtherInteraction,
+  PresetId,
+  PromptPart,
+  QuestionAnswer,
+  QuestionsInteraction,
+  SessionEvent,
+  SessionNotice,
+  SessionSummary,
+} from '@fieldbook/shared'
+import type { Mode } from '../../shared/model.ts'
+import type { ConnectionState } from './connection.ts'
+
+export interface Disposable {
+  dispose(): void
+}
+
+/** What a backend can do. Each is true only where the adapter does it end to end. */
+export interface BackendCapabilities {
+  /** Text, thinking and tool calls as they are written. */
+  readonly streaming: boolean
+  /** A session's earlier history, in pages. */
+  readonly history: boolean
+  /** A message sent into a running turn, at its next step. */
+  readonly steer: boolean
+  /** Each session has its own mode. */
+  readonly perSessionMode: boolean
+  /** Plan mode, and the review of a plan. */
+  readonly planReview: boolean
+  /** The agent's questions to the person. */
+  readonly questions: boolean
+  readonly fork: boolean
+  readonly compact: boolean
+  readonly goals: boolean
+  /** The limits on subagents can be changed while the agent runs. */
+  readonly subagents: boolean
+}
+
+/** An approval, as this window got it, with the way to answer it. Every window gets it; the first answer settles it. */
+export interface ApprovalRequest {
+  readonly interaction: ApprovalInteraction
+  answer(decision: ApprovalDecision): Promise<void>
+}
+
+/** Questions, or a plan to review, with the way to answer them. */
+export interface QuestionRequest {
+  readonly interaction: QuestionsInteraction
+  answer(answers: readonly QuestionAnswer[]): Promise<void>
+  decline(message: string): Promise<void>
+}
+
+/** What a new session is made with. dsh fixes the preset for the session's life; mode and thinking can change. */
+export interface NewSession {
+  /** The project folder. It is checked first (the session-folder rule): see FolderRefusedError. */
+  readonly cwd: string
+  readonly mode: Mode
+  readonly preset: PresetId
+  readonly thinking: boolean
+}
+
+/** A goal's lifecycle, as dsh's `/goal` command has it. */
+export type GoalAction =
+  | { readonly kind: 'create'; readonly objective: string }
+  | { readonly kind: 'pause' }
+  | { readonly kind: 'resume' }
+  | { readonly kind: 'clear' }
+
+/** What a session's follow delivers. The snapshot comes first, and again after each reconnection. */
+export interface SessionHandlers {
+  onSnapshot(snapshot: FollowSnapshot): void
+  /** The durable log: what dsh records. */
+  onEvent(event: SessionEvent): void
+  /** The model's reply as it is written: transient. */
+  onStream(frame: AssistantStreamFrame): void
+}
+
+/** One session, followed. */
+export interface SessionHandle {
+  readonly sessionId: string
+  /** The page of history before an event (its seq), newest page first; `more` when older pages exist. */
+  history(beforeSeq?: number): Promise<{ readonly events: readonly SessionEvent[]; readonly more: boolean }>
+  /** Send a message: a turn of its own (`queue`, the default), or into the running turn at its next step (`steer`). */
+  prompt(content: readonly PromptPart[], options?: { readonly how?: 'queue' | 'steer' }): Promise<void>
+  /** Stop the running turn. dsh keeps what was written. */
+  cancel(): Promise<void>
+  setMode(mode: Mode): Promise<void>
+  /** Think before each step, or not. The server reuses nothing from the conversation across this change. */
+  setThinking(on: boolean): Promise<void>
+  goal(action: GoalAction): Promise<void>
+  rename(title: string): Promise<void>
+  /** A new session with this one's history up to `atSeq` (the last finished turn when left out). */
+  fork(atSeq?: number): Promise<string>
+  compact(): Promise<void>
+  /** Stop following. The session goes on in the agent. */
+  close(): void
+}
+
+export interface AgentBackend {
+  readonly capabilities: BackendCapabilities
+  /** Where the connection stands, and when it changes. */
+  readonly state: ConnectionState
+  onState(listener: (state: ConnectionState) => void): Disposable
+  /** Sign in to the shared agent, starting it if needed. Resolves once connected, or once it has given up for now. */
+  connect(): Promise<{ readonly dshVersion: string | undefined }>
+  /** Try to connect now, after a failure or during a wait. */
+  retry(): void
+  /** Every folder's sessions, or one folder's; a subagent's session carries its parent. */
+  listSessions(filter?: { readonly cwd?: string }): Promise<SessionSummary[]>
+  /** Sessions added, removed, starting or stopping a turn: in every folder. */
+  onSessionsChanged(listener: (change: SessionNotice) => void): Disposable
+  createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle>
+  /** Follow a session (a subagent's too). */
+  openSession(sessionId: string, handlers: SessionHandlers): Promise<SessionHandle>
+  /** Approvals, for every session, in every window. */
+  onApproval(listener: (request: ApprovalRequest) => void): Disposable
+  /** Questions and plan reviews, for every session. */
+  onQuestion(listener: (request: QuestionRequest) => void): Disposable
+  /** A request this backend cannot show. Another client may answer it. */
+  onOtherRequest(listener: (request: OtherInteraction) => void): Disposable
+  /** A request delivered earlier no longer needs this window's answer (answered, or ended), by its event ID. */
+  onRequestGone(listener: (eventId: string) => void): Disposable
+  setSubagentLimit(limit: { readonly depth: 0 | 1; readonly atOnce: number }): Promise<void>
+  /**
+   * Follow what a running command (a job of the session's) writes, from what dsh still holds of it: `onOutput` gets
+   * each piece as it comes, `onEnd` once the job has settled and all of it was read.
+   */
+  followJob(sessionId: string, jobId: string, listener: { onOutput(text: string): void; onEnd(): void }): Promise<Disposable>
+  /** Close this window's connection; the agent keeps running. */
+  dispose(): Promise<void>
+}
+
+/** The folder may not have a session: the message says why, in the person's words, and what to do. */
+export class FolderRefusedError extends Error {
+  override name = 'FolderRefusedError'
+}

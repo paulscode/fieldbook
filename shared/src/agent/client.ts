@@ -11,6 +11,7 @@ import { AgentUnreachableError, askControl, probeSocket } from './control.ts'
 import { agentFiles, isPid, parseEnvironmentReport, parseFindings } from './files.ts'
 import type { AgentFailure, AgentFiles, AgentState, CheckFinding } from './files.ts'
 import { supervisorEnvironment } from './launch.ts'
+import { readStoppedOnPurpose } from './stopped.ts'
 import { takeLease, takeTimedLease } from './leases.ts'
 import { waitForExit } from './processes.ts'
 import type { AgentStatus } from './supervisor.ts'
@@ -32,6 +33,8 @@ export type AgentErrorCode =
   | 'not-running'
   /** The supervisor that answered serves another Fieldbook home. */
   | 'other-home'
+  /** No agent runs, and it was stopped on purpose (`fieldbook agent stop`, update, uninstall): asked not to be started by itself. */
+  | 'stopped'
 
 export class AgentError extends Error {
   override name = 'AgentError'
@@ -70,6 +73,12 @@ export interface FindOrStartOptions {
   /** How long to wait for the agent to be ready. Two minutes when left out. */
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
+  /**
+   * Do not start the agent when it was stopped on purpose (`fieldbook agent stop`, update, uninstall): throw
+   * AgentError `stopped` instead. For a client that starts it without being asked (a VS Code window); one the person
+   * runs to use the agent starts it.
+   */
+  readonly respectStop?: boolean
 }
 
 /** A running agent, as a client needs it. */
@@ -99,7 +108,8 @@ export const MAX_SUPERVISOR_STARTS = 3
  * a supervisor of this home is alive that does not answer in time (the one agent.where names, or one that accepts on
  * the socket and stays silent): a slow answer means busy, or paused, not gone; the wait then ends in `timeout`, which
  * says so.
- * @throws AgentError `failed` (with findings), `start-failed`, `timeout`, `aborted` or `other-home`.
+ * @throws AgentError `failed` (with findings), `start-failed`, `timeout`, `aborted`, `other-home`, or `stopped` (with
+ *   `respectStop`, when it would have to start the supervisor).
  */
 export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrStartOptions): Promise<AgentConnection> {
   let files = await locateAgent(paths)
@@ -131,6 +141,11 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
       // A slow answer means busy, not gone: no second supervisor while this one is alive.
       goneSince = undefined
     } else if (starts < MAX_SUPERVISOR_STARTS) {
+      // Before every start, the first and any again: the agent may have been stopped on purpose meanwhile.
+      if (options.respectStop === true) {
+        const stopped = await readStoppedOnPurpose(paths)
+        if (stopped !== undefined) throw new AgentError('stopped', `The agent was stopped (${stopped.by}), and Fieldbook does not start it again by itself.`)
+      }
       // A supervisor this process starts uses this process's own runtime folder.
       started = await startSupervisor(agentFiles(paths), options)
       starts += 1

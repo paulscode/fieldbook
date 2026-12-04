@@ -1,0 +1,226 @@
+{
+  "name": "fieldbook",
+  "displayName": "Fieldbook",
+  "description": "A coding agent in the side bar, answered by your own Outcrop server. Built on DeepSeek Harness.",
+  "version": "0.1.0",
+  "publisher": "paulscode",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/paulscode/fieldbook"
+  },
+  "engines": {
+    "vscode": "^1.106.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Fieldbook stays off in folders you haven't trusted: a project's own instructions go straight to the model, and the agent runs commands in it.",
+      "restrictedConfigurations": [
+        "fieldbook.home",
+        "fieldbook.allowFullAccess"
+      ]
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "fieldbook",
+          "title": "Fieldbook",
+          "icon": "media/fieldbook.svg"
+        }
+      ]
+    },
+    "views": {
+      "fieldbook": [
+        {
+          "type": "webview",
+          "id": "fieldbook.panel",
+          "name": "Fieldbook"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "fieldbook.focus",
+        "title": "Focus Message Box",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.newSession",
+        "title": "New Session",
+        "category": "Fieldbook",
+        "icon": "$(add)"
+      },
+      {
+        "command": "fieldbook.stop",
+        "title": "Stop",
+        "category": "Fieldbook",
+        "enablement": "fieldbook.turnRunning"
+      },
+      {
+        "command": "fieldbook.switchMode",
+        "title": "Switch Mode",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.runDoctor",
+        "title": "Run Doctor",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.showLog",
+        "title": "Show Log",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.updateAgent",
+        "title": "Check and Repair Fieldbook's Agent (fieldbook update)",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.statusMenu",
+        "title": "Show Status",
+        "category": "Fieldbook"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "fieldbook.newSession",
+          "when": "view == fieldbook.panel",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "fieldbook.statusMenu",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Fieldbook",
+      "properties": {
+        "fieldbook.defaultMode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "askBeforeEdits"
+          ],
+          "enumItemLabels": [
+            "Edit this folder",
+            "Ask before edits"
+          ],
+          "enumDescriptions": [
+            "Changes files in this folder and runs commands in the sandbox. Asks before changing anything outside it.",
+            "Reads and explores freely. Asks before every change. Slower: each change is an extra round trip to the server."
+          ],
+          "default": "edit",
+          "scope": "resource",
+          "description": "The mode new sessions in this folder start in."
+        },
+        "fieldbook.allowFullAccess": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Offer the Full access mode: no sandbox, and the agent never asks. Choosing it is confirmed each time. This can be set only in your own settings, never by a folder's."
+        },
+        "fieldbook.thinking": {
+          "type": "string",
+          "enum": [
+            "off",
+            "on"
+          ],
+          "enumDescriptions": [
+            "Faster. In Fieldbook's tests no task failed with thinking off, and each took less time.",
+            "The model thinks before each step: slower, and it checks its own work more often. For problems that need long reasoning."
+          ],
+          "default": "off",
+          "scope": "resource",
+          "description": "Whether new sessions think before each step. Each session's own choice is made when it starts."
+        },
+        "fieldbook.attachOpenFile": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Offer the open file as a chip in the message box, to send with the message."
+        },
+        "fieldbook.attachSelection": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Offer the selected lines as a chip in the message box, to send with the message."
+        },
+        "fieldbook.saveBeforeTurn": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Save unsaved editors before a turn this window starts, so that the agent reads what you see."
+        },
+        "fieldbook.sendWithEnter": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enter sends the message and Shift+Enter starts a new line. When off, Ctrl+Enter sends and Enter starts a new line."
+        },
+        "fieldbook.showThinking": {
+          "type": "string",
+          "enum": [
+            "folded",
+            "open",
+            "hidden"
+          ],
+          "enumDescriptions": [
+            "Show \"Thought for 14 s\", to open with a click.",
+            "Show the model's thinking in full.",
+            "Show nothing of the model's thinking."
+          ],
+          "default": "folded",
+          "description": "How the model's thinking is shown in the conversation."
+        },
+        "fieldbook.home": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "The Fieldbook home, when setup was run with FIELDBOOK_HOME set to a folder of its own. Leave empty for the usual folders (~/.local/share/fieldbook and its neighbours)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc -p tsconfig.json && tsc -p src/webview/tsconfig.json && tsc -p test/panel/tsconfig.json",
+    "vscode:prepublish": "node build.mjs --production",
+    "package": "vsce package --no-dependencies",
+    "test:vscode": "node test/vscode/run.mjs",
+    "test:panel": "playwright test -c test/panel/playwright.config.ts"
+  },
+  "dependencies": {
+    "@fieldbook/shared": "0.1.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-markdown": "10.1.0",
+    "rehype-sanitize": "6.0.0",
+    "remark-gfm": "4.0.1"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
+    "@playwright/test": "1.65.0",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@types/vscode": "1.106.0",
+    "@vscode/test-electron": "3.1.0",
+    "@vscode/vsce": "4.1.1"
+  }
+}

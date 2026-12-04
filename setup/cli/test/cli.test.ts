@@ -869,3 +869,4 @@ describe('fieldbook agent stop', () => {
     expect(await readStoppedOnPurpose(fieldbookPaths({ FIELDBOOK_HOME: home }))).toMatchObject({ by: 'fieldbook agent stop' })
   })
 })
+

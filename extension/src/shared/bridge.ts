@@ -1,0 +1,496 @@
+// The messages between the extension host and the panel.
+//
+// The host holds the state. When the panel's page appears (or is made again: VS Code does not keep it while hidden)
+// it says `ready`, and the host sends the whole state; after that, small patches. The page sends intents: "send
+// this", "stop", "allow once", "open this file". Nothing else crosses, and nothing secret ever does.
+//
+// `diffState` and `applyPatches` are each other's inverse: `applyPatches(a, diffState(a, b))` equals `b`. The host
+// diffs what it sent last against what it has now; the panel applies. Text being written grows by `append` patches,
+// a few characters each, so a long answer is not sent again with every token.
+import { failed, isConversation, isConversationMeta, isItem, isPanelState, isString, STATE_FIELDS, whereItFails } from './check.ts'
+import type { ActionId, ContextChip, Conversation, Item, Mode, PanelState } from './model.ts'
+
+// --- Host to panel ---
+
+export type HostMessage =
+  /** Everything: the first message after `ready` or `resync`. */
+  | { readonly type: 'state'; readonly seq: number; readonly state: PanelState }
+  /** What changed since the message before, which had `seq - 1`. */
+  | { readonly type: 'patch'; readonly seq: number; readonly patches: readonly Patch[] }
+  /** Put the keyboard focus in the message box. */
+  | { readonly type: 'focus' }
+
+/** The fields of the state other than the conversation, which has patches of its own. */
+export type TopKey = Exclude<keyof PanelState, 'conversation'>
+
+/** The conversation's own fields, without its items. */
+export type ConversationMeta = Omit<Conversation, 'items'>
+
+export type Patch =
+  /** A field of the state, replaced whole. */
+  | { [K in TopKey]: { readonly op: 'set'; readonly key: K; readonly value: PanelState[K] } }[TopKey]
+  /** Another conversation, or none: replaced whole. */
+  | { readonly op: 'conversation'; readonly value: Conversation | undefined }
+  /** The conversation's own fields changed (its title, whether it runs, …). */
+  | { readonly op: 'meta'; readonly value: ConversationMeta }
+  /** This item, new or changed, now at this position in the conversation's items. */
+  | { readonly op: 'upsert'; readonly item: Item; readonly index: number }
+  /** More text at the end of a text or thinking item; nothing else about it changed. */
+  | { readonly op: 'append'; readonly id: string; readonly text: string }
+  | { readonly op: 'remove'; readonly id: string }
+
+// --- Panel to host ---
+
+export type PanelMessage =
+  /** The page is ready for the state. */
+  | { readonly type: 'ready' }
+  /** The page lost track of the patches (a gap in `seq`): send the whole state again. */
+  | { readonly type: 'resync' }
+  | { readonly type: 'intent'; readonly intent: Intent }
+
+export type Intent =
+  /**
+   * Send a message. `queue` while a turn runs makes it a turn of its own after that one; `steer` puts it into the
+   * running turn at its next step. With no turn running, both start one. With no session open, the message starts
+   * one, with `session`'s mode and thinking (the settings' when left out).
+   */
+  | {
+      readonly type: 'send'
+      readonly text: string
+      readonly chips: readonly ContextChip[]
+      readonly how: 'queue' | 'steer'
+      readonly session?: { readonly mode: Mode; readonly thinking: boolean }
+    }
+  /** Stop the running turn. */
+  | { readonly type: 'stop' }
+  | { readonly type: 'answerApproval'; readonly id: string; readonly decision: ApprovalAnswer }
+  /**
+   * Answer the questions a question item shows: for each, the options chosen (by their place in the item's list) and
+   * any text typed. The host reads the options' labels from its own copy.
+   */
+  | { readonly type: 'answerQuestion'; readonly id: string; readonly answers: readonly QuestionChoice[] }
+  /** Decline to answer the questions an item shows: the agent is told so, and the turn goes on. */
+  | { readonly type: 'declineQuestion'; readonly id: string }
+  | { readonly type: 'newSession'; readonly mode: Mode; readonly thinking: boolean }
+  /** Change the open session's mode. */
+  | { readonly type: 'setMode'; readonly mode: Mode }
+  /**
+   * Turn the open session's thinking on or off. The server reuses nothing of the conversation across the switch: the
+   * next step reads it all again. The host does it only between turns.
+   */
+  | { readonly type: 'setThinking'; readonly on: boolean }
+  /**
+   * Open a file the conversation mentions, in the editor: a path relative to the agent's working folder, or absolute.
+   * The host opens it only when its real path is inside the folder.
+   */
+  | { readonly type: 'openFile'; readonly path: string; readonly line?: number; readonly endLine?: number }
+  /**
+   * Open a web link the model wrote: the host opens it (http and https only) once VS Code's own dialog has shown its
+   * whole address and the person chose to open it.
+   */
+  | { readonly type: 'openLink'; readonly href: string }
+  /** A button of a blocker, a notice or the status line, with what it acts on when it says. */
+  | { readonly type: 'action'; readonly action: ActionId; readonly target?: string | undefined }
+  /** Show older history. */
+  | { readonly type: 'loadOlder' }
+  /** Pick a file of the folder to attach (VS Code's own picker): it joins what the message box offers. */
+  | { readonly type: 'pickFile' }
+  /**
+   * The page could not read a message of the host's, and asks for the whole state again: `where` says which field
+   * (`state.conversation.items[3].state`), by its name alone, for the log.
+   */
+  | { readonly type: 'unreadable'; readonly where: string }
+
+/** One question's answer, as the panel sends it. */
+export interface QuestionChoice {
+  /** The question's id. */
+  readonly id: string
+  /** The options chosen, by their place in the question's list. */
+  readonly options: readonly number[]
+  /** Text typed ("Other"). */
+  readonly text?: string | undefined
+}
+
+/** How the person answers an approval. There is no "always". */
+export type ApprovalAnswer = 'allow-once' | 'deny'
+
+// --- Diff and apply ---
+
+/** The patches that turn `before` into `after`. Fields are compared by value; items by identity first. */
+export function diffState(before: PanelState, after: PanelState): Patch[] {
+  const patches: Patch[] = []
+  for (const key of TOP_KEYS) {
+    if (before[key] !== after[key] && !sameValue(before[key], after[key])) {
+      patches.push({ op: 'set', key, value: after[key] } as Patch)
+    }
+  }
+  patches.push(...diffConversation(before.conversation, after.conversation))
+  return patches
+}
+
+/** Every field but the conversation: the compiler checks that none is missing, so that every change reaches the panel. */
+const TOP_KEY_SET = {
+  blocker: true,
+  folder: true,
+  privacy: true,
+  agent: true,
+  server: true,
+  status: true,
+  composer: true,
+  notices: true,
+  settings: true,
+} as const satisfies Record<TopKey, true>
+const TOP_KEYS = Object.keys(TOP_KEY_SET) as readonly TopKey[]
+
+/** The patches that turn one conversation into another. */
+export function diffConversation(before: Conversation | undefined, after: Conversation | undefined): Patch[] {
+  if (before === after) return []
+  if (before === undefined || after === undefined || before.sessionId !== after.sessionId) return [{ op: 'conversation', value: after }]
+  const patches: Patch[] = []
+  if (!sameMeta(before, after)) patches.push({ op: 'meta', value: metaOf(after) })
+  if (before.items === after.items) return patches
+  const keep = new Set(after.items.map((item) => item.id))
+  const previous = new Map(before.items.map((item) => [item.id, item]))
+  for (const item of before.items) if (!keep.has(item.id)) patches.push({ op: 'remove', id: item.id })
+  // The ids in the order the panel will have them, kept up to date as the patches are made: so that every patch is
+  // made against exactly the list the panel will apply it to.
+  const order = before.items.filter((item) => keep.has(item.id)).map((item) => item.id)
+  after.items.forEach((item, index) => {
+    const old = previous.get(item.id)
+    if (order[index] === item.id && old !== undefined) {
+      if (old === item || sameValue(old, item)) return
+      const grown = grownText(old, item)
+      patches.push(grown === undefined ? { op: 'upsert', item, index } : { op: 'append', id: item.id, text: grown })
+      return
+    }
+    const at = order.indexOf(item.id)
+    if (at !== -1) order.splice(at, 1)
+    order.splice(index, 0, item.id)
+    patches.push({ op: 'upsert', item, index })
+  })
+  return patches
+}
+
+/** The state after the patches. Patches that do not fit (an append to an item that is not there) are ignored. */
+export function applyPatches(state: PanelState, patches: readonly Patch[]): PanelState {
+  let next = state
+  let items: Item[] | undefined
+  const conversation = (): Conversation | undefined => next.conversation
+  const flushItems = (): void => {
+    const current = conversation()
+    if (items !== undefined && current !== undefined) next = { ...next, conversation: { ...current, items } }
+    items = undefined
+  }
+  const editable = (): Item[] | undefined => {
+    if (items === undefined) {
+      const current = conversation()
+      if (current === undefined) return undefined
+      items = [...current.items]
+    }
+    return items
+  }
+  for (const patch of patches) {
+    switch (patch.op) {
+      case 'set':
+        flushItems()
+        next = { ...next, [patch.key]: patch.value }
+        break
+      case 'conversation':
+        items = undefined
+        next = { ...next, conversation: patch.value }
+        break
+      case 'meta': {
+        flushItems()
+        const current = conversation()
+        if (current !== undefined && current.sessionId === patch.value.sessionId) next = { ...next, conversation: { ...patch.value, items: current.items } }
+        break
+      }
+      case 'upsert': {
+        const list = editable()
+        if (list === undefined) break
+        const at = list.findIndex((item) => item.id === patch.item.id)
+        if (at === patch.index) {
+          list[at] = patch.item
+        } else {
+          if (at !== -1) list.splice(at, 1)
+          list.splice(Math.min(patch.index, list.length), 0, patch.item)
+        }
+        break
+      }
+      case 'append': {
+        const list = editable()
+        if (list === undefined) break
+        const at = list.findIndex((item) => item.id === patch.id)
+        const item = list[at]
+        if (item !== undefined && (item.kind === 'text' || item.kind === 'thinking')) list[at] = { ...item, text: item.text + patch.text }
+        break
+      }
+      case 'remove': {
+        const list = editable()
+        if (list === undefined) break
+        const at = list.findIndex((item) => item.id === patch.id)
+        if (at !== -1) list.splice(at, 1)
+        break
+      }
+    }
+  }
+  flushItems()
+  return next
+}
+
+function metaOf(conversation: Conversation): ConversationMeta {
+  const { items: _items, ...meta } = conversation
+  return meta
+}
+
+function sameMeta(a: Conversation, b: Conversation): boolean {
+  for (const key of Object.keys({ ...a, ...b }) as (keyof Conversation)[]) {
+    if (key === 'items') continue
+    if (a[key] !== b[key] && !sameValue(a[key], b[key])) return false
+  }
+  return true
+}
+
+/** The text added at the end, when that is the only change to a text or thinking item. */
+function grownText(old: Item, item: Item): string | undefined {
+  if ((old.kind !== 'text' && old.kind !== 'thinking') || old.kind !== item.kind) return undefined
+  const grown = item as typeof old
+  if (grown.text.length <= old.text.length || !grown.text.startsWith(old.text)) return undefined
+  return sameValue({ ...old, text: '' }, { ...grown, text: '' }) ? grown.text.slice(old.text.length) : undefined
+}
+
+/** Deep equality for plain data (what JSON can carry). */
+export function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false
+    return a.every((value, index) => sameValue(value, b[index]))
+  }
+  if (Array.isArray(b)) return false
+  const left = a as Record<string, unknown>
+  const right = b as Record<string, unknown>
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)])
+  for (const key of keys) if (!sameValue(left[key], right[key])) return false
+  return true
+}
+
+// --- Reading what the host sends ---
+
+/**
+ * A message from the host, checked field by field against the model (check.ts): the message, or where it does not
+ * have the model's shape (`state.conversation.items[3].state`: names only, fit for a log). The page applies nothing it
+ * cannot read, and asks for the whole state again instead.
+ */
+export function readHostMessage(value: unknown): { readonly message: HostMessage } | { readonly problem: string } {
+  if (!isRecord(value)) return { problem: '(not an object)' }
+  switch (value['type']) {
+    case 'focus':
+      return { message: { type: 'focus' } }
+    case 'state': {
+      const seq = value['seq']
+      if (!isSeq(seq)) return { problem: 'seq' }
+      const problem = whereItFails(isPanelState, value['state'])
+      return problem === undefined ? { message: { type: 'state', seq, state: value['state'] as PanelState } } : { problem: `state.${problem}` }
+    }
+    case 'patch': {
+      const seq = value['seq']
+      const patches = value['patches']
+      if (!isSeq(seq)) return { problem: 'seq' }
+      if (!Array.isArray(patches)) return { problem: 'patches' }
+      for (const [index, patch] of patches.entries()) {
+        const problem = whereItFails(isPatch, patch)
+        if (problem !== undefined) return { problem: `patches[${index}].${problem}` }
+      }
+      return { message: { type: 'patch', seq, patches: patches as Patch[] } }
+    }
+    default:
+      return { problem: 'type' }
+  }
+}
+
+/** The message, when the host's message has the model's shape (`readHostMessage`). */
+export function parseHostMessage(value: unknown): HostMessage | undefined {
+  const read = readHostMessage(value)
+  return 'message' in read ? read.message : undefined
+}
+
+function isSeq(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isPatch(value: unknown): value is Patch {
+  if (!isRecord(value)) return false
+  switch (value['op']) {
+    case 'set': {
+      const key = value['key']
+      if (typeof key !== 'string' || !Object.hasOwn(STATE_FIELDS, key)) return failed('key')
+      return STATE_FIELDS[key as TopKey](value['value']) || failed(`value(${key})`)
+    }
+    case 'conversation':
+      return value['value'] === undefined || isConversation(value['value']) || failed('value')
+    case 'meta':
+      return isConversationMeta(value['value']) || failed('value')
+    case 'upsert':
+      if (!isItem(value['item'])) return failed('item')
+      return (typeof value['index'] === 'number' && Number.isSafeInteger(value['index']) && value['index'] >= 0) || failed('index')
+    case 'append':
+      return (isString(value['id']) && isString(value['text'])) || failed('text')
+    case 'remove':
+      return isString(value['id']) || failed('id')
+    default:
+      return failed('op')
+  }
+}
+
+// --- Reading what the panel sends ---
+
+const MODES: readonly Mode[] = ['edit', 'askBeforeEdits', 'plan', 'fullAccess']
+/** Every action a button may ask for: the compiler checks that none is missing. */
+const ACTION_SET = {
+  install: true,
+  update: true,
+  checkAgain: true,
+  startAgent: true,
+  openFolder: true,
+  manageTrust: true,
+  runDoctor: true,
+  showLog: true,
+  retry: true,
+  tryNow: true,
+  sendAgain: true,
+  continue: true,
+  newSession: true,
+  chooseFolder: true,
+  openSession: true,
+  showOutput: true,
+} as const satisfies Record<ActionId, true>
+const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
+
+/** The longest message the person can send through the panel, in characters. */
+export const MAX_MESSAGE_LENGTH = 200_000
+
+/**
+ * A message from the panel, checked field by field; `undefined` for anything else. The panel is Fieldbook's own page,
+ * but it draws what the model writes, so the host trusts nothing it says without looking.
+ */
+export function parsePanelMessage(value: unknown): PanelMessage | undefined {
+  if (!isRecord(value)) return undefined
+  if (value['type'] === 'ready' || value['type'] === 'resync') return { type: value['type'] }
+  if (value['type'] !== 'intent') return undefined
+  const intent = parseIntent(value['intent'])
+  return intent === undefined ? undefined : { type: 'intent', intent }
+}
+
+function parseChoice(value: unknown): QuestionChoice | undefined {
+  if (!isRecord(value)) return undefined
+  const id = value['id']
+  const options = value['options']
+  const text = value['text']
+  if (!isShortText(id) || !Array.isArray(options) || options.length > 50 || !options.every((option) => Number.isSafeInteger(option) && (option as number) >= 0)) return undefined
+  if (text !== undefined && (typeof text !== 'string' || text.length > 20_000)) return undefined
+  return text === undefined ? { id, options: options as number[] } : { id, options: options as number[], text }
+}
+
+function parseIntent(value: unknown): Intent | undefined {
+  if (!isRecord(value)) return undefined
+  switch (value['type']) {
+    case 'send': {
+      const text = value['text']
+      const how = value['how']
+      const chips = value['chips']
+      if (typeof text !== 'string' || text.length > MAX_MESSAGE_LENGTH || (how !== 'queue' && how !== 'steer') || !Array.isArray(chips)) return undefined
+      const parsed = chips.map(parseChip)
+      if (parsed.length > 50 || parsed.some((chip) => chip === undefined)) return undefined
+      const session = value['session']
+      if (session === undefined) return { type: 'send', text, how, chips: parsed as ContextChip[] }
+      if (!isRecord(session) || !MODES.includes(session['mode'] as Mode) || typeof session['thinking'] !== 'boolean') return undefined
+      return { type: 'send', text, how, chips: parsed as ContextChip[], session: { mode: session['mode'] as Mode, thinking: session['thinking'] } }
+    }
+    case 'stop':
+    case 'loadOlder':
+    case 'pickFile':
+      return { type: value['type'] }
+    case 'answerApproval': {
+      const id = value['id']
+      const decision = value['decision']
+      if (!isShortText(id) || (decision !== 'allow-once' && decision !== 'deny')) return undefined
+      return { type: 'answerApproval', id, decision }
+    }
+    case 'answerQuestion': {
+      const id = value['id']
+      const answers = value['answers']
+      if (!isShortText(id) || !Array.isArray(answers) || answers.length > 20) return undefined
+      const parsed = answers.map(parseChoice)
+      return parsed.some((choice) => choice === undefined) ? undefined : { type: 'answerQuestion', id, answers: parsed as QuestionChoice[] }
+    }
+    case 'declineQuestion': {
+      const id = value['id']
+      return isShortText(id) ? { type: 'declineQuestion', id } : undefined
+    }
+    case 'newSession': {
+      const mode = value['mode']
+      const thinking = value['thinking']
+      if (!MODES.includes(mode as Mode) || typeof thinking !== 'boolean') return undefined
+      return { type: 'newSession', mode: mode as Mode, thinking }
+    }
+    case 'setMode': {
+      const mode = value['mode']
+      return MODES.includes(mode as Mode) ? { type: 'setMode', mode: mode as Mode } : undefined
+    }
+    case 'setThinking': {
+      const on = value['on']
+      return typeof on === 'boolean' ? { type: 'setThinking', on } : undefined
+    }
+    case 'openFile': {
+      const path = value['path']
+      const line = value['line']
+      const endLine = value['endLine']
+      if (!isShortText(path) || !isOptionalLine(line) || !isOptionalLine(endLine)) return undefined
+      return { type: 'openFile', path, ...(line === undefined ? {} : { line }), ...(endLine === undefined ? {} : { endLine }) }
+    }
+    case 'unreadable': {
+      const where = value['where']
+      return typeof where === 'string' && /^[\w .()[\]-]{1,300}$/.test(where) ? { type: 'unreadable', where } : undefined
+    }
+    case 'openLink': {
+      const href = value['href']
+      return isShortText(href) ? { type: 'openLink', href } : undefined
+    }
+    case 'action': {
+      const action = value['action']
+      const target = value['target']
+      if (!ACTIONS.includes(action as ActionId)) return undefined
+      if (target === undefined) return { type: 'action', action: action as ActionId }
+      return typeof target === 'string' && target.length <= 200 ? { type: 'action', action: action as ActionId, target } : undefined
+    }
+    default:
+      return undefined
+  }
+}
+
+function parseChip(value: unknown): ContextChip | undefined {
+  if (!isRecord(value)) return undefined
+  if (value['kind'] === 'file' && isShortText(value['path'])) return { kind: 'file', path: value['path'] }
+  if (value['kind'] === 'selection' && isShortText(value['path']) && isRecord(value['lines'])) {
+    const { start, end } = value['lines']
+    if (isLine(start) && isLine(end) && start <= end) return { kind: 'selection', path: value['path'], lines: { start, end } }
+  }
+  return undefined
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isShortText(value: unknown): value is string {
+  return typeof value === 'string' && value !== '' && value.length <= 4096
+}
+
+function isLine(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
+}
+
+function isOptionalLine(value: unknown): value is number | undefined {
+  return value === undefined || isLine(value)
+}

@@ -1,0 +1,11 @@
+# The .vsix carries the built extension and nothing else: no sources, tests, source maps or settings of this folder.
+**
+!package.json
+!README.md
+!LICENSE
+!media/**
+!dist/extension.js
+!dist/webview.js
+!dist/webview.css
+!dist/THIRD_PARTY_LICENSES.txt
+!dist/THIRD_PARTY_NOTICES.md

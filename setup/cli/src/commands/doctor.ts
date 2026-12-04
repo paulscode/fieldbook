@@ -24,6 +24,7 @@ import {
   OutcropError,
   planStart,
   readInstall,
+  readStoppedOnPurpose,
   readToken,
   verifyRunningDsh,
   writeFileAtomic,
@@ -375,7 +376,13 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
 
 /** The agent: not running is fine; running, its own checks; failed, why. */
 async function agentCheck(paths: FieldbookPaths, status: AgentStatus | undefined, plan: StartPlan | undefined): Promise<DoctorCheck> {
-  if (status === undefined) return check('agent', 'ok', 'The agent is not running; it starts when VS Code or fieldbook run needs it')
+  if (status === undefined) {
+    const stopped = await readStoppedOnPurpose(paths)
+    if (stopped !== undefined) {
+      return check('agent', 'ok', `The agent is stopped (${stopped.by}): VS Code windows do not start it by themselves; Start the agent there, fieldbook agent start or fieldbook run starts it`)
+    }
+    return check('agent', 'ok', 'The agent is not running; it starts when VS Code or fieldbook run needs it')
+  }
   const warnings = status.warnings.filter((warning) => warning.code !== NETWORK_FILE_SYSTEM).map((warning) => `Worth a look: ${warning.message}`)
   switch (status.state) {
     case 'failed':

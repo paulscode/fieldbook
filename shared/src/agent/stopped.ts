@@ -5,9 +5,10 @@
 //
 // Whatever starts a supervisor clears it (the supervisor itself, once it serves: supervisor.ts; and `fieldbook agent
 // start`); a window that finds it, and no agent running, says the agent is stopped instead of starting it.
-import { mkdir, readFile, rm, writeFile, rename } from 'node:fs/promises'
+import { readFile, rm, writeFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { FieldbookPaths } from '../paths.ts'
+import { makeRunFolder } from './run-folder.ts'
 
 /** Who stopped the agent, and when. */
 export interface StoppedOnPurpose {
@@ -22,9 +23,13 @@ export function stoppedOnPurposePath(paths: FieldbookPaths): string {
   return join(paths.runDir, 'stopped-on-purpose.json')
 }
 
-/** Leave the marker: windows do not start the agent again by themselves. */
+/**
+ * Leave the marker: windows do not start the agent again by themselves. The runtime folder is made, or checked, as
+ * the supervisor makes it (makeRunFolder): never written through a link, nor into a folder of another user's.
+ * @throws RunFolderError when the runtime folder is not one Fieldbook uses.
+ */
 export async function markStoppedOnPurpose(paths: FieldbookPaths, by: string, now: number = Date.now()): Promise<void> {
-  await mkdir(paths.runDir, { recursive: true, mode: 0o700 })
+  await makeRunFolder(paths.runDir)
   const file = stoppedOnPurposePath(paths)
   const temporary = `${file}.${process.pid}.tmp`
   await writeFile(temporary, `${JSON.stringify({ at: now, by } satisfies StoppedOnPurpose)}\n`, { mode: 0o600 })
