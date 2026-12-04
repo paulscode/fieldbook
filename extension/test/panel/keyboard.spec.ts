@@ -510,3 +510,16 @@ test('a sessions list closed by Esc, by Close or by opening a session gives the 
   await panel.state(closed)
   await expect(page.getByRole('textbox', { name: 'Message to Fieldbook' })).toBeFocused()
 })
+
+test('the privacy panel, opened, starts at its heading; the focus somewhere already stays there', async ({ page }) => {
+  const panel = await panelWith(page, fixture('done'))
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+  await panel.state(fixture('privacy-passed'))
+  await expect(page.getByRole('heading', { name: 'Where your work goes' })).toBeFocused()
+  // Tab goes on from there, to its buttons.
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Close' })).toBeFocused()
+  // Drawn again (Check again's answer), it does not take the focus back.
+  await panel.state({ ...fixture('privacy-passed') })
+  await expect(page.getByRole('button', { name: 'Close' })).toBeFocused()
+})
