@@ -18,6 +18,9 @@ await writePinDigest()
 await writeGuardDigest()
 
 await build({
+  // From the repository's root whatever folder the build is run from: the comments esbuild writes name files relative
+  // to it, so the release bundle's fieldbook.js and the extension's copy of it are the same bytes.
+  absWorkingDir: here('../..'),
   entryPoints: [here('./src/index.ts')],
   outfile: here('./dist/fieldbook.js'),
   bundle: true,
