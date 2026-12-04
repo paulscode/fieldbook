@@ -61,6 +61,11 @@ export interface PatchModel {
   readonly plugins: readonly InsertedPlugin[]
   /** Fieldbook's agent presets. */
   readonly inserted: readonly InsertedRow[]
+  /**
+   * The server whose MCP endpoint the presets with web search connect to (config.json's server, when its
+   * `options.webSearch` is on); `undefined` when they connect to none. The one MCP server the lockdown allows.
+   */
+  readonly webServer: string | undefined
 }
 
 /** The id of the guard plugin's row. */
@@ -255,6 +260,7 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
   // repository only when the sandbox script makes it read-only.
   const commandsAskForNetwork = config.options.commandsNetwork === 'ask' && runner !== undefined
   const gitReadOnly = runner !== undefined
+  const webServer = config.options.webSearch === true ? config.server.url : undefined
   return {
     sections: [
       { title: 'The only model provider', rules: provider(config, options) },
@@ -276,8 +282,9 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
     inserted: ALL_PRESET_IDS.map((id) => ({
       id: presetRowId(id),
       name: PRESET_PACKAGE,
-      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, gitReadOnly }) },
+      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, gitReadOnly, webServer }) },
     })),
+    webServer,
   }
 }
 

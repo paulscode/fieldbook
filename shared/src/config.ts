@@ -29,6 +29,14 @@ export interface FieldbookConfig {
     readonly commandsNetwork: CommandsNetwork
     /** Let dsh read skills and instructions from `~/.agents`. */
     readonly useAgentsHome: boolean
+    /**
+     * Give the agent presets with web search (the `x` ones) Outcrop's web tools, from the server's MCP endpoint. Off,
+     * those presets are the same as the ones without, and dsh never connects to that endpoint: it connects once for
+     * each such preset when it starts, whether or not a session uses one. The panel turns it on when the person turns
+     * web search on for a folder, and off when no folder has it on. Which folders have it is the panel's to say. Left
+     * out, it is off: a file without it reads (and hashes) as it did before the option existed.
+     */
+    readonly webSearch?: boolean
   }
   /**
    * Undo's snapshots (PLAN §4.6), when the file says anything of them; their defaults otherwise. The supervisor reads
@@ -277,14 +285,14 @@ export function validateConfig(value: unknown): ConfigValidation {
     }
   }
 
-  const options = { ...DEFAULT_OPTIONS }
+  const options: { -readonly [K in keyof FieldbookConfig['options']]: FieldbookConfig['options'][K] } = { ...DEFAULT_OPTIONS }
   const givenOptions = value['options']
   if (givenOptions !== undefined) {
     if (!isRecord(givenOptions)) {
       report('options', 'options must be an object.')
     } else {
-      reportUnknownKeys(givenOptions, ['commandsNetwork', 'useAgentsHome'], 'options', report)
-      const { commandsNetwork, useAgentsHome } = givenOptions
+      reportUnknownKeys(givenOptions, ['commandsNetwork', 'useAgentsHome', 'webSearch'], 'options', report)
+      const { commandsNetwork, useAgentsHome, webSearch } = givenOptions
       if (commandsNetwork !== undefined) {
         if (commandsNetwork === 'ask' || commandsNetwork === 'allow') options.commandsNetwork = commandsNetwork
         else report('options.commandsNetwork', `options.commandsNetwork must be "ask" or "allow" (found ${shown(commandsNetwork)}).`)
@@ -292,6 +300,10 @@ export function validateConfig(value: unknown): ConfigValidation {
       if (useAgentsHome !== undefined) {
         if (typeof useAgentsHome === 'boolean') options.useAgentsHome = useAgentsHome
         else report('options.useAgentsHome', `options.useAgentsHome must be true or false (found ${shown(useAgentsHome)}).`)
+      }
+      if (webSearch !== undefined) {
+        if (typeof webSearch === 'boolean') options.webSearch = webSearch
+        else report('options.webSearch', `options.webSearch must be true or false (found ${shown(webSearch)}).`)
       }
     }
   }

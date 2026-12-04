@@ -3,9 +3,13 @@
 // dsh fixes a session's tool list when the session is created, so every combination of the person's choices is a
 // preset of its own, and all of them are always generated: a saved session can only be reopened while its preset
 // still exists. That makes the preset ids below permanent.
+import { TOKEN_REF } from './credentials.ts'
 import type { PatchValue } from './values.ts'
 
-/** Every preset Fieldbook defines. g = goals, s = subagents, w = workflow. Never rename or remove one. */
+/**
+ * Every preset Fieldbook defines. g = goals, s = subagents, w = workflow, x = web search (Outcrop's two web tools).
+ * Never rename or remove one: the `x` ones were added after the others, at the end, and the order is otherwise kept.
+ */
 export const ALL_PRESET_IDS = [
   'fieldbook',
   'fieldbook-g',
@@ -14,6 +18,12 @@ export const ALL_PRESET_IDS = [
   'fieldbook-sw',
   'fieldbook-gsw',
   'fieldbook-chat',
+  'fieldbook-x',
+  'fieldbook-gx',
+  'fieldbook-sx',
+  'fieldbook-gsx',
+  'fieldbook-swx',
+  'fieldbook-gswx',
 ] as const
 
 export type PresetId = (typeof ALL_PRESET_IDS)[number]
@@ -40,6 +50,11 @@ export interface PresetChoices {
   readonly subagents: boolean
   /** A script that fans out to several subagents. Needs subagents. */
   readonly workflows: boolean
+  /**
+   * Outcrop's web search and page reader, through its MCP endpoint (`x`): for folders where the person turned web
+   * search on. What they return is text from the web, which the model reads as it reads a file.
+   */
+  readonly web: boolean
 }
 
 /** A preset whose sessions have tools: every preset but the chat one. */
@@ -47,12 +62,23 @@ export type AgentPresetId = Exclude<PresetId, 'fieldbook-chat'>
 
 /** What each agent preset has. The chat preset is not here: it has none of this and no tools at all. */
 export const AGENT_PRESET_CHOICES: Readonly<Record<AgentPresetId, PresetChoices>> = {
-  fieldbook: { goals: false, subagents: false, workflows: false },
-  'fieldbook-g': { goals: true, subagents: false, workflows: false },
-  'fieldbook-s': { goals: false, subagents: true, workflows: false },
-  'fieldbook-gs': { goals: true, subagents: true, workflows: false },
-  'fieldbook-sw': { goals: false, subagents: true, workflows: true },
-  'fieldbook-gsw': { goals: true, subagents: true, workflows: true },
+  fieldbook: { goals: false, subagents: false, workflows: false, web: false },
+  'fieldbook-g': { goals: true, subagents: false, workflows: false, web: false },
+  'fieldbook-s': { goals: false, subagents: true, workflows: false, web: false },
+  'fieldbook-gs': { goals: true, subagents: true, workflows: false, web: false },
+  'fieldbook-sw': { goals: false, subagents: true, workflows: true, web: false },
+  'fieldbook-gsw': { goals: true, subagents: true, workflows: true, web: false },
+  'fieldbook-x': { goals: false, subagents: false, workflows: false, web: true },
+  'fieldbook-gx': { goals: true, subagents: false, workflows: false, web: true },
+  'fieldbook-sx': { goals: false, subagents: true, workflows: false, web: true },
+  'fieldbook-gsx': { goals: true, subagents: true, workflows: false, web: true },
+  'fieldbook-swx': { goals: false, subagents: true, workflows: true, web: true },
+  'fieldbook-gswx': { goals: true, subagents: true, workflows: true, web: true },
+}
+
+/** Whether a preset (by its id, as dsh records it for a session) has Outcrop's web tools. */
+export function presetHasWeb(id: string | undefined): boolean {
+  return id !== undefined && Object.hasOwn(AGENT_PRESET_CHOICES, id) && AGENT_PRESET_CHOICES[id as AgentPresetId].web
 }
 
 /**
@@ -60,7 +86,7 @@ export const AGENT_PRESET_CHOICES: Readonly<Record<AgentPresetId, PresetChoices>
  * preset: it resolves to the one without the workflow tool.
  */
 export function presetIdFor(choices: PresetChoices): PresetId {
-  const letters = (choices.goals ? 'g' : '') + (choices.subagents ? 's' : '') + (choices.subagents && choices.workflows ? 'w' : '')
+  const letters = (choices.goals ? 'g' : '') + (choices.subagents ? 's' : '') + (choices.subagents && choices.workflows ? 'w' : '') + (choices.web ? 'x' : '')
   const id = letters === '' ? 'fieldbook' : `fieldbook-${letters}`
   // Every combination of the three letters above is a key of the table; this is what tells the compiler so.
   if (!Object.hasOwn(AGENT_PRESET_CHOICES, id)) throw new Error(`No preset is called ${id}.`)
@@ -166,7 +192,53 @@ export interface PresetSettings {
   readonly commandsAskForNetwork: boolean
   /** Commands run through Fieldbook's sandbox script, which shows them the project's `.git` read-only. */
   readonly gitReadOnly: boolean
+  /**
+   * The configured server's address (config.json's `server.url`, no slash at its end), where the web tools are, when
+   * config.json's `options.webSearch` gives the `x` presets those tools; `undefined` when it does not, and the `x`
+   * presets are then the same as the presets without (dsh connects to an MCP server in a preset when it starts).
+   */
+  readonly webServer: string | undefined
 }
+
+/** The name the web tools' MCP server has in dsh: the model sees its tools as `mcp__web__web_search`, `mcp__web__open_page`. */
+export const WEB_SERVER_NAME = 'web'
+
+/** The id of the row, inside each `x` preset, that connects to Outcrop's MCP endpoint. */
+export const WEB_ROW_ID = 'mcp-web'
+
+/** dsh's MCP client: the only package that can bring an MCP server's tools into a session. */
+export const MCP_CLIENT_PACKAGE = '@deepseek-ai/dsh-mcp-client'
+
+/** Outcrop's MCP endpoint for its web tools (its CONNECT-WEB.md), on the configured server. */
+export function webToolsUrl(serverUrl: string): string {
+  return `${serverUrl}/tools/mcp`
+}
+
+/**
+ * The row that gives an `x` preset Outcrop's web tools: dsh's MCP client, over Streamable HTTP, to the configured
+ * server's `/tools/mcp` and nowhere else, with this computer's own token, which the server accepts there only when it
+ * has the `web` scope. The token is not in the row: `${credential:…}` names it, and dsh's client reads it from its
+ * credentials file when it connects (`expandTemplates`), and shows `[redacted]` for it in its messages. It starts after
+ * dsh's credentials provider (`inject`), as Outcrop's own recipe for dsh says. A session waits at most 15 s for the
+ * server's tools when it starts (dsh would otherwise wait for as long as the connection takes); a server that refuses
+ * the token, or cannot be reached, leaves the session without web tools, and the rest works.
+ */
+export function webToolsRow(serverUrl: string): PluginRow {
+  return {
+    id: WEB_ROW_ID,
+    name: MCP_CLIENT_PACKAGE,
+    inject: ['credentials'],
+    config: {
+      serverName: WEB_SERVER_NAME,
+      transport: 'streamable-http',
+      url: webToolsUrl(serverUrl),
+      expandTemplates: true,
+      headers: { Authorization: `Bearer \${credential:${TOKEN_REF}}` },
+      startupTimeoutMs: 15000,
+    },
+  }
+}
+
 
 /**
  * The plugin rows of one preset, in dsh's own order.
@@ -181,7 +253,7 @@ export function presetPlugins(id: PresetId, settings: PresetSettings): PluginRow
       group('compaction', { compaction: true }, [COMPACTION_BASIC, COMMAND_COMPACT]),
     ]
   }
-  const { goals, subagents, workflows } = AGENT_PRESET_CHOICES[id]
+  const { goals, subagents, workflows, web } = AGENT_PRESET_CHOICES[id]
   // One paragraph each, in this order: how to mention a file, how to wait for a subagent, then the sandbox: the
   // repository, the network.
   const suffix = [
@@ -212,6 +284,8 @@ export function presetPlugins(id: PresetId, settings: PresetSettings): PluginRow
     ...(subagents ? [delegation(workflows)] : []),
     plugin('tool-ask-user', '@deepseek-ai/dsh-tool-ask-user'),
     plugin('tool-todo', '@deepseek-ai/dsh-tool-todo', { allowParallelInProgress: true }),
+    // Last, so that an `x` preset begins as the same preset without it does.
+    ...(web && settings.webServer !== undefined ? [webToolsRow(settings.webServer)] : []),
   ]
 }
 

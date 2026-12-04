@@ -9,7 +9,10 @@ import { parse } from 'yaml'
 import { ALL_PRESET_IDS, PLAN_MODE_SECTION, presetPlugins } from '../../src/presets.ts'
 import type { PluginRow } from '../../src/presets.ts'
 
-const ASK = { commandsAskForNetwork: true, gitReadOnly: true }
+const ASK = { commandsAskForNetwork: true, gitReadOnly: true, webServer: 'http://ai-server.local:8080' }
+
+/** Rows of Fieldbook's presets that dsh's standard preset does not have. */
+const OURS_ONLY = new Set(['mcp-web'])
 const DSH_ROOT = process.env['FIELDBOOK_DSH_ROOT']
 const STANDARD = DSH_ROOT === undefined ? '' : join(DSH_ROOT, 'node_modules', '@deepseek-ai', 'dsh-web-app', 'presets', 'standard.patch.yml')
 const SKIPPED = DSH_ROOT === undefined || DSH_ROOT === '' ? 'FIELDBOOK_DSH_ROOT is not set' : existsSync(STANDARD) ? undefined : `there is no dsh-web-app in ${DSH_ROOT}`
@@ -41,7 +44,7 @@ describe.skipIf(SKIPPED !== undefined)(`the presets against the pinned dsh${SKIP
 
   it("gives every row the name, and every group the realm, of the same row in dsh's standard preset", () => {
     const standard = new Map(standardRows().map((candidate) => [candidate.id, candidate]))
-    for (const ours of flat(presetPlugins('fieldbook-gsw', ASK))) {
+    for (const ours of flat(presetPlugins('fieldbook-gswx', ASK)).filter((row) => !OURS_ONLY.has(row.id))) {
       const theirs = standard.get(ours.id)
       expect(theirs, ours.id).toBeDefined()
       expect(ours.name, ours.id).toBe(theirs?.name)
@@ -52,7 +55,9 @@ describe.skipIf(SKIPPED !== undefined)(`the presets against the pinned dsh${SKIP
 
   it("keeps dsh's order", () => {
     const theirs = standardRows().map((candidate) => candidate.id)
-    const ours = flat(presetPlugins('fieldbook-gsw', ASK)).map((row) => row.id)
+    const ours = flat(presetPlugins('fieldbook-gswx', ASK))
+      .map((row) => row.id)
+      .filter((id) => !OURS_ONLY.has(id))
     expect(theirs.filter((id) => ours.includes(id))).toEqual(ours)
   })
 
