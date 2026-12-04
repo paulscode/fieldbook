@@ -2,6 +2,7 @@
 // a token.
 import { BodyTooLarge, readBody, sizeText } from '../http-body.ts'
 import { redactSecrets } from '../redact.ts'
+import { nodeFetch } from './node-fetch.ts'
 import { safeText } from './values.ts'
 
 export type OutcropErrorCode =
@@ -21,6 +22,11 @@ export type OutcropErrorCode =
   | 'http'
   /** The answer is not JSON, not an object, or larger than any Outcrop server sends. */
   | 'invalid-answer'
+  /**
+   * The server's certificate is not one this computer trusts for it: not signed by the server's certificate authority
+   * Fieldbook keeps (server-ca.ts), nor by one the system trusts; or not for its name.
+   */
+  | 'certificate'
 
 /** The most of a message an OutcropError keeps. */
 const MAX_MESSAGE_LENGTH = 2000
@@ -47,17 +53,24 @@ export class OutcropError extends Error {
  * read with the same limit either way: from `body` as it streams when the stand-in gives one, from `text()` when not;
  * a stand-in that reads the answer itself should stop once it passes `maxBytes`, and say so with `tooLarge`.
  */
-export type Fetcher = (
-  url: URL,
-  init: {
-    readonly method: 'GET' | 'DELETE'
-    readonly headers: Readonly<Record<string, string>>
-    readonly signal: AbortSignal
-    readonly redirect: 'error'
-    /** The most of the answer's body the caller takes, in bytes. */
-    readonly maxBytes: number
-  },
-) => Promise<FetcherResponse>
+export type Fetcher = (url: URL, init: FetcherInit) => Promise<FetcherResponse>
+
+/** What a Fetcher is asked to send. */
+export interface FetcherInit {
+  readonly method: 'GET' | 'DELETE' | 'POST'
+  readonly headers: Readonly<Record<string, string>>
+  /** A POST's body: JSON, with its `content-type` among the headers. */
+  readonly body?: string | undefined
+  readonly signal: AbortSignal
+  readonly redirect: 'error'
+  /** The most of the answer's body the caller takes, in bytes. */
+  readonly maxBytes: number
+  /**
+   * A certificate authority to trust for this request besides those the computer trusts, as PEM: the server's own
+   * (server-ca.ts), given only for an `https:` request to the server it is kept for (RequestOptions.trust).
+   */
+  readonly ca?: string | undefined
+}
 
 /** What a Fetcher answers. */
 export interface FetcherResponse {
@@ -67,6 +80,18 @@ export interface FetcherResponse {
   readonly body?: ReadableStream<Uint8Array> | null
   /** The answer was larger than `maxBytes`, and the stand-in stopped reading it. */
   readonly tooLarge?: boolean
+  /** The answer's headers, where the stand-in gives them: only `Retry-After` is read. */
+  readonly headers?: { get(name: string): string | null }
+}
+
+/**
+ * The certificate authority Fieldbook trusts for its server, and the origin (`https://name:port`) it is trusted for:
+ * a request to any other origin is sent without it.
+ */
+export interface ServerTrust {
+  readonly origin: string
+  /** The certificate, PEM. */
+  readonly ca: string
 }
 
 export interface RequestOptions {
@@ -79,6 +104,11 @@ export interface RequestOptions {
    * through a proxy (a status request carries this computer's token).
    */
   readonly fetch?: Fetcher | undefined
+  /**
+   * The server's own certificate authority, trusted for its origin alone, besides what the computer trusts. Without
+   * a `fetch` of the caller's, a request it applies to is sent by nodeFetch, which can be given it.
+   */
+  readonly trust?: ServerTrust | undefined
 }
 
 /** The origin (`http://name:port`) of a server address such as config.json's `server.url`. */
@@ -113,7 +143,8 @@ export async function getJson(
  * A request without a body, whose answer is JSON or nothing, of at most `maxBytes` (counted after any compression is
  * undone). Redirects are not followed, and the time limit covers the whole answer, its body included.
  * @returns the HTTP status, and the answer parsed (`undefined` when it is empty or not JSON).
- * @throws OutcropError `unreachable`, `timeout` or `aborted` when no answer came. The message never holds `secret`.
+ * @throws OutcropError `unreachable`, `timeout`, `aborted` or `certificate` when no answer came. The message never
+ * holds `secret`.
  */
 export async function requestJson(
   method: 'GET' | 'DELETE',
@@ -123,16 +154,53 @@ export async function requestJson(
   maxBytes: number,
   secret?: string,
 ): Promise<{ status: number; body: unknown }> {
+  const { status, text } = await request(method, url, { accept: 'application/json', ...headers }, options, maxBytes, { secret })
+  return { status, body: parsed(text) }
+}
+
+/**
+ * A POST of a JSON body, whose answer is JSON or nothing: as requestJson, and with the answer's `Retry-After`, in
+ * seconds, where it gives one.
+ */
+export async function postJson(
+  url: URL,
+  value: unknown,
+  options: RequestOptions,
+  maxBytes: number,
+  secret?: string,
+): Promise<{ status: number; body: unknown; retryAfterS: number | undefined }> {
+  const body = JSON.stringify(value)
+  const answer = await request('POST', url, { accept: 'application/json', 'content-type': 'application/json' }, options, maxBytes, { secret, body })
+  return { status: answer.status, body: parsed(answer.text), retryAfterS: answer.retryAfterS }
+}
+
+/** A GET whose answer is text (a certificate), of at most `maxBytes`: as requestJson, but not parsed. */
+export async function getText(url: URL, options: RequestOptions, maxBytes: number): Promise<{ status: number; text: string }> {
+  const { status, text } = await request('GET', url, {}, options, maxBytes, {})
+  return { status, text }
+}
+
+async function request(
+  method: FetcherInit['method'],
+  url: URL,
+  headers: Readonly<Record<string, string>>,
+  options: RequestOptions,
+  maxBytes: number,
+  { secret, body }: { secret?: string | undefined; body?: string | undefined },
+): Promise<{ status: number; text: string; retryAfterS: number | undefined }> {
   const timeoutMs = options.timeoutMs ?? 10_000
   const timeout = AbortSignal.timeout(timeoutMs)
   const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
   const where = `${url.host}`
+  const ca = trustFor(url, options.trust)
   let status: number
   let text: string
+  let retryAfterS: number | undefined
   try {
-    const send: Fetcher = options.fetch ?? fetch
-    const response = await send(url, { method, headers: { accept: 'application/json', ...headers }, signal, redirect: 'error', maxBytes })
+    const send: Fetcher = options.fetch ?? (ca === undefined ? fetch : nodeFetch)
+    const response = await send(url, { method, headers, signal, redirect: 'error', maxBytes, ...(body === undefined ? {} : { body }), ...(ca === undefined ? {} : { ca }) })
     status = response.status
+    retryAfterS = retryAfter(response.headers?.get('retry-after') ?? null)
     if (response.tooLarge === true) throw new BodyTooLarge(maxBytes)
     if (response.body === undefined) {
       // A stand-in without a body to stream is held to the limit too, once its text has come.
@@ -147,15 +215,44 @@ export async function requestJson(
     if (error instanceof BodyTooLarge) {
       throw new OutcropError('invalid-answer', `${where} answered ${url.pathname} with more than ${sizeText(error.limit)}, which no Outcrop server sends, so Fieldbook stopped reading.`)
     }
+    if (isCertificateError(error)) {
+      throw new OutcropError('certificate', `${where}'s certificate is not one this computer trusts for it: ${hidden(describe(error), secret)}`)
+    }
     throw new OutcropError('unreachable', `Can't reach ${where}: ${hidden(describe(error), secret)}`)
   }
-  let body: unknown
+  return { status, text, retryAfterS }
+}
+
+/** The certificate authority to trust for a request: the server's, for an `https:` request to its own origin alone. */
+function trustFor(url: URL, trust: ServerTrust | undefined): string | undefined {
+  if (trust === undefined || url.protocol !== 'https:') return undefined
+  let origin: string
   try {
-    body = text === '' ? undefined : JSON.parse(text)
+    origin = new URL(trust.origin).origin
   } catch {
-    body = undefined
+    return undefined
   }
-  return { status, body }
+  return url.origin === origin ? trust.ca : undefined
+}
+
+function parsed(text: string): unknown {
+  try {
+    return text === '' ? undefined : JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
+/** `Retry-After` in seconds (a number of seconds; a date is not something Outcrop sends), at most an hour. */
+function retryAfter(value: string | null): number | undefined {
+  if (value === null || !/^\s*\d{1,6}\s*$/.test(value)) return undefined
+  return Math.min(Number(value), 3600)
+}
+
+/** The errors of a certificate that cannot be trusted, as Node's TLS names them, on the error or the one it wraps. */
+function isCertificateError(error: unknown): boolean {
+  const codes = [error, error instanceof Error ? error.cause : undefined].map((entry) => (entry !== null && typeof entry === 'object' && 'code' in entry ? String(entry.code) : ''))
+  return codes.some((code) => /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|ALTNAME/.test(code))
 }
 
 function describe(error: unknown): string {

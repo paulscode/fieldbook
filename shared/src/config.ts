@@ -16,6 +16,12 @@ export interface FieldbookConfig {
   readonly server: {
     /** `http://name:port` or `https://name[:port]`: no trailing slash, no path. */
     readonly url: string
+    /**
+     * The SHA-256 fingerprint of the server's own certificate authority, kept in `server-ca.pem` beside config.json
+     * (server-ca.ts), which Fieldbook and dsh trust for this server alone: upper-case hex pairs separated by colons.
+     * Only with an `https:` url; left out where the computer's own trust is enough, or over plain HTTP.
+     */
+    readonly caSha256?: string
   }
   readonly model: {
     /** The model's plain ID on the server, never a preset's. */
@@ -217,11 +223,12 @@ export function validateConfig(value: unknown): ConfigValidation {
   }
 
   let url = ''
+  let caSha256: string | undefined
   const server = value['server']
   if (!isRecord(server)) {
     report('server', 'server must be an object with the server\'s address in "url".')
   } else {
-    reportUnknownKeys(server, ['url'], 'server', report)
+    reportUnknownKeys(server, ['url', 'caSha256'], 'server', report)
     const found = server['url']
     if (typeof found !== 'string') {
       report('server.url', 'server.url must be the server\'s address, for example "http://YOUR-SERVER.local:8080".')
@@ -231,6 +238,16 @@ export function validateConfig(value: unknown): ConfigValidation {
         if (url !== found) report('server.url', `server.url must be written as "${url}": no trailing slash, no path, and for http the port.`)
       } catch (error) {
         report('server.url', `server.url is not a server address. ${(error as Error).message}`)
+      }
+    }
+    const fingerprint = server['caSha256']
+    if (fingerprint !== undefined) {
+      if (typeof fingerprint !== 'string' || !/^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(fingerprint)) {
+        report('server.caSha256', "server.caSha256 must be the SHA-256 fingerprint of the server's certificate authority: 32 upper-case hex pairs separated by colons.")
+      } else if (url !== '' && !url.startsWith('https://')) {
+        report('server.caSha256', 'server.caSha256 is for a server reached over HTTPS, and server.url is an http:// address.')
+      } else {
+        caSha256 = fingerprint
       }
     }
   }
@@ -282,7 +299,7 @@ export function validateConfig(value: unknown): ConfigValidation {
   }
 
   if (problems.length > 0) return { ok: false, problems }
-  return { ok: true, config: { version: CONFIG_VERSION, server: { url }, model, options } }
+  return { ok: true, config: { version: CONFIG_VERSION, server: caSha256 === undefined ? { url } : { url, caSha256 }, model, options } }
 }
 
 /**

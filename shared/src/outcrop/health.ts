@@ -30,12 +30,18 @@ export interface OutcropHealth {
   /** Outcrop's gateway version. */
   readonly gateway: string | null
   /**
-   * What the server offers beyond the model API: `status`, `self-revoke`, `pairing`. `null` on a server too old
+   * What the server offers beyond the model API: `status`, `self-revoke`, `pairing`, `ca`. `null` on a server too old
    * to say, which offers none of them.
    */
   readonly features: readonly string[] | null
   /** `open` or `closed`, on a server that offers pairing. */
   readonly pairing: string | null
+  /**
+   * Where the API answers over HTTPS: its port, and whether the server gives the certificate authority that signs it
+   * (`ca`, its route). `null` without HTTPS, or on a server too old to say. No fingerprint: /health travels over plain
+   * HTTP, where it could be changed.
+   */
+  readonly https: { readonly port: number; readonly ca: boolean } | null
 }
 
 /**
@@ -66,5 +72,13 @@ export function parseHealth(value: unknown): OutcropHealth {
     gateway: text(health['gateway']),
     features: strings(health['features']),
     pairing: text(health['pairing']),
+    https: httpsOf(health['https']),
   }
+}
+
+function httpsOf(value: unknown): OutcropHealth['https'] {
+  if (!isObject(value)) return null
+  const port = wholeOrNull(value['port'])
+  if (port === null || port < 1 || port > 65535) return null
+  return { port, ca: typeof value['ca'] === 'string' && value['ca'] !== '' }
 }

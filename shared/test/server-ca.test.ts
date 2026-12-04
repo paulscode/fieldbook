@@ -1,0 +1,183 @@
+import { spawnSync } from 'node:child_process'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
+import type { Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { agentConfigHash, dshEnvironment } from '../src/agent/launch.ts'
+import { defaultConfig, validateConfig } from '../src/config.ts'
+import type { FieldbookConfig } from '../src/config.ts'
+import { getHealth } from '../src/outcrop/health.ts'
+import { OutcropError } from '../src/outcrop/http.ts'
+import { fetchServerCa, fingerprintOf, isFingerprint, normalizeFingerprint, parseServerCa, readServerCa, serverTrustOf, writeServerCa } from '../src/server-ca.ts'
+
+// Certificates of the test's own, made with openssl; the tests that need them are skipped where there is none.
+const folder = mkdtempSync(join(tmpdir(), 'fieldbook-server-ca-'))
+const at = (name: string): string => join(folder, name)
+function openssl(...args: string[]): boolean {
+  return spawnSync('openssl', args, { encoding: 'utf8' }).status === 0
+}
+const made =
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('ca.key'), '-out', at('ca.pem'), '-days', '2', '-subj', '/CN=Fieldbook test authority, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign') &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('other.key'), '-out', at('other.pem'), '-days', '2', '-subj', '/CN=Another authority, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE') &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('leaf.key'), '-out', at('leaf.pem'), '-days', '2', '-subj', '/CN=not an authority', '-addext', 'basicConstraints=critical,CA:FALSE') &&
+  openssl('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('server.key'), '-out', at('server.csr'), '-subj', '/CN=127.0.0.1') &&
+  (writeFileSync(at('san.cnf'), 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n'), true) &&
+  openssl('x509', '-req', '-in', at('server.csr'), '-CA', at('ca.pem'), '-CAkey', at('ca.key'), '-CAcreateserial', '-out', at('server.pem'), '-days', '1', '-extfile', at('san.cnf'))
+const read = (name: string): string => readFileSync(at(name), 'utf8')
+const opensslFingerprint = (name: string): string => spawnSync('openssl', ['x509', '-in', at(name), '-noout', '-fingerprint', '-sha256'], { encoding: 'utf8' }).stdout.trim().split('=')[1] ?? ''
+
+afterAll(() => {
+  rmSync(folder, { recursive: true, force: true })
+})
+
+describe('fingerprints', () => {
+  it('takes one as a person gives it, in the one form config.json keeps', () => {
+    const digits = 'c9422826cdef7029a3d71e0cf35797e393ef2875ffa753759cdc9b7a1e4cd796'
+    const kept = 'C9:42:28:26:CD:EF:70:29:A3:D7:1E:0C:F3:57:97:E3:93:EF:28:75:FF:A7:53:75:9C:DC:9B:7A:1E:4C:D7:96'
+    for (const given of [digits, kept, kept.toLowerCase(), `sha256 Fingerprint=${kept}`, `SHA256 Fingerprint=${kept}`, ` ${kept.replace(/:/g, ' ')} `]) expect(normalizeFingerprint(given)).toBe(kept)
+    expect(isFingerprint(kept)).toBe(true)
+    for (const wrong of ['', kept.slice(3), `${kept}:00`, digits.replace('c', 'g'), 'sha1 Fingerprint=AB:CD']) expect(normalizeFingerprint(wrong)).toBeUndefined()
+    expect(isFingerprint(kept.toLowerCase())).toBe(false)
+  })
+
+  it.skipIf(!made)('is the SHA-256 of the DER bytes, as openssl prints it', () => {
+    expect(parseServerCa(read('ca.pem')).sha256).toBe(opensslFingerprint('ca.pem'))
+    expect(fingerprintOf(new Uint8Array([1, 2, 3]))).toBe('03:90:58:C6:F2:C0:CB:49:2C:53:3B:0A:4D:14:EF:77:CC:0F:78:AB:CC:CE:D5:28:7D:84:A1:A2:01:1C:FB:81')
+  })
+})
+
+describe.skipIf(!made)('a certificate authority as the server sends it', () => {
+  it('is one certificate of an authority, valid now', () => {
+    const ca = parseServerCa(read('ca.pem'))
+    expect(ca.subject).toContain('Fieldbook test authority')
+    expect(ca.pem).toMatch(/^-----BEGIN CERTIFICATE-----\n[\s\S]+-----END CERTIFICATE-----\n$/)
+  })
+
+  it('refuses anything else, saying what it is', () => {
+    expect(() => parseServerCa('hello')).toThrow(/not a certificate in PEM/)
+    expect(() => parseServerCa(read('ca.pem') + read('other.pem'))).toThrow(/holds 2 PEM blocks/)
+    expect(() => parseServerCa(`${read('ca.pem')}\nsomething more`)).toThrow(/more than a certificate/)
+    expect(() => parseServerCa(read('ca.key'))).toThrow(/something else than a certificate/)
+    expect(() => parseServerCa(read('leaf.pem'))).toThrow(/not that of a certificate authority/)
+    expect(() => parseServerCa('-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n')).toThrow(/not a certificate Fieldbook can read/)
+    expect(() => parseServerCa(read('ca.pem'), new Date(Date.now() + 10 * 86_400_000))).toThrow(/It ended on/)
+  })
+})
+
+describe.skipIf(!made)('the authority Fieldbook keeps', () => {
+  let file = ''
+  let sha256 = ''
+  beforeAll(async () => {
+    file = at('kept.pem')
+    const ca = parseServerCa(read('ca.pem'))
+    sha256 = ca.sha256
+    await writeServerCa(file, ca)
+  })
+
+  it('is written 0600, and read back only as the one config.json names', async () => {
+    expect((await import('node:fs')).statSync(file).mode & 0o777).toBe(0o600)
+    expect(await readServerCa(file, sha256)).toMatchObject({ ok: true, ca: { sha256 } })
+    const other = parseServerCa(read('other.pem')).sha256
+    expect(await readServerCa(file, other)).toMatchObject({ ok: false, problem: { code: 'server-ca-changed' } })
+  })
+
+  it('is refused when others may read or change it, when it is a link, missing, of another owner, or not a certificate', async () => {
+    chmodSync(file, 0o644)
+    expect(await readServerCa(file, sha256)).toMatchObject({ ok: false, problem: { code: 'server-ca-mode', message: expect.stringMatching(/mode 644; Fieldbook writes it 600\)\. Run fieldbook setup again/) } })
+    chmodSync(file, 0o600)
+    const link = at('link.pem')
+    symlinkSync(file, link)
+    expect(await readServerCa(link, sha256)).toMatchObject({ ok: false, problem: { code: 'server-ca-not-plain', message: expect.stringContaining('(it is a link)') } })
+    expect(await readServerCa(at('none.pem'), sha256)).toMatchObject({ ok: false, problem: { code: 'server-ca-missing' } })
+    expect(await readServerCa(file, sha256, { uid: (process.getuid?.() ?? 0) + 1 })).toMatchObject({ ok: false, problem: { code: 'server-ca-owner' } })
+    writeFileSync(at('junk.pem'), 'junk', { mode: 0o600 })
+    expect(await readServerCa(at('junk.pem'), sha256)).toMatchObject({ ok: false, problem: { code: 'server-ca-unreadable' } })
+  })
+
+  it("is what Fieldbook's requests trust, for the server's origin alone, where config.json names it", async () => {
+    const config: FieldbookConfig = { ...defaultConfig('https://127.0.0.1:8443'), server: { url: 'https://127.0.0.1:8443', caSha256: sha256 } }
+    expect(await serverTrustOf(file, config)).toEqual({ origin: 'https://127.0.0.1:8443', ca: parseServerCa(read('ca.pem')).pem })
+    expect(await serverTrustOf(file, defaultConfig('https://127.0.0.1:8443'))).toBeUndefined()
+    await expect(serverTrustOf(at('none.pem'), config)).rejects.toThrow(/is not there/)
+  })
+})
+
+describe.skipIf(!made)("requests to a server signed by its own authority", () => {
+  const servers: Server[] = []
+  let https = ''
+  let http = ''
+  beforeAll(async () => {
+    const health = JSON.stringify({ status: 'ok', service: 'strata', gateway: '0.1.0' })
+    const secure = createHttpsServer({ key: read('server.key'), cert: read('server.pem') }, (_request, response) => response.writeHead(200, { 'content-type': 'application/json' }).end(health))
+    const plain = createServer((request, response) => {
+      if (request.url === '/v1/outcrop/ca.crt') response.writeHead(200, { 'content-type': 'application/x-pem-file' }).end(read('ca.pem'))
+      else if (request.url === '/v1/outcrop/two.crt') response.end()
+      else response.writeHead(404, { 'content-type': 'application/json' }).end('{"error":{"code":"no_ca"}}')
+    })
+    for (const server of [secure, plain]) {
+      servers.push(server)
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    }
+    https = `https://127.0.0.1:${(secure.address() as AddressInfo).port}`
+    http = `http://127.0.0.1:${(plain.address() as AddressInfo).port}`
+  })
+  afterAll(async () => {
+    for (const server of servers) {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  it('trusts the authority for its own origin only, and the computer\'s own trust stays as it was', async () => {
+    const ca = read('ca.pem')
+    expect((await getHealth(https, { trust: { origin: https, ca } })).service).toBe('strata')
+    // Not trusted without it, nor for another origin.
+    const without = await getHealth(https).catch((error: unknown) => error)
+    expect(without).toBeInstanceOf(OutcropError)
+    expect((without as OutcropError).code).toBe('certificate')
+    const elsewhere = await getHealth(https, { trust: { origin: 'https://127.0.0.1:1', ca } }).catch((error: unknown) => error)
+    expect((elsewhere as OutcropError).code).toBe('certificate')
+    // Nor by another authority.
+    const other = await getHealth(https, { trust: { origin: https, ca: read('other.pem') } }).catch((error: unknown) => error)
+    expect((other as OutcropError).code).toBe('certificate')
+  })
+
+  it('fetches the authority from the CA route, and says when the server has none', async () => {
+    expect((await fetchServerCa(http)).sha256).toBe(opensslFingerprint('ca.pem'))
+    await expect(fetchServerCa('http://127.0.0.1:1')).rejects.toThrow(OutcropError)
+  })
+})
+
+describe('config.json and the agent', () => {
+  const sha = 'C9:42:28:26:CD:EF:70:29:A3:D7:1E:0C:F3:57:97:E3:93:EF:28:75:FF:A7:53:75:9C:DC:9B:7A:1E:4C:D7:96'
+
+  it("keeps the authority's fingerprint with an https server only, written as Fieldbook writes it", () => {
+    const base = { version: 1, server: { url: 'https://YOUR-SERVER.local:8443', caSha256: sha } }
+    expect(validateConfig(base)).toMatchObject({ ok: true, config: { server: { url: 'https://YOUR-SERVER.local:8443', caSha256: sha } } })
+    expect(validateConfig({ version: 1, server: { url: 'https://YOUR-SERVER.local:8443' } })).toMatchObject({ ok: true, config: { server: { url: 'https://YOUR-SERVER.local:8443' } } })
+    expect(validateConfig({ ...base, server: { ...base.server, caSha256: sha.toLowerCase() } })).toMatchObject({ ok: false, problems: [{ field: 'server.caSha256' }] })
+    expect(validateConfig({ ...base, server: { url: 'http://YOUR-SERVER.local:8080', caSha256: sha } })).toMatchObject({ ok: false, problems: [{ field: 'server.caSha256', message: expect.stringMatching(/for a server reached over HTTPS/) }] })
+  })
+
+  it("gives dsh the authority as NODE_EXTRA_CA_CERTS, after the person's NODE_ variables are left out", () => {
+    const options = { dshHome: '/h/dsh', agentsHome: '/h/agents', serverUrl: 'https://YOUR-SERVER.local:8443' }
+    const { env, removed } = dshEnvironment({ NODE_EXTRA_CA_CERTS: '/tmp/theirs.pem', node_extra_ca_certs: '/tmp/x', PATH: '/usr/bin' }, { ...options, serverCaFile: '/h/config/server-ca.pem' })
+    expect(env['NODE_EXTRA_CA_CERTS']).toBe('/h/config/server-ca.pem')
+    expect(env['node_extra_ca_certs']).toBeUndefined()
+    expect(removed).toEqual(['NODE_EXTRA_CA_CERTS', 'node_extra_ca_certs'])
+    expect(dshEnvironment({ NODE_EXTRA_CA_CERTS: '/tmp/theirs.pem' }, options).env['NODE_EXTRA_CA_CERTS']).toBeUndefined()
+  })
+
+  it("counts the authority's file in the agent's configuration hash, and leaves the hash of a setup without one as it was", () => {
+    const config = defaultConfig('https://YOUR-SERVER.local:8443')
+    const facts = { config, dshVersion: '0.2.2-rc.5', nodeVersion: '24.22.3', patch: 'x' }
+    const without = agentConfigHash(facts)
+    expect(agentConfigHash({ ...facts, serverCaSha256: undefined })).toBe(without)
+    expect(agentConfigHash({ ...facts, serverCaSha256: sha })).not.toBe(without)
+    expect(agentConfigHash({ ...facts, serverCaSha256: 'not-as-named:server-ca-changed' })).not.toBe(agentConfigHash({ ...facts, serverCaSha256: sha }))
+  })
+})

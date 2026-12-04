@@ -18,6 +18,7 @@ import { PROVIDER_ID } from '../rows.ts'
 import type { FieldbookPaths } from '../paths.ts'
 import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import { redactedTail, redactSecrets } from '../redact.ts'
+import { readServerCa } from '../server-ca.ts'
 import type { SandboxRunnerOptions } from '../sandbox-runner.ts'
 import { DeadlineError, withDeadline } from './deadline.ts'
 import { providerBaseUrl, runDump } from './dsh.ts'
@@ -75,6 +76,11 @@ export interface StartPlan {
   readonly modules: ModuleFolderInput
   /** The agents' home dsh is given (DSH_AGENTS_HOME): Fieldbook's own, or the person's ~/.agents (useAgentsHome). */
   readonly agentsHome: AgentsHome
+  /**
+   * The server's own certificate authority dsh is given (NODE_EXTRA_CA_CERTS), where config.json names one: its file,
+   * and the fingerprint config.json names, which the checks hold the file to (checkPlanCopy).
+   */
+  readonly serverCa: { readonly file: string; readonly sha256: string } | undefined
   readonly dshVersion: string
   readonly nodeVersion: string
   /** The fingerprint of all of it (agentConfigHash): a running agent with another one runs something older. */
@@ -135,7 +141,11 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
   const patchOptions = { appVersion, sandboxRunner: sandbox, guardPlugin }
   const patch = generatePatch(config, patchOptions)
   const homes = { dshHome: paths.dshHome, agentsHome: paths.agentsHome, useAgentsHome: config.options.useAgentsHome }
-  const { env: dshEnv, removed, proxies } = dshEnvironment(env, { ...homes, serverUrl: config.server.url })
+  const serverCa = config.server.caSha256 === undefined ? undefined : { file: paths.serverCa, sha256: config.server.caSha256 }
+  // The fingerprint the file has now, for the plan's own: a file that is not the one config.json names fails the checks.
+  const caNow = serverCa === undefined ? undefined : await readServerCa(serverCa.file, serverCa.sha256)
+  const serverCaSha256 = caNow === undefined ? undefined : caNow.ok ? caNow.ca.sha256 : `not-as-named:${caNow.problem.code}`
+  const { env: dshEnv, removed, proxies } = dshEnvironment(env, { ...homes, serverUrl: config.server.url, serverCaFile: serverCa?.file })
   return {
     appVersion,
     config,
@@ -148,9 +158,10 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
     providerBaseUrl: providerBaseUrl(config, patchOptions),
     modules: { dshRoot, nodePath, home, optionalModules: pin.optionalModules },
     agentsHome: agentsHomeFor(env, homes),
+    serverCa,
     dshVersion: version,
     nodeVersion,
-    configHash: agentConfigHash({ config, dshVersion: version, nodeVersion, patch }),
+    configHash: agentConfigHash({ config, dshVersion: version, nodeVersion, patch, serverCaSha256 }),
     environment: { removed, proxies },
     install,
     nodePath,
@@ -214,8 +225,10 @@ export async function writePlanCopies(plan: StartPlan, patchFile: string): Promi
 
 /**
  * The copy of the patch dsh is given, exactly as written for this plan (a plain file of the person's, mode 0600);
- * dsh's copy of Fieldbook's guard plugin, which the patch names, the same way, and exactly as built; and the guard as
- * installed with the core, exactly as built (its digest is the one built in). Within a deadline.
+ * dsh's copy of Fieldbook's guard plugin, which the patch names, the same way, and exactly as built; the guard as
+ * installed with the core, exactly as built (its digest is the one built in); and the server's certificate authority
+ * dsh is given, where there is one: a plain file of the person's that only they can read or change, the certificate
+ * config.json names by its fingerprint (readServerCa). Within a deadline.
  * @returns the findings; none when all are as they should be.
  */
 export async function checkPlanCopy(plan: StartPlan, patchFile: string): Promise<CheckFinding[]> {
@@ -224,7 +237,15 @@ export async function checkPlanCopy(plan: StartPlan, patchFile: string): Promise
     ...(await checkGuardCopy(plan.guardPlugin)),
     ...(await checkGuardPlugin(plan.guardSource)),
     ...(plan.sandbox?.socketsFile === undefined ? [] : await checkSocketsFile({ dataDir: dirname(plan.sandbox.socketsFile) }, plan.sockets)),
+    ...(await serverCaFindings(plan)),
   ]).catch((error: unknown) => [stepFinding(error, `The privacy check could not read ${patchFile}, ${plan.guardPlugin} or ${plan.guardSource}`)])
+}
+
+/** The finding for a server certificate authority that is not the one config.json names; none when it is, or there is none. */
+async function serverCaFindings(plan: StartPlan): Promise<CheckFinding[]> {
+  if (plan.serverCa === undefined) return []
+  const read = await readServerCa(plan.serverCa.file, plan.serverCa.sha256)
+  return read.ok ? [] : [{ code: read.problem.code, message: read.problem.message }]
 }
 
 /** The outcome of the dump and its check. */

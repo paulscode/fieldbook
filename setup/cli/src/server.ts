@@ -98,7 +98,7 @@ export async function outcropHealth(url: string, https: boolean): Promise<Outcro
     health = await getHealth(url, { timeoutMs: 10_000 })
   } catch (error) {
     const host = new URL(url).host
-    if (error instanceof OutcropError && (error.code === 'unreachable' || error.code === 'timeout')) {
+    if (error instanceof OutcropError && (error.code === 'unreachable' || error.code === 'timeout' || error.code === 'certificate')) {
       throw new ServerProblem(
         https ? error.message : `${error.message} Is the server on, and is this computer on the same network? Check the name: it is the one in your Outcrop console's address.`,
         https ? [HTTPS_FIX] : [],
