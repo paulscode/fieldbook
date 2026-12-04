@@ -32,7 +32,7 @@ import type {
 import { FolderRefusedError } from './backend/AgentBackend.ts'
 import { GoalKeeper } from './goals.ts'
 import { budgetNotice, compactDialog, HANDOFF_REQUEST, HANDOFF_WAITING, handoffPrompt } from './meter.ts'
-import { decide, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from './conversations.ts'
+import { decide, rateLine, rateNotice, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from './conversations.ts'
 import { badgeTooltip, Notifier } from './notify.ts'
 import type { SessionStand } from './notify.ts'
 import { Attachments, CostBook, fileCost, pictureCost, textCost } from './context/attach.ts'
@@ -307,6 +307,8 @@ export function planPrompt(plan: string): PromptPart[] {
 /** Where the sessions deleted here are remembered (dsh lists them until it next starts), and the sessions seen. */
 const DELETED_KEY = 'fieldbook.deletedSessions'
 const SEEN_KEY = 'fieldbook.seenSessions'
+/** Where the changes already told in a notification are remembered, so that another window does not tell them again. */
+const NOTIFIED_KEY = 'fieldbook.notified'
 
 /** How long after an export the same session's is not made again: one editor per click. */
 export const EXPORT_PAUSE_MS = 1500
@@ -411,6 +413,8 @@ export class FieldbookHost {
   readonly #budgetDismissed = new Set<string>()
   /** What changed in this folder's sessions, for notifications; and the badge last set. */
   readonly #notifier = new Notifier()
+  /** Whether a session's goal goes on by itself, as dsh last said at one of its turn ends. */
+  readonly #goalGoesOn = new Map<string, boolean>()
   #badge = ''
   /** Sets the agent's subagent limit as the server and the setting say (PLAN §3.4). */
   #governor: SubagentGovernor | undefined
@@ -2412,7 +2416,11 @@ export class FieldbookHost {
       this.#backend = backend
       const made = backend
       this.#governor?.dispose()
-      this.#governor = new SubagentGovernor((limit) => made.setSubagentLimit(limit), this.#env.log)
+      this.#governor = new SubagentGovernor((limit) => made.setSubagentLimit(limit), this.#env.log, (why) => {
+        if (why === undefined) this.#notices.delete('subagent-limit')
+        else this.#notices.set('subagent-limit', { id: 'subagent-limit', tone: 'warning', text: `Fieldbook could not set the agent's subagent limit as your setting and the server say: ${showControls(why)} The agent keeps the limit it had; Fieldbook tries again when the number changes.`, actions: [] })
+        this.#refresh()
+      })
       this.#backendHome = paths.dataDir
       this.#watch(backend)
       this.#monitor = await (this.#setup.monitor ?? defaultMonitor)(paths).catch((error: unknown) => {
@@ -2595,7 +2603,11 @@ export class FieldbookHost {
         // A turn of a session with a goal ended (open here or not): its round limit is kept before its next round.
         const backend = this.#backend
         // Every turn end is looked at (dsh's list does not say a goal was made since it was read): one question each.
-        if (!change.running && backend?.capabilities.goals === true && change.sessionId !== this.#controller?.sessionId && known?.parentSessionId === undefined && !isChat(presetOf(known))) void this.#goals.checkListed(change.sessionId, backend, known !== undefined && isFullAccess(known))
+        if (!change.running && backend?.capabilities.goals === true && change.sessionId !== this.#controller?.sessionId && known?.parentSessionId === undefined && !isChat(presetOf(known))) void this.#goals.checkListed(change.sessionId, backend, known !== undefined && isFullAccess(known)).then((state) => {
+            // Whether dsh starts another round by itself: "finished" waits for the goal (PLAN §4.4).
+            this.#goalGoesOn.set(change.sessionId, state !== undefined && state.phase === 'active' && state.armed)
+            this.#refresh()
+          })
         if (change.sessionId === this.#controller?.sessionId) this.#controller.listedRunning(change.running)
         break
       }
@@ -2885,20 +2897,34 @@ export class FieldbookHost {
   #tell(): void {
     if (this.#backend?.state.kind !== 'ready') return
     const waiting = new Map<string, 'ok' | 'answer'>()
-    for (const request of this.#pendingApprovals.values()) waiting.set(request.interaction.sessionId, 'ok')
-    for (const request of this.#pendingQuestions.values()) if (!waiting.has(request.interaction.sessionId)) waiting.set(request.interaction.sessionId, 'answer')
+    const asked = new Map<string, string>()
+    for (const request of this.#pendingApprovals.values()) {
+      waiting.set(request.interaction.sessionId, 'ok')
+      asked.set(request.interaction.sessionId, request.interaction.eventId)
+    }
+    for (const request of this.#pendingQuestions.values()) {
+      if (waiting.has(request.interaction.sessionId)) continue
+      waiting.set(request.interaction.sessionId, 'answer')
+      asked.set(request.interaction.sessionId, request.interaction.eventId)
+    }
     const all = [...this.#sessions.values()].filter((session) => !this.#isDeleted(session.sessionId) && !this.#archived.has(session.sessionId))
     const stands = new Map<string, SessionStand>()
     for (const session of all) {
       if (session.parentSessionId !== undefined || !this.#inWorkspace(session.cwd)) continue
       // The open session's own turn, as its events say; the others', as dsh's list says.
       const running = session.sessionId === this.#controller?.sessionId ? this.#controller.projection.conversation.running : session.running
-      const busy = running || all.some((child) => child.parentSessionId === session.sessionId && child.running)
-      stands.set(session.sessionId, { title: session.title, busy, waiting: waiting.get(session.sessionId) })
+      // A goal that goes on (its next round starts by itself) keeps the session busy too: no "finished" between rounds.
+      const goalOn = session.sessionId === this.#controller?.sessionId ? this.#controller.projection.conversation.goal?.phase === 'active' && this.#goals.view(this.#controller)?.waiting !== true : (this.#goalGoesOn.get(session.sessionId) ?? listedGoalActive(session))
+      const busy = running || goalOn || all.some((child) => child.parentSessionId === session.sessionId && child.running)
+      stands.set(session.sessionId, { title: session.title, busy, waiting: waiting.get(session.sessionId), stamp: asked.get(session.sessionId) ?? String(session.updatedAt ?? '') })
     }
     const setting = this.#env.settings().notify
     const notifications = this.#notifier.observe(stands, setting === 'always' || (setting === 'whenHidden' && !this.#visible))
     for (const notification of notifications) {
+      // Told once on this computer: two windows on the same workspace see the same change.
+      const told = parseIds(this.#env.recall(NOTIFIED_KEY))
+      if (told.includes(notification.key)) continue
+      void this.#env.remember(NOTIFIED_KEY, JSON.stringify([...told, notification.key].slice(-200)))
       void this.#env.notify(notification.text).then(async (show) => {
         if (!show) return
         await this.#env.command('showPanel')
@@ -2987,7 +3013,7 @@ export class FieldbookHost {
     if (view === undefined) return undefined
     const settings = this.#env.settings()
     const decision = decide(settings.subagents, this.#monitor?.facts.status, this.#rootsRunning())
-    return { ...view, subagents: subagentsLine(settings.subagents, decision), workflows: workflowsLine(settings.workflows, decision) }
+    return { ...view, subagents: subagentsLine(settings.subagents, decision), workflows: workflowsLine(settings.workflows, decision), rate: rateLine(this.#monitor?.facts.status) }
   }
 
   /** The open session's conversation, with its goal as the keeper knows it (whether dsh starts its rounds by itself). */
@@ -3102,6 +3128,11 @@ export class FieldbookHost {
     // This computer's conversations taking turns on the server (PLAN §4.9).
     const turns = takingTurns(this.#monitor?.facts.status, this.#rootsRunning(), this.#subagentsRunning(), conversation?.context.used, this.#monitor?.facts.status?.speed.readsTokS ?? undefined)
     if (turns !== undefined) notices.push(turns)
+    // Near the token's limit of requests a minute (PLAN §3.4): the open session's attempts in the last minute.
+    const since = this.#now() - 60_000
+    const recent = this.#controller?.projection.memory.events.filter((event) => event.type === 'assistant/attempt' && event.time >= since).length ?? 0
+    const rate = rateNotice(this.#monitor?.facts.status, recent)
+    if (rate !== undefined) notices.push(rate)
     // The session is long: starting fresh will be faster (PLAN §4.8), said between turns until dismissed.
     const used = conversation?.context.used
     if (this.#handoff !== undefined && this.#handoff.sessionId === openSession) notices.push({ id: 'handoff', tone: 'info', text: HANDOFF_WAITING, actions: [] })
@@ -3377,6 +3408,14 @@ export class FieldbookHost {
 /** A chip offered for a folder, as a key: accepted only with that folder's session. */
 function offerKey(folder: string, chip: ContextChip): string {
   return `${folder}\0${chipKey(chip)}`
+}
+
+/** dsh's list says the session has a goal that is active (its summary's `goal` value; it may be older than now). */
+function listedGoalActive(session: SessionSummary): boolean {
+  const goal = session.projections['goal']
+  if (typeof goal !== 'object' || goal === null) return false
+  const inner = (goal as Record<string, unknown>)['goal']
+  return typeof inner === 'object' && inner !== null && (inner as Record<string, unknown>)['phase'] === 'active'
 }
 
 /** The preset dsh's list says a session has, when it says. */

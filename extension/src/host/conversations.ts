@@ -6,7 +6,7 @@
 // Nothing here lets the model change the limit: it is worked out by the host from the server's status and the
 // settings, and set through the supervisor's control socket, which the agent's commands cannot reach. The model's
 // tools name no setting.
-import { capacityFromStatus, subagentLimit } from '@fieldbook/shared'
+import { capacityFromStatus, subagentLimit, UNREPORTED_CAPACITY } from '@fieldbook/shared'
 import type { OutcropStatus, SubagentLimitDecision, SubagentSetting } from '@fieldbook/shared'
 import type { PanelNotice } from '../shared/model.ts'
 import { readTime } from './context/estimate.ts'
@@ -22,8 +22,32 @@ export type KnownStatus = OutcropStatus | null | undefined
 
 /** The limit for each session, from the setting, the server and the sessions running here (0 counts as 1). */
 export function decide(setting: SubagentSetting, status: KnownStatus, sessionsRunning: number): SubagentLimitDecision {
-  // Not asked yet: counted as a server that does not say, which is the cautious case.
-  return subagentLimit({ setting, server: capacityFromStatus(status ?? null), sessionsRunning })
+  // Not asked yet: counted as a server that does not say, with this computer's token allowing one request at a time
+  // (the cautious case: a number set does not plan past a limit nobody has read yet).
+  if (status === undefined) return subagentLimit({ setting, server: { ...UNREPORTED_CAPACITY, tokenConcurrency: 1 }, sessionsRunning })
+  return subagentLimit({ setting, server: capacityFromStatus(status), sessionsRunning })
+}
+
+/** The server menu's line about the token's limit on requests a minute (PLAN §3.4); none without one. */
+export function rateLine(status: KnownStatus): string | undefined {
+  const rpm = status?.you.token.rpm
+  if (typeof rpm !== 'number') return rpm === 'unclear' ? "This server did not say clearly how many requests a minute this computer's token may make." : undefined
+  return `This computer's token may make ${rpm} ${rpm === 1 ? 'request' : 'requests'} a minute: past that the server refuses the next until the minute has passed.`
+}
+
+/**
+ * What the panel says when the open session's requests near the token's limit a minute: from 80% of it. `recent` is
+ * how many requests the session began in the last minute (its steps' attempts).
+ */
+export function rateNotice(status: KnownStatus, recent: number): PanelNotice | undefined {
+  const rpm = status?.you.token.rpm
+  if (typeof rpm !== 'number' || rpm <= 0 || recent < Math.ceil(rpm * 0.8)) return undefined
+  return {
+    id: 'rate',
+    tone: 'warning',
+    text: `This session made ${recent} ${recent === 1 ? 'request' : 'requests'} to the server in the last minute, and this computer's token may make ${rpm} a minute: past that the server refuses the next, and the turn stops with an error. Send again in a minute if it does.`,
+    actions: [],
+  }
 }
 
 /** The server menu's line about subagents (PLAN §4.9): what the setting means here, and why. */
@@ -50,9 +74,13 @@ export class SubagentGovernor {
   #timer: ReturnType<typeof setTimeout> | undefined
   #setting = false
 
-  constructor(set: (limit: { readonly depth: 0 | 1; readonly atOnce: number }) => Promise<void>, log: { info(line: string): void; warn(line: string): void }) {
+  readonly #failed: ((why: string | undefined) => void) | undefined
+
+  /** @param failed - told why the limit could not be set (`undefined` once it was set again). */
+  constructor(set: (limit: { readonly depth: 0 | 1; readonly atOnce: number }) => Promise<void>, log: { info(line: string): void; warn(line: string): void }, failed?: (why: string | undefined) => void) {
     this.#set = set
     this.#log = log
+    this.#failed = failed
   }
 
   /** The limit as worked out now: set in the agent once it has stayed so for SETTLE_MS. */
@@ -77,8 +105,11 @@ export class SubagentGovernor {
       await this.#set(wanted)
       this.#applied = key
       this.#log.info(`The agent's subagent limit is now depth ${wanted.depth}, ${wanted.atOnce} at a time.`)
+      this.#failed?.(undefined)
     } catch (error) {
-      this.#log.warn(`The agent's subagent limit was not set: ${error instanceof Error ? error.message : String(error)}`)
+      const why = error instanceof Error ? error.message : String(error)
+      this.#log.warn(`The agent's subagent limit was not set: ${why}`)
+      this.#failed?.(why)
     } finally {
       this.#setting = false
     }

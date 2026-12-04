@@ -29,7 +29,9 @@ describe("the extension's settings", () => {
   })
 
   it('takes a subagent count dsh would not, a budget too small, or an unknown choice for the default', () => {
-    for (const subagents of [-1, 9, 2.5, 'many', '12', null]) expect(readSettings((key) => ({ subagents })[key])).toMatchObject({ subagents: 'auto' })
+    for (const subagents of [-1, 2.5, 'many', null]) expect(readSettings((key) => ({ subagents })[key])).toMatchObject({ subagents: 'auto' })
+    // Above dsh's own most: that most.
+    for (const subagents of [9, '12', 100]) expect(readSettings((key) => ({ subagents })[key])).toMatchObject({ subagents: 8 })
     for (const sessionBudgetTokens of [0, 999, 1.5, '60000']) expect(readSettings((key) => ({ sessionBudgetTokens })[key])).toMatchObject({ sessionBudgetTokens: 60_000 })
     expect(readSettings((key) => ({ notify: 'loud', goals: true, workflows: true })[key])).toMatchObject({ notify: 'whenHidden', goals: false, workflows: false })
   })

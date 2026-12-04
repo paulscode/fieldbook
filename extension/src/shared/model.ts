@@ -638,6 +638,8 @@ export interface ServerView {
   readonly subagents?: string | undefined
   /** What the workflows setting means here, when it is on. */
   readonly workflows?: string | undefined
+  /** The token's limit of requests a minute, in words, when it has one. */
+  readonly rate?: string | undefined
 }
 
 /** The phases of a turn, PLAN §4.4. */

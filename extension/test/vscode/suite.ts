@@ -430,11 +430,12 @@ const tests: [string, () => Promise<void>][] = [
       const host = testing.host()
       const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
       // A file of its own: an earlier test changed math.js.
-      writeFileSync(join(workspace, 'problem.js'), 'export function add(a, b) {\n  return a + b\n}\n')
+      // Twenty lines, the problem on the tenth: only the seventh to the thirteenth go.
+      writeFileSync(join(workspace, 'problem.js'), Array.from({ length: 20 }, (_, index) => `const line${index + 1} = ${index + 1}`).join('\n') + '\n')
       const math = vscode.Uri.file(join(workspace, 'problem.js'))
       const problems = vscode.languages.createDiagnosticCollection('fieldbook-test')
       try {
-        const diagnostic = new vscode.Diagnostic(new vscode.Range(1, 2, 1, 8), "'return' is fine, but this is a test problem.", vscode.DiagnosticSeverity.Error)
+        const diagnostic = new vscode.Diagnostic(new vscode.Range(9, 2, 9, 8), "'return' is fine, but this is a test problem.", vscode.DiagnosticSeverity.Error)
         diagnostic.source = 'test'
         problems.set(math, [diagnostic])
         await vscode.window.showTextDocument(math)
@@ -443,27 +444,29 @@ const tests: [string, () => Promise<void>][] = [
         let seen: string[] = []
         const deadline = Date.now() + 20_000
         while (fix === undefined && Date.now() < deadline) {
-          const actions = await vscode.commands.executeCommand<vscode.CodeAction[]>('vscode.executeCodeActionProvider', math, new vscode.Range(1, 2, 1, 8))
+          const actions = await vscode.commands.executeCommand<vscode.CodeAction[]>('vscode.executeCodeActionProvider', math, new vscode.Range(9, 2, 9, 8))
           seen = actions.map((action) => action.title)
           fix = actions.find((action) => action.title === 'Fix with Fieldbook')
           if (fix === undefined) await new Promise((resolve) => setTimeout(resolve, 200))
         }
         assert.ok(fix?.command, `the quick fix is offered (offered: ${JSON.stringify(seen)}; problems: ${JSON.stringify(vscode.languages.getDiagnostics(math).map((each) => each.message))}; trusted: ${vscode.workspace.isTrusted})`)
         await vscode.commands.executeCommand(fix.command.command, ...(fix.command.arguments ?? []))
-        await until(() => host.state.composer.offered.some((chip) => chip.kind === 'problems' && chip.line === 2), 'the problem attached')
+        await until(() => host.state.composer.offered.some((chip) => chip.kind === 'problems' && chip.line === 10), 'the problem attached')
         await until(() => testing.messages.sent.some((message) => message.type === 'draft' && message.text === 'Fix the attached problem.'), 'its words')
         // The problems of the folder, from the message box's menu.
         await host.handle({ type: 'attach', what: 'problems-folder' })
         await until(() => host.state.composer.offered.some((chip) => chip.kind === 'problems' && chip.path === undefined), 'the folder\'s problems')
         const before = fake.prompts.length
-        await host.handle({ type: 'send', text: 'Fix the attached problem.', chips: host.state.composer.offered, how: 'queue' })
+        // The problems alone: the open file's own chip (problem.js, whole) is left out here.
+        await host.handle({ type: 'send', text: 'Fix the attached problem.', chips: host.state.composer.offered.filter((chip) => chip.kind === 'problems'), how: 'queue' })
         await until(() => fake.prompts.length > before, 'the message')
         const parts = fake.prompts.at(-1)?.parts ?? []
         const sent = parts.map((part) => (part.type === 'text' ? part.text : '')).join('\n---\n')
-        assert.ok(sent.includes('A problem VS Code reports in problem.js at line 2, with the lines around it:'), sent)
-        assert.ok(sent.includes("- problem.js:2:3 error (test): 'return' is fine, but this is a test problem."), sent)
-        // The problem's lines, and no more of the file than the lines around it.
-        assert.ok(sent.includes('   2    return a + b'), sent)
+        assert.ok(sent.includes('A problem VS Code reports in problem.js at line 10, with the lines around it:'), sent)
+        assert.ok(sent.includes("- problem.js:10:3 error (test): 'return' is fine, but this is a test problem."), sent)
+        // The problem's lines, and no more of the file than the three lines either side.
+        for (const line of [7, 10, 13]) assert.ok(sent.includes(`${String(line).padStart(4)}  const line${line} = ${line}`), sent)
+        for (const line of [1, 6, 14, 20]) assert.ok(!sent.includes(`const line${line} = ${line}\n`) && !sent.includes(`const line${line} = ${line}\``), sent)
         assert.ok(sent.includes('Problems VS Code reports in this folder:'), sent)
         // The changes: VS Code's Git is off in this profile, and the panel says so.
         await host.handle({ type: 'attach', what: 'changes' })
@@ -491,6 +494,28 @@ const tests: [string, () => Promise<void>][] = [
       // Answered in another window: gone here too.
       fake.requestGone(eventId)
       await until(() => (testing.badge()?.value ?? 0) === counted - 1 && testing.badge()?.tooltip.includes('needs you') !== true, 'the badge without it')
+    },
+  ],
+  [
+    "a workspace's own settings cannot turn goals, subagents or workflows on: only the person's",
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      const fieldbook = vscode.workspace.getConfiguration('fieldbook')
+      // Application-scoped: VS Code takes no workspace value for them.
+      for (const key of ['goals', 'subagents', 'workflows']) assert.equal(fieldbook.inspect(key)?.workspaceValue, undefined)
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
+      mkdirSync(join(workspace, '.vscode'), { recursive: true })
+      writeFileSync(join(workspace, '.vscode', 'settings.json'), JSON.stringify({ 'fieldbook.goals': 'on', 'fieldbook.subagents': 4, 'fieldbook.workflows': 'on', 'fieldbook.thinking': 'on' }))
+      try {
+        // The folder's own value of an ordinary setting is read: the file has been taken in.
+        await until(() => host.state.composer.newSession.thinking, "the folder's settings read")
+        assert.equal(host.state.composer.newSession.keepGoing, false)
+      } finally {
+        writeFileSync(join(workspace, '.vscode', 'settings.json'), '{}')
+      }
+      await until(() => !host.state.composer.newSession.thinking, "the folder's settings gone")
     },
   ],
   [

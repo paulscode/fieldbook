@@ -27,11 +27,15 @@ export interface SessionStand {
   readonly busy: boolean
   /** It waits for an approval (`ok`) or answers (`answer`). */
   readonly waiting: 'ok' | 'answer' | undefined
+  /** What tells this change from another of the same session: the request's id, or when the session last changed. */
+  readonly stamp?: string
 }
 
 export interface Notification {
   readonly sessionId: string
   readonly text: string
+  /** The same in every window that sees the same change: it is told once. */
+  readonly key: string
 }
 
 /** Turns the sessions' changes into notifications: each change once, and nothing for how things stood at first. */
@@ -51,9 +55,9 @@ export class Notifier {
       const before = was.get(sessionId)
       if (before === undefined) continue
       if (stand.waiting !== undefined && before.waiting === undefined) {
-        out.push({ sessionId, text: stand.waiting === 'ok' ? `Fieldbook needs your OK: ${plainTitle(stand.title)}` : `Fieldbook has a question for you: ${plainTitle(stand.title)}` })
+        out.push({ sessionId, key: `${sessionId}:needs:${stand.stamp ?? ''}`, text: stand.waiting === 'ok' ? `Fieldbook needs your OK: ${plainTitle(stand.title)}` : `Fieldbook has a question for you: ${plainTitle(stand.title)}` })
       } else if (before.busy && !stand.busy && stand.waiting === undefined) {
-        out.push({ sessionId, text: `Fieldbook finished: ${plainTitle(stand.title)}` })
+        out.push({ sessionId, key: `${sessionId}:finished:${stand.stamp ?? ''}`, text: `Fieldbook finished: ${plainTitle(stand.title)}` })
       }
     }
     return out

@@ -2,7 +2,7 @@
 // when it changes; the subagent and workflow tools only when allowed; what the panel says when conversations take turns.
 import { describe, expect, it, vi } from 'vitest'
 import { parseStatus } from '@fieldbook/shared'
-import { decide, SETTLE_MS, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
+import { decide, rateLine, rateNotice, SETTLE_MS, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
 import { harness, until } from './host-harness.ts'
 
 /** A server's status: answering `atOnce` conversations at once, keeping `keptReady`, with `running` requests now. */
@@ -17,6 +17,9 @@ describe('the subagent limit', () => {
     )
     expect(decide('auto', null, 1)).toMatchObject({ depth: 0, atOnce: 0 })
     expect(decide('auto', undefined, 1)).toMatchObject({ depth: 0, atOnce: 0 })
+    // Before the status is read, a number set does not plan past a token's limit nobody has read yet.
+    expect(decide(2, undefined, 1)).toMatchObject({ depth: 0, atOnce: 0 })
+    expect(decide(2, null, 1)).toMatchObject({ depth: 1, atOnce: 2 })
     expect(decide('auto', status(4, 4), 1)).toMatchObject({ depth: 1, atOnce: 3 })
   })
 
@@ -111,5 +114,35 @@ describe('subagents, through the host', () => {
     await until(() => h.backend.subagentLimits.length === 3, 'subagents off', SETTLE_MS + 2000)
     expect(h.backend.subagentLimits.at(-1)).toEqual({ depth: 0, atOnce: 0 })
     await h.host.dispose()
+  })
+
+  it('says in the panel when the agent did not take the limit, and no more once it did', async () => {
+    const h = harness({ settings: { subagents: 2 }, status: status(1, 5) })
+    let fail = true
+    h.backend.setSubagentLimit = async (limit) => {
+      if (fail) throw new Error('The agent is not ready (starting).')
+      h.backend.subagentLimits.push(limit)
+    }
+    await h.host.start()
+    await until(() => h.host.state.notices.some((notice) => notice.id === 'subagent-limit'), 'the notice', SETTLE_MS + 2000)
+    expect(h.host.state.notices.find((notice) => notice.id === 'subagent-limit')?.text).toContain('The agent is not ready (starting).')
+    fail = false
+    h.settings = { subagents: 1 }
+    h.host.environmentChanged()
+    await until(() => !h.host.state.notices.some((notice) => notice.id === 'subagent-limit'), 'the notice gone', SETTLE_MS + 2000)
+    await h.host.dispose()
+  })
+})
+
+describe("the token's limit of requests a minute", () => {
+  const limited = (rpm: number | null) =>
+    parseStatus({ server: { version: '0.1.0', features: ['status'] }, conversations: { at_once: 1, kept_ready: 1 }, queue: { running: 0 }, you: { token: { concurrency: null, rpm }, requests: [] } })
+
+  it('is said in the server menu, and the panel warns as the session nears it', () => {
+    expect(rateLine(limited(20))).toBe("This computer's token may make 20 requests a minute: past that the server refuses the next until the minute has passed.")
+    expect(rateLine(limited(null))).toBeUndefined()
+    expect(rateLine(status(1, 1))).toBe("This server did not say clearly how many requests a minute this computer's token may make.")
+    expect(rateNotice(limited(20), 15)).toBeUndefined()
+    expect(rateNotice(limited(20), 16)?.text).toContain('This session made 16 requests to the server in the last minute')
   })
 })

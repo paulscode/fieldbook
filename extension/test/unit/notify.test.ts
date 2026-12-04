@@ -20,12 +20,12 @@ describe('what a notification says', () => {
     const stand = (busy: boolean, waiting?: 'ok' | 'answer') => ({ title: 'Fix it', busy, waiting })
     expect(notifier.observe(new Map([['s', stand(true, 'ok')]]), true)).toEqual([])
     expect(notifier.observe(new Map([['s', stand(true)]]), true)).toEqual([])
-    expect(notifier.observe(new Map([['s', stand(true, 'answer')]]), true)).toEqual([{ sessionId: 's', text: 'Fieldbook has a question for you: “Fix it”' }])
+    expect(notifier.observe(new Map([['s', stand(true, 'answer')]]), true)).toEqual([{ sessionId: 's', key: 's:needs:', text: 'Fieldbook has a question for you: “Fix it”' }])
     expect(notifier.observe(new Map([['s', stand(true)]]), true)).toEqual([])
     // Not told (the panel is in view): taken in all the same.
     expect(notifier.observe(new Map([['s', stand(false)]]), false)).toEqual([])
     expect(notifier.observe(new Map([['s', stand(true)]]), true)).toEqual([])
-    expect(notifier.observe(new Map([['s', stand(false)]]), true)).toEqual([{ sessionId: 's', text: 'Fieldbook finished: “Fix it”' }])
+    expect(notifier.observe(new Map([['s', stand(false)]]), true)).toEqual([{ sessionId: 's', key: 's:finished:', text: 'Fieldbook finished: “Fix it”' }])
     expect(badgeTooltip(1, 2)).toBe('Fieldbook: 1 session needs you, 2 finished unread')
   })
 })
@@ -99,6 +99,47 @@ describe('notifications and the badge, through the host', () => {
     h.memory.set('fieldbook.seenSessions', JSON.stringify([[other, 5000]]))
     h.host.environmentChanged()
     await until(() => h.badges.at(-1)?.count === 0, 'seen elsewhere')
+    await h.host.dispose()
+  })
+
+  it('says nothing between a goal\'s rounds, and "finished" once the goal stops', async () => {
+    const h = harness()
+    await h.host.start()
+    h.host.setVisible(false)
+    const other = h.backend.addSession({ cwd: '/home/you/project', title: 'Goal session', running: true, preset: 'fieldbook-g' })
+    h.backend.giveGoal(other, 12)
+    await h.host.reloadSessions()
+    for (let round = 0; round < 3; round += 1) {
+      h.backend.touch(other, { running: false })
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      h.backend.touch(other, { running: true })
+      await new Promise((resolve) => setTimeout(resolve, 30))
+    }
+    expect(h.notifications).toEqual([])
+    // It ran out of rounds: its last turn ends, and that is told.
+    h.backend.changeGoalElsewhere(other, { phase: 'blocked', operation: 'block' })
+    h.backend.touch(other, { running: false })
+    await until(() => h.notifications.length === 1, 'finished')
+    expect(h.notifications).toEqual(['Fieldbook finished: “Goal session”'])
+    await h.host.dispose()
+  })
+
+  it('tells a change once on this computer, though two windows see it', async () => {
+    const h = harness()
+    await h.host.start()
+    h.host.setVisible(false)
+    const other = h.backend.addSession({ cwd: '/home/you/project', title: 'Run the build', running: true })
+    await h.host.reloadSessions()
+    const eventId = h.backend.askApproval(other, 'npm run build')
+    await until(() => h.notifications.length === 1, 'told here')
+    expect(h.memory.get('fieldbook.notified')).toContain(`${other}:needs:${eventId}`)
+    // Another window already told the next one: this window does not.
+    h.backend.requestGone(eventId)
+    const next = `event-${Number(eventId.split('-')[1]) + 2}`
+    h.memory.set('fieldbook.notified', JSON.stringify([`${other}:needs:${next}`]))
+    h.backend.askApproval(other, 'npm test')
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(h.notifications).toHaveLength(1)
     await h.host.dispose()
   })
 })

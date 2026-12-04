@@ -7,7 +7,7 @@ import type { Problem } from './context/problems.ts'
 import { MAX_IMAGE_BYTES } from './context/images.ts'
 import type { HostEnvironment, HostSettings, ReviewFile } from './host.ts'
 import { realPathOf } from './paths.ts'
-import { readSettings } from './settings.ts'
+import { PERSON_ONLY, readSettings } from './settings.ts'
 
 /** The most files the "@ File" picker lists. */
 const MAX_LISTED = 20_000
@@ -230,7 +230,8 @@ export class VsCodeEnvironment implements HostEnvironment {
 
   settings(): HostSettings {
     const configuration = vscode.workspace.getConfiguration('fieldbook', this.#chosenRoot())
-    return readSettings((key) => configuration.get<unknown>(key))
+    // Goals, subagents and workflows: the person's own value only (their settings, not the workspace's or a folder's).
+    return readSettings((key) => ((PERSON_ONLY as readonly string[]).includes(key) ? configuration.inspect<unknown>(key)?.globalValue : configuration.get<unknown>(key)))
   }
 
   offeredChips(): readonly ContextChip[] {

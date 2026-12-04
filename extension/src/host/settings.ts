@@ -42,9 +42,16 @@ export const DEFAULT_BUDGET = 60_000
 /** The most subagents at one time a setting may allow: dsh's own default for `maxActiveSubagents`. */
 export const MAX_SUBAGENTS = 8
 
-/** `auto`, `off`, or a whole number of subagents at one time (`"2"` is read as 2); anything else is `auto`. */
+/** `auto`, `off`, or a whole number of subagents at one time (`"2"` is read as 2; above 8, 8); anything else is `auto`. */
 function subagentSetting(value: unknown): SubagentSetting {
   if (value === 'off') return 'off'
-  const count = typeof value === 'number' ? value : typeof value === 'string' && /^\d{1,2}$/.test(value) ? Number(value) : undefined
-  return count !== undefined && Number.isSafeInteger(count) && count >= 0 && count <= MAX_SUBAGENTS ? count : 'auto'
+  const count = typeof value === 'number' ? value : typeof value === 'string' && /^\d{1,3}$/.test(value) ? Number(value) : undefined
+  // dsh's own most, for a number above it.
+  return count !== undefined && Number.isSafeInteger(count) && count >= 0 ? Math.min(count, MAX_SUBAGENTS) : 'auto'
 }
+
+/**
+ * The settings a repository's own `.vscode/settings.json` (or a folder's) may not widen: goals, subagents and workflows
+ * let the agent carry on, or start more conversations, by itself. Only the person's own value is read for them.
+ */
+export const PERSON_ONLY = ['goals', 'subagents', 'workflows'] as const

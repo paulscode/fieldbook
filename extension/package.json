@@ -301,8 +301,8 @@
             "Every new session can keep going by itself, and \"Keep going until done\" is ticked for its first message."
           ],
           "default": "off",
-          "scope": "resource",
-          "description": "Whether new sessions keep going by themselves until their first message is done: a round at a time, at most 12 rounds, each a turn in the session's own mode. Pause and Clear are above the message box."
+          "scope": "application",
+          "description": "Whether new sessions keep going by themselves until their first message is done: a round at a time, at most 12 rounds, each a turn in the session's own mode. Pause and Clear are above the message box. Read from your own settings only: a workspace or folder cannot change it."
         },
         "fieldbook.subagents": {
           "type": [
@@ -328,8 +328,8 @@
             }
           ],
           "default": "auto",
-          "scope": "resource",
-          "markdownDescription": "How many subagents a session may run at one time: `auto` follows the server (none on a server that answers one conversation at a time), `off`, or a number (they then take turns with the agent). Fieldbook sets the agent's limit from this and the server's status, and new sessions get the subagent tools only when the limit is above 0."
+          "scope": "application",
+          "markdownDescription": "How many subagents a session may run at one time: `auto` follows the server (none on a server that answers one conversation at a time), `off`, or a number (they then take turns with the agent). Fieldbook sets the agent's limit from this and the server's status, and new sessions get the subagent tools only when the limit is above 0. Read from your own settings only: a workspace or folder cannot change it."
         },
         "fieldbook.workflows": {
           "type": "string",
@@ -338,8 +338,8 @@
             "on"
           ],
           "default": "off",
-          "scope": "resource",
-          "description": "Give new sessions that have subagents the workflow tool as well: a script that runs up to 16 subagents, one at a time, whatever the server. It has an effect only when subagents are allowed."
+          "scope": "application",
+          "description": "Give new sessions that have subagents the workflow tool as well: a script that runs up to 16 subagents, one at a time, whatever the server. It has an effect only when subagents are allowed. Read from your own settings only: a workspace or folder cannot change it."
         },
         "fieldbook.attachOpenFile": {
           "type": "boolean",

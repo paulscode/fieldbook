@@ -135,7 +135,7 @@ export class FakeBackend implements AgentBackend {
         parentSessionId: session.parent,
         origin: session.parent === undefined ? undefined : 'subagent',
         title: session.title,
-        projections: { ...(session.title === undefined ? {} : { title: session.title }), goal: session.goal === undefined ? null : { goal: { id: session.goal.id } }, permissions: { currentValue: session.mode === 'fullAccess' ? 'danger-full-access' : session.mode === 'edit' ? 'workspace-write' : 'read-only' } },
+        projections: { ...(session.title === undefined ? {} : { title: session.title }), goal: session.goal === undefined ? null : { goal: { id: session.goal.id, phase: session.goal.phase }, roundsStarted: session.goal.roundsStarted }, permissions: { currentValue: session.mode === 'fullAccess' ? 'danger-full-access' : session.mode === 'edit' ? 'workspace-write' : 'read-only' } },
       }))
   }
 

@@ -214,24 +214,24 @@ export class GoalKeeper {
   }
 
   /**
-   * A session not open here ended a turn, and has a goal: its round limit is looked at too, through the agent, so that
+   * A session not open here ended a turn: its goal (when it has one) is looked at, and its round limit, through the agent, so that
    * the model raising it in a session nobody watches here is caught at the end of that turn (before its next round).
    */
-  async checkListed(sessionId: string, backend: Pick<AgentBackend, 'sessionGoal' | 'changeSessionGoal'>, fullAccess = false): Promise<void> {
+  async checkListed(sessionId: string, backend: Pick<AgentBackend, 'sessionGoal' | 'changeSessionGoal'>, fullAccess = false): Promise<GoalState | undefined> {
     let state: GoalState | undefined
     try {
       state = await backend.sessionGoal(sessionId)
     } catch (error) {
       this.#host.log.warn(`Could not read the goal of ${sessionId}: ${message(error)}`)
-      return
+      return undefined
     }
-    if (state === undefined || state.phase === 'complete') return
+    if (state === undefined || state.phase === 'complete') return state
     if (fullAccess && state.phase === 'active' && !this.#letRun(sessionId, state.id)) {
       this.#host.log.warn(`A goal of ${sessionId} runs in Full access, and the person did not start it there: it is paused.`)
       await backend.changeSessionGoal(sessionId, { kind: 'pause', ref: state }).catch((error: unknown) => this.#host.log.warn(`It could not be paused: ${message(error)}`))
-      return
+      return { ...state, phase: 'paused' }
     }
-    if (state.maxGoalRounds <= Math.max(this.#limit, state.roundsStarted)) return
+    if (state.maxGoalRounds <= Math.max(this.#limit, state.roundsStarted)) return state
     const limit = Math.max(this.#limit, state.roundsStarted)
     try {
       await backend.changeSessionGoal(sessionId, { kind: 'cap', ref: state, maxRounds: limit })
@@ -240,6 +240,7 @@ export class GoalKeeper {
       this.#host.log.warn(`The goal of ${sessionId} could not be set back (${message(error)}): it is paused.`)
       if (state.phase === 'active') await backend.changeSessionGoal(sessionId, { kind: 'pause', ref: state }).catch(() => undefined)
     }
+    return state
   }
 
   /** Goals the person let run in Full access, in every window: `<session>:<goal>`. */
