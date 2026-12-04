@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { agentStatus, resolveDshLauncher, stopAgent, writeInstall } from '@fieldbook/shared'
+import { agentStatus, readStoppedOnPurpose, resolveDshLauncher, stopAgent, writeInstall } from '@fieldbook/shared'
 import { eventually, integrationSettings, linkedDsh, makeHome, scripted, testInstall } from '../../../../shared/test/integration/helpers.ts'
 import type { TestHome } from '../../../../shared/test/integration/helpers.ts'
 
@@ -206,10 +206,11 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
     expect(readdirSync(home.paths.runDir).filter((name) => name.endsWith('.html'))).toEqual([])
   })
 
-  it('stops the agent', async () => {
+  it('stops the agent, and leaves word that VS Code windows are not to start it again by themselves', async () => {
     const result = await fieldbook(['agent', 'stop', '--force'])
-    expect(result).toMatchObject({ code: 0, stdout: 'The agent has stopped.\n' })
+    expect(result).toMatchObject({ code: 0, stdout: 'The agent has stopped. VS Code windows will not start it again until you start it.\n' })
     expect(await stopAgent(home.paths)).toBe('not-running')
+    expect(await readStoppedOnPurpose(home.paths)).toMatchObject({ by: 'fieldbook agent stop' })
   })
 
   it('does not start the agent when a check fails, and says why in plain words', async () => {
@@ -257,7 +258,7 @@ describe.skipIf(settings === undefined)('the fieldbook command, from two session
       `The agent is already running for this Fieldbook home, with its files in ${home.paths.runDir}; this command's environment leads to ${join(home.paths.dataDir, 'run')} instead (its XDG_RUNTIME_DIR is not the same). Fieldbook's commands and VS Code find the running agent there. To run it from here instead, stop it first: fieldbook agent stop.\n`,
     )
     const stop = await runIn(home, ssh, ['agent', 'stop', '--force'])
-    expect(stop).toMatchObject({ code: 0, stdout: 'The agent has stopped.\n' })
+    expect(stop).toMatchObject({ code: 0, stdout: 'The agent has stopped. VS Code windows will not start it again until you start it.\n' })
     expect(await agentStatus(home.paths)).toBeUndefined()
   })
 })

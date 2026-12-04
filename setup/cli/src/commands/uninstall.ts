@@ -194,8 +194,13 @@ async function stopEverything(io: Io, report: Report, paths: FieldbookPaths, opt
       // files are removed; taken back if the stop fails. The runtime folder, the word with it, goes at the end.
       await makeRunFolder(paths.runDir)
       await markStoppedOnPurpose(paths, 'fieldbook uninstall')
-      await stopAgent(paths, { force: true, timeoutMs: 0 }).catch(async () => clearStoppedOnPurpose(paths))
-      report.ok('Stopped the agent')
+      try {
+        await stopAgent(paths, { force: true, timeoutMs: 0 })
+        report.ok('Stopped the agent')
+      } catch (error) {
+        await clearStoppedOnPurpose(paths)
+        report.warn(`The agent did not stop when asked: ${error instanceof Error ? error.message : String(error)}`, "What is left of it is stopped with Fieldbook's other processes, next.")
+      }
     }
   }
   if (options.dryRun) return true

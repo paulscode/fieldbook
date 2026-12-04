@@ -11,6 +11,7 @@ import {
   agentStatus,
   canonicalJson,
   checkPlan,
+  clearStoppedOnPurpose,
   checkToken,
   CredentialsError,
   defaultConfig,
@@ -19,6 +20,7 @@ import {
   getStatus,
   loadConfig,
   makeRunFolder,
+  markStoppedOnPurpose,
   OutcropError,
   planStart,
   readInstall,
@@ -526,7 +528,7 @@ class Setup {
         return
       }
       if (restart) {
-        await stopAgent(this.#paths, { timeoutMs: 0 }).catch(() => undefined)
+        await this.#stopAgent()
         report.note('Stopped the agent, which ran with the configuration from before; it starts again now.')
       }
     }
@@ -630,8 +632,18 @@ class Setup {
     if (status.state === 'ready' && status.sessionsRunning !== 0) {
       throw new StepFailed(EXIT.install, `A session is running in the agent, so setup does not stop it ${why}.`, ['Run setup again when the session has finished.'])
     }
-    await stopAgent(this.#paths, { timeoutMs: 0 }).catch(() => undefined)
+    await this.#stopAgent()
     this.#report.note(`Stopped the agent ${why}.`)
+  }
+
+  /**
+   * Stop the agent, leaving word first that it was stopped on purpose (stopped.ts), so that no VS Code window starts
+   * it again while what it runs is replaced; taken back if the stop fails. The supervisor setup starts clears it.
+   */
+  async #stopAgent(): Promise<void> {
+    await makeRunFolder(this.#paths.runDir)
+    await markStoppedOnPurpose(this.#paths, 'fieldbook setup')
+    await stopAgent(this.#paths, { timeoutMs: 0 }).catch(async () => clearStoppedOnPurpose(this.#paths))
   }
 
   /**

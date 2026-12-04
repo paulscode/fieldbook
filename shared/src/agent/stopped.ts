@@ -1,10 +1,10 @@
 // "Stopped on purpose": the person stopped the agent (`fieldbook agent stop`, which leaves this word before it stops
 // it), and no VS Code window is to start it again by itself until the person says so ("Start the agent", or any
-// command that starts it). fieldbook update and fieldbook uninstall leave it too, when they stop the agent. A small
-// file in the runtime folder: it goes at log-out with the agent's other files.
+// command that starts it). fieldbook setup, update and uninstall leave it too, when they stop the agent. A small
+// file in the runtime folder: it goes at log-out with the agent's other files where that folder is $XDG_RUNTIME_DIR's.
 //
-// Whatever starts a supervisor clears it (the supervisor itself, once it serves); a window that finds it, and no
-// agent running, says the agent is stopped instead of starting it.
+// Whatever starts a supervisor clears it (the supervisor itself, once it serves: supervisor.ts; and `fieldbook agent
+// start`); a window that finds it, and no agent running, says the agent is stopped instead of starting it.
 import { mkdir, readFile, rm, writeFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { FieldbookPaths } from '../paths.ts'
