@@ -18,7 +18,7 @@ import type { FieldbookPaths, InstallRecord } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
-import { coreSource, installCore, isOurLauncher, launcherText, readLauncher, readOwnPin } from '../core.ts'
+import { coreSource, installCore, isOurLauncher, launcherText, nodeFilesSha256, readLauncher, readOwnPin } from '../core.ts'
 import { checkDshInstall, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { checkNodeFiles } from '../node-files.ts'
 import { Report, tilde } from '../report.ts'
@@ -77,7 +77,7 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
   const repaired: string[] = []
 
   // Node: it runs this, so it cannot be put right from here.
-  const nodeProblems = install.node.version === pin.node.version ? await checkNodeFiles(dirname(dirname(install.node.path))) : [`it is ${install.node.version}, and the pin says ${pin.node.version}`]
+  const nodeProblems = install.node.version === pin.node.version ? await checkNodeFiles(dirname(dirname(install.node.path)), nodeFilesSha256(pin)) : [`it is ${install.node.version}, and the pin says ${pin.node.version}`]
   if (nodeProblems !== undefined && nodeProblems.length > 0) {
     report.fail(`Fieldbook's copy of Node is not as the pin says: ${nodeProblems.join(' ')}`, "Run setup.sh from Fieldbook's release bundle again: it installs Node anew, then everything else.")
     return EXIT.install

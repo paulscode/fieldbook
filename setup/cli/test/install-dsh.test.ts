@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fieldbookPaths } from '@fieldbook/shared'
@@ -112,6 +112,21 @@ describe('whether an install is whole', () => {
     expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual(['node_modules/yaml is 2.8.0, not 2.7.0.'])
     expect(await checkDshInstall(target, pinDir, '0.2.3')).toEqual(['DeepSeek Harness in ' + target + ' is 0.2.2-rc.5, not 0.2.3.', 'node_modules/yaml is 2.8.0, not 2.7.0.'])
     expect(existsSync(join(target, 'node_modules', '@koromix'))).toBe(false)
+  })
+
+  it('reads every file again against the list made when npm had installed them, and finds one changed, gone or added', async () => {
+    fakeNpm(NPM_THAT_INSTALLS)
+    const target = await install()
+    expect(readFileSync(join(target, '.fieldbook-files'), 'utf8')).toMatch(/^[0-9a-f]{64} {2}\.\/node_modules\/@deepseek-ai\/dsh\/package\.json\n/m)
+    // As the adversarial review did: dsh's code replaced, its version left as it was.
+    mkdirSync(join(target, 'node_modules', '@deepseek-ai', 'dsh', 'lib'), { recursive: true })
+    writeFileSync(join(target, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'), 'console.log("not dsh")\n')
+    expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual(['node_modules/@deepseek-ai/dsh/lib/bin.js was not installed by npm.'])
+    rmSync(join(target, 'node_modules', '@deepseek-ai', 'dsh', 'lib'), { recursive: true })
+    writeFileSync(join(target, 'node_modules', 'yaml', 'package.json'), JSON.stringify({ version: '2.7.0', main: 'other.js' }))
+    expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual(['node_modules/yaml/package.json is not as npm installed it.'])
+    rmSync(join(target, '.fieldbook-files'))
+    expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual([`${target} has no list of its files (.fieldbook-files), so whether each is as npm installed it cannot be told.`])
   })
 
   it('is not an install of this pin when its lockfile is another, or it has none', async () => {

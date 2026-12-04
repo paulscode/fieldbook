@@ -13,10 +13,22 @@ import { GUARD_PLUGIN_SOURCE, PIN_DIGEST, pinDigest, shellQuote, writeFileAtomic
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { NODE_TRUST_VARIABLES } from './context.ts'
 
-/** What pin.json says: the dsh and Node versions, and Node's archive for each platform. */
+/**
+ * What pin.json says: the dsh and Node versions, and Node's archive for each platform, with, for Linux, the SHA-256 of
+ * the list of its files setup.sh writes when it unpacks it (node-files.ts).
+ */
 export interface PinJson {
   readonly dsh: { readonly package: string; readonly version: string }
-  readonly node: { readonly version: string; readonly baseUrl: string; readonly files: Readonly<Record<string, { readonly file: string; readonly sha256: string }>> }
+  readonly node: {
+    readonly version: string
+    readonly baseUrl: string
+    readonly files: Readonly<Record<string, { readonly file: string; readonly sha256: string; readonly filesSha256?: string }>>
+  }
+}
+
+/** The pin's SHA-256 of the list of Node's files on this computer's platform; `undefined` where it has none. */
+export function nodeFilesSha256(pin: PinJson): string | undefined {
+  return pin.node.files[`${process.platform}-${process.arch}`]?.filesSha256
 }
 
 /** The pin's files the core needs beside it: those its digest covers, and package.json, which npm installs from. */

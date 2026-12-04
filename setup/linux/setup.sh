@@ -32,8 +32,12 @@ NODE_VERSION='@NODE_VERSION@'
 NODE_BASE_URL='@NODE_BASE_URL@'
 NODE_SHA256_X64='@NODE_SHA256_LINUX_X64@'
 NODE_SHA256_ARM64='@NODE_SHA256_LINUX_ARM64@'
+# The SHA-256 of the list of the files each archive unpacks into, as written below (scripts/pin-node-files.mjs).
+NODE_FILES_SHA256_X64='@NODE_FILES_SHA256_LINUX_X64@'
+NODE_FILES_SHA256_ARM64='@NODE_FILES_SHA256_LINUX_ARM64@'
 
-# The list of Node's files and their SHA-256, beside them (fieldbook doctor and update check it).
+# The list of Node's files and their SHA-256, beside them, sorted by path (fieldbook doctor and update check it, and
+# its SHA-256 is the pinned one above).
 SUMS=.fieldbook-sha256sums
 
 say() { printf '%s\n' "$*"; }
@@ -75,8 +79,8 @@ case $(uname -s) in
   *) fail 20 "this is Fieldbook's setup for Linux, and this system is $(uname -s)." ;;
 esac
 case $(uname -m) in
-  x86_64 | amd64) arch=x64 sha=$NODE_SHA256_X64 ;;
-  aarch64 | arm64) arch=arm64 sha=$NODE_SHA256_ARM64 ;;
+  x86_64 | amd64) arch=x64 sha=$NODE_SHA256_X64 files_sha=$NODE_FILES_SHA256_X64 ;;
+  aarch64 | arm64) arch=arm64 sha=$NODE_SHA256_ARM64 files_sha=$NODE_FILES_SHA256_ARM64 ;;
   *) fail 21 "Fieldbook runs on x86-64 and arm64, and this computer is $(uname -m)." ;;
 esac
 glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
@@ -141,9 +145,29 @@ node_dir=$data/node/$NODE_VERSION
 file=node-v$NODE_VERSION-linux-$arch.tar.xz
 url=$NODE_BASE_URL$file
 
-# Whether a copy of Node is there and whole: every file it unpacked still has its SHA-256.
+# Whether a copy of Node is there and whole: its list of files is the pinned one, every file in it still has its
+# SHA-256, and bin/ holds nothing but those files and links to them.
 whole() {
-  [ -x "$1/bin/node" ] && [ -f "$1/$SUMS" ] && (cd "$1" && sha256sum -c "$SUMS" > /dev/null 2>&1)
+  [ -x "$1/bin/node" ] && [ -f "$1/$SUMS" ] || return 1
+  [ "$(sha256sum < "$1/$SUMS" | cut -d ' ' -f 1)" = "$files_sha" ] || return 1
+  (cd "$1" && sha256sum -c "$SUMS" > /dev/null 2>&1) || return 1
+  real=$(cd "$1" && pwd -P) || return 1
+  for f in "$1"/bin/* "$1"/bin/.[!.]*; do
+    if [ -L "$f" ]; then
+      t=$(readlink -f -- "$f") || return 1
+      case $t in
+        "$real"/*) listed="./${t#"$real"/}" ;;
+        *) return 1 ;;
+      esac
+    elif [ -f "$f" ]; then
+      listed="./bin/${f##*/}"
+    elif [ -e "$f" ]; then
+      return 1
+    else
+      continue
+    fi
+    awk -v p="$listed" 'substr($0, 67) == p { found = 1 } END { exit !found }' "$1/$SUMS" || return 1
+  done
 }
 
 # The archive's SHA-256 is the pinned one.
@@ -174,8 +198,9 @@ unpack() {
     rm -rf "$part"
     fail 26 "the Node archive could not be unpacked into $(dirname -- "$2"). Is there room?"
   fi
-  # The list is written beside the folder, so that it does not list itself, then moved in.
-  if ! (cd "$part" && find . -type f -exec sha256sum {} +) > "$part.sums"; then
+  # The list is written beside the folder, so that it does not list itself, then moved in; sorted by path, byte by
+  # byte, so that it is the same list wherever it is made, and its SHA-256 the pinned one.
+  if ! (cd "$part" && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k 2) > "$part.sums"; then
     rm -rf "$part" "$part.sums"
     fail 26 "the list of Node's files could not be written in $(dirname -- "$2")."
   fi

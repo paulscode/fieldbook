@@ -5,12 +5,20 @@
 // npm installs into a folder beside the final one, which takes the final name only once npm has finished and the
 // install has been checked: so dsh/<version> is always a whole install, and a new pin can be installed beside an older
 // one that is in use (the switch to it is then one write of install.json).
+//
+// "Whole" means more than the versions: once npm has installed the locked packages (each checked by npm against the
+// lockfile's integrity hash), the SHA-256 of every file it put there is listed in DSH_FILES, in the install, and a
+// later check reads every file again against that list, and finds any file that is not on it.
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { copyFile, mkdir, readdir, readFile, rename, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { resolveDshLauncher } from '@fieldbook/shared'
+import { resolveDshLauncher, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
+import { filesList } from './node-files.ts'
+
+/** The list of the install's files and their SHA-256, in the install's folder, as made right after npm ci. */
+export const DSH_FILES = '.fieldbook-files'
 
 /** What the install takes, as SPIKE.md §1 measured it: for the person, before it starts. */
 export const DSH_DOWNLOAD = 'about 300 MB to download, 1.3 GB on disk, about two minutes'
@@ -26,12 +34,45 @@ interface LockPackage {
 }
 
 /**
- * Whether dsh/<version> is a whole install of this pin: the lockfile npm installed it from is the pin's, dsh is the
- * pinned version, and every package the lockfile installs on this computer is there with its locked version.
- * Packages for other systems (optional ones npm leaves out) may be missing.
+ * Whether dsh/<version> is a whole install of this pin: as checkDshVersions says, and every file in it as it was when
+ * npm had installed it (DSH_FILES), with no other file beside them.
  * @returns what is wrong; nothing when it is whole.
  */
 export async function checkDshInstall(root: string, pinDir: string, version: string): Promise<string[]> {
+  const versions = await checkDshVersions(root, pinDir, version)
+  if (versions.length > 0) return versions
+  let listed: string
+  try {
+    listed = await readFile(join(root, DSH_FILES), 'utf8')
+  } catch {
+    return [`${root} has no list of its files (${DSH_FILES}), so whether each is as npm installed it cannot be told.`]
+  }
+  const now = await filesList(root, DSH_FILES)
+  return now === listed ? [] : listDifferences(listed, now)
+}
+
+/** What differs between a list made at install time and one made now, as problems, five at most. */
+function listDifferences(before: string, now: string): string[] {
+  const parse = (text: string): Map<string, string> => new Map(text.split('\n').filter((line) => line !== '').map((line) => [line.slice(66), line.slice(0, 64)]))
+  const then = parse(before)
+  const found = parse(now)
+  const problems: string[] = []
+  for (const [path, sum] of then) {
+    if (!found.has(path)) problems.push(`${path.slice(2)} is missing.`)
+    else if (found.get(path) !== sum) problems.push(`${path.slice(2)} is not as npm installed it.`)
+  }
+  for (const path of found.keys()) if (!then.has(path)) problems.push(`${path.slice(2)} was not installed by npm.`)
+  if (problems.length === 0) problems.push(`the list of its files, ${DSH_FILES}, is not as it was written.`)
+  return problems.length > 5 ? [...problems.slice(0, 5), '(and maybe more)'] : problems
+}
+
+/**
+ * Whether dsh/<version> is an install of this pin, by its versions: the lockfile npm installed it from is the pin's,
+ * dsh is the pinned version, and every package the lockfile installs on this computer is there with its locked
+ * version. Packages for other systems (optional ones npm leaves out) may be missing.
+ * @returns what is wrong; nothing when the versions are the pin's.
+ */
+export async function checkDshVersions(root: string, pinDir: string, version: string): Promise<string[]> {
   const pinned = await readFile(join(pinDir, 'package-lock.json'), 'utf8')
   let installedFrom: string
   try {
@@ -105,8 +146,10 @@ export async function installDsh(options: InstallDshOptions): Promise<string> {
     await copyFile(join(pinDir, 'package.json'), join(partial, 'package.json'))
     await copyFile(join(pinDir, 'package-lock.json'), join(partial, 'package-lock.json'))
     await runNpm(options, partial)
-    const problems = await checkDshInstall(partial, pinDir, version)
+    const problems = await checkDshVersions(partial, pinDir, version)
     if (problems.length > 0) throw new DshInstallError(`npm finished, but the install is not whole: ${problems.join(' ')}`)
+    // The list of what npm installed, for every later check (checkDshInstall).
+    await writeFileAtomic(join(partial, DSH_FILES), await filesList(partial, DSH_FILES), { mode: 0o600 })
     await replace(target, partial)
     return target
   } finally {

@@ -1,5 +1,6 @@
 // Builds the Linux release bundle: dist/fieldbook-setup-<version>-linux.tar.gz, holding
-//   setup.sh          setup/linux/setup.sh, with the pinned Node's version, address and SHA-256 written in
+//   setup.sh          setup/linux/setup.sh, with the pinned Node's version, address and SHA-256 written in, and
+//                     the SHA-256 of the list of its files
 //   fieldbook.js      the core, built into one file (setup/cli/build.mjs), with the pin's digest and Fieldbook's
 //                     guard plugin built in
 //   pin/              the pin files the core checks and installs from, exactly as in pin/
@@ -44,6 +45,9 @@ const values = {
   NODE_BASE_URL: pin.node.baseUrl,
   NODE_SHA256_LINUX_X64: pin.node.files['linux-x64']?.sha256,
   NODE_SHA256_LINUX_ARM64: pin.node.files['linux-arm64']?.sha256,
+  // The SHA-256 of the list of Node's files setup.sh writes when it unpacks it (scripts/pin-node-files.mjs).
+  NODE_FILES_SHA256_LINUX_X64: pin.node.files['linux-x64']?.filesSha256,
+  NODE_FILES_SHA256_LINUX_ARM64: pin.node.files['linux-arm64']?.filesSha256,
 }
 for (const [name, value] of Object.entries(values)) {
   if (typeof value !== 'string' || !/^[0-9A-Za-z.:/_-]+$/.test(value)) fail(`pin/pin.json gives no usable ${name}.`)

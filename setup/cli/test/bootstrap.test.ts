@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { nodeFilesList } from '../src/node-files.ts'
 
 const TEMPLATE = readFileSync(fileURLToPath(new URL('../../linux/setup.sh', import.meta.url)), 'utf8')
 const ARCH = process.arch === 'arm64' ? 'arm64' : 'x64'
@@ -32,18 +33,27 @@ function makeArchive(folder: string): string {
   return file
 }
 
-function script(sha: string): string {
-  return TEMPLATE.replaceAll('@NODE_VERSION@', '24.22.3').replaceAll('@NODE_BASE_URL@', 'https://127.0.0.1:9/').replaceAll('@NODE_SHA256_LINUX_X64@', sha).replaceAll('@NODE_SHA256_LINUX_ARM64@', sha)
+function script(sha: string, filesSha: string): string {
+  return TEMPLATE.replaceAll('@NODE_VERSION@', '24.22.3')
+    .replaceAll('@NODE_BASE_URL@', 'https://127.0.0.1:9/')
+    .replaceAll('@NODE_SHA256_LINUX_X64@', sha)
+    .replaceAll('@NODE_SHA256_LINUX_ARM64@', sha)
+    .replaceAll('@NODE_FILES_SHA256_LINUX_X64@', filesSha)
+    .replaceAll('@NODE_FILES_SHA256_LINUX_ARM64@', filesSha)
 }
 
-beforeEach(() => {
+/** The SHA-256 the pin would have of the list of the stand-in's files (scripts/pin-node-files.mjs). */
+let filesSha = ''
+
+beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'fieldbook-bootstrap-'))
   archive = makeArchive(root)
+  filesSha = createHash('sha256').update(await nodeFilesList(join(root, 'src', 'node-v24.22.3-linux-x64'))).digest('hex')
   bundle = join(root, 'bundle')
   mkdirSync(join(bundle, 'pin'), { recursive: true })
   writeFileSync(join(bundle, 'fieldbook.js'), '// the core\n')
   writeFileSync(join(bundle, 'pin', 'pin.json'), '{}')
-  writeFileSync(join(bundle, 'setup.sh'), script(createHash('sha256').update(readFileSync(archive)).digest('hex')))
+  writeFileSync(join(bundle, 'setup.sh'), script(createHash('sha256').update(readFileSync(archive)).digest('hex'), filesSha))
   chmodSync(join(bundle, 'setup.sh'), 0o755)
 })
 
@@ -155,8 +165,22 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
     expect(readFileSync(join(nodeDir(), 'lib', 'some.js'), 'utf8')).toBe('// part of Node\n')
   })
 
+  it("unpacks again a copy whose list was made again to match a changed file, or with a program in bin/ it does not list", () => {
+    bootstrap(['--yes'])
+    // A script in place of node, and the list made again to match it: the list is not the pinned one.
+    writeFileSync(join(nodeDir(), 'bin', 'node'), '#!/bin/sh\necho evil\n')
+    const list = spawnSync('sh', ['-c', 'cd "$1" && rm .fieldbook-sha256sums && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k 2 > ../list && mv ../list .fieldbook-sha256sums', 'sh', nodeDir()])
+    expect(list.status).toBe(0)
+    expect(bootstrap(['--yes']).stdout).toContain('Installed Node 24.22.3')
+    expect(readFileSync(join(nodeDir(), 'bin', 'node'), 'utf8')).not.toContain('evil')
+    writeFileSync(join(nodeDir(), 'bin', 'npx'), '#!/bin/sh\n')
+    chmodSync(join(nodeDir(), 'bin', 'npx'), 0o755)
+    expect(bootstrap(['--yes']).stdout).toContain('Installed Node 24.22.3')
+    expect(existsSync(join(nodeDir(), 'bin', 'npx'))).toBe(false)
+  })
+
   it('refuses an archive that is not the pinned one, and deletes it', () => {
-    writeFileSync(join(bundle, 'setup.sh'), script('0'.repeat(64)))
+    writeFileSync(join(bundle, 'setup.sh'), script('0'.repeat(64), filesSha))
     const result = bootstrap(['--yes'])
     // The one in the cache does not match, so it downloads: from a closed port, here.
     expect(result.status).toBe(24)

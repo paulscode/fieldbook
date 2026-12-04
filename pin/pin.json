@@ -17,11 +17,13 @@
       },
       "linux-arm64": {
         "file": "node-v24.22.3-linux-arm64.tar.xz",
-        "sha256": "6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c"
+        "sha256": "6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c",
+        "filesSha256": "e9a53bc8372144b3de51f8d2be78d33fe3de7a6d2deb81115a4d3b0b82dde23a"
       },
       "linux-x64": {
         "file": "node-v24.22.3-linux-x64.tar.xz",
-        "sha256": "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb"
+        "sha256": "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb",
+        "filesSha256": "42658696b2abf706172461f0f6143e7e273014a073e80fba8741f564415ed438"
       },
       "win-arm64": {
         "file": "node-v24.22.3-win-arm64.zip",

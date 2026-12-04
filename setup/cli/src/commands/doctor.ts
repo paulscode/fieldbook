@@ -34,7 +34,7 @@ import type { AgentStatus, FieldbookConfig, FieldbookPaths, InstallRecord, Outcr
 import { parseArgs } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
-import { coreSource, readOwnPin } from '../core.ts'
+import { coreSource, nodeFilesSha256, readOwnPin } from '../core.ts'
 import type { PinJson } from '../core.ts'
 import { checkDshInstall } from '../install-dsh.ts'
 import { checkNodeFiles } from '../node-files.ts'
@@ -223,7 +223,8 @@ async function installCheck(install: InstallRecord, pin: PinJson | undefined): P
   const fixes = new Set<string>()
   if (pin !== undefined && install.node.version !== pin.node.version) problems.push(`Node is ${install.node.version}, and this Fieldbook is pinned to ${pin.node.version}.`)
   const nodeDir = dirname(dirname(install.node.path))
-  const nodeProblems = await checkNodeFiles(nodeDir)
+  // Against the pin's SHA-256 of the list of Node's files: where the pin cannot be read, said above.
+  const nodeProblems = pin === undefined ? undefined : await checkNodeFiles(nodeDir, nodeFilesSha256(pin))
   if (nodeProblems !== undefined && nodeProblems.length > 0) {
     problems.push(`Fieldbook's copy of Node is not whole: ${nodeProblems.join(' ')}`)
     fixes.add("Run setup.sh from Fieldbook's release bundle again: it installs Node anew.")
