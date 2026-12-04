@@ -110,14 +110,14 @@ export const NETWORK_SENTENCE =
  * model; change it only with a new test once it is.
  */
 export const PROXY_NETWORK_SENTENCE =
-  'Commands run in a sandbox whose only network is an HTTP and HTTPS proxy, already set in their environment (HTTP_PROXY, HTTPS_PROXY): tools that use it, such as npm, pip, curl and git over HTTPS, work through it. The first time a session reaches a site, the user is asked whether to allow it, so such a command may wait for that answer. A site the user did not allow gets an HTTP 403 from the proxy that says why: do not try to reach it another way. A tool that ignores proxy settings (ssh, git over ssh, a database client, any other direct connection) has no network at all; when it needs one, run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.'
+  'Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use. The user is asked the first time each site is reached, so a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.'
 
 /**
  * The same, for "Every site": sites on the internet go through without a question; hosts on the local network still
  * need the user's answer. Not yet tested with the real model.
  */
 export const PROXY_EVERY_SITE_SENTENCE =
-  'Commands run in a sandbox whose only network is an HTTP and HTTPS proxy, already set in their environment (HTTP_PROXY, HTTPS_PROXY): tools that use it, such as npm, pip, curl and git over HTTPS, reach sites on the internet through it. A host on the local network needs the user\'s permission, so such a command may wait for that answer; this computer itself (localhost) is never reached through it. A site that is refused gets an HTTP 403 from the proxy that says why: do not try to reach it another way. A tool that ignores proxy settings (ssh, git over ssh, a database client, any other direct connection) has no network at all; when it needs one, run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification. The user is then asked to approve it.'
+  'Commands reach the network only through an HTTP(S) proxy already set in their environment, which tools such as npm, pip, curl and git over HTTPS use to reach the internet. Hosts on the local network need the user\'s answer, so such a command may wait, or time out: then run it again. A refused site fails, often with only a 403 from the proxy: do not try to reach it another way. A tool that ignores the proxy (ssh, a database client) has no network: run that same command again with sandbox_permissions set to "danger-full-access" and a one-sentence justification.'
 
 /**
  * What to do when a command needs to change the repository, for sessions whose commands run through Fieldbook's
