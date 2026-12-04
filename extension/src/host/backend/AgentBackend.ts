@@ -6,6 +6,8 @@ import type {
   ApprovalInteraction,
   AssistantStreamFrame,
   FollowSnapshot,
+  GoalRef,
+  GoalState,
   OtherInteraction,
   PresetId,
   PromptPart,
@@ -83,12 +85,17 @@ export interface NewSession {
   readonly thinking: boolean
 }
 
-/** A goal's lifecycle, as dsh's `/goal` command has it. */
+/**
+ * A change to a session's goal, through dsh's goal service: made with its own round limit, its limit set again, or
+ * paused (which stops the round that runs), resumed, cleared. Each but `create` names the revision it was read at.
+ */
 export type GoalAction =
-  | { readonly kind: 'create'; readonly objective: string }
-  | { readonly kind: 'pause' }
-  | { readonly kind: 'resume' }
-  | { readonly kind: 'clear' }
+  | { readonly kind: 'create'; readonly objective: string; readonly maxRounds: number }
+  | { readonly kind: 'cap'; readonly ref: GoalRef; readonly maxRounds: number }
+  | { readonly kind: 'pause' | 'resume' | 'clear'; readonly ref: GoalRef }
+
+/** What keeps a goal in check from outside its session: its round limit set again, or a pause. */
+export type GoalKeep = { readonly kind: 'cap'; readonly ref: GoalRef; readonly maxRounds: number } | { readonly kind: 'pause'; readonly ref: GoalRef }
 
 /** What a session's follow delivers. The snapshot comes first, and again after each reconnection. */
 export interface SessionHandlers {
@@ -115,10 +122,13 @@ export interface SessionHandle {
   /** Think before each step, or not. The server reuses nothing from the conversation across this change. */
   setThinking(on: boolean): Promise<void>
   goal(action: GoalAction): Promise<void>
+  /** The session's goal as dsh's goal service has it now (whether it is armed too); `undefined` for none. */
+  goalState(): Promise<GoalState | undefined>
   rename(title: string): Promise<void>
   /** A new session with this one's history up to `atSeq` (the last finished turn when left out). */
   fork(atSeq?: number): Promise<string>
-  compact(): Promise<void>
+  /** Summarise the conversation now, between turns (dsh refuses while a turn runs): what dsh said it did. */
+  compact(): Promise<string>
   /** Change, remove, or steer into the running turn, a message waiting in the session's inbox (its id). */
   updateQueue(itemId: string, action: QueueAction): Promise<void>
   /** Stop following. The session goes on in the agent. */
@@ -171,6 +181,10 @@ export interface AgentBackend {
   /** A request delivered earlier no longer needs this window's answer (answered, or ended), by its event ID. */
   onRequestGone(listener: (eventId: string) => void): Disposable
   setSubagentLimit(limit: { readonly depth: 0 | 1; readonly atOnce: number }): Promise<void>
+  /** A session's goal, open here or not, as dsh's goal service has it now; `undefined` for none. */
+  sessionGoal(sessionId: string): Promise<GoalState | undefined>
+  /** Change a session's goal, open here or not (its round limit, or pause it). */
+  changeSessionGoal(sessionId: string, action: GoalKeep): Promise<void>
   /**
    * Put a session, open in this window or not, in "Edit this folder" (dsh's `workspace-write`): how a session left in
    * Full access is taken out of it once the person's settings no longer offer it.

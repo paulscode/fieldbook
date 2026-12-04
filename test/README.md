@@ -28,7 +28,8 @@ itself with a call to a tool, which the dev stack's fake engine never makes for 
 
 The extension's own tests in VS Code (`extension/test/vscode`) need neither dsh nor a server: `xvfb-run -a npm run
 test:vscode --workspace extension` downloads VS Code into `extension/.vscode-test/` and runs it with a throwaway
-profile, extensions folder and workspace, under `xvfb-run` so that no window opens on the display.
+profile, extensions folder and workspace, under `xvfb-run` so that no window opens on the display: once with one
+folder, and once more with a `.code-workspace` of two (`roots-suite.ts`).
 
 `FIELDBOOK_RECORDINGS` is read by `npm test` itself: folders (separated by `:`) of recorded dsh sessions, every one of
 which the extension's projector must read without an error (`extension/test/fixtures/README.md`). Without it that

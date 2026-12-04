@@ -8,9 +8,10 @@
 // thrown away afterwards: never the person's own profile or extensions. The profile turns off telemetry, updates,
 // experiments and the extension gallery's checks.
 //
-// Two suites:
+// Three suites:
 // - suite.ts, with stand-ins for the agent and the server. Where the system allows it (unshare), it runs in a network
 //   namespace of its own, with only a loopback: VS Code contacts nothing, whatever it would try.
+// - roots-suite.ts, the same, in a workspace of two folders (a .code-workspace of its own).
 // - gateway-suite.ts, with the real gateway adapter, the pinned dsh and Outcrop's dev stack, as the integration tests
 //   use them, when FIELDBOOK_DSH_ROOT, FIELDBOOK_TEST_SERVER and FIELDBOOK_TEST_TOKEN_FILE are set. It needs the dev
 //   stack, so it runs outside that namespace.
@@ -56,12 +57,14 @@ async function buildSuites() {
     external: ['vscode'],
     logLevel: 'warning',
   }
-  await build({
-    ...common,
-    entryPoints: [here('./suite.ts')],
-    outfile: join(extension, 'out', 'vscode-suite.js'),
-    define: { 'process.env.WS_NO_BUFFER_UTIL': '"1"', 'process.env.WS_NO_UTF_8_VALIDATE': '"1"' },
-  })
+  for (const [entry, out] of [['./suite.ts', 'vscode-suite.js'], ['./roots-suite.ts', 'vscode-roots-suite.js']]) {
+    await build({
+      ...common,
+      entryPoints: [here(entry)],
+      outfile: join(extension, 'out', out),
+      define: { 'process.env.WS_NO_BUFFER_UTIL': '"1"', 'process.env.WS_NO_UTF_8_VALIDATE': '"1"' },
+    })
+  }
   // The integration helpers find their test supervisor beside them (import.meta.url), which a CommonJS bundle has not.
   await build({
     ...common,
@@ -76,11 +79,21 @@ async function buildSuites() {
 }
 
 /** One VS Code, with a profile, extensions and a workspace of its own, thrown away afterwards. */
-async function runSuite(vscodeExecutablePath, suite, extraEnv = {}) {
+async function runSuite(vscodeExecutablePath, suite, extraEnv = {}, options = {}) {
   const root = mkdtempSync(join(process.env['TMPDIR'] ?? tmpdir(), 'fieldbook-vscode-'))
-  const workspace = join(root, 'project')
+  let workspace = join(root, 'project')
   mkdirSync(workspace)
   writeFileSync(join(workspace, 'math.js'), 'export function add(a, b) {\n  return a + b\n}\n')
+  if (options.severalFolders === true) {
+    // A workspace of two folders: the project, and a second one beside it.
+    const docs = join(root, 'docs')
+    mkdirSync(docs)
+    writeFileSync(join(docs, 'notes.md'), '# Notes\n')
+    writeFileSync(join(workspace, 'main.js'), 'export const app = 1\n')
+    const file = join(root, 'two.code-workspace')
+    writeFileSync(file, `${JSON.stringify({ folders: [{ path: 'project' }, { path: 'docs' }] }, null, 2)}\n`)
+    workspace = file
+  }
   mkdirSync(join(root, 'user-data', 'User'), { recursive: true })
   writeFileSync(join(root, 'user-data', 'User', 'settings.json'), `${JSON.stringify(QUIET, null, 2)}\n`)
   try {
@@ -118,7 +131,10 @@ function canIsolate() {
 
 if (inside) {
   // In the network namespace: VS Code is already there, and the suites are built.
-  process.exitCode = (await runSuite(process.env['FIELDBOOK_VSCODE_PATH'] ?? '', 'vscode-suite.js')) ? 0 : 1
+  const path = process.env['FIELDBOOK_VSCODE_PATH'] ?? ''
+  const first = await runSuite(path, 'vscode-suite.js')
+  const second = await runSuite(path, 'vscode-roots-suite.js', {}, { severalFolders: true })
+  process.exitCode = first && second ? 0 : 1
 } else {
   await buildSuites()
   // The only time this reaches the network: VS Code itself, once, into .vscode-test/ (a copy already there is used
@@ -135,8 +151,9 @@ if (inside) {
     })
     ok = result.status === 0
   } else {
-    process.stdout.write('No network namespace here (unshare): the suite runs with the quiet profile alone.\n')
+    process.stdout.write('No network namespace here (unshare): the suites run with the quiet profile alone.\n')
     ok = await runSuite(vscodeExecutablePath, 'vscode-suite.js')
+    ok = (await runSuite(vscodeExecutablePath, 'vscode-roots-suite.js', {}, { severalFolders: true })) && ok
   }
   const integration = ['FIELDBOOK_DSH_ROOT', 'FIELDBOOK_TEST_SERVER', 'FIELDBOOK_TEST_TOKEN_FILE'].every((name) => (process.env[name] ?? '') !== '')
   if (integration) {

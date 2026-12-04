@@ -16,7 +16,7 @@ import type { InstallVerdict } from '../../src/host/install/find.ts'
 import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
 import { FakeBackend } from '../fake-backend.ts'
 
-const SETTINGS: HostSettings = { defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }
+const SETTINGS: HostSettings = { defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '', goals: false, subagents: 'auto', workflows: false, notify: 'whenHidden', sessionBudgetTokens: 60_000 }
 
 function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok', path: '/home/you/project' }, settings: Partial<HostSettings> = {}) {
   const terminals: { name: string; text: string; run: boolean; env: Readonly<Record<string, string>> }[] = []
@@ -91,6 +91,12 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
       tickLists.push({ title, labels: items.map((item) => item.label) })
       return ticks
     },
+    useFolder: async () => undefined,
+    pickPicture: async () => undefined,
+    problems: () => [],
+    changes: async () => undefined,
+    notify: async () => false,
+    badge: () => undefined,
     statusBar: () => undefined,
     setContext: () => undefined,
     log: { info: () => undefined, warn: (line: string) => void warnings.push(line), error: () => undefined },
@@ -591,7 +597,7 @@ describe('a message, its answer, and an approval, through the host', () => {
     env.willChoose('/home/you/other')
     await h.handle({ type: 'action', action: 'chooseFolder' })
     await until(() => h.state.blocker === undefined && backend.state.kind === 'ready', 'the start')
-    expect(h.state.folder).toEqual({ path: '/home/you/other', name: 'other', several: true })
+    expect(h.state.folder).toEqual({ path: '/home/you/other', name: 'other', several: true, roots: [] })
     await h.send('Hello', [])
     expect(backend.created.at(-1)?.cwd).toBe('/home/you/other')
     const first = h.state.conversation?.sessionId
@@ -681,7 +687,8 @@ describe('a message, its answer, and an approval, through the host', () => {
       await linked.host.start()
       await linked.host.handle({ type: 'send', text: 'And this.', chips: [{ kind: 'file', path: 'notes.md' }], how: 'queue' })
       expect(linked.backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'And this.' }])
-      expect(linked.host.state.notices.at(-1)?.text).toBe('Fieldbook left out notes.md: it is not inside this folder.')
+      // A link to a file whose name says it may hold a secret is not even offered: left out as not offered.
+      expect(linked.host.state.notices.at(-1)?.text).toBe('Fieldbook left out an attachment it did not offer.')
       await linked.host.dispose()
     } finally {
       await rm(root, { recursive: true, force: true })
@@ -2063,6 +2070,8 @@ describe('chats: sessions with no tools (PLAN §4.7)', () => {
     // A selection goes in whole.
     env.offer([{ kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }])
     h.environmentChanged()
+    // Offered once its file has been looked at (its real name, its other names).
+    await until(() => h.state.composer.offered.length === 1, 'the selection offered')
     expect(h.state.composer.offered).toEqual([{ kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }])
     await h.send('And this?', [{ kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }])
     expect(backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'And this?' }, { type: 'text', text: '@src/b.ts#L3-L4\n```typescript\nconst a = 1\n```' }])

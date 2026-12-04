@@ -1,5 +1,5 @@
 // What the panel works out from the state to draw it: no decisions, only presentation. Pure, so it is tested alone.
-import type { Item, PanelSettings, ServerView, ToolItem } from '../shared/model.ts'
+import type { ChipCost, Item, PanelSettings, ServerView, ToolItem } from '../shared/model.ts'
 import { showControls } from '../shared/text.ts'
 
 // --- The conversation's rows ---
@@ -198,6 +198,20 @@ export function aboutDuration(seconds: number): string {
   if (s < 60) return `${s} s`
   const minutes = Math.round(s / 60)
   return minutes === 1 ? '1 min' : `${minutes} min`
+}
+
+/** From this many tokens on, the message box says what the whole message adds (PLAN §4.7). */
+export const LARGE_MESSAGE_TOKENS = 4000
+
+/**
+ * "This message adds about 12K tokens (about a minute)": what the chips put in the message add, when it is a lot;
+ * pictures, whose cost the server counts itself, are said apart.
+ */
+export function messageCost(costs: readonly ChipCost[], readsPerSecond: number | undefined): string | undefined {
+  const tokens = costs.reduce((sum, cost) => sum + (cost.inline ? cost.tokens : 0), 0)
+  if (tokens < LARGE_MESSAGE_TOKENS) return undefined
+  const time = readsPerSecond === undefined || readsPerSecond <= 0 ? '' : ` (about ${aboutDuration(tokens / readsPerSecond)} to read)`
+  return `This message adds about ${tokensShort(tokens)} tokens${time}.`
 }
 
 /** The context meter: how full the model's window is, and how long it would take the server to read it again. */

@@ -1282,6 +1282,7 @@ button.tool-line:hover:not(:disabled) {
 /* --- The title, which opens the sessions list --- */
 
 .title-button {
+  min-height: 24px;
   font: inherit;
   font-weight: 600;
   color: var(--vscode-foreground);
@@ -1495,4 +1496,115 @@ button.danger {
 .summary-branch {
   align-self: flex-start;
   font-size: 0.9em;
+}
+
+/* What each chip costs (PLAN §4.7), and what the whole message adds when that is a lot. */
+.box .chip {
+  flex-wrap: wrap;
+}
+
+.chip-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.chip-cost {
+  color: inherit;
+  font-size: 0.95em;
+}
+
+.message-cost {
+  margin-top: 2px;
+}
+
+.attach-menu {
+  position: relative;
+  display: inline-flex;
+}
+
+.attach-options {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 0;
+  z-index: 1;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 8px;
+  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+  background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
+  border: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border, var(--vscode-contrastBorder)));
+  box-shadow: 0 0 8px 2px var(--vscode-widget-shadow, transparent);
+}
+
+.keep-going {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+}
+
+/* The session's goal, above the message box while it has one. */
+.goal-bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  padding: 4px 8px;
+  border-left: 3px solid var(--vscode-focusBorder, var(--vscode-contrastBorder));
+  background: var(--vscode-textBlockQuote-background, transparent);
+  overflow-wrap: anywhere;
+}
+
+.goal-bar.warning {
+  border-left-color: var(--vscode-editorWarning-foreground, var(--vscode-contrastBorder));
+}
+
+.goal-text {
+  flex: 1 1 12em;
+  min-width: 0;
+}
+
+.goal-actions {
+  white-space: nowrap;
+}
+
+.context-meter {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.context-options {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 4px);
+  z-index: 1;
+  width: max-content;
+  max-width: min(300px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 8px;
+  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+  background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
+  border: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border, var(--vscode-contrastBorder)));
+  box-shadow: 0 0 8px 2px var(--vscode-widget-shadow, transparent);
+}
+
+/* A folder's name can be long: the choice stays within the side bar, and the full path is in each option's title. */
+.folder-row {
+  display: flex;
+  min-width: 0;
+}
+
+.folder-choice {
+  min-width: 0;
+  width: 100%;
+  text-overflow: ellipsis;
 }

@@ -4,9 +4,10 @@ A chat panel in the secondary side bar that drives the DeepSeek Harness installe
 VS Code (one chosen among several in a multi-root workspace). It reopens the session the folder last had, in any
 window.
 
-**Status:** the MVP, and of the daily-driver features (PLAN Phase 4): the sessions list, plan mode with its review,
-questions, messages that wait, what each turn changed with Review and Undo, chats, web search per folder, the Full
-access mode behind its setting, and always-allow rules for edits. Not released yet.
+**Status:** the MVP, and the daily-driver features of PLAN Phase 4 so far: the sessions list, plan mode with its
+review, questions, messages that wait, what each turn changed with Review and Undo, chats, web search per folder, the
+Full access mode behind its setting, always-allow rules for edits; context with its cost, goals, subagents that
+follow the server, the context meter, notifications and workspaces of several folders. Not released yet.
 
 What it holds to, where the code does it:
 
@@ -49,7 +50,8 @@ What it holds to, where the code does it:
   each time it acts on a session, and reads its list again when the panel is shown. Long command outputs the agent
   set aside in the temporary folder stay until it clears them. A session open in a window when another archives it is
   left, with Restore offered, at the next message or when the panel is shown again.
-- **Another folder's session** opens in a new window on that folder, once VS Code's own dialog has named it.
+- **Another folder's session** opens in a new window on that folder, once VS Code's own dialog has named it; one of
+  another folder of this workspace opens in this window (see "Several folders").
 - **Not in the list's lines:** a session's count of turns and files changed (PLAN §4.8's "9 turns · 3 files
   changed"). dsh's session list carries neither, and working them out means reading each session's whole history.
 - **History** is paged as the conversation is scrolled up, a page at a time, each beginning where a turn does; the
@@ -148,6 +150,135 @@ What it holds to, where the code does it:
   VS Code's global state (its `globalStorage/state.vscdb`), outside every project (the agent's sandboxed commands write
   only the project folder), are not made in a folder that holds VS Code's global storage folder, and are listed and removed with "Fieldbook: Manage
   Always-Allow Rules" (VS Code's own list; removing asks nothing).
+## Giving context
+
+- **Each chip says what it costs** (PLAN §4.7): "retry.ts · about 1,900 tokens · 10 s to read", from the server's own
+  reading speed; a token is counted as 3.5 characters, so it is an estimate, said as one. When what the chips put in
+  the message comes to 4,000 tokens or more, the message box says what the whole message adds.
+- **Small things go inline, large things by path.** A text file of up to about 6,000 tokens (21,000 characters) is put
+  in the message after its mention (`@src/retry.ts` and a fence); a larger one, one that is not text, or a folder is
+  named only, and the model reads the parts it needs with its own tools. A selection always goes in.
+- **What is read, and what never is:** only a regular file whose real path is inside the session's folder, through a
+  descriptor opened on that real path without following a link at its end, and read only when the kernel's own name
+  for what was opened (`/proc/self/fd/<fd>`) is inside the folder's real path: a folder on the way swapped for a link
+  meanwhile (which a command of the agent's can do, again and again) gets nothing of the outside file read. A selection
+  and the quick fix's lines are taken from a document the editor has open, never read from the disk. Never a file
+  outside the folder, by a link or a path. A file whose name says it may hold secrets (`.env` and its other spellings,
+  keys, `.npmrc`, `credentials…`, `secrets…`, client secrets, Terraform's variables and state, and any file in a
+  folder such as `secrets/`, `.kube/`, `.docker/`, `.ssh/`: `context/secrets.ts`; `.env.example` and its kind are
+  ordinary) is never offered by itself (the open file, the selection in it), nor is a file whose real path's name is
+  one (a link named innocently) or that has other names (hard links): it goes only when the person attaches it (@
+  File, "Add File to Fieldbook", "Add Selection to Fieldbook"). The editor's own chip is looked at again, uncached,
+  when the message goes: one swapped for such a link since it was offered is left out, and said. By the name alone: a secret in a file named otherwise
+  is not found.
+- **The message box's "More" menu**, and "Fieldbook: Insert @-Mention": the problems VS Code reports in the open file
+  or in the folder (`@problems`: only files of the folder, errors first, at most 100, each message cut at 600
+  characters); the uncommitted changes (`@changes`, `git diff HEAD` from VS Code's own Git: Fieldbook runs no git of
+  its own in the project, where its configuration can make git run commands; files of the folder only; a secret
+  file's changes never read, and named; at most 60,000 characters, the files past it named; new files named, not
+  sent); a picture chosen in VS Code's own file dialog. Each is read when it is attached, the chip says so, and what
+  goes is the host's copy, named by an id the page cannot make up. ✕ takes an attachment back.
+- **Pictures:** pasted or dropped into the message box (what the person put there: the page reads no file), or chosen
+  in VS Code's dialog. Only PNG, JPEG, WebP and GIF, known by their first bytes, up to 8 MB, at most 8 per message;
+  not offered when Fieldbook's config says the model reads none (`model.images`). dsh checks them again, makes them
+  at most 2048 pixels a side, stores them, and sends them inline. Their cost is the server's to count: the chip says
+  so.
+- **From the editor and the Explorer:** "Add File to Fieldbook" (the Explorer's and the editor's menus, a tab's) and
+  "Add Selection to Fieldbook" (the editor's menu) attach to the next message, and send nothing; Explain (above)
+  opens a chat. "Fix with Fieldbook", a quick fix on a problem VS Code reports, attaches that problem and the three
+  lines either side of it, numbered, and nothing else of the file, and puts its words in the message box. A file of
+  another folder of the workspace is refused, and said.
+- **In a chat:** a file named by its path is left out (a chat has no tool to read it); a selection, the problems, the
+  changes and a picture go in whole.
+
+## Goals: "Keep going until done"
+
+- **Ticked for a new session** (and by default with `fieldbook.goals: on`, which also gives every new session the
+  goal tools), the first message is also the session's goal: dsh then starts a round each time the session is idle, a
+  turn of its own opened by its goal message, in the session's own mode, with the same sandbox and approvals as any
+  turn (and Full access's dialogs, below), until the agent marks it complete, it is paused or cleared, or it has run
+  its rounds. For a session with the goal tools and no goal, it can be ticked for the next message. A session started
+  without them cannot take a goal (dsh fixes a session's tools when it is made); one that has sent nothing is set
+  aside for one that has them.
+- **The round limit is 12** (`GOAL_ROUND_LIMIT`): each goal Fieldbook makes has it, and the patch makes it dsh's
+  default for one the model makes. dsh counts the rounds and refuses one past the limit, and refuses to resume a goal
+  that ran them. dsh lets the model's goal tools name another limit in a turn the person started; Fieldbook's guard
+  plugin, which dsh loads and runs before every tool call whether or not a window is open, refuses `create_goal` and
+  `update_goal` naming more than 12 rounds (or a limit that is not a whole number), and tells the model why. As a
+  second line, a window sets back a larger limit it finds: the open session's as soon as it changes, any other
+  session's when one of its turns ends (dsh may already have started the next round by then).
+- **The goal is shown above the message box** with its round and its limit, and Pause (no new round starts, and the
+  round running is stopped: dsh's own), Resume, and Clear. Each acts on the goal as dsh has it at that moment (its
+  revision read just before, and read again once when another client changed it), whatever the page drew. A goal
+  that ran its rounds is only cleared; one dsh will not start again by itself (after the agent restarted) says so,
+  with Resume.
+- **Full access:** a goal is made, or resumed, in a session in Full access only once VS Code's own dialog has said
+  that its rounds run without the sandbox and without asking. The guard refuses the model's `create_goal` in a
+  session in Full access, or with nobody to ask (approval policy "never"). A goal that runs in a Full access session
+  without the person having started or resumed it there through that dialog (made before the switch, say) is paused
+  by any window that sees it, and its Resume asks first; which goals were let run is kept for every window. dsh's
+  presets cannot leave the goal tools out of Full access alone (a session's mode changes; its tools do not); while the settings do not offer Full access, a session
+  in it is resumed, compacted or continued by no path (the guard every message goes through), its goal is paused,
+  and the session is put back in "Edit this folder" (above). Pause and Clear always work.
+- **Chats** never have the goal or subagent tools (the chat preset has no tools), and "Keep going until done" is not
+  offered in one; nor is "Continue in a new session".
+
+## Subagents and conversations
+
+- **The limit follows the server** (PLAN §3.4): `fieldbook.subagents` is `auto` (only as far as the server answers
+  more conversations at once than are running: none on a server that answers one at a time, or that does not say),
+  `off`, or a number (that many at one time, taking turns; above 8, dsh's own most, 8). It, `fieldbook.goals` and
+  `fieldbook.workflows` are read from the person's own settings only: a workspace's or folder's value, which a
+  repository could carry, is not. The token's own limit counts too, and with several of
+  this computer's sessions running each gets its share. Fieldbook sets it in the running agent through its
+  supervisor (which checks dsh's files around the write) once it has stayed the same a moment, and again after the
+  agent starts again. The model's tools name no setting: nothing it does changes the limit. Each window sets the limit
+  its own folder's setting gives; with different settings in two windows, the last to work it out wins.
+- **New sessions get the subagent tools only when the limit allows one**, and the workflow tool with them when
+  `fieldbook.workflows` is on. dsh's limit then applies at each delegation: one past it is refused with dsh's own
+  message ("subagent limit reached"), depth 0 with "exceeds maxDepth 0". Before the server's status has been read
+  (nothing ran since the panel opened), `auto` counts as a server that does not say, and a number counts the token as
+  allowing one request at a time: no subagent tools. A limit the agent did not take is said in the panel. The token's
+  limit of requests a minute is in the server's details, and the panel warns when the open session nears it.
+- **The server's details** (its chip) say what the setting means on this server and why ("Subagents: none. This
+  server answers one conversation at a time, …"), and what workflows do. A subagent's session is listed under the
+  session that started it; while one works the status line says "Waiting for a subagent".
+- **When this computer's sessions and subagents take turns** (more run than the server answers at once), the panel
+  says so, and what each step costs when the server keeps fewer conversations ready than are taking turns.
+
+## The context meter
+
+- Its tooltip says how much of the window the session takes and how long a re-read would take. Past
+  `fieldbook.sessionBudgetTokens` (60,000), between turns, the panel says the session is long, with **Continue in a
+  new session** (the agent is asked for a summary in a turn of its own; once that turn, found by the request's own
+  words, ends, a new session in the same folder, mode (Plan and Ask before edits included; a Full access session's
+  in the mode new sessions get) and thinking starts from it; refused while the session's goal is still going, quoted line by line as the agent's under one line of Fieldbook's, never
+  as the person's words), **Compact now**, and Not now (for that session). Both are also beside the meter and in the
+  palette.
+- **Compact now** is dsh's own compaction, between turns only (dsh refuses while a turn runs), once VS Code's dialog
+  has said what it costs here. A summary dsh could not make is said as such, with "Continue in a new session".
+
+## Notifications and the badge
+
+- When the panel is hidden (`fieldbook.notify`: `never`, `whenHidden`, `always`), a notification of VS Code's own says
+  that a session of this workspace finished a turn (once none of its subagents works, and its goal, if it has one, does
+  not go on to another round), or needs an OK or an answer, told once on this computer though several windows see it,
+  with Show (the panel, and the session). A turn the agent began itself is told the same; the conversation says what
+  began it. Its words are Fieldbook's, with at most the session's title, kept to letters, digits, spaces and plain
+  punctuation and cut at 48 characters, so that no link, icon or Markdown of the model's is drawn.
+- **The badge** on the view's icon counts the sessions that need the person and those finished unread. An approval
+  answered in another window, and a session seen in another, count as such here: dsh tells every window of the
+  first, and the marks of what was seen are merged between windows (VS Code's global storage).
+
+## Several folders
+
+- In a workspace of several folders, Fieldbook asks which one it works on; a new session's folder is chosen beside
+  its message box before its first message, and the panel moves there, to a new session. A session's folder never
+  changes. A session of another folder of the workspace opens in this window (the list's "every folder"), the panel
+  moving to its folder; "Change" (beside the folder's name) moves it too.
+- **No chip crosses folders:** what is attached is kept for its own folder, never offered nor sent with a session of
+  another, and the host takes a chip only for the folder it offered it for. Files of another folder are refused.
+- No folder open: the panel says so, with Open Folder.
 
 ## What each turn changed: Review and Undo
 
@@ -227,6 +358,12 @@ src/host/             the extension host (Node)
   web-search.ts       which folders have web search on, and the words of its dialog and notices
   checkpoints/        what each turn changed, in the panel's words: the summary's line, its warnings and limits, the
                       undo dialog, the note the next message carries
+  context/            what chips cost, files read for the message, secrets by name, the problems, the changes,
+                      pictures, and what is attached for each folder
+  goals.ts            the goal's limit kept, Pause, Resume and Clear on dsh's own copy, Full access's checks
+  conversations.ts    the subagent limit that follows the server, set in the agent; conversations taking turns
+  meter.ts            the budget hint, Continue in a new session, Compact now's cost
+  notify.ts           notifications and the badge, in Fieldbook's own words
   paths.ts            what is inside the folder, by name and by real path
   panel/              the page and its security policy, the bridge's host end, blockers in plain words
 src/webview/          the panel (React): its bridge end, the cards, the status line and its live regions, the message

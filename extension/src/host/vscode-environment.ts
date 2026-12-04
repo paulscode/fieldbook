@@ -3,9 +3,11 @@
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import * as vscode from 'vscode'
 import type { ContextChip } from '../shared/model.ts'
+import type { Problem } from './context/problems.ts'
+import { MAX_IMAGE_BYTES } from './context/images.ts'
 import type { HostEnvironment, HostSettings, ReviewFile } from './host.ts'
 import { realPathOf } from './paths.ts'
-import { readSettings } from './settings.ts'
+import { PERSON_ONLY, readSettings } from './settings.ts'
 
 /** The most files the "@ File" picker lists. */
 const MAX_LISTED = 20_000
@@ -22,6 +24,9 @@ const MAX_BEFORE = 2000
 export class VsCodeEnvironment implements HostEnvironment {
   readonly #context: vscode.ExtensionContext
   readonly #status: vscode.StatusBarItem
+  /** The panel's view, once VS Code has made it (again): its badge. */
+  #view: vscode.WebviewView | undefined
+  #badge: vscode.ViewBadge | undefined
   readonly log: HostEnvironment['log']
   readonly #showLog: () => void
 
@@ -104,7 +109,70 @@ export class VsCodeEnvironment implements HostEnvironment {
     if (roots.length === 1 && only !== undefined) return { kind: 'ok', path: only.uri.fsPath, several: false }
     // Several folders: the one chosen for this workspace, never simply the first.
     const chosen = this.#chosenRoot()
-    return chosen === undefined ? { kind: 'choose', roots: roots.map((root) => root.uri.fsPath) } : { kind: 'ok', path: chosen.uri.fsPath, several: true }
+    const paths = roots.map((root) => root.uri.fsPath)
+    return chosen === undefined ? { kind: 'choose', roots: paths } : { kind: 'ok', path: chosen.uri.fsPath, several: true, roots: paths }
+  }
+
+  async useFolder(path: string): Promise<void> {
+    if (!this.#roots().some((root) => root.uri.fsPath === path)) return
+    await this.#context.workspaceState.update(CHOSEN_FOLDER, path)
+  }
+
+  async pickPicture(): Promise<{ readonly name: string; readonly bytes: Uint8Array } | undefined> {
+    const [uri] =
+      (await vscode.window.showOpenDialog({ title: 'Fieldbook: attach a picture', canSelectMany: false, canSelectFolders: false, filters: { Pictures: ['png', 'jpg', 'jpeg', 'webp', 'gif'] } })) ?? []
+    if (uri === undefined) return undefined
+    const status = await vscode.workspace.fs.stat(uri)
+    // Too large: not read at all; the host says why.
+    if (status.size > MAX_IMAGE_BYTES) return { name: basename(uri.fsPath), bytes: new Uint8Array(MAX_IMAGE_BYTES + 1) }
+    return { name: basename(uri.fsPath), bytes: await vscode.workspace.fs.readFile(uri) }
+  }
+
+  problems(): readonly Problem[] {
+    return vscode.languages.getDiagnostics().flatMap(([uri, diagnostics]) => (uri.scheme !== 'file' ? [] : diagnostics.map((diagnostic) => problemOf(uri.fsPath, diagnostic))))
+  }
+
+  async changes(folder: string): Promise<{ readonly prefix: string; readonly changed: readonly string[]; readonly untracked: readonly string[]; diff(path: string): Promise<string> } | undefined> {
+    // VS Code's own Git, which runs git in the repository anyway: Fieldbook runs none of its own there.
+    const extension = vscode.extensions.getExtension<GitExtension>('vscode.git')
+    if (extension === undefined) return undefined
+    let repository: GitRepository | null
+    try {
+      // VS Code's Git turned off (git.enabled), or without git: no repository, as far as Fieldbook is concerned.
+      const git = (extension.isActive ? extension.exports : await extension.activate()).getAPI(1)
+      repository = git.getRepository(vscode.Uri.file(folder)) ?? (await git.openRepository?.(vscode.Uri.file(folder))) ?? null
+    } catch (error) {
+      this.log.warn(`VS Code's Git could not be asked for the changes: ${error instanceof Error ? error.message : String(error)}`)
+      return undefined
+    }
+    if (repository === null) return undefined
+    const root = repository.rootUri.fsPath
+    const prefix = relative(root, folder).split(sep).join('/')
+    if (prefix === '..' || prefix.startsWith('../') || isAbsolute(prefix)) return undefined
+    const named = (uri: vscode.Uri): string => relative(root, uri.fsPath).split(sep).join('/')
+    const changed = (await repository.diffWithHEAD()).map((change) => named(change.uri))
+    const untracked = (repository.state.untrackedChanges ?? repository.state.workingTreeChanges.filter((change) => change.status === UNTRACKED)).map((change) => named(change.uri))
+    return { prefix, changed, untracked, diff: (path) => repository.diffWithHEAD(join(root, ...path.split('/'))) }
+  }
+
+  async notify(text: string): Promise<boolean> {
+    return (await vscode.window.showInformationMessage(text, 'Show')) === 'Show'
+  }
+
+  badge(count: number, tooltip: string): void {
+    this.#badge = count > 0 ? { value: count, tooltip } : undefined
+    if (this.#view !== undefined) this.#view.badge = this.#badge
+  }
+
+  /** The badge on the view, as set: for the tests. */
+  get viewBadge(): vscode.ViewBadge | undefined {
+    return this.#view?.badge
+  }
+
+  /** VS Code made the panel's view (again): the badge goes on it. */
+  attachView(view: vscode.WebviewView): void {
+    this.#view = view
+    view.badge = this.#badge
   }
 
   async chooseFolder(): Promise<boolean> {
@@ -162,7 +230,8 @@ export class VsCodeEnvironment implements HostEnvironment {
 
   settings(): HostSettings {
     const configuration = vscode.workspace.getConfiguration('fieldbook', this.#chosenRoot())
-    return readSettings((key) => configuration.get<unknown>(key))
+    // Goals, subagents and workflows: the person's own value only (their settings, not the workspace's or a folder's).
+    return readSettings((key) => ((PERSON_ONLY as readonly string[]).includes(key) ? configuration.inspect<unknown>(key)?.globalValue : configuration.get<unknown>(key)))
   }
 
   offeredChips(): readonly ContextChip[] {
@@ -204,7 +273,10 @@ export class VsCodeEnvironment implements HostEnvironment {
     const folder = this.folder()
     if (folder.kind !== 'ok') return undefined
     const uri = vscode.Uri.joinPath(vscode.Uri.file(folder.path), path)
-    const document = await vscode.workspace.openTextDocument(uri)
+    // Only a document the editor has open (the selection's own): its text as the person sees it. Nothing is read from
+    // the disk here, where a folder on the way could be swapped for a link meanwhile.
+    const document = vscode.workspace.textDocuments.find((open) => open.uri.scheme === 'file' && open.uri.fsPath === uri.fsPath)
+    if (document === undefined) return undefined
     const last = Math.min(lines.end, document.lineCount)
     if (lines.start > last) return undefined
     const range = new vscode.Range(lines.start - 1, 0, last - 1, document.lineAt(last - 1).text.length)
@@ -285,8 +357,8 @@ export class VsCodeEnvironment implements HostEnvironment {
     terminal.sendText(text, run)
   }
 
-  async command(id: 'openFolder' | 'manageTrust'): Promise<void> {
-    await vscode.commands.executeCommand(id === 'openFolder' ? 'workbench.action.files.openFolder' : 'workbench.trust.manage')
+  async command(id: 'openFolder' | 'manageTrust' | 'showPanel'): Promise<void> {
+    await vscode.commands.executeCommand(id === 'openFolder' ? 'workbench.action.files.openFolder' : id === 'manageTrust' ? 'workbench.trust.manage' : 'fieldbook.panel.focus')
   }
 
   showLog(): void {
@@ -307,3 +379,42 @@ export class VsCodeEnvironment implements HostEnvironment {
     void vscode.commands.executeCommand('setContext', key, value)
   }
 }
+
+const SEVERITIES: Readonly<Record<number, Problem['severity']>> = { 0: 'error', 1: 'warning', 2: 'info', 3: 'hint' }
+
+/** A problem as VS Code reports it, for the host. */
+export function problemOf(path: string, diagnostic: vscode.Diagnostic): Problem {
+  const code = diagnostic.code
+  return {
+    path,
+    line: diagnostic.range.start.line + 1,
+    column: diagnostic.range.start.character + 1,
+    severity: SEVERITIES[diagnostic.severity] ?? 'info',
+    message: diagnostic.message,
+    source: diagnostic.source,
+    code: code === undefined ? undefined : typeof code === 'object' ? String(code.value) : String(code),
+  }
+}
+
+/** What Fieldbook uses of VS Code's Git extension's API (its `git.d.ts`, version 1). */
+interface GitExtension {
+  getAPI(version: 1): {
+    getRepository(uri: vscode.Uri): GitRepository | null
+    openRepository?(uri: vscode.Uri): Promise<GitRepository | null>
+  }
+}
+
+interface GitRepository {
+  readonly rootUri: vscode.Uri
+  readonly state: {
+    readonly workingTreeChanges: readonly { readonly uri: vscode.Uri; readonly status: number }[]
+    readonly untrackedChanges?: readonly { readonly uri: vscode.Uri; readonly status: number }[]
+  }
+  /** The files that differ from HEAD (staged or not). */
+  diffWithHEAD(): Promise<readonly { readonly uri: vscode.Uri }[]>
+  /** `git diff HEAD -- <path>`. */
+  diffWithHEAD(path: string): Promise<string>
+}
+
+/** Git's status of a new file it does not track, in VS Code's Git API. */
+const UNTRACKED = 7

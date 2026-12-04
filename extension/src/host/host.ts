@@ -4,14 +4,15 @@
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, isSafeRelative, loadConfig, MAX_UNDO_PATHS, presetIdFor, readToken, saveConfig, serverTrustOf, shellQuote, stopAgent } from '@fieldbook/shared'
-import type { CheckpointAvailability, CommandsNetwork, FieldbookPaths, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, TurnCheckpoint } from '@fieldbook/shared'
+import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, isSafeRelative, loadConfig, MAX_UNDO_PATHS, presetIdFor, readToken, saveConfig, serverTrustOf, shellQuote, stopAgent } from '@fieldbook/shared'
+import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
-import { hasWebTools, isChat, MODES } from '../shared/model.ts'
+import { chipKey, hasWebTools, isChat, MODES } from '../shared/model.ts'
 import { noIcons, showControls } from '../shared/text.ts'
 import type {
   ActionId,
   AgentView,
+  ChipCost,
   ApprovalItem,
   CheckpointsView,
   Composer,
@@ -29,6 +30,19 @@ import type {
   WebSearchView,
 } from '../shared/model.ts'
 import { FolderRefusedError } from './backend/AgentBackend.ts'
+import { GoalKeeper } from './goals.ts'
+import { budgetNotice, compactDialog, HANDOFF_REQUEST, HANDOFF_WAITING, handoffPrompt } from './meter.ts'
+import { decide, rateLine, rateNotice, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from './conversations.ts'
+import { badgeTooltip, Notifier } from './notify.ts'
+import type { SessionStand } from './notify.ts'
+import { Attachments, CostBook, fileCost, pictureCost, textCost } from './context/attach.ts'
+import { changesText } from './context/changes.ts'
+import { INLINE_TOKENS, tokensOf } from './context/estimate.ts'
+import { fenceLanguage, readForMessage } from './context/files.ts'
+import { MAX_IMAGES, takePicture } from './context/images.ts'
+import type { Problem } from './context/problems.ts'
+import { inFolder, problemsText, problemText } from './context/problems.ts'
+import { isSecretName, mayOfferByItself } from './context/secrets.ts'
 import type { AgentBackend, ApprovalRequest, Disposable, QuestionRequest } from './backend/AgentBackend.ts'
 import type { ConnectionState } from './backend/connection.ts'
 import { approvalConfirmation, fullAccessConfirmation, plainCommand } from './approvals/confirm.ts'
@@ -46,7 +60,7 @@ import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
 import { conversationMarkdown, planDocument } from './sessions/export.ts'
-import { isFullAccess, sessionRows, withDescendants } from './sessions/list.ts'
+import { isFullAccess, isUnread, sessionRows, withDescendants } from './sessions/list.ts'
 import { approvalSource, editedQueued, emptyProjection, interactionFor, project, turnEndSeq } from './sessions/projector.ts'
 import { SeenSessions } from './sessions/seen.ts'
 import { promptParts } from './sessions/prompt.ts'
@@ -66,6 +80,16 @@ export interface HostSettings {
   readonly sendWithEnter: boolean
   readonly showThinking: 'folded' | 'open' | 'hidden'
   readonly home: string
+  /** Every new session has the goal tools, and "Keep going until done" is ticked for it (`fieldbook.goals: on`). */
+  readonly goals: boolean
+  /** How many subagents a session may run at one time: `auto` follows the server (PLAN §3.4). */
+  readonly subagents: SubagentSetting
+  /** New sessions with subagents also have the workflow tool. */
+  readonly workflows: boolean
+  /** When a finished turn, or one that needs the person, is told by a notification of VS Code's. */
+  readonly notify: 'never' | 'whenHidden' | 'always'
+  /** Past this many tokens of context, the panel suggests "Continue in a new session". */
+  readonly sessionBudgetTokens: number
 }
 
 /** What only VS Code can do, or know. */
@@ -75,14 +99,26 @@ export interface HostEnvironment {
    * (`several`); `choose` while the workspace has several and none is chosen.
    */
   folder():
-    | { readonly kind: 'ok'; readonly path: string; readonly several?: boolean }
+    | { readonly kind: 'ok'; readonly path: string; readonly several?: boolean; readonly roots?: readonly string[] }
     | { readonly kind: 'choose'; readonly roots: readonly string[] }
     | { readonly kind: 'none' }
     | { readonly kind: 'untrusted' }
   /** Ask which of the workspace's folders Fieldbook works on (a quick pick): `true` once one is chosen. */
   chooseFolder(): Promise<boolean>
+  /** Work on this folder of the workspace's several (one of `folder().roots`), as if it had been chosen. */
+  useFolder(path: string): Promise<void>
   /** Ask which file of the folder to attach (a quick pick of its files): its path relative to the folder. */
   pickFile(): Promise<string | undefined>
+  /** VS Code's own file dialog for a picture: its name and bytes, or `undefined` when none was chosen. */
+  pickPicture(): Promise<{ readonly name: string; readonly bytes: Uint8Array } | undefined>
+  /** The problems VS Code reports now, in every file it knows of (the host keeps those of the folder). */
+  problems(): readonly Problem[]
+  /**
+   * The uncommitted changes of the folder's repository, from VS Code's own Git: the files that differ from HEAD and
+   * the new files git does not track, relative to the repository's root (`prefix` is the folder's path from there), and
+   * one file's `git diff HEAD`. `undefined` when VS Code's Git knows no repository there.
+   */
+  changes(folder: string): Promise<{ readonly prefix: string; readonly changed: readonly string[]; readonly untracked: readonly string[]; diff(path: string): Promise<string> } | undefined>
   settings(): HostSettings
   /** What the editor offers to attach: the open file and the selection, as the settings allow. */
   offeredChips(): readonly ContextChip[]
@@ -124,7 +160,7 @@ export interface HostEnvironment {
   proxy(): string | undefined
   /** A terminal with a command in it: run at once, or typed for the person to run. */
   terminal(name: string, text: string, run: boolean, env: Readonly<Record<string, string>>): void
-  command(id: 'openFolder' | 'manageTrust'): Promise<void>
+  command(id: 'openFolder' | 'manageTrust' | 'showPanel'): Promise<void>
   showLog(): void
   saveAll(): Promise<void>
   /**
@@ -139,6 +175,13 @@ export interface HostEnvironment {
    * @returns the places of those ticked, or `undefined` when it was dismissed.
    */
   pickMany(title: string, placeholder: string, items: readonly { readonly label: string; readonly description: string }[]): Promise<number[] | undefined>
+  /**
+   * A notification of VS Code's own, with a "Show" button: `true` when it was chosen. Its text is Fieldbook's own
+   * words, with at most a session's title, made plain (notify.ts).
+   */
+  notify(text: string): Promise<boolean>
+  /** The number on the view's icon (0 for none), and what it counts. */
+  badge(count: number, tooltip: string): void
   /** The status bar item and the context keys the commands use. */
   statusBar(text: string, tooltip: string, attention: boolean): void
   setContext(key: string, value: boolean): void
@@ -264,6 +307,8 @@ export function planPrompt(plan: string): PromptPart[] {
 /** Where the sessions deleted here are remembered (dsh lists them until it next starts), and the sessions seen. */
 const DELETED_KEY = 'fieldbook.deletedSessions'
 const SEEN_KEY = 'fieldbook.seenSessions'
+/** Where the changes already told in a notification are remembered, so that another window does not tell them again. */
+const NOTIFIED_KEY = 'fieldbook.notified'
 
 /** How long after an export the same session's is not made again: one editor per click. */
 export const EXPORT_PAUSE_MS = 1500
@@ -318,10 +363,15 @@ export class FieldbookHost {
   readonly #siteConfirming = new Set<string>()
   #otherRequests = new Map<string, OtherInteraction>()
   #notices = new Map<string, PanelNotice>()
-  /** The chips the host offered lately (the editor's file and selection), by `chipKey`: the only ones it accepts. */
+  /**
+   * The chips the host offered lately (the editor's file and selection, what was attached), by their folder and
+   * `chipKey`: the only ones it accepts, and only with a session of that folder.
+   */
   readonly #offered = new Set<string>()
-  /** Files the person picked to attach to the next message. */
-  #picked: ContextChip[] = []
+  /** What the person attached to the next message, by folder, with what each carries. */
+  readonly #attachments = new Attachments()
+  /** What the editor's chips cost. */
+  readonly #costs: CostBook
   /** The message being sent: the next waits for it. */
   #sending: Promise<void> = Promise.resolve()
   /** Approvals whose real location the host has looked at (session, item, path). */
@@ -357,6 +407,19 @@ export class FieldbookHost {
   readonly #undoNotes = new Map<string, string[]>()
   /** Turns being undone: one dialog per turn, however often the page asks. */
   readonly #undoing = new Set<string>()
+  /** The open session's goal: its limit kept, Pause and Clear, whether dsh starts its next round by itself. */
+  readonly #goals: GoalKeeper
+  /** Sessions whose length the person said to say no more about. */
+  readonly #budgetDismissed = new Set<string>()
+  /** What changed in this folder's sessions, for notifications; and the badge last set. */
+  readonly #notifier = new Notifier()
+  /** Whether a session's goal goes on by itself, as dsh last said at one of its turn ends. */
+  readonly #goalGoesOn = new Map<string, boolean>()
+  #badge = ''
+  /** Sets the agent's subagent limit as the server and the setting say (PLAN §3.4). */
+  #governor: SubagentGovernor | undefined
+  /** "Continue in a new session": the session asked for its summary, and how many turns it had ended then. */
+  #handoff: { readonly sessionId: string; readonly ended: number; starting: boolean } | undefined
   /** config.json's options.webSearch, as last read: whether the presets with web search carry the web tools. */
   #agentWeb: boolean | undefined
   /** The agent's commands run through Fieldbook's sandbox script (install.json says so); `undefined` before it is read. */
@@ -373,8 +436,21 @@ export class FieldbookHost {
   constructor(setup: HostSetup) {
     this.#setup = setup
     this.#env = setup.environment
-    this.#seen = new SeenSessions(this.#env.recall(SEEN_KEY), (value) => this.#env.remember(SEEN_KEY, value))
+    this.#seen = new SeenSessions(this.#env.recall(SEEN_KEY), (value) => this.#env.remember(SEEN_KEY, value), () => this.#env.recall(SEEN_KEY))
     this.#deleted = new Set(parseIds(this.#env.recall(DELETED_KEY)))
+    this.#costs = new CostBook(() => this.#refresh())
+    this.#goals = new GoalKeeper({
+      log: this.#env.log,
+      confirm: (text, detail, action) => this.#env.confirm(text, detail, action),
+      notice: (id, notice) => {
+        if (notice === undefined) this.#notices.delete(id)
+        else this.#notices.set(id, { id, ...notice, actions: [] })
+        this.#refresh()
+      },
+      changed: () => this.#refresh(),
+      recall: (key) => this.#env.recall(key),
+      remember: (key, value) => this.#env.remember(key, value),
+    })
     this.#state = this.#compose()
   }
 
@@ -414,7 +490,7 @@ export class FieldbookHost {
    * folder last had. Nothing starts until the panel is first shown (or a command needs it).
    */
   start(): Promise<void> {
-    this.#starting ??= this.#start().catch((error: unknown) => {
+    this.#starting ??= this.#start().then(() => this.#offerSettled()).catch((error: unknown) => {
       this.#env.log.error(`Fieldbook could not start: ${message(error)}`)
       this.#notice(words.failedAction('start', `Fieldbook could not start: ${showControls(message(error))}`))
     })
@@ -473,12 +549,40 @@ export class FieldbookHost {
     this.environmentChanged()
   }
 
+  /**
+   * In a workspace of several folders: the next session starts in this one. The panel moves there, to a new session
+   * (the one it showed goes on in the agent, in its own folder: a session's folder never changes). Only one of the
+   * workspace's folders.
+   */
+  async newSessionIn(path: string): Promise<void> {
+    const folder = this.#env.folder()
+    const roots = folder.kind === 'ok' ? (folder.roots ?? [folder.path]) : folder.kind === 'choose' ? folder.roots : []
+    if (!roots.includes(path)) {
+      this.#env.log.warn('The panel asked for a folder that is not one of the workspace\'s: nothing was changed.')
+      return
+    }
+    if (folder.kind === 'ok' && folder.path === path) {
+      if (this.#controller !== undefined && !isBlank(this.#controller)) this.#leaveSession()
+      this.#refresh()
+      return
+    }
+    this.#fresh = path
+    await this.#env.useFolder(path)
+    await this.#leaveFolder()
+  }
+
+  /** A folder chosen for a new session: the panel shows none of its sessions when it moves there. */
+  #fresh: string | undefined
+
   /** An intent from the panel. */
   async handle(intent: Intent): Promise<void> {
     try {
       switch (intent.type) {
         case 'send':
-          await this.send(intent.text, intent.chips, intent.how, intent.session)
+          await this.send(intent.text, intent.chips, intent.how, intent.session, intent.goal === true)
+          return
+        case 'goal':
+          await this.goal(intent.action)
           return
         case 'stop':
           await this.stop()
@@ -525,8 +629,20 @@ export class FieldbookHost {
         case 'loadOlder':
           await this.#controller?.loadOlder()
           return
+        case 'newSessionIn':
+          await this.newSessionIn(intent.path)
+          return
         case 'pickFile':
           await this.#pickFile()
+          return
+        case 'attach':
+          await this.attach(intent.what)
+          return
+        case 'attachPicture':
+          await this.#attachPasted(intent.name, intent.data)
+          return
+        case 'unattach':
+          this.#unattach(intent.key)
           return
         case 'unreadable':
           this.#env.log.warn(`The panel could not read what Fieldbook sent it (at ${intent.where}), and asked for all of it again.`)
@@ -600,16 +716,22 @@ export class FieldbookHost {
    * chose for it, or the settings'. Messages go one after the other, in the order sent: two sent at once start one
    * session, not two.
    */
-  send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer' = 'queue', session?: { readonly mode: Mode; readonly thinking: boolean }): Promise<void> {
-    const sent = this.#sending.then(() => this.#send(text, chips, how, session))
+  send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer' = 'queue', session?: { readonly mode: Mode; readonly thinking: boolean }, goal = false): Promise<void> {
+    const sent = this.#sending.then(() => this.#send(text, chips, how, session, goal))
     this.#sending = sent.catch(() => undefined)
     return sent
   }
 
-  async #send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer', session: { readonly mode: Mode; readonly thinking: boolean } | undefined): Promise<void> {
+  async #send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer', session: { readonly mode: Mode; readonly thinking: boolean } | undefined, goal: boolean): Promise<void> {
     if (text.trim() === '' && chips.length === 0) return
-    // Only what the host offered: a page can name any file, and a chip sends what it names to the model.
-    const offered = chips.filter((chip) => this.#offered.has(chipKey(chip)))
+    // What the editor offers now, looked at (its real name, its other names) before any chip is taken.
+    this.#refresh()
+    await this.#offerSettled()
+    // Only what the host offered, for this folder: a page can name any file, and a chip sends what it names to the model.
+    const here = this.#env.folder()
+    const keys = new Set<string>()
+    // Each once: a chip of the host's is named by its key, whatever else the page says of it.
+    const offered = here.kind !== 'ok' ? [] : chips.filter((chip) => this.#offered.has(offerKey(here.path, chip)) && !keys.has(chipKey(chip)) && keys.add(chipKey(chip)) !== undefined)
     if (offered.length < chips.length) {
       this.#env.log.warn(`The panel sent ${chips.length - offered.length} attachment(s) Fieldbook did not offer: left out.`)
       this.#notice(words.failedAction('chips', 'Fieldbook left out an attachment it did not offer.'))
@@ -617,11 +739,28 @@ export class FieldbookHost {
     if (text.trim() === '' && offered.length === 0) return
     await this.start()
     const settings = this.#env.settings()
+    // "Keep going until done": only what the words say becomes the goal.
+    const keepGoing = goal && text.trim() !== ''
+    if (goal && !keepGoing) this.#notice(words.failedAction('goal', 'A goal is what the message says: this one has no words, so it was sent without one.'))
     let controller = this.#controller
+    // A session that has sent nothing and lacks the goal tools is set aside for one that has them, in its mode (which,
+    // Full access, was confirmed already when it was made).
+    const setAside = controller !== undefined && keepGoing && !isChat(controller.projection.conversation.preset) && !this.#hasGoalTools(controller) && isBlank(controller) ? controller.projection.conversation.mode : undefined
+    if (setAside !== undefined) controller = undefined
     if (controller === undefined) {
-      const mode = session?.mode ?? settings.defaultMode
-      if (!(await this.#acceptMode(mode, true))) return
-      controller = await this.#create(mode, session?.thinking ?? settings.thinking)
+      const mode = session?.mode ?? setAside ?? settings.defaultMode
+      if (mode === setAside ? !offeredModes(settings).some((option) => option.mode === mode) : !(await this.#acceptMode(mode, true))) {
+        this.#giveBack(text)
+        return
+      }
+      if (keepGoing && !(await this.#goals.mayCreate(mode))) {
+        this.#giveBack(text)
+        return
+      }
+      controller = await this.#create(mode, session?.thinking ?? (setAside === undefined ? undefined : this.#controller?.projection.conversation.thinking) ?? settings.thinking, 'agent', keepGoing || settings.goals)
+    } else if (keepGoing && !(await this.#goals.mayCreate(controller.projection.conversation.mode))) {
+      this.#giveBack(text)
+      return
     }
     if (controller === undefined) return
     // Archived meanwhile (in another window, say): it would refuse every step.
@@ -630,13 +769,14 @@ export class FieldbookHost {
       return
     }
     if (this.#fullAccessRefused(controller, text)) return
-    // A chat has no tools: a file named by its path is of no use to it, and is left out (a selection goes in whole).
+    // A chat has no tools: a file named by its path is of no use to it, and is left out (a selection, the problems,
+    // the changes and a picture go in whole).
     const chat = isChat(controller.projection.conversation.preset)
-    const attached = chat ? offered.filter((chip) => chip.kind === 'selection') : offered
+    const attached = chat ? offered.filter((chip) => chip.kind !== 'file') : offered
     if (attached.length < offered.length) this.#notice(words.failedAction('chips', 'A chat has no tools to read a file with: Fieldbook left out the files attached by name. Select the lines to send instead.'))
     if (text.trim() === '' && attached.length === 0) return
     if (settings.saveBeforeTurn && !chat) await this.#env.saveAll()
-    const resolved = await this.#resolve(attached)
+    const resolved = await this.#resolve(attached, true)
     this.#notices.delete('failed:send')
     // The snapshot this turn begins from, taken before the message goes (the agent waits a few seconds at most for it;
     // a turn is never held up longer): not while a turn runs, whose end the next turn begins from.
@@ -647,9 +787,50 @@ export class FieldbookHost {
     for (const note of notes) parts.push({ type: 'text', text: note })
     await controller.send(parts, how)
     this.#undoNotes.delete(controller.sessionId)
-    // What was picked went with this message.
-    this.#picked = []
+    // What was attached went with this message.
+    if (here.kind === 'ok') this.#attachments.sent(here.path, offered)
+    if (keepGoing) await this.#makeGoal(controller, text)
     this.#refresh()
+  }
+
+  /**
+   * The message just sent becomes the session's goal: after it, so that the person's own turn (with its attachments)
+   * comes first, and dsh starts the goal's rounds once it has ended.
+   */
+  async #makeGoal(controller: SessionController, text: string): Promise<void> {
+    if (isChat(controller.projection.conversation.preset)) {
+      this.#notice(words.failedAction('goal', 'A chat has no tools, so it cannot keep going by itself: the message was sent as it is. Start an agent session with "Keep going until done" ticked.'))
+      return
+    }
+    if (!this.#hasGoalTools(controller)) {
+      this.#notice(words.failedAction('goal', 'This session was started without "Keep going until done", so it cannot keep going by itself: the message was sent as it is. Start a new session with it ticked.'))
+      return
+    }
+    if (controller.projection.conversation.goal !== undefined) {
+      this.#notice(words.failedAction('goal', 'This session has a goal already: the message was sent as it is. Clear the goal first to set another.'))
+      return
+    }
+    try {
+      await this.#goals.create(controller, text)
+    } catch (error) {
+      this.#env.log.warn(`The goal was not made: ${message(error)}`)
+      this.#notice(words.failedAction('goal', `The message was sent, but the agent did not take it as a goal: ${showControls(message(error))}`))
+    }
+  }
+
+  /** The session was made with the goal tools: dsh fixes a session's tools when it is made. */
+  #hasGoalTools(controller: SessionController): boolean {
+    const preset = controller.projection.conversation.preset
+    return preset !== undefined && Object.hasOwn(AGENT_PRESET_CHOICES, preset) && AGENT_PRESET_CHOICES[preset as AgentPresetId].goals
+  }
+
+  /** Pause the open session's goal (stopping the round that runs), resume it, or clear it. */
+  async goal(action: 'pause' | 'resume' | 'clear'): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined) return
+    // Pause and Clear only narrow what runs: always. Resume hands the session work, as a message does.
+    if (action === 'resume' && this.#fullAccessRefused(controller)) return
+    await this.#goals.act(controller, action)
   }
 
   async stop(): Promise<void> {
@@ -835,7 +1016,7 @@ export class FieldbookHost {
           this.#env.log.warn(`The plan ${itemId} can no longer be answered here.`)
           return
         }
-        const next = await this.#create(after, thinking)
+        const next = await this.#create(after, thinking, 'agent')
         if (next === undefined) return
         await next.send(planPrompt(plan), 'queue')
         return
@@ -956,6 +1137,16 @@ export class FieldbookHost {
       return
     }
     if (listed.cwd === undefined) return
+    // Another folder of this workspace: the panel moves there, and opens it (its folder stays its own).
+    const root = await this.#workspaceRoot(listed.cwd)
+    if (root !== undefined) {
+      await this.#env.remember(sessionKey(root), sessionId)
+      this.#list = { ...this.#list, shown: false }
+      this.#search = undefined
+      await this.#env.useFolder(root)
+      await this.#leaveFolder()
+      return
+    }
     const name = showControls(basename(listed.cwd) || listed.cwd)
     const sure = await this.#env.confirm(`Open the folder "${name}" in a new window?`, `${showControls(listed.cwd)}\n\nThe session is another folder's: it opens there, in a window of its own.`, 'Open folder')
     if (!sure) return
@@ -1474,7 +1665,7 @@ export class FieldbookHost {
     const settings = this.#env.settings()
     const chosen = mode ?? settings.defaultMode
     if (!(await this.#acceptMode(chosen, true))) return
-    await this.#create(chosen, thinking ?? settings.thinking)
+    await this.#create(chosen, thinking ?? settings.thinking, 'agent')
   }
 
   /** A chat in the folder: a session with no tools (PLAN §4.7). Its mode is read-only, though it has nothing to use it on. */
@@ -1977,6 +2168,109 @@ export class FieldbookHost {
       case 'newChat':
         await this.newChat()
         return
+      case 'compactNow':
+        await this.compactNow()
+        return
+      case 'continueNew':
+        await this.continueInNewSession()
+        return
+      case 'dismissBudget':
+        if (this.#controller !== undefined) this.#budgetDismissed.add(this.#controller.sessionId)
+        this.#refresh()
+        return
+    }
+  }
+
+  // --- The context meter (PLAN §4.8) ---
+
+  /** "Compact now": dsh's own compaction of the open session, between turns, once VS Code's dialog has said its cost. */
+  async compactNow(): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined || this.#backend?.capabilities.compact !== true) return
+    const conversation = controller.projection.conversation
+    if (this.#fullAccessRefused(controller)) return
+    if (conversation.running) {
+      this.#notice(words.failedAction('compact', 'A conversation is compacted between turns: wait for this one to end, or stop it.'))
+      return
+    }
+    const dialog = compactDialog(conversation.context.used, this.#monitor?.facts.status?.speed.readsTokS ?? undefined)
+    if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) return
+    try {
+      const said = await controller.compact()
+      this.#env.log.info(`Compacted: ${said}`)
+      this.#budgetDismissed.add(controller.sessionId)
+      if (/^No compactable history/i.test(said)) this.#notice({ id: 'failed:compact', tone: 'info', text: 'There is nothing to compact in this session yet.', actions: [] })
+    } catch (error) {
+      this.#notice(words.failedAction('compact', `The conversation was not compacted: ${showControls(message(error))}`))
+    }
+  }
+
+  /**
+   * "Continue in a new session": the agent is asked for a summary of the open session, and once that turn has ended, a
+   * new session in the same folder, mode and thinking starts from it, quoted as the agent's.
+   */
+  async continueInNewSession(): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined || this.#handoff !== undefined) return
+    const conversation = controller.projection.conversation
+    if (this.#fullAccessRefused(controller)) return
+    if (isChat(conversation.preset)) {
+      this.#notice(words.failedAction('continueNew', 'A chat is not continued in a new session: start a new chat, or an agent session.'))
+      return
+    }
+    if (conversation.running) {
+      this.#notice(words.failedAction('continueNew', 'Wait for this turn to end, or stop it: the summary is written in a turn of its own.'))
+      return
+    }
+    if (conversation.items.length === 0) return
+    // A goal still going would start its next round in the old session meanwhile: the person decides first.
+    if (conversation.goal !== undefined && conversation.goal.phase === 'active') {
+      this.#notice(words.failedAction('continueNew', 'This session has a goal that is still going: pause or clear it first, then continue in a new session.'))
+      return
+    }
+    this.#handoff = { sessionId: controller.sessionId, ended: conversation.items.filter((item) => item.kind === 'summary').length, starting: false }
+    try {
+      await controller.send([{ type: 'text', text: HANDOFF_REQUEST }], 'queue')
+    } catch (error) {
+      this.#handoff = undefined
+      throw error
+    }
+    this.#refresh()
+  }
+
+  /** The summary's turn ended: a new session starts from what the agent wrote last, or the panel says why not. */
+  async #handOff(): Promise<void> {
+    const handoff = this.#handoff
+    const controller = this.#controller
+    if (handoff === undefined || handoff.starting) return
+    if (controller?.sessionId !== handoff.sessionId) {
+      this.#handoff = undefined
+      this.#env.log.info('Continue in a new session: the session was left before its summary was written.')
+      return
+    }
+    const conversation = controller.projection.conversation
+    const summaries = conversation.items.filter((item) => item.kind === 'summary')
+    if (conversation.running || summaries.length <= handoff.ended) return
+    // The turn Fieldbook's request opened, found by its words: not whichever turn ended last. Until it has ended, the
+    // panel waits.
+    const asked = conversation.items.findLast((item) => item.kind === 'user' && item.text === HANDOFF_REQUEST)
+    const last = asked === undefined ? undefined : summaries.findLast((item) => item.turn === asked.turn)
+    if (last === undefined) return
+    handoff.starting = true
+    const written = last?.kind === 'summary' && last.outcome === 'completed' ? conversation.items.findLast((item) => item.kind === 'text' && item.turn === last.turn && !item.streaming) : undefined
+    try {
+      if (written?.kind !== 'text' || written.text.trim() === '') {
+        this.#notice(words.failedAction('continueNew', 'The agent did not write a summary, so no new session was started. Try again, or start one yourself.'))
+        return
+      }
+      // The same mode, Plan and Ask before edits included: never a wider one than the person chose. A session in Full
+      // access continues in the mode new sessions get (Full access is asked for each time).
+      const mode = conversation.mode !== undefined && conversation.mode !== 'fullAccess' && offeredModes(this.#env.settings()).some((option) => option.mode === conversation.mode) ? conversation.mode : this.#env.settings().defaultMode
+      const next = await this.#create(mode, conversation.thinking, 'agent')
+      if (next !== undefined) await next.send(handoffPrompt(written.text), 'queue')
+    } finally {
+      this.#handoff = undefined
+      this.#refresh()
     }
   }
 
@@ -2030,6 +2324,23 @@ export class FieldbookHost {
     if (sessionId !== this.#controller?.sessionId) await this.#open(sessionId)
   }
 
+  /** The folder of this workspace's several a session's folder is (by its name, or its real path, which is dsh's). */
+  async #workspaceRoot(cwd: string): Promise<string | undefined> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok' || folder.several !== true) return undefined
+    for (const root of folder.roots ?? []) {
+      if (root === folder.path) continue
+      if (cwd === root || cwd === (await realPathOf(root))) return root
+    }
+    return undefined
+  }
+
+  /** A session's folder is one of this workspace's (the one the panel works on, or another of its several). */
+  #inWorkspace(cwd: string | undefined): boolean {
+    const folder = this.#env.folder()
+    return this.#inFolder(cwd) || (cwd !== undefined && folder.kind === 'ok' && (folder.roots ?? []).includes(cwd))
+  }
+
   /** A session's folder (dsh names it by its real path) is the one the panel works on. */
   #inFolder(cwd: string | undefined): boolean {
     const folder = this.#env.folder()
@@ -2049,6 +2360,7 @@ export class FieldbookHost {
 
   async dispose(): Promise<void> {
     this.#disposed = true
+    this.#governor?.dispose()
     clearTimeout(this.#checkpointTimer)
     for (const itemId of [...this.#followedJobs.keys()]) this.#stopFollowing(itemId)
     clearInterval(this.#ticker)
@@ -2102,6 +2414,13 @@ export class FieldbookHost {
     if (backend === undefined) {
       backend = this.#setup.backend(install, paths, env)
       this.#backend = backend
+      const made = backend
+      this.#governor?.dispose()
+      this.#governor = new SubagentGovernor((limit) => made.setSubagentLimit(limit), this.#env.log, (why) => {
+        if (why === undefined) this.#notices.delete('subagent-limit')
+        else this.#notices.set('subagent-limit', { id: 'subagent-limit', tone: 'warning', text: `Fieldbook could not set the agent's subagent limit as your setting and the server say: ${showControls(why)} The agent keeps the limit it had; Fieldbook tries again when the number changes.`, actions: [] })
+        this.#refresh()
+      })
       this.#backendHome = paths.dataDir
       this.#watch(backend)
       this.#monitor = await (this.#setup.monitor ?? defaultMonitor)(paths).catch((error: unknown) => {
@@ -2119,7 +2438,10 @@ export class FieldbookHost {
     }
     if (backend.state.kind !== 'ready') return
     await this.#loadSessions(backend)
-    const last = this.#lastSession(folder.path)
+    // Moved here to start a new session: none is opened.
+    const fresh = this.#fresh === folder.path
+    this.#fresh = undefined
+    const last = fresh ? undefined : this.#lastSession(folder.path)
     if (last !== undefined && this.#controller === undefined) {
       await this.#open(last).catch((error: unknown) => this.#env.log.warn(`Could not open the session this folder last had: ${message(error)}`))
     }
@@ -2230,6 +2552,8 @@ export class FieldbookHost {
     else this.#notices.delete('agent-reconnecting')
     if (state.kind === 'ready') {
       const backend = this.#backend
+      // The agent may have started again: its limit is set again.
+      this.#governor?.forget()
       if (backend !== undefined) void this.#loadSessions(backend).then(() => this.#refresh())
     }
     this.#refresh()
@@ -2276,6 +2600,14 @@ export class FieldbookHost {
       case 'status': {
         const known = sessions.get(change.sessionId)
         if (known !== undefined) sessions.set(change.sessionId, { ...known, running: change.running })
+        // A turn of a session with a goal ended (open here or not): its round limit is kept before its next round.
+        const backend = this.#backend
+        // Every turn end is looked at (dsh's list does not say a goal was made since it was read): one question each.
+        if (!change.running && backend?.capabilities.goals === true && change.sessionId !== this.#controller?.sessionId && known?.parentSessionId === undefined && !isChat(presetOf(known))) void this.#goals.checkListed(change.sessionId, backend, known !== undefined && isFullAccess(known)).then((state) => {
+            // Whether dsh starts another round by itself: "finished" waits for the goal (PLAN §4.4).
+            this.#goalGoesOn.set(change.sessionId, state !== undefined && state.phase === 'active' && state.armed)
+            this.#refresh()
+          })
         if (change.sessionId === this.#controller?.sessionId) this.#controller.listedRunning(change.running)
         break
       }
@@ -2296,13 +2628,16 @@ export class FieldbookHost {
 
   /**
    * A new session in the folder. An agent session gets the preset with web search when the person turned it on for
-   * this folder and Fieldbook's agent carries the web tools; a chat gets the chat preset, which has no tools at all.
+   * this folder and Fieldbook's agent carries the web tools, and the goal and subagent tools as `goals` and the
+   * subagent limit say; a chat gets the chat preset, which has no tools at all (none of those either).
    */
-  async #create(mode: Mode, thinking: boolean, kind: 'agent' | 'chat' = 'agent'): Promise<SessionController | undefined> {
+  async #create(mode: Mode, thinking: boolean, kind: 'agent' | 'chat' = 'agent', goals = this.#env.settings().goals): Promise<SessionController | undefined> {
     const backend = this.#backend
     const folder = this.#env.folder()
     if (backend === undefined || folder.kind !== 'ok') return undefined
-    const preset: PresetId = kind === 'chat' ? CHAT_PRESET_ID : presetIdFor({ goals: false, subagents: false, workflows: false, web: this.#webOn() && this.#agentWeb === true })
+    // The subagent tools follow the server's status: asked once now when nothing has read it yet.
+    if (kind === 'agent' && this.#monitor !== undefined && this.#monitor.facts.status === undefined) await this.#monitor.refreshStatus().catch(() => undefined)
+    const preset: PresetId = kind === 'chat' ? CHAT_PRESET_ID : this.#presetFor(goals)
     let controller: SessionController
     try {
       controller = await SessionController.create(backend, { cwd: folder.path, mode, preset, thinking }, () => this.#refresh())
@@ -2320,6 +2655,27 @@ export class FieldbookHost {
     }
     await this.#adopt(controller, folder.path)
     return controller
+  }
+
+  /**
+   * The preset a new session gets: dsh fixes its tools when it is made. The subagent tools only when the limit for it
+   * (counted as running, with the sessions running now) is above 0 (PLAN §3.4); the workflow tool with them, when the
+   * setting says.
+   */
+  #presetFor(goals: boolean): PresetId {
+    const settings = this.#env.settings()
+    const subagents = decide(settings.subagents, this.#monitor?.facts.status, this.#rootsRunning() + 1).atOnce > 0
+    return presetIdFor({ goals, subagents, workflows: subagents && settings.workflows, web: this.#webOn() && this.#agentWeb === true })
+  }
+
+  /** This computer's sessions with a turn running, in any window and folder (dsh's list): subagents not counted. */
+  #rootsRunning(): number {
+    return [...this.#sessions.values()].filter((session) => session.running && session.parentSessionId === undefined && !this.#isDeleted(session.sessionId)).length
+  }
+
+  /** Subagents at work now, of any of this computer's sessions. */
+  #subagentsRunning(): number {
+    return [...this.#sessions.values()].filter((session) => session.running && session.parentSessionId !== undefined).length
   }
 
   async #open(sessionId: string): Promise<void> {
@@ -2354,23 +2710,55 @@ export class FieldbookHost {
     if (this.#folderReal !== undefined && this.#folderReal !== folder) await this.#env.remember(sessionKey(this.#folderReal), controller.sessionId)
   }
 
-  /** What chips carry, read now: only files whose real path is inside the folder (a link in it may lead out). */
-  async #resolve(chips: readonly ContextChip[]): Promise<ResolvedChip[]> {
+  /**
+   * What chips carry, read now (PLAN §4.7): a small text file's text, a large one named; a selection's lines; what the
+   * host made when something was attached (the problems, the changes, a picture), from its own copy. Only files whose
+   * real path is inside the folder (a link in it may lead out). `attached`: the chips were offered for this message,
+   * so what the host attached is taken from its copy; otherwise (sending again) what only the host had is left out.
+   */
+  async #resolve(chips: readonly ContextChip[], attached: boolean): Promise<ResolvedChip[]> {
     const folder = this.#env.folder()
     if (folder.kind !== 'ok') return []
     const resolved: ResolvedChip[] = []
     for (const chip of chips) {
-      if (chip.kind === 'image') continue
+      const kept = attached ? this.#attachments.find(folder.path, chip) : undefined
+      if (chip.kind === 'image' || chip.kind === 'problems' || chip.kind === 'changes') {
+        const payload = kept?.payload
+        if (payload?.kind === 'picture') resolved.push({ kind: 'image', name: payload.picture.name, mediaType: payload.picture.mediaType, data: payload.picture.data })
+        else if (payload?.kind === 'text') resolved.push({ kind: 'text', text: payload.text })
+        else this.#env.log.warn(`Left out an attachment (${chip.kind}) Fieldbook no longer has.`)
+        continue
+      }
+      // The editor's own chip (not one the person attached): looked at again now, uncached. It may have become a link
+      // to a secret, or gained another name, since it was offered.
+      if (kept === undefined && !(await mayOfferByItself(folder.path, chip.path).catch(() => false))) {
+        this.#env.log.warn(`Left out ${chip.path}: it may hold secrets now (its real name, or another name of it).`)
+        this.#notice(words.failedAction('chips', `Fieldbook left out ${showControls(chip.path)}: it may hold secrets now (it leads to a file whose name says so, or has another name). Attach it yourself to send it.`))
+        continue
+      }
       if ((await underFolder(resolve(folder.path, chip.path), folder.path)) === undefined) {
         this.#env.log.warn(`Left out ${chip.path}: it is not inside the folder.`)
         this.#notice(words.failedAction('chips', `Fieldbook left out ${showControls(chip.path)}: it is not inside this folder.`))
         continue
       }
-      if (chip.kind === 'file') resolved.push({ kind: 'file', path: chip.path })
-      else {
-        const selected = await this.#env.selection(chip.path, chip.lines)
-        if (selected !== undefined) resolved.push({ kind: 'selection', path: chip.path, lines: chip.lines, text: selected.text, language: selected.language })
+      if (chip.kind === 'file') {
+        const content = await readForMessage(folder.path, chip.path)
+        if (content.kind === 'refused') {
+          this.#notice(words.failedAction('chips', `Fieldbook left out ${showControls(chip.path)}: ${content.why}.`))
+          continue
+        }
+        // Small text goes in the message; anything else is named, and the model reads what it needs.
+        const inline = content.kind === 'text' && tokensOf(content.text) <= INLINE_TOKENS
+        resolved.push(inline ? { kind: 'file', path: chip.path, text: content.text, language: fenceLanguage(chip.path) } : { kind: 'file', path: chip.path })
+        continue
       }
+      const payload = kept?.payload
+      if (payload?.kind === 'text') {
+        resolved.push({ kind: 'selection', path: chip.path, lines: chip.lines, text: payload.text, language: fenceLanguage(chip.path) })
+        continue
+      }
+      const selected = await this.#env.selection(chip.path, chip.lines)
+      if (selected !== undefined) resolved.push({ kind: 'selection', path: chip.path, lines: chip.lines, text: selected.text, language: selected.language })
     }
     return resolved
   }
@@ -2393,7 +2781,7 @@ export class FieldbookHost {
       this.#env.log.warn('Send again: no message of yours is in view to send again.')
       return
     }
-    const resolved = await this.#resolve(last.chips)
+    const resolved = await this.#resolve(last.chips, false)
     await controller.send(promptParts(last.text, resolved), 'queue')
   }
 
@@ -2469,9 +2857,15 @@ export class FieldbookHost {
     this.#applyRules()
     this.#applyWebChoice()
     this.#watchCheckpoints()
+    const open = this.#controller
+    if (open !== undefined && this.#backend?.capabilities.goals === true) this.#goals.observe(open, (mode) => offeredModes(this.#env.settings()).some((option) => option.mode === mode))
+    if (this.#handoff !== undefined) void this.#handOff()
+    // The limit follows the server and the sessions running: set in the agent when it changes.
+    const settings = this.#env.settings()
+    if (this.#backend?.state.kind === 'ready' && this.#backend.capabilities.subagents) this.#governor?.want(decide(settings.subagents, this.#monitor?.facts.status, this.#rootsRunning()))
     // The open session, in view: seen up to now.
-    const open = this.#controller === undefined ? undefined : this.#sessions.get(this.#controller.sessionId)
-    if (this.#visible && open !== undefined) this.#seen.mark(open.sessionId, open.updatedAt)
+    const listed = open === undefined ? undefined : this.#sessions.get(open.sessionId)
+    if (this.#visible && listed !== undefined) this.#seen.mark(listed.sessionId, listed.updatedAt)
     const state = this.#compose()
     this.#state = state
     const projection = this.#controller?.projection
@@ -2479,6 +2873,7 @@ export class FieldbookHost {
     this.#monitor?.setInFlight(inFlight)
     const running = projection?.conversation.running === true
     this.#env.setContext('fieldbook.turnRunning', running)
+    this.#env.setContext('fieldbook.hasGoal', state.conversation?.goal !== undefined)
     const waiting = state.status?.phase === 'waiting-you'
     // Full access is said wherever Fieldbook is, while it is on: the open session's, and every other that runs in it.
     const fullAccess = state.blocker === undefined && state.conversation?.mode === 'fullAccess'
@@ -2498,7 +2893,64 @@ export class FieldbookHost {
       clearInterval(this.#ticker)
       this.#ticker = undefined
     }
+    this.#tell()
     for (const listener of [...this.#listeners]) listener(state)
+  }
+
+  /**
+   * Notifications and the badge (PLAN §4.4): this folder's sessions that finished a turn (once none of their subagents
+   * works), or came to need the person, told when the panel is hidden (or always, as the setting says); the badge
+   * counts those that need the person, and those finished unread. Approvals answered and sessions seen in another
+   * window count as such here: dsh tells every window of the first, and the marks of the second are shared.
+   */
+  #tell(): void {
+    if (this.#backend?.state.kind !== 'ready') return
+    const waiting = new Map<string, 'ok' | 'answer'>()
+    const asked = new Map<string, string>()
+    for (const request of this.#pendingApprovals.values()) {
+      waiting.set(request.interaction.sessionId, 'ok')
+      asked.set(request.interaction.sessionId, request.interaction.eventId)
+    }
+    for (const request of this.#pendingQuestions.values()) {
+      if (waiting.has(request.interaction.sessionId)) continue
+      waiting.set(request.interaction.sessionId, 'answer')
+      asked.set(request.interaction.sessionId, request.interaction.eventId)
+    }
+    const all = [...this.#sessions.values()].filter((session) => !this.#isDeleted(session.sessionId) && !this.#archived.has(session.sessionId))
+    const stands = new Map<string, SessionStand>()
+    for (const session of all) {
+      if (session.parentSessionId !== undefined || !this.#inWorkspace(session.cwd)) continue
+      // The open session's own turn, as its events say; the others', as dsh's list says.
+      const running = session.sessionId === this.#controller?.sessionId ? this.#controller.projection.conversation.running : session.running
+      // A goal that goes on (its next round starts by itself) keeps the session busy too: no "finished" between rounds.
+      const goalOn = session.sessionId === this.#controller?.sessionId ? this.#controller.projection.conversation.goal?.phase === 'active' && this.#goals.view(this.#controller)?.waiting !== true : (this.#goalGoesOn.get(session.sessionId) ?? listedGoalActive(session))
+      const busy = running || goalOn || all.some((child) => child.parentSessionId === session.sessionId && child.running)
+      stands.set(session.sessionId, { title: session.title, busy, waiting: waiting.get(session.sessionId), stamp: asked.get(session.sessionId) ?? (session.sessionId === this.#controller?.sessionId ? (this.#controller.projection.activity.lastTurn?.summaryId ?? String(session.updatedAt ?? '')) : String(session.updatedAt ?? '')) })
+    }
+    const setting = this.#env.settings().notify
+    const notifications = this.#notifier.observe(stands, setting === 'always' || (setting === 'whenHidden' && !this.#visible))
+    for (const notification of notifications) {
+      // Told once on this computer: two windows on the same workspace see the same change.
+      const told = parseIds(this.#env.recall(NOTIFIED_KEY))
+      if (told.includes(notification.key)) continue
+      void this.#env.remember(NOTIFIED_KEY, JSON.stringify([...told, notification.key].slice(-200)))
+      void this.#env.notify(notification.text).then(async (show) => {
+        if (!show) return
+        await this.#env.command('showPanel')
+        if (notification.sessionId !== this.#controller?.sessionId) await this.openListed(notification.sessionId)
+      })
+    }
+    const needs = [...stands.entries()].filter(([, stand]) => stand.waiting !== undefined).length
+    const seen = this.#seen.all
+    const unread = all.filter((session) => {
+      const stand = stands.get(session.sessionId)
+      return stand !== undefined && session.sessionId !== this.#controller?.sessionId && stand.waiting === undefined && isUnread(session, seen.get(session.sessionId), stand.busy ? 'running' : 'finished')
+    }).length
+    const key = `${needs}:${unread}`
+    if (key !== this.#badge) {
+      this.#badge = key
+      this.#env.badge(needs + unread, badgeTooltip(needs, unread))
+    }
   }
 
   /** This session's subagents that run, with their clocks from when dsh made each (its catalog says). */
@@ -2513,8 +2965,10 @@ export class FieldbookHost {
 
   #compose(): PanelState {
     const settings = this.#env.settings()
+    // A chat has no tools to read a file by its name: what goes in whole only (a selection, the problems, a picture…).
     const backendState = this.#backend?.state
     const projection = this.#controller?.projection
+    const offered = this.#blocker === undefined ? this.#offer(this.#offeredChips().filter((chip) => !isChat(projection?.conversation.preset) || chip.kind !== 'file')) : []
     // Without a monitor (no config.json to read the server from), the status line still follows the session.
     const facts = this.#monitor?.facts ?? { host: '', health: undefined, unreachable: false, notOutcrop: false, nextCheckAt: undefined, status: undefined }
     const now = this.#now()
@@ -2532,16 +2986,23 @@ export class FieldbookHost {
     return {
       blocker: this.#blocker,
       agent: agentView(backendState),
-      server: serverView(this.#monitor),
+      server: this.#serverView(),
       status: withoutWordsNotWritten(status, projection?.conversation),
-      conversation: this.#decorated(projection?.conversation),
+      conversation: this.#decorated(this.#conversationView()),
       composer: {
+        costs: this.#chipCosts(offered),
+        attach: { images: this.#imagesAllowed !== false, problems: true, changes: true },
         enabled: this.#blocker === undefined && backendState?.kind === 'ready',
         placeholder: PLACEHOLDER,
-        // A chat has no tools to read a file by its name: only a selection, which goes in whole.
-        offered: this.#blocker === undefined ? this.#offer(this.#offeredChips().filter((chip) => !isChat(projection?.conversation.preset) || chip.kind === 'selection')) : [],
+        offered: offered,
         modes: offeredModes(settings),
-        newSession: { mode: settings.defaultMode, thinking: settings.thinking },
+        newSession: { mode: settings.defaultMode, thinking: settings.thinking, keepGoing: settings.goals },
+        keepGoing: this.#controller === undefined || this.#backend?.capabilities.goals !== true || isChat(this.#controller.projection.conversation.preset) ? false : this.#controller.projection.conversation.goal === undefined && (this.#hasGoalTools(this.#controller) || isBlank(this.#controller)),
+        goalRounds: this.#goals.limit,
+        meter: {
+          compact: this.#backend?.capabilities.compact === true && projection !== undefined && !projection.conversation.running && projection.conversation.items.length > 0,
+          continueNew: projection !== undefined && !projection.conversation.running && projection.conversation.items.length > 0 && this.#handoff === undefined && !isChat(projection.conversation.preset),
+        },
         ...(this.#webSearchView() === undefined ? {} : { webSearch: this.#webSearchView() }),
         ...(this.#chatCost() === undefined ? {} : { chatCost: this.#chatCost() }),
       },
@@ -2553,6 +3014,24 @@ export class FieldbookHost {
       checkpoints: this.#checkpointsView(),
       network: this.#blocker === undefined ? siteViews(this.#siteQuestions, (cwd) => this.#siteHere(cwd), projection?.conversation.sessionId, (id) => this.#sessionName(id)) : [],
     }
+  }
+
+  /** The server, with what the subagent and workflow settings mean on it now (PLAN §4.9). */
+  #serverView(): ServerView | undefined {
+    const view = serverView(this.#monitor)
+    if (view === undefined) return undefined
+    const settings = this.#env.settings()
+    const decision = decide(settings.subagents, this.#monitor?.facts.status, this.#rootsRunning())
+    return { ...view, subagents: subagentsLine(settings.subagents, decision), workflows: workflowsLine(settings.workflows, decision), rate: rateLine(this.#monitor?.facts.status) }
+  }
+
+  /** The open session's conversation, with its goal as the keeper knows it (whether dsh starts its rounds by itself). */
+  #conversationView(): PanelState['conversation'] {
+    const controller = this.#controller
+    if (controller === undefined) return undefined
+    const conversation = controller.projection.conversation
+    const goal = this.#goals.view(controller)
+    return goal === conversation.goal ? conversation : { ...conversation, goal }
   }
 
   /** The last conversation decorated, and what it was made from: the same objects while nothing changed. */
@@ -2655,14 +3134,92 @@ export class FieldbookHost {
     const checkpoints = this.#checkpoints
     const off = checkpoints !== undefined && checkpoints.sessionId === openSession ? offText(checkpoints.availability) : undefined
     if (off !== undefined) notices.push({ id: 'checkpoints-off', tone: 'info', text: off, actions: [] })
+    // This computer's conversations taking turns on the server (PLAN §4.9).
+    const turns = takingTurns(this.#monitor?.facts.status, this.#rootsRunning(), this.#subagentsRunning(), conversation?.context.used, this.#monitor?.facts.status?.speed.readsTokS ?? undefined)
+    if (turns !== undefined) notices.push(turns)
+    // Near the token's limit of requests a minute (PLAN §3.4): the open session's attempts in the last minute.
+    const since = this.#now() - 60_000
+    const recent = this.#controller?.projection.memory.events.filter((event) => event.type === 'assistant/attempt' && event.time >= since).length ?? 0
+    const rate = rateNotice(this.#monitor?.facts.status, recent)
+    if (rate !== undefined) notices.push(rate)
+    // The session is long: starting fresh will be faster (PLAN §4.8), said between turns until dismissed.
+    const used = conversation?.context.used
+    if (this.#handoff !== undefined && this.#handoff.sessionId === openSession) notices.push({ id: 'handoff', tone: 'info', text: HANDOFF_WAITING, actions: [] })
+    else if (conversation !== undefined && used !== undefined && used >= this.#env.settings().sessionBudgetTokens && !conversation.running && !this.#budgetDismissed.has(conversation.sessionId)) {
+      notices.push(budgetNotice(used, this.#monitor?.facts.status?.speed.readsTokS ?? undefined, this.#backend?.capabilities.compact === true, !isChat(conversation.preset)))
+    }
     return notices
   }
 
-  /** The editor's chips, then the files picked, each once. */
+  /**
+   * The editor's chips, then what was attached for this folder, each once. The editor's file or selection is not
+   * offered by itself when its name says it may hold secrets (`.env`, a key): it goes only when the person attaches it.
+   */
   #offeredChips(): ContextChip[] {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return []
+    // Each looked at once in a while (its real path's name, its other names): until it has been, it is not offered.
+    const version = Math.floor(this.#now() / 30_000)
+    const editor = this.#env.offeredChips().filter((chip) => !('path' in chip) || chip.path === undefined || this.#mayOffer(folder.path, chip.path, version))
     const chips: ContextChip[] = []
-    for (const chip of [...this.#env.offeredChips(), ...this.#picked]) if (!chips.some((other) => chipKey(other) === chipKey(chip))) chips.push(chip)
+    for (const chip of [...editor, ...this.#attachments.chips(folder.path)]) if (!chips.some((other) => chipKey(other) === chipKey(chip))) chips.push(chip)
     return chips
+  }
+
+  /** Whether the editor's file may be offered by itself, as last looked at (`mayOfferByItself`); looked at when not known. */
+  readonly #offerChecks = new Map<string, boolean | 'working'>()
+  /** The looks not finished yet: a message sent meanwhile waits for them. */
+  readonly #offerPending = new Set<Promise<void>>()
+
+  /** Every look at the editor's file finished, and drawn: before a message's chips are taken, and once started. */
+  async #offerSettled(): Promise<void> {
+    if (this.#offerPending.size === 0) return
+    await Promise.all([...this.#offerPending])
+    this.#refresh()
+  }
+
+  #mayOffer(folder: string, path: string, version: number): boolean {
+    if (isSecretName(path)) return false
+    const key = `${folder}\0${path}\0${version}`
+    const known = this.#offerChecks.get(key)
+    if (typeof known === 'boolean') return known
+    if (known === undefined) {
+      this.#offerChecks.set(key, 'working')
+      if (this.#offerChecks.size > 200) this.#offerChecks.delete(this.#offerChecks.keys().next().value as string)
+      const pending: Promise<void> = mayOfferByItself(folder, path)
+        .catch(() => false)
+        .then((may) => {
+          this.#offerChecks.set(key, may)
+          this.#offerPending.delete(pending)
+          if (may) this.#refresh()
+        })
+      this.#offerPending.add(pending)
+    }
+    return false
+  }
+
+  /** What each chip offered costs: an attachment's from when it was attached, the editor's worked out in the background. */
+  #chipCosts(chips: readonly ContextChip[]): ChipCost[] {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return []
+    const speed = this.#monitor?.facts.status?.speed.readsTokS ?? undefined
+    const attached = new Map(this.#attachments.costs(folder.path).map((cost) => [cost.key, cost]))
+    // The editor's chips are looked at again every half minute: a file changes as it is edited.
+    const version = `${Math.floor(this.#now() / 30_000)}:${speed ?? ''}`
+    return chips.flatMap((chip) => {
+      const known = attached.get(chipKey(chip))
+      if (known !== undefined) return [known]
+      const cost =
+        chip.kind === 'file'
+          ? this.#costs.get(folder.path, chip, version, () => fileCost(folder.path, chip, speed))
+          : chip.kind === 'selection'
+            ? this.#costs.get(folder.path, chip, version, async () => {
+                const selected = await this.#env.selection(chip.path, chip.lines)
+                return selected === undefined ? undefined : textCost(chip, selected.text, speed)
+              })
+            : undefined
+      return cost === undefined ? [] : [cost]
+    })
   }
 
   /** What this window's configuration means for where requests go: said where the panel introduces itself. */
@@ -2677,35 +3234,209 @@ export class FieldbookHost {
 
   /** "@ File": a file of the folder the person picks joins what the message box offers; only one really inside it. */
   async #pickFile(): Promise<void> {
-    const folder = this.#env.folder()
-    if (folder.kind !== 'ok') return
     const path = await this.#env.pickFile()
     if (path === undefined) return
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return
+    await this.attachFile(resolve(folder.path, path), path)
+  }
+
+  /**
+   * "Add File to Fieldbook" (the Explorer, an editor's tab), and the @ picker: a file of the folder joins what the
+   * message box offers, with its cost. Only a file really inside the folder this panel works on: one of another
+   * folder of the workspace is refused, and said.
+   */
+  async attachFile(path: string, shown = path): Promise<void> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return
     const inside = await underFolder(resolve(folder.path, path), folder.path)
     if (inside === undefined) {
-      this.#notice(words.failedAction('chips', `Fieldbook attaches only files inside this folder: ${showControls(path)} is not.`))
+      this.#notice(words.failedAction('chips', `Fieldbook attaches only files inside this folder: ${showControls(shown)} is not.`))
       return
     }
-    const chip: ContextChip = { kind: 'file', path: relative(folder.path, inside) }
-    this.#picked = [...this.#picked.filter((other) => chipKey(other) !== chipKey(chip)), chip]
+    const chip: ContextChip = { kind: 'file', path: relative(folder.path, inside).split(sep).join('/') }
+    const speed = this.#monitor?.facts.status?.speed.readsTokS ?? undefined
+    const cost = await fileCost(folder.path, chip, speed)
+    if (cost === undefined) {
+      this.#notice(words.failedAction('chips', `Fieldbook attaches only files inside this folder: ${showControls(shown)} is not.`))
+      return
+    }
+    this.#attachments.add(folder.path, chip, undefined, cost)
     this.#refresh()
+  }
+
+  /** "Add Selection to Fieldbook": lines of a file of the folder, as the editor has them now, join what the message box offers. */
+  async attachSelection(path: string, lines: { readonly start: number; readonly end: number }): Promise<void> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return
+    const inside = await underFolder(resolve(folder.path, path), folder.path)
+    if (inside === undefined) {
+      this.#notice(words.failedAction('chips', `Fieldbook attaches only lines of files inside this folder: ${showControls(path)} is not.`))
+      return
+    }
+    const relativePath = relative(folder.path, inside).split(sep).join('/')
+    const selected = await this.#env.selection(relativePath, lines)
+    if (selected === undefined) return
+    const chip: ContextChip = { kind: 'selection', path: relativePath, lines }
+    this.#attachments.add(folder.path, chip, { kind: 'text', text: selected.text }, textCost(chip, selected.text, this.#monitor?.facts.status?.speed.readsTokS ?? undefined))
+    this.#refresh()
+  }
+
+  /**
+   * "Fix with Fieldbook", the quick fix on a problem VS Code reports: the problem and the lines around it (no more of
+   * the file) join what the message box offers, and its words go in the message box.
+   */
+  async fixProblem(problem: Problem, first: number, lines: readonly string[], language: string | undefined): Promise<void> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return
+    const shown = inFolder(problem.path, folder.path)
+    if (shown === undefined || (await underFolder(problem.path, folder.path)) === undefined) {
+      this.#notice(words.failedAction('chips', `Fieldbook works on ${showControls(basename(folder.path))} in this panel: that problem is in a file outside it.`))
+      return
+    }
+    const chip: ContextChip = { kind: 'problems', path: shown, line: problem.line, id: Attachments.id() }
+    const text = problemText(problem, shown, first, lines, language)
+    this.#attachments.add(folder.path, chip, { kind: 'text', text }, textCost(chip, text, this.#monitor?.facts.status?.speed.readsTokS ?? undefined))
+    this.#refresh()
+    this.#giveBack('Fix the attached problem.')
+  }
+
+  /**
+   * The message box's attach menu: the problems VS Code reports in the open file or in the folder, the uncommitted
+   * changes, or a picture chosen in VS Code's own file dialog. Each is read now, and is what the message sends.
+   */
+  async attach(what: 'problems-file' | 'problems-folder' | 'changes' | 'picture'): Promise<void> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return
+    const speed = this.#monitor?.facts.status?.speed.readsTokS ?? undefined
+    switch (what) {
+      case 'problems-file':
+      case 'problems-folder': {
+        const file = what === 'problems-file' ? this.#env.offeredChips().find((chip) => chip.kind === 'file' || chip.kind === 'selection') : undefined
+        const path = file !== undefined && 'path' in file ? file.path : undefined
+        if (what === 'problems-file' && path === undefined) {
+          this.#notice(words.failedAction('chips', 'No file of this folder is open in the editor: its problems cannot be attached.'))
+          return
+        }
+        // Only problems of files really inside the folder (their real paths: a link in it may lead out).
+        const reported = this.#env.problems().filter((problem) => inFolder(problem.path, folder.path) !== undefined)
+        const inside = (await Promise.all(reported.slice(0, 2000).map(async (problem) => ((await underFolder(problem.path, folder.path)) === undefined ? [] : [problem])))).flat()
+        const found = problemsText(inside, folder.path, path)
+        if (found === undefined) {
+          this.#notice({ id: 'failed:chips', tone: 'info', text: `VS Code reports no problems in ${path === undefined ? 'this folder' : showControls(path)}.`, actions: [] })
+          return
+        }
+        const chip: ContextChip = { kind: 'problems', path, id: Attachments.id() }
+        this.#attachments.add(folder.path, chip, { kind: 'text', text: found.text }, textCost(chip, found.text, speed))
+        break
+      }
+      case 'changes': {
+        const changes = await this.#env.changes(folder.path)
+        if (changes === undefined) {
+          this.#notice({ id: 'failed:chips', tone: 'info', text: "VS Code's Git knows no repository for this folder, so its changes cannot be attached.", actions: [] })
+          return
+        }
+        const made = await changesText(changes)
+        if (made === undefined) {
+          this.#notice({ id: 'failed:chips', tone: 'info', text: 'Nothing in this folder has changed since the last commit.', actions: [] })
+          return
+        }
+        const chip: ContextChip = { kind: 'changes', id: Attachments.id() }
+        this.#attachments.add(folder.path, chip, { kind: 'text', text: made.text }, textCost(chip, made.text, speed))
+        break
+      }
+      case 'picture': {
+        if (!(await this.#imagesTaken())) return
+        const picked = await this.#env.pickPicture()
+        if (picked === undefined) return
+        this.#addPicture(folder.path, picked.name, picked.bytes)
+        break
+      }
+    }
+    this.#refresh()
+  }
+
+  /** A picture pasted or dropped into the message box: what the person put there, checked as any picture is. */
+  async #attachPasted(name: string, data: string): Promise<void> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok' || !(await this.#imagesTaken())) return
+    this.#addPicture(folder.path, name, Buffer.from(data, 'base64'))
+    this.#refresh()
+  }
+
+  #addPicture(folder: string, name: string, bytes: Uint8Array): void {
+    if (this.#attachments.chips(folder).filter((chip) => chip.kind === 'image').length >= MAX_IMAGES) {
+      this.#notice(words.failedAction('chips', `A message takes at most ${MAX_IMAGES} pictures.`))
+      return
+    }
+    const picture = takePicture(name, bytes)
+    if ('refused' in picture) {
+      this.#notice(words.failedAction('chips', picture.refused))
+      return
+    }
+    const chip: ContextChip = { kind: 'image', name: picture.name, id: Attachments.id() }
+    this.#attachments.add(folder, chip, { kind: 'picture', picture }, pictureCost(chip, picture))
+  }
+
+  /** Whether the model takes pictures, as Fieldbook's config says (`model.images`); said when it does not. */
+  #imagesAllowed: boolean | undefined
+
+  async #imagesTaken(): Promise<boolean> {
+    if (this.#paths !== undefined) {
+      const config = await loadConfig(this.#paths.configJson).catch(() => undefined)
+      this.#imagesAllowed = config?.model.images ?? true
+    }
+    if (this.#imagesAllowed === false) {
+      this.#notice(words.failedAction('chips', "This server's model does not read pictures (Fieldbook's config says so: model.images is off)."))
+      this.#refresh()
+      return false
+    }
+    return true
+  }
+
+  /** Take back a chip the person attached (the panel's ✕), for this folder. */
+  #unattach(key: string): void {
+    const folder = this.#env.folder()
+    if (folder.kind === 'ok' && this.#attachments.remove(folder.path, key)) this.#refresh()
   }
 
   /** Remember the chips offered to the panel, the last few dozen: a message may be sent just after the editor moved. */
   #offer(chips: readonly ContextChip[]): readonly ContextChip[] {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return []
     for (const chip of chips) {
-      const key = chipKey(chip)
+      const key = offerKey(folder.path, chip)
       this.#offered.delete(key)
       this.#offered.add(key)
     }
-    for (const key of [...this.#offered].slice(0, Math.max(0, this.#offered.size - 32))) this.#offered.delete(key)
+    for (const key of [...this.#offered].slice(0, Math.max(0, this.#offered.size - 64))) this.#offered.delete(key)
     return chips
   }
 }
 
-/** A chip, as a key: the same chip always gives the same key. */
-function chipKey(chip: ContextChip): string {
-  return chip.kind === 'image' ? `image:${chip.name}` : chip.kind === 'file' ? `file:${chip.path}` : `selection:${chip.lines.start}-${chip.lines.end}:${chip.path}`
+/** A chip offered for a folder, as a key: accepted only with that folder's session. */
+function offerKey(folder: string, chip: ContextChip): string {
+  return `${folder}\0${chipKey(chip)}`
+}
+
+/** dsh's list says the session has a goal that is active (its summary's `goal` value; it may be older than now). */
+function listedGoalActive(session: SessionSummary): boolean {
+  const goal = session.projections['goal']
+  if (typeof goal !== 'object' || goal === null) return false
+  const inner = (goal as Record<string, unknown>)['goal']
+  return typeof inner === 'object' && inner !== null && (inner as Record<string, unknown>)['phase'] === 'active'
+}
+
+/** The preset dsh's list says a session has, when it says. */
+function presetOf(session: SessionSummary | undefined): string | undefined {
+  const preset = session?.projections['agentPreset']
+  return typeof preset === 'string' ? preset : undefined
+}
+
+/** Nothing was sent in the session yet. */
+function isBlank(controller: SessionController): boolean {
+  const projection = controller.projection
+  return projection.conversation.items.length === 0 && projection.activity.lastTurn === undefined && !projection.conversation.running
 }
 
 /**
@@ -2730,7 +3461,8 @@ async function realFacts(path: string | undefined, folder: string | undefined): 
 
 function folderView(folder: ReturnType<HostEnvironment['folder']>): PanelState['folder'] {
   if (folder.kind !== 'ok') return undefined
-  return { path: folder.path, name: basename(folder.path) || folder.path, several: folder.several === true }
+  const roots = folder.several === true ? (folder.roots ?? []).map((path) => ({ path, name: basename(path) || path })) : []
+  return { path: folder.path, name: basename(folder.path) || folder.path, several: folder.several === true, roots }
 }
 
 /**

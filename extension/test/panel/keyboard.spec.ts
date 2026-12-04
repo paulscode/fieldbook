@@ -339,7 +339,11 @@ test('a chip is removed from the keyboard, and what is sent is what is shown', a
   await page.locator('textarea').focus()
   await page.keyboard.type('Why?')
   await page.keyboard.press('Enter')
-  expect(await panel.intents()).toEqual([{ type: 'send', text: 'Why?', chips: [{ kind: 'selection', path: 'tests/net.test.ts', lines: { start: 12, end: 12 } }], how: 'queue' }])
+  // The host is told to take back what it attached (the editor's own chip is only left out here).
+  expect(await panel.intents()).toEqual([
+    { type: 'unattach', key: 'file:src/net/retry.ts' },
+    { type: 'send', text: 'Why?', chips: [{ kind: 'selection', path: 'tests/net.test.ts', lines: { start: 12, end: 12 } }], how: 'queue' },
+  ])
 })
 
 test('@ at the start of a word opens the file picker; @ inside a word does not', async ({ page }) => {
@@ -381,7 +385,7 @@ test('a new session: its mode and thinking are chosen from the keyboard before t
 
 test("the server chip opens to the server's details with Enter, and Esc closes it and gives the focus back", async ({ page }) => {
   const panel = await panelWith(page, running())
-  const chip = page.locator('.chip-button')
+  const chip = page.locator('.chip-button:not(.meter-button)')
   await chip.focus()
   await page.keyboard.press('Enter')
   await expect(chip).toHaveAttribute('aria-expanded', 'true')

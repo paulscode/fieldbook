@@ -13,12 +13,14 @@ import type {
   Blocker,
   BlockerKind,
   ChangedFileView,
+  ChipCost,
   CheckpointsView,
   Composer,
   ContextChip,
   Conversation,
   FileDiff,
   FolderView,
+  GoalView,
   Item,
   LineRange,
   Mode,
@@ -136,6 +138,9 @@ const ACTION_IDS = oneOf<ActionId>(
   'restartAgent',
   'manageRules',
   'newChat',
+  'compactNow',
+  'continueNew',
+  'dismissBudget',
 )
 const TONES = oneOf('info', 'warning', 'error')
 
@@ -143,7 +148,9 @@ const isLineRange = record<LineRange>({ start: isNumber, end: isNumber })
 const isChip: Guard<ContextChip> = tagged<ContextChip>('kind', {
   file: record<Extract<ContextChip, { kind: 'file' }>>({ kind: oneOf('file'), path: isString }),
   selection: record<Extract<ContextChip, { kind: 'selection' }>>({ kind: oneOf('selection'), path: isString, lines: isLineRange }),
-  image: record<Extract<ContextChip, { kind: 'image' }>>({ kind: oneOf('image'), name: isString }),
+  image: record<Extract<ContextChip, { kind: 'image' }>>({ kind: oneOf('image'), name: isString, id: optional(isString) }),
+  problems: record<Extract<ContextChip, { kind: 'problems' }>>({ kind: oneOf('problems'), path: optional(isString), line: optional(isNumber), id: optional(isString) }),
+  changes: record<Extract<ContextChip, { kind: 'changes' }>>({ kind: oneOf('changes'), id: optional(isString) }),
 })
 const isTodo = record<Todo>({ content: isString, status: isString })
 const isAction = record<Action>({ id: ACTION_IDS, label: isString, target: optional(isString) })
@@ -248,7 +255,7 @@ const isPlan = record<PlanItem>({
 const isNoticeItem = record<NoticeItem>({
   ...base,
   kind: oneOf('notice'),
-  notice: oneOf<NoticeKind>('woke', 'compaction', 'retry', 'error', 'mode', 'unknown'),
+  notice: oneOf<NoticeKind>('woke', 'goal', 'compaction', 'retry', 'error', 'mode', 'unknown'),
   tone: TONES,
   text: isString,
   detail: optional(isString),
@@ -294,6 +301,17 @@ const CONVERSATION_FIELDS = {
   queued: arrayOf(isQueued),
   hasOlder: isBoolean,
   context: record<Conversation['context']>({ window: optional(isNumber), used: optional(isNumber) }),
+  goal: optional(
+    record<GoalView>({
+      objective: isString,
+      phase: oneOf('active', 'paused', 'blocked'),
+      rounds: isNumber,
+      maxRounds: isNumber,
+      blocked: optional(isString),
+      exhausted: isBoolean,
+      waiting: isBoolean,
+    }),
+  ),
 } as const
 
 export const isConversation = record<Conversation>(CONVERSATION_FIELDS)
@@ -307,7 +325,7 @@ const isBlocker = record<Blocker>({
   details: arrayOf(isString),
   actions: arrayOf(isAction),
 })
-const isFolder = record<FolderView>({ path: isString, name: isString, several: isBoolean })
+const isFolder = record<FolderView>({ path: isString, name: isString, several: isBoolean, roots: arrayOf(record<FolderView['roots'][number]>({ path: isString, name: isString })) })
 const isAgent = record<AgentView>({ state: oneOf('off', 'starting', 'ready', 'reconnecting', 'failed'), dshVersion: optional(isString) })
 const isServer = record<ServerView>({
   host: isString,
@@ -315,6 +333,9 @@ const isServer = record<ServerView>({
   preset: optional(isString),
   readsPerSecond: optional(isNumber),
   checkedAt: optional(isNumber),
+  subagents: optional(isString),
+  workflows: optional(isString),
+  rate: optional(isString),
 })
 const isStatus = record<StatusLine>({
   phase: oneOf<Phase>('server-off', 'model-loading', 'switching', 'queued', 'waiting-server', 'reading', 'thinking', 'writing', 'preparing-tool', 'running-tool', 'waiting-you', 'waiting-subagent', 'retrying', 'compacting', 'lost-request', 'done'),
@@ -330,7 +351,12 @@ const isComposer = record<Composer>({
   placeholder: isString,
   offered: arrayOf(isChip),
   modes: arrayOf(record<Composer['modes'][number]>({ mode: MODES, label: isString, description: isString })),
-  newSession: record<Composer['newSession']>({ mode: MODES, thinking: isBoolean }),
+  newSession: record<Composer['newSession']>({ mode: MODES, thinking: isBoolean, keepGoing: isBoolean }),
+  keepGoing: isBoolean,
+  goalRounds: isNumber,
+  costs: arrayOf(record<ChipCost>({ key: isString, tokens: isNumber, inline: isBoolean, text: isString, detail: isString })),
+  attach: record<Composer['attach']>({ images: isBoolean, problems: isBoolean, changes: isBoolean }),
+  meter: record<Composer['meter']>({ compact: isBoolean, continueNew: isBoolean }),
   webSearch: optional(record<WebSearchView>({ on: isBoolean, state: oneOf('ready', 'restart', 'agent-off', 'no-scope'), ask: isBoolean, session: optional(oneOf('on', 'off', 'not-loaded')) })),
   chatCost: optional(isString),
 })

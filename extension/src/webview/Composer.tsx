@@ -4,10 +4,10 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import { isChat, MODES } from '../shared/model.ts'
-import type { ContextChip, Mode, PanelState, QueuedMessage, ServerView, WebSearchView } from '../shared/model.ts'
+import { chipKey, isChat, MODES } from '../shared/model.ts'
+import type { ChipCost, ContextChip, GoalView, Mode, PanelState, QueuedMessage, ServerView, WebSearchView } from '../shared/model.ts'
 import { chipDescription, chipLabel } from './items.tsx'
-import { aboutDuration, contextMeter, serverWords, speedLine } from './view.ts'
+import { aboutDuration, contextMeter, messageCost, serverWords, speedLine } from './view.ts'
 
 type Send = (intent: Intent) => void
 
@@ -80,10 +80,29 @@ export function Composer({
   const chips: ContextChip[] = offered.filter((chip) => !removed.includes(JSON.stringify(chip)))
   const text = draft.text
   const sendable = state.composer.enabled && (text.trim() !== '' || chips.length > 0)
+  // "Keep going until done": for a new session, its own choice; for the open one, ticked for its next message.
+  const [keepGoingNext, setKeepGoingNext] = useState(false)
+  const conversationId = state.conversation?.sessionId
+  useEffect(() => setKeepGoingNext(false), [conversationId])
+  const canKeepGoing = state.conversation === undefined || state.composer.keepGoing
+  const keepGoing = canKeepGoing && (state.conversation === undefined ? newSession.keepGoing : keepGoingNext)
   const submit = (how: 'queue' | 'steer'): void => {
     if (!sendable) return
-    send({ type: 'send', text, chips, how, ...(state.conversation === undefined ? { session: { mode: newSession.mode, thinking: newSession.thinking } } : {}) })
+    const goal = keepGoing && text.trim() !== '' ? { goal: true } : {}
+    send({ type: 'send', text, chips, how, ...(state.conversation === undefined ? { session: { mode: newSession.mode, thinking: newSession.thinking } } : {}), ...goal })
     draft.setText('')
+    setKeepGoingNext(false)
+  }
+  const drop = (chip: ContextChip): void => {
+    setRemoved([...removed, JSON.stringify(chip)])
+    // What the person attached goes back from the host too; the editor's own chips are only left out here.
+    send({ type: 'unattach', key: chipKey(chip) })
+  }
+  /** Pictures pasted or dropped: what the person put in the box, each sent to the host to check. */
+  const pictures = (files: readonly File[]): boolean => {
+    const images = files.filter((file) => file.type.startsWith('image/'))
+    for (const image of images) void readPicture(image).then((data) => send({ type: 'attachPicture', name: image.name, data }))
+    return images.length > 0
   }
   if (steer !== undefined) {
     steer.current = () => {
@@ -128,9 +147,13 @@ export function Composer({
   // A chat has no tools: no mode, no file attached by name, no web search.
   const chat = isChat(state.conversation?.preset)
   const cost = asking === undefined ? undefined : modeSwitchCost(state, asking)
+  const costs = new Map(state.composer.costs.map((each) => [each.key, each]))
+  const total = messageCost(chips.flatMap((chip) => costs.get(chipKey(chip)) ?? []), state.server?.readsPerSecond)
+  const goal = state.conversation?.goal
   return (
     <div className="composer">
       {asking !== undefined && cost !== undefined ? <ModeCost to={asking} cost={cost} send={send} done={() => setAsking(undefined)} /> : null}
+      {goal !== undefined ? <GoalBar goal={goal} running={running} send={send} /> : null}
       {queued.length > 0 ? (
         // Its own scroll, so that a long message pasted does not push the message box and Stop out of view.
         <ul className="queued" aria-label="Waiting to be sent">
@@ -144,18 +167,26 @@ export function Composer({
           What you wrote was not sent, or not kept: it is back in the message box.
         </div>
       ) : null}
-      <div className="box">
+      <div
+        className="box"
+        onDragOver={(event) => {
+          if ([...event.dataTransfer.types].includes('Files')) event.preventDefault()
+        }}
+        onDrop={(event) => {
+          if (pictures([...event.dataTransfer.files])) event.preventDefault()
+        }}
+      >
         {chips.length > 0 ? (
           <ul className="chips" aria-label="Sent with the message">
             {chips.map((chip) => (
-              <li key={JSON.stringify(chip)} className="chip" title={chipDescription(chip)}>
-                <span>{chipLabel(chip)}</span>
-                <button type="button" className="chip-remove" aria-label={`Do not send ${chipLabel(chip)}`} title={`Do not send ${chipDescription(chip).replace(/^The /, 'the ')}`} onClick={() => setRemoved([...removed, JSON.stringify(chip)])}>
-                  ✕
-                </button>
-              </li>
+              <ChipView key={JSON.stringify(chip)} chip={chip} cost={costs.get(chipKey(chip))} drop={() => drop(chip)} />
             ))}
           </ul>
+        ) : null}
+        {total !== undefined ? (
+          <div className="muted message-cost" role="status">
+            {total}
+          </div>
         ) : null}
         <textarea
           ref={box}
@@ -167,8 +198,12 @@ export function Composer({
           disabled={!state.composer.enabled}
           onChange={(event) => onChange(event.target.value, event.target.selectionStart)}
           onKeyDown={onKey}
+          onPaste={(event) => {
+            if (pictures([...event.clipboardData.files])) event.preventDefault()
+          }}
         />
       </div>
+      <FolderChoice state={state} send={send} />
       <div className="composer-row">
         <span className="composer-choices">
           {chat ? (
@@ -183,6 +218,7 @@ export function Composer({
               </button>
             </>
           )}
+          <AttachMenu state={state} send={send} />
         </span>
         <span className="composer-buttons">
           {running ? (
@@ -200,13 +236,24 @@ export function Composer({
           </button>
         </span>
       </div>
+      {canKeepGoing ? (
+        <label className="keep-going" title={`The agent works on by itself, a turn at a time, until it is done: at most ${state.composer.goalRounds} rounds. You can pause or clear it at any time.`}>
+          <input
+            type="checkbox"
+            checked={keepGoing}
+            disabled={!state.composer.enabled}
+            onChange={(event) => (state.conversation === undefined ? newSession.setKeepGoing(event.target.checked) : setKeepGoingNext(event.target.checked))}
+          />{' '}
+          Keep going until done
+        </label>
+      ) : null}
       <div className="composer-row facts">
         <span className="facts-left">
           <ServerChip server={state.server} state={state} send={send} />
           <ThinkingChoice state={state} send={send} newSession={newSession} />
           {!chat && state.composer.webSearch !== undefined ? <WebSearchChoice view={state.composer.webSearch} send={send} /> : null}
         </span>
-        <ContextMeter state={state} />
+        <ContextMeter state={state} send={send} />
       </div>
       <ThinkingCost state={state} />
     </div>
@@ -312,8 +359,147 @@ function QueuedRow({ message, send, running, lost }: { message: QueuedMessage; s
 export interface NewSession {
   readonly mode: Mode
   readonly thinking: boolean
+  /** "Keep going until done": its first message is its goal. */
+  readonly keepGoing: boolean
   readonly setMode: (mode: Mode) => void
   readonly setThinking: (thinking: boolean) => void
+  readonly setKeepGoing: (keepGoing: boolean) => void
+}
+
+/** A picture's bytes in base64, as the host takes them. */
+function readPicture(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const url = typeof reader.result === 'string' ? reader.result : ''
+      resolve(url.slice(url.indexOf(',') + 1))
+    }
+    reader.onerror = () => reject(reader.error ?? new Error('The picture could not be read.'))
+    reader.readAsDataURL(file)
+  })
+}
+
+/** One chip: what it is, what it costs (PLAN §4.7), and a way to leave it out. */
+function ChipView({ chip, cost, drop }: { chip: ContextChip; cost: ChipCost | undefined; drop: () => void }) {
+  const label = chipLabel(chip)
+  const description = chipDescription(chip)
+  return (
+    <li className="chip" title={cost === undefined ? description : `${description}. ${cost.detail}`}>
+      <span className="chip-label">{label}</span>
+      {cost !== undefined ? (
+        <span className="chip-cost">
+          {' '}
+          · {cost.text}
+          <span className="visually-hidden">. {cost.detail}</span>
+        </span>
+      ) : null}
+      <button type="button" className="chip-remove" aria-label={`Do not send ${label}`} title={`Do not send ${description.replace(/^The /, 'the ')}`} onClick={drop}>
+        ✕
+      </button>
+    </li>
+  )
+}
+
+/** More to attach than a file: the problems VS Code reports, the uncommitted changes, a picture. */
+function AttachMenu({ state, send }: { state: PanelState; send: Send }) {
+  const [open, setOpen] = useState(false)
+  const button = useRef<HTMLButtonElement>(null)
+  const menu = useId()
+  const close = (): void => {
+    setOpen(false)
+    button.current?.focus()
+  }
+  const pick = (what: 'problems-file' | 'problems-folder' | 'changes' | 'picture'): void => {
+    send({ type: 'attach', what })
+    close()
+  }
+  const hasFile = state.composer.offered.some((chip) => chip.kind === 'file' || chip.kind === 'selection')
+  const attach = state.composer.attach
+  return (
+    <span
+      className="attach-menu"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !open) return
+        // This Esc closes the menu: it is not the first of two that stop the turn.
+        event.preventDefault()
+        event.stopPropagation()
+        close()
+      }}
+    >
+      <button ref={button} type="button" className="secondary" aria-expanded={open} aria-controls={open ? menu : undefined} disabled={!state.composer.enabled} title="Attach the problems VS Code reports, the uncommitted changes, or a picture" onClick={() => setOpen(!open)}>
+        More ▾
+      </button>
+      {open ? (
+        <div className="attach-options" id={menu} role="group" aria-label="Attach">
+          {attach.problems ? (
+            <>
+              <button type="button" className="link" disabled={!hasFile} title={hasFile ? undefined : 'No file of this folder is open in the editor.'} onClick={() => pick('problems-file')}>
+                Problems in the open file
+              </button>
+              <button type="button" className="link" onClick={() => pick('problems-folder')}>
+                Problems in this folder
+              </button>
+            </>
+          ) : null}
+          {attach.changes ? (
+            <button type="button" className="link" onClick={() => pick('changes')}>
+              Uncommitted changes
+            </button>
+          ) : null}
+          {attach.images ? (
+            <button type="button" className="link" title="Or paste or drop a picture into the message box" onClick={() => pick('picture')}>
+              Picture…
+            </button>
+          ) : null}
+          <button type="button" className="link" onClick={close}>
+            Close
+          </button>
+        </div>
+      ) : null}
+    </span>
+  )
+}
+
+/**
+ * The session's goal, while it has one (PLAN §6): what it is, how far it got, and Pause or Resume, and Clear, which
+ * work whatever the agent is doing. Pause stops the round that runs.
+ */
+function GoalBar({ goal, running, send }: { goal: GoalView; running: boolean; send: Send }) {
+  const where =
+    goal.phase === 'active'
+      ? goal.waiting
+        ? 'waits: resume it to go on'
+        : running
+          ? `round ${Math.max(1, goal.rounds)} of ${goal.maxRounds}`
+          : goal.rounds === 0
+            ? `starts when this turn ends · at most ${goal.maxRounds} rounds`
+            : `round ${goal.rounds + 1} of ${goal.maxRounds} starts next`
+      : goal.phase === 'paused'
+        ? `paused after ${goal.rounds} of ${goal.maxRounds} rounds`
+        : `stopped after ${goal.rounds} of ${goal.maxRounds} rounds: ${goal.blocked ?? 'it cannot go on.'}`
+  const resume = goal.phase === 'paused' || goal.waiting || (goal.phase === 'blocked' && !goal.exhausted)
+  return (
+    <div className={`goal-bar${goal.phase === 'blocked' ? ' warning' : ''}`} role="group" aria-label="The goal">
+      <span className="goal-text">
+        <strong>Goal</strong> <span className="muted">({where})</span>: <bdi>{goal.objective}</bdi>
+      </span>
+      <span className="goal-actions">
+        {goal.phase === 'active' && !goal.waiting ? (
+          <button type="button" className="link" title="No new round starts; the one running now stops" onClick={() => send({ type: 'goal', action: 'pause' })}>
+            Pause
+          </button>
+        ) : null}
+        {resume ? (
+          <button type="button" className="link" onClick={() => send({ type: 'goal', action: 'resume' })}>
+            Resume
+          </button>
+        ) : null}
+        <button type="button" className="link" title="The goal goes; the conversation stays" onClick={() => send({ type: 'goal', action: 'clear' })}>
+          Clear
+        </button>
+      </span>
+    </div>
+  )
 }
 
 /**
@@ -328,6 +514,27 @@ export function modeSwitchCost(state: PanelState, to: Mode): string | undefined 
   const speed = state.server?.readsPerSecond
   const time = used === undefined || used <= 0 || speed === undefined || speed <= 0 ? '' : `: about ${aboutDuration(used / speed)}`
   return `${to === 'plan' ? 'Plan mode' : 'Leaving plan mode'} makes the server read this conversation again at the next step${time}.`
+}
+
+/**
+ * In a workspace of several folders, the folder a new session starts in (PLAN §6, multi-root): chosen before its first
+ * message. A session's folder never changes; choosing another moves the panel there, to a new session.
+ */
+function FolderChoice({ state, send }: { state: PanelState; send: Send }) {
+  const folder = state.folder
+  const conversation = state.conversation
+  if (folder === undefined || !folder.several || folder.roots.length < 2 || (conversation !== undefined && (conversation.items.length > 0 || conversation.running))) return null
+  return (
+    <div className="folder-row">
+      <select className="folder-choice" aria-label="Folder of the new session" title="The folder this session works on: it cannot change once the session has started" value={folder.path} disabled={!state.composer.enabled} onChange={(event) => send({ type: 'newSessionIn', path: event.target.value })}>
+        {folder.roots.map((root) => (
+          <option key={root.path} value={root.path} title={root.path}>
+            In {root.name}
+          </option>
+        ))}
+      </select>
+    </div>
+  )
 }
 
 /** The session's own mode, as dsh says: one the panel does not offer is drawn as such, in red, and not to be chosen. */
@@ -455,6 +662,9 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
           </div>
           {server.preset !== undefined ? <div>Running the preset {server.preset}</div> : null}
           {speedLine(server) !== undefined ? <div className="muted">{speedLine(server)}</div> : null}
+          {server.subagents !== undefined ? <div className="server-subagents">{server.subagents}</div> : null}
+          {server.workflows !== undefined ? <div className="muted">{server.workflows}</div> : null}
+          {server.rate !== undefined ? <div className="muted">{server.rate}</div> : null}
           {conversation !== undefined ? (
             <div className="muted">
               This session {conversation.thinking ? 'thinks' : 'does not think'} before each step.
@@ -636,11 +846,66 @@ function WebSearchChoice({ view, send }: { view: WebSearchView; send: Send }) {
   )
 }
 
-/** "context 18%": how full the model's window is; its full words say how long a re-read would take. */
-function ContextMeter({ state }: { state: PanelState }) {
+/**
+ * "context 18%": how full the model's window is; its full words say how long a re-read would take. Beside it, between
+ * turns, what can be done about a long session (PLAN §4.8): Compact now, Continue in a new session.
+ */
+function ContextMeter({ state, send }: { state: PanelState; send: Send }) {
   const context = state.conversation?.context
   const meter = contextMeter(context?.used, context?.window, state.server?.readsPerSecond)
+  const [open, setOpen] = useState(false)
+  const button = useRef<HTMLButtonElement>(null)
+  const options = useId()
   if (meter === undefined || context?.used === undefined || context.window === undefined) return null
+  const offers = state.composer.meter
+  const close = (): void => {
+    setOpen(false)
+    button.current?.focus()
+  }
+  const act = (action: 'compactNow' | 'continueNew'): void => {
+    send({ type: 'action', action })
+    close()
+  }
+  return (
+    <span
+      className="context-meter"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !open) return
+        // This Esc closes the options: it is not the first of two that stop the turn.
+        event.preventDefault()
+        event.stopPropagation()
+        close()
+      }}
+    >
+      <MeterValue context={{ used: context.used, window: context.window }} meter={meter} />
+      {offers.compact || offers.continueNew ? (
+        <button ref={button} type="button" className="chip-button meter-button" aria-expanded={open} aria-controls={open ? options : undefined} aria-label="What to do about the context" title="Compact now, or continue in a new session" onClick={() => setOpen(!open)}>
+          ▾
+        </button>
+      ) : null}
+      {open ? (
+        <div className="context-options" id={options} role="group" aria-label="The context">
+          <div>{meter.text}</div>
+          {offers.continueNew ? (
+            <button type="button" className="link" title="The agent writes a summary of this session, and a new session starts from it" onClick={() => act('continueNew')}>
+              Continue in a new session
+            </button>
+          ) : null}
+          {offers.compact ? (
+            <button type="button" className="link" title="Summarise the conversation now: Fieldbook says what it costs first" onClick={() => act('compactNow')}>
+              Compact now
+            </button>
+          ) : null}
+          <button type="button" className="link" onClick={close}>
+            Close
+          </button>
+        </div>
+      ) : null}
+    </span>
+  )
+}
+
+function MeterValue({ context, meter }: { context: { readonly used: number; readonly window: number }; meter: { readonly percent: number; readonly text: string } }) {
   return (
     <span
       className={meter.percent >= 80 ? 'context warning' : 'context'}

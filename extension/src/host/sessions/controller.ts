@@ -1,9 +1,9 @@
 // One session, open in this window: its follow, its projection, the approvals this window may answer, and what the
 // panel asks of it (send, stop, allow once or deny, change the mode, show older history).
-import type { PromptPart, QuestionAnswer, QueueAction } from '@fieldbook/shared'
+import type { GoalState, PromptPart, QuestionAnswer, QueueAction } from '@fieldbook/shared'
 import type { ApprovalAnswer } from '../../shared/bridge.ts'
 import type { Mode } from '../../shared/model.ts'
-import type { AgentBackend, ApprovalRequest, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../backend/AgentBackend.ts'
+import type { AgentBackend, ApprovalRequest, GoalAction, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../backend/AgentBackend.ts'
 import { emptyProjection, interactionFor, project } from './projector.ts'
 import type { Projection, ProjectorInput } from './projector.ts'
 
@@ -161,6 +161,21 @@ export class SessionController {
   /** Thinking on or off, from the next step: the server reads the conversation again then. */
   async setThinking(on: boolean): Promise<void> {
     await this.#require().setThinking(on)
+  }
+
+  /** Change the session's goal through dsh's goal service. */
+  async goal(action: GoalAction): Promise<void> {
+    await this.#require().goal(action)
+  }
+
+  /** The session's goal as dsh's goal service has it now; `undefined` for none. */
+  goalState(): Promise<GoalState | undefined> {
+    return this.#require().goalState()
+  }
+
+  /** Summarise the conversation now (dsh's own compaction), between turns: what dsh said it did. */
+  compact(): Promise<string> {
+    return this.#require().compact()
   }
 
   /**

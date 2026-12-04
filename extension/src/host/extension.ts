@@ -9,10 +9,11 @@ import { GatewayBackend } from './backend/gateway-backend.ts'
 import { openAgent } from './backend/connection.ts'
 import { FieldbookHost } from './host.ts'
 import type { HostSetup } from './host.ts'
+import { linesAround } from './context/problems.ts'
 import { findInstall, pathsFor } from './install/find.ts'
 import { PanelBridge } from './panel/bridge.ts'
 import { FieldbookView, VIEW_ID } from './panel/view.ts'
-import { VsCodeEnvironment } from './vscode-environment.ts'
+import { problemOf, VsCodeEnvironment } from './vscode-environment.ts'
 
 /** What the extension gives other code: only its own tests, when VS Code runs them. */
 export interface FieldbookApi {
@@ -32,6 +33,8 @@ export interface FieldbookApi {
     sessionsPicker(): { readonly active: string | undefined } | undefined
     /** What the extension remembers under a key for every window (VS Code's global storage), as it reads it now. */
     recall(key: string): string | undefined
+    /** The view's badge, as VS Code has it. */
+    badge(): { readonly value: number; readonly tooltip: string } | undefined
     /** The messages of the last dialogs Fieldbook raised (VS Code refuses to show them while its tests run). */
     readonly dialogs: readonly string[]
   }
@@ -93,6 +96,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       visible = shown
       state.host.setVisible(shown)
     },
+    onView: (made) => environment.attachView(made),
   })
 
   const reveal = async (): Promise<void> => {
@@ -185,6 +189,73 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       )
       if (picked !== undefined) await state.host.handle({ type: 'setMode', mode: picked.mode satisfies Mode })
     }),
+    // Giving context from the editor and the Explorer (PLAN §4.7): each attaches to the next message, sending nothing.
+    vscode.commands.registerCommand('fieldbook.addFile', async (target?: unknown, targets?: unknown) => {
+      const uris = (Array.isArray(targets) ? targets : [target ?? vscode.window.activeTextEditor?.document.uri]).filter((uri): uri is vscode.Uri => uri instanceof vscode.Uri && uri.scheme === 'file')
+      await reveal()
+      for (const uri of uris.slice(0, 20)) await state.host.attachFile(uri.fsPath)
+    }),
+    vscode.commands.registerCommand('fieldbook.addSelection', async () => {
+      const selected = editorSelection()
+      if (selected === undefined) return
+      await reveal()
+      await state.host.attachSelection(selected.path, selected.lines)
+    }),
+    // From the quick fix: the file, and where its problem starts and what it says (plain values, which VS Code carries
+    // as they are), found again among the problems VS Code reports there; or a Diagnostic itself.
+    vscode.commands.registerCommand('fieldbook.fixProblem', async (uri?: unknown, problem?: unknown, character?: unknown, said?: unknown) => {
+      if (!(uri instanceof vscode.Uri) || uri.scheme !== 'file') return
+      const diagnostic =
+        problem instanceof vscode.Diagnostic
+          ? problem
+          : vscode.languages.getDiagnostics(uri).find((each) => each.range.start.line === problem && each.range.start.character === character && each.message === said)
+      if (diagnostic === undefined) return
+      // The lines as the editor has them open; a file not open is not read from the disk here: the problem goes alone.
+      const document = vscode.workspace.textDocuments.find((open) => open.uri.scheme === 'file' && open.uri.fsPath === uri.fsPath)
+      const line = diagnostic.range.start.line + 1
+      const around = document === undefined ? { start: line, end: line - 1 } : linesAround(line, document.lineCount)
+      const lines: string[] = []
+      for (let at = around.start; at <= around.end; at += 1) lines.push(document?.lineAt(at - 1).text ?? '')
+      await reveal()
+      await state.host.fixProblem(problemOf(uri.fsPath, diagnostic), around.start, lines, document?.languageId)
+      bridge.focus()
+    }),
+    vscode.commands.registerCommand('fieldbook.mention', async () => {
+      const choices = [
+        { label: 'A file of this folder…', what: 'file' as const },
+        { label: 'The problems in the open file', what: 'problems-file' as const },
+        { label: 'The problems in this folder', what: 'problems-folder' as const },
+        { label: 'The uncommitted changes', what: 'changes' as const },
+        { label: 'A picture…', what: 'picture' as const },
+      ]
+      const picked = await vscode.window.showQuickPick(choices, { title: 'Fieldbook: attach to the next message' })
+      if (picked === undefined) return
+      await reveal()
+      await state.host.handle(picked.what === 'file' ? { type: 'pickFile' } : { type: 'attach', what: picked.what })
+    }),
+    // "Fix with Fieldbook" on a problem VS Code reports: the quick fix sends the problem and the lines around it.
+    vscode.languages.registerCodeActionsProvider(
+      { scheme: 'file' },
+      {
+        provideCodeActions: (document, range, context) => {
+          if (!vscode.workspace.isTrusted) return []
+          // The problems VS Code gives with the request; or, when it gives none, those it reports on these lines.
+          const given = context.diagnostics.length > 0 ? context.diagnostics : vscode.languages.getDiagnostics(document.uri).filter((diagnostic) => diagnostic.range.intersection(range) !== undefined)
+          return given.slice(0, 3).map((diagnostic) => {
+            const action = new vscode.CodeAction('Fix with Fieldbook', vscode.CodeActionKind.QuickFix)
+            action.diagnostics = [diagnostic]
+            action.command = { command: 'fieldbook.fixProblem', title: 'Fix with Fieldbook', arguments: [document.uri, diagnostic.range.start.line, diagnostic.range.start.character, diagnostic.message] }
+            return action
+          })
+        },
+      },
+      { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] },
+    ),
+    vscode.commands.registerCommand('fieldbook.compact', () => state.host.compactNow()),
+    vscode.commands.registerCommand('fieldbook.continueInNewSession', async () => {
+      await reveal()
+      await state.host.continueInNewSession()
+    }),
     vscode.commands.registerCommand('fieldbook.reviewChanges', () => state.host.reviewLast()),
     vscode.commands.registerCommand('fieldbook.undoLastTurn', () => state.host.undoLast()),
     vscode.commands.registerCommand('fieldbook.runDoctor', () => state.host.runDoctor()),
@@ -230,9 +301,19 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       visible: () => visible,
       sessionsPicker: () => sessionsPicker,
       recall: (key) => environment.recall(key),
+      badge: () => environment.viewBadge,
       dialogs: environment.dialogs,
     },
   }
+}
+
+/** The active editor's selection: its file and its lines (1-based, a last line left at its start not counted). */
+function editorSelection(): { readonly path: string; readonly lines: { readonly start: number; readonly end: number } } | undefined {
+  const editor = vscode.window.activeTextEditor
+  if (editor === undefined || editor.document.uri.scheme !== 'file' || editor.selection.isEmpty) return undefined
+  const selection = editor.selection
+  const end = selection.end.character === 0 && selection.end.line > selection.start.line ? selection.end.line : selection.end.line + 1
+  return { path: editor.document.uri.fsPath, lines: { start: selection.start.line + 1, end } }
 }
 
 /** The window is closing: the connection goes, and the agent keeps running for the other windows and its turns. */

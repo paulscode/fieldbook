@@ -6,7 +6,11 @@ import {
   archivedSessions,
   archiveSession,
   cancelTurn,
+  capGoal,
+  changeGoal,
   checkpointBefore,
+  createGoal,
+  getGoal,
   checkpointFile,
   forgetCheckpoints,
   prepareCheckpoints,
@@ -31,7 +35,7 @@ import {
   answerNetworkQuestion,
   watchNetworkQuestions,
 } from '@fieldbook/shared'
-import type { CheckpointAvailability, NetworkMode, NetworkQuestion, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, GoalState, NetworkMode, NetworkQuestion, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionEvent, SessionMatch, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import { FolderRefusedError } from './AgentBackend.ts'
@@ -41,6 +45,7 @@ import type {
   BackendCapabilities,
   Disposable,
   GoalAction,
+  GoalKeep,
   NewSession,
   QuestionRequest,
   SessionHandle,
@@ -49,10 +54,7 @@ import type {
 import { AgentConnection } from './connection.ts'
 import type { ConnectionState, LiveConnection, OpenedAgent } from './connection.ts'
 
-/**
- * What this adapter does, and its contract tests show it doing against the pinned dsh: no more. dsh at the pin does
- * the rest too (compact, goals, subagent limits); each is claimed once it is driven and tested.
- */
+/** What this adapter does, and its contract tests show it doing against the pinned dsh: no more. */
 export const GATEWAY_CAPABILITIES: BackendCapabilities = {
   streaming: true,
   history: true,
@@ -61,9 +63,9 @@ export const GATEWAY_CAPABILITIES: BackendCapabilities = {
   planReview: true,
   questions: true,
   fork: true,
-  compact: false,
-  goals: false,
-  subagents: false,
+  compact: true,
+  goals: true,
+  subagents: true,
   search: true,
   archive: true,
   deleteSessions: true,
@@ -323,9 +325,10 @@ export class GatewayBackend implements AgentBackend {
       throw error
     }
     const call = <T>(work: (client: GatewayClient) => Promise<T>): Promise<T> => this.#call(work)
-    const command = async (line: string): Promise<void> => {
+    const command = async (line: string): Promise<string> => {
       const outcome = await call((client) => executeCommand(client, sessionId, line))
       if (outcome.kind !== 'success') throw new Error(outcome.text ?? `dsh did not run ${line.split(' ', 1)[0] ?? 'the command'}.`)
+      return outcome.text ?? ''
     }
     return {
       sessionId,
@@ -348,7 +351,20 @@ export class GatewayBackend implements AgentBackend {
         if (model === undefined) throw new Error('The agent has no model to choose: its configuration names none.')
         await call((client) => selectModel(client, { sessionId, model, thinking: on, ...(catalog.default === undefined ? {} : { provider: catalog.default.provider }) }))
       },
-      goal: (action: GoalAction) => command(action.kind === 'create' ? `/goal ${action.objective}` : `/goal ${action.kind}`),
+      // dsh's goal service itself, not its `/goal` command: only the service takes a goal's own round limit.
+      goal: async (action: GoalAction) => {
+        switch (action.kind) {
+          case 'create':
+            await call((client) => createGoal(client, sessionId, { objective: action.objective, maxGoalRounds: action.maxRounds }))
+            return
+          case 'cap':
+            await call((client) => capGoal(client, sessionId, action.ref, action.maxRounds))
+            return
+          default:
+            await call((client) => changeGoal(client, sessionId, action.kind, action.ref))
+        }
+      },
+      goalState: () => call((client) => getGoal(client, sessionId)),
       rename: async (title) => {
         await call((client) => renameSession(client, sessionId, title))
       },
@@ -382,6 +398,15 @@ export class GatewayBackend implements AgentBackend {
     // Through the supervisor, never by a settings write of this window's own: the supervisor checks dsh's files
     // around every setting it writes.
     await setAgentSubagentLimit(this.#options.paths, limit)
+  }
+
+  sessionGoal(sessionId: string): Promise<GoalState | undefined> {
+    return this.#call((client) => getGoal(client, sessionId))
+  }
+
+  async changeSessionGoal(sessionId: string, action: GoalKeep): Promise<void> {
+    if (action.kind === 'cap') await this.#call((client) => capGoal(client, sessionId, action.ref, action.maxRounds))
+    else await this.#call((client) => changeGoal(client, sessionId, 'pause', action.ref))
   }
 
   async leaveFullAccess(sessionId: string): Promise<void> {

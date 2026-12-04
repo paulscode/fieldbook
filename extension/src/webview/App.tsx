@@ -62,6 +62,7 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
   const [text, setText] = useState('')
   const [newMode, setNewMode] = useState<Mode>(state.composer.newSession.mode)
   const [newThinking, setNewThinking] = useState(state.composer.newSession.thinking)
+  const [newKeepGoing, setNewKeepGoing] = useState(state.composer.newSession.keepGoing)
   const [escArmed, setEscArmed] = useState(false)
   const box = useRef<HTMLTextAreaElement>(null)
   useEffect(() => host.onFocus(() => box.current?.focus()), [host])
@@ -99,7 +100,7 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
-  const newSession: NewSession = { mode: newMode, thinking: newThinking, setMode: setNewMode, setThinking: setNewThinking }
+  const newSession: NewSession = { mode: newMode, thinking: newThinking, keepGoing: newKeepGoing, setMode: setNewMode, setThinking: setNewThinking, setKeepGoing: setNewKeepGoing }
   // A starting point fills an empty box; with words in it already, it goes in where the caret is.
   const caret = useRef<number | undefined>(undefined)
   const start = (words: string): void => {
@@ -224,7 +225,7 @@ const NOTICE_MARKS: Readonly<Record<PanelNotice['tone'], string>> = { info: 'ℹ
 function Notices({ notices, send }: { notices: readonly PanelNotice[]; send: (intent: Intent) => void }) {
   if (notices.length === 0) return null
   return (
-    <div className="panel-notices">
+    <div className="panel-notices" role="region" aria-label="Notices" tabIndex={0}>
       {notices.map((notice) => (
         <div key={notice.id} className={`notice ${notice.tone}${notice.id === 'full-access' ? ' full-access-on' : ''}`} role={notice.tone === 'error' ? 'alert' : undefined}>
           <span className="tone-mark" aria-hidden="true">

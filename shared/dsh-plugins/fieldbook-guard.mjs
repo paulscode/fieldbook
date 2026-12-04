@@ -26,6 +26,13 @@
 // one, or lets the panel answer for them in a folder where they chose so. Where nobody can be asked (a subagent, a
 // session in Full access, whose approval policy is "never"), dsh refuses the call.
 //
+// And it holds goals ("keep going until done") to Fieldbook's rule, through the same decision, where nothing the model
+// says can change it: dsh lets the model make a goal, or change one, in any turn the person started, with any round
+// limit. The guard refuses `create_goal` and `update_goal` naming a limit above GOAL_ROUND_LIMIT, and `create_goal` in
+// a session where nobody is asked before anything runs (Full access, whose approval policy is "never", or no sandbox):
+// a goal there runs round after round without the sandbox, so only the person makes one, in the panel, after VS
+// Code's own dialog. The model is told why, plainly.
+//
 // What stays open: dsh writes after this decision, and its sandboxing backend looks the path up again just before
 // the write. A link that a command running at the same time swaps in between would send the write elsewhere. dsh
 // documents that race for its own check of the sandbox ("an ancestor symlink swapped between the containment
@@ -39,6 +46,48 @@ export const name = 'fieldbook-guard'
 
 /** The services it needs: dsh's file service, for the path a target is at. The approval service it takes as found. */
 export const inject = ['fs']
+
+/** The most rounds a goal may run: Fieldbook's GOAL_ROUND_LIMIT (shared/src/gateway/goals.ts; a test keeps them equal). */
+export const GOAL_ROUND_LIMIT = 12
+
+/** What the model is told when it names a larger round limit. Model-facing text. */
+export const GOAL_LIMIT_REFUSAL = `A goal may run at most ${GOAL_ROUND_LIMIT} rounds here: Fieldbook refuses a larger max_goal_rounds. Leave max_goal_rounds out (the limit is then ${GOAL_ROUND_LIMIT}), or give ${GOAL_ROUND_LIMIT} or fewer.`
+
+/** What the model is told when it makes a goal where nobody is asked before anything runs. Model-facing text. */
+export const GOAL_FULL_ACCESS_REFUSAL =
+  'This session runs without the sandbox and nobody is asked before anything runs, so Fieldbook does not let a goal be made here: its rounds would run on their own. Carry on with the work in this turn; if the person wants a goal, they set it in the panel.'
+
+/**
+ * Whether a goal tool's call is refused, and why: a round limit above GOAL_ROUND_LIMIT (create_goal, update_goal), or
+ * create_goal where nobody can be asked.
+ * @param {string} tool - the tool's name.
+ * @param {unknown} args - its parsed arguments.
+ * @param {boolean} unattended - the session runs with no sandbox, or with no one to ask.
+ * @returns {string | undefined} the reason to give the model, or `undefined` when the call goes on.
+ */
+export function goalRefusal(tool, args, unattended) {
+  if (tool !== 'create_goal' && tool !== 'update_goal') return undefined
+  const given = args !== null && typeof args === 'object' ? args : {}
+  const limit = given.max_goal_rounds
+  // Any limit given that is not a whole number up to GOAL_ROUND_LIMIT (a string, a fraction, a larger one).
+  if (limit !== undefined && limit !== null && !(typeof limit === 'number' && Number.isSafeInteger(limit) && limit <= GOAL_ROUND_LIMIT)) return GOAL_LIMIT_REFUSAL
+  if (tool === 'create_goal' && unattended) return GOAL_FULL_ACCESS_REFUSAL
+  return undefined
+}
+
+/** The session runs with no sandbox (Full access), or nobody is asked in it (approval policy "never"). */
+function unattended(ctx, agent) {
+  const session = agent?.session
+  if (session === undefined) return true
+  try {
+    if (ctx.get('approval')?.effectivePolicy(session) === 'never') return true
+    if (ctx.get('sandboxPolicy')?.resolve({ session }).mode === 'danger-full-access') return true
+  } catch {
+    // Not known: counted as unattended, the cautious case.
+    return true
+  }
+  return false
+}
 
 /** Names at the top of a session's folder whose files other programs run what is in. */
 export const PROTECTED_AT_TOP = ['.vscode', '.envrc', '.devcontainer', '.devcontainer.json', '.husky']
@@ -191,6 +240,8 @@ export function apply(ctx) {
   ctx.on(
     'tools/pre-execute',
     async (exec, next) => {
+      const goal = goalRefusal(exec?.name, exec?.arguments, exec?.name === 'create_goal' && unattended(ctx, exec.agent))
+      if (goal !== undefined) return { kind: 'deny', reason: goal }
       // A session of a preset without MCP tools (a chat, say) has none to call: dsh answers "unknown tool".
       if (!isMcpTool(exec?.name) || !hasMcpTools(exec.agent)) return next()
       const reason = mcpReason(exec.name, exec.arguments)

@@ -11,7 +11,7 @@ const BASE: PanelState = {
   server: undefined,
   status: undefined,
   conversation: undefined,
-  composer: { enabled: false, placeholder: '', offered: [], modes: [], newSession: { mode: 'edit', thinking: false } },
+  composer: { enabled: false, placeholder: '', offered: [], modes: [], newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true }, meter: { compact: true, continueNew: true } },
   notices: [],
   settings: { sendWithEnter: true, showThinking: 'folded' },
   folder: undefined,

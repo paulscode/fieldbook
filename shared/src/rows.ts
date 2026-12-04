@@ -9,6 +9,7 @@
 import { posix } from 'node:path'
 import type { FieldbookConfig } from './config.ts'
 import { TOKEN_REF } from './credentials.ts'
+import { GOAL_ROUND_LIMIT } from './gateway/goals.ts'
 import { ALL_PRESET_IDS, DEFAULT_PRESET_ID, PRESET_PACKAGE, presetPlugins, presetRowId } from './presets.ts'
 import { sandboxRunnerCommand } from './sandbox-runner.ts'
 import type { SandboxRunnerOptions } from './sandbox-runner.ts'
@@ -199,7 +200,7 @@ function sandboxAndLimits(config: FieldbookConfig, options: PatchOptions): RowRu
             "every sandboxed command runs through Fieldbook's script, written out here: it hides Fieldbook's folders and the services in /run and /tmp from the command, keeps the project's repository and editor settings read-only, and takes the network away unless commands are allowed it, leaving them only Fieldbook's proxy where it is on",
           ),
         ]),
-    set('goal', { defaultMaxGoalRounds: 12 }, "dsh's default is 256 unattended rounds"),
+    set('goal', { defaultMaxGoalRounds: GOAL_ROUND_LIMIT }, "dsh's default is 256 unattended rounds"),
   ]
 }
 

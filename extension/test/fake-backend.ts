@@ -1,9 +1,9 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
 import { CheckpointRequestError } from '@fieldbook/shared'
-import type { CheckpointAvailability, NetworkMode, NetworkQuestion, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, GoalState, NetworkMode, NetworkQuestion, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionMatch, SessionNotice, SessionSummary } from '@fieldbook/shared'
-import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
+import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, GoalAction, GoalKeep, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
 import { SESSION_ID } from '../src/host/backend/gateway-backend.ts'
 import { randomUUID } from 'node:crypto'
@@ -17,9 +17,9 @@ const CAPABILITIES: BackendCapabilities = {
   planReview: true,
   questions: true,
   fork: true,
-  compact: false,
-  goals: false,
-  subagents: false,
+  compact: true,
+  goals: true,
+  subagents: true,
   search: true,
   archive: true,
   deleteSessions: true,
@@ -41,6 +41,20 @@ interface FakeSession {
   updatedAt: number
   running: boolean
   parent: string | undefined
+  /** Its goal, as dsh's goal service would have it. */
+  goal: FakeGoal | undefined
+}
+
+/** A goal, as dsh's goal service keeps it. */
+export interface FakeGoal {
+  id: string
+  revision: number
+  objective: string
+  phase: GoalState['phase']
+  roundsStarted: number
+  maxGoalRounds: number
+  blockedReason: GoalState['blockedReason']
+  armed: boolean
 }
 
 export class FakeBackend implements AgentBackend {
@@ -121,15 +135,15 @@ export class FakeBackend implements AgentBackend {
         parentSessionId: session.parent,
         origin: session.parent === undefined ? undefined : 'subagent',
         title: session.title,
-        projections: { ...(session.title === undefined ? {} : { title: session.title }), permissions: { currentValue: session.mode === 'fullAccess' ? 'danger-full-access' : session.mode === 'edit' ? 'workspace-write' : 'read-only' } },
+        projections: { ...(session.title === undefined ? {} : { title: session.title }), goal: session.goal === undefined ? null : { goal: { id: session.goal.id, phase: session.goal.phase }, roundsStarted: session.goal.roundsStarted }, permissions: { currentValue: session.mode === 'fullAccess' ? 'danger-full-access' : session.mode === 'edit' ? 'workspace-write' : 'read-only' } },
       }))
   }
 
   /** A session as dsh might have it from another window or an earlier day: in a folder, with a title and a time. */
-  addSession(options: { readonly cwd: string; readonly title?: string; readonly updatedAt?: number; readonly running?: boolean; readonly parent?: string; readonly turns?: number }): string {
+  addSession(options: { readonly cwd: string; readonly title?: string; readonly updatedAt?: number; readonly running?: boolean; readonly parent?: string; readonly turns?: number; readonly preset?: string }): string {
     // As dsh names them: `session-<uuid>`, and a subagent's session a bare UUID.
     const id = options.parent === undefined ? `session-${randomUUID()}` : randomUUID()
-    this.#sessions.set(id, { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: options.turns ?? 1, mode: 'edit', preset: 'fieldbook', title: options.title, updatedAt: options.updatedAt ?? 0, running: options.running ?? false, parent: options.parent })
+    this.#sessions.set(id, { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: options.turns ?? 1, mode: 'edit', preset: options.preset ?? 'fieldbook', title: options.title, updatedAt: options.updatedAt ?? 0, running: options.running ?? false, parent: options.parent, goal: undefined })
     return id
   }
 
@@ -204,7 +218,7 @@ export class FakeBackend implements AgentBackend {
   async createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle> {
     this.created.push(options)
     const id = `session-${randomUUID()}`
-    const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode, preset: options.preset, title: undefined, updatedAt: Date.now(), running: false, parent: undefined }
+    const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode, preset: options.preset, title: undefined, updatedAt: Date.now(), running: false, parent: undefined, goal: undefined }
     this.#sessions.set(id, session)
     this.#emit(session, 'permission/preset', { preset: presetOf(options.mode) })
     if (options.mode === 'plan') this.#emit(session, 'plan/mode', { active: true })
@@ -250,10 +264,17 @@ export class FakeBackend implements AgentBackend {
         this.thinking.push(on)
         this.#emit(session, 'model/selection', { model: 'fake', reasoningEffort: on ? 'high' : 'off' })
       },
-      goal: async () => undefined,
+      goal: async (action) => this.#goal(session, action),
+      goalState: async () => (session.goal === undefined ? undefined : { ...session.goal }),
       rename: async () => undefined,
       fork: async (atSeq) => this.forkSession(sessionId, atSeq),
-      compact: async () => undefined,
+      compact: async () => {
+        this.compacted.push(sessionId)
+        if (this.failCompact !== undefined) throw new Error(this.failCompact)
+        this.#emit(session, 'compaction/start', { compactionId: `c${this.#next}`, turn: null })
+        this.#emit(session, 'compaction/end', { compactionId: `c${this.#next++}`, turn: null })
+        return 'Compacted 9 history items (~523 tokens).'
+      },
       updateQueue: async (itemId, action) => {
         if (this.failQueue) throw new Error('session/queue-item-not-found: the message no longer waits')
         this.queueUpdates.push({ sessionId, itemId, action })
@@ -447,7 +468,114 @@ export class FakeBackend implements AgentBackend {
     return subscribe(this.#gone, listener)
   }
 
-  async setSubagentLimit(): Promise<void> {}
+  /** Every subagent limit set, in order. */
+  readonly subagentLimits: { readonly depth: 0 | 1; readonly atOnce: number }[] = []
+
+  async setSubagentLimit(limit: { readonly depth: 0 | 1; readonly atOnce: number }): Promise<void> {
+    this.subagentLimits.push(limit)
+  }
+
+  /** Sessions compacted, in order; and the message dsh refuses a compaction with, when set. */
+  readonly compacted: string[] = []
+  failCompact: string | undefined
+  /** Every change asked of a goal, in order. */
+  readonly goalActions: { readonly sessionId: string; readonly action: GoalAction }[] = []
+
+  async sessionGoal(sessionId: string): Promise<GoalState | undefined> {
+    const goal = this.#sessions.get(sessionId)?.goal
+    return goal === undefined ? undefined : { ...goal }
+  }
+
+  async changeSessionGoal(sessionId: string, action: GoalKeep): Promise<void> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    this.#goal(session, action)
+  }
+
+  /** Give a session not open here a goal, as the model's tools would, with the list's summary saying so. */
+  giveGoal(sessionId: string, maxGoalRounds: number): void {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.goal = { id: `goal-${this.#next++}`, revision: 1, objective: 'The model wants many rounds.', phase: 'active', roundsStarted: 1, maxGoalRounds, blockedReason: undefined, armed: true }
+    this.#goalChanged(session, 'create')
+  }
+
+  /** A session's goal now. */
+  goalOf(sessionId: string): FakeGoal | undefined {
+    return this.#sessions.get(sessionId)?.goal
+  }
+
+  /**
+   * The goal changed as the model's goal tools (or another client) would change it: recorded as dsh records it. With
+   * `round`, a round of it begins and ends, opened by a message whose source is the goal.
+   */
+  changeGoalElsewhere(sessionId: string, change: Partial<FakeGoal> & { readonly operation?: string; readonly round?: boolean }): void {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined || session.goal === undefined) throw new Error(`No goal in ${sessionId}.`)
+    const { operation, round, ...fields } = change
+    Object.assign(session.goal, fields)
+    if (round === true) {
+      session.goal.roundsStarted += 1
+      session.turn += 1
+      const turn = session.turn
+      this.#emit(session, 'turn/start', { turn })
+      this.#emit(session, 'user/message', { content: [{ type: 'text', text: '<goal_round>' }], source: { kind: 'goal', goalId: session.goal.id, revision: session.goal.revision, round: session.goal.roundsStarted }, role: 'user', id: `message-${this.#next++}` })
+      this.#emit(session, 'turn/end', { turn, reason: { kind: 'completed' } })
+      return
+    }
+    session.goal.revision += 1
+    this.#goalChanged(session, operation ?? 'edit')
+  }
+
+  #goalChanged(session: FakeSession, operation: string): void {
+    const goal = session.goal
+    if (goal === undefined) return
+    this.#emit(session, 'goal/change', {
+      kind: 'goal/change',
+      version: 1,
+      operation,
+      goal: { id: goal.id, revision: goal.revision, objective: goal.objective, phase: goal.phase, maxGoalRounds: goal.maxGoalRounds, ...(goal.blockedReason === undefined ? {} : { blockedReason: goal.blockedReason }) },
+      roundsStarted: goal.roundsStarted,
+    })
+  }
+
+  #goal(session: FakeSession, action: GoalAction): void {
+    this.goalActions.push({ sessionId: session.id, action })
+    if (action.kind === 'create') {
+      if (session.goal !== undefined && session.goal.phase !== 'complete') throw new Error('A goal is already active.')
+      session.goal = { id: `goal-${this.#next++}`, revision: 1, objective: action.objective, phase: 'active', roundsStarted: 0, maxGoalRounds: action.maxRounds, blockedReason: undefined, armed: true }
+      this.#goalChanged(session, 'create')
+      return
+    }
+    const goal = session.goal
+    if (goal === undefined || goal.id !== action.ref.id) throw new Error('goals: no such goal')
+    if (goal.revision !== action.ref.revision) throw new Error(`goals/${action.kind}: stale goal ref "${goal.id}" revision ${action.ref.revision}; current is "${goal.id}" revision ${goal.revision}`)
+    switch (action.kind) {
+      case 'cap':
+        goal.maxGoalRounds = action.maxRounds
+        goal.revision += 1
+        this.#goalChanged(session, 'edit')
+        return
+      case 'pause':
+        if (goal.phase !== 'active') throw new Error('The goal command is not valid for the current state.')
+        goal.phase = 'paused'
+        goal.revision += 1
+        this.#goalChanged(session, 'pause')
+        return
+      case 'resume':
+        if (goal.phase === 'blocked' && goal.blockedReason?.code === 'round-limit') throw new Error(`goal "${goal.id}" exhausted ${goal.roundsStarted} goal rounds; increase maxGoalRounds before resuming`)
+        goal.phase = 'active'
+        goal.armed = true
+        goal.blockedReason = undefined
+        goal.revision += 1
+        this.#goalChanged(session, 'resume')
+        return
+      case 'clear':
+        session.goal = undefined
+        this.#emit(session, 'goal/change', { kind: 'goal/change', version: 1, operation: 'clear', cleared: { id: goal.id, revision: goal.revision } })
+        return
+    }
+  }
 
   /** Give a session another preset, as if it had been made with it. */
   setPreset(sessionId: string, preset: string): void {

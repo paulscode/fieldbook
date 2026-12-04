@@ -133,7 +133,7 @@ export interface HostSuite {
 }
 
 /** Start a host for the suite this is called in (with `beforeAll` and `afterAll`): it connects as the panel shows. */
-export function useHost(settings: IntegrationSettings | undefined): HostSuite {
+export function useHost(settings: IntegrationSettings | undefined, hostSettings: Partial<HostSettings> = {}): HostSuite {
   let home: TestHome | undefined
   let host: FieldbookHost | undefined
   const documents: string[] = []
@@ -144,7 +144,7 @@ export function useHost(settings: IntegrationSettings | undefined): HostSuite {
     chooseFolder: async () => false,
     pickFile: async () => undefined,
     proxy: () => undefined,
-    settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '', ...person.settings }),
+    settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '', goals: false, subagents: 'auto', workflows: false, notify: 'whenHidden', sessionBudgetTokens: 60_000, ...hostSettings, ...person.settings }),
     offeredChips: () => [],
     selection: async () => undefined,
     activeSelection: () => undefined,
@@ -172,6 +172,12 @@ export function useHost(settings: IntegrationSettings | undefined): HostSuite {
     showChanges: async () => undefined,
     showDiff: async () => undefined,
     pickMany: async () => [],
+    useFolder: async () => undefined,
+    pickPicture: async () => undefined,
+    problems: () => [],
+    changes: async () => undefined,
+    notify: async () => false,
+    badge: () => undefined,
     statusBar: () => undefined,
     setContext: () => undefined,
     log: { info: () => undefined, warn: () => undefined, error: () => undefined },
