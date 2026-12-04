@@ -107,6 +107,10 @@ async function installed(): Promise<void> {
     mkdirSync(folder, { recursive: true })
     writeFileSync(join(folder, 'session.v4.jsonl.zstd'), 'x')
   }
+  // A folder's undo history (checkpoints), with a git object as git writes it: read-only.
+  const object = join(paths.stateDir, 'checkpoints', '8c3eaf76f7683f11d827d398f03632b9', 'repo', 'objects', '4b', '825dc642cb6eb9a060e54bf8d69288fbee4904')
+  mkdirSync(dirname(object), { recursive: true })
+  writeFileSync(object, 'x', { mode: 0o444 })
   mkdirSync(dirname(paths.binLink), { recursive: true })
   writeFileSync(paths.binLink, launcherText(node, join(paths.dataDir, 'core', '0.1.0', 'fieldbook.js'), join(root, 'fb')))
   await writeInstall(paths.installJson, {
@@ -162,6 +166,7 @@ describe('fieldbook uninstall', () => {
     expect(await main(['uninstall', '--keep-token', '--yes'], out)).toBe(EXIT.ok)
     expect(readdirSync(join(root, 'fb'))).toEqual(['data'])
     expect(readdirSync(join(paths.dshHome, 'sessions'))).toEqual(['--home-you-project--'])
+    expect(out.stdout).toContain(`Removed the logs, doctor reports and undo history (${paths.stateDir})`)
     expect(readdirSync(paths.dataDir)).toEqual(['dsh-home'])
     expect(readdirSync(paths.dshHome)).toEqual(['sessions'])
     expect(out.stdout).toMatch(/Kept: your sessions, in .*sessions\. fieldbook setup uses them again/)

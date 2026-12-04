@@ -97,9 +97,9 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
     npm_config_offline: 'true',
   })
 
-  function run(command: string, args: readonly string[]): Promise<Outcome> {
+  function run(command: string, args: readonly string[], cwd = home()): Promise<Outcome> {
     return new Promise((resolve) => {
-      const child = spawn(command, [...args], { cwd: home(), env: env(), stdio: ['ignore', 'pipe', 'pipe'] })
+      const child = spawn(command, [...args], { cwd, env: env(), stdio: ['ignore', 'pipe', 'pipe'] })
       let stdout = ''
       let stderr = ''
       child.stdout.on('data', (chunk: Buffer) => {
@@ -111,7 +111,7 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
       child.on('exit', (code) => resolve({ code, stdout, stderr }))
     })
   }
-  const fieldbook = (args: readonly string[]): Promise<Outcome> => run(join(fb(), 'bin', 'fieldbook'), args)
+  const fieldbook = (args: readonly string[], cwd?: string): Promise<Outcome> => run(join(fb(), 'bin', 'fieldbook'), args, cwd)
 
   beforeAll(() => {
     if (settings === undefined) return
@@ -220,11 +220,20 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
     expect(await readStoppedOnPurpose(paths())).toBeUndefined()
   })
 
-  it('removes everything with uninstall, and leaves the home and the folder around FIELDBOOK_HOME as they were', async () => {
+  it('removes everything with uninstall, the undo history too, and leaves the home and the folder around FIELDBOOK_HOME as they were', async () => {
+    // A turn in a folder of the person's, as on the clean machines: its undo history (checkpoints) is in the state folder.
+    const project = join(root, 'project')
+    mkdirSync(project)
+    writeFileSync(join(project, 'notes.txt'), 'the person\'s own\n')
+    const turn = await fieldbook(['run', 'say hello'], project)
+    expect(turn.code, turn.stderr).toBe(0)
+    expect(existsSync(join(paths().stateDir, 'checkpoints'))).toBe(true)
     const removed = await fieldbook(['uninstall', '--purge', '--keep-token', '--yes'])
     expect(removed.stderr).toBe('')
     expect(removed.code).toBe(0)
     expect(removed.stdout).toContain('✓ Stopped the agent')
+    expect(removed.stdout).toContain(`Removed the logs, doctor reports and undo history (${paths().stateDir})`)
+    expect(existsSync(paths().stateDir)).toBe(false)
     expect(removed.stdout).toContain("None of Fieldbook's files are left.")
     expect(listing(home())).toEqual(before.home)
     expect(listing(place())).toEqual(before.place)

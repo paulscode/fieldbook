@@ -1,14 +1,14 @@
 // fieldbook uninstall: remove Fieldbook from this computer (PLAN §3.6). It stops the agent, then removes the command,
-// Node, dsh, the core, the configuration and the patch, the logs and the downloads; it keeps the sessions (dsh's
-// sessions/ folder) unless --purge. Before that, on a server that can do it (`self-revoke` in its /health), it offers
-// to revoke this computer's token, so that no working token is left behind. Afterwards nothing of Fieldbook's is left
-// but what it kept, and it says what that is and where.
+// Node, dsh, the core, the configuration and the patch, the logs, the undo history (checkpoints) and the downloads; it
+// keeps the sessions (dsh's sessions/ folder) unless --purge. Before that, on a server that can do it (`self-revoke` in
+// its /health), it offers to revoke this computer's token, so that no working token is left behind. Afterwards nothing
+// of Fieldbook's is left but what it kept, and it says what that is and where.
 //
 // It removes only what Fieldbook names, in its own folders (OWN_ENTRIES: node/, dsh/, core/, dsh-home/, install.json,
-// config.json, the patch, the logs, ...), never a folder it did not make whole, and nothing through a link: anything
-// else in those folders stays, and it says so. It needs install.json, which says setup ran here; without it, or with
-// one it cannot read, it removes nothing unless --clean says to remove what it names anyway. It asks first, or takes
-// --yes; with no terminal to ask on, it needs --yes.
+// config.json, the patch, the logs, checkpoints/, ...), never a folder it did not make whole, and nothing through a
+// link: anything else in those folders stays, and it says so. It needs install.json, which says setup ran here;
+// without it, or with one it cannot read, it removes nothing unless --clean says to remove what it names anyway. It
+// asks first, or takes --yes; with no terminal to ask on, it needs --yes.
 import { existsSync, lstatSync } from 'node:fs'
 import { readdir, rm, rmdir } from 'node:fs/promises'
 import { join, posix } from 'node:path'
@@ -311,7 +311,7 @@ async function stopEverything(report: Report, paths: FieldbookPaths, options: Un
 const OWN_ENTRIES = {
   data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'proxy', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, TOKEN_CA_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, 'agent.where', 'agent.where.lock'],
   config: ['config.json', 'dsh.patch.yml', 'server-ca-*'],
-  state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*'],
+  state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*', 'checkpoints'],
   cache: ['npm', 'first-question', 'node-v*'],
 } as const
 
@@ -389,7 +389,7 @@ async function removeFiles(
   const what: Record<string, string> = {
     [paths.dataDir]: keepSessions ? "Node, DeepSeek Harness, Fieldbook's core and this computer's token" : "Node, DeepSeek Harness, Fieldbook's core, this computer's token and your sessions",
     [paths.configDir]: "config.json, DeepSeek Harness's patch and the server's certificate authority",
-    [paths.stateDir]: 'the logs and doctor reports',
+    [paths.stateDir]: 'the logs, doctor reports and undo history',
     [paths.cacheDir]: 'the downloads',
   }
   for (const [folder, names] of folderEntries(paths)) {

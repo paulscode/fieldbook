@@ -33,7 +33,7 @@ export interface FieldbookPaths {
   readonly dataDir: string
   /** `config.json` and the generated patch. */
   readonly configDir: string
-  /** Logs and doctor reports. */
+  /** Logs, doctor reports and the undo history (checkpoints/). */
   readonly stateDir: string
   /** Downloads and the npm cache. */
   readonly cacheDir: string

@@ -280,7 +280,8 @@ instead, such as `~/projects/app`.
   which could change the list too (Node's list is vouched for by what Fieldbook was built with; the core and its pin
   are as safe as the folder they are in).
 - `fieldbook uninstall` stops the agent and removes the command, Node, DeepSeek Harness, Fieldbook's core, the
-  configuration, the logs and the downloads: only the files and folders Fieldbook names in its own folders, never
+  configuration, the logs, the undo history (the checkpoints of every folder, so no turn can be undone after it, even
+  in sessions kept) and the downloads: only the files and folders Fieldbook names in its own folders, never
   anything through a link; whatever else is there stays, and it says what. Your sessions are kept unless `--purge`.
   Where the server can do it, it offers to revoke this computer's token first (`--revoke-token`, `--keep-token`). It
   asks before it removes anything, or takes `--yes` (needed where there is no terminal). Without `install.json` it
