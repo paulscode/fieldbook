@@ -3,7 +3,7 @@
 import { CheckpointRequestError } from '@fieldbook/shared'
 import type { CheckpointAvailability, GoalState, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionMatch, SessionNotice, SessionSummary } from '@fieldbook/shared'
-import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, GoalAction, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
+import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, GoalAction, GoalKeep, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
 import { SESSION_ID } from '../src/host/backend/gateway-backend.ts'
 import { randomUUID } from 'node:crypto'
@@ -134,7 +134,7 @@ export class FakeBackend implements AgentBackend {
         parentSessionId: session.parent,
         origin: session.parent === undefined ? undefined : 'subagent',
         title: session.title,
-        projections: session.title === undefined ? {} : { title: session.title },
+        projections: { ...(session.title === undefined ? {} : { title: session.title }), goal: session.goal === undefined ? null : { goal: { id: session.goal.id } } },
       }))
   }
 
@@ -474,6 +474,25 @@ export class FakeBackend implements AgentBackend {
   failCompact: string | undefined
   /** Every change asked of a goal, in order. */
   readonly goalActions: { readonly sessionId: string; readonly action: GoalAction }[] = []
+
+  async sessionGoal(sessionId: string): Promise<GoalState | undefined> {
+    const goal = this.#sessions.get(sessionId)?.goal
+    return goal === undefined ? undefined : { ...goal }
+  }
+
+  async changeSessionGoal(sessionId: string, action: GoalKeep): Promise<void> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    this.#goal(session, action)
+  }
+
+  /** Give a session not open here a goal, as the model's tools would, with the list's summary saying so. */
+  giveGoal(sessionId: string, maxGoalRounds: number): void {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.goal = { id: `goal-${this.#next++}`, revision: 1, objective: 'The model wants many rounds.', phase: 'active', roundsStarted: 1, maxGoalRounds, blockedReason: undefined, armed: true }
+    this.#goalChanged(session, 'create')
+  }
 
   /** A session's goal now. */
   goalOf(sessionId: string): FakeGoal | undefined {

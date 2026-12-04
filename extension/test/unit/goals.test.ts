@@ -163,6 +163,17 @@ describe('goals, through the host', () => {
     await h.host.dispose()
   })
 
+  it('sets back the limit of a session this window does not show, when one of its turns ends', async () => {
+    const h = harness()
+    await h.host.start()
+    const other = h.backend.addSession({ cwd: '/home/you/elsewhere', title: 'Elsewhere', running: true, preset: 'fieldbook-g' })
+    h.backend.giveGoal(other, 200)
+    await h.host.reloadSessions()
+    h.backend.touch(other, { running: false })
+    await until(() => h.backend.goalOf(other)?.maxGoalRounds === 12, 'the limit set back')
+    await h.host.dispose()
+  })
+
   it('takes the objective from the words, cut to a length dsh keeps', () => {
     expect(objectiveOf('  Fix it.  ')).toBe('Fix it.')
     expect(objectiveOf('x'.repeat(MAX_OBJECTIVE + 50))).toHaveLength(MAX_OBJECTIVE)

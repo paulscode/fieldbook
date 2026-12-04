@@ -92,6 +92,9 @@ export type GoalAction =
   | { readonly kind: 'cap'; readonly ref: GoalRef; readonly maxRounds: number }
   | { readonly kind: 'pause' | 'resume' | 'clear'; readonly ref: GoalRef }
 
+/** What keeps a goal in check from outside its session: its round limit set again, or a pause. */
+export type GoalKeep = { readonly kind: 'cap'; readonly ref: GoalRef; readonly maxRounds: number } | { readonly kind: 'pause'; readonly ref: GoalRef }
+
 /** What a session's follow delivers. The snapshot comes first, and again after each reconnection. */
 export interface SessionHandlers {
   onSnapshot(snapshot: FollowSnapshot): void
@@ -176,6 +179,10 @@ export interface AgentBackend {
   /** A request delivered earlier no longer needs this window's answer (answered, or ended), by its event ID. */
   onRequestGone(listener: (eventId: string) => void): Disposable
   setSubagentLimit(limit: { readonly depth: 0 | 1; readonly atOnce: number }): Promise<void>
+  /** A session's goal, open here or not, as dsh's goal service has it now; `undefined` for none. */
+  sessionGoal(sessionId: string): Promise<GoalState | undefined>
+  /** Change a session's goal, open here or not (its round limit, or pause it). */
+  changeSessionGoal(sessionId: string, action: GoalKeep): Promise<void>
   /**
    * Follow what a running command (a job of the session's) writes, from what dsh still holds of it: `onOutput` gets
    * each piece as it comes, `onEnd` once the job has settled and all of it was read.

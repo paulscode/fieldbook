@@ -33,7 +33,7 @@ import {
   unarchiveSession,
   updateQueue,
 } from '@fieldbook/shared'
-import type { CheckpointAvailability, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, GoalState, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionEvent, SessionMatch, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import { FolderRefusedError } from './AgentBackend.ts'
@@ -43,6 +43,7 @@ import type {
   BackendCapabilities,
   Disposable,
   GoalAction,
+  GoalKeep,
   NewSession,
   QuestionRequest,
   SessionHandle,
@@ -391,6 +392,15 @@ export class GatewayBackend implements AgentBackend {
     // Through the supervisor, never by a settings write of this window's own: the supervisor checks dsh's files
     // around every setting it writes.
     await setAgentSubagentLimit(this.#options.paths, limit)
+  }
+
+  sessionGoal(sessionId: string): Promise<GoalState | undefined> {
+    return this.#call((client) => getGoal(client, sessionId))
+  }
+
+  async changeSessionGoal(sessionId: string, action: GoalKeep): Promise<void> {
+    if (action.kind === 'cap') await this.#call((client) => capGoal(client, sessionId, action.ref, action.maxRounds))
+    else await this.#call((client) => changeGoal(client, sessionId, 'pause', action.ref))
   }
 
   async followJob(sessionId: string, jobId: string, listener: { onOutput(text: string): void; onEnd(): void }): Promise<Disposable> {

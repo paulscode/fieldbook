@@ -14,6 +14,7 @@
 import { GOAL_ROUND_LIMIT } from '@fieldbook/shared'
 import type { GoalState } from '@fieldbook/shared'
 import type { GoalView, Mode } from '../shared/model.ts'
+import type { AgentBackend } from './backend/AgentBackend.ts'
 import type { SessionController } from './sessions/controller.ts'
 
 export { GOAL_ROUND_LIMIT }
@@ -172,6 +173,29 @@ export class GoalKeeper {
       } catch (error) {
         if (attempt >= 2 || !/stale goal ref/i.test(message(error))) throw error
       }
+    }
+  }
+
+  /**
+   * A session not open here ended a turn, and has a goal: its round limit is looked at too, through the agent, so that
+   * the model raising it in a session nobody watches here is caught at the end of that turn (before its next round).
+   */
+  async checkListed(sessionId: string, backend: Pick<AgentBackend, 'sessionGoal' | 'changeSessionGoal'>): Promise<void> {
+    let state: GoalState | undefined
+    try {
+      state = await backend.sessionGoal(sessionId)
+    } catch (error) {
+      this.#host.log.warn(`Could not read the goal of ${sessionId}: ${message(error)}`)
+      return
+    }
+    if (state === undefined || state.phase === 'complete' || state.maxGoalRounds <= Math.max(this.#limit, state.roundsStarted)) return
+    const limit = Math.max(this.#limit, state.roundsStarted)
+    try {
+      await backend.changeSessionGoal(sessionId, { kind: 'cap', ref: state, maxRounds: limit })
+      this.#host.log.info(`The goal of ${sessionId} had a round limit of ${state.maxGoalRounds}: set back to ${limit}.`)
+    } catch (error) {
+      this.#host.log.warn(`The goal of ${sessionId} could not be set back (${message(error)}): it is paused.`)
+      if (state.phase === 'active') await backend.changeSessionGoal(sessionId, { kind: 'pause', ref: state }).catch(() => undefined)
     }
   }
 

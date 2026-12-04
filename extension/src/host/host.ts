@@ -2011,6 +2011,9 @@ export class FieldbookHost {
       case 'status': {
         const known = sessions.get(change.sessionId)
         if (known !== undefined) sessions.set(change.sessionId, { ...known, running: change.running })
+        // A turn of a session with a goal ended (open here or not): its round limit is kept before its next round.
+        const backend = this.#backend
+        if (!change.running && backend?.capabilities.goals === true && change.sessionId !== this.#controller?.sessionId && hasGoal(known)) void this.#goals.checkListed(change.sessionId, backend)
         if (change.sessionId === this.#controller?.sessionId) this.#controller.listedRunning(change.running)
         break
       }
@@ -2701,6 +2704,12 @@ export class FieldbookHost {
 /** A chip offered for a folder, as a key: accepted only with that folder's session. */
 function offerKey(folder: string, chip: ContextChip): string {
   return `${folder}\0${chipKey(chip)}`
+}
+
+/** dsh's list says the session has a goal (its summary's `goal` value is not empty). */
+function hasGoal(session: SessionSummary | undefined): boolean {
+  const goal = session?.projections['goal']
+  return typeof goal === 'object' && goal !== null
 }
 
 /** Nothing was sent in the session yet. */
