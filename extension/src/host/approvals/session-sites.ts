@@ -1,14 +1,17 @@
 // "Sites this session" (PLAN §4.5): the sites the open session's commands were allowed or denied through Fieldbook's
-// proxy, as the agent keeps them, each with a way to forget its answer. A site forgotten is asked about again the
-// next time a command reaches it, with the question's card; forgetting allows nothing, so it needs no dialog, and
-// allowing it again goes through the card's own "Allow for this session" and VS Code's dialog, as the first time did.
-// The agent closes the connections a forgotten allowance let through.
+// proxy, as the agent keeps them, each with a way to forget its answer. A site forgotten is as if never answered: with
+// "Ask per site" it is asked about again the next time a command reaches it, with the question's card; with "Every
+// site" one on the internet goes through without a question (a host on the local network is asked about again).
+// Forgetting allows nothing that the setting did not already allow, so it needs no dialog; allowing a site again goes
+// through the card's own "Allow for this session" and VS Code's dialog, as the first time did. The agent closes the
+// connections a forgotten allowance let through.
 //
 // The list is the host's own copy, asked of the agent when the open session changes and whenever the questions
-// waiting change (an answer, here, in another window or in `fieldbook run`, takes one away); the page names a site
-// by its key, and only a site in this copy is forgotten, for the session it was listed for.
+// waiting change or an answer is forgotten (here, in another window or in `fieldbook run`): the agent's version of
+// its questions moves then, which every window follows. The page names a site by its session and key; only a site in
+// this copy is forgotten, for the session it was listed for, which must be the one open.
 import type { NetworkMode, SiteAnswer } from '@fieldbook/shared'
-import type { AnsweredSiteView } from '../../shared/model.ts'
+import type { AnsweredSiteView, SessionSitesView } from '../../shared/model.ts'
 import { showControls } from '../../shared/text.ts'
 
 export interface SessionSitesOptions {
@@ -18,6 +21,8 @@ export interface SessionSitesOptions {
   readonly forget: (sessionId: string, site: { readonly host: string; readonly port: number }) => Promise<'forgotten' | 'gone'>
   /** The list changed: draw it again. */
   readonly changed: () => void
+  /** Tell the person, in a short notice: a site that could not be forgotten, and why; `undefined` takes it away. */
+  readonly notice: (text: string | undefined) => void
   readonly log: { info(line: string): void; warn(line: string): void }
 }
 
@@ -34,6 +39,7 @@ export function answeredSiteViews(sites: readonly SiteAnswer[]): AnsweredSiteVie
       key: answeredSiteKey(site.site),
       label: showControls(site.label),
       answer: site.denied ? ('denied' as const) : ('allowed' as const),
+      internet: !site.denied && site.internet,
       lanAddresses: site.denied || !site.lan ? [] : site.addresses.map((address) => showControls(address)),
     }))
     .sort((one, other) => one.label.localeCompare(other.label))
@@ -44,7 +50,7 @@ export class SessionSites {
   #sessionId: string | undefined
   #mode: NetworkMode = 'off'
   #sites: readonly SiteAnswer[] = []
-  #views: readonly AnsweredSiteView[] = []
+  #view: SessionSitesView | undefined
   /** Counts each asking: an answer that comes after a later asking began is not kept. */
   #asked = 0
 
@@ -52,9 +58,9 @@ export class SessionSites {
     this.#options = options
   }
 
-  /** The list for the panel: the open session's. */
-  get views(): readonly AnsweredSiteView[] {
-    return this.#views
+  /** The list for the panel: the open session's; `undefined` with no session open, or no proxy. */
+  get view(): SessionSitesView | undefined {
+    return this.#view
   }
 
   /**
@@ -66,13 +72,15 @@ export class SessionSites {
     this.#sessionId = sessionId
     // Not `changed`: the refresh under way draws it.
     this.#sites = []
-    this.#views = []
+    this.#view = this.#viewOf([])
     this.reload()
   }
 
-  /** The questions waiting changed (or how commands reach the network): ask for the list again. */
+  /** The questions waiting changed, an answer was forgotten, or how commands reach the network: ask for the list again. */
   questionsChanged(mode: NetworkMode): void {
+    const before = this.#mode
     this.#mode = mode
+    if (mode !== before) this.#set(this.#sites)
     this.reload()
   }
 
@@ -97,21 +105,29 @@ export class SessionSites {
   }
 
   /**
-   * Forget the open session's answer for a site the page names by its key: only one in the host's own copy of the
-   * list, for the session it was listed for.
+   * Forget the open session's answer for a site the page names by its session and key: only one in the host's own copy
+   * of the list, for the session it was listed for, and only while that session is the one open. The person is told
+   * when nothing was forgotten, and the list is asked for again.
    * @returns `forgotten`; `gone` when the agent had no such answer any more; `unknown` when the copy has no such site.
    * @throws an Error that says which site, when the agent cannot be asked.
    */
-  async forget(key: string): Promise<'forgotten' | 'gone' | 'unknown'> {
-    const sessionId = this.#sessionId
-    const site = this.#sites.find((candidate) => answeredSiteKey(candidate.site) === key && (candidate.allowed || candidate.denied))
-    if (sessionId === undefined || site === undefined) {
-      this.#options.log.warn(`The site ${JSON.stringify(key.slice(0, 80))} is not in this session's list: nothing forgotten.`)
+  async forget(sessionId: string, key: string): Promise<'forgotten' | 'gone' | 'unknown'> {
+    const site = sessionId === this.#sessionId ? this.#sites.find((candidate) => answeredSiteKey(candidate.site) === key && (candidate.allowed || candidate.denied)) : undefined
+    if (site === undefined) {
+      this.#options.log.warn(`The site ${JSON.stringify(key.slice(0, 80))} is not in the list of the session open here: nothing forgotten.`)
+      this.#options.notice('That site is no longer in the list of the session open here, so nothing was forgotten.')
+      this.reload()
       return 'unknown'
     }
     try {
       const outcome = await this.#options.forget(sessionId, site.site)
-      this.#options.log.info(outcome === 'forgotten' ? `${site.label} forgotten for session ${sessionId}: asked again next time.` : `${site.label} had no answer to forget for session ${sessionId} any more.`)
+      if (outcome === 'forgotten') {
+        this.#options.log.info(`${site.label} forgotten for session ${sessionId}.`)
+        this.#options.notice(undefined)
+      } else {
+        this.#options.log.info(`${site.label} had no answer to forget for session ${sessionId} any more.`)
+        this.#options.notice(`${showControls(site.label)} had no answer to forget any more: it was forgotten elsewhere, or the session is over.`)
+      }
       return outcome
     } catch (error) {
       throw new Error(`Fieldbook could not forget the answer for ${showControls(site.label)}: ${showControls(error instanceof Error ? error.message : String(error))}`)
@@ -120,11 +136,16 @@ export class SessionSites {
     }
   }
 
+  #viewOf(sites: readonly SiteAnswer[]): SessionSitesView | undefined {
+    if (this.#sessionId === undefined || this.#mode === 'off') return undefined
+    return { sessionId: this.#sessionId, everySite: this.#mode === 'every-site', sites: answeredSiteViews(sites) }
+  }
+
   #set(sites: readonly SiteAnswer[]): void {
-    const views = answeredSiteViews(sites)
+    const view = this.#viewOf(sites)
     this.#sites = sites
-    if (JSON.stringify(views) === JSON.stringify(this.#views)) return
-    this.#views = views
+    if (JSON.stringify(view) === JSON.stringify(this.#view)) return
+    this.#view = view
     this.#options.changed()
   }
 }

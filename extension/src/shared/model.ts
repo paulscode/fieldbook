@@ -915,8 +915,9 @@ export interface SiteQuestionView {
 
 /**
  * A site the open session's commands were allowed or denied through Fieldbook's proxy (PLAN §4.5), as the agent keeps
- * it: "Sites this session", where the person can forget the answer, to be asked again the next time a command
- * reaches the site. Forgetting allows nothing by itself: allowing takes the question's card, and VS Code's dialog.
+ * it: a row of "Sites this session", where the person can forget the answer. Forgetting allows nothing the setting
+ * did not: with "Ask per site" the site is asked about again (allowing takes the card, and VS Code's dialog); with
+ * "Every site" one on the internet goes through without a question.
  */
 export interface AnsweredSiteView {
   /** The host's name for it, `host:port`: what the page sends back to forget it. */
@@ -924,8 +925,19 @@ export interface AnsweredSiteView {
   /** The site as the person reads it: the host, with `:port` when the port is not 443; hidden characters named. */
   readonly label: string
   readonly answer: 'allowed' | 'denied'
+  /** Allowed at its addresses on the internet. */
+  readonly internet: boolean
   /** Allowed on the person's local network, at these addresses only; empty otherwise. */
   readonly lanAddresses: readonly string[]
+}
+
+/** "Sites this session": the open session's answers, with what forgetting one means under the setting. */
+export interface SessionSitesView {
+  /** The session the list is of, as the page sends it back with a site to forget. */
+  readonly sessionId: string
+  /** Commands reach the network with "Every site": a site on the internet forgotten goes through without asking. */
+  readonly everySite: boolean
+  readonly sites: readonly AnsweredSiteView[]
 }
 
 /** Everything the panel draws. */
@@ -951,6 +963,6 @@ export interface PanelState {
   readonly checkpoints: CheckpointsView | undefined
   /** Sites commands of sessions in this folder want to reach, waiting for the person's answer, oldest first. */
   readonly network: readonly SiteQuestionView[]
-  /** The sites the open session's commands were allowed or denied, by name. */
-  readonly answeredSites: readonly AnsweredSiteView[]
+  /** The sites the open session's commands were allowed or denied, by name; `undefined` with no proxy, or no session. */
+  readonly answeredSites: SessionSitesView | undefined
 }

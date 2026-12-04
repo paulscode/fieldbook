@@ -367,6 +367,7 @@ export class FieldbookHost {
     list: async (sessionId) => (this.#backend === undefined ? [] : this.#backend.sessionSites(sessionId)),
     forget: async (sessionId, site) => (this.#backend === undefined ? 'gone' : this.#backend.forgetSite(sessionId, site)),
     changed: () => this.#refresh(),
+    notice: (text) => (text === undefined ? this.#notices.delete('site-forget') && this.#refresh() : this.#notice({ id: 'site-forget', tone: 'info', text, actions: [] })),
     log: { info: (line) => this.#env.log.info(line), warn: (line) => this.#env.log.warn(line) },
   })
   #otherRequests = new Map<string, OtherInteraction>()
@@ -602,7 +603,7 @@ export class FieldbookHost {
           await this.answerSite(intent.id, intent.allow)
           return
         case 'forgetSite':
-          await this.#sessionSites.forget(intent.key)
+          await this.#sessionSites.forget(intent.sessionId, intent.key)
           return
         case 'answerQuestion':
           await this.answerQuestion(intent.id, intent.answers)
@@ -3025,7 +3026,7 @@ export class FieldbookHost {
       privacy: this.#privacyNotes(),
       sessions: this.#sessionsView(),
       checkpoints: this.#checkpointsView(),
-      answeredSites: this.#blocker === undefined ? this.#sessionSites.views : [],
+      answeredSites: this.#blocker === undefined ? this.#sessionSites.view : undefined,
       network: this.#blocker === undefined ? siteViews(this.#siteQuestions, (cwd) => this.#siteHere(cwd), projection?.conversation.sessionId, (id) => this.#sessionName(id)) : [],
     }
   }

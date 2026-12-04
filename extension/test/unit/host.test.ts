@@ -2067,35 +2067,51 @@ describe('"Sites this session": forgetting an answer of the network proxy, throu
     return { h, backend, env, sessionId }
   }
 
-  it("lists the open session's sites by name, allowed or denied, and nothing while commands do not go through the proxy", async () => {
+  const listed = (h: FieldbookHost): string[] => (h.state.answeredSites?.sites ?? []).map((site) => site.key)
+
+  it("lists the open session's sites by name, allowed or denied, with its session and the setting, and nothing while commands do not go through the proxy", async () => {
     const { host: h, backend, env } = host()
     await h.start()
     await h.send('Hello', [])
     const sessionId = h.state.conversation?.sessionId ?? ''
-    backend.sitesKept.set(sessionId, [kept('registry.npmjs.org', { allowed: false, denied: true, internet: false }), kept('nas.local', { internet: false, lan: true, addresses: ['192.168.1.20'], label: 'nas.local' }), kept('github.com'), kept('half.example', { allowed: false, internet: false })])
+    backend.sitesKept.set(sessionId, [
+      kept('registry.npmjs.org', { allowed: false, denied: true, internet: false }),
+      kept('nas.local', { internet: false, lan: true, addresses: ['192.168.1.20'] }),
+      kept('both.example', { lan: true, addresses: ['192.168.1.30'] }),
+      kept('github.com'),
+      kept('half.example', { allowed: false, internet: false }),
+    ])
     backend.setSiteQuestions([], 'off')
     await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(h.state.answeredSites).toEqual([])
+    expect(h.state.answeredSites).toBeUndefined()
     backend.setSiteQuestions([], 'per-site')
-    await vi.waitFor(() => expect(h.state.answeredSites).toHaveLength(3))
+    await vi.waitFor(() => expect(listed(h)).toHaveLength(4))
     // A site kept with neither answer (asked again) is left out; the rest by name.
-    expect(h.state.answeredSites).toEqual([
-      { key: 'github.com:443', label: 'github.com', answer: 'allowed', lanAddresses: [] },
-      { key: 'nas.local:443', label: 'nas.local', answer: 'allowed', lanAddresses: ['192.168.1.20'] },
-      { key: 'registry.npmjs.org:443', label: 'registry.npmjs.org', answer: 'denied', lanAddresses: [] },
-    ])
+    expect(h.state.answeredSites).toEqual({
+      sessionId,
+      everySite: false,
+      sites: [
+        { key: 'both.example:443', label: 'both.example', answer: 'allowed', internet: true, lanAddresses: ['192.168.1.30'] },
+        { key: 'github.com:443', label: 'github.com', answer: 'allowed', internet: true, lanAddresses: [] },
+        { key: 'nas.local:443', label: 'nas.local', answer: 'allowed', internet: false, lanAddresses: ['192.168.1.20'] },
+        { key: 'registry.npmjs.org:443', label: 'registry.npmjs.org', answer: 'denied', internet: false, lanAddresses: [] },
+      ],
+    })
     expect(parseHostMessage(JSON.parse(JSON.stringify({ type: 'state', seq: 1, state: h.state })))).toBeDefined()
+    backend.setSiteQuestions([], 'every-site')
+    await vi.waitFor(() => expect(h.state.answeredSites?.everySite).toBe(true))
     expect(env.dialogs).toEqual([])
     await h.dispose()
   })
 
   it("forgets a site of the host's own copy with no dialog, for the open session, and lists it again as the agent then has it; allowing it again takes the card and its dialog", async () => {
     const { h, backend, env, sessionId } = await withSites(() => [kept('registry.npmjs.org', { allowed: false, denied: true, internet: false }), kept('github.com')])
-    await vi.waitFor(() => expect(h.state.answeredSites).toHaveLength(2))
-    await h.handle({ type: 'forgetSite', key: 'registry.npmjs.org:443' })
+    await vi.waitFor(() => expect(listed(h)).toHaveLength(2))
+    await h.handle({ type: 'forgetSite', sessionId, key: 'registry.npmjs.org:443' })
     expect(env.dialogs).toEqual([])
     expect(backend.sitesForgotten).toEqual([{ sessionId, host: 'registry.npmjs.org', port: 443 }])
-    await vi.waitFor(() => expect(h.state.answeredSites.map((site) => site.key)).toEqual(['github.com:443']))
+    await vi.waitFor(() => expect(listed(h)).toEqual(['github.com:443']))
+    expect(h.state.notices.filter((notice) => notice.id === 'site-forget')).toEqual([])
     // The next connection asks again: the card, whose Allow is VS Code's dialog as ever.
     backend.setSiteQuestions([{ id: 'q9', sessionId, askingSessionId: sessionId, folder: '/home/you/project', host: 'registry.npmjs.org', port: 443, label: 'registry.npmjs.org', lan: false, addresses: [], lookedUp: false, allowedAsInternet: false, askedAt: '2026-12-04T10:01:00.000Z' }], 'per-site')
     env.answerDialogs(true)
@@ -2105,24 +2121,46 @@ describe('"Sites this session": forgetting an answer of the network proxy, throu
     await h.dispose()
   })
 
-  it("forgets nothing the page names that the host's copy does not have, nor another session's site", async () => {
-    const { h, backend } = await withSites(() => [kept('github.com')])
-    await vi.waitFor(() => expect(h.state.answeredSites).toHaveLength(1))
-    await h.handle({ type: 'forgetSite', key: 'pypi.org:443' })
-    await h.handle({ type: 'forgetSite', key: 'github.com:80' })
-    await h.handle({ type: 'forgetSite', key: 'evil.example:443' })
+  it("forgets nothing the page names that the host's copy does not have, nor for another session than the one open, and says so", async () => {
+    const { h, backend, sessionId } = await withSites(() => [kept('github.com')])
+    await vi.waitFor(() => expect(listed(h)).toHaveLength(1))
+    await h.handle({ type: 'forgetSite', sessionId, key: 'pypi.org:443' })
+    await h.handle({ type: 'forgetSite', sessionId, key: 'github.com:80' })
+    await h.handle({ type: 'forgetSite', sessionId: 'another', key: 'pypi.org:443' })
+    await h.handle({ type: 'forgetSite', sessionId: 'another', key: 'github.com:443' })
     expect(backend.sitesForgotten).toEqual([])
     expect(h.state.notices.filter((notice) => notice.tone === 'error')).toEqual([])
+    expect(h.state.notices.find((notice) => notice.id === 'site-forget')?.text).toBe('That site is no longer in the list of the session open here, so nothing was forgotten.')
+    await h.dispose()
+  })
+
+  it('says so when the agent had no answer to forget any more, and asks for the list again', async () => {
+    const { h, backend, sessionId } = await withSites(() => [kept('github.com')])
+    await vi.waitFor(() => expect(listed(h)).toHaveLength(1))
+    // Forgotten in another window meanwhile.
+    backend.sitesKept.set(sessionId, [])
+    await h.handle({ type: 'forgetSite', sessionId, key: 'github.com:443' })
+    expect(h.state.notices.find((notice) => notice.id === 'site-forget')?.text).toBe('github.com had no answer to forget any more: it was forgotten elsewhere, or the session is over.')
+    await vi.waitFor(() => expect(listed(h)).toEqual([]))
+    await h.dispose()
+  })
+
+  it('asks for the list again when the agent says an answer was forgotten elsewhere, with no question coming or going', async () => {
+    const { h, backend, sessionId } = await withSites(() => [kept('github.com')])
+    await vi.waitFor(() => expect(listed(h)).toHaveLength(1))
+    backend.sitesKept.set(sessionId, [])
+    backend.setSiteQuestions([], 'per-site')
+    await vi.waitFor(() => expect(listed(h)).toEqual([]))
     await h.dispose()
   })
 
   it('says so when the agent cannot be asked to forget, naming the site', async () => {
-    const { h, backend } = await withSites(() => [kept('github.com')])
-    await vi.waitFor(() => expect(h.state.answeredSites).toHaveLength(1))
+    const { h, backend, sessionId } = await withSites(() => [kept('github.com')])
+    await vi.waitFor(() => expect(listed(h)).toHaveLength(1))
     backend.forgetSite = async () => {
       throw new Error('The agent is not running.')
     }
-    await h.handle({ type: 'forgetSite', key: 'github.com:443' })
+    await h.handle({ type: 'forgetSite', sessionId, key: 'github.com:443' })
     expect(h.state.notices.at(-1)?.text).toBe('Fieldbook could not forget the answer for github.com: The agent is not running.')
     await h.dispose()
   })

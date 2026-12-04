@@ -112,7 +112,7 @@ function Bar({ done, total }: { done: number; total: number }) {
  * can answer it), and once more, in a sentence, when it becomes answerable here; a notice that is not an error (an
  * error is an alert of its own), once for each thing it says.
  */
-export function Announcer({ state, escArmed }: { state: PanelState; escArmed: boolean }) {
+export function Announcer({ state, escArmed, said }: { state: PanelState; escArmed: boolean; said?: Said }) {
   const status = state.status
   const statusKey = escArmed ? 'esc' : status === undefined ? '' : `${status.phase}|${status.tone}|${status.actions.map((action) => action.id).join(',')}|${statusLead(status.text)}`
   const [statusText, setStatusText] = useState('')
@@ -134,6 +134,7 @@ export function Announcer({ state, escArmed }: { state: PanelState; escArmed: bo
       </div>
       <div role="log" aria-label="Notices">
         {noticed.text === '' ? null : <span key={noticed.count}>{noticed.text}</span>}
+        {said === undefined || said.text === '' ? null : <span key={`said:${said.count}`}>{said.text}</span>}
       </div>
       <div aria-live="assertive" aria-atomic="true">
         {arrived.text === '' ? null : <span key={arrived.count}>{arrived.text}</span>}
@@ -143,7 +144,7 @@ export function Announcer({ state, escArmed }: { state: PanelState; escArmed: bo
 }
 
 /** What a live region says, and how many times it has been given something to say: each time is a new node. */
-interface Said {
+export interface Said {
   readonly text: string
   readonly count: number
 }

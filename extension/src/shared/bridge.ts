@@ -78,10 +78,10 @@ export type Intent =
    */
   | { readonly type: 'answerSite'; readonly id: string; readonly allow: boolean }
   /**
-   * Forget the open session's answer for a site (`answeredSites` in the state, by its key): it is asked about again
-   * the next time a command reaches it. The host forgets only a site its own copy of the session's list has.
+   * Forget the open session's answer for a site (`answeredSites` in the state: its session, and the site's key). The
+   * host forgets only a site its own copy of the list has, for that session, while it is the one open.
    */
-  | { readonly type: 'forgetSite'; readonly key: string }
+  | { readonly type: 'forgetSite'; readonly sessionId: string; readonly key: string }
   /**
    * Answer the questions a question item shows: for each, the options chosen (by their place in the item's list) and
    * any text typed. The host reads the options' labels from its own copy.
@@ -575,9 +575,10 @@ function parseIntent(value: unknown): Intent | undefined {
       return { type: 'answerSite', id, allow }
     }
     case 'forgetSite': {
+      const sessionId = value['sessionId']
       const key = value['key']
-      if (!isShortText(key)) return undefined
-      return { type: 'forgetSite', key }
+      if (!isShortText(sessionId) || !isShortText(key)) return undefined
+      return { type: 'forgetSite', sessionId, key }
     }
     case 'answerQuestion': {
       const id = value['id']

@@ -145,7 +145,7 @@ describe("the session's mode, in the message box", () => {
     sessions: NO_SESSIONS,
     checkpoints: undefined,
     network: [],
-    answeredSites: [],
+    answeredSites: undefined,
   })
   const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
 
@@ -182,7 +182,7 @@ describe('the folder, named in the panel', () => {
     sessions: NO_SESSIONS,
     checkpoints: undefined,
     network: [],
-    answeredSites: [],
+    answeredSites: undefined,
   })
   const text = (panel: PanelState): string =>
     renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
@@ -403,7 +403,7 @@ describe('the sessions list and the waiting messages, drawn', () => {
     sessions: NO_SESSIONS,
     checkpoints: undefined,
     network: [],
-    answeredSites: [],
+    answeredSites: undefined,
     ...extra,
   })
   const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
@@ -519,20 +519,32 @@ describe("the network proxy's card (PLAN §4.5)", () => {
 })
 
 describe('"Sites this session" (PLAN §4.5)', () => {
-  it('draws nothing with no site answered, and each site, its answer and a Forget named after it otherwise', () => {
-    expect(renderToStaticMarkup(createElement(SessionSites, { sites: [], send: () => undefined }))).toBe('')
-    const markup = renderToStaticMarkup(
-      createElement(SessionSites, {
-        sites: [
-          { key: 'registry.npmjs.org:443', label: 'registry.npmjs.org', answer: 'denied', lanAddresses: [] },
-          { key: 'nas.local:443', label: 'nas.local', answer: 'allowed', lanAddresses: ['192.168.1.20'] },
-        ],
-        send: () => undefined,
-      }),
-    )
-    expect(markup).toMatch(/^<details class="session-sites"><summary>Sites this session \(2\)<\/summary>/)
+  const draw = (view: Parameters<typeof SessionSites>[0]['view']): string => renderToStaticMarkup(createElement(SessionSites, { view, send: () => undefined, announce: () => undefined }))
+
+  it('draws nothing with no proxy or no site answered, and each site, its answer and a Forget named after it otherwise', () => {
+    expect(draw(undefined)).toBe('')
+    expect(draw({ sessionId: 's1', everySite: false, sites: [] })).toBe('')
+    const markup = draw({
+      sessionId: 's1',
+      everySite: false,
+      sites: [
+        { key: 'registry.npmjs.org:443', label: 'registry.npmjs.org', answer: 'denied', internet: false, lanAddresses: [] },
+        { key: 'both.example:443', label: 'both.example', answer: 'allowed', internet: true, lanAddresses: ['192.168.1.30'] },
+        { key: 'nas.local:443', label: 'nas.local', answer: 'allowed', internet: false, lanAddresses: ['192.168.1.20'] },
+      ],
+    })
+    expect(markup).toMatch(/^<details class="session-sites"><summary>Sites this session \(3\)<\/summary>/)
     expect(markup).toContain('aria-label="Forget registry.npmjs.org"')
-    expect(markup).toContain('Allowed, on your local network at 192.168.1.20')
+    expect(markup).toContain('Allowed, and on your local network at 192.168.1.30')
+    expect(markup).toContain('Allowed on your local network at 192.168.1.20')
+    expect(markup).toContain('Asked again the next time a command reaches it.')
     expect(markup).not.toContain('<details class="session-sites" open')
+  })
+
+  it('says, with Every site, that a site on the internet forgotten then goes through without asking, in the note and in each Forget\'s description', () => {
+    const markup = draw({ sessionId: 's1', everySite: true, sites: [{ key: 'registry.npmjs.org:443', label: 'registry.npmjs.org', answer: 'denied', internet: false, lanAddresses: [] }] })
+    expect(markup).toContain('With Every site, a site on the internet then goes through without asking; one on your local network is asked about again.')
+    const described = /aria-describedby="([^"]+)"/.exec(markup)?.[1] ?? ''
+    expect(markup).toContain(`<span id="${described}" hidden="">With Every site, a site on the internet then goes through without asking.</span>`)
   })
 })

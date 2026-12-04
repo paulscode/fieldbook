@@ -7,9 +7,9 @@
 // Below them, "Sites this session": what the open session's commands were allowed or denied, each with "Forget", which
 // takes the answer back so that the site is asked about again (a card) the next time a command reaches it. Forgetting
 // allows nothing, so it asks for no dialog; allowing is the card's, with its dialog, as the first time.
-import { useId } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import type { AnsweredSiteView, SiteQuestionView } from '../shared/model.ts'
+import type { AnsweredSiteView, SessionSitesView, SiteQuestionView } from '../shared/model.ts'
 import { useArmed, useLatch } from './items.tsx'
 
 type Send = (intent: Intent) => void
@@ -81,23 +81,73 @@ function SiteCard({ site, send }: { site: SiteQuestionView; send: Send }) {
 /** What a site of "Sites this session" was answered, in words. */
 export function answeredWords(site: AnsweredSiteView): string {
   if (site.answer === 'denied') return 'Denied'
-  return site.lanAddresses.length === 0 ? 'Allowed' : `Allowed, on your local network at ${site.lanAddresses.join(', ')}`
+  if (site.lanAddresses.length === 0) return 'Allowed'
+  const addresses = site.lanAddresses.join(', ')
+  return site.internet ? `Allowed, and on your local network at ${addresses}` : `Allowed on your local network at ${addresses}`
 }
 
-/** "Sites this session": folded by default, one line in the dock; nothing while no site was answered. */
-export function SessionSites({ sites, send }: { sites: readonly AnsweredSiteView[]; send: Send }) {
-  if (sites.length === 0) return null
+/** What forgetting means under the setting: the list's note, and each Forget button's description. */
+export function forgetWords(everySite: boolean): { readonly note: string; readonly button: string } {
+  return everySite
+    ? {
+        note: 'Forget an answer to take it back. With Every site, a site on the internet then goes through without asking; one on your local network is asked about again. Forgetting a site allowed also closes the connections open to it.',
+        button: 'With Every site, a site on the internet then goes through without asking.',
+      }
+    : {
+        note: 'Forget an answer to be asked again the next time a command reaches the site. Forgetting a site allowed also closes the connections open to it.',
+        button: 'Asked again the next time a command reaches it.',
+      }
+}
+
+/**
+ * "Sites this session": folded by default, one line in the dock; nothing while no site was answered (unless the
+ * person just forgot the last one here: the list stays, empty, to keep their place). Once a site forgotten here leaves
+ * the host's list, the focus goes to the next row's Forget, or the list's summary when none is left, and "Forgot …"
+ * is announced.
+ */
+export function SessionSites({ view, send, announce }: { view: SessionSitesView | undefined; send: Send; announce: (text: string) => void }) {
+  const descriptionId = useId()
+  const summary = useRef<HTMLElement>(null)
+  const list = useRef<HTMLUListElement>(null)
+  const pending = useRef<{ readonly sessionId: string; readonly key: string; readonly index: number; readonly label: string } | undefined>(undefined)
+  const [forgotIn, setForgotIn] = useState<string | undefined>(undefined)
+  const sites = view?.sites
+  useEffect(() => {
+    const waiting = pending.current
+    if (waiting === undefined) return
+    if (view?.sessionId !== waiting.sessionId) {
+      pending.current = undefined
+      return
+    }
+    if (sites?.some((site) => site.key === waiting.key) !== false) return
+    pending.current = undefined
+    announce(`Forgot ${waiting.label}`)
+    const buttons = list.current?.querySelectorAll('button') ?? []
+    const next = buttons[Math.min(waiting.index, buttons.length - 1)]
+    ;(next ?? summary.current)?.focus()
+  }, [view, sites, announce])
+  if (view === undefined || sites === undefined || (sites.length === 0 && forgotIn !== view.sessionId)) return null
+  const words = forgetWords(view.everySite)
+  const forget = (site: AnsweredSiteView, index: number): void => {
+    pending.current = { sessionId: view.sessionId, key: site.key, index, label: site.label }
+    setForgotIn(view.sessionId)
+    send({ type: 'forgetSite', sessionId: view.sessionId, key: site.key })
+  }
   return (
     <details className="session-sites">
-      <summary>Sites this session ({sites.length})</summary>
-      <p className="muted session-sites-note">Forget an answer to be asked again the next time a command reaches the site. Forgetting a site allowed also closes the connections open to it.</p>
-      <ul>
-        {sites.map((site) => (
+      <summary ref={summary}>Sites this session ({sites.length})</summary>
+      <p className="muted session-sites-note">{words.note}</p>
+      <span id={descriptionId} hidden>
+        {words.button}
+      </span>
+      {sites.length === 0 ? <p className="muted session-sites-note">No site is answered in this session now.</p> : null}
+      <ul ref={list}>
+        {sites.map((site, index) => (
           <li key={site.key} className={`session-site ${site.answer}`}>
             <span className="session-site-what">
               <bdi className="session-site-label">{site.label}</bdi> <span className="session-site-answer">{answeredWords(site)}</span>
             </span>
-            <button type="button" className="link" aria-label={`Forget ${site.label}`} title="Asked again the next time a command reaches it" onClick={() => send({ type: 'forgetSite', key: site.key })}>
+            <button type="button" className="link" aria-label={`Forget ${site.label}`} aria-describedby={descriptionId} title={words.button} onClick={() => forget(site, index)}>
               Forget
             </button>
           </li>

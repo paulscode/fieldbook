@@ -41,6 +41,7 @@ import type {
   SessionRow,
   SessionStatus,
   SessionsView,
+  SessionSitesView,
   SiteQuestionView,
   StatusLine,
   SummaryItem,
@@ -432,8 +433,10 @@ const isAnsweredSite = record<AnsweredSiteView>({
   key: isString,
   label: isString,
   answer: oneOf('allowed', 'denied'),
+  internet: isBoolean,
   lanAddresses: arrayOf(isString),
 })
+const isSessionSites = record<SessionSitesView>({ sessionId: isString, everySite: isBoolean, sites: arrayOf(isAnsweredSite) })
 
 /** Every field of the state but the conversation: a `set` patch is checked by its key's guard. */
 export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversation'>]-?: Guard<PanelState[K]> } = {
@@ -449,7 +452,7 @@ export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversat
   sessions: isSessions,
   checkpoints: optional(isCheckpoints),
   network: arrayOf(isSiteQuestion),
-  answeredSites: arrayOf(isAnsweredSite),
+  answeredSites: optional(isSessionSites),
 }
 
 export const isPanelState = record<PanelState>({ ...STATE_FIELDS, conversation: optional(isConversation) })

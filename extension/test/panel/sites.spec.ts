@@ -95,7 +95,7 @@ test('goes once the host no longer has the question', async ({ page }) => {
 test.describe('"Sites this session"', () => {
   const forgets = async (panel: Panel) => (await panel.intents()).filter((intent) => (intent as { type: string }).type === 'forgetSite')
 
-  test('is folded in the dock, says what each site was answered once opened, and asks the host to forget one by its key', async ({ page }) => {
+  test('is folded in the dock, says what each site was answered once opened, and asks the host to forget one by its session and key', async ({ page }) => {
     const panel = await panelWith(page, fixture('session-sites'))
     const list = page.locator('.dock > .session-sites')
     await expect(list.locator('summary')).toHaveText('Sites this session (3)')
@@ -103,17 +103,47 @@ test.describe('"Sites this session"', () => {
     await list.locator('summary').click()
     await expect(list.locator('li')).toHaveText([
       'github.com AllowedForget',
-      'build-cache.internal.example-corp.lan:8443 Allowed, on your local network at 192.168.1.20, fd00::20Forget',
+      'build-cache.internal.example-corp.lan:8443 Allowed, and on your local network at 192.168.1.20, fd00::20Forget',
       'registry.npmjs.org DeniedForget',
     ])
     await expect(list).toContainText('Forget an answer to be asked again the next time a command reaches the site.')
+    await expect(list.getByRole('button', { name: 'Forget registry.npmjs.org' })).toHaveAccessibleDescription('Asked again the next time a command reaches it.')
     // Forgetting allows nothing: one click, no arming, no dialog.
     await list.getByRole('button', { name: 'Forget registry.npmjs.org' }).click()
-    expect(await forgets(panel)).toEqual([{ type: 'forgetSite', key: 'registry.npmjs.org:443' }])
-    // It stays open as the list changes.
-    await panel.patch([{ op: 'set', key: 'answeredSites', value: answeredSites().slice(0, 2) }])
+    expect(await forgets(panel)).toEqual([{ type: 'forgetSite', sessionId: 'session-1', key: 'registry.npmjs.org:443' }])
+  })
+
+  test('moves the focus to the next row once the host has forgotten a site, or to the summary after the last, and says what was forgotten', async ({ page }) => {
+    const panel = await panelWith(page, fixture('session-sites'))
+    const list = page.locator('.dock > .session-sites')
+    const told = page.locator('[role="log"][aria-label="Notices"]')
+    await list.locator('summary').click()
+    const sites = answeredSites().sites
+    await list.getByRole('button', { name: 'Forget build-cache.internal.example-corp.lan:8443' }).click()
+    // Until the host's list no longer has it, nothing moves.
+    await expect(list.getByRole('button', { name: 'Forget build-cache.internal.example-corp.lan:8443' })).toBeFocused()
+    await panel.patch([{ op: 'set', key: 'answeredSites', value: answeredSites({ sites: [sites[0]!, sites[2]!] }) }])
+    await expect(list.getByRole('button', { name: 'Forget registry.npmjs.org' })).toBeFocused()
+    await expect(told).toContainText('Forgot build-cache.internal.example-corp.lan:8443')
     await expect(list.locator('summary')).toHaveText('Sites this session (2)')
-    await expect(list.locator('li')).toHaveCount(2)
+    await page.keyboard.press('Enter')
+    await panel.patch([{ op: 'set', key: 'answeredSites', value: answeredSites({ sites: [sites[0]!] }) }])
+    // The last row's gone: the one before it.
+    await expect(list.getByRole('button', { name: 'Forget github.com' })).toBeFocused()
+    await page.keyboard.press('Enter')
+    await panel.patch([{ op: 'set', key: 'answeredSites', value: answeredSites({ sites: [] }) }])
+    await expect(list.locator('summary')).toBeFocused()
+    await expect(list.locator('summary')).toHaveText('Sites this session (0)')
+    await expect(told).toContainText('Forgot github.com')
+    expect((await forgets(panel)).map((intent) => (intent as { key: string }).key)).toEqual(['build-cache.internal.example-corp.lan:8443', 'registry.npmjs.org:443', 'github.com:443'])
+  })
+
+  test('says, with Every site, that a site on the internet forgotten goes through without asking', async ({ page }) => {
+    await panelWith(page, fixture('session-sites-every-site'))
+    const list = page.locator('.dock > .session-sites')
+    await list.locator('summary').click()
+    await expect(list).toContainText('With Every site, a site on the internet then goes through without asking; one on your local network is asked about again.')
+    await expect(list.getByRole('button', { name: 'Forget github.com' })).toHaveAccessibleDescription('With Every site, a site on the internet then goes through without asking.')
   })
 
   test('is not there while the session has no site answered', async ({ page }) => {

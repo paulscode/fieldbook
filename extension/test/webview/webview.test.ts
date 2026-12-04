@@ -21,7 +21,7 @@ const STATE = {
   sessions: NO_SESSIONS,
   checkpoints: undefined,
   network: [],
-  answeredSites: [],
+  answeredSites: undefined,
 } as PanelState
 
 function page() {

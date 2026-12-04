@@ -15,7 +15,7 @@ import { budgetNotice, HANDOFF_WAITING } from '../../src/host/meter.ts'
 import { decide, rateLine, rateNotice, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
 import { FULL_ACCESS_PAUSED } from '../../src/host/goals.ts'
 import { NO_SCOPE_TEXT, RESTART_TEXT } from '../../src/host/web-search.ts'
-import type { AnsweredSiteView, ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, PanelNotice, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, SiteQuestionView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
+import type { ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, PanelNotice, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionSitesView, SessionsView, SiteQuestionView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
 /** The page's clock is fixed here: 14:02 on 2 December 2026, UTC. */
 export const NOW = Date.UTC(2026, 11, 2, 14, 2, 0)
@@ -235,7 +235,7 @@ export function base(extra: Partial<PanelState> = {}): PanelState {
     sessions: NO_SESSIONS,
     checkpoints: undefined,
     network: [],
-    answeredSites: [],
+    answeredSites: undefined,
     ...extra,
   }
 }
@@ -288,13 +288,18 @@ function phase(activity: Partial<Activity>, facts: { server?: Partial<ServerFact
 }
 
 /** A site a command waits to reach through Fieldbook's proxy (PLAN §4.5). */
-/** "Sites this session": one denied, one allowed, one allowed on the local network with a long name. */
-export function answeredSites(): AnsweredSiteView[] {
-  return [
-    { key: 'github.com:443', label: 'github.com', answer: 'allowed', lanAddresses: [] },
-    { key: 'build-cache.internal.example-corp.lan:8443', label: 'build-cache.internal.example-corp.lan:8443', answer: 'allowed', lanAddresses: ['192.168.1.20', 'fd00::20'] },
-    { key: 'registry.npmjs.org:443', label: 'registry.npmjs.org', answer: 'denied', lanAddresses: [] },
-  ]
+/** "Sites this session": one denied, one allowed, one allowed on the internet and on the local network, with a long name. */
+export function answeredSites(extra: Partial<SessionSitesView> = {}): SessionSitesView {
+  return {
+    sessionId: 'session-1',
+    everySite: false,
+    sites: [
+      { key: 'github.com:443', label: 'github.com', answer: 'allowed', internet: true, lanAddresses: [] },
+      { key: 'build-cache.internal.example-corp.lan:8443', label: 'build-cache.internal.example-corp.lan:8443', answer: 'allowed', internet: true, lanAddresses: ['192.168.1.20', 'fd00::20'] },
+      { key: 'registry.npmjs.org:443', label: 'registry.npmjs.org', answer: 'denied', internet: false, lanAddresses: [] },
+    ],
+    ...extra,
+  }
 }
 
 export function site(extra: Partial<SiteQuestionView> = {}): SiteQuestionView {
@@ -558,6 +563,11 @@ export const SAFETY: readonly Fixture[] = [
     name: 'session-sites',
     about: '"Sites this session", folded in the dock: what the open session\'s commands were allowed and denied',
     state: base({ conversation: conversation(finishedTurn()), answeredSites: answeredSites() }),
+  },
+  {
+    name: 'session-sites-every-site',
+    about: '"Sites this session" with Every site, where a site on the internet forgotten goes through without asking',
+    state: base({ conversation: conversation(finishedTurn()), answeredSites: answeredSites({ everySite: true }) }),
   },
   {
     name: 'site-elsewhere',

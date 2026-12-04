@@ -1,6 +1,6 @@
 // The panel (PLAN §4.2): what blocks it, or the session's title, the conversation, the to-do list, the status line and
 // the message box. Everything it draws comes from the host's state; everything it does is an intent sent to the host.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import { isChat } from '../shared/model.ts'
@@ -64,6 +64,9 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
   const [newThinking, setNewThinking] = useState(state.composer.newSession.thinking)
   const [newKeepGoing, setNewKeepGoing] = useState(state.composer.newSession.keepGoing)
   const [escArmed, setEscArmed] = useState(false)
+  // What the page itself did that the person should hear (a site forgotten): a new node each time.
+  const [said, setSaid] = useState({ text: '', count: 0 })
+  const announce = useCallback((words: string) => setSaid((before) => ({ text: words, count: before.count + 1 })), [])
   const box = useRef<HTMLTextAreaElement>(null)
   useEffect(() => host.onFocus(() => box.current?.focus()), [host])
   // "Fieldbook: Steer": the message box sends what it holds into the running turn, as its Steer button does.
@@ -141,11 +144,11 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
       <footer className="dock">
         {state.conversation?.todos !== undefined && state.conversation.todos.length > 0 ? <TodoList todos={state.conversation.todos} label="The agent's to-do list" /> : null}
         <SiteCards sites={state.network} send={send} />
-        <SessionSites sites={state.answeredSites} send={send} />
+        <SessionSites view={state.answeredSites} send={send} announce={announce} />
         <Status line={state.status} agent={state.agent} send={send} escArmed={escArmed} />
         <Composer state={state} send={send} draft={{ text, setText }} box={box} newSession={newSession} steer={steer} giveBack={giveBack} />
       </footer>
-      <Announcer state={state} escArmed={escArmed} />
+      <Announcer state={state} escArmed={escArmed} said={said} />
     </main>
   )
 }
