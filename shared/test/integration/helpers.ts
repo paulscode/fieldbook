@@ -55,6 +55,9 @@ let warned = false
 /** The repository's pin/ folder: the rows and default composition of the pinned dsh, as setup installs them. */
 export const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
 
+/** The repository's own guard plugin, which testInstall names as the one installed with the core. */
+export const REPO_GUARD = fileURLToPath(new URL('../../dsh-plugins/fieldbook-guard.mjs', import.meta.url))
+
 /** A Fieldbook home in the temporary folder, set up for the test server as setup would set it up. */
 export interface TestHome {
   readonly root: string
@@ -131,7 +134,7 @@ export async function makeHome(settings: IntegrationSettings, extraEnv: NodeJS.P
 
 /**
  * install.json as setup writes it, for the pinned dsh in FIELDBOOK_DSH_ROOT, the Node running the tests and the
- * repository's pin files; with the sandbox script when `bwrap` is given, otherwise without.
+ * repository's pin files and guard plugin; with the sandbox script when `bwrap` is given, otherwise without.
  */
 export async function testInstall(settings: IntegrationSettings, bwrap?: string): Promise<InstallRecord> {
   const { version } = await resolveDshLauncher(settings.dshRoot)
@@ -139,7 +142,7 @@ export async function testInstall(settings: IntegrationSettings, bwrap?: string)
     version: 1,
     node: { path: process.execPath, version: process.versions.node },
     dsh: { root: settings.dshRoot, version },
-    core: { pin: REPO_PIN },
+    core: { pin: REPO_PIN, guard: REPO_GUARD },
     sandbox: bwrap === undefined ? null : { bwrap, extraSockets: [] },
   }
 }

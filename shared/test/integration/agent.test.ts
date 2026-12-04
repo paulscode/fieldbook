@@ -20,7 +20,7 @@ import { readCookieSecret, readToken } from '../../src/credentials.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths, runDirName } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
-import { eventually, integrationSettings, linkedDsh, makeHome, REPO_PIN, scripted, supervisorFor, testInstall } from './helpers.ts'
+import { eventually, integrationSettings, linkedDsh, makeHome, REPO_GUARD, REPO_PIN, scripted, supervisorFor, testInstall } from './helpers.ts'
 import type { HomeOptions, TestHome } from './helpers.ts'
 
 // Each test starts or drives dsh, which takes seconds; on a busy machine, more.
@@ -704,7 +704,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     const pin = join(target.root, 'pin')
     cpSync(REPO_PIN, pin, { recursive: true })
     appendFileSync(join(pin, 'dump-default-web.yml'), '# == planted\n- id: planted\n  name: planted-package\n')
-    await writeInstall(target.paths.installJson, { ...(await testInstall(settings)), core: { pin } })
+    await writeInstall(target.paths.installJson, { ...(await testInstall(settings)), core: { pin, guard: REPO_GUARD } })
     const error = await refused(target)
     expect(error).toMatchObject({ code: 'failed', message: PRIVACY_CHECK_FAILED })
     expect(error.findings).toEqual([{ code: 'pin-files', message: expect.stringContaining(`pin files in ${pin} are not the ones this Fieldbook was built with: one of `) }])

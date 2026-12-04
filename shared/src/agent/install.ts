@@ -36,6 +36,11 @@ export interface InstallRecord {
      * dsh's dump with. They belong to the Fieldbook that installed dsh, so they are read from where it put them.
      */
     readonly pin: string
+    /**
+     * Fieldbook's guard plugin, installed with the core at `<core>/dsh-plugins/fieldbook-guard.mjs` (guard.ts): the
+     * patch names it by this path, and the supervisor checks its digest against the one built in before each start.
+     */
+    readonly guard: string
   }
   /**
    * The sandbox script's bwrap, where setup found that bwrap works here (the patch then carries the script); `null`
@@ -92,6 +97,8 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
   const core = record['core'] as Record<string, unknown> | undefined
   const pin = core?.['pin']
   if (typeof pin !== 'string' || !isAbsolute(pin)) throw problem("does not say where Fieldbook's pin files are")
+  const guard = core?.['guard']
+  if (typeof guard !== 'string' || !isAbsolute(guard) || /\p{Cc}/u.test(guard)) throw problem("does not say where Fieldbook's guard is")
   const sandbox = record['sandbox']
   let sandboxRecord: InstallRecord['sandbox']
   if (sandbox === null) {
@@ -109,7 +116,7 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
     version: 1,
     node: { path: nodePath, version: nodeVersion },
     dsh: { root: dshRoot, version: dshVersion },
-    core: { pin },
+    core: { pin, guard },
     sandbox: sandboxRecord,
   }
 }

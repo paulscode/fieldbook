@@ -64,6 +64,11 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
     expect(bundle).not.toMatch(/bufferutil|utf-8-validate|process\.env\.WS_NO_/)
   })
 
+  it("is built with Fieldbook's guard plugin beside it, as the repository has it", () => {
+    const shipped = readFileSync(join(dirname(CLI), 'dsh-plugins', 'fieldbook-guard.mjs'))
+    expect(shipped.equals(readFileSync(fileURLToPath(new URL('../../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))))).toBe(true)
+  })
+
   it("prints the fake engine's answer, a line for each tool call, and exits 0", async () => {
     const result = await fieldbook(['run', 'Check the folder. [[call bash {"description":"Echo","command":"echo fieldbook-run-ok"}]]'])
     expect(result.code).toBe(0)

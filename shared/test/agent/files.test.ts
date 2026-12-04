@@ -100,7 +100,7 @@ describe('install.json', () => {
     version: 1,
     node: { path: '/opt/node/bin/node', version: '24.22.3' },
     dsh: { root: '/opt/dsh/0.2.2-rc.5', version: '0.2.2-rc.5' },
-    core: { pin: '/opt/fieldbook/core/pin' },
+    core: { pin: '/opt/fieldbook/core/pin', guard: '/opt/fieldbook/core/dsh-plugins/fieldbook-guard.mjs' },
     sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [] },
   } as const
 
@@ -126,7 +126,10 @@ describe('install.json', () => {
     [{ ...INSTALL, node: { path: 'node', version: '24' } }],
     [{ ...INSTALL, dsh: { root: '/opt/dsh' } }],
     [{ ...INSTALL, core: undefined }],
-    [{ ...INSTALL, core: { pin: 'pin' } }],
+    [{ ...INSTALL, core: { pin: 'pin', guard: INSTALL.core.guard } }],
+    [{ ...INSTALL, core: { pin: INSTALL.core.pin } }],
+    [{ ...INSTALL, core: { pin: INSTALL.core.pin, guard: 'dsh-plugins/fieldbook-guard.mjs' } }],
+    [{ ...INSTALL, core: { pin: INSTALL.core.pin, guard: '/opt/a\nb.mjs' } }],
     [{ ...INSTALL, sandbox: undefined }],
     [{ ...INSTALL, sandbox: { bwrap: 'bwrap' } }],
     [{ ...INSTALL, sandbox: true }],

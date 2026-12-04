@@ -2,9 +2,9 @@
 // built into the core so that the installed module can be checked against it before dsh is started. dsh loads that
 // module by path and runs it inside its own process; a changed module could let every change through.
 //
-// The build of the fieldbook command is to run it first, as it runs scripts/pin-digest.mjs, so that a build always
-// carries the digest of the module it ships. Run it by hand after changing the module; a unit test fails while the
-// two disagree.
+// The build of the fieldbook command (setup/cli/build.mjs) runs it first, as it runs scripts/pin-digest.mjs, so that
+// a build always carries the digest of the module it ships, and copies the module beside the core it builds. Run it
+// by hand after changing the module; a unit test fails while the two disagree.
 //
 //   node scripts/guard-digest.mjs
 import { createHash } from 'node:crypto'

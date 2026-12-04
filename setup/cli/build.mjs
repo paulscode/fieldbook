@@ -1,16 +1,21 @@
-// Builds the fieldbook command into one file, dist/fieldbook.js, that the pinned Node runs as it is.
+// Builds the fieldbook command into one file, dist/fieldbook.js, that the pinned Node runs as it is, with Fieldbook's
+// guard plugin beside it, in dist/dsh-plugins/fieldbook-guard.mjs: the core's folder is dist/, and the guard is
+// installed with the core at <core>/dsh-plugins/fieldbook-guard.mjs (shared/src/guard.ts).
 //
 //   node setup/cli/build.mjs
-import { chmodSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync } from 'node:fs'
 import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import { build } from 'esbuild'
+import { writeGuardDigest } from '../../scripts/guard-digest.mjs'
 import { writePinDigest } from '../../scripts/pin-digest.mjs'
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url))
 
 // The digest of the pin this build is made from, built into it: the installed pin/ is checked against it.
 await writePinDigest()
+// The digest of the guard plugin this build ships, built into it: the installed module is checked against it.
+await writeGuardDigest()
 
 await build({
   entryPoints: [here('./src/index.ts')],
@@ -33,3 +38,6 @@ await build({
 }).catch(() => process.exit(1))
 
 chmodSync(here('./dist/fieldbook.js'), 0o755)
+// The guard plugin, exactly as its digest was taken: dsh loads it by path from the installed core.
+mkdirSync(here('./dist/dsh-plugins'), { recursive: true })
+copyFileSync(here('../../shared/dsh-plugins/fieldbook-guard.mjs'), here('./dist/dsh-plugins/fieldbook-guard.mjs'))
