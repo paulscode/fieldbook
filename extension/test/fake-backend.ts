@@ -52,6 +52,8 @@ export class FakeBackend implements AgentBackend {
   readonly archived = new Set<string>()
   /** Sessions whose files were deleted. */
   readonly deletedFiles: string[] = []
+  /** dsh refuses answers to plan reviews (the review ended meanwhile). */
+  failPlanAnswers = false
   /** Sessions whose files cannot be deleted. */
   readonly failDelete = new Set<string>()
   /** Every archive asked, with whether running work was to be stopped. */
@@ -405,6 +407,7 @@ export class FakeBackend implements AgentBackend {
     const request: QuestionRequest = {
       interaction: { kind: 'questions', eventId, sessionId, questions, callId: undefined },
       answer: async (answers) => {
+        if (this.failPlanAnswers) throw new Error('session/agent-busy: the review is no longer pending')
         this.questionAnswers.push({ eventId, answers })
         const answer = answers[0]
         const approved = answer?.selected.length === 1 && answer.selected[0] === 'Approve' && answer.custom === undefined

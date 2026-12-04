@@ -150,10 +150,47 @@ function time(ms: number): string {
 
 /**
  * A plan as a Markdown document of its own (the plan card's "Open the plan as a document"): its words as the model
- * wrote them, to read, keep or edit; but no picture loads and no HTML is drawn in VS Code's preview (a picture's mark
- * and every `<` are escaped), and every hidden character is named.
+ * wrote them, to read, keep or edit; but no picture loads and no HTML is drawn in VS Code's preview (outside code, a
+ * picture's mark and every `<` are escaped; code, fenced or inline, is left as it is, where neither works), and every
+ * hidden character is named.
  */
 export function planDocument(markdown: string): string {
-  const inert = showControls(markdown).replace(/!\[/g, '!\\[').replace(/</g, '&lt;')
-  return `${inert.trimEnd()}\n`
+  const out: string[] = []
+  let fence: string | undefined
+  for (const line of showControls(markdown).split('\n')) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1]
+    if (fence !== undefined) {
+      out.push(line)
+      if (marker !== undefined && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = undefined
+      continue
+    }
+    if (marker !== undefined) {
+      fence = marker
+      out.push(line)
+      continue
+    }
+    out.push(outsideCode(line))
+  }
+  return `${out.join('\n').trimEnd()}\n`
+}
+
+/** A line's text outside its code spans made inert: `![` and `<` escaped; a code span as it is. */
+function outsideCode(line: string): string {
+  let out = ''
+  let at = 0
+  while (at < line.length) {
+    const open = /`+/.exec(line.slice(at))
+    if (open === null) break
+    const start = at + open.index
+    const close = line.indexOf(open[0], start + open[0].length)
+    // A run of backticks with no run as long after it opens no span.
+    if (close === -1) break
+    out += inert(line.slice(at, start)) + line.slice(start, close + open[0].length)
+    at = close + open[0].length
+  }
+  return out + inert(line.slice(at))
+}
+
+function inert(text: string): string {
+  return text.replace(/!\[/g, '!\\[').replace(/</g, '&lt;')
 }

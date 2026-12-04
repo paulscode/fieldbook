@@ -151,3 +151,10 @@ describe('a plan opened as a document', () => {
     expect(planDocument('# Plan\n\n![x](https://leak.invalid/x)\n<img src=x>\n\u202e\n')).toBe('# Plan\n\n!\\[x](https://leak.invalid/x)\n&lt;img src=x>\n⟨U+202E⟩\n')
   })
 })
+
+describe('a plan opened as a document, and code', () => {
+  it('leaves code (fenced or inline) as it is, and makes the rest inert', () => {
+    const plan = '# Plan\n\nRun `a < b` and ``x ![y](z)``.\n\n```ts\nif (a < b) show(![1])\n```\n\n<img src=x> ![p](https://leak.invalid/p)\n~~~\n<b>\n~~~\nAfter <i>'
+    expect(planDocument(plan)).toBe('# Plan\n\nRun `a < b` and ``x ![y](z)``.\n\n```ts\nif (a < b) show(![1])\n```\n\n&lt;img src=x> !\\[p](https://leak.invalid/p)\n~~~\n<b>\n~~~\nAfter &lt;i>\n')
+  })
+})

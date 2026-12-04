@@ -141,6 +141,9 @@ export function modeAfterPlan(settings: HostSettings): Mode {
   return settings.defaultMode === 'plan' ? 'edit' : settings.defaultMode
 }
 
+/** What can end a line, for a reader of Markdown or for an editor: each is one line break of a quote. */
+export const LINE_BREAKS = /\r\n|[\r\v\f\u0085\u2028\u2029]/g
+
 /** Fieldbook's own words for a session that carries out a plan: the plan follows, quoted, as the agent's. */
 export const PLAN_PROMPT = 'Carry out the plan below, which the agent wrote in an earlier session and I chose to carry out.'
 
@@ -149,7 +152,9 @@ export const PLAN_PROMPT = 'Carry out the plan below, which the agent wrote in a
  * named as the agent's. The person wrote none of the plan's words: they are never sent as theirs.
  */
 export function planPrompt(plan: string): PromptPart[] {
-  const quoted = plan
+  // Every line break Markdown or a reader takes for one (CR, CR LF, NEL, U+2028, U+2029, and the vertical tab and form
+  // feed) is made a line of the quote, so that none of the plan can stand outside it; any other hidden character named.
+  const quoted = showControls(plan.replace(LINE_BREAKS, '\n'))
     .trim()
     .split('\n')
     .map((line) => (line === '' ? '>' : `> ${line}`))
@@ -544,7 +549,13 @@ export class FieldbookHost {
         if (!(await this.#acceptMode(after, false))) return
         // The answer first: the mode changes only once the plan is approved here (another window may have answered).
         // dsh applies the mode at once, and ends plan mode before the plan's first step.
-        if (!(await controller.answerQuestion(itemId, [{ id: review.id, selected: [approve] }]))) {
+        let approved = false
+        try {
+          approved = await controller.answerQuestion(itemId, [{ id: review.id, selected: [approve] }])
+        } catch (error) {
+          this.#env.log.warn(`The plan ${itemId} was not approved: ${message(error)}`)
+        }
+        if (!approved) {
           this.#notice(words.failedAction('plan', 'The plan could not be approved here: it was answered already, or its turn ended. The mode stays as it was.'))
           return
         }
@@ -810,8 +821,14 @@ export class FieldbookHost {
   /** A plan of the open conversation, as a Markdown document of its own: the host's copy, made inert. */
   async #openPlan(itemId: string): Promise<void> {
     const item = this.#controller?.projection.conversation.items.find((candidate) => candidate.id === itemId)
-    if (item?.kind !== 'plan') return
-    await this.#env.openDocument(planDocument(item.markdown), 'markdown')
+    if (item?.kind !== 'plan' || this.#exporting.has(itemId)) return
+    // One editor per click, as for an export.
+    this.#exporting.add(itemId)
+    try {
+      await this.#env.openDocument(planDocument(item.markdown), 'markdown')
+    } finally {
+      setTimeout(() => this.#exporting.delete(itemId), EXPORT_PAUSE_MS).unref?.()
+    }
   }
 
   /**
