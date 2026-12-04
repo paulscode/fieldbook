@@ -22,6 +22,7 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
   const links: string[] = []
   const dialogs: { message: string; detail: string; action: string }[] = []
   let confirmAnswer = false
+  let dialogGate: Promise<void> | undefined
   let offered: ContextChip[] = [{ kind: 'file', path: 'src/a.ts' }]
   let current = folder
   let chosen: string | undefined
@@ -49,6 +50,7 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     openLink: async (href) => void links.push(href),
     confirm: async (message, detail, action) => {
       dialogs.push({ message, detail, action })
+      await dialogGate
       return confirmAnswer
     },
     terminal: (name, text, run, termEnv) => void terminals.push({ name, text, run, env: termEnv }),
@@ -70,6 +72,10 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     saves: () => saves,
     answerDialogs: (answer: boolean) => {
       confirmAnswer = answer
+    },
+    /** Dialogs stay open until the promise settles. */
+    holdDialogs: (gate: Promise<void> | undefined) => {
+      dialogGate = gate
     },
     offer: (chips: ContextChip[]) => {
       offered = chips
@@ -736,6 +742,44 @@ describe('a message, its answer, and an approval, through the host', () => {
     await h.start()
     await h.handle({ type: 'send', text: 'Hello', chips: [], how: 'queue', session: { mode: 'askBeforeEdits', thinking: true } })
     expect(backend.created).toEqual([{ cwd: '/home/you/project', mode: 'askBeforeEdits', preset: 'fieldbook', thinking: true }])
+  })
+
+  it('raises one dialog for an approval however often the page asks while it is open', async () => {
+    const { host: h, backend, env } = host()
+    await h.start()
+    await h.send('Hello', [])
+    await until(() => h.state.conversation?.running === false && (h.state.conversation?.items.length ?? 0) > 2, 'the first turn')
+    backend.askApproval(h.state.conversation?.sessionId ?? '', 'npm install')
+    const card = h.state.conversation?.items.find((item) => item.kind === 'approval')
+    let close: () => void = () => undefined
+    env.holdDialogs(new Promise<void>((resolve) => (close = resolve)))
+    env.answerDialogs(true)
+    const first = h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
+    await until(() => env.dialogs.length === 1, 'the dialog')
+    // A double click: the second ask finds the dialog open, and raises none.
+    await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
+    expect(env.dialogs).toHaveLength(1)
+    close()
+    await first
+    expect(backend.answers.map((answer) => answer.decision)).toEqual(['allowed-once'])
+    // Once it is closed, a cancelled dialog can be asked for again: here there is nothing left to answer.
+    env.holdDialogs(undefined)
+    await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
+    expect(backend.answers).toHaveLength(1)
+  })
+
+  it('raises the dialog again once the first was cancelled', async () => {
+    const { host: h, backend, env } = host()
+    await h.start()
+    await h.send('Hello', [])
+    await until(() => h.state.conversation?.running === false && (h.state.conversation?.items.length ?? 0) > 2, 'the first turn')
+    backend.askApproval(h.state.conversation?.sessionId ?? '', 'npm install')
+    const card = h.state.conversation?.items.find((item) => item.kind === 'approval')
+    await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
+    env.answerDialogs(true)
+    await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })
+    expect(env.dialogs).toHaveLength(2)
+    expect(backend.answers.map((answer) => answer.decision)).toEqual(['allowed-once'])
   })
 
   it('denies without a dialog', async () => {

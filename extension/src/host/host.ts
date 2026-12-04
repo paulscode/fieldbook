@@ -120,6 +120,8 @@ export class FieldbookHost {
   #controller: SessionController | undefined
   #sessions = new Map<string, SessionSummary>()
   #pendingApprovals = new Map<string, ApprovalRequest>()
+  /** Approvals whose "Allow once" dialog is open: one dialog per approval, however often the page asks. */
+  readonly #confirming = new Set<string>()
   #pendingQuestions = new Map<string, QuestionRequest>()
   #otherRequests = new Map<string, OtherInteraction>()
   #notices = new Map<string, PanelNotice>()
@@ -328,7 +330,7 @@ export class FieldbookHost {
   /**
    * Allow once, or deny, the approval an item shows. An approval that leaves the sandbox, or changes a protected file,
    * is allowed only after VS Code's own dialog, which shows the host's copy of what will run: the page's button only
-   * asks for it. Deny needs no dialog.
+   * asks for it, and asking again while it is open raises no second one. Deny needs no dialog.
    */
   async answerApproval(itemId: string, decision: ApprovalAnswer): Promise<void> {
     const controller = this.#controller
@@ -345,10 +347,19 @@ export class FieldbookHost {
       const real = item.path === undefined ? undefined : await realFacts(item.path, sessionFolder)
       const confirmation = item.confirmation ?? (real?.protectedFile === true ? 'protected-file' : undefined)
       if (confirmation !== undefined) {
-        const dialog = approvalConfirmation({ ...item, confirmation }, sessionFolder, approvalSource(controller.projection, item), await realLocation(item.runsIn ?? item.path, sessionFolder))
-        if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) {
-          this.#env.log.info(`The approval ${itemId} was not confirmed: it still waits.`)
+        if (this.#confirming.has(itemId)) {
+          this.#env.log.info(`The approval ${itemId} is already being confirmed.`)
           return
+        }
+        this.#confirming.add(itemId)
+        try {
+          const dialog = approvalConfirmation({ ...item, confirmation }, sessionFolder, approvalSource(controller.projection, item), await realLocation(item.runsIn ?? item.path, sessionFolder))
+          if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) {
+            this.#env.log.info(`The approval ${itemId} was not confirmed: it still waits.`)
+            return
+          }
+        } finally {
+          this.#confirming.delete(itemId)
         }
       }
     }
