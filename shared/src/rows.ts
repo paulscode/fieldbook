@@ -184,7 +184,7 @@ function sandboxAndLimits(config: FieldbookConfig, options: PatchOptions): RowRu
           set(
             'sandbox',
             {
-              runnerCommand: sandboxRunnerCommand({ ...options.sandboxRunner, network: config.options.commandsNetwork }),
+              runnerCommand: sandboxRunnerCommand({ ...options.sandboxRunner, network: scriptNetwork(config, options) }),
               runnerFailureSignatures: ['bwrap: '],
             },
             "every sandboxed command runs through Fieldbook's script, written out here: it hides Fieldbook's folders and the services in /run and /tmp from the command, keeps the project's repository and editor settings read-only, and takes the network away unless commands are allowed it, leaving them only Fieldbook's proxy where it is on",
@@ -192,6 +192,16 @@ function sandboxAndLimits(config: FieldbookConfig, options: PatchOptions): RowRu
         ]),
     set('goal', { defaultMaxGoalRounds: 12 }, "dsh's default is 256 unattended rounds"),
   ]
+}
+
+/**
+ * The setting the sandbox script is made for: config.json's, but "Off" (`ask`) for "Ask per site" or "Every site"
+ * where the script is given no proxy (it could not be made to work in this computer's sandbox, sandboxRunnerFor): so
+ * commands then have no network, rather than the network.
+ */
+function scriptNetwork(config: FieldbookConfig, options: PatchOptions): FieldbookConfig['options']['commandsNetwork'] {
+  const network = config.options.commandsNetwork
+  return (network === 'per-site' || network === 'every-site') && options.sandboxRunner?.proxy === undefined ? 'ask' : network
 }
 
 function provider(config: FieldbookConfig, options: PatchOptions): RowRule[] {
@@ -253,8 +263,8 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
   const runner = options.sandboxRunner
   // The agent is told to ask for the network only when something takes the network away, and for changes to the
   // repository only when the sandbox script makes it read-only.
-  const commandsAskForNetwork = config.options.commandsNetwork === 'ask' && runner !== undefined
-  const network = config.options.commandsNetwork
+  const network = scriptNetwork(config, options)
+  const commandsAskForNetwork = network === 'ask' && runner !== undefined
   const commandsThroughProxy = runner !== undefined && (network === 'per-site' || network === 'every-site') ? network : undefined
   const gitReadOnly = runner !== undefined
   return {

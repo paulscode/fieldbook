@@ -218,7 +218,9 @@ describe('install.json', () => {
         proxy: { socketsDir: join(paths.dataDir, 'proxy'), nodePath: NODE },
       })
     }
-    expect(sandboxRunnerFor(paths, { ...record, unusable: { 'per-site': 'no Node in the sandbox' } }, 'per-site', '/home/you', NODE)).toBeUndefined()
+    // Where the proxy does not work in the sandbox: the script without it, which takes the network away, never none.
+    expect(sandboxRunnerFor(paths, { ...record, unusable: { 'per-site': 'no Node in the sandbox' } }, 'per-site', '/home/you', NODE)).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets') })
+    expect(sandboxRunnerFor(paths, { ...record, unusable: { 'every-site': 'x', ask: 'y' } }, 'every-site', '/home/you', NODE)).toBeUndefined()
   })
 
   it("checks the list of sockets the sandbox script reads: the person's plain file, mode 0600, as install.json has it", async () => {

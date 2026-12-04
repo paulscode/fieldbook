@@ -118,7 +118,13 @@ export function sandboxRunnerFor(
   home: string | undefined,
   nodePath: string,
 ): Omit<SandboxRunnerOptions, 'network'> | undefined {
-  if (sandbox === null || sandbox.unusable?.[network] !== undefined) return undefined
+  if (sandbox === null) return undefined
+  // "Ask per site" or "Every site" where the proxy could not be made to work in the sandbox: the script without it,
+  // which takes the network away ("Off"), rather than none, which would leave commands the network.
+  if (throughProxy(network) && sandbox.unusable?.[network] !== undefined && sandbox.unusable.ask === undefined) {
+    return { bwrapPath: sandbox.bwrap, ...sandboxFolders(paths), home, socketsFile: socketsFileOf(paths) }
+  }
+  if (sandbox.unusable?.[network] !== undefined) return undefined
   return {
     bwrapPath: sandbox.bwrap,
     ...sandboxFolders(paths),

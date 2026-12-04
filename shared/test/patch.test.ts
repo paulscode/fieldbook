@@ -48,6 +48,12 @@ function entry(patch: string, id: string): PatchEntry {
 
 const PINNED = JSON.parse(readFileSync(new URL('../../pin/rows-web.json', import.meta.url), 'utf8')) as { id: string; name: string }[]
 
+describe('"Ask per site" and "Every site" without the proxy', () => {
+  it.each(['per-site', 'every-site'] as const)('with %s and a sandbox script given no proxy, makes the script "Off" makes, which takes the network away, and says so to the agent', (network) => {
+    expect(generatePatch(withOptions({ commandsNetwork: network }), OPTIONS)).toBe(generatePatch(CONFIG, OPTIONS))
+  })
+})
+
 describe('the generated patch, byte for byte', () => {
   // Set FIELDBOOK_UPDATE_GOLDEN=1 to write these files again after a change that is meant.
   const golden: [name: string, config: FieldbookConfig, options: PatchOptions][] = [
