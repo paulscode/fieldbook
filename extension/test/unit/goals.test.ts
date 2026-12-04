@@ -2,7 +2,7 @@
 // Clear that work whatever revision the page drew, and the checks a goal in Full access goes through.
 import { describe, expect, it } from 'vitest'
 import { GOAL_ROUND_LIMIT } from '@fieldbook/shared'
-import { fullAccessGoalDialog, objectiveOf, MAX_OBJECTIVE } from '../../src/host/goals.ts'
+import { FULL_ACCESS_PAUSED, fullAccessGoalDialog, objectiveOf, MAX_OBJECTIVE } from '../../src/host/goals.ts'
 import { harness, until } from './host-harness.ts'
 
 async function goalSession(settings: Parameters<typeof harness>[0] = {}) {
@@ -164,14 +164,63 @@ describe('goals, through the host', () => {
     await h.host.dispose()
   })
 
-  it('sets back the limit of a session this window does not show, when one of its turns ends', async () => {
+  it('sets back the limit of a session this window does not show, at its next turn end, though its list was read before the goal was made', async () => {
     const h = harness()
     await h.host.start()
+    await h.host.send('Make every test pass.', [], 'queue', { mode: 'edit', thinking: false }, true)
+    await until(() => h.host.state.conversation?.goal !== undefined, 'the goal')
+    const first = h.host.state.conversation?.sessionId ?? ''
+    // The person starts another session at once; the list is not read again.
+    await h.host.handle({ type: 'newSession', mode: 'edit', thinking: false })
+    await until(() => h.host.state.conversation?.sessionId !== first, 'left')
+    // The model raises the limit within the first turn (the guard refuses that in dsh; this is the host's second line).
+    h.backend.changeGoalElsewhere(first, { maxGoalRounds: 500 })
+    h.backend.touch(first, { running: true })
+    h.backend.touch(first, { running: false })
+    await until(() => h.backend.goalOf(first)?.maxGoalRounds === 12, 'the limit set back')
+    // A session that never had a goal: asked, and nothing changes.
     const other = h.backend.addSession({ cwd: '/home/you/elsewhere', title: 'Elsewhere', running: true, preset: 'fieldbook-g' })
-    h.backend.giveGoal(other, 200)
-    await h.host.reloadSessions()
     h.backend.touch(other, { running: false })
-    await until(() => h.backend.goalOf(other)?.maxGoalRounds === 12, 'the limit set back')
+    await h.host.dispose()
+  })
+
+  it('pauses a goal the model made in Full access, and Resume asks in VS Code\'s own dialog first', async () => {
+    const h = harness({ settings: { allowFullAccess: true, goals: true } })
+    await h.host.start()
+    h.answer = true
+    await h.host.newSession('fullAccess', false)
+    await h.host.send('Tidy the tests.', [], 'queue')
+    await until(() => h.host.state.conversation?.items.some((item) => item.kind === 'summary') === true, 'the turn')
+    const id = h.host.state.conversation?.sessionId ?? ''
+    // The model's create_goal (the guard refuses it in dsh; this is the host's second line).
+    h.backend.giveGoal(id, 12)
+    await until(() => h.backend.goalOf(id)?.phase === 'paused', 'the goal paused')
+    expect(h.host.state.notices.find((notice) => notice.id === 'goal-full-access')?.text).toBe(FULL_ACCESS_PAUSED)
+    h.answer = false
+    await h.host.handle({ type: 'goal', action: 'resume' })
+    expect(h.dialogs.at(-1)).toEqual(fullAccessGoalDialog(12, true))
+    expect(h.backend.goalOf(id)?.phase).toBe('paused')
+    h.answer = true
+    await h.host.handle({ type: 'goal', action: 'resume' })
+    expect(h.backend.goalOf(id)?.phase).toBe('active')
+    // Let run now: a round does not pause it again.
+    h.backend.changeGoalElsewhere(id, { round: true })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(h.backend.goalOf(id)?.phase).toBe('active')
+    await h.host.dispose()
+  })
+
+  it('keeps running a goal the person made in Full access after the dialog', async () => {
+    const h = harness({ settings: { allowFullAccess: true } })
+    await h.host.start()
+    h.answer = true
+    await h.host.newSession('fullAccess', false)
+    await h.host.send('Deploy it.', [], 'queue', undefined, true)
+    await until(() => h.host.state.conversation?.goal !== undefined, 'the goal')
+    const id = h.host.state.conversation?.sessionId ?? ''
+    h.backend.changeGoalElsewhere(id, { round: true })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(h.backend.goalOf(id)?.phase).toBe('active')
     await h.host.dispose()
   })
 

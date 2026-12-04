@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { GOAL_ROUND_LIMIT } from '@fieldbook/shared'
 import { eventually, integrationSettings, scripted } from '../../../shared/test/integration/helpers.ts'
+import { GOAL_LIMIT_REFUSAL } from '../../../shared/dsh-plugins/fieldbook-guard.mjs'
 import { items, useHost } from './agent-suite.ts'
 
 vi.setConfig({ testTimeout: 600_000, hookTimeout: 180_000 })
@@ -19,17 +20,20 @@ describe.skipIf(settings === undefined)('goals through the host: the model canno
   // Every new session has the goal tools: the model may make a goal itself, in a turn the person started.
   const suite = useHost(settings, { goals: true })
 
-  it('sets back a round limit the model raised, and the goal stops after 12 rounds', async () => {
+  it('refuses a goal the model makes with more rounds than 12, and stops one made within it after 12 rounds', async () => {
     const host = suite.host
     await host.send(`Work on it. ${scripted('create_goal', { objective: 'The model wants many rounds.', max_goal_rounds: 200 })}`, [])
-    await eventually(() => host.state.notices.some((notice) => notice.id === 'goal-limit'), 120_000, 'the limit set back')
-    expect(host.state.notices.find((notice) => notice.id === 'goal-limit')?.text).toBe(`The agent set its goal to run up to 200 rounds. Fieldbook set it back to ${GOAL_ROUND_LIMIT}.`)
+    await eventually(() => items(host.state).some((item) => item.kind === 'summary'), 120_000, 'the turn')
+    expect(items(host.state).find((item) => item.kind === 'tool' && item.name === 'create_goal')).toMatchObject({ state: 'failed', output: expect.stringContaining(GOAL_LIMIT_REFUSAL) })
+    expect(host.state.conversation?.goal).toBeUndefined()
+    await host.send(`Then this. ${scripted('create_goal', { objective: 'The model wants a goal.' })}`, [])
     await eventually(() => host.state.conversation?.goal?.phase === 'blocked', 480_000, 'the goal to stop')
     expect(host.state.conversation?.goal).toMatchObject({ rounds: GOAL_ROUND_LIMIT, maxRounds: GOAL_ROUND_LIMIT, exhausted: true })
     // Cleared from the panel, whatever revision it drew.
     await host.handle({ type: 'goal', action: 'clear' })
     await eventually(() => host.state.conversation?.goal === undefined, 30_000, 'the goal cleared')
   })
+
 })
 
 describe.skipIf(settings === undefined)('context, the context meter and subagents through the host', () => {

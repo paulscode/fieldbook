@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { apply, inject, isMcpTool, isProtectedChange, isProtectedPath, mcpReason, name, PROTECTED_AT_TOP, REFUSAL } from '../dsh-plugins/fieldbook-guard.mjs'
+import { apply, GOAL_FULL_ACCESS_REFUSAL, GOAL_LIMIT_REFUSAL, GOAL_ROUND_LIMIT as GUARD_GOAL_ROUND_LIMIT, goalRefusal, inject, isMcpTool, isProtectedChange, isProtectedPath, mcpReason, name, PROTECTED_AT_TOP, REFUSAL } from '../dsh-plugins/fieldbook-guard.mjs'
+import { GOAL_ROUND_LIMIT } from '../src/gateway/goals.ts'
 import { checkGuardCopy, checkGuardPlugin, GUARD_PLUGIN_SHA256, GUARD_PLUGIN_SOURCE, guardCopyIn, guardPluginDigest, writeGuardCopy } from '../src/guard.ts'
 import { GUARD_ROW_ID } from '../src/rows.ts'
 
@@ -317,5 +318,42 @@ describe('the guard plugin: every call that reaches an MCP server asks first', (
     expect(await listener({ name: 'mcp__web__web_search', arguments: {}, agent: agent('fieldbook-chat') }, next)).toEqual({ kind: 'allow' })
     expect(await listener({ name: 'bash', arguments: {}, agent: agent('fieldbook-x') }, next)).toEqual({ kind: 'allow' })
     expect(next).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('the guard plugin: goals keep their round limit, and none is made where nobody is asked', () => {
+  type PreExecute = (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>
+  function preExecute(policy: 'ask' | 'never', mode: string): PreExecute {
+    let found: PreExecute | undefined
+    const services: Record<string, unknown> = { approval: { effectivePolicy: () => policy }, sandboxPolicy: { resolve: () => ({ mode }) } }
+    apply({ fs: { processPath: () => '' }, get: (name: string) => services[name], on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) })
+    if (found === undefined) throw new Error('no tools/pre-execute listener')
+    return found
+  }
+  const agent = { session: { header: { cwd: '/p', agentPreset: 'fieldbook-g' } } }
+
+  it('keeps its limit equal to the shared core\'s', () => {
+    expect(GUARD_GOAL_ROUND_LIMIT).toBe(GOAL_ROUND_LIMIT)
+  })
+
+  it('refuses a round limit above 12, or one that is not a whole number, in create_goal and update_goal', async () => {
+    const listener = preExecute('ask', 'workspace-write')
+    const next = vi.fn(() => Promise.resolve({ kind: 'allow' }))
+    for (const args of [{ objective: 'x', max_goal_rounds: 200 }, { objective: 'x', max_goal_rounds: 13 }, { objective: 'x', max_goal_rounds: '500' }, { objective: 'x', max_goal_rounds: 12.5 }]) {
+      expect(await listener({ name: 'create_goal', arguments: args, agent }, next)).toEqual({ kind: 'deny', reason: GOAL_LIMIT_REFUSAL })
+    }
+    expect(await listener({ name: 'update_goal', arguments: { goal_id: 'g', revision: 1, action: 'edit', max_goal_rounds: 500 }, agent }, next)).toEqual({ kind: 'deny', reason: GOAL_LIMIT_REFUSAL })
+    expect(next).not.toHaveBeenCalled()
+    // Within the limit, or none named: dsh decides as it does.
+    for (const args of [{ objective: 'x' }, { objective: 'x', max_goal_rounds: 12 }, { objective: 'x', max_goal_rounds: 3 }]) expect(await listener({ name: 'create_goal', arguments: args, agent }, next)).toEqual({ kind: 'allow' })
+    expect(await listener({ name: 'update_goal', arguments: { goal_id: 'g', revision: 1, action: 'complete' }, agent }, next)).toEqual({ kind: 'allow' })
+  })
+
+  it('refuses create_goal in Full access, or with nobody to ask, whatever its limit; other goal calls go on', async () => {
+    const next = vi.fn(() => Promise.resolve({ kind: 'allow' }))
+    expect(await preExecute('never', 'workspace-write')({ name: 'create_goal', arguments: { objective: 'x' }, agent }, next)).toEqual({ kind: 'deny', reason: GOAL_FULL_ACCESS_REFUSAL })
+    expect(await preExecute('ask', 'danger-full-access')({ name: 'create_goal', arguments: { objective: 'x' }, agent }, next)).toEqual({ kind: 'deny', reason: GOAL_FULL_ACCESS_REFUSAL })
+    expect(await preExecute('never', 'danger-full-access')({ name: 'update_goal', arguments: { goal_id: 'g', revision: 1, action: 'complete' }, agent }, next)).toEqual({ kind: 'allow' })
+    expect(goalRefusal('bash', { max_goal_rounds: 500 }, true)).toBeUndefined()
   })
 })

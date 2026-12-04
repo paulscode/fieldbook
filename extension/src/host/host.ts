@@ -444,6 +444,8 @@ export class FieldbookHost {
         this.#refresh()
       },
       changed: () => this.#refresh(),
+      recall: (key) => this.#env.recall(key),
+      remember: (key, value) => this.#env.remember(key, value),
     })
     this.#state = this.#compose()
   }
@@ -2578,7 +2580,8 @@ export class FieldbookHost {
         if (known !== undefined) sessions.set(change.sessionId, { ...known, running: change.running })
         // A turn of a session with a goal ended (open here or not): its round limit is kept before its next round.
         const backend = this.#backend
-        if (!change.running && backend?.capabilities.goals === true && change.sessionId !== this.#controller?.sessionId && hasGoal(known)) void this.#goals.checkListed(change.sessionId, backend)
+        // Every turn end is looked at (dsh's list does not say a goal was made since it was read): one question each.
+        if (!change.running && backend?.capabilities.goals === true && change.sessionId !== this.#controller?.sessionId && known?.parentSessionId === undefined && !isChat(presetOf(known))) void this.#goals.checkListed(change.sessionId, backend, known !== undefined && isFullAccess(known))
         if (change.sessionId === this.#controller?.sessionId) this.#controller.listedRunning(change.running)
         break
       }
@@ -3325,10 +3328,10 @@ function offerKey(folder: string, chip: ContextChip): string {
   return `${folder}\0${chipKey(chip)}`
 }
 
-/** dsh's list says the session has a goal (its summary's `goal` value is not empty). */
-function hasGoal(session: SessionSummary | undefined): boolean {
-  const goal = session?.projections['goal']
-  return typeof goal === 'object' && goal !== null
+/** The preset dsh's list says a session has, when it says. */
+function presetOf(session: SessionSummary | undefined): string | undefined {
+  const preset = session?.projections['agentPreset']
+  return typeof preset === 'string' ? preset : undefined
 }
 
 /** Nothing was sent in the session yet. */

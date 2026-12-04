@@ -31,7 +31,17 @@ export interface GoalKeeperHost {
   notice(id: string, notice: { readonly tone: 'info' | 'warning'; readonly text: string } | undefined): void
   /** Draw again: what dsh said changed. */
   changed(): void
+  /** VS Code's global storage, shared by every window: the goals the person let run in Full access. */
+  recall(key: string): string | undefined
+  remember(key: string, value: string | undefined): Promise<void>
 }
+
+/** Where the goals the person let run in Full access (through VS Code's dialog) are remembered, for every window. */
+export const FULL_ACCESS_GOALS_KEY = 'fieldbook.fullAccessGoals'
+
+/** What the panel says of a goal it paused because its session is in Full access and nobody let it run there. */
+export const FULL_ACCESS_PAUSED =
+  'The goal was paused: its session is in Full access, where its rounds would run without the sandbox and without asking you, and you did not start it there. Resume it to let it go on: Fieldbook asks you first.'
 
 /** The words of VS Code's dialog before a goal runs, or runs on, in Full access. */
 export function fullAccessGoalDialog(rounds: number, resuming: boolean): { readonly message: string; readonly detail: string; readonly action: string } {
@@ -55,6 +65,8 @@ export class GoalKeeper {
   readonly #armed = new Map<string, boolean>()
   /** The goal (id and revision) last looked at, by session: it is looked at again when that changes. */
   readonly #lookedAt = new Map<string, string>()
+  /** Sessions whose goal is being made here now. */
+  readonly #making = new Set<string>()
   /** Sessions whose goal is being acted on: one action at a time. */
   readonly #acting = new Set<string>()
 
@@ -74,7 +86,7 @@ export class GoalKeeper {
   observe(controller: SessionController, modeOffered: (mode: Mode) => boolean): void {
     const goal = controller.projection.memory.goal
     const conversation = controller.projection.conversation
-    const key = goal === undefined ? '' : `${goal.id}:${goal.revision}:${goal.phase}:${goal.maxGoalRounds}:${conversation.running}`
+    const key = goal === undefined ? '' : `${goal.id}:${goal.revision}:${goal.phase}:${goal.maxGoalRounds}:${conversation.running}:${conversation.mode ?? ''}`
     if (this.#lookedAt.get(controller.sessionId) === key) return
     this.#lookedAt.set(controller.sessionId, key)
     if (goal === undefined || goal.phase === 'complete') return
@@ -94,7 +106,13 @@ export class GoalKeeper {
     // Above the limit, and above the rounds begun (which dsh refuses to go past): set back.
     if (state.maxGoalRounds > Math.max(this.#limit, state.roundsStarted) && state.phase !== 'complete') await this.#keepLimit(controller, state)
     const mode = controller.projection.conversation.mode
-    if (state.phase === 'active' && mode !== undefined && !modeOffered(mode)) {
+    if (state.phase === 'active' && mode === 'fullAccess' && modeOffered(mode) && !this.#making.has(controller.sessionId) && !this.#letRun(controller.sessionId, state.id)) {
+      // A goal nobody let run without the sandbox (the model's own, or one made before the switch): paused, and
+      // Resume asks in VS Code's own dialog first.
+      this.#host.log.warn('A goal runs in a Full access session, and the person did not start it there: it is paused.')
+      await this.#change(controller, 'pause').catch((error: unknown) => this.#host.log.warn(`The goal could not be paused: ${message(error)}`))
+      this.#host.notice('goal-full-access', { tone: 'warning', text: FULL_ACCESS_PAUSED })
+    } else if (state.phase === 'active' && mode !== undefined && !modeOffered(mode)) {
       this.#host.log.warn('The goal\'s session is in a mode this window does not offer: its goal is paused.')
       await this.#change(controller, 'pause').catch((error: unknown) => this.#host.log.warn(`The goal could not be paused: ${message(error)}`))
       this.#host.notice('goal-mode', { tone: 'warning', text: 'The goal was paused: its session is in a mode Fieldbook does not offer here (Full access, with its setting off).' })
@@ -134,10 +152,21 @@ export class GoalKeeper {
     return this.#host.confirm(dialog.message, dialog.detail, dialog.action)
   }
 
-  /** Make the open session's goal: what the person wrote, with GOAL_ROUND_LIMIT rounds. */
+  /**
+   * Make the open session's goal: what the person wrote, with GOAL_ROUND_LIMIT rounds. In Full access (VS Code's
+   * dialog said so first: `mayCreate`), it is remembered as one the person let run there.
+   */
   async create(controller: SessionController, objective: string): Promise<void> {
-    await controller.goal({ kind: 'create', objective: objectiveOf(objective), maxRounds: this.#limit })
-    this.#armed.set(controller.sessionId, true)
+    // Made here, after the dialog: not taken for one nobody let run while it is remembered.
+    this.#making.add(controller.sessionId)
+    try {
+      await controller.goal({ kind: 'create', objective: objectiveOf(objective), maxRounds: this.#limit })
+      this.#armed.set(controller.sessionId, true)
+      if (controller.projection.conversation.mode === 'fullAccess') await this.#allowRun(controller)
+    } finally {
+      this.#making.delete(controller.sessionId)
+    }
+    if (controller.projection.conversation.mode === 'fullAccess') this.#lookedAt.delete(controller.sessionId)
     this.#host.changed()
   }
 
@@ -150,8 +179,16 @@ export class GoalKeeper {
         const dialog = fullAccessGoalDialog(this.#limit, true)
         if (!(await this.#host.confirm(dialog.message, dialog.detail, dialog.action))) return
       }
-      await this.#change(controller, action)
-      if (action === 'resume') this.#armed.set(controller.sessionId, true)
+      // Resumed here, after the dialog: not taken for one nobody let run while that is remembered.
+      if (action === 'resume') this.#making.add(controller.sessionId)
+      try {
+        await this.#change(controller, action)
+        if (action === 'resume') this.#armed.set(controller.sessionId, true)
+        if (action === 'resume' && controller.projection.conversation.mode === 'fullAccess') await this.#allowRun(controller)
+      } finally {
+        if (action === 'resume') this.#making.delete(controller.sessionId)
+      }
+      if (action === 'resume') this.#host.notice('goal-full-access', undefined)
       if (action === 'clear') this.#host.notice('goal-limit', undefined)
     } finally {
       this.#acting.delete(controller.sessionId)
@@ -180,7 +217,7 @@ export class GoalKeeper {
    * A session not open here ended a turn, and has a goal: its round limit is looked at too, through the agent, so that
    * the model raising it in a session nobody watches here is caught at the end of that turn (before its next round).
    */
-  async checkListed(sessionId: string, backend: Pick<AgentBackend, 'sessionGoal' | 'changeSessionGoal'>): Promise<void> {
+  async checkListed(sessionId: string, backend: Pick<AgentBackend, 'sessionGoal' | 'changeSessionGoal'>, fullAccess = false): Promise<void> {
     let state: GoalState | undefined
     try {
       state = await backend.sessionGoal(sessionId)
@@ -188,7 +225,13 @@ export class GoalKeeper {
       this.#host.log.warn(`Could not read the goal of ${sessionId}: ${message(error)}`)
       return
     }
-    if (state === undefined || state.phase === 'complete' || state.maxGoalRounds <= Math.max(this.#limit, state.roundsStarted)) return
+    if (state === undefined || state.phase === 'complete') return
+    if (fullAccess && state.phase === 'active' && !this.#letRun(sessionId, state.id)) {
+      this.#host.log.warn(`A goal of ${sessionId} runs in Full access, and the person did not start it there: it is paused.`)
+      await backend.changeSessionGoal(sessionId, { kind: 'pause', ref: state }).catch((error: unknown) => this.#host.log.warn(`It could not be paused: ${message(error)}`))
+      return
+    }
+    if (state.maxGoalRounds <= Math.max(this.#limit, state.roundsStarted)) return
     const limit = Math.max(this.#limit, state.roundsStarted)
     try {
       await backend.changeSessionGoal(sessionId, { kind: 'cap', ref: state, maxRounds: limit })
@@ -197,6 +240,26 @@ export class GoalKeeper {
       this.#host.log.warn(`The goal of ${sessionId} could not be set back (${message(error)}): it is paused.`)
       if (state.phase === 'active') await backend.changeSessionGoal(sessionId, { kind: 'pause', ref: state }).catch(() => undefined)
     }
+  }
+
+  /** Goals the person let run in Full access, in every window: `<session>:<goal>`. */
+  #allowed(): string[] {
+    try {
+      const value: unknown = JSON.parse(this.#host.recall(FULL_ACCESS_GOALS_KEY) ?? '[]')
+      return Array.isArray(value) ? value.filter((each): each is string => typeof each === 'string') : []
+    } catch {
+      return []
+    }
+  }
+
+  #letRun(sessionId: string, goalId: string): boolean {
+    return this.#allowed().includes(`${sessionId}:${goalId}`)
+  }
+
+  async #allowRun(controller: SessionController): Promise<void> {
+    const state = await controller.goalState().catch(() => undefined)
+    if (state === undefined) return
+    await this.#host.remember(FULL_ACCESS_GOALS_KEY, JSON.stringify([...this.#allowed(), `${controller.sessionId}:${state.id}`].slice(-200)))
   }
 
   /** The session is no longer open here. */

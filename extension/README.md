@@ -195,18 +195,22 @@ What it holds to, where the code does it:
   aside for one that has them.
 - **The round limit is 12** (`GOAL_ROUND_LIMIT`): each goal Fieldbook makes has it, and the patch makes it dsh's
   default for one the model makes. dsh counts the rounds and refuses one past the limit, and refuses to resume a goal
-  that ran them. The model's own goal tools may name another limit, in a turn the person started (dsh allows that):
-  Fieldbook sets it back as soon as it sees it, for the open session at once, and for a session of another folder or
-  window when one of its turns ends, before dsh starts the next round; if it cannot, it pauses the goal. Not covered:
-  a session no window of Fieldbook watches at all (VS Code closed) until a window next connects and that session
-  ends a turn.
+  that ran them. dsh lets the model's goal tools name another limit in a turn the person started; Fieldbook's guard
+  plugin, which dsh loads and runs before every tool call whether or not a window is open, refuses `create_goal` and
+  `update_goal` naming more than 12 rounds (or a limit that is not a whole number), and tells the model why. As a
+  second line, a window sets back a larger limit it finds: the open session's as soon as it changes, any other
+  session's when one of its turns ends (dsh may already have started the next round by then).
 - **The goal is shown above the message box** with its round and its limit, and Pause (no new round starts, and the
   round running is stopped: dsh's own), Resume, and Clear. Each acts on the goal as dsh has it at that moment (its
   revision read just before, and read again once when another client changed it), whatever the page drew. A goal
   that ran its rounds is only cleared; one dsh will not start again by itself (after the agent restarted) says so,
   with Resume.
 - **Full access:** a goal is made, or resumed, in a session in Full access only once VS Code's own dialog has said
-  that its rounds run without the sandbox and without asking; while the settings do not offer Full access, a session
+  that its rounds run without the sandbox and without asking. The guard refuses the model's `create_goal` in a
+  session in Full access, or with nobody to ask (approval policy "never"). A goal that runs in a Full access session
+  without the person having started or resumed it there through that dialog (made before the switch, say) is paused
+  by any window that sees it, and its Resume asks first; which goals were let run is kept for every window. dsh's
+  presets cannot leave the goal tools out of Full access alone (a session's mode changes; its tools do not); while the settings do not offer Full access, a session
   in it is resumed, compacted or continued by no path (the guard every message goes through), its goal is paused,
   and the session is put back in "Edit this folder" (above). Pause and Clear always work.
 - **Chats** never have the goal or subagent tools (the chat preset has no tools), and "Keep going until done" is not

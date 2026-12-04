@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { GOAL_ROUND_LIMIT } from '@fieldbook/shared'
 import { eventually, integrationSettings, scripted } from '../../../shared/test/integration/helpers.ts'
+import { GOAL_FULL_ACCESS_REFUSAL, GOAL_LIMIT_REFUSAL } from '../../../shared/dsh-plugins/fieldbook-guard.mjs'
 import { of, useAgent } from './agent-suite.ts'
 
 vi.setConfig({ testTimeout: 600_000, hookTimeout: 180_000 })
@@ -37,6 +38,33 @@ describe.skipIf(settings === undefined)('goals, compaction, subagents and pictur
     await session.handle.goal({ kind: 'clear', ref: (await session.handle.goalState()) ?? { id: '', revision: 0 } })
     await eventually(() => session.projection().conversation.goal === undefined, 10_000, 'the goal cleared')
     session.handle.close()
+  })
+
+  it("refuses, through Fieldbook's guard, a goal the model makes with more than 12 rounds, a larger limit for one, and a goal in Full access", async () => {
+    const session = await agent.newSession({ preset: 'fieldbook-g' })
+    await session.handle.prompt([{ type: 'text', text: `Work. ${scripted('create_goal', { objective: 'Many rounds.', max_goal_rounds: 40 })}` }])
+    await agent.turnEnds(session)
+    const refused = of(session.projection().conversation, 'tool').find((tool) => tool.name === 'create_goal')
+    expect(refused).toMatchObject({ state: 'failed' })
+    expect(refused?.output).toContain(GOAL_LIMIT_REFUSAL)
+    expect(await session.handle.goalState()).toBeUndefined()
+    await session.handle.prompt([{ type: 'text', text: `Raise it. ${scripted('update_goal', { goal_id: 'goal-x', revision: 1, action: 'edit', max_goal_rounds: 500 })}` }])
+    await agent.turnEnds(session, 2)
+    expect(of(session.projection().conversation, 'tool').at(-1)?.output).toContain(GOAL_LIMIT_REFUSAL)
+    // Within the limit, or none named: dsh makes it, with 12.
+    await session.handle.prompt([{ type: 'text', text: `Work on. ${scripted('create_goal', { objective: 'A few rounds.' })}` }])
+    await eventually(async () => (await session.handle.goalState()) !== undefined, 120_000, 'the goal')
+    const made = await session.handle.goalState()
+    expect(made?.maxGoalRounds).toBe(GOAL_ROUND_LIMIT)
+    if (made !== undefined) await session.handle.goal({ kind: 'clear', ref: (await session.handle.goalState()) ?? made })
+    session.handle.close()
+    // Full access: nobody is asked before anything runs, so the model makes no goal at all.
+    const full = await agent.newSession({ preset: 'fieldbook-g', mode: 'fullAccess' })
+    await full.handle.prompt([{ type: 'text', text: `Work. ${scripted('create_goal', { objective: 'Run on unattended.' })}` }])
+    await agent.turnEnds(full)
+    expect(of(full.projection().conversation, 'tool').find((tool) => tool.name === 'create_goal')?.output).toContain(GOAL_FULL_ACCESS_REFUSAL)
+    expect(await full.handle.goalState()).toBeUndefined()
+    full.handle.close()
   })
 
   it('pauses a goal while its round runs, which stops the round; resumes it, sets its limit again, and clears it', async () => {
@@ -103,9 +131,9 @@ describe.skipIf(settings === undefined)('goals, compaction, subagents and pictur
     expect(both.map((tool) => tool.state)).toEqual(['done', 'failed'])
     expect(both[1]?.output).toContain('subagent limit reached (active child limit: 1)')
     expect(session.projection().activity.subagents.map((child) => child.label)).toEqual(['look around', 'first of two'])
-    // The tools the model has name no setting: it cannot change the limit.
-    const tools = session.projection().memory.events.filter((event) => event.type === 'tool/call').map((event) => (event.data as { name?: string }).name)
-    expect(tools.every((name) => name === 'subagent')).toBe(true)
+    // No tool the model has writes dsh's settings: a call to one is unknown to dsh.
+    await session.handle.prompt([{ type: 'text', text: `Raise it. ${scripted('settings_update', { ns: 'subagent', patch: { maxDepth: 5 } })}` }])
+    await eventually(() => of(session.projection().conversation, 'tool').some((tool) => tool.name === 'settings_update' && tool.state === 'failed'), 120_000, 'the call refused')
     session.handle.close()
   })
 
