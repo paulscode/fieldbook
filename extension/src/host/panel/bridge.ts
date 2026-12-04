@@ -118,3 +118,17 @@ export class PanelBridge {
     }
   }
 }
+
+/**
+ * A message the host did not act on, for the log: at most 200 characters, and never a token the first run's paste field
+ * sent (a field named `token` is left out, whatever its value), since a page can send one that is not one.
+ */
+export function rejectedForLog(message: unknown): string {
+  let text: string | undefined
+  try {
+    text = JSON.stringify(message, (key, value: unknown) => (key === 'token' ? '(left out)' : value))
+  } catch {
+    text = undefined
+  }
+  return (text ?? String(typeof message)).slice(0, 200)
+}

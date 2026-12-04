@@ -9,3 +9,4 @@
 !dist/webview.css
 !dist/THIRD_PARTY_LICENSES.txt
 !dist/THIRD_PARTY_NOTICES.md
+!dist/setup/**

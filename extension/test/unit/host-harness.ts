@@ -5,7 +5,7 @@ import type { OutcropStatus } from '@fieldbook/shared'
 import type { ContextChip } from '../../src/shared/model.ts'
 import type { Problem } from '../../src/host/context/problems.ts'
 import { FieldbookHost } from '../../src/host/host.ts'
-import type { HostEnvironment, HostSettings } from '../../src/host/host.ts'
+import type { HostEnvironment, HostSettings, HostSetup } from '../../src/host/host.ts'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
 import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
 import { FakeBackend } from '../fake-backend.ts'
@@ -58,7 +58,7 @@ export interface Harness {
 }
 
 /** A host over a FakeBackend, for a folder (a real one when the test reads files). */
-export function harness(options: { folder?: string; settings?: Partial<HostSettings>; backend?: FakeBackend; status?: OutcropStatus | null; monitor?: boolean } = {}): Harness {
+export function harness(options: { folder?: string; settings?: Partial<HostSettings>; backend?: FakeBackend; status?: OutcropStatus | null; monitor?: boolean; setup?: Partial<HostSetup>; links?: string[]; terminals?: string[] } = {}): Harness {
   const backend = options.backend ?? new FakeBackend()
   const memory = new Map<string, string | undefined>()
   const state = {
@@ -101,7 +101,7 @@ export function harness(options: { folder?: string; settings?: Partial<HostSetti
     remember: async (key, value) => void memory.set(key, value),
     recall: (key) => memory.get(key),
     openFile: async () => undefined,
-    openLink: async () => undefined,
+    openLink: async (href) => void options.links?.push(href),
     openDocument: async () => undefined,
     openFolderWindow: async () => undefined,
     confirm: async (message, detail, action) => {
@@ -113,7 +113,7 @@ export function harness(options: { folder?: string; settings?: Partial<HostSetti
       return state.show
     },
     badge: (count, tooltip) => void state.badges.push({ count, tooltip }),
-    terminal: () => undefined,
+    terminal: (_name, text) => void options.terminals?.push(text),
     command: async (id) => void state.commands.push(id),
     showLog: () => undefined,
     saveAll: async () => undefined,
@@ -138,6 +138,7 @@ export function harness(options: { folder?: string; settings?: Partial<HostSetti
             Object.defineProperty(monitor, 'facts', { get: () => ({ host: 'ai-server.local', health: undefined, unreachable: false, notOutcrop: false, nextCheckAt: undefined, status: state.status }) })
             return monitor
           },
+    ...options.setup,
   })
   host.onDraft((text) => void state.drafts.push(text))
   return Object.assign(state, { host, backend }) as Harness

@@ -15,6 +15,11 @@ import { budgetNotice, HANDOFF_WAITING } from '../../src/host/meter.ts'
 import { decide, rateLine, rateNotice, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
 import { FULL_ACCESS_PAUSED } from '../../src/host/goals.ts'
 import { NO_SCOPE_TEXT, RESTART_TEXT } from '../../src/host/web-search.ts'
+import { checkLines } from '../../src/host/install/firstrun.ts'
+import { privacyView } from '../../src/host/privacy.ts'
+import type { PrivacyFacts } from '../../src/host/privacy.ts'
+import { defaultConfig } from '@fieldbook/shared'
+import type { FirstRunView } from '../../src/shared/model.ts'
 import type { ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, PanelNotice, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, SiteQuestionView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
 /** The page's clock is fixed here: 14:02 on 2 December 2026, UTC. */
@@ -1013,7 +1018,161 @@ export const MODES_AND_RULES: readonly Fixture[] = [
   },
 ]
 
-export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS, ...CHECKPOINTS, ...MODES_AND_RULES, ...CONTEXT, ...GOALS, ...CONVERSATIONS, ...FOLDERS]
+// --- The first run (PLAN §4.3) and the privacy panel (§4.10) ---
+
+/** The first run, as the host makes it: nothing done yet, but what is given. */
+export function firstRun(extra: { install?: Partial<FirstRunView['install']>; connect?: Partial<FirstRunView['connect']>; check?: Partial<FirstRunView['check']>; ready?: boolean; running?: boolean } = {}): FirstRunView {
+  return {
+    install: { state: 'todo', already: false, progress: undefined, doing: undefined, since: undefined, problem: undefined, ...extra.install },
+    connect: { state: 'todo', how: undefined, server: undefined, network: 'per-site', webSearch: false, pairing: undefined, doing: undefined, problem: undefined, ...extra.connect },
+    check: { state: 'todo', lines: [], ...extra.check },
+    ready: extra.ready ?? false,
+    running: extra.running ?? false,
+  }
+}
+
+const NOT_SET_UP = { agent: { state: 'off', dshVersion: undefined }, server: undefined, composer: { ...base().composer, enabled: false } } as const
+const INSTALLED = { state: 'done', already: true } as const
+const SERVER = 'http://your-server.local:8080'
+
+/** The check's lines as the host writes them from what setup found. */
+const CHECKED = checkLines(
+  {
+    step: 7,
+    failure: undefined,
+    bootstrapError: undefined,
+    compare: undefined,
+    server: { url: 'https://your-server.local:8443', model: 'qwen3.8-flash-next', context: 262144 },
+    token: { name: 'pauls-laptop', scopes: ['inference'] },
+    sandbox: { ok: true, headline: 'The sandbox works (bubblewrap 0.9.0)' },
+    network: { setting: 'per-site', chosen: 'per-site' },
+    web: false,
+    privacy: true,
+    answered: { seconds: 24, preset: 'speed' },
+    questionSkipped: false,
+    paired: { name: 'pauls-laptop', scopes: ['inference'] },
+    nodeState: 'ready',
+  },
+  { server: SERVER, network: 'per-site', webSearch: false },
+)
+
+export const FIRST_RUN: readonly Fixture[] = [
+  { name: 'first-run-new', about: 'the first run on a computer with nothing installed: Install first', state: base({ ...NOT_SET_UP, firstRun: firstRun() }) },
+  {
+    name: 'first-run-installing',
+    about: 'installing, with its progress bar, what it does and Cancel',
+    state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: { state: 'running', progress: { done: 2, total: 4 }, doing: 'Installing DeepSeek Harness (about 300 MB to download, two minutes) (60 s so far)', since: secondsAgo(75) }, running: true }) }),
+  },
+  {
+    name: 'first-run-install-failed',
+    about: "the install failed: setup's own words, what to do, Try again and Show details",
+    state: base({
+      ...NOT_SET_UP,
+      firstRun: firstRun({
+        install: {
+          state: 'failed',
+          problem: { text: 'DeepSeek Harness could not be installed: npm ci ended with exit code 1: npm error network request to https://registry.npmjs.org/yaml failed', fix: ["npm's own output is in ~/.local/state/fieldbook/setup.log. Check the network connection to registry.npmjs.org (and the proxy, if one is set), then run setup again."], actions: [{ id: 'showSetupDetails', label: 'Show details' }] },
+        },
+      }),
+    }),
+  },
+  { name: 'first-run-connect', about: 'installed already (setup was run in a terminal): the server, the network setting and web search, with their defaults', state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: INSTALLED }) }) },
+  {
+    name: 'first-run-pairing',
+    about: 'pairing: the code and name to approve in the console, the time left, Open the console, Paste a token instead',
+    state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: INSTALLED, connect: { state: 'running', how: 'pair', server: SERVER, pairing: { code: 'WXYZ-1234', name: 'pauls-laptop', host: 'your-server.local', expiresAt: NOW + 581_000, web: false } }, running: true }) }),
+  },
+  { name: 'first-run-paste', about: 'an Outcrop older than pairing: the hidden field for a token, and a link to the console', state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: INSTALLED, connect: { state: 'todo', how: 'paste', server: SERVER } }) }) },
+  {
+    name: 'first-run-compare',
+    about: 'HTTPS with an authority only the person can vouch for: compare the fingerprint, or plain HTTP',
+    state: base({
+      ...NOT_SET_UP,
+      firstRun: firstRun({
+        install: INSTALLED,
+        connect: {
+          state: 'failed',
+          how: 'pair',
+          server: SERVER,
+          problem: {
+            text: "your-server.local offers HTTPS with a certificate authority of its own, and Fieldbook trusts it only once its fingerprint is compared with the one the Outcrop console shows (Connect → HTTPS for apps). There is no terminal to compare it on.",
+            fix: [],
+            actions: [
+              { id: 'compareAgain', label: 'Compare the fingerprint' },
+              { id: 'usePlainHttp', label: 'Use plain HTTP' },
+              { id: 'showSetupDetails', label: 'Show details' },
+            ],
+          },
+        },
+      }),
+    }),
+  },
+  {
+    name: 'first-run-pairing-closed',
+    about: 'pairing is not open on the server: how to open it, and Open the console',
+    state: base({
+      ...NOT_SET_UP,
+      firstRun: firstRun({
+        install: INSTALLED,
+        connect: { state: 'failed', how: 'pair', server: SERVER, problem: { text: 'Pairing is not open on your-server.local.', fix: ['In the Outcrop console, choose Connect → Pair a device (or run `outcrop pair open` on the server). Then run setup again: pairing stays open for ten minutes.'], actions: [{ id: 'openConsole', label: 'Open the console' }, { id: 'showSetupDetails', label: 'Show details' }] } },
+      }),
+    }),
+  },
+  { name: 'first-run-checking', about: 'connected, and the check running, with what it found so far', state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: INSTALLED, connect: { state: 'done', how: 'pair', server: SERVER }, check: { state: 'running', lines: CHECKED.slice(0, 4) }, running: true }) }) },
+  { name: 'first-run-ready', about: 'everything done: the check in plain words, and how it works here, with Start', state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: INSTALLED, connect: { state: 'done', how: 'pair', server: SERVER }, check: { state: 'done', lines: CHECKED }, ready: true }) }) },
+  {
+    name: 'first-run-check-failed',
+    about: 'the check failed: what failed, Try again, Run doctor',
+    state: base({
+      ...NOT_SET_UP,
+      firstRun: firstRun({ install: INSTALLED, connect: { state: 'done', how: 'paste', server: SERVER }, check: { state: 'failed', lines: [...CHECKED.slice(0, 3), { mark: 'fail', text: 'The server did not answer the first question: it took longer than 10 minutes.' }] } }),
+    }),
+  },
+]
+
+/** What the privacy panel draws, as the host makes it from what it read and checked. */
+function privacy(facts: Partial<PrivacyFacts>, checking = false): PanelState['privacyPanel'] {
+  const base = defaultConfig('https://your-server.local:8443')
+  const all: PrivacyFacts = {
+    config: { ...base, server: { ...base.server, caSha256: 'AB:CD' } },
+    configProblem: undefined,
+    install: { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g' }, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [] } },
+    address: { kind: 'private', why: 'your network' },
+    check: { state: 'passed', findings: [] },
+    webFolders: 0,
+    webHere: false,
+    fullAccessOffered: false,
+    vscodeProxy: undefined,
+    ...facts,
+  }
+  return privacyView(all, NOW - 60_000, checking)
+}
+
+export const PRIVACY: readonly Fixture[] = [
+  { name: 'privacy-passed', about: 'the privacy panel: HTTPS on your network, web search off, Ask per site, the check passed', state: base({ privacyPanel: privacy({}) }) },
+  {
+    name: 'privacy-warnings',
+    about: 'the privacy panel: plain HTTP and a public address in amber, web search on and where it goes, Every site, Full access offered',
+    state: base({
+      privacyPanel: privacy({
+        config: { ...defaultConfig('http://ai.example.com:8080'), options: { commandsNetwork: 'every-site', useAgentsHome: false, webSearch: true } },
+        address: { kind: 'public', addresses: ['93.184.216.34'] },
+        webFolders: 2,
+        webHere: true,
+        fullAccessOffered: true,
+        vscodeProxy: 'http://proxy.example:3128',
+      }),
+    }),
+  },
+  {
+    name: 'privacy-failed',
+    about: 'the privacy panel: a check that failed, said above the lines and in each line it covers',
+    state: base({ privacyPanel: privacy({ check: { state: 'failed', findings: [{ code: 'row-enabled', row: 'session-telemetry-otel', message: 'The row session-telemetry-otel (session upload to DeepSeek\'s collector) is on; Fieldbook\'s patch turns it off.' }] } }) }),
+  },
+  { name: 'privacy-checking', about: 'the privacy panel while it checks again: the lines from the last check, and "checking now"', state: base({ privacyPanel: privacy({ install: { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g' }, sandbox: null, sandboxProblem: { kind: 'apparmor', message: 'AppArmor stops bwrap from making its namespace (Ubuntu 24.04 and later)' } } }, true) }) },
+]
+
+export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS, ...CHECKPOINTS, ...MODES_AND_RULES, ...CONTEXT, ...GOALS, ...CONVERSATIONS, ...FOLDERS, ...FIRST_RUN, ...PRIVACY]
 
 export function fixture(name: string): PanelState {
   const found = FIXTURES.find((each) => each.name === name)

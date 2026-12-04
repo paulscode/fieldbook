@@ -29,6 +29,20 @@ export class VsCodeEnvironment implements HostEnvironment {
   #badge: vscode.ViewBadge | undefined
   readonly log: HostEnvironment['log']
   readonly #showLog: () => void
+  /** "Show details" of the first run: an output channel of setup's own words, made when first used. */
+  #setupChannel: vscode.OutputChannel | undefined
+  readonly setupDetails: NonNullable<HostEnvironment['setupDetails']> = {
+    line: (text) => this.#setup().appendLine(text),
+    show: () => this.#setup().show(true),
+  }
+
+  #setup(): vscode.OutputChannel {
+    if (this.#setupChannel === undefined) {
+      this.#setupChannel = vscode.window.createOutputChannel('Fieldbook Setup')
+      this.#context.subscriptions.push(this.#setupChannel)
+    }
+    return this.#setupChannel
+  }
 
   /** What each `fieldbook-before:` document holds, by its query: read from the agent when VS Code asks. */
   readonly #before = new Map<string, () => Promise<Uint8Array | undefined>>()

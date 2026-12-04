@@ -78,7 +78,7 @@ export const RESTART_TEXT = "Web search is on for this folder. Fieldbook's agent
 
 /** What the panel says when the server does not let this computer's token use the web tools. */
 export const NO_SCOPE_TEXT =
-  "Web search is on for this folder, but the server says this computer's token may not use the web tools, or its Internet access is off: sessions here get no web tools. In the Outcrop console, open Access, edit this computer's token and give it the web scope; and in Settings → Chat, check that Internet access is on. Then restart Fieldbook's agent."
+  "Web search is on for this folder, but the server says this computer's token may not use the web tools, or its Internet access is off: sessions here get no web tools. Pairing this computer again with web search on asks the server for them (Pair again: fieldbook setup --pair --web-search on, in a terminal); or, in the Outcrop console, open Access, edit this computer's token and give it the web scope. Check too that Settings → Chat has Internet access on. Then restart Fieldbook's agent."
 
 /** What the panel says when the agent could not be restarted because something runs. */
 export const BUSY_TEXT = "Fieldbook's agent was not restarted: a session is running, here or in another window. Choose Restart agent once it has finished."
