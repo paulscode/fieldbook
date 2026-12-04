@@ -226,9 +226,12 @@ export function webToolsUrl(serverUrl: string): string {
  * server's `/tools/mcp` and nowhere else, with this computer's own token, which the server accepts there only when it
  * has the `web` scope. The token is not in the row: `${credential:…}` names it, and dsh's client reads it from its
  * credentials file when it connects (`expandTemplates`), and shows `[redacted]` for it in its messages. It starts after
- * dsh's credentials provider (`inject`), as Outcrop's own recipe for dsh says. A session waits at most 15 s for the
- * server's tools when it starts (dsh would otherwise wait for as long as the connection takes); a server that refuses
- * the token, or cannot be reached, leaves the session without web tools, and the rest works.
+ * dsh's credentials provider (`inject`), as Outcrop's own recipe for dsh says. dsh connects when it loads the preset,
+ * at its own start, and waits for the server's tools then: at most 5 s (`startupTimeoutMs`; with an endpoint that does
+ * not answer, each start of the agent takes that much longer). A server that refuses the token, or cannot be reached,
+ * leaves the presets without web tools, and the rest works; dsh tries again twice (`reconnect.maxAttempts`), not ten
+ * times, so that a token without the scope does not fill the server's log with refusals (Outcrop raises an alert at
+ * 20 refused requests in 5 minutes).
  */
 export function webToolsRow(serverUrl: string): PluginRow {
   return {
@@ -241,7 +244,8 @@ export function webToolsRow(serverUrl: string): PluginRow {
       url: webToolsUrl(serverUrl),
       expandTemplates: true,
       headers: { Authorization: `Bearer \${credential:${TOKEN_REF}}` },
-      startupTimeoutMs: 15000,
+      startupTimeoutMs: 5000,
+      reconnect: { maxAttempts: 2 },
     },
   }
 }

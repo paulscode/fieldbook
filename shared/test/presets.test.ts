@@ -193,7 +193,8 @@ describe('the rows of the agent presets', () => {
         url: 'http://ai-server.local:8080/tools/mcp',
         expandTemplates: true,
         headers: { Authorization: 'Bearer ${credential:OUTCROP_API_KEY}' },
-        startupTimeoutMs: 15000,
+        startupTimeoutMs: 5000,
+        reconnect: { maxAttempts: 2 },
       },
     })
     expect(MCP_CLIENT_PACKAGE).toBe('@deepseek-ai/dsh-mcp-client')

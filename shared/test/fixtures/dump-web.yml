@@ -2795,7 +2795,9 @@
           expandTemplates: true
           headers:
             Authorization: Bearer ${credential:OUTCROP_API_KEY}
-          startupTimeoutMs: 15000
+          startupTimeoutMs: 5000
+          reconnect:
+            maxAttempts: 2
 - id: preset-fieldbook-gx
   name: '@deepseek-ai/dsh-agent-preset'
   config:
@@ -2951,7 +2953,9 @@
           expandTemplates: true
           headers:
             Authorization: Bearer ${credential:OUTCROP_API_KEY}
-          startupTimeoutMs: 15000
+          startupTimeoutMs: 5000
+          reconnect:
+            maxAttempts: 2
 - id: preset-fieldbook-sx
   name: '@deepseek-ai/dsh-agent-preset'
   config:
@@ -3129,7 +3133,9 @@
           expandTemplates: true
           headers:
             Authorization: Bearer ${credential:OUTCROP_API_KEY}
-          startupTimeoutMs: 15000
+          startupTimeoutMs: 5000
+          reconnect:
+            maxAttempts: 2
 - id: preset-fieldbook-gsx
   name: '@deepseek-ai/dsh-agent-preset'
   config:
@@ -3311,7 +3317,9 @@
           expandTemplates: true
           headers:
             Authorization: Bearer ${credential:OUTCROP_API_KEY}
-          startupTimeoutMs: 15000
+          startupTimeoutMs: 5000
+          reconnect:
+            maxAttempts: 2
 - id: preset-fieldbook-swx
   name: '@deepseek-ai/dsh-agent-preset'
   config:
@@ -3497,7 +3505,9 @@
           expandTemplates: true
           headers:
             Authorization: Bearer ${credential:OUTCROP_API_KEY}
-          startupTimeoutMs: 15000
+          startupTimeoutMs: 5000
+          reconnect:
+            maxAttempts: 2
 - id: preset-fieldbook-gswx
   name: '@deepseek-ai/dsh-agent-preset'
   config:
@@ -3687,4 +3697,6 @@
           expandTemplates: true
           headers:
             Authorization: Bearer ${credential:OUTCROP_API_KEY}
-          startupTimeoutMs: 15000
+          startupTimeoutMs: 5000
+          reconnect:
+            maxAttempts: 2
