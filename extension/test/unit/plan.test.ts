@@ -153,8 +153,20 @@ describe('a plan opened as a document', () => {
 })
 
 describe('a plan opened as a document, and code', () => {
-  it('leaves code (fenced or inline) as it is, and makes the rest inert', () => {
-    const plan = '# Plan\n\nRun `a < b` and ``x ![y](z)``.\n\n```ts\nif (a < b) show(![1])\n```\n\n<img src=x> ![p](https://leak.invalid/p)\n~~~\n<b>\n~~~\nAfter <i>'
-    expect(planDocument(plan)).toBe('# Plan\n\nRun `a < b` and ``x ![y](z)``.\n\n```ts\nif (a < b) show(![1])\n```\n\n&lt;img src=x> !\\[p](https://leak.invalid/p)\n~~~\n<b>\n~~~\nAfter &lt;i>\n')
+  it('escapes every picture mark and `<`, inside code too: no way for HTML or a picture to come through', () => {
+    const plan = '# Plan\n\nRun `a < b`.\n\n```ts\nif (a < b) show(![1])\n```\n\n<img src=x> ![p](https://leak.invalid/p)'
+    expect(planDocument(plan)).toBe('# Plan\n\nRun `a &lt; b`.\n\n```ts\nif (a &lt; b) show(!\\[1])\n```\n\n&lt;img src=x> !\\[p](https://leak.invalid/p)\n')
+  })
+
+  it("holds against what made a code-finder of Fieldbook's own fail: an escaped backtick, a backtick in a fence's info", () => {
+    const cases = [
+      '# P\n\nSee \\`<img src="https://example.invalid/a.png">` here\n',
+      '# P\n\n```a`b\n<img src="https://example.invalid/b.png">\n![x](https://example.invalid/c.png)\n',
+    ]
+    for (const plan of cases) {
+      const document = planDocument(plan)
+      expect(document).not.toMatch(/<[a-z]/i)
+      expect(document).not.toMatch(/(?<!\\)!\[/)
+    }
   })
 })
