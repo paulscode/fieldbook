@@ -75,9 +75,10 @@ takes `--events` too: its own words go to stderr, and stdout says when it checks
 
 One setup at a time in a Fieldbook home: `setup.sh`, `fieldbook setup` and `fieldbook update` hold `setup.lock` in its
 data folder for their whole run (setup.sh takes it before it touches Node, and the core keeps it), and a second run
-stops at once with exit code 17, saying another runs; a lock whose process is gone is taken over. Before step 5 setup
-stops the agent if nothing runs in it, so that its watch of dsh's home does not see setup's writes, or the dump of the
-check, half made; it starts again in step 6.
+stops at once with exit code 17, saying another runs; a lock whose process is gone is taken over. Before the first thing it
+writes (the token, the configuration), setup stops the agent if nothing runs in it, so that its watch of dsh's home
+does not see setup's writes, or the dump of the check, half made; it starts again in step 6. A run that writes nothing
+leaves it running.
 
 Each step that fails has
 its own exit code, 10 to 16, and a failed privacy check 4 (`fieldbook setup --help` lists them); `setup.sh` has its

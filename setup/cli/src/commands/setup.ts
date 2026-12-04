@@ -335,9 +335,6 @@ class Setup {
       const found = await this.#findServer()
       const token = await this.#getToken(found)
       const server = token.server
-      // The agent watches its home, and stops when a file there changes under it: setup's writes, and dsh's own dump
-      // of its configuration in the check (which rewrites a file of its profile), are made while it is stopped.
-      await this.#stopIdleBeforeWriting()
       const configured = await this.#configure(computer, core, pin, server, token)
       await this.#verify(configured, core, server, token)
       await this.#installCommand(computer, core)
@@ -796,6 +793,7 @@ class Setup {
     } else if (this.#options.dryRun) {
       report.ok(`${accepted}. Would store it in ${tilde(this.#paths.credentialsFile, env)}.`)
     } else {
+      await this.#stopIdleBeforeWriting()
       try {
         await writeToken(this.#paths.credentialsFile, token)
         await writeTokenHost(this.#paths, server.url)
@@ -934,6 +932,7 @@ class Setup {
     // Stored at once, exactly as a pasted token is: the server gives it once. The fingerprint pairing gave goes beside
     // it, for this run's move to HTTPS and, should that stop, the next run's.
     this.#log?.addSecret(paired.token)
+    await this.#stopIdleBeforeWriting()
     try {
       await writeToken(this.#paths.credentialsFile, paired.token)
       await writeTokenHost(this.#paths, server.url)
@@ -1116,6 +1115,7 @@ class Setup {
       this.#report.note(`Would write ${name}: ${what} (${where}).`)
       return
     }
+    await this.#stopIdleBeforeWriting()
     try {
       await write()
     } catch (error) {
@@ -1280,13 +1280,18 @@ class Setup {
     return this.#asker().yesNo(question, defaultAnswer)
   }
 
+  /** The agent was stopped (or found not to need it) before this run's first write: asked once a run. */
+  #stoppedBeforeWriting = false
+
   /**
-   * Before step 5: stop the agent where nothing runs in it, so that what setup writes in its home, and what dsh's dump
-   * rewrites there in step 6, is not seen half-written by the agent's watch of it. It starts again in step 6. With a
-   * session running it is left as it is, and step 6 says how it picks up a change.
+   * Before the first thing this run writes (the token, the configuration): stop the agent where nothing runs in it, so
+   * that its watch of dsh's home does not see what setup writes, nor what dsh's own dump rewrites in step 6, half
+   * made. It starts again in step 6. A run that writes nothing leaves it running; with a session running it is left as
+   * it is, and step 6 says how it picks up a change.
    */
   async #stopIdleBeforeWriting(): Promise<void> {
-    if (this.#options.dryRun) return
+    if (this.#options.dryRun || this.#stoppedBeforeWriting) return
+    this.#stoppedBeforeWriting = true
     const status = await agentStatus(this.#paths).catch(() => undefined)
     if (status?.state !== 'ready' || status.sessionsRunning !== 0) return
     await this.#stopAgent()
