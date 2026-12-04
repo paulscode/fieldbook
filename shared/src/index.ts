@@ -120,6 +120,7 @@ export type {
 // at every settings write, so only the supervisor writes settings, with a check of dsh before and after. Others ask
 // it (setAgentSubagentLimit, below).
 export {
+  archivedSessions,
   archiveSession,
   cancelTurn,
   createSession,
@@ -133,9 +134,11 @@ export {
   modelCatalog,
   promptSession,
   renameSession,
+  searchSessions,
   selectModel,
   sessionEvents,
   sessionState,
+  unarchiveSession,
   updateQueue,
   waitForSession,
 } from './gateway/api.ts'
@@ -155,9 +158,11 @@ export type {
   QueueAction,
   QueuedPrompt,
   SessionAddress,
+  SessionMatch,
   SessionState,
   SettingsNamespace,
   SubagentLimit,
+  TurnWindow,
   WaitRequest,
   WaitResult,
 } from './gateway/api.ts'

@@ -620,7 +620,7 @@ export interface EventHandlers {
 /** An answer to a request from the `$events` stream, as dsh's `$events/result` takes it. */
 export type EventOutcome =
   | { readonly kind: 'result'; readonly value?: unknown }
-  | { readonly kind: 'rejected'; readonly error: { readonly name: string; readonly message: string } }
+  | { readonly kind: 'rejected'; readonly error: { readonly name: string; readonly message: string; readonly code?: string } }
   /** Leave the request to other clients. */
   | { readonly kind: 'next' }
 
@@ -670,6 +670,14 @@ export class EventChannel {
   /** Refuse to answer, with a reason dsh passes on to the model. */
   decline(eventId: string, message: string, options?: CallOptions): Promise<void> {
     return this.answer(eventId, { kind: 'rejected', error: { name: 'Error', message } }, options)
+  }
+
+  /**
+   * Set questions aside as dsh's own page does when the person dismisses them (`ASK_CANCELLED`). For a plan review that
+   * ends the turn, and the session stays in plan mode; for other questions the call fails with dsh's words.
+   */
+  dismiss(eventId: string, options?: CallOptions): Promise<void> {
+    return this.answer(eventId, { kind: 'rejected', error: { name: 'UserQuestionError', message: 'the user cancelled ask_user_question', code: 'ASK_CANCELLED' } }, options)
   }
 
   /** Close the stream. Requests that were delivered to it go to the other clients, or wait for the next one. */

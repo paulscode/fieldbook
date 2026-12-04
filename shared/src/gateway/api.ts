@@ -95,6 +95,19 @@ export interface FollowOptions extends CallOptions {
   readonly assistantStream?: boolean
   /** How many messages of history the snapshot holds at most. dsh's own budget when left out. */
   readonly maxMessages?: number
+  /** Where the snapshot's history begins: at the start of a turn, once it holds enough (see {@link TurnWindow}). */
+  readonly turnWindow?: TurnWindow
+}
+
+/**
+ * dsh's rule for where a page of history begins: at the start of a turn, once the page holds at least `minMessages`
+ * messages and reaches back over `minTurns` turn starts; earlier only when `maxMessages` runs out first, or the history
+ * does. So a page shows whole turns.
+ */
+export interface TurnWindow {
+  /** No more than the page's `maxMessages`. */
+  readonly minMessages: number
+  readonly minTurns: number
 }
 
 /**
@@ -115,6 +128,7 @@ export function followSession(
     ...(options.activate === false ? {} : { activate: true }),
     ...(options.assistantStream === false ? {} : { assistantStream: true }),
     ...(options.maxMessages === undefined ? {} : { maxMessages: options.maxMessages }),
+    ...(options.turnWindow === undefined ? {} : { turnWindow: options.turnWindow }),
   }
   return gw.openStream(
     'session/follow',
@@ -279,6 +293,8 @@ export interface EventsRequest {
   readonly throughSeq?: number
   /** At most this many messages; dsh decides how many events that is. */
   readonly maxMessages?: number
+  /** Begin the page at the start of a turn (see {@link TurnWindow}). */
+  readonly turnWindow?: TurnWindow
 }
 
 /** One page of a session's history, oldest event first. */
@@ -303,6 +319,7 @@ export async function sessionEvents(
       ...(request.beforeSeq === undefined ? {} : { beforeSeq: request.beforeSeq }),
       ...(request.throughSeq === undefined ? {} : { throughSeq: request.throughSeq }),
       ...(request.maxMessages === undefined ? {} : { maxMessages: request.maxMessages }),
+      ...(request.turnWindow === undefined ? {} : { turnWindow: request.turnWindow }),
     },
   }
   const value = record('session/events', await gw.rpc('session/events', args, options))
@@ -412,6 +429,83 @@ export async function archiveSession(
   return { archivedSessionIds: ids.filter((id): id is string => typeof id === 'string') }
 }
 
+/** Restore an archived session: dsh's session list shows it as it was, and it may run again. */
+export async function unarchiveSession(gw: GatewayRpc, sessionId: string, options?: CallOptions): Promise<{ archivedSessionIds: readonly string[] }> {
+  const value = record('workspace/unarchiveSession', await gw.rpc('workspace/unarchiveSession', { request: { sessionId } }, options))
+  const ids = value['archivedSessionIds']
+  if (!Array.isArray(ids)) throw unexpected('workspace/unarchiveSession')
+  return { archivedSessionIds: ids.filter((id): id is string => typeof id === 'string') }
+}
+
+/**
+ * The sessions archived now. dsh's session list does not say; its workspace stream does, in the first item
+ * (`workspace/follow`'s baseline), which this reads before closing the stream, within the time limit (15 s when left
+ * out), the connection included.
+ */
+export async function archivedSessions(gw: GatewayStreams, options: CallOptions = {}): Promise<readonly string[]> {
+  return firstItem(gw, 'workspace/follow', {}, (value) => {
+    const baseline = isRecord(value) && value['type'] === 'baseline' && isRecord(value['value']) ? value['value'] : undefined
+    const ids = baseline?.['archivedSessionIds']
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : unexpected('workspace/follow')
+  }, options)
+}
+
+/** One session whose words match a search, with the words around the match. */
+export interface SessionMatch {
+  readonly sessionId: string
+  readonly snippet: string
+}
+
+/**
+ * Search what the person and the model wrote in every session, for the text as it is (not a pattern), without loading
+ * any session's agent. dsh returns at most 20 sessions; `hasMore` says it found more.
+ */
+export async function searchSessions(gw: GatewayRpc, query: string, options?: CallOptions): Promise<{ matches: readonly SessionMatch[]; hasMore: boolean }> {
+  const value = record('session/search', await gw.rpc('session/search', { request: { query } }, options))
+  const items = value['items']
+  if (!Array.isArray(items)) throw unexpected('session/search')
+  return {
+    matches: items.flatMap((item): SessionMatch[] =>
+      isRecord(item) && typeof item['sessionId'] === 'string' && item['sessionId'] !== '' ? [{ sessionId: item['sessionId'], snippet: optionalText(item['snippet']) ?? '' }] : [],
+    ),
+    hasMore: value['hasMore'] === true,
+  }
+}
+
+/**
+ * The first item of one of dsh's streams, read as `read` says, and the stream closed: within the time limit (15 s when
+ * left out), the connection included.
+ */
+async function firstItem<T>(gw: GatewayStreams, endpoint: string, args: Readonly<Record<string, unknown>>, read: (value: unknown) => T | GatewayError, options: CallOptions): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 15_000
+  const deadline = Date.now() + timeoutMs
+  let settle: (outcome: T | GatewayError) => void = () => undefined
+  const first = new Promise<T | GatewayError>((resolve) => {
+    settle = resolve
+  })
+  const stream = await gw.openStream(
+    endpoint,
+    args,
+    {
+      onItem: (value) => settle(read(value)),
+      onEnd: () => settle(unexpected(endpoint)),
+      onError: (error) => settle(error),
+    },
+    { ...options, timeoutMs },
+  )
+  let timer: NodeJS.Timeout | undefined
+  const outcome = await Promise.race([
+    first,
+    new Promise<GatewayError>((resolve) => {
+      timer = setTimeout(() => resolve(new GatewayError('client/timeout', `${endpoint}: no answer within ${Math.round(timeoutMs / 1000)} s.`)), Math.max(0, deadline - Date.now()))
+    }),
+  ])
+  clearTimeout(timer)
+  stream.close()
+  if (outcome instanceof GatewayError) throw outcome
+  return outcome
+}
+
 /** A background job: a command that went on running after its turn (`run_in_background`, or past 60 s). */
 export interface BackgroundJob {
   readonly id: string
@@ -430,36 +524,10 @@ export interface BackgroundJob {
  * limit (15 s when left out), the connection included.
  */
 export async function listJobs(gw: GatewayStreams, sessionId: string, options: CallOptions = {}): Promise<BackgroundJob[]> {
-  const timeoutMs = options.timeoutMs ?? 15_000
-  const deadline = Date.now() + timeoutMs
-  let settle: (outcome: BackgroundJob[] | GatewayError) => void = () => undefined
-  const first = new Promise<BackgroundJob[] | GatewayError>((resolve) => {
-    settle = resolve
-  })
-  const stream = await gw.openStream(
-    'job/list',
-    { request: { sessionId } },
-    {
-      onItem: (value) => {
-        const jobs = isRecord(value) && value['type'] === 'rows' ? value['jobs'] : undefined
-        settle(Array.isArray(jobs) ? jobs.flatMap(parseJob) : unexpected('job/list'))
-      },
-      onEnd: () => settle(unexpected('job/list')),
-      onError: (error) => settle(error),
-    },
-    { ...options, timeoutMs },
-  )
-  let timer: NodeJS.Timeout | undefined
-  const outcome = await Promise.race([
-    first,
-    new Promise<GatewayError>((resolve) => {
-      timer = setTimeout(() => resolve(new GatewayError('client/timeout', `job/list: no answer within ${Math.round(timeoutMs / 1000)} s.`)), Math.max(0, deadline - Date.now()))
-    }),
-  ])
-  clearTimeout(timer)
-  stream.close()
-  if (outcome instanceof GatewayError) throw outcome
-  return outcome
+  return firstItem(gw, 'job/list', { request: { sessionId } }, (value) => {
+    const jobs = isRecord(value) && value['type'] === 'rows' ? value['jobs'] : undefined
+    return Array.isArray(jobs) ? jobs.flatMap(parseJob) : unexpected('job/list')
+  }, options)
 }
 
 function parseJob(value: unknown): BackgroundJob[] {
