@@ -24,10 +24,19 @@ export function Privacy({ view, send }: { view: PrivacyView; send: (intent: Inte
           ? 'The privacy check could not run:'
           : undefined
   return (
-    <main className="panel privacy-panel" aria-busy={view.checking}>
+    <main
+      className="panel privacy-panel"
+      aria-busy={view.checking}
+      onKeyDown={(event) => {
+        // Esc closes it, as it closes the sessions list and the panel's menus.
+        if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing) return
+        event.preventDefault()
+        send({ type: 'showPrivacy', show: false })
+      }}
+    >
       <header className="privacy-head">
         <h1>Where your work goes</h1>
-        <button type="button" className="secondary" onClick={() => send({ type: 'showPrivacy', show: false })}>
+        <button type="button" className="secondary" aria-keyshortcuts="Escape" onClick={() => send({ type: 'showPrivacy', show: false })}>
           Close
         </button>
       </header>
