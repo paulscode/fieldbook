@@ -108,6 +108,28 @@ export type Intent =
   | { readonly type: 'removeQueued'; readonly id: string }
   /** Send a queued message into the running turn now, at its next step, rather than after it. */
   | { readonly type: 'steerQueued'; readonly id: string }
+  /** Open or close the sessions list. */
+  | { readonly type: 'showSessions'; readonly show: boolean }
+  /** Which sessions the list shows: every folder's or this one's, and archived ones or not. */
+  | { readonly type: 'sessionFilter'; readonly allFolders: boolean; readonly archived: boolean }
+  /** Search the sessions' own words (dsh's search); an empty query ends the search. */
+  | { readonly type: 'searchSessions'; readonly query: string }
+  /**
+   * Open a session the list shows: one of this folder's in the panel; another folder's in a new window on that folder,
+   * which opens it.
+   */
+  | { readonly type: 'openSession'; readonly id: string }
+  | { readonly type: 'renameSession'; readonly id: string; readonly title: string }
+  /**
+   * A new session with a session's history: up to the end of the turn whose summary item `at` names (of the open
+   * session), or up to its last finished turn. The new one opens.
+   */
+  | { readonly type: 'branchSession'; readonly id: string; readonly at?: string | undefined }
+  /** The session's conversation as Markdown, in a new editor, to save or copy. */
+  | { readonly type: 'exportSession'; readonly id: string }
+  | { readonly type: 'archiveSession'; readonly id: string; readonly archived: boolean }
+  /** Delete a session's files; the host asks first, in a dialog of VS Code's own. */
+  | { readonly type: 'deleteSession'; readonly id: string }
 
 /** One question's answer, as the panel sends it. */
 export interface QuestionChoice {
@@ -147,6 +169,7 @@ const TOP_KEY_SET = {
   composer: true,
   notices: true,
   settings: true,
+  sessions: true,
 } as const satisfies Record<TopKey, true>
 const TOP_KEYS = Object.keys(TOP_KEY_SET) as readonly TopKey[]
 
@@ -380,6 +403,12 @@ const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
 /** The longest message the person can send through the panel, in characters. */
 export const MAX_MESSAGE_LENGTH = 200_000
 
+/** The longest title a session can be given here, in characters. */
+export const MAX_TITLE_LENGTH = 200
+
+/** The longest search the sessions list sends dsh, in characters (dsh takes 500). */
+export const MAX_SEARCH_LENGTH = 500
+
 /**
  * A message from the panel, checked field by field; `undefined` for anything else. The panel is Fieldbook's own page,
  * but it draws what the model writes, so the host trusts nothing it says without looking.
@@ -473,9 +502,41 @@ function parseIntent(value: unknown): Intent | undefined {
       return isShortText(id) && typeof text === 'string' && text.trim() !== '' && text.length <= MAX_MESSAGE_LENGTH ? { type: 'editQueued', id, text } : undefined
     }
     case 'removeQueued':
-    case 'steerQueued': {
+    case 'steerQueued':
+    case 'openSession':
+    case 'exportSession':
+    case 'deleteSession': {
       const id = value['id']
       return isShortText(id) ? { type: value['type'], id } : undefined
+    }
+    case 'showSessions': {
+      const show = value['show']
+      return typeof show === 'boolean' ? { type: 'showSessions', show } : undefined
+    }
+    case 'sessionFilter': {
+      const { allFolders, archived } = value
+      return typeof allFolders === 'boolean' && typeof archived === 'boolean' ? { type: 'sessionFilter', allFolders, archived } : undefined
+    }
+    case 'searchSessions': {
+      const query = value['query']
+      return typeof query === 'string' && query.length <= MAX_SEARCH_LENGTH ? { type: 'searchSessions', query } : undefined
+    }
+    case 'renameSession': {
+      const id = value['id']
+      const title = value['title']
+      return isShortText(id) && typeof title === 'string' && title.trim() !== '' && title.length <= MAX_TITLE_LENGTH ? { type: 'renameSession', id, title } : undefined
+    }
+    case 'branchSession': {
+      const id = value['id']
+      const at = value['at']
+      if (!isShortText(id)) return undefined
+      if (at === undefined) return { type: 'branchSession', id }
+      return isShortText(at) ? { type: 'branchSession', id, at } : undefined
+    }
+    case 'archiveSession': {
+      const id = value['id']
+      const archived = value['archived']
+      return isShortText(id) && typeof archived === 'boolean' ? { type: 'archiveSession', id, archived } : undefined
     }
     case 'action': {
       const action = value['action']

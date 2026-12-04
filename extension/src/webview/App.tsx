@@ -6,9 +6,11 @@ import type { Intent } from '../shared/bridge.ts'
 import type { Blocker, ContextChip, Mode, PanelNotice, PanelState } from '../shared/model.ts'
 import { showControls } from '../shared/text.ts'
 import { Composer } from './Composer.tsx'
+import { SessionList } from './Sessions.tsx'
 import type { NewSession } from './Composer.tsx'
 import type { PanelHost } from './host.ts'
 import { itemElementId, rowLabel, RowView, TodoList } from './items.tsx'
+import type { CardContext } from './items.tsx'
 import { actionIntent, Announcer, Status } from './status.tsx'
 import { baseName, rowsOf, serverWords, speedLine } from './view.ts'
 
@@ -121,7 +123,13 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
       <Header state={state} send={send} />
       {unreadable ? <Unreadable send={send} /> : null}
       <Notices notices={state.notices} send={send} />
-      {state.conversation === undefined || state.conversation.items.length === 0 ? <Empty state={state} start={start} /> : <ConversationView state={state} send={send} />}
+      {state.sessions.shown ? (
+        <SessionList view={state.sessions} send={send} now={Date.now()} />
+      ) : state.conversation === undefined || state.conversation.items.length === 0 ? (
+        <Empty state={state} start={start} />
+      ) : (
+        <ConversationView state={state} send={send} />
+      )}
       <footer className="dock">
         {state.conversation?.todos !== undefined && state.conversation.todos.length > 0 ? <TodoList todos={state.conversation.todos} label="The agent's to-do list" /> : null}
         <Status line={state.status} agent={state.agent} send={send} escArmed={escArmed} />
@@ -163,9 +171,19 @@ function Header({ state, send }: { state: PanelState; send: (intent: Intent) => 
   const conversation = state.conversation
   const working = conversation?.workingDirectory
   const cwd = conversation?.cwd
+  const shown = state.sessions.shown
   return (
     <header className="panel-head">
-      <h2 className="title">{conversation === undefined ? 'New session' : <bdi>{conversation.title ?? 'Untitled session'}</bdi>}</h2>
+      <h2 className="title">
+        {/* The title opens the sessions list (PLAN §4.8): to rename this one, or switch to another. */}
+        <button type="button" className="title-button" aria-expanded={shown} title={shown ? 'Close the sessions list' : 'Show the sessions: rename this one, or switch to another'} onClick={() => send({ type: 'showSessions', show: !shown })}>
+          <bdi>{conversation === undefined ? 'New session' : (conversation.title ?? 'Untitled session')}</bdi>
+          <span className="title-caret" aria-hidden="true">
+            {shown ? ' ▴' : ' ▾'}
+          </span>
+          <span className="visually-hidden">{shown ? ': close the sessions list' : ': show the sessions'}</span>
+        </button>
+      </h2>
       {folder !== undefined ? (
         <div className="folder-line muted">
           <span title={folder.path}>
@@ -290,6 +308,7 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
     if (waiting === undefined) end.current?.scrollIntoView({ block: 'end' })
   }, [count, lastText, waiting, prepended])
   if (conversation === undefined) return null
+  const context: CardContext = { sessionId: conversation.sessionId, running: conversation.running, branch: state.sessions.can.branch }
   const tabbable = rows.some((row) => row.id === current) ? current : rows.at(-1)?.id
   const onKey = (event: KeyboardEvent<HTMLDivElement>): void => {
     const target = event.target as HTMLElement
@@ -327,7 +346,7 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
               if (event.target === event.currentTarget) setCurrent(row.id)
             }}
           >
-            <RowView row={row} send={send} settings={state.settings} folder={conversation.cwd} />
+            <RowView row={row} send={send} settings={state.settings} folder={conversation.cwd} context={context} />
           </div>
         ))}
       </div>

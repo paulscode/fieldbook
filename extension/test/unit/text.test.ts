@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { hasHiddenCharacters, markLineBreaks, showCodePoints, showControls } from '../../src/shared/text.ts'
+import { hasHiddenCharacters, markLineBreaks, noIcons, showCodePoints, showControls } from '../../src/shared/text.ts'
 
 describe('showCodePoints', () => {
   it('keeps printable ASCII and line breaks, and shows every other character as its code point', () => {
@@ -60,5 +60,12 @@ describe('showControls', () => {
     expect(showControls('x\u3164y\u115Fz')).toBe('x⟨U+3164⟩y⟨U+115F⟩z')
     expect(showControls('a\u{E0041}b')).toBe('a⟨U+E0041⟩b')
     expect(showControls('a\u00ADb')).toBe('a⟨U+00AD⟩b')
+  })
+})
+
+describe('a title in a VS Code Quick Pick', () => {
+  it('shows an icon it names as the text it is', () => {
+    expect(noIcons('$(arrow-right) Fake current')).toBe('\\$(arrow-right) Fake current')
+    expect(noIcons('Costs $5 (each)')).toBe('Costs $5 (each)')
   })
 })

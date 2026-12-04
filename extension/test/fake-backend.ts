@@ -1,8 +1,10 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
-import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionMatch, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
+import { SESSION_ID } from '../src/host/backend/gateway-backend.ts'
+import { randomUUID } from 'node:crypto'
 import type { Mode } from '../src/shared/model.ts'
 
 const CAPABILITIES: BackendCapabilities = {
@@ -12,10 +14,13 @@ const CAPABILITIES: BackendCapabilities = {
   perSessionMode: true,
   planReview: false,
   questions: true,
-  fork: false,
+  fork: true,
   compact: false,
   goals: false,
   subagents: false,
+  search: true,
+  archive: true,
+  deleteSessions: true,
 }
 
 interface FakeSession {
@@ -27,6 +32,10 @@ interface FakeSession {
   seq: number
   turn: number
   mode: Mode
+  title: string | undefined
+  updatedAt: number
+  running: boolean
+  parent: string | undefined
 }
 
 export class FakeBackend implements AgentBackend {
@@ -40,6 +49,19 @@ export class FakeBackend implements AgentBackend {
   readonly questionAnswers: { readonly eventId: string; readonly answers?: readonly QuestionAnswer[]; readonly declined?: string }[] = []
   /** Every change asked of a waiting message, in order. */
   readonly queueUpdates: { readonly sessionId: string; readonly itemId: string; readonly action: QueueAction }[] = []
+  readonly archived = new Set<string>()
+  /** Sessions whose files were deleted. */
+  readonly deletedFiles: string[] = []
+  /** Sessions whose files cannot be deleted. */
+  readonly failDelete = new Set<string>()
+  /** Every archive asked, with whether running work was to be stopped. */
+  readonly archiveCalls: { readonly sessionId: string; readonly archived: boolean; readonly stopActivity: boolean }[] = []
+  /** Branches made: from which session, at which seq. */
+  readonly forks: { readonly from: string; readonly atSeq: number | undefined; readonly id: string }[] = []
+  /** What a search finds, by the query. */
+  readonly found = new Map<string, readonly SessionMatch[]>()
+  /** Every search asked, in order. */
+  readonly searches: string[] = []
   readonly #questionListeners = new Set<(request: QuestionRequest) => void>()
   readonly created: NewSession[] = []
   /** The modes sessions were switched to. */
@@ -80,7 +102,90 @@ export class FakeBackend implements AgentBackend {
   async listSessions(filter: { readonly cwd?: string } = {}): Promise<SessionSummary[]> {
     return [...this.#sessions.values()]
       .filter((session) => filter.cwd === undefined || session.cwd === filter.cwd)
-      .map((session) => ({ sessionId: session.id, cwd: session.cwd, updatedAt: 0, running: false, blank: false, agentAvailable: true, parentSessionId: undefined, origin: undefined, title: undefined, projections: {} }))
+      .map((session) => ({
+        sessionId: session.id,
+        cwd: session.cwd,
+        updatedAt: session.updatedAt,
+        running: session.running,
+        blank: session.turn === 0,
+        agentAvailable: true,
+        parentSessionId: session.parent,
+        origin: session.parent === undefined ? undefined : 'subagent',
+        title: session.title,
+        projections: session.title === undefined ? {} : { title: session.title },
+      }))
+  }
+
+  /** A session as dsh might have it from another window or an earlier day: in a folder, with a title and a time. */
+  addSession(options: { readonly cwd: string; readonly title?: string; readonly updatedAt?: number; readonly running?: boolean; readonly parent?: string; readonly turns?: number }): string {
+    // As dsh names them: `session-<uuid>`, and a subagent's session a bare UUID.
+    const id = options.parent === undefined ? `session-${randomUUID()}` : randomUUID()
+    this.#sessions.set(id, { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: options.turns ?? 1, mode: 'edit', title: options.title, updatedAt: options.updatedAt ?? 0, running: options.running ?? false, parent: options.parent })
+    return id
+  }
+
+  /** dsh says a session changed: its list row, and the notice every window gets. */
+  touch(sessionId: string, changes: { readonly updatedAt?: number; readonly running?: boolean }): void {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    if (changes.updatedAt !== undefined) {
+      session.updatedAt = changes.updatedAt
+      for (const listener of [...this.#changes]) listener({ kind: 'activity', sessionId, updatedAt: changes.updatedAt })
+    }
+    if (changes.running !== undefined) {
+      session.running = changes.running
+      for (const listener of [...this.#changes]) listener({ kind: 'status', sessionId, running: changes.running })
+    }
+  }
+
+  async archivedSessions(): Promise<readonly string[]> {
+    return [...this.archived]
+  }
+
+  async setArchived(sessionId: string, archived: boolean, options: { readonly stopActivity?: boolean } = {}): Promise<void> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    this.archiveCalls.push({ sessionId, archived, stopActivity: options.stopActivity === true })
+    if (archived && session.running && options.stopActivity !== true) throw new Error('workspace/session-active')
+    if (archived) {
+      session.running = false
+      this.archived.add(sessionId)
+    } else this.archived.delete(sessionId)
+  }
+
+  async searchSessions(query: string): Promise<{ readonly matches: readonly SessionMatch[]; readonly hasMore: boolean }> {
+    this.searches.push(query)
+    return { matches: this.found.get(query) ?? [], hasMore: false }
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<string> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.title = title
+    this.#emit(session, 'session/title', { title })
+    return title
+  }
+
+  async forkSession(sessionId: string, atSeq?: number): Promise<string> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    const id = `session-${randomUUID()}`
+    const log = session.log.filter((event) => atSeq === undefined || event.seq <= atSeq)
+    this.#sessions.set(id, { ...session, id, handlers: [], log: [...log], seq: log.length, running: false })
+    this.forks.push({ from: sessionId, atSeq, id })
+    return id
+  }
+
+  async readHistory(sessionId: string): Promise<readonly SessionEvent[]> {
+    return [...(this.#sessions.get(sessionId)?.log ?? [])]
+  }
+
+  async deleteSessionFiles(sessionId: string): Promise<boolean> {
+    // The real adapter's rule: only a name dsh gives a session.
+    if (!SESSION_ID.test(sessionId)) throw new Error(`"${sessionId.slice(0, 80)}" is not the name of one of dsh's sessions.`)
+    if (this.failDelete.has(sessionId)) throw new Error('EACCES: the files could not be deleted')
+    this.deletedFiles.push(sessionId)
+    return this.#sessions.has(sessionId)
   }
 
   onSessionsChanged(listener: (change: SessionNotice) => void): Disposable {
@@ -89,8 +194,8 @@ export class FakeBackend implements AgentBackend {
 
   async createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle> {
     this.created.push(options)
-    const id = `session-fake-${this.#next++}`
-    const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode }
+    const id = `session-${randomUUID()}`
+    const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode, title: undefined, updatedAt: Date.now(), running: false, parent: undefined }
     this.#sessions.set(id, session)
     this.#emit(session, 'permission/preset', { preset: presetOf(options.mode) })
     // As dsh does: every client hears of a new session.
@@ -133,7 +238,7 @@ export class FakeBackend implements AgentBackend {
       },
       goal: async () => undefined,
       rename: async () => undefined,
-      fork: async () => sessionId,
+      fork: async (atSeq) => this.forkSession(sessionId, atSeq),
       compact: async () => undefined,
       updateQueue: async (itemId, action) => {
         this.queueUpdates.push({ sessionId, itemId, action })
@@ -302,6 +407,7 @@ export class FakeBackend implements AgentBackend {
 
   #emit(session: FakeSession, type: string, data: unknown): void {
     const event: SessionEvent = { type, seq: session.seq++, time: Date.now(), data, surfaceOp: 'append' }
+    session.updatedAt = event.time
     session.log.push(event)
     for (const handlers of [...session.handlers]) handlers.onEvent(event)
   }

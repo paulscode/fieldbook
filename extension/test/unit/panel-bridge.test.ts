@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { applyPatches } from '../../src/shared/bridge.ts'
 import type { HostMessage, Intent } from '../../src/shared/bridge.ts'
+import { NO_SESSIONS } from '../../src/shared/model.ts'
 import type { PanelState } from '../../src/shared/model.ts'
 import { PanelBridge } from '../../src/host/panel/bridge.ts'
 
@@ -15,6 +16,7 @@ const BASE: PanelState = {
   settings: { sendWithEnter: true, showThinking: 'folded' },
   folder: undefined,
   privacy: [],
+  sessions: NO_SESSIONS,
 }
 
 /** A panel that keeps what it was sent, as the webview does. */

@@ -206,7 +206,7 @@ test('a message from the host that does not have the shape of the state is not a
   await panel.raw({ type: 'patch', seq: 2, patches: [{ op: 'upsert', item: { kind: 'approval', id: 'a' }, index: 0 }] } as never)
   // Asked once, however many it cannot use arrive.
   expect((await panel.posted()).filter((message) => message.type === 'resync')).toHaveLength(1)
-  await expect(page.locator('.title')).toHaveText('Fix the flaky retry test')
+  await expect(page.locator('.title bdi')).toHaveText('Fix the flaky retry test')
   await expect(page.locator('.approval')).toHaveCount(0)
   // The whole state again: drawn, and patches follow it.
   await panel.raw({ type: 'state', seq: 10, state: fixture('running-tool') })

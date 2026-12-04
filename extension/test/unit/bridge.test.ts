@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { applyPatches, diffConversation, diffState, parseHostMessage, parsePanelMessage, readHostMessage, sameValue } from '../../src/shared/bridge.ts'
+import { NO_SESSIONS } from '../../src/shared/model.ts'
 import type { Conversation, Item, PanelState, TextItem } from '../../src/shared/model.ts'
 
 function text(id: string, value: string, streaming = true): TextItem {
@@ -37,6 +38,7 @@ function state(conv: Conversation | undefined, extra: Partial<PanelState> = {}):
     settings: { sendWithEnter: true, showThinking: 'folded' },
     folder: undefined,
     privacy: [],
+    sessions: NO_SESSIONS,
     ...extra,
   }
 }
@@ -257,6 +259,17 @@ describe('the intents of the sessions list, plans and waiting messages', () => {
       { type: 'editQueued', id: 'm1', text: 'Then run it twice.' },
       { type: 'removeQueued', id: 'm1' },
       { type: 'steerQueued', id: 'm1' },
+      { type: 'showSessions', show: true },
+      { type: 'sessionFilter', allFolders: true, archived: false },
+      { type: 'searchSessions', query: 'retry timer' },
+      { type: 'searchSessions', query: '' },
+      { type: 'openSession', id: 'session-1' },
+      { type: 'renameSession', id: 'session-1', title: 'Retry, fixed' },
+      { type: 'branchSession', id: 'session-1' },
+      { type: 'branchSession', id: 'session-1', at: 's:3' },
+      { type: 'exportSession', id: 'session-1' },
+      { type: 'archiveSession', id: 'session-1', archived: true },
+      { type: 'deleteSession', id: 'session-1' },
     ]
     for (const intent of good) expect(read(intent)).toEqual({ type: 'intent', intent })
   })
@@ -266,6 +279,15 @@ describe('the intents of the sessions list, plans and waiting messages', () => {
       { type: 'editQueued', id: 'm1', text: '   ' },
       { type: 'editQueued', id: 'm1' },
       { type: 'removeQueued' },
+      { type: 'showSessions', show: 'yes' },
+      { type: 'sessionFilter', allFolders: true },
+      { type: 'searchSessions', query: 'x'.repeat(501) },
+      { type: 'renameSession', id: 'session-1', title: ' ' },
+      { type: 'renameSession', id: 'session-1', title: 'x'.repeat(201) },
+      { type: 'branchSession', id: 'session-1', at: 3 },
+      { type: 'archiveSession', id: 'session-1' },
+      { type: 'deleteSession', id: '' },
+      { type: 'openSession', id: 'x'.repeat(5000) },
     ]) {
       expect(read(bad)).toBeUndefined()
     }

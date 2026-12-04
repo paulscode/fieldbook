@@ -8,8 +8,8 @@ import { statusLine } from '../../src/host/outcrop/phases.ts'
 import type { ServerFacts } from '../../src/host/outcrop/phases.ts'
 import * as words from '../../src/host/panel/blockers.ts'
 import type { Activity } from '../../src/host/sessions/projector.ts'
-import { MODES } from '../../src/shared/model.ts'
-import type { ApprovalItem, Conversation, Item, NoticeItem, PanelState, QuestionItem, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
+import { MODES, NO_SESSIONS } from '../../src/shared/model.ts'
+import type { ApprovalItem, Conversation, Item, NoticeItem, PanelState, QuestionItem, SessionRow, SessionsView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
 /** The page's clock is fixed here: 14:02 on 2 December 2026, UTC. */
 export const NOW = Date.UTC(2026, 11, 2, 14, 2, 0)
@@ -157,6 +157,11 @@ export function question(extra: Partial<QuestionItem> = {}): QuestionItem {
 // --- The conversation around them ---
 
 /** The finished turn of PLAN §4.2's drawing. */
+
+export function sessionRow(id: string, title: string, extra: Partial<SessionRow> = {}): SessionRow {
+  return { id, title, editTitle: title, folderName: 'project', inFolder: true, status: 'finished', updatedAt: undefined, unread: false, current: false, archived: false, parentId: undefined, ...extra }
+}
+
 export function finishedTurn(): Item[] {
   return [
     user('The retry test fails about one run in five. Find out why and fix it.', { chips: [{ kind: 'file', path: 'tests/net.test.ts' }] }),
@@ -206,6 +211,7 @@ export function base(extra: Partial<PanelState> = {}): PanelState {
     composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: MODE_OPTIONS, newSession: { mode: 'edit', thinking: false } },
     notices: [],
     settings: { sendWithEnter: true, showThinking: 'folded' },
+    sessions: NO_SESSIONS,
     ...extra,
   }
 }
@@ -557,7 +563,56 @@ export const ERRORS: readonly Fixture[] = [
   { name: 'context-nearly-full', about: 'a long session: the meter warns', state: base({ conversation: conversation(finishedTurn(), { context: { window: 262_144, used: 228_000 } }) }) },
 ]
 
-export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS]
+/** The sessions list (PLAN §4.8), and the conversation paged in from its history. */
+const ALL_CAN: SessionsView['can'] = { search: true, branch: true, archive: true, delete: true }
+export const SESSIONS: readonly Fixture[] = [
+  {
+    name: 'sessions',
+    about: "the sessions list: this folder's, each with where it stands, unread marks, a subagent under its parent",
+    state: base({
+      conversation: conversation(finishedTurn()),
+      sessions: {
+        ...NO_SESSIONS,
+        shown: true,
+        can: ALL_CAN,
+        rows: [
+          sessionRow('s1', 'Fix the flaky retry test', { status: 'running', current: true, updatedAt: secondsAgo(5) }),
+          sessionRow('s5', 'A subagent reads the gateway', { status: 'running', parentId: 's1', updatedAt: secondsAgo(8) }),
+          sessionRow('s2', 'Add CSV export', { status: 'waiting', unread: true, updatedAt: secondsAgo(12 * 60) }),
+          sessionRow('s3', 'Why is startup slow?', { status: 'finished', unread: true, updatedAt: secondsAgo(26 * 3600) }),
+          sessionRow('s4', 'Bump the lockfile', { status: 'failed', updatedAt: secondsAgo(3 * 86_400) }),
+          sessionRow('s6', 'Untitled session', { status: 'new', updatedAt: secondsAgo(40) }),
+        ],
+      },
+    }),
+  },
+  {
+    name: 'sessions-every-folder',
+    about: "every folder's sessions and the archived ones: another folder's opens in a new window",
+    state: base({
+      sessions: {
+        ...NO_SESSIONS,
+        shown: true,
+        allFolders: true,
+        archived: true,
+        can: ALL_CAN,
+        rows: [
+          sessionRow('o1', 'Update the Docker image', { inFolder: false, folderName: 'infra', updatedAt: secondsAgo(90) }),
+          sessionRow('s3', 'Why is startup slow?', { updatedAt: secondsAgo(26 * 3600) }),
+          sessionRow('s9', 'An old idea', { archived: true, updatedAt: secondsAgo(40 * 86_400) }),
+        ],
+      },
+    }),
+  },
+  { name: 'sessions-none', about: 'the sessions list of a folder with none yet', state: base({ sessions: { ...NO_SESSIONS, shown: true, can: ALL_CAN } }) },
+  {
+    name: 'history-paged',
+    about: 'a long conversation: its earlier messages are paged in as it is scrolled up',
+    state: base({ conversation: conversation(finishedTurn(), { hasOlder: true }) }),
+  },
+]
+
+export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS]
 
 export function fixture(name: string): PanelState {
   const found = FIXTURES.find((each) => each.name === name)

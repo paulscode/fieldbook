@@ -233,3 +233,20 @@ export function speedLine(server: ServerView | undefined): string | undefined {
   const rounded = speed >= 100 ? Math.round(speed / 10) * 10 : Math.round(speed)
   return `Your server reads about ${rounded.toLocaleString('en-US')} tokens a second. Short, specific requests work best.`
 }
+
+/**
+ * When something happened, as the sessions list says it: "just now", "12 min ago", "3 h ago", "yesterday", "4 days
+ * ago", then the date. `now` and `time` are in ms since 1970.
+ */
+export function ago(time: number, now: number): string {
+  const seconds = Math.max(0, Math.round((now - time) / 1000))
+  if (seconds < 60) return 'just now'
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 60) return `${minutes} min ago`
+  const hours = Math.round(minutes / 60)
+  if (hours < 24) return `${hours} h ago`
+  const days = Math.round(hours / 24)
+  if (days === 1) return 'yesterday'
+  if (days < 7) return `${days} days ago`
+  return new Date(time).toISOString().slice(0, 10)
+}

@@ -339,6 +339,16 @@ export function projectAll(state: Projection, inputs: Iterable<ProjectorInput>):
   return current
 }
 
+/**
+ * Where a branch from the end of a turn is cut: the seq of the `turn/end` of the turn a summary item closes, when the
+ * history shown holds it.
+ */
+export function turnEndSeq(state: Projection, summaryId: string): number | undefined {
+  const item = state.conversation.items.find((candidate) => candidate.id === summaryId)
+  if (item?.kind !== 'summary' || item.turn === undefined) return undefined
+  return state.memory.events.findLast((event) => event.type === 'turn/end' && whole(record(event.data)['turn']) === item.turn)?.seq
+}
+
 /** The `$events` request joined to an approval or question item, for answering it: that one, and no other. */
 export function interactionFor(state: Projection, itemId: string): Interaction | undefined {
   for (const [eventId, joined] of state.memory.requestItems) if (joined === itemId) return state.memory.interactions.get(eventId)

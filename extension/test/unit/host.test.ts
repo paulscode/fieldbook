@@ -32,6 +32,8 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
   let proxy: string | undefined
   let pick: string | undefined
   const memory = new Map<string, string | undefined>()
+  const documents: { content: string; language: string }[] = []
+  const windows: string[] = []
   let saves = 0
   const env: HostEnvironment = {
     folder: () => current,
@@ -50,6 +52,8 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     recall: (key) => memory.get(key),
     openFile: async (path, line) => void opened.push({ path, line }),
     openLink: async (href) => void links.push(href),
+    openDocument: async (content, language) => void documents.push({ content, language }),
+    openFolderWindow: async (path) => void windows.push(path),
     confirm: async (message, detail, action) => {
       dialogs.push({ message, detail, action })
       await dialogGate
@@ -70,6 +74,8 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     opened,
     links,
     memory,
+    documents,
+    windows,
     dialogs,
     warnings,
     saves: () => saves,
@@ -862,6 +868,209 @@ describe('a message, its answer, and an approval, through the host', () => {
     await until(() => h.state.conversation?.mode === 'askBeforeEdits', 'the mode')
   })
 })
+
+describe('the sessions list, through the host (PLAN §4.8)', () => {
+  const FOLDER = '/home/you/project'
+
+  it("lists this folder's sessions with where each stands, and opens one of them", async () => {
+    const { host: h, backend } = host()
+    const old = backend.addSession({ cwd: FOLDER, title: 'Why is startup slow?', updatedAt: 1000 })
+    const other = backend.addSession({ cwd: '/home/you/other', title: 'Elsewhere', updatedAt: 3000 })
+    const running = backend.addSession({ cwd: FOLDER, title: 'Add CSV export', updatedAt: 2000, running: true })
+    await h.start()
+    await h.handle({ type: 'showSessions', show: true })
+    expect(h.state.sessions).toMatchObject({ shown: true, allFolders: false, can: { search: true, branch: true, archive: true, delete: true } })
+    expect(h.state.sessions.rows.map((row) => [row.title, row.status])).toEqual([
+      ['Add CSV export', 'running'],
+      ['Why is startup slow?', 'finished'],
+    ])
+    // An approval for a session makes it one that needs the person.
+    backend.askApprovalFor(running, 'call_x', 'bash', 'It needs the network.')
+    expect(h.state.sessions.rows[0]).toMatchObject({ id: running, status: 'waiting' })
+    await h.handle({ type: 'sessionFilter', allFolders: true, archived: false })
+    expect(h.state.sessions.rows.map((row) => [row.id, row.inFolder])).toEqual([
+      [other, false],
+      [running, true],
+      [old, true],
+    ])
+    await h.handle({ type: 'openSession', id: old })
+    expect(h.state.conversation?.sessionId).toBe(old)
+    expect(h.state.sessions.shown).toBe(false)
+    expect(h.state.sessions.rows.find((row) => row.id === old)?.current).toBe(true)
+    await h.dispose()
+  })
+
+  it("opens another folder's session in a new window on its folder, which reopens it; and refuses what dsh does not list", async () => {
+    const { host: h, backend, env } = host()
+    const other = backend.addSession({ cwd: '/home/you/other', title: 'Elsewhere' })
+    await h.start()
+    // Only once the person says so, in VS Code's own dialog, naming the folder.
+    await h.handle({ type: 'openSession', id: other })
+    expect(env.dialogs.at(-1)).toMatchObject({ message: 'Open the folder "other" in a new window?', action: 'Open folder' })
+    expect(env.windows).toEqual([])
+    env.answerDialogs(true)
+    await h.handle({ type: 'openSession', id: other })
+    expect(env.windows).toEqual(['/home/you/other'])
+    expect(env.memory.get('fieldbook.session:/home/you/other')).toBe(other)
+    expect(h.state.conversation).toBeUndefined()
+    await h.handle({ type: 'openSession', id: 'session-made-up' })
+    expect(env.windows).toEqual(['/home/you/other'])
+    expect(env.warnings.at(-1)).toMatch(/not one of the agent's sessions/)
+  })
+
+  it("searches the sessions' own words through dsh, with the snippets' hidden characters named, and says when it cannot", async () => {
+    const { host: h, backend } = host()
+    const id = backend.addSession({ cwd: FOLDER, title: 'Retry' })
+    backend.found.set('timer', [{ sessionId: id, snippet: 'the  timer‮ is\nnever cleared' }])
+    await h.start()
+    await h.handle({ type: 'searchSessions', query: 'timer' })
+    expect(backend.searches).toEqual(['timer'])
+    expect(h.state.sessions.search).toEqual({ query: 'timer', state: 'done', more: false, matches: [{ id, snippet: 'the timer⟨U+202E⟩ is never cleared' }] })
+    await h.handle({ type: 'searchSessions', query: '' })
+    expect(h.state.sessions.search).toBeUndefined()
+    backend.searchSessions = async () => {
+      throw new Error('no search here')
+    }
+    await h.handle({ type: 'searchSessions', query: 'timer' })
+    expect(h.state.sessions.search).toMatchObject({ state: 'unavailable', matches: [] })
+  })
+
+  it('renames a session, and the list says its new title', async () => {
+    const { host: h, backend } = host()
+    const id = backend.addSession({ cwd: FOLDER, title: 'Old title' })
+    await h.start()
+    await h.handle({ type: 'renameSession', id, title: '  Retry,\n fixed  ' })
+    expect(h.state.sessions.rows.find((row) => row.id === id)?.title).toBe('Retry, fixed')
+  })
+
+  it("branches a session from its last turn, or from the end of a turn of the open one, names the branch, and opens it", async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.send('First.', [])
+    await until(() => h.state.conversation?.items.some((item) => item.kind === 'summary') === true, 'the first answer')
+    await h.send('Second.', [])
+    await until(() => h.state.conversation?.items.filter((item) => item.kind === 'summary').length === 2, 'the second answer')
+    const source = h.state.conversation?.sessionId ?? ''
+    await h.handle({ type: 'renameSession', id: source, title: 'Retry' })
+    await h.handle({ type: 'branchSession', id: source, at: 's:1' })
+    const fork = backend.forks.at(-1)
+    expect(fork?.from).toBe(source)
+    expect(fork?.atSeq).toBeTypeOf('number')
+    expect(h.state.conversation?.sessionId).toBe(fork?.id)
+    // Up to the end of the first turn: one summary, the first message.
+    expect(h.state.conversation?.items.filter((item) => item.kind === 'user').map((item) => (item.kind === 'user' ? item.text : ''))).toEqual(['First.'])
+    expect(h.state.sessions.rows.find((row) => row.id === fork?.id)?.title).toBe('Retry (branch)')
+    await h.handle({ type: 'branchSession', id: source })
+    expect(backend.forks.at(-1)).toMatchObject({ from: source, atSeq: undefined })
+    // A turn the history shown does not hold: no branch, and the panel says why.
+    const before = backend.forks.length
+    await h.handle({ type: 'branchSession', id: h.state.conversation?.sessionId ?? '', at: 's:9' })
+    expect(backend.forks.length).toBe(before)
+    expect(h.state.notices.at(-1)?.text).toMatch(/could not find where that turn ended/)
+    await h.dispose()
+  })
+
+  it('exports a session as Markdown into a new editor, from the whole of its history', async () => {
+    const { host: h, env } = host()
+    await h.start()
+    await h.send('Explain the retry.', [])
+    await until(() => h.state.conversation?.items.some((item) => item.kind === 'summary') === true, 'the answer')
+    await h.handle({ type: 'exportSession', id: h.state.conversation?.sessionId ?? '' })
+    expect(env.documents).toHaveLength(1)
+    expect(env.documents[0]?.language).toBe('markdown')
+    expect(env.documents[0]?.content).toMatch(/^# Untitled session\n/)
+    expect(env.documents[0]?.content).toContain('```text\nExplain the retry.\n```')
+    expect(env.documents[0]?.content).toContain('```text\nYou said: Explain the retry.\n```')
+    // One editor however often the page asks at once.
+    await Promise.all([1, 2, 3].map(() => h.handle({ type: 'exportSession', id: h.state.conversation?.sessionId ?? '' })))
+    expect(env.documents).toHaveLength(1)
+    await h.dispose()
+  })
+
+  it('archives a running session only once the person says to stop it, leaves it when open, and restores it', async () => {
+    const { host: h, backend, env } = host()
+    await h.start()
+    await h.send('Hello', [])
+    await until(() => h.state.conversation?.items.some((item) => item.kind === 'summary') === true, 'the answer')
+    const id = h.state.conversation?.sessionId ?? ''
+    backend.touch(id, { running: true })
+    await h.handle({ type: 'archiveSession', id, archived: true })
+    expect(env.dialogs.at(-1)).toMatchObject({ message: 'Stop this session and archive it?', action: 'Stop and archive' })
+    expect(backend.archived.has(id)).toBe(false)
+    env.answerDialogs(true)
+    await h.handle({ type: 'archiveSession', id, archived: true })
+    expect(backend.archived.has(id)).toBe(true)
+    expect(h.state.conversation).toBeUndefined()
+    expect(h.state.sessions.rows.some((row) => row.id === id)).toBe(false)
+    await h.handle({ type: 'sessionFilter', allFolders: false, archived: true })
+    expect(h.state.sessions.rows.find((row) => row.id === id)).toMatchObject({ archived: true })
+    await h.handle({ type: 'archiveSession', id, archived: false })
+    expect(backend.archived.has(id)).toBe(false)
+    await h.dispose()
+  })
+
+  it("deletes a session and its subagents' files once confirmed, archived first, and hides it in every window until dsh forgets it", async () => {
+    const env = environment()
+    const { host: h, backend } = host({ env })
+    const id = backend.addSession({ cwd: FOLDER, title: 'To go' })
+    const child = backend.addSession({ cwd: FOLDER, title: 'Its subagent', parent: id })
+    await h.start()
+    await h.handle({ type: 'deleteSession', id })
+    expect(env.dialogs.at(-1)).toMatchObject({ message: 'Delete "To go"?', action: 'Delete' })
+    expect(backend.deletedFiles).toEqual([])
+    env.answerDialogs(true)
+    await h.handle({ type: 'deleteSession', id })
+    expect(backend.archived.has(id)).toBe(true)
+    expect(backend.deletedFiles).toEqual([id, child])
+    expect(h.state.sessions.rows.map((row) => row.id)).toEqual([])
+    // Another window (a host started later) hides it too, archived or not.
+    const later = host({ env, backend })
+    await later.host.start()
+    await later.host.handle({ type: 'sessionFilter', allFolders: true, archived: true })
+    expect(later.host.state.sessions.rows.map((row) => row.id)).toEqual([])
+    await h.dispose()
+    await later.host.dispose()
+  })
+
+  it('reopens the session this folder last had, in any window; otherwise its newest; never an archived one', async () => {
+    const env = environment()
+    const backend = new FakeBackend()
+    const older = backend.addSession({ cwd: FOLDER, title: 'Older', updatedAt: 1000 })
+    const newer = backend.addSession({ cwd: FOLDER, title: 'Newer', updatedAt: 2000 })
+    backend.addSession({ cwd: FOLDER, title: 'Blank', updatedAt: 3000, turns: 0 })
+    const first = host({ env, backend })
+    await first.host.start()
+    expect(first.host.state.conversation?.sessionId).toBe(newer)
+    env.memory.set('fieldbook.session:/home/you/project', older)
+    const second = host({ env, backend })
+    await second.host.start()
+    expect(second.host.state.conversation?.sessionId).toBe(older)
+    backend.archived.add(older)
+    const third = host({ env, backend })
+    await third.host.start()
+    expect(third.host.state.conversation?.sessionId).toBe(newer)
+    for (const each of [first, second, third]) await each.host.dispose()
+  })
+
+  it('marks a session unread when it changed after the person last saw it here', async () => {
+    const { host: h, backend } = host()
+    const other = backend.addSession({ cwd: FOLDER, title: 'Other', updatedAt: 1000 })
+    await h.start()
+    h.setVisible(true)
+    await h.handle({ type: 'openSession', id: other })
+    await h.send('Hello', [])
+    await until(() => h.state.conversation?.items.some((item) => item.kind === 'summary') === true, 'the answer')
+    await h.handle({ type: 'action', action: 'newSession' })
+    expect(h.state.sessions.rows.find((row) => row.id === other)?.unread).toBe(false)
+    backend.touch(other, { updatedAt: Date.now() + 60_000 })
+    expect(h.state.sessions.rows.find((row) => row.id === other)?.unread).toBe(true)
+    await h.handle({ type: 'openSession', id: other })
+    await h.handle({ type: 'action', action: 'newSession' })
+    expect(h.state.sessions.rows.find((row) => row.id === other)?.unread).toBe(false)
+    await h.dispose()
+  })
+})
+
 describe('messages that wait, through the host (PLAN §4.4)', () => {
   it('changes, takes back or steers only a message the conversation shows waiting, keeping its chips', async () => {
     const { host: h, backend } = host()
@@ -902,3 +1111,107 @@ describe('messages that wait, through the host (PLAN §4.4)', () => {
   })
 })
 
+describe('a session deleted, and what the reviews found', () => {
+  const FOLDER = '/home/you/project'
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+  it("deletes a session's subagents named as dsh names them (bare UUIDs), stops it even when this window thought it archived, and says so first", async () => {
+    const env = environment()
+    const { host: h, backend } = host({ env })
+    const id = backend.addSession({ cwd: FOLDER, title: 'To go', running: true })
+    const child = backend.addSession({ cwd: FOLDER, title: 'Its subagent', parent: id })
+    const grandchild = backend.addSession({ cwd: FOLDER, title: 'Its subagent’s', parent: child })
+    expect(child).toMatch(UUID)
+    await h.start()
+    // This window read it as archived; another window restored it and it runs again.
+    backend.archived.add(id)
+    await h.reloadSessions()
+    backend.archived.delete(id)
+    env.answerDialogs(true)
+    await h.handle({ type: 'deleteSession', id })
+    expect(env.dialogs.at(-1)?.detail).toMatch(/^If it is running, it is stopped first\./)
+    expect(env.dialogs.at(-1)?.detail).toContain('Until the agent next starts, it still holds what it read of the session in memory, and keeps its ID among the archived sessions')
+    expect(backend.archiveCalls.at(-1)).toEqual({ sessionId: id, archived: true, stopActivity: true })
+    expect(backend.deletedFiles).toEqual([id, child, grandchild])
+    expect(JSON.parse(env.memory.get('fieldbook.deletedSessions') ?? '[]')).toEqual([id, child, grandchild])
+  })
+
+  it('remembers each session deleted before its files go: a failure partway leaves what was done hidden, and says so', async () => {
+    const env = environment()
+    const { host: h, backend } = host({ env })
+    const id = backend.addSession({ cwd: FOLDER, title: 'To go' })
+    const child = backend.addSession({ cwd: FOLDER, title: 'Its subagent', parent: id })
+    backend.failDelete.add(child)
+    await h.start()
+    env.answerDialogs(true)
+    await h.handle({ type: 'deleteSession', id })
+    expect(backend.deletedFiles).toEqual([id])
+    expect(JSON.parse(env.memory.get('fieldbook.deletedSessions') ?? '[]')).toEqual([id, child])
+    expect(h.state.notices.at(-1)?.text).toMatch(/EACCES/)
+    expect(h.state.sessions.rows).toEqual([])
+  })
+
+  it('hides, and refuses everything asked of, a session another window deleted: open, rename, branch, export, archive, search', async () => {
+    const env = environment()
+    const backend = new FakeBackend()
+    const id = backend.addSession({ cwd: FOLDER, title: 'Gone elsewhere' })
+    const keep = backend.addSession({ cwd: FOLDER, title: 'Kept' })
+    backend.found.set('gone', [{ sessionId: id, snippet: 'gone' }, { sessionId: keep, snippet: 'kept' }])
+    const { host: h } = host({ env, backend })
+    await h.start()
+    await h.handle({ type: 'showSessions', show: true })
+    expect(h.state.sessions.rows.map((row) => row.id)).toContain(id)
+    // The other window deletes it.
+    env.memory.set('fieldbook.deletedSessions', JSON.stringify([id]))
+    await h.reloadSessions()
+    expect(h.state.sessions.rows.map((row) => row.id)).toEqual([keep])
+    env.answerDialogs(true)
+    const before = { forks: backend.forks.length, archives: backend.archiveCalls.length, documents: env.documents.length }
+    for (const intent of [
+      { type: 'openSession', id },
+      { type: 'renameSession', id, title: 'Back' },
+      { type: 'branchSession', id },
+      { type: 'exportSession', id },
+      { type: 'archiveSession', id, archived: false },
+      { type: 'deleteSession', id },
+    ] as const) {
+      await h.handle(intent)
+    }
+    expect(h.state.conversation?.sessionId).not.toBe(id)
+    expect({ forks: backend.forks.length, archives: backend.archiveCalls.length, documents: env.documents.length }).toEqual(before)
+    await h.handle({ type: 'searchSessions', query: 'gone' })
+    expect(h.state.sessions.search?.matches.map((match) => match.id)).toEqual([keep])
+    // And this window merges the other's list when it deletes one itself.
+    await h.handle({ type: 'deleteSession', id: keep })
+    expect(JSON.parse(env.memory.get('fieldbook.deletedSessions') ?? '[]').sort()).toEqual([id, keep].sort())
+  })
+
+  it('opens no archived session, which would refuse every step, and says to restore it', async () => {
+    const { host: h, backend } = host()
+    const id = backend.addSession({ cwd: FOLDER, title: 'Archived' })
+    backend.archived.add(id)
+    await h.start()
+    await h.handle({ type: 'openSession', id })
+    await h.handle({ type: 'action', action: 'openSession', target: id })
+    expect(h.state.conversation).toBeUndefined()
+    expect(h.state.notices.at(-1)?.text).toBe('That session is archived, and does not run: restore it first, from its actions in the list.')
+  })
+
+  it("names a branch after the first session's own title, not the panel's drawing of it, and gives the rename box that title", async () => {
+    const { host: h, backend } = host()
+    const id = backend.addSession({ cwd: FOLDER, title: 'Look‮ here' })
+    await h.start()
+    expect(h.state.sessions.rows[0]).toMatchObject({ title: 'Look⟨U+202E⟩ here', editTitle: 'Look‮ here' })
+    await h.handle({ type: 'branchSession', id })
+    const branch = backend.forks.at(-1)?.id ?? ''
+    expect(h.state.sessions.rows.find((row) => row.id === branch)?.editTitle).toBe('Look‮ here (branch)')
+  })
+
+  it('says when dsh found more sessions than it lists', async () => {
+    const { host: h, backend } = host()
+    backend.searchSessions = async () => ({ matches: [], hasMore: true })
+    await h.start()
+    await h.handle({ type: 'searchSessions', query: 'x' })
+    expect(h.state.sessions.search).toMatchObject({ state: 'done', more: true })
+  })
+})

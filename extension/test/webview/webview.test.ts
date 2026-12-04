@@ -1,6 +1,7 @@
 // The panel's own logic, without a browser: its end of the bridge, and how it reads links the model wrote.
 import { describe, expect, it } from 'vitest'
 import type { PanelMessage } from '../../src/shared/bridge.ts'
+import { NO_SESSIONS } from '../../src/shared/model.ts'
 import type { PanelState } from '../../src/shared/model.ts'
 import { connectPanel } from '../../src/webview/host.ts'
 import { fileTarget } from '../../src/webview/Markdown.tsx'
@@ -17,6 +18,7 @@ const STATE = {
   settings: { sendWithEnter: true, showThinking: 'folded' },
   folder: undefined,
   privacy: [],
+  sessions: NO_SESSIONS,
 } as PanelState
 
 function page() {

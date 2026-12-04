@@ -66,7 +66,7 @@ const tests: [string, () => Promise<void>][] = [
     'its commands are registered',
     async () => {
       const commands = await vscode.commands.getCommands(true)
-      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus']) {
+      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.showSessions', 'fieldbook.sessionsList', 'fieldbook.reopenLastSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus']) {
         assert.ok(commands.includes(id), `${id} is registered`)
       }
     },
@@ -182,6 +182,28 @@ const tests: [string, () => Promise<void>][] = [
       await until(() => host.state.composer.offered.some((chip) => chip.kind === 'file' && chip.path === 'math.js'), 'the file offered')
       assert.equal(host.state.composer.offered.some((chip) => chip.kind === 'file' && chip.path.startsWith('a-')), false)
       await vscode.workspace.getConfiguration('files').update('exclude', undefined, vscode.ConfigurationTarget.Global)
+    },
+  ],
+  [
+    "the view's ≡ button opens and closes the sessions list, and Show Sessions picks one in VS Code's own picker",
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
+      const other = fake.addSession({ cwd: workspace, title: 'An earlier session', updatedAt: 1000 })
+      await vscode.commands.executeCommand('fieldbook.sessionsList')
+      await until(() => panelState(testing.messages.sent)?.sessions.shown === true, 'the list in the panel')
+      assert.ok(host.state.sessions.rows.some((row) => row.id === other && row.title === 'An earlier session'))
+      await vscode.commands.executeCommand('fieldbook.sessionsList')
+      await until(() => panelState(testing.messages.sent)?.sessions.shown === false, 'the list closed')
+      const showing = vscode.commands.executeCommand('fieldbook.showSessions')
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      // Newest first: the session open now, then the earlier one. Down once, and accept.
+      await vscode.commands.executeCommand('workbench.action.quickOpenSelectNext')
+      await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem')
+      await showing
+      await until(() => host.state.conversation?.sessionId === other, 'the session picked, open')
     },
   ],
   [

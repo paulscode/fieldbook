@@ -4,6 +4,7 @@
 import * as vscode from 'vscode'
 import type { HostMessage } from '../shared/bridge.ts'
 import type { Mode } from '../shared/model.ts'
+import { noIcons } from '../shared/text.ts'
 import { GatewayBackend } from './backend/gateway-backend.ts'
 import { openAgent } from './backend/connection.ts'
 import { FieldbookHost } from './host.ts'
@@ -104,6 +105,32 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     vscode.commands.registerCommand('fieldbook.steer', async () => {
       await reveal()
       bridge.steer()
+    }),
+    vscode.commands.registerCommand('fieldbook.reopenLastSession', async () => {
+      await reveal()
+      await state.host.reopenLastSession()
+    }),
+    // The view's ≡ button: the list in the panel, opened or closed.
+    vscode.commands.registerCommand('fieldbook.sessionsList', async () => {
+      await reveal()
+      await state.host.handle({ type: 'showSessions', show: !state.host.state.sessions.shown })
+    }),
+    vscode.commands.registerCommand('fieldbook.showSessions', async () => {
+      // VS Code's own picker of this folder's sessions, which a screen reader knows well; the panel's list has the rest.
+      await reveal()
+      await state.host.reloadSessions()
+      const words: Readonly<Record<string, string>> = { running: 'running', waiting: 'needs you', finished: 'finished', failed: 'failed', new: 'not started' }
+      const items = state.host.state.sessions.rows
+        .filter((row) => row.inFolder && row.parentId === undefined)
+        .map((row) => ({
+          // The title is the model's words: an icon it names ($(…)) is shown as the text it is, never drawn.
+          label: `${row.current ? '$(arrow-right) ' : ''}${noIcons(row.title)}`,
+          description: [words[row.status] ?? row.status, row.unread ? 'unread' : '', row.archived ? 'archived' : '', row.current ? 'open here' : ''].filter((word) => word !== '').join(' · '),
+          detail: row.updatedAt === undefined ? undefined : new Date(row.updatedAt).toLocaleString(),
+          id: row.id,
+        }))
+      const picked = await vscode.window.showQuickPick(items, { title: 'Fieldbook: the sessions of this folder', placeHolder: 'Type to find a session by its title', matchOnDescription: true })
+      if (picked !== undefined) await state.host.handle({ type: 'openSession', id: picked.id })
     }),
     vscode.commands.registerCommand('fieldbook.switchMode', async () => {
       const picked = await vscode.window.showQuickPick(

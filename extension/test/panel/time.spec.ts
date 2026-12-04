@@ -69,7 +69,7 @@ test("a state the page cannot read: it says so with the log a click away, tells 
   const alert = page.getByRole('alert').filter({ hasText: 'The panel could not read what Fieldbook sent.' })
   await expect(alert).toBeVisible()
   // What it drew before stays.
-  await expect(page.locator('.title')).toHaveText('Fix the flaky retry test')
+  await expect(page.locator('.title bdi')).toHaveText('Fix the flaky retry test')
   expect(await ofType(panel, 'unreadable')).toEqual([{ type: 'unreadable', where: 'state.status.phase' }])
   await alert.getByRole('button', { name: 'Show log' }).click()
   expect(await ofType(panel, 'action')).toEqual([{ type: 'action', action: 'showLog' }])

@@ -552,6 +552,74 @@ export interface PanelNotice {
   readonly actions: readonly Action[]
 }
 
+// --- The sessions ---
+
+/**
+ * Where a session stands, for the list (PLAN §4.8).
+ * - `running`: a turn runs (the model writes, a tool runs, or a subagent of it works).
+ * - `waiting`: it waits for the person: an approval, questions, or a plan's review.
+ * - `finished`: its last turn ended.
+ * - `failed`: its last turn ended in a failure of the server's, which "Continue" picks up again.
+ * - `new`: nothing was sent in it yet.
+ */
+export type SessionStatus = 'running' | 'waiting' | 'finished' | 'failed' | 'new'
+
+/** One session in the list. */
+export interface SessionRow {
+  readonly id: string
+  /** Its title (from its first prompt, or the person's), with hidden characters named; "Untitled session" without one. */
+  readonly title: string
+  /**
+   * Its title as dsh keeps it, on one line, for the rename box to start from: so that a rename does not write the
+   * names the panel gives hidden characters back into it. Empty without one.
+   */
+  readonly editTitle: string
+  /** The last part of its folder's path: said when the list shows every folder's sessions. */
+  readonly folderName: string
+  /** Its folder is the one this panel works on: only those open here. */
+  readonly inFolder: boolean
+  readonly status: SessionStatus
+  /** When it last changed, in ms since 1970. */
+  readonly updatedAt: number | undefined
+  /** Something happened in it since the person last had it open here. */
+  readonly unread: boolean
+  /** The session the panel shows. */
+  readonly current: boolean
+  readonly archived: boolean
+  /** For a subagent's session: the session that started it. It is listed under that one. */
+  readonly parentId: string | undefined
+}
+
+/** The sessions list (the ≡ button, a click on the title, or "Fieldbook: Show Sessions"). */
+export interface SessionsView {
+  /** The list is open in the panel. */
+  readonly shown: boolean
+  /** Every folder's sessions, not only this one's. */
+  readonly allFolders: boolean
+  /** Archived sessions too. */
+  readonly archived: boolean
+  /** Newest first, each subagent's session after the session that started it. */
+  readonly rows: readonly SessionRow[]
+  /**
+   * What dsh found for the words searched in the sessions' own text (`searching` until it answers; `unavailable` when
+   * it cannot search). The page matches titles itself.
+   */
+  readonly search:
+    | {
+        readonly query: string
+        readonly state: 'searching' | 'done' | 'unavailable'
+        /** dsh found more sessions than it returns (20, in every folder): the words could be narrower. */
+        readonly more: boolean
+        readonly matches: readonly { readonly id: string; readonly snippet: string }[]
+      }
+    | undefined
+  /** What the agent can do to a session here: buttons for the rest are not drawn. */
+  readonly can: { readonly search: boolean; readonly branch: boolean; readonly archive: boolean; readonly delete: boolean }
+}
+
+/** The list before anything is known of the sessions: closed, empty, nothing it can do. */
+export const NO_SESSIONS: SessionsView = { shown: false, allFolders: false, archived: false, rows: [], search: undefined, can: { search: false, branch: false, archive: false, delete: false } }
+
 /** Settings that change how the panel draws. */
 export interface PanelSettings {
   readonly sendWithEnter: boolean
@@ -585,4 +653,5 @@ export interface PanelState {
   readonly composer: Composer
   readonly notices: readonly PanelNotice[]
   readonly settings: PanelSettings
+  readonly sessions: SessionsView
 }

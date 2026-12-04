@@ -59,9 +59,9 @@ test('Tab reaches every control, in the order they are drawn, each with a visibl
     })
     if (!ring) unringed.push(here)
   }
-  // The notice's button, one row of the conversation, the status line's button, what each waiting message offers,
-  // the box and the row under it.
-  const order = [/Open/, /article/, /Show output/, /Change: Then run/, /Steer now: Then run/, /Take back: Then run/, /Take back: Use vi/, /Message to Fieldbook/, /Mode/, /Attach a file/, /^button Stop$/, /^button Steer$/, /Queue/, /The server/, /Context/]
+  // The title (which opens the sessions list), the notice's button, one row of the conversation, the status line's
+  // button, what each waiting message offers, the box and the row under it.
+  const order = [/^button Fix the flaky retry test/, /Open/, /article/, /Show output/, /Change: Then run/, /Steer now: Then run/, /Take back: Then run/, /Take back: Use vi/, /Message to Fieldbook/, /Mode/, /Attach a file/, /^button Stop$/, /^button Steer$/, /Queue/, /The server/, /Context/]
   const at = order.map((name) => visited.findIndex((entry) => name.test(entry)))
   expect(at.every((index) => index !== -1), visited.join('\n')).toBe(true)
   expect([...at].sort((a, b) => a - b)).toEqual(at)

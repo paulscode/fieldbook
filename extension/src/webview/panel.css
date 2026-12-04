@@ -1151,9 +1151,178 @@ button.tool-line:hover:not(:disabled) {
   overflow: hidden;
   font-size: 0.9em;
 }
+
+/* --- The title, which opens the sessions list --- */
+
+.title-button {
+  font: inherit;
+  font-weight: 600;
+  color: var(--vscode-foreground);
+  background: none;
+  border: 1px solid transparent;
+  padding: 0;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.title-button:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+}
+
+.title-caret {
+  color: var(--vscode-descriptionForeground);
+}
+
+/* --- The sessions list (PLAN §4.8) --- */
+
+.sessions {
+  flex: 1 1 0;
+  min-height: 25vh;
+  overflow-y: auto;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+}
+
+.sessions-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.sessions-search {
+  width: 100%;
+  padding: 3px 6px;
+}
+
+.sessions-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.sessions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0 6px;
+  padding: 3px 4px;
+  border-left: 3px solid transparent;
+}
+
+.session.current {
+  border-left-color: var(--vscode-focusBorder, var(--vscode-contrastActiveBorder));
+  background: var(--vscode-list-inactiveSelectionBackground, transparent);
+}
+
+/* A subagent's session, inside the session that started it. */
+.session-children {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 12px;
+}
+
+.session-restore {
+  grid-column: 2;
+  justify-self: end;
+}
+
+.session-open[aria-disabled='true'] {
+  cursor: default;
+  text-decoration: none;
+}
+
 .queued-lost {
   flex-shrink: 0;
   font-size: 0.9em;
+}
+
+.session-open {
+  grid-column: 1;
+  color: var(--vscode-foreground);
+  background: none;
+  border: 1px solid transparent;
+  padding: 0;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.session-open:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+}
+
+.session.unread .session-title {
+  font-weight: 600;
+}
+
+.session-mark {
+  display: inline-block;
+  width: 1.2em;
+}
+
+.session.status-failed .session-mark {
+  color: var(--vscode-errorForeground);
+}
+
+.session.status-waiting .session-mark,
+.session.status-running .session-mark {
+  color: var(--vscode-editorWarning-foreground, var(--vscode-foreground));
+}
+
+/* The unread mark: a dot of the theme's own badge colour, said in words beside it too. */
+.session-unread {
+  display: inline-block;
+  width: 0.5em;
+  height: 0.5em;
+  margin-right: 4px;
+  border-radius: 50%;
+  background: var(--vscode-activityBarBadge-background, var(--vscode-focusBorder));
+  border: 1px solid var(--vscode-contrastBorder, transparent);
+  vertical-align: middle;
+}
+
+.session-actions-toggle {
+  grid-column: 2;
+  grid-row: 1;
+  align-self: start;
+}
+
+.session-facts,
+.session-snippet {
+  grid-column: 1 / -1;
+  font-size: 0.9em;
+  padding-left: 1.2em;
+  overflow-wrap: anywhere;
+}
+
+.session-actions,
+.session-rename {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 0 4px 1.2em;
+}
+
+.session-rename input {
+  flex: 1 1 12em;
+  min-width: 0;
+  padding: 2px 4px;
+}
+
+button.danger {
+  color: var(--vscode-errorForeground);
 }
 
 .plan-feedback textarea,
@@ -1171,3 +1340,7 @@ button.tool-line:hover:not(:disabled) {
   white-space: nowrap;
 }
 
+.summary-branch {
+  align-self: flex-start;
+  font-size: 0.9em;
+}

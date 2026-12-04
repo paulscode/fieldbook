@@ -2,7 +2,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { MODES } from '../../src/shared/model.ts'
+import { MODES, NO_SESSIONS } from '../../src/shared/model.ts'
 import type { ApprovalItem, Item, PanelSettings, PanelState, ToolItem } from '../../src/shared/model.ts'
 import { App } from '../../src/webview/App.tsx'
 import { ItemView } from '../../src/webview/items.tsx'
@@ -141,6 +141,7 @@ describe("the session's mode, in the message box", () => {
     settings: SETTINGS,
     folder: { path: FOLDER, name: 'project', several: false },
     privacy: [],
+    sessions: NO_SESSIONS,
   })
   const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, send: () => undefined } }))
 
@@ -174,6 +175,7 @@ describe('the folder, named in the panel', () => {
     settings: SETTINGS,
     folder: { path: FOLDER, name: 'project', several: false },
     privacy: [],
+    sessions: NO_SESSIONS,
   })
   const text = (panel: PanelState): string =>
     renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, send: () => undefined } }))
@@ -262,5 +264,82 @@ describe('pictures the model puts in its answer', () => {
 describe('the real folder, on the card', () => {
   it('says where the command really runs once the host has looked', () => {
     expect(drawn({ ...APPROVAL, runsIn: '/home/you/project/lnk', realPath: '/etc', outsideFolder: true })).toContain("In /home/you/project/lnk (really /etc) ⚠ It runs outside this session's folder")
+  })
+})
+
+describe('a turn that ended', () => {
+  const SUMMARY = { kind: 'summary', id: 's:1', turn: 1, time: 0, outcome: 'completed', reason: 'completed', durationMs: 4000, tokens: undefined, steps: 1, filesChanged: [], error: undefined } as const
+  const card = (context: { sessionId: string | undefined; running: boolean; reread: string | undefined; branch: boolean }): string =>
+    renderToStaticMarkup(createElement(ItemView, { item: SUMMARY, send: () => undefined, settings: SETTINGS, folder: FOLDER, context }))
+
+  it('offers a branch from its end only while no turn runs, and where the agent can branch', () => {
+    expect(card({ sessionId: 's', running: false, reread: undefined, branch: true })).toContain('Branch from here')
+    expect(card({ sessionId: 's', running: true, reread: undefined, branch: true })).not.toContain('Branch from here')
+    expect(card({ sessionId: 's', running: false, reread: undefined, branch: false })).not.toContain('Branch from here')
+  })
+})
+
+describe('the sessions list and the waiting messages, drawn', () => {
+  const state = (extra: Partial<PanelState>): PanelState => ({
+    blocker: undefined,
+    agent: { state: 'ready', dshVersion: '0.2.2-rc.5' },
+    server: { host: 'ai-server.local', state: 'ok', preset: 'speed', readsPerSecond: 200, checkedAt: 0 },
+    status: undefined,
+    conversation: undefined,
+    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }, { mode: 'plan', ...MODES.plan }], newSession: { mode: 'edit', thinking: false } },
+    notices: [],
+    settings: SETTINGS,
+    folder: { path: FOLDER, name: 'project', several: false },
+    privacy: [],
+    sessions: NO_SESSIONS,
+    ...extra,
+  })
+  const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, send: () => undefined } }))
+  const row = (id: string, extra: Partial<PanelState['sessions']['rows'][number]> = {}) => ({ id, title: `Session ${id}`, editTitle: `Session ${id}`, folderName: 'project', inFolder: true, status: 'finished' as const, updatedAt: 0, unread: false, current: false, archived: false, parentId: undefined, ...extra })
+
+  it('draws the list instead of the conversation, each session with its status in words and its actions', () => {
+    const markup = page(
+      state({
+        sessions: { ...NO_SESSIONS, shown: true, rows: [row('a', { status: 'running', current: true }), row('b', { status: 'waiting', unread: true }), row('c', { parentId: 'a', status: 'running' })], can: { search: true, branch: true, archive: true, delete: true } },
+      }),
+    )
+    expect(markup).toContain('aria-expanded="true"')
+    expect(markup).toContain('>Sessions</h2>')
+    expect(markup).toContain('Find a session by its title or its words')
+    expect(markup).toMatch(/running · unread|needs you · .* · unread/)
+    // A subagent's session is inside its parent's entry: by where it is, not by words in its title.
+    expect(markup).toMatch(/<ul class="session-children" aria-label="Subagents of Session a"><li class="session child[^"]*"><button[^>]*>.*Session c<\/bdi>/)
+    expect(markup).not.toContain('Subagent: Session c')
+    expect(markup).toContain('subagent · ')
+    expect(markup).toContain('aria-current="true"')
+    expect(markup.match(/class="link session-actions-toggle"/g)).toHaveLength(2)
+    expect(markup).toContain('3 sessions')
+  })
+
+  it('draws each waiting message with what can be done to it from the keyboard', () => {
+    const conversation = {
+      sessionId: 's',
+      cwd: FOLDER,
+      workingDirectory: FOLDER,
+      title: undefined,
+      preset: 'fieldbook',
+      mode: 'edit' as const,
+      thinking: false,
+      running: true,
+      todos: undefined,
+      items: [],
+      queued: [
+        { id: 'm1', text: 'Then run it.', chips: [], steering: false, editable: true },
+        { id: 'm2', text: 'Not that.', chips: [], steering: true, editable: false },
+      ],
+      hasOlder: false,
+      context: { window: undefined, used: undefined },
+    }
+    const markup = page(state({ conversation }))
+    expect(markup).toContain('Queued for when the turn ends: ')
+    expect(markup).toContain('Into the running turn: ')
+    expect(markup.match(/>Change</g)).toHaveLength(1)
+    expect(markup.match(/>Steer now</g)).toHaveLength(1)
+    expect(markup.match(/>Take back</g)).toHaveLength(2)
   })
 })

@@ -2,8 +2,9 @@
 import { describe, expect, it } from 'vitest'
 import type { Item, PanelSettings, ToolItem } from '../../src/shared/model.ts'
 import { keyAction } from '../../src/webview/Composer.tsx'
+import { rowFacts } from '../../src/webview/Sessions.tsx'
 import { approvalKey } from '../../src/webview/items.tsx'
-import { clock, contextMeter, exploredTitle, finishedSentences, lineDiff, rowsOf, speedLine, spoken, statusLead, statusParts, statusWords, tokensShort } from '../../src/webview/view.ts'
+import { ago, clock, contextMeter, exploredTitle, finishedSentences, lineDiff, rowsOf, speedLine, spoken, statusLead, statusParts, statusWords, tokensShort } from '../../src/webview/view.ts'
 
 const FOLDED: PanelSettings = { sendWithEnter: true, showThinking: 'folded' }
 
@@ -135,5 +136,24 @@ describe('numbers in words', () => {
     expect(contextMeter(undefined, 262_144, 196)).toBeUndefined()
     expect(speedLine({ host: 'h', state: 'ok', preset: undefined, readsPerSecond: 196, checkedAt: undefined })).toBe('Your server reads about 200 tokens a second. Short, specific requests work best.')
     expect(speedLine(undefined)).toBeUndefined()
+  })
+})
+
+describe('the sessions list, in words', () => {
+  const NOW = Date.UTC(2026, 11, 3, 12)
+  it('says when, as people do', () => {
+    expect(ago(NOW - 20_000, NOW)).toBe('just now')
+    expect(ago(NOW - 12 * 60_000, NOW)).toBe('12 min ago')
+    expect(ago(NOW - 3 * 3_600_000, NOW)).toBe('3 h ago')
+    expect(ago(NOW - 26 * 3_600_000, NOW)).toBe('yesterday')
+    expect(ago(NOW - 4 * 86_400_000, NOW)).toBe('4 days ago')
+    expect(ago(Date.UTC(2026, 10, 1), NOW)).toBe('2026-11-01')
+    expect(ago(NOW + 5000, NOW)).toBe('just now')
+  })
+
+  it("says each session's facts in a line: status, when, unread, archived, its folder when every folder is shown", () => {
+    const row = { id: 'a', title: 'A', editTitle: 'A', folderName: 'other', inFolder: false, status: 'waiting' as const, updatedAt: NOW - 12 * 60_000, unread: true, current: false, archived: true, parentId: undefined }
+    expect(rowFacts(row, NOW, true)).toBe('needs you · 12 min ago · unread · archived · in other')
+    expect(rowFacts({ ...row, status: 'running', unread: false, archived: false }, NOW, false)).toBe('running')
   })
 })

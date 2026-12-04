@@ -32,6 +32,9 @@ import type {
   QuestionItem,
   QueuedMessage,
   ServerView,
+  SessionRow,
+  SessionStatus,
+  SessionsView,
   StatusLine,
   SummaryItem,
   TextItem,
@@ -291,6 +294,35 @@ const isComposer = record<Composer>({
 const isNotice = record<PanelNotice>({ id: isString, tone: TONES, text: isString, actions: arrayOf(isAction) })
 const isSettings = record<PanelSettings>({ sendWithEnter: isBoolean, showThinking: oneOf('folded', 'open', 'hidden') })
 
+const isSessionRow = record<SessionRow>({
+  id: isString,
+  title: isString,
+  editTitle: isString,
+  folderName: isString,
+  inFolder: isBoolean,
+  status: oneOf<SessionStatus>('running', 'waiting', 'finished', 'failed', 'new'),
+  updatedAt: optional(isNumber),
+  unread: isBoolean,
+  current: isBoolean,
+  archived: isBoolean,
+  parentId: optional(isString),
+})
+const isSessions = record<SessionsView>({
+  shown: isBoolean,
+  allFolders: isBoolean,
+  archived: isBoolean,
+  rows: arrayOf(isSessionRow),
+  search: optional(
+    record<NonNullable<SessionsView['search']>>({
+      query: isString,
+      state: oneOf('searching', 'done', 'unavailable'),
+      more: isBoolean,
+      matches: arrayOf(record<NonNullable<SessionsView['search']>['matches'][number]>({ id: isString, snippet: isString })),
+    }),
+  ),
+  can: record<SessionsView['can']>({ search: isBoolean, branch: isBoolean, archive: isBoolean, delete: isBoolean }),
+})
+
 /** Every field of the state but the conversation: a `set` patch is checked by its key's guard. */
 export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversation'>]-?: Guard<PanelState[K]> } = {
   blocker: optional(isBlocker),
@@ -302,6 +334,7 @@ export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversat
   composer: isComposer,
   notices: arrayOf(isNotice),
   settings: isSettings,
+  sessions: isSessions,
 }
 
 export const isPanelState = record<PanelState>({ ...STATE_FIELDS, conversation: optional(isConversation) })

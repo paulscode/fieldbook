@@ -64,6 +64,22 @@
         "icon": "$(add)"
       },
       {
+        "command": "fieldbook.showSessions",
+        "title": "Show Sessions",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.reopenLastSession",
+        "title": "Reopen Last Session",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.sessionsList",
+        "title": "Sessions",
+        "category": "Fieldbook",
+        "icon": "$(list-unordered)"
+      },
+      {
         "command": "fieldbook.stop",
         "title": "Stop",
         "category": "Fieldbook",
@@ -107,11 +123,20 @@
           "command": "fieldbook.newSession",
           "when": "view == fieldbook.panel",
           "group": "navigation"
+        },
+        {
+          "command": "fieldbook.sessionsList",
+          "when": "view == fieldbook.panel",
+          "group": "navigation"
         }
       ],
       "commandPalette": [
         {
           "command": "fieldbook.statusMenu",
+          "when": "false"
+        },
+        {
+          "command": "fieldbook.sessionsList",
           "when": "false"
         }
       ]

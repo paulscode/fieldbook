@@ -1,7 +1,10 @@
 // The AgentBackend over dsh's web gateway, at the pinned version: the shared gateway client and its calls, through
 // one connection that comes back by itself after the agent restarts or the socket drops.
-import { realpath } from 'node:fs/promises'
+import { lstat, readdir, realpath, rm } from 'node:fs/promises'
+import { join } from 'node:path'
 import {
+  archivedSessions,
+  archiveSession,
   cancelTurn,
   checkSessionFolder,
   createSession,
@@ -12,12 +15,14 @@ import {
   modelCatalog,
   promptSession,
   renameSession,
+  searchSessions,
   selectModel,
   sessionEvents,
   setAgentSubagentLimit,
+  unarchiveSession,
   updateQueue,
 } from '@fieldbook/shared'
-import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
+import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionEvent, SessionMatch, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import { FolderRefusedError } from './AgentBackend.ts'
 import type {
@@ -45,10 +50,13 @@ export const GATEWAY_CAPABILITIES: BackendCapabilities = {
   perSessionMode: true,
   planReview: false,
   questions: true,
-  fork: false,
+  fork: true,
   compact: false,
   goals: false,
   subagents: false,
+  search: true,
+  archive: true,
+  deleteSessions: true,
 }
 
 /**
@@ -56,6 +64,12 @@ export const GATEWAY_CAPABILITIES: BackendCapabilities = {
  * most a few hundred (a turn longer than that is cut where the messages run out).
  */
 export const HISTORY_PAGE: { readonly maxMessages: number; readonly turnWindow: TurnWindow } = { maxMessages: 200, turnWindow: { minMessages: 30, minTurns: 1 } }
+
+/**
+ * The shape of dsh's session IDs, which name a session's own folder in its home: `session-<uuid>` for a session, a
+ * bare UUID for a subagent's (dsh-subagent names its children so). Nothing else is deleted.
+ */
+export const SESSION_ID = /^(session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 /** dsh's permission presets for Fieldbook's modes. Plan is read-only with dsh's plan mode on. */
 const PERMISSION: Readonly<Record<Mode, string>> = {
@@ -151,6 +165,72 @@ export class GatewayBackend implements AgentBackend {
 
   onSessionsChanged(listener: (change: SessionNotice) => void): Disposable {
     return subscribe(this.#sessionListeners, listener)
+  }
+
+  archivedSessions(): Promise<readonly string[]> {
+    return this.#call((client) => archivedSessions(client))
+  }
+
+  async setArchived(sessionId: string, archived: boolean, options: { readonly stopActivity?: boolean } = {}): Promise<void> {
+    if (archived) await this.#call((client) => archiveSession(client, sessionId, { stopActivity: options.stopActivity === true }))
+    else await this.#call((client) => unarchiveSession(client, sessionId))
+  }
+
+  searchSessions(query: string): Promise<{ readonly matches: readonly SessionMatch[]; readonly hasMore: boolean }> {
+    return this.#call((client) => searchSessions(client, query))
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<string> {
+    return (await this.#call((client) => renameSession(client, sessionId, title))).title
+  }
+
+  async forkSession(sessionId: string, atSeq?: number): Promise<string> {
+    return (await this.#call((client) => forkSession(client, sessionId, atSeq))).sessionId
+  }
+
+  async readHistory(sessionId: string): Promise<readonly SessionEvent[]> {
+    const pages: (readonly SessionEvent[])[] = []
+    let before: number | undefined
+    // Pinned to the end the first page read, so that what happens meanwhile does not shift the pages.
+    let through: number | undefined
+    for (;;) {
+      const page = await this.#call((client) => sessionEvents(client, sessionId, { maxMessages: 500, ...(before === undefined ? {} : { beforeSeq: before }), ...(through === undefined ? {} : { throughSeq: through }) }))
+      through ??= page.cursor
+      pages.unshift(page.events)
+      const oldest = page.events[0]?.seq
+      if (!page.hasMore || oldest === undefined || oldest === before) break
+      before = oldest
+    }
+    return pages.flat()
+  }
+
+  async deleteSessionFiles(sessionId: string): Promise<boolean> {
+    // Only what is named as dsh names a session's, found where dsh keeps them: its folder,
+    // `<dsh home>/sessions/<folder>/<id>`, and its projection cache, `<dsh home>/storages/session_projcache/sessions/
+    // <id>.json` (which holds its words too); none of them reached through a link. Nothing a page or a session's own
+    // words name.
+    if (!SESSION_ID.test(sessionId)) throw new Error(`"${sessionId.slice(0, 80)}" is not the name of one of dsh's sessions.`)
+    let found = await removeFile(join(this.#options.paths.dshHome, 'storages', 'session_projcache', 'sessions'), `${sessionId}.json`)
+    const sessions = join(this.#options.paths.dshHome, 'sessions')
+    let folders: string[]
+    try {
+      if (!(await lstat(sessions)).isDirectory()) return false
+      folders = await readdir(sessions)
+    } catch {
+      return false
+    }
+    for (const folder of folders) {
+      const parent = join(sessions, folder)
+      const target = join(parent, sessionId)
+      try {
+        if (!(await lstat(parent)).isDirectory() || !(await lstat(target)).isDirectory()) continue
+      } catch {
+        continue
+      }
+      await rm(target, { recursive: true, force: true })
+      found = true
+    }
+    return found
   }
 
   async createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle> {
@@ -379,6 +459,17 @@ class Follower {
   #note(type: string, data: unknown): void {
     if (type === 'plan/mode' && typeof data === 'object' && data !== null) this.planActive = (data as { active?: unknown }).active === true
   }
+}
+
+/** Remove a plain file of a folder, neither of them a link: whether there was one. */
+async function removeFile(folder: string, name: string): Promise<boolean> {
+  try {
+    if (!(await lstat(folder)).isDirectory() || !(await lstat(join(folder, name))).isFile()) return false
+  } catch {
+    return false
+  }
+  await rm(join(folder, name), { force: true })
+  return true
 }
 
 function subscribe<T>(listeners: Set<(value: T) => void>, listener: (value: T) => void): Disposable {

@@ -4,14 +4,17 @@
 // (test/README.md).
 import { afterAll, beforeAll } from 'vitest'
 import type { AssistantStreamFrame, FollowSnapshot, GatewayClient, SessionEvent } from '@fieldbook/shared'
+import { readInstall } from '@fieldbook/shared'
 import { eventually, makeHome, supervisorFor } from '../../../shared/test/integration/helpers.ts'
 import type { IntegrationSettings, TestHome } from '../../../shared/test/integration/helpers.ts'
 import type { NewSession, QuestionRequest, SessionHandle } from '../../src/host/backend/AgentBackend.ts'
 import { openAgent } from '../../src/host/backend/connection.ts'
 import { GatewayBackend } from '../../src/host/backend/gateway-backend.ts'
+import { FieldbookHost } from '../../src/host/host.ts'
+import type { HostEnvironment } from '../../src/host/host.ts'
 import { emptyProjection, projectAll } from '../../src/host/sessions/projector.ts'
 import type { Projection, ProjectorInput } from '../../src/host/sessions/projector.ts'
-import type { Conversation, Item } from '../../src/shared/model.ts'
+import type { Conversation, Item, PanelState } from '../../src/shared/model.ts'
 
 export const of = <K extends Item['kind']>(conversation: Conversation, kind: K): Extract<Item, { kind: K }>[] =>
   conversation.items.filter((item): item is Extract<Item, { kind: K }> => item.kind === kind)
@@ -112,3 +115,80 @@ export function useAgent(settings: IntegrationSettings | undefined): Agent {
     },
   }
 }
+
+/** A host for the panel, over the gateway adapter and its own throwaway home: end to end, without VS Code. */
+export interface HostSuite {
+  readonly host: FieldbookHost
+  /** What was opened in an editor of its own (exports, plans). */
+  readonly documents: string[]
+  /** Another window's host, on the same home, folder and remembered values: disposed by the caller. */
+  makeHost(): FieldbookHost
+}
+
+/** Start a host for the suite this is called in (with `beforeAll` and `afterAll`): it connects as the panel shows. */
+export function useHost(settings: IntegrationSettings | undefined): HostSuite {
+  let home: TestHome | undefined
+  let host: FieldbookHost | undefined
+  const documents: string[] = []
+  const memory = new Map<string, string | undefined>()
+  const environment = (folder: string): HostEnvironment => ({
+    folder: () => ({ kind: 'ok', path: folder }),
+    chooseFolder: async () => false,
+    pickFile: async () => undefined,
+    proxy: () => undefined,
+    settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }),
+    offeredChips: () => [],
+    selection: async () => undefined,
+    remember: async (key, value) => void memory.set(key, value),
+    recall: (key) => memory.get(key),
+    openFile: async () => undefined,
+    openLink: async () => undefined,
+    openDocument: async (content) => void documents.push(content),
+    openFolderWindow: async () => undefined,
+    // The person confirms in VS Code's own dialog: here, by answering yes.
+    confirm: async () => true,
+    terminal: () => undefined,
+    command: async () => undefined,
+    showLog: () => undefined,
+    saveAll: async () => undefined,
+    statusBar: () => undefined,
+    setContext: () => undefined,
+    log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+  })
+  const makeHost = (): FieldbookHost => {
+    const made = home
+    if (made === undefined) throw new Error('The home is not made.')
+    return new FieldbookHost({
+      environment: environment(made.project),
+      paths: () => ({ paths: made.paths, env: made.env }),
+      findInstall: async () => {
+        const record = await readInstall(made.paths.installJson)
+        if (record === undefined) throw new Error('The test home has no install.json.')
+        return { kind: 'ok', record, supervisor: supervisorFor(made) }
+      },
+      backend: (install, paths, env) => new GatewayBackend({ paths, env, open: (signal) => openAgent(paths, install.supervisor, signal) }),
+    })
+  }
+  beforeAll(async () => {
+    if (settings === undefined) return
+    home = await makeHome(settings)
+    host = makeHost()
+    host.setVisible(true)
+    const started = host
+    await eventually(() => started.state.agent.state === 'ready', 120_000, 'the agent')
+  })
+  afterAll(async () => {
+    await host?.dispose()
+    await home?.remove()
+  })
+  return {
+    get host() {
+      if (host === undefined) throw new Error('The host is not started.')
+      return host
+    },
+    documents,
+    makeHost,
+  }
+}
+
+export const items = (state: PanelState): readonly Item[] => state.conversation?.items ?? []

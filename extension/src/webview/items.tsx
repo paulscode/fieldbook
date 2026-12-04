@@ -12,8 +12,20 @@ import type { Row } from './view.ts'
 
 type Send = (intent: Intent) => void
 
+/** What some cards say or offer beyond their item: what the conversation around them is. */
+export interface CardContext {
+  /** The open session. */
+  readonly sessionId: string | undefined
+  /** A turn runs. */
+  readonly running: boolean
+  /** A branch can be made from the end of a turn. */
+  readonly branch: boolean
+}
+
+const NO_CONTEXT: CardContext = { sessionId: undefined, running: false, branch: false }
+
 /** `folder` is the session's folder: a command that runs elsewhere says where. */
-export function ItemView({ item, send, settings, folder }: { item: Item; send: Send; settings: PanelSettings; folder: string | undefined }) {
+export function ItemView({ item, send, settings, folder, context = NO_CONTEXT }: { item: Item; send: Send; settings: PanelSettings; folder: string | undefined; context?: CardContext }) {
   switch (item.kind) {
     case 'user':
       return <UserMessage item={item} />
@@ -28,7 +40,7 @@ export function ItemView({ item, send, settings, folder }: { item: Item; send: S
     case 'notice':
       return <Notice item={item} />
     case 'summary':
-      return <Summary item={item} send={send} />
+      return <Summary item={item} send={send} context={context} />
     case 'question':
       return <QuestionCard item={item} send={send} />
     case 'plan':
@@ -37,8 +49,8 @@ export function ItemView({ item, send, settings, folder }: { item: Item; send: S
 }
 
 /** A row of the conversation: one item, or reads and searches drawn as one line. */
-export function RowView({ row, send, settings, folder }: { row: Row; send: Send; settings: PanelSettings; folder: string | undefined }) {
-  if (row.kind === 'item') return <ItemView item={row.item} send={send} settings={settings} folder={folder} />
+export function RowView({ row, send, settings, folder, context = NO_CONTEXT }: { row: Row; send: Send; settings: PanelSettings; folder: string | undefined; context?: CardContext }) {
+  if (row.kind === 'item') return <ItemView item={row.item} send={send} settings={settings} folder={folder} context={context} />
   return <Explored row={row} send={send} settings={settings} folder={folder} />
 }
 
@@ -695,8 +707,8 @@ const OUTCOME_WORDS: Readonly<Record<SummaryItem['outcome'], string>> = {
   other: '',
 }
 
-/** The line under a finished turn, with the files it changed: each opens in the editor. */
-function Summary({ item, send }: { item: SummaryItem; send: Send }) {
+/** The line under a finished turn, with the files it changed: each opens in the editor; a branch can start from it. */
+function Summary({ item, send, context }: { item: SummaryItem; send: Send; context: CardContext }) {
   const outcome = item.outcome === 'other' ? `Ended (${item.reason})` : OUTCOME_WORDS[item.outcome]
   return (
     <div className={`summary ${item.outcome}`}>
@@ -716,6 +728,11 @@ function Summary({ item, send }: { item: SummaryItem; send: Send }) {
         </ul>
       ) : null}
       {item.error !== undefined ? <div className="summary-error">{item.error}</div> : null}
+      {context.branch && context.sessionId !== undefined && !context.running ? (
+        <button type="button" className="link summary-branch" title="A new session with this conversation up to here" onClick={() => send({ type: 'branchSession', id: context.sessionId ?? '', at: item.id })}>
+          Branch from here
+        </button>
+      ) : null}
     </div>
   )
 }
