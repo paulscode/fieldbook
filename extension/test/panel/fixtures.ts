@@ -601,7 +601,7 @@ export const ERRORS: readonly Fixture[] = [
       ]),
     }),
   },
-  { name: 'blocker-agent-failed', about: 'the agent could not start', state: base({ blocker: words.agentFailed('dsh exited at once with code 1 (see the log).', [{ code: 'keeps-stopping', message: 'dsh exited at once with code 1 (see the log).' }]) }) },
+  { name: 'blocker-agent-failed', about: 'the agent could not start', state: base({ blocker: words.agentFailed('DeepSeek Harness stopped unexpectedly 5 times in 10 minutes, so Fieldbook stopped trying. Its output is in /home/you/.local/state/fieldbook/agent.log.', [{ code: 'keeps-stopping', message: 'DeepSeek Harness stopped before it was ready (exit code 1).' }]) }) },
   { name: 'blocker-agent-stopped', about: 'the agent was stopped on purpose', state: base({ blocker: words.agentStopped('The agent was stopped with fieldbook agent stop.') }) },
   {
     name: 'notices',
@@ -611,7 +611,7 @@ export const ERRORS: readonly Fixture[] = [
       conversation: conversation(finishedTurn()),
       notices: [
         words.reconnecting('the connection closed', NOW + 8000, NOW),
-        words.turnCutOff(),
+        words.turnCutOff('interrupted'),
         words.tokenRefused(false),
         words.tokenRefused(true),
         words.notOutcrop(HOST),

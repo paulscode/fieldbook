@@ -3362,7 +3362,7 @@ export class FieldbookHost {
     const conversation = this.#controller?.projection.conversation
     // Only when the open session's own last turn was cut off: a restart of the agent alone cuts nothing off.
     const activity = this.#controller?.projection.activity
-    if (activity !== undefined && !activity.running && activity.lastTurn?.outcome === 'interrupted') notices.push(words.turnCutOff())
+    if (activity !== undefined && !activity.running && (activity.lastTurn?.outcome === 'interrupted' || activity.lastTurn?.outcome === 'forked')) notices.push(words.turnCutOff(activity.lastTurn.outcome))
     const mode = conversation?.mode
     const offered = mode !== undefined && offeredModes(this.#env.settings()).some((option) => option.mode === mode)
     // Full access is said at the top, in red, for as long as the session is in it.

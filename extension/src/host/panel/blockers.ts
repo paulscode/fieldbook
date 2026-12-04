@@ -125,13 +125,20 @@ export function reconnecting(message: string, retryAt: number, now: number): Pan
   }
 }
 
-/** The open session's last turn was cut off (dsh stopped while it ran, and closed it when it started again). */
-export function turnCutOff(): PanelNotice {
+/**
+ * The open session's last turn was cut off: dsh stopped while it ran and closed it when it started again
+ * (`interrupted`), or the session was branched while it ran (`forked`). Worded to be true when the session is
+ * reopened days later.
+ */
+export function turnCutOff(cause: 'interrupted' | 'forked'): PanelNotice {
   return {
     id: 'turn-cut-off',
     tone: 'warning',
-    text: 'The agent stopped and was started again. Your session is saved; the turn that was running was cut off.',
-    actions: [{ id: 'continue', label: 'Continue' }, SHOW_LOG],
+    text:
+      cause === 'forked'
+        ? "This session was branched while its last turn ran, which cut that turn off. Your session is saved."
+        : "The agent stopped while this session's last turn ran, and was started again. Your session is saved; that turn was cut off.",
+    actions: cause === 'forked' ? [{ id: 'continue', label: 'Continue' }] : [{ id: 'continue', label: 'Continue' }, SHOW_LOG],
   }
 }
 

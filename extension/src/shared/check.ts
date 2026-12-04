@@ -278,7 +278,7 @@ const isTokens = record<TokenCount>({ read: isNumber, reused: isNumber, written:
 const isSummary = record<SummaryItem>({
   ...base,
   kind: oneOf('summary'),
-  outcome: oneOf<TurnOutcome>('completed', 'stopped', 'error', 'max-tokens', 'blocked', 'interrupted', 'other'),
+  outcome: oneOf<TurnOutcome>('completed', 'stopped', 'error', 'max-tokens', 'blocked', 'interrupted', 'forked', 'other'),
   reason: isString,
   durationMs: optional(isNumber),
   tokens: optional(isTokens),

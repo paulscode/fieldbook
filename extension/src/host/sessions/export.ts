@@ -98,7 +98,7 @@ function toolLine(tool: ToolItem, folder: string | undefined): string {
 }
 
 function summaryLine(item: SummaryItem): string {
-  const outcome = { completed: 'Done', stopped: 'Stopped', error: 'Ended with an error', 'max-tokens': 'Stopped at the length limit', blocked: 'Blocked', interrupted: 'Cut off', other: `Ended (${plain(item.reason)})` }[item.outcome]
+  const outcome = { completed: 'Done', stopped: 'Stopped', error: 'Ended with an error', 'max-tokens': 'Stopped at the length limit', blocked: 'Blocked', interrupted: 'Cut off', forked: 'Cut off: the session was branched while it ran', other: `Ended (${plain(item.reason)})` }[item.outcome]
   const figures = turnFigures({ files: item.filesChanged.length, durationMs: item.durationMs, tokens: item.tokens })
   const files = item.filesChanged.length === 0 ? '' : `: ${item.filesChanged.map(code).join(', ')}`
   return `${outcome}${figures === '' ? '' : ` · ${figures}`}${files}${item.error === undefined ? '' : ` · ${plain(item.error)}`}`

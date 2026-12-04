@@ -1808,8 +1808,9 @@ function outcomeOf(kind: string): TurnOutcome {
     case 'blocked':
       return 'blocked'
     case 'interrupted':
-    case 'forked':
       return 'interrupted'
+    case 'forked':
+      return 'forked'
     default:
       return 'other'
   }

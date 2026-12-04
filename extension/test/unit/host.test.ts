@@ -362,6 +362,22 @@ describe('what keeps the panel from working, in its words (PLAN §4.12)', () => 
     expect(backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'Continue.' }])
   })
 
+  it("says a turn cut off by a branch as such, not as the agent stopping, in words true when read later", async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.send('Hello', [])
+    await until(() => h.state.conversation?.running === false && h.state.conversation.items.some((item) => item.kind === 'summary'), 'the answer')
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    backend.record(sessionId, 'turn/start', { turn: 9 })
+    backend.record(sessionId, 'turn/end', { turn: 9, reason: { kind: 'forked' } })
+    expect(h.state.notices).toEqual([{ id: 'turn-cut-off', tone: 'warning', text: 'This session was branched while its last turn ran, which cut that turn off. Your session is saved.', actions: [{ id: 'continue', label: 'Continue' }] }])
+    expect(h.state.conversation?.items.findLast((item) => item.kind === 'summary')).toMatchObject({ outcome: 'forked' })
+    backend.record(sessionId, 'turn/start', { turn: 10 })
+    backend.record(sessionId, 'turn/end', { turn: 10, reason: { kind: 'interrupted' } })
+    expect(h.state.notices.map((notice) => notice.text)).toEqual(["The agent stopped while this session's last turn ran, and was started again. Your session is saved; that turn was cut off."])
+    await h.dispose()
+  })
+
   it('Continue sends the empty prompt dsh continues with, after a failure of the server\'s', async () => {
     const { host: h, backend } = host()
     await h.start()

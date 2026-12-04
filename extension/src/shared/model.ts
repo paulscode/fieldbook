@@ -496,7 +496,7 @@ export interface NoticeItem extends ItemBase {
 }
 
 /** How a turn ended. `other` is a reason this version of Fieldbook does not know (`SummaryItem.reason` names it). */
-export type TurnOutcome = 'completed' | 'stopped' | 'error' | 'max-tokens' | 'blocked' | 'interrupted' | 'other'
+export type TurnOutcome = 'completed' | 'stopped' | 'error' | 'max-tokens' | 'blocked' | 'interrupted' | 'forked' | 'other'
 
 /** Tokens a turn's requests read and wrote, as the server counted them. */
 export interface TokenCount {
