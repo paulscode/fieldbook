@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -191,6 +191,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
   it.each([
     ['the home folder', (home: string) => home, /FIELDBOOK_HOME is .*home, your home folder\./],
     ['a folder that holds the home folder', (home: string) => dirname(home), /FIELDBOOK_HOME is .*, a folder that holds your home folder\./],
+    ['a link to the home folder', (home: string) => { const link = join(dirname(home), 'link-home'); if (!existsSync(link)) symlinkSync(home, link); return link }, /FIELDBOOK_HOME is .*link-home, your home folder\./],
   ])('refuses a FIELDBOOK_HOME that is %s, and writes nothing', async (_what, choose, said) => {
     const home = join(root, 'home')
     const before = readdirSync(home)

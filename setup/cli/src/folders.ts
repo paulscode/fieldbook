@@ -11,7 +11,7 @@
 // And where FIELDBOOK_HOME moves Fieldbook's folders, whether that home is one Fieldbook may use (homeProblem): not the
 // person's home folder or one that holds it, and not a folder that already holds data, config, state or cache of
 // someone else's, since uninstall removes what Fieldbook put in those.
-import { existsSync, lstatSync } from 'node:fs'
+import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { rmdir } from 'node:fs/promises'
 import { dirname, isAbsolute, join, posix } from 'node:path'
 import { readPlainFile, writeFileAtomic } from '@fieldbook/shared'
@@ -113,10 +113,12 @@ export function homeProblem(paths: FieldbookPaths, env: NodeJS.ProcessEnv): Home
   if (given === undefined || given === '' || !isAbsolute(given)) return undefined
   const root = posix.normalize(given).replace(/(.)\/$/, '$1')
   const instead = `FIELDBOOK_HOME=${root === '/' ? '' : root}/fieldbook`
-  const home = env['HOME'] !== undefined && isAbsolute(env['HOME']) ? posix.normalize(env['HOME']).replace(/(.)\/$/, '$1') : undefined
-  if (home !== undefined && (home === root || home.startsWith(root === '/' ? '/' : `${root}/`))) {
+  // Both as the system names them, links followed, as far as they exist: a link to the home folder is the home folder.
+  const real = realAsFarAsItExists(root)
+  const home = env['HOME'] !== undefined && isAbsolute(env['HOME']) ? realAsFarAsItExists(posix.normalize(env['HOME']).replace(/(.)\/$/, '$1')) : undefined
+  if (home !== undefined && (home === real || home.startsWith(real === '/' ? '/' : `${real}/`))) {
     return {
-      message: `FIELDBOOK_HOME is ${root}, ${home === root ? 'your home folder' : 'a folder that holds your home folder'}. Fieldbook puts folders named data, config, state, cache and bin there, and uninstall removes what it put in them, so it needs a folder of its own.`,
+      message: `FIELDBOOK_HOME is ${root}, ${home === real ? 'your home folder' : 'a folder that holds your home folder'}. Fieldbook puts folders named data, config, state, cache and bin there, and uninstall removes what it put in them, so it needs a folder of its own.`,
       fix: `Give it a new folder of its own, such as ${instead}.`,
     }
   }
@@ -133,6 +135,20 @@ export function homeProblem(paths: FieldbookPaths, env: NodeJS.ProcessEnv): Home
     }
   }
   return undefined
+}
+
+/** A path with the part of it that exists as the system names it (links followed), and the rest as it is. */
+function realAsFarAsItExists(path: string): string {
+  let rest = ''
+  for (let folder = path; ; folder = dirname(folder)) {
+    try {
+      const real = realpathSync(folder)
+      return rest === '' ? real : posix.join(real, rest)
+    } catch {
+      if (folder === dirname(folder)) return path
+      rest = rest === '' ? posix.basename(folder) : posix.join(posix.basename(folder), rest)
+    }
+  }
 }
 
 function isLink(path: string): boolean {

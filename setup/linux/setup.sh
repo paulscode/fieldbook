@@ -110,9 +110,20 @@ if [ -n "${FIELDBOOK_HOME:-}" ]; then
   cache=$FIELDBOOK_HOME/cache
   # A folder of Fieldbook's own: not the home folder, nor one that holds it, and with no data, config, state or cache
   # of someone else's, since fieldbook uninstall removes what Fieldbook puts in those.
+  case $FIELDBOOK_HOME in
+    *//* | */./* | */../* | */. | */..) fail 28 "FIELDBOOK_HOME must name its folder plainly, without //, . or .. in it (it is \"$FIELDBOOK_HOME\")." ;;
+  esac
   root=${FIELDBOOK_HOME%/}
-  case ${HOME:-} in
-    "$root" | "$root"/*) fail 28 "FIELDBOOK_HOME is $FIELDBOOK_HOME, your home folder or a folder that holds it. Fieldbook puts folders named data, config, state, cache and bin there, so it needs a folder of its own: give it a new one, such as FIELDBOOK_HOME=$root/fieldbook." ;;
+  # Both as the system names them, links followed, as far as they exist: a link to the home folder is the home folder.
+  real=$root rest=''
+  while [ -n "$real" ] && [ ! -d "$real" ]; do
+    rest=/${real##*/}$rest
+    real=$(dirname -- "$real")
+  done
+  real=$(cd -P -- "${real:-/}" 2> /dev/null && pwd -P)$rest || fail 28 "FIELDBOOK_HOME, $FIELDBOOK_HOME, cannot be looked at."
+  real_home=$(cd -P -- "${HOME:-/nonexistent}" 2> /dev/null && pwd -P) || real_home=${HOME:-}
+  case $real_home in
+    "$real" | "${real%/}"/*) fail 28 "FIELDBOOK_HOME is $FIELDBOOK_HOME, your home folder or a folder that holds it. Fieldbook puts folders named data, config, state, cache and bin there, so it needs a folder of its own: give it a new one, such as FIELDBOOK_HOME=$root/fieldbook." ;;
   esac
   for name in data config state cache; do
     if [ -L "$root/$name" ]; then

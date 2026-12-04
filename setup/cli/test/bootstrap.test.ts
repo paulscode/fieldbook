@@ -3,9 +3,9 @@
 // is a closed port of this computer, so that a download it does try fails at once.
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { nodeFilesList } from '../src/node-files.ts'
@@ -117,10 +117,16 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
 
   it.each([
     ['the home folder', (home: string) => home, /FIELDBOOK_HOME is .*, your home folder or a folder that holds it/],
-    ['a folder that holds it', (home: string) => join(home, '..'), /FIELDBOOK_HOME is .*, your home folder or a folder that holds it/],
+    ['a folder that holds it', (home: string) => dirname(home), /FIELDBOOK_HOME is .*, your home folder or a folder that holds it/],
+    ['a link to the home folder', (home: string) => join(dirname(home), 'link-home'), /FIELDBOOK_HOME is .*, your home folder or a folder that holds it/],
+    ['the home folder with a slash after it', (home: string) => `${home}/`, /FIELDBOOK_HOME is .*, your home folder or a folder that holds it/],
+    ['the home folder, followed by /.', (home: string) => `${home}/.`, /FIELDBOOK_HOME must name its folder plainly/],
+    ['the home folder, by way of ..', (home: string) => `${home}/x/..`, /FIELDBOOK_HOME must name its folder plainly/],
+    ['the home folder, with //', (home: string) => home.replace('/home', '//home'), /FIELDBOOK_HOME must name its folder plainly/],
   ])('refuses a FIELDBOOK_HOME that is %s, and makes nothing', (_what, choose, said) => {
     const home = join(root, 'home')
     mkdirSync(home)
+    symlinkSync(home, join(root, 'link-home'))
     const result = spawnSync(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: home, FIELDBOOK_HOME: choose(home) } })
     expect(result.status).toBe(28)
     expect(result.stderr).toMatch(said)
