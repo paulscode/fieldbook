@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { agentFiles, defaultConfig, fieldbookPaths, makeRunFolder, readInstall, readStoppedOnPurpose, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
+import { agentFiles, checkGuardPlugin, defaultConfig, fieldbookPaths, makeRunFolder, readInstall, readStoppedOnPurpose, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { UNINSTALL_HELP } from '../src/commands/uninstall.ts'
@@ -390,5 +390,12 @@ for (const [path, entry] of Object.entries(lock.packages)) {
     const again = io()
     expect(await main(['update'], again)).toBe(EXIT.ok)
     expect(again.stdout).toMatch(/Everything is as the pin says; nothing was repaired\.\n$/)
+    // A damaged guard is written again, from the module built into the core, as doctor says update does.
+    const guard = join(paths.dataDir, 'core', '0.1.0', 'dsh-plugins', 'fieldbook-guard.mjs')
+    writeFileSync(guard, 'export default {}\n')
+    const repair = io()
+    expect(await main(['update'], repair)).toBe(EXIT.ok)
+    expect(repair.stdout).toContain("✓ Repaired Fieldbook's core 0.1.0 and its pin files")
+    expect(await checkGuardPlugin(guard)).toEqual([])
   })
 })

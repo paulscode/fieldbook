@@ -18,6 +18,7 @@ import {
   findOrStartAgent,
   generatePatch,
   getStatus,
+  guardCopyIn,
   loadConfig,
   makeRunFolder,
   markStoppedOnPurpose,
@@ -31,6 +32,7 @@ import {
   stopAgent,
   writeFileAtomic,
   writeInstall,
+  writePlanCopies,
   writeToken,
 } from '@fieldbook/shared'
 import type { AgentConnection, CommandsNetwork, FieldbookConfig, FieldbookPaths, InstallRecord, OutcropStatus } from '@fieldbook/shared'
@@ -40,7 +42,7 @@ import type { Asker } from '../ask.ts'
 import { describeAgentError, EXIT, exitCodeFor, pathsOf, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, readLauncher, readOwnPin } from '../core.ts'
-import type { CoreSource, PinJson } from '../core.ts'
+import type { CoreSource, InstalledCore, PinJson } from '../core.ts'
 import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders, recordMadeFolders } from '../folders.ts'
 import { checkDshInstall, DSH_DOWNLOAD, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { FileLog } from '../log.ts'
@@ -292,7 +294,7 @@ class Setup {
   }
 
   /** Step 2: the pinned dsh, from the lockfile, and Fieldbook's core beside its pin. */
-  async #install(computer: Computer, source: CoreSource, pin: PinJson): Promise<CoreSource> {
+  async #install(computer: Computer, source: CoreSource, pin: PinJson): Promise<InstalledCore> {
     const report = this.#report
     const env = this.#io.env
     report.step(2, "DeepSeek Harness and Fieldbook's core")
@@ -328,7 +330,12 @@ class Setup {
       report.ok(`Installed DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} (${Math.round((Date.now() - started) / 1000)} s)`)
       this.#changes.push(`installed DeepSeek Harness ${pin.dsh.version}`)
     }
-    const core = await installCore(this.#paths, source, VERSION, { dryRun: this.#options.dryRun })
+    let core
+    try {
+      core = await installCore(this.#paths, source, VERSION, { dryRun: this.#options.dryRun })
+    } catch (error) {
+      throw new StepFailed(EXIT.install, `Fieldbook's core could not be installed: ${error instanceof Error ? error.message : String(error)}`, ["Run setup.sh from Fieldbook's release bundle again."])
+    }
     if (!core.changed) report.ok(`Fieldbook's core ${VERSION} is installed in ${tilde(dirname(core.file), env)}`)
     else if (this.#options.dryRun) report.note(`Would install Fieldbook's core ${VERSION} in ${tilde(dirname(core.file), env)}.`)
     else {
@@ -443,7 +450,7 @@ class Setup {
   }
 
   /** Step 5: config.json, install.json and the patch, each written only where it is not already so. */
-  async #configure(computer: Computer, core: CoreSource, pin: PinJson, server: ServerFound, token: { readonly status: OutcropStatus | null }): Promise<{ readonly config: FieldbookConfig; readonly patch: string }> {
+  async #configure(computer: Computer, core: InstalledCore, pin: PinJson, server: ServerFound, token: { readonly status: OutcropStatus | null }): Promise<{ readonly config: FieldbookConfig; readonly patch: string }> {
     const report = this.#report
     const env = this.#io.env
     report.step(5, 'The configuration')
@@ -480,7 +487,8 @@ class Setup {
     await this.#write('install.json', sameRecord, 'what is installed, and where', () => writeInstall(this.#paths.installJson, record), this.#paths.installJson)
 
     const home = env['HOME']
-    const patch = generatePatch(config, { appVersion: VERSION, guardPlugin: record.core.guard, sandboxRunner: sandboxRunnerFor(this.#paths, record.sandbox, config.options.commandsNetwork, home !== undefined && home.startsWith('/') ? home : undefined) })
+    // dsh loads the guard from a copy of its own in the runtime folder (guard.ts), as planStart has it.
+    const patch = generatePatch(config, { appVersion: VERSION, guardPlugin: guardCopyIn(this.#paths.runDir), sandboxRunner: sandboxRunnerFor(this.#paths, record.sandbox, config.options.commandsNetwork, home !== undefined && home.startsWith('/') ? home : undefined) })
     const currentPatch = await readFile(this.#paths.patchFile, 'utf8').catch(() => undefined)
     await this.#write(
       "DeepSeek Harness's patch",
@@ -535,7 +543,7 @@ class Setup {
     // A real 0700 folder of the person's, as the supervisor's own (run-folder.ts).
     await makeRunFolder(this.#paths.runDir)
     const copy = join(this.#paths.runDir, `dsh.patch.setup-${process.pid}.yml`)
-    await writeFileAtomic(copy, plan.patch, { mode: 0o600 })
+    await writePlanCopies(plan, copy)
     let checked
     try {
       checked = await checkPlan(this.#paths, plan, copy)

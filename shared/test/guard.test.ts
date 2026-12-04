@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { apply, inject, isProtectedChange, isProtectedPath, name, PROTECTED_AT_TOP, REFUSAL } from '../dsh-plugins/fieldbook-guard.mjs'
-import { checkGuardPlugin, GUARD_PLUGIN_SHA256, guardPluginDigest } from '../src/guard.ts'
+import { checkGuardCopy, checkGuardPlugin, GUARD_PLUGIN_SHA256, GUARD_PLUGIN_SOURCE, guardCopyIn, guardPluginDigest, writeGuardCopy } from '../src/guard.ts'
 import { GUARD_ROW_ID } from '../src/rows.ts'
 
 const PLUGIN = fileURLToPath(new URL('../dsh-plugins/fieldbook-guard.mjs', import.meta.url))
@@ -209,9 +209,31 @@ describe('the guard plugin: what the model is told', () => {
 })
 
 describe("the guard plugin's digest", () => {
-  it('is built into the core as the SHA-256 of the module: scripts/guard-digest.mjs writes it again when it changes', async () => {
+  it('is built into the core as the SHA-256 of the module, with the module itself: scripts/guard-digest.mjs writes them again when it changes', async () => {
     expect(GUARD_PLUGIN_SHA256).toBe(createHash('sha256').update(readFileSync(PLUGIN)).digest('hex'))
     expect(await guardPluginDigest(PLUGIN)).toBe(GUARD_PLUGIN_SHA256)
+    expect(Buffer.from(GUARD_PLUGIN_SOURCE, 'utf8').equals(readFileSync(PLUGIN))).toBe(true)
+  })
+
+  it("gives dsh a copy of its own for each start, in the runtime folder, which must stay exactly as written", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), 'fieldbook-guard-run-'))
+    try {
+      const copy = guardCopyIn(runDir)
+      expect(copy).toBe(join(runDir, 'fieldbook-guard.mjs'))
+      expect(await checkGuardCopy(copy)).toEqual([{ code: 'guard-plugin', message: expect.stringContaining('is missing') }])
+      await writeGuardCopy(copy)
+      expect(await checkGuardCopy(copy)).toEqual([])
+      chmodSync(copy, 0o644)
+      expect(await checkGuardCopy(copy)).toEqual([{ code: 'guard-plugin', message: expect.stringContaining('has mode 0644, not 0600') }])
+      writeFileSync(copy, `${GUARD_PLUGIN_SOURCE} `, { mode: 0o600 })
+      chmodSync(copy, 0o600)
+      expect(await checkGuardCopy(copy)).toEqual([{ code: 'guard-plugin', message: expect.stringContaining('is not the module built into this Fieldbook') }])
+      rmSync(copy)
+      symlinkSync(PLUGIN, copy)
+      expect(await checkGuardCopy(copy)).toEqual([{ code: 'guard-plugin', message: expect.stringContaining('is not a plain file') }])
+    } finally {
+      rmSync(runDir, { recursive: true, force: true })
+    }
   })
 
   it('differs for a module changed by one byte', async () => {

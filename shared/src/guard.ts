@@ -1,13 +1,33 @@
-// Fieldbook's guard plugin (shared/dsh-plugins/fieldbook-guard.mjs): a module dsh loads by path, from Fieldbook's
-// installed core (`<core>/dsh-plugins/fieldbook-guard.mjs`, which install.json names as `core.guard`), so that its own
-// file tools ask the person before they change a file other programs run. Its SHA-256 is built into the core
-// (guard-digest.ts, written by scripts/guard-digest.mjs), and the installed module must have the same before dsh is
-// started: dsh runs it inside its own process, and a changed module could let every change through.
+// Fieldbook's guard plugin (shared/dsh-plugins/fieldbook-guard.mjs): a module dsh loads by path, so that its own file
+// tools ask the person before they change a file other programs run. Its text and SHA-256 are built into the core
+// (guard-digest.ts, written by scripts/guard-digest.mjs). The core installs it with itself
+// (`<core>/dsh-plugins/fieldbook-guard.mjs`, which install.json names as `core.guard`) from that text, and the installed
+// module must have the digest built in before dsh is started. dsh itself is given a copy of its own for each start,
+// written from the text built in, in the runtime folder, which only the person can enter (guardCopyIn), as the copy of
+// the patch is (start-patch.ts): the patch names that copy, it is checked just before dsh starts, and nothing can put
+// another module at a path between the check and dsh's import of it. dsh runs it inside its own process, and a changed
+// module could let every change through.
 import { createHash } from 'node:crypto'
-import { GUARD_PLUGIN_SHA256 } from './guard-digest.ts'
+import { lstat } from 'node:fs/promises'
+import { join } from 'node:path'
+import { writeFileAtomic } from './atomic.ts'
+import { GUARD_PLUGIN_SHA256, GUARD_PLUGIN_SOURCE } from './guard-digest.ts'
 import { NotPlainFileError, readPlainFile } from './plain-file.ts'
 
-export { GUARD_PLUGIN_SHA256 } from './guard-digest.ts'
+export { GUARD_PLUGIN_SHA256, GUARD_PLUGIN_SOURCE } from './guard-digest.ts'
+
+/** The copy's name in the runtime folder. */
+export const GUARD_COPY_NAME = 'fieldbook-guard.mjs'
+
+/** Where the guard's copy for a runtime folder is: what the patch names. */
+export function guardCopyIn(runDir: string): string {
+  return join(runDir, GUARD_COPY_NAME)
+}
+
+/** Write the copy for a start, from the text built in, mode 0600, in one step. */
+export async function writeGuardCopy(file: string): Promise<void> {
+  await writeFileAtomic(file, GUARD_PLUGIN_SOURCE, { mode: 0o600 })
+}
 
 /** The most the guard plugin's file may hold for Fieldbook to read it: the module is a few kilobytes. */
 const GUARD_PLUGIN_LIMIT = 1024 * 1024
@@ -32,7 +52,8 @@ export interface GuardFinding {
 
 /**
  * Check the installed guard plugin: a plain file whose SHA-256 is the one built into this Fieldbook. The supervisor
- * checks it with dsh's copy of the patch: before the dump, and again after it, just before dsh starts.
+ * checks it with dsh's copy of the patch: before the dump, and again after it, just before dsh starts. Setup and
+ * `fieldbook update` install it again from the text built in.
  * @returns the findings; none when it is the module this Fieldbook was built with.
  */
 export async function checkGuardPlugin(path: string, expected: string = GUARD_PLUGIN_SHA256): Promise<GuardFinding[]> {
@@ -51,4 +72,28 @@ export async function checkGuardPlugin(path: string, expected: string = GUARD_PL
     return found(`cannot be read (${error instanceof Error ? error.message : String(error)})`)
   }
   return digest === expected ? [] : found('is not the one this Fieldbook was built with: it was changed')
+}
+
+/**
+ * Check dsh's copy of the guard for this start (guardCopyIn): a plain file of the person's, mode 0600, holding exactly
+ * the module built in.
+ * @param uid - the person's user ID; this process's when left out.
+ * @returns the findings; none when it is as written.
+ */
+export async function checkGuardCopy(file: string, uid: number = process.getuid?.() ?? -1): Promise<GuardFinding[]> {
+  const found = (what: string): GuardFinding[] => [
+    { code: 'guard-plugin', message: `dsh's copy of Fieldbook's guard for this start, ${file}, ${what}. dsh runs it inside its own process, so Fieldbook does not start dsh with it.` },
+  ]
+  let stats
+  try {
+    stats = await lstat(file)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return found('is missing')
+    throw error
+  }
+  if (!stats.isFile()) return found('is not a plain file')
+  if (stats.uid !== uid) return found('belongs to another user')
+  if ((stats.mode & 0o777) !== 0o600) return found(`has mode ${(stats.mode & 0o777).toString(8).padStart(4, '0')}, not 0600`)
+  const findings = await checkGuardPlugin(file)
+  return findings.length === 0 ? [] : found('is not the module built into this Fieldbook: it was changed')
 }

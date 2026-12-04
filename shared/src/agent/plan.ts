@@ -9,7 +9,7 @@ import { execFile } from 'node:child_process'
 import { isAbsolute } from 'node:path'
 import { loadConfig } from '../config.ts'
 import type { FieldbookConfig } from '../config.ts'
-import { checkGuardPlugin } from '../guard.ts'
+import { checkGuardCopy, checkGuardPlugin, guardCopyIn, writeGuardCopy } from '../guard.ts'
 import { checkDump, checkHomeFiles, checkProfileBundles, PROFILE_FILE_LIMIT } from '../lockdown.ts'
 import { checkModuleFolders } from '../modules.ts'
 import type { ModuleFolderInput } from '../modules.ts'
@@ -29,7 +29,7 @@ import { agentConfigHash, agentsHomeFor, dshDumpCommand, dshEnvironment, dshWebC
 import type { AgentsHome } from './launch.ts'
 import { networkFileSystemFindings } from './network-fs.ts'
 import { NotSetUp } from './prepare-failure.ts'
-import { checkStartPatch } from './start-patch.ts'
+import { checkStartPatch, writeStartPatch } from './start-patch.ts'
 
 /** Fieldbook is not set up: install.json or config.json is missing. Setup is the remedy (prepare-failure.ts). */
 export { NotSetUp as NotSetUpError } from './prepare-failure.ts'
@@ -57,8 +57,13 @@ export interface StartPlan {
   readonly pin: PinFiles
   /** The patch generated from config.json, exactly as dsh is to read it. */
   readonly patch: string
-  /** Fieldbook's guard plugin, which the patch names: its digest is checked with the copy of the patch (guard.ts). */
+  /**
+   * dsh's copy of Fieldbook's guard plugin for a start, in the runtime folder, which the patch names: written from the
+   * module built in (writePlanCopies), and checked with the copy of the patch (guard.ts).
+   */
   readonly guardPlugin: string
+  /** The guard plugin as installed with the core (install.json's core.guard): checked against the digest built in. */
+  readonly guardSource: string
   /** What the sandbox script the patch carries is made for; `undefined` where dsh's own sandbox is used. */
   readonly sandbox: Omit<SandboxRunnerOptions, 'network'> | undefined
   /** Where the running dsh must send prompts: the patch's address for Outcrop. */
@@ -110,8 +115,8 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
   const dshRoot = options.dshRoot ?? install?.dsh.root
   const nodePath = options.nodePath ?? install?.node.path
   const pinDir = options.pinDir ?? install?.core.pin
-  const guardPlugin = options.guardPlugin ?? install?.core.guard
-  if (dshRoot === undefined || nodePath === undefined || pinDir === undefined || guardPlugin === undefined) {
+  const guardSource = options.guardPlugin ?? install?.core.guard
+  if (dshRoot === undefined || nodePath === undefined || pinDir === undefined || guardSource === undefined) {
     throw new NotSetUp('DeepSeek Harness is not installed for Fieldbook yet. Run fieldbook setup.')
   }
   const { launcher, version } = await resolveDshLauncher(dshRoot)
@@ -122,6 +127,8 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
   // The home folder, for the sockets Docker Desktop keeps there: as this environment has it.
   const home = env['HOME'] !== undefined && isAbsolute(env['HOME']) ? env['HOME'] : undefined
   const sandbox = sandboxRunnerFor(paths, install?.sandbox ?? null, config.options.commandsNetwork, home)
+  // dsh loads the guard from a copy of its own in the runtime folder, never from where it is installed.
+  const guardPlugin = guardCopyIn(paths.runDir)
   const patchOptions = { appVersion, sandboxRunner: sandbox, guardPlugin }
   const patch = generatePatch(config, patchOptions)
   const homes = { dshHome: paths.dshHome, agentsHome: paths.agentsHome, useAgentsHome: config.options.useAgentsHome }
@@ -132,6 +139,7 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
     pin,
     patch,
     guardPlugin,
+    guardSource,
     sandbox,
     providerBaseUrl: providerBaseUrl(config, patchOptions),
     modules: { dshRoot, nodePath, home, optionalModules: pin.optionalModules },
@@ -190,15 +198,26 @@ export async function checkPlanFiles(paths: FieldbookPaths, plan: StartPlan, opt
 }
 
 /**
- * The copy of the patch dsh is given, exactly as written for this plan (a plain file of the person's, mode 0600), and
- * Fieldbook's guard plugin, which the patch names, exactly as built (its digest is the one built in). Within a
- * deadline.
- * @returns the findings; none when both are as they should be.
+ * Write dsh's copies for a start of this plan: the patch, at `patchFile`, and the guard plugin, where the patch names
+ * it (plan.guardPlugin), from the module built in. Both mode 0600, in the runtime folder.
+ */
+export async function writePlanCopies(plan: StartPlan, patchFile: string): Promise<void> {
+  await writeStartPatch(patchFile, plan.patch)
+  await writeGuardCopy(plan.guardPlugin)
+}
+
+/**
+ * The copy of the patch dsh is given, exactly as written for this plan (a plain file of the person's, mode 0600);
+ * dsh's copy of Fieldbook's guard plugin, which the patch names, the same way, and exactly as built; and the guard as
+ * installed with the core, exactly as built (its digest is the one built in). Within a deadline.
+ * @returns the findings; none when all are as they should be.
  */
 export async function checkPlanCopy(plan: StartPlan, patchFile: string): Promise<CheckFinding[]> {
-  return withDeadline(STEPS.copy.step, STEPS.copy.ms, async () => [...(await checkStartPatch(patchFile, plan.patch)), ...(await checkGuardPlugin(plan.guardPlugin))]).catch((error: unknown) => [
-    stepFinding(error, `The privacy check could not read ${patchFile} or ${plan.guardPlugin}`),
-  ])
+  return withDeadline(STEPS.copy.step, STEPS.copy.ms, async () => [
+    ...(await checkStartPatch(patchFile, plan.patch)),
+    ...(await checkGuardCopy(plan.guardPlugin)),
+    ...(await checkGuardPlugin(plan.guardSource)),
+  ]).catch((error: unknown) => [stepFinding(error, `The privacy check could not read ${patchFile}, ${plan.guardPlugin} or ${plan.guardSource}`)])
 }
 
 /** The outcome of the dump and its check. */

@@ -66,7 +66,9 @@ describe('planStart', () => {
     const plan = await planStart({ paths, appVersion: '0.1.0', env: ENV })
     const sandbox = { bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', extraSockets: ['/var/lib/x/socket'] }
     expect(plan.sandbox).toEqual(sandbox)
-    expect(plan.patch).toBe(generatePatch(config, { appVersion: '0.1.0', sandboxRunner: sandbox, guardPlugin: GUARD }))
+    // The guard dsh loads is its own copy, in the runtime folder; the one installed with the core is checked.
+    expect(plan.patch).toBe(generatePatch(config, { appVersion: '0.1.0', sandboxRunner: sandbox, guardPlugin: join(paths.runDir, 'fieldbook-guard.mjs') }))
+    expect(plan).toMatchObject({ guardPlugin: join(paths.runDir, 'fieldbook-guard.mjs'), guardSource: GUARD })
     expect(plan.providerBaseUrl).toBe('http://YOUR-SERVER.local:8080/v1')
     expect(plan).toMatchObject({ dshVersion: '0.2.2-rc.5', nodeVersion: '24.22.3', nodePath: '/bin/sh', cwd: paths.runDir })
     // dsh's environment: nothing that reconfigures it, and Fieldbook's own settings.

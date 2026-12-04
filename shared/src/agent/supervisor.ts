@@ -62,14 +62,14 @@ import type { AgentsHome } from './launch.ts'
 import { liveLeases, removeTimedLeases } from './leases.ts'
 import { withLock } from './lock.ts'
 import { AgentLog } from './log.ts'
-import { checkPlanCopy, checkPlanDump, checkPlanFiles, planStart, stepFinding, STEPS, timeoutFinding, webProgram } from './plan.ts'
+import { checkPlanCopy, checkPlanDump, checkPlanFiles, planStart, stepFinding, STEPS, timeoutFinding, webProgram, writePlanCopies } from './plan.ts'
 import type { StartPlan } from './plan.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
 import { prepareFailure } from './prepare-failure.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
 import { makeRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
 import type { RestartPolicy } from './restart.ts'
-import { startPatchIn, writeStartPatch } from './start-patch.ts'
+import { startPatchIn } from './start-patch.ts'
 import { isLive, readWhere, removeWhere, runningElsewhere, writeWhere } from './where.ts'
 import type { WhereRecord } from './where.ts'
 import { clearStoppedOnPurpose } from './stopped.ts'
@@ -810,7 +810,8 @@ class Supervisor {
     // The person's copy, to read; and dsh's, for this start, in the runtime folder.
     await writeFileAtomic(paths.patchFile, plan.patch, { mode: 0o600, dirMode: 0o700 })
     const startPatch = startPatchIn(this.#files.runDir)
-    await writeStartPatch(startPatch, plan.patch)
+    // The patch, and the guard it names, each a copy of dsh's own in the runtime folder.
+    await writePlanCopies(plan, startPatch)
     await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
     await mkdir(paths.agentsHome, { recursive: true, mode: 0o700 })
     return { ...plan, web: webProgram(plan, startPatch), startPatch }

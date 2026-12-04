@@ -65,10 +65,11 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
     expect(bundle).not.toMatch(/bufferutil|utf-8-validate|process\.env\.WS_NO_/)
   })
 
-  it("is built with Fieldbook's guard plugin beside it, as the repository has it, and that module's digest built in", () => {
-    const shipped = readFileSync(join(dirname(CLI), 'dsh-plugins', 'fieldbook-guard.mjs'))
-    expect(shipped.equals(readFileSync(fileURLToPath(new URL('../../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))))).toBe(true)
-    expect(readFileSync(CLI, 'utf8')).toContain(`"${createHash('sha256').update(shipped).digest('hex')}"`)
+  it("is built with Fieldbook's guard plugin in it, as the repository has it, and that module's digest", () => {
+    const plugin = readFileSync(fileURLToPath(new URL('../../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url)), 'utf8')
+    const built = readFileSync(CLI, 'utf8')
+    expect(built).toContain(JSON.stringify(plugin))
+    expect(built).toContain(`"${createHash('sha256').update(plugin).digest('hex')}"`)
   })
 
   it("prints the fake engine's answer, a line for each tool call, and exits 0", async () => {

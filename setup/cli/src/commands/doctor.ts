@@ -28,6 +28,7 @@ import {
   verifyRunningDsh,
   writeFileAtomic,
   writeInstall,
+  writePlanCopies,
 } from '@fieldbook/shared'
 import type { AgentStatus, FieldbookConfig, FieldbookPaths, InstallRecord, OutcropHealth, OutcropStatus, StartPlan } from '@fieldbook/shared'
 import { parseArgs } from '../args.ts'
@@ -305,7 +306,7 @@ async function lockdownCheck(io: Io, paths: FieldbookPaths): Promise<{ plan: Sta
   await makeRunFolder(paths.runDir)
   const copy = join(paths.runDir, `dsh.patch.doctor-${process.pid}.yml`)
   try {
-    await writeFileAtomic(copy, plan.patch, { mode: 0o600 })
+    await writePlanCopies(plan, copy)
     const checked = await checkPlan(paths, plan, copy)
     const warnings = checked.result.findings.filter((finding) => finding.warning === true && finding.code !== NETWORK_FILE_SYSTEM).map((finding) => `Worth a look: ${finding.message}`)
     if (checked.result.ok) return { plan, check: check('privacy', 'ok', "Nothing is configured to leave your network: the privacy check of DeepSeek Harness's configuration passed", ...warnings) }

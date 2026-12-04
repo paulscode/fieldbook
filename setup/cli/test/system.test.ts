@@ -138,7 +138,7 @@ describe("Fieldbook's core in the home, and the launcher", () => {
   it("reads the pin beside the core only when it is the one built in", async () => {
     const folder = bundle()
     const source = coreSource(join(folder, 'fieldbook.js'))
-    expect(source).toEqual({ file: join(folder, 'fieldbook.js'), pinDir: join(folder, 'pin'), guard: join(folder, 'dsh-plugins', 'fieldbook-guard.mjs') })
+    expect(source).toEqual({ file: join(folder, 'fieldbook.js'), pinDir: join(folder, 'pin') })
     expect((await readOwnPin(source.pinDir)).dsh.version).toBe('0.2.2-rc.5')
     writeFileSync(join(folder, 'pin', 'rows-web.json'), '[]')
     await expect(readOwnPin(source.pinDir)).rejects.toThrow(/not the ones this Fieldbook was built with/)
@@ -147,7 +147,7 @@ describe("Fieldbook's core in the home, and the launcher", () => {
     expect(PIN_DIGEST).toMatch(/^[0-9a-f]{64}$/)
   })
 
-  it('copies the core and its pin into core/<version>, and nothing when they are there already', async () => {
+  it('copies the core and its pin into core/<version>, writes the guard from the module built in, and nothing when they are there already', async () => {
     const source = coreSource(join(bundle(), 'fieldbook.js'))
     const paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fb') })
     const dry = await installCore(paths, source, '0.1.0', { dryRun: true })
@@ -166,12 +166,14 @@ describe("Fieldbook's core in the home, and the launcher", () => {
     expect((statSync(first.file).mode & 0o777).toString(8)).toBe('600')
     expect((await installCore(paths, source, '0.1.0', { dryRun: false })).changed).toBe(false)
     // Run from where it is installed, it is already there.
-    expect((await installCore(paths, { file: first.file, pinDir: first.pinDir, guard: first.guard }, '0.1.0', { dryRun: false })).changed).toBe(false)
-    // A guard that is not the one built in is not installed: the bundle is damaged.
-    writeFileSync(source.guard, `${readFileSync(REPO_GUARD, 'utf8')} `)
-    await expect(installCore(paths, source, '0.1.0', { dryRun: false })).rejects.toThrow(/guard plugin in .* is not the one this Fieldbook was built with\. Download Fieldbook's release bundle again\./)
-    rmSync(source.guard)
-    await expect(installCore(paths, source, '0.1.0', { dryRun: false })).rejects.toThrow(/guard plugin is missing from/)
+    expect((await installCore(paths, { file: first.file, pinDir: first.pinDir }, '0.1.0', { dryRun: false })).changed).toBe(false)
+    // A damaged guard, or none, is written again from the module built into the core.
+    writeFileSync(first.guard, `${readFileSync(REPO_GUARD, 'utf8')} `)
+    expect((await installCore(paths, source, '0.1.0', { dryRun: false })).changed).toBe(true)
+    expect(await checkGuardPlugin(first.guard)).toEqual([])
+    rmSync(first.guard)
+    expect((await installCore(paths, source, '0.1.0', { dryRun: false })).changed).toBe(true)
+    expect(readFileSync(first.guard)).toEqual(readFileSync(REPO_GUARD))
   })
 
   it("runs the core with the private Node, without Node's trust variables, sets FIELDBOOK_HOME where it is used, and is known by its first lines", () => {

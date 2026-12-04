@@ -85,7 +85,13 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
   report.ok(`Node ${install.node.version}${nodeProblems === undefined ? ' (whether it is whole cannot be told: it has no list of its files)' : ', whole'}`)
 
   // The core and its pin files, exactly as built.
-  const core = await installCore(paths, source, VERSION, { dryRun })
+  let core
+  try {
+    core = await installCore(paths, source, VERSION, { dryRun })
+  } catch (error) {
+    report.fail(`Fieldbook's core could not be installed: ${error instanceof Error ? error.message : String(error)}`, "Run setup.sh from Fieldbook's release bundle again.")
+    return EXIT.install
+  }
   if (core.changed) say(report, dryRun, `Fieldbook's core ${VERSION} and its pin files`, repaired)
   else report.ok(`Fieldbook's core ${VERSION} and its pin files`)
 

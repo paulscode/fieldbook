@@ -79,8 +79,12 @@ const PUBLIC_API: string[] = [
   'PROVIDER_ID',
   // guard
   'GUARD_PLUGIN_SHA256',
+  'GUARD_PLUGIN_SOURCE',
+  'checkGuardCopy',
   'checkGuardPlugin',
+  'guardCopyIn',
   'guardPluginDigest',
+  'writeGuardCopy',
   // sandbox-runner
   'sandboxFolders',
   'sandboxRunnerCommand',
@@ -171,6 +175,7 @@ const PUBLIC_API: string[] = [
   'NotSetUpError',
   'planStart',
   'webProgram',
+  'writePlanCopies',
   'locateAgent',
   'makeRunFolder',
   'readWhere',
