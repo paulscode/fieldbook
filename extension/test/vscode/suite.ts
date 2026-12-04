@@ -138,7 +138,7 @@ const tests: [string, () => Promise<void>][] = [
       const sessionId = host.state.conversation?.sessionId ?? ''
       const folder = host.state.folder?.path
       fake.setSiteQuestions([
-        { id: 'q1', sessionId, askingSessionId: sessionId, folder, host: 'registry.npmjs.org', port: 443, label: 'registry.npmjs.org', lan: false, addresses: [], lookedUp: false, askedAt: new Date().toISOString() },
+        { id: 'q1', sessionId, askingSessionId: sessionId, folder, host: 'registry.npmjs.org', port: 443, label: 'registry.npmjs.org', lan: false, addresses: [], lookedUp: false, allowedAsInternet: false, askedAt: new Date().toISOString() },
       ])
       await until(() => panelState(testing.messages.sent)?.network.some((site) => site.id === 'q1' && site.openSession) === true, 'the card in the panel')
       // VS Code refuses to show its dialog while its tests run: nothing is allowed.

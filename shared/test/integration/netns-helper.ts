@@ -50,6 +50,41 @@ const firstLine = (text: string): string => text.split('\r\n')[0] ?? ''
 
 const result: Record<string, unknown> = {}
 
+// With a resolver that is slow as well as silent (three servers, five tries each), and a hosts file that names the
+// Outcrop server: a session that keeps names that never answer looked up, giving each up and asking again, may take
+// no more than its share of the thread pool; the supervisor's own lookups and another session's go on.
+if (process.argv[3] === 'stall') {
+  const policy = new NetworkPolicy({ mode: 'every-site', resolve: lookupAll, sessionInfo: async (session) => ({ root: session, folder: '/f' }) })
+  const hostile = await SessionProxy.listen({ socketPath: `${dir}/h`, sessionId: 'h', policy })
+  const other = await SessionProxy.listen({ socketPath: `${dir}/o`, sessionId: 'o', policy })
+  let stop = false
+  let tries = 0
+  const loop = async (): Promise<void> => {
+    while (!stop) {
+      const reply = await ask(`${dir}/h`, `CONNECT hang${tries++}.exfil.example:443 HTTP/1.1\r\n\r\n`, 60_000)
+      if (reply.startsWith('HTTP/1.1 503')) await new Promise((resolve) => setTimeout(resolve, 200))
+    }
+  }
+  void loop()
+  void loop()
+  void loop()
+  const checks: { own: number; other: number; reply: string }[] = []
+  for (const wait of [5000, 20_000]) {
+    await new Promise((resolve) => setTimeout(resolve, wait))
+    let started = Date.now()
+    await lookup('outcrop.test')
+    const own = Date.now() - started
+    started = Date.now()
+    const reply = firstLine(await ask(`${dir}/o`, 'CONNECT outcrop.test:443 HTTP/1.1\r\n\r\n', 60_000))
+    checks.push({ own, other: Date.now() - started, reply })
+  }
+  stop = true
+  process.stdout.write(`${JSON.stringify({ checks, tries, queries: queries.length })}\n`)
+  await hostile.close()
+  await other.close()
+  process.exit(0)
+}
+
 // 1. Ask per site, nobody to ask: no query leaves for a name nobody allowed; nor for one denied, however often.
 {
   const policy = new NetworkPolicy({ mode: 'per-site', resolve: lookupAll, sessionInfo: async (session) => ({ root: session, folder: '/f' }), noClientMs: 300 })

@@ -2,8 +2,10 @@
 // socket per dsh session in the proxy folder of the data folder (which commands never see), the policy that decides
 // what each may reach, and the control socket's requests that bring its questions to the person:
 //
-//   network-questions {after?, waitMs?}  → {mode, version, questions: NetworkQuestion[]}   (a long poll)
-//   network-answer    {questionId, allow, once?} → {outcome: allowed | denied | gone}   (once: a no not kept)
+//   network-questions {after?, waitMs?, counts?} → {mode, version, questions}   (a long poll; counts false: a
+//                                        client that cannot answer, which does not count as one there to ask)
+//   network-answer    {questionId, allow, once?} → {outcome: allowed | denied | gone | waiting}
+//                                        (once: a no not kept, and left to a window that follows the questions)
 //   network-sites     {sessionId}        → {sites: SiteAnswer[]}
 //
 // A session's socket is opened as soon as the supervisor hears of the session (dsh's `api-session/added`, a status or
@@ -342,7 +344,7 @@ export function networkHandlers(network: AgentNetwork | undefined): Record<strin
       const after = request['after']
       const wait = request['waitMs']
       const waitMs = typeof wait === 'number' && Number.isFinite(wait) ? Math.max(0, Math.min(MAX_WAIT_MS, wait)) : 0
-      const { version, questions } = await network.policy.waitQuestions(typeof after === 'number' ? after : undefined, waitMs)
+      const { version, questions } = await network.policy.waitQuestions(typeof after === 'number' ? after : undefined, waitMs, undefined, { counts: request['counts'] !== false })
       return { mode: network.policy.mode, version, questions }
     },
     'network-answer': (request): ControlAnswer => {

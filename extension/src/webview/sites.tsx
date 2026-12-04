@@ -17,7 +17,11 @@ export function siteWords(site: SiteQuestionView): { readonly title: string; rea
   return {
     title: `Allow ${site.label} for ${which}?`,
     line: site.subagent ? `A command of a subagent of ${which} wants to reach ${site.label}.` : `A command in ${which} wants to reach ${site.label}.`,
-    lan: site.lan ? `It is on your local network (${site.addresses.join(', ')}). Allow it only if you know this computer.` : undefined,
+    lan: !site.lan
+      ? undefined
+      : site.allowedAsInternet
+        ? `You allowed ${site.label} as a site on the internet; its name now leads into your local network (${site.addresses.join(', ')}). Allow only if ${site.label} is a host of yours.`
+        : `It is on your local network (${site.addresses.join(', ')}). Allow it only if you know this computer.`,
     checked: site.lookedUp ? undefined : 'Fieldbook looks the name up only once you allow it, and checks where it leads then.',
     warning: `⚠ Once a site is allowed, ${site.openSession ? "this session's" : "that session's"} commands can send it anything they can read, your files included, until the session ends.`,
   }
@@ -37,7 +41,7 @@ export function SiteCards({ sites, send }: { sites: readonly SiteQuestionView[];
 function SiteCard({ site, send }: { site: SiteQuestionView; send: Send }) {
   const headingId = useId()
   const words = siteWords(site)
-  const armed = useArmed(true, JSON.stringify([site.label, site.lan, site.addresses, site.subagent, site.session, site.lookedUp]))
+  const armed = useArmed(true, JSON.stringify([site.label, site.lan, site.addresses, site.subagent, site.session, site.lookedUp, site.allowedAsInternet]))
   const once = useLatch(site)
   const answer = (allow: boolean): void => {
     if (!armed) return

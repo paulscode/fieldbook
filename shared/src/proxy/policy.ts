@@ -16,8 +16,10 @@
 // Answers last until the session is deleted, the setting changes, or the supervisor stops (network.ts).
 //
 // Lookups (getaddrinfo, on libuv's thread pool) are capped: LOOKUPS_PER_SESSION at once for a session, LOOKUPS_IN_ALL
-// in all; past that a connection is refused (503) rather than queued, so that names that never answer cannot hold up
-// the supervisor's own work or another session's.
+// in all, each counted until the resolver has really answered; connections that want the same name share one lookup,
+// and one with no slot free waits for one, up to RESOLVE_MS, then is refused (503). So names that never answer take
+// at most LOOKUPS_IN_ALL of the pool's threads (the supervisor starts with 16, launch.ts), and cannot hold up the
+// supervisor's own lookups and files, nor the many connections a tool opens to one site at once.
 //
 // The questions go to whoever asks for them on the supervisor's control socket (`network-questions`, a long poll):
 // the windows and `fieldbook run`. One with nobody asking for them is refused after NO_CLIENT_MS, and one nobody
@@ -54,6 +56,11 @@ export interface NetworkQuestion {
    * before any lookup: the card says the name is checked once allowed.
    */
   readonly lookedUp: boolean
+  /**
+   * A question about the local network for a site the person allowed as one on the internet (by name, or with its
+   * addresses there), whose name now leads into the local network: the card says so.
+   */
+  readonly allowedAsInternet: boolean
   readonly askedAt: string
 }
 
@@ -108,6 +115,8 @@ export interface PolicyOptions {
   readonly noClientMs?: number
   /** How long a question waits for an answer at most. Ten minutes when left out. */
   readonly answerWaitMs?: number
+  /** How long a connection waits for a lookup, its slot included. RESOLVE_MS when left out: tests shorten it. */
+  readonly lookupWaitMs?: number
 }
 
 /** The most questions one session may have waiting at once; a connection to another site is refused. */
@@ -140,8 +149,30 @@ interface Waiting {
   readonly timer: NodeJS.Timeout
 }
 
-/** Too many lookups under way. */
+/** Too many lookups under way, for longer than a connection waits. */
 class LookupsBusy extends Error {}
+
+/** A signal that never aborts: for a lookup, which is let finish whoever stops waiting for it. */
+const NEVER = new AbortController().signal
+
+/** A promise, or the signal's abort, whichever comes first. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason as Error)
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(signal.reason as Error)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error as Error)
+      },
+    )
+  })
+}
 
 /** Every address of this computer's interfaces, as it has them now. */
 export function interfaceAddresses(): string[] {
@@ -172,6 +203,10 @@ export class NetworkPolicy {
   /** Lookups under way, by session (root), and in all. */
   readonly #lookups = new Map<string, number>()
   #lookupsInAll = 0
+  /** The lookups under way, by name: connections that want the same name share one. */
+  readonly #inflight = new Map<string, Promise<readonly string[]>>()
+  /** Connections waiting for a lookup's slot to be given back. */
+  readonly #slotWaiters: (() => void)[] = []
 
   constructor(options: PolicyOptions) {
     this.#options = options
@@ -242,6 +277,8 @@ export class NetworkPolicy {
       // A name just allowed by name that turns out to lead to the local network alone was not allowed as a site on
       // the internet: the person is asked with the addresses, and the internet, should it lead there later, is
       // asked about again.
+      // Whether the person allowed it as a site on the internet: a question about the local network then says so.
+      const allowedAsInternet = this.mode === 'per-site' && (byName || now?.internet === true)
       if (byName && round === 0 && publicOnes.length === 0 && now !== undefined) now.internet = false
       const internet = this.mode === 'every-site' || now?.internet === true
       const shownLan = lanOnes.filter((address) => now?.lanAddresses.some((shown) => sameAddress(shown, address)) === true)
@@ -252,7 +289,7 @@ export class NetworkPolicy {
       const next: { kind: Kind; addresses: string[] } | undefined =
         lanOnes.length > 0 ? { kind: 'lan', addresses: lanOnes } : publicOnes.length > 0 && !internet ? { kind: 'internet', addresses: publicOnes } : undefined
       if (next === undefined) return notReached(addresses.length === 0 ? 'its name has no address' : `its name leads only to addresses never reached (${addresses.join(', ')})`)
-      const refused = this.#refusal(await this.#ask(info, sessionId, site, next.kind, next.addresses, signal), label)
+      const refused = this.#refusal(await this.#ask(info, sessionId, site, next.kind, next.addresses, signal, next.kind === 'lan' && allowedAsInternet), label)
       if (refused !== undefined) return refused
       if (kept()?.denied === true) return denied()
     }
@@ -297,23 +334,60 @@ export class NetworkPolicy {
     return verdict
   }
 
-  /** Look a name up, within the caps. @throws LookupsBusy past them. */
+  /**
+   * Look a name up, within the caps. Connections that want the same name at once share one lookup. A lookup holds its
+   * slot until the system's resolver has really answered (or given up), not until the connection stops waiting for
+   * it: so the caps bound the threads the lookups take. A connection with no slot free waits for one, until
+   * RESOLVE_MS has passed. @throws LookupsBusy when none came free in time; the lookup's own error, or an abort.
+   */
   async #lookup(root: string, host: string, signal: AbortSignal): Promise<readonly string[]> {
-    const mine = this.#lookups.get(root) ?? 0
-    if (mine >= LOOKUPS_PER_SESSION || this.#lookupsInAll >= LOOKUPS_IN_ALL) throw new LookupsBusy()
-    this.#lookups.set(root, mine + 1)
-    this.#lookupsInAll += 1
-    try {
-      return await this.#options.resolve(host, AbortSignal.any([signal, AbortSignal.timeout(RESOLVE_MS)]))
-    } finally {
-      this.#lookupsInAll -= 1
-      const left = (this.#lookups.get(root) ?? 1) - 1
-      if (left === 0) this.#lookups.delete(root)
-      else this.#lookups.set(root, left)
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.#options.lookupWaitMs ?? RESOLVE_MS)])
+    for (;;) {
+      const shared = this.#inflight.get(host)
+      if (shared !== undefined) return untilAborted(shared, deadline)
+      if ((this.#lookups.get(root) ?? 0) < LOOKUPS_PER_SESSION && this.#lookupsInAll < LOOKUPS_IN_ALL) break
+      if (!(await this.#slotFreed(deadline))) {
+        signal.throwIfAborted()
+        throw new LookupsBusy()
+      }
     }
+    this.#lookups.set(root, (this.#lookups.get(root) ?? 0) + 1)
+    this.#lookupsInAll += 1
+    // Never aborted from here: its slot is given back only once the resolver is done with it.
+    const lookup = Promise.resolve()
+      .then(() => this.#options.resolve(host, NEVER))
+      .finally(() => {
+        this.#inflight.delete(host)
+        this.#lookupsInAll -= 1
+        const left = (this.#lookups.get(root) ?? 1) - 1
+        if (left === 0) this.#lookups.delete(root)
+        else this.#lookups.set(root, left)
+        for (const wake of this.#slotWaiters.splice(0)) wake()
+      })
+    lookup.catch(() => undefined)
+    this.#inflight.set(host, lookup)
+    return untilAborted(lookup, deadline)
   }
 
-  async #ask(info: SessionInfo, askingSessionId: string, site: Site, kind: Kind, addresses: readonly string[], signal: AbortSignal): Promise<Outcome | 'busy' | 'too-many-sites' | 'aborted'> {
+  /** Wait until a lookup's slot is given back: `true`; or until `deadline` aborts: `false`. */
+  #slotFreed(deadline: AbortSignal): Promise<boolean> {
+    if (deadline.aborted) return Promise.resolve(false)
+    return new Promise((resolve) => {
+      const wake = (): void => {
+        deadline.removeEventListener('abort', give)
+        resolve(true)
+      }
+      const give = (): void => {
+        const at = this.#slotWaiters.indexOf(wake)
+        if (at !== -1) this.#slotWaiters.splice(at, 1)
+        resolve(false)
+      }
+      this.#slotWaiters.push(wake)
+      deadline.addEventListener('abort', give, { once: true })
+    })
+  }
+
+  async #ask(info: SessionInfo, askingSessionId: string, site: Site, kind: Kind, addresses: readonly string[], signal: AbortSignal, allowedAsInternet = false): Promise<Outcome | 'busy' | 'too-many-sites' | 'aborted'> {
     const key = `${info.root}\0${siteKey(site)}\0${kind}`
     let waiting = this.#waiting.get(key)
     if (waiting === undefined) {
@@ -332,6 +406,7 @@ export class NetworkPolicy {
         lan: kind === 'lan',
         addresses: [...addresses],
         lookedUp: kind !== 'name',
+        allowedAsInternet,
         askedAt: new Date().toISOString(),
       })
     }
@@ -401,8 +476,9 @@ export class NetworkPolicy {
    * The questions waiting, once they differ from what `after` (a version this returned) had, or once `waitMs` has
    * passed: a long poll. A client polling is a client there to answer.
    */
-  async waitQuestions(after: number | undefined, waitMs: number, signal?: AbortSignal): Promise<{ readonly version: number; readonly questions: NetworkQuestion[] }> {
-    this.#polling += 1
+  async waitQuestions(after: number | undefined, waitMs: number, signal?: AbortSignal, { counts = true }: { counts?: boolean } = {}): Promise<{ readonly version: number; readonly questions: NetworkQuestion[] }> {
+    // A client that cannot answer (fieldbook run with no terminal) follows without counting as one there to ask.
+    if (counts) this.#polling += 1
     try {
       if (after === this.#version && waitMs > 0 && signal?.aborted !== true) {
         await new Promise<void>((resolve) => {
@@ -419,8 +495,10 @@ export class NetworkPolicy {
       }
       return { version: this.#version, questions: this.questions() }
     } finally {
-      this.#polling -= 1
-      this.#lastPollAt = Date.now()
+      if (counts) {
+        this.#polling -= 1
+        this.#lastPollAt = Date.now()
+      }
     }
   }
 
@@ -428,13 +506,15 @@ export class NetworkPolicy {
    * The person's answer to a question. Kept for its session and site: an allowance adds to what is allowed of the site
    * (by name or on the internet: its addresses there; on the local network: the addresses shown), a denial refuses the
    * site from then on. With `remember: false`, a no refuses the connections waiting and keeps nothing (a `fieldbook
-   * run` with no terminal to ask on).
-   * @returns `allowed` or `denied`, or `gone` when the question no longer waits (answered elsewhere, or over).
+   * run` with no terminal to ask on), unless a client that can answer follows the questions: then it is left to that.
+   * @returns `allowed` or `denied`; `waiting` when left to another client; `gone` when the question no longer waits.
    */
-  answer(id: string, allow: boolean, { remember = true }: { remember?: boolean } = {}): 'allowed' | 'denied' | 'gone' {
+  answer(id: string, allow: boolean, { remember = true }: { remember?: boolean } = {}): 'allowed' | 'denied' | 'gone' | 'waiting' {
     const waiting = [...this.#waiting.values()].find((entry) => entry.question.id === id)
     if (waiting === undefined) return 'gone'
     const { question } = waiting
+    // A no for this once comes from a client that cannot ask: while a window follows the questions, it is left to it.
+    if (!allow && !remember && this.#clientThere()) return 'waiting'
     if (!allow && !remember) {
       this.#options.log?.(`network: ${question.label} refused this once for session ${question.sessionId}`)
       this.#end(waiting.key, 'refused-once')

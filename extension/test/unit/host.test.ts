@@ -1905,6 +1905,7 @@ describe("the network proxy's questions, through the host (PLAN §4.5)", () => {
     lan: false,
     addresses: ['104.16.0.1'],
     lookedUp: true,
+    allowedAsInternet: false,
     askedAt: '2026-12-04T10:00:00.000Z',
     ...extra,
   })
@@ -1921,8 +1922,8 @@ describe("the network proxy's questions, through the host (PLAN §4.5)", () => {
     ])
     expect(h.state.network).toEqual([
       // Not the session shown: named, by the start of its ID where the list has no title for it.
-      { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: false, session: 's1', lookedUp: true },
-      { id: 'q2', label: 'nas.local:5000', host: 'nas.local', port: 5000, lan: true, addresses: ['192.168.1.20'], subagent: true, openSession: false, session: 's2', lookedUp: true },
+      { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: false, session: 's1', lookedUp: true, allowedAsInternet: false },
+      { id: 'q2', label: 'nas.local:5000', host: 'nas.local', port: 5000, lan: true, addresses: ['192.168.1.20'], subagent: true, openSession: false, session: 's2', lookedUp: true, allowedAsInternet: false },
     ])
     expect(h.state.notices.map((notice) => notice.text)).toEqual(expect.arrayContaining(['A session in /home/you/other wants to reach pypi.org; open that folder to answer.', 'A session in /home/you/project-two wants to reach crates.io; open that folder to answer.']))
     expect(parseHostMessage(JSON.parse(JSON.stringify({ type: 'state', seq: 1, state: h.state })))).toBeDefined()
@@ -1936,6 +1937,16 @@ describe("the network proxy's questions, through the host (PLAN §4.5)", () => {
     expect(h.state.network[0]).toMatchObject({ lookedUp: false, addresses: [] })
     await h.handle({ type: 'answerSite', id: 'q1', allow: true })
     expect(env.dialogs.at(-1)?.detail).toContain('Fieldbook looks the name up only once you allow it, and checks where it leads then.')
+    await h.dispose()
+  })
+
+  it('says in the dialog when a site allowed as one on the internet now leads into the local network', async () => {
+    const { host: h, backend, env } = host()
+    await h.start()
+    backend.setSiteQuestions([question({ label: 'printer.example', host: 'printer.example', lan: true, addresses: ['192.168.1.50'], allowedAsInternet: true })])
+    expect(h.state.network[0]).toMatchObject({ allowedAsInternet: true })
+    await h.handle({ type: 'answerSite', id: 'q1', allow: true })
+    expect(env.dialogs.at(-1)?.detail).toContain('You allowed printer.example as a site on the internet; its name now leads into your local network (192.168.1.50). Allow only if printer.example is a host of yours.')
     await h.dispose()
   })
 

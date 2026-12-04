@@ -240,6 +240,7 @@ const PUBLIC_API: string[] = [
   'networkQuestions',
   'parseNetworkQuestion',
   'POLL_WAIT_MS',
+  'rebindingWords',
   'watchNetworkQuestions',
   'siteLabel',
 ]

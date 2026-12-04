@@ -1033,10 +1033,12 @@ class Supervisor {
       ...this.#checkpoints.handlers(),
       // A window deletes sessions with this request: their network answers go with their checkpoints.
       'checkpoint-forget': async (request) => {
-        const answer = await this.#checkpoints.handlers()['checkpoint-forget']?.(request)
+        // The network answers first, whatever becomes of the checkpoints' part (refused, or failed).
         const ids = request['sessionIds']
-        if (Array.isArray(ids) && ids.every((id) => typeof id === 'string')) await this.#network?.forgetSessions(ids as string[])
-        return answer ?? {}
+        if (Array.isArray(ids) && ids.length <= 1000 && ids.every((id) => typeof id === 'string')) {
+          await this.#network?.forgetSessions(ids as string[]).catch((error: unknown) => this.#log.note(`network: could not drop the answers of deleted sessions: ${messageOf(error)}`))
+        }
+        return (await this.#checkpoints.handlers()['checkpoint-forget']?.(request)) ?? {}
       },
       ...this.#networkHandlers(),
     }

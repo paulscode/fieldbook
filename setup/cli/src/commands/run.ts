@@ -35,6 +35,7 @@ import {
   listSessions,
   answerNetworkQuestion,
   loadConfig,
+  rebindingWords,
   promptSession,
   watchNetworkQuestions,
   selectModel,
@@ -83,7 +84,7 @@ export interface RunDeps {
 /** How a run follows the proxy's questions and answers them. */
 export interface SiteQuestions {
   /** Follow the questions waiting, each time they change. @returns a function that stops following. */
-  watch(onQuestions: (questions: readonly NetworkQuestion[]) => void): () => void
+  watch(onQuestions: (questions: readonly NetworkQuestion[]) => void, counts: boolean): () => void
   /** With `once`, a no refuses only the connections waiting, and keeps nothing: the site is asked about next time. */
   answer(id: string, allow: boolean, once?: boolean): Promise<unknown>
 }
@@ -142,7 +143,7 @@ export async function run(options: RunOptions, io: Io, deps: RunDeps = {}): Prom
   }
   try {
     const sites: SiteQuestions = deps.sites ?? {
-      watch: (onQuestions) => watchNetworkQuestions(paths, { onQuestions }),
+      watch: (onQuestions, counts) => watchNetworkQuestions(paths, { onQuestions, counts }),
       answer: (id, allow, once) => answerNetworkQuestion(paths, id, allow, { once: once === true }),
     }
     return await followRun(agent.launchUrl, { ...options, cwd: folder }, config.model.id, io, { ...deps, sites })
@@ -260,7 +261,8 @@ class RunSession {
     if (this.#leaving) return EXIT.cancelled
     this.#sessionId = sessionId
     this.#tree.set(sessionId, undefined)
-    if (this.#sites !== undefined) this.#stopSites = this.#sites.watch((questions) => this.#siteQuestions(questions))
+    // Without a terminal, this run cannot answer: it follows the questions without counting as someone there to ask.
+    if (this.#sites !== undefined) this.#stopSites = this.#sites.watch((questions) => this.#siteQuestions(questions), this.#io.interactive)
     if (options.think) await selectModel(gw, { sessionId, model, thinking: true })
     let opened: () => void = () => undefined
     const snapshot = new Promise<void>((resolve) => {
@@ -557,9 +559,10 @@ class RunSession {
     if (this.#settled || !this.#sitesWaiting.has(question.id) || this.#sites === undefined) return
     const subagent = question.askingSessionId !== question.sessionId
     if (!this.#io.interactive) {
-      // Refused this once, not denied for the session: a window, or a run on a terminal, may be asked next time.
-      this.#note(siteDeniedNote(question, subagent))
-      await this.#sites.answer(question.id, false, true).catch(() => undefined)
+      // Refused this once, not denied for the session; and only when no window follows the questions, which is
+      // then left to answer.
+      const outcome = await this.#sites.answer(question.id, false, true).catch(() => undefined)
+      this.#note(outcome === 'waiting' ? siteLeftNote(question, subagent) : siteDeniedNote(question, subagent))
       return
     }
     const stop = new AbortController()
@@ -725,11 +728,22 @@ export function siteQuestion(question: NetworkQuestion, subagent = false): strin
   const label = visible(question.label)
   return [
     `${subagent ? 'A command of a subagent' : 'A command'} wants to reach ${label} through Fieldbook's proxy.`,
-    ...(question.lan ? [`It is on your local network (${question.addresses.map(visible).join(', ')}). Allow it only if you know this computer.`] : []),
+    ...(question.lan
+      ? [
+          question.allowedAsInternet
+            ? visible(rebindingWords(question))
+            : `It is on your local network (${question.addresses.map(visible).join(', ')}). Allow it only if you know this computer.`,
+        ]
+      : []),
     ...(question.lookedUp ? [] : ['Fieldbook looks the name up only once you allow it, and checks where it leads then.']),
     "Once a site is allowed, this session's commands can send it anything they can read, your files included, until the session ends.",
     `Allow ${label} for this session? [y/N] `,
   ].join('\n')
+}
+
+/** The note for a site left to a Fieldbook window to answer, there being no terminal to ask on here. */
+export function siteLeftNote(question: NetworkQuestion, subagent = false): string {
+  return `${subagent ? 'A command of a subagent' : 'A command'} asked to reach ${visible(question.label)} through Fieldbook's proxy: a Fieldbook window is open to answer it.`
 }
 
 /** The note for a site refused because there is no terminal to ask on. */

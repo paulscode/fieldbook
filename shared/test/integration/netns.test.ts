@@ -59,4 +59,29 @@ describe.skipIf(!usable)('the proxy in a namespace of its own, with the real res
     expect(found.stall.otherMs).toBeLessThan(20_000)
     expect(found.stall.otherReply).toMatch(/^HTTP\/1\.1 (403|503) /)
   }, 150_000)
+
+  it("lets no session that keeps names that never answer looked up starve the supervisor's own lookups or another session's", () => {
+    writeFileSync(join(root, 'resolv-slow.conf'), 'nameserver 127.0.0.1\nnameserver 127.0.0.2\nnameserver 127.0.0.3\noptions timeout:5 attempts:5\n')
+    writeFileSync(join(root, 'nsswitch.conf'), 'hosts: files dns\n')
+    writeFileSync(join(root, 'hosts'), '127.0.0.1 localhost\n127.0.0.9 outcrop.test\n')
+    const script = [
+      `${IP} link set lo up`,
+      `mount --bind ${root}/resolv-slow.conf /etc/resolv.conf`,
+      `mount --bind ${root}/nsswitch.conf /etc/nsswitch.conf`,
+      `mount --bind ${root}/hosts /etc/hosts`,
+      `UV_THREADPOOL_SIZE=16 exec "$0" "$1" "$2" stall`,
+    ].join(' && ')
+    const ran = spawnSync(UNSHARE ?? 'unshare', ['-rnm', '/bin/sh', '-c', script, process.execPath, HELPER, root], { encoding: 'utf8', timeout: 120_000 })
+    expect(ran.status, ran.stderr).toBe(0)
+    const found = JSON.parse(ran.stdout.trim().split('\n').pop() ?? '{}') as { checks: { own: number; other: number; reply: string }[]; tries: number }
+    expect(found.checks).toHaveLength(2)
+    for (const check of found.checks) {
+      // The supervisor's own lookup (the hosts file, through getaddrinfo on the same pool): at once.
+      expect(check.own).toBeLessThan(1000)
+      // Another session's connection: an answer within the time a connection waits for a lookup.
+      expect(check.other).toBeLessThan(12_000)
+      expect(check.reply).toMatch(/^HTTP\/1\.1 (403|503) /)
+    }
+    expect(found.tries).toBeGreaterThan(3)
+  }, 150_000)
 })

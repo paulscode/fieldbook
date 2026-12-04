@@ -90,10 +90,10 @@ describe('NetworkPolicy: Ask per site', () => {
     expect(policy.answer(question.id, true)).toBe('allowed')
     expect(await first).toEqual({ ok: true, addresses: ['93.184.216.34'] })
     expect(await second).toEqual({ ok: true, addresses: ['93.184.216.34'] })
-    // Answered: no question again, for that site; one lookup per connection.
+    // Answered: no question again, for that site; a lookup for each connection, shared by those at the same moment.
     expect(await policy.check('s1', { host: 'registry.example', port: 443 }, signal())).toEqual({ ok: true, addresses: ['93.184.216.34'] })
     expect(policy.questions()).toEqual([])
-    expect(policy.looked).toEqual(['registry.example', 'registry.example', 'registry.example'])
+    expect(policy.looked).toEqual(['registry.example', 'registry.example'])
     expect(policy.answers('s1')).toMatchObject([{ label: 'registry.example', allowed: true, internet: true, lan: false, denied: false }])
     // Another port is another site.
     void policy.check('s1', { host: 'registry.example', port: 80 }, signal())
@@ -121,14 +121,34 @@ describe('NetworkPolicy: Ask per site', () => {
     expect(policy.answers('s1')).toMatchObject([{ allowed: false, denied: true }])
   })
 
-  it('refuses a connection this once, keeping nothing, for a no given with remember false', async () => {
+  it('refuses a connection this once, keeping nothing, for a no given with remember false when no window follows', async () => {
     const policy = make()
     const asked = policy.check('s1', { host: 'registry.example', port: 443 }, signal())
-    expect(policy.answer((await nextQuestion(policy)).id, false, { remember: false })).toBe('denied')
+    let found: NetworkQuestion[] = []
+    while (found.length === 0) {
+      found = (await policy.waitQuestions(undefined, 0, undefined, { counts: false })).questions
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(policy.answer(found[0]?.id ?? '', false, { remember: false })).toBe('denied')
     expect(await asked).toMatchObject({ ok: false, code: 'denied', reason: expect.stringMatching(/asked again next time/) })
     expect(policy.answers('s1')).toEqual([])
-    void policy.check('s1', { host: 'registry.example', port: 443 }, signal())
-    expect(await nextQuestion(policy)).toMatchObject({ host: 'registry.example' })
+  })
+
+  it('leaves a no for this once to a window that follows the questions, and a client that cannot answer does not count as one there', async () => {
+    const policy = make({ noClientMs: 200 })
+    // Only a client that does not count (fieldbook run with no terminal): nobody is there to ask.
+    const quiet = (async () => {
+      for (let round = 0; round < 10; round += 1) await policy.waitQuestions(undefined, 0, undefined, { counts: false })
+    })()
+    expect(await policy.check('s1', { host: 'registry.example', port: 443 }, signal())).toMatchObject({ ok: false, code: 'nobody' })
+    await quiet
+    // A window follows: the no for this once is left to it, and the question still waits.
+    const asked = policy.check('s1', { host: 'registry.example', port: 443 }, signal())
+    const question = await nextQuestion(policy)
+    expect(policy.answer(question.id, false, { remember: false })).toBe('waiting')
+    expect(policy.questions()).toHaveLength(1)
+    policy.answer(question.id, true)
+    expect(await asked).toMatchObject({ ok: true })
   })
 
   it("never lets one session use another's answers, and lets a subagent use its parent's", async () => {
@@ -246,6 +266,9 @@ describe('NetworkPolicy: Ask per site', () => {
       [true, true, ['192.168.1.50']],
       [false, true, ['8.8.8.8']],
     ])
+    // The question about the local network, after an Allow by name, says the person allowed it for the internet.
+    expect(asked[1]?.allowedAsInternet).toBe(true)
+    expect(asked[0]?.allowedAsInternet).toBe(false)
   })
 
   it('reaches a host allowed on the local network at the internet too with Every site, and only at the addresses shown on the network', async () => {
@@ -260,26 +283,80 @@ describe('NetworkPolicy: Ask per site', () => {
     expect(asked).toHaveLength(2)
   })
 
-  it('caps the lookups under way, per session and in all, and refuses past them at once with 503: one stalled session holds up no other', async () => {
+  it('caps the lookups under way, per session and in all, until the resolver answers; one with no slot waits for one, and is refused (503) only after a while', async () => {
     let release: () => void = () => undefined
     const stalled = new Promise<void>((resolve) => (release = resolve))
     const policy = make({
       mode: 'every-site',
+      lookupWaitMs: 300,
       resolve: async (host) => {
         if (host.startsWith('slow')) await stalled
         return ['93.184.216.34']
       },
     })
     const slow = Array.from({ length: LOOKUPS_PER_SESSION }, (_, index) => policy.check('stalled', { host: `slow${index}.example`, port: 443 }, signal()))
-    const started = Date.now()
+    let started = Date.now()
+    // A third name for the stalled session waits for a slot, and is refused when none comes in time.
     expect(await policy.check('stalled', { host: 'slow-more.example', port: 443 }, signal())).toMatchObject({ ok: false, status: 503, code: 'busy' })
+    expect(Date.now() - started).toBeGreaterThanOrEqual(250)
+    // Another session goes on at once.
+    started = Date.now()
     expect(await policy.check('other', { host: 'registry.example', port: 443 }, signal())).toMatchObject({ ok: true })
-    expect(Date.now() - started).toBeLessThan(1000)
+    expect(Date.now() - started).toBeLessThan(250)
     const more = Array.from({ length: LOOKUPS_IN_ALL - LOOKUPS_PER_SESSION }, (_, index) => policy.check(`s${index}`, { host: `slow-other${index}.example`, port: 443 }, signal()))
-    expect(await policy.check('third', { host: 'registry.example', port: 443 }, signal())).toMatchObject({ ok: false, status: 503, code: 'busy' })
+    // All slots are taken: a lookup waits, and gets one as soon as a lookup is done.
+    const waiting = policy.check('third', { host: 'registry.example', port: 443 }, signal())
+    await new Promise((resolve) => setTimeout(resolve, 100))
     release()
-    for (const verdict of await Promise.all([...slow, ...more])) expect(verdict).toMatchObject({ ok: true })
-    expect(await policy.check('third', { host: 'registry.example', port: 443 }, signal())).toMatchObject({ ok: true })
+    expect(await waiting).toMatchObject({ ok: true })
+    // The others settle too: through, or given up (saying nothing of the name) when they waited longer than a
+    // connection waits for a lookup.
+    for (const verdict of await Promise.all([...slow, ...more])) expect(verdict.ok || verdict.code === 'not-reached').toBe(true)
+  })
+
+  it('holds a slot until the resolver itself answers, though the connection stopped waiting: the caps bound the threads', async () => {
+    let release: () => void = () => undefined
+    const stalled = new Promise<void>((resolve) => (release = resolve))
+    let running = 0
+    let most = 0
+    const policy = make({
+      mode: 'every-site',
+      lookupWaitMs: 100,
+      resolve: async (host) => {
+        running += 1
+        most = Math.max(most, running)
+        try {
+          if (host.startsWith('hang')) await stalled
+          return ['93.184.216.34']
+        } finally {
+          running -= 1
+        }
+      },
+    })
+    // Connections that give up and come back, again and again, as a hostile command's would.
+    for (let round = 0; round < 5; round += 1) {
+      await Promise.all(Array.from({ length: 4 }, (_, index) => policy.check(`h${index % 2}`, { host: `hang${round}-${index}.example`, port: 443 }, signal())))
+    }
+    expect(most).toBeLessThanOrEqual(LOOKUPS_IN_ALL)
+    release()
+  })
+
+  it('shares one lookup between the connections that want the same name at once: twelve at once all go through (npm opens as many)', async () => {
+    for (const [mode, delay] of [['every-site', 20], ['every-site', 2], ['per-site', 20]] as const) {
+      let lookups = 0
+      const policy = make({
+        mode,
+        resolve: async () => {
+          lookups += 1
+          await new Promise((resolve) => setTimeout(resolve, delay))
+          return ['93.184.216.34']
+        },
+      })
+      if (mode === 'per-site') person(policy, () => true)
+      const verdicts = await Promise.all(Array.from({ length: 12 }, () => policy.check('s1', { host: 'registry.example', port: 443 }, signal())))
+      expect(verdicts.every((verdict) => verdict.ok), `${mode} ${delay}`).toBe(true)
+      expect(lookups, `${mode} ${delay}`).toBeLessThanOrEqual(2)
+    }
   })
 
   it('refuses, and keeps nothing, when nobody is there to ask', async () => {
@@ -351,7 +428,7 @@ describe('NetworkPolicy: Every site', () => {
     expect(await policy.check('s1', { host: 'two.example', port: 443 }, signal())).toEqual({ ok: true, addresses: ['93.184.216.35', '2606:4700::1'] })
     expect(await policy.check('s1', { host: '93.184.216.34', port: 8443 }, signal())).toEqual({ ok: true, addresses: ['93.184.216.34'] })
     void policy.check('s1', { host: 'nas.home', port: 443 }, signal())
-    expect(await nextQuestion(policy)).toMatchObject({ lan: true, lookedUp: true, addresses: ['192.168.1.20'] })
+    expect(await nextQuestion(policy)).toMatchObject({ lan: true, lookedUp: true, addresses: ['192.168.1.20'], allowedAsInternet: false })
     expect(await policy.check('s1', { host: 'metadata.example', port: 80 }, signal())).toMatchObject({ ok: false, code: 'not-reached' })
   })
 })

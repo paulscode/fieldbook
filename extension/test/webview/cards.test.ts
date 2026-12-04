@@ -467,7 +467,7 @@ describe('a plan shows everything in it before it is approved', () => {
 })
 
 describe("the network proxy's card (PLAN §4.5)", () => {
-  const SITE = { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true, session: 'Add tests', lookedUp: true }
+  const SITE = { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true, session: 'Add tests', lookedUp: true, allowedAsInternet: false }
   const text = (markup: string): string =>
     markup
       .replace(/<\/?bdi>/g, '')
@@ -496,6 +496,12 @@ describe("the network proxy's card (PLAN §4.5)", () => {
     expect(text(markup)).toBe(
       'Allow registry.npmjs.org for the session "Fix the build"? A command in the session "Fix the build" wants to reach registry.npmjs.org. ⚠ Once a site is allowed, that session\'s commands can send it anything they can read, your files included, until the session ends. Allow for this session Deny',
     )
+  })
+
+  it('says when a site allowed as one on the internet now leads into the local network', () => {
+    const markup = renderToStaticMarkup(createElement(SiteCards, { sites: [{ ...SITE, label: 'printer.example', lan: true, addresses: ['192.168.1.50'], allowedAsInternet: true }], send: () => undefined }))
+    expect(text(markup)).toContain('You allowed printer.example as a site on the internet; its name now leads into your local network (192.168.1.50). Allow only if printer.example is a host of yours.')
+    expect(text(markup)).not.toContain('Allow it only if you know this computer')
   })
 
   it('says, for a question by name, that the name is looked up only once allowed', () => {

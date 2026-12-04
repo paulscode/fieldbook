@@ -21,6 +21,9 @@ export const CONFIG_VERSION = 1
  */
 export type CommandsNetwork = 'per-site' | 'every-site' | 'ask' | 'allow'
 
+/** A setting of "Commands and the network" a person can choose: "Allowed" is only what is left without a sandbox. */
+export type ChosenNetwork = 'per-site' | 'every-site' | 'ask'
+
 /** Every setting of "Commands and the network", in the order they are offered. */
 export const COMMANDS_NETWORK_SETTINGS: readonly CommandsNetwork[] = ['per-site', 'every-site', 'ask', 'allow']
 
@@ -46,10 +49,11 @@ export interface FieldbookConfig {
   readonly options: {
     readonly commandsNetwork: CommandsNetwork
     /**
-     * The person chose `commandsNetwork` (fieldbook setup --network, or by hand): setup keeps it as it is wherever the
-     * sandbox can give it. Without it the setting is setup's own default, which setup may move to a newer one.
+     * The setting the person chose (fieldbook setup --network, or by hand), kept apart from `commandsNetwork`, which is
+     * what this computer's sandbox gives now: setup works the second out from the first at every run, so that a
+     * choice is never replaced by what was used meanwhile. `ask` is "Off". Without it, setup's own default.
      */
-    readonly commandsNetworkChosen?: boolean
+    readonly commandsNetworkChosen?: ChosenNetwork
     /** Let dsh read skills and instructions from `~/.agents`. */
     readonly useAgentsHome: boolean
   }
@@ -309,8 +313,8 @@ export function validateConfig(value: unknown): ConfigValidation {
       reportUnknownKeys(givenOptions, ['commandsNetwork', 'commandsNetworkChosen', 'useAgentsHome'], 'options', report)
       const { commandsNetwork, commandsNetworkChosen, useAgentsHome } = givenOptions
       if (commandsNetworkChosen !== undefined) {
-        if (typeof commandsNetworkChosen === 'boolean') options.commandsNetworkChosen = commandsNetworkChosen
-        else report('options.commandsNetworkChosen', `options.commandsNetworkChosen must be true or false (found ${shown(commandsNetworkChosen)}).`)
+        if (commandsNetworkChosen === 'per-site' || commandsNetworkChosen === 'every-site' || commandsNetworkChosen === 'ask') options.commandsNetworkChosen = commandsNetworkChosen
+        else report('options.commandsNetworkChosen', `options.commandsNetworkChosen must be "per-site", "every-site" or "ask" (found ${shown(commandsNetworkChosen)}).`)
       }
       if (commandsNetwork !== undefined) {
         if (COMMANDS_NETWORK_SETTINGS.includes(commandsNetwork as CommandsNetwork)) options.commandsNetwork = commandsNetwork as CommandsNetwork

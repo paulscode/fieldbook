@@ -34,6 +34,7 @@ export function siteViews(questions: readonly NetworkQuestion[], here: (folder: 
       openSession: question.sessionId === openSession,
       session: showControls(sessionName(question.sessionId)),
       lookedUp: question.lookedUp,
+      allowedAsInternet: question.allowedAsInternet,
     }))
 }
 
@@ -63,7 +64,13 @@ export function siteConfirmation(question: NetworkQuestion, sessionName: string 
   const folder = question.folder === undefined ? 'another folder' : inline(question.folder)
   const lines = [
     `Commands of the session "${inline(sessionName)}" in ${folder} can then send ${label} anything they can read, your files included, until the session ends. Tools that ignore proxy settings still ask to run outside the sandbox.`,
-    ...(question.lan ? [`${label} is on your local network (${question.addresses.map((address) => inline(address)).join(', ')}).`] : []),
+    ...(question.lan
+      ? [
+          question.allowedAsInternet
+            ? `You allowed ${label} as a site on the internet; its name now leads into your local network (${question.addresses.map((address) => inline(address)).join(', ')}). Allow only if ${label} is a host of yours.`
+            : `${label} is on your local network (${question.addresses.map((address) => inline(address)).join(', ')}).`,
+        ]
+      : []),
     ...(question.lookedUp ? [] : ['Fieldbook looks the name up only once you allow it, and checks where it leads then.']),
   ]
   return { message: `Allow ${label} for the session "${inline(sessionName)}"?`, detail: lines.join('\n\n'), action: 'Allow for this session' }

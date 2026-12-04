@@ -425,8 +425,10 @@ export class GatewayBackend implements AgentBackend {
     }
   }
 
-  answerSiteQuestion(id: string, allow: boolean): Promise<'allowed' | 'denied' | 'gone'> {
-    return answerNetworkQuestion(this.#options.paths, id, allow)
+  async answerSiteQuestion(id: string, allow: boolean): Promise<'allowed' | 'denied' | 'gone'> {
+    // A window's answer is always kept: never left to another client ('waiting' comes only of a no for this once).
+    const outcome = await answerNetworkQuestion(this.#options.paths, id, allow)
+    return outcome === 'waiting' ? 'gone' : outcome
   }
 
   #stopWatchingSites(): void {

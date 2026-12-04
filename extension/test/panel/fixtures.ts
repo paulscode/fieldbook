@@ -283,7 +283,7 @@ function phase(activity: Partial<Activity>, facts: { server?: Partial<ServerFact
 
 /** A site a command waits to reach through Fieldbook's proxy (PLAN §4.5). */
 export function site(extra: Partial<SiteQuestionView> = {}): SiteQuestionView {
-  return { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true, session: 'Add tests for parse()', lookedUp: true, ...extra }
+  return { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true, session: 'Add tests for parse()', lookedUp: true, allowedAsInternet: false, ...extra }
 }
 
 const WAITING_OK = phase({ running: true, waitingApproval: true })

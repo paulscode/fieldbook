@@ -36,7 +36,7 @@ import {
   writeSocketsFile,
   writeToken,
 } from '@fieldbook/shared'
-import type { AgentConnection, CommandsNetwork, FieldbookConfig, FieldbookPaths, InstallRecord, OutcropStatus } from '@fieldbook/shared'
+import type { AgentConnection, ChosenNetwork, CommandsNetwork, FieldbookConfig, FieldbookPaths, InstallRecord, OutcropStatus } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { Cancelled, terminalAsker } from '../ask.ts'
 import type { Asker } from '../ask.ts'
@@ -98,11 +98,11 @@ export interface SetupOptions {
   readonly yes: boolean
   readonly dryRun: boolean
   /** --network: the person's own choice of "Commands and the network". */
-  readonly network?: CommandsNetwork | undefined
+  readonly network?: ChosenNetwork | undefined
 }
 
 /** --network's words, and the settings they name. */
-const NETWORK_WORDS: Readonly<Record<string, CommandsNetwork>> = { 'per-site': 'per-site', 'every-site': 'every-site', off: 'ask' }
+const NETWORK_WORDS: Readonly<Record<string, ChosenNetwork>> = { 'per-site': 'per-site', 'every-site': 'every-site', off: 'ask' }
 
 export async function setupCommand(argv: readonly string[], io: Io): Promise<number> {
   const args = parseArgs(argv, ['https', 'http', 'fix-sandbox', 'yes', 'dry-run', 'help'], ['server', 'token-file', 'network'])
@@ -483,19 +483,19 @@ class Setup {
     report.step(5, 'The configuration')
     const current = await this.#currentConfig()
     const previous = await readInstall(this.#paths.installJson).catch(() => undefined)
-    const chosenBefore = current?.options.commandsNetworkChosen === true
     const requested = this.#options.network
-    const network = commandsNetwork(requested ?? current?.options.commandsNetwork, computer.sandbox, requested !== undefined || chosenBefore)
-    const chosen = requested !== undefined || chosenBefore
+    // The person's choice, now or from before, kept as it is; what the sandbox gives now is worked out from it.
+    const chosen = requested ?? current?.options.commandsNetworkChosen
+    const network = commandsNetwork(chosen, current?.options.commandsNetwork, computer.sandbox)
     const base = defaultConfig(server.url)
     const config: FieldbookConfig = {
       ...base,
       model: modelOf(server, token.status, base.model),
-      options: { commandsNetwork: network, ...(chosen ? { commandsNetworkChosen: true } : {}), useAgentsHome: current?.options.useAgentsHome ?? base.options.useAgentsHome },
+      options: { commandsNetwork: network, ...(chosen === undefined ? {} : { commandsNetworkChosen: chosen }), useAgentsHome: current?.options.useAgentsHome ?? base.options.useAgentsHome },
     }
     const networkWords = commandsNetworkWords(network)
     await this.#write('config.json', current !== undefined && canonicalJson(current) === canonicalJson(config), `server ${config.server.url}, ${networkWords}`, () => saveConfig(this.#paths.configJson, config), this.#paths.configJson)
-    if (requested !== undefined && requested !== network) report.note(`This computer's sandbox cannot give the setting asked for (${requested === 'ask' ? 'off' : requested}), so ${commandsNetworkWords(network)}.`)
+    if (chosen !== undefined && chosen !== network) report.note(`This computer's sandbox cannot give the setting you chose (${chosen === 'ask' ? 'off' : chosen}), which is kept for when it can; until then ${commandsNetworkWords(network)}.`)
     else if (current !== undefined && current.options.commandsNetwork !== network) report.note(networkChangeNote(current.options.commandsNetwork, network))
 
     const recorded = sandboxRecordOf(computer.sandbox, describeSandbox(computer.sandbox, undefined).headline)
@@ -784,23 +784,22 @@ export async function readTokenFile(file: string): Promise<string> {
 }
 
 /**
- * "Commands and the network", as setup leaves it (PLAN §4.5):
- * - where the sandbox cannot keep commands off the network: "Allowed", which is what then happens;
- * - the first time, and where the setting is setup's own earlier default ("Off" before the proxy, not `chosen`):
- *   "Ask per site" where the proxy works in the sandbox, "Off" where it does not;
- * - "Allowed" where the sandbox can do better, chosen or not: "Every site", which replaces it without opening the
- *   desktop session's sockets ("Off" where the proxy does not work);
- * - the proxy's settings where the proxy does not work: "Off", which keeps commands off the network;
- * - "Off" the person chose: kept.
- * @param chosen - the person chose `current` (--network now, or `commandsNetworkChosen` in config.json).
+ * "Commands and the network" as this computer's sandbox gives it now (PLAN §4.5), worked out at every run from the
+ * person's choice, which is kept apart (`commandsNetworkChosen`) and never replaced by what is used meanwhile:
+ * - where the sandbox cannot keep commands off the network: "Allowed", which is what then happens, whatever was
+ *   chosen (a chosen "Off" is kept as the choice, and is what the next run gives once the sandbox works);
+ * - a choice of "Ask per site" or "Every site": that, where the proxy works in the sandbox, "Off" where it does not;
+ * - a choice of "Off": "Off";
+ * - no choice: setup's default, "Ask per site", for a new install and for an install whose "Off" was setup's earlier
+ *   default; "Every site" in place of "Allowed" and for "Every site"; "Off" wherever the proxy does not work.
+ * @param chosen - the person's choice (--network now, or config.json's commandsNetworkChosen).
+ * @param current - config.json's setting as the last run left it.
  */
-export function commandsNetwork(current: CommandsNetwork | undefined, sandbox: SandboxFinding, chosen = false): CommandsNetwork {
+export function commandsNetwork(chosen: ChosenNetwork | undefined, current: CommandsNetwork | undefined, sandbox: SandboxFinding): CommandsNetwork {
   if (!canAsk(sandbox)) return 'allow'
   const proxy = sandbox.unusable['per-site'] === undefined && sandbox.unusable['every-site'] === undefined
-  if (current === undefined || (current === 'ask' && !chosen)) return proxy ? 'per-site' : 'ask'
-  if (current === 'allow') return proxy ? 'every-site' : 'ask'
-  if (current === 'per-site' || current === 'every-site') return proxy ? current : 'ask'
-  return current
+  const wanted: ChosenNetwork = chosen ?? (current === 'allow' || current === 'every-site' ? 'every-site' : 'per-site')
+  return wanted === 'ask' || !proxy ? 'ask' : wanted
 }
 
 /** What setup says when it changed the setting, from what it was to what it is now. */

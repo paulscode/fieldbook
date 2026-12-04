@@ -429,17 +429,21 @@ describe('fieldbook run, following the session', () => {
       lan: false,
       addresses: ['104.16.0.34'],
       lookedUp: true,
+      allowedAsInternet: false,
       askedAt: '2026-12-04T00:00:00.000Z',
       ...more,
     })
     /** The supervisor's questions, as the test sets them, and the answers given. */
-    function sites(): SiteQuestions & { set(questions: readonly NetworkQuestion[]): void; readonly answers: { id: string; allow: boolean; once?: boolean }[]; watching: boolean } {
+    function sites(): SiteQuestions & { set(questions: readonly NetworkQuestion[]): void; readonly answers: { id: string; allow: boolean; once?: boolean }[]; watching: boolean; counts: boolean | undefined; outcome: string | undefined } {
       let listener: ((questions: readonly NetworkQuestion[]) => void) | undefined
       const fake = {
         answers: [] as { id: string; allow: boolean; once?: boolean }[],
         watching: false,
-        watch(onQuestions: (questions: readonly NetworkQuestion[]) => void) {
+        counts: undefined as boolean | undefined,
+        outcome: undefined as string | undefined,
+        watch(onQuestions: (questions: readonly NetworkQuestion[]) => void, counts: boolean) {
           listener = onQuestions
+          fake.counts = counts
           fake.watching = true
           return () => {
             fake.watching = false
@@ -447,6 +451,7 @@ describe('fieldbook run, following the session', () => {
         },
         async answer(id: string, allow: boolean, once?: boolean) {
           fake.answers.push({ id, allow, ...(once === true ? { once } : {}) })
+          return fake.outcome
         },
         set(questions: readonly NetworkQuestion[]) {
           listener?.(questions)
@@ -460,6 +465,12 @@ describe('fieldbook run, following the session', () => {
       const running = followRun(agent.gateway.launchUrl, OPTIONS, 'model', { ...out, interactive }, { signals: fakeSignals(), terminal, timing: FAST, sites: fake })
       return { out, terminal, running }
     }
+
+    it('says, of a host on the local network allowed before as a site on the internet, that its name now leads there', () => {
+      expect(siteQuestion(question('q5', { label: 'printer.example', host: 'printer.example', lan: true, addresses: ['192.168.1.50'], allowedAsInternet: true }))).toContain(
+        'You allowed printer.example as a site on the internet; its name now leads into your local network (192.168.1.50). Allow only if printer.example is a host of yours.',
+      )
+    })
 
     it('says, of a site asked about by its name alone, that it is looked up only once allowed', () => {
       expect(siteQuestion(question('q0', { lookedUp: false, addresses: [] }))).toContain('Fieldbook looks the name up only once you allow it, and checks where it leads then.')
@@ -525,10 +536,26 @@ describe('fieldbook run, following the session', () => {
       await until(() => fake.answers.length > 0)
       agent.turnEnd()
       expect(await running).toBe(EXIT.ok)
-      // Refused this once, not denied for the session.
+      // Refused this once, not denied for the session; and this run does not count as someone there to ask.
       expect(fake.answers).toEqual([{ id: 'q3', allow: false, once: true }])
+      expect(fake.counts).toBe(false)
       expect(out.stderr).toContain(siteDeniedNote(question('q3', { label: 'example.com:80' })))
       expect(out.stderr).toContain("Denied: a command asked to reach example.com:80 through Fieldbook's proxy. There is no terminal to ask on, so it was refused this once")
+    })
+
+    it('leaves a site to a Fieldbook window that follows the questions, when there is no terminal here', async () => {
+      const fake = sites()
+      fake.outcome = 'waiting'
+      agent.onPrompt = () => {
+        agent.event('turn/start', { turn: 1 })
+        fake.set([question('q6')])
+      }
+      const { out, running } = startWith(false, fake)
+      await until(() => fake.answers.length > 0)
+      agent.turnEnd()
+      expect(await running).toBe(EXIT.ok)
+      expect(out.stderr).toContain("A command asked to reach registry.npmjs.org through Fieldbook's proxy: a Fieldbook window is open to answer it.")
+      expect(out.stderr).not.toContain('Denied')
     })
 
     it('stops asking a site that no longer waits (answered in a window, or over), and answers nothing', async () => {

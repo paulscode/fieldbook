@@ -23,30 +23,35 @@ const WORKS: SandboxFinding = { kind: 'works', bwrap: '/usr/bin/bwrap', version:
 const MISSING: SandboxFinding = { ...WORKS, kind: 'bwrap-missing', bwrap: undefined }
 
 describe('what setup decides', () => {
-  it('keeps the setting of the network the person chose where the sandbox can give it, says Allowed where it cannot, and replaces Allowed with Every site where it can', () => {
+  it("works the setting out at every run from the person's choice, kept apart, and what the sandbox can do now", () => {
     const noProxy = { ...WORKS, unusable: { 'per-site': 'x', 'every-site': 'x' } }
-    // The first time: "Ask per site" where the proxy works, "Off" where only the sandbox does, "Allowed" without it.
-    expect(commandsNetwork(undefined, WORKS)).toBe('per-site')
-    expect(commandsNetwork(undefined, noProxy)).toBe('ask')
-    expect(commandsNetwork(undefined, MISSING)).toBe('allow')
-    expect(commandsNetwork('ask', MISSING, true)).toBe('allow')
-    expect(commandsNetwork('per-site', MISSING, true)).toBe('allow')
-    expect(commandsNetwork('ask', { ...WORKS, unusable: { ask: 'bwrap: x' } }, true)).toBe('allow')
-    // "Off" setup wrote as its earlier default moves to the new default; "Off" the person chose stays.
-    expect(commandsNetwork('ask', WORKS)).toBe('per-site')
-    expect(commandsNetwork('ask', WORKS, true)).toBe('ask')
-    expect(commandsNetwork('ask', noProxy)).toBe('ask')
-    for (const setting of ['per-site', 'every-site'] as const) {
-      expect(commandsNetwork(setting, WORKS)).toBe(setting)
-      expect(commandsNetwork(setting, WORKS, true)).toBe(setting)
-    }
-    // "Every site" replaces "Allowed", chosen or not, wherever the proxy works; "Off" where only the sandbox does.
-    expect(commandsNetwork('allow', WORKS)).toBe('every-site')
-    expect(commandsNetwork('allow', WORKS, true)).toBe('every-site')
-    expect(commandsNetwork('allow', noProxy)).toBe('ask')
-    // The proxy's settings where the proxy no longer works: "Off", which keeps commands off the network.
-    expect(commandsNetwork('per-site', noProxy, true)).toBe('ask')
-    expect(commandsNetwork('every-site', noProxy)).toBe('ask')
+    // No choice: "Ask per site" where the proxy works, "Off" where only the sandbox does, "Allowed" without it.
+    expect(commandsNetwork(undefined, undefined, WORKS)).toBe('per-site')
+    expect(commandsNetwork(undefined, undefined, noProxy)).toBe('ask')
+    expect(commandsNetwork(undefined, undefined, MISSING)).toBe('allow')
+    expect(commandsNetwork(undefined, 'ask', { ...WORKS, unusable: { ask: 'bwrap: x' } })).toBe('allow')
+    // Setup's earlier default "Off" moves to "Ask per site"; "Allowed" becomes "Every site"; the proxy's settings stay.
+    expect(commandsNetwork(undefined, 'ask', WORKS)).toBe('per-site')
+    expect(commandsNetwork(undefined, 'allow', WORKS)).toBe('every-site')
+    expect(commandsNetwork(undefined, 'every-site', WORKS)).toBe('every-site')
+    expect(commandsNetwork(undefined, 'allow', noProxy)).toBe('ask')
+    // A choice gives itself wherever the sandbox can; "Off" otherwise, or "Allowed" without a sandbox.
+    for (const chosen of ['per-site', 'every-site', 'ask'] as const) expect(commandsNetwork(chosen, 'allow', WORKS)).toBe(chosen)
+    expect(commandsNetwork('every-site', 'per-site', noProxy)).toBe('ask')
+    expect(commandsNetwork('ask', 'per-site', MISSING)).toBe('allow')
+  })
+
+  it("never turns a chosen setting into what was used meanwhile (the reviewer's sequence)", () => {
+    const refused: SandboxFinding = { ...WORKS, kind: 'apparmor', unusable: {} }
+    const noProxy = { ...WORKS, unusable: { 'per-site': 'x', 'every-site': 'x' } }
+    // --network off where bwrap is refused, then again once it is fixed: "Allowed" while it cannot, then "Off".
+    const first = commandsNetwork('ask', undefined, refused)
+    expect(first).toBe('allow')
+    expect(commandsNetwork('ask', first, WORKS)).toBe('ask')
+    // --network every-site where the proxy cannot run, then again once it can: "Off", then "Every site".
+    const before = commandsNetwork('every-site', undefined, noProxy)
+    expect(before).toBe('ask')
+    expect(commandsNetwork('every-site', before, WORKS)).toBe('every-site')
   })
 
   it('says what changed in the setting, and why', () => {

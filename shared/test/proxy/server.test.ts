@@ -281,6 +281,23 @@ describe('SessionProxy', () => {
     got.socket.destroy()
   })
 
+  it('lets twelve connections to one site at once all through, as npm opens them, in both modes', async () => {
+    for (const mode of ['every-site', 'per-site'] as const) {
+      const { path, policy } = await start({ mode })
+      if (mode === 'per-site') {
+        void (async () => {
+          for (let round = 0; round < 200 && policies.includes(policy); round += 1) {
+            for (const question of policy.questions()) policy.answer(question.id, true)
+            await new Promise((resolve) => setTimeout(resolve, 5))
+          }
+        })()
+      }
+      const replies = await Promise.all(Array.from({ length: 12 }, () => raw(path, 'CONNECT site.example:443 HTTP/1.1\r\n\r\n')))
+      expect(replies.map((reply) => reply.text.split(' ')[1]), mode).toEqual(new Array(12).fill('200'))
+      for (const reply of replies) reply.socket.destroy()
+    }
+  })
+
   it('closes every open connection when it closes', async () => {
     const { path, proxy } = await start()
     const { socket } = await raw(path, 'CONNECT site.example:443 HTTP/1.1\r\n\r\n')

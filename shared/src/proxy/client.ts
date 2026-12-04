@@ -15,6 +15,11 @@ export interface NetworkQuestions {
   readonly questions: readonly NetworkQuestion[]
 }
 
+/** What a question about the local network says when the person had allowed the site as one on the internet. */
+export function rebindingWords(question: Pick<NetworkQuestion, 'label' | 'addresses'>): string {
+  return `You allowed ${question.label} as a site on the internet; its name now leads into your local network (${question.addresses.join(', ')}). Allow only if ${question.label} is a host of yours.`
+}
+
 /** How long each long poll waits for a change. */
 export const POLL_WAIT_MS = 25_000
 
@@ -45,6 +50,7 @@ export function parseNetworkQuestion(value: unknown): NetworkQuestion | undefine
     addresses: addresses as string[],
     // A supervisor from before questions by name looked every name up first.
     lookedUp: v['lookedUp'] !== false,
+    allowedAsInternet: v['allowedAsInternet'] === true,
     askedAt,
   }
 }
@@ -53,9 +59,9 @@ export function parseNetworkQuestion(value: unknown): NetworkQuestion | undefine
  * The questions waiting, once they differ from version `after`, or after `waitMs`.
  * @throws AgentUnreachableError when the supervisor cannot be asked.
  */
-export async function networkQuestions(paths: FieldbookPaths, after: number | undefined, waitMs = POLL_WAIT_MS, signal?: AbortSignal): Promise<NetworkQuestions> {
+export async function networkQuestions(paths: FieldbookPaths, after: number | undefined, waitMs = POLL_WAIT_MS, signal?: AbortSignal, counts = true): Promise<NetworkQuestions> {
   const files = await locateAgent(paths)
-  const answer = await askControl(files.socket, { type: 'network-questions', ...(after === undefined ? {} : { after }), waitMs }, { timeoutMs: waitMs + 10_000, signal })
+  const answer = await askControl(files.socket, { type: 'network-questions', ...(after === undefined ? {} : { after }), waitMs, ...(counts ? {} : { counts: false }) }, { timeoutMs: waitMs + 10_000, signal })
   if (answer['ok'] !== true) {
     // A supervisor from before the proxy does not know the request: no proxy there.
     return { mode: 'off', version: 0, questions: [] }
@@ -72,11 +78,11 @@ export async function networkQuestions(paths: FieldbookPaths, after: number | un
  * @returns `allowed`, `denied`, or `gone` when it no longer waits (answered elsewhere, or over).
  * @throws AgentUnreachableError when the supervisor cannot be asked.
  */
-export async function answerNetworkQuestion(paths: FieldbookPaths, id: string, allow: boolean, { once = false }: { once?: boolean } = {}): Promise<'allowed' | 'denied' | 'gone'> {
+export async function answerNetworkQuestion(paths: FieldbookPaths, id: string, allow: boolean, { once = false }: { once?: boolean } = {}): Promise<'allowed' | 'denied' | 'gone' | 'waiting'> {
   const files = await locateAgent(paths)
   const answer = await askControl(files.socket, { type: 'network-answer', questionId: id, allow, ...(once ? { once: true } : {}) }, { timeoutMs: 10_000 })
   const outcome = answer['outcome']
-  return answer['ok'] === true && (outcome === 'allowed' || outcome === 'denied') ? outcome : 'gone'
+  return answer['ok'] === true && (outcome === 'allowed' || outcome === 'denied' || outcome === 'waiting') ? outcome : 'gone'
 }
 
 export interface NetworkWatchOptions {
@@ -85,6 +91,8 @@ export interface NetworkWatchOptions {
   /** How long to wait before asking again after the supervisor could not be asked, or has no proxy. */
   readonly retryMs?: number
   readonly ask?: typeof networkQuestions
+  /** Count as a client there to answer: false for one that cannot (fieldbook run with no terminal). True by default. */
+  readonly counts?: boolean
 }
 
 /**
@@ -102,7 +110,7 @@ export function watchNetworkQuestions(paths: FieldbookPaths, options: NetworkWat
     while (!stop.signal.aborted) {
       let waitAfter = 0
       try {
-        const found = await ask(paths, version, POLL_WAIT_MS, stop.signal)
+        const found = await ask(paths, version, POLL_WAIT_MS, stop.signal, options.counts ?? true)
         if (stop.signal.aborted) return
         const key = JSON.stringify([found.mode, found.questions.map((question) => question.id)])
         if (key !== last) {

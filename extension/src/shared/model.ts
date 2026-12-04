@@ -733,6 +733,8 @@ export interface SiteQuestionView {
    * lookup: the card says the name is checked once allowed.
    */
   readonly lookedUp: boolean
+  /** A host on the local network the person had allowed as a site on the internet: its name now leads there. */
+  readonly allowedAsInternet: boolean
 }
 
 /** Everything the panel draws. */

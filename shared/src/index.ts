@@ -20,7 +20,7 @@ export {
   throughProxy,
   validateConfig,
 } from './config.ts'
-export type { CommandsNetwork, ConfigProblem, ConfigValidation, FieldbookConfig } from './config.ts'
+export type { ChosenNetwork, CommandsNetwork, ConfigProblem, ConfigValidation, FieldbookConfig } from './config.ts'
 export { CredentialsError, readToken, removeToken, TOKEN_REF, writeToken } from './credentials.ts'
 export type { CredentialsErrorCode, CredentialsWriteOptions } from './credentials.ts'
 export { DumpError, parseDump } from './dump.ts'
@@ -215,7 +215,7 @@ export { MAX_UNDO_PATHS } from './agent/control.ts'
 export { checkpointSettingsOf, DEFAULT_CHECKPOINT_SETTINGS } from './checkpoints/service.ts'
 export type { CheckpointSettings } from './checkpoints/service.ts'
 export type { CheckpointOptions } from './config.ts'
-export { answerNetworkQuestion, networkQuestions, parseNetworkQuestion, POLL_WAIT_MS, watchNetworkQuestions } from './proxy/client.ts'
+export { answerNetworkQuestion, networkQuestions, parseNetworkQuestion, POLL_WAIT_MS, rebindingWords, watchNetworkQuestions } from './proxy/client.ts'
 export type { NetworkMode, NetworkQuestions, NetworkWatchOptions } from './proxy/client.ts'
 export type { NetworkQuestion, SiteAnswer } from './proxy/policy.ts'
 export { siteLabel } from './proxy/sites.ts'

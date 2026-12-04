@@ -367,6 +367,7 @@ const isSiteQuestion = record<SiteQuestionView>({
   openSession: isBoolean,
   session: isString,
   lookedUp: isBoolean,
+  allowedAsInternet: isBoolean,
 })
 
 /** Every field of the state but the conversation: a `set` patch is checked by its key's guard. */
