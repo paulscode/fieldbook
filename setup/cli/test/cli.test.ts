@@ -727,7 +727,7 @@ describe('fieldbook web, opening the browser', () => {
   })
 
   it('says in the help what the browser keeps', () => {
-    expect(HELP).toContain('The browser\n      keeps the sign-in address in its history, and a sign-in cookie for 30 days')
+    expect(HELP).toContain('The browser\n      keeps the sign-in address in its history, and a sign-in cookie for one day')
   })
 })
 

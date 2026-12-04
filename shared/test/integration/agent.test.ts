@@ -468,7 +468,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     const port = (launchUrl: string): number => Number(new URL(launchUrl).port)
     const first = await connect(target)
     const secrets = [await readCookieSecret(target.paths.credentialsFile)]
-    // What a browser keeps once it has opened the sign-in URL: a cookie for that address, good there for 30 days.
+    // What a browser keeps once it has opened the sign-in URL: a cookie for that address, good there for one day.
     const address = new URL(first.launchUrl).host
     const cookie = await browserCookie(first.launchUrl)
     expect(await getFrom(port(first.launchUrl), { host: address, cookie })).toBe(200)

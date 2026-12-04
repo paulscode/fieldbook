@@ -16,9 +16,10 @@ network, so the model runs on your own hardware. It has two parts:
 ## DeepSeek Harness's own web UI
 
 `fieldbook web` opens DeepSeek Harness's own web UI, served by the shared agent, in your browser, signed in as you.
-Your browser keeps two things from it: the sign-in address, in its history, and a sign-in cookie, for 30 days. While
+Your browser keeps two things from it: the sign-in address, in its history, and a sign-in cookie, for one day. While
 the agent runs, either lets whoever uses that browser use the agent as you. The cookie is for the agent's address,
-whose port is a new one each time the agent starts; a later start that happens to get the same port accepts it again.
+whose port is a new one each time the agent starts, and it signs in only until DeepSeek Harness starts again: Fieldbook
+has it sign its cookies with a new secret at each start.
 `fieldbook web --print` prints the address instead, for a browser of your choosing.
 
 The address never goes on a command line, where other users of this computer could read it. The browser is given a

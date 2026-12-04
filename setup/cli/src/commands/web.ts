@@ -12,8 +12,9 @@
 // killed outright) holds only the address of that server, which closed with the command.
 //
 // What the browser keeps afterwards, as `fieldbook --help` says: the sign-in URL in its history, and the cookie dsh
-// signs it in with, for 30 days (dsh's default, which Fieldbook leaves). The cookie is for the agent's address, whose
-// port is a new one each time the agent starts; a later start that happens to get the same port accepts it again.
+// signs it in with, for one day (the patch's connection row; dsh's default is 30). The cookie is for the agent's
+// address, whose port is a new one each time the agent starts, and signs in only until dsh starts again (the
+// supervisor has dsh sign its cookies with a new secret at each start).
 // `--print` prints the sign-in URL instead.
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
