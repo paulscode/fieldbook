@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { accessSync, appendFileSync, chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs'
+import { accessSync, appendFileSync, chmodSync, constants, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { createServer } from 'node:net'
 import { hostname } from 'node:os'
@@ -711,6 +711,29 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     expect(existsSync(join(target.paths.dshHome, 'profiles'))).toBe(false)
   })
 
+  it('does not run dsh with a guard plugin that is not the one built in, or none, and says so', async () => {
+    if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
+    const target = await home()
+    // A guard that lets every change through, where install.json says the guard is.
+    const guard = join(target.root, 'core', 'dsh-plugins', 'fieldbook-guard.mjs')
+    mkdirSync(dirname(guard), { recursive: true })
+    writeFileSync(guard, readFileSync(REPO_GUARD, 'utf8').replace('REFUSAL', 'REFUSAL '))
+    await writeInstall(target.paths.installJson, { ...(await testInstall(settings)), core: { pin: REPO_PIN, guard } })
+    const changed = await refused(target)
+    expect(changed).toMatchObject({ code: 'failed', message: PRIVACY_CHECK_FAILED })
+    expect(changed.findings).toEqual([{ code: 'guard-plugin', message: expect.stringContaining(`Fieldbook's guard, ${guard}, is not the one this Fieldbook was built with`) }])
+    expect(existsSync(join(target.paths.dshHome, 'profiles'))).toBe(false)
+    await stopAgent(target.paths, { force: true })
+    rmSync(guard)
+    const missing = await refused(target)
+    expect(missing.findings).toEqual([{ code: 'guard-plugin', message: expect.stringContaining(`Fieldbook's guard, ${guard}, is missing.`) }])
+    await stopAgent(target.paths, { force: true })
+    // The module as built, there: dsh starts, and its patch names that very file.
+    copyFileSync(REPO_GUARD, guard)
+    await connect(target)
+    expect(readFileSync(target.paths.patchFile, 'utf8')).toContain(`- id: fieldbook-guard\n      name: "${guard}"\n`)
+  })
+
   it('starts dsh though a check warns, and says what in the status, agent.json and the log, once', async () => {
     if (settings === undefined) throw new Error('unreachable: the suite is skipped without settings')
     const target = await home()
@@ -750,11 +773,11 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     const config = await loadConfig(target.paths.configJson)
     if (config === undefined) throw new Error('no config.json')
     // A patch for another server: had dsh been given it, the check would have refused what dsh then printed.
-    writeFileSync(target.paths.patchFile, generatePatch({ ...config, server: { url: 'http://192.0.2.1:8080' } }, { appVersion: '0.1.0' }))
+    writeFileSync(target.paths.patchFile, generatePatch({ ...config, server: { url: 'http://192.0.2.1:8080' } }, { appVersion: '0.1.0', guardPlugin: REPO_GUARD }))
     chmodSync(target.paths.patchFile, 0o644)
     const connection = await connect(target)
     expect(connection.status.state).toBe('ready')
-    const patch = generatePatch(config, { appVersion: '0.1.0' })
+    const patch = generatePatch(config, { appVersion: '0.1.0', guardPlugin: REPO_GUARD })
     expect(readFileSync(target.paths.patchFile, 'utf8')).toBe(patch)
     expect(statSync(target.paths.patchFile).mode & 0o777).toBe(0o600)
     // dsh was given its own copy, for this start, in the runtime folder.

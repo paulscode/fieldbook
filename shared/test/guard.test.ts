@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { apply, inject, isProtectedChange, isProtectedPath, name, PROTECTED_AT_TOP, REFUSAL } from '../dsh-plugins/fieldbook-guard.mjs'
-import { GUARD_PLUGIN_SHA256, guardPluginDigest } from '../src/guard.ts'
+import { checkGuardPlugin, GUARD_PLUGIN_SHA256, guardPluginDigest } from '../src/guard.ts'
 import { GUARD_ROW_ID } from '../src/rows.ts'
 
 const PLUGIN = fileURLToPath(new URL('../dsh-plugins/fieldbook-guard.mjs', import.meta.url))
@@ -219,5 +220,40 @@ describe("the guard plugin's digest", () => {
     expect(await guardPluginDigest(copy)).not.toBe(GUARD_PLUGIN_SHA256)
     rmSync(join(copy, '..'), { recursive: true, force: true })
     await expect(guardPluginDigest(copy)).rejects.toThrow(/ENOENT/)
+  })
+})
+
+describe("the check of the installed guard plugin, before each start of dsh", () => {
+  let folder: string
+  beforeAll(() => {
+    folder = mkdtempSync(join(tmpdir(), 'fieldbook-guard-check-'))
+  })
+  afterAll(() => rmSync(folder, { recursive: true, force: true }))
+
+  const message = (path: string, what: string): string =>
+    `Fieldbook's guard, ${path}, ${what}. dsh runs it inside its own process, to ask you before its file tools change .git, .vscode and the like, so Fieldbook does not start dsh with it. Run fieldbook setup again.`
+
+  it('passes the module as built, copied where setup installs it', async () => {
+    const copy = join(folder, 'fieldbook-guard.mjs')
+    copyFileSync(PLUGIN, copy)
+    expect(await checkGuardPlugin(copy)).toEqual([])
+  })
+
+  it('refuses a changed module, a missing one, a link to the right one, a folder and a named pipe', async () => {
+    const changed = join(folder, 'changed.mjs')
+    writeFileSync(changed, readFileSync(PLUGIN, 'utf8').replace('REFUSAL', 'REFUSAL '))
+    expect(await checkGuardPlugin(changed)).toEqual([{ code: 'guard-plugin', message: message(changed, 'is not the one this Fieldbook was built with: it was changed') }])
+    const missing = join(folder, 'missing.mjs')
+    expect(await checkGuardPlugin(missing)).toEqual([{ code: 'guard-plugin', message: message(missing, 'is missing') }])
+    // A link could be pointed elsewhere between the check and dsh's load: only the file itself passes.
+    const link = join(folder, 'link.mjs')
+    symlinkSync(PLUGIN, link)
+    expect(await checkGuardPlugin(link)).toEqual([{ code: 'guard-plugin', message: message(link, 'is not a plain file: it is a symbolic link') }])
+    const dir = join(folder, 'dir.mjs')
+    mkdirSync(dir)
+    expect(await checkGuardPlugin(dir)).toEqual([{ code: 'guard-plugin', message: message(dir, 'is not a plain file: it is a folder') }])
+    const fifo = join(folder, 'fifo.mjs')
+    expect(spawnSync('mkfifo', [fifo]).status).toBe(0)
+    expect(await checkGuardPlugin(fifo)).toEqual([{ code: 'guard-plugin', message: message(fifo, 'is not a plain file: it is a named pipe') }])
   })
 })

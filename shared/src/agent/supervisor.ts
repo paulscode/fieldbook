@@ -12,10 +12,11 @@
 //    is alive with the recorded start time, and its command line is the pinned dsh's for this home.
 // 3. Before each start of dsh, the lockdown check (lockdown.ts): the patch is generated again from config.json, so
 //    that it can never drift from it, the sandbox script included, which it carries, and dsh gets its own copy of it
-//    for this start, in the runtime folder (start-patch.ts); dsh's home is checked for files that would change dsh
+//    for this start, in the runtime folder (start-patch.ts); the patch names Fieldbook's guard plugin, installed with
+//    the core, whose digest must be the one built in (guard.ts), checked with the copy; dsh's home is checked for files that would change dsh
 //    unseen, its profile for bundles and packages of its own, and the module folders Node would look in for what
 //    dsh's install leaves out; then `dsh web --patch COPY --dump-config` and the check of what it prints; and, just
-//    before dsh starts, the files and the copy again (dsh reads a .env and looks for modules only when it starts,
+//    before dsh starts, the files, the copy and the guard again (dsh reads a .env and looks for modules only when it starts,
 //    which the dump does not do). Any finding, and dsh is not started: the findings go into agent.json and the
 //    status answer. Warnings do not stop it: they go into the status answer and the log.
 // 4. Start dsh in the runtime folder, with the environment of whoever started the agent less the variables
@@ -42,6 +43,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { writeFileAtomic } from '../atomic.ts'
 import { loadConfig } from '../config.ts'
+import { checkGuardPlugin } from '../guard.ts'
 import type { FieldbookConfig } from '../config.ts'
 import { readCookieSecret, removeCookieSecret } from '../credentials.ts'
 import { listJobs, listSessions, setSubagentLimit } from '../gateway/api.ts'
@@ -95,6 +97,8 @@ export interface ServeAgentOptions {
   readonly nodePath?: string | undefined
   /** The folder with the pinned dsh's rows and default composition, instead of install.json's. */
   readonly pinDir?: string | undefined
+  /** Fieldbook's guard plugin, instead of install.json's. */
+  readonly guardPlugin?: string | undefined
   /** The environment dsh's is made from: that of whoever started the agent. `process.env` when left out. */
   readonly env?: Readonly<Record<string, string | undefined>>
   /** The kind of client that started the agent (`cli`, `vscode`, `web`, `terminal`), for agent.json and status. */
@@ -191,6 +195,8 @@ interface Prepared {
   /** The patch generated for this start, and dsh's copy of it, which the dump and dsh are given. */
   readonly patch: string
   readonly startPatch: string
+  /** Fieldbook's guard plugin, which the patch names: its digest is checked with the copy (guard.ts). */
+  readonly guardPlugin: string
   /** Where the running dsh must send prompts: the patch's address for Outcrop. */
   readonly providerBaseUrl: string
   /** What the sandbox script the patch carries is made for; `undefined` where dsh's own sandbox is used. */
@@ -214,6 +220,7 @@ interface Installed {
   readonly nodePath: string
   readonly nodeVersion: string
   readonly pinDir: string
+  readonly guardPlugin: string
   readonly sandbox: InstallRecord['sandbox']
 }
 
@@ -238,7 +245,7 @@ const STEPS = {
   prepare: { step: "reading Fieldbook's configuration and what is installed (config.json, install.json, the pin files)", ms: 30_000 },
   fingerprint: { step: "looking at what is in dsh's home", ms: 10_000 },
   files: { step: "the check of the files in dsh's home, its profile and the module folders", ms: 10_000 },
-  copy: { step: "the check of dsh's copy of the patch", ms: 10_000 },
+  copy: { step: "the check of dsh's copy of the patch and of Fieldbook's guard", ms: 10_000 },
 } as const
 
 /**
@@ -703,6 +710,7 @@ class Supervisor {
         pinnedDefaults: prepared.pin.pinnedDefaults,
         appVersion: this.#options.appVersion,
         sandboxRunner: prepared.sandbox,
+        guardPlugin: prepared.guardPlugin,
       })
     } catch (error) {
       verdict = { ok: false, findings: [{ code: 'check-failed', message: `The privacy check could not run: ${messageOf(error)}` }] }
@@ -732,11 +740,14 @@ class Supervisor {
     this.#warnings = { ...this.#warnings, [source]: warnings }
   }
 
-  /** dsh's copy of the patch for this start, as written. */
+  /**
+   * dsh's copy of the patch for this start, as written; and Fieldbook's guard plugin, which the patch names, as built
+   * (its digest is the one built in). Both before the dump, and again after it, just before dsh starts.
+   */
   async #checkCopy(prepared: Prepared): Promise<CheckFinding[]> {
-    return withDeadline(STEPS.copy.step, STEPS.copy.ms, () => checkStartPatch(prepared.startPatch, prepared.patch)).catch((error: unknown) => [
-      stepFinding(error, `The privacy check could not read ${prepared.startPatch}`),
-    ])
+    return withDeadline(STEPS.copy.step, STEPS.copy.ms, async () => [...(await checkStartPatch(prepared.startPatch, prepared.patch)), ...(await checkGuardPlugin(prepared.guardPlugin))]).catch(
+      (error: unknown) => [stepFinding(error, `The privacy check could not read ${prepared.startPatch} or ${prepared.guardPlugin}`)],
+    )
   }
 
   /** The fingerprint of dsh's home, in time. @throws DeadlineError, or what the file system said. */
@@ -873,7 +884,7 @@ class Supervisor {
     const home = environment['HOME'] !== undefined && isAbsolute(environment['HOME']) ? environment['HOME'] : undefined
     const sandbox =
       installed.sandbox === null ? undefined : { bwrapPath: installed.sandbox.bwrap, ...sandboxFolders(paths), home, extraSockets: installed.sandbox.extraSockets }
-    const patchOptions = { appVersion: this.#options.appVersion, sandboxRunner: sandbox }
+    const patchOptions = { appVersion: this.#options.appVersion, sandboxRunner: sandbox, guardPlugin: installed.guardPlugin }
     const patch = generatePatch(config, patchOptions)
     // The person's copy, to read; and dsh's, for this start, in the runtime folder.
     await writeFileAtomic(paths.patchFile, patch, { mode: 0o600, dirMode: 0o700 })
@@ -891,6 +902,7 @@ class Supervisor {
       pin,
       patch,
       startPatch,
+      guardPlugin: installed.guardPlugin,
       providerBaseUrl: providerBaseUrl(config, patchOptions),
       sandbox,
       modules: { dshRoot: installed.dshRoot, nodePath: installed.nodePath, home, optionalModules: pin.optionalModules },
@@ -908,10 +920,11 @@ class Supervisor {
     const dshRoot = this.#options.dshRoot ?? install?.dsh.root
     const nodePath = this.#options.nodePath ?? install?.node.path
     const pinDir = this.#options.pinDir ?? install?.core.pin
-    if (dshRoot === undefined || nodePath === undefined || pinDir === undefined) throw new NotSetUp('DeepSeek Harness is not installed for Fieldbook yet. Run fieldbook setup.')
+    const guardPlugin = this.#options.guardPlugin ?? install?.core.guard
+    if (dshRoot === undefined || nodePath === undefined || pinDir === undefined || guardPlugin === undefined) throw new NotSetUp('DeepSeek Harness is not installed for Fieldbook yet. Run fieldbook setup.')
     const { launcher, version } = await resolveDshLauncher(dshRoot)
     const nodeVersion = nodePath === process.execPath ? process.versions.node : (install?.node.version ?? (await nodeVersionOf(nodePath)))
-    return { dshRoot, launcher, version, nodePath, nodeVersion, pinDir, sandbox: install?.sandbox ?? null }
+    return { dshRoot, launcher, version, nodePath, nodeVersion, pinDir, guardPlugin, sandbox: install?.sandbox ?? null }
   }
 
   /**

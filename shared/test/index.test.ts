@@ -69,6 +69,7 @@ const PUBLIC_API: string[] = [
   'PROVIDER_ID',
   // guard
   'GUARD_PLUGIN_SHA256',
+  'checkGuardPlugin',
   'guardPluginDigest',
   // sandbox-runner
   'sandboxFolders',

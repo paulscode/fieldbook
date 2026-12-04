@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -64,9 +65,10 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
     expect(bundle).not.toMatch(/bufferutil|utf-8-validate|process\.env\.WS_NO_/)
   })
 
-  it("is built with Fieldbook's guard plugin beside it, as the repository has it", () => {
+  it("is built with Fieldbook's guard plugin beside it, as the repository has it, and that module's digest built in", () => {
     const shipped = readFileSync(join(dirname(CLI), 'dsh-plugins', 'fieldbook-guard.mjs'))
     expect(shipped.equals(readFileSync(fileURLToPath(new URL('../../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))))).toBe(true)
+    expect(readFileSync(CLI, 'utf8')).toContain(`"${createHash('sha256').update(shipped).digest('hex')}"`)
   })
 
   it("prints the fake engine's answer, a line for each tool call, and exits 0", async () => {
