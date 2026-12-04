@@ -124,7 +124,7 @@ export async function forgetNetworkSite(paths: FieldbookPaths, sessionId: string
 }
 
 export interface NetworkWatchOptions {
-  /** The questions waiting, each time they change (and once at the start). */
+  /** The questions waiting, each time they change or an answer is forgotten (and once at the start). */
   readonly onQuestions: (questions: readonly NetworkQuestion[], mode: NetworkMode) => void
   /** How long to wait before asking again after the supervisor could not be asked, or has no proxy. */
   readonly retryMs?: number
@@ -150,7 +150,9 @@ export function watchNetworkQuestions(paths: FieldbookPaths, options: NetworkWat
       try {
         const found = await ask(paths, version, POLL_WAIT_MS, stop.signal, options.counts ?? true)
         if (stop.signal.aborted) return
-        const key = JSON.stringify([found.mode, found.questions.map((question) => question.id)])
+        // The version too: an answer forgotten changes it with no question coming or going, and a window's list of
+        // the sites answered is asked for again then.
+        const key = JSON.stringify([found.mode, found.version, found.questions.map((question) => question.id)])
         if (key !== last) {
           last = key
           options.onQuestions(found.questions, found.mode)

@@ -174,6 +174,36 @@ describe('AgentNetwork, while dsh runs, is ready again, and stops', () => {
     expect(await net.forgetSite('session-p', { host: 'registry.example', port: 443 })).toEqual({ forgotten: false, closed: 0 })
   })
 
+  it('forgets at once, though dsh is slow to list its sessions, and asks it for its list once for every socket it has not listed', async () => {
+    const { network: net, dir } = network()
+    let lists = 0
+    let onNotice: ((notice: SessionNotice) => void) | undefined
+    const gateway = {
+      rpc: async () => {
+        lists += 1
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        return { items: [{ sessionId: 'session-r', cwd: '/home/you/app', running: true, agentLoaded: true }] }
+      },
+      openEvents: async (handlers: { onNotice?: (notice: SessionNotice) => void }) => {
+        onNotice = handlers.onNotice
+        return { close: () => undefined, done: new Promise<void>(() => undefined) }
+      },
+    } as unknown as GatewayClient
+    await net.attach(gateway)
+    for (let index = 0; index < 6; index += 1) onNotice?.({ kind: 'status', sessionId: `session-g${index}`, running: true } as SessionNotice)
+    await until(() => [0, 1, 2, 3, 4, 5].every((index) => existsSync(join(dir, `session-g${index}`))))
+    const asked = net.policy.check('session-r', { host: 'registry.example', port: 443 }, new AbortController().signal)
+    await until(() => net.policy.questions().length === 1)
+    net.policy.answer(net.policy.questions()[0]?.id ?? '', true)
+    await asked
+    lists = 0
+    const started = Date.now()
+    expect(net.forgetSite('session-r', { host: 'registry.example', port: 443 })).toEqual({ forgotten: true, closed: 0 })
+    expect(Date.now() - started).toBeLessThan(100)
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    expect(lists).toBe(1)
+  })
+
   it('never removes a socket opened again while the one before it was closing', async () => {
     const { network: net, dir } = network()
     const gw = fakeGateway([])

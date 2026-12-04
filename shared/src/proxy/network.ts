@@ -90,6 +90,8 @@ export class AgentNetwork {
   readonly #options: AgentNetworkOptions
   readonly #dir: string
   readonly #proxies = new Map<string, Promise<SessionProxy | undefined>>()
+  /** The sockets open now, once listening: for what is done at once, without waiting (forgetSite). */
+  readonly #open = new Map<string, SessionProxy>()
   #sessions = new Map<string, SessionSummary>()
   #gateway: GatewayClient | undefined
   #events: EventChannel | undefined
@@ -239,7 +241,10 @@ export class AgentNetwork {
       .then(
         async (proxy) => {
           // Closed meanwhile (dsh went, or the session was closed): not kept open.
-          if (this.#proxies.get(sessionId) === opening) return proxy
+          if (this.#proxies.get(sessionId) === opening) {
+            this.#open.set(sessionId, proxy)
+            return proxy
+          }
           await proxy.close()
           return undefined
         },
@@ -261,6 +266,7 @@ export class AgentNetwork {
   async closeSession(sessionId: string, { forget }: { forget: boolean }): Promise<void> {
     const proxy = this.#proxies.get(sessionId)
     this.#proxies.delete(sessionId)
+    this.#open.delete(sessionId)
     if (forget) this.policy.forget(sessionId)
     const before = this.#closing.get(sessionId) ?? Promise.resolve()
     const closing = before.then(async () => (await proxy)?.close()).catch(() => undefined)
@@ -270,22 +276,37 @@ export class AgentNetwork {
   }
 
   /**
-   * The person forgets their answer for a session's site (policy.forgetSite): the next connection to it asks again,
-   * and every connection the answer let through, from the session's commands or its subagents', is closed now.
-   * @returns whether there was an answer, and how many connections were closed.
+   * The person forgets their answer for a session's site (policy.forgetSite): the next connection to it is decided
+   * afresh, and every connection the answer let through is closed: at once those of the session's own socket and of
+   * the subagents dsh has listed; those of sockets of sessions not listed yet once dsh's list has been asked for again
+   * (once, in the background: an answer is never held up by dsh).
+   * @returns whether there was an answer, and how many connections were closed at once.
    */
-  async forgetSite(sessionId: string, site: Site): Promise<{ readonly forgotten: boolean; readonly closed: number }> {
+  forgetSite(sessionId: string, site: Site): { readonly forgotten: boolean; readonly closed: number } {
     if (!this.policy.forgetSite(sessionId, site)) return { forgotten: false, closed: 0 }
     const key = siteKey(site)
+    const unknown: string[] = []
     let closed = 0
-    for (const [proxySession, opening] of [...this.#proxies]) {
-      const proxy = await opening
-      if (proxy === undefined) continue
-      if (proxySession !== sessionId && (await this.#sessionInfo(proxySession)).root !== sessionId) continue
-      closed += proxy.closeSite(key)
+    for (const proxySession of this.#proxies.keys()) {
+      const root = proxySession === sessionId ? sessionId : this.#sessions.has(proxySession) ? this.#rootOf(proxySession) : undefined
+      if (root === undefined) unknown.push(proxySession)
+      else if (root === sessionId) closed += this.#closeSiteOf(proxySession, key)
     }
-    if (closed > 0) this.#options.log(`network: ${closed} connection${closed === 1 ? '' : 's'} to ${siteKey(site)} of session ${sessionId} closed`)
+    if (closed > 0) this.#options.log(`network: ${closed} connection${closed === 1 ? '' : 's'} to ${key} of session ${sessionId} closed`)
+    if (unknown.length > 0) {
+      void this.#refreshSessions(false).then(() => {
+        let late = 0
+        for (const proxySession of unknown) if (this.#sessions.has(proxySession) && this.#rootOf(proxySession) === sessionId) late += this.#closeSiteOf(proxySession, key)
+        if (late > 0) this.#options.log(`network: ${late} more connection${late === 1 ? '' : 's'} to ${key} of session ${sessionId} closed, of subagents dsh listed since`)
+      })
+    }
     return { forgotten: true, closed }
+  }
+
+  /** Close the connections to a site through one session's socket, if it is open: how many. */
+  #closeSiteOf(sessionId: string, key: string): number {
+    const proxy = this.#open.get(sessionId)
+    return proxy === undefined ? 0 : proxy.closeSite(key)
   }
 
   /** Sessions deleted (a window says so): their answers go, with their sockets. */
@@ -317,18 +338,21 @@ export class AgentNetwork {
   }
 
   async #sessionInfo(sessionId: string): Promise<SessionInfo> {
-    let session = this.#sessions.get(sessionId)
-    if (session === undefined) {
-      await this.#refreshSessions(false)
-      session = this.#sessions.get(sessionId)
-    }
+    if (!this.#sessions.has(sessionId)) await this.#refreshSessions(false)
+    const session = this.#sessions.get(sessionId)
+    const root = this.#rootOf(sessionId)
+    return { root, folder: session?.cwd ?? this.#sessions.get(root)?.cwd }
+  }
+
+  /** The session whose answers a session's are, as dsh's list last said: itself, or its subagents' tree's root. */
+  #rootOf(sessionId: string): string {
     let root = sessionId
-    let at = session
+    let at = this.#sessions.get(sessionId)
     for (let depth = 0; at?.parentSessionId !== undefined && depth < 8; depth += 1) {
       root = at.parentSessionId
       at = this.#sessions.get(root)
     }
-    return { root, folder: session?.cwd ?? at?.cwd }
+    return root
   }
 
   async #refreshSessions(force: boolean): Promise<void> {
@@ -384,7 +408,7 @@ export function networkHandlers(network: AgentNetwork | undefined): Record<strin
       if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > 200) throw new ControlRefusal('bad-request', 'sessionId is missing.')
       return { mode: network?.policy.mode ?? 'off', sites: network?.policy.answers(sessionId) ?? [] }
     },
-    'network-forget': async (request): Promise<ControlAnswer> => {
+    'network-forget': (request): ControlAnswer => {
       // Taken from the same clients as an answer: whoever may use the control socket (the person's own, 0600).
       const sessionId = request['sessionId']
       const rawHost = request['host']
@@ -394,7 +418,7 @@ export function networkHandlers(network: AgentNetwork | undefined): Record<strin
         throw new ControlRefusal('bad-request', 'A site to forget is named by its session (sessionId), its host and its port.')
       }
       if (network === undefined) return { outcome: 'gone', closed: 0 }
-      const { forgotten, closed } = await network.forgetSite(sessionId, { host, port })
+      const { forgotten, closed } = network.forgetSite(sessionId, { host, port })
       return { outcome: forgotten ? 'forgotten' : 'gone', closed }
     },
   }
