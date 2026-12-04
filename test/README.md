@@ -14,6 +14,8 @@ below; without them it is skipped and says why.
 | `FIELDBOOK_DSH_ROOT` | The folder the pinned dsh is installed in: `npm ci --ignore-scripts` of `pin/package.json` and `pin/package-lock.json` | every suite that runs dsh |
 | `FIELDBOOK_TEST_SERVER` | An Outcrop server to talk to, for example Outcrop's dev stack at `http://127.0.0.1:18188`, whose fake engine follows the tool calls a prompt scripts (`[[call <tool> <json>]]`) | the agent, the gateway, the Outcrop client, `fieldbook run`, the running lockdown check; the sandbox tests, for one request from inside the sandbox |
 | `FIELDBOOK_TEST_TOKEN_FILE` | A file holding a token for that server, mode 0600. It is read by path, copied into throwaway dsh homes and never printed | the same, but the sandbox tests |
+| `FIELDBOOK_TEST_NODE_ARCHIVE` | The pinned Node's archive for this computer (`node-v<version>-linux-x64.tar.xz`), checked against `pin/pin.json`; beside the Node that runs the tests, when that is the pinned one unpacked, if unset. Put where a download would have left it, so that nothing is downloaded | `setup.test.ts` (setup from the bundle) |
+| `npm_config_cache` | npm's cache, holding the pin's packages (one `npm ci` of the pin with it fills it): setup's npm installs DeepSeek Harness from it, offline | `setup.test.ts` |
 | `FIELDBOOK_DSH_RUN_DIR` | Optional: an empty folder for the dump test's dsh to start in; a new one in the temporary folder when unset. Never this repository: dsh reads a `.env` in the folder it starts in | `lockdown.dump.test.ts` |
 
 The extension's own tests in VS Code (`extension/test/vscode`) need neither dsh nor a server: `xvfb-run -a npm run
