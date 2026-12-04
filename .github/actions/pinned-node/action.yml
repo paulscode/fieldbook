@@ -1,0 +1,29 @@
+# The Node Fieldbook pins (pin/pin.json), as setup.sh installs it: the official archive from nodejs.org, checked
+# against the SHA-256 in pin/pin.json before it is unpacked. actions/setup-node would take the version but check no
+# hash of ours. Puts its bin/ first on PATH and names the archive in FIELDBOOK_TEST_NODE_ARCHIVE (setup.test.ts
+# installs from it rather than download it again).
+name: Pinned Node
+description: The Node of pin/pin.json, its archive checked against the pinned SHA-256
+runs:
+  using: composite
+  steps:
+    - name: Download, check and unpack the pinned Node
+      shell: bash
+      run: |
+        set -euo pipefail
+        base=$(jq -r '.node.baseUrl' pin/pin.json)
+        file=$(jq -r '.node.files["linux-x64"].file' pin/pin.json)
+        sha=$(jq -r '.node.files["linux-x64"].sha256' pin/pin.json)
+        case $base in https://nodejs.org/dist/v*/) ;; *) echo "pin/pin.json's Node address is not nodejs.org's: $base"; exit 1 ;; esac
+        dir="$RUNNER_TEMP/node"
+        mkdir -p "$dir"
+        curl -fsSL --retry 3 --proto '=https' -o "$dir/$file" "$base$file"
+        printf '%s  %s\n' "$sha" "$dir/$file" | sha256sum -c -
+        tar -xJf "$dir/$file" -C "$dir"
+        echo "$dir/${file%.tar.xz}/bin" >> "$GITHUB_PATH"
+        echo "FIELDBOOK_TEST_NODE_ARCHIVE=$dir/$file" >> "$GITHUB_ENV"
+    - name: The pinned Node runs
+      shell: bash
+      run: |
+        test "$(node --version)" = "v$(jq -r '.node.version' pin/pin.json)"
+        node --version && npm --version
