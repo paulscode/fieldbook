@@ -7,11 +7,18 @@ to know much about Linux or security to follow it.
 Fieldbook works much like Claude Code or Copilot's agent: you ask in a panel, the agent reads your code, changes
 files and runs commands. Three things are different, and most of this guide follows from them:
 
-- **Your server is slower than a cloud model, and answers one request at a time.** The panel tells you what the server
-  is doing and how long it will take. See also [Working with a local model](local-model.md).
-- **The agent works in a sandbox.** It can change files only in the folder you have open, and its commands cannot use
-  the network until you allow it.
-- **Every turn can be undone.** Fieldbook keeps a snapshot of the folder before and after each turn.
+- **Your server is usually slower than a cloud model, and may answer one request at a time.** The panel tells you what
+  the server is doing and how long it will take. See also [Working with a local model](local-model.md).
+- **The agent works in a sandbox, where the sandbox can start.** There, its commands can change files only in the folder
+  you have open, and cannot use the network until you allow it (unless you chose "Every site"). Doctor and the Privacy
+  panel say whether the sandbox works on this computer; see
+  [When the sandbox cannot start](#when-the-sandbox-cannot-start). A session in Full access has no sandbox at all.
+- **Turns can be undone.** With git installed, Fieldbook keeps a snapshot of the folder before and after each turn,
+  within [some limits](#what-the-checkpoints-cover-and-what-they-do-not).
+
+Two words used throughout: **the agent** is DeepSeek Harness, a program that runs in the background on this computer.
+One agent serves every VS Code window and the `fieldbook` command; it starts when something needs it, and stops by
+itself after ten minutes with nothing to do. **The model** is what answers it, on your Outcrop server.
 
 Contents:
 
@@ -37,32 +44,38 @@ Contents:
 
 ## What you need
 
-- **Linux** on x86-64 or arm64, with glibc 2.28 or newer (Ubuntu 20.04, Debian 10, Fedora 29 or later). macOS and
-  Windows come later.
+- **Linux** on x86-64 or arm64, with glibc 2.28 or newer (Ubuntu 20.04, Debian 10, Fedora 29 or later). It is tested on
+  Ubuntu 24.04, Debian 12 and Fedora 45, and earlier on Ubuntu 22.04 and Debian 13. macOS and Windows come later.
 - **VS Code 1.106 or newer.** The folder you work on must be on this computer: remote folders (SSH, WSL, containers)
   are not supported yet.
 - **An Outcrop server** on your network, and a way to approve this computer there: you are signed in to its console,
   or you can make a token in it.
 - **1.5 GB of free disk space**, and the programs `curl` (or `wget`), `tar`, `xz` and `sha256sum`. Most systems have
   them.
-- **Worth having:** `git` (Undo needs it) and `bubblewrap` (the sandbox needs it). On Ubuntu or Debian:
-  `sudo apt install git bubblewrap`.
+- **`bubblewrap`, for the sandbox.** Without it Fieldbook still works, but the agent's commands can use the network
+  without asking, reach your desktop session (your screen, keyboard and clipboard) and read Fieldbook's token. See
+  [When the sandbox cannot start](#when-the-sandbox-cannot-start).
+- **`git` 2.25 or newer, for Undo.** Without it, turns cannot be undone.
+
+On Ubuntu or Debian: `sudo apt install bubblewrap git`.
 
 The install downloads Node from nodejs.org (about 30 MB) and DeepSeek Harness from registry.npmjs.org (about 300 MB),
-so this computer needs the internet once, to install. After that, Fieldbook talks only to your server.
+so this computer needs the internet to install. After that, Fieldbook itself talks only to your server, except when
+you install or repair it. What else leaves your network is your choice: web search, and the sites you allow the
+agent's commands to reach.
 
 ## Install
 
 There are three ways in. They end in the same place, so pick the one that suits you.
 
-Fieldbook has no release yet. Until there is one, you build its two pieces (the setup bundle and the extension) from
-this repository yourself, with Node 24; once a release exists, you download them instead and skip this step:
+Fieldbook has no release yet. Until there is one, you build its two pieces, the setup bundle and the extension,
+yourself. (Once a release exists, you download them instead and skip this.)
 
-```sh
-npm ci
-npm run build:setup                       # the setup bundle: dist/fieldbook-setup-0.1.0-linux.tar.gz
-npm run package --workspace extension     # the VS Code extension: extension/fieldbook-0.1.0.vsix
-```
+1. Install Node 24 (from nodejs.org, or your system's packages if they have version 24).
+2. Get this repository: `git clone https://github.com/paulscode/fieldbook`, then `cd fieldbook`.
+3. Run `npm ci` to fetch what the build needs.
+4. Run `npm run build:setup`. It makes the setup bundle, `dist/fieldbook-setup-0.1.0-linux.tar.gz`.
+5. Run `npm run package --workspace extension`. It makes the extension, `extension/fieldbook-0.1.0.vsix`.
 
 To install the extension: in VS Code, open the Extensions view, click its "…" menu, choose **Install from VSIX…** and
 pick `fieldbook-0.1.0.vsix`. (Or run `code --install-extension extension/fieldbook-0.1.0.vsix`.) The Fieldbook panel
@@ -77,11 +90,12 @@ appears in the secondary side bar, on the right, beside Chat. You can drag it el
      `~/.local/share/fieldbook`, Fieldbook's settings into `~/.config/fieldbook`, and a `fieldbook` command into
      `~/.local/bin`. Nothing else is touched. It takes about two minutes. **Show details** shows what setup is saying;
      **Cancel** stops it, and keeps nothing but Node's download.
-   - **2. Connect your server.** Type the server's name (the one in the address of its Outcrop console, for example
-     `YOUR-SERVER.local`), choose how commands may use the network (see
+   - **2. Connect your server.** First open pairing in your Outcrop console (**Connect → Pair a device**; it stays open
+     for ten minutes). Then, in the panel, type the server's name (the one in the address of its Outcrop console, for
+     example `YOUR-SERVER.local`), choose how commands may use the network (see
      [Commands and the network](#commands-and-the-network); "Ask per site" is the default), leave web search off unless
      you want it, and click **Connect**. VS Code asks you to confirm: "Send your prompts and code to YOUR-SERVER.local?"
-     Then pair this computer, or paste a token (see [Connect to your server](#connect-to-your-server)).
+     Then approve the computer in the console, or paste a token (see [Connect to your server](#connect-to-your-server)).
    - **3. Check.** Fieldbook checks everything and says what it found, in plain words: the server answers, HTTPS or
      plain HTTP, this computer's token works, nothing is configured to leave your network, the sandbox works, and how
      long a first test question took. The first question is the slow one.
@@ -92,7 +106,7 @@ If setup has already been run on this computer (in a terminal), the panel ticks 
 what is left.
 
 The panel cannot apply the Ubuntu sandbox fix, because that needs `sudo`. If it is needed, setup says what to run in a
-terminal (see [The sandbox on Ubuntu 24.04 and later](#the-sandbox-on-ubuntu-2404-and-later)).
+terminal (see [The AppArmor fix](#the-apparmor-fix-ubuntu-2404-and-later)).
 
 ### From a terminal
 
@@ -103,7 +117,8 @@ cd fieldbook-setup-0.1.0-linux
 ```
 
 Setup goes through seven steps and says what it finds in each. It pairs this computer with your server (or asks for a
-token), moves to HTTPS once you have compared a fingerprint, and ends by asking your server a first question:
+token), moves to HTTPS once the server's certificate is checked (see
+[HTTPS and the fingerprint check](#https-and-the-fingerprint-check)), and ends by asking your server a first question:
 "Your server answered in 24 s (the first question is the slow one)."
 
 Then install the extension and open the panel: it finds what setup installed and starts.
@@ -142,6 +157,8 @@ Works**.
 
 Fieldbook needs a token from your server: a key that lets this computer use the model. There are two ways to get one.
 Either way, the token is kept in a file only you can read, and it is never shown, logged or put in VS Code's settings.
+Where the sandbox works, the agent's commands cannot see it. The agent's own file tool can still read it, as it can
+read any file you can (see [What the sandbox does not do](#what-the-sandbox-does-not-do)).
 
 ### Pairing (recommended)
 
@@ -166,32 +183,40 @@ nothing is stored.
 
 ### Pasting a token
 
-Where the server is older than pairing, or you prefer it: make a token in the Outcrop console (under **Tokens**, or on
-the **Connect** page), then paste it where Fieldbook asks. In the panel the field is hidden as you type. At a terminal,
+Where the server is older than pairing, or you prefer it: make a token in the Outcrop console (under **Access**, or
+on the **Connect** page), then paste it where Fieldbook asks. In the panel the field is hidden as you type. At a terminal,
 setup asks for it, or reads it from a file with `--token-file FILE`.
 
 ### HTTPS and the fingerprint check
 
-Your Outcrop server answers over HTTPS with a certificate authority of its own: the console's, or, on StartOS,
-StartOS's own root. This computer does not know that authority yet, so Fieldbook has to learn it once, safely.
+Over HTTPS, nobody on your network can read what Fieldbook sends, or pose as your server. Your Outcrop server signs
+its HTTPS with a certificate authority of its own: the console's, or, on StartOS, StartOS's own root. This computer
+does not know that authority yet, so Fieldbook checks it once, like this:
 
-To do that, it fetches the authority from the server and **compares its fingerprint** (a long SHA-256 number) with one
-that came another way. If someone on your network were pretending to be your server, the fingerprints would differ.
+1. Fieldbook fetches the server's certificate authority.
+2. It works out the authority's **fingerprint**, a long SHA-256 number. If something on your network were posing as
+   your server, the fingerprint would be different.
+3. It compares that fingerprint with one that came another way:
+   - **From pairing.** Where you paired, and the authority can sign only for your server's own names and addresses
+     (as the Outcrop console's can), pairing's word is enough and you are not asked. If you named the server by its
+     address rather than its name, Fieldbook cannot match the authority's names to it, and asks you to compare.
+   - **From you.** Otherwise VS Code shows the fingerprint: "Is this the fingerprint your Outcrop console shows for
+     YOUR-SERVER.local?" Open the console's **Connect → HTTPS for apps** (or run `outcrop console ca` on the server)
+     and compare. Only if they match, choose **They are the same**. A StartOS root can sign for any site, so
+     Fieldbook takes it only on your word, and says so.
+4. Fieldbook checks that the server answers over HTTPS with that authority, and keeps it in its own folder.
 
-- **When pairing can vouch for it,** you are not asked. This is the case for an authority that can sign only for your
-  server's own names and addresses, as the Outcrop console's can.
-- **Otherwise you are asked to compare.** In the panel, VS Code shows the fingerprint: "Is this the fingerprint your
-  Outcrop console shows for YOUR-SERVER.local?" Compare it with the console's **Connect → HTTPS for apps**, or with
-  what `outcrop console ca` prints on the server. Choose **They are the same** only if they are. If they differ,
-  choose Cancel. The panel then offers to compare again, or to use plain HTTP.
-- A StartOS root can sign for any site, so Fieldbook takes it only on your word, and says so.
+**If the fingerprints differ, choose Cancel, and do not switch to plain HTTP.** Something on your network may be
+posing as your server. Check the console again, or ask whoever runs the server.
 
-Fieldbook keeps the authority in its own folder and trusts it only for its own requests to your server. It does not
-add it to your system. DeepSeek Harness is given it too; see "HTTPS" in [`setup/README.md`](../setup/README.md) for
-exactly who trusts it, and how far.
+**Who trusts the authority.** It is not added to your system. Fieldbook's own requests trust it for your server alone.
+The agent trusts it for whatever it may sign: for the console's authority that is your server alone; for a StartOS
+root it is any site, and a command you allow to run outside the sandbox inherits that trust too. "HTTPS" in
+[`setup/README.md`](../setup/README.md) has the details.
 
 **Plain HTTP** works, but your prompts, your code and the token then cross your network unencrypted, and another
-device on it could pose as the server. The Privacy panel says when you are on plain HTTP. To move to HTTPS later, run
+device on it could pose as the server: it could answer as the model, and the agent would act on what it says. Choose
+it only on a network you trust. The Privacy panel says when you are on plain HTTP. To move to HTTPS later, run
 `fieldbook setup` in a terminal.
 
 ## The panel
@@ -211,15 +236,17 @@ The panel needs a trusted folder. In VS Code's Restricted Mode it says "Fieldboo
 trusted", because a project's own instructions go straight to the model.
 
 Some folders are refused: your home folder (or one that holds it), the system's folders, `/tmp` and `/var/tmp`, and
-Fieldbook's own folders. So is a folder inside a home folder that is itself a git repository (dotfiles): the agent
-would treat the whole home folder as the project. Open the project's own folder, such as `~/projects/app`.
+Fieldbook's own folders. Open the project's own folder, such as `~/projects/app`. A folder is also refused when your
+home folder is itself a git repository (of dotfiles, say) and the project has no `.git` of its own: the agent would
+take the whole home folder as the project. Run `git init` in the project's folder, and open that.
 
 ### Sessions
 
 A session is one conversation with the agent, in one folder. Sessions keep running when you switch to another one,
 and when you close the window. Closing or reloading VS Code does not stop a turn: the panel finds it again.
 
-**The sessions list** (the ≡ button, a click on the title, or **Fieldbook: Show Sessions**) shows this folder's
+**The sessions list** (the **Sessions** button at the top of the view, a list icon; a click on the title; or
+**Fieldbook: Show Sessions**) shows this folder's
 sessions, newest first. Each says whether it is running, needs you, finished or failed, and has a mark when it changed
 since you last looked. Subagents appear under the session that started them.
 
@@ -307,8 +334,10 @@ you made yourself (below, and "search without asking" for web search) answers fo
 - The card warns you when this session changed a file the command will run, such as `package.json` before
   `npm install`. An approved command runs the project's scripts as they are now, whoever wrote them.
 - In "Ask before edits", a file change shows what it replaces and what it puts in its place. **Always allow this
-  file…** lets the agent change that one file without asking, in "Ask before edits", in this folder. It never covers a
-  command. Rules are listed and removed with **Fieldbook: Manage Always-Allow Rules**.
+  file…** lets the agent change that one file without asking, in "Ask before edits", in this folder, in this session
+  and every later one, until you remove the rule. It never covers a command. Rules are listed and removed with
+  **Fieldbook: Manage Always-Allow Rules**.
+- A subagent cannot ask you anything: what it would need an approval for is refused.
 
 If several VS Code windows are open, the card appears in the window that has that session's folder open; the others
 show a notice. The first answer counts.
@@ -346,10 +375,12 @@ began it: unprompted activity is never silent.
 
 ## Commands and the network
 
-The agent runs commands (tests, builds, `git status`) in a sandbox. In the sandbox, commands:
+The agent runs commands (tests, builds, `git status`) in a sandbox, where the sandbox can start (doctor and the
+Privacy panel say whether it does). In the sandbox, commands:
 
 - can write only in the session's folder;
-- cannot see Fieldbook's own files (the token among them) or your desktop session;
+- cannot see Fieldbook's own files (the token among them) or your desktop session (the screen, keyboard and clipboard
+  of the session you are logged in to);
 - see the project's `.git` and editor settings as read-only;
 - have **no network of their own**. How they reach the network is your choice.
 
@@ -358,21 +389,21 @@ The agent runs commands (tests, builds, `git status`) in a sandbox. In the sandb
 You choose this when you connect (in the panel, or with `fieldbook setup --network`). It applies to every folder and
 every window.
 
-- **Ask per site** (the default): commands reach the network only through Fieldbook's proxy. The first time a session's
-  command reaches a site, you are asked.
-- **Every site**: the proxy lets every site on the internet through without asking. Hosts on your own network are
-  still asked about. A model misled by something it read could then send what it can read to any site, so the panel
-  asks you to confirm this choice in a VS Code dialog.
-- **Off**: commands have no network at all. A command that needs it asks to run outside the sandbox (see below).
+- **Ask per site** (the default): you are asked the first time a session's commands reach each site.
+- **Every site**: every site on the internet, without asking; hosts on your own network are still asked about.
+- **Off**: no network; a command that needs it asks to run outside the sandbox (see below).
 
-A fourth state, **Allowed**, is not a choice: it is what you get where the sandbox cannot start at all (see
-[The sandbox on Ubuntu 24.04 and later](#the-sandbox-on-ubuntu-2404-and-later)). Commands then use the network freely.
+With "Every site", a model misled by something it read could send what it can read to any site. The panel asks you to
+confirm that choice in a VS Code dialog; `fieldbook setup --network every-site` in a terminal does not ask.
+
+A fourth state, **Allowed**, is not a choice: it is what you get where the sandbox cannot start (see
+[When the sandbox cannot start](#when-the-sandbox-cannot-start)). Commands then use the network freely.
 
 To change your choice later, run one of these in a terminal, while no session is running:
 
 ```sh
 fieldbook setup --network per-site      # Ask per site
-fieldbook setup --network every-site    # Every site
+fieldbook setup --network every-site    # Every site (no confirmation is asked)
 fieldbook setup --network off           # Off
 ```
 
@@ -381,18 +412,19 @@ fieldbook setup --network off           # Off
 With "Ask per site", a card appears above the status line: "Allow registry.npmjs.org for this session?"
 
 - **Allow for this session** opens VS Code's own dialog; confirm there. **Deny** needs no dialog.
-- When several sites wait, the first card is shown whole and the others below it ("One more site waits"). Where the
-  panel is short, a card's words scroll on their own, so its heading and buttons stay in view.
-- Fieldbook does not look the name up until you allow it (a lookup alone could leak what a command put in the name).
-  Once you allow it, Fieldbook checks where it leads: a name that leads into your own network is asked about again,
-  with its addresses; one that leads to this computer is refused.
-- Once a site is allowed, that session's commands can send it anything they can read, your files included. Allow only
-  sites you expect the task to need.
+- When several sites wait, the first card is shown whole and the others below it.
+- Fieldbook does not look the site's name up before you answer: a command can hide data in a name, and looking it up
+  would already send that data out. After you allow it, Fieldbook looks it up and checks where it leads. A name that
+  leads into your own network is asked about again, with its addresses; one that leads to this computer is refused.
+- Once a site is allowed, that session's commands can send it anything they can read, your files included. On a site
+  shared by many people, that means sending to anyone there: allowing `github.com` lets a command push to any
+  repository, not just yours. Allow only sites you expect the task to need.
 
 A command often gives up waiting before you answer (pip after 15 seconds, most commands after two minutes). The agent
 is told to stop then and say which site it needs. Once you have answered, ask it to run the command again.
 
-Answers last until you forget them, the session is deleted, the setting changes, or the agent stops. A session's
+Answers last until you forget them, the session is deleted, the setting changes, or the agent stops (it stops by
+itself after ten minutes with nothing to do). A session's
 subagents share its answers. If nobody can answer (no window open), the site is refused after a while and asked about
 again next time.
 
@@ -403,7 +435,8 @@ again next time.
 "Ask per site", the site is asked about again the next time a command reaches it. That is how you allow a site you
 denied: forget it, have the command run again, and allow it.
 
-With "Every site", a site on the internet that you forget then goes through without asking.
+With "Every site", forgetting works differently: a site on the internet that you forget then goes through without
+asking, even one you had denied. To keep a site out, leave its "Denied" in the list.
 
 ### Leaving the sandbox, and why it asks
 
@@ -419,24 +452,40 @@ change. Allowing it is one approval, for that one command, each time.
 
 Stated plainly, so you know where you stand:
 
-- **It does not stop reading.** The agent's own file tool can read any file you can.
+- **It does not stop reading.** The agent's own file tool can read any file you can, Fieldbook's token and `~/.ssh`
+  included, and what it reads goes to your server as part of the conversation.
 - **What the agent writes in the project can be run later** by other programs: your editor, git hooks, a build.
   Fieldbook flags changes to the known places (see [Changes: Review and Undo](#changes-review-and-undo)).
+- **It does not cover Full access, or a command you allow to run outside it.**
 - **The sandbox is DeepSeek Harness's**, and DeepSeek Harness describes it as not security-audited.
 
 Use Fieldbook for your own projects, and for code you would be willing to run yourself.
 
-### The sandbox on Ubuntu 24.04 and later
+### When the sandbox cannot start
 
-Ubuntu 24.04 and later stop the sandbox from starting until one AppArmor profile allows it. Setup says so and works
-without it, but then the agent uses DeepSeek Harness's own, weaker sandbox: commands still write only in the project
+Fieldbook's sandbox needs bubblewrap, and a system that lets it start. Where it cannot start, setup says why and works
+without it, but the agent then uses DeepSeek Harness's own, weaker sandbox: commands still write only in the project
 folder, but can use the network, reach your desktop session and read Fieldbook's token. The network setting is then
-"Allowed".
+"Allowed". The usual causes:
 
-The fix is one profile, added once with `sudo`. Run `./setup.sh --fix-sandbox` from the setup bundle: it shows the two
-commands and runs them. It has a cost: any program on the computer can then use bubblewrap to make the kind of
-namespace Ubuntu restricts on purpose. [`setup/README.md`](../setup/README.md) shows the profile and explains the
-trade. `fieldbook doctor` keeps saying how things stand.
+- **bubblewrap is not installed.** Install it (`sudo apt install bubblewrap`), then run `fieldbook setup` again.
+- **Ubuntu 24.04 and later**, where AppArmor stops bubblewrap until a profile allows it (below).
+- **User namespaces are turned off** for ordinary users (the system settings `kernel.unprivileged_userns_clone` and
+  `user.max_user_namespaces`), or Fieldbook runs inside a container that does not allow them.
+- **An old bubblewrap** (before 0.5) cannot run all of Fieldbook's sandbox. Where Fieldbook's proxy cannot run, "Ask
+  per site" becomes "Off", and setup says so.
+
+`fieldbook doctor` says which case this computer is in, and what to do.
+
+#### The AppArmor fix (Ubuntu 24.04 and later)
+
+The fix is one AppArmor profile, added once with `sudo`. Run `./setup.sh --fix-sandbox` from the setup bundle: it
+shows the two commands and runs them. Nothing applies it unasked.
+
+It has a cost. Ubuntu stops ordinary programs from making user namespaces because they open more of the kernel to an
+attacker who already runs code on the computer. With the profile, any program can make them through bubblewrap. That
+is the trade: the agent's commands are kept in, and the computer's other programs get a little more room.
+[`setup/README.md`](../setup/README.md) shows the profile. `fieldbook doctor` keeps saying how things stand.
 
 ## Changes: Review and Undo
 
@@ -456,7 +505,7 @@ whether a file tool, `sed` or a formatter changed it.
 
 Undo puts back files, not the conversation. The next message tells the agent what was undone.
 
-**What the checkpoints cover, and what they do not:**
+### What the checkpoints cover, and what they do not
 
 - Files that `.gitignore` leaves out (such as `node_modules` and build output) are not covered.
 - Files over 5 MB are left out, and named.
@@ -468,6 +517,9 @@ Undo puts back files, not the conversation. The next message tells the agent wha
   and hooks) get a warning line in the summary. Undo never writes into `.git`.
 - Unsaved editors are saved before a turn this window starts (`fieldbook.saveBeforeTurn`), so the agent reads what you
   see and Undo goes back to it.
+- A repository nested in the folder (a folder with a `.git` of its own) is left out.
+- Changes outside the folder are not covered: those made in Full access, or by a command you allowed to run outside
+  the sandbox.
 - Undo needs `git` 2.25 or newer. Without it, the panel says "Undo is off: it needs git."
 
 Checkpoints are kept in `~/.local/state/fieldbook/checkpoints/`, which the agent's commands cannot see. They are
@@ -496,10 +548,12 @@ piece of context costs before you send it.
 - **The quick fix.** On a problem VS Code reports, the light bulb offers **Fix with Fieldbook**: it attaches that
   problem and three lines either side, and puts a request in the message box for you to send.
 - **Secrets.** A file whose name says it may hold secrets (`.env`, keys, `.npmrc`, `credentials…`, anything in a folder
-  such as `.ssh/` or `secrets/`) is never offered by itself. It goes only if you attach it yourself. This is by name
-  only: a secret in an ordinary-looking file is not found.
+  such as `.ssh/` or `secrets/`) is never offered as a chip by itself. It goes only if you attach it yourself. This is
+  by name only: a secret in an ordinary-looking file is not found.
 
-Only files inside the session's folder are ever read for the message, never one outside it through a link.
+The panel attaches only files inside the session's folder, never one outside it through a link. These rules are about
+what the panel attaches. They do not stop the agent: its file tool can read any file you can, and send it to your
+server as part of the conversation.
 
 **Project instructions.** The agent reads `AGENTS.md` and `CLAUDE.md` from the project, so a project set up for
 Claude Code works as it is. A large one slows the start of every session.
@@ -515,8 +569,9 @@ fresh will be faster", with:
 
 - **Continue in a new session**: the agent writes a summary in a turn of its own, and a new session, in the same
   folder and mode, starts from it.
-- **Compact now**: DeepSeek Harness summarises the conversation in place. VS Code says what it costs first; it can take
-  a few minutes.
+- **Compact now**: the agent summarises the conversation in place. That takes several long requests (the server reads
+  the conversation, writes a summary, then reads what follows it again), and can take a few minutes. VS Code says what
+  it costs first.
 - **Not now**: no more hints for this session.
 
 Both are also in the meter's menu and the Command Palette.
@@ -526,8 +581,9 @@ Both are also in the meter's menu and the Command Palette.
 **"Keep going until done"** is a checkbox under the message box for a new session. Ticked, your first message is also
 the session's goal: the agent starts a new round each time it goes idle, until it marks the goal complete, at most 12
 rounds. Each round is a normal turn, in the session's mode, with the same sandbox and approvals. The goal shows above
-the message box with its round, and **Pause**, **Resume** and **Clear**. `fieldbook.goals: on` gives every new session
-the goal tools.
+the message box with its round, and **Pause**, **Resume** and **Clear**. The checkbox is offered for a new session,
+and for an open session that has the goal tools and no goal yet. `fieldbook.goals: on` gives every new session the
+goal tools, and has "Keep going until done" ticked by default for each new session (you can untick it).
 
 **Subagents** are extra conversations the agent can start for a side task. They keep the main conversation small, but
 they cost requests, and on a server that keeps only one conversation ready, each switch between agent and subagent
@@ -536,8 +592,9 @@ several conversations at once. Click the server's preset at the bottom of the pa
 your server ("Subagents: none. This server answers one conversation at a time, …"). A subagent's session is listed
 under the one that started it; while one works, the status line says "Waiting for a subagent".
 
-`fieldbook.workflows: on` also gives sessions that have subagents the workflow tool (a script that runs up to 16
-subagents, one at a time).
+`fieldbook.workflows: on` also gives sessions that have subagents the workflow tool. With it, the agent can write a
+short script that runs a series of subagents, up to 16, one at a time whatever the server, for work that splits into
+many similar pieces. It has an effect only where subagents are allowed.
 
 These three settings are read from your own settings only: a project cannot change them.
 
@@ -550,8 +607,9 @@ Turn Web Search On or Off for This Folder**. VS Code asks first, and says what i
   (code, a key) into a search, in every mode, Plan included;
 - a page it opens can be written to steer the agent.
 
-You choose **ask before each search** (recommended: each search and page waits for your OK on its card) or **search
-without asking**. Only new agent sessions in that folder get the web tools; chats never do.
+You choose **ask before each search** (recommended: each search and page waits for your OK on its card, which shows
+the words or address it sends) or **search without asking**. Without asking, nothing asks first: a search that
+carries code or a key goes out without you seeing it. Only new agent sessions in that folder get the web tools; chats never do.
 
 It needs a token the server lets use the web tools. If yours does not, the panel says "This computer's token doesn't
 include web search." with **How to grant it**, which pairs again asking for them. The server's Internet access must be
@@ -586,17 +644,18 @@ fails, it says so at the top with what it found, and the agent will not start un
 
 | Line | What it means |
 | --- | --- |
-| **The model** | Your server's name, where it leads (your network, this computer, or, in amber, an address on the internet), and whether it is HTTPS or plain HTTP. |
+| **The model** | Your server's name, where it leads (your network, this computer, or an address on the internet), and whether it is HTTPS or plain HTTP. Amber for an address on the internet, one that could not be placed, or plain HTTP. |
 | **Web search** | Off, or which folders have it on, and that queries go through your Outcrop server to the search engines. |
-| **Agent commands** | How commands may use the network: "ask before each new site", "reach every site on the internet without asking", "no network", or, where the sandbox cannot start, "can use the network, reach your desktop session and read Fieldbook's token". |
+| **Agent commands** | How commands may use the network: "ask before each new site", "reach every site on the internet without asking", "no network", or "can use the network, and reach your desktop session" ("Allowed"). Where the sandbox cannot start: "can use the network, reach your desktop session and read Fieldbook's token". |
 | **The agent's tools** | "can read any file you can, and change files in this folder". Amber when your settings offer Full access. |
 | **Reports to DeepSeek** | "off": DeepSeek Harness's telemetry is turned off, in its settings and in its environment, as the check confirms. |
 | **Session upload to DeepSeek** | "off": DeepSeek Harness's session upload is turned off, as the check confirms. |
 | **Other model providers** | "none": Outcrop, at the address above, is the only model provider DeepSeek Harness has. |
-| **This extension** | Talks only to your server and to the agent on this computer. Installing and updating also download from nodejs.org and registry.npmjs.org. |
+| **This extension** | Fieldbook itself talks only to your server and to the agent on this computer, except when installing or updating, which download from nodejs.org and registry.npmjs.org. |
 | **Last checked** | When it last looked. |
 
-A line the check vouches for says "not confirmed" when the check failed or could not run, and "not as Fieldbook set it"
+Three lines are vouched for by the privacy check: **Reports to DeepSeek**, **Session upload to DeepSeek** and **Other
+model providers**. Each says "not confirmed" when the check failed or could not run, and "not as Fieldbook set it"
 when the check found something wrong there. What the panel cannot see: what your server does with what it is sent.
 **Close**, or Esc, goes back to the conversation.
 
@@ -677,8 +736,12 @@ In the panel:
 With `fieldbook.sendWithEnter` off, Ctrl+Enter sends and Ctrl+Shift+Enter steers.
 
 The `fieldbook` command in a terminal has more: `fieldbook run "task"` does one task in the current folder,
-`fieldbook status` shows the server and the agent, and `fieldbook web` opens DeepSeek Harness's own web page. `fieldbook
---help` lists them all.
+and `fieldbook status` shows the server and the agent. `fieldbook --help` lists them all.
+
+`fieldbook web` opens DeepSeek Harness's own web page in your browser, signed in as you. That has a cost: the browser
+keeps the sign-in address in its history and a sign-in cookie for a day, and while the agent runs, anyone who uses
+that browser can use the agent as you. `fieldbook web --print` prints the address instead; anyone who has it can do
+the same.
 
 ## Troubleshooting
 
@@ -690,7 +753,8 @@ The `fieldbook` command in a terminal has more: `fieldbook run "task"` does one 
 | Fieldbook is off in folders you haven't trusted. | VS Code's Restricted Mode. | **Manage Workspace Trust**, if you trust the project. |
 | Fieldbook does not work in this folder. | Your home folder, a system folder, `/tmp`, or one of Fieldbook's own. | Open the project's own folder. |
 | Choose the folder Fieldbook works on. | The workspace has several folders. | **Choose a folder**. |
-| The agent isn't installed yet. / Welcome to Fieldbook | Fieldbook is not set up here. | Follow the steps in the panel ([Install](#install)). |
+| Welcome to Fieldbook | Fieldbook is not set up here. | Follow the steps in the panel ([Install](#install)). |
+| The agent isn't installed yet. | Fieldbook is not set up, and this copy of the extension cannot set it up itself. | **Install** opens a terminal with what to run; then **Check again**. |
 | Fieldbook's install is not complete. | Part of the install is missing or damaged. | **Install**, or run `fieldbook update`. |
 | This version of the extension needs DeepSeek Harness X; Fieldbook's agent has Y. | The extension and the install come from different releases. | Run `./setup.sh` from the release that matches the extension, then **Check again**. |
 | This combination has not been tested. | As above, the other way round. | Install the extension that came with your Fieldbook, or the matching setup. |
@@ -715,7 +779,7 @@ The `fieldbook` command in a terminal has more: `fieldbook run "task"` does one 
 | The server could not summarise this long session. | Compacting failed. | **Continue in a new session**. |
 | The agent stopped while this session's last turn ran, and was started again. Your session is saved; that turn was cut off. | The agent stopped mid-turn. | **Continue** (or **Show log** to see why). |
 | This session was branched while its last turn ran, which cut that turn off. Your session is saved. | A branch was made from this session while a turn ran. | **Continue**. |
-| Commands can't run here: this system won't let the sandbox start. | The sandbox is refused. | **Run doctor**: it says what to change (usually one command, see [above](#the-sandbox-on-ubuntu-2404-and-later)). |
+| Commands can't run here: this system won't let the sandbox start. | The sandbox is refused. | **Run doctor**: it says what to change (see [When the sandbox cannot start](#when-the-sandbox-cannot-start)). |
 | Undo is off: it needs git. | `git` is not installed. | Install it (`sudo apt install git`), then open the panel again. |
 | Fieldbook is working in a session; try again when it finishes. | Setup would change what a running session uses. | Wait for the session to finish. (In a terminal, setup stops with exit code 18.) |
 | Fieldbook's setup is running already, in another window or a terminal. | Only one setup or update runs at a time. | Wait for it to end, then try again. (In a terminal, exit code 17.) |
@@ -773,9 +837,12 @@ It asks before it removes anything (`--yes` skips the question), and `--dry-run`
 - removes the `fieldbook` command, Node, DeepSeek Harness, Fieldbook's core, the configuration and the server's
   certificate authority, the logs and doctor's reports, the downloads, and **the undo history** (every folder's
   checkpoints: no turn can be undone after this, even in sessions you keep);
-- **keeps your sessions**, unless you add `--purge`.
+- **keeps your sessions**, unless you add `--purge`. They stay in `~/.local/share/fieldbook/dsh-home/sessions`, and
+  hold your whole conversations, with the code the agent read. Delete that folder, or use `--purge`, if you do not
+  want them kept.
 
 It removes only the files and folders Fieldbook made, and says what it left. The AppArmor profile, if setup added one,
 is a change to the system: it stays, and uninstall says how to remove it.
 
-Then remove the extension in VS Code's Extensions view. Fieldbook's uninstall does not touch VS Code.
+Then remove the extension in VS Code's Extensions view. Fieldbook's uninstall does not touch VS Code, so your
+always-allow rules and the list of folders with web search on stay in VS Code's own storage.

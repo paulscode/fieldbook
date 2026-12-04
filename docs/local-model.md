@@ -7,7 +7,8 @@ This page is about getting good results from it, and about what to expect from i
 
 The advice here comes from an evaluation run before Fieldbook was built: real coding tasks, each checked
 mechanically (tests pass, hidden tests pass, nothing else changed), on a server with one graphics card and on a much
-faster one. Every task passed on both.
+faster one. Every run passed, but the tasks were small, and each ran once or a few times: a good sign, not a
+promise.
 
 ## What it is good at
 
@@ -53,18 +54,22 @@ need the biggest model, when your cloud allowance has run out, or when the proje
 
 ## What to expect from speed
 
-The server reads your prompt before it writes anything, and on a one-card server reading is the slow part: a few
-hundred tokens a second. (A token is roughly three or four characters of code.) An empty session in the panel shows
-your server's own figure: "Your server reads about 200 tokens a second."
+The server reads your prompt before it writes anything, and reading is often the slow part. On a modest server with
+one graphics card it reads a few hundred tokens a second; faster cards read thousands. (A token is roughly three or
+four characters of code.) An empty session in the panel shows your server's own figure, for example "Your server
+reads about 200 tokens a second." The figures below use 200 as an example; work them out with yours.
 
-- **The first answer is the slow one.** A new session's prompt is about 3,700 tokens. The very first time, the server
-  reads all of it. After that, a new session reuses the beginning the last one left in the server's memory and reads
-  only a few hundred new tokens, so it starts in seconds.
+- **The first answer is the slow one.** A new session's prompt is about 3,700 tokens with the usual tools. Goals,
+  subagents and workflows add 550 to 2,700 tokens, web search adds its two tools, and a large `AGENTS.md` adds its own
+  size. The very first time, the
+  server reads all of it. After that, a new session reuses the beginning the last one left in the server's memory and
+  reads only a few hundred new tokens, so it starts in seconds. That needs the server to still hold that beginning, and
+  the new session to have the same tools and the same thinking setting.
 - **Follow-up steps are fast,** because the server keeps the conversation so far and reads only what is new: usually a
   few hundred tokens a step.
 - **Context costs time.** Every file, selection or picture you attach is read once, at the server's speed. The chip
   says how long: "retry.ts · about 1,900 tokens · 10 s to read". Attach what matters, not everything that might.
-- **Waiting in line.** The server answers one request at a time. If someone else is using it, the status line says
+- **Waiting in line.** Many servers answer one request at a time. If someone else is using it, the status line says
   "Waiting: the server is answering another request (1 ahead of you)". A request waits its turn, for up to two
   hours.
 - **A preset switch** in the Outcrop console takes about a minute. Requests wait for it, then go on.
@@ -77,7 +82,7 @@ The server keeps a conversation ready only from its beginning. Anything that cha
 conversation out of the server's memory, makes it read the whole conversation again. At 200 tokens a second, a
 60,000-token conversation takes five minutes to read again. These are the usual causes:
 
-- **Two sessions working at once.** A server with one card usually keeps only one conversation ready. Two sessions
+- **Two sessions working at once.** Many one-card servers keep only one conversation ready. Two sessions
   taking turns make it read each one again at every step. The panel says when this happens. Finishing one first is
   faster.
 - **Switching into or out of Plan mode,** and **switching thinking on or off** in a running session. The panel says
@@ -93,8 +98,8 @@ conversation out of the server's memory, makes it read the whole conversation ag
 - **When the task is done.** A new task in a new session starts with a small prompt and finishes faster.
 - **When the panel suggests it.** Past 60,000 tokens the panel says "This session is long", with **Continue in a new
   session**: the agent writes a summary of where things stand, and a new session starts from it. This is usually
-  better than **Compact now**, which has the server read and summarise the whole conversation and can take several
-  minutes.
+  better than **Compact now**, which takes several long requests (the server reads the whole conversation, writes a
+  summary, then reads again what follows it) and can take several minutes.
 - **When the session wandered.** If the agent is going in circles, a fresh session with a sharper request, naming the
   files, usually does better than more steering.
 
