@@ -60,6 +60,7 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
   const [text, setText] = useState('')
   const [newMode, setNewMode] = useState<Mode>(state.composer.newSession.mode)
   const [newThinking, setNewThinking] = useState(state.composer.newSession.thinking)
+  const [newKeepGoing, setNewKeepGoing] = useState(state.composer.newSession.keepGoing)
   const [escArmed, setEscArmed] = useState(false)
   const box = useRef<HTMLTextAreaElement>(null)
   useEffect(() => host.onFocus(() => box.current?.focus()), [host])
@@ -97,7 +98,7 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
-  const newSession: NewSession = { mode: newMode, thinking: newThinking, setMode: setNewMode, setThinking: setNewThinking }
+  const newSession: NewSession = { mode: newMode, thinking: newThinking, keepGoing: newKeepGoing, setMode: setNewMode, setThinking: setNewThinking, setKeepGoing: setNewKeepGoing }
   // A starting point fills an empty box; with words in it already, it goes in where the caret is.
   const caret = useRef<number | undefined>(undefined)
   const start = (words: string): void => {

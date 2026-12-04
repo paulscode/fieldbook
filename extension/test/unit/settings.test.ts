@@ -13,7 +13,25 @@ describe("the extension's settings", () => {
       sendWithEnter: true,
       showThinking: 'folded',
       home: '',
+      goals: false,
+      subagents: 'auto',
+      workflows: false,
+      notify: 'whenHidden',
+      sessionBudgetTokens: 60_000,
     })
+  })
+
+  it('reads goals, subagents, workflows, notifications and the budget', () => {
+    const set: Record<string, unknown> = { goals: 'on', subagents: 2, workflows: 'on', notify: 'always', sessionBudgetTokens: 80_000 }
+    expect(readSettings((key) => set[key])).toMatchObject({ goals: true, subagents: 2, workflows: true, notify: 'always', sessionBudgetTokens: 80_000 })
+    expect(readSettings((key) => ({ subagents: 'off' })[key])).toMatchObject({ subagents: 'off' })
+    expect(readSettings((key) => ({ subagents: '3' })[key])).toMatchObject({ subagents: 3 })
+  })
+
+  it('takes a subagent count dsh would not, a budget too small, or an unknown choice for the default', () => {
+    for (const subagents of [-1, 9, 2.5, 'many', '12', null]) expect(readSettings((key) => ({ subagents })[key])).toMatchObject({ subagents: 'auto' })
+    for (const sessionBudgetTokens of [0, 999, 1.5, '60000']) expect(readSettings((key) => ({ sessionBudgetTokens })[key])).toMatchObject({ sessionBudgetTokens: 60_000 })
+    expect(readSettings((key) => ({ notify: 'loud', goals: true, workflows: true })[key])).toMatchObject({ notify: 'whenHidden', goals: false, workflows: false })
   })
 
   it('reads what is set', () => {

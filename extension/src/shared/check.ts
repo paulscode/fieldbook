@@ -13,12 +13,14 @@ import type {
   Blocker,
   BlockerKind,
   ChangedFileView,
+  ChipCost,
   CheckpointsView,
   Composer,
   ContextChip,
   Conversation,
   FileDiff,
   FolderView,
+  GoalView,
   Item,
   LineRange,
   Mode,
@@ -119,7 +121,9 @@ const isLineRange = record<LineRange>({ start: isNumber, end: isNumber })
 const isChip: Guard<ContextChip> = tagged<ContextChip>('kind', {
   file: record<Extract<ContextChip, { kind: 'file' }>>({ kind: oneOf('file'), path: isString }),
   selection: record<Extract<ContextChip, { kind: 'selection' }>>({ kind: oneOf('selection'), path: isString, lines: isLineRange }),
-  image: record<Extract<ContextChip, { kind: 'image' }>>({ kind: oneOf('image'), name: isString }),
+  image: record<Extract<ContextChip, { kind: 'image' }>>({ kind: oneOf('image'), name: isString, id: optional(isString) }),
+  problems: record<Extract<ContextChip, { kind: 'problems' }>>({ kind: oneOf('problems'), path: optional(isString), line: optional(isNumber), id: optional(isString) }),
+  changes: record<Extract<ContextChip, { kind: 'changes' }>>({ kind: oneOf('changes'), id: optional(isString) }),
 })
 const isTodo = record<Todo>({ content: isString, status: isString })
 const isAction = record<Action>({ id: ACTION_IDS, label: isString, target: optional(isString) })
@@ -219,7 +223,7 @@ const isPlan = record<PlanItem>({
 const isNoticeItem = record<NoticeItem>({
   ...base,
   kind: oneOf('notice'),
-  notice: oneOf<NoticeKind>('woke', 'compaction', 'retry', 'error', 'mode', 'unknown'),
+  notice: oneOf<NoticeKind>('woke', 'goal', 'compaction', 'retry', 'error', 'mode', 'unknown'),
   tone: TONES,
   text: isString,
   detail: optional(isString),
@@ -265,6 +269,17 @@ const CONVERSATION_FIELDS = {
   queued: arrayOf(isQueued),
   hasOlder: isBoolean,
   context: record<Conversation['context']>({ window: optional(isNumber), used: optional(isNumber) }),
+  goal: optional(
+    record<GoalView>({
+      objective: isString,
+      phase: oneOf('active', 'paused', 'blocked'),
+      rounds: isNumber,
+      maxRounds: isNumber,
+      blocked: optional(isString),
+      exhausted: isBoolean,
+      waiting: isBoolean,
+    }),
+  ),
 } as const
 
 export const isConversation = record<Conversation>(CONVERSATION_FIELDS)
@@ -301,7 +316,11 @@ const isComposer = record<Composer>({
   placeholder: isString,
   offered: arrayOf(isChip),
   modes: arrayOf(record<Composer['modes'][number]>({ mode: MODES, label: isString, description: isString })),
-  newSession: record<Composer['newSession']>({ mode: MODES, thinking: isBoolean }),
+  newSession: record<Composer['newSession']>({ mode: MODES, thinking: isBoolean, keepGoing: isBoolean }),
+  keepGoing: isBoolean,
+  goalRounds: isNumber,
+  costs: arrayOf(record<ChipCost>({ key: isString, tokens: isNumber, inline: isBoolean, text: isString, detail: isString })),
+  attach: record<Composer['attach']>({ images: isBoolean, problems: isBoolean, changes: isBoolean }),
 })
 const isNotice = record<PanelNotice>({ id: isString, tone: TONES, text: isString, actions: arrayOf(isAction) })
 const isSettings = record<PanelSettings>({ sendWithEnter: isBoolean, showThinking: oneOf('folded', 'open', 'hidden') })

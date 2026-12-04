@@ -97,6 +97,33 @@
         "category": "Fieldbook"
       },
       {
+        "command": "fieldbook.addFile",
+        "title": "Add File to Fieldbook",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.addSelection",
+        "title": "Add Selection to Fieldbook",
+        "category": "Fieldbook",
+        "enablement": "editorHasSelection"
+      },
+      {
+        "command": "fieldbook.explain",
+        "title": "Explain with Fieldbook",
+        "category": "Fieldbook",
+        "enablement": "editorHasSelection"
+      },
+      {
+        "command": "fieldbook.fixProblem",
+        "title": "Fix with Fieldbook",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.mention",
+        "title": "Insert @-Mention",
+        "category": "Fieldbook"
+      },
+      {
         "command": "fieldbook.reviewChanges",
         "title": "Review Changes",
         "category": "Fieldbook"
@@ -148,6 +175,41 @@
         {
           "command": "fieldbook.sessionsList",
           "when": "false"
+        },
+        {
+          "command": "fieldbook.fixProblem",
+          "when": "false"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "fieldbook.addFile",
+          "when": "isFileSystemResource && !explorerResourceIsFolder && isWorkspaceTrusted",
+          "group": "fieldbook@1"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "fieldbook.addSelection",
+          "when": "editorHasSelection && resourceScheme == file && isWorkspaceTrusted",
+          "group": "fieldbook@1"
+        },
+        {
+          "command": "fieldbook.explain",
+          "when": "editorHasSelection && resourceScheme == file && isWorkspaceTrusted",
+          "group": "fieldbook@2"
+        },
+        {
+          "command": "fieldbook.addFile",
+          "when": "!editorHasSelection && resourceScheme == file && isWorkspaceTrusted",
+          "group": "fieldbook@1"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "fieldbook.addFile",
+          "when": "resourceScheme == file && isWorkspaceTrusted",
+          "group": "fieldbook@1"
         }
       ]
     },
@@ -195,6 +257,57 @@
           "scope": "resource",
           "description": "Whether new sessions think before each step. Each session's own choice is made when it starts."
         },
+        "fieldbook.goals": {
+          "type": "string",
+          "enum": [
+            "off",
+            "on"
+          ],
+          "enumDescriptions": [
+            "Only sessions started with \"Keep going until done\" ticked can keep going by themselves.",
+            "Every new session can keep going by itself, and \"Keep going until done\" is ticked for its first message."
+          ],
+          "default": "off",
+          "scope": "resource",
+          "description": "Whether new sessions keep going by themselves until their first message is done: a round at a time, at most 12 rounds, each a turn in the session's own mode. Pause and Clear are above the message box."
+        },
+        "fieldbook.subagents": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "auto",
+                "off"
+              ],
+              "enumDescriptions": [
+                "As far as the server answers several conversations at once (none on a server that answers one at a time).",
+                "No subagents."
+              ]
+            },
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 8
+            }
+          ],
+          "default": "auto",
+          "scope": "resource",
+          "markdownDescription": "How many subagents a session may run at one time: `auto` follows the server (none on a server that answers one conversation at a time), `off`, or a number (they then take turns with the agent). Fieldbook sets the agent's limit from this and the server's status, and new sessions get the subagent tools only when the limit is above 0."
+        },
+        "fieldbook.workflows": {
+          "type": "string",
+          "enum": [
+            "off",
+            "on"
+          ],
+          "default": "off",
+          "scope": "resource",
+          "description": "Give new sessions that have subagents the workflow tool as well: a script that runs up to 16 subagents, one at a time, whatever the server. It has an effect only when subagents are allowed."
+        },
         "fieldbook.attachOpenFile": {
           "type": "boolean",
           "default": true,
@@ -206,6 +319,13 @@
           "default": true,
           "scope": "resource",
           "description": "Offer the selected lines as a chip in the message box, to send with the message."
+        },
+        "fieldbook.sessionBudgetTokens": {
+          "type": "integer",
+          "default": 60000,
+          "minimum": 1000,
+          "scope": "resource",
+          "description": "Past this many tokens of context, the panel suggests continuing in a new session: a long conversation is slow to read again whenever the server has forgotten it."
         },
         "fieldbook.saveBeforeTurn": {
           "type": "boolean",
@@ -232,6 +352,21 @@
           ],
           "default": "folded",
           "description": "How the model's thinking is shown in the conversation."
+        },
+        "fieldbook.notify": {
+          "type": "string",
+          "enum": [
+            "never",
+            "whenHidden",
+            "always"
+          ],
+          "enumDescriptions": [
+            "No notifications.",
+            "When the panel is hidden.",
+            "Always."
+          ],
+          "default": "whenHidden",
+          "description": "When a notification says that a turn finished, or that a session needs your OK or an answer."
         },
         "fieldbook.home": {
           "type": "string",

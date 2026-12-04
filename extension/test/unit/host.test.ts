@@ -15,7 +15,7 @@ import type { InstallVerdict } from '../../src/host/install/find.ts'
 import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
 import { FakeBackend } from '../fake-backend.ts'
 
-const SETTINGS: HostSettings = { defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }
+const SETTINGS: HostSettings = { defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '', goals: false, subagents: 'auto', workflows: false, notify: 'whenHidden', sessionBudgetTokens: 60_000 }
 
 function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok', path: '/home/you/project' }, settings: Partial<HostSettings> = {}) {
   const terminals: { name: string; text: string; run: boolean; env: Readonly<Record<string, string>> }[] = []
@@ -79,6 +79,12 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
       tickLists.push({ title, labels: items.map((item) => item.label) })
       return ticks
     },
+    useFolder: async () => undefined,
+    pickPicture: async () => undefined,
+    problems: () => [],
+    changes: async () => undefined,
+    notify: async () => false,
+    badge: () => undefined,
     statusBar: () => undefined,
     setContext: () => undefined,
     log: { info: () => undefined, warn: (line: string) => void warnings.push(line), error: () => undefined },

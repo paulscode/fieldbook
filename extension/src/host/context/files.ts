@@ -1,0 +1,71 @@
+// A file of the folder, read to go in the message (PLAN §4.7, "small things go inline, large things by path"). Only a
+// regular file whose real path is inside the folder is read, through a descriptor opened on that real path and checked
+// again once open (a link swapped in meanwhile is not followed out of the folder), at most INLINE_BYTES of it; text
+// only. Anything else is named, and the model reads it, or not, with its own tools, in its own sandbox.
+import { constants } from 'node:fs'
+import { open } from 'node:fs/promises'
+import { join } from 'node:path'
+import { isInside, realPathOf } from '../paths.ts'
+import { INLINE_BYTES } from './estimate.ts'
+
+/** What a file of the folder is, for the message. */
+export type FileContent =
+  /** Small text: it goes in the message. */
+  | { readonly kind: 'text'; readonly text: string; readonly bytes: number }
+  /** Too large to go in the message: named. */
+  | { readonly kind: 'large'; readonly bytes: number }
+  /** Not text (a NUL in it, or not UTF-8): named. */
+  | { readonly kind: 'binary'; readonly bytes: number }
+  /** Not a regular file (a folder, say), or not readable here: named, for the model to look at with its own tools. */
+  | { readonly kind: 'other'; readonly why: string }
+  /** Not inside the folder (through a link, say): not sent at all, not even its name. */
+  | { readonly kind: 'refused'; readonly why: string }
+
+/**
+ * Read a file of `folder` (`path` relative to it) for the message: its text when it is small text, otherwise what it
+ * is. Never follows a link out of the folder.
+ */
+export async function readForMessage(folder: string, path: string, maxBytes = INLINE_BYTES): Promise<FileContent> {
+  const [real, realFolder] = await Promise.all([realPathOf(join(folder, path)), realPathOf(folder)])
+  if (real === undefined || realFolder === undefined || !isInside(real, realFolder) || real === realFolder) return { kind: 'refused', why: 'it is not a file inside this folder' }
+  let handle
+  try {
+    // The real path, opened without following a link at its end: one put there since is refused.
+    handle = await open(real, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  } catch {
+    return { kind: 'other', why: 'it cannot be read here' }
+  }
+  try {
+    // Opened where it was looked at: the folders on the way were not swapped for links meanwhile.
+    const again = await realPathOf(real)
+    if (again !== real) return { kind: 'refused', why: 'it moved out of the folder while it was read' }
+    const status = await handle.stat()
+    if (!status.isFile()) return { kind: 'other', why: status.isDirectory() ? 'it is a folder' : 'it is not a regular file' }
+    if (status.size > maxBytes) return { kind: 'large', bytes: status.size }
+    const buffer = Buffer.alloc(maxBytes + 1)
+    let length = 0
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length)
+      if (bytesRead === 0) break
+      length += bytesRead
+      if (length > maxBytes) return { kind: 'large', bytes: Math.max(status.size, length) }
+    }
+    const bytes = buffer.subarray(0, length)
+    if (bytes.includes(0)) return { kind: 'binary', bytes: length }
+    let text: string
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    } catch {
+      return { kind: 'binary', bytes: length }
+    }
+    return { kind: 'text', text, bytes: length }
+  } finally {
+    await handle.close()
+  }
+}
+
+/** The language a fence names for a file, from its extension: what readers of Markdown know. */
+export function fenceLanguage(path: string): string {
+  const match = /\.([A-Za-z0-9]{1,10})$/.exec(path)
+  return match?.[1]?.toLowerCase() ?? ''
+}

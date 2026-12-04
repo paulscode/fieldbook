@@ -21,6 +21,7 @@
 // Nothing here throws on what it does not know: an unknown event or chunk type becomes a neutral notice.
 import type { AssistantStreamFrame, FollowSnapshot, Interaction, QuestionsInteraction, SessionEvent, StreamChunk } from '@fieldbook/shared'
 import type {
+  GoalView,
   ApprovalItem,
   ContextChip,
   Conversation,
@@ -252,6 +253,19 @@ export interface Memory {
   readonly unknown: ReadonlyMap<string, string>
   /** dsh's continuation rule, followed event by event (its `conversationContinuation` projection). */
   readonly continuation: Continuation
+  /** The session's goal, as its `goal/change` events (or dsh's summary) and its rounds' messages say. */
+  readonly goal: GoalMemory | undefined
+}
+
+/** A goal, as dsh records it. */
+export interface GoalMemory {
+  readonly id: string
+  readonly revision: number
+  readonly objective: string
+  readonly phase: 'active' | 'paused' | 'blocked' | 'complete'
+  readonly maxGoalRounds: number
+  readonly roundsStarted: number
+  readonly blockedReason: { readonly code: string; readonly message: string } | undefined
 }
 
 /** A subagent of the session, from dsh's catalog. */
@@ -306,6 +320,7 @@ export function emptyProjection(start: ProjectionStart): Projection {
     waits: [],
     unknown: new Map(),
     continuation: NO_CONTINUATION,
+    goal: undefined,
   }
   const conversation: Conversation = {
     sessionId: start.sessionId,
@@ -321,6 +336,7 @@ export function emptyProjection(start: ProjectionStart): Projection {
     queued: [],
     hasOlder: false,
     context: { window: undefined, used: undefined },
+    goal: undefined,
   }
   return { conversation, memory, activity: activityOf(conversation, memory) }
 }
@@ -607,7 +623,7 @@ class Draft {
   #older(events: readonly SessionEvent[], hasMore: boolean): void {
     const known = new Set(this.#memory.events.map((event) => event.seq))
     const all = [...events.filter((event) => !known.has(event.seq)).map(lighten), ...this.#memory.events].sort((a, b) => a.seq - b.seq)
-    const { interactions, live, listedRunning, workdir, permission, planActive, continuation } = this.#memory
+    const { interactions, live, listedRunning, workdir, permission, planActive, continuation, goal } = this.#memory
     const { title, thinking, todos } = this.#conversation
     const liveItems = live === undefined ? [] : this.items.filter((item) => live.created.includes(item.id))
     this.#reset(hasMore)
@@ -622,6 +638,7 @@ class Draft {
     if (!seen.has('session/title')) this.#set({ title })
     if (!seen.has('model/selection')) this.#set({ thinking })
     if (!seen.has('todo/write')) this.#set({ todos })
+    if (!seen.has('goal/change')) this.#setGoal(goal)
     this.#remember({ continuation })
     // The reply being written is drawn from the stream, which is not kept: its items as they are now carry on.
     if (live !== undefined) {
@@ -651,6 +668,10 @@ class Draft {
     // Where the agent works now: a `cd` before the history shown moved it.
     const directory = projections['workingDirectory']
     if (typeof directory === 'string' && directory !== '') this.#workingDirectory(directory)
+    if ('goal' in projections) {
+      const summary = projections['goal']
+      this.#setGoal(summary === null ? undefined : goalOf(record(record(summary)['goal']), whole(record(summary)['roundsStarted'])))
+    }
   }
 
   #reset(hasOlder: boolean): void {
@@ -921,6 +942,7 @@ class Draft {
       if (opening) this.#notice(`n:${text(data['id']) ?? seq}`, 'woke', 'info', `A turn began that you did not start (dsh says it came from "${showControls(kind)}").`, time)
       return
     }
+    if (kind === 'goal') this.#goalRound(source)
     const summary = text(source['summary'])
     const content = readPrompt(data['content']).text
     let what: string
@@ -938,7 +960,8 @@ class Draft {
         break
       case 'goal': {
         const round = whole(source['round'])
-        what = round === undefined ? 'The agent works on toward its goal' : `The agent works on toward its goal (round ${round})`
+        const of = this.#memory.goal?.maxGoalRounds
+        what = round === undefined ? 'The agent works on toward its goal' : `The agent works on toward its goal (round ${round}${of === undefined ? '' : ` of ${of}`})`
         break
       }
       case 'tool-goal':
@@ -1350,12 +1373,38 @@ class Draft {
   }
 
   #goal(data: Record<string, unknown>, seq: number, time: number): void {
-    const goal = record(data['goal'])
-    const objective = text(goal['objective'])
     const operation = text(data['operation'])
-    if (objective === undefined || operation === undefined) return
-    const said: Record<string, string> = { create: 'Goal set', complete: 'Goal reached', pause: 'Goal paused', resume: 'Goal resumed', clear: 'Goal cleared' }
-    this.#notice(`n:${seq}`, 'woke', 'info', `${said[operation] ?? 'Goal changed'}: ${showControls(objective)}`, time)
+    if (operation === 'clear') {
+      const cleared = this.#memory.goal
+      this.#setGoal(undefined)
+      if (cleared !== undefined) this.#notice(`n:${seq}`, 'goal', 'info', `Goal cleared: ${showControls(cleared.objective)}`, time)
+      return
+    }
+    const next = goalOf(record(data['goal']), whole(data['roundsStarted']))
+    if (next === undefined || operation === undefined) return
+    const before = this.#memory.goal
+    this.#setGoal(before !== undefined && before.id === next.id ? { ...next, roundsStarted: Math.max(next.roundsStarted, before.roundsStarted) } : next)
+    const objective = showControls(next.objective)
+    if (operation === 'block') {
+      this.#notice(`n:${seq}`, 'goal', 'warning', `Goal stopped: ${goalBlocked(next) ?? 'the agent cannot go on.'}`, time, objective)
+      return
+    }
+    const said: Record<string, string> = { create: 'Goal set', complete: 'Goal reached', pause: 'Goal paused', resume: 'Goal resumed', edit: 'Goal changed' }
+    const limit = operation === 'create' || operation === 'edit' ? ` (at most ${next.maxGoalRounds} ${next.maxGoalRounds === 1 ? 'round' : 'rounds'})` : ''
+    this.#notice(`n:${seq}`, 'goal', 'info', `${said[operation] ?? 'Goal changed'}${limit}: ${objective}`, time)
+  }
+
+  /** A round of the goal began: dsh counts it when its message is recorded. */
+  #goalRound(source: Record<string, unknown>): void {
+    const goal = this.#memory.goal
+    const round = whole(source['round'])
+    if (goal === undefined || round === undefined || text(source['goalId']) !== goal.id) return
+    if (round > goal.roundsStarted) this.#setGoal({ ...goal, roundsStarted: round })
+  }
+
+  #setGoal(goal: GoalMemory | undefined): void {
+    this.#remember({ goal })
+    this.#set({ goal: goalView(goal) })
   }
 
   #unknown(type: string, seq: number, time: number): void {
@@ -1839,4 +1888,48 @@ function whole(value: unknown): number | undefined {
 
 function finite(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+/** A goal from dsh's record of it; `undefined` when it is not one. */
+function goalOf(goal: Record<string, unknown>, roundsStarted: number | undefined): GoalMemory | undefined {
+  const id = text(goal['id'])
+  const objective = text(goal['objective'])
+  const phase = text(goal['phase'])
+  const maxGoalRounds = whole(goal['maxGoalRounds'])
+  if (id === undefined || objective === undefined || maxGoalRounds === undefined || (phase !== 'active' && phase !== 'paused' && phase !== 'blocked' && phase !== 'complete')) return undefined
+  const reason = record(goal['blockedReason'])
+  const code = text(reason['code'])
+  const message = text(reason['message'])
+  return {
+    id,
+    revision: whole(goal['revision']) ?? 0,
+    objective,
+    phase,
+    maxGoalRounds,
+    roundsStarted: roundsStarted ?? 0,
+    blockedReason: code === undefined ? undefined : { code, message: message ?? '' },
+  }
+}
+
+/** Why a goal stopped, in the panel's words; the agent's own reason said as its. */
+export function goalBlocked(goal: GoalMemory): string | undefined {
+  const reason = goal.blockedReason
+  if (goal.phase !== 'blocked' || reason === undefined) return undefined
+  if (reason.code === 'round-limit') return `it ran its ${goal.maxGoalRounds} ${goal.maxGoalRounds === 1 ? 'round' : 'rounds'}, its limit.`
+  if (reason.code === 'model-reported') return `the agent says it cannot go on: "${showControls(reason.message)}"`
+  return `dsh stopped it (${showControls(reason.code)}): ${showControls(reason.message)}`
+}
+
+/** The goal, as the panel draws it: none once complete. */
+function goalView(goal: GoalMemory | undefined): GoalView | undefined {
+  if (goal === undefined || goal.phase === 'complete') return undefined
+  return {
+    objective: showControls(goal.objective),
+    phase: goal.phase,
+    rounds: goal.roundsStarted,
+    maxRounds: goal.maxGoalRounds,
+    blocked: goalBlocked(goal),
+    exhausted: goal.phase === 'blocked' && goal.blockedReason?.code === 'round-limit',
+    waiting: false,
+  }
 }

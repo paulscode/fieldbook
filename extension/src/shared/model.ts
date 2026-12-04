@@ -30,11 +30,52 @@ export interface LineRange {
   readonly end: number
 }
 
-/** Something sent with a message, drawn as a chip. Paths are relative to the session's folder, or absolute. */
+/**
+ * Something sent with a message, drawn as a chip. Paths are relative to the session's folder, or absolute. What the
+ * host made when it was attached (a picture, the problems, the changes) carries the host's `id` for it: the host sends
+ * its own copy, never what a page says.
+ */
 export type ContextChip =
   | { readonly kind: 'file'; readonly path: string }
   | { readonly kind: 'selection'; readonly path: string; readonly lines: LineRange }
-  | { readonly kind: 'image'; readonly name: string }
+  | { readonly kind: 'image'; readonly name: string; readonly id?: string | undefined }
+  /** The problems VS Code reports: in a file (`path`), at one line of it (`line`, from the quick fix), or in the folder. */
+  | { readonly kind: 'problems'; readonly path: string | undefined; readonly line?: number | undefined; readonly id?: string | undefined }
+  /** The uncommitted changes in the folder (`git diff HEAD`, as VS Code's Git has them). */
+  | { readonly kind: 'changes'; readonly id?: string | undefined }
+
+/** A chip, as a key: the same chip always gives the same key, and the panel finds a chip's cost by it. */
+export function chipKey(chip: ContextChip): string {
+  switch (chip.kind) {
+    case 'file':
+      return `file:${chip.path}`
+    case 'selection':
+      return `selection:${chip.lines.start}-${chip.lines.end}:${chip.path}`
+    case 'image':
+      return `image:${chip.id ?? chip.name}`
+    case 'problems':
+      return `problems:${chip.id ?? `${chip.line ?? ''}:${chip.path ?? ''}`}`
+    case 'changes':
+      return `changes:${chip.id ?? ''}`
+  }
+}
+
+/**
+ * What a chip adds to the message, as the host worked it out when it offered it (PLAN §4.7): "about 1,900 tokens · 10 s
+ * to read". A small file or a selection goes in the message (`inline`); a large file is named, and the model reads
+ * the parts it needs.
+ */
+export interface ChipCost {
+  /** The chip's `chipKey`. */
+  readonly key: string
+  /** Tokens it adds to the message, about; 0 for a file named, not sent. */
+  readonly tokens: number
+  readonly inline: boolean
+  /** In a few words, on the chip: "about 1,900 tokens · 10 s to read". */
+  readonly text: string
+  /** In full, for its tooltip and a screen reader. */
+  readonly detail: string
+}
 
 /** One entry of the agent's to-do list. */
 export interface Todo {
@@ -367,12 +408,13 @@ export type PlanDecision = 'here' | 'newSession' | 'keepPlanning'
 
 /**
  * - `woke`: a turn nobody typed began (a background command finished, a subagent finished, a goal round).
+ * - `goal`: the session's goal was set, changed, reached, paused, stopped or cleared.
  * - `compaction`: dsh summarised the conversation to keep it inside the model's window.
  * - `retry`: a request to the server failed and is tried again.
  * - `error`: a turn ended with an error.
  * - `unknown`: dsh recorded something this version of Fieldbook does not know. It is shown, never hidden.
  */
-export type NoticeKind = 'woke' | 'compaction' | 'retry' | 'error' | 'mode' | 'unknown'
+export type NoticeKind = 'woke' | 'goal' | 'compaction' | 'retry' | 'error' | 'mode' | 'unknown'
 
 /** Something that happened, on one line. */
 export interface NoticeItem extends ItemBase {
@@ -452,6 +494,32 @@ export interface Conversation {
   readonly hasOlder: boolean
   /** The model's context window, and how much of it the last request took (both in tokens). */
   readonly context: { readonly window: number | undefined; readonly used: number | undefined }
+  /** The session's goal ("Keep going until done"), while it has one that is not complete. */
+  readonly goal: GoalView | undefined
+}
+
+/**
+ * A goal: the agent keeps going, a round at a time, until it marks the goal complete, it is paused or cleared, or it
+ * has run its rounds (PLAN §6, Phase 4). Each round is a turn of its own, in the session's own mode.
+ */
+export interface GoalView {
+  /** What the goal is, with its hidden characters named. */
+  readonly objective: string
+  /**
+   * - `active`: a round runs, or the next starts when the session is idle.
+   * - `paused`: no round starts until it is resumed.
+   * - `blocked`: it stopped: it ran its rounds, or the agent said it cannot go on (`blocked` says which).
+   */
+  readonly phase: 'active' | 'paused' | 'blocked'
+  /** Rounds begun so far, and the most it may run. */
+  readonly rounds: number
+  readonly maxRounds: number
+  /** Why it stopped, in the panel's words; the agent's own reason, said as such. */
+  readonly blocked: string | undefined
+  /** It ran out of rounds: Resume is not offered (dsh refuses it). */
+  readonly exhausted: boolean
+  /** Active, but dsh will not start its next round by itself (after the agent restarted): Resume does. */
+  readonly waiting: boolean
 }
 
 // --- Around the conversation ---
@@ -560,8 +628,21 @@ export interface Composer {
    * person's settings allow it, and is confirmed in a dialog of VS Code's own when chosen.
    */
   readonly modes: readonly { readonly mode: Mode; readonly label: string; readonly description: string }[]
-  /** What a new session gets, from the settings. */
-  readonly newSession: { readonly mode: Mode; readonly thinking: boolean }
+  /** What a new session gets, from the settings: "Keep going until done" ticked when `fieldbook.goals` is on. */
+  readonly newSession: { readonly mode: Mode; readonly thinking: boolean; readonly keepGoing: boolean }
+  /**
+   * "Keep going until done" can be ticked for the open session's next message: it has the goal tools (or nothing was
+   * sent in it yet) and no goal. Its rounds are at most `goalRounds`.
+   */
+  readonly keepGoing: boolean
+  readonly goalRounds: number
+  /** What each chip offered costs, by its key; a chip without one is not known yet. */
+  readonly costs: readonly ChipCost[]
+  /**
+   * What else can be attached here: pictures (the model takes them), the problems VS Code reports, the uncommitted
+   * changes (VS Code's Git knows the folder's repository).
+   */
+  readonly attach: { readonly images: boolean; readonly problems: boolean; readonly changes: boolean }
 }
 
 /** A notice about the panel rather than the conversation: another folder's session waits for an OK, say. */

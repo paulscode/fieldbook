@@ -8,10 +8,10 @@ import { statusLine } from '../../src/host/outcrop/phases.ts'
 import type { ServerFacts } from '../../src/host/outcrop/phases.ts'
 import * as words from '../../src/host/panel/blockers.ts'
 import type { Activity } from '../../src/host/sessions/projector.ts'
-import { MODES, NO_SESSIONS } from '../../src/shared/model.ts'
+import { chipKey, MODES, NO_SESSIONS } from '../../src/shared/model.ts'
 import type { TurnCheckpoint } from '@fieldbook/shared'
 import { checkpointsView, offText } from '../../src/host/checkpoints/view.ts'
-import type { ApprovalItem, Conversation, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
+import type { ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
 /** The page's clock is fixed here: 14:02 on 2 December 2026, UTC. */
 export const NOW = Date.UTC(2026, 11, 2, 14, 2, 0)
@@ -209,6 +209,7 @@ export function conversation(items: readonly Item[], extra: Partial<Conversation
     queued: [],
     hasOlder: false,
     context: { window: 262_144, used: 47_000 },
+    goal: undefined,
     ...extra,
   }
 }
@@ -224,7 +225,7 @@ export function base(extra: Partial<PanelState> = {}): PanelState {
     server: { host: HOST, state: 'ok', preset: 'speed', readsPerSecond: 196, checkedAt: secondsAgo(4) },
     status: undefined,
     conversation: undefined,
-    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: MODE_OPTIONS, newSession: { mode: 'edit', thinking: false } },
+    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: MODE_OPTIONS, newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true } },
     notices: [],
     settings: { sendWithEnter: true, showThinking: 'folded' },
     sessions: NO_SESSIONS,
@@ -740,7 +741,71 @@ export const CHECKPOINTS: readonly Fixture[] = [
   },
 ]
 
-export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS, ...CHECKPOINTS]
+/** Context with its costs (PLAN §4.7): chips of every kind, what each costs, and what the whole message adds. */
+const PICTURE_ID = '0b4f1c2e-7d0a-4a40-9a51-1f8f5b1d2c3a'
+const CONTEXT_CHIPS: readonly ContextChip[] = [
+  { kind: 'file', path: 'src/net/retry.ts' },
+  { kind: 'file', path: 'docs/architecture-overview-with-a-very-long-name.md' },
+  { kind: 'selection', path: 'src/net/retry.ts', lines: { start: 40, end: 62 } },
+  { kind: 'problems', path: 'src/net/retry.ts', id: 'p1' },
+  { kind: 'problems', path: 'src/net/retry.ts', line: 48, id: 'p2' },
+  { kind: 'changes', id: 'c1' },
+  { kind: 'image', name: 'screenshot.png', id: PICTURE_ID },
+]
+const CONTEXT_COSTS: readonly ChipCost[] = [
+  { key: chipKey(CONTEXT_CHIPS[0] as ContextChip), tokens: 1900, inline: true, text: 'about 1,900 tokens · 10 s to read', detail: 'Small enough to put in the message: about 1,900 tokens · 10 s to read.' },
+  { key: chipKey(CONTEXT_CHIPS[1] as ContextChip), tokens: 0, inline: false, text: 'named, not sent (about 41,000 tokens)', detail: 'Too large to put in the message (about 41,000 tokens): it is named, and the model reads the parts it needs.' },
+  { key: chipKey(CONTEXT_CHIPS[2] as ContextChip), tokens: 320, inline: true, text: 'about 300 tokens · 2 s to read', detail: 'Put in the message: about 300 tokens · 2 s to read.' },
+  { key: chipKey(CONTEXT_CHIPS[3] as ContextChip), tokens: 210, inline: true, text: 'about 200 tokens · 1 s to read', detail: 'Put in the message: about 200 tokens · 1 s to read.' },
+  { key: chipKey(CONTEXT_CHIPS[4] as ContextChip), tokens: 90, inline: true, text: 'about 90 tokens · 1 s to read', detail: 'Put in the message: about 90 tokens · 1 s to read.' },
+  { key: chipKey(CONTEXT_CHIPS[5] as ContextChip), tokens: 9800, inline: true, text: 'about 9,800 tokens · 50 s to read', detail: 'Put in the message: about 9,800 tokens · 50 s to read.' },
+  { key: chipKey(CONTEXT_CHIPS[6] as ContextChip), tokens: 0, inline: true, text: 'a picture, 340 KB', detail: 'A picture of 340 KB, sent with the message: the server counts what it costs itself, once it has it.' },
+]
+
+const goalView = (extra: Partial<GoalView> = {}): GoalView => ({ objective: 'Make every test in tests/net pass, and keep them passing.', phase: 'active', rounds: 3, maxRounds: 12, blocked: undefined, exhausted: false, waiting: false, ...extra })
+
+export const CONTEXT: readonly Fixture[] = [
+  {
+    name: 'context-costs',
+    about: 'every kind of chip, with what each costs, and what the whole message adds',
+    state: base({ conversation: conversation(finishedTurn()), composer: { ...base().composer, offered: CONTEXT_CHIPS, costs: CONTEXT_COSTS } }),
+  },
+  {
+    name: 'context-nothing-more',
+    about: 'a model that reads no pictures, and a folder without Git: only what can be attached is offered',
+    state: base({ conversation: conversation(finishedTurn()), composer: { ...base().composer, offered: [{ kind: 'file', path: 'src/net/retry.ts' }], costs: [CONTEXT_COSTS[0] as ChipCost], attach: { images: false, problems: true, changes: false } } }),
+  },
+]
+
+/** Goals (PLAN §6): "Keep going until done", and the goal above the message box in each of its states. */
+export const GOALS: readonly Fixture[] = [
+  { name: 'keep-going-new', about: 'a new session, "Keep going until done" ticked by the setting', state: base({ composer: { ...base().composer, newSession: { mode: 'edit', thinking: false, keepGoing: true } } }) },
+  { name: 'keep-going-next', about: 'a session with the goal tools and no goal: "Keep going until done" for its next message', state: base({ conversation: conversation(finishedTurn(), { preset: 'fieldbook-g' }), composer: { ...base().composer, keepGoing: true } }) },
+  {
+    name: 'goal-running',
+    about: 'a goal at work: its round, Pause and Clear, the round said in the conversation',
+    state: running([notice('woke', 'info', 'The agent works on toward its goal (round 3 of 12).')], phase(asking(9)), { preset: 'fieldbook-g', goal: goalView() }),
+  },
+  { name: 'goal-paused', about: 'a goal paused: Resume and Clear', state: base({ conversation: conversation([...finishedTurn(), notice('goal', 'info', 'Goal paused: Make every test in tests/net pass, and keep them passing.')], { preset: 'fieldbook-g', goal: goalView({ phase: 'paused' }) }) }) },
+  { name: 'goal-waiting', about: 'a goal the agent will not start again by itself (it restarted): Resume', state: base({ conversation: conversation(finishedTurn(), { preset: 'fieldbook-g', goal: goalView({ waiting: true }) }) }) },
+  {
+    name: 'goal-exhausted',
+    about: 'a goal that ran its 12 rounds: why it stopped, and Clear only',
+    state: base({
+      conversation: conversation([...finishedTurn(), notice('goal', 'warning', 'Goal stopped: it ran its 12 rounds, its limit.')], { preset: 'fieldbook-g', goal: goalView({ phase: 'blocked', rounds: 12, exhausted: true, blocked: 'it ran its 12 rounds, its limit.' }) }),
+    }),
+  },
+  {
+    name: 'goal-blocked',
+    about: 'a goal the agent says it cannot finish, in its own words; and the notice that its limit was set back',
+    state: base({
+      conversation: conversation(finishedTurn(), { preset: 'fieldbook-g', goal: goalView({ phase: 'blocked', rounds: 4, blocked: 'the agent says it cannot go on: "The test server needs a password I do not have."' }) }),
+      notices: [{ id: 'goal-limit', tone: 'info', text: 'The agent set its goal to run up to 200 rounds. Fieldbook set it back to 12.', actions: [] }],
+    }),
+  },
+]
+
+export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS, ...CHECKPOINTS, ...CONTEXT, ...GOALS]
 
 export function fixture(name: string): PanelState {
   const found = FIXTURES.find((each) => each.name === name)

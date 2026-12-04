@@ -90,16 +90,36 @@ export function itemElementId(id: string): string {
 }
 
 export function chipLabel(chip: ContextChip): string {
-  const name = chip.kind === 'image' ? chip.name : baseName(chip.path)
-  if (chip.kind !== 'selection') return name
-  return chip.lines.start === chip.lines.end ? `${name} ${chip.lines.start}` : `${name} ${chip.lines.start}–${chip.lines.end}`
+  switch (chip.kind) {
+    case 'image':
+      return chip.name
+    case 'file':
+      return baseName(chip.path)
+    case 'selection': {
+      const name = baseName(chip.path)
+      return chip.lines.start === chip.lines.end ? `${name} ${chip.lines.start}` : `${name} ${chip.lines.start}–${chip.lines.end}`
+    }
+    case 'problems':
+      return chip.path === undefined ? 'Problems' : chip.line === undefined ? `Problems: ${baseName(chip.path)}` : `Problem: ${baseName(chip.path)} ${chip.line}`
+    case 'changes':
+      return 'Changes'
+  }
 }
 
 /** What a chip is, in full: for its tooltip and for a screen reader. */
 export function chipDescription(chip: ContextChip): string {
-  if (chip.kind === 'image') return `The picture ${chip.name}`
-  if (chip.kind === 'file') return `The file ${chip.path}`
-  return chip.lines.start === chip.lines.end ? `Line ${chip.lines.start} of ${chip.path}` : `Lines ${chip.lines.start} to ${chip.lines.end} of ${chip.path}`
+  switch (chip.kind) {
+    case 'image':
+      return `The picture ${chip.name}`
+    case 'file':
+      return `The file ${chip.path}`
+    case 'selection':
+      return chip.lines.start === chip.lines.end ? `Line ${chip.lines.start} of ${chip.path}` : `Lines ${chip.lines.start} to ${chip.lines.end} of ${chip.path}`
+    case 'problems':
+      return chip.path === undefined ? 'The problems VS Code reports in this folder' : chip.line === undefined ? `The problems VS Code reports in ${chip.path}` : `The problem VS Code reports at line ${chip.line} of ${chip.path}, with the lines around it`
+    case 'changes':
+      return 'The uncommitted changes in this folder'
+  }
 }
 
 /** 14:02, in the person's own way of writing a time. */

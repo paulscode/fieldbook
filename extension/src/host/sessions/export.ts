@@ -112,6 +112,10 @@ function chipWords(chip: ContextChip): string {
       return code(`${chip.path}#L${chip.lines.start}-L${chip.lines.end}`)
     case 'image':
       return `a picture (${code(chip.name)})`
+    case 'problems':
+      return chip.path === undefined ? "the folder's problems" : chip.line === undefined ? `the problems in ${code(chip.path)}` : `a problem at ${code(`${chip.path}#L${chip.line}`)}`
+    case 'changes':
+      return 'the uncommitted changes'
   }
 }
 

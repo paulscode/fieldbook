@@ -56,7 +56,8 @@ export type Intent =
   /**
    * Send a message. `queue` while a turn runs makes it a turn of its own after that one; `steer` puts it into the
    * running turn at its next step. With no turn running, both start one. With no session open, the message starts
-   * one, with `session`'s mode and thinking (the settings' when left out).
+   * one, with `session`'s mode and thinking (the settings' when left out). With `goal`, the message is also the
+   * session's goal: the agent keeps going, a round at a time, until it is done ("Keep going until done").
    */
   | {
       readonly type: 'send'
@@ -64,7 +65,10 @@ export type Intent =
       readonly chips: readonly ContextChip[]
       readonly how: 'queue' | 'steer'
       readonly session?: { readonly mode: Mode; readonly thinking: boolean }
+      readonly goal?: boolean
     }
+  /** Pause the open session's goal (stopping the round that runs), resume it, or clear it. */
+  | { readonly type: 'goal'; readonly action: 'pause' | 'resume' | 'clear' }
   /** Stop the running turn. */
   | { readonly type: 'stop' }
   | { readonly type: 'answerApproval'; readonly id: string; readonly decision: ApprovalAnswer }
@@ -101,6 +105,18 @@ export type Intent =
   | { readonly type: 'loadOlder' }
   /** Pick a file of the folder to attach (VS Code's own picker): it joins what the message box offers. */
   | { readonly type: 'pickFile' }
+  /**
+   * Attach, from the message box's menu: the problems VS Code reports in the open file or in the folder, the
+   * uncommitted changes, or a picture chosen in VS Code's own file dialog. The host reads each itself.
+   */
+  | { readonly type: 'attach'; readonly what: 'problems-file' | 'problems-folder' | 'changes' | 'picture' }
+  /**
+   * A picture the person pasted or dropped into the message box: its name and bytes (base64). The host takes only a
+   * picture of the four kinds the model reads, by its first bytes, up to its size limit.
+   */
+  | { readonly type: 'attachPicture'; readonly name: string; readonly data: string }
+  /** Take back something attached to the next message (its chip's key). */
+  | { readonly type: 'unattach'; readonly key: string }
   /**
    * The page could not read a message of the host's, and asks for the whole state again: `where` says which field
    * (`state.conversation.items[3].state`), by its name alone, for the log.
@@ -431,6 +447,9 @@ const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
 /** The longest message the person can send through the panel, in characters. */
 export const MAX_MESSAGE_LENGTH = 200_000
 
+/** The most characters of a pasted picture's bytes in base64 the panel may send: a little over 8 MB of picture. */
+export const MAX_PICTURE_DATA = Math.ceil((8 * 1024 * 1024) / 3) * 4
+
 /** The longest title the host passes on, in characters: a bound on what the page sends; dsh's own limit applies. */
 export const MAX_TITLE_LENGTH = 4096
 
@@ -474,15 +493,35 @@ function parseIntent(value: unknown): Intent | undefined {
       if (typeof text !== 'string' || text.length > MAX_MESSAGE_LENGTH || (how !== 'queue' && how !== 'steer') || !Array.isArray(chips)) return undefined
       const parsed = chips.map(parseChip)
       if (parsed.length > 50 || parsed.some((chip) => chip === undefined)) return undefined
+      const goal = value['goal']
+      if (goal !== undefined && typeof goal !== 'boolean') return undefined
+      const withGoal = goal === true ? { goal: true } : {}
       const session = value['session']
-      if (session === undefined) return { type: 'send', text, how, chips: parsed as ContextChip[] }
+      if (session === undefined) return { type: 'send', text, how, chips: parsed as ContextChip[], ...withGoal }
       if (!isRecord(session) || !MODES.includes(session['mode'] as Mode) || typeof session['thinking'] !== 'boolean') return undefined
-      return { type: 'send', text, how, chips: parsed as ContextChip[], session: { mode: session['mode'] as Mode, thinking: session['thinking'] } }
+      return { type: 'send', text, how, chips: parsed as ContextChip[], session: { mode: session['mode'] as Mode, thinking: session['thinking'] }, ...withGoal }
+    }
+    case 'goal': {
+      const action = value['action']
+      return action === 'pause' || action === 'resume' || action === 'clear' ? { type: 'goal', action } : undefined
     }
     case 'stop':
     case 'loadOlder':
     case 'pickFile':
       return { type: value['type'] }
+    case 'attach': {
+      const what = value['what']
+      return what === 'problems-file' || what === 'problems-folder' || what === 'changes' || what === 'picture' ? { type: 'attach', what } : undefined
+    }
+    case 'attachPicture': {
+      const name = value['name']
+      const data = value['data']
+      return typeof name === 'string' && name.length <= 1000 && typeof data === 'string' && data.length <= MAX_PICTURE_DATA && /^[A-Za-z0-9+/]*={0,2}$/.test(data) ? { type: 'attachPicture', name, data } : undefined
+    }
+    case 'unattach': {
+      const key = value['key']
+      return isShortText(key) ? { type: 'unattach', key } : undefined
+    }
     case 'answerApproval': {
       const id = value['id']
       const decision = value['decision']
@@ -613,6 +652,17 @@ function parseChip(value: unknown): ContextChip | undefined {
   if (value['kind'] === 'selection' && isShortText(value['path']) && isRecord(value['lines'])) {
     const { start, end } = value['lines']
     if (isLine(start) && isLine(end) && start <= end) return { kind: 'selection', path: value['path'], lines: { start, end } }
+  }
+  // What the host made when it was attached: named by its id, which the host looks up in its own copies.
+  const id = value['id']
+  if (!isShortText(id)) return undefined
+  if (value['kind'] === 'image' && isShortText(value['name'])) return { kind: 'image', name: value['name'], id }
+  if (value['kind'] === 'changes') return { kind: 'changes', id }
+  if (value['kind'] === 'problems') {
+    const path = value['path']
+    const line = value['line']
+    if ((path !== undefined && !isShortText(path)) || !isOptionalLine(line)) return undefined
+    return { kind: 'problems', path: path as string | undefined, ...(line === undefined ? {} : { line }), id }
   }
   return undefined
 }

@@ -135,8 +135,8 @@ describe("the session's mode, in the message box", () => {
     agent: { state: 'ready', dshVersion: '0.2.2-rc.5' },
     server: undefined,
     status: undefined,
-    conversation: { sessionId: 's', cwd: FOLDER, workingDirectory: FOLDER, title: undefined, preset: 'fieldbook', mode, thinking: false, running: false, todos: undefined, items: [], queued: [], hasOlder: false, context: { window: undefined, used: undefined } },
-    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }, { mode: 'askBeforeEdits', ...MODES.askBeforeEdits }], newSession: { mode: 'edit', thinking: false } },
+    conversation: { sessionId: 's', cwd: FOLDER, workingDirectory: FOLDER, title: undefined, preset: 'fieldbook', mode, thinking: false, running: false, todos: undefined, items: [], queued: [], hasOlder: false, context: { window: undefined, used: undefined }, goal: undefined },
+    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }, { mode: 'askBeforeEdits', ...MODES.askBeforeEdits }], newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true } },
     notices: [],
     settings: SETTINGS,
     folder: { path: FOLDER, name: 'project', several: false },
@@ -171,7 +171,7 @@ describe('the folder, named in the panel', () => {
     server: undefined,
     status: undefined,
     conversation: undefined,
-    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }], newSession: { mode: 'edit', thinking: false } },
+    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }], newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true } },
     notices: [],
     settings: SETTINGS,
     folder: { path: FOLDER, name: 'project', several: false },
@@ -191,7 +191,7 @@ describe('the folder, named in the panel', () => {
   })
 
   it('says where the agent works when it moved out of the folder', () => {
-    const conversation = { sessionId: 's', cwd: FOLDER, workingDirectory: '/home/you/other', title: undefined, preset: 'fieldbook', mode: 'edit' as const, thinking: false, running: false, todos: undefined, items: [], queued: [], hasOlder: false, context: { window: undefined, used: undefined } }
+    const conversation = { sessionId: 's', cwd: FOLDER, workingDirectory: '/home/you/other', title: undefined, preset: 'fieldbook', mode: 'edit' as const, thinking: false, running: false, todos: undefined, items: [], queued: [], hasOlder: false, context: { window: undefined, used: undefined }, goal: undefined }
     expect(text({ ...base(), conversation })).toContain('Folder: project · the agent works in /home/you/other')
   })
 })
@@ -390,7 +390,7 @@ describe('the sessions list and the waiting messages, drawn', () => {
     server: { host: 'ai-server.local', state: 'ok', preset: 'speed', readsPerSecond: 200, checkedAt: 0 },
     status: undefined,
     conversation: undefined,
-    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }, { mode: 'plan', ...MODES.plan }], newSession: { mode: 'edit', thinking: false } },
+    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }, { mode: 'plan', ...MODES.plan }], newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true } },
     notices: [],
     settings: SETTINGS,
     folder: { path: FOLDER, name: 'project', several: false },
@@ -439,6 +439,7 @@ describe('the sessions list and the waiting messages, drawn', () => {
       ],
       hasOlder: false,
       context: { window: undefined, used: undefined },
+      goal: undefined,
     }
     const markup = page(state({ conversation }))
     expect(markup).toContain('Queued for when the turn ends: ')
