@@ -81,8 +81,10 @@ the project's `.git` and editor settings read-only, and ask before they use the 
 network" set to "Allowed" they keep the network, and with it your desktop's X11 server, through its abstract socket,
 which only the sandbox's own network hides. The sockets of services that run what they are asked to are hidden from
 commands: those in `/run` and `/tmp`, a few known ones elsewhere (Docker Desktop's, LXD's, Incus's, the Guix and Nix
-daemons'), every socket in `~/.ssh` (ssh's shared connections) and `~/.gnupg`, and those setup and `fieldbook doctor`
-find on every disk mounted. It needs `bwrap`, the system's own (setup uses none that `PATH` alone names).
+daemons'), the sockets in `~/.ssh` (ssh's shared connections) and `~/.gnupg` as they are when each command starts
+(a folder of `~/.ssh` that holds one, and `~/.gnupg`, hidden whole, so that a socket made there while the command runs
+is hidden too; one made then directly in `~/.ssh` is not, so keep ssh's `ControlPath` in a folder of it), and those
+setup and `fieldbook doctor` find on the disks mounted. It needs `bwrap`, the system's own (setup uses none that `PATH` alone names).
 
 **On Ubuntu 24.04 and later**, AppArmor stops `bwrap` from making the user namespace it needs, until a profile allows
 it. Setup says so, shows the profile, and completes without it: dsh then uses its own, weaker sandbox, in which

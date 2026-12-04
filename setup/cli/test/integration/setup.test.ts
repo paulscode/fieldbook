@@ -148,7 +148,8 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
   })
 
   it('finds nothing to change on a run after that, though a socket of ssh\'s shared connections came meanwhile', async () => {
-    // ssh's ControlMaster socket, in ~/.ssh: the sandbox hides every socket there by its rule, so it changes nothing.
+    // ssh's ControlMaster socket, in ~/.ssh: the sandbox hides the sockets there by its rule, as they are when each
+    // command starts, without a list; so it changes nothing here.
     const sockets: Server[] = []
     const listening = createServer()
     sockets.push(listening)

@@ -121,12 +121,16 @@ const SERVICE_SOCKETS = ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus
 const SERVICE_SOCKETS_IN_HOME = ['.docker/desktop/docker.sock', '.docker/run/docker.sock']
 
 /**
- * The folders of the home where ssh keeps the sockets of its shared connections (ControlMaster: any command could
- * run a command on another computer through one, as the person) and gpg its agent's: every socket in them, and in the
- * folders in ~/.ssh, is hidden as the script finds it when a command starts. They come and go with the connections,
- * so they are not listed one by one (and the search for sockets leaves them out: hiddenByRule).
+ * The folders of the home where ssh keeps the sockets of its shared connections (ControlMaster: any command could run
+ * a command on another computer through one, as the person) and gpg its agent's. When a command starts, the script
+ * hides each socket directly in ~/.ssh (/dev/null in its place), and, whole (an empty folder in its place), each
+ * folder in ~/.ssh that holds a socket then, and ~/.gnupg when it holds one: so a socket made there later, while the
+ * command runs, is hidden too. ~/.ssh itself stays, for git over ssh with "Allowed": a socket made directly in it
+ * after the command started, or in a folder of it that held none then, is in that command's reach (a ControlPath in a
+ * folder of ~/.ssh keeps a new one out, once a first is there). They come and go with the connections, so they are
+ * not listed one by one, and the search for sockets leaves them out (hiddenByRule): names that begin with a dot too.
  */
-const SOCKET_FOLDERS_IN_HOME = ['.ssh/*', '.ssh/.[!.]*', '.ssh/*/*', '.gnupg/*']
+const SOCKET_FOLDERS_IN_HOME = ['.ssh', '.gnupg'] as const
 
 /** Whether the script hides a socket by the rule for the home's ssh and gpg folders, without its being listed. */
 export function hiddenByRule(socket: string, home: string | undefined): boolean {
@@ -207,7 +211,10 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
   const sockets = [...new Set([...builtIn, ...found])]
   // The home's ssh and gpg folders, as patterns the shell expands when the command starts (a pattern that matches
   // nothing stays as it is, and is no socket).
-  const byRule = home === undefined ? [] : SOCKET_FOLDERS_IN_HOME.map((pattern) => `${shellQuote(home)}/${pattern}`)
+  const [sshFolder, gpgFolder] = home === undefined ? [] : SOCKET_FOLDERS_IN_HOME.map((folder) => `${shellQuote(home)}/${folder}`)
+  // Every name in a folder, dot names too, as patterns the shell expands when the command starts (a pattern that
+  // matches nothing stays as it is, and is neither a socket nor a folder).
+  const all = (folder: string): string => `${folder}/* ${folder}/.[!.]* ${folder}/..?*`
   // The system's folders the script mounts empty, and so the destinations of dsh's mounts to make again after.
   const emptied = ['/tmp', '/run']
   const again = (folders: readonly string[]): string[] => folders.flatMap((folder) => ['--ro-bind-try', folder, folder])
@@ -323,11 +330,26 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '    fi',
     '  done',
     'done',
-    '# /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp, and of',
-    "# every socket in the home's ssh and gpg folders, as they are now.",
-    `for s in ${[...sockets, ...byRule].join(' ')}; do`,
+    '# /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp.',
+    `for s in ${sockets.join(' ')}; do`,
     '  if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi',
     'done',
+    ...(sshFolder === undefined || gpgFolder === undefined
+      ? []
+      : [
+          "# The home's ssh and gpg sockets: each socket in ~/.ssh as it is now, and each folder in ~/.ssh, and ~/.gnupg,",
+          '# that holds one, whole, so that one made there while the command runs is hidden too.',
+          `for d in ${all(sshFolder)}; do`,
+          '  if [ -d "$d" ] && [ ! -L "$d" ]; then',
+          `    for s in "$d"/* "$d"/.[!.]* "$d"/..?*; do`,
+          '      if [ -S "$s" ]; then set -- "$@" --tmpfs "$d"; break; fi',
+          '    done',
+          '  elif [ -S "$d" ]; then set -- "$@" --ro-bind /dev/null "$d"; fi',
+          'done',
+          `for s in ${all(gpgFolder)}; do`,
+          `  if [ -S "$s" ] && [ ! -L ${gpgFolder} ]; then set -- "$@" --tmpfs ${gpgFolder}; break; fi`,
+          'done',
+        ]),
     "# Fieldbook's own folders, each an empty folder (one that is not there has nothing to hide), and in them the",
     '# copies of Node and dsh that dsh runs its workflow worker with, read-only.',
     `for f in ${ownFolders.join(' ')}; do`,

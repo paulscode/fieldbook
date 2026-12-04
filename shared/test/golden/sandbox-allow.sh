@@ -88,8 +88,7 @@ for p in $writable; do
     fi
   done
 done
-# /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp, and of
-# every socket in the home's ssh and gpg folders, as they are now.
+# /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp.
 for s in '/var/snap/lxd/common/lxd/unix.socket' '/var/lib/incus/unix.socket' '/var/guix/daemon-socket/socket' '/nix/var/nix/daemon-socket/socket'; do
   if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi
 done

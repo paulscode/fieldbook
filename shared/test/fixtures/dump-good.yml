@@ -327,17 +327,34 @@
         done
 
         # /dev/null in place of the sockets of services that run what they are
-        asked to, outside /run and /tmp, and of
-
-        # every socket in the home's ssh and gpg folders, as they are now.
+        asked to, outside /run and /tmp.
 
         for s in '/var/snap/lxd/common/lxd/unix.socket'
         '/var/lib/incus/unix.socket' '/var/guix/daemon-socket/socket'
         '/nix/var/nix/daemon-socket/socket'
         '/home/YOU/.docker/desktop/docker.sock'
-        '/home/YOU/.docker/run/docker.sock' '/home/YOU'/.ssh/*
-        '/home/YOU'/.ssh/.[!.]* '/home/YOU'/.ssh/*/* '/home/YOU'/.gnupg/*; do
+        '/home/YOU/.docker/run/docker.sock'; do
           if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi
+        done
+
+        # The home's ssh and gpg sockets: each socket in ~/.ssh as it is now,
+        and each folder in ~/.ssh, and ~/.gnupg,
+
+        # that holds one, whole, so that one made there while the command runs
+        is hidden too.
+
+        for d in '/home/YOU'/.ssh/* '/home/YOU'/.ssh/.[!.]*
+        '/home/YOU'/.ssh/..?*; do
+          if [ -d "$d" ] && [ ! -L "$d" ]; then
+            for s in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+              if [ -S "$s" ]; then set -- "$@" --tmpfs "$d"; break; fi
+            done
+          elif [ -S "$d" ]; then set -- "$@" --ro-bind /dev/null "$d"; fi
+        done
+
+        for s in '/home/YOU'/.gnupg/* '/home/YOU'/.gnupg/.[!.]*
+        '/home/YOU'/.gnupg/..?*; do
+          if [ -S "$s" ] && [ ! -L '/home/YOU'/.gnupg ]; then set -- "$@" --tmpfs '/home/YOU'/.gnupg; break; fi
         done
 
         # Fieldbook's own folders, each an empty folder (one that is not there

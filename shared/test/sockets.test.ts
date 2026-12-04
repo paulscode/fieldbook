@@ -120,6 +120,10 @@ describe('where the search for sockets looks', () => {
     expect(hiddenByRule('/home/you/.ssh/cm-you@host:22', '/home/you')).toBe(true)
     expect(hiddenByRule('/home/you/.ssh/sockets/abc', '/home/you')).toBe(true)
     expect(hiddenByRule('/home/you/.gnupg/S.gpg-agent', '/home/you')).toBe(true)
+    // Names that begin with a dot as well: the script expands them too.
+    expect(hiddenByRule('/home/you/.ssh/cm/.m4', '/home/you')).toBe(true)
+    expect(hiddenByRule('/home/you/.ssh/.cm/m5', '/home/you')).toBe(true)
+    expect(hiddenByRule('/home/you/.gnupg/sub/m7', '/home/you')).toBe(false)
     expect(hiddenByRule('/home/you/.ssh/a/b/c', '/home/you')).toBe(false)
     expect(hiddenByRule('/home/you/.electrum/daemon_rpc_socket', '/home/you')).toBe(false)
     expect(hiddenByRule('/home/other/.ssh/cm', '/home/you')).toBe(false)
