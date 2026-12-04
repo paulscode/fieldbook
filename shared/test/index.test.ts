@@ -209,6 +209,21 @@ const PUBLIC_API: string[] = [
   'findOrStartAgent',
   'setAgentSubagentLimit',
   'stopAgent',
+  // checkpoints
+  'checkpointBefore',
+  'checkpointFile',
+  'CheckpointRequestError',
+  'forgetCheckpoints',
+  'parseTurnCheckpoint',
+  'parseUndoPlan',
+  'prepareCheckpoints',
+  'turnCheckpoints',
+  'undoPlan',
+  'undoTurn',
+  'isProtectedRelative',
+  'isSafeRelative',
+  'checkpointSettingsOf',
+  'DEFAULT_CHECKPOINT_SETTINGS',
 ]
 
 describe('the package entry point', () => {

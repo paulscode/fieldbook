@@ -33,7 +33,9 @@
 //    it from happening. Only the checks before a start, and the one before a settings change Fieldbook makes, come
 //    first.
 // 6. If dsh stops unexpectedly, start it again after a growing delay; after too many failures, stop trying.
-// 7. Stop when asked, on a signal, or after a while with no lease, no running session and no background job. dsh is
+// 7. While dsh is ready, keep undo's checkpoints (checkpoints/agent.ts): follow every session's turns through this
+//    supervisor's own client of dsh, and take a snapshot of the session's folder as each turn begins and ends.
+// 8. Stop when asked, on a signal, or after a while with no lease, no running session and no background job. dsh is
 //    always stopped with it; agent.json and the timed leases are removed.
 import type { ChildProcess } from 'node:child_process'
 import { mkdir, rm } from 'node:fs/promises'
@@ -73,6 +75,7 @@ import { startPatchIn } from './start-patch.ts'
 import { isLive, readWhere, removeWhere, runningElsewhere, writeWhere } from './where.ts'
 import type { WhereRecord } from './where.ts'
 import { clearStoppedOnPurpose } from './stopped.ts'
+import { AgentCheckpoints } from '../checkpoints/agent.ts'
 
 export interface ServeAgentOptions {
   readonly paths: FieldbookPaths
@@ -277,11 +280,14 @@ class Supervisor {
   })
   /** The warnings of the last checks that passed: of dsh's home and its dump, and of the running dsh. */
   #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[] } = { home: [], running: [] }
+  /** Undo's snapshots of each session's folder, taken as its turns begin and end (PLAN §4.6). */
+  readonly #checkpoints: AgentCheckpoints
 
   constructor(options: ServeAgentOptions) {
     this.#options = options
     this.#files = agentFiles(options.paths)
     this.#log = new AgentLog(this.#files.log, { echo: options.echo })
+    this.#checkpoints = new AgentCheckpoints({ paths: options.paths, env: options.env ?? process.env, log: (line) => this.#log.note(line) })
     this.#idleMs = options.idleMs ?? 10 * 60_000
     this.#policy = options.restartPolicy ?? DEFAULT_RESTART_POLICY
   }
@@ -565,6 +571,9 @@ class Supervisor {
     // check refuses that came while dsh started stops it now.
     this.#homeWatch?.startChecks()
     if (this.#nameFindings.length > 0) void this.#haltDsh('failed', NAME_REFUSED, [...this.#nameFindings])
+    // The turns of every session, followed from now on through this supervisor's own client, for the checkpoints.
+    void this.#checkpoints.attach(gateway)
+    this.#checkpoints.startPruning()
     return 'ready'
   }
 
@@ -868,6 +877,8 @@ class Supervisor {
   }
 
   #dropDsh(): void {
+    // What was running was cut off: the turns open end now, with the folder as it is.
+    void this.#checkpoints.detach()
     this.#homeWatch?.close()
     this.#homeWatch = undefined
     this.#prepared = undefined
@@ -978,6 +989,7 @@ class Supervisor {
       signin: () => this.#signIn(),
       stop: async (request) => this.#stopRequest(request),
       'subagent-limit': async (request) => this.#subagentLimitRequest(request),
+      ...this.#checkpoints.handlers(),
     }
   }
 
@@ -1102,6 +1114,7 @@ class Supervisor {
     this.#launchUrl = null
     this.#homeWatch?.close()
     this.#homeWatch = undefined
+    await this.#checkpoints.dispose().catch((error: unknown) => this.#log.note(`checkpoints: ${messageOf(error)}`))
     this.#gateway?.close()
     this.#gateway = undefined
     const child = this.#dsh
