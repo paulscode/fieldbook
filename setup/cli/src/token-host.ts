@@ -6,6 +6,7 @@
 // HTTPS is on its own port, 8443 beside 8080): the token then goes encrypted to the very host it was made for. A note
 // of a host alone (written before origins were) counts as that host over HTTP; a home with no note takes config.json's
 // server.
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readPlainFile, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
@@ -66,4 +67,27 @@ export async function tokenIsFor(paths: FieldbookPaths, serverUrl: string, confi
   const storedFor = (await readTokenHost(paths)) ?? (configured === undefined ? undefined : originOf(configured))
   const target = originOf(serverUrl)
   return { ok: storedFor !== undefined && target !== undefined && mayGo(storedFor, target), storedFor: storedFor?.replace(/:\*$/, '') }
+}
+
+/**
+ * The note, in the data folder, of the fingerprint of the certificate authority pairing gave with the stored token:
+ * kept with the token, so that a run that could not move to HTTPS (the server gave another authority) checks the next
+ * one against it, rather than against nothing.
+ */
+export const TOKEN_CA_FILE = 'token-ca'
+
+/** The fingerprint pairing gave with the stored token; `undefined` when there is none, or the note is not one. */
+export async function readTokenCa(paths: FieldbookPaths): Promise<string | undefined> {
+  try {
+    const noted = (await readPlainFile(join(paths.dataDir, TOKEN_CA_FILE), { maxBytes: 1024 }))?.toString('utf8').trim()
+    return noted !== undefined && /^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(noted) ? noted : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Note the fingerprint pairing gave with the token just stored; or, with none, take away a note of an earlier one. */
+export async function writeTokenCa(paths: FieldbookPaths, sha256: string | undefined): Promise<void> {
+  if (sha256 === undefined) await rm(join(paths.dataDir, TOKEN_CA_FILE), { force: true })
+  else await writeFileAtomic(join(paths.dataDir, TOKEN_CA_FILE), `${sha256}\n`, { mode: 0o600, dirMode: 0o700 })
 }

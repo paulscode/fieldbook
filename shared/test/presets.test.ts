@@ -9,6 +9,11 @@ import {
   DEFAULT_PRESET_ID,
   FILE_LINKS_SENTENCE,
   GIT_READ_ONLY_SENTENCE,
+  MCP_CLIENT_PACKAGE,
+  presetHasWeb,
+  WEB_ROW_ID,
+  webToolsRow,
+  webToolsUrl,
   NETWORK_SENTENCE,
   PLAN_MODE_SECTION,
   PRESET_PACKAGE,
@@ -19,10 +24,13 @@ import {
 } from '../src/presets.ts'
 import type { AgentPresetId, PluginRow, PresetId } from '../src/presets.ts'
 
-const ASK = { commandsAskForNetwork: true, gitReadOnly: true }
-const ALLOW = { commandsAskForNetwork: false, gitReadOnly: true }
+const SERVER = 'http://ai-server.local:8080'
+const ASK = { commandsAskForNetwork: true, gitReadOnly: true, webServer: SERVER }
+const ALLOW = { commandsAskForNetwork: false, gitReadOnly: true, webServer: SERVER }
 /** No sandbox script: dsh's own sandbox, which neither takes the network away nor protects the repository. */
-const NO_SCRIPT = { commandsAskForNetwork: false, gitReadOnly: false }
+const NO_SCRIPT = { commandsAskForNetwork: false, gitReadOnly: false, webServer: SERVER }
+/** config.json's options.webSearch off: the presets with web search have no web tools. */
+const NO_WEB = { ...ASK, webServer: undefined }
 const AGENT_PRESETS = ALL_PRESET_IDS.filter((id): id is AgentPresetId => id !== 'fieldbook-chat')
 
 /** Every row of a preset, with the rows inside its groups, in order. */
@@ -41,8 +49,22 @@ function row(preset: PresetId, id: string, settings = ASK): PluginRow {
 }
 
 describe('the preset ids', () => {
-  it('are these seven, for good: a saved session can only be reopened while its preset exists', () => {
-    expect(ALL_PRESET_IDS).toEqual(['fieldbook', 'fieldbook-g', 'fieldbook-s', 'fieldbook-gs', 'fieldbook-sw', 'fieldbook-gsw', 'fieldbook-chat'])
+  it('are these thirteen, for good: a saved session can only be reopened while its preset exists', () => {
+    expect(ALL_PRESET_IDS).toEqual([
+      'fieldbook',
+      'fieldbook-g',
+      'fieldbook-s',
+      'fieldbook-gs',
+      'fieldbook-sw',
+      'fieldbook-gsw',
+      'fieldbook-chat',
+      'fieldbook-x',
+      'fieldbook-gx',
+      'fieldbook-sx',
+      'fieldbook-gsx',
+      'fieldbook-swx',
+      'fieldbook-gswx',
+    ])
     expect(DEFAULT_PRESET_ID).toBe('fieldbook')
     expect(CHAT_PRESET_ID).toBe('fieldbook-chat')
     expect(PRESET_PACKAGE).toBe('@deepseek-ai/dsh-agent-preset')
@@ -54,6 +76,12 @@ describe('the preset ids', () => {
       'preset-fieldbook-sw',
       'preset-fieldbook-gsw',
       'preset-fieldbook-chat',
+      'preset-fieldbook-x',
+      'preset-fieldbook-gx',
+      'preset-fieldbook-sx',
+      'preset-fieldbook-gsx',
+      'preset-fieldbook-swx',
+      'preset-fieldbook-gswx',
     ])
   })
 
@@ -71,18 +99,24 @@ describe('the preset ids', () => {
     // A workflow needs subagents: without them it is the preset without the workflow.
     [false, false, true, 'fieldbook'],
     [true, false, true, 'fieldbook-g'],
-  ])('goals %s, subagents %s, workflows %s is %s', (goals, subagents, workflows, id) => {
-    expect(presetIdFor({ goals, subagents, workflows })).toBe(id)
+  ])('goals %s, subagents %s, workflows %s is %s, and with web search its x', (goals, subagents, workflows, id) => {
+    expect(presetIdFor({ goals, subagents, workflows, web: false })).toBe(id)
+    expect(presetIdFor({ goals, subagents, workflows, web: true })).toBe(`${id === 'fieldbook' ? 'fieldbook-' : `${id}`}x`)
   })
 
   it('never resolves to the chat preset, and reaches every agent preset', () => {
     const reached = new Set<string>()
     for (const goals of [false, true]) {
       for (const subagents of [false, true]) {
-        for (const workflows of [false, true]) reached.add(presetIdFor({ goals, subagents, workflows }))
+        for (const workflows of [false, true]) for (const web of [false, true]) reached.add(presetIdFor({ goals, subagents, workflows, web }))
       }
     }
     expect([...reached].sort()).toEqual([...AGENT_PRESETS].sort())
+  })
+
+  it('says which presets have the web tools: the x ones, and no other', () => {
+    expect(ALL_PRESET_IDS.filter((id) => presetHasWeb(id))).toEqual(['fieldbook-x', 'fieldbook-gx', 'fieldbook-sx', 'fieldbook-gsx', 'fieldbook-swx', 'fieldbook-gswx'])
+    for (const other of [undefined, '', 'standard', 'toString', '__proto__', 'fieldbook-chat']) expect(presetHasWeb(other), String(other)).toBe(false)
   })
 
   it('lists what each agent preset has', () => {
@@ -96,6 +130,7 @@ describe('the rows of the agent presets', () => {
     'persona',
     'agent-instructions',
     'time-context',
+    'tool-working-directory',
     'tool-bash',
     'tool-fs',
     'tool-fs-search',
@@ -125,17 +160,57 @@ describe('the rows of the agent presets', () => {
     ['fieldbook-gs', [...GOALS, ...SUBAGENTS]],
     ['fieldbook-sw', [...SUBAGENTS, ...WORKFLOW]],
     ['fieldbook-gsw', [...GOALS, ...SUBAGENTS, ...WORKFLOW]],
-  ] as [PresetId, string[]][])('%s adds exactly %j', (preset, added) => {
+  ] as [PresetId, string[]][])('%s adds exactly %j, and its x the web row after them', (preset, added) => {
     const found = ids(preset)
     expect(found.filter((id) => !CORE.includes(id))).toEqual(added)
     expect(found.filter((id) => CORE.includes(id))).toEqual(CORE)
+    const web = `${preset === 'fieldbook' ? 'fieldbook-' : preset}x` as PresetId
+    expect(ids(web)).toEqual([...found, WEB_ROW_ID])
+    expect(presetPlugins(web, ASK).slice(0, -1)).toEqual(presetPlugins(preset, ASK))
   })
 
-  it('puts the rows in the order of the pinned standard preset', () => {
+  it('fieldbook-x is fieldbook with the web row', () => {
+    expect(ids('fieldbook-x')).toEqual([...CORE, WEB_ROW_ID])
+  })
+
+  it("makes each preset with web search the same as the one without, while config.json's webSearch is off", () => {
+    for (const preset of AGENT_PRESETS.filter((id) => presetHasWeb(id))) {
+      const twin = (preset === 'fieldbook-x' ? 'fieldbook' : preset.slice(0, -1)) as PresetId
+      expect(presetPlugins(preset, NO_WEB), preset).toEqual(presetPlugins(twin, NO_WEB))
+    }
+    expect(JSON.stringify(ALL_PRESET_IDS.map((preset) => presetPlugins(preset, NO_WEB)))).not.toContain('mcp')
+  })
+
+  it("connects the web row to the configured server's MCP endpoint, and nowhere else, with the token by its name", () => {
+    expect(webToolsUrl(SERVER)).toBe('http://ai-server.local:8080/tools/mcp')
+    expect(webToolsRow(SERVER)).toEqual({
+      id: 'mcp-web',
+      name: '@deepseek-ai/dsh-mcp-client',
+      inject: ['credentials'],
+      config: {
+        serverName: 'web',
+        transport: 'streamable-http',
+        url: 'http://ai-server.local:8080/tools/mcp',
+        expandTemplates: true,
+        headers: { Authorization: 'Bearer ${credential:OUTCROP_API_KEY}' },
+        startupTimeoutMs: 5000,
+        reconnect: { maxAttempts: 2 },
+      },
+    })
+    expect(MCP_CLIENT_PACKAGE).toBe('@deepseek-ai/dsh-mcp-client')
+    for (const preset of ALL_PRESET_IDS) {
+      const clients = flat(presetPlugins(preset, ASK)).filter((candidate) => candidate.name === MCP_CLIENT_PACKAGE)
+      expect(clients, preset).toEqual(presetHasWeb(preset) ? [webToolsRow(SERVER)] : [])
+    }
+    expect(row('fieldbook-gswx', WEB_ROW_ID, { ...ASK, webServer: 'https://ai-server.local:8443' })['config']).toMatchObject({ url: 'https://ai-server.local:8443/tools/mcp' })
+  })
+
+  it('puts the rows in the order of the pinned standard preset, with working_directory after the time', () => {
     expect(ids('fieldbook-gsw')).toEqual([
       'persona',
       'agent-instructions',
       'time-context',
+      'tool-working-directory',
       'tool-bash',
       'tool-fs',
       'tool-fs-search',
@@ -161,6 +236,12 @@ describe('the rows of the agent presets', () => {
     ])
   })
 
+  it('gives the chat preset no tool at all: no row of a tools package, no MCP client, not even working_directory', () => {
+    const chat = flat(presetPlugins('fieldbook-chat', ASK))
+    expect(chat.map((candidate) => candidate.id)).toEqual(['persona', 'time-context', 'compaction', 'compaction-basic', 'command-compact'])
+    expect(chat.filter((candidate) => /tool|mcp|skill|subagent|workflow|goal|plan/.test(candidate.name))).toEqual([])
+  })
+
   it('has no row id twice in a preset', () => {
     for (const preset of ALL_PRESET_IDS) {
       const found = ids(preset)
@@ -177,6 +258,7 @@ describe('the rows of the agent presets', () => {
       },
       { id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 65536 } },
       { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
+      { id: 'tool-working-directory', name: '@deepseek-ai/dsh-tool-working-directory' },
       { id: 'tool-bash', name: '@deepseek-ai/dsh-tool-bash' },
       { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs', config: { applyPatch: false } },
       { id: 'tool-fs-search', name: '@deepseek-ai/dsh-tool-fs-search', config: { sampleOverCapGlobResults: false } },
@@ -243,11 +325,13 @@ describe('the rows of the agent presets', () => {
     for (const preset of AGENT_PRESETS) expect(row(preset, 'skill-filesystem')).toEqual({ id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' })
   })
 
-  it('mounts none of the plugins the lockdown keeps out', () => {
+  it('mounts none of the plugins the lockdown keeps out, and an MCP client only as the web row of an x preset', () => {
     const everything = JSON.stringify(ALL_PRESET_IDS.flatMap((preset) => [presetPlugins(preset, ASK), presetPlugins(preset, ALLOW)]))
-    for (const kept of ['tool-web', 'plugin-manager', 'plugin-market', 'tool-schedule', 'tool-office', 'tool-present', 'tool-pwsh', 'tool-cordis', 'tool-executor-ptc', 'mcp']) {
+    for (const kept of ['tool-web', 'plugin-manager', 'plugin-market', 'tool-schedule', 'tool-office', 'tool-present', 'tool-pwsh', 'tool-cordis', 'tool-executor-ptc', 'mcp-manager']) {
       expect(everything).not.toContain(kept)
     }
+    const withoutWeb = JSON.stringify(ALL_PRESET_IDS.filter((preset) => !presetHasWeb(preset)).flatMap((preset) => [presetPlugins(preset, ASK), presetPlugins(preset, ALLOW)]))
+    expect(withoutWeb).not.toContain('mcp')
   })
 
   it('sets only the size of the summary on compaction, in every preset', () => {
@@ -287,6 +371,12 @@ describe('what the agent is told', () => {
     ['fieldbook-gs', true],
     ['fieldbook-sw', true],
     ['fieldbook-gsw', true],
+    ['fieldbook-x', false],
+    ['fieldbook-gx', false],
+    ['fieldbook-sx', true],
+    ['fieldbook-gsx', true],
+    ['fieldbook-swx', true],
+    ['fieldbook-gswx', true],
   ] as [AgentPresetId, boolean][])(
     '%s: how to mention a file, how to wait for a subagent (%s), then the repository and the network sentences when they hold',
     (preset, subagents) => {

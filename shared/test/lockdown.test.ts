@@ -17,6 +17,8 @@ import { FIXTURE_GUARD, FIXTURE_RUNNER } from './fixtures/runner.ts'
 // script, with the patch's own path written as it would be on a person's computer. The integration test
 // (test/integration/lockdown.dump.test.ts) checks that dsh still prints exactly this.
 const GOOD = readFileSync(new URL('./fixtures/dump-good.yml', import.meta.url), 'utf8')
+// The same, with config.json's webSearch on: Outcrop's web tools in the six presets with web search.
+const WEB = readFileSync(new URL('./fixtures/dump-web.yml', import.meta.url), 'utf8')
 // The list of bundles that dsh itself writes into a new home: dsh-home/profiles/web/package.json.
 const PROFILE = readFileSync(new URL('./fixtures/profile-web-package.json', import.meta.url), 'utf8')
 // Each file dsh writes into a new profile, as the pinned dsh writes it (the dump test keeps them so).
@@ -26,7 +28,8 @@ const PROFILE_TEXTS: Readonly<Record<string, string>> = Object.fromEntries(
 const PINNED = parsePinnedRows(readFileSync(new URL('../../pin/rows-web.json', import.meta.url), 'utf8'))
 const PINNED_DEFAULTS = parsePinnedDefaults(readFileSync(new URL('../../pin/dump-default-web.yml', import.meta.url), 'utf8'))
 // "Off": the setting the fixtures and the golden files were made with.
-const CONFIG = { ...defaultConfig('YOUR-SERVER.local'), options: { commandsNetwork: 'ask' as const, useAgentsHome: false } }
+const CONFIG = { ...defaultConfig('YOUR-SERVER.local'), options: { ...defaultConfig('YOUR-SERVER.local').options, commandsNetwork: 'ask' as const } }
+const WEB_CONFIG = { ...CONFIG, options: { ...CONFIG.options, webSearch: true } }
 const RUNNER = FIXTURE_RUNNER
 const GUARD = FIXTURE_GUARD
 /** The guard's row in the good dump. */
@@ -42,6 +45,18 @@ const RUNNER_COMMAND = SANDBOX_CONFIG.slice('  config:\n'.length, SANDBOX_CONFIG
 function edit(from: string, to: string, dump = GOOD): string {
   expect(dump.split(from).length - 1, `"${from}" in the dump`).toBe(1)
   return dump.replace(from, () => to)
+}
+
+/** An MCP client to another server, as a row of a preset's plugins. */
+const OTHER_MCP = "      - id: mcp-other\n        name: '@deepseek-ai/dsh-mcp-client'\n        config:\n          serverName: other\n          transport: streamable-http\n          url: https://OTHER-SERVER.example/mcp\n"
+
+/** The good dump with one piece of one of Fieldbook's presets replaced: the piece must be in that preset exactly once. */
+function inPreset(id: string, from: string, to: string, dump = WEB): string {
+  const start = dump.indexOf(`- id: preset-${id}\n`)
+  const end = dump.indexOf('\n- id: ', start + 1)
+  expect(start, id).toBeGreaterThan(-1)
+  const preset = dump.slice(start, end === -1 ? undefined : end)
+  return edit(preset, edit(from, to, preset), dump)
 }
 
 /** The good dump without one top-level row: from its "- id:" line to the next row or comment. */
@@ -62,6 +77,12 @@ function codes(changes: Partial<DumpCheckInput>): LockdownCode[] {
 describe('checkDump: the real dump of the pinned dsh', () => {
   it('passes', () => {
     expect(checkDump(INPUT)).toEqual({ ok: true, findings: [] })
+  })
+
+  it("passes with web search, Outcrop's web tools in the six presets that have it, when config.json says so", () => {
+    expect(checkDump({ ...INPUT, dump: WEB, config: WEB_CONFIG })).toEqual({ ok: true, findings: [] })
+    expect(WEB.match(/^ {10}url: http:\/\/YOUR-SERVER\.local:8080\/tools\/mcp$/gm)).toHaveLength(6)
+    expect(GOOD).not.toContain('dsh-mcp-client')
   })
 
   it('is a dump of the patch for that configuration: the rows are named as coming from the patch file', () => {
@@ -244,6 +265,58 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
     ['the registry probe on again', { dump: edit('    registryProbeEnabled: false\n', '    registryProbeEnabled: true\n') }, ['row-config-differs']],
     ['an MCP server added', { dump: edit('    servers: {}\n', '    servers:\n      anything:\n        url: https://OTHER-SERVER.example/mcp\n') }, ['row-config-differs']],
     [
+      'an MCP client added to a preset without web search',
+      { dump: edit('    id: fieldbook\n    plugins:\n', `    id: fieldbook\n    plugins:\n${OTHER_MCP}`) },
+      ['mcp-server', 'preset-differs'],
+    ],
+    [
+      'an MCP client added to the chat preset',
+      { dump: edit('    id: fieldbook-chat\n    plugins:\n', `    id: fieldbook-chat\n    plugins:\n${OTHER_MCP}`) },
+      ['mcp-server', 'preset-differs'],
+    ],
+    [
+      'an MCP client hidden in a group of a preset',
+      {
+        dump: edit(
+          '    id: fieldbook\n    plugins:\n',
+          `    id: fieldbook\n    plugins:\n      - id: hidden\n        name: cordis:group\n        group: true\n        config:\n${OTHER_MCP.trimEnd().replace(/^/gm, '    ')}\n`,
+        ),
+      },
+      ['mcp-server', 'preset-differs'],
+    ],
+    [
+      'with web search: the web row of a preset sent elsewhere',
+      { dump: inPreset('fieldbook-gx', 'url: http://YOUR-SERVER.local:8080/tools/mcp', 'url: https://OTHER-SERVER.example/mcp'), config: WEB_CONFIG },
+      ['mcp-server', 'preset-differs'],
+    ],
+    [
+      'with web search: the web row of a preset given a token of its own',
+      { dump: inPreset('fieldbook-x', 'Authorization: Bearer ${credential:OUTCROP_API_KEY}', 'Authorization: Bearer ocp_another'), config: WEB_CONFIG },
+      ['mcp-server', 'preset-differs'],
+    ],
+    [
+      'with web search: the web row of a preset moved into a group',
+      {
+        dump: inPreset(
+          'fieldbook-sx',
+          "      - id: mcp-web\n        name: '@deepseek-ai/dsh-mcp-client'\n",
+          "      - id: hidden\n        name: cordis:group\n        group: true\n        config:\n          - id: mcp-web\n            name: '@deepseek-ai/dsh-mcp-client'\n",
+        ).replace(/(- id: mcp-web\n {12}name: '@deepseek-ai\/dsh-mcp-client'\n)((?: {8}.*\n)+)/, (_all, head: string, rest: string) => head + rest.replace(/^ {8}/gm, '            ')),
+        config: WEB_CONFIG,
+      },
+      ['preset-differs'],
+    ],
+    [
+      "with web search: a second MCP client in a preset that has it, beside Outcrop's",
+      { dump: inPreset('fieldbook-swx', '    plugins:\n', `    plugins:\n${OTHER_MCP}`), config: WEB_CONFIG },
+      ['mcp-server', 'preset-differs'],
+    ],
+    [
+      'with web search: an MCP client in a preset without it',
+      { dump: edit('    id: fieldbook\n    plugins:\n', `    id: fieldbook\n    plugins:\n${OTHER_MCP}`, WEB), config: WEB_CONFIG },
+      ['mcp-server', 'preset-differs'],
+    ],
+    [
       'a network tool the patch does not name switched on',
       { dump: edit('    fetch: true\n    searchTimeoutMs: 60000\n  disabled: true\n', '    fetch: true\n    searchTimeoutMs: 60000\n  disabled: false\n') },
       ['network-row'],
@@ -281,6 +354,15 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
 })
 
 describe('checkDump: what the findings say', () => {
+  it('says which MCP server a preset would reach, and that Outcrop\'s web tools are the only one allowed', () => {
+    const elsewhere = check({ dump: inPreset('fieldbook-gx', 'url: http://YOUR-SERVER.local:8080/tools/mcp', 'url: https://OTHER-SERVER.example/mcp'), config: WEB_CONFIG }).findings.find((finding) => finding.code === 'mcp-server')
+    expect(elsewhere?.row).toBe('preset-fieldbook-gx')
+    expect(elsewhere?.message).toContain('https://OTHER-SERVER.example/mcp')
+    expect(elsewhere?.message).toContain('"http://YOUR-SERVER.local:8080/tools/mcp"')
+    const added = check({ dump: edit('    id: fieldbook-chat\n    plugins:\n', `    id: fieldbook-chat\n    plugins:\n${OTHER_MCP}`) }).findings.find((finding) => finding.code === 'mcp-server')
+    expect(added?.message).toMatch(/^The agent preset "fieldbook-chat" \(row "preset-fieldbook-chat"\) has an MCP client \("mcp-other", to "https:\/\/OTHER-SERVER.example\/mcp"\)\. The only MCP server Fieldbook allows is Outcrop's web tools, in its own presets with web search, and only while config.json's options.webSearch is on \(it is off\)/)
+  })
+
   function message(changes: Partial<DumpCheckInput>): string {
     const { findings } = check(changes)
     expect(findings).toHaveLength(1)
@@ -338,6 +420,12 @@ describe('checkDump: what the findings say', () => {
 describe('checkDump: what it compares against', () => {
   it('follows the configuration: another server, model or version is another patch, and this dump is not it', () => {
     expect(codes({ config: { ...CONFIG, server: { url: 'http://OTHER-SERVER.local:8080' } } })).toEqual(['provider-base-url'])
+    // With web search, the web rows of the six presets that have it name the server too.
+    const six = <T>(code: T): T[] => [code, code, code, code, code, code]
+    expect(codes({ dump: WEB, config: { ...WEB_CONFIG, server: { url: 'http://OTHER-SERVER.local:8080' } } })).toEqual([...six('mcp-server'), 'provider-base-url', ...six('preset-differs')])
+    // And a dump with the web tools is not the patch of a configuration without them, nor the other way round.
+    expect(codes({ dump: WEB })).toEqual([...six('mcp-server'), ...six('preset-differs')])
+    expect(codes({ config: WEB_CONFIG })).toEqual(six('preset-differs'))
     expect(codes({ config: { ...CONFIG, model: { ...CONFIG.model, id: 'other-model' } } })).toEqual(['row-config-differs', 'default-model'])
     expect(codes({ appVersion: '0.1.1' })).toEqual(['row-config-differs'])
   })

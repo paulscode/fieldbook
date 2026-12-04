@@ -1,17 +1,19 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { writeInstall } from '../../src/agent/install.ts'
 import type { InstallRecord } from '../../src/agent/install.ts'
-import { checkPlan, checkPlanDump, checkPlanFiles, dumpProgram, NotSetUpError, planStart, webProgram } from '../../src/agent/plan.ts'
+import { checkPlan, checkPlanCopy, checkPlanDump, checkPlanFiles, dumpProgram, NotSetUpError, planStart, webProgram, writePlanCopies } from '../../src/agent/plan.ts'
 import { defaultConfig, saveConfig } from '../../src/config.ts'
 import type { FieldbookConfig } from '../../src/config.ts'
 import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
 import { sandboxFolders } from '../../src/sandbox-runner.ts'
+import { parseServerCa, writeServerCa } from '../../src/server-ca.ts'
 
 const PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
 const GUARD = fileURLToPath(new URL('../../dsh-plugins/fieldbook-guard.mjs', import.meta.url))
@@ -137,6 +139,49 @@ describe('the checks of a plan', () => {
     const checked = await checkPlan(paths, made, join(root, 'copy.yml'))
     expect(checked.result.ok).toBe(false)
     expect(checked.result.findings.map((finding) => finding.code)).toEqual(['env-file'])
+    expect(() => readFileSync(join(root, 'ran'))).toThrow()
+  })
+})
+
+describe.skipIf(spawnSync('openssl', ['version']).status !== 0)("the server's certificate authority in a plan", () => {
+  /** A throwaway authority, as config.json would name it, written where the plan looks for it. */
+  async function withAuthority(): Promise<{ sha256: string; file: string }> {
+    const made = spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', join(root, 'ca.key'), '-out', join(root, 'ca.pem'), '-days', '2', '-subj', '/CN=throwaway authority', '-addext', 'basicConstraints=critical,CA:TRUE'])
+    expect(made.status).toBe(0)
+    const ca = parseServerCa(readFileSync(join(root, 'ca.pem'), 'utf8'))
+    const url = 'https://YOUR-SERVER.local:8443'
+    await saveConfig(paths.configJson, { ...defaultConfig(url), server: { url, caSha256: ca.sha256 } })
+    await writeServerCa(paths.serverCa(ca.sha256), ca)
+    await install(null)
+    mkdirSync(paths.runDir, { recursive: true })
+    return { sha256: ca.sha256, file: paths.serverCa(ca.sha256) }
+  }
+
+  it('gives dsh the file config.json names as NODE_EXTRA_CA_CERTS, over the one in the environment, and counts it in the plan', async () => {
+    const { sha256, file } = await withAuthority()
+    const plan = await planStart({ paths, appVersion: '0.1.0', env: { ...ENV, NODE_EXTRA_CA_CERTS: '/tmp/theirs.pem' } })
+    expect(plan.serverCa).toEqual({ file, sha256 })
+    expect(plan.dshEnv['NODE_EXTRA_CA_CERTS']).toBe(file)
+    expect(plan.environment.removed).toContain('NODE_EXTRA_CA_CERTS')
+    // Another certificate in its place changes the plan's fingerprint, so a running agent is restarted.
+    const before = plan.configHash
+    writeFileSync(file, readFileSync(GUARD).subarray(0, 10))
+    expect((await planStart({ paths, appVersion: '0.1.0', env: ENV })).configHash).not.toBe(before)
+  })
+
+  it('refuses to start dsh with a file that others may change, or that is not the one config.json names, before dsh runs', async () => {
+    const { file } = await withAuthority()
+    const plan = await planStart({ paths, appVersion: '0.1.0', env: ENV })
+    fakeDsh(`echo ran > '${join(root, 'ran')}'\n`)
+    await writePlanCopies(plan, join(paths.runDir, 'copy.yml'))
+    expect(await checkPlanCopy(plan, join(paths.runDir, 'copy.yml'))).toEqual([])
+    chmodSync(file, 0o644)
+    const open = await checkPlan(paths, plan, join(paths.runDir, 'copy.yml'))
+    expect(open.result.ok).toBe(false)
+    expect(open.result.findings.map((finding) => finding.code)).toEqual(['server-ca-mode'])
+    chmodSync(file, 0o600)
+    writeFileSync(file, readFileSync(join(root, 'ca.pem'), 'utf8').replace('MII', 'MIJ'), { mode: 0o600 })
+    expect((await checkPlanCopy(plan, join(paths.runDir, 'copy.yml'))).map((finding) => finding.code)).toEqual([expect.stringMatching(/^server-ca-(changed|unreadable)$/)])
     expect(() => readFileSync(join(root, 'ran'))).toThrow()
   })
 })

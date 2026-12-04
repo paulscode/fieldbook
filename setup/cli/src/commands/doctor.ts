@@ -25,6 +25,8 @@ import {
   OutcropError,
   planStart,
   readInstall,
+  isLimitedTo,
+  readServerCa,
   readStoppedOnPurpose,
   readToken,
   verifyRunningDsh,
@@ -34,7 +36,7 @@ import {
   writeSocketsFile,
   throughProxy,
 } from '@fieldbook/shared'
-import type { AgentStatus, FieldbookConfig, FieldbookPaths, FileSystemKind, InstallRecord, OutcropHealth, OutcropStatus, StartPlan } from '@fieldbook/shared'
+import type { AgentStatus, FieldbookConfig, FieldbookPaths, FileSystemKind, InstallRecord, OutcropHealth, OutcropStatus, ServerCa, ServerTrust, StartPlan } from '@fieldbook/shared'
 import { parseArgs } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
@@ -46,6 +48,7 @@ import { askFirstQuestion } from '../question.ts'
 import { redacted, Report, tilde } from '../report.ts'
 import type { Mark } from '../report.ts'
 import { checkSandbox, commandsNetworkWords, describeSandbox, LONG_SOCKET_SEARCH_MS, socketsToKeep } from '../sandbox.ts'
+import { changedCaFix, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import { tokenIsFor } from '../token-host.ts'
 import { architectureName, freeSpace, gitVersion, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW } from '../system.ts'
 
@@ -179,13 +182,26 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
       token = undefined
     }
   }
+  // The server's own certificate authority, where config.json names one: the file, then HTTPS with it.
+  let trust: ServerTrust | undefined
+  let keptCa: ServerCa | undefined
+  let caCheck: DoctorCheck | undefined
+  if (config?.server.caSha256 !== undefined) {
+    const read = await readServerCa(paths.serverCa(config.server.caSha256), config.server.caSha256)
+    if (read.ok) {
+      trust = { origin: new URL(config.server.url).origin, ca: read.ca.pem }
+      keptCa = read.ca
+    }
+    else caCheck = check('https', 'fail', read.problem.message.replace(/ Run fieldbook setup again:.*$/, ''), "Run fieldbook setup again: it fetches the server's certificate authority anew and asks you to compare its fingerprint with the console's.")
+  }
   let health: OutcropHealth | undefined
   let status: OutcropStatus | null = null
   if (config !== undefined) {
-    const server = await serverChecks(config.server.url, token, tokenProblem)
+    const server = await serverChecks(config.server.url, token, tokenProblem, trust, caCheck !== undefined, config.server.httpUrl)
     health = server.health
     status = server.status
     checks.push(...server.checks)
+    checks.push(caCheck ?? httpsCheck(config, health, trust, keptCa))
   } else if (tokenProblem !== undefined) {
     checks.push(tokenProblem)
   }
@@ -286,16 +302,41 @@ async function installCheck(install: InstallRecord, pin: PinJson | undefined): P
   return check('install', 'ok', `Installed as pinned, and whole: ${installed}`)
 }
 
+/**
+ * HTTPS: with the server's own certificate authority (its file checked before), and that the server answered with
+ * it; or, over plain HTTP, whether the server offers HTTPS to move to.
+ */
+function httpsCheck(config: FieldbookConfig, health: OutcropHealth | undefined, trust: ServerTrust | undefined, ca: ServerCa | undefined): DoctorCheck {
+  const url = config.server.url
+  if (trust !== undefined && ca !== undefined) {
+    if (health === undefined) return check('https', 'warn', `Fieldbook keeps the server's own certificate authority (SHA-256 ${config.server.caSha256 ?? ''}), and whether the server answers over HTTPS with it could not be told (above).`)
+    const limited = isLimitedTo(ca, new URL(url).hostname)
+    return limited
+      ? check('https', 'ok', `HTTPS with the server's own certificate authority (SHA-256 ${config.server.caSha256 ?? ''}), which Fieldbook's requests trust for ${new URL(url).host} alone`, trustNote(true))
+      : check('https', 'warn', `HTTPS with the server's own certificate authority (SHA-256 ${config.server.caSha256 ?? ''}), which Fieldbook's requests trust for ${new URL(url).host} alone. ${UNLIMITED_NOTE}`, trustNote(false))
+  }
+  if (url.startsWith('https://')) return check('https', 'ok', "HTTPS, with a certificate this computer trusts")
+  if (health?.https !== null && health?.https !== undefined) {
+    return check('https', 'warn', 'The server offers HTTPS, and Fieldbook uses plain HTTP: the token and your prompts cross the network unencrypted, and a device on it could pose as the server.', `Run fieldbook setup to move to HTTPS (you compare the fingerprint of the server's certificate authority with the console's); fieldbook setup --server NAME --http keeps plain HTTP on purpose.`)
+  }
+  return check('https', 'warn', 'Plain HTTP: the server offers no HTTPS that Fieldbook knows of, so the token and your prompts cross the network unencrypted.')
+}
+
 /** /health, then the token against /v1/models, then the status for the preset and speeds. */
-async function serverChecks(url: string, token: string | undefined, tokenProblem: DoctorCheck | undefined): Promise<{ checks: DoctorCheck[]; health: OutcropHealth | undefined; status: OutcropStatus | null }> {
+async function serverChecks(url: string, token: string | undefined, tokenProblem: DoctorCheck | undefined, trust: ServerTrust | undefined, caBroken = false, httpUrl?: string): Promise<{ checks: DoctorCheck[]; health: OutcropHealth | undefined; status: OutcropStatus | null }> {
   let health: OutcropHealth | undefined
   let serverCheck: DoctorCheck
   try {
-    health = await getHealth(url, { timeoutMs: 10_000 })
+    health = await getHealth(url, { timeoutMs: 10_000, trust })
     if (health.service !== 'strata') serverCheck = check('server', 'fail', `${url} answers, but not as an Outcrop server.`, 'Check the address in config.json, or run fieldbook setup --server NAME.')
     else serverCheck = check('server', health.status === 'ok' && health.loaded !== false ? 'ok' : 'warn', serverWords(url, health))
   } catch (error) {
-    serverCheck = check('server', 'fail', `The server does not answer: ${messageOf(error)}`, 'Is it on, and is this computer on the same network? Its console shows whether Outcrop is running.')
+    serverCheck =
+      error instanceof OutcropError && error.code === 'certificate' && trust !== undefined
+        ? check('server', 'fail', `The server's certificate authority changed: its certificate is not signed by the one Fieldbook keeps for it (${messageOf(error)}).`, changedCaFix(new URL(url).hostname, httpUrl))
+        : error instanceof OutcropError && error.code === 'certificate' && caBroken
+          ? check('server', 'fail', "The server's certificate cannot be checked: the certificate authority Fieldbook keeps for it is not as it should be (below).")
+          : check('server', 'fail', `The server does not answer: ${messageOf(error)}`, 'Is it on, and is this computer on the same network? Its console shows whether Outcrop is running.')
   }
   if (health === undefined) return { checks: [tokenProblem ?? check('token', 'warn', "This computer's token could not be checked: the server does not answer."), serverCheck], health, status: null }
   let tokenCheck: DoctorCheck
@@ -304,8 +345,8 @@ async function serverChecks(url: string, token: string | undefined, tokenProblem
     tokenCheck = tokenProblem ?? check('token', 'fail', 'This computer has no token for the server.')
   } else {
     try {
-      await checkToken(url, token, { timeoutMs: 15_000 })
-      status = await getStatus(url, token, { health, timeoutMs: 10_000 }).catch(() => null)
+      await checkToken(url, token, { timeoutMs: 15_000, trust })
+      status = await getStatus(url, token, { health, timeoutMs: 10_000, trust }).catch(() => null)
       const name = status?.you.token.name
       const scopes = status?.you.token.scopes
       tokenCheck = check('token', 'ok', `The server accepts this computer's token${name === null || name === undefined ? '' : ` (it is called "${name}" there${scopes === null || scopes === undefined || scopes.length === 0 ? '' : `, and may use: ${scopes.join(', ')}`})`}`)

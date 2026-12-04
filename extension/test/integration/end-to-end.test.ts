@@ -32,6 +32,8 @@ function environment(folder: string, statusBar: string[], dialogs: string[]): Ho
     settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }),
     offeredChips: () => [],
     selection: async () => undefined,
+    activeSelection: () => undefined,
+    storagePath: () => undefined,
     remember: async (key, value) => void memory.set(key, value),
     recall: (key) => memory.get(key),
     openFile: async () => undefined,
@@ -39,6 +41,7 @@ function environment(folder: string, statusBar: string[], dialogs: string[]): Ho
     openDocument: async () => undefined,
     openFolderWindow: async () => undefined,
     // The person confirms in VS Code's own dialog: here, by answering yes to what it shows.
+    choose: async () => undefined,
     confirm: async (message, detail) => {
       dialogs.push(`${message}\n${detail}`)
       return true

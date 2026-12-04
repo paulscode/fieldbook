@@ -20,6 +20,12 @@
 // Each path is looked at as the tool gave it and as the kernel finds it (dsh resolves a target with its links
 // followed), so neither a link in the project that leads into .git nor a .git that is itself a link gets past.
 //
+// It also asks before every call of a tool that reaches an MCP server (Outcrop's web tools, `mcp__web__*`, and
+// dsh's MCP resource tools): through dsh's own `tools/pre-execute` decision, which turns an `ask` into the same
+// approval. What such a call sends (a search's words, a page's address) leaves the computer; the person decides each
+// one, or lets the panel answer for them in a folder where they chose so. Where nobody can be asked (a subagent, a
+// session in Full access, whose approval policy is "never"), dsh refuses the call.
+//
 // What stays open: dsh writes after this decision, and its sandboxing backend looks the path up again just before
 // the write. A link that a command running at the same time swaps in between would send the write elsewhere. dsh
 // documents that race for its own check of the sandbox ("an ancestor symlink swapped between the containment
@@ -43,6 +49,45 @@ export const PROTECTED_AT_TOP = ['.vscode', '.envrc', '.devcontainer', '.devcont
  */
 export const REFUSAL =
   'Changing {path} was not allowed: other programs run what is in it, so the person decides each change to it. Leave it as it is, and do not change it another way. If the change is needed, tell the person exactly what to change and ask them to make it.'
+
+/**
+ * Whether a tool reaches an MCP server: an MCP tool (`mcp__<server>__<tool>`), or one of dsh's MCP resource tools.
+ * @param {string} tool - the tool's name, as the model calls it.
+ * @returns {boolean}
+ */
+export function isMcpTool(tool) {
+  return typeof tool === 'string' && (tool.startsWith('mcp__') || tool === 'list_mcp_resources' || tool === 'list_mcp_resource_templates' || tool === 'read_mcp_resource')
+}
+
+/**
+ * Whether a session's preset can have MCP tools: Fieldbook's presets with web search, `fieldbook-x`, `fieldbook-gx` and the rest.
+ * A session whose preset is not known is taken to have them, and asked about.
+ */
+function hasMcpTools(agent) {
+  const preset = agent?.session?.header?.agentPreset
+  return typeof preset !== 'string' || !preset.startsWith('fieldbook') || preset.endsWith('x')
+}
+
+/** Text from the model, on one line and at most 300 characters, for a question's reason. */
+function oneLine(value) {
+  // Control characters and line separators, by their categories: none of them stays in a one-line reason.
+  const text = String(value).replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim()
+  return text.length <= 300 ? text : `${text.slice(0, 297)}...`
+}
+
+/**
+ * What an MCP call asks to do, in a few words: the reason of its question. Built from its arguments, which the model
+ * wrote.
+ * @param {string} tool - the tool's name.
+ * @param {unknown} args - its parsed arguments.
+ * @returns {string}
+ */
+export function mcpReason(tool, args) {
+  const given = args !== null && typeof args === 'object' ? args : {}
+  if (tool.endsWith('__web_search') && typeof given.query === 'string') return `search the web for "${oneLine(given.query)}": the words leave this computer`
+  if (tool.endsWith('__open_page') && typeof given.url === 'string') return `open the page ${oneLine(given.url)}: the address leaves this computer`
+  return `use ${oneLine(tool)} on an MCP server: what it sends leaves this computer`
+}
 
 /**
  * Whether a path is protected: it has a `.git` component, or at the top of `folder` it is one of PROTECTED_AT_TOP
@@ -142,4 +187,15 @@ export function apply(ctx) {
   ctx.on('fs/write-intent', guard('change'), { prepend: true })
   ctx.on('fs/edit-intent', guard('change'), { prepend: true })
   ctx.on('fs/delete-intent', guard('delete'), { prepend: true })
+  // Every call that reaches an MCP server asks first, whatever the mode.
+  ctx.on(
+    'tools/pre-execute',
+    async (exec, next) => {
+      // A session of a preset without MCP tools (a chat, say) has none to call: dsh answers "unknown tool".
+      if (!isMcpTool(exec?.name) || !hasMcpTools(exec.agent)) return next()
+      const reason = mcpReason(exec.name, exec.arguments)
+      return { kind: 'ask', reason, displayReason: { en: `The agent wants to ${reason}.` } }
+    },
+    { prepend: true },
+  )
 }

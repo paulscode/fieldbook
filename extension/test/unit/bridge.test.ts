@@ -346,3 +346,41 @@ describe('words given back to the message box', () => {
     expect(readHostMessage({ type: 'draft', text: 3 })).toEqual({ problem: 'text' })
   })
 })
+
+describe('the intents of chats, rules and web search', () => {
+  const read = (intent: unknown): unknown => parsePanelMessage({ type: 'intent', intent })
+
+  it('reads each, with exactly its fields', () => {
+    for (const intent of [
+      { type: 'newChat', thinking: false },
+      { type: 'newChat', thinking: true },
+      { type: 'alwaysAllow', id: 'a:1:1:call_1' },
+      { type: 'setWebSearch', on: true },
+      { type: 'setWebSearch', on: false },
+      { type: 'action', action: 'leaveFullAccess' },
+      { type: 'action', action: 'restartAgent' },
+      { type: 'action', action: 'manageRules' },
+      { type: 'action', action: 'newChat' },
+    ]) {
+      expect(read(intent)).toEqual({ type: 'intent', intent })
+    }
+    // Fields it does not know are not carried to the host.
+    expect(read({ type: 'alwaysAllow', id: 'a:1', path: '/etc/passwd', mode: 'fullAccess' })).toEqual({ type: 'intent', intent: { type: 'alwaysAllow', id: 'a:1' } })
+    expect(read({ type: 'setWebSearch', on: true, folder: '/elsewhere' })).toEqual({ type: 'intent', intent: { type: 'setWebSearch', on: true } })
+  })
+
+  it('refuses what is not one: a rule without its item, web search that is not on or off, a chat with a mode', () => {
+    for (const bad of [
+      { type: 'alwaysAllow' },
+      { type: 'alwaysAllow', id: '' },
+      { type: 'alwaysAllow', id: 'x'.repeat(5000) },
+      { type: 'setWebSearch', on: 'yes' },
+      { type: 'setWebSearch' },
+      { type: 'newChat' },
+      { type: 'newChat', thinking: 'off' },
+      { type: 'answerApproval', id: 'a:1', decision: 'always-allow' },
+    ]) {
+      expect(read(bad), JSON.stringify(bad)).toBeUndefined()
+    }
+  })
+})

@@ -35,6 +35,8 @@ interface FakeSession {
   seq: number
   turn: number
   mode: Mode
+  /** The agent preset it was made with. */
+  preset: string
   title: string | undefined
   updatedAt: number
   running: boolean
@@ -119,7 +121,7 @@ export class FakeBackend implements AgentBackend {
         parentSessionId: session.parent,
         origin: session.parent === undefined ? undefined : 'subagent',
         title: session.title,
-        projections: session.title === undefined ? {} : { title: session.title },
+        projections: { ...(session.title === undefined ? {} : { title: session.title }), permissions: { currentValue: session.mode === 'fullAccess' ? 'danger-full-access' : session.mode === 'edit' ? 'workspace-write' : 'read-only' } },
       }))
   }
 
@@ -127,7 +129,7 @@ export class FakeBackend implements AgentBackend {
   addSession(options: { readonly cwd: string; readonly title?: string; readonly updatedAt?: number; readonly running?: boolean; readonly parent?: string; readonly turns?: number }): string {
     // As dsh names them: `session-<uuid>`, and a subagent's session a bare UUID.
     const id = options.parent === undefined ? `session-${randomUUID()}` : randomUUID()
-    this.#sessions.set(id, { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: options.turns ?? 1, mode: 'edit', title: options.title, updatedAt: options.updatedAt ?? 0, running: options.running ?? false, parent: options.parent })
+    this.#sessions.set(id, { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: options.turns ?? 1, mode: 'edit', preset: 'fieldbook', title: options.title, updatedAt: options.updatedAt ?? 0, running: options.running ?? false, parent: options.parent })
     return id
   }
 
@@ -202,7 +204,7 @@ export class FakeBackend implements AgentBackend {
   async createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle> {
     this.created.push(options)
     const id = `session-${randomUUID()}`
-    const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode, title: undefined, updatedAt: Date.now(), running: false, parent: undefined }
+    const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode, preset: options.preset, title: undefined, updatedAt: Date.now(), running: false, parent: undefined }
     this.#sessions.set(id, session)
     this.#emit(session, 'permission/preset', { preset: presetOf(options.mode) })
     if (options.mode === 'plan') this.#emit(session, 'plan/mode', { active: true })
@@ -219,7 +221,7 @@ export class FakeBackend implements AgentBackend {
     session.handlers.push(handlers)
     handlers.onSnapshot({
       type: 'snapshot',
-      header: { id: sessionId, cwd: session.cwd, createdAt: Date.now(), agentPreset: 'fieldbook', parentSession: undefined, origin: undefined },
+      header: { id: sessionId, cwd: session.cwd, createdAt: Date.now(), agentPreset: session.preset, parentSession: undefined, origin: undefined },
       cursor: session.seq - 1,
       events: [...session.log],
       hasMore: false,
@@ -266,6 +268,11 @@ export class FakeBackend implements AgentBackend {
   record(sessionId: string, type: string, data: unknown): void {
     const session = this.#sessions.get(sessionId)
     if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    // A change of permission another client makes is the session's mode from then on, in the list too.
+    const preset = type === 'permission/preset' ? (data as { preset?: unknown }).preset : undefined
+    if (preset === 'danger-full-access') session.mode = 'fullAccess'
+    else if (preset === 'workspace-write') session.mode = 'edit'
+    else if (preset === 'read-only' && session.mode !== 'plan') session.mode = 'askBeforeEdits'
     this.#emit(session, type, data)
   }
 
@@ -441,6 +448,24 @@ export class FakeBackend implements AgentBackend {
   }
 
   async setSubagentLimit(): Promise<void> {}
+
+  /** Give a session another preset, as if it had been made with it. */
+  setPreset(sessionId: string, preset: string): void {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.preset = preset
+  }
+
+  /** Sessions taken out of Full access by `leaveFullAccess`, in order. */
+  readonly leftFullAccess: string[] = []
+
+  async leaveFullAccess(sessionId: string): Promise<void> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    this.leftFullAccess.push(sessionId)
+    session.mode = 'edit'
+    this.#emit(session, 'permission/preset', { preset: 'workspace-write' })
+  }
 
   readonly #jobFollowers = new Map<string, Set<{ onOutput(text: string): void; onEnd(): void }>>()
   /** Jobs whose output a client follows, by ID. */

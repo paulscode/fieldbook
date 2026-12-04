@@ -22,12 +22,14 @@ export function resolveWorkdir(workdir: string | undefined, sessionDirectory: st
 }
 
 /**
- * The real path of `path`, symbolic links followed. For a path that does not exist yet (a file about to be written),
+ * The real path of `path`, symbolic links followed, as the system finds it (`realpath`, Node's native one). For a path that does not exist yet (a file about to be written),
  * the real path of its nearest existing parent with the rest added; `undefined` when not even `/` resolves.
  */
 export async function realPathOf(path: string): Promise<string | undefined> {
   const rest: string[] = []
-  let current = resolve(path)
+  // The spelling as given, as dsh hands it to the system (realpath.native): a `..` after a link is walked from where the
+  // link leads (`l/../config`, with `l` a link into `.git/hooks`, is `.git/config`), never taken off by its name first.
+  let current = isAbsolute(path) ? path : resolve(path)
   for (;;) {
     try {
       const real = await realpath(current)

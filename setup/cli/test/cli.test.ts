@@ -932,7 +932,7 @@ describe.skipIf(!OPENSSL)(`fieldbook status, for a server over HTTPS${OPENSSL ? 
       // Without the authority among the system's certificates, the server cannot be trusted.
       const untrusted = io()
       expect(await statusCommand([], untrusted, { systemCertificates: () => [] })).toBe(EXIT.failed)
-      expect(untrusted.stdout).toMatch(new RegExp(`^Server: ${url} is not answering\\. Can't reach 127\\.0\\.0\\.1:\\d+: fetch failed \\(.*certificate.*\\)`, 'm'))
+      expect(untrusted.stdout).toMatch(new RegExp(`^Server: ${url} is not answering\\. 127\\.0\\.0\\.1:\\d+'s certificate is not one this computer trusts for it: fetch failed \\(.*certificate.*\\)`, 'm'))
       // With it, as when the person's system trusts the server's authority.
       const trusted = io()
       expect(await statusCommand([], trusted, { systemCertificates: () => [ca] })).toBe(EXIT.ok)
@@ -1009,7 +1009,7 @@ describe('what status says', () => {
   })
 
   it('describes the server and its status', () => {
-    const health = { status: 'ok', service: 'strata', model: 'm', maxContext: 1, images: true, loaded: true, apiKey: true, auth: 'enforced', gateway: '0.1.0', features: null, pairing: null }
+    const health = { status: 'ok', service: 'strata', model: 'm', maxContext: 1, images: true, loaded: true, apiKey: true, auth: 'enforced', gateway: '0.1.0', features: null, pairing: null, https: null }
     expect(describeServer('http://YOUR-SERVER.local:8080', health, undefined)).toBe('Server: http://YOUR-SERVER.local:8080 is answering (Outcrop gateway 0.1.0, model m).')
     expect(describeServer('http://YOUR-SERVER.local:8080', { ...health, status: 'loading', loaded: false }, undefined)).toContain('is on, and loading its model')
     expect(describeServer('http://YOUR-SERVER.local:8080', undefined, "Can't reach YOUR-SERVER.local:8080: fetch failed")).toBe(

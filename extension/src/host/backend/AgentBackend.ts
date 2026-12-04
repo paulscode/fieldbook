@@ -172,6 +172,11 @@ export interface AgentBackend {
   onRequestGone(listener: (eventId: string) => void): Disposable
   setSubagentLimit(limit: { readonly depth: 0 | 1; readonly atOnce: number }): Promise<void>
   /**
+   * Put a session, open in this window or not, in "Edit this folder" (dsh's `workspace-write`): how a session left in
+   * Full access is taken out of it once the person's settings no longer offer it.
+   */
+  leaveFullAccess(sessionId: string): Promise<void>
+  /**
    * Follow what a running command (a job of the session's) writes, from what dsh still holds of it: `onOutput` gets
    * each piece as it comes, `onEnd` once the job has settled and all of it was read.
    */

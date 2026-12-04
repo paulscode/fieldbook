@@ -181,8 +181,13 @@ function isInside(path: string, folder: string): boolean {
   return path.startsWith(folder.endsWith('/') ? folder : `${folder}/`)
 }
 
-/** Variables that lead a command to a service outside the sandbox: the session bus, the desktop, the key agents. */
-const UNSET_VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO']
+/**
+ * Variables that lead a command to a service outside the sandbox: the session bus, the desktop, the key agents; and
+ * NODE_EXTRA_CA_CERTS, which Fieldbook gives dsh for the server's own certificate authority (launch.ts): the file is
+ * in a folder the sandbox shows empty, so a sandboxed Node command would only warn that it cannot load it, and the
+ * trust is dsh's own, not the commands'.
+ */
+const UNSET_VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO', 'NODE_EXTRA_CA_CERTS']
 
 /**
  * Folders in /run that hold the system's programs on NixOS and Guix System, which PATH names there

@@ -1,6 +1,11 @@
 // The monitor's requests go straight to the server: a small HTTP/1.1 client on node:net and node:tls, which VS Code's
 // proxy support does not patch. Asked here of a server on this computer's loopback.
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AddressInfo, Socket } from 'node:net'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -113,5 +118,46 @@ describe('asking the server directly', () => {
     expect(parseAnswer(Buffer.from('HTTP/1.1 200 OK\r\n\r\nuntil the end'))).toBeUndefined()
     expect(parseAnswer(Buffer.from('HTTP/1.1 200 OK\r\n\r\nuntil the end'), true)).toEqual({ status: 200, body: 'until the end' })
     expect(() => parseAnswer(Buffer.from('SSH-2.0-OpenSSH\r\n\r\n'))).toThrow('The server did not answer in HTTP.')
+  })
+})
+
+describe("the server's own certificate authority", () => {
+  const hasOpenssl = spawnSync('openssl', ['version']).status === 0
+
+  it.skipIf(!hasOpenssl)('is trusted for the request that carries it, with the system\'s own, and a POST carries its body', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'fieldbook-direct-'))
+    const at = (name: string): string => join(folder, name)
+    const openssl = (...args: string[]): void => {
+      const made = spawnSync('openssl', args, { encoding: 'utf8' })
+      if (made.status !== 0) throw new Error(made.stderr)
+    }
+    openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('ca.key'), '-out', at('ca.pem'), '-days', '2', '-subj', '/CN=throwaway authority', '-addext', 'basicConstraints=critical,CA:TRUE')
+    openssl('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('server.key'), '-out', at('server.csr'), '-subj', '/CN=127.0.0.1')
+    writeFileSync(at('san.cnf'), 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n')
+    openssl('x509', '-req', '-in', at('server.csr'), '-CA', at('ca.pem'), '-CAkey', at('ca.key'), '-CAcreateserial', '-out', at('server.pem'), '-days', '1', '-extfile', at('san.cnf'))
+    let body = ''
+    const secure = createHttpsServer({ key: readFileSync(at('server.key')), cert: readFileSync(at('server.pem')) }, (request, response) => {
+      body = ''
+      request.on('data', (chunk: Buffer) => {
+        body += chunk.toString()
+      })
+      request.on('end', () => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'ok', service: 'strata' })))
+    })
+    await new Promise<void>((resolve) => secure.listen(0, '127.0.0.1', resolve))
+    const https = `https://127.0.0.1:${(secure.address() as AddressInfo).port}`
+    try {
+      const ca = readFileSync(at('ca.pem'), 'utf8')
+      await expect(directFetch(new URL('/health', https), init())).rejects.toThrow(/certificate/)
+      expect((await directFetch(new URL('/health', https), { ...init(), ca })).status).toBe(200)
+      // Through the shared client, which gives it only for the origin it is trusted for.
+      expect((await getHealth(https, { fetch: directFetch, trust: { origin: https, ca } })).service).toBe('strata')
+      await expect(getHealth(https, { fetch: directFetch, trust: { origin: 'https://127.0.0.1:1', ca } })).rejects.toMatchObject({ code: 'certificate' })
+      expect((await directFetch(new URL('/v1/outcrop/pair', https), { ...init({ 'content-type': 'application/json' }), method: 'POST', body: '{"name":"x"}', ca })).status).toBe(200)
+      expect(body).toBe('{"name":"x"}')
+    } finally {
+      secure.closeAllConnections()
+      await new Promise((resolve) => secure.close(resolve))
+      rmSync(folder, { recursive: true, force: true })
+    }
   })
 })

@@ -61,6 +61,11 @@ export interface PatchModel {
   readonly plugins: readonly InsertedPlugin[]
   /** Fieldbook's agent presets. */
   readonly inserted: readonly InsertedRow[]
+  /**
+   * The server whose MCP endpoint the presets with web search connect to (config.json's server, when its
+   * `options.webSearch` is on); `undefined` when they connect to none. The one MCP server the lockdown allows.
+   */
+  readonly webServer: string | undefined
 }
 
 /** The id of the guard plugin's row. */
@@ -113,6 +118,10 @@ export const NOTHING_ELSE_IS_CONTACTED: readonly RowRule[] = [
 /** Parts of dsh's own app that a Fieldbook session should not have. */
 export const NOT_FOR_THIS_PANEL: readonly RowRule[] = [
   off('harness-dev-context', 'tells the model it is talking through the DeepSeek Harness Web GUI'),
+  off(
+    'tool-working-directory',
+    "gives every session dsh's working_directory tool, chats too; Fieldbook's agent presets have it themselves, so that a chat has no tool at all",
+  ),
   off('skill-office', 'skills for Office documents'),
   off('office-kit', 'the tools behind those skills'),
   off('schedule', 'timers that start turns on their own'),
@@ -267,6 +276,7 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
   const commandsAskForNetwork = network === 'ask' && runner !== undefined
   const commandsThroughProxy = runner !== undefined && (network === 'per-site' || network === 'every-site') ? network : undefined
   const gitReadOnly = runner !== undefined
+  const webServer = config.options.webSearch === true ? config.server.url : undefined
   return {
     sections: [
       { title: 'The only model provider', rules: provider(config, options) },
@@ -288,8 +298,9 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
     inserted: ALL_PRESET_IDS.map((id) => ({
       id: presetRowId(id),
       name: PRESET_PACKAGE,
-      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, commandsThroughProxy, gitReadOnly }) },
+      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, commandsThroughProxy, gitReadOnly, webServer }) },
     })),
+    webServer,
   }
 }
 

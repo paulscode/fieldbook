@@ -4,7 +4,7 @@
 // never into a message, a log line or the panel. Both go straight to the server, never through VS Code's proxy
 // (direct.ts says why).
 import { getHealth, getStatus, OutcropError } from '@fieldbook/shared'
-import type { OutcropFetcher, OutcropHealth, OutcropStatus } from '@fieldbook/shared'
+import type { OutcropFetcher, OutcropHealth, OutcropStatus, ServerTrust } from '@fieldbook/shared'
 import { directFetch } from './direct.ts'
 import type { ServerFacts } from './phases.ts'
 
@@ -19,6 +19,12 @@ export interface MonitorOptions {
   readonly log?: (line: string) => void
   /** What sends the requests: straight to the server (`directFetch`) when left out. */
   readonly fetch?: OutcropFetcher
+  /**
+   * The server's own certificate authority, for its origin alone (config.json's caSha256, server-ca.pem), read before
+   * each request: setup may have replaced it. It throws when the file is not the one config.json names, and the server
+   * then counts as not reached, with the reason in the log.
+   */
+  readonly trust?: () => Promise<ServerTrust | undefined>
   /** Stand-ins for tests. */
   readonly getHealth?: typeof getHealth
   readonly getStatus?: typeof getStatus
@@ -110,6 +116,25 @@ export class ServerMonitor {
     }
   }
 
+  /**
+   * Ask the status endpoint once now, whether or not a request is in flight: for what the token may do (web search),
+   * which the panel says when it matters. A server without the endpoint is not asked.
+   */
+  async refreshStatus(): Promise<void> {
+    if (this.#disposed || this.#status === null || this.#unreachable) return
+    if (this.#health !== undefined && Array.isArray(this.#health.features) && !this.#health.features.includes('status')) return
+    try {
+      const token = await this.#options.token()
+      if (token === undefined) return
+      this.#status = await (this.#options.getStatus ?? getStatus)(this.#options.serverUrl, token, { health: this.#health, timeoutMs: 3000, fetch: this.#fetch })
+      this.#statusError = undefined
+    } catch (error) {
+      if (error instanceof OutcropError && (error.code === 'unauthorized' || error.code === 'forbidden')) this.#statusError = error
+      return
+    }
+    this.#changed()
+  }
+
   /** Ask `/health` now ("Try now"), and again in ten seconds while the panel is shown. */
   async checkHealth(): Promise<void> {
     clearTimeout(this.#healthTimer)
@@ -117,7 +142,8 @@ export class ServerMonitor {
     if (this.#disposed) return
     const every = this.#options.healthEveryMs ?? HEALTH_EVERY_MS
     try {
-      const health = await (this.#options.getHealth ?? getHealth)(this.#options.serverUrl, { timeoutMs: 5000, fetch: this.#fetch })
+      const trust = await this.#options.trust?.()
+      const health = await (this.#options.getHealth ?? getHealth)(this.#options.serverUrl, { timeoutMs: 5000, fetch: this.#fetch, trust })
       const features = this.#health?.features
       this.#health = health
       this.#checkedAt = this.#now()
@@ -161,7 +187,8 @@ export class ServerMonitor {
         if (token === undefined) {
           this.#status = null
         } else {
-          this.#status = await (this.#options.getStatus ?? getStatus)(this.#options.serverUrl, token, { health: this.#health, timeoutMs: 3000, fetch: this.#fetch })
+          const trust = await this.#options.trust?.()
+          this.#status = await (this.#options.getStatus ?? getStatus)(this.#options.serverUrl, token, { health: this.#health, timeoutMs: 3000, fetch: this.#fetch, trust })
           this.#statusError = undefined
         }
       } catch (error) {

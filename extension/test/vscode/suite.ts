@@ -66,7 +66,7 @@ const tests: [string, () => Promise<void>][] = [
     'its commands are registered',
     async () => {
       const commands = await vscode.commands.getCommands(true)
-      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.showSessions', 'fieldbook.sessionsList', 'fieldbook.reopenLastSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus']) {
+      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.showSessions', 'fieldbook.sessionsList', 'fieldbook.reopenLastSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus', 'fieldbook.newChat', 'fieldbook.explain', 'fieldbook.manageRules', 'fieldbook.toggleWebSearch']) {
         assert.ok(commands.includes(id), `${id} is registered`)
       }
     },
@@ -213,17 +213,29 @@ const tests: [string, () => Promise<void>][] = [
       const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
       const other = fake.addSession({ cwd: workspace, title: 'An earlier session', updatedAt: 1000 })
       await vscode.commands.executeCommand('fieldbook.sessionsList')
-      await until(() => panelState(testing.messages.sent)?.sessions.shown === true, 'the list in the panel')
+      await until(() => panelState(testing.messages.sent)?.sessions.shown === true, 'the list in the panel', 60_000)
       assert.ok(host.state.sessions.rows.some((row) => row.id === other && row.title === 'An earlier session'))
       await vscode.commands.executeCommand('fieldbook.sessionsList')
-      await until(() => panelState(testing.messages.sent)?.sessions.shown === false, 'the list closed')
-      const showing = vscode.commands.executeCommand('fieldbook.showSessions')
-      await new Promise((resolve) => setTimeout(resolve, 1500))
-      // Newest first: the session open now, then the earlier one. Down once, and accept.
+      await until(() => panelState(testing.messages.sent)?.sessions.shown === false, 'the list closed', 60_000)
+      // Newest first: the session open now, then the earlier one. Each step waits for what VS Code reports of the
+      // picker: on the screen (an item active), the earlier one active once moved to; then it is accepted.
+      // Should the picker close before it has an item active (it did, once, on a loaded machine), it is shown again.
+      let showing: Promise<unknown> = Promise.resolve()
+      const deadline = Date.now() + 120_000
+      for (;;) {
+        let settled = false
+        showing = Promise.resolve(vscode.commands.executeCommand('fieldbook.showSessions')).finally(() => {
+          settled = true
+        })
+        await until(() => testing.sessionsPicker()?.active !== undefined || settled, 'the picker on the screen', Math.max(1000, deadline - Date.now()))
+        if (testing.sessionsPicker()?.active !== undefined) break
+        await showing
+      }
       await vscode.commands.executeCommand('workbench.action.quickOpenSelectNext')
+      await until(() => testing.sessionsPicker()?.active === other, 'the earlier session active in the picker', 60_000)
       await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem')
       await showing
-      await until(() => host.state.conversation?.sessionId === other, 'the session picked, open')
+      await until(() => host.state.conversation?.sessionId === other, 'the session picked, open', 60_000)
     },
   ],
   [
@@ -233,14 +245,28 @@ const tests: [string, () => Promise<void>][] = [
       assert.ok(testing)
       const host = testing.host()
       assert.deepEqual(host.state.composer.modes.map((mode) => mode.mode), ['edit', 'askBeforeEdits', 'plan'])
-      const sessionId = host.state.conversation?.sessionId ?? ''
+      // A session of this test's own, opened here: whatever the tests before it left open.
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
+      const sessionId = fake.addSession({ cwd: workspace, title: 'A session to export', updatedAt: 2000 })
+      await host.reloadSessions()
+      await host.handle({ type: 'openSession', id: sessionId })
+      await until(() => host.state.conversation?.sessionId === sessionId, 'the session open', 60_000)
       await host.handle({ type: 'exportSession', id: sessionId })
-      await until(() => vscode.window.activeTextEditor?.document.languageId === 'markdown' && vscode.window.activeTextEditor.document.isUntitled, 'the export in an editor')
-      assert.match(vscode.window.activeTextEditor?.document.getText() ?? '', /^# An earlier session\n/)
+      await until(() => vscode.window.activeTextEditor?.document.languageId === 'markdown' && vscode.window.activeTextEditor.document.isUntitled, 'the export in an editor', 60_000)
+      assert.match(vscode.window.activeTextEditor?.document.getText() ?? '', /^# A session to export\n/)
       await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor')
+      // VS Code's global storage, written by this window, can for a moment read as an earlier write of its own while
+      // its main process echoes that one back (seen under load): the restart waits until the session reads as
+      // remembered for a whole second.
+      const key = `fieldbook.session:${workspace}`
+      let since = Date.now()
+      await until(() => {
+        if (testing.recall(key) !== sessionId) since = Date.now()
+        return Date.now() - since >= 1000
+      }, 'the session remembered', 60_000)
       // Restarted (another window, as far as the host can tell): the same session opens again.
       testing.restart({ backend: () => fake, findInstall: async () => OK, monitor: async () => undefined })
-      await until(() => testing.host().state.conversation?.sessionId === sessionId, 'the session reopened')
+      await until(() => testing.host().state.conversation?.sessionId === sessionId, 'the session reopened', 60_000)
     },
   ],
   [
@@ -305,6 +331,61 @@ const tests: [string, () => Promise<void>][] = [
       await vscode.commands.executeCommand('workbench.action.closeAllEditors')
       const commands = await vscode.commands.getCommands(true)
       for (const id of ['fieldbook.reviewChanges', 'fieldbook.undoLastTurn']) assert.ok(commands.includes(id), `${id} is registered`)
+    },
+  ],
+  [
+    '"Explain" on a selection in the editor opens a chat holding that selection, as selected, and nothing else',
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      // It is on the editor's own context menu, for a selection in a file.
+      const extension = vscode.extensions.getExtension<FieldbookApi>('paulscode.fieldbook')
+      const menus = (extension?.packageJSON as { contributes: { menus: Record<string, { command: string; when?: string }[]> } }).contributes.menus
+      assert.deepEqual(menus['editor/context']?.find((item) => item.command === 'fieldbook.explain')?.when, 'editorHasSelection && resourceScheme == file')
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
+      writeFileSync(join(workspace, 'explain.js'), 'export function add(a, b) {\n  return a + b\n}\n')
+      const editor = await vscode.window.showTextDocument(vscode.Uri.file(join(workspace, 'explain.js')))
+      editor.selection = new vscode.Selection(1, 2, 1, 14)
+      const sent = fake.prompts.length
+      await vscode.commands.executeCommand('fieldbook.explain')
+      await until(() => fake.prompts.length > sent, 'the chat to be sent the selection')
+      assert.deepEqual(fake.created.at(-1), { cwd: workspace, mode: 'askBeforeEdits', preset: 'fieldbook-chat', thinking: false })
+      assert.deepEqual(fake.prompts.at(-1)?.parts, [{ type: 'text', text: 'Explain this code.' }, { type: 'text', text: '@explain.js#L2\n```javascript\nreturn a + b\n```' }])
+      await until(() => panelState(testing.messages.sent)?.conversation?.preset === 'fieldbook-chat', 'the chat in the panel')
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors')
+    },
+  ],
+  [
+    "Full access, web search and an always-allow rule are only made in VS Code's own dialog, which VS Code refuses while its tests run: nothing widens",
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      const fieldbook = vscode.workspace.getConfiguration('fieldbook')
+      // Machine-scoped: a folder's settings cannot offer it, only the person's own.
+      const inspected = fieldbook.inspect('allowFullAccess')
+      assert.equal(inspected?.defaultValue, false)
+      await fieldbook.update('allowFullAccess', true, vscode.ConfigurationTarget.Global)
+      try {
+        await until(() => host.state.composer.modes.some((mode) => mode.mode === 'fullAccess'), 'Full access offered')
+        await host.newSession()
+        const modes = fake.modes.length
+        const raised = testing.dialogs.length
+        await host.handle({ type: 'setMode', mode: 'fullAccess' })
+        // The host raised VS Code's own dialog, which VS Code refused to show here: nothing changed.
+        assert.deepEqual(testing.dialogs.slice(raised), ['Switch this session to Full access?'])
+        assert.equal(fake.modes.length, modes)
+        assert.notEqual(host.state.conversation?.mode, 'fullAccess')
+        await host.handle({ type: 'setWebSearch', on: true })
+        assert.deepEqual(testing.dialogs.slice(raised + 1), ['Turn on web search for new sessions in this folder?'])
+        assert.notEqual(host.state.composer.webSearch?.on, true)
+      } finally {
+        await fieldbook.update('allowFullAccess', undefined, vscode.ConfigurationTarget.Global)
+      }
+      await until(() => !host.state.composer.modes.some((mode) => mode.mode === 'fullAccess'), 'Full access no longer offered')
+      // "Manage Always-Allow Rules" with none says so in the panel.
+      await vscode.commands.executeCommand('fieldbook.manageRules')
+      await until(() => host.state.notices.some((notice) => notice.text.startsWith('You have no always-allow rules.')), 'the rules notice')
     },
   ],
   [

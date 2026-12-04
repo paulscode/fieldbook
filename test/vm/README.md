@@ -10,11 +10,13 @@ cloud-init seed and an SSH key made for the run, and in the VM:
    them, and makes a project folder outside the home folder;
 2. lists the home folder;
 3. runs `./setup.sh --server URL --token-file TOKEN --yes` from the unpacked bundle (with `--fix-sandbox` when asked),
-   and checks that its output says the server answered, and what it says of the sandbox (`--expect-sandbox`);
+   or, with `--approve PROGRAM`, `./setup.sh --server URL --pair --yes`, running `PROGRAM CODE` here with the code it
+   prints (`outcrop pair approve CODE` for the server); and checks that its output says the server answered (paired,
+   that it was approved and moved to HTTPS), and what it says of the sandbox (`--expect-sandbox`);
 4. runs `fieldbook doctor`, which must end with exit code 0;
 5. runs `fieldbook run "say hello"` in the project folder, which must answer;
 6. runs setup again, which must report that nothing changed;
-7. runs `fieldbook uninstall --purge --keep-token --yes`, lists the home folder again, and compares the two lists; and
+7. runs `fieldbook uninstall --purge --keep-token --yes` (`--revoke-token` for a paired token), lists the home folder again, and compares the two lists; and
    checks that no process of Fieldbook's is left.
 
 Then it stops the VM and deletes its disk, seed and key. Each step's output and time, the console and both lists go to
@@ -28,6 +30,9 @@ a log folder under `--dir`; the last line says `PASSED` or `FAILED` and why. Its
   Outcrop's dev stack running here at port 18188 is `http://10.0.2.2:18188`.
 - A token for that server in a file, in a folder the VM reads through 9p, read-only (`--share`). It is read in the VM
   from there, never copied.
+  Or, to pair, a program that approves a code on the server (`--approve`); the share is still mounted. Pairing from
+  the VM needs a server that takes `10.0.2.2` as one of its names (Outcrop's `gateway.hosts`), and, for its HTTPS, a
+  certificate authority whose names include it.
 - The release bundle: `npm run build:setup` makes `dist/fieldbook-setup-<version>-linux.tar.gz`.
 
 ## Running it

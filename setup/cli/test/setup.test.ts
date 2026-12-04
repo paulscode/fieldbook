@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_MODEL, fieldbookPaths, parseHealth, parseStatus, writeToken } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { commandsNetwork, modelOf, networkChangeNote, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
+import { commandsNetwork, modelOf, networkChangeNote, optionsFor, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
@@ -60,6 +60,15 @@ describe('what setup decides', () => {
     expect(networkChangeNote('ask', 'allow')).toMatch(/now "Allowed"/)
     expect(networkChangeNote('allow', 'ask')).toMatch(/no network again/)
     expect(networkChangeNote('ask', 'per-site')).toBe('"Commands and the network" is now "Ask per site", the new default: commands reach sites through Fieldbook\'s proxy, which asks you for each one. To keep "Off", run fieldbook setup --network off.')
+  })
+
+  it("keeps the options the person or the panel chose when it writes config.json again: ~/.agents and web search", () => {
+    expect(optionsFor(undefined, 'ask')).toEqual({ commandsNetwork: 'ask', useAgentsHome: false })
+    expect(optionsFor({ commandsNetwork: 'allow', useAgentsHome: true, webSearch: true }, 'ask')).toEqual({ commandsNetwork: 'ask', useAgentsHome: true, webSearch: true })
+    // Off is left out, as the panel leaves it: the file then hashes as one that never had it.
+    expect(optionsFor({ commandsNetwork: 'ask', useAgentsHome: false, webSearch: false }, 'ask')).toEqual({ commandsNetwork: 'ask', useAgentsHome: false })
+    // The person's choice of the network, kept apart beside the setting in use.
+    expect(optionsFor({ commandsNetwork: 'allow', useAgentsHome: false, webSearch: true }, 'allow', 'ask')).toEqual({ commandsNetwork: 'allow', commandsNetworkChosen: 'ask', useAgentsHome: false, webSearch: true })
   })
 
   it("takes the model from the server: its ID and images from /health, its context the smallest of this model's presets", () => {

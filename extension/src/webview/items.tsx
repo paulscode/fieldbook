@@ -254,6 +254,9 @@ function ToolCard({ item, folder, send, context = NO_CONTEXT }: { item: ToolItem
               {detail.arguments}
             </pre>
           ) : null}
+          {detail.tool === 'web' ? (
+            <div className="muted web-note">From the web, through your server: the model reads this as it reads a file. A page can say anything, including things written to steer the agent.</div>
+          ) : null}
           {proposed !== undefined ? <ChangeView change={proposed} /> : null}
           {diffs.map((diff, index) => (
             <DiffView key={index} diff={diff} />
@@ -347,6 +350,9 @@ export function TodoList({ todos, label }: { todos: readonly Todo[]; label?: str
 
 function approvalHeading(item: ApprovalItem): string {
   const command = item.toolName === 'bash'
+  if (item.toolName.endsWith('__web_search')) return 'The agent asks to search the web'
+  if (item.toolName.endsWith('__open_page')) return 'The agent asks to open a web page'
+  if (item.toolName.startsWith('mcp__') || item.toolName.endsWith('_mcp_resource') || item.toolName.endsWith('_mcp_resources') || item.toolName.endsWith('_mcp_resource_templates')) return `The agent asks to use ${item.toolName} on your server`
   return item.fullAccess
     ? command
       ? 'The agent wants to run a command outside the sandbox'
@@ -432,14 +438,26 @@ export function approvalKey(event: { readonly key: string; readonly code: string
  * one in the first moments after what it shows changed (`useArmed`); a double click or a held key sends one answer
  * (`useLatch`); and the message box's Enter never answers it: its keys (Alt+A, Alt+D) work only with the focus inside
  * the card. Allow once, for a call that leaves the sandbox or changes a protected file, only asks for VS Code's own
- * dialog. There is no "always allow".
+ * dialog. "Always allow this file…" is drawn only where the host offers a rule (a file tool's change to one file of the
+ * folder, in Ask before edits: never a command), and only asks for VS Code's own dialog, where the rule is made.
  */
 function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
   const headingId = useId()
   const card = useRef<HTMLDivElement>(null)
   const command = item.toolName === 'bash'
   const heading = approvalHeading(item)
-  const answered = item.state === 'allowed' ? 'Allowed once.' : item.state === 'denied' ? 'Denied.' : item.state === 'gone' ? 'No longer needed: the turn ended first.' : undefined
+  const answered =
+    item.state === 'allowed'
+      ? item.byRule === true
+        ? 'Allowed by your rule.'
+        : item.byFolder === true
+          ? 'Allowed without asking, as this folder chose.'
+          : 'Allowed once.'
+      : item.state === 'denied'
+        ? 'Denied.'
+        : item.state === 'gone'
+          ? 'No longer needed: the turn ended first.'
+          : undefined
   // Answerable only as the host says: it got the request and knows the call.
   const canAnswer = answered === undefined && item.callKnown && item.answerable
   const armed = useArmed(canAnswer, JSON.stringify([item.subjectShown, item.runsIn, item.path, item.realPath, item.outsideFolder, item.fullAccess, item.change, item.confirmation, item.changedFilesItRuns]))
@@ -448,6 +466,11 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
   const answer = (decision: 'allow-once' | 'deny'): void => {
     if (!armed || !canAnswer) return
     once(() => send({ type: 'answerApproval', id: item.id, decision }))
+  }
+  // "Always allow this file…" only asks the host for VS Code's own dialog, where the person makes the rule.
+  const alwaysAllow = (): void => {
+    if (!armed || !canAnswer || item.ruleOffered !== true) return
+    once(() => send({ type: 'alwaysAllow', id: item.id }))
   }
   const onKey = (event: KeyboardEvent<HTMLElement>): void => {
     if (!event.altKey || event.ctrlKey || event.metaKey || !canAnswer) return
@@ -486,6 +509,10 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
       {item.runsIn !== undefined ? where(item.runsIn, 'In') : null}
       {item.path !== undefined && (item.path !== item.subject || item.realPath !== undefined) ? where(item.path, 'The file') : null}
       {item.outsideFolder ? <div className="approval-warning">⚠ {command ? 'It runs' : 'The file is'} outside this session's folder</div> : null}
+      {item.pathUnclear === true ? (
+        <div className="approval-warning">⚠ Its path has ".." in it, or starts with ~: the system works out where it lands, through any link on the way, and that may not be the file named here</div>
+      ) : null}
+      {/^mcp__/.test(item.toolName) ? <div className="approval-where">What it sends leaves this computer: your server passes it to a public search engine or the page's site.</div> : null}
       {item.background ? <div className="approval-where">It keeps running in the background once allowed.</div> : null}
       {item.change !== undefined ? <ChangeView change={item.change} /> : null}
       {item.changedFilesItRuns.map((path) => (
@@ -493,6 +520,7 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
           ⚠ This session changed <bdi>{path}</bdi>, which this command runs
         </div>
       ))}
+      {item.guardReason !== undefined ? <div className="approval-warning">⚠ Fieldbook's guard: {item.guardReason}</div> : null}
       {/* The agent's own words come after everything Fieldbook says, framed as the agent's: they can say anything. */}
       {item.reason !== undefined ? (
         <figure className="approval-reason">
@@ -522,6 +550,11 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
               Deny
               <kbd className="key">Alt+D</kbd>
             </button>
+            {item.ruleOffered === true ? (
+              <button type="button" className="secondary" title="Let the agent change this one file without asking, in Ask before edits: VS Code asks you first" onClick={alwaysAllow}>
+                Always allow this file…
+              </button>
+            ) : null}
           </div>
           {item.confirmation !== undefined ? (
             <div className="muted approval-confirm">

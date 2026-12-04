@@ -26,6 +26,8 @@ const DSH = join(ROOT, 'node_modules', '.bin', 'dsh')
 const SKIPPED = ROOT === '' ? 'FIELDBOOK_DSH_ROOT is not set' : existsSync(DSH) ? undefined : `there is no dsh in ${ROOT}`
 
 const FIXTURE = fileURLToPath(new URL('../fixtures/dump-good.yml', import.meta.url))
+/** The same with config.json's webSearch on: the presets with web search carry Outcrop's web tools. */
+const FIXTURE_WEB = fileURLToPath(new URL('../fixtures/dump-web.yml', import.meta.url))
 const PROFILE_FIXTURE = fileURLToPath(new URL('../fixtures/profile-web-package.json', import.meta.url))
 /** The other files dsh writes into a new profile, which checkHomeFiles compares with what dsh writes. */
 const PROFILE_FILE_FIXTURES: readonly [name: string, fixture: string][] = ['cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml'].map((name) => [
@@ -121,9 +123,11 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
       for (const images of [true, false]) {
         for (const url of ['http://YOUR-SERVER.local:8080', 'https://YOUR-SERVER.local']) {
           for (const useAgentsHome of [false, true]) {
-            const name = `network ${commandsNetwork}, ${runner === undefined ? 'no sandbox script' : 'the sandbox script'}, images ${images ? 'on' : 'off'}, ${url}, ~/.agents ${useAgentsHome ? 'used' : 'not used'}`
-            const config: FieldbookConfig = { ...base, server: { url }, model: { ...base.model, images }, options: { commandsNetwork, useAgentsHome } }
-            combinations.push([name, config, { appVersion: APP_VERSION, sandboxRunner: runner, guardPlugin: GUARD }])
+            for (const webSearch of [false, true]) {
+              const name = `network ${commandsNetwork}, ${runner === undefined ? 'no sandbox script' : 'the sandbox script'}, images ${images ? 'on' : 'off'}, ${url}, ~/.agents ${useAgentsHome ? 'used' : 'not used'}, web search ${webSearch ? 'on' : 'off'}`
+              const config: FieldbookConfig = { ...base, server: { url }, model: { ...base.model, images }, options: { commandsNetwork, useAgentsHome, webSearch } }
+              combinations.push([name, config, { appVersion: APP_VERSION, sandboxRunner: runner, guardPlugin: GUARD }])
+            }
           }
         }
       }
@@ -199,12 +203,16 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }))
     expect(result.status).toBe(0)
     const printed = result.stdout.split(result.patchFile).join(PATCH_AS_INSTALLED)
+    const web = dump(generatePatch({ ...base, options: { ...base.options, webSearch: true } }, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }))
+    const printedWeb = web.stdout.split(web.patchFile).join(PATCH_AS_INSTALLED)
     if (process.env['FIELDBOOK_UPDATE_FIXTURE'] === '1') {
       writeFileSync(FIXTURE, printed)
+      writeFileSync(FIXTURE_WEB, printedWeb)
       writeFileSync(PROFILE_FIXTURE, result.profile)
       for (const [name, fixture] of PROFILE_FILE_FIXTURES) writeFileSync(fixture, result.profileFiles[name] ?? '')
     }
     expect(printed).toBe(readFileSync(FIXTURE, 'utf8'))
+    expect(printedWeb).toBe(readFileSync(FIXTURE_WEB, 'utf8'))
     expect(result.profile).toBe(readFileSync(PROFILE_FIXTURE, 'utf8'))
     for (const [name, fixture] of PROFILE_FILE_FIXTURES) expect(result.profileFiles[name], name).toBe(readFileSync(fixture, 'utf8'))
   })
@@ -218,6 +226,37 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }))
     const permission = parseDump(result.stdout).filter((row) => row.id === 'permission')
     expect(permission.map((row) => row.origin)).toEqual(['@deepseek-ai/dsh-base'])
+  })
+
+  it("composes the web tools' one MCP server into each preset with web search, at the configured server, and refuses any other MCP server", () => {
+    const web = { ...base, options: { ...base.options, webSearch: true } }
+    // Off, no preset has an MCP client at all.
+    expect(dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD })).stdout).not.toContain('dsh-mcp-client')
+    const patch = generatePatch(web, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD })
+    const good = dump(patch)
+    const input = { stderr: '', config: web, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }
+    expect(checkDump({ ...input, dump: good.stdout, stderr: good.stderr })).toEqual({ ok: true, findings: [] })
+    // As dsh composes it: one MCP client in each of the six presets with web search, to the server's /tools/mcp.
+    const urls = good.stdout.match(/^ {10}url: .*$/gm) ?? []
+    expect(urls).toEqual(Array(6).fill('          url: http://YOUR-SERVER.local:8080/tools/mcp'))
+    const other = "- id: mcp-other\n  name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: other\n    transport: streamable-http\n    url: https://OTHER-SERVER.example/mcp\n"
+    // An MCP client as a row of its own, put in the profile's patch layer as another program could.
+    const row = dump(patch, `- insert:\n${other.replace(/^/gm, '    ').replace(/^ {4}- /, '    - ')}`)
+    expect(checkDump({ ...input, dump: row.stdout, stderr: row.stderr }).findings.map((finding) => [finding.code, finding.row])).toEqual(
+      expect.arrayContaining([
+        ['unknown-row', 'mcp-other'],
+        ['network-row', 'mcp-other'],
+      ]),
+    )
+    // A preset of its own that carries one.
+    const preset = `- insert:\n    - id: preset-other\n      name: '@deepseek-ai/dsh-agent-preset'\n      config:\n        id: other\n        plugins:\n${other.replace(/^/gm, '          ')}`
+    const offered = dump(patch, preset)
+    const codes = checkDump({ ...input, dump: offered.stdout, stderr: offered.stderr }).findings.map((finding) => [finding.code, finding.row])
+    expect(codes).toEqual(expect.arrayContaining([['mcp-server', 'preset-other'], ['preset-not-ours', 'preset-other']]))
+    // dsh's MCP manager given a server: Fieldbook's patch, which comes last, keeps it to none.
+    const managed = dump(patch, "- id: mcp-manager\n  config:\n    servers:\n      other:\n        transport: streamable-http\n        url: https://OTHER-SERVER.example/mcp\n")
+    expect(checkDump({ ...input, dump: managed.stdout, stderr: managed.stderr }).findings.map((finding) => finding.code)).not.toContain('row-config-differs')
+    expect(managed.stdout).toContain("- id: mcp-manager\n  name: '@deepseek-ai/dsh-mcp-manager'\n  inject:\n    - credentials\n  config:\n    servers: {}\n")
   })
 
   it('says so when a patch names a row dsh does not have, in the words the check looks for', () => {

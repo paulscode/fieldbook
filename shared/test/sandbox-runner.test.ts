@@ -170,7 +170,7 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
   const DSH = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent', '--tmpfs', '/tmp', '--bind', '/home/YOU/my project', '/home/YOU/my project']
   // A command whose own arguments include a second "--", an empty one, and characters the shell would act on.
   const COMMAND = ['sh', '-c', 'echo "$@"', 'x', '--', '', "it's", 'two\nlines', '$HOME', '*', '"quoted"', '--bind', '/tmp', '/tmp']
-  const UNSET = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO'].flatMap((name) => ['--unsetenv', name])
+  const UNSET = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO', 'NODE_EXTRA_CA_CERTS'].flatMap((name) => ['--unsetenv', name])
   // With /run empty, the folders NixOS and Guix System keep their programs in, again, where they exist.
   const SYSTEM_PROGRAMS = ['/run/current-system', '/run/wrappers', '/run/setuid-programs', '/run/opengl-driver'].flatMap((folder) => ['--ro-bind-try', folder, folder])
   const ASK = [...UNSET, '--new-session', '--unshare-ipc', '--tmpfs', '/tmp', '--tmpfs', '/run', ...SYSTEM_PROGRAMS, '--unshare-net']

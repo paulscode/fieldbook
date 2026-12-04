@@ -9,9 +9,11 @@ import * as tls from 'node:tls'
 
 /** What `fetch` takes and gives, as far as Fieldbook's requests to the server need it. */
 export interface DirectInit {
-  /** GET when left out. Sent without a body. */
-  readonly method?: 'GET' | 'DELETE'
+  /** GET when left out. */
+  readonly method?: 'GET' | 'DELETE' | 'POST'
   readonly headers: Readonly<Record<string, string>>
+  /** A POST's body, with its `content-type` among the headers. */
+  readonly body?: string | undefined
   readonly signal: AbortSignal
   /** Only `error`: a redirect fails, as `fetch` does with it. */
   readonly redirect: 'error'
@@ -21,6 +23,11 @@ export interface DirectInit {
    * `/health`, 1 MiB for the status); MAX_ANSWER_BYTES when left out.
    */
   readonly maxBytes?: number
+  /**
+   * The server's own certificate authority, PEM, trusted for this request besides those the computer trusts: the
+   * shared client gives it only for an `https:` request to the server it was kept for (config.json's caSha256).
+   */
+  readonly ca?: string | undefined
 }
 
 export interface DirectResponse {
@@ -35,7 +42,7 @@ const MAX_ANSWER_BYTES = 4 * 1024 * 1024
 /** What an answer's head, and a chunked body's framing, may add to the body's limit. */
 const HEAD_ALLOWANCE_BYTES = 64 * 1024
 
-/** A request without a body to an `http:` or `https:` address, straight to the host it names. */
+/** A request to an `http:` or `https:` address, straight to the host it names. */
 export function directFetch(url: URL, init: DirectInit): Promise<DirectResponse> {
   return new Promise((resolve, reject) => {
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
@@ -55,7 +62,7 @@ export function directFetch(url: URL, init: DirectInit): Promise<DirectResponse>
     const secure = url.protocol === 'https:'
     const host = url.hostname.replace(/^\[|\]$/g, '')
     const port = url.port === '' ? (secure ? 443 : 80) : Number(url.port)
-    const socket: Socket = secure ? tls.connect({ host, port, servername: isIp(host) ? undefined : host, ALPNProtocols: ['http/1.1'], ...certificates() }) : connectTcp({ host, port })
+    const socket: Socket = secure ? tls.connect({ host, port, servername: isIp(host) ? undefined : host, ALPNProtocols: ['http/1.1'], ...certificates(init.ca) }) : connectTcp({ host, port })
     const chunks: Buffer[] = []
     let size = 0
     let settled = false
@@ -72,7 +79,8 @@ export function directFetch(url: URL, init: DirectInit): Promise<DirectResponse>
     socket.once(secure ? 'secureConnect' : 'connect', () => {
       const lines = [`${init.method ?? 'GET'} ${url.pathname}${url.search} HTTP/1.1`, `Host: ${url.host}`, 'Connection: close', 'Accept-Encoding: identity', 'User-Agent: Fieldbook']
       for (const [name, value] of Object.entries(init.headers)) lines.push(`${name}: ${value}`)
-      socket.write(`${lines.join('\r\n')}\r\n\r\n`)
+      if (init.body !== undefined) lines.push(`Content-Length: ${Buffer.byteLength(init.body, 'utf8')}`)
+      socket.write(`${lines.join('\r\n')}\r\n\r\n${init.body ?? ''}`)
     })
     /** The answer, once it is whole: at the end of the connection, or as soon as its length says it has all come. */
     const answered = (ended: boolean): void => {
@@ -146,15 +154,22 @@ function unchunk(body: Buffer): Buffer | undefined {
   }
 }
 
-/** The authorities a certificate may come from: Node's own, any extra ones, and the system's, where Node can say. */
-function certificates(): { ca?: string[] } {
+/**
+ * The authorities a certificate may come from: Node's own, any extra ones, and the system's, where Node can say; and
+ * the server's own, where the request carries it.
+ */
+export function certificates(serverCa?: string): { ca?: string[] } {
   const get = (tls as { getCACertificates?: (type: string) => string[] }).getCACertificates
-  if (get === undefined) return {}
-  try {
-    return { ca: [...new Set([...get('default'), ...get('system')])] }
-  } catch {
-    return {}
+  let known: string[] | undefined
+  if (get !== undefined) {
+    try {
+      known = [...new Set([...get('default'), ...get('system')])]
+    } catch {
+      known = undefined
+    }
   }
+  if (serverCa === undefined) return known === undefined ? {} : { ca: known }
+  return { ca: [...(known ?? tls.rootCertificates), serverCa] }
 }
 
 function isIp(host: string): boolean {

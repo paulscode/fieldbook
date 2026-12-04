@@ -2,11 +2,16 @@
 // terminal to ask on (Io.interactive); without one it needs the answers on its command line, or --yes.
 import { createInterface } from 'node:readline/promises'
 
-/** Ctrl-C (or Ctrl-D on an empty answer) at a question: the command stops, with exit code 130. */
+/**
+ * Ctrl-C (or Ctrl-D on an empty answer) at a question, or Ctrl-C while setup waits for a pairing's approval
+ * (`waiting`): the command stops, with exit code 130.
+ */
 export class Cancelled extends Error {
   override name = 'Cancelled'
-  constructor() {
-    super('Stopped at a question.')
+  readonly at: 'question' | 'waiting'
+  constructor(at: 'question' | 'waiting' = 'question') {
+    super(at === 'question' ? 'Stopped at a question.' : 'Stopped while waiting for an approval.')
+    this.at = at
   }
 }
 

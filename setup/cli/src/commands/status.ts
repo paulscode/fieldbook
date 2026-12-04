@@ -4,8 +4,8 @@
 // Node's --use-system-ca, so it trusts Node's own list and the system's store. The command then says what dsh would
 // find.
 import tls from 'node:tls'
-import { agentStatus, getHealth, getStatus, loadConfig, OutcropError, readToken } from '@fieldbook/shared'
-import type { OutcropHealth, OutcropStatus } from '@fieldbook/shared'
+import { agentStatus, getHealth, getStatus, loadConfig, readToken, serverTrustOf } from '@fieldbook/shared'
+import type { OutcropHealth, OutcropStatus, ServerTrust } from '@fieldbook/shared'
 import { parseArgs } from '../args.ts'
 import { EXIT, pathsOf } from '../context.ts'
 import type { Io } from '../context.ts'
@@ -28,10 +28,13 @@ export async function statusCommand(argv: readonly string[], io: Io, options: St
   if (new URL(server).protocol === 'https:') trustSystemCertificates(options.systemCertificates)
   let health: OutcropHealth | undefined
   let healthError: string | undefined
+  let trust: ServerTrust | undefined
   try {
-    health = await getHealth(server, { timeoutMs: 5000 })
+    // The server's own certificate authority, for its origin alone, where config.json names one.
+    trust = await serverTrustOf(paths, config)
+    health = await getHealth(server, { timeoutMs: 5000, trust })
   } catch (error) {
-    healthError = error instanceof OutcropError ? error.message : String(error)
+    healthError = error instanceof Error ? error.message : String(error)
   }
   let status: OutcropStatus | null | undefined
   let statusError: string | undefined
@@ -39,7 +42,7 @@ export async function statusCommand(argv: readonly string[], io: Io, options: St
     try {
       const token = await readToken(paths.credentialsFile)
       if (token === undefined) statusError = "This computer has no token for the server: run fieldbook setup."
-      else status = await getStatus(server, token, { health, timeoutMs: 5000 })
+      else status = await getStatus(server, token, { health, timeoutMs: 5000, trust })
     } catch (error) {
       statusError = error instanceof Error ? error.message : String(error)
     }

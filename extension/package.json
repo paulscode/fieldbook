@@ -64,6 +64,12 @@
         "icon": "$(add)"
       },
       {
+        "command": "fieldbook.newChat",
+        "title": "New Chat",
+        "category": "Fieldbook",
+        "icon": "$(comment-discussion)"
+      },
+      {
         "command": "fieldbook.showSessions",
         "title": "Show Sessions",
         "category": "Fieldbook"
@@ -80,6 +86,12 @@
         "icon": "$(list-unordered)"
       },
       {
+        "command": "fieldbook.explain",
+        "title": "Explain",
+        "category": "Fieldbook",
+        "enablement": "editorHasSelection"
+      },
+      {
         "command": "fieldbook.stop",
         "title": "Stop",
         "category": "Fieldbook",
@@ -94,6 +106,16 @@
       {
         "command": "fieldbook.switchMode",
         "title": "Switch Mode",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.toggleWebSearch",
+        "title": "Turn Web Search On or Off for This Folder",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.manageRules",
+        "title": "Manage Always-Allow Rules",
         "category": "Fieldbook"
       },
       {
@@ -135,6 +157,11 @@
           "group": "navigation"
         },
         {
+          "command": "fieldbook.newChat",
+          "when": "view == fieldbook.panel",
+          "group": "navigation"
+        },
+        {
           "command": "fieldbook.sessionsList",
           "when": "view == fieldbook.panel",
           "group": "navigation"
@@ -148,6 +175,13 @@
         {
           "command": "fieldbook.sessionsList",
           "when": "false"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "fieldbook.explain",
+          "when": "editorHasSelection && resourceScheme == file",
+          "group": "fieldbook@1"
         }
       ]
     },
