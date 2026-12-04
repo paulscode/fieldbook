@@ -180,7 +180,7 @@ function busy(todos: number, queued: number, chips: number, notices: number): Pa
       ...conversation,
       items: [...conversation.items, approval()],
       todos: Array.from({ length: todos }, (_, index) => ({ content: `Step ${index} of the plan`, status: index < 3 ? 'completed' : index === 3 ? 'in_progress' : 'pending' })),
-      queued: Array.from({ length: queued }, (_, index) => ({ id: `q${index}`, text: `queued message number ${index} `.repeat(3), chips: [], steering: index === 0 })),
+      queued: Array.from({ length: queued }, (_, index) => ({ id: `q${index}`, text: `queued message number ${index} `.repeat(3), chips: [], steering: index === 0, editable: true })),
     },
     composer: { ...running.composer, offered: Array.from({ length: chips }, (_, index) => ({ kind: 'file' as const, path: `src/file${index}.ts` })) },
   }
@@ -229,7 +229,7 @@ test('a crowded dock leaves the conversation its room: the card that waits and S
     conversation: {
       ...(state.conversation as NonNullable<PanelState['conversation']>),
       todos: Array.from({ length: 30 }, (_, index) => ({ content: `Step ${index}`, status: 'pending' })),
-      queued: Array.from({ length: 12 }, (_, index) => ({ id: `q${index}`, text: `queued message number ${index} `.repeat(4), chips: [], steering: false })),
+      queued: Array.from({ length: 12 }, (_, index) => ({ id: `q${index}`, text: `queued message number ${index} `.repeat(4), chips: [], steering: false, editable: true })),
     },
     composer: { ...state.composer, offered: Array.from({ length: 15 }, (_, index) => ({ kind: 'file' as const, path: `src/file${index}.ts` })) },
     status: { ...(fixture('approval-full-access').status as NonNullable<PanelState['status']>), note: 'You can keep working. '.repeat(10) },
@@ -247,7 +247,7 @@ test('a crowded dock leaves the conversation its room: the card that waits and S
 test('a long message waiting to be sent scrolls on its own', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 760 })
   const log = Array.from({ length: 40 }, (_, index) => `    at frame${index} (src/x.ts:${index}:1)`).join('\n')
-  await panelWith(page, base({ conversation: conversation([...finishedTurn(), approval()], { running: true, queued: [{ id: 'q', text: `Here is the log:\n${log}`, chips: [], steering: false }] }) }))
+  await panelWith(page, base({ conversation: conversation([...finishedTurn(), approval()], { running: true, queued: [{ id: 'q', text: `Here is the log:\n${log}`, chips: [], steering: false, editable: true }] }) }))
   await settle(page)
   const seen = await layout(page)
   expect(seen.pageScrolls).toBe(false)

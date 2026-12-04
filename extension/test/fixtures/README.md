@@ -37,6 +37,8 @@ like `{{message:1}}`). They are DeepSeek's, under the MIT licence; see `THIRD_PA
 | `subagent-child.session.1.v4.jsonl` | `sdk/subagent-activation-limit` | That subagent's own session |
 | `retry.session.v4.jsonl` | `session/empty-response-retry-current` | A request tried again after an empty answer |
 | `compaction.session.v4.jsonl` | `sdk/manual-compact` | A conversation summarised to fit |
+| `plan-review-approved.session.v4.jsonl` | `web/plan-review` | A plan presented in plan mode, approved: the session leaves plan mode and goes on |
+| `plan-review-revised.session.v4.jsonl` | `sdk/plan-review` | A plan sent back with feedback, revised and approved; then another, set aside |
 
 ## Every recording there is
 

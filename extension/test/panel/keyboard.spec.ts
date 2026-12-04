@@ -59,9 +59,10 @@ test('Tab reaches every control, in the order they are drawn, each with a visibl
     })
     if (!ring) unringed.push(here)
   }
-  // The notice's button, one row of the conversation, the status line's button, the box and the row under it.
-  const order = ['Open', 'article', 'Show output', 'Message to Fieldbook', 'Mode', 'Attach a file', 'Stop', 'Steer', 'Queue', 'The server', 'Context']
-  const at = order.map((name) => visited.findIndex((entry) => entry.includes(name)))
+  // The title (which opens the sessions list), the notice's button, one row of the conversation, the status line's
+  // button, what each waiting message offers, the box and the row under it.
+  const order = [/^button Fix the flaky retry test/, /Open/, /article/, /Show output/, /Change: Then run/, /Steer now: Then run/, /Take back: Then run/, /Take back: Use vi/, /Message to Fieldbook/, /Mode/, /Attach a file/, /^button Stop$/, /^button Steer$/, /Queue/, /The server/, /Context/]
+  const at = order.map((name) => visited.findIndex((entry) => name.test(entry)))
   expect(at.every((index) => index !== -1), visited.join('\n')).toBe(true)
   expect([...at].sort((a, b) => a - b)).toEqual(at)
   // Only one row of the conversation is in the Tab order.
@@ -306,7 +307,7 @@ test('with "send with Enter" off, Enter starts a line and Ctrl+Enter sends', asy
 test('with "send with Enter" off and a turn running, Ctrl+Enter queues as Queue says, and Ctrl+Shift+Enter steers as Steer says', async ({ page }) => {
   const panel = await panelWith(page, { ...running(), settings: { sendWithEnter: false, showThinking: 'folded' } })
   const queue = page.getByRole('button', { name: 'Queue' })
-  const steer = page.getByRole('button', { name: 'Steer' })
+  const steer = page.getByRole('button', { name: 'Steer', exact: true })
   await expect(queue).toHaveAttribute('title', 'Send it when the turn ends (Ctrl+Enter)')
   await expect(queue).toHaveAttribute('aria-keyshortcuts', 'Control+Enter')
   await expect(steer).toHaveAttribute('title', 'Send it into the running turn, at its next step (Ctrl+Shift+Enter)')
@@ -326,7 +327,7 @@ test('with "send with Enter" off and a turn running, Ctrl+Enter queues as Queue 
 test('with "send with Enter" on, the buttons say Enter queues and Ctrl+Enter steers', async ({ page }) => {
   await panelWith(page, running())
   await expect(page.getByRole('button', { name: 'Queue' })).toHaveAttribute('aria-keyshortcuts', 'Enter')
-  await expect(page.getByRole('button', { name: 'Steer' })).toHaveAttribute('title', 'Send it into the running turn, at its next step (Ctrl+Enter)')
+  await expect(page.getByRole('button', { name: 'Steer', exact: true })).toHaveAttribute('title', 'Send it into the running turn, at its next step (Ctrl+Enter)')
   await expect(page.locator('textarea')).toHaveAttribute('aria-keyshortcuts', 'Enter Control+Enter')
 })
 

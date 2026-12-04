@@ -8,8 +8,8 @@ import { statusLine } from '../../src/host/outcrop/phases.ts'
 import type { ServerFacts } from '../../src/host/outcrop/phases.ts'
 import * as words from '../../src/host/panel/blockers.ts'
 import type { Activity } from '../../src/host/sessions/projector.ts'
-import { MODES } from '../../src/shared/model.ts'
-import type { ApprovalItem, Conversation, Item, NoticeItem, PanelState, QuestionItem, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
+import { MODES, NO_SESSIONS } from '../../src/shared/model.ts'
+import type { ApprovalItem, Conversation, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
 /** The page's clock is fixed here: 14:02 on 2 December 2026, UTC. */
 export const NOW = Date.UTC(2026, 11, 2, 14, 2, 0)
@@ -157,6 +157,25 @@ export function question(extra: Partial<QuestionItem> = {}): QuestionItem {
 // --- The conversation around them ---
 
 /** The finished turn of PLAN §4.2's drawing. */
+export function plan(extra: Partial<PlanItem> = {}): PlanItem {
+  return {
+    kind: 'plan',
+    id: id('p'),
+    turn: 1,
+    time: secondsAgo(20),
+    callId: 'call_p',
+    title: 'Move the tests to vitest',
+    markdown: '# Move the tests to vitest\n\n1. Add vitest and its config.\n2. Move `tests/*.test.ts` over, one file at a time.\n3. Remove jest.\n\nDone when `npm test` passes with jest gone.',
+    state: 'proposed',
+    answerable: true,
+    ...extra,
+  }
+}
+
+export function sessionRow(id: string, title: string, extra: Partial<SessionRow> = {}): SessionRow {
+  return { id, title, editTitle: title, folderName: 'project', inFolder: true, status: 'finished', updatedAt: undefined, unread: false, current: false, archived: false, parentId: undefined, ...extra }
+}
+
 export function finishedTurn(): Item[] {
   return [
     user('The retry test fails about one run in five. Find out why and fix it.', { chips: [{ kind: 'file', path: 'tests/net.test.ts' }] }),
@@ -192,7 +211,7 @@ export function conversation(items: readonly Item[], extra: Partial<Conversation
   }
 }
 
-const MODE_OPTIONS = (['edit', 'askBeforeEdits'] as const).map((mode) => ({ mode, ...MODES[mode] }))
+const MODE_OPTIONS = (['edit', 'askBeforeEdits', 'plan'] as const).map((mode) => ({ mode, ...MODES[mode] }))
 
 export function base(extra: Partial<PanelState> = {}): PanelState {
   return {
@@ -206,6 +225,7 @@ export function base(extra: Partial<PanelState> = {}): PanelState {
     composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: MODE_OPTIONS, newSession: { mode: 'edit', thinking: false } },
     notices: [],
     settings: { sendWithEnter: true, showThinking: 'folded' },
+    sessions: NO_SESSIONS,
     ...extra,
   }
 }
@@ -341,8 +361,8 @@ export const TURN: readonly Fixture[] = [
       phase({ running: true, runningTool: { callId: 'x', itemId: 'c:x', tool: 'command', title: '$ npm test -- net.test.ts', command: 'npm test -- net.test.ts', since: secondsAgo(12), jobId: 'job-1' } }),
       {
         queued: [
-          { id: 'm1', text: 'Then run the whole suite once.', chips: [], steering: false },
-          { id: 'm2', text: 'Use vi.useFakeTimers, not sinon.', chips: [], steering: true },
+          { id: 'm1', text: 'Then run the whole suite once.', chips: [], steering: false, editable: true },
+          { id: 'm2', text: 'Use vi.useFakeTimers, not sinon.', chips: [], steering: true, editable: true },
         ],
       },
     ),
@@ -477,8 +497,23 @@ export const SAFETY: readonly Fixture[] = [
   },
   {
     name: 'plan',
-    about: "the agent's plan, as dsh's plan mode writes it",
-    state: base({ conversation: conversation([user('Plan the migration to vitest.'), { kind: 'plan', id: 'p:1', turn: 1, time: secondsAgo(20), callId: 'call_p', markdown: '1. Add vitest and its config.\n2. Move `tests/*.test.ts` over, one file at a time.\n3. Remove jest.', state: 'proposed' }], { mode: 'plan' }) }),
+    about: "the agent's plan to review, as dsh's plan mode presents it: a new session first, here with its cost, keep planning",
+    state: running([user('Plan the migration to vitest.'), plan()], WAITING_ANSWER, { mode: 'plan' }),
+  },
+  {
+    name: 'plan-elsewhere',
+    about: 'a plan another window got the request for: it can be read here, and answered there',
+    state: running([user('Plan the migration to vitest.'), plan({ answerable: false })], WAITING_ANSWER, { mode: 'plan' }),
+  },
+  {
+    name: 'plan-set-aside',
+    about: 'a plan carried out in a new session: this one stays in plan mode, and the turn ended',
+    state: base({ conversation: conversation([user('Plan the migration to vitest.'), plan({ state: 'set-aside', answerable: false }), summary({ filesChanged: [] })], { mode: 'plan' }) }),
+  },
+  {
+    name: 'plan-untitled',
+    about: 'a plan with no heading of its own, approved and carried out here',
+    state: base({ conversation: conversation([user('Plan the migration to vitest.'), plan({ title: undefined, markdown: '1. Add vitest and its config.\n2. Move `tests/*.test.ts` over, one file at a time.\n3. Remove jest.', state: 'approved', answerable: false })], { mode: 'edit' }) }),
   },
   { name: 'mode-full-access', about: 'a session in Full access, which this panel does not offer: shown in red', state: base({ conversation: conversation(finishedTurn(), { mode: 'fullAccess' }), notices: [words.modeNotOffered(MODES.fullAccess.label, MODES.fullAccess.description)] }) },
   { name: 'mode-ask-before-edits', about: 'a session in Ask before edits, with chips offered', state: base({ conversation: conversation(finishedTurn(), { mode: 'askBeforeEdits' }), composer: { ...base().composer, offered: [{ kind: 'file', path: 'src/net/retry.ts' }, { kind: 'selection', path: 'tests/net.test.ts', lines: { start: 12, end: 12 } }] } }) },
@@ -557,7 +592,56 @@ export const ERRORS: readonly Fixture[] = [
   { name: 'context-nearly-full', about: 'a long session: the meter warns', state: base({ conversation: conversation(finishedTurn(), { context: { window: 262_144, used: 228_000 } }) }) },
 ]
 
-export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS]
+/** The sessions list (PLAN §4.8), and the conversation paged in from its history. */
+const ALL_CAN: SessionsView['can'] = { search: true, branch: true, archive: true, delete: true }
+export const SESSIONS: readonly Fixture[] = [
+  {
+    name: 'sessions',
+    about: "the sessions list: this folder's, each with where it stands, unread marks, a subagent under its parent",
+    state: base({
+      conversation: conversation(finishedTurn()),
+      sessions: {
+        ...NO_SESSIONS,
+        shown: true,
+        can: ALL_CAN,
+        rows: [
+          sessionRow('s1', 'Fix the flaky retry test', { status: 'running', current: true, updatedAt: secondsAgo(5) }),
+          sessionRow('s5', 'A subagent reads the gateway', { status: 'running', parentId: 's1', updatedAt: secondsAgo(8) }),
+          sessionRow('s2', 'Add CSV export', { status: 'waiting', unread: true, updatedAt: secondsAgo(12 * 60) }),
+          sessionRow('s3', 'Why is startup slow?', { status: 'finished', unread: true, updatedAt: secondsAgo(26 * 3600) }),
+          sessionRow('s4', 'Bump the lockfile', { status: 'failed', updatedAt: secondsAgo(3 * 86_400) }),
+          sessionRow('s6', 'Untitled session', { status: 'new', updatedAt: secondsAgo(40) }),
+        ],
+      },
+    }),
+  },
+  {
+    name: 'sessions-every-folder',
+    about: "every folder's sessions and the archived ones: another folder's opens in a new window",
+    state: base({
+      sessions: {
+        ...NO_SESSIONS,
+        shown: true,
+        allFolders: true,
+        archived: true,
+        can: ALL_CAN,
+        rows: [
+          sessionRow('o1', 'Update the Docker image', { inFolder: false, folderName: 'infra', updatedAt: secondsAgo(90) }),
+          sessionRow('s3', 'Why is startup slow?', { updatedAt: secondsAgo(26 * 3600) }),
+          sessionRow('s9', 'An old idea', { archived: true, updatedAt: secondsAgo(40 * 86_400) }),
+        ],
+      },
+    }),
+  },
+  { name: 'sessions-none', about: 'the sessions list of a folder with none yet', state: base({ sessions: { ...NO_SESSIONS, shown: true, can: ALL_CAN } }) },
+  {
+    name: 'history-paged',
+    about: 'a long conversation: its earlier messages are paged in as it is scrolled up',
+    state: base({ conversation: conversation(finishedTurn(), { hasOlder: true }) }),
+  },
+]
+
+export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS]
 
 export function fixture(name: string): PanelState {
   const found = FIXTURES.find((each) => each.name === name)

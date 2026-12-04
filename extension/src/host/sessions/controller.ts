@@ -1,6 +1,6 @@
 // One session, open in this window: its follow, its projection, the approvals this window may answer, and what the
 // panel asks of it (send, stop, allow once or deny, change the mode, show older history).
-import type { PromptPart, QuestionAnswer } from '@fieldbook/shared'
+import type { PromptPart, QuestionAnswer, QueueAction } from '@fieldbook/shared'
 import type { ApprovalAnswer } from '../../shared/bridge.ts'
 import type { Mode } from '../../shared/model.ts'
 import type { AgentBackend, ApprovalRequest, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../backend/AgentBackend.ts'
@@ -126,6 +126,20 @@ export class SessionController {
     return true
   }
 
+  /** Set the questions (or the plan's review) an item shows aside, as dsh's own page does. */
+  async dismissQuestion(itemId: string): Promise<boolean> {
+    const request = this.#questionRequest(itemId)
+    if (request === undefined) return false
+    this.requestGone(request.interaction.eventId)
+    await request.dismiss()
+    return true
+  }
+
+  /** Change, remove, or steer a message waiting in the session's inbox. */
+  async updateQueue(itemId: string, action: QueueAction): Promise<void> {
+    await this.#require().updateQueue(itemId, action)
+  }
+
   /** The request a question item can be answered by, while this window can answer it. */
   #questionRequest(itemId: string): QuestionRequest | undefined {
     const interaction = interactionFor(this.#projection, itemId)
@@ -157,8 +171,17 @@ export class SessionController {
     await this.#require().prompt([])
   }
 
-  /** Show the page of history before what is shown. */
-  async loadOlder(): Promise<void> {
+  /** Show the page of history before what is shown: one page at a time, however often the panel asks. */
+  loadOlder(): Promise<void> {
+    this.#loading ??= this.#loadOlder().finally(() => {
+      this.#loading = undefined
+    })
+    return this.#loading
+  }
+
+  #loading: Promise<void> | undefined
+
+  async #loadOlder(): Promise<void> {
     const before = this.#projection.activity.firstSeq
     if (!this.#projection.conversation.hasOlder || before === undefined) return
     const page = await this.#require().history(before)

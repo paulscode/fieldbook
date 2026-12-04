@@ -54,3 +54,8 @@ export function markLineBreaks(text: string): string {
 export function hasHiddenCharacters(text: string): boolean {
   return showControls(text) !== text
 }
+
+/** Text for a VS Code Quick Pick: `$(name)` is its mark for an icon, escaped so that it is shown as it is written. */
+export function noIcons(text: string): string {
+  return text.replace(/\$\(/g, '\\$(')
+}

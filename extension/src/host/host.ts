@@ -5,11 +5,26 @@
 import { access } from 'node:fs/promises'
 import { basename, isAbsolute, relative, resolve } from 'node:path'
 import { clearStoppedOnPurpose, loadConfig, readToken, shellQuote } from '@fieldbook/shared'
-import type { FieldbookPaths, OtherInteraction, PresetId, QuestionAnswer, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { FieldbookPaths, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { MODES } from '../shared/model.ts'
 import { showControls } from '../shared/text.ts'
-import type { ActionId, AgentView, ApprovalItem, Composer, ContextChip, Mode, PanelNotice, PanelState, ServerView, StatusLine, UserItem } from '../shared/model.ts'
+import type {
+  ActionId,
+  AgentView,
+  ApprovalItem,
+  Composer,
+  ContextChip,
+  Mode,
+  PanelNotice,
+  PanelState,
+  PlanDecision,
+  ServerView,
+  SessionStatus,
+  SessionsView,
+  StatusLine,
+  UserItem,
+} from '../shared/model.ts'
 import { FolderRefusedError } from './backend/AgentBackend.ts'
 import type { AgentBackend, ApprovalRequest, Disposable, QuestionRequest } from './backend/AgentBackend.ts'
 import type { ConnectionState } from './backend/connection.ts'
@@ -22,7 +37,10 @@ import { isProtectedPath } from './approvals/protected.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
-import { approvalSource, interactionFor } from './sessions/projector.ts'
+import { conversationMarkdown, planDocument } from './sessions/export.ts'
+import { sessionRows, withDescendants } from './sessions/list.ts'
+import { approvalSource, editedQueued, emptyProjection, interactionFor, project, turnEndSeq } from './sessions/projector.ts'
+import { SeenSessions } from './sessions/seen.ts'
 import { promptParts } from './sessions/prompt.ts'
 import { SANDBOX_UNAVAILABLE } from './sessions/tools.ts'
 import type { ResolvedChip } from './sessions/prompt.ts'
@@ -61,9 +79,16 @@ export interface HostEnvironment {
   offeredChips(): readonly ContextChip[]
   /** The text of a selection chip, read from the editor when the message is sent. */
   selection(path: string, lines: { readonly start: number; readonly end: number }): Promise<{ readonly text: string; readonly language: string | undefined } | undefined>
-  /** Remembered per workspace: which session a folder last had open. */
+  /**
+   * Remembered for every window (VS Code's global storage): which session a folder last had open, when the person last
+   * saw each session, which sessions were deleted.
+   */
   remember(key: string, value: string | undefined): Promise<void>
   recall(key: string): string | undefined
+  /** A new editor holding `content` (not saved anywhere), for the person to read, save or copy. */
+  openDocument(content: string, language: 'markdown'): Promise<void>
+  /** Open a folder in a new window. */
+  openFolderWindow(path: string): Promise<void>
   openFile(path: string, line?: number, endLine?: number): Promise<void>
   /**
    * Ask in a modal dialog of VS Code's own, which no page can answer: `true` only when the person chose `action`.
@@ -96,16 +121,64 @@ export interface HostSetup {
   readonly now?: () => number
 }
 
-/** The modes the MVP offers, with the words the panel shows (PLAN §4.5). */
-export const MVP_MODES: Composer['modes'] = [
+/** The modes the panel always offers, with the words it shows (PLAN §4.5). */
+export const BASE_MODES: Composer['modes'] = [
   { mode: 'edit', ...MODES.edit },
   { mode: 'askBeforeEdits', ...MODES.askBeforeEdits },
+  { mode: 'plan', ...MODES.plan },
 ]
 
 /** The modes offered with these settings: Full access only when the person's own settings allow it. */
 export function offeredModes(settings: HostSettings): Composer['modes'] {
-  return settings.allowFullAccess ? [...MVP_MODES, { mode: 'fullAccess', ...MODES.fullAccess }] : MVP_MODES
+  return settings.allowFullAccess ? [...BASE_MODES, { mode: 'fullAccess', ...MODES.fullAccess }] : BASE_MODES
 }
+
+/**
+ * The mode a plan is carried out in, here or in a new session: the mode new sessions get, unless that is Plan itself,
+ * then "Edit this folder".
+ */
+export function modeAfterPlan(settings: HostSettings): Mode {
+  return settings.defaultMode === 'plan' ? 'edit' : settings.defaultMode
+}
+
+/** What can end a line, for a reader of Markdown or for an editor: each is one line break of a quote. */
+export const LINE_BREAKS = /\r\n|[\r\v\f\u0085\u2028\u2029]/g
+
+/**
+ * Hidden characters named, but for the tab and the zero-width joiner of emoji (U+200D), which cannot take a line out
+ * of a quote and are part of what was written.
+ */
+function namedExceptTabsAndJoiners(text: string): string {
+  return text
+    .split(/([\t\u200d])/)
+    .map((part) => (part === '\t' || part === '\u200d' ? part : showControls(part)))
+    .join('')
+}
+
+/** Fieldbook's own words for a session that carries out a plan: the plan follows, quoted, as the agent's. */
+export const PLAN_PROMPT = 'Carry out the plan below, which the agent wrote in an earlier session and I chose to carry out.'
+
+/**
+ * The prompt a session that carries out a plan starts with: Fieldbook's one line, then the plan quoted line by line,
+ * named as the agent's. The person wrote none of the plan's words: they are never sent as theirs.
+ */
+export function planPrompt(plan: string): PromptPart[] {
+  // Every line break Markdown or a reader takes for one (CR, CR LF, NEL, U+2028, U+2029, and the vertical tab and form
+  // feed) is made a line of the quote, so that none of the plan can stand outside it; any other hidden character named.
+  const quoted = namedExceptTabsAndJoiners(plan.replace(LINE_BREAKS, '\n'))
+    .trim()
+    .split('\n')
+    .map((line) => (line === '' ? '>' : `> ${line}`))
+    .join('\n')
+  return [{ type: 'text', text: `${PLAN_PROMPT}\n\nThe agent's plan, as it wrote it:\n\n${quoted}` }]
+}
+
+/** Where the sessions deleted here are remembered (dsh lists them until it next starts), and the sessions seen. */
+const DELETED_KEY = 'fieldbook.deletedSessions'
+const SEEN_KEY = 'fieldbook.seenSessions'
+
+/** How long after an export the same session's is not made again: one editor per click. */
+export const EXPORT_PAUSE_MS = 1500
 
 const PLACEHOLDER = 'Ask Fieldbook…'
 
@@ -119,6 +192,18 @@ export class FieldbookHost {
   #monitor: ServerMonitor | undefined
   #controller: SessionController | undefined
   #sessions = new Map<string, SessionSummary>()
+  /** The session this window had open before the one it shows: "Reopen Last Session". */
+  #previous: string | undefined
+  /** Archived, as dsh's workspace last said. */
+  #archived = new Set<string>()
+  /** Deleted here, or in another window: dsh lists them until it next starts. */
+  #deleted: Set<string>
+  readonly #seen: SeenSessions
+  /** What the sessions list shows, as the panel last asked. */
+  #list: { shown: boolean; allFolders: boolean; archived: boolean } = { shown: false, allFolders: false, archived: false }
+  #search: SessionsView['search']
+  /** The search asked last: an answer to an older one is dropped. */
+  #searchAsked = 0
   #pendingApprovals = new Map<string, ApprovalRequest>()
   /** Approvals whose "Allow once" dialog is open: one dialog per approval, however often the page asks. */
   readonly #confirming = new Set<string>()
@@ -155,6 +240,8 @@ export class FieldbookHost {
   constructor(setup: HostSetup) {
     this.#setup = setup
     this.#env = setup.environment
+    this.#seen = new SeenSessions(this.#env.recall(SEEN_KEY), (value) => this.#env.remember(SEEN_KEY, value))
+    this.#deleted = new Set(parseIds(this.#env.recall(DELETED_KEY)))
     this.#state = this.#compose()
   }
 
@@ -174,6 +261,22 @@ export class FieldbookHost {
   }
 
   /**
+   * Words the person wrote that were not sent, given back to the message box: a message to a session archived
+   * meanwhile, a change to a waiting message that dsh did not make.
+   */
+  onDraft(listener: (text: string) => void): () => void {
+    this.#draftListeners.add(listener)
+    return () => this.#draftListeners.delete(listener)
+  }
+
+  readonly #draftListeners = new Set<(text: string) => void>()
+
+  #giveBack(text: string): void {
+    if (text.trim() === '') return
+    for (const listener of [...this.#draftListeners]) listener(text)
+  }
+
+  /**
    * Start: check the folder and the install, connect to the agent (starting it if need be), and open the session the
    * folder last had. Nothing starts until the panel is first shown (or a command needs it).
    */
@@ -190,6 +293,9 @@ export class FieldbookHost {
     this.#visible = visible
     this.#monitor?.setVisible(visible)
     if (visible) void this.start()
+    // Shown again: dsh's list, and what other windows deleted or archived meanwhile, read again.
+    const backend = this.#backend
+    if (visible && backend !== undefined && backend.state.kind === 'ready') void this.#loadSessions(backend).then(() => this.#refresh())
     this.#refresh()
   }
 
@@ -279,6 +385,49 @@ export class FieldbookHost {
         case 'unreadable':
           this.#env.log.warn(`The panel could not read what Fieldbook sent it (at ${intent.where}), and asked for all of it again.`)
           return
+        case 'answerPlan':
+          await this.answerPlan(intent.id, intent.decision, intent.feedback)
+          return
+        case 'editQueued':
+          await this.#updateQueued(intent.id, 'edit', intent.text)
+          return
+        case 'removeQueued':
+          await this.#updateQueued(intent.id, 'remove')
+          return
+        case 'steerQueued':
+          await this.#updateQueued(intent.id, 'steer')
+          return
+        case 'showSessions':
+          await this.showSessions(intent.show)
+          return
+        case 'sessionFilter':
+          this.#list = { ...this.#list, allFolders: intent.allFolders, archived: intent.archived }
+          this.#refresh()
+          return
+        case 'searchSessions':
+          await this.#searchSessions(intent.query)
+          return
+        case 'openSession':
+          await this.openListed(intent.id)
+          return
+        case 'renameSession':
+          await this.renameSession(intent.id, intent.title)
+          return
+        case 'branchSession':
+          await this.branchSession(intent.id, intent.at)
+          return
+        case 'exportSession':
+          await this.exportSession(intent.id)
+          return
+        case 'archiveSession':
+          await this.archiveSession(intent.id, intent.archived)
+          return
+        case 'deleteSession':
+          await this.deleteSession(intent.id)
+          return
+        case 'openPlan':
+          await this.#openPlan(intent.id)
+          return
       }
     } catch (error) {
       this.#env.log.error(`${intent.type}: ${message(error)}`)
@@ -317,6 +466,11 @@ export class FieldbookHost {
       controller = await this.#create(mode, session?.thinking ?? settings.thinking)
     }
     if (controller === undefined) return
+    // Archived meanwhile (in another window, say): it would refuse every step.
+    if (await this.#openSessionArchived()) {
+      this.#giveBack(text)
+      return
+    }
     if (settings.saveBeforeTurn) await this.#env.saveAll()
     const resolved = await this.#resolve(offered)
     this.#notices.delete('failed:send')
@@ -378,7 +532,7 @@ export class FieldbookHost {
     const controller = this.#controller
     if (controller === undefined) return
     const interaction = interactionFor(controller.projection, itemId)
-    if (interaction?.kind !== 'questions') {
+    if (interaction?.kind !== 'questions' || interaction.questions.some((question) => question.planReview !== undefined)) {
       this.#env.log.warn(`The question ${itemId} can no longer be answered here.`)
       return
     }
@@ -396,10 +550,411 @@ export class FieldbookHost {
     if (!(await controller.answerQuestion(itemId, answers))) this.#env.log.warn(`The question ${itemId} can no longer be answered here.`)
   }
 
+  /**
+   * Answer a plan's review (PLAN §4.5). The labels dsh takes, and the plan a new session starts from, come from the
+   * host's own copy of dsh's request; the page names the item and the choice only.
+   * - `newSession` (the default button): this review is set aside (dsh then ends the turn, and the session stays in
+   *   plan mode, where it reads nothing again), and a new session in the mode plans are carried out in starts from the
+   *   plan, thinking as this one does.
+   * - `here`: this session goes to that mode, and the plan is approved: the agent carries it out from its next step,
+   *   which reads the conversation again (the system prompt changes).
+   * - `keepPlanning`: the agent revises the plan, with the person's words when they gave some.
+   */
+  async answerPlan(itemId: string, decision: PlanDecision, feedback?: string): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined) return
+    const interaction = interactionFor(controller.projection, itemId)
+    const item = controller.projection.conversation.items.find((candidate) => candidate.id === itemId)
+    const review = interaction?.kind === 'questions' ? interaction.questions.find((question) => question.planReview !== undefined) : undefined
+    if (item?.kind !== 'plan' || !item.answerable || item.state !== 'proposed' || review?.planReview === undefined) {
+      this.#env.log.warn(`The plan ${itemId} can no longer be answered here.`)
+      if (item?.kind === 'plan') this.#notice(words.failedAction('plan', 'That plan can no longer be answered here: it was answered already, or its turn ended. Nothing was changed.'))
+      return
+    }
+    const approve = review.planReview.approve
+    const settings = this.#env.settings()
+    const after = modeAfterPlan(settings)
+    switch (decision) {
+      case 'here': {
+        if (!(await this.#acceptMode(after, false))) return
+        // The answer first: the mode changes only once the plan is approved here (another window may have answered).
+        // dsh applies the mode at once, and ends plan mode before the plan's first step.
+        let approved = false
+        try {
+          approved = await controller.answerQuestion(itemId, [{ id: review.id, selected: [approve] }])
+        } catch (error) {
+          this.#env.log.warn(`The plan ${itemId} was not approved: ${message(error)}`)
+        }
+        if (!approved) {
+          this.#notice(words.failedAction('plan', 'The plan could not be approved here: it was answered already, or its turn ended. The mode stays as it was.'))
+          return
+        }
+        await controller.setMode(after)
+        return
+      }
+      case 'keepPlanning': {
+        const other = review.options.find((option) => option.label !== approve)?.label
+        const words = feedback?.trim() ?? ''
+        const answer: QuestionAnswer = { id: review.id, selected: other === undefined ? [] : [other], ...(words === '' ? {} : { custom: words }) }
+        if (!(await controller.answerQuestion(itemId, [answer]))) this.#env.log.warn(`The plan ${itemId} can no longer be answered here.`)
+        return
+      }
+      case 'newSession': {
+        if (!(await this.#acceptMode(after, true))) return
+        // The host's copy of the plan, as dsh asked about it: not what the page drew.
+        const plan = review.detail ?? ''
+        const thinking = controller.projection.conversation.thinking
+        if (!(await controller.dismissQuestion(itemId))) {
+          this.#env.log.warn(`The plan ${itemId} can no longer be answered here.`)
+          return
+        }
+        const next = await this.#create(after, thinking)
+        if (next === undefined) return
+        await next.send(planPrompt(plan), 'queue')
+        return
+      }
+    }
+  }
+
   /** Decline the questions an item shows: the agent is told the person chose not to answer. */
   async declineQuestion(itemId: string): Promise<void> {
+    const controller = this.#controller
+    const interaction = controller === undefined ? undefined : interactionFor(controller.projection, itemId)
+    // A plan's review is answered by its own three answers (answerPlan), never declined as questions are.
+    if (interaction?.kind === 'questions' && interaction.questions.some((question) => question.planReview !== undefined)) {
+      this.#env.log.warn(`The plan ${itemId} is answered by its own buttons, not declined.`)
+      return
+    }
     const declined = await this.#controller?.declineQuestion(itemId, 'The user chose not to answer these questions. Do not ask them again; go on without the answers, or stop and say what you need.')
     if (declined !== true) this.#env.log.warn(`The question ${itemId} can no longer be answered here.`)
+  }
+
+  // --- The sessions list (PLAN §4.8) ---
+
+  /** Open or close the list in the panel; opening it reads dsh's list again. */
+  async showSessions(show: boolean): Promise<void> {
+    this.#list = { ...this.#list, shown: show }
+    if (!show) this.#search = undefined
+    this.#refresh()
+    if (show) await this.reloadSessions()
+  }
+
+  /** Read dsh's session list again, and which sessions are archived. */
+  async reloadSessions(): Promise<void> {
+    await this.start()
+    const backend = this.#backend
+    if (backend === undefined || backend.state.kind !== 'ready') return
+    await this.#loadSessions(backend)
+    this.#refresh()
+  }
+
+  /** dsh's search of the sessions' own words, for what the list's box holds; an empty box ends it. */
+  async #searchSessions(query: string): Promise<void> {
+    const asked = ++this.#searchAsked
+    const backend = this.#backend
+    if (query.trim() === '' || backend === undefined) {
+      this.#search = undefined
+      this.#refresh()
+      return
+    }
+    if (!backend.capabilities.search) {
+      this.#search = { query, state: 'unavailable', more: false, matches: [] }
+      this.#refresh()
+      return
+    }
+    this.#search = { query, state: 'searching', more: false, matches: this.#search?.matches ?? [] }
+    this.#refresh()
+    try {
+      const found = await backend.searchSessions(query.trim())
+      if (asked !== this.#searchAsked) return
+      // The words around a match are the person's or the model's: drawn with their hidden characters named.
+      this.#search = {
+        query,
+        state: 'done',
+        more: found.hasMore,
+        matches: found.matches.filter((match) => !this.#isDeleted(match.sessionId)).map((match) => ({ id: match.sessionId, snippet: showControls(match.snippet.replace(/\s+/g, ' ').trim()) })),
+      }
+    } catch (error) {
+      if (asked !== this.#searchAsked) return
+      this.#env.log.warn(`dsh could not search the sessions: ${message(error)}`)
+      this.#search = { query, state: 'unavailable', more: false, matches: [] }
+    }
+    this.#refresh()
+  }
+
+  /**
+   * A session the page names, as dsh lists it: never one deleted here or in another window (dsh lists those until it
+   * next starts). Every session intent goes through this.
+   */
+  #listed(sessionId: string): SessionSummary | undefined {
+    const listed = this.#sessions.get(sessionId)
+    if (listed === undefined || this.#isDeleted(sessionId)) {
+      this.#env.log.warn(`Not done: ${sessionId} is not one of the agent's sessions.`)
+      if (listed !== undefined) {
+        // A row this window still shows: deleted in another window. Said, and the list read again.
+        this.#notice(words.failedAction('deleted', 'This session was deleted in another window.'))
+        void this.reloadSessions()
+      }
+      return undefined
+    }
+    return listed
+  }
+
+  /**
+   * Deleted, here or in another window: what this window last read, and what VS Code's global storage says now (another
+   * window may have deleted it since this one last read its list).
+   */
+  #isDeleted(sessionId: string): boolean {
+    return this.#deleted.has(sessionId) || parseIds(this.#env.recall(DELETED_KEY)).includes(sessionId)
+  }
+
+  /**
+   * Open a session the list shows. One of this folder's opens in the panel; another folder's opens in a new window on
+   * its folder, once the person has said so in VS Code's own dialog, and that window opens it (it is remembered as
+   * that folder's last session). Never an archived one, which refuses every step until it is restored, nor a
+   * subagent's, which dsh opens only through its parent.
+   */
+  async openListed(sessionId: string): Promise<void> {
+    const listed = this.#listed(sessionId)
+    if (listed === undefined || listed.parentSessionId !== undefined) return
+    if (this.#archived.has(sessionId)) {
+      this.#notice(words.failedAction('open', 'That session is archived, and does not run: restore it first, from its actions in the list.'))
+      return
+    }
+    if (this.#inFolder(listed.cwd)) {
+      if (sessionId !== this.#controller?.sessionId) await this.#open(sessionId)
+      this.#list = { ...this.#list, shown: false }
+      this.#search = undefined
+      this.#refresh()
+      return
+    }
+    if (listed.cwd === undefined) return
+    const name = showControls(basename(listed.cwd) || listed.cwd)
+    const sure = await this.#env.confirm(`Open the folder "${name}" in a new window?`, `${showControls(listed.cwd)}\n\nThe session is another folder's: it opens there, in a window of its own.`, 'Open folder')
+    if (!sure) return
+    await this.#env.remember(sessionKey(listed.cwd), sessionId)
+    await this.#env.openFolderWindow(listed.cwd)
+  }
+
+  /** Give a session a title of the person's own. */
+  async renameSession(sessionId: string, title: string): Promise<void> {
+    const backend = this.#backend
+    const words = title.replace(/\s+/g, ' ').trim()
+    if (backend === undefined || words === '' || this.#listed(sessionId) === undefined) return
+    await backend.renameSession(sessionId, words)
+    await this.#loadSessions(backend)
+    this.#refresh()
+  }
+
+  /**
+   * A branch: a new session with a session's history, up to the end of the turn a summary item of the open session
+   * closes (`at`), or up to its last finished turn. It is named after the first session's own title (as dsh keeps it,
+   * not as the panel shows it), and opens when it is this folder's.
+   */
+  async branchSession(sessionId: string, at?: string): Promise<void> {
+    const backend = this.#backend
+    const listed = this.#listed(sessionId)
+    if (backend === undefined || listed === undefined || !backend.capabilities.fork) return
+    let atSeq: number | undefined
+    if (at !== undefined) {
+      const controller = this.#controller
+      atSeq = controller?.sessionId === sessionId ? turnEndSeq(controller.projection, at) : undefined
+      if (atSeq === undefined) {
+        this.#notice(words.failedAction('branch', 'Fieldbook could not find where that turn ended: the branch was not made.'))
+        return
+      }
+    }
+    const branch = await backend.forkSession(sessionId, atSeq)
+    await backend.renameSession(branch, `${(listed.title ?? 'Untitled session').replace(/\s+/g, ' ').trim().slice(0, 180)} (branch)`).catch((error: unknown) => {
+      this.#env.log.warn(`The branch keeps its first session's title: ${message(error)}`)
+    })
+    await this.#loadSessions(backend)
+    if (this.#inFolder(listed.cwd) && listed.parentSessionId === undefined) await this.#open(branch)
+    this.#refresh()
+  }
+
+  /** Sessions being exported now: one editor for each, however often the page asks meanwhile. */
+  readonly #exporting = new Set<string>()
+
+  /** "Export as Markdown": the session's whole conversation, read from dsh, in a new editor. */
+  async exportSession(sessionId: string): Promise<void> {
+    const backend = this.#backend
+    const listed = this.#listed(sessionId)
+    if (backend === undefined || listed === undefined || this.#exporting.has(sessionId)) return
+    this.#exporting.add(sessionId)
+    try {
+      const events: readonly SessionEvent[] = await backend.readHistory(sessionId)
+      let projection = emptyProjection({ sessionId, cwd: listed.cwd })
+      projection = project(projection, { kind: 'older', events, hasMore: false })
+      const conversation = { ...projection.conversation, title: projection.conversation.title ?? (listed.title === undefined ? undefined : showControls(listed.title)) }
+      await this.#env.openDocument(conversationMarkdown(conversation, this.#now()), 'markdown')
+    } finally {
+      // A click is one export: the page's latch keeps a double click to one, and this the requests that overlap.
+      setTimeout(() => this.#exporting.delete(sessionId), EXPORT_PAUSE_MS).unref?.()
+    }
+  }
+
+  /**
+   * Archive a session, or restore it. An archived session does not run, so archiving one that runs stops it, once the
+   * person has said so in VS Code's own dialog. The panel leaves an archived session it shows.
+   */
+  async archiveSession(sessionId: string, archived: boolean): Promise<void> {
+    const backend = this.#backend
+    const listed = this.#listed(sessionId)
+    if (backend === undefined || listed === undefined || !backend.capabilities.archive) return
+    const running = listed.running || (this.#controller?.sessionId === sessionId && this.#controller.projection.conversation.running)
+    if (archived && running) {
+      const stop = await this.#env.confirm('Stop this session and archive it?', 'It is running. An archived session does not run: archiving it stops its turn, its subagents and its background commands.', 'Stop and archive')
+      if (!stop) return
+    }
+    await backend.setArchived(sessionId, archived, { stopActivity: archived && running })
+    if (archived && this.#controller?.sessionId === sessionId) this.#leaveSession()
+    await this.#loadSessions(backend)
+    this.#refresh()
+  }
+
+  /**
+   * Delete a session (PLAN §4.8), once the person has said so in VS Code's own dialog, which says what happens. dsh
+   * never deletes one, so Fieldbook stops it and archives it (which keeps it from running again), and deletes its
+   * folder and its projection cache, and its subagents', from its own dsh home. dsh keeps the ID in its archived set,
+   * and what it read of the session in memory until it next starts: every window hides the session meanwhile, and
+   * refuses anything asked of it.
+   */
+  async deleteSession(sessionId: string): Promise<void> {
+    const backend = this.#backend
+    const listed = this.#listed(sessionId)
+    if (backend === undefined || listed === undefined || !backend.capabilities.deleteSessions) return
+    const title = listed.title === undefined || listed.title.trim() === '' ? 'Untitled session' : showControls(listed.title.replace(/\s+/g, ' ').trim())
+    const sure = await this.#env.confirm(
+      `Delete "${title}"?`,
+      [
+        "If it is running, it is stopped first. Its conversation is then deleted from Fieldbook's agent: the session's own files, with its subagents' if it had any. This cannot be undone.",
+        'Until the agent next starts, it still holds what it read of the session in memory, and keeps its ID among the archived sessions; Fieldbook hides it in every window meanwhile.',
+        "The files it changed in your folder stay as they are, and so do long command outputs the agent set aside in the temporary folder, until the agent clears them.",
+      ].join('\n\n'),
+      'Delete',
+    )
+    if (!sure) return
+    // What dsh says now, not what this window last read: another window may have restored it, or started it.
+    await this.#loadSessions(backend)
+    const all = withDescendants(sessionId, this.#sessions.values())
+    await backend.setArchived(sessionId, true, { stopActivity: true })
+    if (all.includes(this.#controller?.sessionId ?? '')) this.#leaveSession()
+    try {
+      for (const id of all) {
+        // Remembered before its files go: a window started meanwhile hides it, whatever happens next.
+        await this.#markDeleted(id)
+        await backend.deleteSessionFiles(id)
+      }
+    } finally {
+      await this.#loadSessions(backend)
+      if (this.#search !== undefined) this.#search = { ...this.#search, matches: this.#search.matches.filter((match) => !this.#deleted.has(match.id)) }
+      this.#refresh()
+    }
+  }
+
+  /** A plan of the open conversation, as a Markdown document of its own: the host's copy, made inert. */
+  async #openPlan(itemId: string): Promise<void> {
+    const item = this.#controller?.projection.conversation.items.find((candidate) => candidate.id === itemId)
+    if (item?.kind !== 'plan' || this.#exporting.has(itemId)) return
+    // One editor per click, as for an export.
+    this.#exporting.add(itemId)
+    try {
+      await this.#env.openDocument(planDocument(item.markdown), 'markdown')
+    } finally {
+      setTimeout(() => this.#exporting.delete(itemId), EXPORT_PAUSE_MS).unref?.()
+    }
+  }
+
+  /**
+   * "Fieldbook: Reopen Last Session": the session this window had open before the one it shows; with none, the one
+   * this folder last had. Only one dsh lists, of this folder, neither archived nor deleted.
+   */
+  async reopenLastSession(): Promise<void> {
+    await this.start()
+    const backend = this.#backend
+    if (backend !== undefined && backend.state.kind === 'ready') await this.#loadSessions(backend)
+    const folder = this.#env.folder()
+    const previous = this.#previous
+    const target = previous !== undefined && previous !== this.#controller?.sessionId && this.#sessions.has(previous) ? previous : folder.kind === 'ok' ? this.#lastSession(folder.path) : undefined
+    if (target === undefined || target === this.#controller?.sessionId) {
+      this.#notice(words.failedAction('reopen', 'There is no other session of this folder to reopen.'))
+      return
+    }
+    await this.openListed(target)
+  }
+
+  /**
+   * The open session is archived (another window archived it): the panel leaves it, and says so with Restore. An
+   * archived session refuses every step.
+   */
+  #leaveIfArchived(): boolean {
+    const open = this.#controller?.sessionId
+    if (open === undefined || !this.#archived.has(open)) return false
+    this.#leaveSession()
+    this.#notice(words.sessionArchived(open))
+    return true
+  }
+
+  /** Whether the open session is archived, as dsh says now: it is then left, and the panel says so. */
+  async #openSessionArchived(): Promise<boolean> {
+    const backend = this.#backend
+    if (backend === undefined || !backend.capabilities.archive || this.#controller === undefined) return false
+    try {
+      this.#archived = new Set(await backend.archivedSessions())
+    } catch (error) {
+      this.#env.log.warn(`Could not read which sessions are archived: ${message(error)}`)
+      return false
+    }
+    const left = this.#leaveIfArchived()
+    if (left) this.#refresh()
+    return left
+  }
+
+  /** A session deleted: hidden from now on, in this window and (through VS Code's global storage) in every other. */
+  async #markDeleted(sessionId: string): Promise<void> {
+    this.#deleted = new Set([...parseIds(this.#env.recall(DELETED_KEY)), ...this.#deleted, sessionId])
+    await this.#env.remember(DELETED_KEY, JSON.stringify([...this.#deleted]))
+  }
+
+  /** The panel leaves the session it shows (archived or deleted): it shows a new one, not started yet. */
+  #leaveSession(): void {
+    this.#controller?.close()
+    this.#controller = undefined
+    this.#sessionFolder = undefined
+    const folder = this.#env.folder()
+    if (folder.kind === 'ok') void this.#env.remember(sessionKey(folder.path), undefined)
+  }
+
+  /** Change, take back, or steer into the running turn, a message that waits: only one the conversation shows waiting. */
+  async #updateQueued(id: string, how: 'edit' | 'remove' | 'steer', text?: string): Promise<void> {
+    const controller = this.#controller
+    const queued = controller?.projection.conversation.queued.find((message) => message.id === id)
+    if (controller === undefined || queued === undefined) {
+      this.#env.log.warn(`The message ${id} no longer waits: it was not changed.`)
+      this.#notice(words.failedAction('queue', 'That message no longer waits: the agent took it, or it was taken back. Nothing was changed.'))
+      if (how === 'edit' && text !== undefined) this.#giveBack(text)
+      return
+    }
+    if (how === 'edit') {
+      const content = text === undefined ? undefined : editedQueued(controller.projection, id, text)
+      if (content === undefined) {
+        this.#notice(words.failedAction('queue', 'That message can be taken back, not changed: it carries a picture.'))
+        return
+      }
+      try {
+        await controller.updateQueue(id, { kind: 'edit', content })
+      } catch (error) {
+        // dsh did not make the change (the agent took the message as it was, say): the words go back to the box.
+        if (text !== undefined) this.#giveBack(text)
+        throw error
+      }
+    } else if (how === 'remove') {
+      await controller.updateQueue(id, { kind: 'remove' })
+    } else {
+      if (queued.steering) return
+      await controller.updateQueue(id, { kind: 'steer' })
+    }
   }
 
   /** A new session in the folder; the one open stays as it is in the agent. */
@@ -524,6 +1079,12 @@ export class FieldbookHost {
       case 'showOutput':
         await this.#showOutput(target)
         return
+      case 'restoreSession':
+        if (target === undefined) return
+        this.#notices.delete(words.sessionArchived(target).id)
+        await this.archiveSession(target, false)
+        await this.openListed(target)
+        return
     }
   }
 
@@ -568,8 +1129,8 @@ export class FieldbookHost {
 
   /** Open another session of this folder in the panel: only one the agent lists, in this folder. */
   async #openOther(sessionId: string | undefined): Promise<void> {
-    const listed = sessionId === undefined ? undefined : this.#sessions.get(sessionId)
-    if (sessionId === undefined || listed === undefined || !this.#inFolder(listed.cwd)) {
+    const listed = sessionId === undefined ? undefined : this.#listed(sessionId)
+    if (sessionId === undefined || listed === undefined || !this.#inFolder(listed.cwd) || this.#archived.has(sessionId)) {
       this.#env.log.warn(`Not opened: ${sessionId ?? 'no session'} is not a session of this folder.`)
       return
     }
@@ -660,11 +1221,27 @@ export class FieldbookHost {
     }
     if (backend.state.kind !== 'ready') return
     await this.#loadSessions(backend)
-    const last = this.#env.recall(sessionKey(folder.path))
-    if (last !== undefined && this.#sessions.has(last) && this.#controller === undefined) {
+    const last = this.#lastSession(folder.path)
+    if (last !== undefined && this.#controller === undefined) {
       await this.#open(last).catch((error: unknown) => this.#env.log.warn(`Could not open the session this folder last had: ${message(error)}`))
     }
     this.#refresh()
+  }
+
+  /**
+   * The session a folder reopens with: the one it last had open in any window (by its name in VS Code, or by its real
+   * path, which is dsh's), while dsh lists it and it is neither archived nor deleted; otherwise the newest of the
+   * folder's own sessions that has a conversation.
+   */
+  #lastSession(folder: string): string | undefined {
+    const usable = (id: string | undefined): id is string => id !== undefined && this.#sessions.has(id) && !this.#archived.has(id) && !this.#deleted.has(id)
+    for (const key of [folder, this.#folderReal]) {
+      const remembered = key === undefined ? undefined : this.#env.recall(sessionKey(key))
+      if (usable(remembered)) return remembered
+    }
+    return [...this.#sessions.values()]
+      .filter((session) => this.#inFolder(session.cwd) && session.parentSessionId === undefined && !session.blank && usable(session.sessionId))
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]?.sessionId
   }
 
   /** This window answers a request: it no longer waits, here or for any session (no word of it comes back). */
@@ -717,6 +1294,7 @@ export class FieldbookHost {
           interaction: asked.interaction,
           answer: (answers) => this.#answered(eventId, () => asked.answer(answers)),
           decline: (message) => this.#answered(eventId, () => asked.decline(message)),
+          dismiss: () => this.#answered(eventId, () => asked.dismiss()),
         }
         this.#pendingQuestions.set(eventId, request)
         if (request.interaction.sessionId === this.#controller?.sessionId) this.#controller.addQuestion(request)
@@ -751,9 +1329,25 @@ export class FieldbookHost {
   }
 
   async #loadSessions(backend: AgentBackend): Promise<void> {
+    if (backend.capabilities.archive) {
+      try {
+        this.#archived = new Set(await backend.archivedSessions())
+      } catch (error) {
+        this.#env.log.warn(`Could not read which sessions are archived: ${message(error)}`)
+      }
+      this.#leaveIfArchived()
+    }
     try {
       const sessions = await backend.listSessions()
       this.#sessions = new Map(sessions.map((session) => [session.sessionId, session]))
+      // What other windows deleted meanwhile, with this one's. dsh forgets a deleted session at its next start: from
+      // then on there is nothing to hide.
+      const saved = parseIds(this.#env.recall(DELETED_KEY))
+      const merged = new Set([...saved, ...this.#deleted])
+      const kept = [...merged].filter((id) => this.#sessions.has(id))
+      this.#deleted = new Set(kept)
+      if (kept.length !== saved.length || kept.some((id, index) => saved[index] !== id)) void this.#env.remember(DELETED_KEY, JSON.stringify(kept))
+      if (this.#controller !== undefined && this.#deleted.has(this.#controller.sessionId)) this.#leaveSession()
       const open = this.#controller === undefined ? undefined : this.#sessions.get(this.#controller.sessionId)
       if (open !== undefined) this.#controller?.listedRunning(open.running)
     } catch (error) {
@@ -825,12 +1419,14 @@ export class FieldbookHost {
   }
 
   #adopt(controller: SessionController, folder: string): void {
+    if (this.#controller !== undefined && this.#controller.sessionId !== controller.sessionId) this.#previous = this.#controller.sessionId
     this.#controller?.close()
     this.#controller = controller
     this.#sessionFolder = folder
     for (const request of this.#pendingApprovals.values()) if (request.interaction.sessionId === controller.sessionId) controller.addApproval(request)
     for (const request of this.#pendingQuestions.values()) if (request.interaction.sessionId === controller.sessionId) controller.addQuestion(request)
     void this.#env.remember(sessionKey(folder), controller.sessionId)
+    if (this.#folderReal !== undefined && this.#folderReal !== folder) void this.#env.remember(sessionKey(this.#folderReal), controller.sessionId)
     this.#refresh()
   }
 
@@ -945,6 +1541,9 @@ export class FieldbookHost {
   #refresh(): void {
     if (this.#disposed) return
     this.#lookAtRealLocations()
+    // The open session, in view: seen up to now.
+    const open = this.#controller === undefined ? undefined : this.#sessions.get(this.#controller.sessionId)
+    if (this.#visible && open !== undefined) this.#seen.mark(open.sessionId, open.updatedAt)
     const state = this.#compose()
     this.#state = state
     const projection = this.#controller?.projection
@@ -1011,6 +1610,43 @@ export class FieldbookHost {
       settings: { sendWithEnter: settings.sendWithEnter, showThinking: settings.showThinking },
       folder: folderView(this.#env.folder()),
       privacy: this.#privacyNotes(),
+      sessions: this.#sessionsView(),
+    }
+  }
+
+  #sessionsView(): SessionsView {
+    const capabilities = this.#backend?.capabilities
+    const controller = this.#controller
+    const waiting = new Set([...this.#pendingApprovals.values(), ...this.#pendingQuestions.values()].map((request) => request.interaction.sessionId))
+    const conversation = controller?.projection.conversation
+    const activity = controller?.projection.activity
+    const current: SessionStatus | undefined =
+      conversation === undefined || activity === undefined
+        ? undefined
+        : activity.waitingApproval || activity.waitingQuestion
+          ? 'waiting'
+          : conversation.running
+            ? 'running'
+            : conversation.items.length === 0 && activity.lastTurn === undefined
+              ? 'new'
+              : activity.continuable || activity.lastTurn?.outcome === 'error'
+                ? 'failed'
+                : 'finished'
+    return {
+      ...this.#list,
+      rows: sessionRows({
+        sessions: this.#sessions.values(),
+        archived: this.#archived,
+        deleted: this.#deleted,
+        waiting,
+        seen: this.#seen.all,
+        current: conversation === undefined ? undefined : { id: conversation.sessionId, status: current, title: conversation.title },
+        inFolder: (cwd) => this.#inFolder(cwd),
+        allFolders: this.#list.allFolders,
+        showArchived: this.#list.archived,
+      }),
+      search: this.#search,
+      can: { search: capabilities?.search === true, branch: capabilities?.fork === true, archive: capabilities?.archive === true, delete: capabilities?.deleteSessions === true },
     }
   }
 
@@ -1123,6 +1759,17 @@ function withoutWordsNotWritten(status: StatusLine | undefined, conversation: Pa
   if (status === undefined || !status.actions.some((action) => action.id === 'sendAgain')) return status
   if (conversation?.items.some((item) => item.kind === 'user') === true) return status
   return { ...status, actions: status.actions.map((action) => (action.id === 'sendAgain' ? { id: 'continue', label: 'Continue' } : action)) }
+}
+
+/** Session IDs, from what `remember` was given: none when it was not a list of them. */
+function parseIds(saved: string | undefined): string[] {
+  if (saved === undefined) return []
+  try {
+    const value: unknown = JSON.parse(saved)
+    return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string').slice(-500) : []
+  } catch {
+    return []
+  }
 }
 
 /** The key under which the session a folder last had is remembered. */

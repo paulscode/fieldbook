@@ -125,12 +125,22 @@ export class VsCodeEnvironment implements HostEnvironment {
   }
 
   async remember(key: string, value: string | undefined): Promise<void> {
-    await this.#context.workspaceState.update(key, value)
+    // For every window: a folder opened in another window, or in a workspace of several, reopens its session too.
+    await this.#context.globalState.update(key, value)
   }
 
   recall(key: string): string | undefined {
-    const value = this.#context.workspaceState.get<unknown>(key)
+    const value = this.#context.globalState.get<unknown>(key) ?? this.#context.workspaceState.get<unknown>(key)
     return typeof value === 'string' ? value : undefined
+  }
+
+  async openDocument(content: string, language: 'markdown'): Promise<void> {
+    const document = await vscode.workspace.openTextDocument({ language, content })
+    await vscode.window.showTextDocument(document, { preview: false })
+  }
+
+  async openFolderWindow(path: string): Promise<void> {
+    await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(path), { forceNewWindow: true })
   }
 
   async openFile(path: string, line?: number, endLine?: number): Promise<void> {

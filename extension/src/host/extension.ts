@@ -4,6 +4,7 @@
 import * as vscode from 'vscode'
 import type { HostMessage } from '../shared/bridge.ts'
 import type { Mode } from '../shared/model.ts'
+import { noIcons } from '../shared/text.ts'
 import { GatewayBackend } from './backend/gateway-backend.ts'
 import { openAgent } from './backend/connection.ts'
 import { FieldbookHost } from './host.ts'
@@ -60,6 +61,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     onRejected: (message) => log.warn(`The panel sent something Fieldbook does not act on: ${JSON.stringify(message).slice(0, 200)}`),
   })
   let unsubscribe = state.host.onState((next) => bridge.update(next))
+  let unsubscribeDraft = state.host.onDraft((text) => bridge.draft(text))
 
   const view = new FieldbookView(context.extensionUri, {
     onReady: (send) => {
@@ -100,6 +102,37 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       await state.host.handle({ type: 'action', action: 'newSession' })
     }),
     vscode.commands.registerCommand('fieldbook.stop', () => state.host.handle({ type: 'stop' })),
+    // "Fieldbook: Steer": what the message box holds goes into the running turn, as its Steer button sends it.
+    vscode.commands.registerCommand('fieldbook.steer', async () => {
+      await reveal()
+      bridge.steer()
+    }),
+    vscode.commands.registerCommand('fieldbook.reopenLastSession', async () => {
+      await reveal()
+      await state.host.reopenLastSession()
+    }),
+    // The view's ≡ button: the list in the panel, opened or closed.
+    vscode.commands.registerCommand('fieldbook.sessionsList', async () => {
+      await reveal()
+      await state.host.handle({ type: 'showSessions', show: !state.host.state.sessions.shown })
+    }),
+    vscode.commands.registerCommand('fieldbook.showSessions', async () => {
+      // VS Code's own picker of this folder's sessions, which a screen reader knows well; the panel's list has the rest.
+      await reveal()
+      await state.host.reloadSessions()
+      const words: Readonly<Record<string, string>> = { running: 'running', waiting: 'needs you', finished: 'finished', failed: 'failed', new: 'not started' }
+      const items = state.host.state.sessions.rows
+        .filter((row) => row.inFolder && row.parentId === undefined)
+        .map((row) => ({
+          // The title is the model's words: an icon it names ($(…)) is shown as the text it is, never drawn.
+          label: `${row.current ? '$(arrow-right) ' : ''}${noIcons(row.title)}`,
+          description: [words[row.status] ?? row.status, row.unread ? 'unread' : '', row.archived ? 'archived' : '', row.current ? 'open here' : ''].filter((word) => word !== '').join(' · '),
+          detail: row.updatedAt === undefined ? undefined : new Date(row.updatedAt).toLocaleString(),
+          id: row.id,
+        }))
+      const picked = await vscode.window.showQuickPick(items, { title: 'Fieldbook: the sessions of this folder', placeHolder: 'Type to find a session by its title', matchOnDescription: true })
+      if (picked !== undefined) await state.host.handle({ type: 'openSession', id: picked.id })
+    }),
     vscode.commands.registerCommand('fieldbook.switchMode', async () => {
       const picked = await vscode.window.showQuickPick(
         state.host.state.composer.modes.map((mode) => ({ label: mode.label, detail: mode.description, mode: mode.mode })),
@@ -127,6 +160,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     vscode.window.onDidChangeActiveTextEditor(changed),
     vscode.window.onDidChangeTextEditorSelection(changed),
     { dispose: () => unsubscribe() },
+    { dispose: () => unsubscribeDraft() },
   )
 
   if (!testing) return {}
@@ -135,9 +169,11 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       host: () => state.host,
       restart: (overrides) => {
         unsubscribe()
+        unsubscribeDraft()
         void state.host.dispose()
         state.host = new FieldbookHost({ ...defaults, ...overrides })
         unsubscribe = state.host.onState((next) => bridge.update(next))
+        unsubscribeDraft = state.host.onDraft((text) => bridge.draft(text))
         state.host.setVisible(visible)
         bridge.update(state.host.state)
         return state.host

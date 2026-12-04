@@ -1,7 +1,10 @@
 // The AgentBackend over dsh's web gateway, at the pinned version: the shared gateway client and its calls, through
 // one connection that comes back by itself after the agent restarts or the socket drops.
-import { realpath } from 'node:fs/promises'
+import { lstat, readdir, realpath, rm } from 'node:fs/promises'
+import { join } from 'node:path'
 import {
+  archivedSessions,
+  archiveSession,
   cancelTurn,
   checkSessionFolder,
   createSession,
@@ -12,11 +15,14 @@ import {
   modelCatalog,
   promptSession,
   renameSession,
+  searchSessions,
   selectModel,
   sessionEvents,
   setAgentSubagentLimit,
+  unarchiveSession,
+  updateQueue,
 } from '@fieldbook/shared'
-import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionEvent, SessionMatch, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import { FolderRefusedError } from './AgentBackend.ts'
 import type {
@@ -35,20 +41,35 @@ import type { ConnectionState, LiveConnection, OpenedAgent } from './connection.
 
 /**
  * What this adapter does, and its contract tests show it doing against the pinned dsh: no more. dsh at the pin does
- * the rest too (plan review, fork, compact, goals, subagent limits); each is claimed once it is driven and tested.
+ * the rest too (compact, goals, subagent limits); each is claimed once it is driven and tested.
  */
 export const GATEWAY_CAPABILITIES: BackendCapabilities = {
   streaming: true,
   history: true,
   steer: true,
   perSessionMode: true,
-  planReview: false,
+  planReview: true,
   questions: true,
-  fork: false,
+  fork: true,
   compact: false,
   goals: false,
   subagents: false,
+  search: true,
+  archive: true,
+  deleteSessions: true,
 }
+
+/**
+ * How much history a follow's snapshot and each older page hold: whole turns, at least a screenful of messages, at
+ * most a few hundred (a turn longer than that is cut where the messages run out).
+ */
+export const HISTORY_PAGE: { readonly maxMessages: number; readonly turnWindow: TurnWindow } = { maxMessages: 200, turnWindow: { minMessages: 30, minTurns: 1 } }
+
+/**
+ * The shape of dsh's session IDs, which name a session's own folder in its home: `session-<uuid>` for a session, a
+ * bare UUID for a subagent's (dsh-subagent names its children so). Nothing else is deleted.
+ */
+export const SESSION_ID = /^(session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 /** dsh's permission presets for Fieldbook's modes. Plan is read-only with dsh's plan mode on. */
 const PERMISSION: Readonly<Record<Mode, string>> = {
@@ -102,6 +123,7 @@ export class GatewayBackend implements AgentBackend {
               interaction,
               answer: (answers) => channel.answerQuestions(interaction.eventId, answers),
               decline: (message) => channel.decline(interaction.eventId, message),
+              dismiss: () => channel.dismiss(interaction.eventId),
             }
             for (const listener of [...this.#questionListeners]) listener(request)
           } else {
@@ -146,6 +168,72 @@ export class GatewayBackend implements AgentBackend {
     return subscribe(this.#sessionListeners, listener)
   }
 
+  archivedSessions(): Promise<readonly string[]> {
+    return this.#call((client) => archivedSessions(client))
+  }
+
+  async setArchived(sessionId: string, archived: boolean, options: { readonly stopActivity?: boolean } = {}): Promise<void> {
+    if (archived) await this.#call((client) => archiveSession(client, sessionId, { stopActivity: options.stopActivity === true }))
+    else await this.#call((client) => unarchiveSession(client, sessionId))
+  }
+
+  searchSessions(query: string): Promise<{ readonly matches: readonly SessionMatch[]; readonly hasMore: boolean }> {
+    return this.#call((client) => searchSessions(client, query))
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<string> {
+    return (await this.#call((client) => renameSession(client, sessionId, title))).title
+  }
+
+  async forkSession(sessionId: string, atSeq?: number): Promise<string> {
+    return (await this.#call((client) => forkSession(client, sessionId, atSeq))).sessionId
+  }
+
+  async readHistory(sessionId: string): Promise<readonly SessionEvent[]> {
+    const pages: (readonly SessionEvent[])[] = []
+    let before: number | undefined
+    // Pinned to the end the first page read, so that what happens meanwhile does not shift the pages.
+    let through: number | undefined
+    for (;;) {
+      const page = await this.#call((client) => sessionEvents(client, sessionId, { maxMessages: 500, ...(before === undefined ? {} : { beforeSeq: before }), ...(through === undefined ? {} : { throughSeq: through }) }))
+      through ??= page.cursor
+      pages.unshift(page.events)
+      const oldest = page.events[0]?.seq
+      if (!page.hasMore || oldest === undefined || oldest === before) break
+      before = oldest
+    }
+    return pages.flat()
+  }
+
+  async deleteSessionFiles(sessionId: string): Promise<boolean> {
+    // Only what is named as dsh names a session's, found where dsh keeps them: its folder,
+    // `<dsh home>/sessions/<folder>/<id>`, and its projection cache, `<dsh home>/storages/session_projcache/sessions/
+    // <id>.json` (which holds its words too); none of them reached through a link. Nothing a page or a session's own
+    // words name.
+    if (!SESSION_ID.test(sessionId)) throw new Error(`"${sessionId.slice(0, 80)}" is not the name of one of dsh's sessions.`)
+    let found = await removeFile(join(this.#options.paths.dshHome, 'storages', 'session_projcache', 'sessions'), `${sessionId}.json`)
+    const sessions = join(this.#options.paths.dshHome, 'sessions')
+    let folders: string[]
+    try {
+      if (!(await lstat(sessions)).isDirectory()) return false
+      folders = await readdir(sessions)
+    } catch {
+      return false
+    }
+    for (const folder of folders) {
+      const parent = join(sessions, folder)
+      const target = join(parent, sessionId)
+      try {
+        if (!(await lstat(parent)).isDirectory() || !(await lstat(target)).isDirectory()) continue
+      } catch {
+        continue
+      }
+      await rm(target, { recursive: true, force: true })
+      found = true
+    }
+    return found
+  }
+
   async createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle> {
     // The session-folder rule, on the folder as the kernel finds it (links followed): a session in the home folder,
     // a system folder, /tmp, or one of Fieldbook's own could rewrite what keeps the agent in check.
@@ -184,7 +272,7 @@ export class GatewayBackend implements AgentBackend {
     return {
       sessionId,
       history: async (beforeSeq) => {
-        const page = await call((client) => sessionEvents(client, sessionId, beforeSeq === undefined ? { maxMessages: 50 } : { beforeSeq, maxMessages: 50 }))
+        const page = await call((client) => sessionEvents(client, sessionId, beforeSeq === undefined ? HISTORY_PAGE : { beforeSeq, ...HISTORY_PAGE }))
         return { events: page.events, more: page.hasMore }
       },
       prompt: async (content, options) => {
@@ -208,6 +296,7 @@ export class GatewayBackend implements AgentBackend {
       },
       fork: async (atSeq) => (await call((client) => forkSession(client, sessionId, atSeq))).sessionId,
       compact: () => command('/compact'),
+      updateQueue: (itemId, action) => call((client) => updateQueue(client, sessionId, itemId, action)),
       close: () => {
         this.#followers.delete(follower)
         follower.close()
@@ -322,30 +411,40 @@ class Follower {
   }
 
   async start(client: GatewayClient): Promise<void> {
-    this.#stream = await followSession(client, this.sessionId, {
-      onFrame: (frame) => {
-        if (this.#closed) return
-        switch (frame.type) {
-          case 'snapshot':
-            for (const event of frame.events) this.#note(event.type, event.data)
-            this.#handlers.onSnapshot(frame)
-            return
-          case 'event':
-            this.#note(frame.event.type, frame.event.data)
-            this.#handlers.onEvent(frame.event)
-            return
-          case 'assistant-stream':
-            this.#handlers.onStream(frame.frame)
-            return
-          case 'unknown':
-            return
-        }
+    this.#stream = await followSession(
+      client,
+      this.sessionId,
+      {
+        onFrame: (frame) => {
+          if (this.#closed) return
+          switch (frame.type) {
+            case 'snapshot': {
+              // dsh's summary says whether plan mode is on, when the events shown begin after it was switched.
+              const plan = frame.projections['plan']
+              if (typeof plan === 'object' && plan !== null && typeof (plan as { active?: unknown }).active === 'boolean') this.planActive = (plan as { active: boolean }).active
+              for (const event of frame.events) this.#note(event.type, event.data)
+              this.#handlers.onSnapshot(frame)
+              return
+            }
+            case 'event':
+              this.#note(frame.event.type, frame.event.data)
+              this.#handlers.onEvent(frame.event)
+              return
+            case 'assistant-stream':
+              this.#handlers.onStream(frame.frame)
+              return
+            case 'unknown':
+              return
+          }
+        },
+        onError: (error) => {
+          // A lost socket is the connection's to handle: it follows again once it is back.
+          if (error.code !== 'client/disconnected') this.#log?.(`Following ${this.sessionId} stopped: ${error.message}`)
+        },
       },
-      onError: (error) => {
-        // A lost socket is the connection's to handle: it follows again once it is back.
-        if (error.code !== 'client/disconnected') this.#log?.(`Following ${this.sessionId} stopped: ${error.message}`)
-      },
-    })
+      // The snapshot begins where a turn does: a turn that ran while no window watched is drawn whole when it opens.
+      HISTORY_PAGE,
+    )
   }
 
   restart(client: GatewayClient): void {
@@ -364,6 +463,17 @@ class Follower {
   #note(type: string, data: unknown): void {
     if (type === 'plan/mode' && typeof data === 'object' && data !== null) this.planActive = (data as { active?: unknown }).active === true
   }
+}
+
+/** Remove a plain file of a folder, neither of them a link: whether there was one. */
+async function removeFile(folder: string, name: string): Promise<boolean> {
+  try {
+    if (!(await lstat(folder)).isDirectory() || !(await lstat(join(folder, name))).isFile()) return false
+  } catch {
+    return false
+  }
+  await rm(join(folder, name), { force: true })
+  return true
 }
 
 function subscribe<T>(listeners: Set<(value: T) => void>, listener: (value: T) => void): Disposable {

@@ -27,11 +27,15 @@ import type {
   PanelState,
   Phase,
   PlanItem,
+  PlanState,
   ProposedChange,
   Question,
   QuestionItem,
   QueuedMessage,
   ServerView,
+  SessionRow,
+  SessionStatus,
+  SessionsView,
   StatusLine,
   SummaryItem,
   TextItem,
@@ -105,7 +109,7 @@ export function tagged<T>(tag: string, shapes: Readonly<Record<string, Guard<T>>
 // --- The model, field by field ---
 
 const MODES = oneOf<Mode>('edit', 'askBeforeEdits', 'plan', 'fullAccess')
-const ACTION_IDS = oneOf<ActionId>('install', 'update', 'checkAgain', 'startAgent', 'openFolder', 'manageTrust', 'runDoctor', 'showLog', 'retry', 'tryNow', 'sendAgain', 'continue', 'newSession', 'chooseFolder', 'openSession', 'showOutput')
+const ACTION_IDS = oneOf<ActionId>('install', 'update', 'checkAgain', 'startAgent', 'openFolder', 'manageTrust', 'runDoctor', 'showLog', 'retry', 'tryNow', 'sendAgain', 'continue', 'newSession', 'chooseFolder', 'openSession', 'showOutput', 'restoreSession')
 const TONES = oneOf('info', 'warning', 'error')
 
 const isLineRange = record<LineRange>({ start: isNumber, end: isNumber })
@@ -200,7 +204,15 @@ const isQuestion = record<Question>({
   multiSelect: isBoolean,
 })
 const isQuestionItem = record<QuestionItem>({ ...base, kind: oneOf('question'), callId: optional(isString), questions: arrayOf(isQuestion), state: oneOf('waiting', 'answered', 'gone'), answerable: isBoolean })
-const isPlan = record<PlanItem>({ ...base, kind: oneOf('plan'), callId: optional(isString), markdown: isString, state: oneOf('proposed', 'approved', 'rejected') })
+const isPlan = record<PlanItem>({
+  ...base,
+  kind: oneOf('plan'),
+  callId: optional(isString),
+  title: optional(isString),
+  markdown: isString,
+  state: oneOf<PlanState>('proposed', 'approved', 'rejected', 'set-aside'),
+  answerable: isBoolean,
+})
 const isNoticeItem = record<NoticeItem>({
   ...base,
   kind: oneOf('notice'),
@@ -234,7 +246,7 @@ export const isItem: Guard<Item> = tagged<Item>('kind', {
   summary: isSummary,
 })
 
-const isQueued = record<QueuedMessage>({ id: isString, text: isString, chips: arrayOf(isChip), steering: isBoolean })
+const isQueued = record<QueuedMessage>({ id: isString, text: isString, chips: arrayOf(isChip), steering: isBoolean, editable: isBoolean })
 
 const CONVERSATION_FIELDS = {
   sessionId: isString,
@@ -291,6 +303,35 @@ const isComposer = record<Composer>({
 const isNotice = record<PanelNotice>({ id: isString, tone: TONES, text: isString, actions: arrayOf(isAction) })
 const isSettings = record<PanelSettings>({ sendWithEnter: isBoolean, showThinking: oneOf('folded', 'open', 'hidden') })
 
+const isSessionRow = record<SessionRow>({
+  id: isString,
+  title: isString,
+  editTitle: isString,
+  folderName: isString,
+  inFolder: isBoolean,
+  status: oneOf<SessionStatus>('running', 'waiting', 'finished', 'failed', 'new'),
+  updatedAt: optional(isNumber),
+  unread: isBoolean,
+  current: isBoolean,
+  archived: isBoolean,
+  parentId: optional(isString),
+})
+const isSessions = record<SessionsView>({
+  shown: isBoolean,
+  allFolders: isBoolean,
+  archived: isBoolean,
+  rows: arrayOf(isSessionRow),
+  search: optional(
+    record<NonNullable<SessionsView['search']>>({
+      query: isString,
+      state: oneOf('searching', 'done', 'unavailable'),
+      more: isBoolean,
+      matches: arrayOf(record<NonNullable<SessionsView['search']>['matches'][number]>({ id: isString, snippet: isString })),
+    }),
+  ),
+  can: record<SessionsView['can']>({ search: isBoolean, branch: isBoolean, archive: isBoolean, delete: isBoolean }),
+})
+
 /** Every field of the state but the conversation: a `set` patch is checked by its key's guard. */
 export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversation'>]-?: Guard<PanelState[K]> } = {
   blocker: optional(isBlocker),
@@ -302,6 +343,7 @@ export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversat
   composer: isComposer,
   notices: arrayOf(isNotice),
   settings: isSettings,
+  sessions: isSessions,
 }
 
 export const isPanelState = record<PanelState>({ ...STATE_FIELDS, conversation: optional(isConversation) })

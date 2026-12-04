@@ -3,8 +3,8 @@
 import type { Mode } from '../shared/model.ts'
 import type { HostSettings } from './host.ts'
 
-/** The modes a setting may name; Plan and Full access are not offered by the MVP. */
-const MODES: readonly Mode[] = ['edit', 'askBeforeEdits']
+/** The modes a setting may name for new sessions. Full access is chosen each time, never by a setting. */
+const MODES: readonly Mode[] = ['edit', 'askBeforeEdits', 'plan']
 
 /** Read the settings through a getter like VS Code's `WorkspaceConfiguration.get`. */
 export function readSettings(get: (key: string) => unknown): HostSettings {

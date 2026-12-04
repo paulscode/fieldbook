@@ -1,8 +1,10 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
-import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QuestionsInteraction, SessionEvent, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionMatch, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
+import { SESSION_ID } from '../src/host/backend/gateway-backend.ts'
+import { randomUUID } from 'node:crypto'
 import type { Mode } from '../src/shared/model.ts'
 
 const CAPABILITIES: BackendCapabilities = {
@@ -10,12 +12,15 @@ const CAPABILITIES: BackendCapabilities = {
   history: true,
   steer: true,
   perSessionMode: true,
-  planReview: false,
+  planReview: true,
   questions: true,
-  fork: false,
+  fork: true,
   compact: false,
   goals: false,
   subagents: false,
+  search: true,
+  archive: true,
+  deleteSessions: true,
 }
 
 interface FakeSession {
@@ -27,6 +32,10 @@ interface FakeSession {
   seq: number
   turn: number
   mode: Mode
+  title: string | undefined
+  updatedAt: number
+  running: boolean
+  parent: string | undefined
 }
 
 export class FakeBackend implements AgentBackend {
@@ -37,7 +46,26 @@ export class FakeBackend implements AgentBackend {
   readonly prompts: { readonly sessionId: string; readonly parts: readonly PromptPart[]; readonly how: string }[] = []
   readonly answers: { readonly eventId: string; readonly decision: ApprovalDecision }[] = []
   /** What questions were answered with, or the message they were declined with. */
-  readonly questionAnswers: { readonly eventId: string; readonly answers?: readonly QuestionAnswer[]; readonly declined?: string }[] = []
+  readonly questionAnswers: { readonly eventId: string; readonly answers?: readonly QuestionAnswer[]; readonly declined?: string; readonly dismissed?: true }[] = []
+  /** Every change asked of a waiting message, in order. */
+  readonly queueUpdates: { readonly sessionId: string; readonly itemId: string; readonly action: QueueAction }[] = []
+  readonly archived = new Set<string>()
+  /** Sessions whose files were deleted. */
+  readonly deletedFiles: string[] = []
+  /** dsh refuses changes to waiting messages (the agent took them meanwhile). */
+  failQueue = false
+  /** dsh refuses answers to plan reviews (the review ended meanwhile). */
+  failPlanAnswers = false
+  /** Sessions whose files cannot be deleted. */
+  readonly failDelete = new Set<string>()
+  /** Every archive asked, with whether running work was to be stopped. */
+  readonly archiveCalls: { readonly sessionId: string; readonly archived: boolean; readonly stopActivity: boolean }[] = []
+  /** Branches made: from which session, at which seq. */
+  readonly forks: { readonly from: string; readonly atSeq: number | undefined; readonly id: string }[] = []
+  /** What a search finds, by the query. */
+  readonly found = new Map<string, readonly SessionMatch[]>()
+  /** Every search asked, in order. */
+  readonly searches: string[] = []
   readonly #questionListeners = new Set<(request: QuestionRequest) => void>()
   readonly created: NewSession[] = []
   /** The modes sessions were switched to. */
@@ -78,7 +106,90 @@ export class FakeBackend implements AgentBackend {
   async listSessions(filter: { readonly cwd?: string } = {}): Promise<SessionSummary[]> {
     return [...this.#sessions.values()]
       .filter((session) => filter.cwd === undefined || session.cwd === filter.cwd)
-      .map((session) => ({ sessionId: session.id, cwd: session.cwd, updatedAt: 0, running: false, blank: false, agentAvailable: true, parentSessionId: undefined, origin: undefined, title: undefined, projections: {} }))
+      .map((session) => ({
+        sessionId: session.id,
+        cwd: session.cwd,
+        updatedAt: session.updatedAt,
+        running: session.running,
+        blank: session.turn === 0,
+        agentAvailable: true,
+        parentSessionId: session.parent,
+        origin: session.parent === undefined ? undefined : 'subagent',
+        title: session.title,
+        projections: session.title === undefined ? {} : { title: session.title },
+      }))
+  }
+
+  /** A session as dsh might have it from another window or an earlier day: in a folder, with a title and a time. */
+  addSession(options: { readonly cwd: string; readonly title?: string; readonly updatedAt?: number; readonly running?: boolean; readonly parent?: string; readonly turns?: number }): string {
+    // As dsh names them: `session-<uuid>`, and a subagent's session a bare UUID.
+    const id = options.parent === undefined ? `session-${randomUUID()}` : randomUUID()
+    this.#sessions.set(id, { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: options.turns ?? 1, mode: 'edit', title: options.title, updatedAt: options.updatedAt ?? 0, running: options.running ?? false, parent: options.parent })
+    return id
+  }
+
+  /** dsh says a session changed: its list row, and the notice every window gets. */
+  touch(sessionId: string, changes: { readonly updatedAt?: number; readonly running?: boolean }): void {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    if (changes.updatedAt !== undefined) {
+      session.updatedAt = changes.updatedAt
+      for (const listener of [...this.#changes]) listener({ kind: 'activity', sessionId, updatedAt: changes.updatedAt })
+    }
+    if (changes.running !== undefined) {
+      session.running = changes.running
+      for (const listener of [...this.#changes]) listener({ kind: 'status', sessionId, running: changes.running })
+    }
+  }
+
+  async archivedSessions(): Promise<readonly string[]> {
+    return [...this.archived]
+  }
+
+  async setArchived(sessionId: string, archived: boolean, options: { readonly stopActivity?: boolean } = {}): Promise<void> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    this.archiveCalls.push({ sessionId, archived, stopActivity: options.stopActivity === true })
+    if (archived && session.running && options.stopActivity !== true) throw new Error('workspace/session-active')
+    if (archived) {
+      session.running = false
+      this.archived.add(sessionId)
+    } else this.archived.delete(sessionId)
+  }
+
+  async searchSessions(query: string): Promise<{ readonly matches: readonly SessionMatch[]; readonly hasMore: boolean }> {
+    this.searches.push(query)
+    return { matches: this.found.get(query) ?? [], hasMore: false }
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<string> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.title = title
+    this.#emit(session, 'session/title', { title })
+    return title
+  }
+
+  async forkSession(sessionId: string, atSeq?: number): Promise<string> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    const id = `session-${randomUUID()}`
+    const log = session.log.filter((event) => atSeq === undefined || event.seq <= atSeq)
+    this.#sessions.set(id, { ...session, id, handlers: [], log: [...log], seq: log.length, running: false })
+    this.forks.push({ from: sessionId, atSeq, id })
+    return id
+  }
+
+  async readHistory(sessionId: string): Promise<readonly SessionEvent[]> {
+    return [...(this.#sessions.get(sessionId)?.log ?? [])]
+  }
+
+  async deleteSessionFiles(sessionId: string): Promise<boolean> {
+    // The real adapter's rule: only a name dsh gives a session.
+    if (!SESSION_ID.test(sessionId)) throw new Error(`"${sessionId.slice(0, 80)}" is not the name of one of dsh's sessions.`)
+    if (this.failDelete.has(sessionId)) throw new Error('EACCES: the files could not be deleted')
+    this.deletedFiles.push(sessionId)
+    return this.#sessions.has(sessionId)
   }
 
   onSessionsChanged(listener: (change: SessionNotice) => void): Disposable {
@@ -87,10 +198,12 @@ export class FakeBackend implements AgentBackend {
 
   async createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle> {
     this.created.push(options)
-    const id = `session-fake-${this.#next++}`
-    const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode }
+    const id = `session-${randomUUID()}`
+    const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode, title: undefined, updatedAt: Date.now(), running: false, parent: undefined }
     this.#sessions.set(id, session)
     this.#emit(session, 'permission/preset', { preset: presetOf(options.mode) })
+    if (options.mode === 'plan') this.#emit(session, 'plan/mode', { active: true })
+    if (options.thinking) this.#emit(session, 'model/selection', { model: 'fake', reasoningEffort: 'high' })
     // As dsh does: every client hears of a new session.
     const [summary] = (await this.listSessions()).filter((session) => session.sessionId === id)
     if (summary !== undefined) for (const listener of [...this.#changes]) listener({ kind: 'added', session: summary })
@@ -122,8 +235,11 @@ export class FakeBackend implements AgentBackend {
       },
       setMode: async (mode) => {
         this.modes.push(mode)
+        const wasPlan = session.mode === 'plan'
         session.mode = mode
         this.#emit(session, 'permission/preset', { preset: presetOf(mode) })
+        if (mode === 'plan' && !wasPlan) this.#emit(session, 'plan/mode', { active: true })
+        if (mode !== 'plan' && wasPlan) this.#emit(session, 'plan/mode', { active: false })
       },
       setThinking: async (on) => {
         this.thinking.push(on)
@@ -131,8 +247,12 @@ export class FakeBackend implements AgentBackend {
       },
       goal: async () => undefined,
       rename: async () => undefined,
-      fork: async () => sessionId,
+      fork: async (atSeq) => this.forkSession(sessionId, atSeq),
       compact: async () => undefined,
+      updateQueue: async (itemId, action) => {
+        if (this.failQueue) throw new Error('session/queue-item-not-found: the message no longer waits')
+        this.queueUpdates.push({ sessionId, itemId, action })
+      },
       close: () => {
         session.handlers.splice(session.handlers.indexOf(handlers), 1)
       },
@@ -199,6 +319,11 @@ export class FakeBackend implements AgentBackend {
     return eventId
   }
 
+  /** A request this window got is gone (another window answered it): this one is told, as dsh tells it. */
+  requestGone(eventId: string): void {
+    for (const listener of [...this.#gone]) listener(eventId)
+  }
+
   /** Another client (a second window) answers a request first: this one is told it is gone, as dsh tells it. */
   answerElsewhere(eventId: string, decision: ApprovalDecision): void {
     const settle = this.#settle.get(eventId)
@@ -239,6 +364,65 @@ export class FakeBackend implements AgentBackend {
       decline: async (message) => {
         this.questionAnswers.push({ eventId, declined: message })
         settle(`Error: ${message}`, true)
+      },
+      dismiss: async () => {
+        this.questionAnswers.push({ eventId, dismissed: true })
+        settle('Error: the user cancelled ask_user_question', true)
+      },
+    }
+    for (const listener of [...this.#questionListeners]) listener(request)
+    return eventId
+  }
+
+  /**
+   * The agent, in plan mode, presents a plan (`exit_plan_mode`) and dsh asks for its review, as dsh-plan-mode does at
+   * the pin: one question, `plan-review`, with Approve and Keep planning. Settled as dsh settles it.
+   */
+  askPlanReview(sessionId: string, plan: string): string {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.turn += 1
+    const turn = session.turn
+    const callId = `call_fake_${this.#next++}`
+    this.#emit(session, 'turn/start', { turn })
+    this.#emit(session, 'tool/call', { turn, step: 1, callId, name: 'exit_plan_mode', arguments: JSON.stringify({ plan }) })
+    const eventId = `event-${this.#next++}`
+    const settle = (text: string, failed: boolean, planOff: boolean): void => {
+      this.#emit(session, 'tool/result', { turn, step: 1, message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text }], isError: failed } })
+      if (planOff) this.#emit(session, 'plan/mode', { active: false })
+      this.#emit(session, 'turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    const questions: QuestionsInteraction['questions'] = [
+      {
+        id: 'plan-review',
+        question: 'Approve this plan and leave plan mode?',
+        detail: plan,
+        header: 'Plan review',
+        options: [
+          { label: 'Approve', description: 'Leave plan mode; the plan is carried out from the next step.' },
+          { label: 'Keep planning', description: 'Stay in plan mode; feedback goes back to the model.' },
+        ],
+        multiSelect: false,
+        planReview: { approve: 'Approve' },
+        intent: { kind: 'plan-review', approve: 'Approve', callId },
+      },
+    ]
+    const request: QuestionRequest = {
+      interaction: { kind: 'questions', eventId, sessionId, questions, callId: undefined },
+      answer: async (answers) => {
+        if (this.failPlanAnswers) throw new Error('session/agent-busy: the review is no longer pending')
+        this.questionAnswers.push({ eventId, answers })
+        const answer = answers[0]
+        const approved = answer?.selected.length === 1 && answer.selected[0] === 'Approve' && answer.custom === undefined
+        settle(approved ? 'Plan approved — plan mode exited; carry out the plan starting with your next step.' : `Error: The user chose to keep planning; their feedback: ${answer?.custom ?? ''}`, !approved, approved)
+      },
+      decline: async (message) => {
+        this.questionAnswers.push({ eventId, declined: message })
+        settle(`Error: ${message}`, true, false)
+      },
+      dismiss: async () => {
+        this.questionAnswers.push({ eventId, dismissed: true })
+        settle('The user dismissed the plan review to reply in their own words; plan mode remains active.', false, false)
       },
     }
     for (const listener of [...this.#questionListeners]) listener(request)
@@ -297,6 +481,7 @@ export class FakeBackend implements AgentBackend {
 
   #emit(session: FakeSession, type: string, data: unknown): void {
     const event: SessionEvent = { type, seq: session.seq++, time: Date.now(), data, surfaceOp: 'append' }
+    session.updatedAt = event.time
     session.log.push(event)
     for (const handlers of [...session.handlers]) handlers.onEvent(event)
   }
@@ -308,7 +493,7 @@ export class FakeBackend implements AgentBackend {
 
 /** dsh's permission preset for a mode. */
 function presetOf(mode: Mode): string {
-  return mode === 'askBeforeEdits' ? 'read-only' : mode === 'fullAccess' ? 'danger-full-access' : 'workspace-write'
+  return mode === 'askBeforeEdits' || mode === 'plan' ? 'read-only' : mode === 'fullAccess' ? 'danger-full-access' : 'workspace-write'
 }
 
 function subscribe<T>(listeners: Set<(value: T) => void>, listener: (value: T) => void): Disposable {

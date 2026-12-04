@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { applyPatches, diffConversation, diffState, parseHostMessage, parsePanelMessage, readHostMessage, sameValue } from '../../src/shared/bridge.ts'
+import { NO_SESSIONS } from '../../src/shared/model.ts'
 import type { Conversation, Item, PanelState, TextItem } from '../../src/shared/model.ts'
 
 function text(id: string, value: string, streaming = true): TextItem {
@@ -37,6 +38,7 @@ function state(conv: Conversation | undefined, extra: Partial<PanelState> = {}):
     settings: { sendWithEnter: true, showThinking: 'folded' },
     folder: undefined,
     privacy: [],
+    sessions: NO_SESSIONS,
     ...extra,
   }
 }
@@ -249,9 +251,66 @@ describe("what the panel sends is checked before the host acts on it", () => {
   })
 })
 
+describe('the intents of the sessions list, plans and waiting messages', () => {
+  const read = (intent: unknown): unknown => parsePanelMessage({ type: 'intent', intent })
+
+  it('reads each, with exactly its fields', () => {
+    const good: unknown[] = [
+      { type: 'answerPlan', id: 'p:1:1:call_1', decision: 'newSession' },
+      { type: 'answerPlan', id: 'p:1:1:call_1', decision: 'here' },
+      { type: 'answerPlan', id: 'p:1:1:call_1', decision: 'keepPlanning', feedback: 'Add a rollback.' },
+      { type: 'editQueued', id: 'm1', text: 'Then run it twice.' },
+      { type: 'removeQueued', id: 'm1' },
+      { type: 'steerQueued', id: 'm1' },
+      { type: 'showSessions', show: true },
+      { type: 'sessionFilter', allFolders: true, archived: false },
+      { type: 'searchSessions', query: 'retry timer' },
+      { type: 'searchSessions', query: '' },
+      { type: 'openSession', id: 'session-1' },
+      { type: 'renameSession', id: 'session-1', title: 'Retry, fixed' },
+      { type: 'branchSession', id: 'session-1' },
+      { type: 'branchSession', id: 'session-1', at: 's:3' },
+      { type: 'exportSession', id: 'session-1' },
+      { type: 'archiveSession', id: 'session-1', archived: true },
+      { type: 'deleteSession', id: 'session-1' },
+    ]
+    for (const intent of good) expect(read(intent)).toEqual({ type: 'intent', intent })
+  })
+
+  it('refuses what is not one: a decision it does not know, words for a plan sent anywhere but back, empty titles and edits, long searches', () => {
+    for (const bad of [
+      { type: 'answerPlan', id: 'p:1', decision: 'approve' },
+      { type: 'answerPlan', id: 'p:1', decision: 'here', feedback: 'do it' },
+      { type: 'answerPlan', id: '', decision: 'here' },
+      { type: 'answerPlan', id: 'p:1', decision: 'keepPlanning', feedback: 3 },
+      { type: 'editQueued', id: 'm1', text: '   ' },
+      { type: 'editQueued', id: 'm1' },
+      { type: 'removeQueued' },
+      { type: 'showSessions', show: 'yes' },
+      { type: 'sessionFilter', allFolders: true },
+      { type: 'searchSessions', query: 'x'.repeat(501) },
+      { type: 'renameSession', id: 'session-1', title: ' ' },
+      { type: 'renameSession', id: 'session-1', title: 'x'.repeat(4097) },
+      { type: 'branchSession', id: 'session-1', at: 3 },
+      { type: 'archiveSession', id: 'session-1' },
+      { type: 'deleteSession', id: '' },
+      { type: 'openSession', id: 'x'.repeat(5000) },
+    ]) {
+      expect(read(bad)).toBeUndefined()
+    }
+  })
+})
+
 describe('diffConversation', () => {
   it('is empty for the same conversation', () => {
     const c = conversation([text('a', 'x')])
     expect(diffConversation(c, c)).toEqual([])
+  })
+})
+
+describe('words given back to the message box', () => {
+  it('are read as the host sends them, and refused when they are not text', () => {
+    expect(readHostMessage({ type: 'draft', text: 'Go on.' })).toEqual({ message: { type: 'draft', text: 'Go on.' } })
+    expect(readHostMessage({ type: 'draft', text: 3 })).toEqual({ problem: 'text' })
   })
 })

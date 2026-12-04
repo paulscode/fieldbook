@@ -11,7 +11,7 @@ whose licence asks that its copyright and permission notice go with every copy.
   word, as `PLAN_MODE_SECTION` in `shared/src/presets.ts`. Fieldbook's agent presets give them to dsh's plan-mode
   plugin, which has no text of its own.
 
-- **Also copied, for tests only:** six of its recorded sessions (`session.v4.jsonl` files from `snapshots/` in its
+- **Also copied, for tests only:** eight of its recorded sessions (`session.v4.jsonl` files from `snapshots/` in its
   source at the tag `dsh-v0.2.2-rc.5`), unchanged, in `extension/test/fixtures/dsh/`. The extension's tests read them;
   the extension does not carry them.
 

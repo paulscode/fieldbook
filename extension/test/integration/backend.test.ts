@@ -98,7 +98,7 @@ describe.skipIf(settings === undefined)('the gateway adapter, against the pinned
 
   it('connects to the agent it started, and claims only what these tests show it doing', async () => {
     await expect(backend.connect()).resolves.toEqual({ dshVersion: '0.2.2-rc.5' })
-    expect(backend.capabilities).toEqual({ streaming: true, history: true, steer: true, perSessionMode: true, planReview: false, questions: true, fork: false, compact: false, goals: false, subagents: false })
+    expect(backend.capabilities).toEqual({ streaming: true, history: true, steer: true, perSessionMode: true, planReview: true, questions: true, fork: true, compact: false, goals: false, subagents: false, search: true, archive: true, deleteSessions: true })
     expect(GATEWAY_CAPABILITIES).toBe(backend.capabilities)
   })
 

@@ -34,6 +34,8 @@ function environment(folder: string, statusBar: string[], dialogs: string[]): Ho
     recall: (key) => memory.get(key),
     openFile: async () => undefined,
     openLink: async () => undefined,
+    openDocument: async () => undefined,
+    openFolderWindow: async () => undefined,
     // The person confirms in VS Code's own dialog: here, by answering yes to what it shows.
     confirm: async (message, detail) => {
       dialogs.push(`${message}\n${detail}`)

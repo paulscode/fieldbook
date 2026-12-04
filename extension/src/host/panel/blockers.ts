@@ -188,3 +188,13 @@ export function proxyNote(proxy: string, server: string | undefined): string {
 export function failedAction(id: string, message: string): PanelNotice {
   return { id: `failed:${id}`, tone: 'error', text: message, actions: [SHOW_LOG] }
 }
+
+/** The session the panel showed was archived (in another window): it no longer runs, and can be restored. */
+export function sessionArchived(sessionId: string): PanelNotice {
+  return {
+    id: 'session-archived',
+    tone: 'warning',
+    text: 'The session open here was archived, so it no longer runs: the panel left it. Restore it to go on with it.',
+    actions: [{ id: 'restoreSession', label: 'Restore', target: sessionId }],
+  }
+}

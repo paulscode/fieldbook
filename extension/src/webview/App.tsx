@@ -1,16 +1,18 @@
 // The panel (PLAN §4.2): what blocks it, or the session's title, the conversation, the to-do list, the status line and
 // the message box. Everything it draws comes from the host's state; everything it does is an intent sent to the host.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { KeyboardEvent } from 'react'
+import type { KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import type { Blocker, ContextChip, Mode, PanelNotice, PanelState } from '../shared/model.ts'
 import { showControls } from '../shared/text.ts'
 import { Composer } from './Composer.tsx'
+import { SessionList } from './Sessions.tsx'
 import type { NewSession } from './Composer.tsx'
 import type { PanelHost } from './host.ts'
 import { itemElementId, rowLabel, RowView, TodoList } from './items.tsx'
+import type { CardContext } from './items.tsx'
 import { actionIntent, Announcer, Status } from './status.tsx'
-import { baseName, rowsOf, serverWords, speedLine } from './view.ts'
+import { aboutDuration, baseName, rowsOf, serverWords, speedLine } from './view.ts'
 
 /** How long the first Esc waits for the second before a running turn is stopped. */
 export const ESC_WINDOW_MS = 3000
@@ -61,6 +63,12 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
   const [escArmed, setEscArmed] = useState(false)
   const box = useRef<HTMLTextAreaElement>(null)
   useEffect(() => host.onFocus(() => box.current?.focus()), [host])
+  // "Fieldbook: Steer": the message box sends what it holds into the running turn, as its Steer button does.
+  const steer = useRef<() => void>(() => box.current?.focus())
+  useEffect(() => host.onSteer(() => steer.current()), [host])
+  // Words the host gives back (not sent): into the message box, as the Composer says.
+  const giveBack = useRef<(text: string) => void>(() => undefined)
+  useEffect(() => host.onDraft((words) => giveBack.current(words)), [host])
   const running = state.conversation?.running === true
   // Esc asks before it stops ("Press Esc again to stop the turn"), because a slip costs minutes here.
   useEffect(() => {
@@ -118,11 +126,17 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
       <Header state={state} send={send} />
       {unreadable ? <Unreadable send={send} /> : null}
       <Notices notices={state.notices} send={send} />
-      {state.conversation === undefined || state.conversation.items.length === 0 ? <Empty state={state} start={start} /> : <ConversationView state={state} send={send} />}
+      {state.sessions.shown ? (
+        <SessionList view={state.sessions} send={send} now={Date.now()} />
+      ) : state.conversation === undefined || state.conversation.items.length === 0 ? (
+        <Empty state={state} start={start} />
+      ) : (
+        <ConversationView state={state} send={send} />
+      )}
       <footer className="dock">
         {state.conversation?.todos !== undefined && state.conversation.todos.length > 0 ? <TodoList todos={state.conversation.todos} label="The agent's to-do list" /> : null}
         <Status line={state.status} agent={state.agent} send={send} escArmed={escArmed} />
-        <Composer state={state} send={send} draft={{ text, setText }} box={box} newSession={newSession} />
+        <Composer state={state} send={send} draft={{ text, setText }} box={box} newSession={newSession} steer={steer} giveBack={giveBack} />
       </footer>
       <Announcer state={state} escArmed={escArmed} />
     </main>
@@ -160,9 +174,19 @@ function Header({ state, send }: { state: PanelState; send: (intent: Intent) => 
   const conversation = state.conversation
   const working = conversation?.workingDirectory
   const cwd = conversation?.cwd
+  const shown = state.sessions.shown
   return (
     <header className="panel-head">
-      <h2 className="title">{conversation === undefined ? 'New session' : <bdi>{conversation.title ?? 'Untitled session'}</bdi>}</h2>
+      <h2 className="title">
+        {/* The title opens the sessions list (PLAN §4.8): to rename this one, or switch to another. */}
+        <button type="button" className="title-button" aria-expanded={shown} title={shown ? 'Close the sessions list' : 'Show the sessions: rename this one, or switch to another'} onClick={() => send({ type: 'showSessions', show: !shown })}>
+          <bdi>{conversation === undefined ? 'New session' : (conversation.title ?? 'Untitled session')}</bdi>
+          <span className="title-caret" aria-hidden="true">
+            {shown ? ' ▴' : ' ▾'}
+          </span>
+          <span className="visually-hidden">{shown ? ': close the sessions list' : ': show the sessions'}</span>
+        </button>
+      </h2>
       {folder !== undefined ? (
         <div className="folder-line muted">
           <span title={folder.path}>
@@ -263,6 +287,8 @@ function Empty({ state, start }: { state: PanelState; start: (words: string) => 
 function ConversationView({ state, send }: { state: PanelState; send: (intent: Intent) => void }) {
   const end = useRef<HTMLDivElement>(null)
   const feed = useRef<HTMLDivElement>(null)
+  const scroller = useRef<HTMLDivElement>(null)
+  const older = useRef<HTMLButtonElement>(null)
   const conversation = state.conversation
   const items = conversation?.items
   const rows = useMemo(() => (items === undefined ? [] : rowsOf(items, state.settings)), [items, state.settings])
@@ -272,13 +298,20 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
   const lastText = last !== undefined && (last.kind === 'text' || last.kind === 'thinking') ? last.text.length : 0
   const waiting = items?.findLast((item) => (item.kind === 'approval' || item.kind === 'question') && item.state === 'waiting')?.id
   const busy = items?.some((item) => (item.kind === 'text' || item.kind === 'thinking') && item.streaming) === true
+  const { loading, prepended, ask } = useOlderPages(conversation, scroller, older, send)
   useEffect(() => {
     if (waiting !== undefined) document.getElementById(itemElementId(waiting))?.scrollIntoView({ block: 'start' })
   }, [waiting])
   useEffect(() => {
+    // Earlier messages put above stay out of sight: the place read stays where it was.
+    if (prepended.current) {
+      prepended.current = false
+      return
+    }
     if (waiting === undefined) end.current?.scrollIntoView({ block: 'end' })
-  }, [count, lastText, waiting])
+  }, [count, lastText, waiting, prepended])
   if (conversation === undefined) return null
+  const context: CardContext = { sessionId: conversation.sessionId, running: conversation.running, reread: rereadTime(state), branch: state.sessions.can.branch }
   const tabbable = rows.some((row) => row.id === current) ? current : rows.at(-1)?.id
   const onKey = (event: KeyboardEvent<HTMLDivElement>): void => {
     const target = event.target as HTMLElement
@@ -296,10 +329,10 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
     articles[next]?.focus()
   }
   return (
-    <div className="conversation">
+    <div className="conversation" ref={scroller}>
       {conversation.hasOlder ? (
-        <button type="button" className="link older" onClick={() => send({ type: 'loadOlder' })}>
-          Show earlier messages
+        <button ref={older} type="button" className="link older" aria-disabled={loading} onClick={ask}>
+          {loading ? 'Loading earlier messages…' : 'Show earlier messages'}
         </button>
       ) : null}
       <div className="feed" role="feed" aria-label="The conversation" aria-busy={busy} ref={feed} onKeyDown={onKey}>
@@ -316,11 +349,88 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
               if (event.target === event.currentTarget) setCurrent(row.id)
             }}
           >
-            <RowView row={row} send={send} settings={state.settings} folder={conversation.cwd} />
+            <RowView row={row} send={send} settings={state.settings} folder={conversation.cwd} context={context} />
           </div>
         ))}
       </div>
       <div ref={end} />
     </div>
   )
+}
+
+/** How long the page waits for a page of history before "Show earlier messages" may ask again. */
+export const OLDER_WAIT_MS = 10_000
+
+/**
+ * Pages of earlier history, as the conversation is scrolled up to its top (or "Show earlier messages" is chosen): one
+ * page at a time, and the place read kept where it was when a page is put above it.
+ */
+function useOlderPages(
+  conversation: PanelState['conversation'],
+  scroller: RefObject<HTMLDivElement | null>,
+  older: RefObject<HTMLButtonElement | null>,
+  send: (intent: Intent) => void,
+): { readonly loading: boolean; readonly prepended: RefObject<boolean>; readonly ask: () => void } {
+  const [asked, setAsked] = useState<string | undefined>(undefined)
+  const prepended = useRef(false)
+  const firstId = conversation?.items[0]?.id
+  const lastId = conversation?.items.at(-1)?.id
+  const hasOlder = conversation?.hasOlder === true
+  // A page arrived (the first item changed), or there is no more: the next may be asked for.
+  const before = useRef({ firstId, lastId, distance: 0 })
+  useLayoutEffect(() => {
+    const element = scroller.current
+    const was = before.current
+    if (element !== null && was.firstId !== undefined && firstId !== was.firstId && lastId === was.lastId) {
+      element.scrollTop = Math.max(0, element.scrollHeight - was.distance)
+      prepended.current = true
+    }
+    before.current = { firstId, lastId, distance: element === null ? 0 : element.scrollHeight - element.scrollTop }
+    setAsked(undefined)
+  }, [firstId, lastId, hasOlder, scroller])
+  // The distance from the end is kept as it is scrolled, for the next page.
+  useEffect(() => {
+    const element = scroller.current
+    if (element === null) return
+    const onScroll = (): void => {
+      before.current = { ...before.current, distance: element.scrollHeight - element.scrollTop }
+    }
+    element.addEventListener('scroll', onScroll, { passive: true })
+    return () => element.removeEventListener('scroll', onScroll)
+  }, [scroller])
+  useEffect(() => {
+    if (asked === undefined) return
+    const timer = setTimeout(() => setAsked(undefined), OLDER_WAIT_MS)
+    return () => clearTimeout(timer)
+  }, [asked])
+  const key = `${conversation?.sessionId ?? ''}:${firstId ?? ''}`
+  const loading = asked === key
+  // Read when asking, not from the last drawing: the observer and a click may both ask before the page draws again.
+  const askedNow = useRef<string | undefined>(undefined)
+  askedNow.current = asked
+  const ask = useRef<() => void>(() => undefined)
+  ask.current = () => {
+    if (!hasOlder || askedNow.current === key) return
+    askedNow.current = key
+    setAsked(key)
+    send({ type: 'loadOlder' })
+  }
+  useEffect(() => {
+    const target = older.current
+    const root = scroller.current
+    if (target === null || root === null || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) ask.current()
+    }, { root })
+    observer.observe(target)
+    return () => observer.disconnect()
+  }, [older, scroller, hasOlder, firstId])
+  return { loading, prepended, ask: () => ask.current() }
+}
+
+/** How long the server would take to read the open conversation again ("2 min"), from its own measured speed. */
+export function rereadTime(state: PanelState): string | undefined {
+  const used = state.conversation?.context.used
+  const speed = state.server?.readsPerSecond
+  return used === undefined || used <= 0 || speed === undefined || speed <= 0 ? undefined : aboutDuration(used / speed)
 }

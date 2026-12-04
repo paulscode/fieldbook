@@ -19,6 +19,10 @@ export interface PanelHost {
   subscribe(listener: () => void): () => void
   /** Put the focus in the message box: asked by the host ("Fieldbook: Focus Message Box"). */
   onFocus(listener: () => void): () => void
+  /** Steer what the message box holds into the running turn: asked by the host ("Fieldbook: Steer"). */
+  onSteer(listener: () => void): () => void
+  /** Words that were not sent, given back by the host for the message box. */
+  onDraft(listener: (text: string) => void): () => void
   send(intent: Intent): void
 }
 
@@ -41,6 +45,8 @@ export function connectPanel(
   let seq = 0
   const listeners = new Set<() => void>()
   const focusListeners = new Set<() => void>()
+  const steerListeners = new Set<() => void>()
+  const draftListeners = new Set<(text: string) => void>()
   const changed = (): void => {
     for (const listener of [...listeners]) listener()
   }
@@ -102,6 +108,10 @@ export function connectPanel(
       state = applyPatches(state, message.patches)
       seq = message.seq
       changed()
+    } else if (message.type === 'draft') {
+      for (const listener of [...draftListeners]) listener(message.text)
+    } else if (message.type === 'steer') {
+      for (const listener of [...steerListeners]) listener()
     } else {
       for (const listener of [...focusListeners]) listener()
     }
@@ -121,6 +131,14 @@ export function connectPanel(
     onFocus(listener) {
       focusListeners.add(listener)
       return () => focusListeners.delete(listener)
+    },
+    onDraft(listener) {
+      draftListeners.add(listener)
+      return () => draftListeners.delete(listener)
+    },
+    onSteer(listener) {
+      steerListeners.add(listener)
+      return () => steerListeners.delete(listener)
     },
     send(intent) {
       post({ type: 'intent', intent })

@@ -10,8 +10,10 @@ import type {
   PresetId,
   PromptPart,
   QuestionAnswer,
+  QueueAction,
   QuestionsInteraction,
   SessionEvent,
+  SessionMatch,
   SessionNotice,
   SessionSummary,
 } from '@fieldbook/shared'
@@ -41,6 +43,12 @@ export interface BackendCapabilities {
   readonly goals: boolean
   /** The limits on subagents can be changed while the agent runs. */
   readonly subagents: boolean
+  /** The sessions' own words can be searched. */
+  readonly search: boolean
+  /** A session can be archived (hidden from the list, and kept from running) and restored. */
+  readonly archive: boolean
+  /** A session's files can be deleted. */
+  readonly deleteSessions: boolean
 }
 
 /** An approval, as this window got it, with the way to answer it. Every window gets it; the first answer settles it. */
@@ -54,6 +62,8 @@ export interface QuestionRequest {
   readonly interaction: QuestionsInteraction
   answer(answers: readonly QuestionAnswer[]): Promise<void>
   decline(message: string): Promise<void>
+  /** Set them aside as dsh's own page does: a plan review so ends its turn, and the session stays in plan mode. */
+  dismiss(): Promise<void>
 }
 
 /** What a new session is made with. dsh fixes the preset for the session's life; mode and thinking can change. */
@@ -84,7 +94,10 @@ export interface SessionHandlers {
 /** One session, followed. */
 export interface SessionHandle {
   readonly sessionId: string
-  /** The page of history before an event (its seq), newest page first; `more` when older pages exist. */
+  /**
+   * The page of history before an event (its seq), newest page first; `more` when older pages exist. A page begins
+   * where a turn does, unless that turn alone is longer than a page.
+   */
   history(beforeSeq?: number): Promise<{ readonly events: readonly SessionEvent[]; readonly more: boolean }>
   /** Send a message: a turn of its own (`queue`, the default), or into the running turn at its next step (`steer`). */
   prompt(content: readonly PromptPart[], options?: { readonly how?: 'queue' | 'steer' }): Promise<void>
@@ -98,6 +111,8 @@ export interface SessionHandle {
   /** A new session with this one's history up to `atSeq` (the last finished turn when left out). */
   fork(atSeq?: number): Promise<string>
   compact(): Promise<void>
+  /** Change, remove, or steer into the running turn, a message waiting in the session's inbox (its id). */
+  updateQueue(itemId: string, action: QueueAction): Promise<void>
   /** Stop following. The session goes on in the agent. */
   close(): void
 }
@@ -115,6 +130,27 @@ export interface AgentBackend {
   listSessions(filter?: { readonly cwd?: string }): Promise<SessionSummary[]>
   /** Sessions added, removed, starting or stopping a turn: in every folder. */
   onSessionsChanged(listener: (change: SessionNotice) => void): Disposable
+  /** The sessions archived now (the list shows them too). */
+  archivedSessions(): Promise<readonly string[]>
+  /**
+   * Archive a session, or restore it. An archived session does not run: archiving one that runs is refused unless
+   * `stopActivity`, which stops its turn, subagents and background commands first.
+   */
+  setArchived(sessionId: string, archived: boolean, options?: { readonly stopActivity?: boolean }): Promise<void>
+  /** Sessions whose own words (the person's and the model's) contain the query, as it is. */
+  searchSessions(query: string): Promise<{ readonly matches: readonly SessionMatch[]; readonly hasMore: boolean }>
+  /** Give a session a title: the one the agent keeps (normalized), which is returned. */
+  renameSession(sessionId: string, title: string): Promise<string>
+  /** A new session with a session's history up to `atSeq` (its last finished turn when left out): its ID. */
+  forkSession(sessionId: string, atSeq?: number): Promise<string>
+  /** Every event of a session's history, oldest first, read page by page without loading its agent. */
+  readHistory(sessionId: string): Promise<readonly SessionEvent[]>
+  /**
+   * Delete a session's files from the agent's home (dsh itself never deletes one). The agent keeps what it holds of
+   * the session in memory until it next starts, so the caller archives it first and hides it from then on.
+   * @returns whether there were files to delete.
+   */
+  deleteSessionFiles(sessionId: string): Promise<boolean>
   createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle>
   /** Follow a session (a subagent's too). */
   openSession(sessionId: string, handlers: SessionHandlers): Promise<SessionHandle>

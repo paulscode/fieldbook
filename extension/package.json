@@ -64,8 +64,30 @@
         "icon": "$(add)"
       },
       {
+        "command": "fieldbook.showSessions",
+        "title": "Show Sessions",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.reopenLastSession",
+        "title": "Reopen Last Session",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.sessionsList",
+        "title": "Sessions",
+        "category": "Fieldbook",
+        "icon": "$(list-unordered)"
+      },
+      {
         "command": "fieldbook.stop",
         "title": "Stop",
+        "category": "Fieldbook",
+        "enablement": "fieldbook.turnRunning"
+      },
+      {
+        "command": "fieldbook.steer",
+        "title": "Steer",
         "category": "Fieldbook",
         "enablement": "fieldbook.turnRunning"
       },
@@ -101,11 +123,20 @@
           "command": "fieldbook.newSession",
           "when": "view == fieldbook.panel",
           "group": "navigation"
+        },
+        {
+          "command": "fieldbook.sessionsList",
+          "when": "view == fieldbook.panel",
+          "group": "navigation"
         }
       ],
       "commandPalette": [
         {
           "command": "fieldbook.statusMenu",
+          "when": "false"
+        },
+        {
+          "command": "fieldbook.sessionsList",
           "when": "false"
         }
       ]
@@ -117,15 +148,18 @@
           "type": "string",
           "enum": [
             "edit",
-            "askBeforeEdits"
+            "askBeforeEdits",
+            "plan"
           ],
           "enumItemLabels": [
             "Edit this folder",
-            "Ask before edits"
+            "Ask before edits",
+            "Plan"
           ],
           "enumDescriptions": [
             "Changes files in this folder and runs commands in the sandbox. Asks before changing anything outside it.",
-            "Reads and explores freely. Asks before every change. Slower: each change is an extra round trip to the server."
+            "Reads and explores freely. Asks before every change. Slower: each change is an extra round trip to the server.",
+            "Explores and writes a plan, and changes nothing until you approve it. Its plan is carried out in a new session, in \"Edit this folder\"."
           ],
           "default": "edit",
           "scope": "resource",

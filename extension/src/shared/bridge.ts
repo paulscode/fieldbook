@@ -8,7 +8,7 @@
 // diffs what it sent last against what it has now; the panel applies. Text being written grows by `append` patches,
 // a few characters each, so a long answer is not sent again with every token.
 import { failed, isConversation, isConversationMeta, isItem, isPanelState, isString, STATE_FIELDS, whereItFails } from './check.ts'
-import type { ActionId, ContextChip, Conversation, Item, Mode, PanelState } from './model.ts'
+import type { ActionId, ContextChip, Conversation, Item, Mode, PanelState, PlanDecision } from './model.ts'
 
 // --- Host to panel ---
 
@@ -19,6 +19,10 @@ export type HostMessage =
   | { readonly type: 'patch'; readonly seq: number; readonly patches: readonly Patch[] }
   /** Put the keyboard focus in the message box. */
   | { readonly type: 'focus' }
+  /** "Fieldbook: Steer": send what the message box holds into the running turn (or put the focus there). */
+  | { readonly type: 'steer' }
+  /** Words the person wrote that were not sent: back into the message box (after what it holds). */
+  | { readonly type: 'draft'; readonly text: string }
 
 /** The fields of the state other than the conversation, which has patches of its own. */
 export type TopKey = Exclude<keyof PanelState, 'conversation'>
@@ -89,6 +93,8 @@ export type Intent =
    * whole address and the person chose to open it.
    */
   | { readonly type: 'openLink'; readonly href: string }
+  /** Open a plan of the open conversation as a Markdown document of its own, to read, keep or edit. */
+  | { readonly type: 'openPlan'; readonly id: string }
   /** A button of a blocker, a notice or the status line, with what it acts on when it says. */
   | { readonly type: 'action'; readonly action: ActionId; readonly target?: string | undefined }
   /** Show older history. */
@@ -100,6 +106,41 @@ export type Intent =
    * (`state.conversation.items[3].state`), by its name alone, for the log.
    */
   | { readonly type: 'unreadable'; readonly where: string }
+  /**
+   * Answer the review of the plan an item shows: carry it out here (`here`: the session leaves plan mode for the mode
+   * new sessions get, and the agent goes on), in a new session that starts from the plan (`newSession`: this turn ends,
+   * and this session stays in plan mode), or keep planning, with the person's words for the agent when they give some.
+   * The plan the new session gets is the host's own copy.
+   */
+  | { readonly type: 'answerPlan'; readonly id: string; readonly decision: PlanDecision; readonly feedback?: string | undefined }
+  /** Change the words of a message waiting to be taken (its id, from the conversation's `queued`). */
+  | { readonly type: 'editQueued'; readonly id: string; readonly text: string }
+  /** Take a waiting message back before the agent takes it. */
+  | { readonly type: 'removeQueued'; readonly id: string }
+  /** Send a queued message into the running turn now, at its next step, rather than after it. */
+  | { readonly type: 'steerQueued'; readonly id: string }
+  /** Open or close the sessions list. */
+  | { readonly type: 'showSessions'; readonly show: boolean }
+  /** Which sessions the list shows: every folder's or this one's, and archived ones or not. */
+  | { readonly type: 'sessionFilter'; readonly allFolders: boolean; readonly archived: boolean }
+  /** Search the sessions' own words (dsh's search); an empty query ends the search. */
+  | { readonly type: 'searchSessions'; readonly query: string }
+  /**
+   * Open a session the list shows: one of this folder's in the panel; another folder's in a new window on that folder,
+   * which opens it.
+   */
+  | { readonly type: 'openSession'; readonly id: string }
+  | { readonly type: 'renameSession'; readonly id: string; readonly title: string }
+  /**
+   * A new session with a session's history: up to the end of the turn whose summary item `at` names (of the open
+   * session), or up to its last finished turn. The new one opens.
+   */
+  | { readonly type: 'branchSession'; readonly id: string; readonly at?: string | undefined }
+  /** The session's conversation as Markdown, in a new editor, to save or copy. */
+  | { readonly type: 'exportSession'; readonly id: string }
+  | { readonly type: 'archiveSession'; readonly id: string; readonly archived: boolean }
+  /** Delete a session's files; the host asks first, in a dialog of VS Code's own. */
+  | { readonly type: 'deleteSession'; readonly id: string }
 
 /** One question's answer, as the panel sends it. */
 export interface QuestionChoice {
@@ -139,6 +180,7 @@ const TOP_KEY_SET = {
   composer: true,
   notices: true,
   settings: true,
+  sessions: true,
 } as const satisfies Record<TopKey, true>
 const TOP_KEYS = Object.keys(TOP_KEY_SET) as readonly TopKey[]
 
@@ -287,6 +329,12 @@ export function readHostMessage(value: unknown): { readonly message: HostMessage
   switch (value['type']) {
     case 'focus':
       return { message: { type: 'focus' } }
+    case 'steer':
+      return { message: { type: 'steer' } }
+    case 'draft': {
+      const text = value['text']
+      return typeof text === 'string' && text.length <= MAX_MESSAGE_LENGTH ? { message: { type: 'draft', text } } : { problem: 'text' }
+    }
     case 'state': {
       const seq = value['seq']
       if (!isSeq(seq)) return { problem: 'seq' }
@@ -364,11 +412,18 @@ const ACTION_SET = {
   chooseFolder: true,
   openSession: true,
   showOutput: true,
+  restoreSession: true,
 } as const satisfies Record<ActionId, true>
 const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
 
 /** The longest message the person can send through the panel, in characters. */
 export const MAX_MESSAGE_LENGTH = 200_000
+
+/** The longest title the host passes on, in characters: a bound on what the page sends; dsh's own limit applies. */
+export const MAX_TITLE_LENGTH = 4096
+
+/** The longest search the sessions list sends dsh, in characters (dsh takes 500). */
+export const MAX_SEARCH_LENGTH = 500
 
 /**
  * A message from the panel, checked field by field; `undefined` for anything else. The panel is Fieldbook's own page,
@@ -456,6 +511,57 @@ function parseIntent(value: unknown): Intent | undefined {
     case 'openLink': {
       const href = value['href']
       return isShortText(href) ? { type: 'openLink', href } : undefined
+    }
+    case 'answerPlan': {
+      const id = value['id']
+      const decision = value['decision']
+      const feedback = value['feedback']
+      if (!isShortText(id) || (decision !== 'here' && decision !== 'newSession' && decision !== 'keepPlanning')) return undefined
+      if (feedback === undefined) return { type: 'answerPlan', id, decision }
+      return typeof feedback === 'string' && feedback.length <= 20_000 && decision === 'keepPlanning' ? { type: 'answerPlan', id, decision, feedback } : undefined
+    }
+    case 'editQueued': {
+      const id = value['id']
+      const text = value['text']
+      return isShortText(id) && typeof text === 'string' && text.trim() !== '' && text.length <= MAX_MESSAGE_LENGTH ? { type: 'editQueued', id, text } : undefined
+    }
+    case 'openPlan':
+    case 'removeQueued':
+    case 'steerQueued':
+    case 'openSession':
+    case 'exportSession':
+    case 'deleteSession': {
+      const id = value['id']
+      return isShortText(id) ? { type: value['type'], id } : undefined
+    }
+    case 'showSessions': {
+      const show = value['show']
+      return typeof show === 'boolean' ? { type: 'showSessions', show } : undefined
+    }
+    case 'sessionFilter': {
+      const { allFolders, archived } = value
+      return typeof allFolders === 'boolean' && typeof archived === 'boolean' ? { type: 'sessionFilter', allFolders, archived } : undefined
+    }
+    case 'searchSessions': {
+      const query = value['query']
+      return typeof query === 'string' && query.length <= MAX_SEARCH_LENGTH ? { type: 'searchSessions', query } : undefined
+    }
+    case 'renameSession': {
+      const id = value['id']
+      const title = value['title']
+      return isShortText(id) && typeof title === 'string' && title.trim() !== '' && title.length <= MAX_TITLE_LENGTH ? { type: 'renameSession', id, title } : undefined
+    }
+    case 'branchSession': {
+      const id = value['id']
+      const at = value['at']
+      if (!isShortText(id)) return undefined
+      if (at === undefined) return { type: 'branchSession', id }
+      return isShortText(at) ? { type: 'branchSession', id, at } : undefined
+    }
+    case 'archiveSession': {
+      const id = value['id']
+      const archived = value['archived']
+      return isShortText(id) && typeof archived === 'boolean' ? { type: 'archiveSession', id, archived } : undefined
     }
     case 'action': {
       const action = value['action']
