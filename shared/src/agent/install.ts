@@ -133,12 +133,22 @@ export function socketsFileOf(paths: Pick<FieldbookPaths, 'dataDir'>): string {
 
 /** The file's text for a list of sockets. */
 export function socketsFileText(sockets: readonly string[]): string {
-  return sockets.map((socket) => `${socket}\n`).join('')
+  return sockets.filter(listableSocket).map((socket) => `${socket}\n`).join('')
 }
 
-/** Write the file of sockets to hide, mode 0600, in one step. */
-export async function writeSocketsFile(paths: Pick<FieldbookPaths, 'dataDir'>, sockets: readonly string[]): Promise<void> {
-  await writeFileAtomic(socketsFileOf(paths), socketsFileText(sockets), { mode: 0o600, dirMode: 0o700 })
+/** Whether a socket can be a line of the file: an absolute path on one line. */
+export function listableSocket(socket: string): boolean {
+  return isAbsolute(socket) && !/[\n\r\0]/.test(socket)
+}
+
+/**
+ * Write the file of sockets to hide, mode 0600, in one step: only absolute paths on one line, as the script reads
+ * them; a path with a line break or a NUL in it would be read as two, or as another.
+ * @returns those left out, for the caller's log.
+ */
+export async function writeSocketsFile(paths: Pick<FieldbookPaths, 'dataDir'>, sockets: readonly string[]): Promise<string[]> {
+  await writeFileAtomic(socketsFileOf(paths), socketsFileText(sockets.filter(listableSocket)), { mode: 0o600, dirMode: 0o700 })
+  return sockets.filter((socket) => !listableSocket(socket))
 }
 
 /** install.json is not one this code can read. */

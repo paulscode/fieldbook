@@ -217,6 +217,9 @@ describe('install.json', () => {
     expect(await checkSocketsFile(home, ['/srv/a.sock', '/srv/b.sock'])).toEqual([{ code: 'sockets-file', message: expect.stringContaining('is not the list install.json has') }])
     await writeFile(join(home.dataDir, 'hidden-sockets'), '')
     expect(await checkSocketsFile(home, ['/srv/a.sock'])).toEqual([{ code: 'sockets-file', message: expect.stringContaining('is not the list install.json has') }])
+    // A path that is not an absolute path on one line is left out, and said: it would be read as two, or another.
+    expect(await writeSocketsFile(home, ['/srv/a.sock', '/srv/b\n/etc/x.sock', '/srv/c\r.sock', '/srv/d\0.sock', 'relative.sock'])).toEqual(['/srv/b\n/etc/x.sock', '/srv/c\r.sock', '/srv/d\0.sock', 'relative.sock'])
+    expect(await readFile(join(home.dataDir, 'hidden-sockets'), 'utf8')).toBe('/srv/a.sock\n')
   })
 
   it("finds dsh's launcher from its package's bin, and only inside its package", async () => {

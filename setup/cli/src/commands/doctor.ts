@@ -393,7 +393,7 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
       const gone = before.filter((socket) => !now.includes(socket))
       await writeInstall(paths.installJson, { ...install, sandbox: { ...install.sandbox, extraSockets: now } })
       // The sandbox script reads the list at each command's start: the running agent hides them from its next command.
-      await writeSocketsFile(paths, now)
+      const dropped = await writeSocketsFile(paths, now)
       checks.push(
         check(
           'sockets',
@@ -401,6 +401,7 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
           'The sockets the sandbox hides from commands have changed; install.json has the new list.',
           ...added.map((socket) => `Now hidden: ${socket}`),
           ...gone.map((socket) => `No longer there: ${socket}`),
+          ...dropped.map((socket) => `Left out, not being a path on one line: ${JSON.stringify(socket)}`),
           "The agent's next command is kept from them already: the sandbox reads the list when each command starts.",
         ),
       )

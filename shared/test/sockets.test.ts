@@ -82,6 +82,17 @@ describe.skipIf(process.platform !== 'linux')('findReachableSockets', () => {
     expect(fromSlash.sockets).not.toContain(join(root, 'a', 'b', 'two.sock'))
   })
 
+  it('leaves out a socket whose name holds a line break, which no list of one path a line could name', async () => {
+    const odd = join(root, 'odd\nname.sock')
+    await listen(odd)
+    try {
+      const { sockets } = await findReachableSockets({ roots: [root] })
+      expect(sockets.some((socket) => socket.includes('\n'))).toBe(false)
+    } finally {
+      await new Promise((resolve) => servers.pop()?.close(resolve))
+    }
+  })
+
   it('says it did not finish when the time runs out', async () => {
     expect(await findReachableSockets({ roots: [root], timeLimitMs: 0 })).toEqual({ sockets: [], complete: false, stopped: 'time' })
   })

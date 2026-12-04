@@ -86,6 +86,8 @@ export async function findReachableSockets(search: SocketSearch): Promise<Socket
     }
     for (const entry of entries ?? []) {
       if (late) return
+      // A name with a line break in it cannot be a line of the list the sandbox reads: left out, never looked in.
+      if (/[\n\r]/.test(entry.name)) continue
       const path = posix.join(folder, entry.name)
       if (entry.isSocket()) {
         const writable = await withinTime(access(path, constants.W_OK).then(() => true), deadline)
