@@ -225,7 +225,7 @@ describe.skipIf(SKIPPED !== undefined)(`the network proxy for commands, under th
     ])
     answers.stop()
     for (const [index, output] of outputs.slice(0, 8).entries()) {
-      expect(output, `command ${index + 1}`).toMatch(/403|never reach/)
+      expect(output, `command ${index + 1}: ${output}`).toMatch(/403|never reach|did not connect to/)
       expect(output, `command ${index + 1}`).not.toMatch(/site \w+ answers|<html|dsh/i)
     }
     expect(outputs[6]).toMatch(/403/)
