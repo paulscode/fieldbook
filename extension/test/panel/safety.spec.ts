@@ -132,14 +132,81 @@ test("the model's headings sit below the cards' own: an answer cannot pose as a 
 
 // --- Room for what waits ---
 
-/** The conversation's height, where the card and Stop are, and whether the page itself scrolls. */
+/**
+ * The conversation's height, where the card and Stop are, whether what is at the centre of the row of the message
+ * box's buttons (Stop, Queue) really is each of them (not under something, not cut off), and whether the page itself
+ * scrolls.
+ */
 function layout(page: Page) {
   return page.evaluate(() => {
     const box = (selector: string) => document.querySelector(selector)?.getBoundingClientRect()
-    const stop = [...document.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Stop')?.getBoundingClientRect()
-    return { conversation: box('.conversation')?.height ?? 0, heading: box('.approval-heading'), stop, height: innerHeight, pageScrolls: document.documentElement.scrollHeight > innerHeight }
+    const button = (name: string) => [...document.querySelectorAll('button')].find((each) => each.textContent?.trim() === name)
+    const hit = (element: Element | undefined) => {
+      if (element === undefined) return false
+      const rect = element.getBoundingClientRect()
+      const at = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+      return at !== null && (at === element || element.contains(at))
+    }
+    const stop = button('Stop')
+    return {
+      conversation: box('.conversation')?.height ?? 0,
+      heading: box('.approval-heading'),
+      stop: stop?.getBoundingClientRect(),
+      stopHit: hit(stop),
+      queueHit: hit(button('Queue')),
+      height: innerHeight,
+      pageScrolls: document.documentElement.scrollHeight > innerHeight || scrollY !== 0,
+    }
   })
 }
+
+/** A running turn with a card that waits, and the dock as full as a real one gets: a to-do list, messages waiting, chips, notices. */
+function busy(todos: number, queued: number, chips: number, notices: number): PanelState {
+  const running = fixture('running-tool')
+  const conversation = running.conversation as NonNullable<PanelState['conversation']>
+  return {
+    ...running,
+    notices: Array.from({ length: notices }, (_, index) => ({ id: `n${index}`, tone: 'warning' as const, text: `Notice ${index}: another session in this folder is waiting for your OK.`, actions: [] })),
+    conversation: {
+      ...conversation,
+      items: [...conversation.items, approval()],
+      todos: Array.from({ length: todos }, (_, index) => ({ content: `Step ${index} of the plan`, status: index < 3 ? 'completed' : index === 3 ? 'in_progress' : 'pending' })),
+      queued: Array.from({ length: queued }, (_, index) => ({ id: `q${index}`, text: `queued message number ${index} `.repeat(3), chips: [], steering: index === 0 })),
+    },
+    composer: { ...running.composer, offered: Array.from({ length: chips }, (_, index) => ({ kind: 'file' as const, path: `src/file${index}.ts` })) },
+  }
+}
+
+for (const [width, height] of [
+  [300, 420],
+  [320, 760],
+] as const) {
+  for (const [name, state] of [
+    ['a running command', () => fixture('running-tool')],
+    ['a dock as full as a real one gets', () => busy(12, 3, 5, 2)],
+    ['thirty to-dos', () => busy(30, 0, 0, 0)],
+    ['everything long', () => busy(30, 12, 15, 12)],
+  ] as const) {
+    test(`at ${width}×${height}, with ${name}: Stop and Queue are there to be clicked, and the page itself does not scroll`, async ({ page }) => {
+      await page.setViewportSize({ width, height })
+      await panelWith(page, state())
+      await settle(page)
+      const seen = await layout(page)
+      expect(seen.stopHit).toBe(true)
+      expect(seen.queueHit).toBe(true)
+      expect(seen.pageScrolls).toBe(false)
+      expect(seen.conversation).toBeGreaterThanOrEqual(seen.height * 0.25 - 1)
+    })
+  }
+}
+
+test('chips beyond a few lines scroll on their own', async ({ page }) => {
+  await panelWith(page, busy(0, 0, 15, 0))
+  const chips = page.locator('.box .chips')
+  const lines = await chips.evaluate((element) => element.clientHeight / parseFloat(getComputedStyle(element).fontSize))
+  expect(lines).toBeLessThanOrEqual(4.3)
+  expect(await chips.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true)
+})
 
 function inView(rect: { top: number; bottom: number } | undefined, height: number): boolean {
   return rect !== undefined && rect.top >= 0 && rect.bottom <= height
@@ -165,7 +232,7 @@ test('a crowded dock leaves the conversation its room: the card that waits and S
   expect(seen.pageScrolls).toBe(false)
   expect(seen.conversation).toBeGreaterThanOrEqual(seen.height * 0.25 - 1)
   expect(inView(seen.heading, seen.height)).toBe(true)
-  expect(inView(seen.stop, seen.height)).toBe(true)
+  expect(seen.stopHit).toBe(true)
 })
 
 test('a long message waiting to be sent scrolls on its own', async ({ page }) => {
@@ -176,7 +243,7 @@ test('a long message waiting to be sent scrolls on its own', async ({ page }) =>
   const seen = await layout(page)
   expect(seen.pageScrolls).toBe(false)
   expect(seen.conversation).toBeGreaterThanOrEqual(seen.height * 0.25 - 1)
-  expect(inView(seen.stop, seen.height)).toBe(true)
+  expect(seen.stopHit).toBe(true)
 })
 
 test("on a short side bar the card's heading is in view, its buttons a scroll away, and Stop in view", async ({ page }) => {
@@ -187,7 +254,7 @@ test("on a short side bar the card's heading is in view, its buttons a scroll aw
   expect(seen.pageScrolls).toBe(false)
   expect(seen.conversation).toBeGreaterThanOrEqual(seen.height * 0.25 - 1)
   expect(inView(seen.heading, seen.height)).toBe(true)
-  expect(inView(seen.stop, seen.height)).toBe(true)
+  expect(seen.stopHit).toBe(true)
   await page.screenshot({ path: join(SHOTS, 'short-approval--dark--300x420.png') })
   const allow = page.getByRole('button', { name: /Allow once/ })
   await allow.scrollIntoViewIfNeeded()

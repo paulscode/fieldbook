@@ -853,14 +853,15 @@ button.tool-line:hover:not(:disabled) {
 /* --- The dock: to-dos, status, message box --- */
 
 /*
- * At most 60% of the view. What can grow without end (the to-do list, the messages waiting, the chips) scrolls on its
- * own and gives way first, so that the status line, the message box and its buttons (Stop among them) stay in view.
+ * At most 60% of the view, and never a scrolling area itself: what can grow without end (the to-do list, the messages
+ * waiting, the chips, the cost line) scrolls or is cut on its own and gives way first, down to nothing, so that the
+ * status line, the message box and the row of its buttons (Stop among them) are always in view.
  */
 .dock {
+  position: relative;
   flex: 0 1 auto;
   min-height: 0;
   max-height: 60vh;
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -869,7 +870,7 @@ button.tool-line:hover:not(:disabled) {
 }
 
 .dock > .todos {
-  flex: 0 1 auto;
+  flex: 0 20 auto;
   min-height: 1.4em;
   font-size: 0.9em;
   max-height: 8em;
@@ -877,8 +878,44 @@ button.tool-line:hover:not(:disabled) {
 }
 
 .dock > .status,
-.dock > .composer {
+.composer-row {
   flex-shrink: 0;
+}
+
+.dock > .composer {
+  flex: 0 1 auto;
+  min-height: 0;
+}
+
+/*
+ * A scrolling area is the containing block of what it holds, so that the out-of-sight words of a screen reader
+ * (`.visually-hidden`, placed absolutely) scroll and are cut with it, rather than make the page itself scroll.
+ */
+.conversation,
+.panel-notices,
+.dock > .todos,
+.queued,
+.box .chips,
+.approval-subject,
+.change-old,
+.change-new,
+.tool-output,
+.diff pre,
+.markdown pre,
+.markdown table,
+.thinking-cost {
+  position: relative;
+}
+
+/* A short side bar: the second line of the status line goes, and the message box is two lines high. */
+@media (max-height: 560px) {
+  .status-note {
+    display: none;
+  }
+
+  .box textarea {
+    height: 2.8em;
+  }
 }
 
 .status {
@@ -939,6 +976,8 @@ button.tool-line:hover:not(:disabled) {
 }
 
 .queued {
+  flex: 0 20 auto;
+  min-height: 1.4em;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -952,6 +991,10 @@ button.tool-line:hover:not(:disabled) {
 }
 
 .box {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--vscode-input-border, var(--vscode-contrastBorder, var(--vscode-widget-border, transparent)));
   background: var(--vscode-input-background, transparent);
   border-radius: 2px;
@@ -963,6 +1006,8 @@ button.tool-line:hover:not(:disabled) {
 }
 
 .box .chips {
+  flex: 0 20 auto;
+  min-height: 1.9em;
   margin: 0;
   padding: 4px 4px 0;
   max-height: 4.2em;
@@ -970,10 +1015,11 @@ button.tool-line:hover:not(:disabled) {
 }
 
 .box textarea {
+  flex: 1 1 auto;
   display: block;
   width: 100%;
   resize: vertical;
-  min-height: 3.2em;
+  min-height: 2.4em;
   max-height: 40vh;
   padding: 4px 6px;
   border: none;
@@ -1095,5 +1141,8 @@ button.tool-line:hover:not(:disabled) {
 }
 
 .thinking-cost {
+  flex: 0 20 auto;
+  min-height: 0;
+  overflow: hidden;
   font-size: 0.9em;
 }
