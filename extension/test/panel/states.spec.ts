@@ -57,7 +57,7 @@ for (const theme of THEMES) {
 for (const theme of THEMES) {
   test.describe(`${theme.name}, opened`, () => {
     test.use({ viewport: { width: 300, height: 2400 } })
-    for (const name of ['done', 'thinking-open', 'running-tool', 'approval-protected-file', 'turn-errors', 'retrying']) {
+    for (const name of ['done', 'thinking-open', 'running-tool', 'approval-protected-file', 'turn-errors', 'retrying', 'web-tools']) {
       test(`${name}, every card open`, async ({ page }) => {
         const panel = await openPanel(page, theme)
         const each = FIXTURES.find((fixture) => fixture.name === name)

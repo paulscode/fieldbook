@@ -11,7 +11,7 @@ import type { NewSession, QuestionRequest, SessionHandle } from '../../src/host/
 import { openAgent } from '../../src/host/backend/connection.ts'
 import { GatewayBackend } from '../../src/host/backend/gateway-backend.ts'
 import { FieldbookHost } from '../../src/host/host.ts'
-import type { HostEnvironment } from '../../src/host/host.ts'
+import type { HostEnvironment, HostSettings } from '../../src/host/host.ts'
 import { emptyProjection, projectAll } from '../../src/host/sessions/projector.ts'
 import type { Projection, ProjectorInput } from '../../src/host/sessions/projector.ts'
 import type { Conversation, Item, PanelState } from '../../src/shared/model.ts'
@@ -119,8 +119,15 @@ export function useAgent(settings: IntegrationSettings | undefined): Agent {
 /** A host for the panel, over the gateway adapter and its own throwaway home: end to end, without VS Code. */
 export interface HostSuite {
   readonly host: FieldbookHost
+  /** The throwaway Fieldbook home the host's agent runs in. */
+  readonly home: TestHome
   /** What was opened in an editor of its own (exports, plans). */
   readonly documents: string[]
+  /**
+   * What the person's settings say, changed by a test as it goes; how they answer VS Code's dialogs (yes, unless a
+   * test says otherwise); each dialog shown; and what the host remembers in VS Code's global storage.
+   */
+  readonly person: { settings: Partial<HostSettings>; answer: boolean; choice: number; readonly dialogs: string[]; readonly details: string[]; readonly memory: Map<string, string | undefined> }
   /** Another window's host, on the same home, folder and remembered values: disposed by the caller. */
   makeHost(): FieldbookHost
 }
@@ -131,22 +138,33 @@ export function useHost(settings: IntegrationSettings | undefined): HostSuite {
   let host: FieldbookHost | undefined
   const documents: string[] = []
   const memory = new Map<string, string | undefined>()
+  const person: HostSuite['person'] = { settings: {}, answer: true, choice: 0, dialogs: [], details: [], memory }
   const environment = (folder: string): HostEnvironment => ({
     folder: () => ({ kind: 'ok', path: folder }),
     chooseFolder: async () => false,
     pickFile: async () => undefined,
     proxy: () => undefined,
-    settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }),
+    settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '', ...person.settings }),
     offeredChips: () => [],
     selection: async () => undefined,
+    activeSelection: () => undefined,
+    storagePath: () => undefined,
     remember: async (key, value) => void memory.set(key, value),
     recall: (key) => memory.get(key),
     openFile: async () => undefined,
     openLink: async () => undefined,
     openDocument: async (content) => void documents.push(content),
     openFolderWindow: async () => undefined,
-    // The person confirms in VS Code's own dialog: here, by answering yes.
-    confirm: async () => true,
+    // The person confirms in VS Code's own dialog: here, by answering as the test says (yes, unless it says otherwise).
+    confirm: async (message, detail) => {
+      person.dialogs.push(message)
+      person.details.push(detail)
+      return person.answer
+    },
+    choose: async (message) => {
+      person.dialogs.push(message)
+      return person.answer ? person.choice : undefined
+    },
     terminal: () => undefined,
     command: async () => undefined,
     showLog: () => undefined,
@@ -189,7 +207,12 @@ export function useHost(settings: IntegrationSettings | undefined): HostSuite {
       if (host === undefined) throw new Error('The host is not started.')
       return host
     },
+    get home() {
+      if (home === undefined) throw new Error('The home is not made.')
+      return home
+    },
     documents,
+    person,
     makeHost,
   }
 }

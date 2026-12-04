@@ -38,13 +38,19 @@ export {
   DEFAULT_PRESET_ID,
   FILE_LINKS_SENTENCE,
   GIT_READ_ONLY_SENTENCE,
+  MCP_CLIENT_PACKAGE,
   NETWORK_SENTENCE,
   PLAN_MODE_SECTION,
   PRESET_PACKAGE,
+  presetHasWeb,
   presetIdFor,
   presetPlugins,
   presetRowId,
   SUBAGENT_WAIT_SENTENCE,
+  WEB_ROW_ID,
+  WEB_SERVER_NAME,
+  webToolsRow,
+  webToolsUrl,
 } from './presets.ts'
 export type { AgentPresetId, PluginRow, PresetChoices, PresetId, PresetSettings } from './presets.ts'
 export { GUARD_ROW_ID, MODEL_MAX_OUTPUT_TOKENS, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel, PROVIDER_ID } from './rows.ts'

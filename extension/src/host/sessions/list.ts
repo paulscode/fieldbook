@@ -16,7 +16,7 @@ export interface ListFacts {
   /** What each session's `updatedAt` was when the person last had it open in the panel. */
   readonly seen: ReadonlyMap<string, number>
   /** The session the panel shows, and how its own conversation says it stands (better than the list's word). */
-  readonly current: { readonly id: string; readonly status: SessionStatus | undefined; readonly title: string | undefined } | undefined
+  readonly current: { readonly id: string; readonly status: SessionStatus | undefined; readonly title: string | undefined; readonly fullAccess?: boolean } | undefined
   /** Whether a session's folder (dsh's name for it) is the one the panel works on. */
   readonly inFolder: (cwd: string | undefined) => boolean
   readonly allFolders: boolean
@@ -101,7 +101,14 @@ function rowOf(session: SessionSummary, facts: ListFacts, archived: boolean): Se
     current: current !== undefined,
     archived,
     parentId: session.parentSessionId,
+    ...((current?.fullAccess ?? isFullAccess(session)) ? { fullAccess: true } : {}),
   }
+}
+
+/** Whether dsh's list says a session is in Full access (its permission preset `danger-full-access`). */
+export function isFullAccess(session: SessionSummary): boolean {
+  const permissions = session.projections['permissions']
+  return typeof permissions === 'object' && permissions !== null && (permissions as Record<string, unknown>)['currentValue'] === 'danger-full-access'
 }
 
 /** A title on one line, and not longer than a list can show. */

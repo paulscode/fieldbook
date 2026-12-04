@@ -183,6 +183,23 @@ export class VsCodeEnvironment implements HostEnvironment {
     return chips
   }
 
+  activeSelection(): ReturnType<HostEnvironment['activeSelection']> {
+    const editor = vscode.window.activeTextEditor
+    if (editor === undefined || editor.document.uri.scheme !== 'file' || editor.selection.isEmpty) return undefined
+    const selection = editor.selection
+    // As selected, to the character: what the person chose, and no more.
+    return {
+      path: editor.document.uri.fsPath,
+      lines: { start: selection.start.line + 1, end: selection.end.character === 0 && selection.end.line > selection.start.line ? selection.end.line : selection.end.line + 1 },
+      text: editor.document.getText(selection),
+      language: editor.document.languageId,
+    }
+  }
+
+  storagePath(): string | undefined {
+    return this.#context.globalStorageUri.scheme === 'file' ? this.#context.globalStorageUri.fsPath : undefined
+  }
+
   async selection(path: string, lines: { readonly start: number; readonly end: number }): Promise<{ text: string; language: string | undefined } | undefined> {
     const folder = this.folder()
     if (folder.kind !== 'ok') return undefined
@@ -219,12 +236,33 @@ export class VsCodeEnvironment implements HostEnvironment {
     await vscode.window.showTextDocument(vscode.Uri.file(path), options)
   }
 
+  /** The last dialogs raised, by their message: for the extension's own tests in VS Code, which refuses to show them. */
+  readonly dialogs: string[] = []
+
+  #raised(message: string): void {
+    this.dialogs.push(message)
+    this.dialogs.splice(0, Math.max(0, this.dialogs.length - 50))
+  }
+
   async confirm(message: string, detail: string, action: string): Promise<boolean> {
+    this.#raised(message)
     try {
       return (await vscode.window.showWarningMessage(message, { modal: true, detail }, action)) === action
     } catch {
       // No dialog could be shown (VS Code refuses dialogs while its tests run): nothing is confirmed.
       return false
+    }
+  }
+
+  async choose(message: string, detail: string, actions: readonly string[]): Promise<number | undefined> {
+    this.#raised(message)
+    try {
+      const chosen = await vscode.window.showWarningMessage(message, { modal: true, detail }, ...actions)
+      const index = chosen === undefined ? -1 : actions.indexOf(chosen)
+      return index === -1 ? undefined : index
+    } catch {
+      // No dialog could be shown (VS Code refuses dialogs while its tests run): nothing is chosen.
+      return undefined
     }
   }
 

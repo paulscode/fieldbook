@@ -50,6 +50,7 @@ import type {
   TurnChanges,
   TurnOutcome,
   UserItem,
+  WebSearchView,
 } from './model.ts'
 
 export type Guard<T> = (value: unknown) => value is T
@@ -112,7 +113,29 @@ export function tagged<T>(tag: string, shapes: Readonly<Record<string, Guard<T>>
 // --- The model, field by field ---
 
 const MODES = oneOf<Mode>('edit', 'askBeforeEdits', 'plan', 'fullAccess')
-const ACTION_IDS = oneOf<ActionId>('install', 'update', 'checkAgain', 'startAgent', 'openFolder', 'manageTrust', 'runDoctor', 'showLog', 'retry', 'tryNow', 'sendAgain', 'continue', 'newSession', 'chooseFolder', 'openSession', 'showOutput', 'restoreSession')
+const ACTION_IDS = oneOf<ActionId>(
+  'install',
+  'update',
+  'checkAgain',
+  'startAgent',
+  'openFolder',
+  'manageTrust',
+  'runDoctor',
+  'showLog',
+  'retry',
+  'tryNow',
+  'sendAgain',
+  'continue',
+  'newSession',
+  'chooseFolder',
+  'openSession',
+  'showOutput',
+  'restoreSession',
+  'leaveFullAccess',
+  'restartAgent',
+  'manageRules',
+  'newChat',
+)
 const TONES = oneOf('info', 'warning', 'error')
 
 const isLineRange = record<LineRange>({ start: isNumber, end: isNumber })
@@ -197,6 +220,11 @@ const isApproval = record<ApprovalItem>({
   state: oneOf('waiting', 'allowed', 'denied', 'gone'),
   answerable: isBoolean,
   confirmation: optional(oneOf('full-access', 'protected-file')),
+  ruleOffered: optional(isBoolean),
+  byRule: optional(isBoolean),
+  byFolder: optional(isBoolean),
+  pathUnclear: optional(isBoolean),
+  guardReason: optional(isString),
 })
 const isQuestion = record<Question>({
   id: isString,
@@ -302,6 +330,8 @@ const isComposer = record<Composer>({
   offered: arrayOf(isChip),
   modes: arrayOf(record<Composer['modes'][number]>({ mode: MODES, label: isString, description: isString })),
   newSession: record<Composer['newSession']>({ mode: MODES, thinking: isBoolean }),
+  webSearch: optional(record<WebSearchView>({ on: isBoolean, state: oneOf('ready', 'restart', 'agent-off', 'no-scope'), ask: isBoolean, session: optional(oneOf('on', 'off', 'not-loaded')) })),
+  chatCost: optional(isString),
 })
 const isNotice = record<PanelNotice>({ id: isString, tone: TONES, text: isString, actions: arrayOf(isAction) })
 const isSettings = record<PanelSettings>({ sendWithEnter: isBoolean, showThinking: oneOf('folded', 'open', 'hidden') })
@@ -318,6 +348,7 @@ const isSessionRow = record<SessionRow>({
   current: isBoolean,
   archived: isBoolean,
   parentId: optional(isString),
+  fullAccess: optional(isBoolean),
 })
 const isSessions = record<SessionsView>({
   shown: isBoolean,

@@ -66,7 +66,7 @@ const tests: [string, () => Promise<void>][] = [
     'its commands are registered',
     async () => {
       const commands = await vscode.commands.getCommands(true)
-      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.showSessions', 'fieldbook.sessionsList', 'fieldbook.reopenLastSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus']) {
+      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.showSessions', 'fieldbook.sessionsList', 'fieldbook.reopenLastSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus', 'fieldbook.newChat', 'fieldbook.explain', 'fieldbook.manageRules', 'fieldbook.toggleWebSearch']) {
         assert.ok(commands.includes(id), `${id} is registered`)
       }
     },
@@ -311,6 +311,61 @@ const tests: [string, () => Promise<void>][] = [
       await vscode.commands.executeCommand('workbench.action.closeAllEditors')
       const commands = await vscode.commands.getCommands(true)
       for (const id of ['fieldbook.reviewChanges', 'fieldbook.undoLastTurn']) assert.ok(commands.includes(id), `${id} is registered`)
+    },
+  ],
+  [
+    '"Explain" on a selection in the editor opens a chat holding that selection, as selected, and nothing else',
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      // It is on the editor's own context menu, for a selection in a file.
+      const extension = vscode.extensions.getExtension<FieldbookApi>('paulscode.fieldbook')
+      const menus = (extension?.packageJSON as { contributes: { menus: Record<string, { command: string; when?: string }[]> } }).contributes.menus
+      assert.deepEqual(menus['editor/context']?.find((item) => item.command === 'fieldbook.explain')?.when, 'editorHasSelection && resourceScheme == file')
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
+      writeFileSync(join(workspace, 'explain.js'), 'export function add(a, b) {\n  return a + b\n}\n')
+      const editor = await vscode.window.showTextDocument(vscode.Uri.file(join(workspace, 'explain.js')))
+      editor.selection = new vscode.Selection(1, 2, 1, 14)
+      const sent = fake.prompts.length
+      await vscode.commands.executeCommand('fieldbook.explain')
+      await until(() => fake.prompts.length > sent, 'the chat to be sent the selection')
+      assert.deepEqual(fake.created.at(-1), { cwd: workspace, mode: 'askBeforeEdits', preset: 'fieldbook-chat', thinking: false })
+      assert.deepEqual(fake.prompts.at(-1)?.parts, [{ type: 'text', text: 'Explain this code.' }, { type: 'text', text: '@explain.js#L2\n```javascript\nreturn a + b\n```' }])
+      await until(() => panelState(testing.messages.sent)?.conversation?.preset === 'fieldbook-chat', 'the chat in the panel')
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors')
+    },
+  ],
+  [
+    "Full access, web search and an always-allow rule are only made in VS Code's own dialog, which VS Code refuses while its tests run: nothing widens",
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      const fieldbook = vscode.workspace.getConfiguration('fieldbook')
+      // Machine-scoped: a folder's settings cannot offer it, only the person's own.
+      const inspected = fieldbook.inspect('allowFullAccess')
+      assert.equal(inspected?.defaultValue, false)
+      await fieldbook.update('allowFullAccess', true, vscode.ConfigurationTarget.Global)
+      try {
+        await until(() => host.state.composer.modes.some((mode) => mode.mode === 'fullAccess'), 'Full access offered')
+        await host.newSession()
+        const modes = fake.modes.length
+        const raised = testing.dialogs.length
+        await host.handle({ type: 'setMode', mode: 'fullAccess' })
+        // The host raised VS Code's own dialog, which VS Code refused to show here: nothing changed.
+        assert.deepEqual(testing.dialogs.slice(raised), ['Switch this session to Full access?'])
+        assert.equal(fake.modes.length, modes)
+        assert.notEqual(host.state.conversation?.mode, 'fullAccess')
+        await host.handle({ type: 'setWebSearch', on: true })
+        assert.deepEqual(testing.dialogs.slice(raised + 1), ['Turn on web search for new sessions in this folder?'])
+        assert.notEqual(host.state.composer.webSearch?.on, true)
+      } finally {
+        await fieldbook.update('allowFullAccess', undefined, vscode.ConfigurationTarget.Global)
+      }
+      await until(() => !host.state.composer.modes.some((mode) => mode.mode === 'fullAccess'), 'Full access no longer offered')
+      // "Manage Always-Allow Rules" with none says so in the panel.
+      await vscode.commands.executeCommand('fieldbook.manageRules')
+      await until(() => host.state.notices.some((notice) => notice.text.startsWith('You have no always-allow rules.')), 'the rules notice')
     },
   ],
   [

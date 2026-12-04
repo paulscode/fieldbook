@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
+import { isChat } from '../shared/model.ts'
 import type { Blocker, ContextChip, Mode, PanelNotice, PanelState } from '../shared/model.ts'
 import { showControls } from '../shared/text.ts'
 import { Composer } from './Composer.tsx'
@@ -128,8 +129,10 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
       <Notices notices={state.notices} send={send} />
       {state.sessions.shown ? (
         <SessionList view={state.sessions} send={send} now={Date.now()} />
+      ) : isChat(state.conversation?.preset) && state.conversation?.items.length === 0 ? (
+        <EmptyChat state={state} />
       ) : state.conversation === undefined || state.conversation.items.length === 0 ? (
-        <Empty state={state} start={start} />
+        <Empty state={state} start={start} send={send} thinking={newThinking} />
       ) : (
         <ConversationView state={state} send={send} />
       )}
@@ -180,12 +183,17 @@ function Header({ state, send }: { state: PanelState; send: (intent: Intent) => 
       <h2 className="title">
         {/* The title opens the sessions list (PLAN §4.8): to rename this one, or switch to another. */}
         <button type="button" className="title-button" aria-expanded={shown} title={shown ? 'Close the sessions list' : 'Show the sessions: rename this one, or switch to another'} onClick={() => send({ type: 'showSessions', show: !shown })}>
-          <bdi>{conversation === undefined ? 'New session' : (conversation.title ?? 'Untitled session')}</bdi>
+          <bdi>{conversation === undefined ? 'New session' : (conversation.title ?? (isChat(conversation.preset) ? 'Untitled chat' : 'Untitled session'))}</bdi>
           <span className="title-caret" aria-hidden="true">
             {shown ? ' ▴' : ' ▾'}
           </span>
           <span className="visually-hidden">{shown ? ': close the sessions list' : ': show the sessions'}</span>
         </button>
+        {isChat(conversation?.preset) ? (
+          <span className="kind-badge" title="A chat has no tools: it answers from what you send it.">
+            Chat
+          </span>
+        ) : null}
       </h2>
       {folder !== undefined ? (
         <div className="folder-line muted">
@@ -216,7 +224,7 @@ function Notices({ notices, send }: { notices: readonly PanelNotice[]; send: (in
   return (
     <div className="panel-notices">
       {notices.map((notice) => (
-        <div key={notice.id} className={`notice ${notice.tone}`} role={notice.tone === 'error' ? 'alert' : undefined}>
+        <div key={notice.id} className={`notice ${notice.tone}${notice.id === 'full-access' ? ' full-access-on' : ''}`} role={notice.tone === 'error' ? 'alert' : undefined}>
           <span className="tone-mark" aria-hidden="true">
             {NOTICE_MARKS[notice.tone]}
           </span>
@@ -245,8 +253,18 @@ function starters(offered: readonly ContextChip[]): string[] {
   return words
 }
 
+/** An empty chat: what it is, what to send it, and what it costs a session running beside it (PLAN §4.7, §4.9). */
+function EmptyChat({ state }: { state: PanelState }) {
+  return (
+    <section className="empty" aria-label="A new chat">
+      <p>A chat has no tools: it answers from what you send it, and changes nothing. Select the code to ask about and send it with your question, or use Explain on a selection in the editor.</p>
+      {state.composer.chatCost !== undefined ? <p className="muted chat-cost">{state.composer.chatCost}</p> : null}
+    </section>
+  )
+}
+
 /** An empty session: starting points, the server's state, and one line about speed from its own measured figure. */
-function Empty({ state, start }: { state: PanelState; start: (words: string) => void }) {
+function Empty({ state, start, send, thinking }: { state: PanelState; start: (words: string) => void; send: (intent: Intent) => void; thinking: boolean }) {
   const server = state.server
   const speed = speedLine(server)
   return (
@@ -269,6 +287,13 @@ function Empty({ state, start }: { state: PanelState; start: (words: string) => 
       ) : null}
       {speed !== undefined ? <p className="muted">{speed}</p> : null}
       <p className="muted">It works in a sandbox: it changes files only in this folder, and asks before anything outside it.</p>
+      <p className="muted">
+        Or{' '}
+        <button type="button" className="link" disabled={!state.composer.enabled} title={state.composer.chatCost} onClick={() => send({ type: 'newChat', thinking })}>
+          start a chat
+        </button>
+        : no tools, for a question about code you send it.
+      </p>
       {state.privacy.map((note) => (
         <p key={note} className="muted privacy-note">
           {note}

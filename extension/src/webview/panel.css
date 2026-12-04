@@ -243,6 +243,28 @@ kbd.key {
   border-left-color: var(--vscode-errorForeground);
 }
 
+/* Full access, for as long as the session is in it: the one warning with a colour of its own (PLAN §4.13). */
+.notice.full-access-on {
+  border: 2px solid var(--vscode-errorForeground);
+  border-left-width: 6px;
+  background: var(--vscode-inputValidation-errorBackground, var(--vscode-textBlockQuote-background, transparent));
+  color: var(--vscode-inputValidation-errorForeground, var(--vscode-foreground));
+  font-weight: 600;
+}
+
+/* Said in words, in the theme's text colour, marked with VS Code's error colour (red text fails contrast in some themes). */
+.session-full-access {
+  color: var(--vscode-foreground);
+  font-weight: 600;
+  border-left: 3px solid var(--vscode-errorForeground);
+  padding-left: 3px;
+}
+
+.notice.full-access-on .link {
+  color: inherit;
+  text-decoration: underline;
+}
+
 .notice summary {
   cursor: pointer;
 }
@@ -1185,6 +1207,41 @@ button.tool-line:hover:not(:disabled) {
 .thinking-choice {
   display: inline-flex;
   align-items: center;
+}
+
+/* Web search for new sessions in this folder: pressed while it is on. */
+.web-choice.on {
+  border-color: var(--vscode-focusBorder);
+}
+
+.web-search {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.web-session {
+  color: var(--vscode-descriptionForeground);
+}
+
+.web-note {
+  font-style: italic;
+}
+
+/* A chat: what it is, where a mode would be. */
+.chat-kind {
+  color: var(--vscode-descriptionForeground);
+}
+
+.kind-badge {
+  margin-left: 6px;
+  padding: 0 6px;
+  font-size: 0.85em;
+  font-weight: normal;
+  border: 1px solid var(--vscode-badge-background, var(--vscode-contrastBorder, currentColor));
+  border-radius: 8px;
+  color: var(--vscode-foreground);
 }
 
 /* Nothing moves for people who asked for less motion; nothing here pulses for anyone. */

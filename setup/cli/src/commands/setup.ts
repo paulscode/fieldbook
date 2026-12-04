@@ -17,6 +17,7 @@ import {
   clearStoppedOnPurpose,
   checkToken,
   CredentialsError,
+  DEFAULT_OPTIONS,
   defaultConfig,
   fetchServerCa,
   findOrStartAgent,
@@ -869,7 +870,7 @@ class Setup {
       ...base,
       server: server.ca === undefined ? base.server : { ...base.server, caSha256: server.ca.sha256, ...(server.httpUrl === undefined ? {} : { httpUrl: server.httpUrl }) },
       model: modelOf(server, token.status, base.model),
-      options: { commandsNetwork: network, useAgentsHome: current?.options.useAgentsHome ?? base.options.useAgentsHome },
+      options: optionsFor(current?.options, network),
     }
     const networkWords = network === 'ask' ? 'commands ask before using the network' : 'commands may use the network ("Allowed")'
     // The server's certificate authority before config.json, in a file named after its fingerprint: a run stopped
@@ -1177,6 +1178,18 @@ export async function readTokenFile(file: string): Promise<string> {
   if (token === '') throw new StepFailed(EXIT.token, `The token file ${file} is empty.`)
   if (/\s/.test(token)) throw new StepFailed(EXIT.token, `The token file ${file} holds more than a token: it must hold the token alone, on one line.`)
   return token
+}
+
+/**
+ * config.json's options as setup writes them again: the network setting as setup works it out, and what the person
+ * (or the panel) chose kept: ~/.agents, and web search (left out while off, as the panel leaves it).
+ */
+export function optionsFor(current: FieldbookConfig['options'] | undefined, network: FieldbookConfig['options']['commandsNetwork']): FieldbookConfig['options'] {
+  return {
+    commandsNetwork: network,
+    useAgentsHome: current?.useAgentsHome ?? DEFAULT_OPTIONS.useAgentsHome,
+    ...(current?.webSearch === true ? { webSearch: true } : {}),
+  }
 }
 
 /**
