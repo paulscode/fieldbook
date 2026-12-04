@@ -3,11 +3,15 @@
 // running Node).
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
+import type { CommandsNetwork } from '../config.ts'
 import type { DumpRow } from '../dump.ts'
 import { parsePinnedDefaults, parsePinnedRows } from '../lockdown.ts'
 import type { PinnedRow } from '../lockdown.ts'
+import type { FieldbookPaths } from '../paths.ts'
 import { PIN_FILES, pinDigestOf, readPinBytes } from '../pin.ts'
 import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
+import { sandboxFolders } from '../sandbox-runner.ts'
+import type { SandboxRunnerOptions } from '../sandbox-runner.ts'
 import { PIN_DIGEST } from './pin-digest.ts'
 
 /**
@@ -41,14 +45,72 @@ export interface InstallRecord {
      * patch names it by this path, and the supervisor checks its digest against the one built in before each start.
      */
     readonly guard: string
+    /** The fieldbook command's own file, which the launcher runs, where setup installed one. */
+    readonly file?: string
+    /** Its version. */
+    readonly version?: string
   }
   /**
    * The sandbox script's bwrap, where setup found that bwrap works here (the patch then carries the script); `null`
    * where it does not, and dsh falls back to its own, weaker, sandbox. `extraSockets` are sockets of services for
-   * the script to hide from commands, which setup and `fieldbook doctor` are to fill with what `findReachableSockets`
+   * the script to hide from commands, which setup and `fieldbook doctor` fill with what `findReachableSockets`
    * finds; empty when install.json leaves them out.
    */
-  readonly sandbox: { readonly bwrap: string; readonly extraSockets: readonly string[] } | null
+  readonly sandbox: SandboxRecord | null
+  /** Why there is no sandbox script, where `sandbox` is null: what setup found when it tried bwrap. */
+  readonly sandboxProblem?: SandboxProblem
+  /**
+   * Folders that setup made on the way to Fieldbook's own and that are not Fieldbook's (such as ~/.local/bin, where
+   * the command goes, when it was not there): uninstall removes each that is empty then, so that the home folder is
+   * left as it was.
+   */
+  readonly madeFolders?: readonly string[]
+}
+
+/** The sandbox script where bwrap works: see InstallRecord. */
+export interface SandboxRecord {
+  readonly bwrap: string
+  readonly extraSockets: readonly string[]
+  /**
+   * The settings of "Commands and the network" the script failed with when setup tried it, each with what went
+   * wrong (bubblewrap 0.4 cannot run "allow", for example). With such a setting dsh's own sandbox is used instead
+   * (sandboxRunnerFor). None when left out.
+   */
+  readonly unusable?: Readonly<Partial<Record<CommandsNetwork, string>>>
+}
+
+/**
+ * Why bwrap cannot be used: `bwrap-missing` (not installed), `apparmor` (Ubuntu 24.04 and later refuse it a user
+ * namespace until a profile allows it), `refused` (it cannot make its sandbox for another reason), `script` (it works,
+ * but Fieldbook's script failed with both settings).
+ */
+export type SandboxProblemKind = 'bwrap-missing' | 'apparmor' | 'refused' | 'script'
+
+export interface SandboxProblem {
+  readonly kind: SandboxProblemKind
+  /** What was found, in words. */
+  readonly message: string
+}
+
+const NETWORK_SETTINGS: readonly CommandsNetwork[] = ['ask', 'allow']
+
+const PROBLEM_KINDS: readonly SandboxProblemKind[] = ['bwrap-missing', 'apparmor', 'refused', 'script']
+
+/**
+ * What the sandbox script is made for on this computer, with one setting of "Commands and the network" (the patch
+ * adds that): nothing where install.json records no bwrap that works, or where the script failed with this setting
+ * when it was tried, and dsh's own sandbox is used. Fieldbook's own folders are hidden, with its copies of Node and dsh
+ * readable (sandboxFolders).
+ * @param home - the person's home folder, where Docker Desktop keeps its sockets; `undefined` when not known.
+ */
+export function sandboxRunnerFor(
+  paths: FieldbookPaths,
+  sandbox: InstallRecord['sandbox'],
+  network: CommandsNetwork,
+  home: string | undefined,
+): Omit<SandboxRunnerOptions, 'network'> | undefined {
+  if (sandbox === null || sandbox.unusable?.[network] !== undefined) return undefined
+  return { bwrapPath: sandbox.bwrap, ...sandboxFolders(paths), home, extraSockets: sandbox.extraSockets }
 }
 
 /** install.json is not one this code can read. */
@@ -99,6 +161,10 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
   if (typeof pin !== 'string' || !isAbsolute(pin)) throw problem("does not say where Fieldbook's pin files are")
   const guard = core?.['guard']
   if (typeof guard !== 'string' || !isAbsolute(guard) || /\p{Cc}/u.test(guard)) throw problem("does not say where Fieldbook's guard is")
+  const coreFile = core?.['file']
+  const coreVersion = core?.['version']
+  if (coreFile !== undefined && (typeof coreFile !== 'string' || !isAbsolute(coreFile))) throw problem("names the fieldbook command's file by something that is not an absolute path")
+  if (coreVersion !== undefined && typeof coreVersion !== 'string') throw problem("gives the fieldbook command's version as something that is not text")
   const sandbox = record['sandbox']
   let sandboxRecord: InstallRecord['sandbox']
   if (sandbox === null) {
@@ -110,15 +176,43 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
     const extraSockets = fields['extraSockets'] ?? []
     const usable = Array.isArray(extraSockets) && extraSockets.every((socket) => typeof socket === 'string' && isAbsolute(socket) && !/[\n\r\0]/.test(socket))
     if (!usable) throw problem('lists sockets for the sandbox to hide that are not absolute paths on one line')
-    sandboxRecord = { bwrap, extraSockets: extraSockets as string[] }
+    const unusable = parseUnusable(fields['unusable'])
+    if (unusable === false) throw problem('lists settings the sandbox script failed with in a form Fieldbook does not know')
+    sandboxRecord = { bwrap, extraSockets: extraSockets as string[], ...(unusable === undefined ? {} : { unusable }) }
+  }
+  const sandboxProblem = record['sandboxProblem']
+  if (sandboxProblem !== undefined && !isSandboxProblem(sandboxProblem)) throw problem('says why there is no sandbox in a form Fieldbook does not know')
+  const madeFolders = record['madeFolders']
+  if (madeFolders !== undefined && !(Array.isArray(madeFolders) && madeFolders.every((folder) => typeof folder === 'string' && isAbsolute(folder)))) {
+    throw problem('lists the folders setup made by something that is not absolute paths')
   }
   return {
     version: 1,
     node: { path: nodePath, version: nodeVersion },
     dsh: { root: dshRoot, version: dshVersion },
-    core: { pin, guard },
+    core: { pin, guard, ...(coreFile === undefined ? {} : { file: coreFile }), ...(coreVersion === undefined ? {} : { version: coreVersion }) },
     sandbox: sandboxRecord,
+    ...(sandboxProblem === undefined ? {} : { sandboxProblem: { kind: sandboxProblem.kind, message: sandboxProblem.message } }),
+    ...(madeFolders === undefined ? {} : { madeFolders: [...(madeFolders as string[])] }),
   }
+}
+
+/** @returns the settings and why, `undefined` when there are none, or `false` when it is not such a list. */
+function parseUnusable(value: unknown): SandboxRecord['unusable'] | false {
+  if (value === undefined) return undefined
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const unusable: Partial<Record<CommandsNetwork, string>> = {}
+  for (const [setting, why] of Object.entries(value as Record<string, unknown>)) {
+    if (!NETWORK_SETTINGS.includes(setting as CommandsNetwork) || typeof why !== 'string') return false
+    unusable[setting as CommandsNetwork] = why
+  }
+  return Object.keys(unusable).length === 0 ? undefined : unusable
+}
+
+function isSandboxProblem(value: unknown): value is SandboxProblem {
+  if (typeof value !== 'object' || value === null) return false
+  const fields = value as Record<string, unknown>
+  return PROBLEM_KINDS.includes(fields['kind'] as SandboxProblemKind) && typeof fields['message'] === 'string'
 }
 
 /** The pinned dsh's rows and default composition, as the lockdown check takes them. */

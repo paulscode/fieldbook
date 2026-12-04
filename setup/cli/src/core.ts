@@ -1,0 +1,107 @@
+// Fieldbook's own installed files: the core (this program, built into one file) with its pin folder beside it, in
+// core/<version>/ in the Fieldbook home, and the `fieldbook` launcher that runs it with the private Node.
+//
+// The pin files are copied exactly as built: the supervisor checks their digest, built into the core, before every
+// start (readPinFiles). A new version goes into a folder of its own beside the older one, which install.json then names.
+import { readFileSync, realpathSync } from 'node:fs'
+import { mkdir, readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { PIN_DIGEST, pinDigest, shellQuote, writeFileAtomic } from '@fieldbook/shared'
+import type { FieldbookPaths } from '@fieldbook/shared'
+
+/** What pin.json says: the dsh and Node versions, and Node's archive for each platform. */
+export interface PinJson {
+  readonly dsh: { readonly package: string; readonly version: string }
+  readonly node: { readonly version: string; readonly baseUrl: string; readonly files: Readonly<Record<string, { readonly file: string; readonly sha256: string }>> }
+}
+
+/** The pin's files the core needs beside it: those its digest covers, and package.json, which npm installs from. */
+export const PIN_COPY = ['pin.json', 'package.json', 'package-lock.json', 'rows-web.json', 'dump-default-web.yml', 'optional-modules.json'] as const
+
+/** The running core: its file, the pin folder beside it, and Fieldbook's guard plugin (dsh-plugins/ beside it). */
+export interface CoreSource {
+  readonly file: string
+  readonly pinDir: string
+  readonly guard: string
+}
+
+/** Where the core that runs now is: `script` is process.argv[1]. */
+export function coreSource(script: string): CoreSource {
+  const file = realpathSync(script)
+  return { file, pinDir: join(dirname(file), 'pin'), guard: join(dirname(file), 'dsh-plugins', 'fieldbook-guard.mjs') }
+}
+
+/**
+ * Read the pin folder beside the core, after checking it is the one this core was built with.
+ * @throws when it is missing or not that one: the release bundle is damaged.
+ */
+export async function readOwnPin(pinDir: string): Promise<PinJson> {
+  let digest: string
+  try {
+    digest = await pinDigest(pinDir)
+  } catch {
+    throw new Error(`The pin files are not complete in ${pinDir}. Download Fieldbook's release bundle again.`)
+  }
+  if (digest !== PIN_DIGEST) throw new Error(`The pin files in ${pinDir} are not the ones this Fieldbook was built with. Download Fieldbook's release bundle again.`)
+  return JSON.parse(await readFile(join(pinDir, 'pin.json'), 'utf8')) as PinJson
+}
+
+/** Where a version of the core goes in the Fieldbook home. */
+export function coreDir(paths: FieldbookPaths, version: string): string {
+  return join(paths.dataDir, 'core', version)
+}
+
+/**
+ * Copy the running core and its pin into core/<version>/, each file only where it differs.
+ * @returns the installed core's file and pin folder, and whether anything was written.
+ */
+export async function installCore(paths: FieldbookPaths, source: CoreSource, version: string, { dryRun }: { dryRun: boolean }): Promise<CoreSource & { changed: boolean }> {
+  const dir = coreDir(paths, version)
+  const target = { file: join(dir, 'fieldbook.js'), pinDir: join(dir, 'pin') }
+  const copies: [string, string][] = [[source.file, target.file], ...PIN_COPY.map((name): [string, string] => [join(source.pinDir, name), join(target.pinDir, name)])]
+  let changed = false
+  for (const [from, to] of copies) {
+    if (from === to) continue
+    const content = await readFile(from)
+    const current = await readFile(to).catch(() => undefined)
+    if (current !== undefined && current.equals(content)) continue
+    changed = true
+    if (dryRun) continue
+    await mkdir(dirname(to), { recursive: true, mode: 0o700 })
+    await writeFileAtomic(to, content.toString('utf8'), { mode: 0o600, dirMode: 0o700 })
+  }
+  // The guard plugin is not copied yet: install.json names the one beside the running core.
+  return { ...target, guard: source.guard, changed }
+}
+
+/** The first lines of the launcher: how setup knows a `fieldbook` file is its own. */
+const LAUNCHER_MARK = "# Fieldbook's command, written by fieldbook setup."
+
+/**
+ * The launcher: a short sh script that runs the installed core with the private Node. Where Fieldbook's folders are
+ * moved by FIELDBOOK_HOME, the launcher sets it, so the command finds them from any terminal.
+ */
+export function launcherText(nodePath: string, coreFile: string, fieldbookHome: string | undefined): string {
+  return [
+    '#!/bin/sh',
+    LAUNCHER_MARK,
+    "# It runs Fieldbook's core with Fieldbook's own copy of Node. fieldbook uninstall removes it.",
+    ...(fieldbookHome === undefined ? [] : [`FIELDBOOK_HOME=${shellQuote(fieldbookHome)}`, 'export FIELDBOOK_HOME']),
+    `exec ${shellQuote(nodePath)} ${shellQuote(coreFile)} "$@"`,
+    '',
+  ].join('\n')
+}
+
+/** Whether a file is a launcher setup wrote: one that is not, setup does not replace or remove. */
+export function isOurLauncher(text: string): boolean {
+  return text.startsWith(`#!/bin/sh\n${LAUNCHER_MARK}\n`)
+}
+
+/** The launcher on disk: its text, or `undefined` when there is none. */
+export function readLauncher(file: string): string | undefined {
+  try {
+    return readFileSync(file, 'utf8')
+  } catch {
+    return undefined
+  }
+}

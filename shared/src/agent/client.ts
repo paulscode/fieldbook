@@ -164,8 +164,21 @@ async function liveSupervisor(paths: FieldbookPaths, files: AgentFiles): Promise
   return (await probeSocket(files.socket)) === 'none' ? undefined : 'unknown'
 }
 
+/**
+ * Sign in to the agent if it is running and ready, and never start one: for a check that must not change what runs
+ * (`fieldbook doctor`).
+ * @returns the connection, or `undefined` when no agent is ready.
+ */
+export async function findAgent(paths: FieldbookPaths, options: Pick<FindOrStartOptions, 'client' | 'lease'>): Promise<AgentConnection | undefined> {
+  const files = await locateAgent(paths)
+  // An agent of another Fieldbook home is refused (AgentError `other-home`), as findOrStartAgent refuses it.
+  const status = await askStatus(paths, files)
+  if (status?.state !== 'ready') return undefined
+  return signIn(files, status, options)
+}
+
 /** Take the lease, then ask for the sign-in URL; `undefined` when dsh stopped being ready in between. */
-async function signIn(files: AgentFiles, status: AgentStatus, options: FindOrStartOptions): Promise<AgentConnection | undefined> {
+async function signIn(files: AgentFiles, status: AgentStatus, options: Pick<FindOrStartOptions, 'client' | 'lease'>): Promise<AgentConnection | undefined> {
   const lease = options.lease ?? 'process'
   // A process lease is taken first, so that the agent cannot find itself unused between the answer and the lease.
   const release = lease === 'process' ? await takeLease(files.clientsDir, options.client) : async (): Promise<void> => undefined

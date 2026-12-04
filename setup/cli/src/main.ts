@@ -1,7 +1,11 @@
 // The fieldbook command: read the command line, run the command, return the exit code.
 import { UsageError } from './args.ts'
 import { agentCommand } from './commands/agent.ts'
+import { doctorCommand } from './commands/doctor.ts'
 import { runCommand } from './commands/run.ts'
+import { setupCommand } from './commands/setup.ts'
+import { uninstallCommand } from './commands/uninstall.ts'
+import { updateCommand } from './commands/update.ts'
 import { statusCommand } from './commands/status.ts'
 import { webCommand } from './commands/web.ts'
 import { EXIT, VERSION } from './context.ts'
@@ -10,6 +14,17 @@ import type { Io } from './context.ts'
 export const HELP = `fieldbook ${VERSION}: a coding agent answered by your own Outcrop server
 
 Usage:
+  fieldbook setup [--server NAME] [--token-file FILE] [--https | --http] [--fix-sandbox] [--yes] [--dry-run]
+      Install Fieldbook on this computer and connect it to your Outcrop server; run again, it changes
+      only what is not as it should be. fieldbook setup --help says more.
+  fieldbook doctor [--report] [--json] [--question]
+      Check everything Fieldbook needs, one line each, with what to do about what is not right.
+      --report  also write it, secrets taken out, to a file in Fieldbook's state folder
+  fieldbook update [--dry-run]
+      Check that what is installed is what this Fieldbook's pin says, and repair what is missing or damaged.
+  fieldbook uninstall [--purge] [--revoke-token | --keep-token] [--yes] [--dry-run]
+      Remove Fieldbook from this computer. Sessions are kept unless --purge; on a server that can, it offers to
+      revoke this computer's token first.
   fieldbook run "task" [--cwd DIR] [--think] [--chat]
       Do one task in a folder (this one unless --cwd says otherwise), through the shared agent.
       The answer is printed as it is written; each tool call is a line on stderr. When the agent asks
@@ -34,14 +49,22 @@ Usage:
 
 Exit codes:
   0    done
-  1    something failed (the message says what), or the turn ended in an error
-  2    the command line was not understood
+  1    something failed (the message says what), the turn ended in an error, or doctor found something
+       that matters not working
+  2    the command line was not understood, or a question needed --yes where there is no terminal
   3    Fieldbook is not set up on this computer
   4    a privacy check failed, so the agent was not started
   5    agent serve: the agent is already running
   6    the disk is full (or your disk quota is used up), so the agent was not started
   7    Fieldbook may not read or write one of its own files or folders, so the agent was not started
   8    Fieldbook's setup files (config.json, install.json, what it installed) are damaged: run fieldbook setup again
+  10   setup: this computer cannot run Fieldbook (system, architecture, glibc, free space, Node)
+  11   setup or update: DeepSeek Harness or Fieldbook's core could not be installed, or Node is damaged
+  12   setup: the server could not be found, is not Outcrop, or not over HTTPS when that was asked
+  13   setup: there is no token, or the server refused it
+  14   setup: the configuration could not be written
+  15   setup: the agent did not start, or the server did not answer its first question
+  16   setup or update: the fieldbook command could not be installed
   130  stopped with Ctrl-C, SIGTERM or SIGHUP
 `
 
@@ -58,6 +81,14 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
       case '--version':
         io.out(`${VERSION}\n`)
         return EXIT.ok
+      case 'setup':
+        return await setupCommand(rest, io)
+      case 'doctor':
+        return await doctorCommand(rest, io)
+      case 'update':
+        return await updateCommand(rest, io)
+      case 'uninstall':
+        return await uninstallCommand(rest, io)
       case 'run':
         return await runCommand(rest, io)
       case 'status':

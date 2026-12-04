@@ -72,6 +72,23 @@ export async function getJson(
   maxBytes: number,
   secret?: string,
 ): Promise<{ status: number; body: unknown }> {
+  return requestJson('GET', url, headers, options, maxBytes, secret)
+}
+
+/**
+ * A request without a body, whose answer is JSON or nothing, of at most `maxBytes` (counted after any compression is
+ * undone). Redirects are not followed, and the time limit covers the whole answer, its body included.
+ * @returns the HTTP status, and the answer parsed (`undefined` when it is empty or not JSON).
+ * @throws OutcropError `unreachable`, `timeout` or `aborted` when no answer came. The message never holds `secret`.
+ */
+export async function requestJson(
+  method: 'GET' | 'DELETE',
+  url: URL,
+  headers: Readonly<Record<string, string>>,
+  options: RequestOptions,
+  maxBytes: number,
+  secret?: string,
+): Promise<{ status: number; body: unknown }> {
   const timeoutMs = options.timeoutMs ?? 10_000
   const timeout = AbortSignal.timeout(timeoutMs)
   const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
@@ -79,7 +96,7 @@ export async function getJson(
   let status: number
   let text: string
   try {
-    const response = await fetch(url, { headers: { accept: 'application/json', ...headers }, signal, redirect: 'error' })
+    const response = await fetch(url, { method, headers: { accept: 'application/json', ...headers }, signal, redirect: 'error' })
     status = response.status
     text = await readBody(response, maxBytes)
   } catch (error) {

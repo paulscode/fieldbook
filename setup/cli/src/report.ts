@@ -1,0 +1,101 @@
+// What setup, doctor, update and uninstall print: numbered steps, and under them one line per finding, marked as done
+// (✓), to look at (!) or failed (✗), with what to do on the lines after it. Every line also goes to the command's log,
+// when it has one, with secrets taken out.
+import { redactSecrets } from '@fieldbook/shared'
+import type { Io } from './context.ts'
+
+export type Mark = 'ok' | 'warn' | 'fail'
+
+const SYMBOLS: Readonly<Record<Mark, string>> = { ok: '✓', warn: '!', fail: '✗' }
+
+/** ANSI colours for the marks: green, yellow, red. */
+const COLOURS: Readonly<Record<Mark, string>> = { ok: '\u001b[32m', warn: '\u001b[33m', fail: '\u001b[31m' }
+const RESET = '\u001b[0m'
+
+/** A place that keeps a copy of what is printed: setup.log. */
+export interface LogSink {
+  line(text: string): void
+}
+
+export class Report {
+  readonly #io: Io
+  readonly #log: LogSink | undefined
+  readonly #colour: boolean
+
+  constructor(io: Io, log?: LogSink) {
+    this.#io = io
+    this.#log = log
+    this.#colour = io.colour === true
+  }
+
+  /** A step's heading: "1. This computer", with an empty line before it. */
+  step(number: number, title: string): void {
+    this.#print(`\n${number}. ${title}`)
+  }
+
+  /** A line of its own, unmarked: a heading, or the last word. */
+  say(text: string): void {
+    this.#print(text)
+  }
+
+  ok(text: string, ...more: readonly string[]): void {
+    this.#marked('ok', text, more)
+  }
+
+  warn(text: string, ...more: readonly string[]): void {
+    this.#marked('warn', text, more)
+  }
+
+  fail(text: string, ...more: readonly string[]): void {
+    this.#marked('fail', text, more)
+  }
+
+  mark(mark: Mark, text: string, ...more: readonly string[]): void {
+    this.#marked(mark, text, more)
+  }
+
+  /** Lines that belong to the finding above, indented under its text. */
+  more(...lines: readonly string[]): void {
+    for (const line of lines.flatMap((entry) => entry.split('\n'))) this.#print(line === '' ? '' : `     ${line}`)
+  }
+
+  /** Something done or found on the way, indented like a finding but unmarked. */
+  note(text: string): void {
+    this.#print(`   ${text}`)
+  }
+
+  /** Only to the log: what the person does not need to read, but a report of a problem does. */
+  detail(text: string): void {
+    for (const line of text.split('\n')) this.#log?.line(`   | ${line}`)
+  }
+
+  #marked(mark: Mark, text: string, more: readonly string[]): void {
+    const symbol = this.#colour ? `${COLOURS[mark]}${SYMBOLS[mark]}${RESET}` : SYMBOLS[mark]
+    const [first = '', ...rest] = text.split('\n')
+    this.#io.out(`   ${symbol} ${first}\n`)
+    this.#log?.line(`   ${SYMBOLS[mark]} ${first}`)
+    this.more(...rest, ...more)
+  }
+
+  #print(text: string): void {
+    this.#io.out(`${text}\n`)
+    for (const line of text.split('\n')) this.#log?.line(line)
+  }
+}
+
+/** A log that keeps nothing: for --dry-run, which writes nothing. */
+export const NO_LOG: LogSink = { line: () => undefined }
+
+/** A path as the person would type it: `~/...` inside their home folder. */
+export function tilde(path: string, env: NodeJS.ProcessEnv): string {
+  const home = env['HOME']
+  if (home === undefined || home === '' || home === '/') return path
+  return path === home ? '~' : path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path
+}
+
+/** Text for a log or a report: the known secrets, and anything that looks like one, taken out. */
+export function redacted(text: string, secrets: readonly string[]): string {
+  let result = redactSecrets(text)
+  for (const secret of secrets) if (secret.length >= 8) result = result.split(secret).join('<hidden>')
+  return result
+}

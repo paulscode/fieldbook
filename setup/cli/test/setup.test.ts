@@ -1,0 +1,187 @@
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { DEFAULT_MODEL, parseHealth, parseStatus } from '@fieldbook/shared'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { commandsNetwork, modelOf, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
+import { EXIT } from '../src/context.ts'
+import type { Io } from '../src/context.ts'
+import { PIN_COPY } from '../src/core.ts'
+import { HELP, main } from '../src/main.ts'
+import type { SandboxFinding } from '../src/sandbox.ts'
+
+const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
+// Obviously not real.
+const TOKEN = 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv'
+const HEALTH = { status: 'ok', service: 'strata', model: 'qwen3.8-flash-next', max_context: 262144, images: true, loaded: true, api_key: true, auth: 'enforced', gateway: '0.1.0' }
+
+const WORKS: SandboxFinding = { kind: 'works', bwrap: '/usr/bin/bwrap', version: '0.9.0', extraSockets: [], socketsComplete: true, unusable: {}, detail: undefined }
+const MISSING: SandboxFinding = { ...WORKS, kind: 'bwrap-missing', bwrap: undefined }
+
+describe('what setup decides', () => {
+  it('keeps the setting of the network where the sandbox can give it, says Allowed where it cannot, and asks again once it can', () => {
+    expect(commandsNetwork(undefined, WORKS, undefined)).toBe('ask')
+    expect(commandsNetwork(undefined, MISSING, undefined)).toBe('allow')
+    expect(commandsNetwork('ask', MISSING, undefined)).toBe('allow')
+    expect(commandsNetwork('ask', { ...WORKS, unusable: { ask: 'bwrap: x' } }, undefined)).toBe('allow')
+    const install = { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g.mjs' } } as const
+    // The person's own "Allowed", chosen where the sandbox worked, stays.
+    expect(commandsNetwork('allow', WORKS, { ...install, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [] } })).toBe('allow')
+    // "Allowed" that setup set because the sandbox could not ask: back to asking, now that it can.
+    expect(commandsNetwork('allow', WORKS, { ...install, sandbox: null })).toBe('ask')
+    expect(commandsNetwork('allow', WORKS, { ...install, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [], unusable: { ask: 'x' } } })).toBe('ask')
+  })
+
+  it("takes the model from the server: its ID and images from /health, its context the smallest of this model's presets", () => {
+    const server = { url: 'http://YOUR-SERVER.local:8080', health: parseHealth(HEALTH), httpNote: undefined }
+    expect(modelOf(server, null, DEFAULT_MODEL)).toEqual({ id: 'qwen3.8-flash-next', contextWindow: 262144, images: true })
+    const status = parseStatus({
+      presets: [
+        { name: 'speed', model: 'qwen3.8-flash-next:speed', context: 262144 },
+        { name: 'balanced', model: 'qwen3.8-flash-next:balanced', context: 131072 },
+        { name: 'other', model: 'another-model:x', context: 8192 },
+      ],
+    })
+    expect(modelOf(server, status, DEFAULT_MODEL).contextWindow).toBe(131072)
+    expect(modelOf({ ...server, health: parseHealth({ service: 'strata', gateway: '0.1.0' }) }, null, DEFAULT_MODEL)).toEqual(DEFAULT_MODEL)
+  })
+
+  it('reads a token file that holds the token alone, and says what is wrong with one that does not, never quoting it', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'fieldbook-token-'))
+    try {
+      writeFileSync(join(folder, 'ok'), `  ${TOKEN}\n`)
+      expect(await readTokenFile(join(folder, 'ok'))).toBe(TOKEN)
+      writeFileSync(join(folder, 'two'), `${TOKEN}\nsecond line\n`)
+      await expect(readTokenFile(join(folder, 'two'))).rejects.toThrow(/holds more than a token/)
+      await expect(readTokenFile(join(folder, 'two'))).rejects.not.toThrow(TOKEN)
+      writeFileSync(join(folder, 'empty'), '\n')
+      await expect(readTokenFile(join(folder, 'empty'))).rejects.toThrow(/is empty/)
+      await expect(readTokenFile(join(folder, 'none'))).rejects.toThrow(/cannot be read: ENOENT/)
+    } finally {
+      rmSync(folder, { recursive: true, force: true })
+    }
+  })
+
+  it('lists every step with its exit code in its help, and in the command\'s', () => {
+    for (const code of ['10', '11', '12', '13', '14', '15', '16']) {
+      expect(SETUP_HELP).toMatch(new RegExp(`\\n  ${code}  [1-7]\\. `))
+      expect(HELP).toMatch(new RegExp(`\\n  ${code}   setup( or update)?: `))
+    }
+  })
+})
+
+describe('fieldbook setup, run with a server of the test\'s own', () => {
+  let server: Server
+  let url = ''
+  let root = ''
+  let bundle = ''
+
+  beforeAll(async () => {
+    server = createServer((request, response) => {
+      if (request.url === '/health') return void response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(HEALTH))
+      if (request.url === '/v1/models') {
+        const ok = request.headers.authorization === `Bearer ${TOKEN}`
+        return void response.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' }).end(ok ? '{"data":[{"id":"qwen3.8-flash-next"}]}' : '{}')
+      }
+      response.writeHead(404).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  })
+
+  afterAll(async () => {
+    await new Promise((resolve) => server.close(resolve))
+  })
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'fieldbook-setup-'))
+    // The release bundle as setup.sh runs it: the core, with its pin beside it.
+    bundle = join(root, 'bundle')
+    mkdirSync(join(bundle, 'pin'), { recursive: true })
+    writeFileSync(join(bundle, 'fieldbook.js'), '// the core\n')
+    for (const name of PIN_COPY) writeFileSync(join(bundle, 'pin', name), readFileSync(join(REPO_PIN, name)))
+    mkdirSync(join(root, 'home'))
+    writeFileSync(join(root, 'token'), `${TOKEN}\n`)
+  })
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  function io(): Io & { stdout: string; stderr: string } {
+    const captured = {
+      stdout: '',
+      stderr: '',
+      out: (text: string) => {
+        captured.stdout += text
+      },
+      err: (text: string) => {
+        captured.stderr += text
+      },
+      env: { FIELDBOOK_HOME: join(root, 'fb'), HOME: join(root, 'home'), PATH: process.env['PATH'] },
+      cwd: root,
+      interactive: false,
+      sharedTerminal: false,
+      script: join(bundle, 'fieldbook.js'),
+    }
+    return captured
+  }
+
+  it('with --dry-run, says what it would do in every step, and writes nothing at all', async () => {
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token'], out)).toBe(EXIT.ok)
+    expect(out.stdout).toMatch(/^Fieldbook setup 0\.1\.0: a dry run, which writes nothing and starts nothing\n/)
+    expect(out.stdout).toMatch(/Node 24\.22\.3 is not in .* yet: setup\.sh puts it there before it runs this\./)
+    expect(out.stdout).toMatch(/Would install DeepSeek Harness 0\.2\.2-rc\.5 in .* with npm, from Fieldbook's lockfile/)
+    expect(out.stdout).toContain(`✓ ${url} is an Outcrop server (gateway 0.1.0, model qwen3.8-flash-next, 262,144 tokens of context)`)
+    expect(out.stdout).toMatch(/✓ The server accepts the token\. Would store it in /)
+    expect(out.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands (ask before using the network|may use the network \("Allowed"\))/)
+    expect(out.stdout).toMatch(/Would check DeepSeek Harness's configuration/)
+    expect(out.stdout).toMatch(/Would install the fieldbook command/)
+    expect(out.stdout).toMatch(/A dry run: nothing was written or started\.\n/)
+    expect(out.stdout).not.toContain(TOKEN)
+    expect(existsSync(join(root, 'fb'))).toBe(false)
+    expect(readdirSync(join(root, 'home'))).toEqual([])
+  })
+
+  it.each([
+    ['without a server, and no terminal to ask on', ['setup', '--dry-run', '--token-file', 'token'], EXIT.server, /No server was given\.\n.*--server YOUR-SERVER\.local/s],
+    ['with a server that does not answer', ['setup', '--dry-run', '--server', 'http://127.0.0.1:9', '--token-file', 'token'], EXIT.server, /Can't reach 127\.0\.0\.1:9/],
+    ['with a token the server refuses', ['setup', '--dry-run', '--server', '%URL%', '--token-file', 'bad'], EXIT.token, /The token did not work: The server does not accept this token/],
+    ['without a token, and no terminal to ask on', ['setup', '--dry-run', '--server', '%URL%'], EXIT.token, /This computer has no token for the server\.\n.*--token-file FILE/s],
+  ])('stops %s, with the step\'s exit code and what to do', async (_what, argv, code, said) => {
+    writeFileSync(join(root, 'bad'), 'lls_TESTTEST_not_this_one\n')
+    const out = io()
+    expect(await main(argv.map((arg) => (arg === '%URL%' ? url : arg)), out)).toBe(code)
+    expect(out.stdout).toMatch(said)
+    expect(out.stdout).toMatch(/✗ /)
+    expect(out.stdout).not.toContain('lls_TESTTEST')
+  })
+
+  it('stops at step 1 when Node is not where setup.sh puts it', async () => {
+    const out = io()
+    expect(await main(['setup', '--server', url, '--token-file', 'token', '--yes'], out)).toBe(EXIT.system)
+    expect(out.stdout).toMatch(/✗ Node 24\.22\.3 is not installed in .*\n {5}Run setup\.sh from Fieldbook's release bundle/)
+    // The run's log, with what it printed.
+    expect(readFileSync(join(root, 'fb', 'state', 'setup.log'), 'utf8')).toMatch(/--- fieldbook setup 0\.1\.0, .*, options: --server http:\/\/127\.0\.0\.1:\d+ --token-file .*token --yes\n/)
+  })
+
+  it('stops when the pin beside the core is not the one it was built with', async () => {
+    writeFileSync(join(bundle, 'pin', 'rows-web.json'), '[]')
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--server', url], out)).toBe(EXIT.install)
+    expect(out.stdout).toMatch(/not the ones this Fieldbook was built with\. Download Fieldbook's release bundle again\./)
+  })
+
+  it('refuses options it does not take, and --https with --http', async () => {
+    expect(await main(['setup', '--https', '--http'], io())).toBe(EXIT.usage)
+    expect(await main(['setup', 'now'], io())).toBe(EXIT.usage)
+    const help = io()
+    expect(await main(['setup', '--help'], help)).toBe(EXIT.ok)
+    expect(help.stdout).toBe(SETUP_HELP)
+  })
+})

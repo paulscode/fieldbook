@@ -7,9 +7,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parseAgentStatus } from '../../src/agent/client.ts'
 import { isCurrentRecord, parseAgentRecord, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
 import type { AgentRecord } from '../../src/agent/files.ts'
-import { InstallError, parseInstall, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
+import { InstallError, parseInstall, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor, writeInstall } from '../../src/agent/install.ts'
 import { PIN_DIGEST } from '../../src/agent/pin-digest.ts'
+import { fieldbookPaths } from '../../src/paths.ts'
 import { PIN_FILES, pinDigest } from '../../src/pin.ts'
+import { sandboxFolders } from '../../src/sandbox-runner.ts'
 import { liveLeases, removeTimedLeases, takeLease, takeTimedLease } from '../../src/agent/leases.ts'
 import { AgentLog } from '../../src/agent/log.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from '../../src/agent/restart.ts'
@@ -121,6 +123,23 @@ describe('install.json', () => {
     expect(parseInstall({ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap' } }).sandbox).toEqual({ bwrap: '/usr/bin/bwrap', extraSockets: [] })
   })
 
+  it("keeps what setup adds: the command's file and version, the settings the script failed with, why there is no sandbox, and the folders it made", async () => {
+    const file = join(folder, 'install.json')
+    const full = {
+      ...INSTALL,
+      core: { pin: '/opt/fieldbook/core/0.1.0/pin', guard: '/opt/fieldbook/core/0.1.0/dsh-plugins/fieldbook-guard.mjs', file: '/opt/fieldbook/core/0.1.0/fieldbook.js', version: '0.1.0' },
+      sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [], unusable: { allow: 'bwrap: Can\'t bind mount /dev/null on /run/x.sock' } },
+      madeFolders: ['/home/you/.local/bin'],
+    }
+    await writeInstall(file, full)
+    await expect(readInstall(file)).resolves.toEqual(full)
+    const none = { ...INSTALL, sandbox: null, sandboxProblem: { kind: 'apparmor', message: 'AppArmor refuses bwrap a namespace.' } } as const
+    await writeInstall(file, none)
+    await expect(readInstall(file)).resolves.toEqual(none)
+    // An empty list of failed settings is none.
+    expect(parseInstall({ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [], unusable: {} } }).sandbox).toEqual({ bwrap: '/usr/bin/bwrap', extraSockets: [] })
+  })
+
   it.each([
     [{ ...INSTALL, version: 2 }],
     [{ ...INSTALL, node: { path: 'node', version: '24' } }],
@@ -130,12 +149,21 @@ describe('install.json', () => {
     [{ ...INSTALL, core: { pin: INSTALL.core.pin } }],
     [{ ...INSTALL, core: { pin: INSTALL.core.pin, guard: 'dsh-plugins/fieldbook-guard.mjs' } }],
     [{ ...INSTALL, core: { pin: INSTALL.core.pin, guard: '/opt/a\nb.mjs' } }],
+    [{ ...INSTALL, core: { pin: '/opt/pin', guard: INSTALL.core.guard, file: 'fieldbook.js' } }],
+    [{ ...INSTALL, core: { pin: '/opt/pin', guard: INSTALL.core.guard, version: 1 } }],
     [{ ...INSTALL, sandbox: undefined }],
     [{ ...INSTALL, sandbox: { bwrap: 'bwrap' } }],
     [{ ...INSTALL, sandbox: true }],
     [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: '/var/lib/x/socket' } }],
     [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: ['x/socket'] } }],
     [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: ['/a\nb'] } }],
+    [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [], unusable: { never: 'x' } } }],
+    [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [], unusable: { allow: 1 } } }],
+    [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [], unusable: ['allow'] } }],
+    [{ ...INSTALL, sandbox: null, sandboxProblem: { kind: 'gremlins', message: 'x' } }],
+    [{ ...INSTALL, sandbox: null, sandboxProblem: 'apparmor' }],
+    [{ ...INSTALL, madeFolders: ['relative'] }],
+    [{ ...INSTALL, madeFolders: '/home/you/.local' }],
     ['not an object'],
   ])('refuses %j, saying to run setup again', (value) => {
     expect(() => parseInstall(value)).toThrow(InstallError)
@@ -166,6 +194,18 @@ describe('install.json', () => {
     }
     await rm(join(folder, 'pin', 'optional-modules.json'))
     await expect(readPinFiles(join(folder, 'pin'))).rejects.toThrow(/optional-modules\.json is missing/)
+  })
+
+  it('gives the sandbox script for a setting of the network only where bwrap works and the script did with it', () => {
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: '/home/you/fb' })
+    const record = { bwrap: '/usr/bin/bwrap', extraSockets: ['/var/lib/x/socket'] }
+    expect(sandboxRunnerFor(paths, record, 'ask', '/home/you')).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', extraSockets: ['/var/lib/x/socket'] })
+    expect(sandboxRunnerFor(paths, record, 'allow', undefined)).toMatchObject({ bwrapPath: '/usr/bin/bwrap', home: undefined })
+    expect(sandboxRunnerFor(paths, null, 'ask', '/home/you')).toBeUndefined()
+    // bubblewrap 0.4 cannot run "allow": dsh's own sandbox for that setting, the script for the other.
+    const old = { ...record, unusable: { allow: 'bwrap: Can\'t create file at /run/x.sock' } }
+    expect(sandboxRunnerFor(paths, old, 'allow', '/home/you')).toBeUndefined()
+    expect(sandboxRunnerFor(paths, old, 'ask', '/home/you')).toBeDefined()
   })
 
   it("finds dsh's launcher from its package's bin, and only inside its package", async () => {

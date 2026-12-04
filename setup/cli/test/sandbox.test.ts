@@ -1,0 +1,123 @@
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fieldbookPaths } from '@fieldbook/shared'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import {
+  apparmorCommands,
+  apparmorProfile,
+  apparmorRestrictsNamespaces,
+  canAsk,
+  checkSandbox,
+  describeSandbox,
+  dshBwrapArguments,
+  sandboxRecordOf,
+} from '../src/sandbox.ts'
+import type { SandboxFinding } from '../src/sandbox.ts'
+
+let root = ''
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'fieldbook-sandbox-'))
+})
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true })
+})
+
+const WORKS: SandboxFinding = { kind: 'works', bwrap: '/usr/bin/bwrap', version: '0.9.0', extraSockets: ['/var/lib/x/socket'], socketsComplete: true, unusable: {}, detail: undefined }
+
+/** A stand-in for bwrap: a script that answers --version and otherwise runs `onRun` (sh) with bwrap's arguments. */
+function fakeBwrap(onRun: string): string {
+  const file = join(root, 'bwrap')
+  writeFileSync(file, `#!/bin/sh\nif [ "$1" = --version ]; then echo 'bubblewrap 0.4.0'; exit 0; fi\n${onRun}\n`)
+  chmodSync(file, 0o755)
+  return file
+}
+
+describe('the arguments the sandbox is tried with', () => {
+  it("are dsh's own for workspace-write, as dsh 0.2.2-rc.5 builds them", () => {
+    expect(dshBwrapArguments('/p')).toEqual(['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent', '--tmpfs', '/tmp', '--bind', '/p', '/p'])
+  })
+})
+
+describe('checkSandbox', () => {
+  const paths = (): ReturnType<typeof fieldbookPaths> => fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fb') })
+  const env = (): NodeJS.ProcessEnv => ({ HOME: join(root, 'home'), PATH: '/usr/bin:/bin' })
+
+  it('says bwrap is missing when there is none', async () => {
+    expect(await checkSandbox({ paths: paths(), env: env(), bwrap: null })).toMatchObject({ kind: 'bwrap-missing', bwrap: undefined })
+  })
+
+  it("says why bwrap cannot make its sandbox, in bwrap's own words, and whether AppArmor is why", async () => {
+    const bwrap = fakeBwrap("echo 'bwrap: setting up uid map: Permission denied' >&2; exit 1")
+    const found = await checkSandbox({ paths: paths(), env: env(), bwrap })
+    expect(found).toMatchObject({ kind: apparmorRestrictsNamespaces() ? 'apparmor' : 'refused', bwrap, version: '0.4.0', detail: 'bwrap: setting up uid map: Permission denied' })
+  })
+
+  it('runs the script the patch would carry, in both settings, and records the one that fails (bubblewrap 0.4 and "allow")', async () => {
+    mkdirSync(join(root, 'home'))
+    // Like bubblewrap 0.4: anything with the network kept works; with it, a file mounted over a socket does not.
+    const bwrap = fakeBwrap(`case " $* " in *" --unshare-net "*) exit 0 ;; esac\necho "bwrap: Can't create file at /run/x.sock: No such file or directory" >&2\nexit 1`)
+    const found = await checkSandbox({ paths: paths(), env: env(), bwrap, socketTimeMs: 2000 })
+    expect(found.kind).toBe('works')
+    expect(found.unusable).toEqual({ allow: "bwrap: Can't create file at /run/x.sock: No such file or directory" })
+    expect(canAsk(found)).toBe(true)
+    expect(sandboxRecordOf(found, 'x')).toEqual({ sandbox: { bwrap, extraSockets: found.extraSockets, unusable: { allow: found.unusable.allow } }, sandboxProblem: undefined })
+  })
+
+  it('says the script is not usable when it fails in both settings', async () => {
+    mkdirSync(join(root, 'home'))
+    const bwrap = fakeBwrap(`case " $* " in *" --tmpfs /run "*) echo 'bwrap: no' >&2; exit 1 ;; esac\nexit 0`)
+    const found = await checkSandbox({ paths: paths(), env: env(), bwrap, socketTimeMs: 2000 })
+    expect(found).toMatchObject({ kind: 'script', unusable: { ask: 'bwrap: no', allow: 'bwrap: no' } })
+    expect(canAsk(found)).toBe(false)
+    expect(sandboxRecordOf(found, 'what was found')).toEqual({ sandbox: null, sandboxProblem: { kind: 'script', message: 'what was found' } })
+  })
+})
+
+describe('what a finding means, in words', () => {
+  it('says the sandbox works, and what "Allowed" would lose where bubblewrap cannot run its script', () => {
+    expect(describeSandbox(WORKS, undefined)).toEqual({
+      ok: true,
+      headline: "The sandbox works (bubblewrap 0.9.0): commands the agent runs write only in the project folder, cannot see Fieldbook's files or your desktop session, and ask before using the network.",
+      lines: [],
+    })
+    const old = describeSandbox({ ...WORKS, version: '0.4.0', unusable: { allow: 'bwrap: x' } }, undefined)
+    expect(old.ok).toBe(true)
+    expect(old.lines.join(' ')).toMatch(/"Allowed", this bwrap cannot run Fieldbook's script \(bwrap: x\)/)
+  })
+
+  it('shows the AppArmor profile, the two commands, what the fix costs, and --fix-sandbox', () => {
+    const words = describeSandbox({ ...WORKS, kind: 'apparmor', unusable: {}, detail: 'bwrap: setting up uid map: Permission denied' }, 'sudo apt install bubblewrap')
+    expect(words.ok).toBe(false)
+    expect(words.headline).toMatch(/AppArmor stops bwrap/)
+    const text = words.lines.join('\n')
+    expect(text).toContain('profile bwrap /usr/bin/bwrap flags=(unconfined) {')
+    expect(text).toContain('sudo apparmor_parser -r /etc/apparmor.d/bwrap')
+    expect(text).toMatch(/What it costs: any program on this computer can then make a user namespace through bwrap/)
+    expect(text).toContain('fieldbook setup --fix-sandbox')
+    expect(text).toMatch(/"Commands and the network" is "Allowed"/)
+    expect(text).toMatch(/read Fieldbook's token/)
+  })
+
+  it('names the package to install when bwrap is missing, and what refused or failed means', () => {
+    const missing = describeSandbox({ ...WORKS, kind: 'bwrap-missing', bwrap: undefined, version: undefined }, 'sudo dnf install bubblewrap')
+    expect(missing.headline).toMatch(/bubblewrap, is not installed/)
+    expect(missing.lines.join('\n')).toContain('sudo dnf install bubblewrap')
+    expect(describeSandbox({ ...WORKS, kind: 'bwrap-missing', bwrap: undefined }, undefined).lines.join('\n')).toContain("install the package bubblewrap with your system's package manager")
+    expect(describeSandbox({ ...WORKS, kind: 'refused', detail: 'bwrap: No permissions to create new namespace' }, undefined).headline).toBe(
+      'The sandbox cannot start: bwrap (bubblewrap 0.9.0) cannot make its sandbox here (bwrap: No permissions to create new namespace).',
+    )
+    expect(describeSandbox({ ...WORKS, kind: 'works', unusable: { ask: 'bwrap: net' } }, undefined)).toMatchObject({ ok: false, headline: expect.stringMatching(/cannot keep commands off the network here: bwrap: net/) })
+  })
+})
+
+describe('the AppArmor profile', () => {
+  it('is the one Ubuntu documents for bwrap, for the bwrap at its real path', () => {
+    expect(apparmorProfile('/usr/bin/bwrap')).toBe(
+      'abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n\n  include if exists <local/bwrap>\n}\n',
+    )
+    expect(() => apparmorProfile('/opt/my bwrap/bwrap')).toThrow(/cannot be written into an AppArmor profile/)
+    expect(apparmorCommands()).toEqual(['sudo tee /etc/apparmor.d/bwrap > /dev/null    (with the profile above as its input)', 'sudo apparmor_parser -r /etc/apparmor.d/bwrap'])
+  })
+
+})

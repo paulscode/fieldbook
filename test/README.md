@@ -2,6 +2,9 @@
 
 `npm test` runs the unit tests: no network, no dsh, nothing outside the temporary folder.
 
+`test/vm/run.sh` is the clean-machine test: it installs Fieldbook from the release bundle on a fresh virtual machine of
+one distribution, uses it and removes it (`test/vm/README.md`; what it found is in `test/vm/RESULTS.md`).
+
 `npm run test:integration` runs the integration tests (`test/vitest.integration.config.ts`, every
 `test/integration/` folder) against real programs on this computer. Each suite needs some of the variables
 below; without them it is skipped and says why.
