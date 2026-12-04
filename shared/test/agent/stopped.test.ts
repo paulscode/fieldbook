@@ -1,4 +1,4 @@
-import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -29,6 +29,15 @@ describe('the agent stopped on purpose', () => {
     await clearStoppedOnPurpose(paths)
     expect(await readStoppedOnPurpose(paths)).toBeUndefined()
     await clearStoppedOnPurpose(paths)
+  })
+
+  it('is never left through a link in place of the runtime folder', async () => {
+    const elsewhere = join(root, 'elsewhere')
+    await mkdir(elsewhere, { mode: 0o700 })
+    await mkdir(join(paths.runDir, '..'), { recursive: true })
+    await symlink(elsewhere, paths.runDir)
+    await expect(markStoppedOnPurpose(paths, 'fieldbook agent stop')).rejects.toMatchObject({ name: 'RunFolderError' })
+    await expect(stat(join(elsewhere, 'stopped-on-purpose.json'))).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it('still says stopped when the file cannot be read as it should be', async () => {
