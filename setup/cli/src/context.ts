@@ -32,6 +32,8 @@ export const EXIT = {
   verify: 15,
   /** setup, step 7 (and update): the fieldbook command could not be installed. */
   command: 16,
+  /** setup or update: another setup or update is running in this Fieldbook home. */
+  setupRunning: 17,
   cancelled: 130,
 } as const
 

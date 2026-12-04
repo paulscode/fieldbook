@@ -43,9 +43,10 @@ export type SetupEvent =
   | { readonly type: 'question-skipped'; readonly why: 'session-running' }
   /**
    * A step failed: its exit code, what happened, and what to do; for a pairing that ended without a token, which end:
-   * not open on the server, rejected in the console, or the request ended (it ran out of time, or the server forgot it).
+   * not open on the server, rejected in the console, or the request ended (it ran out of time, or the server forgot it);
+   * or that another setup runs in this home (exit code 17).
    */
-  | { readonly type: 'failed'; readonly code: number; readonly message: string; readonly fix: readonly string[]; readonly reason?: 'pairing-closed' | 'pairing-rejected' | 'pairing-ended' }
+  | { readonly type: 'failed'; readonly code: number; readonly message: string; readonly fix: readonly string[]; readonly reason?: 'pairing-closed' | 'pairing-rejected' | 'pairing-ended' | 'setup-running' }
   /** Setup ended, with this exit code. */
   | { readonly type: 'done'; readonly code: number }
 

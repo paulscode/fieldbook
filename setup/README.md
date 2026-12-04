@@ -73,6 +73,12 @@ would, where that matters: while it waits for a pairing's approval, and while np
 while npm installs (Ctrl-C, SIGTERM, SIGHUP, or that end) stops npm, and nothing of that install is kept. setup.sh
 takes `--events` too: its own words go to stderr, and stdout says when it checks, downloads and unpacks Node.
 
+One setup at a time in a Fieldbook home: `setup.sh`, `fieldbook setup` and `fieldbook update` hold `setup.lock` in its
+data folder for their whole run (setup.sh takes it before it touches Node, and the core keeps it), and a second run
+stops at once with exit code 17, saying another runs; a lock whose process is gone is taken over. Before step 5 setup
+stops the agent if nothing runs in it, so that its watch of dsh's home does not see setup's writes, or the dump of the
+check, half made; it starts again in step 6.
+
 Each step that fails has
 its own exit code, 10 to 16, and a failed privacy check 4 (`fieldbook setup --help` lists them); `setup.sh` has its
 own, 20 to 29, for what stops it before Node is there (`./setup.sh --help`). `--yes` is needed where there is no
@@ -87,7 +93,8 @@ it), pairing asks the server for the web tools too (`["inference", "web"]`), whi
 and `--pair --web-search on` pairs again a computer whose token the server says may not use them (doctor says so, and
 that this fixes it). Pairing must be open on the server first: Connect → Pair a
 device in the console, or `outcrop pair open` on the server (it stays open ten minutes). Setup asks under this
-computer's name (its host name, which you can change), for the model only, and shows a code:
+computer's name (its host name, which you can change), for the model (and for the web tools too, with web search on),
+and shows a code:
 
 ```text
    Approve this computer in YOUR-SERVER.local's Outcrop console. Its code:

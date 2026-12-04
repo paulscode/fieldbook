@@ -65,6 +65,7 @@ Exit codes:
   14   setup: the configuration could not be written
   15   setup: the agent did not start, or the server did not answer its first question
   16   setup or update: the fieldbook command could not be installed
+  17   setup or update: another setup or update is running (in another window, or a terminal)
   130  stopped with Ctrl-C, SIGTERM or SIGHUP
 `
 

@@ -75,6 +75,8 @@ import type { SandboxFinding } from '../sandbox.ts'
 import { changedCaFix, describeFound, findServer, outcropHealth, ServerProblem, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import type { SchemeChoice, ServerFound } from '../server.ts'
 import { processSignals } from '../signals.ts'
+import { setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
+import type { SetupLock } from '../setup-lock.ts'
 import type { Signals } from '../signals.ts'
 import { architectureName, freeSpace, gitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
 
@@ -128,6 +130,7 @@ Steps, each with its exit code when it fails:
   14  5. the configuration: config.json, install.json and DeepSeek Harness's patch
   15  6. the check: the agent starts and answers a first question (4 when the privacy check fails)
   16  7. the fieldbook command, in ~/.local/bin
+  17  another setup is running in this Fieldbook home (in another window, or a terminal)
 Exit code 0 means done; 2, the command line was not understood, or setup had a question and no terminal
 to ask on (use --yes); 130, stopped with Ctrl-C.
 `
@@ -232,8 +235,11 @@ class StepFailed extends Error {
   }
 }
 
-/** How a pairing ended without a token: not open on the server, rejected in the console, or the request ended. */
-type PairingEnd = 'pairing-closed' | 'pairing-rejected' | 'pairing-ended'
+/**
+ * For a program that runs setup: how a pairing ended without a token (not open on the server, rejected in the
+ * console, or the request ended), or that another setup runs.
+ */
+type PairingEnd = 'pairing-closed' | 'pairing-rejected' | 'pairing-ended' | 'setup-running'
 
 /** What step 1 found, for the steps after it. */
 interface Computer {
@@ -270,6 +276,8 @@ class Setup {
   #pairedStored = false
   /** Where setup says where it is, for a program that runs it (--events). */
   readonly #events: EventSink
+  /** The setup lock, while this run holds it. */
+  #lock: Extract<SetupLock, { held: true }> | undefined
 
   constructor(io: Io, options: SetupOptions, events: EventSink = NO_EVENTS) {
     this.#io = io
@@ -310,6 +318,10 @@ class Setup {
           ])
         }
         this.#log.line(`--- fieldbook setup ${VERSION}, ${new Date().toISOString()}, options: ${describeOptions(this.#options)}`)
+        // One setup at a time in this home, for the whole run (setup-lock.ts).
+        const lock = await takeSetupLock(this.#paths)
+        if (!lock.held) throw new StepFailed(EXIT.setupRunning, setupRunningMessage(lock.holder), [], 'setup-running')
+        this.#lock = lock
       }
       const source = coreSource(this.#io.script)
       const pin = await this.#readPin(source)
@@ -323,6 +335,9 @@ class Setup {
       const found = await this.#findServer()
       const token = await this.#getToken(found)
       const server = token.server
+      // The agent watches its home, and stops when a file there changes under it: setup's writes, and dsh's own dump
+      // of its configuration in the check (which rewrites a file of its profile), are made while it is stopped.
+      await this.#stopIdleBeforeWriting()
       const configured = await this.#configure(computer, core, pin, server, token)
       await this.#verify(configured, core, server, token)
       await this.#installCommand(computer, core)
@@ -347,6 +362,7 @@ class Setup {
       }
       throw error
     } finally {
+      await this.#lock?.release()
       this.#log?.close()
     }
   }
@@ -1262,6 +1278,19 @@ class Setup {
     if (this.#options.yes) return true
     if (!this.#io.interactive) throw new StepFailed(EXIT.usage, `Setup would ask: "${question}", and there is no terminal to ask on.`, ['Run it with --yes to answer yes.'])
     return this.#asker().yesNo(question, defaultAnswer)
+  }
+
+  /**
+   * Before step 5: stop the agent where nothing runs in it, so that what setup writes in its home, and what dsh's dump
+   * rewrites there in step 6, is not seen half-written by the agent's watch of it. It starts again in step 6. With a
+   * session running it is left as it is, and step 6 says how it picks up a change.
+   */
+  async #stopIdleBeforeWriting(): Promise<void> {
+    if (this.#options.dryRun) return
+    const status = await agentStatus(this.#paths).catch(() => undefined)
+    if (status?.state !== 'ready' || status.sessionsRunning !== 0) return
+    await this.#stopAgent()
+    this.#report.note('Stopped the agent, which nothing used, while setup writes its configuration and checks it; it starts again in step 6.')
   }
 
   /** Stop the agent if nothing runs in it, before what it runs is replaced. */
