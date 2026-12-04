@@ -20,6 +20,15 @@ import { amount, isObject, record, strings, text, wholeOrNull } from './values.t
 /** The most of a pairing answer this client reads: Outcrop's are a few hundred bytes. */
 const MAX_PAIR_BYTES = 64 * 1024
 
+/** The longest a pairing window lasts (Outcrop's rule): no answer of a server makes the wait longer. */
+export const MAX_WINDOW_MS = 10 * 60_000
+
+/** The longest wait between two collections, whatever the server asks (poll_s, Retry-After). */
+export const MAX_POLL_MS = 30_000
+
+/** A code as Outcrop makes one: two groups of four characters. Anything else from a server is not shown. */
+const CODE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/
+
 /** What a computer may ask for: the model; `web` also for the web tools. */
 export type PairWants = readonly ['inference'] | readonly ['inference', 'web']
 
@@ -100,7 +109,7 @@ export async function askToPair(serverUrl: string, ask: { readonly name: string;
   if (status !== 201) throw refusal(origin.host, status, body, retryAfterS)
   const answer = record(body)
   const id = typeof answer['id'] === 'string' ? answer['id'] : undefined
-  const code = text(answer['code'])
+  const code = typeof answer['code'] === 'string' && CODE.test(answer['code']) ? answer['code'] : null
   const secret = typeof answer['secret'] === 'string' ? answer['secret'] : undefined
   const expiresIn = amount(answer['expires_in'])
   if (id === undefined || code === null || secret === undefined || expiresIn === null || !/^[\x21-\x7E]{1,512}$/.test(id) || !/^[\x21-\x7E]{1,512}$/.test(secret)) {
@@ -110,9 +119,10 @@ export async function askToPair(serverUrl: string, ask: { readonly name: string;
     id,
     code,
     secret,
-    name: text(answer['name']) ?? ask.name,
-    wants: strings(answer['wants']) ?? [...(ask.wants ?? ['inference'])],
-    expiresAt: now() + expiresIn * 1000,
+    // The name shown is the server's only when it is one a token can have; otherwise the one asked under.
+    name: typeof answer['name'] === 'string' && isPairingName(answer['name']) ? answer['name'] : ask.name,
+    wants: (strings(answer['wants']) ?? [...(ask.wants ?? ['inference'])]).filter((want) => want === 'inference' || want === 'web'),
+    expiresAt: now() + Math.min(expiresIn * 1000, MAX_WINDOW_MS),
     pollS: pollSeconds(wholeOrNull(answer['poll_s'])),
   }
 }
@@ -157,7 +167,7 @@ export type Collected =
  * Collect once: `POST /v1/outcrop/pair/collect`.
  * @throws OutcropError when the server cannot be reached, or answers what no Outcrop server sends.
  */
-export async function collectPairing(serverUrl: string, request: Pick<PairRequest, 'id' | 'secret'>, options: RequestOptions = {}, now: () => number = Date.now): Promise<Collected> {
+export async function collectPairing(serverUrl: string, request: Pick<PairRequest, 'id' | 'secret'> & { readonly name?: string }, options: RequestOptions = {}, now: () => number = Date.now): Promise<Collected> {
   const origin = serverOrigin(serverUrl)
   const { status, body, retryAfterS } = await postJson(new URL('/v1/outcrop/pair/collect', origin), { id: request.id, secret: request.secret }, options, MAX_PAIR_BYTES, request.secret)
   const answer = record(body)
@@ -167,13 +177,35 @@ export async function collectPairing(serverUrl: string, request: Pick<PairReques
   }
   if (status === 200) {
     const token = answer['token']
-    if (typeof token !== 'string' || !/^[\x21-\x7E]{1,4096}$/.test(token)) throw new OutcropError('invalid-answer', `${origin.host} said the pairing was approved, but sent no token Fieldbook can use.`)
+    if (typeof token !== 'string' || !/^[\x21-\x7E]{1,4096}$/.test(token)) {
+      const named = typeof answer['name'] === 'string' && isPairingName(answer['name']) ? answer['name'] : request.name
+      throw new PairingLostError(`${origin.host} said the pairing was approved, but sent no token Fieldbook can use.`, named)
+    }
     return { state: 'approved', paired: pairedOf(answer, token) }
   }
   if (status === 410) return { state: answer['status'] === 'rejected' || errorCode(body) === 'pairing_rejected' ? 'rejected' : 'expired' }
   if (status === 403 || status === 404) return { state: 'gone' }
   if (status === 429 || status === 503) return { state: 'later', retryAfterS }
   throw new OutcropError('http', `${origin.host} answered the collection of the pairing with HTTP ${status}.`, status)
+}
+
+/**
+ * The server approved the pairing and the token cannot be used, or may not have reached this computer: a token may
+ * exist on the server that nobody holds. `tokenName`: the name to revoke it by, where known.
+ */
+export class PairingLostError extends OutcropError {
+  override name = 'PairingLostError'
+  readonly tokenName: string | undefined
+
+  constructor(message: string, tokenName: string | undefined) {
+    super('invalid-answer', message)
+    this.tokenName = tokenName
+  }
+}
+
+/** A name from a server, used only when it is one a token can have (no control characters, nothing to run). */
+function nameOrNull(value: unknown): string | null {
+  return typeof value === 'string' && isPairingName(value) ? value : null
 }
 
 function pairedOf(answer: Record<string, unknown>, token: string): PairedToken {
@@ -183,11 +215,11 @@ function pairedOf(answer: Record<string, unknown>, token: string): PairedToken {
   return {
     token,
     tokenId: text(answer['token_id']),
-    name: text(answer['name']),
+    name: nameOrNull(answer['name']),
     scopes: strings(answer['scopes']) ?? [],
     networks: strings(answer['networks']) ?? [],
     expiresAt: amount(answer['expires_at']),
-    replaced: text(answer['replaced']),
+    replaced: nameOrNull(answer['replaced']),
     https:
       https === null || port === null || port < 1 || port > 65535
         ? null
@@ -245,15 +277,17 @@ const GRACE_MS = 5000
 const COLLECT_MS = 120_000
 
 /**
- * Collect at the pace the server asks (`poll_s`; `Retry-After` on a 429 or a 503) until it is approved, rejected or
- * ends, or `signal` stops it (`cancelled`). A server that cannot be reached is asked again, more slowly, until the
+ * Collect at the pace the server asks (`poll_s`; `Retry-After` on a 429 or a 503, at most half a minute) until it is
+ * approved, rejected or ends (at the request's first end, at most ten minutes away), or `signal` stops it
+ * (`cancelled`). A server that cannot be reached is asked again, more slowly, until the
  * request's end: a request approved meanwhile is collected once it answers (within the two minutes the server keeps it).
  * @throws OutcropError when the server answers what no Outcrop server sends.
  */
 export async function waitForApproval(serverUrl: string, request: PairRequest, options: WaitOptions = {}): Promise<PairingOutcome> {
   const clock = options.clock ?? REAL_CLOCK
   const signal = options.signal ?? new AbortController().signal
-  let expiresAt = request.expiresAt
+  // The end is the request's first, and at most a window's length away: no answer of the server moves it.
+  const end = Math.min(request.expiresAt, clock.now() + MAX_WINDOW_MS)
   let waitMs = request.pollS * 1000
   let failures = 0
   const requestOptions: RequestOptions = { signal, timeoutMs: options.timeoutMs, fetch: options.fetch, trust: options.trust }
@@ -269,7 +303,7 @@ export async function waitForApproval(serverUrl: string, request: PairRequest, o
       failures += 1
       options.onTrouble?.(error)
       // An approval just before the end may still wait to be collected: the server keeps it two minutes.
-      if (clock.now() > expiresAt + COLLECT_MS) return { state: 'expired' }
+      if (clock.now() > end + COLLECT_MS) return { state: 'expired' }
       collected = { state: 'later', retryAfterS: Math.min(2 ** failures, 15) }
     }
     switch (collected.state) {
@@ -280,18 +314,17 @@ export async function waitForApproval(serverUrl: string, request: PairRequest, o
       case 'expired':
         return { state: 'expired' }
       case 'waiting':
-        if (collected.expiresAt !== undefined) expiresAt = collected.expiresAt
         waitMs = collected.pollS * 1000
-        options.onWaiting?.(Math.max(0, expiresAt - clock.now()))
+        options.onWaiting?.(Math.max(0, end - clock.now()))
         break
       case 'later':
         waitMs = Math.max(request.pollS, collected.retryAfterS ?? request.pollS * 2) * 1000
         break
     }
     // Past its end, the server says so once more (a 410), or forgets it (a 403): ask once after the end, then stop.
-    if (clock.now() > expiresAt + (failures > 0 ? COLLECT_MS : GRACE_MS)) return { state: 'expired' }
+    if (clock.now() > end + (failures > 0 ? COLLECT_MS : GRACE_MS)) return { state: 'expired' }
     try {
-      await clock.sleep(waitMs, signal)
+      await clock.sleep(Math.min(waitMs, MAX_POLL_MS), signal)
     } catch {
       return { state: 'cancelled' }
     }
