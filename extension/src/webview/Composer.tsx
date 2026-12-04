@@ -4,8 +4,8 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import { MODES } from '../shared/model.ts'
-import type { ContextChip, Mode, PanelState, QueuedMessage, ServerView } from '../shared/model.ts'
+import { hasWebTools, isChat, MODES } from '../shared/model.ts'
+import type { ContextChip, Mode, PanelState, QueuedMessage, ServerView, WebSearchView } from '../shared/model.ts'
 import { chipDescription, chipLabel } from './items.tsx'
 import { aboutDuration, contextMeter, serverWords, speedLine } from './view.ts'
 
@@ -125,6 +125,8 @@ export function Composer({
   }
   const keys = sendKeys(state.settings.sendWithEnter)
   const queued = state.conversation?.queued ?? []
+  // A chat has no tools: no mode, no file attached by name, no web search.
+  const chat = isChat(state.conversation?.preset)
   const cost = asking === undefined ? undefined : modeSwitchCost(state, asking)
   return (
     <div className="composer">
@@ -169,10 +171,18 @@ export function Composer({
       </div>
       <div className="composer-row">
         <span className="composer-choices">
-          <ModeChoice state={state} send={send} newSession={newSession} ask={setAsking} />
-          <button type="button" className="secondary" title="Attach a file of this folder (or type @)" aria-label="Attach a file" onClick={() => send({ type: 'pickFile' })}>
-            @ File
-          </button>
+          {chat ? (
+            <span className="chat-kind" title="A chat has no tools: it answers from what you send it, and changes nothing.">
+              Chat · no tools
+            </span>
+          ) : (
+            <>
+              <ModeChoice state={state} send={send} newSession={newSession} ask={setAsking} />
+              <button type="button" className="secondary" title="Attach a file of this folder (or type @)" aria-label="Attach a file" onClick={() => send({ type: 'pickFile' })}>
+                @ File
+              </button>
+            </>
+          )}
         </span>
         <span className="composer-buttons">
           {running ? (
@@ -194,6 +204,7 @@ export function Composer({
         <span className="facts-left">
           <ServerChip server={state.server} state={state} send={send} />
           <ThinkingChoice state={state} send={send} newSession={newSession} />
+          {!chat && state.composer.webSearch !== undefined ? <WebSearchChoice view={state.composer.webSearch} sessionHasWeb={hasWebTools(state.conversation?.preset)} send={send} /> : null}
         </span>
         <ContextMeter state={state} />
       </div>
@@ -585,6 +596,33 @@ function ThinkingCost({ state }: { state: PanelState }) {
     <div className="muted thinking-cost" id={COST_ID}>
       {cost}
     </div>
+  )
+}
+
+/** What the web search switch says, by where it stands. */
+const WEB_WORDS: Readonly<Record<WebSearchView['state'], string>> = {
+  ready: 'on',
+  restart: 'on after a restart',
+  'agent-off': 'off',
+  'no-scope': 'on, not allowed',
+}
+
+/**
+ * The globe: web search for new agent sessions in this folder (PLAN §3.4), on or off. Turning it on only asks the
+ * host, which asks in VS Code's own dialog; off is at once. What the session open now has is said beside it: its
+ * tools were fixed when it began.
+ */
+function WebSearchChoice({ view, sessionHasWeb, send }: { view: WebSearchView; sessionHasWeb: boolean; send: Send }) {
+  const words = view.on ? WEB_WORDS[view.state] : 'off'
+  const title = view.on
+    ? `New agent sessions in this folder get your server's web search and page reader. What a page says goes to the model.${sessionHasWeb ? ' This session has them.' : ' This session does not.'} Click to turn it off for new sessions.`
+    : `New agent sessions in this folder get no web tools.${sessionHasWeb ? ' This session has them, from when it began.' : ''} Click to turn web search on: VS Code asks you first.`
+  return (
+    <button type="button" className={`chip-button web-choice${view.on ? ' on' : ''}`} aria-pressed={view.on} title={title} onClick={() => send({ type: 'setWebSearch', on: !view.on })}>
+      <span aria-hidden="true">🌐 </span>
+      Web search: {words}
+      {sessionHasWeb ? <span className="visually-hidden">. This session has the web tools.</span> : null}
+    </button>
   )
 }
 

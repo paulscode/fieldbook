@@ -254,6 +254,9 @@ function ToolCard({ item, folder, send, context = NO_CONTEXT }: { item: ToolItem
               {detail.arguments}
             </pre>
           ) : null}
+          {detail.tool === 'web' ? (
+            <div className="muted web-note">From the web, through your server: the model reads this as it reads a file. A page can say anything, including things written to steer the agent.</div>
+          ) : null}
           {proposed !== undefined ? <ChangeView change={proposed} /> : null}
           {diffs.map((diff, index) => (
             <DiffView key={index} diff={diff} />
@@ -432,14 +435,24 @@ export function approvalKey(event: { readonly key: string; readonly code: string
  * one in the first moments after what it shows changed (`useArmed`); a double click or a held key sends one answer
  * (`useLatch`); and the message box's Enter never answers it: its keys (Alt+A, Alt+D) work only with the focus inside
  * the card. Allow once, for a call that leaves the sandbox or changes a protected file, only asks for VS Code's own
- * dialog. There is no "always allow".
+ * dialog. "Always allow this file…" is drawn only where the host offers a rule (a file tool's change to one file of the
+ * folder, in Ask before edits: never a command), and only asks for VS Code's own dialog, where the rule is made.
  */
 function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
   const headingId = useId()
   const card = useRef<HTMLDivElement>(null)
   const command = item.toolName === 'bash'
   const heading = approvalHeading(item)
-  const answered = item.state === 'allowed' ? 'Allowed once.' : item.state === 'denied' ? 'Denied.' : item.state === 'gone' ? 'No longer needed: the turn ended first.' : undefined
+  const answered =
+    item.state === 'allowed'
+      ? item.byRule === true
+        ? 'Allowed by your rule.'
+        : 'Allowed once.'
+      : item.state === 'denied'
+        ? 'Denied.'
+        : item.state === 'gone'
+          ? 'No longer needed: the turn ended first.'
+          : undefined
   // Answerable only as the host says: it got the request and knows the call.
   const canAnswer = answered === undefined && item.callKnown && item.answerable
   const armed = useArmed(canAnswer, JSON.stringify([item.subjectShown, item.runsIn, item.path, item.realPath, item.outsideFolder, item.fullAccess, item.change, item.confirmation, item.changedFilesItRuns]))
@@ -448,6 +461,11 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
   const answer = (decision: 'allow-once' | 'deny'): void => {
     if (!armed || !canAnswer) return
     once(() => send({ type: 'answerApproval', id: item.id, decision }))
+  }
+  // "Always allow this file…" only asks the host for VS Code's own dialog, where the person makes the rule.
+  const alwaysAllow = (): void => {
+    if (!armed || !canAnswer || item.ruleOffered !== true) return
+    once(() => send({ type: 'alwaysAllow', id: item.id }))
   }
   const onKey = (event: KeyboardEvent<HTMLElement>): void => {
     if (!event.altKey || event.ctrlKey || event.metaKey || !canAnswer) return
@@ -522,6 +540,11 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
               Deny
               <kbd className="key">Alt+D</kbd>
             </button>
+            {item.ruleOffered === true ? (
+              <button type="button" className="secondary" title="Let the agent change this one file without asking, in Ask before edits: VS Code asks you first" onClick={alwaysAllow}>
+                Always allow this file…
+              </button>
+            ) : null}
           </div>
           {item.confirmation !== undefined ? (
             <div className="muted approval-confirm">

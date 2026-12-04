@@ -24,6 +24,27 @@ export const MODES: Readonly<Record<Mode, { readonly label: string; readonly des
   fullAccess: { label: 'Full access', description: 'No sandbox, and it never asks: commands use the network and can change every file you can.' },
 }
 
+/**
+ * Fieldbook's chat preset (`fieldbook-chat` in @fieldbook/shared, which the panel cannot import): a session with no
+ * tools, which answers from what is in the conversation (PLAN §4.7). A unit test keeps the two the same.
+ */
+export const CHAT_PRESET = 'fieldbook-chat'
+
+/** Whether a session of this preset is a chat: no tools, created so and never anything else. */
+export function isChat(preset: string | undefined): boolean {
+  return preset === CHAT_PRESET
+}
+
+/**
+ * Whether a session of this preset has Outcrop's web tools when Fieldbook's agent loads them: one of the presets with
+ * web search, `fieldbook-x`, `fieldbook-gx`, … (the letters g, s, w, then x). A unit test keeps this to the shared list.
+ */
+export function hasWebTools(preset: string | undefined): boolean {
+  return preset !== undefined && WEB_PRESETS.includes(preset)
+}
+
+const WEB_PRESETS: readonly string[] = ['fieldbook-x', 'fieldbook-gx', 'fieldbook-sx', 'fieldbook-gsx', 'fieldbook-swx', 'fieldbook-gswx']
+
 /** Lines of a file, 1-based and inclusive. */
 export interface LineRange {
   readonly start: number
@@ -82,6 +103,14 @@ export type ActionId =
   | 'showOutput'
   /** Restore an archived session (its `target`) and open it. */
   | 'restoreSession'
+  /** Take the open session out of Full access: back to "Edit this folder". */
+  | 'leaveFullAccess'
+  /** Restart Fieldbook's agent, when nothing runs, so that it loads a change of its settings (web search, say). */
+  | 'restartAgent'
+  /** "Fieldbook: Manage Always-Allow Rules": VS Code's own list of the rules, to remove some. */
+  | 'manageRules'
+  /** Start a chat: a session with no tools. */
+  | 'newChat'
 
 // --- The conversation ---
 
@@ -253,7 +282,8 @@ export type ApprovalState = 'waiting' | 'allowed' | 'denied' | 'gone'
  * dsh asks whether a call may leave the sandbox, or (in "Ask before edits") change a file. The card shows the call as
  * the model wrote it: the command line, or the file and the change asked for; what a command then runs (a project's
  * scripts) it names where it can (`changedFilesItRuns`), never in full. There is deliberately no "always allow" for
- * such a call: an approved command runs whatever the project's scripts say at that moment.
+ * a command (A13): an approved command runs whatever the project's scripts say at that moment. A file tool's change
+ * can be covered by a rule (`ruleOffered`, `byRule`).
  */
 export interface ApprovalItem extends ItemBase {
   readonly kind: 'approval'
@@ -313,6 +343,14 @@ export interface ApprovalItem extends ItemBase {
    * (`protected-file`: `.git`, `.vscode`, `.envrc`, …). The panel's button only asks for that dialog; Deny needs none.
    */
   readonly confirmation: 'full-access' | 'protected-file' | undefined
+  /**
+   * The host may make a rule of it: "Always allow" changes to this file (PLAN §4.5, A13): an edit or write by the
+   * agent's file tools, in "Ask before edits", to a file inside the session's folder that other programs do not run.
+   * Never for a command. The panel's button only asks for VS Code's own dialog, where the person makes the rule.
+   */
+  readonly ruleOffered?: boolean
+  /** It was allowed by one of the person's always-allow rules, not by a click: the transcript says so. */
+  readonly byRule?: boolean
 }
 
 /** One question the agent asks. Its texts have their hidden characters named: the model writes them. */
@@ -562,6 +600,25 @@ export interface Composer {
   readonly modes: readonly { readonly mode: Mode; readonly label: string; readonly description: string }[]
   /** What a new session gets, from the settings. */
   readonly newSession: { readonly mode: Mode; readonly thinking: boolean }
+  /** Web search in this folder (PLAN §3.4, §4.11): `undefined` while there is no folder. */
+  readonly webSearch?: WebSearchView
+  /**
+   * What a chat started now costs the session that runs beside it, on a server that keeps one conversation ready:
+   * said where a chat begins (PLAN §4.9). `undefined` when it costs nothing worth saying.
+   */
+  readonly chatCost?: string
+}
+
+/**
+ * Web search for this folder: whether new agent sessions here get Outcrop's web tools, and whether they work.
+ * - `ready`: on, and nothing known stands in the way.
+ * - `restart`: on, and Fieldbook's agent loads the web tools when it next starts (nothing may run then).
+ * - `agent-off`: on for this folder, but Fieldbook's agent has its web tools off (config.json): new sessions get none.
+ * - `no-scope`: on, but the server says this computer's token may not use the web tools, or its Internet access is off.
+ */
+export interface WebSearchView {
+  readonly on: boolean
+  readonly state: 'ready' | 'restart' | 'agent-off' | 'no-scope'
 }
 
 /** A notice about the panel rather than the conversation: another folder's session waits for an OK, say. */

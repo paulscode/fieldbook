@@ -32,6 +32,8 @@ function environment(folder: string, statusBar: string[], dialogs: string[]): Ho
     settings: () => ({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, attachSelection: true, saveBeforeTurn: true, sendWithEnter: true, showThinking: 'folded', home: '' }),
     offeredChips: () => [],
     selection: async () => undefined,
+    activeSelection: () => undefined,
+    storagePath: () => undefined,
     remember: async (key, value) => void memory.set(key, value),
     recall: (key) => memory.get(key),
     openFile: async () => undefined,

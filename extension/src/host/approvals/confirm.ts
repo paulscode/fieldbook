@@ -121,12 +121,20 @@ function changeLines(change: FileChange): string[] {
   ]
 }
 
-/** The dialog for switching a session, or starting one, in Full access. */
+/**
+ * The dialog for switching a session, or starting one, in Full access (dsh's `danger-full-access`: no sandbox, and an
+ * approval policy of `never`), naming what it allows, as it is at the pinned dsh.
+ */
 export function fullAccessConfirmation(folder: string | undefined, starting: boolean): Confirmation {
   return {
     message: starting ? 'Start a session in Full access?' : 'Switch this session to Full access?',
     detail: [
-      'In Full access the agent works without the sandbox and never asks: its commands use the network and can change every file you can, and so can its own file tools.',
+      'In Full access the agent works without the sandbox and never asks you:',
+      '• every command it runs can use the network, reach your desktop session, and read or change every file you can, anywhere;',
+      "• its file tools can change any file you can, but for the files other programs run (.git, .vscode, .envrc and the like), which it then may not change at all, since nobody is asked;",
+      "• Undo covers this folder only, and Fieldbook's always-allow rules do not apply.",
+      '',
+      `It holds for this ${starting ? 'new ' : ''}session alone, until you choose another mode for it; other sessions keep their own. The panel shows it in red all the while.`,
       ...(folder === undefined ? [] : ['', `Folder: ${inline(folder)}`]),
     ].join('\n'),
     action: starting ? 'Start in Full access' : 'Switch to Full access',

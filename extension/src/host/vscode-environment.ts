@@ -183,6 +183,23 @@ export class VsCodeEnvironment implements HostEnvironment {
     return chips
   }
 
+  activeSelection(): ReturnType<HostEnvironment['activeSelection']> {
+    const editor = vscode.window.activeTextEditor
+    if (editor === undefined || editor.document.uri.scheme !== 'file' || editor.selection.isEmpty) return undefined
+    const selection = editor.selection
+    // As selected, to the character: what the person chose, and no more.
+    return {
+      path: editor.document.uri.fsPath,
+      lines: { start: selection.start.line + 1, end: selection.end.character === 0 && selection.end.line > selection.start.line ? selection.end.line : selection.end.line + 1 },
+      text: editor.document.getText(selection),
+      language: editor.document.languageId,
+    }
+  }
+
+  storagePath(): string | undefined {
+    return this.#context.globalStorageUri.scheme === 'file' ? this.#context.globalStorageUri.fsPath : undefined
+  }
+
   async selection(path: string, lines: { readonly start: number; readonly end: number }): Promise<{ text: string; language: string | undefined } | undefined> {
     const folder = this.folder()
     if (folder.kind !== 'ok') return undefined

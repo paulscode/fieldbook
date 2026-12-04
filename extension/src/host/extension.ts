@@ -101,6 +101,21 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       await reveal()
       await state.host.handle({ type: 'action', action: 'newSession' })
     }),
+    vscode.commands.registerCommand('fieldbook.newChat', async () => {
+      await reveal()
+      await state.host.handle({ type: 'action', action: 'newChat' })
+    }),
+    // On a selection in the editor: a new chat with that selection in it, and nothing else.
+    vscode.commands.registerCommand('fieldbook.explain', async () => {
+      await reveal()
+      await state.host.explain()
+    }),
+    vscode.commands.registerCommand('fieldbook.manageRules', () => state.host.manageRules()),
+    vscode.commands.registerCommand('fieldbook.toggleWebSearch', async () => {
+      await reveal()
+      await state.host.start()
+      await state.host.handle({ type: 'setWebSearch', on: state.host.state.composer.webSearch?.on !== true })
+    }),
     vscode.commands.registerCommand('fieldbook.stop', () => state.host.handle({ type: 'stop' })),
     // "Fieldbook: Steer": what the message box holds goes into the running turn, as its Steer button sends it.
     vscode.commands.registerCommand('fieldbook.steer', async () => {
@@ -149,6 +164,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       const choices = [
         { label: 'Show Fieldbook', run: reveal },
         { label: 'Run Doctor', run: async () => state.host.runDoctor() },
+        { label: 'Manage Always-Allow Rules', run: () => state.host.manageRules() },
         { label: 'Show Log', run: async () => log.show() },
       ]
       const picked = await vscode.window.showQuickPick(choices, { title: `Fieldbook: ${state.host.state.status?.text ?? state.host.state.blocker?.title ?? 'idle'}` })

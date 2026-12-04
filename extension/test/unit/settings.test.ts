@@ -26,3 +26,16 @@ describe("the extension's settings", () => {
     expect(readSettings((key) => set[key])).toMatchObject({ defaultMode: 'edit', allowFullAccess: false, thinking: false, attachOpenFile: true, showThinking: 'folded', home: '' })
   })
 })
+
+describe('the presets the panel knows by name, as the shared core defines them', () => {
+  it('names the chat preset and the presets with web search exactly as @fieldbook/shared does', async () => {
+    const shared = await import('@fieldbook/shared')
+    const { CHAT_PRESET, hasWebTools, isChat } = await import('../../src/shared/model.ts')
+    expect(CHAT_PRESET).toBe(shared.CHAT_PRESET_ID)
+    for (const id of shared.ALL_PRESET_IDS) {
+      expect(isChat(id), id).toBe(id === shared.CHAT_PRESET_ID)
+      expect(hasWebTools(id), id).toBe(shared.presetHasWeb(id))
+    }
+    for (const other of [undefined, '', 'standard', 'fieldbook-wx']) expect(hasWebTools(other) || isChat(other)).toBe(false)
+  })
+})

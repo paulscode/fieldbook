@@ -1,16 +1,17 @@
 // The host, without VS Code and without dsh: a stand-in for each. What the panel shows in every state that keeps it
 // from working (PLAN §4.12), and the way from a message sent to its answer and an approval answered.
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { fieldbookPaths, parseHealth } from '@fieldbook/shared'
+import { fieldbookPaths, parseHealth, parseStatus } from '@fieldbook/shared'
 import type { TurnCheckpoint } from '@fieldbook/shared'
 import { parseHostMessage } from '../../src/shared/bridge.ts'
-import type { ContextChip, PanelState } from '../../src/shared/model.ts'
+import type { ApprovalItem, ContextChip, PanelState } from '../../src/shared/model.ts'
+import { parseRules as parseRulesForTest } from '../../src/host/approvals/rules.ts'
 import { FolderRefusedError } from '../../src/host/backend/AgentBackend.ts'
 import { FieldbookHost, PREPARING_TEXT } from '../../src/host/host.ts'
-import type { HostEnvironment, ReviewFile, HostSettings, HostSetup } from '../../src/host/host.ts'
+import type { AgentSettings, HostEnvironment, ReviewFile, HostSettings, HostSetup } from '../../src/host/host.ts'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
 import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
 import { FakeBackend } from '../fake-backend.ts'
@@ -41,6 +42,8 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
   let ticks: number[] | undefined = []
   const tickLists: { title: string; labels: string[] }[] = []
   let saves = 0
+  let activeSelection: ReturnType<HostEnvironment['activeSelection']>
+  let storagePath: string | undefined = '/home/you/.config/Code/User/globalStorage/paulscode.fieldbook'
   const showReview = async (title: string, files: readonly ReviewFile[]): Promise<void> => {
     const read = await Promise.all(files.map(async (file) => ({ path: file.path, label: file.label, exists: file.exists, before: await file.before().then((bytes) => (bytes === undefined ? undefined : new TextDecoder().decode(bytes))) })))
     reviews.push({ title, files: read })
@@ -58,6 +61,8 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     pickFile: async () => pick,
     offeredChips: (): ContextChip[] => offered,
     selection: async () => ({ text: 'const a = 1', language: 'typescript' }),
+    activeSelection: () => activeSelection,
+    storagePath: () => storagePath,
     remember: async (key, value) => void memory.set(key, value),
     recall: (key) => memory.get(key),
     openFile: async (path, line) => void opened.push({ path, line }),
@@ -126,12 +131,19 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     setFolder: (next: ReturnType<HostEnvironment['folder']>) => {
       current = next
     },
+    /** What the editor's selection is, for "Explain". */
+    select: (selection: ReturnType<HostEnvironment['activeSelection']>) => {
+      activeSelection = selection
+    },
+    setStoragePath: (path: string | undefined) => {
+      storagePath = path
+    },
   }
 }
 
 const OK: InstallVerdict = { kind: 'ok', record: { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g' }, sandbox: null }, supervisor: { command: '/home/you/.local/bin/fieldbook', args: ['agent', 'serve'] } }
 
-function host(options: { env?: ReturnType<typeof environment>; install?: InstallVerdict; backend?: FakeBackend } = {}) {
+function host(options: { env?: ReturnType<typeof environment>; install?: InstallVerdict; backend?: FakeBackend; agentSettings?: AgentSettings; monitor?: ServerMonitor } = {}) {
   const env = options.env ?? environment()
   const backend = options.backend ?? new FakeBackend()
   const setup: HostSetup = {
@@ -139,7 +151,8 @@ function host(options: { env?: ReturnType<typeof environment>; install?: Install
     paths: (home) => ({ paths: fieldbookPaths(home === '' ? { HOME: '/home/you' } : { FIELDBOOK_HOME: home }), env: { HOME: '/home/you' } }),
     findInstall: async () => options.install ?? OK,
     backend: () => backend,
-    monitor: async () => undefined,
+    monitor: async () => options.monitor,
+    ...(options.agentSettings === undefined ? {} : { agentSettings: options.agentSettings }),
   }
   return { host: new FieldbookHost(setup), backend, env }
 }
@@ -610,7 +623,14 @@ describe('a message, its answer, and an approval, through the host', () => {
     // Another client switched it to Full access, which this panel does not offer.
     backend.record(sessionId, 'permission/preset', { preset: 'danger-full-access' })
     expect(h.state.conversation?.mode).toBe('fullAccess')
-    expect(h.state.notices).toEqual([expect.objectContaining({ id: 'mode-not-offered', tone: 'error', text: expect.stringMatching(/^This session is in Full access, which Fieldbook does not offer here\./) })])
+    expect(h.state.notices).toEqual([
+      expect.objectContaining({
+        id: 'full-access',
+        tone: 'error',
+        text: expect.stringMatching(/^Full access: this session runs every command without the sandbox and never asks, and your settings no longer offer it\./),
+        actions: [{ id: 'leaveFullAccess', label: 'Leave Full access' }],
+      }),
+    ])
     await h.handle({ type: 'setMode', mode: 'edit' })
     expect(h.state.conversation?.mode).toBe('edit')
     expect(h.state.notices).toEqual([])
@@ -1889,6 +1909,389 @@ describe('what each turn changed: the turn summary, Review and Undo (PLAN §4.6)
   it('names protected changes in the summary even when the turn changed no file of the folder', async () => {
     const { h } = await ran(1, (id, turn) => checkpoint(id, turn, { files: [], filesTotal: 0, added: 0, removed: 0, protectedGit: ['.git/config'] }))
     expect(h.state.checkpoints?.turns[0]?.protected).toEqual(['.git/config'])
+    await h.dispose()
+  })
+})
+
+describe('chats: sessions with no tools (PLAN §4.7)', () => {
+  it('starts a chat with the chat preset, read-only, and sends a file named by its path to no chat', async () => {
+    const { host: h, backend, env } = host()
+    env.offer([{ kind: 'file', path: 'src/a.ts' }])
+    await h.start()
+    await h.handle({ type: 'newChat', thinking: false })
+    expect(backend.created).toEqual([{ cwd: '/home/you/project', mode: 'askBeforeEdits', preset: 'fieldbook-chat', thinking: false }])
+    expect(h.state.conversation?.preset).toBe('fieldbook-chat')
+    // A chat has no tool to read a file by its name: the open file is not offered, and not sent if named anyway.
+    expect(h.state.composer.offered).toEqual([])
+    await h.send('What is this?', [{ kind: 'file', path: 'src/a.ts' }])
+    expect(backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'What is this?' }])
+    // Nor is anything saved, nor a snapshot taken, for a chat.
+    expect(env.saves()).toBe(0)
+    expect(backend.befores).toEqual([])
+    // A selection goes in whole.
+    env.offer([{ kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }])
+    h.environmentChanged()
+    expect(h.state.composer.offered).toEqual([{ kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }])
+    await h.send('And this?', [{ kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }])
+    expect(backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'And this?' }, { type: 'text', text: '@src/b.ts#L3-L4\n```typescript\nconst a = 1\n```' }])
+    await h.dispose()
+  })
+
+  it('gives a chat no mode to change, and never Full access', async () => {
+    const { host: h, backend, env } = host({ env: environment({ kind: 'ok', path: '/home/you/project' }, { allowFullAccess: true }) })
+    env.answerDialogs(true)
+    await h.start()
+    await h.handle({ type: 'action', action: 'newChat' })
+    await h.handle({ type: 'setMode', mode: 'fullAccess' })
+    await h.handle({ type: 'setMode', mode: 'edit' })
+    expect(backend.modes).toEqual([])
+    expect(h.state.conversation?.mode).toBe('askBeforeEdits')
+    expect(env.dialogs).toEqual([])
+    expect(h.state.notices.map((notice) => notice.text)).toContain('A chat has no tools, so it has no mode: start an agent session to let the agent change files or run commands.')
+    await h.dispose()
+  })
+
+  it('"Explain" sends the selection as selected, and nothing else, to a new chat', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'fieldbook-explain-'))
+    try {
+      await mkdir(join(root, 'src'))
+      await writeFile(join(root, 'src', 'retry.ts'), 'export const a = 1\nexport const b = 2\n')
+      const env = environment({ kind: 'ok', path: root })
+      env.offer([{ kind: 'file', path: 'src/other.ts' }, { kind: 'selection', path: 'src/retry.ts', lines: { start: 1, end: 2 } }])
+      const { host: h, backend } = host({ env })
+      await h.start()
+      env.select({ path: join(root, 'src', 'retry.ts'), lines: { start: 1, end: 1 }, text: 'const a', language: 'typescript' })
+      await h.explain()
+      expect(backend.created.at(-1)).toMatchObject({ preset: 'fieldbook-chat', mode: 'askBeforeEdits' })
+      expect(backend.prompts).toEqual([{ sessionId: h.state.conversation?.sessionId, how: 'queue', parts: [{ type: 'text', text: 'Explain this code.' }, { type: 'text', text: '@src/retry.ts#L1\n```typescript\nconst a\n```' }] }])
+      // Nothing selected, or a selection outside the folder: no chat, and the panel says why.
+      env.select(undefined)
+      await h.explain()
+      env.select({ path: '/etc/passwd', lines: { start: 1, end: 1 }, text: 'root', language: undefined })
+      await h.explain()
+      expect(backend.created).toHaveLength(1)
+      expect(h.state.notices.map((notice) => notice.text)).toContain("Fieldbook explains code from this folder's files: /etc/passwd is not one.")
+      await h.dispose()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('says what a chat costs a session running beside it, on a server that keeps one conversation ready', async () => {
+    const backend = new FakeBackend()
+    const { host: h } = host({ backend })
+    await h.start()
+    expect(h.state.composer.chatCost).toBeUndefined()
+    backend.addSession({ cwd: '/home/you/other', title: 'Busy', running: true })
+    await h.reloadSessions()
+    expect(h.state.composer.chatCost).toBe("A session is running now, and this server keeps one conversation ready: a chat beside it makes the server read that session's conversation again at its next step.")
+    await h.dispose()
+  })
+})
+
+describe('Full access, behind its setting (PLAN §4.5)', () => {
+  it('is said in red at the top for as long as the session is in it, and in the status bar, with the way out', async () => {
+    const env = environment({ kind: 'ok', path: '/home/you/project' }, { allowFullAccess: true })
+    const bars: string[] = []
+    env.env.statusBar = (text) => void bars.push(text)
+    const { host: h, backend } = host({ env })
+    env.answerDialogs(true)
+    await h.start()
+    await h.newSession('fullAccess')
+    expect(env.dialogs.at(-1)).toMatchObject({ message: 'Start a session in Full access?', action: 'Start in Full access' })
+    expect(h.state.conversation?.mode).toBe('fullAccess')
+    expect(h.state.notices[0]).toEqual({
+      id: 'full-access',
+      tone: 'error',
+      text: 'Full access: this session runs every command without the sandbox and never asks. Its commands can use the network and change every file you can.',
+      actions: [{ id: 'leaveFullAccess', label: 'Leave Full access' }],
+    })
+    expect(bars.at(-1)).toMatch(/ · Full access$/)
+    // Leaving it asks nothing.
+    const asked = env.dialogs.length
+    await h.handle({ type: 'action', action: 'leaveFullAccess' })
+    expect(backend.modes.at(-1)).toBe('edit')
+    expect(env.dialogs).toHaveLength(asked)
+    expect(h.state.notices.some((notice) => notice.id === 'full-access')).toBe(false)
+    expect(bars.at(-1)).not.toMatch(/Full access/)
+    await h.dispose()
+  })
+
+  it('is refused without its setting, and without the dialog, from the panel or anywhere else', async () => {
+    const off = host()
+    await off.host.start()
+    await off.host.newSession()
+    await off.host.handle({ type: 'setMode', mode: 'fullAccess' })
+    await off.host.handle({ type: 'newSession', mode: 'fullAccess', thinking: false })
+    expect(off.backend.modes).toEqual([])
+    expect(off.env.dialogs).toEqual([])
+    await off.host.dispose()
+    // With the setting, but the dialog dismissed: nothing changes.
+    const on = host({ env: environment({ kind: 'ok', path: '/home/you/project' }, { allowFullAccess: true }) })
+    await on.host.start()
+    await on.host.newSession()
+    on.env.answerDialogs(false)
+    await on.host.handle({ type: 'setMode', mode: 'fullAccess' })
+    expect(on.backend.modes).toEqual([])
+    expect(on.host.state.conversation?.mode).toBe('edit')
+    await on.host.dispose()
+  })
+
+  it('takes no message for a session left in Full access once the setting is off, and gives the words back', async () => {
+    const { host: h, backend, env } = host()
+    const drafts: string[] = []
+    h.onDraft((text) => drafts.push(text))
+    await h.start()
+    await h.newSession()
+    backend.record(h.state.conversation?.sessionId ?? '', 'permission/preset', { preset: 'danger-full-access' })
+    expect(h.state.conversation?.mode).toBe('fullAccess')
+    const sent = backend.prompts.length
+    await h.send('Delete everything', [])
+    expect(backend.prompts).toHaveLength(sent)
+    expect(drafts).toEqual(['Delete everything'])
+    expect(h.state.notices.map((notice) => notice.text)).toContain('This session is in Full access, which your settings no longer offer: nothing was sent. Choose another mode first.')
+    expect(env.dialogs).toEqual([])
+    await h.dispose()
+  })
+
+  it('is never where a plan is carried out, whatever the mode new sessions get', async () => {
+    const { modeAfterPlan } = await import('../../src/host/host.ts')
+    for (const defaultMode of ['edit', 'askBeforeEdits', 'plan'] as const) expect(modeAfterPlan({ ...SETTINGS, defaultMode, allowFullAccess: true })).not.toBe('fullAccess')
+  })
+})
+
+describe('always-allow rules: edits only (PLAN §4.5, A13)', () => {
+  /** A folder with a file, a session in "Ask before edits" in it, and the agent asking to change a file. */
+  async function asking(options: { mode?: 'askBeforeEdits' | 'edit' | 'plan'; tool?: string; file?: string; args?: Record<string, unknown> } = {}) {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'fieldbook-rules-')))
+    await mkdir(join(root, 'src'))
+    await mkdir(join(root, '.vscode'))
+    await writeFile(join(root, 'src', 'retry.ts'), 'export const a = 1\n')
+    await writeFile(join(root, '.vscode', 'tasks.json'), '{}\n')
+    const env = environment({ kind: 'ok', path: root })
+    const made = host({ env })
+    await made.host.start()
+    await made.host.newSession(options.mode ?? 'askBeforeEdits')
+    const sessionId = made.host.state.conversation?.sessionId ?? ''
+    let calls = 0
+    const ask = (file = options.file ?? join(root, 'src', 'retry.ts'), tool = options.tool ?? 'edit'): string => {
+      calls += 1
+      const callId = `call_edit_${calls}`
+      const args = options.args ?? (tool === 'bash' ? { command: `echo hi > ${file}`, sandbox_permissions: 'danger-full-access', justification: 'x' } : { file_path: file, old_string: 'a = 1', new_string: 'a = 2' })
+      made.backend.record(sessionId, 'turn/start', { turn: calls })
+      made.backend.record(sessionId, 'tool/call', { turn: calls, step: 1, callId, name: tool, arguments: JSON.stringify(args) })
+      made.backend.askApprovalFor(sessionId, callId, tool, 'The model wants to change a file.')
+      return callId
+    }
+    const card = (): ApprovalItem | undefined => made.host.state.conversation?.items.findLast((item): item is ApprovalItem => item.kind === 'approval')
+    return { ...made, root, sessionId, ask, card, done: async () => {
+      await made.host.dispose()
+      await rm(root, { recursive: true, force: true })
+    } }
+  }
+
+  it('offers a rule for an edit in "Ask before edits", makes it only in VS Code\'s dialog, and allows that change', async () => {
+    const t = await asking()
+    t.ask()
+    expect(t.card()).toMatchObject({ toolName: 'edit', state: 'waiting', ruleOffered: true })
+    // Dismissed: no rule, and the change still waits.
+    await t.host.handle({ type: 'alwaysAllow', id: t.card()?.id ?? '' })
+    expect(t.env.dialogs.at(-1)).toMatchObject({ message: 'Always allow the agent to change src/retry.ts?', action: 'Always allow this file' })
+    expect(t.env.dialogs.at(-1)?.detail).toContain(`In ${t.root}, whenever a session is in "Ask before edits"`)
+    expect(t.env.dialogs.at(-1)?.detail).toContain('A rule never covers a command')
+    expect(t.env.memory.get('fieldbook.alwaysAllowRules')).toBeUndefined()
+    expect(t.backend.answers).toEqual([])
+    t.env.answerDialogs(true)
+    await t.host.handle({ type: 'alwaysAllow', id: t.card()?.id ?? '' })
+    expect(JSON.parse(t.env.memory.get('fieldbook.alwaysAllowRules') ?? '[]')).toEqual([{ folder: t.root, path: 'src/retry.ts', created: expect.any(Number) }])
+    expect(t.backend.answers).toEqual([{ eventId: expect.any(String), decision: 'allowed-once' }])
+    // Made by the person's click: "Allowed once", not by the rule.
+    expect(t.card()).toMatchObject({ state: 'allowed' })
+    expect(t.card()?.byRule).not.toBe(true)
+    await t.done()
+  })
+
+  it('answers for the person under a rule, and the transcript says so', async () => {
+    const t = await asking()
+    t.env.memory.set('fieldbook.alwaysAllowRules', JSON.stringify([{ folder: t.root, path: 'src/retry.ts', created: 1 }]))
+    const callId = t.ask()
+    await until(() => t.backend.answers.length === 1, 'the rule to answer')
+    expect(t.backend.answers).toEqual([{ eventId: expect.any(String), decision: 'allowed-once' }])
+    expect(t.card()).toMatchObject({ state: 'allowed', byRule: true, ruleOffered: false })
+    expect(JSON.parse(t.env.memory.get('fieldbook.allowedByRule') ?? '[]')).toEqual([`${t.sessionId}\n${callId}`])
+    expect(t.env.dialogs).toEqual([])
+    await t.done()
+  })
+
+  it('never answers a command, a file other programs run, a file outside the folder or through a link, or in another mode', async () => {
+    for (const [name, setup] of [
+      ['a command', { tool: 'bash' }],
+      ['a protected file', { file: '.vscode/tasks.json' }],
+      ['a file outside the folder', { file: '/etc/hosts' }],
+      ['in "Edit this folder"', { mode: 'edit' }],
+      ['in Plan', { mode: 'plan' }],
+    ] as const) {
+      const options: Parameters<typeof asking>[0] = { ...setup }
+      const t = await asking(options)
+      const file = 'file' in setup ? (setup.file.startsWith('/') ? setup.file : join(t.root, setup.file)) : join(t.root, 'src', 'retry.ts')
+      // A rule for exactly that file, as if it had been made, in this folder.
+      t.env.memory.set('fieldbook.alwaysAllowRules', JSON.stringify([{ folder: t.root, path: 'src/retry.ts', created: 1 }, { folder: t.root, path: '.vscode/tasks.json', created: 1 }, { folder: '/etc', path: 'hosts', created: 1 }]))
+      t.ask(file)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(t.backend.answers, name).toEqual([])
+      expect(t.card()?.ruleOffered, name).not.toBe(true)
+      t.env.answerDialogs(true)
+      await t.host.handle({ type: 'alwaysAllow', id: t.card()?.id ?? '' })
+      expect(t.backend.answers, name).toEqual([])
+      expect(t.env.dialogs, name).toEqual([])
+      await t.done()
+    }
+    // A link in the folder to the file: the rule is for one file, not where a link leads.
+    const t = await asking()
+    await symlink(join(t.root, 'src', 'retry.ts'), join(t.root, 'src', 'link.ts'))
+    t.env.memory.set('fieldbook.alwaysAllowRules', JSON.stringify([{ folder: t.root, path: 'src/retry.ts', created: 1 }, { folder: t.root, path: 'src/link.ts', created: 1 }]))
+    t.ask(join(t.root, 'src', 'link.ts'))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(t.backend.answers).toEqual([])
+    t.env.answerDialogs(true)
+    await t.host.handle({ type: 'alwaysAllow', id: t.card()?.id ?? '' })
+    expect(t.env.dialogs).toEqual([])
+    await t.done()
+  })
+
+  it('keeps no rule a page or another program wrote in a form it does not make', async () => {
+    const t = await asking()
+    t.env.memory.set('fieldbook.alwaysAllowRules', JSON.stringify([{ folder: t.root, path: '.git/config' }, { folder: 'relative', path: 'src/retry.ts' }, { folder: t.root, path: '../x' }, 'src/retry.ts', { folder: t.root, path: 'src/retry.ts', created: 5 }]))
+    expect(parseRulesForTest(t.env.memory.get('fieldbook.alwaysAllowRules'))).toEqual([{ folder: t.root, path: 'src/retry.ts', created: 5 }])
+    await t.done()
+  })
+
+  it('lists the rules in VS Code\'s own list, and removes those ticked', async () => {
+    const { host: h, env } = host()
+    await h.start()
+    await h.handle({ type: 'action', action: 'manageRules' })
+    expect(h.state.notices.at(-1)?.text).toMatch(/^You have no always-allow rules\./)
+    env.memory.set('fieldbook.alwaysAllowRules', JSON.stringify([{ folder: '/home/you/project', path: 'src/a.ts', created: 1 }, { folder: '/home/you/project', path: 'src/b.ts', created: 1 }]))
+    env.willTick([0])
+    await h.manageRules()
+    expect(env.tickLists.at(-1)).toEqual({ title: 'Fieldbook: your always-allow rules', labels: ['src/a.ts', 'src/b.ts'] })
+    expect(JSON.parse(env.memory.get('fieldbook.alwaysAllowRules') ?? '[]')).toEqual([{ folder: '/home/you/project', path: 'src/b.ts', created: 1 }])
+    expect(h.state.notices.at(-1)?.text).toBe('Removed one always-allow rule.')
+    // Dismissed: nothing removed.
+    env.willTick(undefined)
+    await h.manageRules()
+    expect(JSON.parse(env.memory.get('fieldbook.alwaysAllowRules') ?? '[]')).toHaveLength(1)
+    await h.dispose()
+  })
+
+  it("makes no rule in a folder that holds VS Code's own storage, where the rules are kept", async () => {
+    const t = await asking()
+    t.env.setStoragePath(join(t.root, 'User', 'globalStorage', 'paulscode.fieldbook'))
+    t.ask()
+    t.env.answerDialogs(true)
+    await t.host.handle({ type: 'alwaysAllow', id: t.card()?.id ?? '' })
+    expect(t.env.dialogs).toEqual([])
+    expect(t.host.state.notices.at(-1)?.text).toBe("No rule was made: this folder holds VS Code's own storage, where the rules are kept. The change still waits for your answer.")
+    await t.done()
+  })
+})
+
+describe('web search, per folder (PLAN §3.4)', () => {
+  /** The agent's settings, in memory: whether its web tools are on, and each restart asked. */
+  function agentSettings(on = false, busy = false) {
+    const state = { on, busy, restarts: 0, writes: [] as boolean[] }
+    const settings: AgentSettings = {
+      webSearch: async () => state.on,
+      setWebSearch: async (_paths, value) => {
+        state.on = value
+        state.writes.push(value)
+      },
+      restart: async () => {
+        state.restarts += 1
+        return state.busy ? 'busy' : 'stopped'
+      },
+    }
+    return { state, settings }
+  }
+
+  it('turns it on only in VS Code\'s dialog, with the agent\'s web tools, and gives new agent sessions here the preset with them', async () => {
+    const agent = agentSettings()
+    const { host: h, backend, env } = host({ agentSettings: agent.settings })
+    await h.start()
+    expect(h.state.composer.webSearch).toEqual({ on: false, state: 'ready' })
+    await h.handle({ type: 'setWebSearch', on: true })
+    expect(env.dialogs.at(-1)).toMatchObject({ message: 'Turn on web search for new sessions in this folder?', action: 'Turn on web search' })
+    expect(env.dialogs.at(-1)?.detail).toContain("Fieldbook's agent loads the web tools when it next starts")
+    expect(agent.state.writes).toEqual([])
+    expect(h.state.composer.webSearch).toEqual({ on: false, state: 'ready' })
+    env.answerDialogs(true)
+    await h.handle({ type: 'setWebSearch', on: true })
+    expect(agent.state).toMatchObject({ on: true, writes: [true], restarts: 1 })
+    expect(backend.retried).toBe(1)
+    expect(h.state.composer.webSearch).toEqual({ on: true, state: 'ready' })
+    await h.newSession()
+    expect(backend.created.at(-1)).toMatchObject({ preset: 'fieldbook-x' })
+    // A chat never has it.
+    await h.newChat()
+    expect(backend.created.at(-1)).toMatchObject({ preset: 'fieldbook-chat' })
+    await h.dispose()
+  })
+
+  it('turns it off with no dialog, and the agent\'s web tools with it once no folder has it on', async () => {
+    const agent = agentSettings(true)
+    const { host: h, backend, env } = host({ agentSettings: agent.settings })
+    env.memory.set('fieldbook.webSearchFolders', JSON.stringify(['/home/you/project', '/home/you/other']))
+    await h.start()
+    expect(h.state.composer.webSearch).toEqual({ on: true, state: 'ready' })
+    await h.handle({ type: 'setWebSearch', on: false })
+    expect(env.dialogs).toEqual([])
+    expect(JSON.parse(env.memory.get('fieldbook.webSearchFolders') ?? '[]')).toEqual(['/home/you/other'])
+    // Another folder still has it: the agent's tools stay on.
+    expect(agent.state.writes).toEqual([])
+    await h.newSession()
+    expect(backend.created.at(-1)).toMatchObject({ preset: 'fieldbook' })
+    env.memory.set('fieldbook.webSearchFolders', JSON.stringify(['/home/you/project']))
+    await h.handle({ type: 'setWebSearch', on: false })
+    expect(agent.state).toMatchObject({ on: false, writes: [false], restarts: 1 })
+    await h.dispose()
+  })
+
+  it('says when the agent could not restart yet, and gives this folder no web tools until it has', async () => {
+    const agent = agentSettings(false, true)
+    const { host: h, backend, env } = host({ agentSettings: agent.settings })
+    env.answerDialogs(true)
+    await h.start()
+    await h.handle({ type: 'setWebSearch', on: true })
+    expect(h.state.composer.webSearch).toEqual({ on: true, state: 'restart' })
+    expect(h.state.notices.map((notice) => notice.id)).toEqual(expect.arrayContaining(['restart-agent', 'web-restart']))
+    expect(h.state.notices.find((notice) => notice.id === 'restart-agent')?.actions).toEqual([{ id: 'restartAgent', label: 'Restart agent' }])
+    agent.state.busy = false
+    await h.handle({ type: 'action', action: 'restartAgent' })
+    expect(agent.state.restarts).toBe(2)
+    expect(h.state.composer.webSearch).toEqual({ on: true, state: 'ready' })
+    expect(h.state.notices.some((notice) => notice.id === 'restart-agent' || notice.id === 'web-restart')).toBe(false)
+    await h.newSession()
+    expect(backend.created.at(-1)).toMatchObject({ preset: 'fieldbook-x' })
+    await h.dispose()
+  })
+
+  it("gives no web tools while the agent's are off, and says when the server will not let this computer's token use them", async () => {
+    const agent = agentSettings(false)
+    const status = parseStatus({ web: { enabled: false } })
+    const monitor = new ServerMonitor({ serverUrl: 'http://ai-server.local:8080', token: async () => 'ocp_test', getHealth: async () => parseHealth({ status: 'ok', service: 'strata', features: ['status'] }), getStatus: async () => status })
+    const { host: h, backend, env } = host({ agentSettings: agent.settings, monitor })
+    env.memory.set('fieldbook.webSearchFolders', JSON.stringify(['/home/you/project']))
+    await h.start()
+    // On for the folder, off for the agent (config.json changed elsewhere): no web tools, and the switch shows off.
+    expect(h.state.composer.webSearch).toEqual({ on: false, state: 'agent-off' })
+    await h.newSession()
+    expect(backend.created.at(-1)).toMatchObject({ preset: 'fieldbook' })
+    agent.state.on = true
+    await h.reloadSessions()
+    backend.setState({ kind: 'ready', dshVersion: '0.2.2-rc.5', restarted: true })
+    await until(() => h.state.composer.webSearch?.state === 'no-scope', 'the status')
+    expect(h.state.notices.find((notice) => notice.id === 'web-scope')).toMatchObject({ tone: 'warning', text: expect.stringMatching(/^Web search is on for this folder, but the server says this computer's token may not use the web tools/) })
+    monitor.dispose()
     await h.dispose()
   })
 })

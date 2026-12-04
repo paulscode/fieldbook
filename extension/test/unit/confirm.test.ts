@@ -111,6 +111,13 @@ describe("VS Code's dialog before an approval that leaves the sandbox", () => {
     expect(approvalConfirmation({ ...CARD, toolName: 'write', subject: '.git/config', confirmation: 'protected-file', changedFilesItRuns: [] }, undefined, SAID).message).toBe('Allow the agent to change this file?')
     expect(fullAccessConfirmation('/home/you/project', false)).toMatchObject({ message: 'Switch this session to Full access?', action: 'Switch to Full access' })
     expect(fullAccessConfirmation(undefined, true).message).toBe('Start a session in Full access?')
+    // It names what it allows, and for how long.
+    const detail = fullAccessConfirmation('/home/you/project', false).detail
+    expect(detail).toContain('every command it runs can use the network, reach your desktop session, and read or change every file you can')
+    expect(detail).toContain('which it then may not change at all')
+    expect(detail).toContain('It holds for this session alone, until you choose another mode for it')
+    expect(detail).toContain('Folder: /home/you/project')
+    expect(fullAccessConfirmation(undefined, true).detail).toContain('It holds for this new session alone')
   })
 
   it('knows the files other programs run on their own', () => {
