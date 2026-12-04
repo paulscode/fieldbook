@@ -11,8 +11,8 @@ import type { PluginRow } from '../../src/presets.ts'
 
 const ASK = { commandsAskForNetwork: true, gitReadOnly: true, webServer: 'http://ai-server.local:8080' }
 
-/** Rows of Fieldbook's presets that dsh's standard preset does not have. */
-const OURS_ONLY = new Set(['mcp-web'])
+/** Rows of Fieldbook's presets that dsh's standard preset does not have: dsh composes them elsewhere, or not at all. */
+const OURS_ONLY = new Set(['tool-working-directory', 'mcp-web'])
 const DSH_ROOT = process.env['FIELDBOOK_DSH_ROOT']
 const STANDARD = DSH_ROOT === undefined ? '' : join(DSH_ROOT, 'node_modules', '@deepseek-ai', 'dsh-web-app', 'presets', 'standard.patch.yml')
 const SKIPPED = DSH_ROOT === undefined || DSH_ROOT === '' ? 'FIELDBOOK_DSH_ROOT is not set' : existsSync(STANDARD) ? undefined : `there is no dsh-web-app in ${DSH_ROOT}`

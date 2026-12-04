@@ -127,6 +127,10 @@
 - id: harness-dev-context
   disabled: true
 
+# gives every session dsh's working_directory tool, chats too; Fieldbook's agent presets have it themselves, so that a chat has no tool at all
+- id: tool-working-directory
+  disabled: true
+
 # skills for Office documents
 - id: skill-office
   disabled: true
@@ -407,6 +411,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs
@@ -492,6 +498,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs
@@ -583,6 +591,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs
@@ -690,6 +700,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs
@@ -801,6 +813,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs
@@ -916,6 +930,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs
@@ -1056,6 +1072,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs
@@ -1141,6 +1159,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs
@@ -1232,6 +1252,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs
@@ -1339,6 +1361,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs
@@ -1450,6 +1474,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs
@@ -1565,6 +1591,8 @@
               maxBytes: 65536
           - id: time-context
             name: "@deepseek-ai/dsh-time-context"
+          - id: tool-working-directory
+            name: "@deepseek-ai/dsh-tool-working-directory"
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
           - id: tool-fs

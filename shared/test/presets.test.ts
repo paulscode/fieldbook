@@ -130,6 +130,7 @@ describe('the rows of the agent presets', () => {
     'persona',
     'agent-instructions',
     'time-context',
+    'tool-working-directory',
     'tool-bash',
     'tool-fs',
     'tool-fs-search',
@@ -203,11 +204,12 @@ describe('the rows of the agent presets', () => {
     expect(row('fieldbook-gswx', WEB_ROW_ID, { ...ASK, webServer: 'https://ai-server.local:8443' })['config']).toMatchObject({ url: 'https://ai-server.local:8443/tools/mcp' })
   })
 
-  it('puts the rows in the order of the pinned standard preset', () => {
+  it('puts the rows in the order of the pinned standard preset, with working_directory after the time', () => {
     expect(ids('fieldbook-gsw')).toEqual([
       'persona',
       'agent-instructions',
       'time-context',
+      'tool-working-directory',
       'tool-bash',
       'tool-fs',
       'tool-fs-search',
@@ -233,6 +235,12 @@ describe('the rows of the agent presets', () => {
     ])
   })
 
+  it('gives the chat preset no tool at all: no row of a tools package, no MCP client, not even working_directory', () => {
+    const chat = flat(presetPlugins('fieldbook-chat', ASK))
+    expect(chat.map((candidate) => candidate.id)).toEqual(['persona', 'time-context', 'compaction', 'compaction-basic', 'command-compact'])
+    expect(chat.filter((candidate) => /tool|mcp|skill|subagent|workflow|goal|plan/.test(candidate.name))).toEqual([])
+  })
+
   it('has no row id twice in a preset', () => {
     for (const preset of ALL_PRESET_IDS) {
       const found = ids(preset)
@@ -249,6 +257,7 @@ describe('the rows of the agent presets', () => {
       },
       { id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 65536 } },
       { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
+      { id: 'tool-working-directory', name: '@deepseek-ai/dsh-tool-working-directory' },
       { id: 'tool-bash', name: '@deepseek-ai/dsh-tool-bash' },
       { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs', config: { applyPatch: false } },
       { id: 'tool-fs-search', name: '@deepseek-ai/dsh-tool-fs-search', config: { sampleOverCapGlobResults: false } },

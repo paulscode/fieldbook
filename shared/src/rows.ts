@@ -118,6 +118,10 @@ export const NOTHING_ELSE_IS_CONTACTED: readonly RowRule[] = [
 /** Parts of dsh's own app that a Fieldbook session should not have. */
 export const NOT_FOR_THIS_PANEL: readonly RowRule[] = [
   off('harness-dev-context', 'tells the model it is talking through the DeepSeek Harness Web GUI'),
+  off(
+    'tool-working-directory',
+    "gives every session dsh's working_directory tool, chats too; Fieldbook's agent presets have it themselves, so that a chat has no tool at all",
+  ),
   off('skill-office', 'skills for Office documents'),
   off('office-kit', 'the tools behind those skills'),
   off('schedule', 'timers that start turns on their own'),

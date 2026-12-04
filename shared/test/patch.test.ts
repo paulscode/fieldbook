@@ -243,8 +243,8 @@ describe('the generated patch, as dsh reads it', () => {
     }
   })
 
-  it('leaves the working_directory row alone', () => {
-    expect(entries(patch).filter((candidate) => candidate.id === 'tool-working-directory')).toEqual([])
+  it("switches dsh's own working_directory row off, which every agent preset has itself and the chat has not", () => {
+    expect(entries(patch).filter((candidate) => candidate.id === 'tool-working-directory')).toEqual([{ id: 'tool-working-directory', disabled: true }])
   })
 
   it("adds Fieldbook's guard plugin by its path, with its reason above it, and no configuration", () => {

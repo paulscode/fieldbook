@@ -182,6 +182,13 @@ function group(id: string, isolate: { readonly [service: string]: true }, rows: 
 
 const TIME_CONTEXT = plugin('time-context', '@deepseek-ai/dsh-time-context')
 
+/**
+ * dsh's working_directory tool (read the agent's working folder, or `cd`). dsh's own composition registers it for
+ * every session from a row of its own, chats too; Fieldbook switches that row off (rows.ts) and adds the tool to each
+ * agent preset instead, so that a chat has no tool at all.
+ */
+const WORKING_DIRECTORY = plugin('tool-working-directory', '@deepseek-ai/dsh-tool-working-directory')
+
 const COMPACTION_BASIC = plugin('compaction-basic', '@deepseek-ai/dsh-compaction-basic', { maxTokens: COMPACTION_SUMMARY_MAX_TOKENS })
 
 const COMMAND_COMPACT = plugin('command-compact', '@deepseek-ai/dsh-command-compact')
@@ -266,6 +273,7 @@ export function presetPlugins(id: PresetId, settings: PresetSettings): PluginRow
     plugin('persona', '@deepseek-ai/dsh-persona', { prefix: AGENT_PERSONA_PREFIX, suffix }),
     plugin('agent-instructions', '@deepseek-ai/dsh-agent-instructions', { maxBytes: 65536 }),
     TIME_CONTEXT,
+    WORKING_DIRECTORY,
     plugin('tool-bash', '@deepseek-ai/dsh-tool-bash'),
     plugin('tool-fs', '@deepseek-ai/dsh-tool-fs', { applyPatch: false }),
     plugin('tool-fs-search', '@deepseek-ai/dsh-tool-fs-search', { sampleOverCapGlobResults: false }),
