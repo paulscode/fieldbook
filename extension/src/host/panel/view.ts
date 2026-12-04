@@ -15,6 +15,8 @@ export interface PanelConnection {
   /** The page went away (the view was closed, or VS Code made it again). */
   onGone(): void
   onVisibility(visible: boolean): void
+  /** VS Code made the view: for its badge. */
+  onView?(view: vscode.WebviewView): void
 }
 
 export class FieldbookView implements vscode.WebviewViewProvider, vscode.Disposable {
@@ -34,6 +36,7 @@ export class FieldbookView implements vscode.WebviewViewProvider, vscode.Disposa
 
   resolveWebviewView(view: vscode.WebviewView): void {
     this.#view = view
+    this.#connection.onView?.(view)
     const dist = vscode.Uri.joinPath(this.#extensionUri, 'dist')
     const media = vscode.Uri.joinPath(this.#extensionUri, 'media')
     view.webview.options = { enableScripts: true, enableForms: false, enableCommandUris: false, localResourceRoots: [dist, media] }

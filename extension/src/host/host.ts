@@ -31,6 +31,8 @@ import { FolderRefusedError } from './backend/AgentBackend.ts'
 import { GoalKeeper } from './goals.ts'
 import { budgetNotice, compactDialog, HANDOFF_REQUEST, HANDOFF_WAITING, handoffPrompt } from './meter.ts'
 import { decide, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from './conversations.ts'
+import { badgeTooltip, Notifier } from './notify.ts'
+import type { SessionStand } from './notify.ts'
 import { Attachments, CostBook, fileCost, pictureCost, textCost } from './context/attach.ts'
 import { changesText } from './context/changes.ts'
 import { INLINE_TOKENS, tokensOf } from './context/estimate.ts'
@@ -136,7 +138,7 @@ export interface HostEnvironment {
   proxy(): string | undefined
   /** A terminal with a command in it: run at once, or typed for the person to run. */
   terminal(name: string, text: string, run: boolean, env: Readonly<Record<string, string>>): void
-  command(id: 'openFolder' | 'manageTrust'): Promise<void>
+  command(id: 'openFolder' | 'manageTrust' | 'showPanel'): Promise<void>
   showLog(): void
   saveAll(): Promise<void>
   /**
@@ -340,6 +342,9 @@ export class FieldbookHost {
   readonly #goals: GoalKeeper
   /** Sessions whose length the person said to say no more about. */
   readonly #budgetDismissed = new Set<string>()
+  /** What changed in this folder's sessions, for notifications; and the badge last set. */
+  readonly #notifier = new Notifier()
+  #badge = ''
   /** Sets the agent's subagent limit as the server and the setting say (PLAN §3.4). */
   #governor: SubagentGovernor | undefined
   /** "Continue in a new session": the session asked for its summary, and how many turns it had ended then. */
@@ -348,7 +353,7 @@ export class FieldbookHost {
   constructor(setup: HostSetup) {
     this.#setup = setup
     this.#env = setup.environment
-    this.#seen = new SeenSessions(this.#env.recall(SEEN_KEY), (value) => this.#env.remember(SEEN_KEY, value))
+    this.#seen = new SeenSessions(this.#env.recall(SEEN_KEY), (value) => this.#env.remember(SEEN_KEY, value), () => this.#env.recall(SEEN_KEY))
     this.#deleted = new Set(parseIds(this.#env.recall(DELETED_KEY)))
     this.#costs = new CostBook(() => this.#refresh())
     this.#goals = new GoalKeeper({
@@ -2207,7 +2212,46 @@ export class FieldbookHost {
       clearInterval(this.#ticker)
       this.#ticker = undefined
     }
+    this.#tell()
     for (const listener of [...this.#listeners]) listener(state)
+  }
+
+  /**
+   * Notifications and the badge (PLAN §4.4): this folder's sessions that finished a turn (once none of their subagents
+   * works), or came to need the person, told when the panel is hidden (or always, as the setting says); the badge
+   * counts those that need the person, and those finished unread. Approvals answered and sessions seen in another
+   * window count as such here: dsh tells every window of the first, and the marks of the second are shared.
+   */
+  #tell(): void {
+    if (this.#backend?.state.kind !== 'ready') return
+    const waiting = new Map<string, 'ok' | 'answer'>()
+    for (const request of this.#pendingApprovals.values()) waiting.set(request.interaction.sessionId, 'ok')
+    for (const request of this.#pendingQuestions.values()) if (!waiting.has(request.interaction.sessionId)) waiting.set(request.interaction.sessionId, 'answer')
+    const all = [...this.#sessions.values()].filter((session) => !this.#isDeleted(session.sessionId) && !this.#archived.has(session.sessionId))
+    const stands = new Map<string, SessionStand>()
+    for (const session of all) {
+      if (session.parentSessionId !== undefined || !this.#inFolder(session.cwd)) continue
+      // The open session's own turn, as its events say; the others', as dsh's list says.
+      const running = session.sessionId === this.#controller?.sessionId ? this.#controller.projection.conversation.running : session.running
+      const busy = running || all.some((child) => child.parentSessionId === session.sessionId && child.running)
+      stands.set(session.sessionId, { title: session.title, busy, waiting: waiting.get(session.sessionId) })
+    }
+    const setting = this.#env.settings().notify
+    const notifications = this.#notifier.observe(stands, setting === 'always' || (setting === 'whenHidden' && !this.#visible))
+    for (const notification of notifications) {
+      void this.#env.notify(notification.text).then(async (show) => {
+        if (!show) return
+        await this.#env.command('showPanel')
+        if (notification.sessionId !== this.#controller?.sessionId) await this.openListed(notification.sessionId)
+      })
+    }
+    const needs = [...stands.entries()].filter(([, stand]) => stand.waiting !== undefined).length
+    const unread = this.#state.sessions.rows.filter((row) => row.inFolder && row.parentId === undefined && row.unread && !row.current && row.status !== 'waiting').length
+    const key = `${needs}:${unread}`
+    if (key !== this.#badge) {
+      this.#badge = key
+      this.#env.badge(needs + unread, badgeTooltip(needs, unread))
+    }
   }
 
   /** This session's subagents that run, with their clocks from when dsh made each (its catalog says). */

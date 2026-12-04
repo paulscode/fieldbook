@@ -39,6 +39,8 @@ export interface Harness {
   readonly warnings: string[]
   readonly drafts: string[]
   readonly contexts: Map<string, boolean>
+  /** VS Code's own commands the host ran (show the panel, open a folder). */
+  readonly commands: string[]
   /** What the next dialog answers. */
   answer: boolean
   /** Whether the next notification's "Show" is chosen. */
@@ -66,6 +68,7 @@ export function harness(options: { folder?: string; settings?: Partial<HostSetti
     warnings: [] as string[],
     drafts: [] as string[],
     contexts: new Map<string, boolean>(),
+    commands: [] as string[],
     answer: false,
     show: false,
     settings: options.settings ?? {},
@@ -108,7 +111,7 @@ export function harness(options: { folder?: string; settings?: Partial<HostSetti
     },
     badge: (count, tooltip) => void state.badges.push({ count, tooltip }),
     terminal: () => undefined,
-    command: async () => undefined,
+    command: async (id) => void state.commands.push(id),
     showLog: () => undefined,
     saveAll: async () => undefined,
     showChanges: async () => undefined,

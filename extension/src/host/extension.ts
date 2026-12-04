@@ -33,6 +33,8 @@ export interface FieldbookApi {
     sessionsPicker(): { readonly active: string | undefined } | undefined
     /** What the extension remembers under a key for every window (VS Code's global storage), as it reads it now. */
     recall(key: string): string | undefined
+    /** The view's badge, as VS Code has it. */
+    badge(): { readonly value: number; readonly tooltip: string } | undefined
   }
 }
 
@@ -92,6 +94,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       visible = shown
       state.host.setVisible(shown)
     },
+    onView: (made) => environment.attachView(made),
   })
 
   const reveal = async (): Promise<void> => {
@@ -277,6 +280,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       visible: () => visible,
       sessionsPicker: () => sessionsPicker,
       recall: (key) => environment.recall(key),
+      badge: () => environment.viewBadge,
     },
   }
 }

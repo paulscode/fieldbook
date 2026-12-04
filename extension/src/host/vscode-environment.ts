@@ -24,8 +24,9 @@ const MAX_BEFORE = 2000
 export class VsCodeEnvironment implements HostEnvironment {
   readonly #context: vscode.ExtensionContext
   readonly #status: vscode.StatusBarItem
-  /** The panel's view, once VS Code has made it: its badge. */
-  view: vscode.WebviewView | undefined
+  /** The panel's view, once VS Code has made it (again): its badge. */
+  #view: vscode.WebviewView | undefined
+  #badge: vscode.ViewBadge | undefined
   readonly log: HostEnvironment['log']
   readonly #showLog: () => void
 
@@ -152,7 +153,19 @@ export class VsCodeEnvironment implements HostEnvironment {
   }
 
   badge(count: number, tooltip: string): void {
-    if (this.view !== undefined) this.view.badge = count > 0 ? { value: count, tooltip } : undefined
+    this.#badge = count > 0 ? { value: count, tooltip } : undefined
+    if (this.#view !== undefined) this.#view.badge = this.#badge
+  }
+
+  /** The badge on the view, as set: for the tests. */
+  get viewBadge(): vscode.ViewBadge | undefined {
+    return this.#view?.badge
+  }
+
+  /** VS Code made the panel's view (again): the badge goes on it. */
+  attachView(view: vscode.WebviewView): void {
+    this.#view = view
+    view.badge = this.#badge
   }
 
   async chooseFolder(): Promise<boolean> {
@@ -295,8 +308,8 @@ export class VsCodeEnvironment implements HostEnvironment {
     terminal.sendText(text, run)
   }
 
-  async command(id: 'openFolder' | 'manageTrust'): Promise<void> {
-    await vscode.commands.executeCommand(id === 'openFolder' ? 'workbench.action.files.openFolder' : 'workbench.trust.manage')
+  async command(id: 'openFolder' | 'manageTrust' | 'showPanel'): Promise<void> {
+    await vscode.commands.executeCommand(id === 'openFolder' ? 'workbench.action.files.openFolder' : id === 'manageTrust' ? 'workbench.trust.manage' : 'fieldbook.panel.focus')
   }
 
   showLog(): void {
