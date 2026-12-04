@@ -46,6 +46,7 @@ import {
   saveConfig,
   ServerAddressError,
   stopAgent,
+  stopAgentIfIdle,
   waitForApproval,
   writeFileAtomic,
   writeInstall,
@@ -75,7 +76,7 @@ import type { SandboxFinding } from '../sandbox.ts'
 import { changedCaFix, describeFound, findServer, outcropHealth, ServerProblem, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import type { SchemeChoice, ServerFound } from '../server.ts'
 import { processSignals } from '../signals.ts'
-import { setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
+import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
 import type { SetupLock } from '../setup-lock.ts'
 import type { Signals } from '../signals.ts'
 import { architectureName, freeSpace, gitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
@@ -131,6 +132,7 @@ Steps, each with its exit code when it fails:
   15  6. the check: the agent starts and answers a first question (4 when the privacy check fails)
   16  7. the fieldbook command, in ~/.local/bin
   17  another setup is running in this Fieldbook home (in another window, or a terminal)
+  18  a session is running in the agent, and setup would change what it runs: it changed nothing
 Exit code 0 means done; 2, the command line was not understood, or setup had a question and no terminal
 to ask on (use --yes); 130, stopped with Ctrl-C.
 `
@@ -239,7 +241,7 @@ class StepFailed extends Error {
  * For a program that runs setup: how a pairing ended without a token (not open on the server, rejected in the
  * console, or the request ended), or that another setup runs.
  */
-type PairingEnd = 'pairing-closed' | 'pairing-rejected' | 'pairing-ended' | 'setup-running'
+type PairingEnd = 'pairing-closed' | 'pairing-rejected' | 'pairing-ended' | 'setup-running' | 'agent-busy'
 
 /** What step 1 found, for the steps after it. */
 interface Computer {
@@ -278,6 +280,10 @@ class Setup {
   readonly #events: EventSink
   /** The setup lock, while this run holds it. */
   #lock: Extract<SetupLock, { held: true }> | undefined
+  /** How many steps listen for stop signals and stop themselves (pairing's wait, npm's install). */
+  #stopsItself = 0
+  /** Stops listening for the stop signals the run lets go of its lock on. */
+  #unlistenStops: (() => void) | undefined
 
   constructor(io: Io, options: SetupOptions, events: EventSink = NO_EVENTS) {
     this.#io = io
@@ -319,9 +325,25 @@ class Setup {
         }
         this.#log.line(`--- fieldbook setup ${VERSION}, ${new Date().toISOString()}, options: ${describeOptions(this.#options)}`)
         // One setup at a time in this home, for the whole run (setup-lock.ts).
-        const lock = await takeSetupLock(this.#paths)
+        let lock: SetupLock
+        try {
+          lock = await takeSetupLock(this.#paths)
+        } catch (error) {
+          if (!(error instanceof LockPathError)) throw error
+          throw new StepFailed(EXIT.system, error.message)
+        }
         if (!lock.held) throw new StepFailed(EXIT.setupRunning, setupRunningMessage(lock.holder), [], 'setup-running')
         this.#lock = lock
+        // A stop signal while no step stops by itself (they do while waiting for a pairing, and while npm installs):
+        // the lock is let go of at once, and the run ends.
+        const held = lock
+        this.#unlistenStops = this.#signals().on(() => {
+          if (this.#stopsItself > 0) return
+          held.releaseNow()
+          const exit = this.#io.exit ?? ((code: number) => process.exit(code))
+          if (this.#markedStopped) void clearStoppedOnPurpose(this.#paths).finally(() => exit(EXIT.cancelled))
+          else exit(EXIT.cancelled)
+        })
       }
       const source = coreSource(this.#io.script)
       const pin = await this.#readPin(source)
@@ -359,6 +381,10 @@ class Setup {
       }
       throw error
     } finally {
+      // Stopped by this run, and not started again (it ended before step 6, or failed there): VS Code windows may start
+      // it again, as they would have.
+      if (this.#markedStopped) await clearStoppedOnPurpose(this.#paths).catch(() => undefined)
+      this.#unlistenStops?.()
       await this.#lock?.release()
       this.#log?.close()
     }
@@ -485,7 +511,12 @@ class Setup {
       const started = Date.now()
       // A stop (Ctrl-C, SIGTERM, SIGHUP, or with --events the end of stdin) stops npm, and nothing of the install is kept.
       const stop = new AbortController()
-      const unlisten = this.#signals().on(() => stop.abort())
+      this.#stopsItself += 1
+      const listening = this.#signals().on(() => stop.abort())
+      const unlisten = (): void => {
+        this.#stopsItself -= 1
+        listening()
+      }
       try {
         await installDsh({
           paths: this.#paths,
@@ -860,11 +891,18 @@ class Setup {
       report.note(`Would pair this computer with ${host}: ask for a token under its name, show the code to approve in the Outcrop console, and store the token once approved.`)
       return undefined
     }
+    // Pairing ends in a token to store: the agent is stopped first where idle, and pairing refused while a session runs.
+    await this.#stopIdleBeforeWriting()
     const name = await this.#pairingName()
     // With web search on, the token is asked for the web tools too; the console's approver can take that away.
     const wants: PairWants = (await this.#webSearch()) ? ['inference', 'web'] : ['inference']
     const stop = new AbortController()
-    const unlisten = this.#signals().on(() => stop.abort())
+    this.#stopsItself += 1
+    const listening = this.#signals().on(() => stop.abort())
+    const unlisten = (): void => {
+      this.#stopsItself -= 1
+      listening()
+    }
     // One connection to one address for the whole pairing: the server gives the token only to the address that asked.
     const connection = pairingConnection(server.url)
     const options = { fetch: connection.fetch, trust: trustOf(server), timeoutMs: 15_000, signal: stop.signal }
@@ -1138,6 +1176,16 @@ class Setup {
       report.note("Would check DeepSeek Harness's configuration (the privacy check), start the agent, and ask the server a first question through it.")
       return
     }
+    // Nothing was written, and a session runs: dsh's dump would rewrite a file of its profile under the agent that
+    // watches it. The agent checked this configuration when it started, and watches its home; setup leaves it be.
+    if (!this.#stoppedBeforeWriting) {
+      const running = await agentStatus(this.#paths).catch(() => undefined)
+      if (running?.state === 'ready' && running.sessionsRunning !== 0) {
+        report.warn("A session is running on this computer, and setup changed nothing, so it did not check DeepSeek Harness's configuration again under it: the agent checked it when it started, and watches its home. Run fieldbook doctor once the session has finished.")
+        this.#events({ type: 'question-skipped', why: 'session-running' })
+        return
+      }
+    }
     const plan = await planStart({ paths: this.#paths, appVersion: VERSION, env: this.#supervisorEnv() })
     if (plan.patch !== configured.patch) throw new StepFailed(EXIT.verify, "The patch the agent would start with is not the one setup wrote. This is Fieldbook's mistake: please report it.")
     // The dump reads a copy of the patch of its own, in the runtime folder, which only this person can enter.
@@ -1175,7 +1223,11 @@ class Setup {
         return
       }
       if (restart) {
-        await this.#stopAgent()
+        if ((await this.#stopAgentIfIdle()) === 'busy') {
+          report.warn("A session began on this computer, so setup did not restart the agent or ask the server its first question. The agent keeps the configuration it started with until it starts again: fieldbook agent stop, once the session has finished.")
+          this.#events({ type: 'question-skipped', why: 'session-running' })
+          return
+        }
         report.note('Stopped the agent, which ran with the configuration from before; it starts again now.')
       }
     }
@@ -1183,6 +1235,8 @@ class Setup {
     try {
       // The supervisor is the installed core, run by the private Node: what the fieldbook command runs.
       agent = await findOrStartAgent(this.#paths, { supervisor: { command: plan.nodePath, args: [core.file, 'agent', 'serve'], env: this.#supervisorEnv() }, client: 'setup' })
+      // The supervisor it started cleared the word that it was stopped on purpose.
+      this.#markedStopped = false
     } catch (error) {
       const code = exitCodeFor(error) === EXIT.checkFailed ? EXIT.checkFailed : EXIT.verify
       const said = describeAgentError(error)
@@ -1291,11 +1345,31 @@ class Setup {
    */
   async #stopIdleBeforeWriting(): Promise<void> {
     if (this.#options.dryRun || this.#stoppedBeforeWriting) return
+    const outcome = await this.#stopAgentIfIdle()
+    // A session runs: setup changes nothing under it (its writes, and dsh's dump in step 6, could stop the agent and
+    // the session with it). Asked again at the next write, which this refusal ends before.
+    if (outcome === 'busy') {
+      throw new StepFailed(EXIT.agentBusy, 'Fieldbook is working in a session, so setup changed nothing: what it writes could stop that session. Try again when it finishes.', ['Run setup again once no session is running (fieldbook agent status says).'], 'agent-busy')
+    }
     this.#stoppedBeforeWriting = true
-    const status = await agentStatus(this.#paths).catch(() => undefined)
-    if (status?.state !== 'ready' || status.sessionsRunning !== 0) return
-    await this.#stopAgent()
-    this.#report.note('Stopped the agent, which nothing used, while setup writes its configuration and checks it; it starts again in step 6.')
+    if (outcome === 'stopped') this.#report.note('Stopped the agent, which nothing used, while setup writes its configuration and checks it; it starts again in step 6.')
+  }
+
+  /** This run left word that it stopped the agent on purpose, and has not started it again since. */
+  #markedStopped = false
+
+  /**
+   * Stop the agent where no session runs in it, as its supervisor decides (stopAgentIfIdle), with word left first that
+   * it was stopped on purpose, so that no VS Code window starts it again meanwhile; taken back where it was not stopped.
+   */
+  async #stopAgentIfIdle(): Promise<'stopped' | 'not-running' | 'busy'> {
+    if ((await agentStatus(this.#paths).catch(() => undefined)) === undefined) return 'not-running'
+    await makeRunFolder(this.#paths.runDir)
+    await markStoppedOnPurpose(this.#paths, 'fieldbook setup')
+    const outcome = await stopAgentIfIdle(this.#paths).catch((): 'busy' => 'busy')
+    if (outcome === 'stopped') this.#markedStopped = true
+    else await clearStoppedOnPurpose(this.#paths)
+    return outcome
   }
 
   /** Stop the agent if nothing runs in it, before what it runs is replaced. */
@@ -1316,7 +1390,11 @@ class Setup {
   async #stopAgent(): Promise<void> {
     await makeRunFolder(this.#paths.runDir)
     await markStoppedOnPurpose(this.#paths, 'fieldbook setup')
-    await stopAgent(this.#paths, { timeoutMs: 0 }).catch(async () => clearStoppedOnPurpose(this.#paths))
+    this.#markedStopped = true
+    await stopAgent(this.#paths, { timeoutMs: 0 }).catch(async () => {
+      this.#markedStopped = false
+      await clearStoppedOnPurpose(this.#paths)
+    })
   }
 
   /**

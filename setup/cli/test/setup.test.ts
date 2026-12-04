@@ -303,6 +303,16 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     expect(existsSync(join(root, 'fb', 'data', 'setup.lock'))).toBe(false)
   })
 
+  it('lets go of its lock at once on a stop signal while no step stops by itself, and ends with 130', async () => {
+    const lock = join(root, 'fb', 'data', 'setup.lock')
+    const ended: { code: number; lockThere: boolean }[] = []
+    // A stop signal as soon as the run listens for one: it holds its lock then.
+    const signals = { on: (listener: (signal: 'SIGTERM') => void) => (queueMicrotask(() => listener('SIGTERM')), () => undefined) }
+    const out = io()
+    await main(['setup', '--server', url, '--token-file', 'token', '--yes'], { ...out, signals, exit: (code) => void ended.push({ code, lockThere: existsSync(lock) }) })
+    expect(ended).toEqual([{ code: EXIT.cancelled, lockThere: false }])
+  })
+
   it('stops at step 1 when Node is not where setup.sh puts it', async () => {
     const out = io()
     expect(await main(['setup', '--server', url, '--token-file', 'token', '--yes'], out)).toBe(EXIT.system)

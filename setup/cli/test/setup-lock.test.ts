@@ -1,9 +1,10 @@
 // One setup at a time in a home: the lock fieldbook setup and update hold for a whole run, as setup.sh takes it too.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { setupLockFile, setupRunningMessage, takeSetupLock } from '../src/setup-lock.ts'
+import { LockPathError, PROC, selfHolder, setupLockFile, setupRunningMessage, takeSetupLock } from '../src/setup-lock.ts'
+import type { LockHolder, ProcessProbe } from '../src/setup-lock.ts'
 
 let root = ''
 beforeEach(() => {
@@ -11,39 +12,71 @@ beforeEach(() => {
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
+/** Processes that run, by ID, each with its start time. */
+function probe(running: Record<number, string>): ProcessProbe {
+  return { exists: (pid) => pid in running, startOf: (pid) => running[pid] }
+}
+const at = (pid: number, start = `${pid}0`): LockHolder => ({ pid, start })
+
 describe('the setup lock', () => {
   const paths = () => ({ dataDir: root })
-  const alive = (pids: number[]) => (pid: number) => pids.includes(pid)
+  const file = () => setupLockFile(paths())
 
-  it('is taken by one run, refused to another while the first runs, and let go only by its holder', async () => {
-    const first = await takeSetupLock(paths(), 100, alive([100, 200]))
+  it('is taken by one run, with its start time, refused to another while the first runs, and let go only by its holder', async () => {
+    const running = probe({ 100: '1000', 200: '2000' })
+    const first = await takeSetupLock(paths(), at(100), running)
     expect(first.held).toBe(true)
-    expect(readFileSync(setupLockFile(paths()), 'utf8')).toBe('100\n')
-    expect(await takeSetupLock(paths(), 200, alive([100, 200]))).toEqual({ held: false, holder: 100 })
-    // Its own lock, handed over by setup.sh under the same process ID, is held already.
-    expect((await takeSetupLock(paths(), 100, alive([100]))).held).toBe(true)
+    expect(readFileSync(file(), 'utf8')).toBe('100 1000\n')
+    expect(await takeSetupLock(paths(), at(200), running)).toEqual({ held: false, holder: 100 })
+    // Its own lock, handed over by setup.sh to the same process, is held already.
+    expect((await takeSetupLock(paths(), at(100), running)).held).toBe(true)
     if (first.held) await first.release()
-    expect(existsSync(setupLockFile(paths()))).toBe(false)
-    expect((await takeSetupLock(paths(), 200, alive([200]))).held).toBe(true)
+    expect(existsSync(file())).toBe(false)
+    expect((await takeSetupLock(paths(), at(200), running)).held).toBe(true)
   })
 
-  it("takes over the lock of a run that is gone, and never lets go of another's", async () => {
-    writeFileSync(setupLockFile(paths()), '300\n')
-    const taken = await takeSetupLock(paths(), 400, alive([400]))
+  it("takes over the lock of a run that is gone, or whose process ID another process has since, and never lets go of another's", async () => {
+    writeFileSync(file(), '300 3000\n')
+    // 300 runs, but started at another time: not the holder.
+    const taken = await takeSetupLock(paths(), at(400), probe({ 300: '9999', 400: '4000' }))
     expect(taken.held).toBe(true)
-    expect(readFileSync(setupLockFile(paths()), 'utf8')).toBe('400\n')
-    // A run whose lock was taken over lets go of nothing.
-    writeFileSync(setupLockFile(paths()), '500\n')
-    if (taken.held) await taken.release()
-    expect(readFileSync(setupLockFile(paths()), 'utf8')).toBe('500\n')
-    expect(existsSync(`${setupLockFile(paths())}.claim`)).toBe(false)
+    expect(readFileSync(file(), 'utf8')).toBe('400 4000\n')
+    writeFileSync(file(), '500 5000\n')
+    if (taken.held) {
+      await taken.release()
+      taken.releaseNow()
+    }
+    expect(readFileSync(file(), 'utf8')).toBe('500 5000\n')
+    expect(existsSync(`${file()}.claim`)).toBe(false)
+    // A lock of the process ID alone (an older setup.sh's) counts while that process runs.
+    writeFileSync(file(), '600\n')
+    expect(await takeSetupLock(paths(), at(700), probe({ 600: '6000', 700: '7000' }))).toEqual({ held: false, holder: 600 })
   })
 
   it("waits for another run's claim on a dead lock, and clears a claim whose holder is gone", async () => {
-    writeFileSync(setupLockFile(paths()), '300\n')
-    writeFileSync(`${setupLockFile(paths())}.claim`, '600\n')
-    expect(await takeSetupLock(paths(), 400, alive([400, 600]))).toEqual({ held: false, holder: 600 })
-    expect((await takeSetupLock(paths(), 400, alive([400]))).held).toBe(true)
+    writeFileSync(file(), '300 3000\n')
+    writeFileSync(`${file()}.claim`, '600 6000\n')
+    expect(await takeSetupLock(paths(), at(400), probe({ 400: '4000', 600: '6000' }))).toEqual({ held: false, holder: 600 })
+    expect((await takeSetupLock(paths(), at(400), probe({ 400: '4000' }))).held).toBe(true)
     expect(setupRunningMessage(600)).toBe("Fieldbook's setup is running already (process 600), in another window or a terminal. Wait for it to end, then run setup again.")
+  })
+
+  it('refuses a lock path that is a link or a folder, and writes nothing through it', async () => {
+    const target = join(root, 'elsewhere')
+    symlinkSync(target, file())
+    await expect(takeSetupLock(paths(), at(100), probe({ 100: '1000' }))).rejects.toBeInstanceOf(LockPathError)
+    expect(existsSync(target)).toBe(false)
+    rmSync(file())
+    mkdirSync(file())
+    await expect(takeSetupLock(paths(), at(100), probe({ 100: '1000' }))).rejects.toThrow(/is not a plain file/)
+  })
+
+  it('lets go at once for a stop signal, only of its own lock', async () => {
+    const lock = await takeSetupLock(paths(), selfHolder(), PROC)
+    expect(readFileSync(file(), 'utf8')).toMatch(new RegExp(`^${process.pid} \\d+\\n$`))
+    if (lock.held) lock.releaseNow()
+    expect(existsSync(file())).toBe(false)
+    // Another process's process, as /proc has it: there (this test's own parent, say), whoever's it is.
+    expect(PROC.exists(1)).toBe(true)
   })
 })

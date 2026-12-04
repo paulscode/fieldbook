@@ -75,10 +75,17 @@ takes `--events` too: its own words go to stderr, and stdout says when it checks
 
 One setup at a time in a Fieldbook home: `setup.sh`, `fieldbook setup` and `fieldbook update` hold `setup.lock` in its
 data folder for their whole run (setup.sh takes it before it touches Node, and the core keeps it), and a second run
-stops at once with exit code 17, saying another runs; a lock whose process is gone is taken over. Before the first thing it
-writes (the token, the configuration), setup stops the agent if nothing runs in it, so that its watch of dsh's home
-does not see setup's writes, or the dump of the check, half made; it starts again in step 6. A run that writes nothing
-leaves it running.
+stops at once with exit code 17, saying another runs. The lock names its holder's process ID and start time; a lock
+whose process is gone, or whose ID another process has now, is taken over; a lock path that is a link or not a plain
+file is refused; and the holder lets go of it on Ctrl-C, SIGTERM and SIGHUP too.
+
+Setup changes nothing under a running session: before the first thing it writes (a token pairing is about to bring,
+the token, the configuration) it asks the agent's supervisor to stop if no session runs, which the supervisor decides
+itself (no client is let in meanwhile, so a turn that starts between the look and the stop keeps it running). Where a
+session runs, setup stops with exit code 18 and changes nothing; once the session ends, run it again. The agent starts
+again in step 6, and where the run ends before that, the word that it was stopped on purpose is taken back, so that VS
+Code windows start it again. A run that writes nothing leaves the agent running, and while a session runs it does not
+run dsh's dump of the configuration under it (the agent checked it when it started, and watches its home).
 
 Each step that fails has
 its own exit code, 10 to 16, and a failed privacy check 4 (`fieldbook setup --help` lists them); `setup.sh` has its

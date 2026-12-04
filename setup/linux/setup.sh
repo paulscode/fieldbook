@@ -246,7 +246,7 @@ unpack() {
     case $owner in
       '' | *[!0-9]*) continue ;;
     esac
-    if [ "$owner" != "$$" ] && kill -0 "$owner" 2> /dev/null; then continue; fi
+    if [ "$owner" != "$$" ] && { [ -d "/proc/$owner" ] || kill -0 "$owner" 2> /dev/null; }; then continue; fi
     rm -rf "$left"
   done
   part=$2.part-$$
@@ -284,27 +284,61 @@ fi
 # under a claim of its own, so that two runs that find it so do not both take it.
 lock=$data/setup.lock
 locked=no
+# When a process started, in clock ticks since the boot: field 22 of /proc/PID/stat (the name in field 2 may hold
+# spaces and parentheses, so the fields are counted from after the last ")").
+start_of() {
+  stat=$(cat "/proc/$1/stat" 2> /dev/null) || return 1
+  rest=${stat##*) }
+  # shellcheck disable=SC2086 # the fields, split on their spaces
+  set -- $rest
+  [ "$#" -ge 20 ] || return 1
+  shift 19
+  printf '%s' "$1"
+}
+# This process, as the lock names it: its ID, and when it started (the core it becomes keeps both).
+me="$$ $(start_of "$$" || true)"
+# Whether the holder a lock (or claim) file names is there: its process exists, whoever's it is (as the core judges
+# it), and started when the file says.
 running() {
-  holder=$(sed -n 1p "$1" 2> /dev/null | cut -d ' ' -f 1)
+  line=$(sed -n 1p "$1" 2> /dev/null)
+  holder=${line%% *}
   case $holder in
     '' | *[!0-9]*) return 1 ;;
   esac
-  kill -0 "$holder" 2> /dev/null
+  if [ -d /proc ]; then [ -d "/proc/$holder" ] || return 1; else kill -0 "$holder" 2> /dev/null || return 1; fi
+  case $line in
+    *' '*) said=${line#* } ;;
+    *) said='' ;;
+  esac
+  now=$(start_of "$holder" || true)
+  [ -z "$said" ] || [ -z "$now" ] || [ "$said" = "$now" ]
+}
+# A lock path that is a link, or not a plain file, is not used.
+plain_or_none() {
+  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+    fail 29 "$1 is not a plain file (a link, or a folder): Fieldbook does not use it as its setup lock. Remove it, then run setup again."
+  fi
 }
 take_lock() {
   tries=0
   while [ "$tries" -lt 5 ]; do
     tries=$((tries + 1))
-    if (umask 077 && set -C && printf '%s\n' "$$" > "$lock") 2> /dev/null; then
+    plain_or_none "$lock"
+    plain_or_none "$lock.claim"
+    if (umask 077 && set -C && printf '%s\n' "$me" > "$lock") 2> /dev/null; then
+      plain_or_none "$lock"
       locked=yes
+      # Let go of it at the end, and on a stop signal, until the core takes it over (exec, below).
       trap 'rm -f "$lock"' EXIT
+      trap 'rm -f "$lock"; exit 130' INT TERM HUP
       return 0
     fi
     if running "$lock"; then
       if [ "$events" = yes ]; then printf '{"type":"failed","code":17,"reason":"setup-running","message":"Fieldbook'"'"'s setup is running already (process %s), in another window or a terminal. Wait for it to end, then run setup again.","fix":[]}\n' "$holder"; printf '{"type":"done","code":17}\n'; fi
       fail 17 "Fieldbook's setup is running already (process $holder), in another window or a terminal. Wait for it to end, then run setup again."
     fi
-    if (umask 077 && set -C && printf '%s\n' "$$" > "$lock.claim") 2> /dev/null; then
+    if (umask 077 && set -C && printf '%s\n' "$me" > "$lock.claim") 2> /dev/null; then
+      plain_or_none "$lock.claim"
       if ! running "$lock"; then rm -f "$lock"; fi
       rm -f "$lock.claim"
     elif ! running "$lock.claim"; then
@@ -352,6 +386,6 @@ fi
 FIELDBOOK_BOOTSTRAP_MADE=$made
 export FIELDBOOK_BOOTSTRAP_MADE
 PATH=$person_path
-# The core keeps the lock under this same process ID, and lets it go when it ends.
-trap - EXIT
+# The core keeps the lock under this same process ID and start time, and lets it go when it ends or is stopped.
+trap - EXIT INT TERM HUP
 exec "$node_dir/bin/node" "$core" setup "$@"

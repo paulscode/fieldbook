@@ -44,9 +44,10 @@ export type SetupEvent =
   /**
    * A step failed: its exit code, what happened, and what to do; for a pairing that ended without a token, which end:
    * not open on the server, rejected in the console, or the request ended (it ran out of time, or the server forgot it);
-   * or that another setup runs in this home (exit code 17).
+   * or that another setup runs in this home (exit code 17), or that a session runs in the agent and setup would change
+   * what it runs (18).
    */
-  | { readonly type: 'failed'; readonly code: number; readonly message: string; readonly fix: readonly string[]; readonly reason?: 'pairing-closed' | 'pairing-rejected' | 'pairing-ended' | 'setup-running' }
+  | { readonly type: 'failed'; readonly code: number; readonly message: string; readonly fix: readonly string[]; readonly reason?: 'pairing-closed' | 'pairing-rejected' | 'pairing-ended' | 'setup-running' | 'agent-busy' }
   /** Setup ended, with this exit code. */
   | { readonly type: 'done'; readonly code: number }
 

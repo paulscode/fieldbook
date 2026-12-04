@@ -34,6 +34,8 @@ export const EXIT = {
   command: 16,
   /** setup or update: another setup or update is running in this Fieldbook home. */
   setupRunning: 17,
+  /** setup: a session runs in the agent, and the run would change what it runs; nothing was changed. */
+  agentBusy: 18,
   cancelled: 130,
 } as const
 
@@ -62,6 +64,8 @@ export interface Io {
    * credentials file); `undefined` when stdin is not there to read.
    */
   readonly stdinLine?: () => Promise<string>
+  /** End the process at once, with this code (a stop signal while setup holds its lock): process.exit when left out. */
+  readonly exit?: (code: number) => void
 }
 
 /**
