@@ -19,10 +19,10 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { fieldbookPaths, loadConfig, readToken, stopAgent } from '@fieldbook/shared'
-import { integrationSettings } from '../../../shared/test/integration/helpers.ts'
+import { cancelTurn, createSession, fieldbookPaths, findAgent, GatewayClient, loadConfig, promptSession, readStoppedOnPurpose, readToken, sessionState, stopAgent } from '@fieldbook/shared'
+import { eventually, integrationSettings, scripted } from '../../../shared/test/integration/helpers.ts'
 import { processesIn, stopProcesses } from '../../../setup/cli/src/processes.ts'
-import { directHealth, FirstRun, setupEnvironment, spawnSetup, whatExists } from '../../src/host/install/firstrun.ts'
+import { AGENT_BUSY_TEXT, directHealth, FirstRun, setupEnvironment, spawnSetup, whatExists } from '../../src/host/install/firstrun.ts'
 import type { FirstRunEnvironment } from '../../src/host/install/firstrun.ts'
 import { addressReach, privacyLines, readPrivacyFiles, runPrivacyCheck } from '../../src/host/privacy.ts'
 
@@ -237,6 +237,55 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     expect(details.join('\n')).not.toContain(token)
     // The agent the pairing left running, idle, was stopped before setup wrote its home, and started again after.
     expect(details.slice(before).join('\n')).toContain('Stopped the agent, which nothing used, while setup writes its configuration and checks it')
+  })
+
+  it('changes nothing while a session runs in the agent, and says so; and leaves a session alone that a run without changes meets', async () => {
+    const project = join(root, 'project')
+    mkdirSync(project, { recursive: true })
+    const connection = await findAgent(paths(), { client: 'test', lease: 'none' })
+    if (connection === undefined) throw new Error('the agent setup started is not running')
+    const gw = await GatewayClient.signIn(connection.launchUrl)
+    try {
+      const { sessionId } = await createSession(gw, { cwd: project })
+      await promptSession(gw, { sessionId, content: `Wait. ${scripted('bash', { description: 'Wait', command: 'sleep 120' })}` })
+      await eventually(async () => (await sessionState(gw, sessionId)).running, 60_000, 'the turn to run')
+      const before = readFileSync(paths().configJson, 'utf8')
+      // A change ("Ask per site" for "Off"): refused, nothing written, the session goes on.
+      const run = firstRun()
+      await run.connect(settings?.server ?? '', 'per-site', false)
+      await run.token(token)
+      expect(run.view().connect).toMatchObject({ state: 'failed', problem: { text: AGENT_BUSY_TEXT } })
+      expect(readFileSync(paths().configJson, 'utf8')).toBe(before)
+      expect((await sessionState(gw, sessionId)).running).toBe(true)
+      // No change: setup writes nothing, checks nothing under the session, and the session goes on.
+      const same = firstRun()
+      await same.connect(settings?.server ?? '', 'ask', false)
+      await same.token(token)
+      expect(same.view().check.lines.filter((line) => line.mark === 'fail')).toEqual([])
+      expect((await sessionState(gw, sessionId)).running).toBe(true)
+      await cancelTurn(gw, sessionId)
+      await eventually(async () => !(await sessionState(gw, sessionId)).running, 60_000, 'the turn to end')
+    } finally {
+      gw.close()
+      await connection.dispose()
+    }
+  })
+
+  it('says, after a Cancel during the check, that the token and configuration are stored, and leaves no word that the agent was stopped on purpose', async () => {
+    const run = firstRun()
+    await run.connect(settings?.server ?? '', 'per-site', false)
+    const connecting = run.token(token)
+    for (let tries = 0; tries < 3000 && run.view().check.state !== 'running'; tries += 1) await new Promise((resolve) => setTimeout(resolve, 50))
+    // Into step 6: the configuration is written.
+    for (let tries = 0; tries < 3000 && !details.some((line) => line === '6. The check'); tries += 1) await new Promise((resolve) => setTimeout(resolve, 50))
+    run.cancel()
+    await connecting
+    expect(run.view().check.lines.at(-1)?.text).toMatch(/^Stopped (while checking\. The token and configuration are stored; Try again checks them|while writing the configuration\. The token is stored)/)
+    expect(await readStoppedOnPurpose(paths())).toBeUndefined()
+    // Try again: checked, and done.
+    await run.retry('connect')
+    expect(run.view().check.lines.filter((line) => line.mark === 'fail')).toEqual([])
+    expect(run.view().ready).toBe(true)
   })
 
   it('stops a pairing on Cancel, and stores nothing', async () => {

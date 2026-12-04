@@ -53,7 +53,7 @@ export async function whatExists(paths: FieldbookPaths): Promise<Existing> {
 
 /** What config.json says the person chose before: the first run's form starts from it, and widens only by a dialog. */
 export interface Saved {
-  /** The server as it was named (its plain HTTP address where it moved to HTTPS from one). */
+  /** The server as config.json names it (its HTTPS address, where setup moved to one). */
   readonly server: string | undefined
   readonly network: NetworkChoice | undefined
   readonly webSearch: boolean
@@ -65,7 +65,8 @@ export async function readSaved(paths: FieldbookPaths): Promise<Saved> {
   if (config === undefined) return { server: undefined, network: undefined, webSearch: false }
   const options = config.options
   const network = options.commandsNetworkChosen ?? (options.commandsNetwork === 'allow' ? undefined : options.commandsNetwork)
-  return { server: config.server.httpUrl ?? config.server.url, network, webSearch: options.webSearch === true }
+  // The server as Fieldbook reaches it now: its HTTPS address once setup moved there.
+  return { server: config.server.url, network, webSearch: options.webSearch === true }
 }
 
 /**
@@ -182,6 +183,9 @@ const STEP_WORDS: Readonly<Record<number, string>> = {
   7: 'Installing the fieldbook command',
 }
 
+/** What the panel says when setup changed nothing because a session runs in the agent. */
+export const AGENT_BUSY_TEXT = 'Fieldbook is working in a session; try again when it finishes.'
+
 /** setup.sh's own exit codes (20 to 29): it stopped before Node was there. */
 const BOOTSTRAP = { min: 20, max: 29 }
 /** fieldbook setup's: 10 this computer, 11 the install, 12 the server, 13 the token, 14 the configuration, 15 the check, 16 the command, 4 the privacy check. */
@@ -194,6 +198,17 @@ export const EVERY_SITE_DIALOG = {
   detail:
     "With \"Every site\", commands the agent runs reach any site on the internet through Fieldbook's proxy, and nothing asks first: a model misled by something it read (a file, a page) could send what it can read to any site. Hosts on your own network are still asked about.\n\n\"Ask per site\", the default, asks you the first time a session's commands reach each site. You can change this later with fieldbook setup --network.",
   action: 'Use Every site',
+} as const
+
+/** How far each choice lets commands reach: what counts as widening. */
+const WIDENESS: Readonly<Record<NetworkChoice, number>> = { ask: 0, 'per-site': 1, 'every-site': 2 }
+
+/** The modal dialog before "Off" is widened to "Ask per site" (commands may then reach sites, once each is allowed). */
+export const PER_SITE_DIALOG = {
+  message: "Let the agent's commands reach the network, asking you for each site?",
+  detail:
+    "Commands now have no network (\"Off\"). With \"Ask per site\", they reach the network through Fieldbook's proxy, which asks you the first time a session's commands reach each site; once a site is allowed, the session's commands can send it anything they can read.",
+  action: 'Use Ask per site',
 } as const
 
 /** The modal dialog before web search is turned on for the agent (it widens what leaves the computer). */
@@ -397,7 +412,11 @@ export class FirstRun {
     const where = serverDialog(normalized, this.#saved.server)
     if (!(await this.#env.confirm(where.message, where.detail, where.action))) return
     // What widens what the agent may do, compared with what config.json holds now.
-    if (network === 'every-site' && this.#saved.network !== 'every-site' && !(await this.#env.confirm(EVERY_SITE_DIALOG.message, EVERY_SITE_DIALOG.detail, EVERY_SITE_DIALOG.action))) return
+    // "Off" < "Ask per site" < "Every site": each step up from what config.json holds is asked (a first install has
+    // nothing to widen, and "Ask per site" is setup's default).
+    const was = this.#saved.network === undefined ? undefined : WIDENESS[this.#saved.network]
+    if (network === 'every-site' && (was === undefined || was < WIDENESS['every-site']) && !(await this.#env.confirm(EVERY_SITE_DIALOG.message, EVERY_SITE_DIALOG.detail, EVERY_SITE_DIALOG.action))) return
+    if (network === 'per-site' && was !== undefined && was < WIDENESS['per-site'] && !(await this.#env.confirm(PER_SITE_DIALOG.message, PER_SITE_DIALOG.detail, PER_SITE_DIALOG.action))) return
     if (webSearch && !this.#saved.webSearch && !(await this.#env.confirm(WEB_SEARCH_DIALOG.message, WEB_SEARCH_DIALOG.detail, WEB_SEARCH_DIALOG.action))) return
     if (this.#child !== undefined || this.#disposed) return
     this.#asked = { server: normalized, network, webSearch }
@@ -566,8 +585,24 @@ export class FirstRun {
       this.#check = { state: lines.some((line) => line.mark === 'fail') ? 'failed' : 'done', lines }
     } else if (code === 130) {
       this.#pasted = undefined
-      this.#connect = { ...this.#connect, state: 'todo', doing: undefined, pairing: undefined, problem: { text: facts.paired === undefined ? 'Stopped. Nothing was stored: a token the console approves now is revoked by the server after two minutes.' : 'Stopped. The token pairing gave is stored; Try again goes on from there.', fix: [], actions: [] } }
-      this.#check = { state: 'todo', lines: [] }
+      // Said from what this run had written when it stopped.
+      if (facts.step !== undefined && facts.step >= 5) {
+        this.#tokenStored = true
+        const said = facts.step >= 6 ? 'Stopped while checking. The token and configuration are stored; Try again checks them.' : 'Stopped while writing the configuration. The token is stored; Try again writes the configuration and checks it.'
+        this.#connect = { ...this.#connect, state: 'done', doing: undefined, pairing: undefined, problem: undefined }
+        this.#check = { state: 'failed', lines: [...checkLines(facts, asked), { mark: 'warn', text: said }] }
+      } else {
+        const stored = facts.paired !== undefined || (facts.token !== undefined && how !== 'pair')
+        if (stored) this.#tokenStored = true
+        this.#connect = {
+          ...this.#connect,
+          state: 'todo',
+          doing: undefined,
+          pairing: undefined,
+          problem: { text: stored ? 'Stopped. The token is stored; Try again goes on from there.' : 'Stopped. Nothing was stored: a token the console approves now is revoked by the server after two minutes.', fix: [], actions: [] },
+        }
+        this.#check = { state: 'todo', lines: [] }
+      }
     } else if (CHECK_CODES.has(code) && facts.step !== undefined && facts.step >= 5) {
       this.#pasted = undefined
       this.#connect = { ...this.#connect, state: 'done', doing: undefined, pairing: undefined }
@@ -685,6 +720,7 @@ export function applyEvent(facts: RunFacts, event: Record<string, unknown>): voi
 
 /** What a run that stopped says, and what can be done. */
 function problemOf(facts: RunFacts, code: number, actions: readonly Action[]): SetupProblem {
+  if (facts.failure?.reason === 'agent-busy') return { text: AGENT_BUSY_TEXT, fix: [], actions }
   if (facts.failure !== undefined) return { text: facts.failure.message, fix: facts.failure.fix, actions }
   if (code >= BOOTSTRAP.min && code <= BOOTSTRAP.max && facts.bootstrapError !== undefined) return { text: showControls(facts.bootstrapError), fix: [], actions }
   if (facts.bootstrapError !== undefined) return { text: showControls(facts.bootstrapError), fix: [], actions }

@@ -61,7 +61,12 @@ there, and only the ones still needed can be done: a computer where setup ran in
   is refused, and the log says so. Its form starts from what config.json holds (the server, the person's own network
   choice, web search). A first run that nothing runs in goes when setup connected Fieldbook in a terminal meanwhile.
 - **One setup at a time.** setup holds a lock in the Fieldbook home for its whole run (`setup/README.md`): a second
-  window's install or connection stops at once and says that setup runs elsewhere.
+  window's install or connection stops at once and says that setup runs elsewhere. A connection that would change what
+  the agent runs while a session runs changes nothing, and the panel says "Fieldbook is working in a session; try
+  again when it finishes." "Off" widened to "Ask per site" is asked in VS Code's own dialog, as "Every site" is; the
+  form and "Open the server's page" start from the address config.json uses (HTTPS, where setup moved there). A Cancel
+  says what is stored: once the configuration is written, "The token and configuration are stored; Try again checks
+  them".
 - **1. Install the agent** runs setup's steps 1, 2 and 7 (this computer and its sandbox, DeepSeek Harness and the core,
   the `fieldbook` command), with a bar of its four stages (Node, this computer, DeepSeek Harness, the command), what it
   is doing and the time so far. Cancel stops setup's process group: npm is stopped by setup, which keeps nothing of

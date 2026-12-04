@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { defaultConfig, fieldbookPaths, parseHealth, saveConfig, writeToken } from '@fieldbook/shared'
 import type { FieldbookPaths, OutcropHealth } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { checkLines, EVERY_SITE_DIALOG, FirstRun, PLAIN_HTTP_DIALOG, WEB_SEARCH_DIALOG, whatExists } from '../../src/host/install/firstrun.ts'
+import { checkLines, EVERY_SITE_DIALOG, FirstRun, PER_SITE_DIALOG, PLAIN_HTTP_DIALOG, readSaved, WEB_SEARCH_DIALOG, whatExists } from '../../src/host/install/firstrun.ts'
 import type { FirstRunEnvironment, Saved, SetupChild } from '../../src/host/install/firstrun.ts'
 import pin from '../../../pin/pin.json' with { type: 'json' }
 
@@ -314,6 +314,29 @@ describe('the first run: connecting', () => {
     const moving = setup({ installed: true, server: false, saved: { server: 'http://your-server.local:8080', network: 'per-site', webSearch: false } })
     await moving.firstRun.connect('attacker.example:8080', 'per-site', false)
     expect(moving.dialogs[0]?.detail).toContain("It replaces http://your-server.local:8080, which Fieldbook uses now, and this computer's token for it.")
+  })
+
+  it("asks before widening a saved \"Off\" to \"Ask per site\", and not where nothing widens", async () => {
+    const off = setup({ installed: true, server: true, saved: { server: 'https://your-server.local:8443', network: 'ask', webSearch: false } })
+    await off.firstRun.connect('https://your-server.local:8443', 'per-site', false)
+    expect(off.dialogs.map((dialog) => dialog.message)).toEqual(['Send your prompts and code to your-server.local?', PER_SITE_DIALOG.message])
+    expect(off.runs).toEqual([])
+    const fresh = setup({ installed: true, health: OLD_HEALTH })
+    await fresh.firstRun.connect('your-server.local', 'per-site', false)
+    expect(fresh.dialogs.map((dialog) => dialog.message)).toEqual(['Send your prompts and code to your-server.local?'])
+    const narrower = setup({ installed: true, health: OLD_HEALTH, saved: { server: undefined, network: 'every-site', webSearch: false } })
+    await narrower.firstRun.connect('your-server.local', 'ask', false)
+    expect(narrower.dialogs).toHaveLength(1)
+  })
+
+  it('starts the form and the server\'s page from the address config.json uses: HTTPS, where setup moved there', async () => {
+    const paths2 = paths
+    const { defaultConfig: make } = await import('@fieldbook/shared')
+    const base = make('https://your-server.local:8443')
+    await saveConfig(paths2.configJson, { ...base, server: { ...base.server, caSha256: `${'AB:CD:'.repeat(15)}AB:CD`, httpUrl: 'http://your-server.local:8080' } })
+    const saved = await readSaved(paths2)
+    expect(saved.server).toBe('https://your-server.local:8443')
+    expect(setup({ saved }).firstRun.consoleAddress()).toBe('https://your-server.local/')
   })
 
   it('starts from the choices config.json holds, and asks only for what widens them', async () => {

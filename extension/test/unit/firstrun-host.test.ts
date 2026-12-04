@@ -269,3 +269,49 @@ describe('the page cannot move a working install to another server (the review\'
     await h.host.dispose()
   })
 })
+
+describe("the last round's findings", () => {
+  it('says, after a Cancel during the check (the review\'s PoC), that the token and configuration are stored, and Try again checks them', async () => {
+    const runs: (readonly string[])[] = []
+    const spawnSetup: SpawnSetup = (args) => {
+      runs.push(args)
+      let emit: ((stream: 'out' | 'err', line: string) => void) | undefined
+      const first = runs.length === 1
+      return {
+        onLine: (listener) => {
+          emit = listener
+        },
+        stop: () => undefined,
+        exited: new Promise((resolve) =>
+          setTimeout(() => {
+            const events = first ? [{ type: 'step', step: 4 }, { type: 'token', name: 'x', scopes: ['inference'] }, { type: 'step', step: 5 }, { type: 'server', url: 'http://your-server.local:8080', model: 'm', context: 1 }, { type: 'step', step: 6 }] : []
+            for (const event of events) emit?.('out', JSON.stringify(event))
+            resolve(first ? 130 : 0)
+          }, 5),
+        ),
+      }
+    }
+    const h = harness({ setup: { spawnSetup, exists: async () => ({ installed: true, connected: false, recorded: true }), setupHealth: async () => parseHealth({ status: 'ok', service: 'strata' }) } })
+    h.answer = true
+    await h.host.start()
+    await h.host.handle({ type: 'setupConnect', server: 'your-server.local', network: 'per-site', webSearch: false })
+    await h.host.handle({ type: 'setupToken', token: 'lls_TESTTEST_0123456789abcdef' })
+    expect(h.host.state.firstRun?.connect).toMatchObject({ state: 'done', problem: undefined })
+    expect(h.host.state.firstRun?.check.state).toBe('failed')
+    expect(h.host.state.firstRun?.check.lines.at(-1)).toEqual({ mark: 'warn', text: 'Stopped while checking. The token and configuration are stored; Try again checks them.' })
+    // Try again keeps the stored token: no token on stdin, no pairing.
+    await h.host.handle({ type: 'setupRetry', step: 'connect' })
+    expect(runs.at(-1)).toEqual(['--server', 'http://your-server.local:8080', '--network', 'per-site', '--web-search', 'off', '--yes', '--events'])
+    await h.host.dispose()
+  })
+
+  it('says a session runs, when setup refused to change anything under it', async () => {
+    const spawnSetup = fakeSetup([], [{ type: 'failed', code: 18, reason: 'agent-busy', message: 'Fieldbook is working in a session, so setup changed nothing…', fix: [] }], 18)
+    const h = harness({ setup: { findInstall: async () => OK, spawnSetup, exists: async () => ({ installed: true, connected: false, recorded: true }), setupHealth: async () => parseHealth({ status: 'ok', service: 'strata', features: ['pairing'] }) } })
+    h.answer = true
+    await h.host.start()
+    await h.host.handle({ type: 'setupConnect', server: 'your-server.local', network: 'per-site', webSearch: false })
+    expect(h.host.state.firstRun?.connect).toMatchObject({ state: 'failed', problem: { text: 'Fieldbook is working in a session; try again when it finishes.' } })
+    await h.host.dispose()
+  })
+})
