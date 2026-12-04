@@ -896,7 +896,7 @@ export class FieldbookHost {
       [
         "If it is running, it is stopped first. Its conversation is then deleted from Fieldbook's agent: the session's own files, with its subagents' if it had any. This cannot be undone.",
         'Until the agent next starts, it still holds what it read of the session in memory, and keeps its ID among the archived sessions; Fieldbook hides it in every window meanwhile.',
-        "The files it changed in your folder stay as they are, and so do long command outputs the agent set aside in the temporary folder, until the agent clears them.",
+        "Its checkpoints go too, so its turns can no longer be undone. The files it changed in your folder stay as they are, and so do long command outputs the agent set aside in the temporary folder, until the agent clears them.",
       ].join('\n\n'),
       'Delete',
     )
@@ -912,6 +912,8 @@ export class FieldbookHost {
         await this.#markDeleted(id)
         await backend.deleteSessionFiles(id)
       }
+      // Its checkpoints (undo's snapshots of its turns) go with it.
+      if (backend.capabilities.checkpoints) await backend.forgetCheckpoints(all).catch((error: unknown) => this.#env.log.warn(`The deleted session's checkpoints were not deleted: ${message(error)}`))
     } finally {
       await this.#loadSessions(backend)
       if (this.#search !== undefined) this.#search = { ...this.#search, matches: this.#search.matches.filter((match) => !this.#deleted.has(match.id)) }
