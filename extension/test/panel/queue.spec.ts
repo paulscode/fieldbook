@@ -62,3 +62,33 @@ test('a waiting message is changed from the keyboard: Enter keeps the change, Es
   // One that already goes into the running turn cannot be steered again.
   await expect(page.getByRole('button', { name: 'Steer now: Use vi.useFakeTimers, not sinon.' })).toHaveCount(0)
 })
+
+test('a change sent, and refused by dsh because the agent took the message as it was: the words go to the message box', async ({ page }) => {
+  const panel = await panelWith(page, fixture('running-tool'))
+  await page.getByRole('button', { name: 'Change: Then run the whole suite once.' }).click()
+  await page.keyboard.press('End')
+  await page.keyboard.type(' Twice.')
+  await page.keyboard.press('Enter')
+  expect(await panel.intents()).toEqual([{ type: 'editQueued', id: 'm1', text: 'Then run the whole suite once. Twice.' }])
+  // The agent took it as it was: it leaves the queue without ever showing the change.
+  const state = fixture('running-tool')
+  const conversation = state.conversation
+  if (conversation === undefined) throw new Error('no conversation')
+  await panel.state({ ...state, conversation: { ...conversation, queued: conversation.queued.filter((message) => message.id !== 'm1') } })
+  await expect(page.locator('textarea[aria-label="Message to Fieldbook"]')).toHaveValue('Then run the whole suite once. Twice.')
+})
+
+test('a change dsh made: nothing goes to the message box when the agent then takes the message', async ({ page }) => {
+  const panel = await panelWith(page, fixture('running-tool'))
+  await page.getByRole('button', { name: 'Change: Then run the whole suite once.' }).click()
+  await page.keyboard.press('End')
+  await page.keyboard.type(' Twice.')
+  await page.keyboard.press('Enter')
+  const state = fixture('running-tool')
+  const conversation = state.conversation
+  if (conversation === undefined) throw new Error('no conversation')
+  const changed = conversation.queued.map((message) => (message.id === 'm1' ? { ...message, text: 'Then run the whole suite once. Twice.' } : message))
+  await panel.state({ ...state, conversation: { ...conversation, queued: changed } })
+  await panel.state({ ...state, conversation: { ...conversation, queued: changed.filter((message) => message.id !== 'm1') } })
+  await expect(page.locator('textarea[aria-label="Message to Fieldbook"]')).toHaveValue('')
+})

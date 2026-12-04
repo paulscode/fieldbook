@@ -202,9 +202,14 @@ export function Composer({
  */
 function QueuedRow({ message, send, running, lost }: { message: QueuedMessage; send: Send; running: boolean; lost: (words: string) => void }) {
   const [editing, setEditing] = useState<string | undefined>(undefined)
-  // Taken by the agent (or elsewhere) while it was being changed: the words typed are not lost.
+  // A change sent, until the message shows it: dsh may answer that the message no longer waits (the agent took it as it
+  // was), and then these words would be lost.
+  const pending = useRef<string | undefined>(undefined)
+  if (pending.current !== undefined && message.text.trim() === pending.current.trim()) pending.current = undefined
+  // Taken by the agent (or elsewhere) while it was being changed, or before the change sent was made: the words typed
+  // are not lost.
   const typed = useRef<{ words: string | undefined; lost: (words: string) => void }>({ words: undefined, lost })
-  typed.current = { words: editing !== undefined && editing !== message.text ? editing : undefined, lost }
+  typed.current = { words: editing !== undefined && editing !== message.text ? editing : pending.current, lost }
   useEffect(
     () => () => {
       const { words, lost: keepIt } = typed.current
@@ -226,7 +231,10 @@ function QueuedRow({ message, send, running, lost }: { message: QueuedMessage; s
   const stop = (): void => setEditing(undefined)
   const keep = (): void => {
     const words = editing?.trim() ?? ''
-    if (words !== '' && words !== message.text.trim()) send({ type: 'editQueued', id: message.id, text: editing ?? '' })
+    if (words !== '' && words !== message.text.trim()) {
+      pending.current = editing
+      send({ type: 'editQueued', id: message.id, text: editing ?? '' })
+    }
     stop()
   }
   return (
