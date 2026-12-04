@@ -42,6 +42,8 @@ export class FakeBackend implements AgentBackend {
   readonly created: NewSession[] = []
   /** The modes sessions were switched to. */
   readonly modes: Mode[] = []
+  /** Each switch of a session's thinking, in order. */
+  readonly thinking: boolean[] = []
   retried = 0
   disposed = false
   readonly #sessions = new Map<string, FakeSession>()
@@ -123,7 +125,10 @@ export class FakeBackend implements AgentBackend {
         session.mode = mode
         this.#emit(session, 'permission/preset', { preset: presetOf(mode) })
       },
-      setThinking: async () => undefined,
+      setThinking: async (on) => {
+        this.thinking.push(on)
+        this.#emit(session, 'model/selection', { model: 'fake', reasoningEffort: on ? 'high' : 'off' })
+      },
       goal: async () => undefined,
       rename: async () => undefined,
       fork: async () => sessionId,

@@ -144,6 +144,11 @@ export class SessionController {
     await this.#require().setMode(mode)
   }
 
+  /** Thinking on or off, from the next step: the server reads the conversation again then. */
+  async setThinking(on: boolean): Promise<void> {
+    await this.#require().setThinking(on)
+  }
+
   /**
    * Continue a turn that failed with an error of the server's: an empty prompt, which dsh takes only then
    * (`activity.continuable`).

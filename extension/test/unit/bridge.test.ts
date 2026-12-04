@@ -59,6 +59,13 @@ describe('answers to the agent\'s questions', () => {
   })
 })
 
+describe("a session's thinking", () => {
+  it('is turned on or off, and nothing else', () => {
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'setThinking', on: true } })).toEqual({ type: 'intent', intent: { type: 'setThinking', on: true } })
+    for (const on of ['true', 1, undefined, null]) expect(parsePanelMessage({ type: 'intent', intent: { type: 'setThinking', on } })).toBeUndefined()
+  })
+})
+
 describe('the file picker', () => {
   it('is asked for with nothing else', () => {
     expect(parsePanelMessage({ type: 'intent', intent: { type: 'pickFile' } })).toEqual({ type: 'intent', intent: { type: 'pickFile' } })

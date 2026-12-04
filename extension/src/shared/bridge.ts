@@ -74,6 +74,11 @@ export type Intent =
   /** Change the open session's mode. */
   | { readonly type: 'setMode'; readonly mode: Mode }
   /**
+   * Turn the open session's thinking on or off. The server reuses nothing of the conversation across the switch: the
+   * next step reads it all again. The host does it only between turns.
+   */
+  | { readonly type: 'setThinking'; readonly on: boolean }
+  /**
    * Open a file the conversation mentions, in the editor: a path relative to the agent's working folder, or absolute.
    * The host opens it only when its real path is inside the folder.
    */
@@ -358,6 +363,10 @@ function parseIntent(value: unknown): Intent | undefined {
     case 'setMode': {
       const mode = value['mode']
       return MODES.includes(mode as Mode) ? { type: 'setMode', mode: mode as Mode } : undefined
+    }
+    case 'setThinking': {
+      const on = value['on']
+      return typeof on === 'boolean' ? { type: 'setThinking', on } : undefined
     }
     case 'openFile': {
       const path = value['path']

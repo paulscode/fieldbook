@@ -776,6 +776,28 @@ describe('a message, its answer, and an approval, through the host', () => {
     expect(allowed.backend.modes).toEqual(['fullAccess'])
   })
 
+  it("turns the open session's thinking on and off between turns, and not while one runs", async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.handle({ type: 'setThinking', on: true })
+    // No session open: nothing to switch.
+    expect(backend.thinking).toEqual([])
+    await h.send('Hello', [])
+    await until(() => h.state.conversation?.running === false && h.state.conversation.items.some((item) => item.kind === 'summary'), 'the turn to end')
+    await h.handle({ type: 'setThinking', on: true })
+    await until(() => h.state.conversation?.thinking === true, 'thinking on')
+    // Already on: nothing is asked of the agent again.
+    await h.handle({ type: 'setThinking', on: true })
+    expect(backend.thinking).toEqual([true])
+    // A turn starts (from another window, say).
+    backend.record(h.state.conversation?.sessionId ?? '', 'turn/start', { turn: 9 })
+    await until(() => h.state.conversation?.running === true, 'a turn to run')
+    await h.handle({ type: 'setThinking', on: false })
+    expect(backend.thinking).toEqual([true])
+    expect(h.state.notices).toContainEqual(expect.objectContaining({ id: 'failed:thinking', text: 'Thinking can be changed between turns: wait for this one to end, or stop it.' }))
+    await h.dispose()
+  })
+
   it('changes the open session\'s mode', async () => {
     const { host: h } = host()
     await h.start()

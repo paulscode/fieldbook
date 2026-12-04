@@ -256,6 +256,9 @@ export class FieldbookHost {
         case 'setMode':
           await this.setMode(intent.mode)
           return
+        case 'setThinking':
+          await this.setThinking(intent.on)
+          return
         case 'openFile':
           await this.#openFile(intent.path, intent.line, intent.endLine)
           return
@@ -399,6 +402,20 @@ export class FieldbookHost {
     if (this.#controller === undefined) return
     if (!(await this.#acceptMode(mode, false))) return
     await this.#controller.setMode(mode)
+  }
+
+  /**
+   * Turn the open session's thinking on or off: only between turns, since the switch makes the server read the whole
+   * conversation again at the next step. dsh records the switch, and the conversation shows it from there.
+   */
+  async setThinking(on: boolean): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined || controller.projection.conversation.thinking === on) return
+    if (controller.projection.conversation.running) {
+      this.#notice(words.failedAction('thinking', 'Thinking can be changed between turns: wait for this one to end, or stop it.'))
+      return
+    }
+    await controller.setThinking(on)
   }
 
   /**
