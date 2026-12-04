@@ -160,11 +160,13 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
       expect(result.status).toBe(0)
       return checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }).findings.map((finding) => finding.code)
     }
-    // A patch made without it.
-    expect(checked(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER }))).toEqual(['guard-missing'])
+    // A patch with its guard row taken out (every patch Fieldbook makes has it).
+    const patch = generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD })
+    const guardRow = `- insert:\n    - id: fieldbook-guard\n      name: "${GUARD}"\n`
+    expect(patch).toContain(guardRow)
+    expect(checked(patch.replace(guardRow, ''))).toEqual(['guard-missing'])
     // dsh applies the patch in its profile folder before Fieldbook's, when the guard is not there yet: the row it
     // names is not found, dsh says so, and the check fails on that. The guard itself stays as Fieldbook wrote it.
-    const patch = generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD })
     expect(checked(patch, '- id: fieldbook-guard\n  disabled: true\n')).toEqual(['patch-row-not-found'])
   })
 

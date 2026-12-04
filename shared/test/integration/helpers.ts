@@ -114,7 +114,7 @@ export async function makeHome(settings: IntegrationSettings, extraEnv: NodeJS.P
   await saveConfig(paths.configJson, config)
   // No sandbox script: the tests must not depend on bwrap being usable here.
   await writeInstall(paths.installJson, await testInstall(settings))
-  writeFileSync(paths.patchFile, generatePatch(config, { appVersion: '0.1.0' }), { mode: 0o600 })
+  writeFileSync(paths.patchFile, generatePatch(config, { appVersion: '0.1.0', guardPlugin: REPO_GUARD }), { mode: 0o600 })
   await writeToken(paths.credentialsFile, readFileSync(settings.tokenFile, 'utf8').trim())
   const project = join(root, 'project')
   mkdirSync(project)

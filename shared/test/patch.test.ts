@@ -167,7 +167,7 @@ describe('the generated patch, as dsh reads it', () => {
 
   it('follows the configuration: server, model, images, version', () => {
     const other: FieldbookConfig = { ...CONFIG, server: { url: 'https://YOUR-SERVER.local:8443' }, model: { id: 'org/other:7b', contextWindow: 131072, images: false } }
-    const changed = generatePatch(other, { appVersion: '1.2.3-beta.4', sandboxRunner: RUNNER })
+    const changed = generatePatch(other, { appVersion: '1.2.3-beta.4', sandboxRunner: RUNNER, guardPlugin: GUARD })
     const outcrop = (entry(changed, 'llm-pi-ai').config?.['providers'] as { outcrop: Record<string, unknown> }).outcrop
     expect(outcrop['baseURL']).toBe('https://YOUR-SERVER.local:8443/v1')
     expect(outcrop['defaultInput']).toEqual(['text'])
@@ -218,7 +218,7 @@ describe('the generated patch, as dsh reads it', () => {
       },
     })
     for (const network of ['ask', 'allow'] as const) {
-      for (const options of [OPTIONS, { appVersion: '0.1.0' }]) {
+      for (const options of [OPTIONS, { appVersion: '0.1.0', guardPlugin: GUARD }]) {
         expect(entry(generatePatch(withOptions({ commandsNetwork: network }), options), 'permission')).toEqual(entry(patch, 'permission'))
       }
     }
@@ -235,7 +235,7 @@ describe('the generated patch, as dsh reads it', () => {
   it('leaves the subagent row alone, so its limits can change while dsh runs', () => {
     expect(entries(patch).filter((candidate) => candidate.id === 'subagent')).toEqual([])
     expect(patch).not.toMatch(/^- id: subagent$/m)
-    for (const [network, options] of [['ask', OPTIONS], ['allow', OPTIONS], ['ask', { appVersion: '0.1.0' }]] as const) {
+    for (const [network, options] of [['ask', OPTIONS], ['allow', OPTIONS], ['ask', { appVersion: '0.1.0', guardPlugin: GUARD }]] as const) {
       expect(allRules(patchModel(withOptions({ commandsNetwork: network }), options)).map((rule) => rule.id)).not.toContain('subagent')
     }
   })
@@ -249,8 +249,8 @@ describe('the generated patch, as dsh reads it', () => {
     expect(inserts).toHaveLength(2)
     expect(inserts[0]).toEqual({ insert: [{ id: 'fieldbook-guard', name: GUARD }] })
     expect(patch).toContain(`# Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)\n- insert:\n    - id: fieldbook-guard\n      name: "${GUARD}"\n`)
-    // Without it, no guard row; a path that is not absolute is refused.
-    expect(entries(generatePatch(CONFIG, { ...OPTIONS, guardPlugin: undefined })).filter((candidate) => candidate.insert !== undefined)).toHaveLength(1)
+    // Every patch has it: none, or a path that is not absolute, is refused.
+    expect(() => generatePatch(CONFIG, { ...OPTIONS, guardPlugin: undefined as unknown as string })).toThrow(/guardPlugin must be the absolute path/)
     for (const guardPlugin of ['', 'dsh-plugins/fieldbook-guard.mjs', '/home/you/a\nb.mjs']) {
       expect(() => generatePatch(CONFIG, { ...OPTIONS, guardPlugin }), guardPlugin).toThrow(/guardPlugin must be the absolute path/)
     }
@@ -295,8 +295,8 @@ describe('the sandbox row, and the sentences about the repository and the networ
   })
 
   it('sets no sandbox row without a script', () => {
-    for (const network of ['ask', 'allow'] as const) expect(sandbox(withOptions({ commandsNetwork: network }), { appVersion: '0.1.0' })).toEqual([])
-    expect(sandbox(CONFIG, { appVersion: '0.1.0', sandboxRunner: undefined })).toEqual([])
+    for (const network of ['ask', 'allow'] as const) expect(sandbox(withOptions({ commandsNetwork: network }), { appVersion: '0.1.0', guardPlugin: GUARD })).toEqual([])
+    expect(sandbox(CONFIG, { appVersion: '0.1.0', sandboxRunner: undefined, guardPlugin: GUARD })).toEqual([])
   })
 
   it('tells the agent the repository is read-only whenever a script runs the commands, and to ask for the network only when commands must ask', () => {
@@ -310,7 +310,7 @@ describe('the sandbox row, and the sentences about the repository and the networ
     expect(suffixes(withOptions({ commandsNetwork: 'allow' }), OPTIONS)).toEqual([git(links), git(links), git(wait), git(wait), git(wait), git(wait), ''])
     expect(generatePatch(withOptions({ commandsNetwork: 'allow' }), OPTIONS)).not.toContain('no network access')
     for (const network of ['ask', 'allow'] as const) {
-      const options = { appVersion: '0.1.0' }
+      const options = { appVersion: '0.1.0', guardPlugin: GUARD }
       expect(suffixes(withOptions({ commandsNetwork: network }), options)).toEqual([links, links, wait, wait, wait, wait, ''])
       expect(generatePatch(withOptions({ commandsNetwork: network }), options)).not.toContain('no network access')
       expect(generatePatch(withOptions({ commandsNetwork: network }), options)).not.toContain('read-only to commands')
@@ -320,7 +320,7 @@ describe('the sandbox row, and the sentences about the repository and the networ
   it('writes paths with spaces, quotes and other letters into the script so that a reader gets the script back exactly', () => {
     const awkward = '/home/y o u/it\'s "here"/Dépôt 日本'
     const runner = { ...RUNNER, bwrapPath: `${awkward}/bwrap`, home: awkward, extraSockets: [`${awkward}/s.sock`] }
-    expect(sandbox(CONFIG, { appVersion: '0.1.0', sandboxRunner: runner })[0]?.config?.['runnerCommand']).toEqual(sandboxRunnerCommand({ ...runner, network: 'ask' }))
+    expect(sandbox(CONFIG, { appVersion: '0.1.0', sandboxRunner: runner, guardPlugin: GUARD })[0]?.config?.['runnerCommand']).toEqual(sandboxRunnerCommand({ ...runner, network: 'ask' }))
   })
 })
 
@@ -328,7 +328,7 @@ describe('the rows of the patch and the pinned dsh', () => {
   const pinnedIds = new Set(PINNED.map((row) => row.id))
 
   it('changes only rows the pinned dsh has, each once', () => {
-    for (const options of [OPTIONS, { appVersion: '0.1.0' }]) {
+    for (const options of [OPTIONS, { appVersion: '0.1.0', guardPlugin: GUARD }]) {
       const ids = allRules(patchModel(CONFIG, options)).map((rule) => rule.id)
       expect(ids.filter((id) => !pinnedIds.has(id))).toEqual([])
       expect(new Set(ids).size).toBe(ids.length)
@@ -361,10 +361,10 @@ describe('what generatePatch refuses', () => {
   })
 
   it.each(['', ' ', '0.1.0 x', '0.1.0\n', 'v/1', '../1', 'x'.repeat(65)])('the version %j', (appVersion) => {
-    expect(() => generatePatch(CONFIG, { appVersion })).toThrow(/appVersion must be a version number/)
+    expect(() => generatePatch(CONFIG, { appVersion, guardPlugin: GUARD })).toThrow(/appVersion must be a version number/)
   })
 
   it.each(['', 'bin/bwrap', './bwrap', 'bwrap', '/usr/bin/a\nb', '/usr/bin/a\u0000b'])('the bwrap path %j for the sandbox script', (bwrapPath) => {
-    expect(() => generatePatch(CONFIG, { appVersion: '0.1.0', sandboxRunner: { ...RUNNER, bwrapPath } })).toThrow(/bwrapPath must be an absolute path on one line/)
+    expect(() => generatePatch(CONFIG, { appVersion: '0.1.0', sandboxRunner: { ...RUNNER, bwrapPath }, guardPlugin: GUARD })).toThrow(/bwrapPath must be an absolute path on one line/)
   })
 })

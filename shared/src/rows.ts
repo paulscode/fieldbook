@@ -26,11 +26,11 @@ export interface PatchOptions {
    */
   readonly sandboxRunner?: Omit<SandboxRunnerOptions, 'network'> | undefined
   /**
-   * Fieldbook's guard plugin (dsh-plugins/fieldbook-guard.mjs) as installed with the core, by absolute path: dsh
-   * loads it from there, and the check requires it at exactly that path. Fieldbook always gives it; a patch without it
-   * leaves dsh's file tools free to change the files other programs run.
+   * Fieldbook's guard plugin (dsh-plugins/fieldbook-guard.mjs) as installed with the core, by absolute path
+   * (install.json's core.guard): dsh loads it from there, and the check requires it at exactly that path. Every patch
+   * has it: without it, dsh's file tools would be free to change the files other programs run.
    */
-  readonly guardPlugin?: string | undefined
+  readonly guardPlugin: string
 }
 
 /** One of dsh's own rows as Fieldbook wants it: switched off, or with exactly this configuration. */
@@ -247,7 +247,7 @@ function provider(config: FieldbookConfig, options: PatchOptions): RowRule[] {
  */
 export function patchModel(config: FieldbookConfig, options: PatchOptions): PatchModel {
   if (!/^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/.test(options.appVersion)) throw new Error('appVersion must be a version number such as 0.1.0.')
-  if (options.guardPlugin !== undefined && (!posix.isAbsolute(options.guardPlugin) || /\p{Cc}/u.test(options.guardPlugin))) {
+  if (typeof options.guardPlugin !== 'string' || !posix.isAbsolute(options.guardPlugin) || /\p{Cc}/u.test(options.guardPlugin)) {
     throw new Error("guardPlugin must be the absolute path of Fieldbook's guard plugin, on one line.")
   }
   const runner = options.sandboxRunner
@@ -266,16 +266,13 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
         rules: [set('agent-preset-registry', { default: DEFAULT_PRESET_ID }, 'the preset of a session that names none')],
       },
     ],
-    plugins:
-      options.guardPlugin === undefined
-        ? []
-        : [
-            {
-              id: GUARD_ROW_ID,
-              path: options.guardPlugin,
-              why: "Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)",
-            },
-          ],
+    plugins: [
+      {
+        id: GUARD_ROW_ID,
+        path: options.guardPlugin,
+        why: "Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)",
+      },
+    ],
     inserted: ALL_PRESET_IDS.map((id) => ({
       id: presetRowId(id),
       name: PRESET_PACKAGE,

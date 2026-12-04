@@ -353,10 +353,9 @@ describe('checkDump: what it compares against', () => {
     expect(withoutPresets({ dump: edit("- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n", "- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n  disabled: true\n", ownRunner) })).toEqual(['sandbox-runner'])
   })
 
-  it("requires Fieldbook's guard at the path Fieldbook gives, and no guard row when it gives none", () => {
+  it("requires Fieldbook's guard at the path Fieldbook gives, and cannot check without one", () => {
     expect(codes({ guardPlugin: '/opt/fieldbook/core/dsh-plugins/fieldbook-guard.mjs' })).toEqual(['guard-differs'])
-    expect(codes({ guardPlugin: undefined })).toEqual(['unknown-row'])
-    expect(codes({ guardPlugin: undefined, dump: without('fieldbook-guard') })).toEqual([])
+    expect(() => checkDump({ ...INPUT, guardPlugin: undefined as unknown as string })).toThrow(/guardPlugin must be the absolute path/)
   })
 
   it('accepts the subagent limits Fieldbook sets while dsh runs, as dsh writes them, and nothing more', () => {

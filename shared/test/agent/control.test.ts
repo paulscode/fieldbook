@@ -300,7 +300,7 @@ describe('the check of a running dsh', () => {
   })
 
   it('takes the address from the patch Fieldbook generates for config.json', () => {
-    expect(providerBaseUrl(defaultConfig('http://YOUR-SERVER.local:8080'), { appVersion: '0.1.0' })).toBe('http://YOUR-SERVER.local:8080/v1')
+    expect(providerBaseUrl(defaultConfig('http://YOUR-SERVER.local:8080'), { appVersion: '0.1.0', guardPlugin: '/opt/fieldbook/core/dsh-plugins/fieldbook-guard.mjs' })).toBe('http://YOUR-SERVER.local:8080/v1')
   })
 
   it("is the lockdown check's checkRunning, on what dsh answers and what it printed", async () => {
