@@ -393,7 +393,10 @@ function useFocusKept(card: RefObject<HTMLElement | null>, waiting: boolean): vo
   }, [waiting, card])
 }
 
-/** The letter of an approval's key (Alt+A, Alt+D): by the character typed; by the key's place only when that is not a plain Latin letter (macOS's Alt+A types å). */
+/**
+ * The letter of an approval's key (Alt+A, Alt+D): by the character typed, so that AZERTY's Alt+Q is not Alt+A; by the
+ * key's place only when what it typed is not a plain Latin letter (macOS's Alt+A types å).
+ */
 export function approvalKey(event: { readonly key: string; readonly code: string }): 'a' | 'd' | undefined {
   const typed = /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() : event.code === 'KeyA' ? 'a' : event.code === 'KeyD' ? 'd' : undefined
   return typed === 'a' || typed === 'd' ? typed : undefined
