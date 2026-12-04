@@ -1,5 +1,13 @@
 # Clean-machine test results
 
+## The bundle of commit b1eea0a (after the final review)
+
+The bundle of commit b1eea0a (SHA-256 `9e413882…1462`), whose `--fix-sandbox` runs `/usr/bin/tee` and
+`/usr/sbin/apparmor_parser` by their paths: Ubuntu 24.04.5 (kernel 6.8.0-147, bubblewrap 0.9.0) with `--fix-sandbox`
+passed on 2026-12-04, the profile applied with sudo and the sandbox working (setup 56 s, doctor 4 s, run 1 s, setup
+again 4 s, "Nothing changed", uninstall 9 s, 102 s in all; the home folder as before). The other changes since 7474139
+are covered by the integration tests.
+
 ## The bundle of commit 7474139 (setup fixes, after the reviews of setup, doctor, update and uninstall)
 
 `run.sh`, run on 2026-12-04 with the release bundle of Fieldbook 0.1.0 built from commit 7474139
