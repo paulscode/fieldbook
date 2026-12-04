@@ -682,7 +682,8 @@ class Supervisor {
       !this.#stopped &&
       this.#halt === undefined &&
       Date.now() < deadline &&
-      (await waitForDshWrite(web, deadline))
+      // A profile folder that cannot be read leaves the failure as it is.
+      (await waitForDshWrite(web, deadline).catch(() => false))
     ) {
       this.#log.note("the privacy check of dsh's home met dsh writing its settings; checked again once the write was over")
       checked = await this.#checkNow(prepared)

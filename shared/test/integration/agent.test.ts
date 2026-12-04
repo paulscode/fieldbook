@@ -1003,9 +1003,10 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
     await slowDshWrite(target, dshPid, 100, false)
     await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 60_000, 'dsh to be stopped')
     expect(await waitForExit(dshPid, 10_000)).toBe(true)
-    expect((await agentStatus(target.paths))?.lastError?.findings).toEqual([
-      { code: 'profile-file', message: expect.stringContaining(join(dirname(target.paths.profilePackageJson), 'package.json.lock')) },
-    ])
+    // The lock, and, when the first check came before the rename on a busy computer, the temporary file as well.
+    const findings = (await agentStatus(target.paths))?.lastError?.findings ?? []
+    expect(findings.map((finding) => finding.code).every((code) => code === 'profile-file')).toBe(true)
+    expect(findings).toContainEqual({ code: 'profile-file', message: expect.stringContaining(join(dirname(target.paths.profilePackageJson), 'package.json.lock')) })
   })
 
   /** Rewrite a file in the agents' home every 200 ms, as the review did; stop with the returned function. */
