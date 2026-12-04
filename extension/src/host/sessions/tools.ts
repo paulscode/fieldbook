@@ -4,6 +4,7 @@
 // The tool names are dsh's at the pinned version, as Fieldbook's presets mount them (shared/src/presets.ts): bash,
 // read, read_image, write, edit, glob, grep, job_output, job_list, job_kill, todo_write, and the tools that are not
 // drawn as tool cards (ask_user_question, exit_plan_mode). Anything else is drawn as "other", by its name.
+import { homedir } from 'node:os'
 import { isAbsolute, relative, resolve } from 'node:path'
 import type { FileDiff, LineRange, ProposedChange, Todo, ToolDetail, ToolKind, ToolState } from '../../shared/model.ts'
 import { showCodePoints, showControls } from '../../shared/text.ts'
@@ -163,11 +164,33 @@ export function shownPath(path: string, cwd: string | undefined): string {
   return inside === '' ? path : inside
 }
 
-/** A file tool's path as dsh resolves it: against the agent's working folder, when relative. */
+/**
+ * A file tool's path as dsh resolves it at the pin (dsh-fs-local's expandHomePrefix and localDisplayPath): a leading
+ * `~/` (or `~` alone) is the home folder; a relative path is joined to the agent's working folder; and a path with a
+ * `..` part is kept as written, because dsh lets the system walk it, through any link on the way (`l/../config`,
+ * where `l` leads into `.git/hooks`, is `.git/config` to dsh, not `config`). Anything else is normalized.
+ */
 export function resolvedPath(path: string, directory: string | undefined): string {
   if (path === '') return path
-  if (isAbsolute(path)) return resolve(path)
-  return directory === undefined ? path : resolve(directory, path)
+  const expanded = path === '~' || path.startsWith('~/') ? `${homedir()}${path.slice(1)}` : path
+  if (isAbsolute(expanded)) return hasParentPart(expanded) ? expanded : resolve(expanded)
+  if (directory === undefined) return expanded
+  const raw = `${directory}/${expanded}`
+  return hasParentPart(raw) ? raw : resolve(directory, expanded)
+}
+
+/** A path with a `..` part. */
+function hasParentPart(path: string): boolean {
+  return /(?:^|\/)\.\.(?:\/|$)/.test(path)
+}
+
+/**
+ * A file tool's path as the model wrote it that the panel cannot name for certain by its spelling: one with a `..`
+ * part (the system walks it through links) or one that starts with `~` (the home folder of whoever runs dsh). The
+ * card says so, and no rule answers for such a path.
+ */
+export function isUnclearPath(path: string): boolean {
+  return path === '~' || path.startsWith('~') || hasParentPart(path)
 }
 
 /** `path` is known, and outside the session's folder. */

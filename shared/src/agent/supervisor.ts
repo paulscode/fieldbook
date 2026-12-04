@@ -35,7 +35,10 @@
 // 6. If dsh stops unexpectedly, start it again after a growing delay; after too many failures, stop trying.
 // 7. While dsh is ready, keep undo's checkpoints (checkpoints/agent.ts): follow every session's turns through this
 //    supervisor's own client of dsh, and take a snapshot of the session's folder as each turn begins and ends.
-// 8. Stop when asked, on a signal, or after a while with no lease, no running session and no background job. dsh is
+// 8. With "Ask per site" or "Every site", while dsh is ready: the network proxy for the agent's commands
+//    (proxy/network.ts): a socket for each session, the policy that decides what each may reach, and the questions it
+//    asks the person, through this control socket. Its answers outlive a restart of dsh, not of the supervisor.
+// 9. Stop when asked, on a signal, or after a while with no lease, no running session and no background job. dsh is
 //    always stopped with it; agent.json and the timed leases are removed.
 import type { ChildProcess } from 'node:child_process'
 import { mkdir, rm } from 'node:fs/promises'
@@ -76,6 +79,9 @@ import { isLive, readWhere, removeWhere, runningElsewhere, writeWhere } from './
 import type { WhereRecord } from './where.ts'
 import { clearStoppedOnPurpose } from './stopped.ts'
 import { AgentCheckpoints } from '../checkpoints/agent.ts'
+import { throughProxy } from '../config.ts'
+import { AgentNetwork, networkHandlers } from '../proxy/network.ts'
+import type { AgentNetworkOptions } from '../proxy/network.ts'
 
 export interface ServeAgentOptions {
   readonly paths: FieldbookPaths
@@ -119,6 +125,11 @@ export interface ServeAgentOptions {
   readonly signal?: AbortSignal
   /** Stop on SIGTERM, SIGINT and SIGHUP. Off unless asked for: a library does not take over signals by itself. */
   readonly handleSignals?: boolean
+  /**
+   * What the network proxy takes besides config.json's setting, for tests: a resolver, a judge of addresses that has
+   * loopback test servers count as sites, a shorter wait for a client. Never from a file.
+   */
+  readonly network?: Pick<AgentNetworkOptions, 'resolve' | 'classify' | 'connect' | 'noClientMs' | 'answerWaitMs' | 'limits'>
 }
 
 /** Why serveAgent returned. */
@@ -282,6 +293,8 @@ class Supervisor {
   #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[] } = { home: [], running: [] }
   /** Undo's snapshots of each session's folder, taken as its turns begin and end (PLAN §4.6). */
   readonly #checkpoints: AgentCheckpoints
+  /** The network proxy for the commands, with "Ask per site" and "Every site"; kept from one start of dsh to the next. */
+  #network: AgentNetwork | undefined
 
   constructor(options: ServeAgentOptions) {
     this.#options = options
@@ -574,6 +587,7 @@ class Supervisor {
     // The turns of every session, followed from now on through this supervisor's own client, for the checkpoints.
     void this.#checkpoints.attach(gateway)
     this.#checkpoints.startPruning()
+    await this.#attachNetwork(prepared, gateway)
     return 'ready'
   }
 
@@ -876,9 +890,36 @@ class Supervisor {
     if (remove) await rm(recordFile, { force: true })
   }
 
+  /**
+   * The proxy for this start of dsh, where its sandbox script gives commands one: made again when the setting changed
+   * since the last start (its answers go then), attached to the running dsh to hear of its sessions.
+   */
+  async #attachNetwork(prepared: Prepared, gateway: GatewayClient): Promise<void> {
+    const mode = prepared.config.options.commandsNetwork
+    const wanted = prepared.sandbox?.proxy !== undefined && throughProxy(mode) ? mode : undefined
+    if (this.#network !== undefined && this.#network.policy.mode !== wanted) {
+      await this.#network.dispose().catch(() => undefined)
+      this.#network = undefined
+    }
+    if (wanted === undefined) return
+    if (this.#network === undefined) {
+      this.#network = new AgentNetwork({
+        paths: this.#options.paths,
+        mode: wanted,
+        server: serverOf(prepared.config.server.url),
+        log: (line) => this.#log.note(line),
+        ...this.#options.network,
+      })
+      this.#log.note(`commands reach the network through Fieldbook's proxy: ${wanted === 'per-site' ? 'the person is asked for each site' : 'every site on the internet, and hosts on the local network the person allows'}`)
+    }
+    await this.#network.attach(gateway)
+  }
+
   #dropDsh(): void {
     // What was running was cut off: the turns open end now, with the folder as it is.
     void this.#checkpoints.detach()
+    // Every proxy connection closes; the commands went with dsh.
+    void this.#network?.detach()
     this.#homeWatch?.close()
     this.#homeWatch = undefined
     this.#prepared = undefined
@@ -990,7 +1031,27 @@ class Supervisor {
       stop: async (request) => this.#stopRequest(request),
       'subagent-limit': async (request) => this.#subagentLimitRequest(request),
       ...this.#checkpoints.handlers(),
+      // A window deletes sessions with this request: their network answers go with their checkpoints.
+      'checkpoint-forget': async (request) => {
+        // The network answers first, whatever becomes of the checkpoints' part (refused, or failed).
+        const ids = request['sessionIds']
+        if (Array.isArray(ids) && ids.length <= 1000 && ids.every((id) => typeof id === 'string')) {
+          await this.#network?.forgetSessions(ids as string[]).catch((error: unknown) => this.#log.note(`network: could not drop the answers of deleted sessions: ${messageOf(error)}`))
+        }
+        return (await this.#checkpoints.handlers()['checkpoint-forget']?.(request)) ?? {}
+      },
+      ...this.#networkHandlers(),
     }
+  }
+
+  /** The network requests, each answered by whatever proxy there is when it comes: none until dsh is first ready with one. */
+  #networkHandlers(): Record<string, ControlHandler> {
+    const byType = (type: string): ControlHandler => (request) => {
+      const handler = networkHandlers(this.#network)[type]
+      if (handler === undefined) throw new ControlRefusal('unknown-request', `The agent does not know the request ${type}.`)
+      return handler(request)
+    }
+    return Object.fromEntries(Object.keys(networkHandlers(undefined)).map((type) => [type, byType(type)]))
   }
 
   /**
@@ -1115,6 +1176,8 @@ class Supervisor {
     this.#homeWatch?.close()
     this.#homeWatch = undefined
     await this.#checkpoints.dispose().catch((error: unknown) => this.#log.note(`checkpoints: ${messageOf(error)}`))
+    await this.#network?.dispose().catch((error: unknown) => this.#log.note(`network: ${messageOf(error)}`))
+    this.#network = undefined
     this.#gateway?.close()
     this.#gateway = undefined
     const child = this.#dsh
@@ -1135,6 +1198,17 @@ class Supervisor {
     await this.#releaseWhere()
     await this.#control?.close()
     this.#log.note(`supervisor ${process.pid} stopped (${this.#stopReason})`)
+  }
+}
+
+/** The Outcrop server's host and port, from its address. */
+function serverOf(url: string): { host: string; port: number } | undefined {
+  try {
+    const parsed = new URL(url)
+    const host = parsed.hostname.replace(/^\[|\]$/g, '')
+    return { host, port: parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : Number(parsed.port) }
+  } catch {
+    return undefined
   }
 }
 

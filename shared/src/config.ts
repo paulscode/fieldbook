@@ -8,8 +8,29 @@ import { NotPlainFileError, readPlainFile } from './plain-file.ts'
 /** The layout of `config.json` this code reads and writes. */
 export const CONFIG_VERSION = 1
 
-/** Whether a command the agent runs may use the network without asking first. */
-export type CommandsNetwork = 'ask' | 'allow'
+/**
+ * "Commands and the network": how a command the agent runs reaches the network (PLAN §4.5).
+ * - `per-site` ("Ask per site", the default where the sandbox works): commands have no network of their own; the
+ *   supervisor offers them an HTTP(S) proxy that asks the person the first time a session reaches each site.
+ * - `every-site` ("Every site"): the same proxy, which lets every site on the internet through without asking; a
+ *   host on the local network is still asked about by name, and this computer and the cloud's metadata addresses
+ *   are never reached.
+ * - `ask` ("Off"): commands have no network at all; one that needs it asks to run outside the sandbox.
+ * - `allow` ("Allowed"): commands keep the network as dsh ships it, and with it the desktop's abstract sockets. What
+ *   is left where the sandbox cannot take the network away; setup replaces it with `every-site` where it can.
+ */
+export type CommandsNetwork = 'per-site' | 'every-site' | 'ask' | 'allow'
+
+/** A setting of "Commands and the network" a person can choose: "Allowed" is only what is left without a sandbox. */
+export type ChosenNetwork = 'per-site' | 'every-site' | 'ask'
+
+/** Every setting of "Commands and the network", in the order they are offered. */
+export const COMMANDS_NETWORK_SETTINGS: readonly CommandsNetwork[] = ['per-site', 'every-site', 'ask', 'allow']
+
+/** Whether a setting gives commands the network through Fieldbook's proxy. */
+export function throughProxy(network: CommandsNetwork): network is 'per-site' | 'every-site' {
+  return network === 'per-site' || network === 'every-site'
+}
 
 export interface FieldbookConfig {
   readonly version: 1
@@ -38,8 +59,22 @@ export interface FieldbookConfig {
   }
   readonly options: {
     readonly commandsNetwork: CommandsNetwork
+    /**
+     * The setting the person chose (fieldbook setup --network, or by hand), kept apart from `commandsNetwork`, which is
+     * what this computer's sandbox gives now: setup works the second out from the first at every run, so that a
+     * choice is never replaced by what was used meanwhile. `ask` is "Off". Without it, setup's own default.
+     */
+    readonly commandsNetworkChosen?: ChosenNetwork
     /** Let dsh read skills and instructions from `~/.agents`. */
     readonly useAgentsHome: boolean
+    /**
+     * Give the agent presets with web search (the `x` ones) Outcrop's web tools, from the server's MCP endpoint. Off,
+     * those presets are the same as the ones without, and dsh never connects to that endpoint: it connects once for
+     * each such preset when it starts, whether or not a session uses one. The panel turns it on when the person turns
+     * web search on for a folder, and off when no folder has it on. Which folders have it is the panel's to say. Left
+     * out, it is off: a file without it reads (and hashes) as it did before the option existed.
+     */
+    readonly webSearch?: boolean
   }
   /**
    * Undo's snapshots (PLAN §4.6), when the file says anything of them; their defaults otherwise. The supervisor reads
@@ -60,7 +95,7 @@ export interface CheckpointOptions {
 
 export const DEFAULT_MODEL: FieldbookConfig['model'] = { id: 'qwen3.8-flash-next', contextWindow: 262144, images: true }
 
-export const DEFAULT_OPTIONS: FieldbookConfig['options'] = { commandsNetwork: 'ask', useAgentsHome: false }
+export const DEFAULT_OPTIONS: FieldbookConfig['options'] = { commandsNetwork: 'per-site', useAgentsHome: false }
 
 /** The port Outcrop listens on when an address given without `https://` names none. */
 export const DEFAULT_SERVER_PORT = 8080
@@ -316,21 +351,29 @@ export function validateConfig(value: unknown): ConfigValidation {
     }
   }
 
-  const options = { ...DEFAULT_OPTIONS }
+  const options: { -readonly [K in keyof FieldbookConfig['options']]: FieldbookConfig['options'][K] } = { ...DEFAULT_OPTIONS }
   const givenOptions = value['options']
   if (givenOptions !== undefined) {
     if (!isRecord(givenOptions)) {
       report('options', 'options must be an object.')
     } else {
-      reportUnknownKeys(givenOptions, ['commandsNetwork', 'useAgentsHome'], 'options', report)
-      const { commandsNetwork, useAgentsHome } = givenOptions
+      reportUnknownKeys(givenOptions, ['commandsNetwork', 'commandsNetworkChosen', 'useAgentsHome', 'webSearch'], 'options', report)
+      const { commandsNetwork, commandsNetworkChosen, useAgentsHome, webSearch } = givenOptions
+      if (commandsNetworkChosen !== undefined) {
+        if (commandsNetworkChosen === 'per-site' || commandsNetworkChosen === 'every-site' || commandsNetworkChosen === 'ask') options.commandsNetworkChosen = commandsNetworkChosen
+        else report('options.commandsNetworkChosen', `options.commandsNetworkChosen must be "per-site", "every-site" or "ask" (found ${shown(commandsNetworkChosen)}).`)
+      }
       if (commandsNetwork !== undefined) {
-        if (commandsNetwork === 'ask' || commandsNetwork === 'allow') options.commandsNetwork = commandsNetwork
-        else report('options.commandsNetwork', `options.commandsNetwork must be "ask" or "allow" (found ${shown(commandsNetwork)}).`)
+        if (COMMANDS_NETWORK_SETTINGS.includes(commandsNetwork as CommandsNetwork)) options.commandsNetwork = commandsNetwork as CommandsNetwork
+        else report('options.commandsNetwork', `options.commandsNetwork must be "per-site", "every-site", "ask" or "allow" (found ${shown(commandsNetwork)}).`)
       }
       if (useAgentsHome !== undefined) {
         if (typeof useAgentsHome === 'boolean') options.useAgentsHome = useAgentsHome
         else report('options.useAgentsHome', `options.useAgentsHome must be true or false (found ${shown(useAgentsHome)}).`)
+      }
+      if (webSearch !== undefined) {
+        if (typeof webSearch === 'boolean') options.webSearch = webSearch
+        else report('options.webSearch', `options.webSearch must be true or false (found ${shown(webSearch)}).`)
       }
     }
   }

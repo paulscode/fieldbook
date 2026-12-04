@@ -608,6 +608,92 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect(await sandboxed('allow', dshArguments(project()), [...CONNECT, String(port)])).toEqual({ status: 0, stdout: 'connected\n', stderr: '' })
   })
 
+  describe('per-site and every-site: the proxy branch of the script', () => {
+    // Two sessions' sockets of the proxy, where the supervisor keeps them; each answers its own session's name.
+    const proxies: Server[] = []
+    const proxyDir = (): string => join(paths.dataDir, 'proxy')
+    beforeAll(async () => {
+      mkdirSync(proxyDir(), { recursive: true, mode: 0o700 })
+      for (const session of ['session-a', 'session-b']) {
+        const listening = createServer((socket) => socket.end(`I am ${session}\n`))
+        proxies.push(listening)
+        await new Promise<void>((resolve) => listening.listen(join(proxyDir(), session), resolve))
+      }
+    })
+    afterAll(async () => {
+      await Promise.all(proxies.map((listening) => new Promise((resolve) => listening.close(resolve))))
+    })
+
+    function proxied(network: 'per-site' | 'every-site', command: readonly string[], sessionId: string | undefined, extra?: number, stray = false, dsh: readonly string[] = dshArguments(project())): Promise<Run> {
+      const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home: homeFolder(), extraSockets: [foundSocket()], network, proxy: { socketsDir: proxyDir(), nodePath: process.execPath } })
+      const env = { ...process.env, DSH_SESSION_ID: sessionId }
+      if (sessionId === undefined) delete env['DSH_SESSION_ID']
+      return run(shell, [...rest, ...dsh, '--', ...command], env, extra, stray)
+    }
+
+    const READ_PORT = [process.execPath, '-e', "const s = require('net').connect(3128, '127.0.0.1'); s.on('data', (d) => process.stdout.write(d)); s.on('error', (e) => { console.log(e.code); process.exitCode = 3 })"]
+
+    it.each(['per-site', 'every-site'] as const)('%s: reaches its own session\'s socket through the forwarder and directly, and nothing else of the proxy', async (network) => {
+      expect(await proxied(network, READ_PORT, 'session-a')).toEqual({ status: 0, stdout: 'I am session-a\n', stderr: '' })
+      expect(await proxied(network, READ_PORT, 'session-b')).toEqual({ status: 0, stdout: 'I am session-b\n', stderr: '' })
+      const look = ['sh', '-c', 'ls -A /run; ls -A "$1" 2>&1 | head -1; echo "$HTTPS_PROXY $NO_PROXY"', 'sh', proxyDir()]
+      const seen = await proxied(network, look, 'session-a')
+      expect(seen.stdout).toContain('fieldbook-proxy.sock')
+      expect(seen.stdout).not.toContain('session-b')
+      expect(seen.stdout).toContain('http://127.0.0.1:3128 localhost,127.0.0.1,::1')
+      // No network of its own: this computer's port is out of reach.
+      expect((await proxied(network, [...CONNECT, String(port)], 'session-a')).status).toBe(3)
+    })
+
+    it("cannot reach another session's socket by running the script again from inside with that session's ID", async () => {
+      const [, , script = ''] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home: homeFolder(), network: 'per-site', proxy: { socketsDir: proxyDir(), nodePath: process.execPath } })
+      const nested = ['sh', '-c', 'DSH_SESSION_ID=session-b /bin/sh -c "$1" fieldbook-sandbox --ro-bind / / --dev /dev -- "$2" -e "require(\'net\').connect(\'/run/fieldbook-proxy.sock\').on(\'data\', (d) => process.stdout.write(d)).on(\'error\', (e) => console.log(e.code))" 2>&1', 'sh', script, process.execPath]
+      const result = await proxied('per-site', nested, 'session-a')
+      expect(result.stdout).not.toContain('I am session-b')
+    })
+
+    it('without its session\'s socket, or with a session ID that is not a name, runs the command with no network and no proxy', async () => {
+      for (const sessionId of ['session-none', '../proxy/session-b', undefined]) {
+        const result = await proxied('per-site', ['sh', '-c', 'ls -A /run; echo "proxy=${HTTPS_PROXY-}"'], sessionId)
+        expect(result.status, String(sessionId)).toBe(0)
+        expect(result.stdout, String(sessionId)).not.toContain('fieldbook-proxy.sock')
+        expect(result.stdout, String(sessionId)).toContain('proxy=\n')
+      }
+    })
+
+    it("gives the command none of the script's descriptors, keeps dsh's on 7, and gives the forwarder neither", async () => {
+      const folder = join(root, 'descriptors proxied')
+      mkdirSync(join(folder, '.git'), { recursive: true })
+      mkdirSync(join(folder, '.vscode'))
+      const dsh = dshArguments(folder)
+      const list = ['sh', '-c', 'ls /proc/$$/fd']
+      expect(await proxied('per-site', list, 'session-a', undefined, false, dsh)).toEqual({ status: 0, stdout: '0\n1\n2\n', stderr: '' })
+      const channel = join(root, 'channel proxied')
+      writeFileSync(channel, '')
+      const fd = openSync(channel, 'r')
+      try {
+        expect(await proxied('per-site', list, 'session-a', fd, true, dsh)).toEqual({ status: 0, stdout: '0\n1\n2\n7\n', stderr: '' })
+        expect(await proxied('per-site', list, 'session-a', undefined, true, dsh)).toEqual({ status: 0, stdout: '0\n1\n2\n', stderr: '' })
+        // The forwarder: what its descriptors lead to, none of them the channel, the stray pipes or the project's files.
+        const forwarder = ['sh', '-c', 'n=0; for p in /proc/[0-9]*; do case "$(tr "\\0" " " < "$p/cmdline" 2>/dev/null)" in "$1 -e const fs"*) n=$((n + 1)); for f in "$p"/fd/*; do echo "${f##*/}=$(readlink "$f")"; done ;; esac; done; echo "forwarders: $n"', 'sh', process.execPath]
+        const held = await proxied('per-site', forwarder, 'session-a', fd, true, dsh)
+        expect(held.status).toBe(0)
+        const lines = held.stdout.split('\n')
+        expect(held.stdout).not.toContain(channel)
+        expect(held.stdout).not.toContain(folder)
+        // Its output went where the shell's "ready" was read: let go of, /dev/null now, as its input and errors are.
+        expect(lines).toEqual(expect.arrayContaining(['0=/dev/null', '1=/dev/null', '2=/dev/null']))
+        // dsh's channel on 7 is not among its own (Node's pipes and sockets take whatever numbers are free); the
+        // descriptors given without meaning to are closed before bwrap starts, as the command's list above shows.
+        expect(lines.filter((line) => line.endsWith(channel))).toEqual([])
+        expect(held.stdout).toContain('socket:')
+        expect(held.stdout).toContain('forwarders: 1')
+      } finally {
+        closeSync(fd)
+      }
+    })
+  })
+
   it("hides Fieldbook's folders even when the project folder holds them, because its own mounts come after dsh's", async () => {
     // A session on a folder that contains Fieldbook's home. Commands could then change Fieldbook's own files, the
     // script included, so checkSessionFolder refuses such a folder; this is only the script's part.

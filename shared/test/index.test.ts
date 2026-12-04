@@ -11,6 +11,7 @@ const PUBLIC_API: string[] = [
   'readPlainFile',
   // config
   'canonicalJson',
+  'COMMANDS_NETWORK_SETTINGS',
   'CONFIG_VERSION',
   'ConfigError',
   'configHash',
@@ -23,6 +24,7 @@ const PUBLIC_API: string[] = [
   'parseConfig',
   'saveConfig',
   'ServerAddressError',
+  'throughProxy',
   'validateConfig',
   // credentials
   'CredentialsError',
@@ -65,13 +67,21 @@ const PUBLIC_API: string[] = [
   'DEFAULT_PRESET_ID',
   'FILE_LINKS_SENTENCE',
   'GIT_READ_ONLY_SENTENCE',
+  'MCP_CLIENT_PACKAGE',
   'NETWORK_SENTENCE',
   'PLAN_MODE_SECTION',
   'PRESET_PACKAGE',
+  'presetHasWeb',
   'presetIdFor',
+  'PROXY_EVERY_SITE_SENTENCE',
+  'PROXY_NETWORK_SENTENCE',
   'presetPlugins',
   'presetRowId',
   'SUBAGENT_WAIT_SENTENCE',
+  'WEB_ROW_ID',
+  'WEB_SERVER_NAME',
+  'webToolsRow',
+  'webToolsUrl',
   // rows
   'GUARD_ROW_ID',
   'MODEL_MAX_OUTPUT_TOKENS',
@@ -88,7 +98,12 @@ const PUBLIC_API: string[] = [
   'guardPluginDigest',
   'writeGuardCopy',
   // sandbox-runner
+  'FORWARDER',
   'hiddenByRule',
+  'PROXY_PORT',
+  'PROXY_SOCKET',
+  'PROXY_URL',
+  'PROXY_VARIABLES',
   'sandboxFolders',
   'sandboxRunnerCommand',
   'sandboxRunnerScript',
@@ -207,6 +222,7 @@ const PUBLIC_API: string[] = [
   'readInstall',
   'readPinFiles',
   'resolveDshLauncher',
+  'proxySocketsDir',
   'sandboxRunnerFor',
   'writeInstall',
   'checkSocketsFile',
@@ -259,6 +275,14 @@ const PUBLIC_API: string[] = [
   'MAX_UNDO_PATHS',
   'checkpointSettingsOf',
   'DEFAULT_CHECKPOINT_SETTINGS',
+  // the network proxy's questions
+  'answerNetworkQuestion',
+  'networkQuestions',
+  'parseNetworkQuestion',
+  'POLL_WAIT_MS',
+  'rebindingWords',
+  'watchNetworkQuestions',
+  'siteLabel',
 ]
 
 describe('the package entry point', () => {

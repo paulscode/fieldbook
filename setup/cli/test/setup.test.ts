@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_MODEL, fieldbookPaths, parseHealth, parseStatus, writeToken } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { commandsNetwork, modelOf, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
+import { commandsNetwork, modelOf, networkChangeNote, optionsFor, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
@@ -23,17 +23,52 @@ const WORKS: SandboxFinding = { kind: 'works', bwrap: '/usr/bin/bwrap', version:
 const MISSING: SandboxFinding = { ...WORKS, kind: 'bwrap-missing', bwrap: undefined }
 
 describe('what setup decides', () => {
-  it('keeps the setting of the network where the sandbox can give it, says Allowed where it cannot, and asks again once it can', () => {
-    expect(commandsNetwork(undefined, WORKS, undefined)).toBe('ask')
-    expect(commandsNetwork(undefined, MISSING, undefined)).toBe('allow')
-    expect(commandsNetwork('ask', MISSING, undefined)).toBe('allow')
-    expect(commandsNetwork('ask', { ...WORKS, unusable: { ask: 'bwrap: x' } }, undefined)).toBe('allow')
-    const install = { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g.mjs' } } as const
-    // The person's own "Allowed", chosen where the sandbox worked, stays.
-    expect(commandsNetwork('allow', WORKS, { ...install, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [] } })).toBe('allow')
-    // "Allowed" that setup set because the sandbox could not ask: back to asking, now that it can.
-    expect(commandsNetwork('allow', WORKS, { ...install, sandbox: null })).toBe('ask')
-    expect(commandsNetwork('allow', WORKS, { ...install, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [], unusable: { ask: 'x' } } })).toBe('ask')
+  it("works the setting out at every run from the person's choice, kept apart, and what the sandbox can do now", () => {
+    const noProxy = { ...WORKS, unusable: { 'per-site': 'x', 'every-site': 'x' } }
+    // No choice: "Ask per site" where the proxy works, "Off" where only the sandbox does, "Allowed" without it.
+    expect(commandsNetwork(undefined, undefined, WORKS)).toBe('per-site')
+    expect(commandsNetwork(undefined, undefined, noProxy)).toBe('ask')
+    expect(commandsNetwork(undefined, undefined, MISSING)).toBe('allow')
+    expect(commandsNetwork(undefined, 'ask', { ...WORKS, unusable: { ask: 'bwrap: x' } })).toBe('allow')
+    // Setup's earlier default "Off" moves to "Ask per site"; "Allowed" becomes "Every site"; the proxy's settings stay.
+    expect(commandsNetwork(undefined, 'ask', WORKS)).toBe('per-site')
+    expect(commandsNetwork(undefined, 'allow', WORKS)).toBe('every-site')
+    expect(commandsNetwork(undefined, 'every-site', WORKS)).toBe('every-site')
+    expect(commandsNetwork(undefined, 'allow', noProxy)).toBe('ask')
+    // A choice gives itself wherever the sandbox can; "Off" otherwise, or "Allowed" without a sandbox.
+    for (const chosen of ['per-site', 'every-site', 'ask'] as const) expect(commandsNetwork(chosen, 'allow', WORKS)).toBe(chosen)
+    expect(commandsNetwork('every-site', 'per-site', noProxy)).toBe('ask')
+    expect(commandsNetwork('ask', 'per-site', MISSING)).toBe('allow')
+  })
+
+  it("never turns a chosen setting into what was used meanwhile (the reviewer's sequence)", () => {
+    const refused: SandboxFinding = { ...WORKS, kind: 'apparmor', unusable: {} }
+    const noProxy = { ...WORKS, unusable: { 'per-site': 'x', 'every-site': 'x' } }
+    // --network off where bwrap is refused, then again once it is fixed: "Allowed" while it cannot, then "Off".
+    const first = commandsNetwork('ask', undefined, refused)
+    expect(first).toBe('allow')
+    expect(commandsNetwork('ask', first, WORKS)).toBe('ask')
+    // --network every-site where the proxy cannot run, then again once it can: "Off", then "Every site".
+    const before = commandsNetwork('every-site', undefined, noProxy)
+    expect(before).toBe('ask')
+    expect(commandsNetwork('every-site', before, WORKS)).toBe('every-site')
+  })
+
+  it('says what changed in the setting, and why', () => {
+    expect(networkChangeNote('allow', 'every-site')).toMatch(/"Every site" replaces/)
+    expect(networkChangeNote('per-site', 'ask')).toMatch(/proxy cannot run in the sandbox here/)
+    expect(networkChangeNote('ask', 'allow')).toMatch(/now "Allowed"/)
+    expect(networkChangeNote('allow', 'ask')).toMatch(/no network again/)
+    expect(networkChangeNote('ask', 'per-site')).toBe('"Commands and the network" is now "Ask per site", the new default: commands reach sites through Fieldbook\'s proxy, which asks you for each one. To keep "Off", run fieldbook setup --network off.')
+  })
+
+  it("keeps the options the person or the panel chose when it writes config.json again: ~/.agents and web search", () => {
+    expect(optionsFor(undefined, 'ask')).toEqual({ commandsNetwork: 'ask', useAgentsHome: false })
+    expect(optionsFor({ commandsNetwork: 'allow', useAgentsHome: true, webSearch: true }, 'ask')).toEqual({ commandsNetwork: 'ask', useAgentsHome: true, webSearch: true })
+    // Off is left out, as the panel leaves it: the file then hashes as one that never had it.
+    expect(optionsFor({ commandsNetwork: 'ask', useAgentsHome: false, webSearch: false }, 'ask')).toEqual({ commandsNetwork: 'ask', useAgentsHome: false })
+    // The person's choice of the network, kept apart beside the setting in use.
+    expect(optionsFor({ commandsNetwork: 'allow', useAgentsHome: false, webSearch: true }, 'allow', 'ask')).toEqual({ commandsNetwork: 'allow', commandsNetworkChosen: 'ask', useAgentsHome: false, webSearch: true })
   })
 
   it("takes the model from the server: its ID and images from /health, its context the smallest of this model's presets", () => {
@@ -139,6 +174,15 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     return captured
   }
 
+  it('takes --network per-site, every-site or off, and refuses anything else', async () => {
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--network', 'sometimes'], out)).toBe(EXIT.usage)
+    expect(out.stderr).toContain('--network is per-site, every-site or off.')
+    const off = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token', '--network', 'off'], off)).toBe(EXIT.ok)
+    expect(off.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands have no network/)
+  })
+
   it('with --dry-run, says what it would do in every step, and writes nothing at all', async () => {
     const out = io()
     expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token'], out)).toBe(EXIT.ok)
@@ -147,7 +191,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     expect(out.stdout).toMatch(/Would install DeepSeek Harness 0\.2\.2-rc\.5 in .* with npm, from Fieldbook's lockfile/)
     expect(out.stdout).toContain(`✓ ${url} is an Outcrop server (gateway 0.1.0, model qwen3.8-flash-next, 262,144 tokens of context)`)
     expect(out.stdout).toMatch(/✓ The server accepts the token\. Would store it in /)
-    expect(out.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands (ask before using the network|may use the network \("Allowed"\))/)
+    expect(out.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands (reach the network only through Fieldbook's proxy, which asks you for each site \("Ask per site"\)|have no network, and ask to run outside the sandbox when they need it \("Off"\)|may use the network \("Allowed"\))/)
     expect(out.stdout).toMatch(/Would check DeepSeek Harness's configuration/)
     expect(out.stdout).toMatch(/Would install the fieldbook command/)
     expect(out.stdout).toMatch(/A dry run: nothing was written or started\.\n/)

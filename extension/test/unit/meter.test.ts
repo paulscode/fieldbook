@@ -74,3 +74,26 @@ describe('the context meter', () => {
     expect(part).toEqual({ type: 'text', text: `${HANDOFF_PROMPT}\n\nThe earlier agent's summary, as it wrote it:\n\n> Done:\n> - a\n> > not mine\n>\n> Next: b⟨U+202E⟩` })
   })
 })
+
+describe('chats take none of the work only an agent session can do', () => {
+  it('offers a chat no goal, no "Continue in a new session", and refuses them when asked', async () => {
+    const h = harness({ settings: { goals: true, subagents: 2, sessionBudgetTokens: 1000 } })
+    await h.host.start()
+    await h.host.newChat()
+    expect(h.backend.created.at(-1)?.preset).toBe('fieldbook-chat')
+    expect(h.host.state.composer.keepGoing).toBe(false)
+    await h.host.send('Explain it.', [], 'queue', undefined, true)
+    await until(() => h.host.state.conversation?.items.some((item) => item.kind === 'summary') === true, 'the answer')
+    // Sent as a message, never a goal, and the chat stayed a chat.
+    expect(h.backend.goalActions).toEqual([])
+    expect(h.backend.created).toHaveLength(1)
+    expect(h.host.state.notices.some((notice) => notice.text.includes('A chat has no tools, so it cannot keep going by itself'))).toBe(true)
+    expect(h.host.state.notices.find((notice) => notice.id === 'budget')?.actions.map((action) => action.id)).toEqual(['compactNow', 'dismissBudget'])
+    expect(h.host.state.composer.meter.continueNew).toBe(false)
+    const prompts = h.backend.prompts.length
+    await h.host.act('continueNew')
+    expect(h.backend.prompts).toHaveLength(prompts)
+    expect(h.host.state.notices.some((notice) => notice.text.includes('A chat is not continued in a new session'))).toBe(true)
+    await h.host.dispose()
+  })
+})

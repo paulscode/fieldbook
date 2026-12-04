@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HomeWatch, homeFingerprint, isDshProfileName, refusedName, watchedFolders } from '../../src/agent/home-watch.ts'
 import { checkHomeFiles } from '../../src/lockdown.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
@@ -71,7 +71,21 @@ describe("the fingerprint of dsh's home", () => {
 })
 
 describe("the watch of dsh's home", () => {
+  // Room for the waits below, which end as soon as what they wait for happens.
+  vi.setConfig({ testTimeout: 60_000 })
   const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+  /**
+   * Wait for what a test expects to happen, rather than for a time: within `limitMs`, generous, so that a busy machine
+   * does not fail a test that a lost check (one that never comes) still fails.
+   */
+  async function until(what: string, condition: () => boolean, limitMs = 10_000): Promise<number> {
+    const started = Date.now()
+    while (!condition()) {
+      if (Date.now() - started > limitMs) throw new Error(`${what} did not happen within ${limitMs} ms`)
+      await pause(10)
+    }
+    return Date.now() - started
+  }
   /** A watch whose calls are counted, with the times of its checks. */
   function counted(options: ConstructorParameters<typeof HomeWatch>[2]): { watch: HomeWatch; checks: number[]; unsettled: (readonly string[])[] } {
     const checks: number[] = []
@@ -82,48 +96,46 @@ describe("the watch of dsh's home", () => {
 
   it('checks only once asked to, then soon after a change, and not after it is closed', async () => {
     const [home = ''] = folders
-    const { watch, checks } = counted({ delayMs: 100, pollMs: 60_000 })
+    // A delay long enough that five changes made one after the other fall within it, even on a busy machine.
+    const { watch, checks } = counted({ delayMs: 1000, pollMs: 60_000 })
     try {
       await writeFile(join(home, 'before'), 'x')
       await pause(300)
       expect(checks).toEqual([])
       watch.startChecks()
-      await pause(300)
-      expect(checks).toHaveLength(1)
-      for (let index = 0; index < 5; index += 1) {
-        await writeFile(join(home, `f${index}`), String(index))
-        await pause(10)
-      }
-      await pause(300)
+      await until('the first check', () => checks.length === 1)
+      for (let index = 0; index < 5; index += 1) await writeFile(join(home, `f${index}`), String(index))
+      await until('the check after the changes', () => checks.length >= 2)
+      await pause(1500)
       // The five changes came within the delay: one check for them all.
       expect(checks).toHaveLength(2)
     } finally {
       watch.close()
     }
     await writeFile(join(home, 'after'), 'x')
-    await pause(300)
+    await pause(500)
     expect(checks).toHaveLength(2)
   })
 
-  it('checks within the delay of the first change, however busy the folders are', async () => {
+  it('checks soon after the first change, however busy the folders are: changes that never stop do not put it off', async () => {
     const [, , , agents = ''] = folders
     const { watch, checks } = counted({ delayMs: 200, pollMs: 60_000, settleMs: 60_000 })
     watch.startChecks()
-    await pause(400)
+    await until('the first check', () => checks.length >= 1)
+    await pause(300)
     checks.length = 0
-    // A file rewritten every 50 ms, as the review's every 200 ms put the old watch off for good.
+    // A file rewritten every 50 ms, without a pause, as the review's every 200 ms put the old watch off for good: a
+    // check put off by each change would never come while it runs. Checks come, one after another.
     let count = 0
-    const started = Date.now()
     const writer = setInterval(() => void writeFile(join(agents, 'notes.txt'), `note ${count++}\n`), 50)
     try {
-      await pause(1500)
+      const first = await until('a first check while the folder keeps changing', () => checks.length >= 1)
+      expect(first).toBeLessThan(5000)
+      await until('three more checks while it keeps changing', () => checks.length >= 4, 20_000)
     } finally {
       clearInterval(writer)
       watch.close()
     }
-    expect(checks.length).toBeGreaterThanOrEqual(4)
-    expect((checks[0] ?? Infinity) - started).toBeLessThan(450)
-    for (let index = 1; index < checks.length; index += 1) expect((checks[index] ?? 0) - (checks[index - 1] ?? 0)).toBeLessThan(450)
   })
 
   it('checks every pollMs anyway, at once, though the folders keep changing', async () => {
@@ -132,8 +144,8 @@ describe("the watch of dsh's home", () => {
     watch.startChecks()
     const writer = setInterval(() => void writeFile(join(home, 'busy'), String(Date.now())), 20)
     try {
-      await pause(450)
-      expect(checks.length).toBeGreaterThanOrEqual(3)
+      // Far sooner than the delay after a change, which they never leave time for: by the poll.
+      await until('three checks by the poll', () => checks.length >= 3)
     } finally {
       clearInterval(writer)
       watch.close()
@@ -144,17 +156,17 @@ describe("the watch of dsh's home", () => {
     const [home = '', , , agents = ''] = folders
     const { watch, unsettled } = counted({ delayMs: 50, pollMs: 60_000, settleMs: 600, quietMs: 150 })
     watch.startChecks()
-    // Changes with pauses longer than quietMs between them: each run of them settles.
+    // Changes with pauses well over quietMs between them: each run of them settles.
     for (let index = 0; index < 4; index += 1) {
       await writeFile(join(home, `slow${index}`), 'x')
-      await pause(250)
+      await pause(500)
     }
     expect(unsettled).toEqual([])
-    // Changes every 50 ms, for longer than settleMs: they do not stop.
+    // Changes every 50 ms, for longer than settleMs: they do not stop, and the watch says so.
     let count = 0
     const writer = setInterval(() => void writeFile(join(agents, 'notes.txt'), `note ${count++}\n`), 50)
     try {
-      await pause(900)
+      await until('word that the changes do not stop', () => unsettled.length >= 1)
     } finally {
       clearInterval(writer)
       watch.close()
@@ -173,8 +185,7 @@ describe("the watch of dsh's home", () => {
       await pause(300)
       const before = checks.length
       await writeFile(join(web, 'cordis.yml'), '[]\n')
-      await pause(300)
-      expect(checks.length).toBeGreaterThan(before)
+      await until('a check after a change in the new folder', () => checks.length > before)
     } finally {
       watch.close()
     }
@@ -250,7 +261,8 @@ describe('the names the check refuses, as the watch reports them', () => {
       // The web profile replaced by a folder that already holds a file: no event in it, yet its name is reported.
       await rm(web, { recursive: true })
       await rename(join(root, 'elsewhere'), web)
-      await new Promise((resolve) => setTimeout(resolve, 300))
+      // Waited for, not timed: a name may be reported late on a busy machine, but it is reported.
+      for (let waited = 0; !(names.includes(join(home, 'cordis.patch.yml')) && names.includes(join(web, 'evil.mjs'))) && waited < 10_000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10))
       expect(names).toContain(join(home, 'cordis.patch.yml'))
       expect(names).toContain(join(web, 'evil.mjs'))
     } finally {

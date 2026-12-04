@@ -73,6 +73,11 @@ export type Intent =
   | { readonly type: 'stop' }
   | { readonly type: 'answerApproval'; readonly id: string; readonly decision: ApprovalAnswer }
   /**
+   * Answer a site's question from Fieldbook's proxy (`network` in the state, by its id): allow the site for the
+   * session, or deny it. Allow only asks for VS Code's own dialog, which shows the host's copy of the question.
+   */
+  | { readonly type: 'answerSite'; readonly id: string; readonly allow: boolean }
+  /**
    * Answer the questions a question item shows: for each, the options chosen (by their place in the item's list) and
    * any text typed. The host reads the options' labels from its own copy.
    */
@@ -80,6 +85,18 @@ export type Intent =
   /** Decline to answer the questions an item shows: the agent is told so, and the turn goes on. */
   | { readonly type: 'declineQuestion'; readonly id: string }
   | { readonly type: 'newSession'; readonly mode: Mode; readonly thinking: boolean }
+  /** Start a chat: a session with no tools, which answers from what is in the conversation (PLAN §4.7). */
+  | { readonly type: 'newChat'; readonly thinking: boolean }
+  /**
+   * Make an always-allow rule of the approval an item shows, and allow it: the host does so only for an approval it
+   * offered a rule for (`ruleOffered`), once the person has made the rule in VS Code's own dialog.
+   */
+  | { readonly type: 'alwaysAllow'; readonly id: string }
+  /**
+   * Turn web search on or off for new sessions in this folder. On is asked for in VS Code's own dialog, which says what
+   * it allows; off needs none.
+   */
+  | { readonly type: 'setWebSearch'; readonly on: boolean }
   /** Change the open session's mode. */
   | { readonly type: 'setMode'; readonly mode: Mode }
   /**
@@ -184,7 +201,7 @@ export interface QuestionChoice {
   readonly text?: string | undefined
 }
 
-/** How the person answers an approval. There is no "always". */
+/** How the person answers an approval: once, or not. A rule for a file is made apart (`alwaysAllow`), never for a command. */
 export type ApprovalAnswer = 'allow-once' | 'deny'
 
 // --- Diff and apply ---
@@ -214,6 +231,7 @@ const TOP_KEY_SET = {
   settings: true,
   sessions: true,
   checkpoints: true,
+  network: true,
 } as const satisfies Record<TopKey, true>
 const TOP_KEYS = Object.keys(TOP_KEY_SET) as readonly TopKey[]
 
@@ -449,6 +467,10 @@ const ACTION_SET = {
   compactNow: true,
   continueNew: true,
   dismissBudget: true,
+  leaveFullAccess: true,
+  restartAgent: true,
+  manageRules: true,
+  newChat: true,
 } as const satisfies Record<ActionId, true>
 const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
 
@@ -540,6 +562,12 @@ function parseIntent(value: unknown): Intent | undefined {
       if (!isShortText(id) || (decision !== 'allow-once' && decision !== 'deny')) return undefined
       return { type: 'answerApproval', id, decision }
     }
+    case 'answerSite': {
+      const id = value['id']
+      const allow = value['allow']
+      if (!isShortText(id) || typeof allow !== 'boolean') return undefined
+      return { type: 'answerSite', id, allow }
+    }
     case 'answerQuestion': {
       const id = value['id']
       const answers = value['answers']
@@ -556,6 +584,18 @@ function parseIntent(value: unknown): Intent | undefined {
       const thinking = value['thinking']
       if (!MODES.includes(mode as Mode) || typeof thinking !== 'boolean') return undefined
       return { type: 'newSession', mode: mode as Mode, thinking }
+    }
+    case 'newChat': {
+      const thinking = value['thinking']
+      return typeof thinking === 'boolean' ? { type: 'newChat', thinking } : undefined
+    }
+    case 'alwaysAllow': {
+      const id = value['id']
+      return isShortText(id) ? { type: 'alwaysAllow', id } : undefined
+    }
+    case 'setWebSearch': {
+      const on = value['on']
+      return typeof on === 'boolean' ? { type: 'setWebSearch', on } : undefined
     }
     case 'setMode': {
       const mode = value['mode']

@@ -12,12 +12,16 @@ import { fieldbookPaths } from '../src/paths.ts'
 import { sandboxFolders, sandboxRunnerCommand } from '../src/sandbox-runner.ts'
 import { JsExpression } from '../src/values.ts'
 
-const CONFIG = defaultConfig('YOUR-SERVER.local')
+// "Off": the setting the fixtures and the golden files were made with.
+const CONFIG = { ...defaultConfig('YOUR-SERVER.local'), options: { commandsNetwork: 'ask' as const, useAgentsHome: false } }
 // What the sandbox script is made for, for a person whose home folder is /home/you.
 const RUNNER = { bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(fieldbookPaths({ HOME: '/home/you' }, { isPrivateFolder: () => false })), home: '/home/you' }
 // Fieldbook's guard plugin, where the core would install it for that person.
 const GUARD = '/home/you/.local/share/fieldbook/core/dsh-plugins/fieldbook-guard.mjs'
 const OPTIONS: PatchOptions = { appVersion: '0.1.0', sandboxRunner: RUNNER, guardPlugin: GUARD }
+// The same with the proxy's folder and Node, for "Ask per site" and "Every site".
+const PROXY = { socketsDir: '/home/you/.local/share/fieldbook/proxy', nodePath: '/home/you/.local/share/fieldbook/node/24.22.3/bin/node' }
+const PROXY_OPTIONS: PatchOptions = { ...OPTIONS, sandboxRunner: { ...RUNNER, proxy: PROXY } }
 
 function withOptions(options: Partial<FieldbookConfig['options']>): FieldbookConfig {
   return { ...CONFIG, options: { ...CONFIG.options, ...options } }
@@ -44,13 +48,23 @@ function entry(patch: string, id: string): PatchEntry {
 
 const PINNED = JSON.parse(readFileSync(new URL('../../pin/rows-web.json', import.meta.url), 'utf8')) as { id: string; name: string }[]
 
+describe('"Ask per site" and "Every site" without the proxy', () => {
+  it.each(['per-site', 'every-site'] as const)('with %s and a sandbox script given no proxy, makes the script "Off" makes, which takes the network away, and says so to the agent', (network) => {
+    expect(generatePatch(withOptions({ commandsNetwork: network }), OPTIONS)).toBe(generatePatch(CONFIG, OPTIONS))
+  })
+})
+
 describe('the generated patch, byte for byte', () => {
   // Set FIELDBOOK_UPDATE_GOLDEN=1 to write these files again after a change that is meant.
   const golden: [name: string, config: FieldbookConfig, options: PatchOptions][] = [
     ['patch-ask.yml', CONFIG, OPTIONS],
     ['patch-allow.yml', withOptions({ commandsNetwork: 'allow' }), OPTIONS],
+    ['patch-per-site.yml', withOptions({ commandsNetwork: 'per-site' }), PROXY_OPTIONS],
+    ['patch-every-site.yml', withOptions({ commandsNetwork: 'every-site' }), PROXY_OPTIONS],
     ['patch-no-images.yml', { ...CONFIG, model: { ...CONFIG.model, images: false } }, OPTIONS],
     ['patch-https.yml', { ...CONFIG, server: { url: 'https://YOUR-SERVER.local' } }, OPTIONS],
+    // With web search: Outcrop's web tools in each preset that has them.
+    ['patch-web.yml', withOptions({ webSearch: true }), OPTIONS],
     // Without a sandbox script (no usable bwrap), but with the guard, as on such a computer.
     ['patch-no-sandbox.yml', CONFIG, { appVersion: '0.1.0', guardPlugin: GUARD }],
   ]
@@ -64,7 +78,7 @@ describe('the generated patch, byte for byte', () => {
 
   it('is the same every time, whatever the order of the keys it is given', () => {
     const shuffled = {
-      options: { useAgentsHome: false, commandsNetwork: 'ask' },
+      options: { webSearch: false, useAgentsHome: false, commandsNetwork: 'ask' },
       model: { images: true, contextWindow: 262144, id: 'qwen3.8-flash-next' },
       server: { url: 'http://YOUR-SERVER.local:8080' },
       version: 1,
@@ -241,8 +255,8 @@ describe('the generated patch, as dsh reads it', () => {
     }
   })
 
-  it('leaves the working_directory row alone', () => {
-    expect(entries(patch).filter((candidate) => candidate.id === 'tool-working-directory')).toEqual([])
+  it("switches dsh's own working_directory row off, which every agent preset has itself and the chat has not", () => {
+    expect(entries(patch).filter((candidate) => candidate.id === 'tool-working-directory')).toEqual([{ id: 'tool-working-directory', disabled: true }])
   })
 
   it("adds Fieldbook's guard plugin by its path, with its reason above it, and no configuration", () => {
@@ -264,9 +278,24 @@ describe('the generated patch, as dsh reads it', () => {
     expect(rows.map((row) => row.id)).toEqual(ALL_PRESET_IDS.map((id) => `preset-${id}`))
     expect(rows.map((row) => row.config.id)).toEqual([...ALL_PRESET_IDS])
     for (const [index, id] of ALL_PRESET_IDS.entries()) {
-      expect(rows[index]).toEqual({ id: `preset-${id}`, name: '@deepseek-ai/dsh-agent-preset', config: { id, plugins: presetPlugins(id, { commandsAskForNetwork: true, gitReadOnly: true }) } })
+      expect(rows[index]).toEqual({ id: `preset-${id}`, name: '@deepseek-ai/dsh-agent-preset', config: { id, plugins: presetPlugins(id, { commandsAskForNetwork: true, gitReadOnly: true, webServer: undefined }) } })
     }
     for (const id of ALL_PRESET_IDS) expect(patch.match(new RegExp(`^ {4}- id: preset-${id}$`, 'gm'))).toHaveLength(1)
+  })
+
+  it("gives the presets with web search Outcrop's web tools at the configured server only while config.json's webSearch is on", () => {
+    type Preset = { id: string; config: { plugins: { id: string; name: string; config?: { url?: string } }[] } }
+    const presetsOf = (text: string): Preset[] => (entries(text).at(-1)?.insert ?? []) as Preset[]
+    const off = presetsOf(patch)
+    expect(JSON.stringify(off)).not.toContain('mcp')
+    expect(patch).not.toContain('/tools/mcp')
+    const on = presetsOf(generatePatch(withOptions({ webSearch: true }), OPTIONS))
+    for (const preset of on) {
+      const clients = preset.config.plugins.filter((plugin) => plugin.name === '@deepseek-ai/dsh-mcp-client')
+      expect(clients.map((client) => client.config?.url), preset.id).toEqual(preset.id.endsWith('x') ? ['http://YOUR-SERVER.local:8080/tools/mcp'] : [])
+    }
+    // Everything else of the presets is the same either way.
+    expect(on.map((preset) => ({ ...preset, config: { ...preset.config, plugins: preset.config.plugins.filter((plugin) => plugin.id !== 'mcp-web') } }))).toEqual(off)
   })
 
   it("carries dsh's plan-mode text and Fieldbook's sentences unchanged", () => {
@@ -301,18 +330,19 @@ describe('the sandbox row, and the sentences about the repository and the networ
   })
 
   it('tells the agent the repository is read-only whenever a script runs the commands, and to ask for the network only when commands must ask', () => {
-    // In the order of ALL_PRESET_IDS: fieldbook, -g, -s, -gs, -sw, -gsw, -chat. The four with subagents are told how
-    // to wait for one.
+    // In the order of ALL_PRESET_IDS: fieldbook, -g, -s, -gs, -sw, -gsw, -chat, then the six with web search, in the
+    // same order. Those with subagents are told how to wait for one.
     const links = FILE_LINKS_SENTENCE
     const wait = `${FILE_LINKS_SENTENCE}\n\n${SUBAGENT_WAIT_SENTENCE}`
     const git = (suffix: string): string => `${suffix}\n\n${GIT_READ_ONLY_SENTENCE}`
     const ask = (suffix: string): string => `${git(suffix)}\n\n${NETWORK_SENTENCE}`
-    expect(suffixes(withOptions({ commandsNetwork: 'ask' }), OPTIONS)).toEqual([ask(links), ask(links), ask(wait), ask(wait), ask(wait), ask(wait), ''])
-    expect(suffixes(withOptions({ commandsNetwork: 'allow' }), OPTIONS)).toEqual([git(links), git(links), git(wait), git(wait), git(wait), git(wait), ''])
+    const six = (each: (suffix: string) => string): string[] => [each(links), each(links), each(wait), each(wait), each(wait), each(wait)]
+    expect(suffixes(withOptions({ commandsNetwork: 'ask' }), OPTIONS)).toEqual([...six(ask), '', ...six(ask)])
+    expect(suffixes(withOptions({ commandsNetwork: 'allow' }), OPTIONS)).toEqual([...six(git), '', ...six(git)])
     expect(generatePatch(withOptions({ commandsNetwork: 'allow' }), OPTIONS)).not.toContain('no network access')
     for (const network of ['ask', 'allow'] as const) {
       const options = { appVersion: '0.1.0', guardPlugin: GUARD }
-      expect(suffixes(withOptions({ commandsNetwork: network }), options)).toEqual([links, links, wait, wait, wait, wait, ''])
+      expect(suffixes(withOptions({ commandsNetwork: network }), options)).toEqual([...six((suffix) => suffix), '', ...six((suffix) => suffix)])
       expect(generatePatch(withOptions({ commandsNetwork: network }), options)).not.toContain('no network access')
       expect(generatePatch(withOptions({ commandsNetwork: network }), options)).not.toContain('read-only to commands')
     }

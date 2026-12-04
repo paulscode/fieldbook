@@ -1,7 +1,7 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
 import { CheckpointRequestError } from '@fieldbook/shared'
-import type { CheckpointAvailability, GoalState, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, GoalState, NetworkMode, NetworkQuestion, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionMatch, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, GoalAction, GoalKeep, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
@@ -35,11 +35,12 @@ interface FakeSession {
   seq: number
   turn: number
   mode: Mode
+  /** The agent preset it was made with. */
+  preset: string
   title: string | undefined
   updatedAt: number
   running: boolean
   parent: string | undefined
-  preset: string
   /** Its goal, as dsh's goal service would have it. */
   goal: FakeGoal | undefined
 }
@@ -134,7 +135,7 @@ export class FakeBackend implements AgentBackend {
         parentSessionId: session.parent,
         origin: session.parent === undefined ? undefined : 'subagent',
         title: session.title,
-        projections: { ...(session.title === undefined ? {} : { title: session.title }), goal: session.goal === undefined ? null : { goal: { id: session.goal.id } } },
+        projections: { ...(session.title === undefined ? {} : { title: session.title }), goal: session.goal === undefined ? null : { goal: { id: session.goal.id } }, permissions: { currentValue: session.mode === 'fullAccess' ? 'danger-full-access' : session.mode === 'edit' ? 'workspace-write' : 'read-only' } },
       }))
   }
 
@@ -142,7 +143,7 @@ export class FakeBackend implements AgentBackend {
   addSession(options: { readonly cwd: string; readonly title?: string; readonly updatedAt?: number; readonly running?: boolean; readonly parent?: string; readonly turns?: number; readonly preset?: string }): string {
     // As dsh names them: `session-<uuid>`, and a subagent's session a bare UUID.
     const id = options.parent === undefined ? `session-${randomUUID()}` : randomUUID()
-    this.#sessions.set(id, { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: options.turns ?? 1, mode: 'edit', title: options.title, updatedAt: options.updatedAt ?? 0, running: options.running ?? false, parent: options.parent, preset: options.preset ?? 'fieldbook', goal: undefined })
+    this.#sessions.set(id, { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: options.turns ?? 1, mode: 'edit', preset: options.preset ?? 'fieldbook', title: options.title, updatedAt: options.updatedAt ?? 0, running: options.running ?? false, parent: options.parent, goal: undefined })
     return id
   }
 
@@ -217,7 +218,7 @@ export class FakeBackend implements AgentBackend {
   async createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle> {
     this.created.push(options)
     const id = `session-${randomUUID()}`
-    const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode, title: undefined, updatedAt: Date.now(), running: false, parent: undefined, preset: options.preset, goal: undefined }
+    const session: FakeSession = { id, cwd: options.cwd, handlers: [], log: [], seq: 0, turn: 0, mode: options.mode, preset: options.preset, title: undefined, updatedAt: Date.now(), running: false, parent: undefined, goal: undefined }
     this.#sessions.set(id, session)
     this.#emit(session, 'permission/preset', { preset: presetOf(options.mode) })
     if (options.mode === 'plan') this.#emit(session, 'plan/mode', { active: true })
@@ -288,6 +289,11 @@ export class FakeBackend implements AgentBackend {
   record(sessionId: string, type: string, data: unknown): void {
     const session = this.#sessions.get(sessionId)
     if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    // A change of permission another client makes is the session's mode from then on, in the list too.
+    const preset = type === 'permission/preset' ? (data as { preset?: unknown }).preset : undefined
+    if (preset === 'danger-full-access') session.mode = 'fullAccess'
+    else if (preset === 'workspace-write') session.mode = 'edit'
+    else if (preset === 'read-only' && session.mode !== 'plan') session.mode = 'askBeforeEdits'
     this.#emit(session, type, data)
   }
 
@@ -571,6 +577,24 @@ export class FakeBackend implements AgentBackend {
     }
   }
 
+  /** Give a session another preset, as if it had been made with it. */
+  setPreset(sessionId: string, preset: string): void {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.preset = preset
+  }
+
+  /** Sessions taken out of Full access by `leaveFullAccess`, in order. */
+  readonly leftFullAccess: string[] = []
+
+  async leaveFullAccess(sessionId: string): Promise<void> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    this.leftFullAccess.push(sessionId)
+    session.mode = 'edit'
+    this.#emit(session, 'permission/preset', { preset: 'workspace-write' })
+  }
+
   readonly #jobFollowers = new Map<string, Set<{ onOutput(text: string): void; onEnd(): void }>>()
   /** Jobs whose output a client follows, by ID. */
   readonly followedJobs: string[] = []
@@ -673,6 +697,34 @@ export class FakeBackend implements AgentBackend {
     }
     this.forgotten.push(...sessionIds)
     for (const id of sessionIds) this.checkpoints.delete(id)
+  }
+
+  readonly #siteListeners = new Set<(questions: readonly NetworkQuestion[], mode: NetworkMode) => void>()
+  /** The network proxy's questions waiting now, as `setSiteQuestions` last gave them. */
+  siteQuestions: readonly NetworkQuestion[] = []
+  siteMode: NetworkMode = 'per-site'
+  /** Every answer to a site's question, in order. */
+  readonly siteAnswers: { readonly id: string; readonly allow: boolean }[] = []
+
+  onSiteQuestions(listener: (questions: readonly NetworkQuestion[], mode: NetworkMode) => void): Disposable {
+    this.#siteListeners.add(listener)
+    if (this.siteQuestions.length > 0) listener(this.siteQuestions, this.siteMode)
+    return { dispose: () => this.#siteListeners.delete(listener) }
+  }
+
+  /** The agent's proxy asks these now (none answered meanwhile): every window hears it. */
+  setSiteQuestions(questions: readonly NetworkQuestion[], mode: NetworkMode = this.siteMode): void {
+    this.siteQuestions = questions
+    this.siteMode = mode
+    for (const listener of [...this.#siteListeners]) listener(questions, mode)
+  }
+
+  async answerSiteQuestion(id: string, allow: boolean): Promise<'allowed' | 'denied' | 'gone'> {
+    this.siteAnswers.push({ id, allow })
+    if (!this.siteQuestions.some((question) => question.id === id)) return 'gone'
+    // The agent drops the question once it is answered.
+    this.setSiteQuestions(this.siteQuestions.filter((question) => question.id !== id))
+    return allow ? 'allowed' : 'denied'
   }
 
   async dispose(): Promise<void> {

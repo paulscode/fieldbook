@@ -4,6 +4,7 @@ export type { AtomicWriteOptions } from './atomic.ts'
 export { NotPlainFileError, readPlainFile } from './plain-file.ts'
 export {
   canonicalJson,
+  COMMANDS_NETWORK_SETTINGS,
   CONFIG_VERSION,
   ConfigError,
   configHash,
@@ -16,9 +17,10 @@ export {
   parseConfig,
   saveConfig,
   ServerAddressError,
+  throughProxy,
   validateConfig,
 } from './config.ts'
-export type { CommandsNetwork, ConfigProblem, ConfigValidation, FieldbookConfig } from './config.ts'
+export type { ChosenNetwork, CommandsNetwork, ConfigProblem, ConfigValidation, FieldbookConfig } from './config.ts'
 export { CredentialsError, readToken, removeToken, TOKEN_REF, writeToken } from './credentials.ts'
 export type { CredentialsErrorCode, CredentialsWriteOptions } from './credentials.ts'
 export { DumpError, parseDump } from './dump.ts'
@@ -38,20 +40,28 @@ export {
   DEFAULT_PRESET_ID,
   FILE_LINKS_SENTENCE,
   GIT_READ_ONLY_SENTENCE,
+  MCP_CLIENT_PACKAGE,
   NETWORK_SENTENCE,
   PLAN_MODE_SECTION,
   PRESET_PACKAGE,
+  presetHasWeb,
   presetIdFor,
+  PROXY_EVERY_SITE_SENTENCE,
+  PROXY_NETWORK_SENTENCE,
   presetPlugins,
   presetRowId,
   SUBAGENT_WAIT_SENTENCE,
+  WEB_ROW_ID,
+  WEB_SERVER_NAME,
+  webToolsRow,
+  webToolsUrl,
 } from './presets.ts'
 export type { AgentPresetId, PluginRow, PresetChoices, PresetId, PresetSettings } from './presets.ts'
 export { GUARD_ROW_ID, MODEL_MAX_OUTPUT_TOKENS, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel, PROVIDER_ID } from './rows.ts'
 export type { InsertedPlugin, InsertedRow, PatchModel, PatchOptions, PatchSection, RowRule } from './rows.ts'
 export { checkGuardCopy, checkGuardPlugin, GUARD_PLUGIN_SHA256, GUARD_PLUGIN_SOURCE, guardCopyIn, guardPluginDigest, writeGuardCopy } from './guard.ts'
 export type { GuardFinding } from './guard.ts'
-export { hiddenByRule, sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript } from './sandbox-runner.ts'
+export { FORWARDER, hiddenByRule, PROXY_PORT, PROXY_SOCKET, PROXY_URL, PROXY_VARIABLES, sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript } from './sandbox-runner.ts'
 export type { SandboxRunnerOptions } from './sandbox-runner.ts'
 export { checkSessionFolder } from './session-folder.ts'
 export type { SessionFolderCheck, SessionFolderProblem } from './session-folder.ts'
@@ -187,7 +197,7 @@ export { capacityFromStatus, subagentLimit, UNREPORTED_CAPACITY } from './outcro
 export type { ServerCapacity, SubagentLimitDecision, SubagentLimitInput, SubagentSetting } from './outcrop/limit.ts'
 export { agentFiles, readAgentRecord } from './agent/files.ts'
 export type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './agent/files.ts'
-export { checkSocketsFile, InstallError, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor, SOCKETS_FILE, socketsFileOf, writeInstall, writeSocketsFile } from './agent/install.ts'
+export { checkSocketsFile, InstallError, PinFilesError, readInstall, readPinFiles, proxySocketsDir, resolveDshLauncher, sandboxRunnerFor, SOCKETS_FILE, socketsFileOf, writeInstall, writeSocketsFile } from './agent/install.ts'
 export type { DshLauncher, InstallRecord, PinFiles, SandboxProblem, SandboxProblemKind, SandboxRecord } from './agent/install.ts'
 export { checkPlan, checkPlanDump, checkPlanFiles, dumpProgram, NotSetUpError, planStart, webProgram, writePlanCopies } from './agent/plan.ts'
 export type { DumpCheck, PlanOptions, StartPlan } from './agent/plan.ts'
@@ -218,3 +228,7 @@ export { MAX_UNDO_PATHS } from './agent/control.ts'
 export { checkpointSettingsOf, DEFAULT_CHECKPOINT_SETTINGS } from './checkpoints/service.ts'
 export type { CheckpointSettings } from './checkpoints/service.ts'
 export type { CheckpointOptions } from './config.ts'
+export { answerNetworkQuestion, networkQuestions, parseNetworkQuestion, POLL_WAIT_MS, rebindingWords, watchNetworkQuestions } from './proxy/client.ts'
+export type { NetworkMode, NetworkQuestions, NetworkWatchOptions } from './proxy/client.ts'
+export type { NetworkQuestion, SiteAnswer } from './proxy/policy.ts'
+export { siteLabel } from './proxy/sites.ts'

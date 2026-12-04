@@ -20,6 +20,12 @@ below; without them it is skipped and says why.
 | `npm_config_cache` | npm's cache, holding the pin's packages (one `npm ci` of the pin with it fills it): setup's npm installs DeepSeek Harness from it, offline | `setup.test.ts` |
 | `FIELDBOOK_DSH_RUN_DIR` | Optional: an empty folder for the dump test's dsh to start in; a new one in the temporary folder when unset. Never this repository: dsh reads a `.env` in the folder it starts in | `lockdown.dump.test.ts` |
 
+The chat and web search tests (`shared/test/integration/chat.test.ts`, `web-search.test.ts`) put a proxy of their own
+between dsh and the test server (`model-proxy.ts`), which config.json names as the server: it records the model's
+requests, answers Outcrop's MCP endpoint itself as a stand-in for its web tools (the dev stack's token has no `web`
+scope, so its own endpoint refuses it, which one test also shows), and, for the chat, answers the model's request
+itself with a call to a tool, which the dev stack's fake engine never makes for a tool it is not offered.
+
 The extension's own tests in VS Code (`extension/test/vscode`) need neither dsh nor a server: `xvfb-run -a npm run
 test:vscode --workspace extension` downloads VS Code into `extension/.vscode-test/` and runs it with a throwaway
 profile, extensions folder and workspace, under `xvfb-run` so that no window opens on the display: once with one

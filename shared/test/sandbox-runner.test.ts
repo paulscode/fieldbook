@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../src/paths.ts'
-import { sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript } from '../src/sandbox-runner.ts'
+import { FORWARDER, PROXY_SOCKET, PROXY_VARIABLES, sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript } from '../src/sandbox-runner.ts'
 import type { SandboxRunnerOptions } from '../src/sandbox-runner.ts'
 import { testFolder } from './test-folder.ts'
 
@@ -117,7 +117,7 @@ describe('sandboxRunnerScript: the text', () => {
   })
 
   it('refuses a network setting it does not know', () => {
-    expect(() => sandboxRunnerScript({ ...PATHS, network: 'never' as 'ask' })).toThrow('network must be "ask" or "allow"')
+    expect(() => sandboxRunnerScript({ ...PATHS, network: 'never' as 'ask' })).toThrow('network must be "per-site", "every-site", "ask" or "allow"')
   })
 })
 
@@ -158,10 +158,10 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     rmSync(root, { recursive: true, force: true })
   })
 
-  function run(network: 'ask' | 'allow', args: readonly string[], more: Partial<SandboxRunnerOptions> = {}): { status: number | null; args: string[]; stderr: string } {
+  function run(network: SandboxRunnerOptions['network'], args: readonly string[], more: Partial<SandboxRunnerOptions> = {}, env: Record<string, string | undefined> = process.env): { status: number | null; args: string[]; stderr: string } {
     // As dsh runs it: runnerCommand, then bwrap's arguments, "--" and the command.
     const [shell = '', ...rest] = sandboxRunnerCommand({ ...paths(), ...more, network })
-    const result = spawnSync(shell, [...rest, ...args], { encoding: 'utf8', timeout: 10_000 })
+    const result = spawnSync(shell, [...rest, ...args], { encoding: 'utf8', timeout: 10_000, env })
     const printed = result.stdout === '' ? [] : result.stdout.split('\0').slice(0, -1)
     return { status: result.status, args: printed, stderr: result.stderr }
   }
@@ -313,6 +313,68 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
 
   it('adds its arguments once, before the first "--" only', () => {
     expect(run('ask', ['--', '--', '--']).args).toEqual([...ASK, ...hides(), '--', '--'])
+  })
+
+  describe('with the proxy ("Ask per site" and "Every site")', () => {
+    // Short enough for a socket's path, with a quote and a space in it.
+    let socketsDir = ''
+    const sockets = (): string => socketsDir
+    const NODE = '/opt/fieldbook node/bin/node'
+    const proxy = (): Partial<SandboxRunnerOptions> => ({ proxy: { socketsDir: sockets(), nodePath: NODE } })
+    const VARIABLES = PROXY_VARIABLES.flatMap(([name, value]) => ['--setenv', name, value])
+    const FORWARDING = ['/bin/sh', '-c', `exec; r=$(NODE_OPTIONS= NODE_USE_ENV_PROXY= "$1" -e "$2" ${PROXY_SOCKET} </dev/null 2>/dev/null 7>&- &); shift 2; if [ "$r" != ready ]; then echo "fieldbook-sandbox: Fieldbook's network proxy could not start in the sandbox, so this command has no network" >&2; fi; exec "$@"`, 'fieldbook-sandbox', NODE, FORWARDER]
+    const servers: ReturnType<typeof createServer>[] = []
+    beforeAll(async () => {
+      socketsDir = join(mkdtempSync(join(testFolder(), 'fbp-')), "p 'x")
+      mkdirSync(sockets(), { recursive: true })
+      for (const name of ['session-1', 'other']) {
+        const server = createServer()
+        await new Promise<void>((resolve, reject) => server.once('error', reject).listen(join(sockets(), name), resolve))
+        servers.push(server)
+      }
+      writeFileSync(join(sockets(), 'plain-file'), '')
+      symlinkSync(join(sockets(), 'other'), join(sockets(), 'linked'))
+    })
+    afterAll(async () => {
+      await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))))
+      rmSync(join(socketsDir, '..'), { recursive: true, force: true })
+    })
+    const env = (sessionId: string | undefined): Record<string, string | undefined> => ({ PATH: process.env['PATH'], ...(sessionId === undefined ? {} : { DSH_SESSION_ID: sessionId }) })
+
+    it.each(['per-site', 'every-site'] as const)('with %s, mounts the socket of the session dsh names, sets the proxy variables, and starts the forwarder before the command', (network) => {
+      const result = run(network, ['--', 'curl', 'https://example.com'], proxy(), env('session-1'))
+      expect(result.stderr).toBe('')
+      const head = folders().slice(0, -1)
+      expect(result.args).toEqual([...ASK, ...hides().slice(0, -(head.length + 1)), ...head, '--ro-bind', join(sockets(), 'session-1'), PROXY_SOCKET, ...VARIABLES, '--', ...FORWARDING, 'curl', 'https://example.com'])
+    })
+
+    it.each([
+      ['no session ID', undefined, ''],
+      ['a session ID with a slash', '../other', ''],
+      ['a session ID with a dot', 'a.b', ''],
+      ['a session ID too long', 'x'.repeat(65), 'not open'],
+      ['a session whose socket is not there', 'nobody', 'not open'],
+      ['a session whose socket is a link', 'linked', 'not open'],
+      ['a session whose "socket" is a plain file', 'plain-file', 'not open'],
+    ])('with %s, runs the command with no network and no proxy', (_name, sessionId, said) => {
+      const result = run('per-site', ['--', 'true'], proxy(), env(sessionId))
+      expect(result.args).toEqual([...ASK, ...hides(), 'true'])
+      expect(result.args).not.toContain(PROXY_SOCKET)
+      if (said === '') expect(result.stderr).toBe('')
+      else expect(result.stderr).toMatch(/network proxy is not open for this session yet, so this command has no network/)
+    })
+
+    it('closes the descriptors of protected files before it starts the forwarder', () => {
+      const project = folder('proxied', ['.git/'])
+      const result = run('per-site', ['--bind', project, project, '--', 'true'], proxy(), env('session-1'))
+      expect(result.args.slice(result.args.indexOf('--') + 1, result.args.indexOf('--') + 3)).toEqual(['/bin/sh', '-c'])
+      expect(result.args[result.args.indexOf('--') + 3]).toMatch(/^exec 3<&-; r=\$\(/)
+    })
+
+    it('refuses to be made without the proxy folder and Node', () => {
+      expect(() => sandboxRunnerScript({ ...paths(), network: 'per-site' })).toThrow(/need the proxy folder/)
+      expect(() => sandboxRunnerScript({ ...paths(), network: 'every-site', proxy: { socketsDir: 'relative', nodePath: NODE } })).toThrow(/proxy must be an absolute path/)
+    })
   })
 
   it('runs nothing when there is no "--" to put its arguments before', () => {

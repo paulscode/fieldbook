@@ -116,6 +116,25 @@ export class ServerMonitor {
     }
   }
 
+  /**
+   * Ask the status endpoint once now, whether or not a request is in flight: for what the token may do (web search),
+   * which the panel says when it matters. A server without the endpoint is not asked.
+   */
+  async refreshStatus(): Promise<void> {
+    if (this.#disposed || this.#status === null || this.#unreachable) return
+    if (this.#health !== undefined && Array.isArray(this.#health.features) && !this.#health.features.includes('status')) return
+    try {
+      const token = await this.#options.token()
+      if (token === undefined) return
+      this.#status = await (this.#options.getStatus ?? getStatus)(this.#options.serverUrl, token, { health: this.#health, timeoutMs: 3000, fetch: this.#fetch })
+      this.#statusError = undefined
+    } catch (error) {
+      if (error instanceof OutcropError && (error.code === 'unauthorized' || error.code === 'forbidden')) this.#statusError = error
+      return
+    }
+    this.#changed()
+  }
+
   /** Ask `/health` now ("Try now"), and again in ten seconds while the panel is shown. */
   async checkHealth(): Promise<void> {
     clearTimeout(this.#healthTimer)

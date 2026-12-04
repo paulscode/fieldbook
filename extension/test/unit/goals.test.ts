@@ -147,7 +147,7 @@ describe('goals, through the host', () => {
     await h.host.dispose()
   })
 
-  it('pauses a goal whose session is in a mode the panel no longer offers (Full access with its setting off)', async () => {
+  it('runs no goal round without the sandbox once Full access is no longer offered: the session goes back to "Edit this folder", or its goal is paused', async () => {
     const h = harness({ settings: { allowFullAccess: true } })
     await h.host.start()
     h.answer = true
@@ -158,8 +158,9 @@ describe('goals, through the host', () => {
     h.settings = { allowFullAccess: false }
     h.host.environmentChanged()
     h.backend.changeGoalElsewhere(sessionId, { round: true })
-    await until(() => h.backend.goalOf(sessionId)?.phase === 'paused', 'the goal paused')
-    expect(h.host.state.notices.find((notice) => notice.id === 'goal-mode')?.text).toContain('The goal was paused')
+    await until(() => h.host.state.conversation?.mode === 'edit' || h.backend.goalOf(sessionId)?.phase === 'paused', 'the sandbox back, or the goal paused')
+    // A round's message, or Resume, is refused while the session is in Full access: the guard every message goes through.
+    expect(h.host.state.conversation?.mode === 'fullAccess' && h.backend.goalOf(sessionId)?.phase === 'active').toBe(false)
     await h.host.dispose()
   })
 

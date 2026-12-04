@@ -168,9 +168,10 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     await writeToken(paths().credentialsFile, readFileSync(TOKEN_FILE, 'utf8').trim())
     const health = (await (await fetch(`${STACK}/health`)).json()) as { model: string; max_context: number; images: boolean }
     const base = defaultConfig(STACK)
-    config = { ...base, model: { id: health.model, contextWindow: health.max_context, images: health.images } }
+    config = { ...base, model: { id: health.model, contextWindow: health.max_context, images: health.images }, options: { ...base.options, commandsNetwork: 'ask' } }
     const bwrap = usableBwrap()
-    // The patch carries the script, made for this home.
+    // The patch carries the script, made for this home. dsh runs here without Fieldbook's supervisor, which keeps the
+    // proxy of "Ask per site" (network.test.ts tries that): so "Off".
     if (bwrap !== undefined) sandboxRunner = { bwrapPath: bwrap, ...sandboxFolders(paths()), home: scratch }
     writeFileSync(patchFile(), generatePatch(config, { appVersion: APP_VERSION, sandboxRunner, guardPlugin: GUARD }))
   }, 60_000)

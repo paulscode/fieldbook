@@ -1,12 +1,15 @@
 import { createHash } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { agentStatus, findAgent, GatewayClient, listSessions, readStoppedOnPurpose, resolveDshLauncher, stopAgent, turnCheckpoints, undoPlan, undoTurn, writeInstall } from '@fieldbook/shared'
+import { agentStatus, findAgent, findOrStartAgent, GatewayClient, listSessions, readStoppedOnPurpose, resolveDshLauncher, stopAgent, turnCheckpoints, undoPlan, undoTurn, writeInstall } from '@fieldbook/shared'
 import type { TurnCheckpoint } from '@fieldbook/shared'
-import { eventually, integrationSettings, linkedDsh, makeHome, scripted, testInstall } from '../../../../shared/test/integration/helpers.ts'
+import { eventually, integrationSettings, linkedDsh, makeHome, scripted, supervisorFor, testInstall } from '../../../../shared/test/integration/helpers.ts'
 import type { TestHome } from '../../../../shared/test/integration/helpers.ts'
 
 // Each test starts or drives dsh, which takes seconds; on a busy machine, more.
@@ -330,5 +333,73 @@ describe.skipIf(settings === undefined)('fieldbook status, when a check warns', 
     expect(agentLines).toContain(`\n  Warning: ${above} is a node_modules folder above dsh's install`)
     expect(JSON.parse((await runIn(home, home.env, ['agent', 'status', '--json'])).stdout)).toMatchObject({ state: 'ready', warnings: [{ code: 'ancestor-node-modules', warning: true }] })
     expect((await runIn(home, home.env, ['agent', 'stop', '--force'])).code).toBe(0)
+  })
+})
+
+// fieldbook run, asked on a terminal (a pseudo-terminal of util-linux's script) whether a command may reach a site
+// through Fieldbook's proxy, under the real bwrap. The agent is started first by the test's supervisor (the shared
+// test's serve.ts), whose stand-in DNS gives the test's server, on 127.0.0.2, an address on the internet; the built
+// command then finds that agent, as it would find one a VS Code window started.
+const SCRIPT = ['/usr/bin/script', '/bin/script'].find((path) => existsSync(path))
+const CURL = ['/usr/bin/curl', '/bin/curl'].find((path) => existsSync(path))
+const BWRAP = ['/usr/bin/bwrap', '/bin/bwrap'].find((path) => existsSync(path) && spawnSync(path, ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--unshare-net', '--', 'true']).status === 0)
+
+describe.skipIf(settings === undefined || SCRIPT === undefined || CURL === undefined || BWRAP === undefined)('fieldbook run, asking on the terminal for a site through the proxy', () => {
+  let home: TestHome
+  let site: Server
+  let port = 0
+
+  beforeAll(async () => {
+    if (settings === undefined || BWRAP === undefined) return
+    site = createServer((req, res) => res.end(`the site answers ${req.url ?? ''}\n`))
+    await new Promise<void>((resolve, reject) => site.once('error', reject).listen(0, '127.0.0.2', resolve))
+    port = (site.address() as AddressInfo).port
+    home = await makeHome(settings)
+    await writeInstall(home.paths.installJson, await testInstall(settings, BWRAP))
+    const dnsFile = join(home.root, 'dns.json')
+    writeFileSync(dnsFile, JSON.stringify({ 'site.test': ['93.184.216.34'], 'other.test': ['93.184.216.35'] }))
+    const agent = await findOrStartAgent(home.paths, { supervisor: supervisorFor(home, { network: { dnsFile, connectTo: { '93.184.216.34': '127.0.0.2', '93.184.216.35': '127.0.0.2' } } }), client: 'cli' })
+    await agent.dispose()
+  })
+
+  afterAll(async () => {
+    await home?.remove()
+    await new Promise((resolve) => site?.close(resolve))
+  })
+
+  /** Run the built command on a pseudo-terminal, answering `answer` once it asks about a site. */
+  function onTerminal(task: string, answer: string): Promise<{ code: number | null; output: string }> {
+    return new Promise((resolve) => {
+      const command = [process.execPath, CLI, 'run', task].map((word) => `'${word.replaceAll("'", "'\\''")}'`).join(' ')
+      const child = spawn(SCRIPT ?? 'script', ['-q', '-f', '-e', '-c', command, '/dev/null'], { cwd: home.project, env: { ...home.env, TERM: 'dumb' }, stdio: ['pipe', 'pipe', 'pipe'] })
+      let output = ''
+      let answered = false
+      const read = (chunk: Buffer): void => {
+        output += chunk.toString()
+        if (!answered && output.includes('for this session? [y/N]')) {
+          answered = true
+          child.stdin.write(`${answer}\r`)
+        }
+      }
+      child.stdout.on('data', read)
+      child.stderr.on('data', read)
+      child.on('exit', (code) => resolve({ code, output }))
+    })
+  }
+
+  it('asks y/N for the site, and an answer of yes lets the command reach it', async () => {
+    const result = await onTerminal(`Fetch it. [[call bash {"description":"Fetch","command":"${CURL} -sS http://site.test:${port}/yes"}]]`, 'y')
+    expect(result.output).toContain("A command wants to reach site.test:" + String(port) + " through Fieldbook's proxy.")
+    expect(result.output).toContain(`Allow site.test:${port} for this session? [y/N]`)
+    expect(result.output).toContain('the site answers /yes')
+    expect(result.code).toBe(0)
+  })
+
+  it('and an answer of no keeps the command from it, which hears why', async () => {
+    const result = await onTerminal(`Fetch it. [[call bash {"description":"Fetch","command":"${CURL} -sS http://other.test:${port}/no"}]]`, 'n')
+    expect(result.output).toContain(`Allow other.test:${port} for this session? [y/N]`)
+    expect(result.output).not.toContain('the site answers /no')
+    expect(result.output).toContain('The person did not allow other.test')
+    expect(result.code).toBe(0)
   })
 })

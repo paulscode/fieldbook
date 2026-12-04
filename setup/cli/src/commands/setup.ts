@@ -17,6 +17,7 @@ import {
   clearStoppedOnPurpose,
   checkToken,
   CredentialsError,
+  DEFAULT_OPTIONS,
   defaultConfig,
   fetchServerCa,
   findOrStartAgent,
@@ -53,7 +54,7 @@ import {
   writeSocketsFile,
   writeToken,
 } from '@fieldbook/shared'
-import type { AgentConnection, CommandsNetwork, FieldbookConfig, FieldbookPaths, InstallRecord, OutcropStatus, PairedToken, PairRequest, ServerCa, ServerTrust } from '@fieldbook/shared'
+import type { AgentConnection, ChosenNetwork, CommandsNetwork, FieldbookConfig, FieldbookPaths, InstallRecord, OutcropStatus, PairedToken, PairRequest, ServerCa, ServerTrust } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { Cancelled, terminalAsker } from '../ask.ts'
 import type { Asker } from '../ask.ts'
@@ -67,7 +68,7 @@ import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
 import { originOf, readTokenCa, readTokenHost, tokenIsFor, writeTokenCa, writeTokenHost } from '../token-host.ts'
 import { NO_LOG, Report, tilde } from '../report.ts'
-import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, describeSandbox, fixApparmor, LONG_SOCKET_SEARCH_MS, realBwrap, sandboxRecordOf, searchSockets, socketsToKeep } from '../sandbox.ts'
+import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, commandsNetworkWords, describeSandbox, fixApparmor, LONG_SOCKET_SEARCH_MS, realBwrap, sandboxRecordOf, searchSockets, socketsToKeep } from '../sandbox.ts'
 import type { SandboxFinding } from '../sandbox.ts'
 import { changedCaFix, describeFound, findServer, outcropHealth, ServerProblem, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import type { SchemeChoice, ServerFound } from '../server.ts'
@@ -77,7 +78,7 @@ import { architectureName, freeSpace, gitVersion, GLIBC_NEEDED, glibcVersion, in
 export const SETUP_HELP = `fieldbook setup: install Fieldbook on this computer and connect it to your Outcrop server
 
 Usage: fieldbook setup [--server NAME] [--pair | --token-file FILE] [--ca-sha256 FINGERPRINT] [--https | --http]
-                       [--fix-sandbox] [--yes] [--dry-run]
+                       [--network SETTING] [--fix-sandbox] [--yes] [--dry-run]
 
 Run from Fieldbook's release bundle as ./setup.sh with the same options; it installs Node first.
 
@@ -96,6 +97,9 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
                      it, with its own certificate authority once its fingerprint is confirmed (Fieldbook's requests
                      trust it for this server alone; the agent, for whatever it may sign), or one this computer
                      already trusts; otherwise HTTP.
+  --network SETTING  how the agent's commands reach the network, kept from then on: per-site (ask for each
+                     site, the default), every-site, or off (no network; a command asks to leave the sandbox).
+                     Where the sandbox cannot give it, setup says so and uses what it can.
   --fix-sandbox      on Ubuntu 24.04 and later, add the AppArmor profile that lets the sandbox start, with sudo,
                      after showing it and what it costs.
   --yes              answer yes to every question (needed when there is no terminal to ask on).
@@ -125,10 +129,15 @@ export interface SetupOptions {
   readonly fixSandbox: boolean
   readonly yes: boolean
   readonly dryRun: boolean
+  /** --network: the person's own choice of "Commands and the network". */
+  readonly network?: ChosenNetwork | undefined
 }
 
+/** --network's words, and the settings they name. */
+const NETWORK_WORDS: Readonly<Record<string, ChosenNetwork>> = { 'per-site': 'per-site', 'every-site': 'every-site', off: 'ask' }
+
 export async function setupCommand(argv: readonly string[], io: Io): Promise<number> {
-  const args = parseArgs(argv, ['https', 'http', 'pair', 'fix-sandbox', 'yes', 'dry-run', 'help'], ['server', 'token-file', 'ca-sha256'])
+  const args = parseArgs(argv, ['https', 'http', 'pair', 'fix-sandbox', 'yes', 'dry-run', 'help'], ['server', 'token-file', 'ca-sha256', 'network'])
   if (args.flags.has('help')) {
     io.out(SETUP_HELP)
     return EXIT.ok
@@ -136,12 +145,16 @@ export async function setupCommand(argv: readonly string[], io: Io): Promise<num
   if (args.words.length > 0) throw new UsageError(`fieldbook setup takes options only, not "${(args.words[0] ?? '').slice(0, 40)}".`)
   if (args.flags.has('https') && args.flags.has('http')) throw new UsageError('Give --https or --http, not both.')
   const tokenFile = args.values.get('token-file')
+  const networkWord = args.values.get('network')
+  const network = networkWord === undefined ? undefined : NETWORK_WORDS[networkWord]
+  if (networkWord !== undefined && network === undefined) throw new UsageError('--network is per-site, every-site or off.')
   if (tokenFile !== undefined && args.flags.has('pair')) throw new UsageError('Give --pair or --token-file, not both.')
   const givenFingerprint = args.values.get('ca-sha256')
   const caSha256 = givenFingerprint === undefined ? undefined : normalizeFingerprint(givenFingerprint)
   if (givenFingerprint !== undefined && caSha256 === undefined) throw new UsageError('--ca-sha256 takes a SHA-256 fingerprint: 64 hex digits, in pairs separated by colons, as the console shows it.')
   if (caSha256 !== undefined && args.flags.has('http')) throw new UsageError('--ca-sha256 is for HTTPS, and --http asks for plain HTTP: give one of them.')
   return new Setup(io, {
+    network,
     server: args.values.get('server'),
     tokenFile: tokenFile === undefined ? undefined : resolve(io.cwd, tokenFile),
     pair: args.flags.has('pair'),
@@ -310,7 +323,9 @@ class Setup {
       report.warn(`A proxy is set in your environment (${proxies.join(', ')}).`, "The agent reaches the server directly, not through it: setup puts the server in no_proxy for the agent. The commands the agent runs use the proxy.")
     }
 
-    let sandbox = await checkSandbox({ paths: this.#paths, env, socketRoots: overrides(env).socketRoots })
+    // The proxy's forwarder is tried with Fieldbook's own Node, or, before setup.sh has put it there (a dry run), with
+    // the Node this runs on, which is the same release.
+    let sandbox = await checkSandbox({ paths: this.#paths, env, socketRoots: overrides(env).socketRoots, nodePath: existsSync(nodePath) ? nodePath : process.execPath })
     if (sandbox.kind === 'apparmor' && this.#options.fixSandbox) sandbox = await this.#fixSandbox(sandbox)
     else if (this.#options.fixSandbox && sandbox.kind !== 'works') report.note('--fix-sandbox applies only where AppArmor stops bwrap (Ubuntu 24.04 and later), which is not the case here.')
     const words = describeSandbox(sandbox, installCommand(os, 'bubblewrap'))
@@ -863,15 +878,18 @@ class Setup {
     report.step(5, 'The configuration')
     const current = await this.#currentConfig()
     const previous = await readInstall(this.#paths.installJson).catch(() => undefined)
-    const network = commandsNetwork(current?.options.commandsNetwork, computer.sandbox, previous)
+    const requested = this.#options.network
+    // The person's choice, now or from before, kept as it is; what the sandbox gives now is worked out from it.
+    const chosen = requested ?? current?.options.commandsNetworkChosen
+    const network = commandsNetwork(chosen, current?.options.commandsNetwork, computer.sandbox)
     const base = defaultConfig(server.url)
     const config: FieldbookConfig = {
       ...base,
       server: server.ca === undefined ? base.server : { ...base.server, caSha256: server.ca.sha256, ...(server.httpUrl === undefined ? {} : { httpUrl: server.httpUrl }) },
       model: modelOf(server, token.status, base.model),
-      options: { commandsNetwork: network, useAgentsHome: current?.options.useAgentsHome ?? base.options.useAgentsHome },
+      options: optionsFor(current?.options, network, chosen),
     }
-    const networkWords = network === 'ask' ? 'commands ask before using the network' : 'commands may use the network ("Allowed")'
+    const networkWords = commandsNetworkWords(network)
     // The server's certificate authority before config.json, in a file named after its fingerprint: a run stopped
     // between the two leaves config.json naming the file it named before, which is still there.
     const ca = server.ca
@@ -891,9 +909,8 @@ class Setup {
         this.#changes.push('removed a certificate authority no longer used')
       }
     }
-    if (current !== undefined && current.options.commandsNetwork !== network) {
-      report.note(network === 'ask' ? 'The sandbox works now, so commands ask before using the network again.' : 'The sandbox cannot keep commands off the network here, so "Commands and the network" is now "Allowed".')
-    }
+    if (chosen !== undefined && chosen !== network) report.note(`This computer's sandbox cannot give the setting you chose (${chosen === 'ask' ? 'off' : chosen}), which is kept for when it can; until then ${commandsNetworkWords(network)}.`)
+    else if (current !== undefined && current.options.commandsNetwork !== network) report.note(networkChangeNote(current.options.commandsNetwork, network))
 
     const recorded = sandboxRecordOf(computer.sandbox, describeSandbox(computer.sandbox, undefined).headline)
     const { sandboxProblem } = recorded
@@ -942,7 +959,7 @@ class Setup {
 
     const home = env['HOME']
     // dsh loads the guard from a copy of its own in the data folder (guard.ts), as planStart has it.
-    const patch = generatePatch(config, { appVersion: VERSION, guardPlugin: guardCopyIn(this.#paths.dataDir), sandboxRunner: sandboxRunnerFor(this.#paths, record.sandbox, config.options.commandsNetwork, home !== undefined && home.startsWith('/') ? home : undefined) })
+    const patch = generatePatch(config, { appVersion: VERSION, guardPlugin: guardCopyIn(this.#paths.dataDir), sandboxRunner: sandboxRunnerFor(this.#paths, record.sandbox, config.options.commandsNetwork, home !== undefined && home.startsWith('/') ? home : undefined, computer.nodePath) })
     const currentPatch = await readFile(this.#paths.patchFile, 'utf8').catch(() => undefined)
     await this.#write(
       "DeepSeek Harness's patch",
@@ -1054,7 +1071,8 @@ class Setup {
       }
       report.detail(`The answer: ${answered.text}`)
       const preset = (await getStatus(server.url, token.token, { health: server.health, timeoutMs: 10_000, trust: trustOf(server) }).catch(() => null))?.engine.preset ?? token.status?.engine.preset
-      const commands = configured.config.options.commandsNetwork === 'allow' ? ' (The commands the agent runs may use the network: see step 1.)' : ''
+      const network = configured.config.options.commandsNetwork
+      const commands = network === 'allow' ? ' (The commands the agent runs may use the network: see step 1.)' : network === 'every-site' ? ' (The commands the agent runs reach every site on the internet through Fieldbook\'s proxy.)' : ''
       report.ok(`Your server answered in ${answered.seconds} s (the first question is the slow one).${preset === null || preset === undefined ? '' : ` Preset: ${preset}.`} Nothing is configured to leave your network.${commands}`)
     } finally {
       await agent.dispose()
@@ -1180,15 +1198,48 @@ export async function readTokenFile(file: string): Promise<string> {
 }
 
 /**
- * "Commands and the network": the person's setting, as long as the sandbox can give it. Where it cannot keep commands
- * off the network, "Allowed", which is what then happens. Where it can again and "Allowed" came from setup (the setting
- * before said it could not), "ask" again.
+ * config.json's options as setup writes them again: the network setting as setup works it out, the person's choice
+ * of it kept apart (`chosen`), and what the person (or the panel) chose kept: ~/.agents, and web search (left out
+ * while off, as the panel leaves it).
  */
-export function commandsNetwork(current: CommandsNetwork | undefined, sandbox: SandboxFinding, previous: InstallRecord | undefined): CommandsNetwork {
+export function optionsFor(current: FieldbookConfig['options'] | undefined, network: FieldbookConfig['options']['commandsNetwork'], chosen?: ChosenNetwork): FieldbookConfig['options'] {
+  return {
+    commandsNetwork: network,
+    ...(chosen === undefined ? {} : { commandsNetworkChosen: chosen }),
+    useAgentsHome: current?.useAgentsHome ?? DEFAULT_OPTIONS.useAgentsHome,
+    ...(current?.webSearch === true ? { webSearch: true } : {}),
+  }
+}
+
+/**
+ * "Commands and the network" as this computer's sandbox gives it now (PLAN §4.5), worked out at every run from the
+ * person's choice, which is kept apart (`commandsNetworkChosen`) and never replaced by what is used meanwhile:
+ * - where the sandbox cannot keep commands off the network: "Allowed", which is what then happens, whatever was
+ *   chosen (a chosen "Off" is kept as the choice, and is what the next run gives once the sandbox works);
+ * - a choice of "Ask per site" or "Every site": that, where the proxy works in the sandbox, "Off" where it does not;
+ * - a choice of "Off": "Off";
+ * - no choice: setup's default, "Ask per site", for a new install and for an install whose "Off" was setup's earlier
+ *   default; "Every site" in place of "Allowed" and for "Every site"; "Off" wherever the proxy does not work.
+ * @param chosen - the person's choice (--network now, or config.json's commandsNetworkChosen).
+ * @param current - config.json's setting as the last run left it.
+ */
+export function commandsNetwork(chosen: ChosenNetwork | undefined, current: CommandsNetwork | undefined, sandbox: SandboxFinding): CommandsNetwork {
   if (!canAsk(sandbox)) return 'allow'
-  if (current === undefined) return 'ask'
-  const couldNotAsk = previous !== undefined && (previous.sandbox === null || previous.sandbox.unusable?.ask !== undefined)
-  return current === 'allow' && couldNotAsk ? 'ask' : current
+  const proxy = sandbox.unusable['per-site'] === undefined && sandbox.unusable['every-site'] === undefined
+  const wanted: ChosenNetwork = chosen ?? (current === 'allow' || current === 'every-site' ? 'every-site' : 'per-site')
+  return wanted === 'ask' || !proxy ? 'ask' : wanted
+}
+
+/** What setup says when it changed the setting, from what it was to what it is now. */
+export function networkChangeNote(before: CommandsNetwork, now: CommandsNetwork): string {
+  if (now === 'allow') return 'The sandbox cannot keep commands off the network here, so "Commands and the network" is now "Allowed".'
+  if (before === 'allow' && now === 'every-site') {
+    return '"Commands and the network" was "Allowed", which "Every site" replaces: commands reach sites on the internet through Fieldbook\'s proxy, and no longer your desktop session or this computer\'s own services. A tool that ignores proxy settings (ssh, for one) asks to run outside the sandbox.'
+  }
+  if (before === 'ask' && now === 'per-site') return '"Commands and the network" is now "Ask per site", the new default: commands reach sites through Fieldbook\'s proxy, which asks you for each one. To keep "Off", run fieldbook setup --network off.'
+  if (now === 'ask' && (before === 'per-site' || before === 'every-site')) return 'Fieldbook\'s proxy cannot run in the sandbox here, so "Commands and the network" is now "Off": commands have no network, and ask to run outside the sandbox when they need it.'
+  if (now === 'ask') return 'The sandbox works now, so commands have no network again ("Off").'
+  return `"Commands and the network" is now: ${commandsNetworkWords(now)}.`
 }
 
 /**

@@ -301,12 +301,11 @@ describe('context, through the host', () => {
     await h.host.dispose()
   })
 
-  it('"Add Selection" and "Explain" attach the lines as the editor has them; Explain fills the message box', async () => {
+  it('"Add Selection" attaches the lines as the editor has them, and they are what goes', async () => {
     const h = harness({ folder })
     h.selection = { text: 'export const a = 1', language: 'typescript' }
     await h.host.start()
-    await h.host.attachSelection(join(folder, 'src/small.ts'), { start: 1, end: 1 }, true)
-    expect(h.drafts).toEqual(['Explain the attached code: what it does, and why.'])
+    await h.host.attachSelection(join(folder, 'src/small.ts'), { start: 1, end: 1 })
     expect(h.host.state.composer.offered).toEqual([{ kind: 'selection', path: 'src/small.ts', lines: { start: 1, end: 1 } }])
     // The editor's selection has moved on since: what was attached is what goes.
     h.selection = { text: 'something else', language: 'typescript' }

@@ -66,7 +66,7 @@ const tests: [string, () => Promise<void>][] = [
     'its commands are registered',
     async () => {
       const commands = await vscode.commands.getCommands(true)
-      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.showSessions', 'fieldbook.sessionsList', 'fieldbook.reopenLastSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus']) {
+      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.showSessions', 'fieldbook.sessionsList', 'fieldbook.reopenLastSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus', 'fieldbook.newChat', 'fieldbook.explain', 'fieldbook.manageRules', 'fieldbook.toggleWebSearch']) {
         assert.ok(commands.includes(id), `${id} is registered`)
       }
     },
@@ -127,6 +127,26 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(fake.answers.length, 0)
       await host.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'deny' })
       assert.deepEqual(fake.answers.map((answer) => answer.decision), ['rejected'])
+    },
+  ],
+  [
+    "a site the network proxy asks about shows a card in the panel; Deny goes back to the agent, Allow only asks for VS Code's dialog",
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      const sessionId = host.state.conversation?.sessionId ?? ''
+      const folder = host.state.folder?.path
+      fake.setSiteQuestions([
+        { id: 'q1', sessionId, askingSessionId: sessionId, folder, host: 'registry.npmjs.org', port: 443, label: 'registry.npmjs.org', lan: false, addresses: [], lookedUp: false, allowedAsInternet: false, askedAt: new Date().toISOString() },
+      ])
+      await until(() => panelState(testing.messages.sent)?.network.some((site) => site.id === 'q1' && site.openSession) === true, 'the card in the panel')
+      // VS Code refuses to show its dialog while its tests run: nothing is allowed.
+      await host.handle({ type: 'answerSite', id: 'q1', allow: true })
+      assert.deepEqual(fake.siteAnswers, [])
+      await host.handle({ type: 'answerSite', id: 'q1', allow: false })
+      assert.deepEqual(fake.siteAnswers, [{ id: 'q1', allow: false }])
+      await until(() => panelState(testing.messages.sent)?.network.length === 0, 'the card to go')
     },
   ],
   [
@@ -314,7 +334,7 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
-    'the editor\'s and the Explorer\'s menus attach a file, a selection and an explanation, each with its cost',
+    'the editor\'s and the Explorer\'s menus attach a file and a selection, each with its cost',
     async () => {
       const testing = api.testing
       assert.ok(testing)
@@ -324,7 +344,7 @@ const tests: [string, () => Promise<void>][] = [
       const extension = vscode.extensions.getExtension('paulscode.fieldbook')
       const menus = (extension?.packageJSON as { contributes: { menus: Record<string, { command: string }[]> } }).contributes.menus
       assert.ok(menus['explorer/context']?.some((item) => item.command === 'fieldbook.addFile'), 'Add File in the Explorer')
-      for (const id of ['fieldbook.addSelection', 'fieldbook.explain']) assert.ok(menus['editor/context']?.some((item) => item.command === id), `${id} in the editor's menu`)
+      for (const id of ['fieldbook.addSelection', 'fieldbook.addFile', 'fieldbook.explain']) assert.ok(menus['editor/context']?.some((item) => item.command === id), `${id} in the editor's menu`)
       const commands = await vscode.commands.getCommands(true)
       for (const id of ['fieldbook.addFile', 'fieldbook.addSelection', 'fieldbook.explain', 'fieldbook.fixProblem', 'fieldbook.mention', 'fieldbook.compact', 'fieldbook.continueInNewSession']) assert.ok(commands.includes(id), `${id} is registered`)
       const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
@@ -332,12 +352,11 @@ const tests: [string, () => Promise<void>][] = [
       // From the Explorer: the file, which is small, goes in the message.
       await vscode.commands.executeCommand('fieldbook.addFile', math, [math])
       await until(() => host.state.composer.costs.some((cost) => cost.key === 'file:math.js' && cost.inline), 'the file and its cost')
-      // A selection, then Explain: the lines as the editor has them, and the words in the message box.
+      // A selection: the lines as the editor has them.
       const editor = await vscode.window.showTextDocument(math)
       editor.selection = new vscode.Selection(1, 0, 2, 1)
-      await vscode.commands.executeCommand('fieldbook.explain')
+      await vscode.commands.executeCommand('fieldbook.addSelection')
       await until(() => host.state.composer.offered.some((chip) => chip.kind === 'selection' && chip.path === 'math.js' && chip.lines.start === 2 && chip.lines.end === 3), 'the selection')
-      await until(() => testing.messages.sent.some((message) => message.type === 'draft' && message.text.startsWith('Explain the attached code')), 'the words in the message box')
       assert.ok(host.state.composer.costs.some((cost) => cost.key === 'selection:2-3:math.js'), 'the selection has its cost')
       await vscode.commands.executeCommand('workbench.action.closeAllEditors')
       // A file outside the folder is refused, and said.
@@ -346,6 +365,61 @@ const tests: [string, () => Promise<void>][] = [
       await vscode.commands.executeCommand('fieldbook.addFile', vscode.Uri.file(outside))
       await until(() => host.state.notices.some((notice) => notice.text.startsWith('Fieldbook attaches only files inside this folder')), 'the refusal')
       assert.ok(!host.state.composer.offered.some((chip) => chip.kind === 'file' && chip.path.includes('outside')))
+    },
+  ],
+  [
+    '"Explain" on a selection in the editor opens a chat holding that selection, as selected, and nothing else',
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      // It is on the editor's own context menu, for a selection in a file.
+      const extension = vscode.extensions.getExtension<FieldbookApi>('paulscode.fieldbook')
+      const menus = (extension?.packageJSON as { contributes: { menus: Record<string, { command: string; when?: string }[]> } }).contributes.menus
+      assert.deepEqual(menus['editor/context']?.find((item) => item.command === 'fieldbook.explain')?.when, 'editorHasSelection && resourceScheme == file')
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
+      writeFileSync(join(workspace, 'explain.js'), 'export function add(a, b) {\n  return a + b\n}\n')
+      const editor = await vscode.window.showTextDocument(vscode.Uri.file(join(workspace, 'explain.js')))
+      editor.selection = new vscode.Selection(1, 2, 1, 14)
+      const sent = fake.prompts.length
+      await vscode.commands.executeCommand('fieldbook.explain')
+      await until(() => fake.prompts.length > sent, 'the chat to be sent the selection')
+      assert.deepEqual(fake.created.at(-1), { cwd: workspace, mode: 'askBeforeEdits', preset: 'fieldbook-chat', thinking: false })
+      assert.deepEqual(fake.prompts.at(-1)?.parts, [{ type: 'text', text: 'Explain this code.' }, { type: 'text', text: '@explain.js#L2\n```javascript\nreturn a + b\n```' }])
+      await until(() => panelState(testing.messages.sent)?.conversation?.preset === 'fieldbook-chat', 'the chat in the panel')
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors')
+    },
+  ],
+  [
+    "Full access, web search and an always-allow rule are only made in VS Code's own dialog, which VS Code refuses while its tests run: nothing widens",
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      const fieldbook = vscode.workspace.getConfiguration('fieldbook')
+      // Machine-scoped: a folder's settings cannot offer it, only the person's own.
+      const inspected = fieldbook.inspect('allowFullAccess')
+      assert.equal(inspected?.defaultValue, false)
+      await fieldbook.update('allowFullAccess', true, vscode.ConfigurationTarget.Global)
+      try {
+        await until(() => host.state.composer.modes.some((mode) => mode.mode === 'fullAccess'), 'Full access offered')
+        await host.newSession()
+        const modes = fake.modes.length
+        const raised = testing.dialogs.length
+        await host.handle({ type: 'setMode', mode: 'fullAccess' })
+        // The host raised VS Code's own dialog, which VS Code refused to show here: nothing changed.
+        assert.deepEqual(testing.dialogs.slice(raised), ['Switch this session to Full access?'])
+        assert.equal(fake.modes.length, modes)
+        assert.notEqual(host.state.conversation?.mode, 'fullAccess')
+        await host.handle({ type: 'setWebSearch', on: true })
+        assert.deepEqual(testing.dialogs.slice(raised + 1), ['Turn on web search for new sessions in this folder?'])
+        assert.notEqual(host.state.composer.webSearch?.on, true)
+      } finally {
+        await fieldbook.update('allowFullAccess', undefined, vscode.ConfigurationTarget.Global)
+      }
+      await until(() => !host.state.composer.modes.some((mode) => mode.mode === 'fullAccess'), 'Full access no longer offered')
+      // "Manage Always-Allow Rules" with none says so in the panel.
+      await vscode.commands.executeCommand('fieldbook.manageRules')
+      await until(() => host.state.notices.some((notice) => notice.text.startsWith('You have no always-allow rules.')), 'the rules notice')
     },
   ],
   [
@@ -411,11 +485,12 @@ const tests: [string, () => Promise<void>][] = [
       await until(() => !testing.visible(), 'the panel hidden')
       const eventId = fake.askApproval(sessionId, 'npm test')
       await vscode.commands.executeCommand('workbench.action.toggleAuxiliaryBar')
-      await until(() => testing.badge()?.value === 1, 'the badge')
-      assert.equal(testing.badge()?.tooltip, 'Fieldbook: 1 session needs you')
+      // What needs you is counted (a session finished unread, the chat an earlier test began, may be counted too).
+      await until(() => testing.badge()?.tooltip.startsWith('Fieldbook: 1 session needs you') === true, 'the badge')
+      const counted = testing.badge()?.value ?? 0
       // Answered in another window: gone here too.
       fake.requestGone(eventId)
-      await until(() => testing.badge() === undefined, 'the badge cleared')
+      await until(() => (testing.badge()?.value ?? 0) === counted - 1 && testing.badge()?.tooltip.includes('needs you') !== true, 'the badge without it')
     },
   ],
   [

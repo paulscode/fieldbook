@@ -40,6 +40,7 @@ import type {
   SessionRow,
   SessionStatus,
   SessionsView,
+  SiteQuestionView,
   StatusLine,
   SummaryItem,
   TextItem,
@@ -52,6 +53,7 @@ import type {
   TurnChanges,
   TurnOutcome,
   UserItem,
+  WebSearchView,
 } from './model.ts'
 
 export type Guard<T> = (value: unknown) => value is T
@@ -114,7 +116,32 @@ export function tagged<T>(tag: string, shapes: Readonly<Record<string, Guard<T>>
 // --- The model, field by field ---
 
 const MODES = oneOf<Mode>('edit', 'askBeforeEdits', 'plan', 'fullAccess')
-const ACTION_IDS = oneOf<ActionId>('install', 'update', 'checkAgain', 'startAgent', 'openFolder', 'manageTrust', 'runDoctor', 'showLog', 'retry', 'tryNow', 'sendAgain', 'continue', 'newSession', 'chooseFolder', 'openSession', 'showOutput', 'restoreSession', 'compactNow', 'continueNew', 'dismissBudget')
+const ACTION_IDS = oneOf<ActionId>(
+  'install',
+  'update',
+  'checkAgain',
+  'startAgent',
+  'openFolder',
+  'manageTrust',
+  'runDoctor',
+  'showLog',
+  'retry',
+  'tryNow',
+  'sendAgain',
+  'continue',
+  'newSession',
+  'chooseFolder',
+  'openSession',
+  'showOutput',
+  'restoreSession',
+  'leaveFullAccess',
+  'restartAgent',
+  'manageRules',
+  'newChat',
+  'compactNow',
+  'continueNew',
+  'dismissBudget',
+)
 const TONES = oneOf('info', 'warning', 'error')
 
 const isLineRange = record<LineRange>({ start: isNumber, end: isNumber })
@@ -201,6 +228,11 @@ const isApproval = record<ApprovalItem>({
   state: oneOf('waiting', 'allowed', 'denied', 'gone'),
   answerable: isBoolean,
   confirmation: optional(oneOf('full-access', 'protected-file')),
+  ruleOffered: optional(isBoolean),
+  byRule: optional(isBoolean),
+  byFolder: optional(isBoolean),
+  pathUnclear: optional(isBoolean),
+  guardReason: optional(isString),
 })
 const isQuestion = record<Question>({
   id: isString,
@@ -324,6 +356,8 @@ const isComposer = record<Composer>({
   costs: arrayOf(record<ChipCost>({ key: isString, tokens: isNumber, inline: isBoolean, text: isString, detail: isString })),
   attach: record<Composer['attach']>({ images: isBoolean, problems: isBoolean, changes: isBoolean }),
   meter: record<Composer['meter']>({ compact: isBoolean, continueNew: isBoolean }),
+  webSearch: optional(record<WebSearchView>({ on: isBoolean, state: oneOf('ready', 'restart', 'agent-off', 'no-scope'), ask: isBoolean, session: optional(oneOf('on', 'off', 'not-loaded')) })),
+  chatCost: optional(isString),
 })
 const isNotice = record<PanelNotice>({ id: isString, tone: TONES, text: isString, actions: arrayOf(isAction) })
 const isSettings = record<PanelSettings>({ sendWithEnter: isBoolean, showThinking: oneOf('folded', 'open', 'hidden') })
@@ -340,6 +374,7 @@ const isSessionRow = record<SessionRow>({
   current: isBoolean,
   archived: isBoolean,
   parentId: optional(isString),
+  fullAccess: optional(isBoolean),
 })
 const isSessions = record<SessionsView>({
   shown: isBoolean,
@@ -377,6 +412,19 @@ const isTurnChanges = record<TurnChanges>({
   canBranch: isBoolean,
 })
 const isCheckpoints = record<CheckpointsView>({ off: optional(isString), turns: arrayOf(isTurnChanges) })
+const isSiteQuestion = record<SiteQuestionView>({
+  id: isString,
+  label: isString,
+  host: isString,
+  port: isNumber,
+  lan: isBoolean,
+  addresses: arrayOf(isString),
+  subagent: isBoolean,
+  openSession: isBoolean,
+  session: isString,
+  lookedUp: isBoolean,
+  allowedAsInternet: isBoolean,
+})
 
 /** Every field of the state but the conversation: a `set` patch is checked by its key's guard. */
 export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversation'>]-?: Guard<PanelState[K]> } = {
@@ -391,6 +439,7 @@ export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversat
   settings: isSettings,
   sessions: isSessions,
   checkpoints: optional(isCheckpoints),
+  network: arrayOf(isSiteQuestion),
 }
 
 export const isPanelState = record<PanelState>({ ...STATE_FIELDS, conversation: optional(isConversation) })

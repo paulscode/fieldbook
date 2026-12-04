@@ -4,6 +4,7 @@
 import { lstat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
+import { COMMANDS_NETWORK_SETTINGS, throughProxy } from '../config.ts'
 import type { CommandsNetwork } from '../config.ts'
 import type { DumpRow } from '../dump.ts'
 import { parsePinnedDefaults, parsePinnedRows } from '../lockdown.ts'
@@ -98,7 +99,7 @@ export interface SandboxProblem {
   readonly message: string
 }
 
-const NETWORK_SETTINGS: readonly CommandsNetwork[] = ['ask', 'allow']
+const NETWORK_SETTINGS: readonly CommandsNetwork[] = COMMANDS_NETWORK_SETTINGS
 
 const PROBLEM_KINDS: readonly SandboxProblemKind[] = ['bwrap-missing', 'apparmor', 'refused', 'script']
 
@@ -106,7 +107,8 @@ const PROBLEM_KINDS: readonly SandboxProblemKind[] = ['bwrap-missing', 'apparmor
  * What the sandbox script is made for on this computer, with one setting of "Commands and the network" (the patch
  * adds that): nothing where install.json records no bwrap that works, or where the script failed with this setting
  * when it was tried, and dsh's own sandbox is used. Fieldbook's own folders are hidden, with its copies of Node and dsh
- * readable (sandboxFolders).
+ * readable (sandboxFolders). With `per-site` and `every-site`, the proxy's folder of sockets and the Node its
+ * forwarder runs with: the Node that runs dsh (`nodePath`).
  * @param home - the person's home folder, where Docker Desktop keeps its sockets; `undefined` when not known.
  */
 export function sandboxRunnerFor(
@@ -114,9 +116,22 @@ export function sandboxRunnerFor(
   sandbox: InstallRecord['sandbox'],
   network: CommandsNetwork,
   home: string | undefined,
+  nodePath: string,
 ): Omit<SandboxRunnerOptions, 'network'> | undefined {
-  if (sandbox === null || sandbox.unusable?.[network] !== undefined) return undefined
-  return { bwrapPath: sandbox.bwrap, ...sandboxFolders(paths), home, socketsFile: socketsFileOf(paths) }
+  if (sandbox === null) return undefined
+  // "Ask per site" or "Every site" where the proxy could not be made to work in the sandbox: the script without it,
+  // which takes the network away ("Off"), rather than none, which would leave commands the network.
+  if (throughProxy(network) && sandbox.unusable?.[network] !== undefined && sandbox.unusable.ask === undefined) {
+    return { bwrapPath: sandbox.bwrap, ...sandboxFolders(paths), home, socketsFile: socketsFileOf(paths) }
+  }
+  if (sandbox.unusable?.[network] !== undefined) return undefined
+  return {
+    bwrapPath: sandbox.bwrap,
+    ...sandboxFolders(paths),
+    home,
+    socketsFile: socketsFileOf(paths),
+    ...(throughProxy(network) ? { proxy: { socketsDir: proxySocketsDir(paths), nodePath } } : {}),
+  }
 }
 
 /**
@@ -126,6 +141,14 @@ export function sandboxRunnerFor(
  * socket added changes nothing in the agent's configuration but what its next command is kept from.
  */
 export const SOCKETS_FILE = 'hidden-sockets'
+
+/**
+ * The folder of the sessions' proxy sockets (proxy/network.ts), in the data folder: hidden from commands with the rest
+ * of it, and mounted into each command one socket at a time, its session's.
+ */
+export function proxySocketsDir(paths: Pick<FieldbookPaths, 'dataDir'>): string {
+  return join(paths.dataDir, 'proxy')
+}
 
 export function socketsFileOf(paths: Pick<FieldbookPaths, 'dataDir'>): string {
   return join(paths.dataDir, SOCKETS_FILE)

@@ -20,6 +20,7 @@ const STATE = {
   privacy: [],
   sessions: NO_SESSIONS,
   checkpoints: undefined,
+  network: [],
 } as PanelState
 
 function page() {

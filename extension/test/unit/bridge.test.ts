@@ -41,6 +41,7 @@ function state(conv: Conversation | undefined, extra: Partial<PanelState> = {}):
     privacy: [],
     sessions: NO_SESSIONS,
     checkpoints: undefined,
+    network: [],
     ...extra,
   }
 }
@@ -201,6 +202,8 @@ describe('what the host sends is checked before the page applies it', () => {
   it('refuses a state, or a patch, that does not have the shape of the model', () => {
     const good = state(conversation([text('x', 'Hi')]))
     expect(parseHostMessage(carried({ type: 'state', seq: 1, state: good }))).toBeDefined()
+    const site = { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true, session: 'A session', lookedUp: true, allowedAsInternet: false }
+    expect(parseHostMessage(carried({ type: 'patch', seq: 2, patches: [{ op: 'set', key: 'network', value: [site] }] }))).toBeDefined()
     const bad: unknown[] = [
       { type: 'state', seq: 1, state: { nonsense: true } },
       { type: 'state', seq: -1, state: good },
@@ -208,6 +211,8 @@ describe('what the host sends is checked before the page applies it', () => {
       { type: 'state', seq: 1, state: { ...good, conversation: { ...good.conversation, items: [{ kind: 'text', id: 'x', text: 'Hi' }] } } },
       { type: 'state', seq: 1, state: { ...good, conversation: { ...good.conversation, items: [{ kind: 'nonsense', id: 'x', turn: 1, time: 0 }] } } },
       { type: 'patch', seq: 2, patches: [{ op: 'set', key: 'nonsense', value: 1 }] },
+      { type: 'patch', seq: 2, patches: [{ op: 'set', key: 'network', value: [{ id: 'q1', label: 'x', host: 'x', port: '443', lan: false, addresses: [], subagent: false, openSession: false, session: 'x', lookedUp: true, allowedAsInternet: false }] }] },
+      { type: 'patch', seq: 2, patches: [{ op: 'set', key: 'network', value: undefined }] },
       { type: 'patch', seq: 2, patches: [{ op: 'set', key: 'settings', value: { sendWithEnter: 'yes', showThinking: 'folded' } }] },
       { type: 'patch', seq: 2, patches: [{ op: 'upsert', item: text('x', 'Hi'), index: -1 }] },
       { type: 'patch', seq: 2, patches: [{ op: 'append', id: 'x', text: 3 }] },
@@ -251,6 +256,8 @@ describe("what the panel sends is checked before the host acts on it", () => {
       intent: { type: 'send', text: 'Fix it', how: 'queue', chips: [{ kind: 'file', path: 'src/a.ts' }] },
     })
     expect(parsePanelMessage({ type: 'intent', intent: { type: 'answerApproval', id: 'call_1', decision: 'allow-once' } })?.type).toBe('intent')
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'answerSite', id: 'q1', allow: true } })).toEqual({ type: 'intent', intent: { type: 'answerSite', id: 'q1', allow: true } })
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'answerSite', id: 'q1', allow: false } })).toEqual({ type: 'intent', intent: { type: 'answerSite', id: 'q1', allow: false } })
     expect(parsePanelMessage({ type: 'intent', intent: { type: 'openFile', path: 'src/a.ts', line: 3 } })).toEqual({ type: 'intent', intent: { type: 'openFile', path: 'src/a.ts', line: 3 } })
   })
 
@@ -263,6 +270,10 @@ describe("what the panel sends is checked before the host acts on it", () => {
       { type: 'intent', intent: { type: 'send', text: 'x', how: 'now', chips: [] } },
       { type: 'intent', intent: { type: 'send', text: 'x', how: 'queue', chips: [{ kind: 'selection', path: 'a', lines: { start: 3, end: 1 } }] } },
       { type: 'intent', intent: { type: 'answerApproval', id: 'x', decision: 'always' } },
+      { type: 'intent', intent: { type: 'answerSite', id: 'q1', allow: 'yes' } },
+      { type: 'intent', intent: { type: 'answerSite', id: 'q1' } },
+      { type: 'intent', intent: { type: 'answerSite', id: '', allow: true } },
+      { type: 'intent', intent: { type: 'answerSite', id: 'x'.repeat(10_000), allow: true } },
       { type: 'intent', intent: { type: 'newSession', mode: 'yolo', thinking: false } },
       { type: 'intent', intent: { type: 'openFile', path: '', line: 1 } },
       { type: 'intent', intent: { type: 'openFile', path: 'a', line: 0 } },
@@ -334,5 +345,43 @@ describe('words given back to the message box', () => {
   it('are read as the host sends them, and refused when they are not text', () => {
     expect(readHostMessage({ type: 'draft', text: 'Go on.' })).toEqual({ message: { type: 'draft', text: 'Go on.' } })
     expect(readHostMessage({ type: 'draft', text: 3 })).toEqual({ problem: 'text' })
+  })
+})
+
+describe('the intents of chats, rules and web search', () => {
+  const read = (intent: unknown): unknown => parsePanelMessage({ type: 'intent', intent })
+
+  it('reads each, with exactly its fields', () => {
+    for (const intent of [
+      { type: 'newChat', thinking: false },
+      { type: 'newChat', thinking: true },
+      { type: 'alwaysAllow', id: 'a:1:1:call_1' },
+      { type: 'setWebSearch', on: true },
+      { type: 'setWebSearch', on: false },
+      { type: 'action', action: 'leaveFullAccess' },
+      { type: 'action', action: 'restartAgent' },
+      { type: 'action', action: 'manageRules' },
+      { type: 'action', action: 'newChat' },
+    ]) {
+      expect(read(intent)).toEqual({ type: 'intent', intent })
+    }
+    // Fields it does not know are not carried to the host.
+    expect(read({ type: 'alwaysAllow', id: 'a:1', path: '/etc/passwd', mode: 'fullAccess' })).toEqual({ type: 'intent', intent: { type: 'alwaysAllow', id: 'a:1' } })
+    expect(read({ type: 'setWebSearch', on: true, folder: '/elsewhere' })).toEqual({ type: 'intent', intent: { type: 'setWebSearch', on: true } })
+  })
+
+  it('refuses what is not one: a rule without its item, web search that is not on or off, a chat with a mode', () => {
+    for (const bad of [
+      { type: 'alwaysAllow' },
+      { type: 'alwaysAllow', id: '' },
+      { type: 'alwaysAllow', id: 'x'.repeat(5000) },
+      { type: 'setWebSearch', on: 'yes' },
+      { type: 'setWebSearch' },
+      { type: 'newChat' },
+      { type: 'newChat', thinking: 'off' },
+      { type: 'answerApproval', id: 'a:1', decision: 'always-allow' },
+    ]) {
+      expect(read(bad), JSON.stringify(bad)).toBeUndefined()
+    }
   })
 })

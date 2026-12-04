@@ -34,12 +34,12 @@ function rereadWords(tokens: number, readsPerSecond: number | undefined): string
 }
 
 /** The budget hint (PLAN §4.8, §4.12): the session is long, and starting fresh will be faster. */
-export function budgetNotice(used: number, readsPerSecond: number | undefined, canCompact: boolean): PanelNotice {
+export function budgetNotice(used: number, readsPerSecond: number | undefined, canCompact: boolean, canContinue = true): PanelNotice {
   return {
     id: 'budget',
     tone: 'info',
     text: `This session is long (about ${roundTokens(used)} tokens${rereadWords(used, readsPerSecond)} whenever the server has forgotten it). Starting fresh will be faster.`,
-    actions: [{ id: 'continueNew', label: 'Continue in a new session' }, ...(canCompact ? [{ id: 'compactNow' as const, label: 'Compact now' }] : []), { id: 'dismissBudget', label: 'Not now' }],
+    actions: [...(canContinue ? [{ id: 'continueNew' as const, label: 'Continue in a new session' }] : []), ...(canCompact ? [{ id: 'compactNow' as const, label: 'Compact now' }] : []), { id: 'dismissBudget', label: 'Not now' }],
   }
 }
 

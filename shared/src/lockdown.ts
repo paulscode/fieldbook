@@ -24,7 +24,7 @@ import { DumpError, dumpRow, parseDump, parseDumpMappings } from './dump.ts'
 import type { DumpRow } from './dump.ts'
 import type { FieldbookPaths } from './paths.ts'
 import { NotPlainFileError, readPlainFile } from './plain-file.ts'
-import { ALL_PRESET_IDS, PRESET_PACKAGE } from './presets.ts'
+import { ALL_PRESET_IDS, MCP_CLIENT_PACKAGE, PRESET_PACKAGE, presetHasWeb, webToolsRow, webToolsUrl } from './presets.ts'
 import { redactSecrets } from './redact.ts'
 import { allRules, patchModel, PROVIDER_ID } from './rows.ts'
 import type { InsertedPlugin, InsertedRow, PatchOptions, RowRule } from './rows.ts'
@@ -83,6 +83,11 @@ export type LockdownCode =
   | 'preset-differs'
   /** An agent preset that is not Fieldbook's is offered. */
   | 'preset-not-ours'
+  /**
+   * An agent preset that can run carries an MCP client other than the web row of Fieldbook's `x` presets (the one
+   * server allowed: Outcrop's web tools at the configured server), or that row connects elsewhere or otherwise.
+   */
+  | 'mcp-server'
   // checkDump: every other row
   /** A row is neither one the pinned dsh ships nor one of Fieldbook's. */
   | 'unknown-row'
@@ -272,6 +277,7 @@ export function checkDump(input: DumpCheckInput): LockdownResult {
     }
   }
 
+  findings.push(...mcpFindings(placed, model.webServer))
   const rules = allRules(model)
   for (const rule of rules) findings.push(...ruleFindings(rule, byId.get(rule.id)))
   for (const plugin of model.plugins) findings.push(...pluginFindings(plugin, byId.get(plugin.id)))
@@ -636,6 +642,51 @@ function pluginFindings(plugin: InsertedPlugin, entries: readonly Placed[] | und
   ]
   if (problems.length === 0) return []
   return [{ code: 'guard-differs', row: plugin.id, message: `Fieldbook's guard (row "${plugin.id}") is not as Fieldbook wrote it: ${problems.join('; ')}.` }]
+}
+
+/**
+ * The MCP servers sessions can reach, looked at on their own: every agent preset that is not switched off for certain,
+ * Fieldbook's or not, with the rows inside its groups. The one MCP client allowed is the web row of Fieldbook's `x`
+ * presets, exactly as presets.ts writes it: Outcrop's web tools at the configured server's `/tools/mcp`, with this
+ * computer's token by its name. dsh's own MCP manager is held to no servers by its row (rows.ts), and an MCP client
+ * outside any preset that runs is a `network-row`. A preset that differs in any other way is a `preset-differs` too;
+ * this says, in so many words, which server it would reach.
+ */
+function mcpFindings(placed: readonly Placed[], serverUrl: string | undefined): Finding[] {
+  const allowed = serverUrl === undefined ? undefined : webToolsRow(serverUrl)
+  const findings: Finding[] = []
+  for (const { row, off } of placed) {
+    if (off || row.name !== PRESET_PACKAGE || !isMapping(row.config)) continue
+    const presetId = typeof row.config['id'] === 'string' ? row.config['id'] : undefined
+    const ours = presetId !== undefined && row.id === `preset-${presetId}` && (ALL_PRESET_IDS as readonly string[]).includes(presetId)
+    for (const client of mcpClientsIn(row.config['plugins'])) {
+      const where = `The agent preset ${presetName(row)} (row "${clip(row.id ?? '')}")`
+      const url = isMapping(client['config']) ? client['config']['url'] : undefined
+      if (!ours || !presetHasWeb(presetId) || allowed === undefined) {
+        findings.push({
+          code: 'mcp-server',
+          ...rowField(row),
+          message: `${where} has an MCP client (${shown(client['id'])}, to ${shown(url ?? client['config'])}). The only MCP server Fieldbook allows is Outcrop's web tools, in its own presets with web search, and only while config.json's options.webSearch is on (it is ${allowed === undefined ? 'off' : 'on'}); any other would get the session's tools' calls, and what it answers goes to the model.`,
+        })
+      } else if (!sameValue(client, allowed)) {
+        findings.push({
+          code: 'mcp-server',
+          ...rowField(row),
+          message: `${where} has its web row as ${shown(client)}, not ${shown(allowed)}. Fieldbook allows Outcrop's web tools only at the configured server's ${shown(webToolsUrl(serverUrl ?? ''))}, with this computer's token by its name.`,
+        })
+      }
+    }
+  }
+  return findings
+}
+
+/** The rows of dsh's MCP client in a preset's list of plugins, the rows inside its groups included. */
+function mcpClientsIn(plugins: DumpValue | undefined): { readonly [key: string]: DumpValue }[] {
+  if (!Array.isArray(plugins)) return []
+  return plugins.flatMap((plugin): { readonly [key: string]: DumpValue }[] => {
+    if (!isMapping(plugin)) return []
+    return [...(plugin['name'] === MCP_CLIENT_PACKAGE ? [plugin] : []), ...(Array.isArray(plugin['config']) ? mcpClientsIn(plugin['config']) : [])]
+  })
 }
 
 function insertedFindings(inserted: InsertedRow, entries: readonly Placed[] | undefined): Finding[] {

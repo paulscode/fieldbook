@@ -1,0 +1,200 @@
+import { existsSync, lstatSync, mkdtempSync, rmSync } from 'node:fs'
+import { connect } from 'node:net'
+import type { Socket } from 'node:net'
+import { join } from 'node:path'
+import type { GatewayClient } from '../../src/gateway/client.ts'
+import type { SessionNotice } from '../../src/gateway/wire.ts'
+import { afterEach, describe, expect, it } from 'vitest'
+import { askControl, ControlServer } from '../../src/agent/control.ts'
+import { AgentNetwork, networkHandlers } from '../../src/proxy/network.ts'
+import { testFolder } from '../test-folder.ts'
+
+const cleanup: (() => Promise<void> | void)[] = []
+afterEach(async () => {
+  for (const step of cleanup.splice(0).reverse()) await step()
+})
+
+async function serve(network: AgentNetwork | undefined): Promise<string> {
+  const root = mkdtempSync(join(testFolder(), 'fbn-'))
+  const socket = join(root, 'agent.sock')
+  const server = await ControlServer.listen(socket, join(root, 'lock'), { ping: () => ({}), ...networkHandlers(network) })
+  if (server === 'already-running') throw new Error('already running')
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }), () => server.close())
+  return socket
+}
+
+describe("the control socket's network requests", () => {
+  it('say there is no proxy, at once, when the supervisor has none', async () => {
+    const socket = await serve(undefined)
+    const started = Date.now()
+    expect(await askControl(socket, { type: 'network-questions', after: 0, waitMs: 20_000 })).toMatchObject({ ok: true, mode: 'off', questions: [] })
+    expect(Date.now() - started).toBeLessThan(5000)
+    expect(await askControl(socket, { type: 'network-answer', questionId: 'x', allow: true })).toMatchObject({ ok: true, outcome: 'gone' })
+  })
+
+  it("hand out the questions and take an answer by its questionId, which is not the request's own id", async () => {
+    const network = new AgentNetwork({ paths: { dataDir: '/nonexistent' }, mode: 'per-site', log: () => undefined, resolve: async () => ['93.184.216.34'] })
+    cleanup.push(() => network.dispose())
+    const socket = await serve(network)
+    const verdict = network.policy.check('s1', { host: 'registry.example', port: 443 }, new AbortController().signal)
+    const asked = await askControl(socket, { type: 'network-questions', after: 0, waitMs: 5000 })
+    const questions = asked['questions'] as { id: string; label: string }[]
+    expect(questions).toMatchObject([{ label: 'registry.example', sessionId: 's1' }])
+    expect(await askControl(socket, { type: 'network-answer', questionId: questions[0]?.id, allow: true })).toMatchObject({ ok: true, outcome: 'allowed' })
+    expect(await verdict).toMatchObject({ ok: true })
+    expect(await askControl(socket, { type: 'network-sites', sessionId: 's1' })).toMatchObject({ ok: true, mode: 'per-site', sites: [{ label: 'registry.example', allowed: true }] })
+    expect(await askControl(socket, { type: 'network-answer', id: 'not the field', allow: true })).toMatchObject({ ok: false, error: { code: 'bad-request' } })
+  })
+})
+
+
+/** A stand-in for dsh's gateway: its session list, and the notices the test sends. */
+function fakeGateway(sessions: { sessionId: string; parentSessionId?: string; cwd?: string; running?: boolean }[]): { gateway: GatewayClient; notice(notice: SessionNotice): void; readonly opened: number } {
+  let onNotice: ((notice: SessionNotice) => void) | undefined
+  const state = { opened: 0 }
+  const gateway = {
+    rpc: async (method: string) => {
+      if (method !== 'session/list') throw new Error(`unexpected ${method}`)
+      return { items: sessions.map((session) => ({ sessionId: session.sessionId, cwd: session.cwd ?? '/home/you/app', running: session.running ?? false, agentLoaded: true, ...(session.parentSessionId === undefined ? {} : { parentSessionId: session.parentSessionId }) })) }
+    },
+    openEvents: async (handlers: { onNotice?: (notice: SessionNotice) => void }) => {
+      onNotice = handlers.onNotice
+      state.opened += 1
+      return { close: () => undefined, done: new Promise<void>(() => undefined) }
+    },
+  } as unknown as GatewayClient
+  return {
+    gateway,
+    notice: (notice) => onNotice?.(notice),
+    get opened() {
+      return state.opened
+    },
+  }
+}
+
+const until = async (check: () => boolean): Promise<void> => {
+  for (let waited = 0; !check(); waited += 10) {
+    if (waited > 3000) throw new Error('timed out')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+describe('AgentNetwork, while dsh runs, is ready again, and stops', () => {
+  function network(options: Partial<ConstructorParameters<typeof AgentNetwork>[0]> = {}): { network: AgentNetwork; dir: string } {
+    const dataDir = mkdtempSync(join(testFolder(), 'fbd-'))
+    const made = new AgentNetwork({ paths: { dataDir }, mode: 'per-site', log: () => undefined, resolve: async () => ['93.184.216.34'], localAddresses: () => [], ...options })
+    cleanup.push(() => rmSync(dataDir, { recursive: true, force: true }), () => made.dispose())
+    return { network: made, dir: join(dataDir, 'proxy') }
+  }
+  it('opens a socket for each session it hears of, closes it when dsh unloads the session while keeping its answers, and drops them when the session is deleted', async () => {
+    const { network: net, dir } = network()
+    const gw = fakeGateway([{ sessionId: 'session-a', running: true }])
+    await net.attach(gw.gateway)
+    await until(() => existsSync(join(dir, 'session-a')))
+    gw.notice({ kind: 'added', session: { sessionId: 'session-b', cwd: '/home/you/app', updatedAt: undefined, running: false, blank: true, agentAvailable: true, parentSessionId: undefined, origin: undefined, title: undefined, projections: {} } })
+    await until(() => existsSync(join(dir, 'session-b')))
+    // An answer for session-b.
+    const verdict = net.policy.check('session-b', { host: 'registry.example', port: 443 }, new AbortController().signal)
+    await until(() => net.policy.questions().length === 1)
+    net.policy.answer(net.policy.questions()[0]?.id ?? '', true)
+    expect(await verdict).toMatchObject({ ok: true })
+    // dsh unloads it: the socket goes, the answer stays.
+    gw.notice({ kind: 'removed', sessionId: 'session-b' })
+    await until(() => !existsSync(join(dir, 'session-b')))
+    expect(net.policy.answers('session-b')).toHaveLength(1)
+    // It runs again: a socket again, the same answer.
+    gw.notice({ kind: 'status', sessionId: 'session-b', running: true })
+    await until(() => existsSync(join(dir, 'session-b')))
+    expect(await net.policy.check('session-b', { host: 'registry.example', port: 443 }, new AbortController().signal)).toMatchObject({ ok: true })
+    // Deleted: the answers go, with the socket.
+    await net.forgetSessions(['session-b'])
+    expect(net.policy.answers('session-b')).toEqual([])
+    expect(existsSync(join(dir, 'session-b'))).toBe(false)
+  })
+
+  it('never removes a socket opened again while the one before it was closing', async () => {
+    const { network: net, dir } = network()
+    const gw = fakeGateway([])
+    await net.attach(gw.gateway)
+    for (let round = 0; round < 5; round += 1) {
+      gw.notice({ kind: 'status', sessionId: 'session-c', running: true })
+      gw.notice({ kind: 'removed', sessionId: 'session-c' })
+      gw.notice({ kind: 'status', sessionId: 'session-c', running: true })
+    }
+    await until(() => net.openSessions.includes('session-c'))
+    await net.open('session-c')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(lstatSync(join(dir, 'session-c')).isSocket()).toBe(true)
+    // And it answers.
+    await new Promise<void>((resolve, reject) => connect(join(dir, 'session-c')).once('connect', function (this: Socket) {
+      this.destroy()
+      resolve()
+    }).once('error', reject))
+  })
+
+  it("shares a session's answers with its subagents through dsh's list of sessions, and not with another session", async () => {
+    const { network: net } = network()
+    const gw = fakeGateway([{ sessionId: 'session-p' }, { sessionId: 'session-k', parentSessionId: 'session-p' }, { sessionId: 'session-o' }])
+    await net.attach(gw.gateway)
+    const asked = net.policy.check('session-k', { host: 'registry.example', port: 443 }, new AbortController().signal)
+    await until(() => net.policy.questions().length === 1)
+    expect(net.policy.questions()[0]).toMatchObject({ sessionId: 'session-p', askingSessionId: 'session-k' })
+    net.policy.answer(net.policy.questions()[0]?.id ?? '', true)
+    expect(await asked).toMatchObject({ ok: true })
+    expect(await net.policy.check('session-p', { host: 'registry.example', port: 443 }, new AbortController().signal)).toMatchObject({ ok: true })
+    void net.policy.check('session-o', { host: 'registry.example', port: 443 }, new AbortController().signal)
+    await until(() => net.policy.questions().length === 1)
+    expect(net.policy.questions()[0]).toMatchObject({ sessionId: 'session-o' })
+  })
+
+  it('closes every socket when dsh goes and keeps the answers; opens them again when it is ready; drops all when it stops', async () => {
+    const { network: net, dir } = network()
+    const gw = fakeGateway([{ sessionId: 'session-d', running: true }])
+    await net.attach(gw.gateway)
+    await until(() => existsSync(join(dir, 'session-d')))
+    const asked = net.policy.check('session-d', { host: 'registry.example', port: 443 }, new AbortController().signal)
+    await until(() => net.policy.questions().length === 1)
+    net.policy.answer(net.policy.questions()[0]?.id ?? '', true)
+    await asked
+    await net.detach()
+    expect(existsSync(join(dir, 'session-d'))).toBe(false)
+    expect(net.openSessions).toEqual([])
+    expect(net.policy.answers('session-d')).toHaveLength(1)
+    await net.attach(fakeGateway([{ sessionId: 'session-d', running: true }]).gateway)
+    await until(() => existsSync(join(dir, 'session-d')))
+    await net.dispose()
+    expect(existsSync(join(dir, 'session-d'))).toBe(false)
+    expect(net.policy.answers('session-d')).toEqual([])
+  })
+
+  it("looks the Outcrop server's name up on its own path, keeps the last addresses found, and reaches no other port while none is known", async () => {
+    let own: string[] | 'fail' = 'fail'
+    const ownLookups: string[] = []
+    const commandLookups: string[] = []
+    const { network: net } = network({
+      mode: 'every-site',
+      server: { host: 'outcrop.home', port: 8080 },
+      resolve: async (host) => {
+        commandLookups.push(host)
+        return ['93.184.216.34']
+      },
+      resolveOwn: async (host) => {
+        ownLookups.push(host)
+        if (own === 'fail') throw new Error('no answer')
+        return own
+      },
+    })
+    await net.attach(fakeGateway([]).gateway)
+    expect(ownLookups).toEqual(['outcrop.home'])
+    expect(await net.policy.check('s', { host: 'registry.example', port: 443 }, new AbortController().signal)).toMatchObject({ ok: false, code: 'server-unknown' })
+    own = ['93.184.216.34']
+    await net.refreshServer()
+    expect(await net.policy.check('s', { host: 'registry.example', port: 443 }, new AbortController().signal)).toMatchObject({ ok: false, code: 'not-reached' })
+    expect(await net.policy.check('s', { host: 'registry.example', port: 8080 }, new AbortController().signal)).toMatchObject({ ok: true })
+    // A lookup that fails later keeps what was found.
+    own = 'fail'
+    await net.refreshServer()
+    expect(await net.policy.check('s', { host: '93.184.216.34', port: 22 }, new AbortController().signal)).toMatchObject({ ok: false, code: 'never' })
+    expect(commandLookups.every((host) => host === 'registry.example')).toBe(true)
+  })
+})

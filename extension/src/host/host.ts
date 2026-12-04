@@ -4,10 +4,10 @@
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { AGENT_PRESET_CHOICES, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, isSafeRelative, loadConfig, MAX_UNDO_PATHS, presetIdFor, readToken, serverTrustOf, shellQuote } from '@fieldbook/shared'
-import type { AgentPresetId, CheckpointAvailability, FieldbookPaths, SubagentSetting, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, TurnCheckpoint } from '@fieldbook/shared'
+import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, isSafeRelative, loadConfig, MAX_UNDO_PATHS, presetIdFor, readToken, saveConfig, serverTrustOf, shellQuote, stopAgent } from '@fieldbook/shared'
+import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
-import { chipKey, MODES } from '../shared/model.ts'
+import { chipKey, hasWebTools, isChat, MODES } from '../shared/model.ts'
 import { noIcons, showControls } from '../shared/text.ts'
 import type {
   ActionId,
@@ -17,6 +17,7 @@ import type {
   CheckpointsView,
   Composer,
   ContextChip,
+  Conversation,
   Mode,
   PanelNotice,
   PanelState,
@@ -26,6 +27,7 @@ import type {
   SessionsView,
   StatusLine,
   UserItem,
+  WebSearchView,
 } from '../shared/model.ts'
 import { FolderRefusedError } from './backend/AgentBackend.ts'
 import { GoalKeeper } from './goals.ts'
@@ -49,11 +51,16 @@ import type { InstallVerdict } from './install/find.ts'
 import { ServerMonitor } from './outcrop/monitor.ts'
 import { isInside, realPathOf, underFolder } from './paths.ts'
 import { isProtectedPath } from './approvals/protected.ts'
+import { folderHolds, shortSession, siteConfirmation, siteNotices, siteViews } from './approvals/sites.ts'
+import { BY_FOLDER_KEY, BY_RULE_KEY, byRuleKey, covers, MAX_RULES, parseRules, RULES_KEY, ruleCandidate, ruleConfirmation, ruleLabel, ruleTarget, serializeRules } from './approvals/rules.ts'
+import { BUSY_TEXT, NO_SCOPE_TEXT, parseWebFolders, RESTART_TEXT, WEB_FOLDERS_KEY, WEB_NO_ASK_KEY, webSearchDialog } from './web-search.ts'
+import type { CommandsReach } from './web-search.ts'
+import { isMcpTool } from './approvals/web.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
 import { conversationMarkdown, planDocument } from './sessions/export.ts'
-import { isUnread, sessionRows, withDescendants } from './sessions/list.ts'
+import { isFullAccess, isUnread, sessionRows, withDescendants } from './sessions/list.ts'
 import { approvalSource, editedQueued, emptyProjection, interactionFor, project, turnEndSeq } from './sessions/projector.ts'
 import { SeenSessions } from './sessions/seen.ts'
 import { promptParts } from './sessions/prompt.ts'
@@ -115,6 +122,16 @@ export interface HostEnvironment {
   settings(): HostSettings
   /** What the editor offers to attach: the open file and the selection, as the settings allow. */
   offeredChips(): readonly ContextChip[]
+  /**
+   * The editor's selection now, exactly as selected (not whole lines), when it is in a file: for "Explain", which sends
+   * it and nothing else. Its path is absolute.
+   */
+  activeSelection(): { readonly path: string; readonly lines: { readonly start: number; readonly end: number }; readonly text: string; readonly language: string | undefined } | undefined
+  /**
+   * VS Code's storage for this extension (`globalStorageUri`): the rules are kept in VS Code's global state, in the
+   * folder above it (`state.vscdb`), which no session's folder may hold.
+   */
+  storagePath(): string | undefined
   /** The text of a selection chip, read from the editor when the message is sent. */
   selection(path: string, lines: { readonly start: number; readonly end: number }): Promise<{ readonly text: string; readonly language: string | undefined } | undefined>
   /**
@@ -133,6 +150,11 @@ export interface HostEnvironment {
    * Used before an approval that leaves the sandbox is answered, and before a switch to Full access.
    */
   confirm(message: string, detail: string, action: string): Promise<boolean>
+  /**
+   * Ask in a modal dialog of VS Code's own with several actions: the place of the one chosen, or `undefined` when it
+   * was dismissed (or could not be shown).
+   */
+  choose(message: string, detail: string, actions: readonly string[]): Promise<number | undefined>
   openLink(href: string): Promise<void>
   /** VS Code's own proxy setting (`http.proxy`), with any user and password left out; `undefined` when none is set. */
   proxy(): string | undefined
@@ -190,6 +212,44 @@ export interface HostSetup {
   /** The server's monitor; the default reads config.json and the token from Fieldbook's files. */
   readonly monitor?: (paths: FieldbookPaths) => Promise<ServerMonitor | undefined>
   readonly now?: () => number
+  /** Fieldbook's agent settings in config.json, and restarting the agent: the default reads and writes the files. */
+  readonly agentSettings?: AgentSettings
+}
+
+/** What the panel changes of the agent's own settings (config.json), and how it restarts the agent to load them. */
+export interface AgentSettings {
+  /** config.json's options.webSearch: the presets with web search carry Outcrop's web tools. */
+  webSearch(paths: FieldbookPaths): Promise<boolean>
+  setWebSearch(paths: FieldbookPaths, on: boolean): Promise<void>
+  /** config.json's options.commandsNetwork, for what the web search dialog says; `undefined` when it cannot be read. */
+  commandsNetwork(paths: FieldbookPaths): Promise<CommandsNetwork | undefined>
+  /**
+   * Stop the agent, unless a session runs (here, or in any window), so that the next connection starts it again with
+   * what config.json says: `busy` when something runs, `stopped` otherwise.
+   */
+  restart(paths: FieldbookPaths): Promise<'stopped' | 'busy'>
+}
+
+/** The agent's settings as they are on disk: config.json, and the agent's own stop. */
+export const FILE_AGENT_SETTINGS: AgentSettings = {
+  webSearch: async (paths) => (await loadConfig(paths.configJson))?.options.webSearch === true,
+  commandsNetwork: async (paths) => (await loadConfig(paths.configJson).catch(() => undefined))?.options.commandsNetwork,
+  setWebSearch: async (paths, on) => {
+    const config = await loadConfig(paths.configJson)
+    if (config === undefined) throw new Error("Fieldbook's configuration (config.json) is not there: run fieldbook setup.")
+    // Off is left out of the file: a configuration without web search reads, and hashes, as one that never had it.
+    const { webSearch: _was, ...options } = config.options
+    await saveConfig(paths.configJson, { ...config, options: on ? { ...options, webSearch: true } : options })
+  },
+  restart: async (paths) => {
+    try {
+      await stopAgent(paths, { force: false, timeoutMs: 1000 })
+      return 'stopped'
+    } catch (error) {
+      if (error instanceof AgentError && error.code === 'busy') return 'busy'
+      throw error
+    }
+  },
 }
 
 /** The modes the panel always offers, with the words it shows (PLAN §4.5). */
@@ -266,6 +326,9 @@ const FORGET_KEY = 'fieldbook.forgetCheckpoints'
 
 const PLACEHOLDER = 'Ask Fieldbook…'
 
+/** What "Explain" sends with the selection: Fieldbook's own words, the selection after them as a chip. */
+export const EXPLAIN_PROMPT = 'Explain this code.'
+
 export class FieldbookHost {
   readonly #setup: HostSetup
   readonly #env: HostEnvironment
@@ -292,6 +355,10 @@ export class FieldbookHost {
   /** Approvals whose "Allow once" dialog is open: one dialog per approval, however often the page asks. */
   readonly #confirming = new Set<string>()
   #pendingQuestions = new Map<string, QuestionRequest>()
+  /** The questions of the agent's network proxy waiting now, every session's (PLAN §4.5). */
+  #siteQuestions: readonly NetworkQuestion[] = []
+  /** Sites whose "Allow for this session" dialog is open: one dialog per question, however often the page asks. */
+  readonly #siteConfirming = new Set<string>()
   #otherRequests = new Map<string, OtherInteraction>()
   #notices = new Map<string, PanelNotice>()
   /**
@@ -349,6 +416,18 @@ export class FieldbookHost {
   #governor: SubagentGovernor | undefined
   /** "Continue in a new session": the session asked for its summary, and how many turns it had ended then. */
   #handoff: { readonly sessionId: string; readonly ended: number; starting: boolean } | undefined
+  /** config.json's options.webSearch, as last read: whether the presets with web search carry the web tools. */
+  #agentWeb: boolean | undefined
+  /** The agent's commands run through Fieldbook's sandbox script (install.json says so); `undefined` before it is read. */
+  #sandboxed: boolean | undefined
+  /** Web search was turned on or off, and the agent has not restarted since to load it. */
+  #restartPending = false
+  /** Approvals whose rule dialog is open, or whose match with the rules is being looked at: once each. */
+  readonly #ruling = new Set<string>()
+  /** Approvals already looked at for a rule (by session and call), so that each is looked at once. */
+  readonly #ruleLooked = new Set<string>()
+  /** Calls a rule answered, by session and call: never answered by a rule again. */
+  readonly #ruleAnswered = new Set<string>()
 
   constructor(setup: HostSetup) {
     this.#setup = setup
@@ -428,6 +507,7 @@ export class FieldbookHost {
    * another folder when the one in use is no longer the one chosen.
    */
   environmentChanged(): void {
+    void this.#leaveFullAccessEverywhere()
     const folder = this.#env.folder()
     const usedFolder = this.#controller === undefined ? undefined : this.#sessionFolder
     if (usedFolder !== undefined && (folder.kind !== 'ok' || folder.path !== usedFolder)) {
@@ -504,6 +584,9 @@ export class FieldbookHost {
         case 'answerApproval':
           await this.answerApproval(intent.id, intent.decision)
           return
+        case 'answerSite':
+          await this.answerSite(intent.id, intent.allow)
+          return
         case 'answerQuestion':
           await this.answerQuestion(intent.id, intent.answers)
           return
@@ -512,6 +595,15 @@ export class FieldbookHost {
           return
         case 'newSession':
           await this.newSession(intent.mode, intent.thinking)
+          return
+        case 'newChat':
+          await this.newChat(intent.thinking)
+          return
+        case 'alwaysAllow':
+          await this.alwaysAllow(intent.id)
+          return
+        case 'setWebSearch':
+          await this.setWebSearch(intent.on)
           return
         case 'setMode':
           await this.setMode(intent.mode)
@@ -644,7 +736,7 @@ export class FieldbookHost {
     let controller = this.#controller
     // A session that has sent nothing and lacks the goal tools is set aside for one that has them, in its mode (which,
     // Full access, was confirmed already when it was made).
-    const setAside = controller !== undefined && keepGoing && !this.#hasGoalTools(controller) && isBlank(controller) ? controller.projection.conversation.mode : undefined
+    const setAside = controller !== undefined && keepGoing && !isChat(controller.projection.conversation.preset) && !this.#hasGoalTools(controller) && isBlank(controller) ? controller.projection.conversation.mode : undefined
     if (setAside !== undefined) controller = undefined
     if (controller === undefined) {
       const mode = session?.mode ?? setAside ?? settings.defaultMode
@@ -656,7 +748,7 @@ export class FieldbookHost {
         this.#giveBack(text)
         return
       }
-      controller = await this.#create(mode, session?.thinking ?? (setAside === undefined ? undefined : this.#controller?.projection.conversation.thinking) ?? settings.thinking, keepGoing || settings.goals)
+      controller = await this.#create(mode, session?.thinking ?? (setAside === undefined ? undefined : this.#controller?.projection.conversation.thinking) ?? settings.thinking, 'agent', keepGoing || settings.goals)
     } else if (keepGoing && !(await this.#goals.mayCreate(controller.projection.conversation.mode))) {
       this.#giveBack(text)
       return
@@ -667,13 +759,20 @@ export class FieldbookHost {
       this.#giveBack(text)
       return
     }
-    if (settings.saveBeforeTurn) await this.#env.saveAll()
-    const resolved = await this.#resolve(offered, true)
+    if (this.#fullAccessRefused(controller, text)) return
+    // A chat has no tools: a file named by its path is of no use to it, and is left out (a selection, the problems,
+    // the changes and a picture go in whole).
+    const chat = isChat(controller.projection.conversation.preset)
+    const attached = chat ? offered.filter((chip) => chip.kind !== 'file') : offered
+    if (attached.length < offered.length) this.#notice(words.failedAction('chips', 'A chat has no tools to read a file with: Fieldbook left out the files attached by name. Select the lines to send instead.'))
+    if (text.trim() === '' && attached.length === 0) return
+    if (settings.saveBeforeTurn && !chat) await this.#env.saveAll()
+    const resolved = await this.#resolve(attached, true)
     this.#notices.delete('failed:send')
     // The snapshot this turn begins from, taken before the message goes (the agent waits a few seconds at most for it;
     // a turn is never held up longer): not while a turn runs, whose end the next turn begins from.
     const backend = this.#backend
-    if (backend?.capabilities.checkpoints === true && !controller.projection.conversation.running) await backend.checkpointBefore(controller.sessionId, BEFORE_WAIT_MS)
+    if (backend?.capabilities.checkpoints === true && !chat && !controller.projection.conversation.running) await backend.checkpointBefore(controller.sessionId, BEFORE_WAIT_MS)
     const parts = promptParts(text, resolved)
     const notes = this.#undoNotes.get(controller.sessionId) ?? []
     for (const note of notes) parts.push({ type: 'text', text: note })
@@ -690,6 +789,10 @@ export class FieldbookHost {
    * comes first, and dsh starts the goal's rounds once it has ended.
    */
   async #makeGoal(controller: SessionController, text: string): Promise<void> {
+    if (isChat(controller.projection.conversation.preset)) {
+      this.#notice(words.failedAction('goal', 'A chat has no tools, so it cannot keep going by itself: the message was sent as it is. Start an agent session with "Keep going until done" ticked.'))
+      return
+    }
     if (!this.#hasGoalTools(controller)) {
       this.#notice(words.failedAction('goal', 'This session was started without "Keep going until done", so it cannot keep going by itself: the message was sent as it is. Start a new session with it ticked.'))
       return
@@ -716,6 +819,8 @@ export class FieldbookHost {
   async goal(action: 'pause' | 'resume' | 'clear'): Promise<void> {
     const controller = this.#controller
     if (controller === undefined) return
+    // Pause and Clear only narrow what runs: always. Resume hands the session work, as a message does.
+    if (action === 'resume' && this.#fullAccessRefused(controller)) return
     await this.#goals.act(controller, action)
   }
 
@@ -761,6 +866,60 @@ export class FieldbookHost {
     }
     const answered = await controller.answerApproval(itemId, decision)
     if (!answered) this.#env.log.warn(`The approval ${itemId} can no longer be answered here.`)
+  }
+
+  /**
+   * Allow a site for its session, or deny it: a question of the agent's network proxy, which this window shows as a
+   * card (a session in its folder). Allow is answered only after VS Code's own dialog, made from the host's copy of the
+   * question; asking again while it is open raises no second one, and closing it leaves the question waiting. Deny
+   * needs no dialog.
+   */
+  async answerSite(id: string, allow: boolean): Promise<void> {
+    const backend = this.#backend
+    const question = this.#siteQuestions.find((candidate) => candidate.id === id)
+    if (backend === undefined || question === undefined || !this.#siteHere(question.folder)) {
+      this.#env.log.warn(`The site question ${id} can no longer be answered here.`)
+      return
+    }
+    if (allow) {
+      if (this.#siteConfirming.has(id)) {
+        this.#env.log.info(`The site question ${id} is already being confirmed.`)
+        return
+      }
+      this.#siteConfirming.add(id)
+      try {
+        const dialog = siteConfirmation(question, this.#sessionName(question.sessionId))
+        if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) {
+          this.#env.log.info(`${question.label} was not allowed: the question still waits.`)
+          return
+        }
+      } finally {
+        this.#siteConfirming.delete(id)
+      }
+    }
+    try {
+      const outcome = await backend.answerSiteQuestion(id, allow)
+      if (outcome === 'gone') this.#env.log.warn(`The site question ${id} no longer waits: answered elsewhere, or over.`)
+      else this.#env.log.info(`${question.label} ${outcome} for session ${question.sessionId}.`)
+    } catch (error) {
+      this.#notice(words.failedAction('site', `Fieldbook could not answer for ${showControls(question.label)}: ${showControls(message(error))}`))
+    }
+    // Taken out at once; the agent's next list says the same.
+    this.#siteQuestions = this.#siteQuestions.filter((candidate) => candidate.id !== id)
+    this.#refresh()
+  }
+
+  /** A session as the site cards and their dialog name it: its title, or the start of its ID. */
+  #sessionName(sessionId: string): string {
+    const title = this.#listed(sessionId)?.title
+    return title === undefined || title.trim() === '' ? shortSession(sessionId) : title.length > 60 ? `${title.slice(0, 59)}…` : title
+  }
+
+  /** A session's folder is this window's folder, or inside it (dsh names sessions' folders by their real paths). */
+  #siteHere(cwd: string | undefined): boolean {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return false
+    return folderHolds(folder.path, cwd) || (this.#folderReal !== undefined && folderHolds(this.#folderReal, cwd))
   }
 
   /**
@@ -810,6 +969,7 @@ export class FieldbookHost {
       if (item?.kind === 'plan') this.#notice(words.failedAction('plan', 'That plan can no longer be answered here: it was answered already, or its turn ended. Nothing was changed.'))
       return
     }
+    if (this.#fullAccessRefused(controller)) return
     const approve = review.planReview.approve
     const settings = this.#env.settings()
     const after = modeAfterPlan(settings)
@@ -847,7 +1007,7 @@ export class FieldbookHost {
           this.#env.log.warn(`The plan ${itemId} can no longer be answered here.`)
           return
         }
-        const next = await this.#create(after, thinking, this.#env.settings().goals)
+        const next = await this.#create(after, thinking, 'agent')
         if (next === undefined) return
         await next.send(planPrompt(plan), 'queue')
         return
@@ -1466,6 +1626,9 @@ export class FieldbookHost {
       if (how === 'edit' && text !== undefined) this.#giveBack(text)
       return
     }
+    // Changing or steering a waiting message hands the agent work: not while the session is in a Full access the
+    // settings no longer offer. Taking one back is always allowed.
+    if (how !== 'remove' && this.#fullAccessRefused(controller, how === 'edit' ? text : undefined)) return
     if (how === 'edit') {
       const content = text === undefined ? undefined : editedQueued(controller.projection, id, text)
       if (content === undefined) {
@@ -1493,12 +1656,380 @@ export class FieldbookHost {
     const settings = this.#env.settings()
     const chosen = mode ?? settings.defaultMode
     if (!(await this.#acceptMode(chosen, true))) return
-    await this.#create(chosen, thinking ?? settings.thinking, settings.goals)
+    await this.#create(chosen, thinking ?? settings.thinking, 'agent')
+  }
+
+  /** A chat in the folder: a session with no tools (PLAN §4.7). Its mode is read-only, though it has nothing to use it on. */
+  async newChat(thinking?: boolean): Promise<SessionController | undefined> {
+    await this.start()
+    return this.#create('askBeforeEdits', thinking ?? this.#env.settings().thinking, 'chat')
+  }
+
+  /**
+   * "Explain" on a selection: a new chat holding that selection, exactly as selected, and nothing else (not the open
+   * file, nor the chips the panel offers). Only a selection in a file of this folder.
+   */
+  async explain(): Promise<void> {
+    const selected = this.#env.activeSelection()
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') {
+      await this.start()
+      return
+    }
+    if (selected === undefined || selected.text.trim() === '') {
+      this.#notice(words.failedAction('explain', 'Select the code to explain first, in a file of this folder.'))
+      return
+    }
+    const inside = await underFolder(selected.path, folder.path)
+    if (inside === undefined) {
+      this.#notice(words.failedAction('explain', `Fieldbook explains code from this folder's files: ${showControls(selected.path)} is not one.`))
+      return
+    }
+    const controller = await this.newChat()
+    if (controller === undefined) return
+    const chip = { kind: 'selection', path: relative(folder.path, inside), lines: selected.lines, text: selected.text, language: selected.language } as const
+    await controller.send(promptParts(EXPLAIN_PROMPT, [chip]), 'queue')
+    this.#refresh()
+  }
+
+  /**
+   * Make an always-allow rule of the approval an item shows, and allow it (PLAN §4.5, A13): only for an approval the
+   * host offers a rule for (an edit or write by the file tools, in "Ask before edits", to one plain file of the folder
+   * that other programs do not run), as the file is on disk now, and only once the person has made the rule in VS
+   * Code's own dialog. The page's button only asks for that dialog.
+   */
+  async alwaysAllow(itemId: string): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined) return
+    const conversation = controller.projection.conversation
+    const item = conversation.items.find((candidate): candidate is ApprovalItem => candidate.kind === 'approval' && candidate.id === itemId)
+    if (item === undefined || !item.answerable || isChat(conversation.preset) || !ruleCandidate(item, conversation.mode) || item.path === undefined || conversation.cwd === undefined) {
+      this.#env.log.warn(`No rule was made of ${itemId}: it is not a change Fieldbook makes rules of, or it no longer waits.`)
+      this.#notice(words.failedAction('rule', 'Fieldbook makes a rule only of a change the file tools ask to make to one file of this folder, in "Ask before edits", while it waits.'))
+      return
+    }
+    if (this.#ruling.has(itemId)) return
+    this.#ruling.add(itemId)
+    try {
+      const target = await ruleTarget(item.path, conversation.cwd, this.#env.storagePath())
+      if ('refused' in target) {
+        this.#notice(words.failedAction('rule', `No rule was made: ${target.refused}. The change still waits for your answer.`))
+        return
+      }
+      const dialog = ruleConfirmation(target)
+      if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) return
+      const rules = parseRules(this.#env.recall(RULES_KEY))
+      if (!covers(rules, target)) await this.#env.remember(RULES_KEY, serializeRules([...rules, { ...target, created: this.#now() }]))
+      this.#env.log.info(`Always-allow rule made: ${target.path} in ${target.folder}.`)
+      if (!(await controller.answerApproval(itemId, 'allow-once'))) this.#env.log.warn(`The approval ${itemId} can no longer be answered here; the rule stays.`)
+    } finally {
+      this.#ruling.delete(itemId)
+    }
+  }
+
+  /**
+   * Answer, as the person's rules say, the approvals of the open session that wait: each looked at once, on disk, and
+   * answered only if it still waits, the session is still in "Ask before edits", and a rule covers its file.
+   */
+  #applyRules(): void {
+    const controller = this.#controller
+    const conversation = controller?.projection.conversation
+    if (controller === undefined || conversation === undefined || conversation.mode !== 'askBeforeEdits' || conversation.cwd === undefined || isChat(conversation.preset)) return
+    const saved = this.#env.recall(RULES_KEY)
+    if (saved === undefined || parseRules(saved).length === 0) return
+    const cwd = conversation.cwd
+    for (const item of conversation.items) {
+      if (item.kind !== 'approval' || !item.answerable || item.callId === undefined || item.path === undefined || !ruleCandidate(item, conversation.mode)) continue
+      const key = `${controller.sessionId}\n${item.id}\n${item.path}\n${saved.length}`
+      // A call a rule has answered once is never answered by one again: a second question about it (Fieldbook's guard,
+      // asking after dsh's sandbox did) is the person's.
+      if (this.#ruleLooked.has(key) || this.#ruling.has(item.id) || this.#ruleAnswered.has(byRuleKey(controller.sessionId, item.callId)) || parseIds(this.#env.recall(BY_RULE_KEY)).includes(byRuleKey(controller.sessionId, item.callId))) continue
+      this.#ruleLooked.add(key)
+      const { id, path, callId } = item
+      const check = (async () => {
+        const target = await ruleTarget(path, cwd, this.#env.storagePath())
+        if ('refused' in target || !covers(parseRules(this.#env.recall(RULES_KEY)), target)) return
+        // Looked at again now that the disk was: the same session, the same call, still waiting, still asking.
+        const now = this.#controller === controller ? controller.projection.conversation : undefined
+        const current = now?.items.find((candidate): candidate is ApprovalItem => candidate.kind === 'approval' && candidate.id === id)
+        if (now === undefined || current === undefined || !current.answerable || current.path !== path || !ruleCandidate(current, now.mode)) return
+        if (this.#ruleAnswered.has(byRuleKey(controller.sessionId, callId))) return
+        this.#ruleAnswered.add(byRuleKey(controller.sessionId, callId))
+        await this.#rememberByRule(controller.sessionId, callId)
+        if (await controller.answerApproval(id, 'allow-once')) this.#env.log.info(`Allowed by your rule: ${target.path} in ${target.folder}.`)
+      })()
+        .catch((error: unknown) => this.#env.log.warn(`An always-allow rule could not be applied: ${message(error)}`))
+        .finally(() => this.#ruleChecks.delete(check))
+      this.#ruleChecks.add(check)
+    }
+  }
+
+  /** The looks at the disk for a rule that have not ended yet. */
+  readonly #ruleChecks = new Set<Promise<void>>()
+
+  /** Once every look at the disk for a rule begun so far has ended (and answered, where a rule covers the change). */
+  async rulesChecked(): Promise<void> {
+    while (this.#ruleChecks.size > 0) await Promise.all([...this.#ruleChecks])
+  }
+
+  /** An approval a rule answered, remembered (VS Code's global storage) so that the transcript says so later too. */
+  async #rememberByRule(sessionId: string, callId: string): Promise<void> {
+    const known = parseIds(this.#env.recall(BY_RULE_KEY))
+    await this.#env.remember(BY_RULE_KEY, JSON.stringify([...known.filter((key) => key !== byRuleKey(sessionId, callId)), byRuleKey(sessionId, callId)].slice(-500)))
+  }
+
+  /**
+   * "Fieldbook: Manage Always-Allow Rules": VS Code's own list of the rules, to tick the ones to remove. Removing
+   * narrows what the agent may do, so it asks nothing more.
+   */
+  async manageRules(): Promise<void> {
+    const rules = parseRules(this.#env.recall(RULES_KEY))
+    if (rules.length === 0) {
+      this.#notice({ id: 'rules', tone: 'info', text: 'You have no always-allow rules. One is made from a change the agent asks to make in "Ask before edits": "Always allow this file…" on its card.', actions: [] })
+      return
+    }
+    const picked = await this.#env.pickMany(
+      'Fieldbook: your always-allow rules',
+      `Tick the rules to remove (${rules.length} of at most ${MAX_RULES}). Each lets the agent change one file without asking, in "Ask before edits".`,
+      rules.map((rule) => {
+        const shown = ruleLabel(rule)
+        return { label: noIcons(shown.label), description: noIcons(shown.description) }
+      }),
+    )
+    if (picked === undefined || picked.length === 0) return
+    const gone = rules.filter((_rule, index) => picked.includes(index))
+    // The list as it is now (another window may have changed it), less the ones ticked.
+    const kept = parseRules(this.#env.recall(RULES_KEY)).filter((rule) => !gone.some((other) => other.folder === rule.folder && other.path === rule.path))
+    await this.#env.remember(RULES_KEY, serializeRules(kept))
+    this.#env.log.info(`Always-allow rules removed: ${gone.map((rule) => `${rule.path} in ${rule.folder}`).join('; ')}.`)
+    this.#notice({ id: 'rules', tone: 'info', text: `Removed ${gone.length === 1 ? 'one always-allow rule' : `${gone.length} always-allow rules`}.`, actions: [] })
+  }
+
+  // --- Web search, per folder (PLAN §3.4) ---
+
+  #webFolders(): string[] {
+    return parseWebFolders(this.#env.recall(WEB_FOLDERS_KEY))
+  }
+
+  /** The person turned web search on for this folder. */
+  #webOn(): boolean {
+    const folder = this.#folderReal
+    return folder !== undefined && this.#webFolders().includes(folder)
+  }
+
+  #agentSettings(): AgentSettings {
+    return this.#setup.agentSettings ?? FILE_AGENT_SETTINGS
+  }
+
+  /** config.json's options.webSearch, read again. */
+  async #readAgentWeb(): Promise<void> {
+    const paths = this.#paths
+    if (paths === undefined) return
+    const before = this.#agentWeb
+    this.#agentWeb = await this.#agentSettings()
+      .webSearch(paths)
+      .catch(() => undefined)
+    if (before !== this.#agentWeb) this.#refresh()
+  }
+
+  /**
+   * Turn web search on or off for new sessions in this folder. On is asked first in VS Code's own dialog, which says
+   * what it allows; it turns Fieldbook's agent's web tools on too, when they are off, and restarts the agent to load
+   * them when nothing runs. Off needs no dialog; with no folder left that has it on, the agent's web tools go off too.
+   */
+  async setWebSearch(on: boolean): Promise<void> {
+    await this.start()
+    const folder = this.#folderReal
+    const paths = this.#paths
+    if (folder === undefined || paths === undefined || this.#blocker !== undefined) return
+    const settings = this.#agentSettings()
+    const agentOn = await settings.webSearch(paths)
+    this.#agentWeb = agentOn
+    if (on) {
+      if (this.#webOn() && agentOn) return
+      const network = await settings.commandsNetwork(paths).catch(() => undefined)
+      // No sandbox script: commands reach the network whatever the setting says.
+      const reach: CommandsReach =
+        this.#sandboxed === false || network === 'allow'
+          ? 'network'
+          : this.#sandboxed !== true || network === undefined
+            ? 'unknown'
+            : network === 'ask'
+              ? 'no-network'
+              : network
+      const dialog = webSearchDialog(folder, !agentOn, reach)
+      const chosen = await this.#env.choose(dialog.message, dialog.detail, dialog.actions)
+      if (chosen === undefined) return
+      await this.#env.remember(WEB_FOLDERS_KEY, JSON.stringify([...this.#webFolders().filter((other) => other !== folder), folder]))
+      const quiet = parseWebFolders(this.#env.recall(WEB_NO_ASK_KEY)).filter((other) => other !== folder)
+      await this.#env.remember(WEB_NO_ASK_KEY, JSON.stringify(chosen === 1 ? [...quiet, folder] : quiet))
+      this.#env.log.info(`Web search turned on for ${folder}, ${chosen === 1 ? 'searching without asking' : 'asking before each search'}.`)
+      if (!agentOn) {
+        await settings.setWebSearch(paths, true)
+        this.#agentWeb = true
+        this.#restartPending = true
+        await this.restartAgent()
+      }
+      void this.#monitor?.refreshStatus()
+    } else {
+      await this.#env.remember(WEB_FOLDERS_KEY, JSON.stringify(this.#webFolders().filter((other) => other !== folder)))
+      await this.#env.remember(WEB_NO_ASK_KEY, JSON.stringify(parseWebFolders(this.#env.recall(WEB_NO_ASK_KEY)).filter((other) => other !== folder)))
+      this.#env.log.info(`Web search turned off for ${folder}.`)
+      if (this.#webFolders().length === 0 && agentOn) {
+        await settings.setWebSearch(paths, false)
+        this.#agentWeb = false
+        this.#restartPending = true
+        await this.restartAgent()
+      }
+    }
+    this.#refresh()
+  }
+
+  /**
+   * Restart Fieldbook's agent so that it loads what config.json says now: only when nothing runs, here or in another
+   * window (the agent refuses otherwise, and the panel says so, with the button to try again).
+   */
+  async restartAgent(): Promise<void> {
+    const paths = this.#paths
+    if (paths === undefined) return
+    let answer: 'stopped' | 'busy'
+    try {
+      answer = await this.#agentSettings().restart(paths)
+    } catch (error) {
+      this.#env.log.warn(`The agent could not be restarted: ${message(error)}`)
+      this.#notice({ id: 'restart-agent', tone: 'warning', text: `Fieldbook's agent could not be restarted: ${showControls(message(error))}`, actions: [{ id: 'restartAgent', label: 'Try again' }] })
+      return
+    }
+    if (answer === 'busy') {
+      this.#notice({ id: 'restart-agent', tone: 'info', text: BUSY_TEXT, actions: [{ id: 'restartAgent', label: 'Restart agent' }] })
+      return
+    }
+    this.#notices.delete('restart-agent')
+    this.#restartPending = false
+    // The connection finds the agent gone, and starts it again.
+    this.#backend?.retry()
+    this.#refresh()
+  }
+
+  /** Web search for this folder, for the panel. */
+  #webSearchView(): WebSearchView | undefined {
+    const folder = this.#folderReal
+    if (folder === undefined || this.#blocker !== undefined) return undefined
+    const ask = !parseWebFolders(this.#env.recall(WEB_NO_ASK_KEY)).includes(folder)
+    // The open agent session's own tools, fixed when it began: by its preset, and whether the agent loads them.
+    const conversation = this.#controller?.projection.conversation
+    const session: WebSearchView['session'] =
+      conversation === undefined || isChat(conversation.preset) ? undefined : !hasWebTools(conversation.preset) ? 'off' : this.#agentWeb === true && !this.#restartPending ? 'on' : 'not-loaded'
+    const view = (on: boolean, state: WebSearchView['state']): WebSearchView => ({ on, state, ask, ...(session === undefined ? {} : { session }) })
+    if (!this.#webOn()) return view(false, 'ready')
+    // Not known to be on (config.json off, or not read): new sessions get no web tools, and the switch says so.
+    if (this.#agentWeb !== true) return view(false, 'agent-off')
+    if (this.#restartPending) return view(true, 'restart')
+    if (this.#monitor?.status?.web.enabled === false) return view(true, 'no-scope')
+    return view(true, 'ready')
+  }
+
+  /** Web asks of the open session answered for the person, by session and call: once each. */
+  readonly #webAnswered = new Set<string>()
+
+  /**
+   * In a folder whose person chose "search without asking", answer each web search or page of the open session that
+   * Fieldbook's guard asks about: once, while it waits, and only for a tool that reaches an MCP server. Remembered,
+   * so that its card says so.
+   */
+  #applyWebChoice(): void {
+    const controller = this.#controller
+    const conversation = controller?.projection.conversation
+    const folder = this.#folderReal
+    if (controller === undefined || conversation === undefined || folder === undefined || isChat(conversation.preset)) return
+    if (conversation.cwd !== folder || !this.#webOn() || !parseWebFolders(this.#env.recall(WEB_NO_ASK_KEY)).includes(folder)) return
+    for (const item of conversation.items) {
+      if (item.kind !== 'approval' || !item.answerable || item.callId === undefined || !isMcpTool(item.toolName)) continue
+      const key = byRuleKey(controller.sessionId, item.callId)
+      if (this.#webAnswered.has(key)) continue
+      this.#webAnswered.add(key)
+      const { id } = item
+      void (async () => {
+        const known = parseIds(this.#env.recall(BY_FOLDER_KEY))
+        await this.#env.remember(BY_FOLDER_KEY, JSON.stringify([...known.filter((other) => other !== key), key].slice(-500)))
+        if (await controller.answerApproval(id, 'allow-once')) this.#env.log.info(`A web search allowed without asking, as this folder chose: ${item.subject.slice(0, 200)}`)
+      })().catch((error: unknown) => this.#env.log.warn(`A web search could not be answered: ${message(error)}`))
+    }
+  }
+
+  /**
+   * What a chat started now costs the session that runs beside it (PLAN §4.9): on a server that keeps one conversation
+   * ready (or does not say how many), each switch between the two makes the server read the other's again.
+   */
+  #chatCost(): string | undefined {
+    const open = this.#controller?.sessionId
+    const running = [...this.#sessions.values()].some((session) => session.running && session.sessionId !== open && !this.#isDeleted(session.sessionId))
+    if (!running) return undefined
+    const keptReady = this.#monitor?.status?.conversations.keptReady ?? 1
+    if (keptReady > 1) return undefined
+    return 'A session is running now, and this server keeps one conversation ready: a chat beside it makes the server read that session\'s conversation again at its next step.'
+  }
+
+  /**
+   * The one guard on every way this window hands a session work (a message, Continue, Send again, a waiting message
+   * changed or steered, a plan's answer): a session in Full access takes none while the person's settings do not offer
+   * Full access. It is said, and words typed are given back.
+   * @returns whether it was refused.
+   */
+  #fullAccessRefused(controller: SessionController, text?: string): boolean {
+    if (controller.projection.conversation.mode !== 'fullAccess' || this.#env.settings().allowFullAccess) return false
+    this.#notice(words.failedAction('send', 'This session is in Full access, which your settings no longer offer: nothing was sent. Choose another mode first.'))
+    if (text !== undefined) this.#giveBack(text)
+    return true
+  }
+
+  /** Sessions being taken out of Full access now: once each. */
+  readonly #leavingFullAccess = new Set<string>()
+
+  /**
+   * While the person's settings do not offer Full access, every session in it that this window knows of (the open
+   * one, and every session dsh's list says is in it) is put back in "Edit this folder" through dsh, and the panel says
+   * so. dsh then runs no more of it without the sandbox: a queued message, a goal round, the rest of a running turn.
+   */
+  async #leaveFullAccessEverywhere(): Promise<void> {
+    const backend = this.#backend
+    if (backend === undefined || backend.state.kind !== 'ready' || this.#env.settings().allowFullAccess) return
+    const open = this.#controller
+    const ids = new Set([...this.#sessions.values()].filter((session) => isFullAccess(session) && !this.#isDeleted(session.sessionId)).map((session) => session.sessionId))
+    if (open?.projection.conversation.mode === 'fullAccess') ids.add(open.sessionId)
+    const moved: string[] = []
+    for (const id of ids) {
+      if (this.#leavingFullAccess.has(id)) continue
+      this.#leavingFullAccess.add(id)
+      try {
+        if (open?.sessionId === id) await open.setMode('edit')
+        else await backend.leaveFullAccess(id)
+        moved.push(id)
+      } catch (error) {
+        this.#env.log.warn(`Could not take ${id} out of Full access: ${message(error)}`)
+      } finally {
+        this.#leavingFullAccess.delete(id)
+      }
+    }
+    if (moved.length === 0) return
+    this.#env.log.info(`Full access is no longer offered: ${moved.join(', ')} put back in "Edit this folder".`)
+    this.#notice({
+      id: 'full-access-left',
+      tone: 'warning',
+      text: `Your settings no longer offer Full access: ${moved.length === 1 ? 'a session that was in it is' : `${moved.length} sessions that were in it are`} back in "Edit this folder", with the sandbox.`,
+      actions: [],
+    })
+    await this.#loadSessions(backend)
+    this.#refresh()
   }
 
   /** Change the open session's mode: only to a mode the panel offers, and to Full access only once confirmed. */
   async setMode(mode: Mode): Promise<void> {
     if (this.#controller === undefined) return
+    if (isChat(this.#controller.projection.conversation.preset)) {
+      this.#notice(words.failedAction('mode', 'A chat has no tools, so it has no mode: start an agent session to let the agent change files or run commands.'))
+      return
+    }
     if (!(await this.#acceptMode(mode, false))) return
     await this.#controller.setMode(mode)
   }
@@ -1615,6 +2146,19 @@ export class FieldbookHost {
         await this.archiveSession(target, false)
         await this.openListed(target)
         return
+      case 'leaveFullAccess':
+        // Narrower: no dialog. To "Edit this folder", always offered.
+        if (this.#controller?.projection.conversation.mode === 'fullAccess') await this.#controller.setMode('edit')
+        return
+      case 'restartAgent':
+        await this.restartAgent()
+        return
+      case 'manageRules':
+        await this.manageRules()
+        return
+      case 'newChat':
+        await this.newChat()
+        return
       case 'compactNow':
         await this.compactNow()
         return
@@ -1635,6 +2179,7 @@ export class FieldbookHost {
     const controller = this.#controller
     if (controller === undefined || this.#backend?.capabilities.compact !== true) return
     const conversation = controller.projection.conversation
+    if (this.#fullAccessRefused(controller)) return
     if (conversation.running) {
       this.#notice(words.failedAction('compact', 'A conversation is compacted between turns: wait for this one to end, or stop it.'))
       return
@@ -1659,6 +2204,11 @@ export class FieldbookHost {
     const controller = this.#controller
     if (controller === undefined || this.#handoff !== undefined) return
     const conversation = controller.projection.conversation
+    if (this.#fullAccessRefused(controller)) return
+    if (isChat(conversation.preset)) {
+      this.#notice(words.failedAction('continueNew', 'A chat is not continued in a new session: start a new chat, or an agent session.'))
+      return
+    }
     if (conversation.running) {
       this.#notice(words.failedAction('continueNew', 'Wait for this turn to end, or stop it: the summary is written in a turn of its own.'))
       return
@@ -1696,7 +2246,7 @@ export class FieldbookHost {
         return
       }
       const mode = conversation.mode !== undefined && offeredModes(this.#env.settings()).some((option) => option.mode === conversation.mode) && conversation.mode !== 'fullAccess' && conversation.mode !== 'plan' ? conversation.mode : modeAfterPlan(this.#env.settings())
-      const next = await this.#create(mode, conversation.thinking, this.#env.settings().goals)
+      const next = await this.#create(mode, conversation.thinking, 'agent')
       if (next !== undefined) await next.send(handoffPrompt(written.text), 'queue')
     } finally {
       this.#handoff = undefined
@@ -1715,7 +2265,8 @@ export class FieldbookHost {
     for (const item of controller.projection.conversation.items) {
       if (item.kind !== 'approval' || item.state !== 'waiting') continue
       const path = item.runsIn ?? item.path
-      const key = `${controller.sessionId}\n${item.id}\n${path ?? ''}`
+      // Looked at again when dsh asks again about the same call (Fieldbook's guard after dsh's sandbox): the card is new.
+      const key = `${controller.sessionId}\n${item.id}\n${path ?? ''}\n${item.guardReason ?? ''}`
       if (path === undefined || this.#lookedAt.has(key)) continue
       this.#lookedAt.add(key)
       void realFacts(path, folder).then((facts) => {
@@ -1831,7 +2382,9 @@ export class FieldbookHost {
       case 'ok':
         break
     }
+    this.#sandboxed = install.record.sandbox !== null
     this.#blocker = undefined
+    await this.#readAgentWeb()
     // One connection to the agent for the window: made once, and again only when Fieldbook's home changed.
     let backend = this.#backend
     if (backend !== undefined && this.#backendHome !== paths.dataDir) {
@@ -1853,6 +2406,8 @@ export class FieldbookHost {
       if (this.#monitor !== undefined) {
         this.#unsubscribe.push(this.#monitor.onChange(() => this.#refresh()))
         this.#monitor.setVisible(this.#visible)
+        // With web search on here, whether the server lets this computer's token use it: asked once.
+        if (this.#webOn()) void this.#monitor.refreshStatus()
       }
       this.#refresh()
       await backend.connect()
@@ -1941,6 +2496,10 @@ export class FieldbookHost {
         if (request.interaction.sessionId === this.#controller?.sessionId) this.#controller.addQuestion(request)
         this.#refresh()
       }),
+      backend.onSiteQuestions((questions) => {
+        this.#siteQuestions = questions
+        this.#refresh()
+      }),
       backend.onOtherRequest((request) => {
         this.#otherRequests.set(request.eventId, request)
         this.#env.log.warn(`dsh asks for something this version of Fieldbook cannot show (${request.event}); another client may answer it.`)
@@ -1958,6 +2517,11 @@ export class FieldbookHost {
   }
 
   #connectionChanged(state: ConnectionState): void {
+    // Connected again: the agent may have restarted, with what config.json says now.
+    if (state.kind === 'ready') {
+      this.#restartPending = false
+      void this.#readAgentWeb()
+    }
     if (state.kind === 'failed') this.#blocker = state.code === 'stopped' ? words.agentStopped(state.message) : words.agentFailed(state.message, state.findings)
     else if (this.#blocker?.kind === 'agent-failed' || this.#blocker?.kind === 'agent-stopped') this.#blocker = undefined
     if (state.kind === 'reconnecting' && state.attempt > 0) this.#notices.set('agent-reconnecting', words.reconnecting(state.message, state.retryAt, this.#now()))
@@ -1994,6 +2558,7 @@ export class FieldbookHost {
       if (this.#controller !== undefined && this.#deleted.has(this.#controller.sessionId)) this.#leaveSession()
       const open = this.#controller === undefined ? undefined : this.#sessions.get(this.#controller.sessionId)
       if (open !== undefined) this.#controller?.listedRunning(open.running)
+      void this.#leaveFullAccessEverywhere()
     } catch (error) {
       this.#env.log.warn(`Could not read the session list: ${message(error)}`)
     }
@@ -2032,13 +2597,19 @@ export class FieldbookHost {
 
   // --- Sessions ---
 
-  async #create(mode: Mode, thinking: boolean, goals: boolean): Promise<SessionController | undefined> {
+  /**
+   * A new session in the folder. An agent session gets the preset with web search when the person turned it on for
+   * this folder and Fieldbook's agent carries the web tools, and the goal and subagent tools as `goals` and the
+   * subagent limit say; a chat gets the chat preset, which has no tools at all (none of those either).
+   */
+  async #create(mode: Mode, thinking: boolean, kind: 'agent' | 'chat' = 'agent', goals = this.#env.settings().goals): Promise<SessionController | undefined> {
     const backend = this.#backend
     const folder = this.#env.folder()
     if (backend === undefined || folder.kind !== 'ok') return undefined
+    const preset: PresetId = kind === 'chat' ? CHAT_PRESET_ID : this.#presetFor(goals)
     let controller: SessionController
     try {
-      controller = await SessionController.create(backend, { cwd: folder.path, mode, preset: this.#presetFor(goals), thinking }, () => this.#refresh())
+      controller = await SessionController.create(backend, { cwd: folder.path, mode, preset, thinking }, () => this.#refresh())
     } catch (error) {
       if (error instanceof FolderRefusedError) {
         // Nothing works in this folder: the connection and the server's checks stop, and the blocker stays until
@@ -2063,7 +2634,7 @@ export class FieldbookHost {
   #presetFor(goals: boolean): PresetId {
     const settings = this.#env.settings()
     const subagents = decide(settings.subagents, this.#monitor?.facts.status, this.#rootsRunning() + 1).atOnce > 0
-    return presetIdFor({ goals, subagents, workflows: subagents && settings.workflows })
+    return presetIdFor({ goals, subagents, workflows: subagents && settings.workflows, web: this.#webOn() && this.#agentWeb === true })
   }
 
   /** This computer's sessions with a turn running, in any window and folder (dsh's list): subagents not counted. */
@@ -2158,6 +2729,7 @@ export class FieldbookHost {
   async #sendAgain(): Promise<void> {
     const controller = this.#controller
     if (controller === undefined) return
+    if (this.#fullAccessRefused(controller)) return
     const conversation = controller.projection.conversation
     const last = conversation.items.findLast((item): item is UserItem => item.kind === 'user')
     if (conversation.running) await controller.stop()
@@ -2186,7 +2758,7 @@ export class FieldbookHost {
    */
   async #continue(): Promise<void> {
     const controller = this.#controller
-    if (controller === undefined) return
+    if (controller === undefined || this.#fullAccessRefused(controller)) return
     if (controller.projection.activity.continuable) await controller.continue()
     else await controller.send([{ type: 'text', text: 'Continue.' }], 'queue')
   }
@@ -2244,6 +2816,8 @@ export class FieldbookHost {
   #refresh(): void {
     if (this.#disposed) return
     this.#lookAtRealLocations()
+    this.#applyRules()
+    this.#applyWebChoice()
     this.#watchCheckpoints()
     const open = this.#controller
     if (open !== undefined && this.#backend?.capabilities.goals === true) this.#goals.observe(open, (mode) => offeredModes(this.#env.settings()).some((option) => option.mode === mode))
@@ -2263,7 +2837,15 @@ export class FieldbookHost {
     this.#env.setContext('fieldbook.turnRunning', running)
     this.#env.setContext('fieldbook.hasGoal', state.conversation?.goal !== undefined)
     const waiting = state.status?.phase === 'waiting-you'
-    this.#env.statusBar(`Fieldbook: ${state.blocker === undefined ? statusBarText(state.status) : 'off'}`, state.status?.text ?? state.blocker?.title ?? 'Fieldbook', waiting)
+    // Full access is said wherever Fieldbook is, while it is on: the open session's, and every other that runs in it.
+    const fullAccess = state.blocker === undefined && state.conversation?.mode === 'fullAccess'
+    const othersRunning = state.blocker === undefined ? [...this.#sessions.values()].filter((session) => session.running && isFullAccess(session) && session.sessionId !== state.conversation?.sessionId && !this.#isDeleted(session.sessionId)).length : 0
+    const marks = [...(fullAccess ? ['Full access'] : []), ...(othersRunning > 0 ? [`${othersRunning} other${othersRunning === 1 ? '' : 's'} running in Full access`] : [])]
+    this.#env.statusBar(
+      `Fieldbook: ${state.blocker === undefined ? statusBarText(state.status) : 'off'}${marks.map((mark) => ` · ${mark}`).join('')}`,
+      `${state.status?.text ?? state.blocker?.title ?? 'Fieldbook'}${fullAccess ? '\nThis session is in Full access: no sandbox, and it never asks.' : ''}${othersRunning > 0 ? `\n${othersRunning === 1 ? 'Another session runs' : `${othersRunning} other sessions run`} in Full access: no sandbox, and it never asks.` : ''}`,
+      waiting || fullAccess || othersRunning > 0,
+    )
     // The clock and the estimates move every second while something happens.
     const ticking = running || state.status?.phase === 'server-off' || this.#notices.has('agent-reconnecting')
     if (ticking && this.#ticker === undefined) {
@@ -2331,9 +2913,10 @@ export class FieldbookHost {
 
   #compose(): PanelState {
     const settings = this.#env.settings()
-    const offered = this.#blocker === undefined ? this.#offer(this.#offeredChips()) : []
+    // A chat has no tools to read a file by its name: what goes in whole only (a selection, the problems, a picture…).
     const backendState = this.#backend?.state
     const projection = this.#controller?.projection
+    const offered = this.#blocker === undefined ? this.#offer(this.#offeredChips().filter((chip) => !isChat(projection?.conversation.preset) || chip.kind !== 'file')) : []
     // Without a monitor (no config.json to read the server from), the status line still follows the session.
     const facts = this.#monitor?.facts ?? { host: '', health: undefined, unreachable: false, notOutcrop: false, nextCheckAt: undefined, status: undefined }
     const now = this.#now()
@@ -2353,7 +2936,7 @@ export class FieldbookHost {
       agent: agentView(backendState),
       server: this.#serverView(),
       status: withoutWordsNotWritten(status, projection?.conversation),
-      conversation: this.#conversationView(),
+      conversation: this.#decorated(this.#conversationView()),
       composer: {
         costs: this.#chipCosts(offered),
         attach: { images: this.#imagesAllowed !== false, problems: true, changes: true },
@@ -2362,12 +2945,14 @@ export class FieldbookHost {
         offered: offered,
         modes: offeredModes(settings),
         newSession: { mode: settings.defaultMode, thinking: settings.thinking, keepGoing: settings.goals },
-        keepGoing: this.#controller === undefined || this.#backend?.capabilities.goals !== true ? false : this.#controller.projection.conversation.goal === undefined && (this.#hasGoalTools(this.#controller) || isBlank(this.#controller)),
+        keepGoing: this.#controller === undefined || this.#backend?.capabilities.goals !== true || isChat(this.#controller.projection.conversation.preset) ? false : this.#controller.projection.conversation.goal === undefined && (this.#hasGoalTools(this.#controller) || isBlank(this.#controller)),
         goalRounds: this.#goals.limit,
         meter: {
           compact: this.#backend?.capabilities.compact === true && projection !== undefined && !projection.conversation.running && projection.conversation.items.length > 0,
-          continueNew: projection !== undefined && !projection.conversation.running && projection.conversation.items.length > 0 && this.#handoff === undefined,
+          continueNew: projection !== undefined && !projection.conversation.running && projection.conversation.items.length > 0 && this.#handoff === undefined && !isChat(projection.conversation.preset),
         },
+        ...(this.#webSearchView() === undefined ? {} : { webSearch: this.#webSearchView() }),
+        ...(this.#chatCost() === undefined ? {} : { chatCost: this.#chatCost() }),
       },
       notices: this.#panelNotices(projection?.conversation.sessionId),
       settings: { sendWithEnter: settings.sendWithEnter, showThinking: settings.showThinking },
@@ -2375,6 +2960,7 @@ export class FieldbookHost {
       privacy: this.#privacyNotes(),
       sessions: this.#sessionsView(),
       checkpoints: this.#checkpointsView(),
+      network: this.#blocker === undefined ? siteViews(this.#siteQuestions, (cwd) => this.#siteHere(cwd), projection?.conversation.sessionId, (id) => this.#sessionName(id)) : [],
     }
   }
 
@@ -2394,6 +2980,36 @@ export class FieldbookHost {
     const conversation = controller.projection.conversation
     const goal = this.#goals.view(controller)
     return goal === conversation.goal ? conversation : { ...conversation, goal }
+  }
+
+  /** The last conversation decorated, and what it was made from: the same objects while nothing changed. */
+  #decoratedFrom: { readonly conversation: Conversation; readonly byRule: string; readonly result: Conversation } | undefined
+
+  /**
+   * The open conversation, with what the host adds to its approvals: whether it offers a rule for one, and whether one
+   * was allowed by a rule.
+   */
+  #decorated(conversation: Conversation | undefined): Conversation | undefined {
+    if (conversation === undefined) return undefined
+    const saved = `${this.#env.recall(BY_RULE_KEY) ?? ''}\n${this.#env.recall(BY_FOLDER_KEY) ?? ''}`
+    const last = this.#decoratedFrom
+    if (last !== undefined && last.conversation === conversation && last.byRule === saved) return last.result
+    const byRule = new Set(parseIds(this.#env.recall(BY_RULE_KEY)))
+    const byFolder = new Set(parseIds(this.#env.recall(BY_FOLDER_KEY)))
+    const chat = isChat(conversation.preset)
+    let changed = false
+    const items = conversation.items.map((item) => {
+      if (item.kind !== 'approval') return item
+      const offered = !chat && item.answerable && ruleCandidate(item, conversation.mode)
+      const allowed = item.state === 'allowed' && item.callId !== undefined && byRule.has(byRuleKey(conversation.sessionId, item.callId))
+      const quiet = item.state === 'allowed' && item.callId !== undefined && byFolder.has(byRuleKey(conversation.sessionId, item.callId))
+      if (offered === (item.ruleOffered === true) && allowed === (item.byRule === true) && quiet === (item.byFolder === true)) return item
+      changed = true
+      return { ...item, ruleOffered: offered, byRule: allowed, byFolder: quiet }
+    })
+    const result = changed ? { ...conversation, items } : conversation
+    this.#decoratedFrom = { conversation, byRule: saved, result }
+    return result
   }
 
   #sessionsView(): SessionsView {
@@ -2422,7 +3038,7 @@ export class FieldbookHost {
         deleted: this.#deleted,
         waiting,
         seen: this.#seen.all,
-        current: conversation === undefined ? undefined : { id: conversation.sessionId, status: current, title: conversation.title },
+        current: conversation === undefined ? undefined : { id: conversation.sessionId, status: current, title: conversation.title, fullAccess: conversation.mode === 'fullAccess' },
         inFolder: (cwd) => this.#inFolder(cwd),
         allFolders: this.#list.allFolders,
         showArchived: this.#list.archived,
@@ -2442,13 +3058,20 @@ export class FieldbookHost {
       const cwd = this.#sessions.get(sessionId)?.cwd
       notices.push(words.approvalElsewhere(sessionId, cwd, this.#inFolder(cwd), request.interaction.kind === 'questions' ? 'answer' : 'OK'))
     }
+    notices.push(...siteNotices(this.#siteQuestions, (cwd) => this.#siteHere(cwd)))
     const statusError = this.#monitor?.statusError
     const conversation = this.#controller?.projection.conversation
     // Only when the open session's own last turn was cut off: a restart of the agent alone cuts nothing off.
     const activity = this.#controller?.projection.activity
     if (activity !== undefined && !activity.running && activity.lastTurn?.outcome === 'interrupted') notices.push(words.turnCutOff())
     const mode = conversation?.mode
-    if (mode !== undefined && !offeredModes(this.#env.settings()).some((option) => option.mode === mode)) notices.push(words.modeNotOffered(MODES[mode].label, MODES[mode].description))
+    const offered = mode !== undefined && offeredModes(this.#env.settings()).some((option) => option.mode === mode)
+    // Full access is said at the top, in red, for as long as the session is in it.
+    if (mode === 'fullAccess') notices.unshift(words.fullAccessOn(offered))
+    else if (mode !== undefined && !offered) notices.push(words.modeNotOffered(MODES[mode].label, MODES[mode].description))
+    const web = this.#webSearchView()
+    if (web?.state === 'restart') notices.push({ id: 'web-restart', tone: 'info', text: RESTART_TEXT, actions: [{ id: 'restartAgent', label: 'Restart agent' }] })
+    else if (web?.state === 'no-scope') notices.push({ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [{ id: 'restartAgent', label: 'Restart agent' }] })
     const lastError = conversation?.items.findLast((item) => item.kind === 'summary')
     if (statusError !== undefined) notices.push(words.tokenRefused(statusError.code === 'forbidden'))
     else if (lastError?.kind === 'summary' && lastError.error?.startsWith("The server no longer accepts this computer's token") === true) notices.push(words.tokenRefused(false))
@@ -2466,7 +3089,7 @@ export class FieldbookHost {
     const used = conversation?.context.used
     if (this.#handoff !== undefined && this.#handoff.sessionId === openSession) notices.push({ id: 'handoff', tone: 'info', text: HANDOFF_WAITING, actions: [] })
     else if (conversation !== undefined && used !== undefined && used >= this.#env.settings().sessionBudgetTokens && !conversation.running && !this.#budgetDismissed.has(conversation.sessionId)) {
-      notices.push(budgetNotice(used, this.#monitor?.facts.status?.speed.readsTokS ?? undefined, this.#backend?.capabilities.compact === true))
+      notices.push(budgetNotice(used, this.#monitor?.facts.status?.speed.readsTokS ?? undefined, this.#backend?.capabilities.compact === true, !isChat(conversation.preset)))
     }
     return notices
   }
@@ -2491,7 +3114,7 @@ export class FieldbookHost {
     const speed = this.#monitor?.facts.status?.speed.readsTokS ?? undefined
     const attached = new Map(this.#attachments.costs(folder.path).map((cost) => [cost.key, cost]))
     // The editor's chips are looked at again every half minute: a file changes as it is edited.
-    const version = String(Math.floor(this.#now() / 30_000))
+    const version = `${Math.floor(this.#now() / 30_000)}:${speed ?? ''}`
     return chips.flatMap((chip) => {
       const known = attached.get(chipKey(chip))
       if (known !== undefined) return [known]
@@ -2551,11 +3174,8 @@ export class FieldbookHost {
     this.#refresh()
   }
 
-  /**
-   * "Add Selection to Fieldbook" and "Explain with Fieldbook": lines of a file of the folder, as the editor has them
-   * now, join what the message box offers. Explain also puts its words in the message box (it sends nothing itself).
-   */
-  async attachSelection(path: string, lines: { readonly start: number; readonly end: number }, explain = false): Promise<void> {
+  /** "Add Selection to Fieldbook": lines of a file of the folder, as the editor has them now, join what the message box offers. */
+  async attachSelection(path: string, lines: { readonly start: number; readonly end: number }): Promise<void> {
     const folder = this.#env.folder()
     if (folder.kind !== 'ok') return
     const inside = await underFolder(resolve(folder.path, path), folder.path)
@@ -2569,7 +3189,6 @@ export class FieldbookHost {
     const chip: ContextChip = { kind: 'selection', path: relativePath, lines }
     this.#attachments.add(folder.path, chip, { kind: 'text', text: selected.text }, textCost(chip, selected.text, this.#monitor?.facts.status?.speed.readsTokS ?? undefined))
     this.#refresh()
-    if (explain) this.#giveBack('Explain the attached code: what it does, and why.')
   }
 
   /**

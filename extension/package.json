@@ -64,6 +64,12 @@
         "icon": "$(add)"
       },
       {
+        "command": "fieldbook.newChat",
+        "title": "New Chat",
+        "category": "Fieldbook",
+        "icon": "$(comment-discussion)"
+      },
+      {
         "command": "fieldbook.showSessions",
         "title": "Show Sessions",
         "category": "Fieldbook"
@@ -78,6 +84,12 @@
         "title": "Sessions",
         "category": "Fieldbook",
         "icon": "$(list-unordered)"
+      },
+      {
+        "command": "fieldbook.explain",
+        "title": "Explain",
+        "category": "Fieldbook",
+        "enablement": "editorHasSelection"
       },
       {
         "command": "fieldbook.stop",
@@ -108,12 +120,6 @@
         "enablement": "editorHasSelection"
       },
       {
-        "command": "fieldbook.explain",
-        "title": "Explain with Fieldbook",
-        "category": "Fieldbook",
-        "enablement": "editorHasSelection"
-      },
-      {
         "command": "fieldbook.fixProblem",
         "title": "Fix with Fieldbook",
         "category": "Fieldbook"
@@ -134,6 +140,16 @@
         "title": "Continue in a New Session",
         "category": "Fieldbook",
         "enablement": "!fieldbook.turnRunning"
+      },
+      {
+        "command": "fieldbook.toggleWebSearch",
+        "title": "Turn Web Search On or Off for This Folder",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.manageRules",
+        "title": "Manage Always-Allow Rules",
+        "category": "Fieldbook"
       },
       {
         "command": "fieldbook.reviewChanges",
@@ -174,6 +190,11 @@
           "group": "navigation"
         },
         {
+          "command": "fieldbook.newChat",
+          "when": "view == fieldbook.panel",
+          "group": "navigation"
+        },
+        {
           "command": "fieldbook.sessionsList",
           "when": "view == fieldbook.panel",
           "group": "navigation"
@@ -202,19 +223,19 @@
       ],
       "editor/context": [
         {
-          "command": "fieldbook.addSelection",
-          "when": "editorHasSelection && resourceScheme == file && isWorkspaceTrusted",
+          "command": "fieldbook.explain",
+          "when": "editorHasSelection && resourceScheme == file",
           "group": "fieldbook@1"
         },
         {
-          "command": "fieldbook.explain",
+          "command": "fieldbook.addSelection",
           "when": "editorHasSelection && resourceScheme == file && isWorkspaceTrusted",
           "group": "fieldbook@2"
         },
         {
           "command": "fieldbook.addFile",
           "when": "!editorHasSelection && resourceScheme == file && isWorkspaceTrusted",
-          "group": "fieldbook@1"
+          "group": "fieldbook@2"
         }
       ],
       "editor/title/context": [

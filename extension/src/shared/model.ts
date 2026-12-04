@@ -24,6 +24,27 @@ export const MODES: Readonly<Record<Mode, { readonly label: string; readonly des
   fullAccess: { label: 'Full access', description: 'No sandbox, and it never asks: commands use the network and can change every file you can.' },
 }
 
+/**
+ * Fieldbook's chat preset (`fieldbook-chat` in @fieldbook/shared, which the panel cannot import): a session with no
+ * tools, which answers from what is in the conversation (PLAN §4.7). A unit test keeps the two the same.
+ */
+export const CHAT_PRESET = 'fieldbook-chat'
+
+/** Whether a session of this preset is a chat: no tools, created so and never anything else. */
+export function isChat(preset: string | undefined): boolean {
+  return preset === CHAT_PRESET
+}
+
+/**
+ * Whether a session of this preset has Outcrop's web tools when Fieldbook's agent loads them: one of the presets with
+ * web search, `fieldbook-x`, `fieldbook-gx`, … (the letters g, s, w, then x). A unit test keeps this to the shared list.
+ */
+export function hasWebTools(preset: string | undefined): boolean {
+  return preset !== undefined && WEB_PRESETS.includes(preset)
+}
+
+const WEB_PRESETS: readonly string[] = ['fieldbook-x', 'fieldbook-gx', 'fieldbook-sx', 'fieldbook-gsx', 'fieldbook-swx', 'fieldbook-gswx']
+
 /** Lines of a file, 1-based and inclusive. */
 export interface LineRange {
   readonly start: number
@@ -129,6 +150,14 @@ export type ActionId =
   | 'continueNew'
   /** Say no more about this session's length. */
   | 'dismissBudget'
+  /** Take the open session out of Full access: back to "Edit this folder". */
+  | 'leaveFullAccess'
+  /** Restart Fieldbook's agent, when nothing runs, so that it loads a change of its settings (web search, say). */
+  | 'restartAgent'
+  /** "Fieldbook: Manage Always-Allow Rules": VS Code's own list of the rules, to remove some. */
+  | 'manageRules'
+  /** Start a chat: a session with no tools. */
+  | 'newChat'
 
 // --- The conversation ---
 
@@ -300,7 +329,8 @@ export type ApprovalState = 'waiting' | 'allowed' | 'denied' | 'gone'
  * dsh asks whether a call may leave the sandbox, or (in "Ask before edits") change a file. The card shows the call as
  * the model wrote it: the command line, or the file and the change asked for; what a command then runs (a project's
  * scripts) it names where it can (`changedFilesItRuns`), never in full. There is deliberately no "always allow" for
- * such a call: an approved command runs whatever the project's scripts say at that moment.
+ * a command (A13): an approved command runs whatever the project's scripts say at that moment. A file tool's change
+ * can be covered by a rule (`ruleOffered`, `byRule`).
  */
 export interface ApprovalItem extends ItemBase {
   readonly kind: 'approval'
@@ -360,6 +390,27 @@ export interface ApprovalItem extends ItemBase {
    * (`protected-file`: `.git`, `.vscode`, `.envrc`, …). The panel's button only asks for that dialog; Deny needs none.
    */
   readonly confirmation: 'full-access' | 'protected-file' | undefined
+  /**
+   * The host may make a rule of it: "Always allow" changes to this file (PLAN §4.5, A13): an edit or write by the
+   * agent's file tools, in "Ask before edits", to a file inside the session's folder that other programs do not run.
+   * Never for a command. The panel's button only asks for VS Code's own dialog, where the person makes the rule.
+   */
+  readonly ruleOffered?: boolean
+  /** It was allowed by one of the person's always-allow rules, not by a click: the transcript says so. */
+  readonly byRule?: boolean
+  /** A web search or page this folder lets run without asking was allowed so, not by a click. */
+  readonly byFolder?: boolean
+  /**
+   * The file tool's path, as the model wrote it, has a `..` part or starts with `~`: where it lands is worked out by
+   * the system (through links on the way, or in the home folder of whoever runs the agent), and may not be what the
+   * card's path says by its name. No rule answers for it.
+   */
+  readonly pathUnclear?: boolean
+  /**
+   * Fieldbook's guard asks about this change: its own words, which name the file the change really lands in, whatever
+   * the path's spelling (`change l/../config (.git/config): other programs run what is in it`). Not the agent's.
+   */
+  readonly guardReason?: string
 }
 
 /** One question the agent asks. Its texts have their hidden characters named: the model writes them. */
@@ -655,6 +706,32 @@ export interface Composer {
   readonly attach: { readonly images: boolean; readonly problems: boolean; readonly changes: boolean }
   /** What the context meter offers for the open session now (between turns): "Compact now", "Continue in a new session". */
   readonly meter: { readonly compact: boolean; readonly continueNew: boolean }
+  /** Web search in this folder (PLAN §3.4, §4.11): `undefined` while there is no folder. */
+  readonly webSearch?: WebSearchView
+  /**
+   * What a chat started now costs the session that runs beside it, on a server that keeps one conversation ready:
+   * said where a chat begins (PLAN §4.9). `undefined` when it costs nothing worth saying.
+   */
+  readonly chatCost?: string
+}
+
+/**
+ * Web search for this folder: whether new agent sessions here get Outcrop's web tools, and whether they work.
+ * - `ready`: on, and nothing known stands in the way.
+ * - `restart`: on, and Fieldbook's agent loads the web tools when it next starts (nothing may run then).
+ * - `agent-off`: on for this folder, but Fieldbook's agent has its web tools off (config.json): new sessions get none.
+ * - `no-scope`: on, but the server says this computer's token may not use the web tools, or its Internet access is off.
+ */
+export interface WebSearchView {
+  readonly on: boolean
+  readonly state: 'ready' | 'restart' | 'agent-off' | 'no-scope'
+  /** Each search and page waits for the person's OK (the default), or the folder lets them run without asking. */
+  readonly ask: boolean
+  /**
+   * The open agent session's own web tools, fixed when it began: it has them (`on`), its preset has them but the agent
+   * does not load them now (`not-loaded`), or none (`off`). `undefined` with no agent session open.
+   */
+  readonly session?: 'on' | 'off' | 'not-loaded'
 }
 
 /** A notice about the panel rather than the conversation: another folder's session waits for an OK, say. */
@@ -701,6 +778,8 @@ export interface SessionRow {
   readonly archived: boolean
   /** For a subagent's session: the session that started it. It is listed under that one. */
   readonly parentId: string | undefined
+  /** It is in Full access: no sandbox, and it never asks. The list says so, in red. */
+  readonly fullAccess?: boolean
 }
 
 /** The sessions list (the ≡ button, a click on the title, or "Fieldbook: Show Sessions"). */
@@ -799,6 +878,39 @@ export interface FolderView {
   readonly roots: readonly { readonly path: string; readonly name: string }[]
 }
 
+/**
+ * A site a command of a session in this window's folder wants to reach through Fieldbook's proxy, waiting for the
+ * person's answer (PLAN §4.5, "Ask per site"): the card "Allow registry.npmjs.org for this session?". Nothing goes
+ * through until it is answered, and the answer lasts as long as the session does in the agent. Once answered (here,
+ * in another window or in `fieldbook run`), or refused because nobody answered in time, the agent drops it and the
+ * card goes.
+ */
+export interface SiteQuestionView {
+  /** The agent's ID for the question. */
+  readonly id: string
+  /** The site as the person reads it: the host, with `:port` when the port is not 443; hidden characters named. */
+  readonly label: string
+  /** The host alone, hidden characters named. */
+  readonly host: string
+  readonly port: number
+  /** The host is on the person's own network: the card says so, with `addresses`. */
+  readonly lan: boolean
+  readonly addresses: readonly string[]
+  /** A subagent of the session asked (its answer is the session's). */
+  readonly subagent: boolean
+  /** It is the session this panel shows (or a subagent of it). */
+  readonly openSession: boolean
+  /** The session's title, as the list has it (or its ID's start), for a card of another session than the one shown. */
+  readonly session: string
+  /**
+   * The name was looked up already (`addresses` are its own). "Ask per site" first asks by the name alone, before any
+   * lookup: the card says the name is checked once allowed.
+   */
+  readonly lookedUp: boolean
+  /** A host on the local network the person had allowed as a site on the internet: its name now leads there. */
+  readonly allowedAsInternet: boolean
+}
+
 /** Everything the panel draws. */
 export interface PanelState {
   /** When set, the panel draws this alone. */
@@ -820,4 +932,6 @@ export interface PanelState {
   readonly sessions: SessionsView
   /** What the open session's turns changed in the folder; `undefined` until it is known. */
   readonly checkpoints: CheckpointsView | undefined
+  /** Sites commands of sessions in this folder want to reach, waiting for the person's answer, oldest first. */
+  readonly network: readonly SiteQuestionView[]
 }

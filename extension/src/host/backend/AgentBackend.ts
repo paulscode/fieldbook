@@ -22,6 +22,8 @@ import type {
   TurnCheckpoint,
   UndoOutcome,
   UndoPlan,
+  NetworkMode,
+  NetworkQuestion,
 } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import type { ConnectionState } from './connection.ts'
@@ -184,6 +186,11 @@ export interface AgentBackend {
   /** Change a session's goal, open here or not (its round limit, or pause it). */
   changeSessionGoal(sessionId: string, action: GoalKeep): Promise<void>
   /**
+   * Put a session, open in this window or not, in "Edit this folder" (dsh's `workspace-write`): how a session left in
+   * Full access is taken out of it once the person's settings no longer offer it.
+   */
+  leaveFullAccess(sessionId: string): Promise<void>
+  /**
    * Follow what a running command (a job of the session's) writes, from what dsh still holds of it: `onOutput` gets
    * each piece as it comes, `onEnd` once the job has settled and all of it was read.
    */
@@ -210,6 +217,14 @@ export interface AgentBackend {
   undoTurn(folder: string, sessionId: string, turn: number, token: string, extra: readonly string[]): Promise<UndoOutcome>
   /** Forget the checkpoints of deleted sessions. */
   forgetCheckpoints(sessionIds: readonly string[]): Promise<void>
+  /**
+   * The questions of the agent's network proxy for its commands (PLAN §4.5, "Ask per site"), for every session: all
+   * those waiting now, each time they change, with how the agent's commands reach the network (`off` when not through
+   * the proxy, or the agent cannot be asked). Following them tells the agent someone is there to answer.
+   */
+  onSiteQuestions(listener: (questions: readonly NetworkQuestion[], mode: NetworkMode) => void): Disposable
+  /** Allow a site for its session, or deny it: `gone` when the question no longer waits. */
+  answerSiteQuestion(id: string, allow: boolean): Promise<'allowed' | 'denied' | 'gone'>
   /** Close this window's connection; the agent keeps running. */
   dispose(): Promise<void>
 }

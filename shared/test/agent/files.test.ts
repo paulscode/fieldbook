@@ -197,16 +197,30 @@ describe('install.json', () => {
   })
 
   it('gives the sandbox script for a setting of the network only where bwrap works and the script did with it', () => {
+    const NODE = '/home/you/fb/data/node/24.22.3/bin/node'
     const paths = fieldbookPaths({ FIELDBOOK_HOME: '/home/you/fb' })
     const record = { bwrap: '/usr/bin/bwrap', extraSockets: ['/var/lib/x/socket'] }
     // The sockets found are not in the script, but in the file it reads at each command's start.
-    expect(sandboxRunnerFor(paths, record, 'ask', '/home/you')).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets') })
-    expect(sandboxRunnerFor(paths, record, 'allow', undefined)).toMatchObject({ bwrapPath: '/usr/bin/bwrap', home: undefined })
-    expect(sandboxRunnerFor(paths, null, 'ask', '/home/you')).toBeUndefined()
+    expect(sandboxRunnerFor(paths, record, 'ask', '/home/you', NODE)).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets') })
+    expect(sandboxRunnerFor(paths, record, 'allow', undefined, NODE)).toMatchObject({ bwrapPath: '/usr/bin/bwrap', home: undefined })
+    expect(sandboxRunnerFor(paths, null, 'ask', '/home/you', NODE)).toBeUndefined()
     // bubblewrap 0.4 cannot run "allow": dsh's own sandbox for that setting, the script for the other.
     const old = { ...record, unusable: { allow: 'bwrap: Can\'t create file at /run/x.sock' } }
-    expect(sandboxRunnerFor(paths, old, 'allow', '/home/you')).toBeUndefined()
-    expect(sandboxRunnerFor(paths, old, 'ask', '/home/you')).toBeDefined()
+    expect(sandboxRunnerFor(paths, old, 'allow', '/home/you', NODE)).toBeUndefined()
+    expect(sandboxRunnerFor(paths, old, 'ask', '/home/you', NODE)).toBeDefined()
+    // "Ask per site" and "Every site": the proxy's folder in the data folder, and the Node its forwarder runs with.
+    for (const network of ['per-site', 'every-site'] as const) {
+      expect(sandboxRunnerFor(paths, record, network, '/home/you', NODE)).toEqual({
+        bwrapPath: '/usr/bin/bwrap',
+        ...sandboxFolders(paths),
+        home: '/home/you',
+        socketsFile: join(paths.dataDir, 'hidden-sockets'),
+        proxy: { socketsDir: join(paths.dataDir, 'proxy'), nodePath: NODE },
+      })
+    }
+    // Where the proxy does not work in the sandbox: the script without it, which takes the network away, never none.
+    expect(sandboxRunnerFor(paths, { ...record, unusable: { 'per-site': 'no Node in the sandbox' } }, 'per-site', '/home/you', NODE)).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets') })
+    expect(sandboxRunnerFor(paths, { ...record, unusable: { 'every-site': 'x', ask: 'y' } }, 'every-site', '/home/you', NODE)).toBeUndefined()
   })
 
   it("checks the list of sockets the sandbox script reads: the person's plain file, mode 0600, as install.json has it", async () => {

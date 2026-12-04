@@ -155,6 +155,9 @@ describe("dsh's name for a project's sessions folder", () => {
 describe('fieldbook uninstall', () => {
   it('removes everything of Fieldbook\'s but the person\'s sessions, and the folders setup made, and says what it kept', async () => {
     await installed()
+    // The network proxy's folder, as a supervisor that was killed leaves it.
+    mkdirSync(join(paths.dataDir, 'proxy'), { recursive: true })
+    writeFileSync(join(paths.dataDir, 'proxy', 'session-1'), '')
     const out = io()
     expect(await main(['uninstall', '--keep-token', '--yes'], out)).toBe(EXIT.ok)
     expect(readdirSync(join(root, 'fb'))).toEqual(['data'])

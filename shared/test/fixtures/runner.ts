@@ -12,3 +12,9 @@ export const FIXTURE_RUNNER: NonNullable<PatchOptions['sandboxRunner']> = {
   ...sandboxFolders(fieldbookPaths({ HOME: '/home/YOU' }, { isPrivateFolder: () => false })),
   home: '/home/YOU',
 }
+
+/** The same, with the network proxy's folder and the Node its forwarder runs with: for "Ask per site" and "Every site". */
+export const FIXTURE_PROXY_RUNNER: NonNullable<PatchOptions['sandboxRunner']> = {
+  ...FIXTURE_RUNNER,
+  proxy: { socketsDir: '/home/YOU/.local/share/fieldbook/proxy', nodePath: '/home/YOU/.local/share/fieldbook/node/24.22.3/bin/node' },
+}

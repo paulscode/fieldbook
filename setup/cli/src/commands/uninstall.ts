@@ -309,7 +309,7 @@ async function stopEverything(report: Report, paths: FieldbookPaths, options: Un
  * write that was stopped left (`<name>.<hex>.tmp`) goes too.
  */
 const OWN_ENTRIES = {
-  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, TOKEN_CA_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, 'agent.where', 'agent.where.lock'],
+  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'proxy', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, TOKEN_CA_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, 'agent.where', 'agent.where.lock'],
   config: ['config.json', 'dsh.patch.yml', 'server-ca-*'],
   state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*'],
   cache: ['npm', 'first-question', 'node-v*'],

@@ -162,8 +162,8 @@ describe('validateConfig', () => {
 
   it('has the defaults the plan states', () => {
     expect(DEFAULT_MODEL).toEqual({ id: 'qwen3.8-flash-next', contextWindow: 262144, images: true })
-    expect(DEFAULT_OPTIONS).toEqual({ commandsNetwork: 'ask', useAgentsHome: false })
-    expect(defaultConfig('YOUR-SERVER.local')).toEqual(GOOD)
+    expect(DEFAULT_OPTIONS).toEqual({ commandsNetwork: 'per-site', useAgentsHome: false })
+    expect(defaultConfig('YOUR-SERVER.local')).toEqual({ ...GOOD, options: { ...GOOD.options, commandsNetwork: 'per-site' } })
   })
 
   const invalid: [name: string, value: unknown, field: string, message: RegExp][] = [
@@ -195,9 +195,10 @@ describe('validateConfig', () => {
     ['images as a word', { ...GOOD, model: { ...GOOD.model, images: 'yes' } }, 'model.images', /model\.images must be true or false \(found "yes"\)/],
     ['an unknown model key', { ...GOOD, model: { ...GOOD.model, maxTokens: 4096 } }, 'model.maxTokens', /model\.maxTokens is not a setting Fieldbook knows/],
     ['options that are a list', { ...GOOD, options: [] }, 'options', /options must be an object/],
-    ['an unknown network setting', { ...GOOD, options: { ...GOOD.options, commandsNetwork: 'deny' } }, 'options.commandsNetwork', /options\.commandsNetwork must be "ask" or "allow" \(found "deny"\)/],
-    ['a network setting that is true', { ...GOOD, options: { ...GOOD.options, commandsNetwork: true } }, 'options.commandsNetwork', /options\.commandsNetwork must be "ask" or "allow" \(found true\)/],
+    ['an unknown network setting', { ...GOOD, options: { ...GOOD.options, commandsNetwork: 'deny' } }, 'options.commandsNetwork', /options\.commandsNetwork must be "per-site", "every-site", "ask" or "allow" \(found "deny"\)/],
+    ['a network setting that is true', { ...GOOD, options: { ...GOOD.options, commandsNetwork: true } }, 'options.commandsNetwork', /options\.commandsNetwork must be "per-site", "every-site", "ask" or "allow" \(found true\)/],
     ['useAgentsHome as a number', { ...GOOD, options: { ...GOOD.options, useAgentsHome: 1 } }, 'options.useAgentsHome', /options\.useAgentsHome must be true or false \(found 1\)/],
+    ['webSearch as a word', { ...GOOD, options: { ...GOOD.options, webSearch: 'on' } }, 'options.webSearch', /options\.webSearch must be true or false \(found "on"\)/],
     ['a misspelt option', { ...GOOD, options: { ...GOOD.options, commandNetwork: 'ask' } }, 'options.commandNetwork', /options\.commandNetwork is not a setting Fieldbook knows/],
     ['an unknown section', { ...GOOD, telemetry: true }, 'telemetry', /telemetry is not a setting Fieldbook knows/],
   ]
@@ -311,7 +312,7 @@ describe('loadConfig and saveConfig', () => {
     const file = join(folder, 'config.json')
     await writeFile(file, JSON.stringify({ ...GOOD, options: { commandsNetwork: 'never' } }))
     await expect(loadConfig(file)).rejects.toThrow(ConfigError)
-    await expect(loadConfig(file)).rejects.toThrow(`${file} is not valid:\n- options.commandsNetwork must be "ask" or "allow" (found "never").`)
+    await expect(loadConfig(file)).rejects.toThrow(`${file} is not valid:\n- options.commandsNetwork must be "per-site", "every-site", "ask" or "allow" (found "never").`)
   })
 
   it('reads the file only as a plain file, or a link to one, without waiting on anything else there', async () => {
@@ -374,9 +375,18 @@ describe('configHash', () => {
       { ...GOOD, model: { ...GOOD.model, images: false } },
       { ...GOOD, options: { ...GOOD.options, commandsNetwork: 'allow' } },
       { ...GOOD, options: { ...GOOD.options, useAgentsHome: true } },
+      { ...GOOD, options: { ...GOOD.options, webSearch: true } },
     ]
     const hashes = new Set([configHash(GOOD), ...variants.map((variant) => configHash(variant))])
     expect(hashes.size).toBe(variants.length + 1)
+  })
+
+  it('reads webSearch as off when it is left out, and keeps the hash of a file without it', async () => {
+    expect(validateConfig(GOOD)).toMatchObject({ ok: true, config: { options: { commandsNetwork: 'ask', useAgentsHome: false } } })
+    const parsed = validateConfig({ ...GOOD, options: { ...GOOD.options, webSearch: true } })
+    expect(parsed).toMatchObject({ ok: true, config: { options: { webSearch: true } } })
+    expect(Object.keys(validateConfig(GOOD).ok ? (validateConfig(GOOD) as { config: FieldbookConfig }).config.options : {})).toEqual(['commandsNetwork', 'useAgentsHome'])
+    expect(configHash({ ...GOOD, options: { ...GOOD.options, webSearch: undefined } })).toBe(configHash(GOOD))
   })
 
   it('does not change with the checkpoint settings, which change nothing of dsh\'s', () => {

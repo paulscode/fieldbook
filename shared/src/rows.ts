@@ -62,6 +62,11 @@ export interface PatchModel {
   readonly plugins: readonly InsertedPlugin[]
   /** Fieldbook's agent presets. */
   readonly inserted: readonly InsertedRow[]
+  /**
+   * The server whose MCP endpoint the presets with web search connect to (config.json's server, when its
+   * `options.webSearch` is on); `undefined` when they connect to none. The one MCP server the lockdown allows.
+   */
+  readonly webServer: string | undefined
 }
 
 /** The id of the guard plugin's row. */
@@ -114,6 +119,10 @@ export const NOTHING_ELSE_IS_CONTACTED: readonly RowRule[] = [
 /** Parts of dsh's own app that a Fieldbook session should not have. */
 export const NOT_FOR_THIS_PANEL: readonly RowRule[] = [
   off('harness-dev-context', 'tells the model it is talking through the DeepSeek Harness Web GUI'),
+  off(
+    'tool-working-directory',
+    "gives every session dsh's working_directory tool, chats too; Fieldbook's agent presets have it themselves, so that a chat has no tool at all",
+  ),
   off('skill-office', 'skills for Office documents'),
   off('office-kit', 'the tools behind those skills'),
   off('schedule', 'timers that start turns on their own'),
@@ -185,14 +194,24 @@ function sandboxAndLimits(config: FieldbookConfig, options: PatchOptions): RowRu
           set(
             'sandbox',
             {
-              runnerCommand: sandboxRunnerCommand({ ...options.sandboxRunner, network: config.options.commandsNetwork }),
+              runnerCommand: sandboxRunnerCommand({ ...options.sandboxRunner, network: scriptNetwork(config, options) }),
               runnerFailureSignatures: ['bwrap: '],
             },
-            "every sandboxed command runs through Fieldbook's script, written out here: it hides Fieldbook's folders and the services in /run and /tmp from the command, keeps the project's repository and editor settings read-only, and takes the network away when commands must ask for it",
+            "every sandboxed command runs through Fieldbook's script, written out here: it hides Fieldbook's folders and the services in /run and /tmp from the command, keeps the project's repository and editor settings read-only, and takes the network away unless commands are allowed it, leaving them only Fieldbook's proxy where it is on",
           ),
         ]),
     set('goal', { defaultMaxGoalRounds: GOAL_ROUND_LIMIT }, "dsh's default is 256 unattended rounds"),
   ]
+}
+
+/**
+ * The setting the sandbox script is made for: config.json's, but "Off" (`ask`) for "Ask per site" or "Every site"
+ * where the script is given no proxy (it could not be made to work in this computer's sandbox, sandboxRunnerFor): so
+ * commands then have no network, rather than the network.
+ */
+function scriptNetwork(config: FieldbookConfig, options: PatchOptions): FieldbookConfig['options']['commandsNetwork'] {
+  const network = config.options.commandsNetwork
+  return (network === 'per-site' || network === 'every-site') && options.sandboxRunner?.proxy === undefined ? 'ask' : network
 }
 
 function provider(config: FieldbookConfig, options: PatchOptions): RowRule[] {
@@ -254,8 +273,11 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
   const runner = options.sandboxRunner
   // The agent is told to ask for the network only when something takes the network away, and for changes to the
   // repository only when the sandbox script makes it read-only.
-  const commandsAskForNetwork = config.options.commandsNetwork === 'ask' && runner !== undefined
+  const network = scriptNetwork(config, options)
+  const commandsAskForNetwork = network === 'ask' && runner !== undefined
+  const commandsThroughProxy = runner !== undefined && (network === 'per-site' || network === 'every-site') ? network : undefined
   const gitReadOnly = runner !== undefined
+  const webServer = config.options.webSearch === true ? config.server.url : undefined
   return {
     sections: [
       { title: 'The only model provider', rules: provider(config, options) },
@@ -277,8 +299,9 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
     inserted: ALL_PRESET_IDS.map((id) => ({
       id: presetRowId(id),
       name: PRESET_PACKAGE,
-      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, gitReadOnly }) },
+      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, commandsThroughProxy, gitReadOnly, webServer }) },
     })),
+    webServer,
   }
 }
 
