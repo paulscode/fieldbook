@@ -55,8 +55,11 @@ afterEach(() => {
 function bootstrap(args: readonly string[], { cached = true, env = {} }: { cached?: boolean; env?: NodeJS.ProcessEnv } = {}): { status: number | null; stdout: string; stderr: string } {
   const home = join(root, 'fb')
   if (cached) {
+    // As an earlier run that stopped after its download left it: the archive, and its note of what it made.
     mkdirSync(join(home, 'cache'), { recursive: true })
     writeFileSync(join(home, 'cache', ARCHIVE), readFileSync(archive))
+    mkdirSync(join(home, 'data'), { recursive: true, mode: 0o700 })
+    if (!existsSync(join(home, 'data', 'made-folders'))) writeFileSync(join(home, 'data', 'made-folders'), '')
   }
   const result = spawnSync(join(bundle, 'setup.sh'), [...args], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: join(root, 'home'), FIELDBOOK_HOME: home, ...env } })
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
@@ -94,6 +97,34 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
     expect(result.stdout).toContain(`made: [${join(home, '.local', 'share')}\n${join(home, '.local')}]`)
   })
 
+  it("notes the folders it made at once, beside install.json, so that uninstall finds them even if it stops after", () => {
+    const fb = join(root, 'deep', 'fb')
+    const result = spawnSync(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: join(root, 'home'), FIELDBOOK_HOME: fb } })
+    // The download fails (a closed port): the note is there all the same.
+    expect(result.status).toBe(24)
+    expect(new Set(readFileSync(join(fb, 'data', 'made-folders'), 'utf8').split('\n').filter((line) => line !== ''))).toEqual(new Set([fb, join(root, 'deep')]))
+  })
+
+  it.each([
+    ['the home folder', (home: string) => home, /FIELDBOOK_HOME is .*, your home folder or a folder that holds it/],
+    ['a folder that holds it', (home: string) => join(home, '..'), /FIELDBOOK_HOME is .*, your home folder or a folder that holds it/],
+  ])('refuses a FIELDBOOK_HOME that is %s, and makes nothing', (_what, choose, said) => {
+    const home = join(root, 'home')
+    mkdirSync(home)
+    const result = spawnSync(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: home, FIELDBOOK_HOME: choose(home) } })
+    expect(result.status).toBe(28)
+    expect(result.stderr).toMatch(said)
+    expect(existsSync(join(home, 'data'))).toBe(false)
+  })
+
+  it("refuses a FIELDBOOK_HOME that holds data, config, state or cache that are not Fieldbook's", () => {
+    mkdirSync(join(root, 'fb', 'config'), { recursive: true })
+    const result = bootstrap(['--yes'], { cached: false })
+    expect(result.status).toBe(28)
+    expect(result.stderr).toMatch(/FIELDBOOK_HOME, .*fb, already holds config, and it is not Fieldbook's\. Give it a new folder of its own, such as FIELDBOOK_HOME=.*\/fb\/fieldbook\./)
+    expect(existsSync(join(root, 'fb', 'data'))).toBe(false)
+  })
+
   it('says the download failed, with what to do, when the archive is not there yet', () => {
     const result = bootstrap(['--yes'], { cached: false })
     expect(result.status).toBe(24)
@@ -125,6 +156,6 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
     const help = bootstrap(['--help'])
     expect(help.status).toBe(0)
     expect(help.stdout).toMatch(/^Usage: \.\/setup\.sh \[--server NAME\]/)
-    expect(existsSync(join(root, 'fb', 'data'))).toBe(false)
+    expect(existsSync(join(root, 'fb', 'data', 'node'))).toBe(false)
   })
 })

@@ -14,7 +14,8 @@
 #   20  not Linux                          25  the archive's SHA-256 is not the pinned one
 #   21  not x86-64 or arm64                26  the archive could not be unpacked
 #   22  no glibc, or one older than 2.28   27  this folder is not a whole release bundle
-#   23  a tool it needs is missing         28  HOME or FIELDBOOK_HOME does not say where Fieldbook goes
+#   23  a tool it needs is missing         28  HOME or FIELDBOOK_HOME does not say where Fieldbook goes, or
+#                                              FIELDBOOK_HOME is not a folder Fieldbook may use
 #   24  the download failed
 set -eu
 unset CDPATH
@@ -98,6 +99,20 @@ if [ -n "${FIELDBOOK_HOME:-}" ]; then
   esac
   data=$FIELDBOOK_HOME/data
   cache=$FIELDBOOK_HOME/cache
+  # A folder of Fieldbook's own: not the home folder, nor one that holds it, and with no data, config, state or cache
+  # of someone else's, since fieldbook uninstall removes what Fieldbook puts in those.
+  root=${FIELDBOOK_HOME%/}
+  case ${HOME:-} in
+    "$root" | "$root"/*) fail 28 "FIELDBOOK_HOME is $FIELDBOOK_HOME, your home folder or a folder that holds it. Fieldbook puts folders named data, config, state, cache and bin there, so it needs a folder of its own: give it a new one, such as FIELDBOOK_HOME=$root/fieldbook." ;;
+  esac
+  for name in data config state cache; do
+    if [ -L "$root/$name" ]; then
+      fail 28 "in FIELDBOOK_HOME, $root/$name is a link: Fieldbook uses only folders of its own there. Give it a new folder of its own, such as FIELDBOOK_HOME=$root/fieldbook."
+    fi
+    if [ -e "$root/$name" ] && [ ! -e "$data/install.json" ] && [ ! -e "$data/made-folders" ]; then
+      fail 28 "FIELDBOOK_HOME, $root, already holds $name, and it is not Fieldbook's. Give it a new folder of its own, such as FIELDBOOK_HOME=$root/fieldbook."
+    fi
+  done
 else
   case ${HOME:-} in
     /*) ;;
@@ -185,8 +200,10 @@ if whole "$node_dir"; then
   made=''
 else
   made=$(missing_above "$data"; missing_above "$cache")
-  # Fieldbook's own folders are the person's alone.
+  # Fieldbook's own folders are the person's alone. The folders made on the way are noted beside install.json at once
+  # (fieldbook setup adds its own to the note), so that uninstall finds them even if this run stops here.
   (umask 077 && mkdir -p "$data/node" "$cache")
+  if [ -n "$made" ]; then (umask 077 && printf '%s\n' "$made" >> "$data/made-folders"); fi
   archive=$cache/$file
   if [ -f "$archive" ] && pinned "$archive"; then
     say "Using the Node archive downloaded before ($archive)."

@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_MODEL, parseHealth, parseStatus } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -114,7 +114,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     rmSync(root, { recursive: true, force: true })
   })
 
-  function io(): Io & { stdout: string; stderr: string } {
+  function io(env: NodeJS.ProcessEnv = {}): Io & { stdout: string; stderr: string } {
     const captured = {
       stdout: '',
       stderr: '',
@@ -124,7 +124,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
       err: (text: string) => {
         captured.stderr += text
       },
-      env: { FIELDBOOK_HOME: join(root, 'fb'), HOME: join(root, 'home'), PATH: process.env['PATH'] },
+      env: { FIELDBOOK_HOME: join(root, 'fb'), HOME: join(root, 'home'), PATH: process.env['PATH'], ...env },
       cwd: root,
       interactive: false,
       sharedTerminal: false,
@@ -170,6 +170,46 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     expect(out.stdout).toMatch(/✗ Node 24\.22\.3 is not installed in .*\n {5}Run setup\.sh from Fieldbook's release bundle/)
     // The run's log, with what it printed.
     expect(readFileSync(join(root, 'fb', 'state', 'setup.log'), 'utf8')).toMatch(/--- fieldbook setup 0\.1\.0, .*, options: --server http:\/\/127\.0\.0\.1:\d+ --token-file .*token --yes\n/)
+  })
+
+  it('notes the folders it is about to make before it makes any, so that a run that stops early loses none', async () => {
+    const fb = join(root, 'a', 'b', 'fb')
+    const out = io({ FIELDBOOK_HOME: fb })
+    expect(await main(['setup', '--server', url, '--token-file', 'token', '--yes'], out)).toBe(EXIT.system)
+    expect(readFileSync(join(fb, 'data', 'made-folders'), 'utf8')).toBe([join(root, 'a'), join(root, 'a', 'b'), fb, join(fb, 'bin')].map((folder) => `${folder}\n`).join(''))
+    // A second run adds to the note, and keeps what it named.
+    expect(await main(['setup', '--server', url, '--token-file', 'token', '--yes'], io({ FIELDBOOK_HOME: fb }))).toBe(EXIT.system)
+    expect(readFileSync(join(fb, 'data', 'made-folders'), 'utf8')).toContain(`${join(root, 'a')}\n`)
+  })
+
+  it.each([
+    ['the home folder', (home: string) => home, /FIELDBOOK_HOME is .*home, your home folder\./],
+    ['a folder that holds the home folder', (home: string) => dirname(home), /FIELDBOOK_HOME is .*, a folder that holds your home folder\./],
+  ])('refuses a FIELDBOOK_HOME that is %s, and writes nothing', async (_what, choose, said) => {
+    const home = join(root, 'home')
+    const before = readdirSync(home)
+    const out = io({ FIELDBOOK_HOME: choose(home) })
+    expect(await main(['setup', '--server', url, '--token-file', 'token', '--yes'], out)).toBe(EXIT.system)
+    expect(out.stdout).toMatch(said)
+    expect(out.stdout).toMatch(/Give it a new folder of its own, such as FIELDBOOK_HOME=.*\/fieldbook\./)
+    expect(readdirSync(home)).toEqual(before)
+    expect(existsSync(join(home, 'state'))).toBe(false)
+  })
+
+  it("refuses a FIELDBOOK_HOME that holds data, config, state or cache that are not Fieldbook's, and takes one an earlier run made", async () => {
+    const fb = join(root, 'fb')
+    mkdirSync(join(fb, 'state'), { recursive: true })
+    writeFileSync(join(fb, 'state', 'mine.log'), 'mine')
+    const out = io()
+    expect(await main(['setup', '--server', url, '--token-file', 'token', '--yes'], out)).toBe(EXIT.system)
+    expect(out.stdout).toMatch(/FIELDBOOK_HOME, .*fb, already holds state, and they are not Fieldbook's/)
+    expect(existsSync(join(fb, 'data'))).toBe(false)
+    // An earlier run's note of what it made says the folders are Fieldbook's.
+    mkdirSync(join(fb, 'data'))
+    writeFileSync(join(fb, 'data', 'made-folders'), '')
+    const again = io()
+    expect(await main(['setup', '--server', url, '--token-file', 'token', '--yes'], again)).toBe(EXIT.system)
+    expect(again.stdout).toMatch(/✗ Node 24\.22\.3 is not installed/)
   })
 
   it('stops when the pin beside the core is not the one it was built with', async () => {

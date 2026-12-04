@@ -14,7 +14,7 @@ cloud-init seed and an SSH key made for the run, and in the VM:
 4. runs `fieldbook doctor`, which must end with exit code 0;
 5. runs `fieldbook run "say hello"` in the project folder, which must answer;
 6. runs setup again, which must report that nothing changed;
-7. runs `fieldbook uninstall --purge --keep-token`, lists the home folder again, and compares the two lists; and
+7. runs `fieldbook uninstall --purge --keep-token --yes`, lists the home folder again, and compares the two lists; and
    checks that no process of Fieldbook's is left.
 
 Then it stops the VM and deletes its disk, seed and key. Each step's output and time, the console and both lists go to

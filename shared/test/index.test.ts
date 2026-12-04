@@ -6,6 +6,9 @@ import * as shared from '../src/index.ts'
 const PUBLIC_API: string[] = [
   // atomic
   'writeFileAtomic',
+  // plain-file
+  'NotPlainFileError',
+  'readPlainFile',
   // config
   'canonicalJson',
   'CONFIG_VERSION',

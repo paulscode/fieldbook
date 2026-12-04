@@ -3,13 +3,20 @@
 // sessions/ folder) unless --purge. Before that, on a server that can do it (`self-revoke` in its /health), it offers
 // to revoke this computer's token, so that no working token is left behind. Afterwards nothing of Fieldbook's is left
 // but what it kept, and it says what that is and where.
-import { existsSync } from 'node:fs'
-import { readdir, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+//
+// It removes only what Fieldbook names, in its own folders (OWN_ENTRIES: node/, dsh/, core/, dsh-home/, install.json,
+// config.json, the patch, the logs, ...), never a folder it did not make whole, and nothing through a link: anything
+// else in those folders stays, and it says so. It needs install.json, which says setup ran here; without it, or with
+// one it cannot read, it removes nothing unless --clean says to remove what it names anyway. It asks first, or takes
+// --yes; with no terminal to ask on, it needs --yes.
+import { existsSync, lstatSync } from 'node:fs'
+import { readdir, rm, rmdir } from 'node:fs/promises'
+import { join, posix } from 'node:path'
 import {
   agentStatus,
   canRevokeItself,
   clearStoppedOnPurpose,
+  CredentialsError,
   getHealth,
   isOwnRunDir,
   loadConfig,
@@ -27,7 +34,7 @@ import { Cancelled, terminalAsker } from '../ask.ts'
 import { EXIT, pathsOf } from '../context.ts'
 import type { Io } from '../context.ts'
 import { isOurLauncher, readLauncher } from '../core.ts'
-import { removeEmptyFolders } from '../folders.ts'
+import { MADE_FOLDERS_FILE, onlyOuter, readMadeFolders, removeEmptyFolders } from '../folders.ts'
 import { processesIn, stopProcesses } from '../processes.ts'
 import { dshProjectKey, questionFolder } from '../question.ts'
 import { Report, tilde } from '../report.ts'
@@ -35,23 +42,28 @@ import { APPARMOR_FILE } from '../sandbox.ts'
 
 export const UNINSTALL_HELP = `fieldbook uninstall: remove Fieldbook from this computer
 
-Usage: fieldbook uninstall [--purge] [--revoke-token | --keep-token] [--yes] [--dry-run]
+Usage: fieldbook uninstall [--purge] [--revoke-token | --keep-token] [--yes] [--dry-run] [--clean]
 
 It stops the agent, then removes the fieldbook command, Fieldbook's Node, DeepSeek Harness, Fieldbook's core,
-config.json and DeepSeek Harness's patch, the logs and the downloads. Your sessions are kept, unless --purge.
+config.json and DeepSeek Harness's patch, the logs and the downloads. Your sessions are kept, unless --purge. It
+removes only the files and folders Fieldbook names, in its own folders: anything else there stays.
 
   --purge         remove the sessions too: nothing of Fieldbook's is left
   --revoke-token  revoke this computer's token on the server first, without asking (on servers that can)
   --keep-token    leave the token working on the server, without asking
-  --yes           do not ask before removing, and stop a session that is still running
+  --yes           do not ask before removing (needed when there is no terminal to ask on), and stop a session
+                  that is still running
   --dry-run       say what would be removed and kept; remove nothing
+  --clean         remove what Fieldbook names even when install.json is missing or cannot be read (a setup that
+                  stopped early, or a damaged one)
 
 Exit code 0 when it is done; 1 when it could not be (nothing is removed when the token could not be revoked as
-asked); 2 when the command line was not understood.
+asked, a session is still running, or install.json is missing without --clean); 2 when the command line was not
+understood, or it would ask and there is no terminal to ask on (use --yes).
 `
 
 export async function uninstallCommand(argv: readonly string[], io: Io): Promise<number> {
-  const args = parseArgs(argv, ['purge', 'revoke-token', 'keep-token', 'yes', 'dry-run', 'help'])
+  const args = parseArgs(argv, ['purge', 'revoke-token', 'keep-token', 'yes', 'dry-run', 'clean', 'help'])
   if (args.flags.has('help')) {
     io.out(UNINSTALL_HELP)
     return EXIT.ok
@@ -63,6 +75,7 @@ export async function uninstallCommand(argv: readonly string[], io: Io): Promise
     token: args.flags.has('revoke-token') ? 'revoke' : args.flags.has('keep-token') ? 'keep' : 'ask',
     yes: args.flags.has('yes'),
     dryRun: args.flags.has('dry-run'),
+    clean: args.flags.has('clean'),
   }
   try {
     return await uninstall(io, options)
@@ -80,6 +93,8 @@ interface UninstallOptions {
   readonly token: 'revoke' | 'keep' | 'ask'
   readonly yes: boolean
   readonly dryRun: boolean
+  /** Remove what Fieldbook names even without a readable install.json. */
+  readonly clean: boolean
 }
 
 async function uninstall(io: Io, options: UninstallOptions): Promise<number> {
@@ -88,12 +103,42 @@ async function uninstall(io: Io, options: UninstallOptions): Promise<number> {
   const report = new Report(io)
   const ask = io.asker ?? terminalAsker()
   report.say(`Removing Fieldbook from this computer${options.dryRun ? ': a dry run, which removes nothing' : ''}.`)
-  const install = await readInstall(paths.installJson).catch(() => undefined)
+
+  // install.json says that setup ran here, and so that what Fieldbook names in these folders is its own.
+  let install: InstallRecord | undefined
+  let unreadable: string | undefined
+  try {
+    install = await readInstall(paths.installJson)
+  } catch (error) {
+    unreadable = error instanceof Error ? error.message : String(error)
+  }
+  if (install === undefined && !options.clean) {
+    report.fail(
+      unreadable === undefined ? `${tilde(paths.installJson, env)} is not there, so uninstall cannot tell that these folders are Fieldbook's.` : `${unreadable.replace(/ Run fieldbook setup again\.$/, '')} So uninstall cannot tell that these folders are Fieldbook's.`,
+      `To remove what Fieldbook names in them anyway (its own files and folders, by name; nothing else), run fieldbook uninstall --clean.`,
+    )
+    return EXIT.failed
+  }
+  const homeHeld = holdsHome(env)
+  if (install === undefined && homeHeld !== undefined) {
+    report.fail(`FIELDBOOK_HOME, ${homeHeld}, holds your home folder, and there is no install.json in it: uninstall removes nothing there.`, "Remove Fieldbook's files from it yourself, if any are there.")
+    return EXIT.failed
+  }
+  // Nothing through a link: Fieldbook's own folders are folders.
+  const links = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir, paths.dshHome, join(paths.dshHome, 'sessions'), paths.runDir].filter(isLink)
+  if (links.length > 0) {
+    report.fail(`${links.map((link) => tilde(link, env)).join(' and ')} ${links.length === 1 ? 'is a link' : 'are links'}, and uninstall removes nothing through a link, so nothing was removed.`, "Remove Fieldbook's files there yourself, or put the folder back in place of the link, then run fieldbook uninstall again.")
+    return EXIT.failed
+  }
   const config = await loadConfig(paths.configJson).catch(() => undefined)
   const sessions = join(paths.dshHome, 'sessions')
   const keepSessions = !options.purge && existsSync(sessions)
 
-  if (!options.dryRun && !options.yes && io.interactive) {
+  if (!options.dryRun && !options.yes) {
+    if (!io.interactive) {
+      report.fail('Uninstall asks before it removes anything, and there is no terminal to ask on, so nothing was removed.', 'Run it with --yes to remove without asking.')
+      return EXIT.usage
+    }
     const what = keepSessions ? `Your sessions are kept, in ${tilde(sessions, env)}.` : 'Your sessions are removed too.'
     if (!(await ask.yesNo(`Remove Fieldbook from this computer? ${what}`, false))) {
       report.say('Nothing was removed.')
@@ -101,29 +146,45 @@ async function uninstall(io: Io, options: UninstallOptions): Promise<number> {
     }
   }
 
-  // The token first: revoking it takes the token, which goes with the rest.
+  // A running session first: when it stays, nothing is done, the token included.
+  const status = await agentStatus(paths).catch(() => undefined)
+  const running = status === undefined ? 0 : status.state === 'ready' ? status.sessionsRunning : 0
+  if (running !== 0) {
+    const what = running === null ? 'A session may be running in the agent' : running === 1 ? 'A session is running in the agent' : `${running} sessions are running in the agent`
+    const force = options.yes || (io.interactive && (await ask.yesNo(`${what}. Stop it, and its turn?`, false)))
+    if (!force) {
+      report.fail(`${what}, so Fieldbook was not removed.`, 'Run fieldbook uninstall again when it has finished, or with --yes to stop it.')
+      return EXIT.failed
+    }
+  }
+
+  // The token next: revoking it takes the token, which goes with the rest.
   const revoked = await settleToken(io, report, paths, config, options)
   if (revoked === 'stop') return EXIT.failed
 
   // The agent, and anything of Fieldbook's still running from this home.
   const elsewhere = await readWhere(join(paths.dataDir, 'agent.where')).catch(() => undefined)
-  if (!(await stopEverything(io, report, paths, options))) return EXIT.failed
+  if (!(await stopEverything(report, paths, options, status !== undefined))) return EXIT.failed
 
   // The files.
-  const removed = options.dryRun ? [] : await removeFiles(io, report, paths, install, elsewhere?.runDir, keepSessions)
+  const made = onlyOuter(paths, env, [...(install?.madeFolders ?? []), ...(await readMadeFolders(paths, env))])
+  const ownFolders = install !== undefined || env['FIELDBOOK_HOME'] === undefined || env['FIELDBOOK_HOME'] === ''
   if (options.dryRun) {
-    report.note(`Would remove: ${describeFolders(paths, env).join(', ')}.`)
+    const named = (await namedEntries(paths, elsewhere?.runDir, keepSessions)).map((entry) => tilde(entry, env))
+    report.note(named.length === 0 ? 'Would remove nothing: none of what Fieldbook names is there.' : `Would remove: ${named.join(', ')}.`)
     report.note(keepSessions ? `Would keep your sessions, in ${tilde(sessions, env)}.` : 'Would keep nothing.')
     return EXIT.ok
   }
-  for (const line of removed) report.ok(line)
+  const { done, left } = await removeFiles(io, report, paths, elsewhere?.runDir, keepSessions, made, ownFolders)
+  for (const line of done) report.ok(line)
   report.say('')
   if (keepSessions) report.say(`Kept: your sessions, in ${tilde(sessions, env)}. fieldbook setup uses them again; to remove them, delete that folder.`)
-  else report.say("None of Fieldbook's files are left.")
-  // A change to the system itself, which only sudo can undo: said, not done.
-  if (existsSync(APPARMOR_FILE)) {
+  else if (left.length === 0) report.say("None of Fieldbook's files are left.")
+  if (left.length > 0) report.say(`Left as they are, not being Fieldbook's: ${left.map((entry) => tilde(entry, env)).join(', ')}.`)
+  // A change to the system itself, which only sudo can undo: said, not done; and only where setup made it.
+  if (install?.apparmorProfile === true && existsSync(APPARMOR_FILE)) {
     report.say(
-      `The AppArmor profile for bwrap in ${APPARMOR_FILE} stays (fieldbook setup --fix-sandbox adds it, and other programs may use bwrap). To remove it: sudo apparmor_parser -R ${APPARMOR_FILE} && sudo rm ${APPARMOR_FILE}`,
+      `The AppArmor profile for bwrap that fieldbook setup --fix-sandbox added, ${APPARMOR_FILE}, stays: other programs may use bwrap. To remove it: sudo apparmor_parser -R ${APPARMOR_FILE} && sudo rm ${APPARMOR_FILE}`,
     )
   }
   if (revoked === 'kept') report.say("This computer's token still works on the server: revoke it in the Outcrop console (Tokens) if nothing else uses it.")
@@ -132,22 +193,39 @@ async function uninstall(io: Io, options: UninstallOptions): Promise<number> {
 
 /**
  * Revoke the token where the server can and the person wants it, before anything is removed.
- * @returns `revoked`, `kept` (it still works on the server), `none` (there was none), or `stop` when the revocation
- * that was asked for did not happen, and nothing must be removed.
+ * @returns `revoked`, `kept` (it still works on the server, or may), `none` (there was none), or `stop` when the
+ * revocation that was asked for did not happen, and nothing must be removed.
  */
 async function settleToken(io: Io, report: Report, paths: FieldbookPaths, config: FieldbookConfig | undefined, options: UninstallOptions): Promise<'revoked' | 'kept' | 'none' | 'stop'> {
-  const token = await readToken(paths.credentialsFile).catch(() => undefined)
-  if (token === undefined || config === undefined) return 'none'
+  let token: string | undefined
+  let unreadable: string | undefined
+  try {
+    token = await readToken(paths.credentialsFile)
+  } catch (error) {
+    if (!(error instanceof CredentialsError)) throw error
+    unreadable = error.message
+  }
+  if (token === undefined && unreadable === undefined) return 'none'
   if (options.token === 'keep') return 'kept'
+  // A token that cannot be read, or no server to send it to: it cannot be revoked from here.
+  const why = unreadable !== undefined ? `this computer's token cannot be read (${unreadable})` : config === undefined ? `config.json cannot be read, so the server is not known` : undefined
+  if (token === undefined || config === undefined) {
+    if (options.token === 'revoke') {
+      report.fail(`The token was not revoked: ${why ?? 'it cannot be read'}. Nothing was removed.`, 'Revoke it in the Outcrop console (Tokens), then run fieldbook uninstall --keep-token.')
+      return 'stop'
+    }
+    report.note(`The token cannot be revoked from here: ${why ?? 'it cannot be read'}.`)
+    return 'kept'
+  }
   const server = config.server.url
   const health = await getHealth(server, { timeoutMs: 10_000 }).catch(() => undefined)
   if (health === undefined || !canRevokeItself(health)) {
-    const why = health === undefined ? `${server} does not answer` : `${server} cannot revoke a token at the token's own request`
+    const cannot = health === undefined ? `${server} does not answer` : `${server} cannot revoke a token at the token's own request`
     if (options.token === 'revoke') {
-      report.fail(`The token was not revoked: ${why}. Nothing was removed.`, 'Revoke it in the Outcrop console (Tokens), then run fieldbook uninstall --keep-token.')
+      report.fail(`The token was not revoked: ${cannot}. Nothing was removed.`, 'Revoke it in the Outcrop console (Tokens), then run fieldbook uninstall --keep-token.')
       return 'stop'
     }
-    report.note(`The token cannot be revoked from here: ${why}.`)
+    report.note(`The token cannot be revoked from here: ${cannot}.`)
     return 'kept'
   }
   let revoke = options.token === 'revoke'
@@ -174,20 +252,8 @@ async function settleToken(io: Io, report: Report, paths: FieldbookPaths, config
 }
 
 /** Stop the agent, and whatever else still runs Fieldbook's programs from this home. @returns false to stop here. */
-async function stopEverything(io: Io, report: Report, paths: FieldbookPaths, options: UninstallOptions): Promise<boolean> {
-  const status = await agentStatus(paths).catch(() => undefined)
-  if (status !== undefined) {
-    const running = status.state === 'ready' ? status.sessionsRunning : 0
-    let force = false
-    if (running !== 0) {
-      const what = running === null ? 'A session may be running in the agent' : running === 1 ? 'A session is running in the agent' : `${running} sessions are running in the agent`
-      if (options.yes) force = true
-      else if (io.interactive) force = await (io.asker ?? terminalAsker()).yesNo(`${what}. Stop it, and its turn?`, false)
-      if (!force) {
-        report.fail(`${what}, so Fieldbook was not removed.`, 'Run fieldbook uninstall again when it has finished, or with --yes to stop it.')
-        return false
-      }
-    }
+async function stopEverything(report: Report, paths: FieldbookPaths, options: UninstallOptions, agentRuns: boolean): Promise<boolean> {
+  if (agentRuns) {
     if (options.dryRun) report.note('Would stop the agent.')
     else {
       // Word that it was stopped on purpose first (stopped.ts), so that no VS Code window starts it again while its
@@ -204,7 +270,7 @@ async function stopEverything(io: Io, report: Report, paths: FieldbookPaths, opt
     }
   }
   if (options.dryRun) return true
-  const left = await processesIn([paths.nodeFolder, paths.dshFolder, join(paths.dataDir, 'core')])
+  const left = await processesIn(paths)
   if (left.length > 0) {
     const stubborn = await stopProcesses(left.map((entry) => entry.pid))
     report.ok(`Stopped ${left.length === 1 ? "a process that ran Fieldbook's programs" : `${left.length} processes that ran Fieldbook's programs`}`)
@@ -216,10 +282,75 @@ async function stopEverything(io: Io, report: Report, paths: FieldbookPaths, opt
   return true
 }
 
-/** Remove Fieldbook's files, keeping the sessions where asked; then the folders setup made that are empty now. */
-async function removeFiles(io: Io, report: Report, paths: FieldbookPaths, install: InstallRecord | undefined, otherRunDir: string | undefined, keepSessions: boolean): Promise<string[]> {
+/**
+ * What Fieldbook names in each of its folders: the only entries uninstall removes. A name ending in "*" stands for
+ * those that begin with it. Files Fieldbook writes are written beside themselves first (writeFileAtomic): what a
+ * write that was stopped left (`<name>.<hex>.tmp`) goes too.
+ */
+const OWN_ENTRIES = {
+  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'install.json', MADE_FOLDERS_FILE, 'agent.where', 'agent.where.lock'],
+  config: ['config.json', 'dsh.patch.yml'],
+  state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*'],
+  cache: ['npm', 'first-question', 'node-v*'],
+} as const
+
+/** Whether a name in one of Fieldbook's folders is one Fieldbook names there. */
+function isOwnName(names: readonly string[], name: string): boolean {
+  const base = name.replace(/\.[0-9a-f]{12}\.tmp$/, '')
+  return names.some((own) => (own.endsWith('*') ? base.startsWith(own.slice(0, -1)) : base === own))
+}
+
+/** The entries uninstall would remove, as paths: those of OWN_ENTRIES that are there, and the runtime folders. */
+async function namedEntries(paths: FieldbookPaths, otherRunDir: string | undefined, keepSessions: boolean): Promise<string[]> {
+  const found: string[] = []
+  const launcher = readLauncher(paths.binLink)
+  if (launcher !== undefined && isOurLauncher(launcher)) found.push(paths.binLink)
+  for (const [folder, names] of folderEntries(paths)) {
+    for (const name of await namesIn(folder)) {
+      if (!isOwnName(names, name)) continue
+      found.push(name === 'dsh-home' && folder === paths.dataDir && keepSessions ? `${join(folder, name)} (but for the sessions)` : join(folder, name))
+    }
+  }
+  for (const folder of runFolders(paths, otherRunDir)) if (existsSync(folder) && !found.includes(folder)) found.push(folder)
+  return found
+}
+
+function folderEntries(paths: FieldbookPaths): (readonly [string, readonly string[]])[] {
+  return [
+    [paths.dataDir, OWN_ENTRIES.data],
+    [paths.configDir, OWN_ENTRIES.config],
+    [paths.stateDir, OWN_ENTRIES.state],
+    [paths.cacheDir, OWN_ENTRIES.cache],
+  ]
+}
+
+/**
+ * The runtime folders: this one, and the one the agent ran in if that was another, only when it is a runtime folder
+ * of this home (isOwnRunDir), since agent.where could name any folder.
+ */
+function runFolders(paths: FieldbookPaths, otherRunDir: string | undefined): string[] {
+  return [...new Set([paths.runDir, ...(otherRunDir !== undefined && isOwnRunDir(paths, otherRunDir) ? [otherRunDir] : [])])]
+}
+
+/**
+ * Remove what Fieldbook names in its folders, keeping the sessions where asked; then its folders where they are empty
+ * now, and the folders setup made on the way to them that are empty now.
+ * @param ownFolders - whether Fieldbook's folders themselves are its own (install.json is there, or they are the XDG
+ * folders named fieldbook): only then is one that is empty removed.
+ * @returns what was done, a line each; and what was left, not being Fieldbook's.
+ */
+async function removeFiles(
+  io: Io,
+  report: Report,
+  paths: FieldbookPaths,
+  otherRunDir: string | undefined,
+  keepSessions: boolean,
+  made: readonly string[],
+  ownFolders: boolean,
+): Promise<{ done: string[]; left: string[] }> {
   const env = io.env
   const done: string[] = []
+  const left: string[] = []
   const launcher = readLauncher(paths.binLink)
   if (launcher !== undefined && isOurLauncher(launcher)) {
     await rm(paths.binLink, { force: true })
@@ -227,41 +358,70 @@ async function removeFiles(io: Io, report: Report, paths: FieldbookPaths, instal
   } else if (launcher !== undefined) {
     report.warn(`${tilde(paths.binLink, env)} is not Fieldbook's, and was left as it is.`)
   }
-  if (keepSessions) {
-    // Everything in the data folder but the sessions in dsh's home: the token, Node, dsh, the core, install.json.
-    for (const entry of await readdir(paths.dataDir)) {
-      if (entry !== 'dsh-home') await rm(join(paths.dataDir, entry), { recursive: true, force: true })
+  // The runtime folders first: one may be in the data folder (run), and the stopped-on-purpose word goes with them.
+  for (const folder of runFolders(paths, otherRunDir)) {
+    if (existsSync(folder) && !isLink(folder)) await rm(folder, { recursive: true, force: true })
+  }
+  const what: Record<string, string> = {
+    [paths.dataDir]: keepSessions ? "Node, DeepSeek Harness, Fieldbook's core and this computer's token" : "Node, DeepSeek Harness, Fieldbook's core, this computer's token and your sessions",
+    [paths.configDir]: "config.json and DeepSeek Harness's patch",
+    [paths.stateDir]: 'the logs and doctor reports',
+    [paths.cacheDir]: 'the downloads',
+  }
+  for (const [folder, names] of folderEntries(paths)) {
+    let removedHere = false
+    for (const name of await namesIn(folder)) {
+      const entry = join(folder, name)
+      if (!isOwnName(names, name)) {
+        if (!left.includes(entry)) left.push(entry)
+        continue
+      }
+      if (folder === paths.dataDir && name === 'dsh-home' && keepSessions) {
+        // dsh's home but its sessions; and of those, the sessions of setup's and doctor's test questions, which are
+        // Fieldbook's, not the person's.
+        for (const inside of await namesIn(paths.dshHome)) {
+          if (inside !== 'sessions') await rm(join(paths.dshHome, inside), { recursive: true, force: true })
+        }
+        await rm(join(paths.dshHome, 'sessions', dshProjectKey(questionFolder(paths))), { recursive: true, force: true })
+      } else {
+        // rm does not follow a link: one in place of an entry goes, and what it leads to stays.
+        await rm(entry, { recursive: true, force: true })
+      }
+      removedHere = true
     }
-    for (const entry of await readdir(paths.dshHome).catch(() => [] as string[])) {
-      if (entry !== 'sessions') await rm(join(paths.dshHome, entry), { recursive: true, force: true })
-    }
-    // The sessions of setup's and doctor's test questions are Fieldbook's, not the person's.
-    await rm(join(paths.dshHome, 'sessions', dshProjectKey(questionFolder(paths))), { recursive: true, force: true })
-    done.push(`Removed Node, DeepSeek Harness, Fieldbook's core and this computer's token (in ${tilde(paths.dataDir, env)})`)
-  } else {
-    await rm(paths.dataDir, { recursive: true, force: true })
-    done.push(`Removed Node, DeepSeek Harness, Fieldbook's core, this computer's token and your sessions (${tilde(paths.dataDir, env)})`)
+    if (removedHere) done.push(`Removed ${what[folder] ?? 'what Fieldbook had there'} (${tilde(folder, env)})`)
+    if (ownFolders) await rmdir(folder).catch(() => undefined)
   }
-  for (const [folder, what] of [
-    [paths.configDir, "config.json and DeepSeek Harness's patch"],
-    [paths.stateDir, 'the logs and doctor reports'],
-    [paths.cacheDir, 'the downloads'],
-  ] as const) {
-    if (!existsSync(folder)) continue
-    await rm(folder, { recursive: true, force: true })
-    done.push(`Removed ${what} (${tilde(folder, env)})`)
-  }
-  // The runtime folders: this one, and the one the agent ran in if that was another, only when it is a runtime folder of
-  // this home (fieldbook-<16 hex>, from its data folder: isOwnRunDir), since agent.where could name any folder.
-  for (const folder of new Set([paths.runDir, ...(otherRunDir !== undefined && isOwnRunDir(paths, otherRunDir) ? [otherRunDir] : [])])) {
-    if (existsSync(folder)) await rm(folder, { recursive: true, force: true })
-  }
-  // Those that hold something now (the sessions, the person's own files) stay.
-  const made = await removeEmptyFolders(install?.madeFolders ?? [])
-  if (made.length > 0) done.push(`Removed the empty folders setup had made (${made.map((folder) => tilde(folder, env)).join(', ')})`)
-  return done
+  // The folders setup made on the way: those that hold something now (the sessions, the person's own files) stay.
+  const removed = await removeEmptyFolders(made)
+  if (removed.length > 0) done.push(`Removed the empty folders setup had made (${removed.map((folder) => tilde(folder, env)).join(', ')})`)
+  return { done, left }
 }
 
-function describeFolders(paths: FieldbookPaths, env: NodeJS.ProcessEnv): string[] {
-  return [paths.binLink, paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir].map((path) => tilde(path, env))
+/** The names in a folder, sorted; none when it is not there, or is not a folder. */
+async function namesIn(folder: string): Promise<string[]> {
+  if (isLink(folder)) return []
+  try {
+    return (await readdir(folder)).sort()
+  } catch {
+    return []
+  }
+}
+
+function isLink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
+/** FIELDBOOK_HOME, where it is the home folder or holds it; `undefined` otherwise. */
+function holdsHome(env: NodeJS.ProcessEnv): string | undefined {
+  const root = env['FIELDBOOK_HOME']
+  const home = env['HOME']
+  if (root === undefined || root === '' || home === undefined || home === '' || !root.startsWith('/') || !home.startsWith('/')) return undefined
+  const r = posix.normalize(root).replace(/(.)\/$/, '$1')
+  const h = posix.normalize(home).replace(/(.)\/$/, '$1')
+  return h === r || h.startsWith(r === '/' ? '/' : `${r}/`) ? r : undefined
 }

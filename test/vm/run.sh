@@ -12,7 +12,7 @@
 #   4. runs fieldbook doctor, which must end with exit code 0;
 #   5. runs fieldbook run "say hello" in the project folder, which must answer;
 #   6. runs setup again, which must report that nothing changed;
-#   7. runs fieldbook uninstall --purge --keep-token, lists the home folder again, and compares the two lists.
+#   7. runs fieldbook uninstall --purge --keep-token --yes, lists the home folder again, and compares the two lists.
 # Then it stops the VM and deletes its disk, seed and key (--keep keeps them). Each step's output, its time and the two
 # lists go to a log folder; the last line says how it went.
 #
@@ -222,7 +222,7 @@ again_code=$code again_seconds=$seconds
 grep -q 'Nothing changed' "$logs/setup-again.txt" || fail 'setup, run again, did not report that nothing changed'
 
 # 7. Uninstall, and the home folder after.
-step uninstall "$fieldbook uninstall --purge --keep-token"
+step uninstall "$fieldbook uninstall --purge --keep-token --yes"
 uninstall_code=$code uninstall_seconds=$seconds
 [ "$uninstall_code" = 0 ] || fail "uninstall ended with exit code $uninstall_code"
 guest "$list" > "$logs/home-after.txt"

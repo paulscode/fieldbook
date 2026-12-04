@@ -65,6 +65,11 @@ export interface InstallRecord {
    * left as it was.
    */
   readonly madeFolders?: readonly string[]
+  /**
+   * Whether `fieldbook setup --fix-sandbox` wrote the AppArmor profile for bwrap (/etc/apparmor.d/bwrap): uninstall
+   * says how to remove it only then, since another program may have put one there.
+   */
+  readonly apparmorProfile?: boolean
 }
 
 /** The sandbox script where bwrap works: see InstallRecord. */
@@ -186,6 +191,8 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
   if (madeFolders !== undefined && !(Array.isArray(madeFolders) && madeFolders.every((folder) => typeof folder === 'string' && isAbsolute(folder)))) {
     throw problem('lists the folders setup made by something that is not absolute paths')
   }
+  const apparmorProfile = record['apparmorProfile']
+  if (apparmorProfile !== undefined && typeof apparmorProfile !== 'boolean') throw problem('says whether setup wrote the AppArmor profile by something that is not true or false')
   return {
     version: 1,
     node: { path: nodePath, version: nodeVersion },
@@ -194,6 +201,7 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
     sandbox: sandboxRecord,
     ...(sandboxProblem === undefined ? {} : { sandboxProblem: { kind: sandboxProblem.kind, message: sandboxProblem.message } }),
     ...(madeFolders === undefined ? {} : { madeFolders: [...(madeFolders as string[])] }),
+    ...(apparmorProfile === true ? { apparmorProfile } : {}),
   }
 }
 

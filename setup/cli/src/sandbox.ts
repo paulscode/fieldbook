@@ -262,9 +262,10 @@ export function realBwrap(bwrap: string): string {
 /**
  * Apply the fix: write the profile with sudo, then load it with sudo. sudo asks for a password on the terminal if it
  * needs one. A profile file that is there with other content is left alone.
- * @returns what went wrong, or `undefined` when both commands ran.
+ * @returns what went wrong, or what was done: whether the profile file was written here (`wrote`), or was there
+ * already with this content and was only loaded.
  */
-export function fixApparmor(bwrap: string): string | undefined {
+export function fixApparmor(bwrap: string): { readonly failed: string } | { readonly failed?: undefined; readonly wrote: boolean } {
   const profile = apparmorProfile(realBwrap(bwrap))
   let existing: string | undefined
   try {
@@ -273,16 +274,19 @@ export function fixApparmor(bwrap: string): string | undefined {
     existing = undefined
   }
   if (existing !== undefined && existing !== profile) {
-    return `${APPARMOR_FILE} is already there, with other content. Fieldbook does not change it: compare it with the profile above, or remove it, then run fieldbook setup --fix-sandbox again.`
+    return { failed: `${APPARMOR_FILE} is already there, with other content. Fieldbook does not change it: compare it with the profile above, or remove it, then run fieldbook setup --fix-sandbox again.` }
   }
   if (existing === undefined) {
-    const written = spawnSync('sudo', ['tee', APPARMOR_FILE], { input: profile, stdio: ['pipe', 'ignore', 'inherit'], timeout: 300_000 })
-    if (written.status !== 0) return `sudo tee ${shellQuote(APPARMOR_FILE)} did not succeed${written.error === undefined ? '' : ` (${written.error.message})`}.`
+    const written = spawnSync(SUDO, ['tee', APPARMOR_FILE], { input: profile, stdio: ['pipe', 'ignore', 'inherit'], timeout: 300_000 })
+    if (written.status !== 0) return { failed: `sudo tee ${shellQuote(APPARMOR_FILE)} did not succeed${written.error === undefined ? '' : ` (${written.error.message})`}.` }
   }
-  const loaded = spawnSync('sudo', ['apparmor_parser', '-r', APPARMOR_FILE], { stdio: 'inherit', timeout: 300_000 })
-  if (loaded.status !== 0) return `sudo apparmor_parser -r ${APPARMOR_FILE} did not succeed${loaded.error === undefined ? '' : ` (${loaded.error.message})`}.`
-  return undefined
+  const loaded = spawnSync(SUDO, ['apparmor_parser', '-r', APPARMOR_FILE], { stdio: 'inherit', timeout: 300_000 })
+  if (loaded.status !== 0) return { failed: `sudo apparmor_parser -r ${APPARMOR_FILE} did not succeed${loaded.error === undefined ? '' : ` (${loaded.error.message})`}.` }
+  return { wrote: existing === undefined }
 }
+
+/** sudo, from the system's own folder: never one PATH names first. */
+export const SUDO = '/usr/bin/sudo'
 
 function homeOf(env: NodeJS.ProcessEnv): string | undefined {
   const home = env['HOME']

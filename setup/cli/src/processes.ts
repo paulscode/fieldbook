@@ -1,15 +1,34 @@
-// The person's processes that run Fieldbook's own programs from one Fieldbook home: its Node, dsh or core. uninstall
-// stops what is left of them after it has stopped the agent (a dsh whose supervisor was killed keeps running), so that
-// nothing of Fieldbook's runs from files it removes. Linux only: it reads /proc.
+// The person's processes that run Fieldbook's own programs from one Fieldbook home: its Node, running its core or
+// dsh. uninstall stops what is left of them after it has stopped the agent (a dsh whose supervisor was killed keeps
+// running), so that nothing of Fieldbook's runs from files it removes. Linux only: it reads /proc.
 import { readdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import type { FieldbookPaths } from '@fieldbook/shared'
 
 /**
- * Processes of this user whose program or first arguments are in one of the folders (the program, and the script it
- * runs: `node <core>`, `node <dsh's launcher>`), but this one.
+ * Whether a command line is Fieldbook's Node running Fieldbook's own code: its program a `node` of the home's copies
+ * (node/<version>/bin/node), and the script it runs the core (core/<version>/fieldbook.js) or a file of the home's dsh
+ * (dsh/<version>/node_modules/..., its launcher and the workers it starts), after Node's own options if any. Nothing else, however it names Fieldbook's folders: an
+ * editor or a `tail` of a file there is the person's own.
  */
-export async function processesIn(folders: readonly string[]): Promise<{ readonly pid: number; readonly command: string }[]> {
-  const inside = (path: string): boolean => folders.some((folder) => path === folder || path.startsWith(`${folder}/`))
+export function isFieldbookCommand(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeFolder' | 'dshFolder'>, argv: readonly string[]): boolean {
+  // Node's own options (--use-system-ca) may come before the script.
+  const [program, ...rest] = argv
+  const script = rest.find((arg) => !arg.startsWith('-'))
+  if (program === undefined || script === undefined) return false
+  const node = new RegExp(`^${escape(paths.nodeFolder)}/[0-9A-Za-z][0-9A-Za-z.+-]*/bin/node$`)
+  const core = new RegExp(`^${escape(join(paths.dataDir, 'core'))}/[0-9A-Za-z][0-9A-Za-z.+-]*/fieldbook\\.js$`)
+  const dsh = new RegExp(`^${escape(paths.dshFolder)}/[0-9A-Za-z][0-9A-Za-z.+-]*/node_modules/`)
+  return node.test(program) && !script.includes('/../') && (core.test(script) || dsh.test(script))
+}
+
+function escape(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** Processes of this user that run Fieldbook's own code from this home (isFieldbookCommand), but this one. */
+export async function processesIn(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeFolder' | 'dshFolder'>): Promise<{ readonly pid: number; readonly command: string }[]> {
   const uid = process.getuid?.()
   let entries: string[]
   try {
@@ -25,7 +44,7 @@ export async function processesIn(folders: readonly string[]): Promise<{ readonl
       const owner = /^Uid:\s+(\d+)/m.exec(status)?.[1]
       if (uid !== undefined && owner !== String(uid)) continue
       const argv = (await readFile(`/proc/${entry}/cmdline`, 'utf8')).split('\0').filter((arg) => arg !== '')
-      if (argv.slice(0, 3).some(inside)) found.push({ pid: Number(entry), command: argv.join(' ').slice(0, 300) })
+      if (isFieldbookCommand(paths, argv)) found.push({ pid: Number(entry), command: argv.join(' ').slice(0, 300) })
     } catch {
       // gone, or not ours to read
     }

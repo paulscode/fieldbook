@@ -1,10 +1,24 @@
 // The folders on the way to Fieldbook's own, which are not Fieldbook's (~/.local, ~/.local/share, ~/.config,
-// ~/.local/bin, ...): setup notes those it makes, in install.json, and uninstall removes each of them that is empty
-// then, so that the home folder is left as it was. A folder that was there before is never noted, so never removed.
-import { existsSync } from 'node:fs'
+// ~/.local/bin, ...): setup notes those it makes, and uninstall removes each of them that is empty then, so that the
+// home folder is left as it was. A folder that was there before is never noted, so never removed.
+//
+// The note is a file of its own beside install.json (MADE_FOLDERS_FILE), written at the very start of every run of
+// setup, before anything is made, and merged with what is there (setup.sh adds the folders it made before it hands
+// over): so a run that stops early, or an install.json written again, loses nothing. Whatever reads a list of folders
+// (that file, install.json's copy of it, the bootstrap's) keeps only the outer folders of this home (outerFolders):
+// a list that names any other folder names nothing uninstall may remove.
+//
+// And where FIELDBOOK_HOME moves Fieldbook's folders, whether that home is one Fieldbook may use (homeProblem): not the
+// person's home folder or one that holds it, and not a folder that already holds data, config, state or cache of
+// someone else's, since uninstall removes what Fieldbook put in those.
+import { existsSync, lstatSync } from 'node:fs'
 import { rmdir } from 'node:fs/promises'
-import { dirname, isAbsolute, posix } from 'node:path'
+import { dirname, isAbsolute, join, posix } from 'node:path'
+import { readPlainFile, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
+
+/** The note of the folders setup made on the way to Fieldbook's own: in the data folder, one absolute path a line. */
+export const MADE_FOLDERS_FILE = 'made-folders'
 
 /** The bootstrap's note of the folders it made before handing over (newline-separated absolute paths). */
 export const BOOTSTRAP_MADE_VARIABLE = 'FIELDBOOK_BOOTSTRAP_MADE'
@@ -34,14 +48,99 @@ export function missingFolders(paths: FieldbookPaths, env: NodeJS.ProcessEnv): s
   return outerFolders(paths, env).filter((folder) => !existsSync(folder))
 }
 
+/** Those of a list of folders that are outer folders of this home (outerFolders), each once, sorted. */
+export function onlyOuter(paths: FieldbookPaths, env: NodeJS.ProcessEnv, folders: readonly string[]): string[] {
+  const outer = new Set(outerFolders(paths, env))
+  return [...new Set(folders.filter((folder) => folder !== '' && isAbsolute(folder) && outer.has(posix.normalize(folder))).map((folder) => posix.normalize(folder)))].sort()
+}
+
 /** The folders the bootstrap says it made: only those that are such folders. */
 export function bootstrapMade(paths: FieldbookPaths, env: NodeJS.ProcessEnv): string[] {
-  const outer = new Set(outerFolders(paths, env))
-  return (env[BOOTSTRAP_MADE_VARIABLE] ?? '')
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((folder) => folder !== '' && isAbsolute(folder) && outer.has(posix.normalize(folder)))
-    .map((folder) => posix.normalize(folder))
+  return onlyOuter(
+    paths,
+    env,
+    (env[BOOTSTRAP_MADE_VARIABLE] ?? '').split('\n').map((line) => line.trim()),
+  )
+}
+
+/** Where the note of the folders setup made is. */
+export function madeFoldersFile(paths: FieldbookPaths): string {
+  return join(paths.dataDir, MADE_FOLDERS_FILE)
+}
+
+/** The folders the note names, only those that are outer folders of this home; none when there is no note. */
+export async function readMadeFolders(paths: FieldbookPaths, env: NodeJS.ProcessEnv): Promise<string[]> {
+  let bytes: Buffer | undefined
+  try {
+    bytes = await readPlainFile(madeFoldersFile(paths), { maxBytes: 64 * 1024 })
+  } catch {
+    return []
+  }
+  return onlyOuter(paths, env, (bytes?.toString('utf8') ?? '').split('\n'))
+}
+
+/**
+ * Add folders to the note, with those it names already, keeping only outer folders of this home.
+ * @returns what the note names now.
+ */
+export async function recordMadeFolders(paths: FieldbookPaths, env: NodeJS.ProcessEnv, folders: readonly string[]): Promise<string[]> {
+  const before = await readMadeFolders(paths, env)
+  const all = onlyOuter(paths, env, [...before, ...folders])
+  if (all.join('\n') !== before.join('\n') || !existsSync(madeFoldersFile(paths))) {
+    await writeFileAtomic(madeFoldersFile(paths), all.map((folder) => `${folder}\n`).join(''), { mode: 0o600, dirMode: 0o700 })
+  }
+  return all
+}
+
+/** What is wrong with the Fieldbook home FIELDBOOK_HOME names, and what to do instead. */
+export interface HomeProblem {
+  readonly message: string
+  readonly fix: string
+}
+
+/** Fieldbook's own folders in a FIELDBOOK_HOME, by their names there. */
+const OWN_NAMES = ['data', 'config', 'state', 'cache'] as const
+
+/**
+ * Whether FIELDBOOK_HOME names a folder Fieldbook may use as its home: not the person's home folder, nor one that
+ * holds it; none of its own folders there a link; and data, config, state or cache there only when Fieldbook's: with
+ * its install.json, or its note of the folders it made (an earlier run that stopped before install.json). Without
+ * FIELDBOOK_HOME the folders are Fieldbook's own by name (~/.local/share/fieldbook, ...), and there is nothing to check.
+ * @returns the problem; `undefined` when there is none.
+ */
+export function homeProblem(paths: FieldbookPaths, env: NodeJS.ProcessEnv): HomeProblem | undefined {
+  const given = env['FIELDBOOK_HOME']
+  if (given === undefined || given === '' || !isAbsolute(given)) return undefined
+  const root = posix.normalize(given).replace(/(.)\/$/, '$1')
+  const instead = `FIELDBOOK_HOME=${root === '/' ? '' : root}/fieldbook`
+  const home = env['HOME'] !== undefined && isAbsolute(env['HOME']) ? posix.normalize(env['HOME']).replace(/(.)\/$/, '$1') : undefined
+  if (home !== undefined && (home === root || home.startsWith(root === '/' ? '/' : `${root}/`))) {
+    return {
+      message: `FIELDBOOK_HOME is ${root}, ${home === root ? 'your home folder' : 'a folder that holds your home folder'}. Fieldbook puts folders named data, config, state, cache and bin there, and uninstall removes what it put in them, so it needs a folder of its own.`,
+      fix: `Give it a new folder of its own, such as ${instead}.`,
+    }
+  }
+  const links = OWN_NAMES.map((name) => join(root, name)).filter((folder) => isLink(folder))
+  if (links.length > 0) {
+    return { message: `In FIELDBOOK_HOME, ${links.join(' and ')} ${links.length === 1 ? 'is a link' : 'are links'}: Fieldbook uses only folders of its own there.`, fix: `Give it a new folder of its own, such as ${instead}.` }
+  }
+  const ours = existsSync(paths.installJson) || existsSync(madeFoldersFile(paths))
+  const taken = OWN_NAMES.filter((name) => existsSync(join(root, name)))
+  if (!ours && taken.length > 0) {
+    return {
+      message: `FIELDBOOK_HOME, ${root}, already holds ${taken.join(', ')}, and they are not Fieldbook's: Fieldbook puts folders of those names there, and uninstall removes what it put in them.`,
+      fix: `Give it a new folder of its own, such as ${instead}.`,
+    }
+  }
+  return undefined
+}
+
+function isLink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink()
+  } catch {
+    return false
+  }
 }
 
 /**

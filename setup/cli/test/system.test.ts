@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { checkGuardPlugin, fieldbookPaths, PIN_DIGEST } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { coreSource, installCore, isOurLauncher, launcherText, PIN_COPY, readOwnPin } from '../src/core.ts'
-import { BOOTSTRAP_MADE_VARIABLE, bootstrapMade, missingFolders, outerFolders, removeEmptyFolders } from '../src/folders.ts'
+import { BOOTSTRAP_MADE_VARIABLE, bootstrapMade, missingFolders, outerFolders, readMadeFolders, recordMadeFolders, removeEmptyFolders } from '../src/folders.ts'
+import { isFieldbookCommand } from '../src/processes.ts'
 import { architectureName, freeSpace, installCommand, isOnPath, parseOsRelease, proxyVariables, sizeText, versionAtLeast } from '../src/system.ts'
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
@@ -94,6 +95,32 @@ describe('the folders setup makes on the way to its own', () => {
     const removed = await removeEmptyFolders([join(home, '.local'), join(home, '.local', 'share'), join(home, '.local', 'bin'), join(home, 'not-there')])
     expect(removed).toEqual([join(home, '.local', 'share')])
     expect(statSync(join(home, '.local', 'bin', 'theirs')).isFile()).toBe(true)
+  })
+})
+
+describe('the note of the folders setup made', () => {
+  it('merges what each run adds, and keeps only folders on the way to Fieldbook\'s own, whatever it says', async () => {
+    const home = join(root, 'home')
+    const env = { HOME: home, FIELDBOOK_HOME: join(root, 'x', 'fb') }
+    const paths = fieldbookPaths(env)
+    expect(await recordMadeFolders(paths, env, [join(root, 'x')])).toEqual([join(root, 'x')])
+    expect(await recordMadeFolders(paths, env, [join(root, 'x', 'fb'), home, join(home, '.ssh'), '/etc', 'relative'])).toEqual([join(root, 'x'), join(root, 'x', 'fb')])
+    writeFileSync(join(paths.dataDir, 'made-folders'), `${home}\n/\n${join(root, 'x')}\n`)
+    expect(await readMadeFolders(paths, env)).toEqual([join(root, 'x')])
+  })
+})
+
+describe("Fieldbook's processes", () => {
+  it("are its Node running its core or dsh, and nothing else that names its folders", () => {
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: '/f' })
+    const node = '/f/data/node/24.22.3/bin/node'
+    expect(isFieldbookCommand(paths, [node, '/f/data/core/0.1.0/fieldbook.js', 'agent', 'serve'])).toBe(true)
+    expect(isFieldbookCommand(paths, [node, '--use-system-ca', '/f/data/dsh/0.2.2-rc.5/node_modules/@deepseek-ai/dsh/dist/cli.js', 'web'])).toBe(true)
+    expect(isFieldbookCommand(paths, ['vim', '/f/data/core/0.1.0/fieldbook.js'])).toBe(false)
+    expect(isFieldbookCommand(paths, ['/usr/bin/tail', '-f', '/f/data/node/24.22.3/bin/node'])).toBe(false)
+    expect(isFieldbookCommand(paths, [node, '/home/you/script.js'])).toBe(false)
+    expect(isFieldbookCommand(paths, [node, '/f/data/dsh/0.2.2-rc.5/node_modules/../../../../../home/you/x.js'])).toBe(false)
+    expect(isFieldbookCommand(paths, ['/usr/bin/node', '/f/data/core/0.1.0/fieldbook.js'])).toBe(false)
   })
 })
 

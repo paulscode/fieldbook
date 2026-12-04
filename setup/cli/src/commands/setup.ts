@@ -41,7 +41,7 @@ import { describeAgentError, EXIT, exitCodeFor, pathsOf, VERSION } from '../cont
 import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, readLauncher, readOwnPin } from '../core.ts'
 import type { CoreSource, PinJson } from '../core.ts'
-import { bootstrapMade, missingFolders } from '../folders.ts'
+import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders, recordMadeFolders } from '../folders.ts'
 import { checkDshInstall, DSH_DOWNLOAD, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
@@ -70,7 +70,8 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
   --dry-run          say what setup would do; write nothing and start nothing.
 
 Steps, each with its exit code when it fails:
-  10  1. this computer: Linux on x86-64 or arm64, glibc ${GLIBC_NEEDED} or newer, 1.5 GB free, the sandbox
+  10  1. this computer: Linux on x86-64 or arm64, glibc ${GLIBC_NEEDED} or newer, 1.5 GB free, the sandbox;
+         and a FIELDBOOK_HOME of Fieldbook's own, where one is given
   11  2. DeepSeek Harness, installed with npm from Fieldbook's lockfile, and Fieldbook's core
   12  3. the server: it answers as Outcrop
   13  4. the token: the server accepts it
@@ -134,10 +135,13 @@ class Setup {
   readonly #io: Io
   readonly #options: SetupOptions
   readonly #paths: FieldbookPaths
-  readonly #log: FileLog | undefined
+  /** setup.log, once setup knows it may write in Fieldbook's folders; never in a dry run. */
+  #log: FileLog | undefined
   readonly #report: Report
   /** What this run changed, in a few words each, for the last line. */
   readonly #changes: string[] = []
+  /** This run wrote the AppArmor profile for bwrap (--fix-sandbox): install.json says so, for uninstall. */
+  #wroteApparmor = false
   /** The folders on the way to Fieldbook's own that were not there when this run began. */
   readonly #missingAtStart: string[]
 
@@ -146,15 +150,30 @@ class Setup {
     this.#options = options
     this.#paths = pathsOf(io)
     this.#missingAtStart = missingFolders(this.#paths, io.env)
-    this.#log = options.dryRun ? undefined : FileLog.open(join(this.#paths.stateDir, 'setup.log'))
-    this.#report = new Report(io, this.#log ?? NO_LOG)
+    this.#report = new Report(io, { line: (text) => (this.#log ?? NO_LOG).line(text) })
   }
 
   async run(): Promise<number> {
     const report = this.#report
-    this.#log?.line(`--- fieldbook setup ${VERSION}, ${new Date().toISOString()}, options: ${describeOptions(this.#options)}`)
     report.say(`Fieldbook setup ${VERSION}${this.#options.dryRun ? ': a dry run, which writes nothing and starts nothing' : ''}`)
     try {
+      // Before anything is written: a FIELDBOOK_HOME Fieldbook may not use is refused as it is.
+      const problem = homeProblem(this.#paths, this.#io.env)
+      if (problem !== undefined) throw new StepFailed(EXIT.system, problem.message, [problem.fix])
+      if (!this.#options.dryRun) {
+        // The folders on the way that this run is about to make, noted before it makes any (folders.ts).
+        try {
+          await recordMadeFolders(this.#paths, this.#io.env, [...this.#missingAtStart, ...bootstrapMade(this.#paths, this.#io.env)])
+          this.#log = FileLog.open(join(this.#paths.stateDir, 'setup.log'))
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          const why = code === 'EACCES' || code === 'EPERM' ? 'you may not write there' : code === 'EROFS' ? 'it is on a read-only file system' : code === 'ENOSPC' || code === 'EDQUOT' ? 'the disk is full' : (code ?? String(error))
+          throw new StepFailed(EXIT.system, `Fieldbook's folders (${tilde(this.#paths.dataDir, this.#io.env)}, ${tilde(this.#paths.stateDir, this.#io.env)}) cannot be written: ${why}.`, [
+            'Run setup where you may write, or put Fieldbook in a new folder of its own elsewhere: FIELDBOOK_HOME=/a/folder/you/own/fieldbook ./setup.sh.',
+          ])
+        }
+        this.#log.line(`--- fieldbook setup ${VERSION}, ${new Date().toISOString()}, options: ${describeOptions(this.#options)}`)
+      }
       const source = coreSource(this.#io.script)
       const pin = await this.#readPin(source)
       const computer = await this.#checkComputer(pin, source)
@@ -221,7 +240,7 @@ class Setup {
     const space = freeSpace(this.#paths.dataDir)
     if (space !== undefined && space.bytes < needed) {
       throw new StepFailed(EXIT.system, `Only ${sizeText(space.bytes)} is free in ${tilde(space.measured, env)}; DeepSeek Harness needs ${sizeText(needed)}.`, [
-        'Make room there, or put Fieldbook elsewhere with FIELDBOOK_HOME=/a/folder/with/room ./setup.sh.',
+        'Make room there, or put Fieldbook in a new folder of its own on a disk with room: FIELDBOOK_HOME=/a/disk/with/room/fieldbook ./setup.sh.',
       ])
     }
     if (space !== undefined) report.ok(`${sizeText(space.bytes)} free in ${tilde(space.measured, env)}${dshIntact ? '' : ` (${sizeText(SPACE_NEEDED)} needed)`}`)
@@ -259,11 +278,12 @@ class Setup {
       report.note('Not applied.')
       return found
     }
-    const failed = fixApparmor(bwrap)
-    if (failed !== undefined) {
-      report.warn(`The AppArmor profile was not applied: ${failed}`)
+    const fixed = fixApparmor(bwrap)
+    if (fixed.failed !== undefined) {
+      report.warn(`The AppArmor profile was not applied: ${fixed.failed}`)
       return found
     }
+    if (fixed.wrote) this.#wroteApparmor = true
     this.#changes.push('added the AppArmor profile for bwrap')
     const again = await checkSandbox({ paths: this.#paths, env: this.#io.env })
     report.note(again.kind === 'works' ? 'Applied: bwrap can make its sandbox now.' : 'Applied, but bwrap still cannot make its sandbox; see below.')
@@ -430,7 +450,8 @@ class Setup {
     }
 
     const { sandbox, sandboxProblem } = sandboxRecordOf(computer.sandbox, describeSandbox(computer.sandbox, undefined).headline)
-    const made = [...new Set([...(previous?.madeFolders ?? []), ...this.#missingAtStart, ...bootstrapMade(this.#paths, env)])].sort()
+    // The note of the folders setup made (folders.ts), with install.json's copy of it before: outer folders only.
+    const made = onlyOuter(this.#paths, env, [...(previous?.madeFolders ?? []), ...(await readMadeFolders(this.#paths, env)), ...(this.#options.dryRun ? this.#missingAtStart : [])])
     const record: InstallRecord = {
       version: 1,
       node: { path: computer.nodePath, version: pin.node.version },
@@ -439,6 +460,8 @@ class Setup {
       sandbox,
       ...(sandboxProblem === undefined ? {} : { sandboxProblem }),
       ...(made.length === 0 ? {} : { madeFolders: made }),
+      // Once setup wrote the profile, install.json keeps saying so.
+      ...(this.#wroteApparmor || previous?.apparmorProfile === true ? { apparmorProfile: true } : {}),
     }
     const sameRecord = previous !== undefined && canonicalJson(previous) === canonicalJson(record)
     await this.#write('install.json', sameRecord, 'what is installed, and where', () => writeInstall(this.#paths.installJson, record), this.#paths.installJson)

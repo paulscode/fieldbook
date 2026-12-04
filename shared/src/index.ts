@@ -1,6 +1,7 @@
 // What setup and the extension share. Everything is exported by name from here; nothing else is public.
 export { writeFileAtomic } from './atomic.ts'
 export type { AtomicWriteOptions } from './atomic.ts'
+export { NotPlainFileError, readPlainFile } from './plain-file.ts'
 export {
   canonicalJson,
   CONFIG_VERSION,

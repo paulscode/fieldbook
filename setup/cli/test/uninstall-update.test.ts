@@ -62,7 +62,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function io(): Io & { stdout: string; stderr: string } {
+function io(answers: boolean[] = []): Io & { stdout: string; stderr: string } {
   const captured = {
     stdout: '',
     stderr: '',
@@ -74,9 +74,22 @@ function io(): Io & { stdout: string; stderr: string } {
     },
     env: { FIELDBOOK_HOME: join(root, 'fb'), HOME: join(root, 'home'), PATH: process.env['PATH'] },
     cwd: root,
-    interactive: false,
+    // With answers, a person at a terminal who gives them, in turn, to the questions asked.
+    interactive: answers.length > 0,
     sharedTerminal: false,
     script: join(root, 'bundle', 'fieldbook.js'),
+    ...(answers.length > 0
+      ? {
+          asker: {
+            yesNo: (question: string) => {
+              captured.stdout += `? ${question}\n`
+              return Promise.resolve(answers.shift() ?? false)
+            },
+            line: () => Promise.reject(new Error('no line expected')),
+            hidden: () => Promise.reject(new Error('no secret expected')),
+          },
+        }
+      : {}),
   }
   return captured
 }
@@ -110,13 +123,13 @@ async function installed(): Promise<void> {
  * A stand-in for a running agent with no session, on this home's socket: what its `stop` saw of the word that the agent
  * was stopped on purpose, when it was asked to stop.
  */
-async function standInAgent(): Promise<{ stoppedBy: (string | undefined)[]; close: () => Promise<void> }> {
+async function standInAgent(sessionsRunning = 0): Promise<{ stoppedBy: (string | undefined)[]; close: () => Promise<void> }> {
   const seen: (string | undefined)[] = []
   await makeRunFolder(paths.runDir)
   const files = agentFiles(paths)
   const server: ControlServer | 'already-running' = await ControlServer.listen(files.socket, files.socketLock, {
     ping: () => ({ supervisorPid: 4242 }),
-    status: () => ({ state: 'ready', supervisorPid: 4242, startedAt: '2026-12-03T10:00:00.000Z', dataDir: paths.dataDir, sessionsRunning: 0, jobsRunning: 0 }),
+    status: () => ({ state: 'ready', supervisorPid: 4242, startedAt: '2026-12-03T10:00:00.000Z', dataDir: paths.dataDir, sessionsRunning, jobsRunning: 0 }),
     stop: async () => {
       seen.push((await readStoppedOnPurpose(paths))?.by)
       setImmediate(() => {
@@ -143,7 +156,7 @@ describe('fieldbook uninstall', () => {
   it('removes everything of Fieldbook\'s but the person\'s sessions, and the folders setup made, and says what it kept', async () => {
     await installed()
     const out = io()
-    expect(await main(['uninstall', '--keep-token'], out)).toBe(EXIT.ok)
+    expect(await main(['uninstall', '--keep-token', '--yes'], out)).toBe(EXIT.ok)
     expect(readdirSync(join(root, 'fb'))).toEqual(['data'])
     expect(readdirSync(join(paths.dshHome, 'sessions'))).toEqual(['--home-you-project--'])
     expect(readdirSync(paths.dataDir)).toEqual(['dsh-home'])
@@ -158,7 +171,7 @@ describe('fieldbook uninstall', () => {
     const agent = await standInAgent()
     try {
       const out = io()
-      expect(await main(['uninstall', '--keep-token'], out)).toBe(EXIT.ok)
+      expect(await main(['uninstall', '--keep-token', '--yes'], out)).toBe(EXIT.ok)
       expect(agent.stoppedBy).toEqual(['fieldbook uninstall'])
       expect(out.stdout).toContain('✓ Stopped the agent')
     } finally {
@@ -170,7 +183,7 @@ describe('fieldbook uninstall', () => {
     await installed()
     features = ['status', 'self-revoke']
     const out = io()
-    expect(await main(['uninstall', '--purge', '--revoke-token'], out)).toBe(EXIT.ok)
+    expect(await main(['uninstall', '--purge', '--revoke-token', '--yes'], out)).toBe(EXIT.ok)
     expect(revoked).toEqual([`Bearer ${TOKEN}`])
     expect(out.stdout).toContain('✓ Revoked this computer\'s token on the server ("your-laptop")')
     expect(readdirSync(join(root, 'fb'))).toEqual([])
@@ -181,7 +194,7 @@ describe('fieldbook uninstall', () => {
   it('removes nothing when the token was to be revoked and the server cannot', async () => {
     await installed()
     const out = io()
-    expect(await main(['uninstall', '--revoke-token'], out)).toBe(EXIT.failed)
+    expect(await main(['uninstall', '--revoke-token', '--yes'], out)).toBe(EXIT.failed)
     expect(out.stdout).toMatch(/✗ The token was not revoked: .* cannot revoke a token at the token's own request\. Nothing was removed\./)
     expect(existsSync(paths.installJson)).toBe(true)
     expect(existsSync(paths.binLink)).toBe(true)
@@ -191,13 +204,125 @@ describe('fieldbook uninstall', () => {
     await installed()
     const dry = io()
     expect(await main(['uninstall', '--dry-run', '--keep-token'], dry)).toBe(EXIT.ok)
-    expect(dry.stdout).toMatch(/Would remove: .*fb\/bin\/fieldbook, .*fb\/data/)
+    expect(dry.stdout).toMatch(/Would remove: .*fb\/bin\/fieldbook, .*fb\/data\/core, .*fb\/data\/dsh, .*fb\/data\/dsh-home \(but for the sessions\), /)
     expect(existsSync(paths.installJson)).toBe(true)
     writeFileSync(paths.binLink, '#!/bin/sh\necho mine\n')
     const out = io()
-    expect(await main(['uninstall', '--purge', '--keep-token'], out)).toBe(EXIT.ok)
+    expect(await main(['uninstall', '--purge', '--keep-token', '--yes'], out)).toBe(EXIT.ok)
     expect(out.stdout).toMatch(/! .*fieldbook is not Fieldbook's, and was left as it is\./)
     expect(readFileSync(paths.binLink, 'utf8')).toBe('#!/bin/sh\necho mine\n')
+  })
+
+  it('asks first, and with no terminal to ask on removes nothing without --yes', async () => {
+    await installed()
+    const out = io()
+    expect(await main(['uninstall', '--keep-token'], out)).toBe(EXIT.usage)
+    expect(out.stdout).toMatch(/✗ Uninstall asks before it removes anything, and there is no terminal to ask on, so nothing was removed\.\n {5}Run it with --yes/)
+    expect(existsSync(paths.installJson)).toBe(true)
+    const no = io([false])
+    expect(await main(['uninstall', '--keep-token'], no)).toBe(EXIT.ok)
+    expect(no.stdout).toMatch(/\? Remove Fieldbook from this computer\? Your sessions are kept, in .*\nNothing was removed\./)
+    expect(existsSync(paths.installJson)).toBe(true)
+  })
+
+  it("removes only what Fieldbook names in its folders, and leaves the rest as it is, saying so", async () => {
+    await installed()
+    // The person's own files beside Fieldbook's, in the folders of a FIELDBOOK_HOME.
+    const theirs = [join(paths.dataDir, 'notes.txt'), join(paths.dataDir, 'nodes', 'x'), join(paths.configDir, 'other.json'), join(paths.stateDir, 'mine.log'), join(paths.cacheDir, 'pictures', 'a.png')]
+    for (const file of theirs) {
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, 'mine')
+    }
+    const out = io()
+    expect(await main(['uninstall', '--purge', '--keep-token', '--yes'], out)).toBe(EXIT.ok)
+    for (const file of theirs) expect(readFileSync(file, 'utf8')).toBe('mine')
+    expect(readdirSync(paths.dataDir).sort()).toEqual(['nodes', 'notes.txt'])
+    expect(readdirSync(paths.configDir)).toEqual(['other.json'])
+    expect(readdirSync(paths.stateDir)).toEqual(['mine.log'])
+    expect(readdirSync(paths.cacheDir)).toEqual(['pictures'])
+    expect(out.stdout).toMatch(/Left as they are, not being Fieldbook's: .*fb\/data\/nodes, .*fb\/data\/notes\.txt, .*fb\/config\/other\.json/)
+    expect(out.stdout).not.toContain("None of Fieldbook's files are left")
+  })
+
+  it("removes nothing through a link: a dsh home that leads elsewhere is refused, and what it leads to stays", async () => {
+    await installed()
+    const elsewhere = join(root, 'elsewhere')
+    mkdirSync(join(elsewhere, 'sessions'), { recursive: true })
+    writeFileSync(join(elsewhere, 'precious'), 'mine')
+    rmSync(paths.dshHome, { recursive: true })
+    symlinkSync(elsewhere, paths.dshHome)
+    const out = io()
+    expect(await main(['uninstall', '--keep-token', '--yes'], out)).toBe(EXIT.failed)
+    expect(out.stdout).toMatch(/✗ .*fb\/data\/dsh-home is a link, and uninstall removes nothing through a link, so nothing was removed\./)
+    expect(readFileSync(join(elsewhere, 'precious'), 'utf8')).toBe('mine')
+    expect(existsSync(paths.installJson)).toBe(true)
+  })
+
+  it('removes only the folders setup made on the way to its own, whatever install.json lists', async () => {
+    await installed()
+    const home = join(root, 'home')
+    for (const folder of [join(home, '.ssh'), join(home, 'empty')]) mkdirSync(folder, { recursive: true })
+    const record = await readInstall(paths.installJson)
+    if (record === undefined) throw new Error('no install.json')
+    await writeInstall(paths.installJson, { ...record, madeFolders: [join(home, '.ssh'), join(home, 'empty'), home, root, dirname(paths.binLink)] })
+    expect(await main(['uninstall', '--purge', '--keep-token', '--yes'], io())).toBe(EXIT.ok)
+    expect(existsSync(join(home, '.ssh'))).toBe(true)
+    expect(existsSync(join(home, 'empty'))).toBe(true)
+    expect(existsSync(dirname(paths.binLink))).toBe(false)
+  })
+
+  it('removes nothing without install.json, unless --clean, and then only what Fieldbook names', async () => {
+    await installed()
+    rmSync(paths.installJson)
+    writeFileSync(join(paths.dataDir, 'notes.txt'), 'mine')
+    const out = io()
+    expect(await main(['uninstall', '--purge', '--keep-token', '--yes'], out)).toBe(EXIT.failed)
+    expect(out.stdout).toMatch(/✗ .*install\.json is not there, so uninstall cannot tell that these folders are Fieldbook's\.\n {5}.*fieldbook uninstall --clean/)
+    expect(existsSync(paths.nodeFolder)).toBe(true)
+    writeFileSync(paths.installJson, '{ not json')
+    expect(await main(['uninstall', '--purge', '--keep-token', '--yes'], io())).toBe(EXIT.failed)
+    expect(existsSync(paths.nodeFolder)).toBe(true)
+    expect(await main(['uninstall', '--purge', '--keep-token', '--yes', '--clean'], io())).toBe(EXIT.ok)
+    expect(readdirSync(paths.dataDir)).toEqual(['notes.txt'])
+    // Without install.json, nothing says the folders themselves are Fieldbook's: emptied, they stay.
+    expect(readdirSync(paths.configDir)).toEqual([])
+  })
+
+  it('revokes nothing, and removes nothing, while a session runs and the person does not want it stopped', async () => {
+    await installed()
+    features = ['status', 'self-revoke']
+    const agent = await standInAgent(1)
+    try {
+      const out = io([true, false])
+      expect(await main(['uninstall', '--revoke-token'], out)).toBe(EXIT.failed)
+      expect(out.stdout).toMatch(/\? A session is running in the agent\. Stop it, and its turn\?\n {3}✗ A session is running in the agent, so Fieldbook was not removed\./)
+      expect(revoked).toEqual([])
+      expect(existsSync(paths.installJson)).toBe(true)
+    } finally {
+      await agent.close().catch(() => undefined)
+    }
+  })
+
+  it('with --revoke-token, removes nothing when the token or the server cannot be read; asked, says the token still works', async () => {
+    await installed()
+    features = ['status', 'self-revoke']
+    writeFileSync(paths.configJson, '{ not json')
+    const out = io()
+    expect(await main(['uninstall', '--revoke-token', '--yes'], out)).toBe(EXIT.failed)
+    expect(out.stdout).toMatch(/✗ The token was not revoked: config\.json cannot be read, so the server is not known\. Nothing was removed\./)
+    expect(existsSync(paths.installJson)).toBe(true)
+    const asked = io()
+    expect(await main(['uninstall', '--purge', '--yes'], asked)).toBe(EXIT.ok)
+    expect(asked.stdout).toMatch(/The token cannot be revoked from here: config\.json cannot be read/)
+    expect(asked.stdout).toMatch(/This computer's token still works on the server/)
+    expect(revoked).toEqual([])
+  })
+
+  it('says how to remove the AppArmor profile only where setup wrote it', async () => {
+    await installed()
+    const out = io()
+    expect(await main(['uninstall', '--purge', '--keep-token', '--yes'], out)).toBe(EXIT.ok)
+    expect(out.stdout).not.toContain('apparmor')
   })
 
   it('refuses --revoke-token with --keep-token, and has its help', async () => {
