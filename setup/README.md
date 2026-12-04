@@ -84,7 +84,9 @@ commands: those in `/run` and `/tmp`, a few known ones elsewhere (Docker Desktop
 daemons'), the sockets in `~/.ssh` (ssh's shared connections) and `~/.gnupg` as they are when each command starts
 (a folder of `~/.ssh` that holds one, and `~/.gnupg`, hidden whole, so that a socket made there while the command runs
 is hidden too; one made then directly in `~/.ssh` is not, so keep ssh's `ControlPath` in a folder of it), and those
-setup and `fieldbook doctor` find on the disks mounted. It needs `bwrap`, the system's own (setup uses none that `PATH` alone names).
+setup and `fieldbook doctor` find in each file system mounted, to eight folders below its mount point, and in the
+home folder, to eight below it, within 20 seconds; a socket deeper than that, or made after the last search, stays in
+reach until a search finds it. It needs `bwrap`, the system's own (setup uses none that `PATH` alone names).
 
 **On Ubuntu 24.04 and later**, AppArmor stops `bwrap` from making the user namespace it needs, until a profile allows
 it. Setup says so, shows the profile, and completes without it: dsh then uses its own, weaker sandbox, in which

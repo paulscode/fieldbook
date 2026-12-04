@@ -47,9 +47,11 @@ describe.skipIf(process.platform !== 'linux')('findReachableSockets', () => {
 
   it('finds the sockets this user may connect to, down to the depth asked, and follows no link', async () => {
     const found = await findReachableSockets({ roots: [root], maxDepth: 2 })
-    expect(found).toEqual({ sockets: [join(root, 'a', 'b', 'two.sock'), ...(asRoot ? [join(root, 'mine-only.sock')] : []), join(root, 'skip', 'skipped.sock'), join(root, 'top.sock')], complete: true })
+    // Two deep, with folders below that it did not look in: not complete, and it says why.
+    expect(found).toEqual({ sockets: [join(root, 'a', 'b', 'two.sock'), ...(asRoot ? [join(root, 'mine-only.sock')] : []), join(root, 'skip', 'skipped.sock'), join(root, 'top.sock')], complete: false, stopped: 'depth' })
     const deeper = await findReachableSockets({ roots: [root] })
     expect(deeper.sockets).toContain(join(root, 'a', 'b', 'c', 'd', 'four.sock'))
+    expect(deeper.complete).toBe(true)
     expect(deeper.sockets.some((socket) => socket.includes('link'))).toBe(false)
     expect((await findReachableSockets({ roots: [root], maxDepth: 0 })).sockets).toEqual([...(asRoot ? [join(root, 'mine-only.sock')] : []), join(root, 'top.sock')])
   })
@@ -81,7 +83,7 @@ describe.skipIf(process.platform !== 'linux')('findReachableSockets', () => {
   })
 
   it('says it did not finish when the time runs out', async () => {
-    expect(await findReachableSockets({ roots: [root], timeLimitMs: 0 })).toEqual({ sockets: [], complete: false })
+    expect(await findReachableSockets({ roots: [root], timeLimitMs: 0 })).toEqual({ sockets: [], complete: false, stopped: 'time' })
   })
 
   it('refuses a folder that is not given by its absolute path', async () => {

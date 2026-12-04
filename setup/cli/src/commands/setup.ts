@@ -262,7 +262,7 @@ class Setup {
     else if (this.#options.fixSandbox && sandbox.kind !== 'works') report.note('--fix-sandbox applies only where AppArmor stops bwrap (Ubuntu 24.04 and later), which is not the case here.')
     const words = describeSandbox(sandbox, installCommand(os, 'bubblewrap'))
     report.mark(words.ok ? 'ok' : 'warn', words.headline, ...words.lines)
-    if (sandbox.kind === 'works' && !sandbox.socketsComplete) report.more('The search for sockets of services that commands could reach ran out of time; fieldbook doctor looks again.')
+    if (sandbox.kind === 'works' && sandbox.socketsStopped === 'time') report.more('The search for sockets of services that commands could reach ran out of time; fieldbook doctor looks again.')
     return { nodePath, sandbox, dshIntact }
   }
 

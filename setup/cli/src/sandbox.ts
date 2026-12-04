@@ -9,7 +9,7 @@ import type { Stats } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { findReachableSockets, hiddenByRule, sandboxFolders, sandboxRunnerCommand, searchRoots, shellQuote } from '@fieldbook/shared'
-import type { CommandsNetwork, FieldbookPaths, SandboxProblem, SandboxProblemKind, SandboxRecord } from '@fieldbook/shared'
+import type { CommandsNetwork, FieldbookPaths, SandboxProblem, SandboxProblemKind, SandboxRecord, SocketSearchResult } from '@fieldbook/shared'
 
 /** bwrap's own arguments as dsh 0.2.2-rc.5 builds them for `workspace-write` (dsh-sandbox-local, bwrapProfileArgs). */
 export function dshBwrapArguments(workspace: string): string[] {
@@ -40,8 +40,10 @@ export interface SandboxFinding {
   readonly version: string | undefined
   /** Sockets of services that commands could reach, for the script to hide (findReachableSockets). */
   readonly extraSockets: readonly string[]
-  /** Whether the search for them read every folder in reach before its time was up. */
+  /** Whether the search for them read every folder in reach (socketsToKeep keeps the list before when not). */
   readonly socketsComplete: boolean
+  /** Why not: its time was up, or there were folders deeper than it looks. */
+  readonly socketsStopped?: 'time' | 'depth' | undefined
   /** The settings the script failed with, and bwrap's own words. */
   readonly unusable: Readonly<Partial<Record<CommandsNetwork, string>>>
   /** What bwrap said when it could not make its sandbox at all. */
@@ -123,7 +125,7 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
       if (tried.status !== 0) unusable[network] = firstLine(tried.stderr) || `it ended with exit code ${tried.status ?? 'none'}`
     }
     const kind = Object.keys(unusable).length === SETTINGS.length ? 'script' : 'works'
-    return { kind, bwrap, version, extraSockets: sockets.sockets, socketsComplete: sockets.complete, unusable, detail: undefined }
+    return { kind, bwrap, version, extraSockets: sockets.sockets, socketsComplete: sockets.complete, socketsStopped: sockets.stopped, unusable, detail: undefined }
   } finally {
     rmSync(workspace, { recursive: true, force: true })
   }
@@ -134,18 +136,22 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
  * home's ssh and gpg folders are hidden by a rule of their own): in every file system mounted, and the home folder
  * (searchRoots), not in Fieldbook's own folders, which commands do not see.
  */
-export async function searchSockets(paths: FieldbookPaths, env: NodeJS.ProcessEnv, timeLimitMs = SOCKET_SEARCH_MS, roots?: readonly string[]): Promise<{ sockets: string[]; complete: boolean }> {
+export async function searchSockets(paths: FieldbookPaths, env: NodeJS.ProcessEnv, timeLimitMs = SOCKET_SEARCH_MS, roots?: readonly string[]): Promise<{ sockets: string[]; complete: boolean; stopped?: 'time' | 'depth' }> {
   const home = homeOf(env)
   const exclude = sandboxFolders(paths).hiddenFolders
-  // Every file system to six folders below / (a mount point is looked in from where it is, even below a folder that
-  // cannot be read), and the home folder to six below it, where more is kept deeper; the two at once.
+  // Every file system to SOCKET_DEPTH folders below its mount point (looked in from there, even below a folder that
+  // cannot be read), and the home folder to SOCKET_DEPTH below it; the two at once.
   const [mounts, inHome] = await Promise.all([
-    findReachableSockets({ roots: (roots ?? (await searchRoots(undefined))).filter((root) => home === undefined || !(root === home || root.startsWith(`${home}/`))), maxDepth: 6, fromSlash: true, exclude: [...exclude, ...(home === undefined ? [] : [home])], timeLimitMs }),
-    home === undefined ? { sockets: [], complete: true } : findReachableSockets({ roots: [home], maxDepth: 6, exclude, timeLimitMs }),
+    findReachableSockets({ roots: (roots ?? (await searchRoots(undefined))).filter((root) => home === undefined || !(root === home || root.startsWith(`${home}/`))), maxDepth: SOCKET_DEPTH, exclude: [...exclude, ...(home === undefined ? [] : [home])], timeLimitMs }),
+    home === undefined ? ({ sockets: [], complete: true } satisfies SocketSearchResult as SocketSearchResult) : findReachableSockets({ roots: [home], maxDepth: SOCKET_DEPTH, exclude, timeLimitMs }),
   ])
   const sockets = [...new Set([...mounts.sockets, ...inHome.sockets])].sort()
-  return { sockets: sockets.filter((socket) => !hiddenByRule(socket, home)), complete: mounts.complete && inHome.complete }
+  const stopped = mounts.stopped === 'time' || inHome.stopped === 'time' ? 'time' : mounts.stopped ?? inHome.stopped
+  return { sockets: sockets.filter((socket) => !hiddenByRule(socket, home)), complete: stopped === undefined, ...(stopped === undefined ? {} : { stopped }) }
 }
+
+/** How many folders below a mount point, or the home folder, the search looks. */
+export const SOCKET_DEPTH = 8
 
 /** How long the search for sockets may take. */
 export const SOCKET_SEARCH_MS = 20_000

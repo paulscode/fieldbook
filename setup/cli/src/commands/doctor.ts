@@ -398,7 +398,7 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
         ),
       )
     }
-    if (!found.socketsComplete) checks.push(check('sockets', 'warn', 'The search for sockets that commands could reach ran out of time, so some folders were not looked in.'))
+    if (found.socketsStopped === 'time') checks.push(check('sockets', 'warn', 'The search for sockets that commands could reach ran out of time, so some folders were not looked in.'))
   }
   return checks
 }

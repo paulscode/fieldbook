@@ -4,9 +4,11 @@
 // services that keep theirs elsewhere, and every socket in the folders of the home where ssh and gpg keep theirs
 // (sandbox-runner.ts). Any other service that listens on a socket in a folder commands can see is in their reach: a
 // VPN daemon's, a Tor control socket in the home folder, a database's, on any disk mounted anywhere. Setup and
-// `fieldbook doctor` look for such sockets here, in every file system mounted (searchRoots), and keep what they find
-// in install.json, and the script hides each socket listed there. A socket made after that stays in reach until
-// doctor looks again.
+// `fieldbook doctor` look for such sockets here: each file system mounted (searchRoots) to eight folders below its
+// mount point, and the home folder to eight below it, for 20 seconds at most (setup/cli/src/sandbox.ts); they keep
+// what they find in install.json, and the script hides each socket listed there. A search that stops at that depth,
+// or when the time is up, says it is not complete, and the list before is kept beside what it found. A socket made
+// after a search, or deeper than it looked, stays in reach until a search finds it.
 import { constants } from 'node:fs'
 import { access, readdir, readFile } from 'node:fs/promises'
 import { posix } from 'node:path'
@@ -31,8 +33,10 @@ export interface SocketSearch {
 export interface SocketSearchResult {
   /** The sockets this user may connect to (the socket file is writable to them), each once, sorted. */
   readonly sockets: string[]
-  /** Whether every folder within reach was read: not when the time ran out first. */
+  /** Whether every folder within reach was read: not when the time ran out first, nor when the depth stopped it. */
   readonly complete: boolean
+  /** Why not: the time ran out, or folders below the depth searched were left out. */
+  readonly stopped?: 'time' | 'depth'
 }
 
 /**
@@ -72,6 +76,7 @@ export async function findReachableSockets(search: SocketSearch): Promise<Socket
     if (depth <= maxDepth) add(folder, depth)
   }
   let late = false
+  let deeper = false
   /** Read one folder: its sockets noted, its folders queued. */
   const visit = async (folder: string, depth: number): Promise<void> => {
     const entries = await withinTime(readdir(folder, { withFileTypes: true }), deadline)
@@ -86,8 +91,9 @@ export async function findReachableSockets(search: SocketSearch): Promise<Socket
         const writable = await withinTime(access(path, constants.W_OK).then(() => true), deadline)
         if (writable === 'late') late = true
         else if (writable === true) found.add(path)
-      } else if (entry.isDirectory() && depth < maxDepth) {
-        add(path, depth + 1)
+      } else if (entry.isDirectory()) {
+        if (depth < maxDepth) add(path, depth + 1)
+        else if (!isSkipped(path)) deeper = true
       }
     }
   }
@@ -107,7 +113,7 @@ export async function findReachableSockets(search: SocketSearch): Promise<Socket
     }
     pump()
   })
-  return { sockets: [...found].sort(), complete: !late }
+  return { sockets: [...found].sort(), complete: !late && !deeper, ...(late ? { stopped: 'time' as const } : deeper ? { stopped: 'depth' as const } : {}) }
 }
 
 /**
