@@ -55,8 +55,8 @@ describe("the privacy test's reading of a connection trace", () => {
       '1 connect(3, {sa_family=AF_UNIX, sun_path="/run/docker.sock"}, 18) = 0',
       `1 connect(3, {sa_family=AF_UNIX, sun_path="/run/user/${uid}/bus"}, 21) = 0`,
       '1 connect(3, {sa_family=AF_UNIX, sun_path=@"/tmp/.X11-unix/X0"}, 20) = 0',
-      '1 bind(3, {sa_family=AF_INET, sin_port=htons(0), sin_addr=inet_addr("192.168.1.20")}, 16) = 0',
-      '1 connect(3, {sa_family=AF_INET, sin_port=htons(18188), sin_addr=inet_addr("192.168.1.20")}, 16) = 0',
+      '1 bind(3, {sa_family=AF_INET, sin_port=htons(0), sin_addr=inet_addr("203.0.113.20")}, 16) = 0',
+      '1 connect(3, {sa_family=AF_INET, sin_port=htons(18188), sin_addr=inet_addr("203.0.113.20")}, 16) = 0',
     ]
     expect(judged(...refused)).toEqual({ allowed: [], refused, toServer: 0 })
   })
