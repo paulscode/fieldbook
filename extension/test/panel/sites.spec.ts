@@ -1,7 +1,7 @@
 // The card of Fieldbook's network proxy (PLAN §4.5, "Ask per site"): its words, its two buttons, which neither has the
 // focus when it appears, which do nothing in its first moments and send one answer per gesture, and which Enter in the
 // message box never presses; and its place in the dock, in view however long the conversation. Its look in every
-// theme, at both widths, with axe, is in states.spec.ts (fixtures site-question, site-questions-lan, site-elsewhere).
+// theme, at both widths, with axe, is in states.spec.ts (fixtures site-question, site-questions-lan, site-question-other-session, site-elsewhere).
 import { expect, test } from '@playwright/test'
 import type { Page } from '@playwright/test'
 import type { PanelState } from '../../src/shared/model.ts'
@@ -40,6 +40,15 @@ test('says when a subagent asked, and when the host is on the local network, wit
   await expect(lan.getByRole('heading')).toHaveText('Allow nas.local:5000 for this session?')
   await expect(lan).toContainText('A command of a subagent of this session wants to reach nas.local:5000.')
   await expect(lan).toContainText('It is on your local network (192.168.1.20, fd00::20). Allow it only if you know this computer.')
+})
+
+test('names another session of this folder, and says a name is looked up only once allowed', async ({ page }) => {
+  await panelWith(page, fixture('site-question-other-session'))
+  const card = page.locator('.site')
+  await expect(card.getByRole('heading')).toHaveText('Allow registry.npmjs.org for the session "Fix the build"?')
+  await expect(card).toContainText('A command in the session "Fix the build" wants to reach registry.npmjs.org.')
+  await expect(card).toContainText('Fieldbook looks the name up only once you allow it, and checks where it leads then.')
+  await expect(card).toContainText("⚠ Once a site is allowed, that session's commands can send it anything they can read")
 })
 
 test('takes no focus when it appears, does nothing in its first moments, and sends one answer per gesture', async ({ page }) => {

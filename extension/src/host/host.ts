@@ -35,7 +35,7 @@ import type { InstallVerdict } from './install/find.ts'
 import { ServerMonitor } from './outcrop/monitor.ts'
 import { isInside, realPathOf, underFolder } from './paths.ts'
 import { isProtectedPath } from './approvals/protected.ts'
-import { folderHolds, siteConfirmation, siteNotices, siteViews } from './approvals/sites.ts'
+import { folderHolds, shortSession, siteConfirmation, siteNotices, siteViews } from './approvals/sites.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
@@ -626,7 +626,7 @@ export class FieldbookHost {
       }
       this.#siteConfirming.add(id)
       try {
-        const dialog = siteConfirmation(question)
+        const dialog = siteConfirmation(question, this.#sessionName(question.sessionId))
         if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) {
           this.#env.log.info(`${question.label} was not allowed: the question still waits.`)
           return
@@ -645,6 +645,12 @@ export class FieldbookHost {
     // Taken out at once; the agent's next list says the same.
     this.#siteQuestions = this.#siteQuestions.filter((candidate) => candidate.id !== id)
     this.#refresh()
+  }
+
+  /** A session as the site cards and their dialog name it: its title, or the start of its ID. */
+  #sessionName(sessionId: string): string {
+    const title = this.#listed(sessionId)?.title
+    return title === undefined || title.trim() === '' ? shortSession(sessionId) : title.length > 60 ? `${title.slice(0, 59)}…` : title
   }
 
   /** A session's folder is this window's folder, or inside it (dsh names sessions' folders by their real paths). */
@@ -2038,7 +2044,7 @@ export class FieldbookHost {
       privacy: this.#privacyNotes(),
       sessions: this.#sessionsView(),
       checkpoints: this.#checkpointsView(),
-      network: this.#blocker === undefined ? siteViews(this.#siteQuestions, (cwd) => this.#siteHere(cwd), projection?.conversation.sessionId) : [],
+      network: this.#blocker === undefined ? siteViews(this.#siteQuestions, (cwd) => this.#siteHere(cwd), projection?.conversation.sessionId, (id) => this.#sessionName(id)) : [],
     }
   }
 

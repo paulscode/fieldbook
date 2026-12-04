@@ -428,14 +428,15 @@ describe('fieldbook run, following the session', () => {
       label: 'registry.npmjs.org',
       lan: false,
       addresses: ['104.16.0.34'],
+      lookedUp: true,
       askedAt: '2026-12-04T00:00:00.000Z',
       ...more,
     })
     /** The supervisor's questions, as the test sets them, and the answers given. */
-    function sites(): SiteQuestions & { set(questions: readonly NetworkQuestion[]): void; readonly answers: { id: string; allow: boolean }[]; watching: boolean } {
+    function sites(): SiteQuestions & { set(questions: readonly NetworkQuestion[]): void; readonly answers: { id: string; allow: boolean; once?: boolean }[]; watching: boolean } {
       let listener: ((questions: readonly NetworkQuestion[]) => void) | undefined
       const fake = {
-        answers: [] as { id: string; allow: boolean }[],
+        answers: [] as { id: string; allow: boolean; once?: boolean }[],
         watching: false,
         watch(onQuestions: (questions: readonly NetworkQuestion[]) => void) {
           listener = onQuestions
@@ -444,8 +445,8 @@ describe('fieldbook run, following the session', () => {
             fake.watching = false
           }
         },
-        async answer(id: string, allow: boolean) {
-          fake.answers.push({ id, allow })
+        async answer(id: string, allow: boolean, once?: boolean) {
+          fake.answers.push({ id, allow, ...(once === true ? { once } : {}) })
         },
         set(questions: readonly NetworkQuestion[]) {
           listener?.(questions)
@@ -459,6 +460,10 @@ describe('fieldbook run, following the session', () => {
       const running = followRun(agent.gateway.launchUrl, OPTIONS, 'model', { ...out, interactive }, { signals: fakeSignals(), terminal, timing: FAST, sites: fake })
       return { out, terminal, running }
     }
+
+    it('says, of a site asked about by its name alone, that it is looked up only once allowed', () => {
+      expect(siteQuestion(question('q0', { lookedUp: false, addresses: [] }))).toContain('Fieldbook looks the name up only once you allow it, and checks where it leads then.')
+    })
 
     it("asks on the terminal for a site this session's command reaches, says what allowing it means, and gives the answer", async () => {
       const fake = sites()
@@ -510,7 +515,7 @@ describe('fieldbook run, following the session', () => {
       expect(fake.answers).toEqual([{ id: 'q2', allow: false }])
     })
 
-    it('denies a site, saying so, when there is no terminal to ask on', async () => {
+    it('refuses a site this once, saying so, when there is no terminal to ask on', async () => {
       const fake = sites()
       agent.onPrompt = () => {
         agent.event('turn/start', { turn: 1 })
@@ -520,9 +525,10 @@ describe('fieldbook run, following the session', () => {
       await until(() => fake.answers.length > 0)
       agent.turnEnd()
       expect(await running).toBe(EXIT.ok)
-      expect(fake.answers).toEqual([{ id: 'q3', allow: false }])
+      // Refused this once, not denied for the session.
+      expect(fake.answers).toEqual([{ id: 'q3', allow: false, once: true }])
       expect(out.stderr).toContain(siteDeniedNote(question('q3', { label: 'example.com:80' })))
-      expect(out.stderr).toContain("Denied: a command asked to reach example.com:80 through Fieldbook's proxy. There is no terminal to ask on")
+      expect(out.stderr).toContain("Denied: a command asked to reach example.com:80 through Fieldbook's proxy. There is no terminal to ask on, so it was refused this once")
     })
 
     it('stops asking a site that no longer waits (answered in a window, or over), and answers nothing', async () => {

@@ -201,7 +201,7 @@ describe('what the host sends is checked before the page applies it', () => {
   it('refuses a state, or a patch, that does not have the shape of the model', () => {
     const good = state(conversation([text('x', 'Hi')]))
     expect(parseHostMessage(carried({ type: 'state', seq: 1, state: good }))).toBeDefined()
-    const site = { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true }
+    const site = { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true, session: 'A session', lookedUp: true }
     expect(parseHostMessage(carried({ type: 'patch', seq: 2, patches: [{ op: 'set', key: 'network', value: [site] }] }))).toBeDefined()
     const bad: unknown[] = [
       { type: 'state', seq: 1, state: { nonsense: true } },
@@ -210,7 +210,7 @@ describe('what the host sends is checked before the page applies it', () => {
       { type: 'state', seq: 1, state: { ...good, conversation: { ...good.conversation, items: [{ kind: 'text', id: 'x', text: 'Hi' }] } } },
       { type: 'state', seq: 1, state: { ...good, conversation: { ...good.conversation, items: [{ kind: 'nonsense', id: 'x', turn: 1, time: 0 }] } } },
       { type: 'patch', seq: 2, patches: [{ op: 'set', key: 'nonsense', value: 1 }] },
-      { type: 'patch', seq: 2, patches: [{ op: 'set', key: 'network', value: [{ id: 'q1', label: 'x', host: 'x', port: '443', lan: false, addresses: [], subagent: false, openSession: false }] }] },
+      { type: 'patch', seq: 2, patches: [{ op: 'set', key: 'network', value: [{ id: 'q1', label: 'x', host: 'x', port: '443', lan: false, addresses: [], subagent: false, openSession: false, session: 'x', lookedUp: true }] }] },
       { type: 'patch', seq: 2, patches: [{ op: 'set', key: 'network', value: undefined }] },
       { type: 'patch', seq: 2, patches: [{ op: 'set', key: 'settings', value: { sendWithEnter: 'yes', showThinking: 'folded' } }] },
       { type: 'patch', seq: 2, patches: [{ op: 'upsert', item: text('x', 'Hi'), index: -1 }] },

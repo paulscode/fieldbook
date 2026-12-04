@@ -467,12 +467,13 @@ describe('a plan shows everything in it before it is approved', () => {
 })
 
 describe("the network proxy's card (PLAN §4.5)", () => {
-  const SITE = { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true }
+  const SITE = { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true, session: 'Add tests', lookedUp: true }
   const text = (markup: string): string =>
     markup
       .replace(/<\/?bdi>/g, '')
       .replace(/<[^>]+>/g, ' ')
       .replace(/&#x27;/g, "'")
+      .replace(/&quot;/g, '"')
       .replace(/\s+/g, ' ')
       .trim()
 
@@ -488,6 +489,18 @@ describe("the network proxy's card (PLAN §4.5)", () => {
     const markup = renderToStaticMarkup(createElement(SiteCards, { sites: [{ ...SITE, label: 'nas.local:5000', subagent: true, lan: true, addresses: ['192.168.1.20', 'fd00::20'] }], send: () => undefined }))
     expect(text(markup)).toContain('A command of a subagent of this session wants to reach nas.local:5000.')
     expect(text(markup)).toContain('It is on your local network (192.168.1.20, fd00::20). Allow it only if you know this computer.')
+  })
+
+  it('names another session of this folder than the one shown, so that the two cannot be taken for each other', () => {
+    const markup = renderToStaticMarkup(createElement(SiteCards, { sites: [{ ...SITE, openSession: false, session: 'Fix the build' }], send: () => undefined }))
+    expect(text(markup)).toBe(
+      'Allow registry.npmjs.org for the session "Fix the build"? A command in the session "Fix the build" wants to reach registry.npmjs.org. ⚠ Once a site is allowed, that session\'s commands can send it anything they can read, your files included, until the session ends. Allow for this session Deny',
+    )
+  })
+
+  it('says, for a question by name, that the name is looked up only once allowed', () => {
+    const markup = renderToStaticMarkup(createElement(SiteCards, { sites: [{ ...SITE, lookedUp: false, addresses: [] }], send: () => undefined }))
+    expect(text(markup)).toContain('Fieldbook looks the name up only once you allow it, and checks where it leads then.')
   })
 
   it('draws nothing without a question', () => {

@@ -726,6 +726,13 @@ export interface SiteQuestionView {
   readonly subagent: boolean
   /** It is the session this panel shows (or a subagent of it). */
   readonly openSession: boolean
+  /** The session's title, as the list has it (or its ID's start), for a card of another session than the one shown. */
+  readonly session: string
+  /**
+   * The name was looked up already (`addresses` are its own). "Ask per site" first asks by the name alone, before any
+   * lookup: the card says the name is checked once allowed.
+   */
+  readonly lookedUp: boolean
 }
 
 /** Everything the panel draws. */

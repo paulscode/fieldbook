@@ -2,7 +2,7 @@
 // `fieldbook agent serve` runs, with the real checks, and options the tests set: a short idle time, a quicker restart
 // policy. Its Fieldbook home is the one its environment names (FIELDBOOK_HOME, or HOME and the XDG variables), and
 // what is installed there (dsh, and the pin files the checks compare with) comes from that home's install.json.
-import { readFileSync } from 'node:fs'
+import { appendFileSync, readFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { STARTED_BY_VARIABLE } from '../../src/agent/launch.ts'
 import { serveAgent } from '../../src/agent/supervisor.ts'
@@ -28,6 +28,8 @@ const networkOptions =
     : {
         network: {
           resolve: async (host: string): Promise<readonly string[]> => {
+            // Every name asked, for the tests to see which reached the resolver.
+            appendFileSync(`${network.dnsFile}.looked`, `${host}\n`)
             const table = JSON.parse(readFileSync(network.dnsFile, 'utf8')) as Record<string, string[]>
             const found = table[host]
             if (found === undefined) throw new Error(`ENOTFOUND ${host}`)

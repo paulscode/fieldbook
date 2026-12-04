@@ -217,8 +217,15 @@ export function supervisorEnvironment(base: Readonly<Record<string, string | und
   if (removed.length > 0) env[LEFT_OUT_VARIABLE] = removed.join(',')
   env[STARTED_BY_VARIABLE] = client
   Object.assign(env, WS_WITHOUT_NATIVE_HELPERS)
+  // Room on libuv's thread pool (4 threads as Node ships) beside the commands' lookups through the network proxy,
+  // which may hang, and which the proxy caps (proxy/policy.ts, LOOKUPS_IN_ALL): the supervisor's own files and lookups
+  // are never queued behind them.
+  if (!(Number(env['UV_THREADPOOL_SIZE']) >= SUPERVISOR_THREADS)) env['UV_THREADPOOL_SIZE'] = String(SUPERVISOR_THREADS)
   return env
 }
+
+/** The threads of libuv's pool the supervisor starts with, at least. */
+export const SUPERVISOR_THREADS = 16
 
 /**
  * The host name of a server address, as no_proxy lists it: in lower case, as URL parsing gives it (host names are

@@ -11,12 +11,15 @@ import { useArmed, useLatch } from './items.tsx'
 type Send = (intent: Intent) => void
 
 /** The card's words, also for the live region and the tests. */
-export function siteWords(site: SiteQuestionView): { readonly title: string; readonly line: string; readonly lan: string | undefined; readonly warning: string } {
+export function siteWords(site: SiteQuestionView): { readonly title: string; readonly line: string; readonly lan: string | undefined; readonly checked: string | undefined; readonly warning: string } {
+  // Another session of this folder than the one shown is named, so that the two cannot be taken for each other.
+  const which = site.openSession ? 'this session' : `the session "${site.session}"`
   return {
-    title: `Allow ${site.label} for this session?`,
-    line: site.subagent ? `A command of a subagent of this session wants to reach ${site.label}.` : `A command in this session wants to reach ${site.label}.`,
+    title: `Allow ${site.label} for ${which}?`,
+    line: site.subagent ? `A command of a subagent of ${which} wants to reach ${site.label}.` : `A command in ${which} wants to reach ${site.label}.`,
     lan: site.lan ? `It is on your local network (${site.addresses.join(', ')}). Allow it only if you know this computer.` : undefined,
-    warning: "⚠ Once a site is allowed, this session's commands can send it anything they can read, your files included, until the session ends.",
+    checked: site.lookedUp ? undefined : 'Fieldbook looks the name up only once you allow it, and checks where it leads then.',
+    warning: `⚠ Once a site is allowed, ${site.openSession ? "this session's" : "that session's"} commands can send it anything they can read, your files included, until the session ends.`,
   }
 }
 
@@ -34,7 +37,7 @@ export function SiteCards({ sites, send }: { sites: readonly SiteQuestionView[];
 function SiteCard({ site, send }: { site: SiteQuestionView; send: Send }) {
   const headingId = useId()
   const words = siteWords(site)
-  const armed = useArmed(true, JSON.stringify([site.label, site.lan, site.addresses, site.subagent]))
+  const armed = useArmed(true, JSON.stringify([site.label, site.lan, site.addresses, site.subagent, site.session, site.lookedUp]))
   const once = useLatch(site)
   const answer = (allow: boolean): void => {
     if (!armed) return
@@ -53,6 +56,7 @@ function SiteCard({ site, send }: { site: SiteQuestionView; send: Send }) {
           <bdi>{words.lan}</bdi>
         </div>
       ) : null}
+      {words.checked !== undefined ? <div className="muted">{words.checked}</div> : null}
       <div className="approval-warning">{words.warning}</div>
       <div className="approval-actions">
         <button type="button" title="VS Code asks you to confirm" onClick={() => answer(true)}>

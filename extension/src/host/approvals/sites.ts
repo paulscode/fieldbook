@@ -19,7 +19,7 @@ export function folderHolds(folder: string, sessionFolder: string | undefined): 
  * The cards for the questions of sessions in this window's folder (`here`), oldest first.
  * @param openSession - the session the panel shows: its questions, and its subagents', are marked as its.
  */
-export function siteViews(questions: readonly NetworkQuestion[], here: (folder: string | undefined) => boolean, openSession: string | undefined): SiteQuestionView[] {
+export function siteViews(questions: readonly NetworkQuestion[], here: (folder: string | undefined) => boolean, openSession: string | undefined, sessionName: (sessionId: string) => string = shortSession): SiteQuestionView[] {
   return questions
     .filter((question) => here(question.folder))
     .sort((one, other) => one.askedAt.localeCompare(other.askedAt))
@@ -32,7 +32,14 @@ export function siteViews(questions: readonly NetworkQuestion[], here: (folder: 
       addresses: question.addresses.map((address) => showControls(address)),
       subagent: question.askingSessionId !== question.sessionId,
       openSession: question.sessionId === openSession,
+      session: showControls(sessionName(question.sessionId)),
+      lookedUp: question.lookedUp,
     }))
+}
+
+/** A session as the person can tell it from another when it has no title: the start of its ID. */
+export function shortSession(sessionId: string): string {
+  return sessionId.replace(/^session-/, '').slice(0, 8)
 }
 
 /** A notice for each session in another folder whose command waits for a site's answer. */
@@ -51,12 +58,13 @@ export function siteNotices(questions: readonly NetworkQuestion[], here: (folder
  * VS Code's dialog for "Allow for this session", from the host's own copy of the question: what is allowed, for which
  * session's commands, and what that lets them do. Every character outside printable ASCII as its code point.
  */
-export function siteConfirmation(question: NetworkQuestion): Confirmation {
+export function siteConfirmation(question: NetworkQuestion, sessionName: string = shortSession(question.sessionId)): Confirmation {
   const label = inline(question.label)
   const folder = question.folder === undefined ? 'another folder' : inline(question.folder)
   const lines = [
-    `Commands in the session in ${folder} can then send ${label} anything they can read, your files included, until the session ends. Tools that ignore proxy settings still ask to run outside the sandbox.`,
+    `Commands of the session "${inline(sessionName)}" in ${folder} can then send ${label} anything they can read, your files included, until the session ends. Tools that ignore proxy settings still ask to run outside the sandbox.`,
     ...(question.lan ? [`${label} is on your local network (${question.addresses.map((address) => inline(address)).join(', ')}).`] : []),
+    ...(question.lookedUp ? [] : ['Fieldbook looks the name up only once you allow it, and checks where it leads then.']),
   ]
-  return { message: `Allow ${label} for this session?`, detail: lines.join('\n\n'), action: 'Allow for this session' }
+  return { message: `Allow ${label} for the session "${inline(sessionName)}"?`, detail: lines.join('\n\n'), action: 'Allow for this session' }
 }

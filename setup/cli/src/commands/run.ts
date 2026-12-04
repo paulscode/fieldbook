@@ -84,7 +84,8 @@ export interface RunDeps {
 export interface SiteQuestions {
   /** Follow the questions waiting, each time they change. @returns a function that stops following. */
   watch(onQuestions: (questions: readonly NetworkQuestion[]) => void): () => void
-  answer(id: string, allow: boolean): Promise<unknown>
+  /** With `once`, a no refuses only the connections waiting, and keeps nothing: the site is asked about next time. */
+  answer(id: string, allow: boolean, once?: boolean): Promise<unknown>
 }
 
 export interface Terminal {
@@ -142,7 +143,7 @@ export async function run(options: RunOptions, io: Io, deps: RunDeps = {}): Prom
   try {
     const sites: SiteQuestions = deps.sites ?? {
       watch: (onQuestions) => watchNetworkQuestions(paths, { onQuestions }),
-      answer: (id, allow) => answerNetworkQuestion(paths, id, allow),
+      answer: (id, allow, once) => answerNetworkQuestion(paths, id, allow, { once: once === true }),
     }
     return await followRun(agent.launchUrl, { ...options, cwd: folder }, config.model.id, io, { ...deps, sites })
   } finally {
@@ -556,8 +557,9 @@ class RunSession {
     if (this.#settled || !this.#sitesWaiting.has(question.id) || this.#sites === undefined) return
     const subagent = question.askingSessionId !== question.sessionId
     if (!this.#io.interactive) {
+      // Refused this once, not denied for the session: a window, or a run on a terminal, may be asked next time.
       this.#note(siteDeniedNote(question, subagent))
-      await this.#sites.answer(question.id, false).catch(() => undefined)
+      await this.#sites.answer(question.id, false, true).catch(() => undefined)
       return
     }
     const stop = new AbortController()
@@ -724,6 +726,7 @@ export function siteQuestion(question: NetworkQuestion, subagent = false): strin
   return [
     `${subagent ? 'A command of a subagent' : 'A command'} wants to reach ${label} through Fieldbook's proxy.`,
     ...(question.lan ? [`It is on your local network (${question.addresses.map(visible).join(', ')}). Allow it only if you know this computer.`] : []),
+    ...(question.lookedUp ? [] : ['Fieldbook looks the name up only once you allow it, and checks where it leads then.']),
     "Once a site is allowed, this session's commands can send it anything they can read, your files included, until the session ends.",
     `Allow ${label} for this session? [y/N] `,
   ].join('\n')
@@ -731,7 +734,7 @@ export function siteQuestion(question: NetworkQuestion, subagent = false): strin
 
 /** The note for a site refused because there is no terminal to ask on. */
 export function siteDeniedNote(question: NetworkQuestion, subagent = false): string {
-  return `Denied: ${subagent ? 'a command of a subagent' : 'a command'} asked to reach ${visible(question.label)} through Fieldbook's proxy. There is no terminal to ask on; run fieldbook run in a terminal to answer such requests.`
+  return `Denied: ${subagent ? 'a command of a subagent' : 'a command'} asked to reach ${visible(question.label)} through Fieldbook's proxy. There is no terminal to ask on, so it was refused this once; run fieldbook run in a terminal to answer such requests.`
 }
 
 /** The note for an approval refused because there is no terminal to ask on. */

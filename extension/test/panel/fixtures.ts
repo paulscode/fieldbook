@@ -283,7 +283,7 @@ function phase(activity: Partial<Activity>, facts: { server?: Partial<ServerFact
 
 /** A site a command waits to reach through Fieldbook's proxy (PLAN §4.5). */
 export function site(extra: Partial<SiteQuestionView> = {}): SiteQuestionView {
-  return { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true, ...extra }
+  return { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true, session: 'Add tests for parse()', lookedUp: true, ...extra }
 }
 
 const WAITING_OK = phase({ running: true, waitingApproval: true })
@@ -533,6 +533,11 @@ export const SAFETY: readonly Fixture[] = [
     state: running([], phase({ running: true }), {}, {
       network: [site(), site({ id: 'q2', label: 'nas.local:5000', host: 'nas.local', port: 5000, lan: true, addresses: ['192.168.1.20', 'fd00::20'], subagent: true })],
     }),
+  },
+  {
+    name: 'site-question-other-session',
+    about: 'another session of this folder asks by name, before its name is looked up',
+    state: running([], phase({ running: true }), {}, { network: [site({ openSession: false, session: 'Fix the build', lookedUp: false, addresses: [] })] }),
   },
   {
     name: 'site-elsewhere',

@@ -192,6 +192,7 @@ describe("the supervisor's environment, when a client starts it", () => {
       FIELDBOOK_AGENT_STARTED_BY: 'vscode',
       WS_NO_BUFFER_UTIL: '1',
       WS_NO_UTF_8_VALIDATE: '1',
+      UV_THREADPOOL_SIZE: '16',
     })
   })
 
@@ -201,7 +202,13 @@ describe("the supervisor's environment, when a client starts it", () => {
       FIELDBOOK_AGENT_STARTED_BY: 'cli',
       WS_NO_BUFFER_UTIL: '1',
       WS_NO_UTF_8_VALIDATE: '1',
+      UV_THREADPOOL_SIZE: '16',
     })
+  })
+
+  it("gives the supervisor room on libuv's thread pool, beside the commands' lookups, keeping a larger one", () => {
+    expect(supervisorEnvironment({ PATH: '/usr/bin', UV_THREADPOOL_SIZE: '4' }, 'cli')['UV_THREADPOOL_SIZE']).toBe('16')
+    expect(supervisorEnvironment({ PATH: '/usr/bin', UV_THREADPOOL_SIZE: '64' }, 'cli')['UV_THREADPOOL_SIZE']).toBe('64')
   })
 })
 

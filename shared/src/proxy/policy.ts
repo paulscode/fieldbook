@@ -1,22 +1,31 @@
 // Which sites a session's commands may reach through the proxy, and the questions that decide it (PLAN §4.5).
 //
 // "Ask per site": the first time a session's command reaches a site (a host and a port), the person is asked
-// "Allow registry.npmjs.org for this session?", and nothing goes through until they answer; the answer lasts as long
-// as the session does in this supervisor. "Every site": every site on the internet goes through without a question.
-// In both, a host on the person's own network goes through only when they allow it by name (a question that says it
-// is on their network, with the addresses), and an address the proxy never reaches (addresses.ts) never does,
-// whatever was allowed. A session's subagents share its answers: their commands work for its turns.
+// "Allow registry.npmjs.org for this session?", by name, and nothing goes through until they answer. No name is looked
+// up before the person allows it: a lookup is itself a message to whoever runs the name's DNS, so a name a command
+// makes up must not leave this computer unless the person let it. A site denied is refused without a lookup, and every
+// refusal after a lookup says no more than that the site was not reached, whatever the lookup found. Once allowed, the
+// name is looked up, once per connection, and every address judged: one on the internet is reached; one on the local
+// network only after a question that shows it; this computer and the addresses never reached (addresses.ts) never.
+// "Every site": names are looked up first, and every site on the internet goes through without a question; a host on
+// the local network is asked about with its addresses. A session's subagents share its answers.
 //
-// Each connection resolves the name once, here, judges every address, and connects only to one it judged: a site
-// allowed as one on the internet that now leads to the local network is refused (no DNS rebinding), and one allowed
-// on the local network goes only to the addresses the person was shown, or is asked about again.
+// What an answer allows: a site allowed by name, or as a site on the internet, is reached at its addresses on the
+// internet only; one allowed on the local network at the addresses the question showed only. When a name later leads
+// elsewhere (DNS changes), it is asked about again with the new addresses, or refused; it never goes there silently.
+// Answers last until the session is deleted, the setting changes, or the supervisor stops (network.ts).
+//
+// Lookups (getaddrinfo, on libuv's thread pool) are capped: LOOKUPS_PER_SESSION at once for a session, LOOKUPS_IN_ALL
+// in all; past that a connection is refused (503) rather than queued, so that names that never answer cannot hold up
+// the supervisor's own work or another session's.
 //
 // The questions go to whoever asks for them on the supervisor's control socket (`network-questions`, a long poll):
 // the windows and `fieldbook run`. One with nobody asking for them is refused after NO_CLIENT_MS, and one nobody
 // answers after ANSWER_WAIT_MS; neither is kept as an answer, so the next connection asks again.
 import { randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
-import { classifyAddress, sameAddress } from './addresses.ts'
+import { networkInterfaces } from 'node:os'
+import { canonicalAddress, classifyAddress, sameAddress } from './addresses.ts'
 import type { AddressVerdict } from './addresses.ts'
 import { isLocalName, siteKey, siteLabel } from './sites.ts'
 import type { Site } from './sites.ts'
@@ -38,17 +47,27 @@ export interface NetworkQuestion {
   readonly label: string
   /** The host is on the person's own network: the card says so, with its addresses. */
   readonly lan: boolean
-  /** The addresses the host has now: those the answer allows, for a host on the local network. */
+  /** The addresses the question is about: those the answer allows, for a host on the local network. */
   readonly addresses: readonly string[]
+  /**
+   * The name has been looked up (`addresses` are its own). A question of "Ask per site" is first asked by name alone,
+   * before any lookup: the card says the name is checked once allowed.
+   */
+  readonly lookedUp: boolean
   readonly askedAt: string
 }
 
-/** An answer kept for a session and a site. */
+/** What is kept for a session and a site. */
 export interface SiteAnswer {
   readonly site: Site
   readonly label: string
+  /** Something of it is allowed: its addresses on the internet, or some on the local network. */
   readonly allowed: boolean
-  /** Allowed as a host on the local network, at these addresses only. */
+  /** The person said no: refused from then on, without a lookup. */
+  readonly denied: boolean
+  /** Its addresses on the internet are allowed. */
+  readonly internet: boolean
+  /** Allowed on the local network, at `addresses` only. */
   readonly lan: boolean
   readonly addresses: readonly string[]
   readonly at: string
@@ -59,7 +78,7 @@ export type Verdict =
   | { readonly ok: true; readonly addresses: readonly string[] }
   | { readonly ok: false; readonly status: 403 | 502 | 503 | 504; readonly reason: string; readonly code: VerdictCode }
 
-export type VerdictCode = 'never' | 'lan-address' | 'denied' | 'rebound' | 'nobody' | 'unanswered' | 'busy' | 'not-found' | 'gone'
+export type VerdictCode = 'never' | 'lan-address' | 'denied' | 'not-reached' | 'nobody' | 'unanswered' | 'busy' | 'too-many-sites' | 'gone' | 'server-unknown'
 
 export interface SessionInfo {
   /** The session whose answers count: the session itself, or the root of its subagents' tree. */
@@ -71,10 +90,17 @@ export interface PolicyOptions {
   readonly mode: ProxyMode
   /** Every address a name has now (Node's dns.lookup with `all`, in the supervisor). */
   readonly resolve: (host: string, signal: AbortSignal) => Promise<readonly string[]>
-  /** What an address is (addresses.ts): tests stand in for it, to have loopback test servers count as sites. */
+  /** What an address is (addresses.ts): tests stand in for it. */
   readonly classify?: (address: string) => AddressVerdict
-  /** The Outcrop server: no port of it but this one is reached through the proxy. */
-  readonly server?: { readonly host: string; readonly port: number } | undefined
+  /** This computer's own addresses, read at each check: its interfaces' by default. */
+  readonly localAddresses?: () => readonly string[]
+  /** The Outcrop server's port: no address of the server is reached on another. */
+  readonly server?: { readonly port: number } | undefined
+  /**
+   * The Outcrop server's addresses, as last found (network.ts looks them up apart from the commands' lookups);
+   * `undefined` while none is known, when every connection to another port than the server's is refused.
+   */
+  readonly serverAddresses?: () => readonly string[] | undefined
   /** The session a session's answers belong to, and its folder. */
   readonly sessionInfo: (sessionId: string) => Promise<SessionInfo>
   readonly log?: (line: string) => void
@@ -87,8 +113,14 @@ export interface PolicyOptions {
 /** The most questions one session may have waiting at once; a connection to another site is refused. */
 export const MAX_WAITING_PER_SESSION = 8
 
-/** The most answers kept per session: past that, a new site is refused, as if denied, until the session is over. */
+/** The most sites kept per session: past that, a new site is refused until the session is over. */
 export const MAX_ANSWERS_PER_SESSION = 256
+
+/** The most lookups under way at once for one session's commands. */
+export const LOOKUPS_PER_SESSION = 2
+
+/** The most lookups under way at once for all the commands together. */
+export const LOOKUPS_IN_ALL = 3
 
 /** How long looking up a name may take. */
 const RESOLVE_MS = 10_000
@@ -96,25 +128,50 @@ const RESOLVE_MS = 10_000
 /** A client that asked for questions this recently counts as there, between two of its long polls. */
 const CLIENT_GRACE_MS = 15_000
 
+type Kind = 'name' | 'internet' | 'lan'
+type Outcome = 'answered' | 'refused-once' | 'nobody' | 'unanswered' | 'gone'
+
 interface Waiting {
   readonly question: NetworkQuestion
+  readonly kind: Kind
   readonly key: string
-  readonly settle: (outcome: 'answered' | 'nobody' | 'unanswered' | 'gone') => void
-  readonly done: Promise<'answered' | 'nobody' | 'unanswered' | 'gone'>
+  readonly settle: (outcome: Outcome) => void
+  readonly done: Promise<Outcome>
   readonly timer: NodeJS.Timeout
+}
+
+/** Too many lookups under way. */
+class LookupsBusy extends Error {}
+
+/** Every address of this computer's interfaces, as it has them now. */
+export function interfaceAddresses(): string[] {
+  return Object.values(networkInterfaces()).flatMap((entries) => (entries ?? []).map((entry) => entry.address.replace(/%.*$/, '')))
+}
+
+/** What is kept of a site, as it is changed. */
+interface Kept {
+  readonly site: Site
+  readonly label: string
+  denied: boolean
+  internet: boolean
+  lanAddresses: string[]
+  at: string
 }
 
 export class NetworkPolicy {
   readonly #options: PolicyOptions
   readonly #classify: (address: string) => AddressVerdict
-  /** Answers by session (root), then by siteKey. */
-  readonly #answers = new Map<string, Map<string, SiteAnswer>>()
+  /** What is kept, by session (root), then by siteKey. */
+  readonly #answers = new Map<string, Map<string, Kept>>()
   readonly #waiting = new Map<string, Waiting>()
   #version = 0
   readonly #listeners = new Set<() => void>()
   /** Long polls under way, and when the last one ended. */
   #polling = 0
   #lastPollAt = 0
+  /** Lookups under way, by session (root), and in all. */
+  readonly #lookups = new Map<string, number>()
+  #lookupsInAll = 0
 
   constructor(options: PolicyOptions) {
     this.#options = options
@@ -132,87 +189,139 @@ export class NetworkPolicy {
   async check(sessionId: string, site: Site, signal: AbortSignal): Promise<Verdict> {
     const label = siteLabel(site)
     const refuse = (status: 403 | 502 | 503 | 504, code: VerdictCode, reason: string): Verdict => ({ ok: false, status, code, reason })
+    const denied = (): Verdict => refuse(403, 'denied', `The person did not allow ${label} for this session.`)
+    // Said the same whatever a lookup found: the command learns nothing of a name's DNS from it.
+    const notReached = (why: string): Verdict => {
+      this.#options.log?.(`network: ${label} not reached: ${why}`)
+      return refuse(403, 'not-reached', `Fieldbook's proxy did not connect to ${label}.`)
+    }
     if (isLocalName(site.host)) return refuse(403, 'never', `${label} is this computer, which commands never reach through Fieldbook's proxy.`)
-    let addresses: readonly string[]
-    try {
-      addresses = isIP(site.host) !== 0 ? [site.host] : await this.#resolve(site.host, signal)
-    } catch {
-      return refuse(502, 'not-found', `Fieldbook's proxy could not find the address of ${site.host}.`)
-    }
-    if (addresses.length === 0) return refuse(502, 'not-found', `Fieldbook's proxy could not find the address of ${site.host}.`)
-    const server = await this.#serverAddresses(signal)
-    const judged = addresses.map((address) => ({ address, verdict: this.#judge(address, site.port, server) }))
-    const publicOnes = judged.filter((entry) => entry.verdict.kind === 'public').map((entry) => entry.address)
-    const lanOnes = judged.filter((entry) => entry.verdict.kind === 'lan').map((entry) => entry.address)
-    if (publicOnes.length === 0 && lanOnes.length === 0) {
-      const why = judged[0]?.verdict.why ?? 'an address commands never reach'
-      return refuse(403, 'never', `${label} is ${why} (${addresses.join(', ')}), which commands never reach through Fieldbook's proxy, whatever is allowed.`)
-    }
-    if (publicOnes.length === 0 && isIP(site.host) !== 0) {
-      return refuse(403, 'lan-address', `${label} is an address on your local network. A command reaches a host there only by a name the person allows.`)
+    const serverPort = this.#options.server?.port
+    if (serverPort !== undefined && site.port !== serverPort && this.#options.serverAddresses !== undefined && this.#options.serverAddresses() === undefined) {
+      return refuse(503, 'server-unknown', `Fieldbook's proxy does not know your Outcrop server's addresses yet, so it reaches nothing on port ${site.port} for now. Try again in a minute.`)
     }
     const info = await this.#options.sessionInfo(sessionId)
     const key = siteKey(site)
-    for (let round = 0; round < 3; round += 1) {
-      const answer = this.#answers.get(info.root)?.get(key)
-      if (answer !== undefined) {
-        if (!answer.allowed) return refuse(403, 'denied', `The person did not allow ${label} for this session.`)
-        if (publicOnes.length > 0) return { ok: true, addresses: publicOnes }
-        if (!answer.lan) {
-          return refuse(403, 'rebound', `${label} was allowed as a site on the internet, but its name now leads to your local network (${lanOnes.join(', ')}), so Fieldbook's proxy refused it.`)
-        }
-        const shown = lanOnes.filter((address) => answer.addresses.some((allowed) => sameAddress(allowed, address)))
-        if (shown.length > 0) return { ok: true, addresses: shown }
-        // Allowed on the local network, but at other addresses than those the person was shown: asked again.
-      } else if (publicOnes.length > 0 && this.mode === 'every-site') {
-        return { ok: true, addresses: publicOnes }
-      }
-      const lan = publicOnes.length === 0
-      const outcome = await this.#ask(info, sessionId, site, lan, lan ? lanOnes : publicOnes, signal)
-      if (outcome === 'busy') return refuse(503, 'busy', `This session already has ${MAX_WAITING_PER_SESSION} sites waiting for the person's answer, so ${label} was refused. Try again once they are answered.`)
-      if (outcome === 'nobody') return refuse(403, 'nobody', `Nobody was there to ask whether ${label} may be reached (no Fieldbook window and no fieldbook run is open), so it was refused. It is asked again next time.`)
-      if (outcome === 'unanswered') return refuse(504, 'unanswered', `The person did not answer whether ${label} may be reached, so it was refused. It is asked again next time.`)
-      if (outcome === 'gone') return refuse(503, 'gone', `The session ended before the person answered whether ${label} may be reached.`)
-      if (outcome === 'aborted') return refuse(503, 'gone', 'The connection closed before the person answered.')
+    const literal = isIP(site.host) !== 0
+    const kept = (): Kept | undefined => this.#answers.get(info.root)?.get(key)
+    if (kept()?.denied === true) return denied()
+
+    // An address written as one: judged as it is, with no lookup.
+    if (literal) {
+      const verdict = this.#judge(site.host, site.port)
+      if (verdict.kind === 'never') return refuse(403, 'never', `${label} is ${verdict.why ?? 'an address commands never reach'}, which commands never reach through Fieldbook's proxy, whatever is allowed.`)
+      if (verdict.kind === 'lan') return refuse(403, 'lan-address', `${label} is an address on your local network. A command reaches a host there only by a name the person allows.`)
     }
-    return refuse(403, 'denied', `${label} could not be allowed for this session.`)
+
+    // "Ask per site": nothing is looked up before the person allows the name.
+    let byName = false
+    if (this.mode === 'per-site' && kept() === undefined) {
+      byName = !literal
+      const refused = this.#refusal(await this.#ask(info, sessionId, site, literal ? 'internet' : 'name', literal ? [site.host] : [], signal), label)
+      if (refused !== undefined) return refused
+      if (kept() === undefined || kept()?.denied === true) return denied()
+    }
+    if (literal) {
+      if (this.mode === 'every-site' || kept()?.internet === true) return { ok: true, addresses: [site.host] }
+      return denied()
+    }
+
+    for (let round = 0; round < 3; round += 1) {
+      let addresses: readonly string[]
+      try {
+        addresses = await this.#lookup(info.root, site.host, signal)
+      } catch (error) {
+        if (error instanceof LookupsBusy) return refuse(503, 'busy', `Fieldbook's proxy is looking up as many names as it allows at once, so ${label} was refused. Try again in a moment.`)
+        return notReached('its name could not be looked up')
+      }
+      const judged = addresses.map((address) => ({ address, kind: this.#judge(address, site.port).kind }))
+      const publicOnes = judged.filter((entry) => entry.kind === 'public').map((entry) => entry.address)
+      const lanOnes = judged.filter((entry) => entry.kind === 'lan').map((entry) => entry.address)
+      const now = kept()
+      if (now?.denied === true) return denied()
+      // A name just allowed by name that turns out to lead to the local network alone was not allowed as a site on
+      // the internet: the person is asked with the addresses, and the internet, should it lead there later, is
+      // asked about again.
+      if (byName && round === 0 && publicOnes.length === 0 && now !== undefined) now.internet = false
+      const internet = this.mode === 'every-site' || now?.internet === true
+      const shownLan = lanOnes.filter((address) => now?.lanAddresses.some((shown) => sameAddress(shown, address)) === true)
+      const allowed = [...(internet ? publicOnes : []), ...shownLan]
+      if (allowed.length > 0) return { ok: true, addresses: allowed }
+      // Something new to ask about: addresses on the local network not shown before, or on the internet when only
+      // some on the local network were allowed.
+      const next: { kind: Kind; addresses: string[] } | undefined =
+        lanOnes.length > 0 ? { kind: 'lan', addresses: lanOnes } : publicOnes.length > 0 && !internet ? { kind: 'internet', addresses: publicOnes } : undefined
+      if (next === undefined) return notReached(addresses.length === 0 ? 'its name has no address' : `its name leads only to addresses never reached (${addresses.join(', ')})`)
+      const refused = this.#refusal(await this.#ask(info, sessionId, site, next.kind, next.addresses, signal), label)
+      if (refused !== undefined) return refused
+      if (kept()?.denied === true) return denied()
+    }
+    return notReached('it was asked about three times in one connection')
   }
 
-  /** What an address is for a site's port: the Outcrop server's addresses are never reached on another port. */
-  #judge(address: string, port: number, server: readonly string[]): AddressVerdict {
+  /** The refusal for an outcome of a question, or `undefined` when it was answered (as kept: allowed or denied). */
+  #refusal(outcome: Outcome | 'busy' | 'too-many-sites' | 'aborted', label: string): Verdict | undefined {
+    const refuse = (status: 403 | 503 | 504, code: VerdictCode, reason: string): Verdict => ({ ok: false, status, code, reason })
+    switch (outcome) {
+      case 'answered':
+        return undefined
+      case 'refused-once':
+        return refuse(403, 'denied', `${label} was not allowed this time: there was no terminal to ask on. It is asked again next time.`)
+      case 'busy':
+        return refuse(503, 'busy', `This session already has ${MAX_WAITING_PER_SESSION} sites waiting for the person's answer, so ${label} was refused. Try again once they are answered.`)
+      case 'too-many-sites':
+        return refuse(403, 'too-many-sites', `This session has asked about ${MAX_ANSWERS_PER_SESSION} sites, as many as Fieldbook's proxy keeps for one session, so ${label} was refused. A new session can reach others.`)
+      case 'nobody':
+        return refuse(403, 'nobody', `Nobody was there to ask whether ${label} may be reached (no Fieldbook window and no fieldbook run is open), so it was refused. It is asked again next time.`)
+      case 'unanswered':
+        return refuse(504, 'unanswered', `The person did not answer whether ${label} may be reached, so it was refused. It is asked again next time.`)
+      case 'gone':
+        return refuse(503, 'gone', `The session ended before the person answered whether ${label} may be reached.`)
+      case 'aborted':
+        return refuse(503, 'gone', 'The connection closed before the person answered.')
+    }
+  }
+
+  /** What an address is for a site's port: this computer's own addresses never; the Outcrop server's only on its port. */
+  #judge(address: string, port: number): AddressVerdict {
     const verdict = this.#classify(address)
     if (verdict.kind === 'never') return verdict
+    const canonical = canonicalAddress(address)
+    const local = (this.#options.localAddresses ?? interfaceAddresses)()
+    if (local.some((own) => canonicalAddress(own) === canonical)) return { kind: 'never', why: 'this computer' }
     const serverPort = this.#options.server?.port
-    if (serverPort !== undefined && port !== serverPort && server.some((serverAddress) => sameAddress(serverAddress, address))) {
-      return { kind: 'never', why: "your Outcrop server, on a port other than the one the agent uses" }
+    const server = this.#options.serverAddresses?.() ?? []
+    if (serverPort !== undefined && port !== serverPort && server.some((own) => canonicalAddress(own) === canonical)) {
+      return { kind: 'never', why: 'your Outcrop server, on a port other than the one the agent uses' }
     }
     return verdict
   }
 
-  async #serverAddresses(signal: AbortSignal): Promise<readonly string[]> {
-    const host = this.#options.server?.host
-    if (host === undefined) return []
-    if (isIP(host) !== 0) return [host]
+  /** Look a name up, within the caps. @throws LookupsBusy past them. */
+  async #lookup(root: string, host: string, signal: AbortSignal): Promise<readonly string[]> {
+    const mine = this.#lookups.get(root) ?? 0
+    if (mine >= LOOKUPS_PER_SESSION || this.#lookupsInAll >= LOOKUPS_IN_ALL) throw new LookupsBusy()
+    this.#lookups.set(root, mine + 1)
+    this.#lookupsInAll += 1
     try {
-      return await this.#resolve(host, signal)
-    } catch {
-      return []
+      return await this.#options.resolve(host, AbortSignal.any([signal, AbortSignal.timeout(RESOLVE_MS)]))
+    } finally {
+      this.#lookupsInAll -= 1
+      const left = (this.#lookups.get(root) ?? 1) - 1
+      if (left === 0) this.#lookups.delete(root)
+      else this.#lookups.set(root, left)
     }
   }
 
-  async #resolve(host: string, signal: AbortSignal): Promise<readonly string[]> {
-    const timeout = AbortSignal.timeout(RESOLVE_MS)
-    return this.#options.resolve(host, AbortSignal.any([signal, timeout]))
-  }
-
-  async #ask(info: SessionInfo, askingSessionId: string, site: Site, lan: boolean, addresses: readonly string[], signal: AbortSignal): Promise<'answered' | 'nobody' | 'unanswered' | 'gone' | 'busy' | 'aborted'> {
-    const key = `${info.root}\0${siteKey(site)}\0${lan ? 'lan' : 'public'}`
+  async #ask(info: SessionInfo, askingSessionId: string, site: Site, kind: Kind, addresses: readonly string[], signal: AbortSignal): Promise<Outcome | 'busy' | 'too-many-sites' | 'aborted'> {
+    const key = `${info.root}\0${siteKey(site)}\0${kind}`
     let waiting = this.#waiting.get(key)
     if (waiting === undefined) {
       const ofSession = [...this.#waiting.values()].filter((entry) => entry.question.sessionId === info.root).length
       if (ofSession >= MAX_WAITING_PER_SESSION) return 'busy'
-      if ((this.#answers.get(info.root)?.size ?? 0) >= MAX_ANSWERS_PER_SESSION) return 'busy'
-      waiting = this.#newQuestion(key, {
+      const sites = this.#answers.get(info.root)
+      if ((sites?.size ?? 0) >= MAX_ANSWERS_PER_SESSION && sites?.has(siteKey(site)) !== true) return 'too-many-sites'
+      waiting = this.#newQuestion(key, kind, {
         id: randomUUID(),
         sessionId: info.root,
         askingSessionId,
@@ -220,8 +329,9 @@ export class NetworkPolicy {
         host: site.host,
         port: site.port,
         label: siteLabel(site),
-        lan,
+        lan: kind === 'lan',
         addresses: [...addresses],
+        lookedUp: kind !== 'name',
         askedAt: new Date().toISOString(),
       })
     }
@@ -238,9 +348,9 @@ export class NetworkPolicy {
     }
   }
 
-  #newQuestion(key: string, question: NetworkQuestion): Waiting {
+  #newQuestion(key: string, kind: Kind, question: NetworkQuestion): Waiting {
     let settle: Waiting['settle'] = () => undefined
-    const done = new Promise<'answered' | 'nobody' | 'unanswered' | 'gone'>((resolve) => {
+    const done = new Promise<Outcome>((resolve) => {
       settle = resolve
     })
     const askedAt = Date.now()
@@ -254,19 +364,21 @@ export class NetworkPolicy {
       else if (waited >= answerWaitMs) this.#end(key, 'unanswered')
     }, Math.max(50, Math.min(1000, Math.floor(noClientMs / 4))))
     timer.unref()
-    const waiting: Waiting = { question, key, settle, done, timer }
+    const waiting: Waiting = { question, kind, key, settle, done, timer }
     this.#waiting.set(key, waiting)
-    this.#options.log?.(`network: session ${question.sessionId} asks for ${question.label}${question.lan ? ' (on the local network)' : ''}`)
+    this.#options.log?.(`network: session ${question.sessionId} asks for ${question.label}${kind === 'lan' ? ` (on the local network: ${question.addresses.join(', ')})` : kind === 'name' ? ' (by name, not looked up yet)' : ''}`)
     this.#changed()
     return waiting
   }
 
-  #end(key: string, outcome: 'answered' | 'nobody' | 'unanswered' | 'gone'): void {
+  #end(key: string, outcome: Outcome): void {
     const waiting = this.#waiting.get(key)
     if (waiting === undefined) return
     clearInterval(waiting.timer)
     this.#waiting.delete(key)
-    if (outcome !== 'answered') this.#options.log?.(`network: ${waiting.question.label} for session ${waiting.question.sessionId}: ${outcome === 'nobody' ? 'nobody was there to ask' : outcome === 'unanswered' ? 'not answered in time' : 'the session ended'}`)
+    if (outcome === 'nobody' || outcome === 'unanswered' || outcome === 'gone') {
+      this.#options.log?.(`network: ${waiting.question.label} for session ${waiting.question.sessionId}: ${outcome === 'nobody' ? 'nobody was there to ask' : outcome === 'unanswered' ? 'not answered in time' : 'the session ended'}`)
+    }
     waiting.settle(outcome)
     this.#changed()
   }
@@ -313,31 +425,54 @@ export class NetworkPolicy {
   }
 
   /**
-   * The person's answer to a question: kept for its session and site, for as long as the session lasts here.
+   * The person's answer to a question. Kept for its session and site: an allowance adds to what is allowed of the site
+   * (by name or on the internet: its addresses there; on the local network: the addresses shown), a denial refuses the
+   * site from then on. With `remember: false`, a no refuses the connections waiting and keeps nothing (a `fieldbook
+   * run` with no terminal to ask on).
    * @returns `allowed` or `denied`, or `gone` when the question no longer waits (answered elsewhere, or over).
    */
-  answer(id: string, allow: boolean): 'allowed' | 'denied' | 'gone' {
+  answer(id: string, allow: boolean, { remember = true }: { remember?: boolean } = {}): 'allowed' | 'denied' | 'gone' {
     const waiting = [...this.#waiting.values()].find((entry) => entry.question.id === id)
     if (waiting === undefined) return 'gone'
     const { question } = waiting
-    const site = { host: question.host, port: question.port }
-    let answers = this.#answers.get(question.sessionId)
-    if (answers === undefined) {
-      answers = new Map()
-      this.#answers.set(question.sessionId, answers)
+    if (!allow && !remember) {
+      this.#options.log?.(`network: ${question.label} refused this once for session ${question.sessionId}`)
+      this.#end(waiting.key, 'refused-once')
+      return 'denied'
     }
-    answers.set(siteKey(site), { site, label: question.label, allowed: allow, lan: question.lan, addresses: question.lan ? question.addresses : [], at: new Date().toISOString() })
-    this.#options.log?.(`network: ${question.label} ${allow ? 'allowed' : 'denied'} for session ${question.sessionId}`)
+    const site = { host: question.host, port: question.port }
+    let sites = this.#answers.get(question.sessionId)
+    if (sites === undefined) {
+      sites = new Map()
+      this.#answers.set(question.sessionId, sites)
+    }
+    const key = siteKey(site)
+    const kept = sites.get(key) ?? { site, label: question.label, denied: false, internet: false, lanAddresses: [], at: '' }
+    kept.at = new Date().toISOString()
+    if (!allow) kept.denied = true
+    else if (waiting.kind === 'lan') kept.lanAddresses = [...new Set([...kept.lanAddresses, ...question.addresses])]
+    else kept.internet = true
+    sites.set(key, kept)
+    this.#options.log?.(`network: ${question.label} ${allow ? 'allowed' : 'denied'}${waiting.kind === 'lan' ? ` on the local network at ${question.addresses.join(', ')}` : ''} for session ${question.sessionId}`)
     this.#end(waiting.key, 'answered')
     return allow ? 'allowed' : 'denied'
   }
 
-  /** The answers kept for a session. */
+  /** What is kept for a session. */
   answers(sessionId: string): SiteAnswer[] {
-    return [...(this.#answers.get(sessionId)?.values() ?? [])]
+    return [...(this.#answers.get(sessionId)?.values() ?? [])].map((kept) => ({
+      site: kept.site,
+      label: kept.label,
+      allowed: !kept.denied && (kept.internet || kept.lanAddresses.length > 0),
+      denied: kept.denied,
+      internet: kept.internet,
+      lan: kept.lanAddresses.length > 0,
+      addresses: [...kept.lanAddresses],
+      at: kept.at,
+    }))
   }
 
-  /** A session is over: its answers go, and its questions are refused. */
+  /** A session was deleted: its answers go, and its questions are refused. */
   forget(sessionId: string): void {
     this.#answers.delete(sessionId)
     for (const waiting of [...this.#waiting.values()]) if (waiting.question.sessionId === sessionId) this.#end(waiting.key, 'gone')

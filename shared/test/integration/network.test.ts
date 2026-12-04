@@ -249,21 +249,44 @@ describe.skipIf(SKIPPED !== undefined)(`the network proxy for commands, under th
     expect(answers.asked[0]).toMatchObject({ host: 'nas.test', lan: true, addresses: ['192.168.77.20'] })
   })
 
-  it('refuses a name allowed on the internet once it leads to the local network or this computer (DNS rebinding)', async () => {
+  it('asks again, rather than goes there, when a name allowed on the internet leads to the local network, and refuses this computer, saying nothing of where (DNS rebinding)', async () => {
     const { home, gw, dnsFile } = await start('per-site')
     const { sessionId } = await createSession(gw, { cwd: home.project })
-    const answers = answering(home, () => true)
+    // The person allows the name, and not the local network when asked about it.
+    const answers = answering(home, (question) => !question.lan)
     const [before] = await run(gw, sessionId, [curl(`http://flip.test:${port}/before`)])
     expect(before).toContain('site allowed answers GET /before')
     writeFileSync(dnsFile, JSON.stringify({ ...DNS, 'flip.test': ['192.168.77.20'] }))
     const [rebound] = await run(gw, sessionId, [curl(`http://flip.test:${port}/after`)])
+    // A new session, the same name, now this computer: refused once allowed, with nothing said of where it led.
+    const other = await createSession(gw, { cwd: home.project })
     writeFileSync(dnsFile, JSON.stringify({ ...DNS, 'flip.test': ['127.0.0.1'] }))
-    const [loopback] = await run(gw, sessionId, [curl('--proxytunnel', `http://flip.test:${port}/after`)])
+    const [loopback] = await run(gw, other.sessionId, [curl('--proxytunnel', `http://flip.test:${port}/after`)])
     answers.stop()
-    expect(rebound).toContain('its name now leads to your local network')
+    expect(rebound).toContain('The person did not allow flip.test')
     expect(rebound).not.toContain('site lan answers')
     expect(loopback).toMatch(/403/)
+    expect(loopback).not.toMatch(/127\.0\.0\.1|this computer/)
+    expect(answers.asked.map((question) => [question.sessionId === sessionId, question.lookedUp, question.lan, question.addresses])).toEqual([
+      [true, false, false, []],
+      [true, true, true, ['192.168.77.20']],
+      [false, false, false, []],
+    ])
+  })
+
+  it('looks up no name before the person allows it: a name nobody answered for, and one denied, never reach the resolver', async () => {
+    const { home, gw, dnsFile } = await start('per-site', { noClientMs: 1500 })
+    const { sessionId } = await createSession(gw, { cwd: home.project })
+    // The stand-in DNS records each name it is asked (serve.ts writes them beside its table).
+    const [nobody] = await run(gw, sessionId, [curl(`http://c2VjcmV0.exfil.test:${port}/`)])
+    const answers = answering(home, () => false)
+    const denied = await run(gw, sessionId, [curl(`http://secret.exfil.test:${port}/`), curl(`http://secret.exfil.test:${port}/`)])
+    answers.stop()
+    expect(nobody).toContain('Nobody was there to ask')
+    for (const output of denied) expect(output).toContain('The person did not allow secret.exfil.test')
     expect(answers.asked).toHaveLength(1)
+    const looked = existsSync(`${dnsFile}.looked`) ? readFileSync(`${dnsFile}.looked`, 'utf8') : ''
+    expect(looked).not.toContain('exfil')
   })
 
   it("never lets one session use another's answers: each has its own socket, and its own questions", async () => {

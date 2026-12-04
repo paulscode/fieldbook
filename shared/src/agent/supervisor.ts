@@ -1031,6 +1031,13 @@ class Supervisor {
       stop: async (request) => this.#stopRequest(request),
       'subagent-limit': async (request) => this.#subagentLimitRequest(request),
       ...this.#checkpoints.handlers(),
+      // A window deletes sessions with this request: their network answers go with their checkpoints.
+      'checkpoint-forget': async (request) => {
+        const answer = await this.#checkpoints.handlers()['checkpoint-forget']?.(request)
+        const ids = request['sessionIds']
+        if (Array.isArray(ids) && ids.every((id) => typeof id === 'string')) await this.#network?.forgetSessions(ids as string[])
+        return answer ?? {}
+      },
       ...this.#networkHandlers(),
     }
   }

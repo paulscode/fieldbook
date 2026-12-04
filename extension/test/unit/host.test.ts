@@ -1904,6 +1904,7 @@ describe("the network proxy's questions, through the host (PLAN §4.5)", () => {
     label: 'registry.npmjs.org',
     lan: false,
     addresses: ['104.16.0.1'],
+    lookedUp: true,
     askedAt: '2026-12-04T10:00:00.000Z',
     ...extra,
   })
@@ -1919,11 +1920,22 @@ describe("the network proxy's questions, through the host (PLAN §4.5)", () => {
       question({ id: 'q4', sessionId: 's4', folder: '/home/you/project-two', label: 'crates.io', host: 'crates.io' }),
     ])
     expect(h.state.network).toEqual([
-      { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: false },
-      { id: 'q2', label: 'nas.local:5000', host: 'nas.local', port: 5000, lan: true, addresses: ['192.168.1.20'], subagent: true, openSession: false },
+      // Not the session shown: named, by the start of its ID where the list has no title for it.
+      { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: false, session: 's1', lookedUp: true },
+      { id: 'q2', label: 'nas.local:5000', host: 'nas.local', port: 5000, lan: true, addresses: ['192.168.1.20'], subagent: true, openSession: false, session: 's2', lookedUp: true },
     ])
     expect(h.state.notices.map((notice) => notice.text)).toEqual(expect.arrayContaining(['A session in /home/you/other wants to reach pypi.org; open that folder to answer.', 'A session in /home/you/project-two wants to reach crates.io; open that folder to answer.']))
     expect(parseHostMessage(JSON.parse(JSON.stringify({ type: 'state', seq: 1, state: h.state })))).toBeDefined()
+    await h.dispose()
+  })
+
+  it('says, for a question by name, that the name is looked up only once allowed, in the card and the dialog', async () => {
+    const { host: h, backend, env } = host()
+    await h.start()
+    backend.setSiteQuestions([question({ lookedUp: false, addresses: [] })])
+    expect(h.state.network[0]).toMatchObject({ lookedUp: false, addresses: [] })
+    await h.handle({ type: 'answerSite', id: 'q1', allow: true })
+    expect(env.dialogs.at(-1)?.detail).toContain('Fieldbook looks the name up only once you allow it, and checks where it leads then.')
     await h.dispose()
   })
 
@@ -1944,8 +1956,8 @@ describe("the network proxy's questions, through the host (PLAN §4.5)", () => {
     // Closed: nothing is answered, and the question still waits.
     await h.handle({ type: 'answerSite', id: 'q1', allow: true })
     expect(env.dialogs.at(-1)).toEqual({
-      message: 'Allow registry.npmjs.org for this session?',
-      detail: 'Commands in the session in /home/you/project can then send registry.npmjs.org anything they can read, your files included, until the session ends. Tools that ignore proxy settings still ask to run outside the sandbox.',
+      message: 'Allow registry.npmjs.org for the session "s1"?',
+      detail: 'Commands of the session "s1" in /home/you/project can then send registry.npmjs.org anything they can read, your files included, until the session ends. Tools that ignore proxy settings still ask to run outside the sandbox.',
       action: 'Allow for this session',
     })
     expect(backend.siteAnswers).toEqual([])
@@ -1989,7 +2001,7 @@ describe("the network proxy's questions, through the host (PLAN §4.5)", () => {
     expect(h.state.network[0]?.label).not.toContain('‮')
     env.answerDialogs(false)
     await h.handle({ type: 'answerSite', id: 'q1', allow: true })
-    expect(env.dialogs.at(-1)?.message).toBe('Allow evil⟨U+202E⟩.example for this session?')
+    expect(env.dialogs.at(-1)?.message).toMatch(/^Allow evil⟨U\+202E⟩\.example for the session "/)
     await h.dispose()
   })
 })

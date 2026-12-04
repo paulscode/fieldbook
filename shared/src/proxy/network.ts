@@ -3,18 +3,24 @@
 // what each may reach, and the control socket's requests that bring its questions to the person:
 //
 //   network-questions {after?, waitMs?}  → {mode, version, questions: NetworkQuestion[]}   (a long poll)
-//   network-answer    {questionId, allow} → {outcome: allowed | denied | gone}
+//   network-answer    {questionId, allow, once?} → {outcome: allowed | denied | gone}   (once: a no not kept)
 //   network-sites     {sessionId}        → {sites: SiteAnswer[]}
 //
 // A session's socket is opened as soon as the supervisor hears of the session (dsh's `api-session/added`, a status or
 // an activity of it, or its list when dsh is ready): before its first turn, and so before its first command. The
 // sandbox script mounts it, when it is there, into each command of that session (DSH_SESSION_ID, which dsh sets for
-// the command and the model cannot). A session dsh removes loses its socket, its connections and its answers; when dsh
-// stops, every socket closes with every connection (the commands have gone with dsh), and the answers stay for when it
-// is ready again; when the supervisor stops, all of it goes.
+// the command and the model cannot). A session dsh unloads (`api-session/removed`) loses its socket and its connections,
+// and keeps its answers for when it runs again; its answers go only when a window deletes it (forgetSessions, through
+// the checkpoints' forget request), when the setting changes, or when the supervisor stops. When dsh stops, every socket
+// closes with every connection (the commands have gone with dsh), and the answers stay for when it is ready again.
+//
+// The Outcrop server's name is looked up at each attach and every minute after, on the supervisor's own path (not
+// counted with the commands' lookups); the last addresses found are kept, and while none is known the proxy reaches
+// nothing on another port than the server's.
 import { mkdir, readdir, lstat, rm } from 'node:fs/promises'
 import { lookup } from 'node:dns/promises'
 import { join } from 'node:path'
+import { isIP } from 'node:net'
 import type { Socket } from 'node:net'
 import type { AddressVerdict } from './addresses.ts'
 import type { ControlAnswer, ControlHandler } from '../agent/control.ts'
@@ -42,6 +48,15 @@ export interface AgentNetworkOptions {
   readonly mode: ProxyMode
   /** The Outcrop server: no other port of it is reached through the proxy. */
   readonly server?: { readonly host: string; readonly port: number } | undefined
+  /**
+   * Look up the supervisor's own names (the Outcrop server's), apart from the commands' lookups and their caps:
+   * dns.lookup by default, on a thread pool the supervisor is started with room in (UV_THREADPOOL_SIZE).
+   */
+  readonly resolveOwn?: (host: string, signal: AbortSignal) => Promise<readonly string[]>
+  /** This computer's own addresses (the policy's default: its interfaces', read at each check). */
+  readonly localAddresses?: () => readonly string[]
+  /** How often the Outcrop server's addresses are looked up again. A minute when left out. */
+  readonly serverRefreshMs?: number
   readonly log: (line: string) => void
   /** Look up a name's addresses: dns.lookup by default. */
   readonly resolve?: (host: string, signal: AbortSignal) => Promise<readonly string[]>
@@ -73,15 +88,24 @@ export class AgentNetwork {
   #events: EventChannel | undefined
   #attached = 0
   #listing: Promise<void> | undefined
+  /** Closes under way, by session: a socket is opened again only once its last close is over. */
+  readonly #closing = new Map<string, Promise<void>>()
+  /** The Outcrop server's addresses as last found; `undefined` while none is known. */
+  #serverAddresses: readonly string[] | undefined
+  #serverTimer: NodeJS.Timeout | undefined
 
   constructor(options: AgentNetworkOptions) {
     this.#options = options
     this.#dir = proxySocketsDir(options.paths)
+    const server = options.server
+    // An address needs no lookup; a name is looked up at attach and every minute after (refreshServer).
+    if (server !== undefined && isIP(server.host) !== 0) this.#serverAddresses = [server.host]
     this.policy = new NetworkPolicy({
       mode: options.mode,
       resolve: options.resolve ?? lookupAll,
       classify: options.classify,
-      server: options.server,
+      localAddresses: options.localAddresses,
+      ...(server === undefined ? {} : { server: { port: server.port }, serverAddresses: () => this.#serverAddresses }),
       sessionInfo: (sessionId) => this.#sessionInfo(sessionId),
       log: options.log,
       noClientMs: options.noClientMs,
@@ -100,7 +124,27 @@ export class AgentNetwork {
     const attached = ++this.#attached
     this.#gateway = gateway
     await this.#prepareFolder()
+    await this.refreshServer()
+    if (this.#serverTimer === undefined && this.#options.server !== undefined && isIP(this.#options.server.host) === 0) {
+      this.#serverTimer = setInterval(() => void this.refreshServer(), this.#options.serverRefreshMs ?? 60_000)
+      this.#serverTimer.unref()
+    }
     await this.#openEvents(gateway, attached)
+  }
+
+  /**
+   * Look the Outcrop server's name up again, every address family; the last set found is kept when a lookup fails,
+   * and while none was ever found the proxy reaches no other port than the server's.
+   */
+  async refreshServer(): Promise<void> {
+    const server = this.#options.server
+    if (server === undefined || isIP(server.host) !== 0) return
+    try {
+      const found = await (this.#options.resolveOwn ?? lookupAll)(server.host, AbortSignal.timeout(10_000))
+      if (found.length > 0) this.#serverAddresses = [...found]
+    } catch (error) {
+      this.#options.log(`network: could not look up the Outcrop server's name${this.#serverAddresses === undefined ? ', and no address of it is known: the proxy reaches nothing on another port than its own until it is' : ', so its addresses as last found are kept'}: ${messageOf(error)}`)
+    }
   }
 
   async #prepareFolder(): Promise<void> {
@@ -124,8 +168,10 @@ export class AgentNetwork {
                 void this.open(notice.session.sessionId)
                 return
               case 'removed':
+                // dsh unloads a session it has not used for a while, as well as one deleted: its socket closes, and
+                // its answers stay (forgetSessions drops them when a window deletes it).
                 this.#sessions.delete(notice.sessionId)
-                void this.closeSession(notice.sessionId, { forget: true })
+                void this.closeSession(notice.sessionId, { forget: false })
                 return
               case 'status':
               case 'activity':
@@ -170,18 +216,32 @@ export class AgentNetwork {
       this.#proxies.set(sessionId, none)
       return none
     }
-    const opening = SessionProxy.listen({
-      socketPath: path,
-      sessionId,
-      policy: this.policy,
-      connect: this.#options.connect,
-      limits: this.#options.limits,
-      log: this.#options.log,
-    }).catch((error: unknown) => {
-      this.#options.log(`network: could not open the proxy of session ${sessionId}: ${messageOf(error)}`)
-      this.#proxies.delete(sessionId)
-      return undefined
-    })
+    // After the last close of the same session's socket, which removes its file: never over a new one.
+    const closing = this.#closing.get(sessionId) ?? Promise.resolve()
+    const opening: Promise<SessionProxy | undefined> = closing
+      .then(() =>
+        SessionProxy.listen({
+          socketPath: path,
+          sessionId,
+          policy: this.policy,
+          connect: this.#options.connect,
+          limits: this.#options.limits,
+          log: this.#options.log,
+        }),
+      )
+      .then(
+        async (proxy) => {
+          // Closed meanwhile (dsh went, or the session was closed): not kept open.
+          if (this.#proxies.get(sessionId) === opening) return proxy
+          await proxy.close()
+          return undefined
+        },
+        (error: unknown) => {
+          this.#options.log(`network: could not open the proxy of session ${sessionId}: ${messageOf(error)}`)
+          if (this.#proxies.get(sessionId) === opening) this.#proxies.delete(sessionId)
+          return undefined
+        },
+      )
     this.#proxies.set(sessionId, opening)
     if (this.#proxies.size > MAX_SOCKETS) {
       const oldest = this.#proxies.keys().next().value
@@ -195,7 +255,16 @@ export class AgentNetwork {
     const proxy = this.#proxies.get(sessionId)
     this.#proxies.delete(sessionId)
     if (forget) this.policy.forget(sessionId)
-    await (await proxy)?.close()
+    const before = this.#closing.get(sessionId) ?? Promise.resolve()
+    const closing = before.then(async () => (await proxy)?.close()).catch(() => undefined)
+    this.#closing.set(sessionId, closing)
+    await closing
+    if (this.#closing.get(sessionId) === closing) this.#closing.delete(sessionId)
+  }
+
+  /** Sessions deleted (a window says so): their answers go, with their sockets. */
+  async forgetSessions(sessionIds: readonly string[]): Promise<void> {
+    await Promise.all(sessionIds.map((sessionId) => this.closeSession(sessionId, { forget: true })))
   }
 
   /** dsh went away: every socket closes, with every connection. The answers stay. */
@@ -205,15 +274,20 @@ export class AgentNetwork {
     this.#events = undefined
     this.#gateway = undefined
     this.#sessions.clear()
-    const proxies = [...this.#proxies.values()]
-    this.#proxies.clear()
-    await Promise.all(proxies.map(async (proxy) => (await proxy)?.close()))
+    await Promise.all([...this.#proxies.keys()].map((sessionId) => this.closeSession(sessionId, { forget: false })))
   }
 
   /** The supervisor stops: all of it goes. */
   async dispose(): Promise<void> {
+    if (this.#serverTimer !== undefined) clearInterval(this.#serverTimer)
+    this.#serverTimer = undefined
     await this.detach()
     this.policy.close()
+  }
+
+  /** The sessions with a socket open now: for tests. */
+  get openSessions(): string[] {
+    return [...this.#proxies.keys()]
   }
 
   async #sessionInfo(sessionId: string): Promise<SessionInfo> {
@@ -277,7 +351,7 @@ export function networkHandlers(network: AgentNetwork | undefined): Record<strin
       const allow = request['allow']
       if (typeof id !== 'string' || id === '' || id.length > 100 || typeof allow !== 'boolean') throw new ControlRefusal('bad-request', 'An answer names a question by its questionId, and says allow: true or false.')
       if (network === undefined) return { outcome: 'gone' }
-      return { outcome: network.policy.answer(id, allow) }
+      return { outcome: network.policy.answer(id, allow, { remember: request['once'] !== true }) }
     },
     'network-sites': (request): ControlAnswer => {
       const sessionId = request['sessionId']

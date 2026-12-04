@@ -43,6 +43,8 @@ export function parseNetworkQuestion(value: unknown): NetworkQuestion | undefine
     label,
     lan: v['lan'],
     addresses: addresses as string[],
+    // A supervisor from before questions by name looked every name up first.
+    lookedUp: v['lookedUp'] !== false,
     askedAt,
   }
 }
@@ -65,13 +67,14 @@ export async function networkQuestions(paths: FieldbookPaths, after: number | un
 }
 
 /**
- * Answer a question: allow its site for the session, or not.
+ * Answer a question: allow its site for the session, or not. With `once`, a no refuses the connections waiting and
+ * keeps nothing, so the site is asked about again next time.
  * @returns `allowed`, `denied`, or `gone` when it no longer waits (answered elsewhere, or over).
  * @throws AgentUnreachableError when the supervisor cannot be asked.
  */
-export async function answerNetworkQuestion(paths: FieldbookPaths, id: string, allow: boolean): Promise<'allowed' | 'denied' | 'gone'> {
+export async function answerNetworkQuestion(paths: FieldbookPaths, id: string, allow: boolean, { once = false }: { once?: boolean } = {}): Promise<'allowed' | 'denied' | 'gone'> {
   const files = await locateAgent(paths)
-  const answer = await askControl(files.socket, { type: 'network-answer', questionId: id, allow }, { timeoutMs: 10_000 })
+  const answer = await askControl(files.socket, { type: 'network-answer', questionId: id, allow, ...(once ? { once: true } : {}) }, { timeoutMs: 10_000 })
   const outcome = answer['outcome']
   return answer['ok'] === true && (outcome === 'allowed' || outcome === 'denied') ? outcome : 'gone'
 }
