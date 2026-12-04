@@ -293,10 +293,10 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     const programs = ['current-system', 'opengl-driver', 'setuid-programs', 'wrappers'].filter((name) => existsSync(join('/run', name)))
     expect(await sandboxed('ask', dshArguments(project()), ['sh', '-c', 'ls -A /run'])).toEqual({ status: 0, stdout: programs.map((name) => `${name}\n`).join(''), stderr: '' })
     for (const socket of [...SERVICE_SOCKETS, `${userRun}/bus`, '/run/systemd/resolve/io.systemd.Resolve']) {
-      expect((await sandboxed('ask', dshArguments(project()), ['test', '-e', socket])).status, socket).not.toBe(0)
+      expect(await sandboxed('ask', dshArguments(project()), ['sh', '-c', 'test -e "$0" && echo present || echo absent', socket]), socket).toEqual({ status: 0, stdout: 'absent\n', stderr: '' })
     }
     // Without the network or the resolver's socket a name cannot be looked up, so this asks nothing of anyone.
-    expect((await sandboxed('ask', dshArguments(project()), ['getent', 'hosts', 'example.com'])).status).not.toBe(0)
+    expect(await sandboxed('ask', dshArguments(project()), ['getent', 'hosts', 'example.com'])).toEqual({ status: 2, stdout: '', stderr: '' })
   })
 
   it('allow: /run is empty too, but for what looking up a name takes and the program folders: no user session, no service', async () => {
@@ -312,7 +312,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect(listed).toEqual({ status: 0, stdout: [...kept].sort().map((name) => `${name}\n`).join(''), stderr: '' })
     if (existsSync('/run/systemd/resolve')) expect((await sandboxed('allow', dshArguments(project()), ['ls', '-A', '/run/systemd'])).stdout).toBe('resolve\n')
     for (const socket of [...SERVICE_SOCKETS, `${userRun}/bus`, `${userRun}/systemd/private`]) {
-      expect((await sandboxed('allow', dshArguments(project()), ['test', '-e', socket])).status, socket).not.toBe(0)
+      expect(await sandboxed('allow', dshArguments(project()), ['sh', '-c', 'test -e "$0" && echo present || echo absent', socket]), socket).toEqual({ status: 0, stdout: 'absent\n', stderr: '' })
     }
   })
 
@@ -337,7 +337,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     async () => {
       for (const network of ['ask', 'allow'] as const) {
         const result = await sandboxed(network, dshArguments(project()), [String(SYSTEMD_RUN), '--user', '--wait', '--pipe', '--quiet', 'true'])
-        expect(result.status, network).not.toBe(0)
+        expect(result, network).toEqual({ status: 1, stdout: '', stderr: 'Failed to connect to bus: No such file or directory\n' })
       }
     },
   )
@@ -586,7 +586,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     }
     // The built-in ones this computer has (here, the Guix daemon's), without connecting to them.
     for (const socket of ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus/unix.socket', '/var/guix/daemon-socket/socket', '/nix/var/nix/daemon-socket/socket'].filter(isSocket)) {
-      expect((await sandboxed(network, dshArguments(project()), ['test', '-S', socket])).status, socket).not.toBe(0)
+      expect(await sandboxed(network, dshArguments(project()), ['sh', '-c', 'test -S "$0" && echo present || echo absent', socket]), socket).toEqual({ status: 0, stdout: 'absent\n', stderr: '' })
     }
   })
 
@@ -682,22 +682,40 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       expect((await proxied(network, [...CONNECT, String(port)], 'session-a')).status).toBe(3)
     })
 
-    it.each(['per-site', 'every-site'] as const)("%s: no user systemd, no session bus, no name resolver and no abstract socket in reach", async (network) => {
-      const userRun = `/run/user/${userInfo().uid}`
+    // The user's systemd and bus, the resolver, the system bus and Docker's socket: each tried where this computer has it.
+    const userRun = `/run/user/${userInfo().uid}`
+    const PRESENT = ['sh', '-c', 'test -e "$0" && echo present || echo absent']
+    for (const network of ['per-site', 'every-site'] as const) {
       for (const socket of [`${userRun}/bus`, `${userRun}/systemd/private`, '/run/systemd/resolve/io.systemd.Resolve', '/run/dbus/system_bus_socket', '/run/docker.sock']) {
-        expect((await proxied(network, ['test', '-e', socket], 'session-a')).status, socket).not.toBe(0)
+        const here = existsSync(socket)
+        it.skipIf(!here)(`${network}: ${socket} is not there${here ? '' : ' (skipped: this computer has none)'}`, async () => {
+          expect(await proxied(network, [...PRESENT, socket], 'session-a')).toEqual({ status: 0, stdout: 'absent\n', stderr: '' })
+        })
       }
-      // Names are the proxy's to look up, once allowed: a command cannot, with the system's resolver or its own.
-      expect((await proxied(network, ['getent', 'hosts', 'example.com'], 'session-a')).status).not.toBe(0)
+    }
+
+    it.each(['per-site', 'every-site'] as const)('%s: no name is looked up, with the system\'s resolver or a command\'s own', async (network) => {
+      // Names are the proxy's to look up, once allowed. getent says 2: not found, as nothing answered.
+      expect(await proxied(network, ['getent', 'hosts', 'example.com'], 'session-a')).toEqual({ status: 2, stdout: '', stderr: '' })
       const resolve = [process.execPath, '-e', "require('dns').resolve4('example.com', (e, a) => console.log(e ? 'refused' : a.join(',')))"]
-      expect((await proxied(network, resolve, 'session-a')).stdout).toBe('refused\n')
-      if (SYSTEMD_RUN !== undefined) expect((await proxied(network, [SYSTEMD_RUN, '--user', '--wait', '--pipe', '--quiet', 'true'], 'session-a')).status).not.toBe(0)
-      const name = `fieldbook-test-abstract-proxied-${process.pid}`
+      expect(await proxied(network, resolve, 'session-a')).toEqual({ status: 0, stdout: 'refused\n', stderr: '' })
+    })
+
+    const userSystemd = SYSTEMD_RUN !== undefined && isSocket(`${userRun}/systemd/private`)
+    it.skipIf(!userSystemd)(`per-site and every-site: systemd-run --user finds no systemd to ask${userSystemd ? '' : ' (skipped: no user systemd here)'}`, async () => {
+      for (const network of ['per-site', 'every-site'] as const) {
+        const result = await proxied(network, [String(SYSTEMD_RUN), '--user', '--wait', '--pipe', '--quiet', 'true'], 'session-a')
+        expect(result, network).toEqual({ status: 1, stdout: '', stderr: 'Failed to connect to bus: No such file or directory\n' })
+      }
+    })
+
+    it.each(['per-site', 'every-site'] as const)('%s: no abstract socket in reach', async (network) => {
+      const name = `fieldbook-test-abstract-proxied-${process.pid}-${network}`
       const listening = createServer((connection) => connection.end())
       await new Promise<void>((resolve) => listening.listen(`\0${name}`, resolve))
       try {
         const reach = [process.execPath, '-e', "const s = require('net').connect('\\0' + process.argv[1]); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => console.log(e.code))", name]
-        expect((await proxied(network, reach, 'session-a')).stdout).toBe('ECONNREFUSED\n')
+        expect(await proxied(network, reach, 'session-a')).toEqual({ status: 0, stdout: 'ECONNREFUSED\n', stderr: '' })
       } finally {
         await new Promise((resolve) => listening.close(resolve))
       }
