@@ -81,8 +81,21 @@ test('stays in view, its buttons within reach, however long the conversation', a
   const long = fixture('site-question')
   const items = Array.from({ length: 12 }, () => finishedTurn()).flat().map((item, index) => ({ ...item, id: `${item.id}:${index}` }))
   await panelWith(page, { ...long, conversation: conversation(items, { running: true }) })
-  await expect(page.getByRole('button', { name: 'Allow for this session' })).toBeInViewport()
-  await expect(page.getByRole('button', { name: 'Deny' })).toBeInViewport()
+  await settle(page)
+  // In the dock, whatever the conversation holds: its heading in view (a fraction of a pixel may be cut, rows having
+  // fractional heights), and the page itself does not scroll.
+  await expect(page.locator('.dock > .site-cards .approval-heading')).toBeInViewport({ ratio: 0.9 })
+  expect(await page.evaluate(() => document.documentElement.scrollHeight > innerHeight || scrollY !== 0)).toBe(false)
+  // Its buttons: in view where the dock has room for the whole card; where it has not (the font's words take more
+  // lines: CI's runners have no "Ubuntu" font, and draw the panel in DejaVu Sans), a scroll of the card's own area
+  // away, as an approval card's are on a short side bar (safety.spec.ts). Stop stays in view either way.
+  for (const name of ['Allow for this session', 'Deny']) {
+    const button = page.getByRole('button', { name })
+    await button.scrollIntoViewIfNeeded()
+    await expect(button).toBeInViewport()
+    expect(await page.evaluate(() => scrollY)).toBe(0)
+  }
+  await expect(page.getByRole('button', { name: 'Stop' })).toBeInViewport()
 })
 
 test('goes once the host no longer has the question', async ({ page }) => {
