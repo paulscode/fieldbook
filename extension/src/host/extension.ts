@@ -191,8 +191,15 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       await state.host.attachSelection(selected.path, selected.lines, true)
       bridge.focus()
     }),
-    vscode.commands.registerCommand('fieldbook.fixProblem', async (uri?: unknown, diagnostic?: unknown) => {
-      if (!(uri instanceof vscode.Uri) || uri.scheme !== 'file' || !(diagnostic instanceof vscode.Diagnostic)) return
+    // From the quick fix: the file, and where its problem starts and what it says (plain values, which VS Code carries
+    // as they are), found again among the problems VS Code reports there; or a Diagnostic itself.
+    vscode.commands.registerCommand('fieldbook.fixProblem', async (uri?: unknown, problem?: unknown, character?: unknown, said?: unknown) => {
+      if (!(uri instanceof vscode.Uri) || uri.scheme !== 'file') return
+      const diagnostic =
+        problem instanceof vscode.Diagnostic
+          ? problem
+          : vscode.languages.getDiagnostics(uri).find((each) => each.range.start.line === problem && each.range.start.character === character && each.message === said)
+      if (diagnostic === undefined) return
       const document = await vscode.workspace.openTextDocument(uri)
       const line = diagnostic.range.start.line + 1
       const around = linesAround(line, document.lineCount)
@@ -219,12 +226,14 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     vscode.languages.registerCodeActionsProvider(
       { scheme: 'file' },
       {
-        provideCodeActions: (document, _range, context) => {
+        provideCodeActions: (document, range, context) => {
           if (!vscode.workspace.isTrusted) return []
-          return context.diagnostics.slice(0, 3).map((diagnostic) => {
+          // The problems VS Code gives with the request; or, when it gives none, those it reports on these lines.
+          const given = context.diagnostics.length > 0 ? context.diagnostics : vscode.languages.getDiagnostics(document.uri).filter((diagnostic) => diagnostic.range.intersection(range) !== undefined)
+          return given.slice(0, 3).map((diagnostic) => {
             const action = new vscode.CodeAction('Fix with Fieldbook', vscode.CodeActionKind.QuickFix)
             action.diagnostics = [diagnostic]
-            action.command = { command: 'fieldbook.fixProblem', title: 'Fix with Fieldbook', arguments: [document.uri, diagnostic] }
+            action.command = { command: 'fieldbook.fixProblem', title: 'Fix with Fieldbook', arguments: [document.uri, diagnostic.range.start.line, diagnostic.range.start.character, diagnostic.message] }
             return action
           })
         },

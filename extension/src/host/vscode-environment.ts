@@ -136,8 +136,15 @@ export class VsCodeEnvironment implements HostEnvironment {
     // VS Code's own Git, which runs git in the repository anyway: Fieldbook runs none of its own there.
     const extension = vscode.extensions.getExtension<GitExtension>('vscode.git')
     if (extension === undefined) return undefined
-    const git = (extension.isActive ? extension.exports : await extension.activate()).getAPI(1)
-    const repository = git.getRepository(vscode.Uri.file(folder)) ?? (await git.openRepository?.(vscode.Uri.file(folder))) ?? null
+    let repository: GitRepository | null
+    try {
+      // VS Code's Git turned off (git.enabled), or without git: no repository, as far as Fieldbook is concerned.
+      const git = (extension.isActive ? extension.exports : await extension.activate()).getAPI(1)
+      repository = git.getRepository(vscode.Uri.file(folder)) ?? (await git.openRepository?.(vscode.Uri.file(folder))) ?? null
+    } catch (error) {
+      this.log.warn(`VS Code's Git could not be asked for the changes: ${error instanceof Error ? error.message : String(error)}`)
+      return undefined
+    }
     if (repository === null) return undefined
     const root = repository.rootUri.fsPath
     const prefix = relative(root, folder).split(sep).join('/')

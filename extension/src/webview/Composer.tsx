@@ -831,7 +831,7 @@ function ContextMeter({ state, send }: { state: PanelState; send: Send }) {
     >
       <MeterValue context={{ used: context.used, window: context.window }} meter={meter} />
       {offers.compact || offers.continueNew ? (
-        <button ref={button} type="button" className="chip-button" aria-expanded={open} aria-controls={open ? options : undefined} aria-label="What to do about the context" title="Compact now, or continue in a new session" onClick={() => setOpen(!open)}>
+        <button ref={button} type="button" className="chip-button meter-button" aria-expanded={open} aria-controls={open ? options : undefined} aria-label="What to do about the context" title="Compact now, or continue in a new session" onClick={() => setOpen(!open)}>
           ▾
         </button>
       ) : null}
