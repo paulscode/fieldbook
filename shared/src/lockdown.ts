@@ -120,7 +120,10 @@ export type LockdownCode =
   | 'home-patch'
   /** A patch layer or a `node_modules` folder in the agents' home dsh is given. */
   | 'agents-home-file'
-  /** The profile's patch layer holds more than the subagent limits Fieldbook sets, or cannot be read. */
+  /**
+   * The profile's patch layer holds more than the subagent limits Fieldbook sets and dsh's record of the configured
+   * default model, or cannot be read.
+   */
   | 'profile-patch'
   /** A file of dsh's profile whose text dsh fixes (cordis.yml, pnpm-workspace.yaml) says something else, or is not a plain file. */
   | 'profile-changed'
@@ -765,8 +768,23 @@ const PROFILE_REMEDY: Readonly<Record<string, string>> = {
   'pnpm-workspace.yaml': 'Delete it (dsh needs it only to install a plugin, which Fieldbook switches off), then run `fieldbook doctor`.',
 }
 
-/** The only row the profile's patch layer may hold, and its only keys: the subagent limits Fieldbook sets live. */
+/** A row the profile's patch layer may hold, and its only keys: the subagent limits Fieldbook sets live. */
 const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
+
+/**
+ * The other row the profile's patch layer may hold: dsh's record of the default model, which it writes there whenever
+ * a session's model is chosen (session/selectModel saves the choice as the default for new sessions). Only naming the
+ * provider and model config.json configures, and nothing else: Fieldbook's patch sets that row too, and ranks above
+ * the profile's, so such a row changes nothing dsh composes. dsh never writes a reasoning effort there while
+ * Fieldbook's patch sets the row: its settings write refuses a value the patch overrides.
+ */
+const DEFAULT_MODEL_ROW = { id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model' }
+
+/** The default model config.json configures: the provider and model the profile's default-model row may name. */
+export interface ConfiguredModel {
+  readonly provider: string
+  readonly model: string
+}
 
 /**
  * Check the files in dsh's home that would change dsh without showing in its dump, or only after it starts. What
@@ -783,7 +801,9 @@ const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
  *   place there.
  * - `profiles/web/package.json`: the bundles and packages of the profile; checkProfileBundles checks it.
  * - `profiles/web/cordis.yml` and `pnpm-workspace.yaml`: must be exactly as dsh writes them.
- * - `profiles/web/cordis.patch.yml`, where dsh's settings write: may hold the subagent limits and nothing else.
+ * - `profiles/web/cordis.patch.yml`, where dsh's settings write: may hold the subagent limits and, given `model`, a
+ *   default-model row naming exactly that provider and model (dsh writes it when a session's model is chosen), and
+ *   nothing else.
  * - anything else in `profiles/web`, and a `node_modules` anywhere in the profiles: refused (dsh would load a
  *   package from there before its own).
  * - `.credentials.yaml` (Fieldbook's token), `sessions/`, `storages/`, `dsh-runtimes/`, `cache/`: dsh's state and
@@ -793,7 +813,11 @@ const SUBAGENT_ROW = { id: 'subagent', name: '@deepseek-ai/dsh-subagent' }
  * time it sees the files only as they are then: dsh reads its layers again at every settings write, and what it
  * reads between two checks this cannot see. The watch acts on the names it reports in between (home-watch.ts).
  */
-export async function checkHomeFiles(paths: FieldbookPaths, agentsHome: AgentsHomeInUse = { path: paths.agentsHome, persons: false }): Promise<LockdownResult> {
+export async function checkHomeFiles(
+  paths: FieldbookPaths,
+  agentsHome: AgentsHomeInUse = { path: paths.agentsHome, persons: false },
+  model?: ConfiguredModel,
+): Promise<LockdownResult> {
   const findings: Finding[] = []
   for (const [folder, what] of [
     [paths.dshHome, "dsh's home"],
@@ -861,7 +885,7 @@ export async function checkHomeFiles(paths: FieldbookPaths, agentsHome: AgentsHo
   }
   const profilePatch = join(web, 'cordis.patch.yml')
   const patchText = await textOf(profilePatch)
-  if (typeof patchText === 'string') findings.push(...profilePatchFindings(profilePatch, patchText))
+  if (typeof patchText === 'string') findings.push(...profilePatchFindings(profilePatch, patchText, model))
   else if (patchText !== undefined) findings.push({ code: 'profile-patch', message: notPlainMessage(patchText) })
   for (const name of await entries(web)) {
     if (PROFILE_FILES.has(name) || name === 'node_modules') continue
@@ -874,13 +898,14 @@ export async function checkHomeFiles(paths: FieldbookPaths, agentsHome: AgentsHo
 }
 
 /**
- * The profile's patch layer, where dsh's settings write: an empty list as dsh makes it, or the subagent row with
- * whole numbers for its two limits, which Fieldbook sets while dsh runs. Anything else could change a row unseen.
+ * The profile's patch layer, where dsh's settings write: an empty list as dsh makes it; the subagent row with whole
+ * numbers for its two limits, which Fieldbook sets while dsh runs; and, given `model`, the default-model row naming
+ * exactly that provider and model (DEFAULT_MODEL_ROW). Anything else could change a row unseen.
  */
-function profilePatchFindings(file: string, text: string): Finding[] {
+function profilePatchFindings(file: string, text: string, model: ConfiguredModel | undefined): Finding[] {
   const finding = (what: string): Finding => ({
     code: 'profile-patch',
-    message: `${file} ${what}, where only the subagent limits Fieldbook sets belong. dsh applies it after its bundles, so it could change dsh's configuration. Remove what is not the subagent limits from that file, then run \`fieldbook doctor\`.`,
+    message: `${file} ${what}, where only the subagent limits Fieldbook sets, and dsh's record of the default model config.json names, belong. dsh applies it after its bundles, so it could change dsh's configuration. Remove what is not those from that file, then run \`fieldbook doctor\`.`,
   })
   let rows: DumpRow[]
   try {
@@ -891,6 +916,10 @@ function profilePatchFindings(file: string, text: string): Finding[] {
   const findings: Finding[] = []
   for (const row of rows) {
     const keys = Object.keys(row.extra)
+    if (row.id === DEFAULT_MODEL_ROW.id && model !== undefined) {
+      findings.push(...defaultModelFindings(row, model, finding))
+      continue
+    }
     if (row.id !== SUBAGENT_ROW.id) findings.push(finding(`has a row ${row.id === undefined ? 'with no id' : `with the id ${shown(row.id)}`}`))
     else if (row.name !== undefined && row.name !== SUBAGENT_ROW.name) findings.push(finding(`names the package ${shown(row.name)} for the subagent row`))
     else if (row.disabled !== undefined || row.group !== undefined || keys.length > 0) {
@@ -907,6 +936,24 @@ function profilePatchFindings(file: string, text: string): Finding[] {
     }
   }
   return findings
+}
+
+/**
+ * The default-model row of the profile's patch layer, as dsh writes it: its id, its package's name or none, and a
+ * configuration of exactly the configured provider and model; no reasoning effort, no other key, not switched off.
+ */
+function defaultModelFindings(row: DumpRow, model: ConfiguredModel, finding: (what: string) => Finding): Finding[] {
+  const extra = [...(row.disabled === undefined ? [] : ['disabled']), ...(row.group === undefined ? [] : ['group']), ...Object.keys(row.extra)]
+  if (row.name !== undefined && row.name !== DEFAULT_MODEL_ROW.name) return [finding(`names the package ${shown(row.name)} for the default-model row`)]
+  if (extra.length > 0) return [finding(`sets ${extra.join(', ')} on the default-model row`)]
+  const config = row.config
+  if (!isMapping(config)) return [finding('sets a configuration of the default-model row that is not a mapping')]
+  const others = Object.keys(config).filter((key) => key !== 'provider' && key !== 'model')
+  if (others.length > 0) return [finding(`sets ${others.map((key) => `config.${key}`).join(', ')} of the default-model row`)]
+  if (config['provider'] !== model.provider || config['model'] !== model.model) {
+    return [finding(`names ${shown(config['provider'] ?? null)} and ${shown(config['model'] ?? null)} in the default-model row, not the provider and model config.json configures`)]
+  }
+  return []
 }
 
 /** The most a file of dsh's profile may hold for checkHomeFiles to read it: dsh writes a few hundred bytes there. */

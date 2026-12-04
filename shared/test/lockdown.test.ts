@@ -714,6 +714,37 @@ describe('checkHomeFiles', () => {
     expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
   })
 
+  it("passes dsh's record of the configured default model, as it writes it when a session's model is chosen, and nothing else in that row", async () => {
+    asDshLeavesIt()
+    const model = { provider: 'outcrop', model: 'qwen3.8-flash-next' }
+    const template = PROFILE_TEXTS['cordis.patch.yml']?.replace('[]\n', '') ?? ''
+    const withRow = (row: string): void => writeFileSync(join(web(), 'cordis.patch.yml'), `${template}${row}`)
+    const asWritten = '- id: agent-default-model\n  name: "@deepseek-ai/dsh-agent-default-model"\n  config:\n    provider: outcrop\n    model: qwen3.8-flash-next\n'
+    // Seen in a real run of the pinned dsh: session/selectModel without a reasoning effort.
+    withRow(asWritten)
+    expect(await checkHomeFiles(paths(), undefined, model)).toEqual({ ok: true, findings: [] })
+    // With the subagent limits beside it.
+    withRow(`${asWritten}- id: subagent\n  name: "@deepseek-ai/dsh-subagent"\n  config:\n    maxDepth: 0\n    maxActiveSubagents: 1\n`)
+    expect(await checkHomeFiles(paths(), undefined, model)).toEqual({ ok: true, findings: [] })
+    // Without the configured model to compare with, it is refused as before.
+    withRow(asWritten)
+    expect((await checkHomeFiles(paths())).findings.map((finding) => finding.code)).toEqual(['profile-patch'])
+    const refused = async (row: string): Promise<string[]> => {
+      withRow(row)
+      return (await checkHomeFiles(paths(), undefined, model)).findings.map((finding) => finding.message)
+    }
+    const file = join(web(), 'cordis.patch.yml')
+    const message = (what: string): string =>
+      `${file} ${what}, where only the subagent limits Fieldbook sets, and dsh's record of the default model config.json names, belong. dsh applies it after its bundles, so it could change dsh's configuration. Remove what is not those from that file, then run \`fieldbook doctor\`.`
+    expect(await refused(asWritten.replace('qwen3.8-flash-next', 'other-model'))).toEqual([message('names "outcrop" and "other-model" in the default-model row, not the provider and model config.json configures')])
+    expect(await refused(asWritten.replace('provider: outcrop', 'provider: deepseek'))).toEqual([message('names "deepseek" and "qwen3.8-flash-next" in the default-model row, not the provider and model config.json configures')])
+    expect(await refused(`${asWritten}    reasoningEffort: high\n`)).toEqual([message('sets config.reasoningEffort of the default-model row')])
+    expect(await refused(asWritten.replace('  config:', '  disabled: true\n  config:'))).toEqual([message('sets disabled on the default-model row')])
+    expect(await refused(asWritten.replace('"@deepseek-ai/dsh-agent-default-model"', 'other-package'))).toEqual([message('names the package "other-package" for the default-model row')])
+    expect(await refused('- id: agent-default-model\n  config: !!js "x"\n')).toEqual([message('sets a configuration of the default-model row that is not a mapping')])
+    expect(await refused('- id: agent-default-model\n  config:\n    provider: outcrop\n')).toEqual([message('names "outcrop" and null in the default-model row, not the provider and model config.json configures')])
+  })
+
   it('says what it found, why it matters and what to do', async () => {
     asDshLeavesIt()
     writeFileSync(join(paths().runDir, '.env'), '')

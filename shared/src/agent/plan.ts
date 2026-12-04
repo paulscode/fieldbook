@@ -14,6 +14,7 @@ import { checkDump, checkHomeFiles, checkProfileBundles, PROFILE_FILE_LIMIT } fr
 import { checkModuleFolders } from '../modules.ts'
 import type { ModuleFolderInput } from '../modules.ts'
 import { generatePatch } from '../patch.ts'
+import { PROVIDER_ID } from '../rows.ts'
 import type { FieldbookPaths } from '../paths.ts'
 import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import { redactedTail, redactSecrets } from '../redact.ts'
@@ -177,7 +178,7 @@ export interface PlanCheckOptions {
 export async function checkPlanFiles(paths: FieldbookPaths, plan: StartPlan, options: PlanCheckOptions = {}): Promise<CheckResult> {
   try {
     return await withDeadline(STEPS.files.step, STEPS.files.ms, async () => {
-      const findings: CheckFinding[] = [...(await checkHomeFiles(paths, plan.agentsHome)).findings]
+      const findings: CheckFinding[] = [...(await checkHomeFiles(paths, plan.agentsHome, { provider: PROVIDER_ID, model: plan.config.model.id })).findings]
       findings.push(...(await profileBundleFindings(paths.profilePackageJson)))
       findings.push(...(await checkModuleFolders(plan.modules)).findings)
       findings.push(...(await networkFileSystemFindings(paths.dataDir, options.fileSystemOf)))

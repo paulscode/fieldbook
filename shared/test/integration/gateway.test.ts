@@ -1,5 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { findOrStartAgent } from '../../src/agent/client.ts'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { agentStatus, findOrStartAgent } from '../../src/agent/client.ts'
+import { agentFiles } from '../../src/agent/files.ts'
 import type { AgentConnection } from '../../src/agent/client.ts'
 import {
   archiveSession,
@@ -48,10 +51,9 @@ describe.skipIf(settings === undefined)("the gateway's calls, against the pinned
   beforeAll(async () => {
     if (settings === undefined) return
     home = await makeHome(settings)
-    // These tests are of the gateway's calls, not of the watch of dsh's home. Choosing a session's model makes dsh
-    // write an agent-default-model row into its profile's patch layer, which the check refuses, and the watch would
-    // stop dsh a quarter of a second later: so the watch here waits ten minutes (its 30 s check still comes).
-    agent = await findOrStartAgent(home.paths, { supervisor: supervisorFor(home, { homeCheckDelayMs: 600_000 }), client: 'cli' })
+    // With the watch of dsh's home as it is: choosing a session's model makes dsh write its record of the default model
+    // into its profile's patch layer, which the check passes when it names the configured model.
+    agent = await findOrStartAgent(home.paths, { supervisor: supervisorFor(home), client: 'cli' })
     gw = await GatewayClient.signIn(agent.launchUrl)
     events = await gw.openEvents({
       onNotice: (notice) => notices.push(notice),
@@ -192,6 +194,28 @@ describe.skipIf(settings === undefined)("the gateway's calls, against the pinned
     await expect(selectModel(gw, { sessionId: session.sessionId, model: MODEL, thinking: false })).resolves.toEqual({ provider: 'outcrop', model: MODEL, reasoningEffort: undefined })
 
     await expect(archiveSession(gw, fork.sessionId)).resolves.toMatchObject({ archivedSessionIds: expect.arrayContaining([fork.sessionId]) })
+    session.close()
+  })
+
+  it("keeps the agent running when a session's thinking is turned on, and off: dsh's record of the default model passes the check", async () => {
+    const before = await agentStatus(home.paths)
+    expect(before?.state).toBe('ready')
+    const session = await followed()
+    await expect(selectModel(gw, { sessionId: session.sessionId, model: MODEL, thinking: true })).resolves.toEqual({ provider: 'outcrop', model: MODEL, reasoningEffort: 'high' })
+    await promptSession(gw, { sessionId: session.sessionId, content: 'Say hello.' })
+    await eventually(() => turnEnds(session.frames).length === 1, 60_000, 'the turn to end')
+    expect(turnEnds(session.frames)).toEqual(['completed'])
+    // Off again: dsh writes the default-model row into its profile's patch layer (with thinking on, its write is
+    // refused, as Fieldbook's patch sets that row).
+    await selectModel(gw, { sessionId: session.sessionId, model: MODEL, thinking: false })
+    const profilePatch = join(dirname(home.paths.profilePackageJson), 'cordis.patch.yml')
+    await eventually(() => readFileSync(profilePatch, 'utf8').includes('- id: agent-default-model\n'), 10_000, "dsh's record of the default model")
+    expect(readFileSync(profilePatch, 'utf8')).toContain(`- id: agent-default-model\n  name: "@deepseek-ai/dsh-agent-default-model"\n  config:\n    provider: outcrop\n    model: ${MODEL}\n`)
+    // The watch checks a quarter of a second after a change, and again a second later when it met dsh's lock file.
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+    expect(await agentStatus(home.paths)).toMatchObject({ state: 'ready', dshPid: before?.dshPid })
+    // Not because the check did not run: it ran, and passed.
+    expect(readFileSync(agentFiles(home.paths).log, 'utf8')).toContain("dsh's home changed while it ran; checked again, and the check passed")
     session.close()
   })
 
