@@ -130,6 +130,26 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
+    "a site the network proxy asks about shows a card in the panel; Deny goes back to the agent, Allow only asks for VS Code's dialog",
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      const sessionId = host.state.conversation?.sessionId ?? ''
+      const folder = host.state.folder?.path
+      fake.setSiteQuestions([
+        { id: 'q1', sessionId, askingSessionId: sessionId, folder, host: 'registry.npmjs.org', port: 443, label: 'registry.npmjs.org', lan: false, addresses: ['104.16.0.1'], askedAt: new Date().toISOString() },
+      ])
+      await until(() => panelState(testing.messages.sent)?.network.some((site) => site.id === 'q1' && site.openSession) === true, 'the card in the panel')
+      // VS Code refuses to show its dialog while its tests run: nothing is allowed.
+      await host.handle({ type: 'answerSite', id: 'q1', allow: true })
+      assert.deepEqual(fake.siteAnswers, [])
+      await host.handle({ type: 'answerSite', id: 'q1', allow: false })
+      assert.deepEqual(fake.siteAnswers, [{ id: 'q1', allow: false }])
+      await until(() => panelState(testing.messages.sent)?.network.length === 0, 'the card to go')
+    },
+  ],
+  [
     "asks the server straight, never through the proxy VS Code is set to use, and says so in the panel",
     async () => {
       const proxied: string[] = []
