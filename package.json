@@ -18,7 +18,7 @@
     "build:setup": "node scripts/build-setup.mjs",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "lint": "eslint .",
-    "lint:sh": "shellcheck --shell=sh setup/linux/setup.sh && shellcheck test/vm/run.sh",
+    "lint:sh": "node scripts/lint-sh.mjs",
     "test": "vitest run",
     "test:integration": "vitest run --config test/vitest.integration.config.ts"
   },

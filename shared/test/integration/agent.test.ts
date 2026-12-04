@@ -954,14 +954,18 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
       // The review's write: a setting dsh's own settings API takes, which the check of its profile refuses. The old
       // watch waited for the folders to be quiet, and kept it live for 70 s.
       const gw = await GatewayClient.signIn(connection.launchUrl)
+      let written: number
       try {
         const row = (await describeSettings(gw)).namespaces.find((namespace) => namespace.ns === 'agent-loop')
         const current = (row?.value as Record<string, unknown> | undefined)?.['maxParallelToolCalls']
-        await updateSettings(gw, { ns: 'agent-loop', patch: { maxParallelToolCalls: (typeof current === 'number' ? current : 4) + 3 }, ...(row === undefined ? {} : { expectedRevision: row.revision }) })
+        written = Date.now()
+        // The check may stop dsh before dsh answers the write: the write's own answer is then lost, as it should be.
+        await updateSettings(gw, { ns: 'agent-loop', patch: { maxParallelToolCalls: (typeof current === 'number' ? current : 4) + 3 }, ...(row === undefined ? {} : { expectedRevision: row.revision }) }).catch(async (error: unknown) => {
+          if ((await agentStatus(target.paths))?.state === 'ready') throw error
+        })
       } finally {
         gw.close()
       }
-      const written = Date.now()
       await eventually(async () => (await agentStatus(target.paths))?.state !== 'ready', 20_000, 'dsh to be stopped')
       // A quarter of a second, and a check; seconds to spare for a busy computer.
       expect(Date.now() - written).toBeLessThan(5000)
