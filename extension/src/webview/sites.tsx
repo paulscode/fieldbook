@@ -3,9 +3,13 @@
 // stays in view whatever the conversation shows. As an approval card: neither button takes the focus when it appears,
 // a click in its first moments does nothing (useArmed), a double click is one answer (useLatch), and the message box's
 // Enter never answers it. "Allow for this session" only asks for VS Code's own dialog, which shows the host's copy.
+//
+// Below them, "Sites this session": what the open session's commands were allowed or denied, each with "Forget", which
+// takes the answer back so that the site is asked about again (a card) the next time a command reaches it. Forgetting
+// allows nothing, so it asks for no dialog; allowing is the card's, with its dialog, as the first time.
 import { useId } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import type { SiteQuestionView } from '../shared/model.ts'
+import type { AnsweredSiteView, SiteQuestionView } from '../shared/model.ts'
 import { useArmed, useLatch } from './items.tsx'
 
 type Send = (intent: Intent) => void
@@ -71,5 +75,34 @@ function SiteCard({ site, send }: { site: SiteQuestionView; send: Send }) {
         </button>
       </div>
     </div>
+  )
+}
+
+/** What a site of "Sites this session" was answered, in words. */
+export function answeredWords(site: AnsweredSiteView): string {
+  if (site.answer === 'denied') return 'Denied'
+  return site.lanAddresses.length === 0 ? 'Allowed' : `Allowed, on your local network at ${site.lanAddresses.join(', ')}`
+}
+
+/** "Sites this session": folded by default, one line in the dock; nothing while no site was answered. */
+export function SessionSites({ sites, send }: { sites: readonly AnsweredSiteView[]; send: Send }) {
+  if (sites.length === 0) return null
+  return (
+    <details className="session-sites">
+      <summary>Sites this session ({sites.length})</summary>
+      <p className="muted session-sites-note">Forget an answer to be asked again the next time a command reaches the site. Forgetting a site allowed also closes the connections open to it.</p>
+      <ul>
+        {sites.map((site) => (
+          <li key={site.key} className={`session-site ${site.answer}`}>
+            <span className="session-site-what">
+              <bdi className="session-site-label">{site.label}</bdi> <span className="session-site-answer">{answeredWords(site)}</span>
+            </span>
+            <button type="button" className="link" aria-label={`Forget ${site.label}`} title="Asked again the next time a command reaches it" onClick={() => send({ type: 'forgetSite', key: site.key })}>
+              Forget
+            </button>
+          </li>
+        ))}
+      </ul>
+    </details>
   )
 }

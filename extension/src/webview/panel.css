@@ -973,6 +973,50 @@ button.tool-line:hover:not(:disabled) {
   gap: 6px;
 }
 
+.dock > .session-sites {
+  flex: 0 50 auto;
+  min-height: 1.4em;
+  max-height: 40vh;
+  overflow-y: auto;
+  font-size: 0.9em;
+}
+
+.session-sites summary {
+  cursor: pointer;
+}
+
+.session-sites ul {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+}
+
+.session-site {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 0 8px;
+  padding: 1px 0;
+}
+
+.session-site-what {
+  overflow-wrap: anywhere;
+}
+
+/* A target of 24 px at least (WCAG 2.5.8), though the words are small. */
+.session-site button.link {
+  min-height: 24px;
+  min-width: 24px;
+}
+
+.session-site-answer {
+  color: var(--vscode-descriptionForeground);
+}
+
+.session-sites-note {
+  margin: 4px 0 0;
+}
+
 .dock > .status,
 .composer-row {
   flex-shrink: 0;
@@ -991,6 +1035,7 @@ button.tool-line:hover:not(:disabled) {
 .panel-notices,
 .dock > .todos,
 .dock > .site-cards,
+.dock > .session-sites,
 .queued,
 .box .chips,
 .approval-subject,

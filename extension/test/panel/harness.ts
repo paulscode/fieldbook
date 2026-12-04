@@ -4,6 +4,7 @@
 // stubbed: what the page posts is kept, and the host's messages are posted to the page as VS Code posts them.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import AxeBuilder from '@axe-core/playwright'
 import type { Page } from '@playwright/test'
 import { build } from 'esbuild'
 import { newNonce, panelHtml } from '../../src/host/panel/html.ts'
@@ -148,3 +149,10 @@ export const WIDTHS = [
   { name: 'narrow', width: 300, height: 760 },
   { name: 'wide', width: 560, height: 760 },
 ] as const
+
+/** axe, with WCAG 2.2 A and AA and its best practices: no finding of any impact is allowed. */
+export async function axe(page: Page): Promise<string[]> {
+  // axe would fetch the style sheets again (its preload), which the page's policy rightly refuses: it is told not to.
+  const results = await new AxeBuilder({ page }).options({ preload: false }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice']).analyze()
+  return results.violations.map((violation) => `${violation.id} (${violation.impact ?? 'no impact'}): ${violation.help}: ${violation.nodes.slice(0, 4).map((node) => `${node.target.join(' ')} ${node.failureSummary ?? ''}`.replace(/\s+/g, ' ')).join(' | ')}`)
+}

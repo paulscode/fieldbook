@@ -1,7 +1,7 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
 import { CheckpointRequestError } from '@fieldbook/shared'
-import type { CheckpointAvailability, GoalState, NetworkMode, NetworkQuestion, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, GoalState, NetworkMode, NetworkQuestion, SiteAnswer, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionMatch, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, GoalAction, GoalKeep, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
@@ -725,6 +725,23 @@ export class FakeBackend implements AgentBackend {
     // The agent drops the question once it is answered.
     this.setSiteQuestions(this.siteQuestions.filter((question) => question.id !== id))
     return allow ? 'allowed' : 'denied'
+  }
+
+  /** What the agent keeps of each session's sites, by session. */
+  readonly sitesKept = new Map<string, SiteAnswer[]>()
+  /** Every site forgotten, in order. */
+  readonly sitesForgotten: { readonly sessionId: string; readonly host: string; readonly port: number }[] = []
+
+  async sessionSites(sessionId: string): Promise<readonly SiteAnswer[]> {
+    return [...(this.sitesKept.get(sessionId) ?? [])]
+  }
+
+  async forgetSite(sessionId: string, site: { readonly host: string; readonly port: number }): Promise<'forgotten' | 'gone'> {
+    this.sitesForgotten.push({ sessionId, ...site })
+    const kept = this.sitesKept.get(sessionId) ?? []
+    const left = kept.filter((answer) => answer.site.host !== site.host || answer.site.port !== site.port)
+    this.sitesKept.set(sessionId, left)
+    return left.length < kept.length ? 'forgotten' : 'gone'
   }
 
   async dispose(): Promise<void> {

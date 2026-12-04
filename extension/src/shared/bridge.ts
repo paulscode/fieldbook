@@ -78,6 +78,11 @@ export type Intent =
    */
   | { readonly type: 'answerSite'; readonly id: string; readonly allow: boolean }
   /**
+   * Forget the open session's answer for a site (`answeredSites` in the state, by its key): it is asked about again
+   * the next time a command reaches it. The host forgets only a site its own copy of the session's list has.
+   */
+  | { readonly type: 'forgetSite'; readonly key: string }
+  /**
    * Answer the questions a question item shows: for each, the options chosen (by their place in the item's list) and
    * any text typed. The host reads the options' labels from its own copy.
    */
@@ -232,6 +237,7 @@ const TOP_KEY_SET = {
   sessions: true,
   checkpoints: true,
   network: true,
+  answeredSites: true,
 } as const satisfies Record<TopKey, true>
 const TOP_KEYS = Object.keys(TOP_KEY_SET) as readonly TopKey[]
 
@@ -567,6 +573,11 @@ function parseIntent(value: unknown): Intent | undefined {
       const allow = value['allow']
       if (!isShortText(id) || typeof allow !== 'boolean') return undefined
       return { type: 'answerSite', id, allow }
+    }
+    case 'forgetSite': {
+      const key = value['key']
+      if (!isShortText(key)) return undefined
+      return { type: 'forgetSite', key }
     }
     case 'answerQuestion': {
       const id = value['id']

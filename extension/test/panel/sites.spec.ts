@@ -2,14 +2,17 @@
 // focus when it appears, which do nothing in its first moments and send one answer per gesture, and which Enter in the
 // message box never presses; and its place in the dock, in view however long the conversation. Its look in every
 // theme, at both widths, with axe, is in states.spec.ts (fixtures site-question, site-questions-lan, site-question-other-session, site-elsewhere).
+// "Sites this session" below them: folded, and opened in every theme at both widths with axe, here.
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
 import type { Page } from '@playwright/test'
 import type { PanelState } from '../../src/shared/model.ts'
 import { ARM_MS } from '../../src/webview/items.tsx'
-import { base, conversation, finishedTurn, fixture, site } from './fixtures.ts'
-import { openPanel } from './harness.ts'
+import { answeredSites, base, conversation, finishedTurn, fixture, site } from './fixtures.ts'
+import { axe, openPanel, settle, SHOTS, WIDTHS } from './harness.ts'
 import type { Panel } from './harness.ts'
-import { DARK } from './themes.ts'
+import { DARK, THEMES } from './themes.ts'
 
 test.use({ viewport: { width: 320, height: 700 } })
 
@@ -87,4 +90,52 @@ test('goes once the host no longer has the question', async ({ page }) => {
   await expect(page.locator('.site')).toHaveCount(1)
   await panel.patch([{ op: 'set', key: 'network', value: [] }])
   await expect(page.locator('.site')).toHaveCount(0)
+})
+
+test.describe('"Sites this session"', () => {
+  const forgets = async (panel: Panel) => (await panel.intents()).filter((intent) => (intent as { type: string }).type === 'forgetSite')
+
+  test('is folded in the dock, says what each site was answered once opened, and asks the host to forget one by its key', async ({ page }) => {
+    const panel = await panelWith(page, fixture('session-sites'))
+    const list = page.locator('.dock > .session-sites')
+    await expect(list.locator('summary')).toHaveText('Sites this session (3)')
+    await expect(list.getByRole('button')).toHaveCount(0)
+    await list.locator('summary').click()
+    await expect(list.locator('li')).toHaveText([
+      'github.com AllowedForget',
+      'build-cache.internal.example-corp.lan:8443 Allowed, on your local network at 192.168.1.20, fd00::20Forget',
+      'registry.npmjs.org DeniedForget',
+    ])
+    await expect(list).toContainText('Forget an answer to be asked again the next time a command reaches the site.')
+    // Forgetting allows nothing: one click, no arming, no dialog.
+    await list.getByRole('button', { name: 'Forget registry.npmjs.org' }).click()
+    expect(await forgets(panel)).toEqual([{ type: 'forgetSite', key: 'registry.npmjs.org:443' }])
+    // It stays open as the list changes.
+    await panel.patch([{ op: 'set', key: 'answeredSites', value: answeredSites().slice(0, 2) }])
+    await expect(list.locator('summary')).toHaveText('Sites this session (2)')
+    await expect(list.locator('li')).toHaveCount(2)
+  })
+
+  test('is not there while the session has no site answered', async ({ page }) => {
+    await panelWith(page, base({ conversation: conversation(finishedTurn()) }))
+    await expect(page.locator('.session-sites')).toHaveCount(0)
+  })
+
+  for (const theme of THEMES) {
+    for (const size of WIDTHS) {
+      test(`opened, ${theme.name}, ${size.name}: axe finds nothing, and nothing overflows sideways`, async ({ page }) => {
+        await page.setViewportSize({ width: size.width, height: size.height })
+        const panel = await openPanel(page, theme)
+        await panel.state(fixture('session-sites'))
+        await page.locator('.session-sites summary').click()
+        await settle(page)
+        mkdirSync(SHOTS, { recursive: true })
+        await page.screenshot({ path: join(SHOTS, `session-sites-opened--${theme.name}--${size.name}.png`) })
+        expect(await axe(page)).toEqual([])
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
+        await expect(page.getByRole('button', { name: 'Forget registry.npmjs.org' })).toBeInViewport()
+        expect(await panel.violations()).toEqual([])
+      })
+    }
+  }
 })

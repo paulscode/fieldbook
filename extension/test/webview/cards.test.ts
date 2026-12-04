@@ -7,7 +7,7 @@ import type { TurnChanges, ApprovalItem, Item, PanelSettings, PanelState, ToolIt
 import { App } from '../../src/webview/App.tsx'
 import { ItemView } from '../../src/webview/items.tsx'
 import { Markdown } from '../../src/webview/Markdown.tsx'
-import { SiteCards } from '../../src/webview/sites.tsx'
+import { SessionSites, SiteCards } from '../../src/webview/sites.tsx'
 
 const SETTINGS: PanelSettings = { sendWithEnter: true, showThinking: 'folded' }
 const FOLDER = '/home/you/project'
@@ -145,6 +145,7 @@ describe("the session's mode, in the message box", () => {
     sessions: NO_SESSIONS,
     checkpoints: undefined,
     network: [],
+    answeredSites: [],
   })
   const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
 
@@ -181,6 +182,7 @@ describe('the folder, named in the panel', () => {
     sessions: NO_SESSIONS,
     checkpoints: undefined,
     network: [],
+    answeredSites: [],
   })
   const text = (panel: PanelState): string =>
     renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
@@ -401,6 +403,7 @@ describe('the sessions list and the waiting messages, drawn', () => {
     sessions: NO_SESSIONS,
     checkpoints: undefined,
     network: [],
+    answeredSites: [],
     ...extra,
   })
   const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
@@ -512,5 +515,24 @@ describe("the network proxy's card (PLAN §4.5)", () => {
 
   it('draws nothing without a question', () => {
     expect(renderToStaticMarkup(createElement(SiteCards, { sites: [], send: () => undefined }))).toBe('')
+  })
+})
+
+describe('"Sites this session" (PLAN §4.5)', () => {
+  it('draws nothing with no site answered, and each site, its answer and a Forget named after it otherwise', () => {
+    expect(renderToStaticMarkup(createElement(SessionSites, { sites: [], send: () => undefined }))).toBe('')
+    const markup = renderToStaticMarkup(
+      createElement(SessionSites, {
+        sites: [
+          { key: 'registry.npmjs.org:443', label: 'registry.npmjs.org', answer: 'denied', lanAddresses: [] },
+          { key: 'nas.local:443', label: 'nas.local', answer: 'allowed', lanAddresses: ['192.168.1.20'] },
+        ],
+        send: () => undefined,
+      }),
+    )
+    expect(markup).toMatch(/^<details class="session-sites"><summary>Sites this session \(2\)<\/summary>/)
+    expect(markup).toContain('aria-label="Forget registry.npmjs.org"')
+    expect(markup).toContain('Allowed, on your local network at 192.168.1.20')
+    expect(markup).not.toContain('<details class="session-sites" open')
   })
 })

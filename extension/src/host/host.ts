@@ -52,6 +52,7 @@ import { ServerMonitor } from './outcrop/monitor.ts'
 import { isInside, realPathOf, underFolder } from './paths.ts'
 import { isProtectedPath } from './approvals/protected.ts'
 import { folderHolds, shortSession, siteConfirmation, siteNotices, siteViews } from './approvals/sites.ts'
+import { SessionSites } from './approvals/session-sites.ts'
 import { BY_FOLDER_KEY, BY_RULE_KEY, byRuleKey, covers, MAX_RULES, parseRules, RULES_KEY, ruleCandidate, ruleConfirmation, ruleLabel, ruleTarget, serializeRules } from './approvals/rules.ts'
 import { BUSY_TEXT, NO_SCOPE_TEXT, parseWebFolders, RESTART_TEXT, WEB_FOLDERS_KEY, WEB_NO_ASK_KEY, webSearchDialog } from './web-search.ts'
 import type { CommandsReach } from './web-search.ts'
@@ -361,6 +362,13 @@ export class FieldbookHost {
   #siteQuestions: readonly NetworkQuestion[] = []
   /** Sites whose "Allow for this session" dialog is open: one dialog per question, however often the page asks. */
   readonly #siteConfirming = new Set<string>()
+  /** "Sites this session": what the open session's commands were allowed or denied, to forget an answer. */
+  readonly #sessionSites = new SessionSites({
+    list: async (sessionId) => (this.#backend === undefined ? [] : this.#backend.sessionSites(sessionId)),
+    forget: async (sessionId, site) => (this.#backend === undefined ? 'gone' : this.#backend.forgetSite(sessionId, site)),
+    changed: () => this.#refresh(),
+    log: { info: (line) => this.#env.log.info(line), warn: (line) => this.#env.log.warn(line) },
+  })
   #otherRequests = new Map<string, OtherInteraction>()
   #notices = new Map<string, PanelNotice>()
   /**
@@ -592,6 +600,9 @@ export class FieldbookHost {
           return
         case 'answerSite':
           await this.answerSite(intent.id, intent.allow)
+          return
+        case 'forgetSite':
+          await this.#sessionSites.forget(intent.key)
           return
         case 'answerQuestion':
           await this.answerQuestion(intent.id, intent.answers)
@@ -2520,8 +2531,9 @@ export class FieldbookHost {
         if (request.interaction.sessionId === this.#controller?.sessionId) this.#controller.addQuestion(request)
         this.#refresh()
       }),
-      backend.onSiteQuestions((questions) => {
+      backend.onSiteQuestions((questions, mode) => {
         this.#siteQuestions = questions
+        this.#sessionSites.questionsChanged(mode)
         this.#refresh()
       }),
       backend.onOtherRequest((request) => {
@@ -2857,6 +2869,7 @@ export class FieldbookHost {
     this.#applyRules()
     this.#applyWebChoice()
     this.#watchCheckpoints()
+    this.#sessionSites.follow(this.#controller?.sessionId)
     const open = this.#controller
     if (open !== undefined && this.#backend?.capabilities.goals === true) this.#goals.observe(open, (mode) => offeredModes(this.#env.settings()).some((option) => option.mode === mode))
     if (this.#handoff !== undefined) void this.#handOff()
@@ -3012,6 +3025,7 @@ export class FieldbookHost {
       privacy: this.#privacyNotes(),
       sessions: this.#sessionsView(),
       checkpoints: this.#checkpointsView(),
+      answeredSites: this.#blocker === undefined ? this.#sessionSites.views : [],
       network: this.#blocker === undefined ? siteViews(this.#siteQuestions, (cwd) => this.#siteHere(cwd), projection?.conversation.sessionId, (id) => this.#sessionName(id)) : [],
     }
   }

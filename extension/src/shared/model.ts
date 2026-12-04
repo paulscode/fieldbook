@@ -913,6 +913,21 @@ export interface SiteQuestionView {
   readonly allowedAsInternet: boolean
 }
 
+/**
+ * A site the open session's commands were allowed or denied through Fieldbook's proxy (PLAN §4.5), as the agent keeps
+ * it: "Sites this session", where the person can forget the answer, to be asked again the next time a command
+ * reaches the site. Forgetting allows nothing by itself: allowing takes the question's card, and VS Code's dialog.
+ */
+export interface AnsweredSiteView {
+  /** The host's name for it, `host:port`: what the page sends back to forget it. */
+  readonly key: string
+  /** The site as the person reads it: the host, with `:port` when the port is not 443; hidden characters named. */
+  readonly label: string
+  readonly answer: 'allowed' | 'denied'
+  /** Allowed on the person's local network, at these addresses only; empty otherwise. */
+  readonly lanAddresses: readonly string[]
+}
+
 /** Everything the panel draws. */
 export interface PanelState {
   /** When set, the panel draws this alone. */
@@ -936,4 +951,6 @@ export interface PanelState {
   readonly checkpoints: CheckpointsView | undefined
   /** Sites commands of sessions in this folder want to reach, waiting for the person's answer, oldest first. */
   readonly network: readonly SiteQuestionView[]
+  /** The sites the open session's commands were allowed or denied, by name. */
+  readonly answeredSites: readonly AnsweredSiteView[]
 }

@@ -42,6 +42,7 @@ function state(conv: Conversation | undefined, extra: Partial<PanelState> = {}):
     sessions: NO_SESSIONS,
     checkpoints: undefined,
     network: [],
+    answeredSites: [],
     ...extra,
   }
 }
@@ -258,6 +259,7 @@ describe("what the panel sends is checked before the host acts on it", () => {
     expect(parsePanelMessage({ type: 'intent', intent: { type: 'answerApproval', id: 'call_1', decision: 'allow-once' } })?.type).toBe('intent')
     expect(parsePanelMessage({ type: 'intent', intent: { type: 'answerSite', id: 'q1', allow: true } })).toEqual({ type: 'intent', intent: { type: 'answerSite', id: 'q1', allow: true } })
     expect(parsePanelMessage({ type: 'intent', intent: { type: 'answerSite', id: 'q1', allow: false } })).toEqual({ type: 'intent', intent: { type: 'answerSite', id: 'q1', allow: false } })
+    expect(parsePanelMessage({ type: 'intent', intent: { type: 'forgetSite', key: 'registry.npmjs.org:443' } })).toEqual({ type: 'intent', intent: { type: 'forgetSite', key: 'registry.npmjs.org:443' } })
     expect(parsePanelMessage({ type: 'intent', intent: { type: 'openFile', path: 'src/a.ts', line: 3 } })).toEqual({ type: 'intent', intent: { type: 'openFile', path: 'src/a.ts', line: 3 } })
   })
 
@@ -274,6 +276,9 @@ describe("what the panel sends is checked before the host acts on it", () => {
       { type: 'intent', intent: { type: 'answerSite', id: 'q1' } },
       { type: 'intent', intent: { type: 'answerSite', id: '', allow: true } },
       { type: 'intent', intent: { type: 'answerSite', id: 'x'.repeat(10_000), allow: true } },
+      { type: 'intent', intent: { type: 'forgetSite', key: '' } },
+      { type: 'intent', intent: { type: 'forgetSite', key: 443 } },
+      { type: 'intent', intent: { type: 'forgetSite', key: 'x'.repeat(10_000) } },
       { type: 'intent', intent: { type: 'newSession', mode: 'yolo', thinking: false } },
       { type: 'intent', intent: { type: 'openFile', path: '', line: 1 } },
       { type: 'intent', intent: { type: 'openFile', path: 'a', line: 0 } },

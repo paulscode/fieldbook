@@ -24,6 +24,7 @@ import type {
   UndoPlan,
   NetworkMode,
   NetworkQuestion,
+  SiteAnswer,
 } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import type { ConnectionState } from './connection.ts'
@@ -225,6 +226,10 @@ export interface AgentBackend {
   onSiteQuestions(listener: (questions: readonly NetworkQuestion[], mode: NetworkMode) => void): Disposable
   /** Allow a site for its session, or deny it: `gone` when the question no longer waits. */
   answerSiteQuestion(id: string, allow: boolean): Promise<'allowed' | 'denied' | 'gone'>
+  /** What a session's commands were allowed or denied, site by site (its subagents' answers are its own). */
+  sessionSites(sessionId: string): Promise<readonly SiteAnswer[]>
+  /** Forget a session's answer for a site: asked again next time. `gone` when there was none. */
+  forgetSite(sessionId: string, site: { readonly host: string; readonly port: number }): Promise<'forgotten' | 'gone'>
   /** Close this window's connection; the agent keeps running. */
   dispose(): Promise<void>
 }

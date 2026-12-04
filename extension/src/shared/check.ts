@@ -9,6 +9,7 @@ import type {
   Action,
   ActionId,
   AgentView,
+  AnsweredSiteView,
   ApprovalItem,
   Blocker,
   BlockerKind,
@@ -427,6 +428,13 @@ const isSiteQuestion = record<SiteQuestionView>({
   allowedAsInternet: isBoolean,
 })
 
+const isAnsweredSite = record<AnsweredSiteView>({
+  key: isString,
+  label: isString,
+  answer: oneOf('allowed', 'denied'),
+  lanAddresses: arrayOf(isString),
+})
+
 /** Every field of the state but the conversation: a `set` patch is checked by its key's guard. */
 export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversation'>]-?: Guard<PanelState[K]> } = {
   blocker: optional(isBlocker),
@@ -441,6 +449,7 @@ export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversat
   sessions: isSessions,
   checkpoints: optional(isCheckpoints),
   network: arrayOf(isSiteQuestion),
+  answeredSites: arrayOf(isAnsweredSite),
 }
 
 export const isPanelState = record<PanelState>({ ...STATE_FIELDS, conversation: optional(isConversation) })

@@ -33,9 +33,11 @@ import {
   unarchiveSession,
   updateQueue,
   answerNetworkQuestion,
+  forgetNetworkSite,
+  networkSites,
   watchNetworkQuestions,
 } from '@fieldbook/shared'
-import type { CheckpointAvailability, GoalState, NetworkMode, NetworkQuestion, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, GoalState, NetworkMode, NetworkQuestion, SiteAnswer, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionEvent, SessionMatch, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import { FolderRefusedError } from './AgentBackend.ts'
@@ -459,6 +461,14 @@ export class GatewayBackend implements AgentBackend {
     // A window's answer is always kept: never left to another client ('waiting' comes only of a no for this once).
     const outcome = await answerNetworkQuestion(this.#options.paths, id, allow)
     return outcome === 'waiting' ? 'gone' : outcome
+  }
+
+  sessionSites(sessionId: string): Promise<readonly SiteAnswer[]> {
+    return networkSites(this.#options.paths, sessionId)
+  }
+
+  forgetSite(sessionId: string, site: { readonly host: string; readonly port: number }): Promise<'forgotten' | 'gone'> {
+    return forgetNetworkSite(this.#options.paths, sessionId, site)
   }
 
   #stopWatchingSites(): void {

@@ -15,7 +15,7 @@ import { budgetNotice, HANDOFF_WAITING } from '../../src/host/meter.ts'
 import { decide, rateLine, rateNotice, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
 import { FULL_ACCESS_PAUSED } from '../../src/host/goals.ts'
 import { NO_SCOPE_TEXT, RESTART_TEXT } from '../../src/host/web-search.ts'
-import type { ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, PanelNotice, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, SiteQuestionView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
+import type { AnsweredSiteView, ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, PanelNotice, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, SiteQuestionView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
 /** The page's clock is fixed here: 14:02 on 2 December 2026, UTC. */
 export const NOW = Date.UTC(2026, 11, 2, 14, 2, 0)
@@ -235,6 +235,7 @@ export function base(extra: Partial<PanelState> = {}): PanelState {
     sessions: NO_SESSIONS,
     checkpoints: undefined,
     network: [],
+    answeredSites: [],
     ...extra,
   }
 }
@@ -287,6 +288,15 @@ function phase(activity: Partial<Activity>, facts: { server?: Partial<ServerFact
 }
 
 /** A site a command waits to reach through Fieldbook's proxy (PLAN §4.5). */
+/** "Sites this session": one denied, one allowed, one allowed on the local network with a long name. */
+export function answeredSites(): AnsweredSiteView[] {
+  return [
+    { key: 'github.com:443', label: 'github.com', answer: 'allowed', lanAddresses: [] },
+    { key: 'build-cache.internal.example-corp.lan:8443', label: 'build-cache.internal.example-corp.lan:8443', answer: 'allowed', lanAddresses: ['192.168.1.20', 'fd00::20'] },
+    { key: 'registry.npmjs.org:443', label: 'registry.npmjs.org', answer: 'denied', lanAddresses: [] },
+  ]
+}
+
 export function site(extra: Partial<SiteQuestionView> = {}): SiteQuestionView {
   return { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true, session: 'Add tests for parse()', lookedUp: true, allowedAsInternet: false, ...extra }
 }
@@ -543,6 +553,11 @@ export const SAFETY: readonly Fixture[] = [
     name: 'site-question-other-session',
     about: 'another session of this folder asks by name, before its name is looked up',
     state: running([], phase({ running: true }), {}, { network: [site({ openSession: false, session: 'Fix the build', lookedUp: false, addresses: [] })] }),
+  },
+  {
+    name: 'session-sites',
+    about: '"Sites this session", folded in the dock: what the open session\'s commands were allowed and denied',
+    state: base({ conversation: conversation(finishedTurn()), answeredSites: answeredSites() }),
   },
   {
     name: 'site-elsewhere',
