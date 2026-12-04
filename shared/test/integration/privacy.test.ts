@@ -1,17 +1,17 @@
-// The privacy test (PLAN §7, "Privacy"): a scripted session, the agent and everything it starts under a connection
-// trace, must reach no address but the test server's. The supervisor is started under `strace -f`, so the trace holds
-// every connect(), sendto(), sendmsg() and bind() of the supervisor, the pinned dsh, its workers, the sandbox script,
-// bwrap and the commands the model runs in the sandbox, from the start of the agent to its stop. The session has a
-// turn with tool calls, one of them a command in the sandbox.
+// The privacy test (PLAN §7, "Privacy"): a scripted session, the agent and everything it starts under a trace, must
+// reach no address but the test server's. The supervisor is started under `strace -f`, so the trace holds every
+// network call, every program started and every process made (with its network namespace) of the supervisor, the
+// pinned dsh, its workers, the sandbox script, bwrap and the commands the model runs in the sandbox, from the start of
+// the agent to its stop. The session has a turn with tool calls, one of them a command in the sandbox.
 //
-// Each address in the trace must be the test server's (FIELDBOOK_TEST_SERVER), a socket of the traced processes' own,
-// or one of the few Unix sockets of this computer's that connection-trace.ts allows, each with its reason. Anything
-// else fails the test, with the trace's lines for it; a name lookup through a resolver is anything else.
+// Each address in the trace must be the test server's (FIELDBOOK_TEST_SERVER), a socket of the traced processes' own
+// in the same network namespace, or one of the few Unix sockets of this computer's that connection-trace.ts allows,
+// each with its reason; nothing may ask systemd to start a unit, and no ring of io_uring may be set up but Node's.
+// Anything else fails the test, with the trace's lines for it; a name lookup through a resolver is anything else.
 //
 // Needs the integration settings (helpers.ts), strace, and a bwrap that can make its sandbox here (for the command in
 // the sandbox); skipped otherwise. ptrace of the test's own children needs no privilege (Yama's scope 1 allows it).
-// It is one of the two gates for moving the dsh pin, with the contract test (test/README.md). With
-// FIELDBOOK_PRIVACY_EXECVE=1 the trace holds each program started too, to tell which made a connection it refuses.
+// It is one of the two gates for moving the dsh pin, with the contract test (test/README.md).
 import { spawnSync } from 'node:child_process'
 import { accessSync, constants, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { lookup } from 'node:dns/promises'
@@ -23,7 +23,7 @@ import { writeInstall } from '../../src/agent/install.ts'
 import { createSession, promptSession, sessionEvents, sessionState } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
 import { eventually, integrationSettings, makeHome, scripted, supervisorFor, testInstall } from './helpers.ts'
-import { judgeTrace } from './connection-trace.ts'
+import { judgeTrace, TRACE_OPTIONS } from './connection-trace.ts'
 import type { TestHome } from './helpers.ts'
 
 vi.setConfig({ testTimeout: 240_000, hookTimeout: 180_000 })
@@ -88,7 +88,7 @@ describe.skipIf(SKIPPED !== undefined)(`the agent's connections, traced${SKIPPED
     const plain = supervisorFor(home)
     // strace starts the supervisor and follows it and every process it starts, to the end of the last; the shell
     // around it says when that is.
-    const traced = [STRACE, '-f', '-qq', '-s', '512', '-yy', '-e', `trace=connect,sendto,sendmsg,bind,listen${process.env['FIELDBOOK_PRIVACY_EXECVE'] === '1' ? ',execve' : ''}`, '-e', 'signal=none', '-o', traceFile, '--', plain.command, ...plain.args]
+    const traced = [STRACE, ...TRACE_OPTIONS, '-o', traceFile, '--', plain.command, ...plain.args]
     connection = await findOrStartAgent(home.paths, {
       supervisor: { command: '/bin/sh', args: ['-c', '"$@"; echo "$?" > "$0"', doneFile, ...traced], env: plain.env },
       client: 'cli',
@@ -145,6 +145,6 @@ describe.skipIf(SKIPPED !== undefined)(`the agent's connections, traced${SKIPPED
     // server), and the trace followed into the sandbox, where the proxy's forwarder opened its port for the command.
     expect(judged.toServer).toBeGreaterThan(0)
     expect(judged.allowed.some((contact) => contact.call === 'connect' && contact.kind === 'inet' && contact.port !== port && contact.host?.startsWith('127.') === true)).toBe(true)
-    expect(judged.allowed.some((contact) => contact.call === 'bind' && contact.kind === 'inet' && contact.port === 3128)).toBe(true)
+    expect(judged.allowed.some((contact) => contact.call === 'bind' && contact.kind === 'inet' && contact.port === 3128 && contact.netns !== 'host')).toBe(true)
   })
 })
