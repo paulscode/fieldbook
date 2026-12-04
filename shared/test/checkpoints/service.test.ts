@@ -471,4 +471,32 @@ describe('CheckpointService', () => {
     const state = JSON.parse(await readFile(join(root, (await readdir(root))[0] ?? '', 'state.json'), 'utf8')) as { turns: { sessionId: string }[] }
     for (const record of state.turns) expect(Buffer.byteLength(JSON.stringify(record))).toBeLessThanOrEqual(MAX_TURN_BYTES)
   })
+
+  it("never pushes the person's turns out for what the snapshots of a hostile folder name", async () => {
+    const { MAX_STATE_BYTES } = await import('../../src/checkpoints/service.ts')
+    for (let index = 1; index <= 3; index += 1) await turn('PERSON', index, async () => writeFile(join(project, 'a.txt'), `a${index}\n`))
+    // One command: 200 small repositories under a folder named with characters JSON escapes six times over.
+    const ctl = '\u0001'.repeat(240)
+    const folder = join(project, ctl, ctl, ctl)
+    for (let index = 0; index < 200; index += 1) {
+      const repo = join(folder, String(index).padStart(3, '0'), '.git')
+      await mkdir(join(repo, 'objects'), { recursive: true })
+      await mkdir(join(repo, 'refs'))
+      await writeFile(join(repo, 'HEAD'), 'ref: refs/heads/main\n')
+    }
+    // The model's next turns, each changing one small file: every snapshot finds the 200 repositories again. Its names
+    // are kept within their size; and a state file kept smaller than all of them (here, a tenth of the real cap)
+    // shrinks the snapshot records of ended turns, never a turn.
+    const small = Math.round(MAX_STATE_BYTES / 10)
+    service = new CheckpointService({ root, settings: async () => settings, refusal: () => undefined, log: () => undefined, maxStateBytes: small })
+    for (let index = 1; index <= 40; index += 1) await turn('MODEL', index, async () => writeFile(join(project, 'm.txt'), `${index}\n`))
+    expect((await service.turns(project, 'PERSON')).turns.map((record) => record.turn)).toEqual([1, 2, 3])
+    expect((await service.turns(project, 'MODEL')).turns).toHaveLength(40)
+    const state = await readFile(join(root, (await readdir(root))[0] ?? '', 'state.json'), 'utf8')
+    expect(Buffer.byteLength(state)).toBeLessThanOrEqual(small)
+    expect(state).toContain('"shrunk":true')
+    // Undo of an ended turn still works from its record.
+    const plan = await service.undoPlan(project, 'PERSON', 3)
+    expect(plan.entries.map((entry) => entry.path)).toEqual(['a.txt'])
+  }, 120_000)
 })

@@ -112,6 +112,8 @@ export interface CheckpointServiceOptions {
    */
   readonly busyIn?: (folder: string) => Promise<string | undefined>
   readonly log: (line: string) => void
+  /** The most a folder's state file holds: MAX_STATE_BYTES, by default (tests make it small). */
+  readonly maxStateBytes?: number
   /** The most files a snapshot takes: MAX_FILES, by default (tests make it small). */
   readonly maxFiles?: number
   /** How git is found (findGit, by default). */
@@ -140,9 +142,16 @@ class Folder {
   /** Until when the folder is known to have too many files: snapshots are refused at once meanwhile. */
   tooManyUntil = 0
 
-  constructor(repo: ShadowRepo, state: FolderState) {
+  /** The snapshots the tracker holds now (pinned): their records are never shrunk. */
+  readonly #held: () => ReadonlySet<string>
+
+  readonly #maxBytes: number
+
+  constructor(repo: ShadowRepo, state: FolderState, held: () => ReadonlySet<string> = () => new Set(), maxBytes = MAX_STATE_BYTES) {
     this.repo = repo
     this.state = state
+    this.#held = held
+    this.#maxBytes = maxBytes
   }
 
   serial<T>(task: () => Promise<T>): Promise<T> {
@@ -153,10 +162,24 @@ class Folder {
 
   async save(): Promise<void> {
     if (this.state.turns.length > MAX_TURNS) this.state.turns = this.state.turns.slice(-MAX_TURNS)
-    // At most MAX_STATE_BYTES: first the largest turns' lists of files go (their counts and protected files stay), and
-    // only when every list is gone do the oldest turns.
+    // At most its cap (MAX_STATE_BYTES). First the names snapshots of ended turns keep (nested repositories, files too large, the
+    // fingerprints of .git): an ended turn's record has what it needs of them already; then the largest turns' lists
+    // of files (their counts and protected files stay); and only when every list is gone do the oldest turns.
     let size = Buffer.byteLength(JSON.stringify(this.state))
-    while (size > MAX_STATE_BYTES) {
+    if (size > this.#maxBytes) {
+      const held = this.#held()
+      const open = new Set(this.state.turns.filter((record) => record.endedAt === null).flatMap((record) => [record.before, record.after]))
+      const recent = new Set(this.state.snapshots.slice(-2).map((snapshot) => snapshot.id))
+      this.state.snapshots = this.state.snapshots.map((snapshot) => {
+        if (size <= this.#maxBytes || held.has(snapshot.id) || open.has(snapshot.id) || recent.has(snapshot.id)) return snapshot
+        const before = Buffer.byteLength(JSON.stringify(snapshot))
+        const shrunk: SnapshotRecord = { ...snapshot, nested: [], skipped: [], git: {}, protectedPrefixes: [], shrunk: true }
+        size -= before - Buffer.byteLength(JSON.stringify(shrunk))
+        return shrunk
+      })
+      size = Buffer.byteLength(JSON.stringify(this.state))
+    }
+    while (size > this.#maxBytes) {
       const listed = this.state.turns.filter((record) => (record.view?.files.length ?? 0) > 0)
       const largest = listed.sort((one, other) => Buffer.byteLength(JSON.stringify(other.view?.files)) - Buffer.byteLength(JSON.stringify(one.view?.files)))[0]
       if (largest !== undefined && largest.view !== null) largest.view = { ...largest.view, files: [] }
@@ -226,7 +249,7 @@ export class CheckpointService {
         const repo = await ShadowRepo.open(tool, this.#options.root, real)
         const empty: FolderState = { version: 1, folder: real, snapshots: [], turns: [] }
         const state = await repo.readState(empty, (value) => parseFolderState(value, real))
-        return new Folder(repo, state)
+        return new Folder(repo, state, () => new Set(this.#pins.keys()), this.#options.maxStateBytes)
       })()
       this.#folders.set(real, opened)
       // A failure is not kept: git may be installed, the setting turned on.
@@ -428,7 +451,15 @@ export class CheckpointService {
     const { raw } = await opened.repo.diff(before.tree, after.tree)
     const paths = raw.map((change) => change.path)
     const live = await opened.repo.entries(now.tree, paths)
-    const skipped = new Set([...before.skipped, ...after.skipped, ...now.skipped])
+    // Too large to keep: as the snapshots and the turn's record name them, and, whatever their names lists kept, any
+    // file of the turn that is too large on disk now (never put back over, never removed).
+    const skipped = new Set([...before.skipped, ...after.skipped, ...now.skipped, ...(record.view?.skipped ?? [])])
+    const { maxFileBytes } = await this.#options.settings()
+    for (const path of paths) {
+      if (skipped.has(path) || !isSafeRelative(path)) continue
+      const status = await lstat(join(opened.state.folder, ...path.split('/'))).catch(() => undefined)
+      if (status?.isFile() === true && status.size > maxFileBytes) skipped.add(path)
+    }
     const plan = undoPlan({
       sessionId: record.sessionId,
       turn: record.turn,
@@ -437,8 +468,9 @@ export class CheckpointService {
       now: live,
       skipped,
       attribution: { otherSessions: record.otherSessions, backgroundCommands: record.backgroundCommands, own: new Set(record.own), others: new Set(record.others) },
-      protectedGit: changedGitFiles(before.git, after.git),
-      newRepos: newRepositories(before.nested, after.nested),
+      // As the turn's record has them, taken when it ended: its snapshots' own lists may have been shrunk since.
+      protectedGit: record.view?.protectedGit ?? changedGitFiles(before.git, after.git),
+      newRepos: record.view?.newRepos ?? newRepositories(before.nested, after.nested),
       late: record.late,
       protectedPrefixes: [...new Set([...(before.protectedPrefixes ?? []), ...(after.protectedPrefixes ?? []), ...(now.protectedPrefixes ?? [])])],
     })
@@ -592,7 +624,7 @@ export class CheckpointService {
       try {
         const repo = await ShadowRepo.open(tool, this.#options.root, folder)
         const state = await repo.readState<FolderState>({ version: 1, folder, snapshots: [], turns: [] }, (value) => parseFolderState(value, folder))
-        const opened = new Folder(repo, state)
+        const opened = new Folder(repo, state, () => new Set(this.#pins.keys()), this.#options.maxStateBytes)
         this.#folders.set(folder, Promise.resolve(opened))
         folders.push(opened)
       } catch (error) {

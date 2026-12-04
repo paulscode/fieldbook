@@ -28,8 +28,20 @@ export const MAX_FILES = 200_000
 export const FIRST_SNAPSHOT_MS = 15 * 60_000
 export const SNAPSHOT_MS = 5 * 60_000
 
-/** The most skipped files and nested repositories a snapshot records by name. */
-const MAX_NAMED = 200
+/** The most bytes of names (skipped files, nested repositories, protected prefixes) a snapshot keeps in each list. */
+export const MAX_NAMES_BYTES = 16 * 1024
+
+/** The names of a list that fit in MAX_NAMES_BYTES, in order. */
+export function namesWithin(names: readonly string[]): string[] {
+  const kept: string[] = []
+  let size = 0
+  for (const name of names) {
+    size += Buffer.byteLength(JSON.stringify(name)) + 1
+    if (size > MAX_NAMES_BYTES) break
+    kept.push(name)
+  }
+  return kept
+}
 
 /** The most bytes of one of the project's .git files read for its fingerprint. */
 const GIT_FILE_BYTES = 1024 * 1024
@@ -46,8 +58,14 @@ export interface SnapshotRecord {
   readonly doneAt: number
   /** Files left out for their size. */
   readonly skipped: readonly string[]
-  /** Folders that are repositories of their own, left out. */
+  /** Folders that are repositories of their own, left out: as many names as MAX_NAMES_BYTES holds. */
   readonly nested: readonly string[]
+  /** How many there were, named or not. */
+  readonly nestedTotal?: number
+  /** How many files were left out for their size, named or not. */
+  readonly skippedTotal?: number
+  /** The state file's cap shrank this record: its lists are empty, and the turn that used it has what it needed. */
+  readonly shrunk?: boolean
   /** Fingerprints of the project's own .git files: `.git/config`, `.git/hooks/<name>`, or `.git` when it is a file. */
   readonly git: Readonly<Record<string, string>>
   /** Some files could not be read (no permission): they are as they were in the snapshot before. */
@@ -184,8 +202,10 @@ export class ShadowRepo {
         tree,
         startedAt,
         doneAt: Date.now(),
-        skipped: big.slice(0, MAX_NAMED),
-        nested: [...new Set([...nested, ...nestedTracked])].sort().slice(0, MAX_NAMED),
+        skipped: namesWithin(big),
+        skippedTotal: big.length,
+        nested: namesWithin([...new Set([...nested, ...nestedTracked])].sort()),
+        nestedTotal: new Set([...nested, ...nestedTracked]).size,
         git: prints,
         unreadable: added.code !== 0,
         protectedPrefixes: prefixes,
@@ -396,7 +416,7 @@ export async function gitFingerprints(folder: string): Promise<{ prints: Record<
       else for (const [key, print] of Object.entries(await fingerprintsUnder(named))) prints[`outside:${key}`] = print
     }
   }
-  return { prints, prefixes: [...new Set(prefixes)].sort() }
+  return { prints, prefixes: namesWithin([...new Set(prefixes)].sort()) }
 }
 
 /** The most bytes of fingerprints a snapshot records by name; the rest are folded into one, so a change still shows. */
@@ -429,8 +449,8 @@ async function namedByConfig(file: string, folder: string, dotGit: string): Prom
   const named: string[] = []
   let section = ''
   for (const raw of text.split('\n')) {
-    // A comment ends a line, unless it is inside quotes (a command may hold a # or a ;).
-    let line = (raw.includes('"') ? raw : raw.replace(/[;#].*$/, '')).trim()
+    // A comment ends a line where it begins outside quotes (a command may hold a # or a ; inside them).
+    let line = withoutComment(raw).trim()
     // A section's header, and whatever setting follows it on the same line.
     const header = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"(?:[^"\\]|\\.)*")?\s*\]\s*(.*)$/.exec(line)
     if (header !== null) {
@@ -445,12 +465,30 @@ async function namedByConfig(file: string, folder: string, dotGit: string): Prom
     if (section === 'core' && key === 'hookspath') named.push(isAbsolute(value) ? value : join(folder, value))
     else if ((section === 'include' || section === 'includeif') && key === 'path') named.push(isAbsolute(value) ? value : join(dotGit, value))
     else if (isProgramSetting(section, key, value)) {
-      // The program a setting runs, when it is named by a path (git runs it from the top of the work tree).
-      const program = (value.startsWith('!') ? value.slice(1) : value).trim().split(/\s+/)[0]?.replace(/^['"]|['"]$/g, '') ?? ''
-      if (program.includes('/')) named.push(isAbsolute(program) ? program : join(folder, program))
+      // Every path the command names, the program and what it is given (`sh tools/fsmon.sh`): git runs it from the top
+      // of the work tree, so a relative one is in the folder.
+      for (const word of (value.startsWith('!') ? value.slice(1) : value).split(/\s+/)) {
+        const path = word.replace(/^['"]+|['"]+$/g, '')
+        if (path.includes('/') && !/^[a-z][a-z0-9+.-]*:\/\//i.test(path)) named.push(isAbsolute(path) ? path : join(folder, path))
+      }
     }
   }
   return named.slice(0, 40)
+}
+
+/** A line of a git config file without its comment: from the first `#` or `;` outside double quotes. */
+export function withoutComment(line: string): string {
+  let quoted = false
+  for (let index = 0; index < line.length; index += 1) {
+    const character = line[index]
+    if (character === '\\') {
+      index += 1
+      continue
+    }
+    if (character === '"') quoted = !quoted
+    else if (!quoted && (character === '#' || character === ';')) return line.slice(0, index)
+  }
+  return line
 }
 
 /** A setting of a git config file whose value is a program git runs. */

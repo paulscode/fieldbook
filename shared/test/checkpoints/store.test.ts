@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { changedFiles, changedGitFiles, newRepositories } from '../../src/checkpoints/changes.ts'
 import { findGit, GIT_FOLDERS, gitConfigArgs, gitEnvironment, isRecentEnough, isTrustedPath } from '../../src/checkpoints/git.ts'
 import type { GitTool } from '../../src/checkpoints/git.ts'
-import { INFO_ATTRIBUTES, ShadowRepo } from '../../src/checkpoints/store.ts'
+import { INFO_ATTRIBUTES, MAX_NAMES_BYTES, ShadowRepo, withoutComment } from '../../src/checkpoints/store.ts'
 
 let base = ''
 let project = ''
@@ -372,5 +372,32 @@ describe('ShadowRepo', () => {
     tree['/nix/store'] = stat(0, 0o41775)
     tree['/nix/store/abc-git/git'] = stat(0, 0o100777, false)
     expect(await isTrustedPath('/nix/store/abc-git/git', { look })).toBe(false)
+  })
+
+  it("strips a comment outside quotes on a line with quotes, and names every path a program setting's command gives", async () => {
+    expect(withoutComment('\tfsmonitor = "sh tools/a.sh" # the "monitor"')).toBe('\tfsmonitor = "sh tools/a.sh" ')
+    expect(withoutComment('\tx = "!echo a#b;c" ; note')).toBe('\tx = "!echo a#b;c" ')
+    projectGit('init', '-q')
+    const config = join(project, '.git', 'config')
+    await writeFile(config, `${await readFile(config, 'utf8')}[core]\n\tfsmonitor = sh tools/fsmon.sh ; "a comment" ./also.sh\n[filter "x"]\n\tclean = "python3 scripts/clean.py --in lib/data" # "quoted" note\n`)
+    const repo = await ShadowRepo.open(tool, root, project)
+    const snapshot = await repo.snapshot({ maxFileBytes: 1024 })
+    expect(snapshot.protectedPrefixes).toEqual(['lib/data', 'scripts/clean.py', 'tools/fsmon.sh'])
+  })
+
+  it('keeps the names of nested repositories within its size, with their count', async () => {
+    const long = 'n'.repeat(200)
+    for (let index = 0; index < 120; index += 1) {
+      const folder = join(project, `${long}${index}`)
+      await mkdir(join(folder, '.git'), { recursive: true })
+      await writeFile(join(folder, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+      await mkdir(join(folder, '.git', 'objects'))
+      await mkdir(join(folder, '.git', 'refs'))
+    }
+    const repo = await ShadowRepo.open(tool, root, project)
+    const snapshot = await repo.snapshot({ maxFileBytes: 1024 })
+    expect(snapshot.nestedTotal).toBe(120)
+    expect(snapshot.nested.length).toBeLessThan(120)
+    expect(Buffer.byteLength(JSON.stringify(snapshot.nested))).toBeLessThanOrEqual(MAX_NAMES_BYTES)
   })
 })
