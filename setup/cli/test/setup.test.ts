@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_MODEL, fieldbookPaths, parseHealth, parseStatus, writeToken } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { commandsNetwork, modelOf, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
+import { commandsNetwork, modelOf, optionsFor, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
@@ -34,6 +34,13 @@ describe('what setup decides', () => {
     // "Allowed" that setup set because the sandbox could not ask: back to asking, now that it can.
     expect(commandsNetwork('allow', WORKS, { ...install, sandbox: null })).toBe('ask')
     expect(commandsNetwork('allow', WORKS, { ...install, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [], unusable: { ask: 'x' } } })).toBe('ask')
+  })
+
+  it("keeps the options the person or the panel chose when it writes config.json again: ~/.agents and web search", () => {
+    expect(optionsFor(undefined, 'ask')).toEqual({ commandsNetwork: 'ask', useAgentsHome: false })
+    expect(optionsFor({ commandsNetwork: 'allow', useAgentsHome: true, webSearch: true }, 'ask')).toEqual({ commandsNetwork: 'ask', useAgentsHome: true, webSearch: true })
+    // Off is left out, as the panel leaves it: the file then hashes as one that never had it.
+    expect(optionsFor({ commandsNetwork: 'ask', useAgentsHome: false, webSearch: false }, 'ask')).toEqual({ commandsNetwork: 'ask', useAgentsHome: false })
   })
 
   it("takes the model from the server: its ID and images from /health, its context the smallest of this model's presets", () => {
