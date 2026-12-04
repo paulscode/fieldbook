@@ -1357,5 +1357,25 @@ describe('what the final pass found', () => {
     await h.dispose()
   })
 
+  it('leaves the open session when another window archived it, refuses to send to it, and offers Restore', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.send('Hello', [])
+    await until(() => h.state.conversation?.items.some((item) => item.kind === 'summary') === true, 'the answer')
+    const id = h.state.conversation?.sessionId ?? ''
+    const prompts = backend.prompts.length
+    backend.archived.add(id)
+    await h.send('Go on', [])
+    expect(backend.prompts.length).toBe(prompts)
+    expect(h.state.conversation).toBeUndefined()
+    const notice = h.state.notices.find((candidate) => candidate.id === 'session-archived')
+    expect(notice).toMatchObject({ actions: [{ id: 'restoreSession', label: 'Restore', target: id }] })
+    await h.handle({ type: 'action', action: 'restoreSession', target: id })
+    expect(backend.archived.has(id)).toBe(false)
+    expect(h.state.conversation?.sessionId).toBe(id)
+    expect(h.state.notices.some((candidate) => candidate.id === 'session-archived')).toBe(false)
+    await h.dispose()
+  })
+
 })
 

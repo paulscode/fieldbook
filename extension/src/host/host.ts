@@ -434,6 +434,8 @@ export class FieldbookHost {
       controller = await this.#create(mode, session?.thinking ?? settings.thinking)
     }
     if (controller === undefined) return
+    // Archived meanwhile (in another window, say): it would refuse every step.
+    if (await this.#openSessionArchived()) return
     if (settings.saveBeforeTurn) await this.#env.saveAll()
     const resolved = await this.#resolve(offered)
     this.#notices.delete('failed:send')
@@ -830,6 +832,33 @@ export class FieldbookHost {
     await this.openListed(target)
   }
 
+  /**
+   * The open session is archived (another window archived it): the panel leaves it, and says so with Restore. An
+   * archived session refuses every step.
+   */
+  #leaveIfArchived(): boolean {
+    const open = this.#controller?.sessionId
+    if (open === undefined || !this.#archived.has(open)) return false
+    this.#leaveSession()
+    this.#notice(words.sessionArchived(open))
+    return true
+  }
+
+  /** Whether the open session is archived, as dsh says now: it is then left, and the panel says so. */
+  async #openSessionArchived(): Promise<boolean> {
+    const backend = this.#backend
+    if (backend === undefined || !backend.capabilities.archive || this.#controller === undefined) return false
+    try {
+      this.#archived = new Set(await backend.archivedSessions())
+    } catch (error) {
+      this.#env.log.warn(`Could not read which sessions are archived: ${message(error)}`)
+      return false
+    }
+    const left = this.#leaveIfArchived()
+    if (left) this.#refresh()
+    return left
+  }
+
   /** A session deleted: hidden from now on, in this window and (through VS Code's global storage) in every other. */
   async #markDeleted(sessionId: string): Promise<void> {
     this.#deleted = new Set([...parseIds(this.#env.recall(DELETED_KEY)), ...this.#deleted, sessionId])
@@ -990,6 +1019,12 @@ export class FieldbookHost {
         return
       case 'showOutput':
         await this.#showOutput(target)
+        return
+      case 'restoreSession':
+        if (target === undefined) return
+        this.#notices.delete(words.sessionArchived(target).id)
+        await this.archiveSession(target, false)
+        await this.openListed(target)
         return
     }
   }
@@ -1241,6 +1276,7 @@ export class FieldbookHost {
       } catch (error) {
         this.#env.log.warn(`Could not read which sessions are archived: ${message(error)}`)
       }
+      this.#leaveIfArchived()
     }
     try {
       const sessions = await backend.listSessions()

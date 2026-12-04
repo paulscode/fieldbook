@@ -80,6 +80,8 @@ export type ActionId =
   | 'openSession'
   /** Follow the output of a running command (its tool item is the `target`) as it is written. */
   | 'showOutput'
+  /** Restore an archived session (its `target`) and open it. */
+  | 'restoreSession'
 
 // --- The conversation ---
 

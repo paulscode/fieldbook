@@ -109,7 +109,7 @@ export function tagged<T>(tag: string, shapes: Readonly<Record<string, Guard<T>>
 // --- The model, field by field ---
 
 const MODES = oneOf<Mode>('edit', 'askBeforeEdits', 'plan', 'fullAccess')
-const ACTION_IDS = oneOf<ActionId>('install', 'update', 'checkAgain', 'startAgent', 'openFolder', 'manageTrust', 'runDoctor', 'showLog', 'retry', 'tryNow', 'sendAgain', 'continue', 'newSession', 'chooseFolder', 'openSession', 'showOutput')
+const ACTION_IDS = oneOf<ActionId>('install', 'update', 'checkAgain', 'startAgent', 'openFolder', 'manageTrust', 'runDoctor', 'showLog', 'retry', 'tryNow', 'sendAgain', 'continue', 'newSession', 'chooseFolder', 'openSession', 'showOutput', 'restoreSession')
 const TONES = oneOf('info', 'warning', 'error')
 
 const isLineRange = record<LineRange>({ start: isNumber, end: isNumber })

@@ -406,6 +406,7 @@ const ACTION_SET = {
   chooseFolder: true,
   openSession: true,
   showOutput: true,
+  restoreSession: true,
 } as const satisfies Record<ActionId, true>
 const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
 
