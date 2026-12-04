@@ -138,6 +138,28 @@ test.describe('"Sites this session"', () => {
     expect((await forgets(panel)).map((intent) => (intent as { key: string }).key)).toEqual(['build-cache.internal.example-corp.lan:8443', 'registry.npmjs.org:443', 'github.com:443'])
   })
 
+  test('takes the focus from nowhere the person went meanwhile, and waits on no Forget that failed', async ({ page }) => {
+    const panel = await panelWith(page, fixture('session-sites'))
+    const list = page.locator('.dock > .session-sites')
+    const told = page.locator('[role="log"][aria-label="Notices"]')
+    const sites = answeredSites().sites
+    await list.locator('summary').click()
+    // Forgotten, but the person went to the message box before the host's list came: the focus stays there.
+    await list.getByRole('button', { name: 'Forget github.com' }).click()
+    await page.getByRole('textbox').focus()
+    await panel.patch([{ op: 'set', key: 'answeredSites', value: answeredSites({ sites: sites.slice(1) }) }])
+    await expect(told).toContainText('Forgot github.com')
+    await expect(page.getByRole('textbox')).toBeFocused()
+    // A Forget that failed: its notice comes, and the row leaving later (forgotten in another window) moves nothing.
+    await list.getByRole('button', { name: 'Forget registry.npmjs.org' }).click()
+    await panel.patch([{ op: 'set', key: 'notices', value: [{ id: 'failed:forgetSite', tone: 'error', text: 'Fieldbook could not forget the answer for registry.npmjs.org: The agent is not running.', actions: [] }] }])
+    await page.getByRole('textbox').focus()
+    await panel.patch([{ op: 'set', key: 'answeredSites', value: answeredSites({ sites: sites.slice(1, 2) }) }])
+    await expect(list.locator('summary')).toHaveText('Sites this session (1)')
+    await expect(page.getByRole('textbox')).toBeFocused()
+    await expect(told).not.toContainText('Forgot registry.npmjs.org')
+  })
+
   test('says, with Every site, that a site on the internet forgotten goes through without asking', async ({ page }) => {
     await panelWith(page, fixture('session-sites-every-site'))
     const list = page.locator('.dock > .session-sites')

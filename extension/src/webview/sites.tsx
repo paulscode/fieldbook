@@ -9,7 +9,7 @@
 // allows nothing, so it asks for no dialog; allowing is the card's, with its dialog, as the first time.
 import { useEffect, useId, useRef, useState } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import type { AnsweredSiteView, SessionSitesView, SiteQuestionView } from '../shared/model.ts'
+import type { AnsweredSiteView, PanelNotice, SessionSitesView, SiteQuestionView } from '../shared/model.ts'
 import { useArmed, useLatch } from './items.tsx'
 
 type Send = (intent: Intent) => void
@@ -99,29 +99,57 @@ export function forgetWords(everySite: boolean): { readonly note: string; readon
       }
 }
 
+/** A Forget clicked, until the host's list no longer has its site: then the focus moves on, and it is announced. */
+interface Pending {
+  readonly sessionId: string
+  readonly key: string
+  readonly index: number
+  readonly label: string
+  readonly at: number
+  /** The notices of a Forget that failed, as they were at the click (forgetNotices). */
+  readonly notices: string
+}
+
+/** How long a Forget clicked is waited on: a list that changes later moves nothing, and announces nothing. */
+export const FORGET_WAIT_MS = 5000
+
+/** The notices that say a Forget failed (the host's `site-forget`, and the failed action's), as one string to compare. */
+function forgetNotices(notices: readonly PanelNotice[]): string {
+  return JSON.stringify(notices.filter((notice) => notice.id === 'site-forget' || notice.id === 'failed:forgetSite').map((notice) => [notice.id, notice.text]))
+}
+
 /**
  * "Sites this session": folded by default, one line in the dock; nothing while no site was answered (unless the
  * person just forgot the last one here: the list stays, empty, to keep their place). Once a site forgotten here leaves
- * the host's list, the focus goes to the next row's Forget, or the list's summary when none is left, and "Forgot …"
- * is announced.
+ * the host's list, "Forgot …" is announced, and the focus goes to the next row's Forget, or the list's summary when
+ * none is left: only while the focus is still in the list (or was lost with the row), and only within FORGET_WAIT_MS of
+ * the click. A Forget that failed (a notice says so) is not waited on.
  */
-export function SessionSites({ view, send, announce }: { view: SessionSitesView | undefined; send: Send; announce: (text: string) => void }) {
+export function SessionSites({ view, notices, send, announce }: { view: SessionSitesView | undefined; notices: readonly PanelNotice[]; send: Send; announce: (text: string) => void }) {
   const descriptionId = useId()
+  const box = useRef<HTMLDetailsElement>(null)
   const summary = useRef<HTMLElement>(null)
   const list = useRef<HTMLUListElement>(null)
-  const pending = useRef<{ readonly sessionId: string; readonly key: string; readonly index: number; readonly label: string } | undefined>(undefined)
+  const pending = useRef<Pending | undefined>(undefined)
   const [forgotIn, setForgotIn] = useState<string | undefined>(undefined)
   const sites = view?.sites
+  // A Forget that failed (its notice, new since the click) is not waited on any more.
+  useEffect(() => {
+    if (pending.current !== undefined && forgetNotices(notices) !== pending.current.notices) pending.current = undefined
+  }, [notices])
   useEffect(() => {
     const waiting = pending.current
     if (waiting === undefined) return
-    if (view?.sessionId !== waiting.sessionId) {
+    if (view?.sessionId !== waiting.sessionId || Date.now() - waiting.at > FORGET_WAIT_MS) {
       pending.current = undefined
       return
     }
     if (sites?.some((site) => site.key === waiting.key) !== false) return
     pending.current = undefined
     announce(`Forgot ${waiting.label}`)
+    // Only where the person still is: in the list, or nowhere (the button they pressed went with its row).
+    const active = document.activeElement
+    if (active !== null && active !== document.body && box.current?.contains(active) !== true) return
     const buttons = list.current?.querySelectorAll('button') ?? []
     const next = buttons[Math.min(waiting.index, buttons.length - 1)]
     ;(next ?? summary.current)?.focus()
@@ -129,12 +157,12 @@ export function SessionSites({ view, send, announce }: { view: SessionSitesView 
   if (view === undefined || sites === undefined || (sites.length === 0 && forgotIn !== view.sessionId)) return null
   const words = forgetWords(view.everySite)
   const forget = (site: AnsweredSiteView, index: number): void => {
-    pending.current = { sessionId: view.sessionId, key: site.key, index, label: site.label }
+    pending.current = { sessionId: view.sessionId, key: site.key, index, label: site.label, at: Date.now(), notices: forgetNotices(notices) }
     setForgotIn(view.sessionId)
     send({ type: 'forgetSite', sessionId: view.sessionId, key: site.key })
   }
   return (
-    <details className="session-sites">
+    <details className="session-sites" ref={box}>
       <summary ref={summary}>Sites this session ({sites.length})</summary>
       <p className="muted session-sites-note">{words.note}</p>
       <span id={descriptionId} hidden>

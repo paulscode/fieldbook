@@ -519,7 +519,7 @@ describe("the network proxy's card (PLAN §4.5)", () => {
 })
 
 describe('"Sites this session" (PLAN §4.5)', () => {
-  const draw = (view: Parameters<typeof SessionSites>[0]['view']): string => renderToStaticMarkup(createElement(SessionSites, { view, send: () => undefined, announce: () => undefined }))
+  const draw = (view: Parameters<typeof SessionSites>[0]['view']): string => renderToStaticMarkup(createElement(SessionSites, { view, notices: [], send: () => undefined, announce: () => undefined }))
 
   it('draws nothing with no proxy or no site answered, and each site, its answer and a Forget named after it otherwise', () => {
     expect(draw(undefined)).toBe('')
