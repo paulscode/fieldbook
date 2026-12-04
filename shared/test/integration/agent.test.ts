@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { accessSync, appendFileSync, chmodSync, constants, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs'
+import { accessSync, appendFileSync, chmodSync, constants, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { createServer } from 'node:net'
 import { hostname } from 'node:os'
@@ -11,7 +11,7 @@ import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/f
 import { resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
 import { readWhere } from '../../src/agent/where.ts'
 import { bootId, identityOf, isAlive, waitForExit } from '../../src/agent/processes.ts'
-import { cancelTurn, createSession, describeSettings, listSessions, followSession, promptSession, sessionEvents, sessionState, updateSettings } from '../../src/gateway/api.ts'
+import { cancelTurn, createSession, describeSettings, listSessions, followSession, modelCatalog, promptSession, selectModel, sessionEvents, sessionState, updateSettings } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
 import type { Interaction, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
@@ -937,6 +937,75 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
     await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 30_000, 'dsh to be stopped')
     expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
     expect((await agentStatus(target.paths))?.lastError?.findings.map((finding) => finding.code)).toEqual(['profile-node-modules'])
+  })
+
+  /**
+   * A settings write of dsh's, made as dsh makes it (dsh-config-editor, dsh-atomic-write), and held for `holdMs`: its
+   * writer lock beside package.json, with dsh's pid; the patch in a temporary file; that file renamed over the patch;
+   * the lock removed. Resolves at the end of the write; with `release: false`, the lock is left there.
+   */
+  function slowDshWrite(target: TestHome, dshPid: number, holdMs: number, release = true): Promise<void> {
+    const web = dirname(target.paths.profilePackageJson)
+    const patch = join(web, 'cordis.patch.yml')
+    const text = existsSync(patch) ? readFileSync(patch, 'utf8') : '[]\n'
+    const lock = join(web, 'package.json.lock')
+    const temp = join(web, 'cordis.patch.yml.0123456789ab.tmp')
+    writeFileSync(lock, `${dshPid}\n`, { flag: 'wx', mode: 0o600 })
+    writeFileSync(temp, text, { flag: 'wx', mode: 0o600 })
+    return new Promise((resolve) =>
+      setTimeout(() => {
+        renameSync(temp, patch)
+        if (release) rmSync(lock)
+        resolve()
+      }, holdMs),
+    )
+  }
+
+  it("keeps dsh running when a check meets dsh's own settings write, though the write takes more than a second", async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const dshPid = connection.status.dshPid ?? 0
+    // On a busy computer dsh holds its writer lock for longer: the check a quarter of a second after the lock appears
+    // meets it, and one a second later met it still, and stopped dsh.
+    await slowDshWrite(target, dshPid, 2500)
+    const log = (): string => readFileSync(agentFiles(target.paths).log, 'utf8')
+    await eventually(() => log().includes("dsh's home changed while it ran; checked again, and the check passed") || log().includes('stopping DeepSeek Harness:'), 30_000, 'the check after the write')
+    expect(log()).not.toContain('stopping DeepSeek Harness:')
+    expect(log()).toContain("the privacy check of dsh's home met dsh writing its settings; checked again once the write was over")
+    expect(await agentStatus(target.paths)).toMatchObject({ state: 'ready', dshPid })
+  })
+
+  it("keeps dsh running while a session's thinking is turned on and off again and again, dsh writing its record each time", async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const gw = await GatewayClient.signIn(connection.launchUrl)
+    try {
+      const model = (await modelCatalog(gw)).default?.model ?? ''
+      const { sessionId } = await createSession(gw, { cwd: target.project })
+      // Each choice is a settings write of dsh's, under its lock, and the checks the watch makes in between meet some
+      // of them; in less than the 5 s the watch lets dsh's home go on changing, on a busy computer too.
+      for (let round = 0; round < 4; round += 1) {
+        await selectModel(gw, { sessionId, model, thinking: round % 2 === 1 }).catch(() => undefined)
+        await new Promise((resolve) => setTimeout(resolve, 100 + (round % 4) * 50))
+      }
+    } finally {
+      gw.close()
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).not.toContain('stopping DeepSeek Harness:')
+    expect(await agentStatus(target.paths)).toMatchObject({ state: 'ready', dshPid: connection.status.dshPid })
+  })
+
+  it("stops dsh when a writer lock stays in its profile: it is not taken for a write of dsh's for long", async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const dshPid = connection.status.dshPid ?? 0
+    await slowDshWrite(target, dshPid, 100, false)
+    await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 60_000, 'dsh to be stopped')
+    expect(await waitForExit(dshPid, 10_000)).toBe(true)
+    expect((await agentStatus(target.paths))?.lastError?.findings).toEqual([
+      { code: 'profile-file', message: expect.stringContaining(join(dirname(target.paths.profilePackageJson), 'package.json.lock')) },
+    ])
   })
 
   /** Rewrite a file in the agents' home every 200 ms, as the review did; stop with the returned function. */

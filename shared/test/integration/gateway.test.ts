@@ -211,7 +211,7 @@ describe.skipIf(settings === undefined)("the gateway's calls, against the pinned
     const profilePatch = join(dirname(home.paths.profilePackageJson), 'cordis.patch.yml')
     await eventually(() => readFileSync(profilePatch, 'utf8').includes('- id: agent-default-model\n'), 10_000, "dsh's record of the default model")
     expect(readFileSync(profilePatch, 'utf8')).toContain(`- id: agent-default-model\n  name: "@deepseek-ai/dsh-agent-default-model"\n  config:\n    provider: outcrop\n    model: ${MODEL}\n`)
-    // The watch checks a quarter of a second after a change, and again a second later when it met dsh's lock file.
+    // The watch checks a quarter of a second after a change, and again once dsh's write is over when it met dsh's lock file.
     await new Promise((resolve) => setTimeout(resolve, 3000))
     expect(await agentStatus(home.paths)).toMatchObject({ state: 'ready', dshPid: before?.dshPid })
     // Not because the check did not run: it ran, and passed.

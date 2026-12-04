@@ -60,7 +60,7 @@ import { DeadlineError, withDeadline } from './deadline.ts'
 import { startDsh, verifyRunningDsh } from './dsh.ts'
 import type { CheckResult, DshProgram, VerifyRunning } from './dsh.ts'
 import { agentFiles, isCurrentRecord, readAgentRecord, writeAgentRecord } from './files.ts'
-import { HomeWatch, homeFingerprint, refusedName, SETTLE_MS, watchedFolders } from './home-watch.ts'
+import { HomeWatch, homeFingerprint, refusedName, SETTLE_MS, waitForDshWrite, watchedFolders } from './home-watch.ts'
 import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './files.ts'
 import { PinFilesError, readInstall, resolveDshLauncher } from './install.ts'
 import type { AgentsHome } from './launch.ts'
@@ -217,6 +217,14 @@ const ACTIVITY_DEADLINE_MS = 5000
 
 /** How old the activity in a status answer may be: status answers asked for at once share one question to dsh. */
 const STATUS_ACTIVITY_AGE_MS = 2000
+
+/**
+ * How long a check of dsh's home while dsh runs waits for dsh's own settings writes it meets to end, in all
+ * (#checkWhileRunning). dsh holds its writer lock for a few tens of milliseconds, a write and a reload, and its own
+ * writers give up on a lock after 2 s; on a busy computer it can take longer. A lock still there after this is not
+ * taken for a write.
+ */
+const DSH_WRITE_WAIT_MS = 10_000
 
 /** The outcome of the checks of what dsh would compose now. */
 interface CheckNow {
@@ -655,6 +663,33 @@ class Supervisor {
     }
   }
 
+  /**
+   * #checkNow, while dsh runs. dsh writes its settings (a session's model chosen, thinking turned on or off, a limit
+   * changed) under a writer lock, `package.json.lock`, with a temporary file beside the patch it renames into place;
+   * a check that falls in the middle of such a write finds those names in the profile (`profile-file`). When that is
+   * all it found, it waits for the write to end, the names gone, and checks again, as often as it meets another write,
+   * for DSH_WRITE_WAIT_MS in all. A finding of any other kind, a name in the profile that dsh does not write there, or
+   * a lock still there at the end, stands, and dsh is stopped as for any failure. (The watch has passed dsh's own names
+   * when it saw them; #onHomeName stops dsh at once for any other.)
+   */
+  async #checkWhileRunning(prepared: Prepared): Promise<CheckNow> {
+    const web = dirname(this.#options.paths.profilePackageJson)
+    const deadline = Date.now() + DSH_WRITE_WAIT_MS
+    let checked = await this.#checkNow(prepared)
+    while (
+      !checked.result.ok &&
+      checked.result.findings.every((finding) => finding.warning === true || finding.code === 'profile-file') &&
+      !this.#stopped &&
+      this.#halt === undefined &&
+      Date.now() < deadline &&
+      (await waitForDshWrite(web, deadline))
+    ) {
+      this.#log.note("the privacy check of dsh's home met dsh writing its settings; checked again once the write was over")
+      checked = await this.#checkNow(prepared)
+    }
+    return checked
+  }
+
   async #checkOnce(prepared: Prepared): Promise<Omit<CheckNow, 'print'>> {
     const failed = (findings: readonly CheckFinding[], headline = PRIVACY_CHECK_FAILED): Omit<CheckNow, 'print'> => ({ result: { ok: false, findings }, headline })
     // The files first: what is in dsh's home could change what even the dump does.
@@ -712,9 +747,8 @@ class Supervisor {
 
   /**
    * dsh's home may have changed while dsh runs (the watch calls this soon after a change, and every 30 s): when its
-   * fingerprint is not the one last checked, check it again, and stop dsh if that fails. A check that falls in the
-   * middle of dsh's own settings write finds its lock file and temporary file in the profile (`profile-file`): a
-   * failure with such a finding is made again a second later, any other stops dsh at once. A check that could not
+   * fingerprint is not the one last checked, check it again, and stop dsh if that fails (a check that met dsh's own
+   * settings write is made again once the write is over: #checkWhileRunning). A check that could not
    * finish because the home kept changing is made again soon; the watch stops dsh when the changes do not stop
    * (#onHomeUnsettled). One check waits its turn at a time: changes meanwhile join it.
    */
@@ -730,11 +764,7 @@ class Supervisor {
       try {
         const print = await this.#fingerprint(watchedFolders(this.#options.paths, prepared.agentsHome.path))
         if (print === this.#checkedPrint) return
-        checked = await this.#checkNow(prepared)
-        if (!checked.result.ok && checked.result.findings.some((finding) => finding.code === 'profile-file') && !this.#stopped) {
-          await sleep(1000)
-          checked = await this.#checkNow(prepared)
-        }
+        checked = await this.#checkWhileRunning(prepared)
       } catch (error) {
         // A check that could not be made is a check that failed: dsh does not go on unchecked.
         checked = { result: { ok: false, findings: [stepFinding(error, "The privacy check could not look at what is in dsh's home")] }, headline: PRIVACY_CHECK_FAILED, print: '' }
@@ -1072,7 +1102,7 @@ class Supervisor {
       if (this.#state !== 'ready' || prepared === undefined || gateway === undefined || this.#halt !== undefined) {
         throw new ControlRefusal('not-ready', `The agent is not ready (${this.#state}).`, { state: this.#state })
       }
-      const before = await this.#checkNow(prepared)
+      const before = await this.#checkWhileRunning(prepared)
       if (!before.result.ok) {
         const message = 'Fieldbook did not change the subagent limit: dsh reads its home again when its settings change, and a privacy check of it failed. The agent is started again through the full check.'
         await this.#haltDsh('restart', message, before.result.findings)
@@ -1086,7 +1116,7 @@ class Supervisor {
         // dsh may have read its layers again even so: the checks after run all the same.
         writeError = error
       }
-      const after = await this.#checkNow(prepared)
+      const after = await this.#checkWhileRunning(prepared)
       const running = after.result.ok
         ? await (this.#options.verifyRunning ?? verifyRunningDsh)(gateway, () => this.#log.tail, { providerBaseUrl: prepared.providerBaseUrl }).catch(
             (error: unknown): CheckResult => ({ ok: false, findings: [{ code: 'check-failed', message: `The check of the running agent could not run: ${messageOf(error)}` }] }),
