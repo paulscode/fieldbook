@@ -29,8 +29,11 @@ test is skipped; the recordings in the repository are always tested.
 `FIELDBOOK_RECORD_FIXTURES=1` with the integration tests makes the extension's contract test write the recording it
 makes of a second window joining an answer being written (`extension/test/fixtures/joined-mid-answer.frames.jsonl`).
 
-`TMPDIR` must be a folder outside `/tmp`. The test homes and their projects go there, Fieldbook opens no
-session in `/tmp`, and dsh's sandbox shows commands an empty `/tmp`. The sandbox tests, and the session-folder
+For the integration tests, `TMPDIR` must be a folder outside `/tmp`. The test homes and their projects go there,
+Fieldbook opens no session in `/tmp`, and dsh's sandbox shows commands an empty `/tmp`. `npm test` takes any `TMPDIR`:
+where it is `/tmp` (the default, and on CI), the unit tests that need their folders elsewhere make them in
+`out/test-tmp/` in the repository (`shared/test/test-folder.ts`), and the session-folder tests of the project dsh
+takes, which must not be in a git repository, are skipped. The sandbox tests, and the session-folder
 test with bind mounts, also need a `bwrap` that can make its namespaces here. Some agent tests link dsh's install
 into their home (`cp -al`), so `TMPDIR` must be on the same file system as `FIELDBOOK_DSH_ROOT`.
 
@@ -68,9 +71,9 @@ scripts/ci-local.sh            # checks and panel
 scripts/ci-local.sh --heavy    # and integration and vscode
 ```
 
-It runs with the Node first on `PATH`, which must be the pinned one, and the variables above: `TMPDIR` outside
-`/tmp`; for `--heavy`, `FIELDBOOK_TEST_SERVER` and `FIELDBOOK_TEST_TOKEN_FILE` (it starts no server: start Outcrop's
-dev stack yourself, `cd console && uv run python dev.py --no-traffic --fast`), and `FIELDBOOK_DSH_ROOT` if the pinned
+It runs with the Node first on `PATH`, which must be the pinned one, and the variables above; for `--heavy`, `TMPDIR`
+outside `/tmp`, `FIELDBOOK_TEST_SERVER` and `FIELDBOOK_TEST_TOKEN_FILE` (it starts no server: start Outcrop's dev stack
+yourself, `cd console && uv run python dev.py --no-traffic --fast`), and `FIELDBOOK_DSH_ROOT` if the pinned
 dsh is installed already (without it, the pin is installed into a folder of the run). With `npm_config_offline=true`
 nothing is downloaded: npm works from `npm_config_cache`, Playwright's Chromium must be in `PLAYWRIGHT_BROWSERS_PATH`
 already, and VS Code in `extension/.vscode-test/`, or that step fails and says why.

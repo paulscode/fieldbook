@@ -15,8 +15,8 @@
 #
 # It uses the variables the tests use (test/README.md): FIELDBOOK_DSH_ROOT (without it, the pin is installed with
 # npm ci into a folder of the run, from npm's cache when offline), FIELDBOOK_TEST_SERVER and FIELDBOOK_TEST_TOKEN_FILE
-# (both needed by --heavy: this script starts no server), FIELDBOOK_TEST_NODE_ARCHIVE, npm_config_cache, TMPDIR (a
-# folder outside /tmp, on the file system of the dsh install). With npm_config_offline=true nothing is downloaded:
+# (both needed by --heavy: this script starts no server), FIELDBOOK_TEST_NODE_ARCHIVE, npm_config_cache, TMPDIR (for
+# --heavy, a folder outside /tmp, on the file system of the dsh install; the light jobs take any, /tmp too, as on CI). With npm_config_offline=true nothing is downloaded:
 # npm works from its cache, and a step that would need a download (VS Code not yet in extension/.vscode-test/) fails
 # and says so.
 #
@@ -55,13 +55,15 @@ cd "$REPO" || exit 1
 offline=0
 [ "${npm_config_offline:-}" = true ] && offline=1
 
-case ${TMPDIR:-/tmp} in
-  /tmp | /tmp/*)
-    printf 'ci-local: TMPDIR is %s; the tests need a folder outside /tmp (test/README.md).\n' "${TMPDIR:-/tmp}" >&2
-    exit 2
-    ;;
-esac
-RUN=$(mktemp -d "$TMPDIR/fieldbook-ci.XXXXXX") || exit 1
+if [ "$heavy" = 1 ]; then
+  case ${TMPDIR:-/tmp} in
+    /tmp | /tmp/*)
+      printf 'ci-local: TMPDIR is %s; the integration tests need a folder outside /tmp (test/README.md).\n' "${TMPDIR:-/tmp}" >&2
+      exit 2
+      ;;
+  esac
+fi
+RUN=$(mktemp -d "${TMPDIR:-/tmp}/fieldbook-ci.XXXXXX") || exit 1
 
 SUMMARY=$RUN/summary
 : > "$SUMMARY"
