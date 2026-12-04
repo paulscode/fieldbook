@@ -16,8 +16,9 @@ import { fileURLToPath, URL } from 'node:url'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 
-/** A version as npm and the Marketplace take it: three numbers, and an optional pre-release after a hyphen. */
-export const VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$/
+/** A version as the Marketplace takes it: three numbers, no pre-release after a hyphen (a pre-release is published with
+ * vsce's --pre-release instead, which this release workflow does not do). */
+export const VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
 const WORKSPACES = ['extension', 'shared', 'setup/cli']
 const CONTEXT = 'setup/cli/src/context.ts'

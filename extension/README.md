@@ -1,4 +1,47 @@
-# The VS Code extension
+# Fieldbook
+
+A coding agent in VS Code's secondary side bar, answered by your own [Outcrop](https://github.com/paulscode/outcrop)
+server: the model runs on your own hardware, and your code and prompts go to that server and nowhere else. The agent
+is [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), an open-source coding agent, which Fieldbook
+installs, configures and checks for you.
+
+<!-- TODO: link the user guide (docs/guide.md) here by its absolute GitHub address once the repository is public. It
+is private for now, and the link would be broken on the Marketplace. -->
+
+You ask in the panel; the agent reads your code, changes files and runs commands, much as Claude Code or Copilot's
+agent do. Three things work differently:
+
+- **Your server is slower than a cloud model.** The line above the message box says what it is doing, with numbers:
+  "Reading the prompt: about 3,300 of 12,200 tokens · about 45 s left".
+- **The agent works in a sandbox.** It changes files only in the folder you have open, and its commands reach the
+  network only through Fieldbook, which asks you the first time a session reaches each site.
+- **Every turn can be undone.** Fieldbook takes a snapshot of the folder when each turn starts and ends: Review shows
+  what the turn changed, and Undo puts it back.
+
+## What you need
+
+- Linux on x86-64 or arm64. macOS and Windows come later.
+- VS Code 1.106 or newer, with the folder on this computer: remote folders (SSH, WSL, containers) are not supported
+  yet.
+- An Outcrop server on your network, and a way to approve this computer there: its console, or a token made in it.
+- 1.5 GB free. `git` for Undo and `bubblewrap` for the sandbox are worth having (`sudo apt install git bubblewrap`).
+
+## Getting started
+
+1. Open a project folder, and trust it when VS Code asks.
+2. Open the Fieldbook panel, in the secondary side bar. Where Fieldbook is not set up yet, the panel is its setup:
+   - **Install the agent:** DeepSeek Harness and the Node it runs on, downloaded once from registry.npmjs.org and
+     nodejs.org and checked against the versions Fieldbook pins (about two minutes).
+   - **Connect your server:** its name, then pair this computer or paste a token. VS Code asks you to confirm before
+     anything is sent to it.
+   - **Check:** the server answers, nothing is configured to leave your network, the sandbox works.
+3. Ask something about your code.
+
+The command **Fieldbook: How Fieldbook Works** opens a short walkthrough of the sandbox, the status line and undo.
+
+## How the extension works
+
+The rest of this page is for people working on Fieldbook.
 
 A chat panel in the secondary side bar that drives the DeepSeek Harness installed by `setup/`, in the folder open in
 VS Code (one chosen among several in a multi-root workspace). It reopens the session the folder last had, in any

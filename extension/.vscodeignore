@@ -1,12 +1,16 @@
-# The .vsix carries the built extension and nothing else: no sources, tests, source maps or settings of this folder.
+# The .vsix carries the built extension and nothing else: no sources, tests, source maps or settings of this folder,
+# and not media/icon.svg, the source of the Marketplace's icon (media/icon.png: SVG is refused there).
 **
 !package.json
 !README.md
 !LICENSE
-!media/**
+!media/fieldbook.svg
+!media/icon.png
+!media/walkthrough/**
 !dist/extension.js
 !dist/webview.js
 !dist/webview.css
 !dist/THIRD_PARTY_LICENSES.txt
 !dist/THIRD_PARTY_NOTICES.md
+!dist/CHANGELOG.md
 !dist/setup/**

@@ -64,6 +64,9 @@ writeFileSync(
 )
 // The notice for text Fieldbook copies from DeepSeek Harness (shared/src/presets.ts), which the host bundle may carry.
 copyFileSync(here('../THIRD_PARTY_NOTICES.md'), here('./dist/THIRD_PARTY_NOTICES.md'))
+// The changelog, one for the setup bundle and the extension, which the .vsix carries for the Marketplace's Changelog
+// tab (npm run package names it).
+copyFileSync(here('../CHANGELOG.md'), here('./dist/CHANGELOG.md'))
 // Setup, which the first run in the panel runs (setup.sh, then the core it hands over to).
 try {
   makeSetupFolder(here('./dist/setup'))
