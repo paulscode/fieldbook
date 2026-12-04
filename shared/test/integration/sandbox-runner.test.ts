@@ -93,9 +93,13 @@ interface Run {
  * system's temporary folder, so that a relative path in a command never means a file of this repository. `extra` is
  * a file descriptor of this process to give it as its descriptor 7, as dsh gives some programs a control channel.
  */
-function run(program: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env, extra?: number): Promise<Run> {
+/**
+ * Run a program, with `extra` on descriptor 7 as dsh gives it, and with `stray` two more descriptors that the program
+ * is given without meaning to: pipes on 9 and on 12, as whatever started dsh may leave open without close-on-exec.
+ */
+function run(program: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env, extra?: number, stray = false): Promise<Run> {
   return new Promise((resolve, reject) => {
-    const stdio: StdioOptions = extra === undefined ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', extra]
+    const stdio: StdioOptions = ['ignore', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', extra ?? 'ignore', ...(stray ? (['ignore', 'pipe', 'ignore', 'ignore', 'pipe'] as const) : [])]
     const child = spawn(program, args, { stdio, env, cwd: tmpdir() })
     if (child.stdout === null || child.stderr === null) throw new Error('spawn gave no pipes')
     let stdout = ''
@@ -169,14 +173,14 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
   })
 
   /** A command in dsh's sandbox through the script, as dsh runs it: its runnerCommand, then bwrap's arguments. */
-  function sandboxed(network: 'ask' | 'allow', dsh: readonly string[], command: readonly string[], env?: NodeJS.ProcessEnv, extra?: number): Promise<Run> {
+  function sandboxed(network: 'ask' | 'allow', dsh: readonly string[], command: readonly string[], env?: NodeJS.ProcessEnv, extra?: number, stray = false): Promise<Run> {
     const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home: homeFolder(), extraSockets: [foundSocket()], network })
-    return run(shell, [...rest, ...dsh, '--', ...command], env, extra)
+    return run(shell, [...rest, ...dsh, '--', ...command], env, extra, stray)
   }
 
   /** The same command in dsh's own sandbox, without the script: what the script is there to change. */
-  function plain(dsh: readonly string[], command: readonly string[], env?: NodeJS.ProcessEnv): Promise<Run> {
-    return run(String(BWRAP), [...dsh, '--', ...command], env)
+  function plain(dsh: readonly string[], command: readonly string[], env?: NodeJS.ProcessEnv, stray = false): Promise<Run> {
+    return run(String(BWRAP), [...dsh, '--', ...command], env, undefined, stray)
   }
 
   /** Connect to the test's port from inside, with this same Node; print "connected" or the error's code. */
@@ -523,6 +527,11 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     try {
       expect(await sandboxed(network, dshArguments(project), list, process.env, fd)).toEqual({ status: 0, stdout: '0\n1\n2\n7\n', stderr: '' })
       expect(await sandboxed(network, dshArguments(project), ['sh', '-c', 'readlink /proc/$$/fd/7'], process.env, fd)).toEqual({ status: 0, stdout: `${channel}\n`, stderr: '' })
+      // Descriptors the script is given without meaning to, on 9 (which sh closes) and 12 (which bash closes): none
+      // reaches the command, with dsh's 7 or without it. That they are there outside, the plain bwrap shows.
+      expect((await plain(dshArguments(project), list, process.env, true)).stdout.split('\n')).toEqual(expect.arrayContaining(['9', '12']))
+      expect(await sandboxed(network, dshArguments(project), list, process.env, fd, true)).toEqual({ status: 0, stdout: '0\n1\n2\n7\n', stderr: '' })
+      expect(await sandboxed(network, dshArguments(project), list, process.env, undefined, true)).toEqual({ status: 0, stdout: '0\n1\n2\n', stderr: '' })
     } finally {
       closeSync(fd)
     }
