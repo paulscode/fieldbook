@@ -81,12 +81,22 @@ the project's `.git` and editor settings read-only, and ask before they use the 
 network" set to "Allowed" they keep the network, and with it your desktop's X11 server, through its abstract socket,
 which only the sandbox's own network hides. The sockets of services that run what they are asked to are hidden from
 commands: those in `/run` and `/tmp`, a few known ones elsewhere (Docker Desktop's, LXD's, Incus's, the Guix and Nix
-daemons'), the sockets in `~/.ssh` (ssh's shared connections) and `~/.gnupg` as they are when each command starts
-(a folder of `~/.ssh` that holds one, and `~/.gnupg`, hidden whole, so that a socket made there while the command runs
-is hidden too; one made then directly in `~/.ssh` is not, so keep ssh's `ControlPath` in a folder of it), and those
+daemons'), the sockets in `~/.ssh` (ssh's shared connections) and `~/.gnupg` as they are when each command starts, and those
 setup and `fieldbook doctor` find in each file system mounted, to eight folders below its mount point, and in the
 home folder, to eight below it, within 20 seconds (doctor's within 60, which setup keeps when its own runs out of
-time); a socket deeper than that, or made after the last search, stays in reach until a search finds it. It needs `bwrap`, the system's own (setup uses none that `PATH` alone names).
+time); a socket deeper than that, or made after the last search, stays in reach until a search finds it. Their list
+is a file the sandbox reads at each command's start, so a socket setup or doctor adds is hidden from the next command
+on, without restarting the agent.
+
+What that means for ssh and gpg: a folder of `~/.ssh` that holds a socket when a command starts is hidden whole, and
+so is `~/.gnupg` then: a socket made there while the command runs is hidden too, and so is anything kept beside the
+socket, keys included, which sandboxed commands then cannot read. A socket made while a command runs directly in
+`~/.ssh`, or in a folder of it that held no socket when the command started, can be reached by that command: keep
+ssh's `ControlPath` in a folder of its own in `~/.ssh` (`~/.ssh/sockets/%C`), with nothing else in it.
+
+The patch, and so the agent's configuration, names the runtime folder only where it is outside `/run` and `/tmp`
+(where `XDG_RUNTIME_DIR` is somewhere else, such as `/mnt/wslg/runtime-dir`): then a terminal with another
+`XDG_RUNTIME_DIR` makes another patch, and setup run from it restarts the agent with it. It needs `bwrap`, the system's own (setup uses none that `PATH` alone names).
 
 **On Ubuntu 24.04 and later**, AppArmor stops `bwrap` from making the user namespace it needs, until a profile allows
 it. Setup says so, shows the profile, and completes without it: dsh then uses its own, weaker sandbox, in which
