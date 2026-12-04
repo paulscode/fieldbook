@@ -22,8 +22,11 @@ What it holds to, where the code does it:
   this window's folder, naming the session when it is not the one shown, with a notice in the other windows; it says
   when the host is on your local network, with its addresses, and that once a site is allowed the session's commands
   can send it anything they can read. "Allow for this session" is allowed only in VS Code's own dialog, made from the
-  host's copy of the question (`approvals/sites.ts`); Deny needs none. Answers last until the session is deleted, the
-  setting changes, or the agent stops. With no window and no `fieldbook run` following the questions, the agent
+  host's copy of the question (`approvals/sites.ts`); Deny needs none. Answers last until you forget one, the session
+  is deleted, the setting changes, or the agent stops. "Sites this session", folded below the cards, lists the open
+  session's answers; "Forget" takes one back with no dialog, for a site in the host's own copy of the list only
+  (`approvals/session-sites.ts`), since it allows nothing: the site is asked about again, with the card and its
+  dialog, and the agent closes the connections a forgotten allowance let through. With no window and no `fieldbook run` following the questions, the agent
   refuses the site after a while, and asks again next time.
 - The page has no connection of its own and draws no picture; a link has no address it could follow by itself: the
   host opens a web link only after VS Code's dialog has shown its whole address, and a file only inside the folder.

@@ -171,8 +171,12 @@ default, and setup moves it to "Ask per site" and says so; "Allowed" becomes "Ev
 - **Allowed** (`allow`): commands keep the network as dsh ships it, and with it your desktop's X11 server, through its
   abstract socket, which only the sandbox's own network hides. Only where the sandbox cannot take the network away.
 
-How long answers last: until the session is deleted in Fieldbook, the setting changes, or the agent's supervisor
-stops (they are kept in its memory only). dsh unloading a session it has not used for a while, or being started
+How long answers last: until you forget one, the session is deleted in Fieldbook, the setting changes, or the agent's
+supervisor stops (they are kept in its memory only). "Sites this session", in the panel above the status line, lists
+what the open session's commands were allowed and denied; "Forget" takes an answer back, so that the site is asked
+about again the next time a command reaches it (to allow a site you denied, forget it, have the command run again,
+and allow it then, through VS Code's dialog as the first time), and closes the connections open to a site that was
+allowed. `fieldbook run` has no such list. dsh unloading a session it has not used for a while, or being started
 again, keeps them; a session deleted outside Fieldbook (in dsh's own web page, say) keeps them until the supervisor
 stops. A site denied is refused from then on without being looked up. With nothing to ask (no window open and no
 `fieldbook run` on a terminal) a site is refused after 30 seconds, and one nobody answers after ten minutes; either is
