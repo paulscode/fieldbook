@@ -6,6 +6,7 @@
 //
 // Every row and key was run at the pinned dsh, 0.2.2-rc.5. `why` is the reason for a row in a few words; it goes
 // into the patch as a comment and into the check's messages.
+import { posix } from 'node:path'
 import type { FieldbookConfig } from './config.ts'
 import { TOKEN_REF } from './credentials.ts'
 import { ALL_PRESET_IDS, DEFAULT_PRESET_ID, PRESET_PACKAGE, presetPlugins, presetRowId } from './presets.ts'
@@ -24,6 +25,12 @@ export interface PatchOptions {
    * cannot be used on this computer; dsh then falls back to its own, weaker, sandbox.
    */
   readonly sandboxRunner?: Omit<SandboxRunnerOptions, 'network'> | undefined
+  /**
+   * Fieldbook's guard plugin (dsh-plugins/fieldbook-guard.mjs) as installed with the core, by absolute path: dsh
+   * loads it from there, and the check requires it at exactly that path. Fieldbook always gives it; a patch without it
+   * leaves dsh's file tools free to change the files other programs run.
+   */
+  readonly guardPlugin?: string | undefined
 }
 
 /** One of dsh's own rows as Fieldbook wants it: switched off, or with exactly this configuration. */
@@ -34,6 +41,14 @@ export type RowRule =
 /** A row Fieldbook adds to dsh's configuration. */
 export type InsertedRow = { readonly id: string; readonly name: string; readonly config: PatchValue }
 
+/** A plugin of Fieldbook's own that the patch adds: a row naming the module by absolute path, with no configuration. */
+export interface InsertedPlugin {
+  readonly id: string
+  /** The module, as an absolute path. dsh shows it as a file: URL. */
+  readonly path: string
+  readonly why: string
+}
+
 export interface PatchSection {
   readonly title: string
   readonly rules: readonly RowRule[]
@@ -42,8 +57,14 @@ export interface PatchSection {
 /** Everything the patch says: the rows of dsh's that it changes, section by section, then the rows it adds. */
 export interface PatchModel {
   readonly sections: readonly PatchSection[]
+  /** Fieldbook's own plugins. */
+  readonly plugins: readonly InsertedPlugin[]
+  /** Fieldbook's agent presets. */
   readonly inserted: readonly InsertedRow[]
 }
+
+/** The id of the guard plugin's row. */
+export const GUARD_ROW_ID = 'fieldbook-guard'
 
 /** The name Fieldbook's one provider has in dsh. */
 export const PROVIDER_ID = 'outcrop'
@@ -109,7 +130,17 @@ export const NOT_FOR_THIS_PANEL: readonly RowRule[] = [
     { openBrowser: false, printUrl: true, publicUrl: new JsExpression('ctx.webStartup.publicUrl'), surfaceContext: false },
     "never open a browser, and do not add dsh's text about its web UI to the prompt",
   ),
-  set('workspace-changes', { timeoutMs: 3000 }, "dsh's list of changed files per turn; its default makes a turn's first tool call wait up to 30 s in a big folder"),
+  off(
+    'workspace-changes',
+    "runs git add --all in the session's folder at every turn's start, outside any sandbox, so git would run whatever a .git/config written there names (core.fsmonitor, a filter) with the person's rights; Fieldbook's own checkpoints take its place",
+  ),
+  off('ui-deliverables', "the pane of dsh's own web UI that shows a turn's changes: it needs workspace-changes, and would not load without it"),
+  set(
+    'connection',
+    // A patch replaces a row's whole configuration, so dsh's own list of trusted hosts is restated as dsh has it.
+    { trustedHosts: new JsExpression('ctx.webStartup.trustedHosts'), cookieMaxAgeDays: 1 },
+    "dsh's sign-in cookie lasts one day, not dsh's 30, so that a copied cookie opens dsh for no longer",
+  ),
   set('session-query-sqlite', { path: ':memory:', openAt: 'first-search' }, 'session search, which is off as shipped'),
 ]
 
@@ -211,11 +242,14 @@ function provider(config: FieldbookConfig, options: PatchOptions): RowRule[] {
 
 /**
  * Everything the patch says for one configuration.
- * @throws when `options` cannot be used: a version that is not a version, a path for the sandbox script that is not
- * absolute (see sandboxRunnerScript).
+ * @throws when `options` cannot be used: a version that is not a version, a path for the sandbox script or the guard
+ * plugin that is not absolute or not on one line (see sandboxRunnerScript).
  */
 export function patchModel(config: FieldbookConfig, options: PatchOptions): PatchModel {
   if (!/^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/.test(options.appVersion)) throw new Error('appVersion must be a version number such as 0.1.0.')
+  if (options.guardPlugin !== undefined && (!posix.isAbsolute(options.guardPlugin) || /\p{Cc}/u.test(options.guardPlugin))) {
+    throw new Error("guardPlugin must be the absolute path of Fieldbook's guard plugin, on one line.")
+  }
   const runner = options.sandboxRunner
   // The agent is told to ask for the network only when something takes the network away, and for changes to the
   // repository only when the sandbox script makes it read-only.
@@ -232,6 +266,16 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
         rules: [set('agent-preset-registry', { default: DEFAULT_PRESET_ID }, 'the preset of a session that names none')],
       },
     ],
+    plugins:
+      options.guardPlugin === undefined
+        ? []
+        : [
+            {
+              id: GUARD_ROW_ID,
+              path: options.guardPlugin,
+              why: "Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)",
+            },
+          ],
     inserted: ALL_PRESET_IDS.map((id) => ({
       id: presetRowId(id),
       name: PRESET_PACKAGE,

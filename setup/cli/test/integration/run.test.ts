@@ -193,8 +193,8 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
     expect(facts['args']).toEqual([expect.stringMatching(new RegExp(`^${home.paths.runDir}/web-[A-Za-z0-9_-]+\\.html$`))])
     // The page could be read only by the person; it led to the one-time address only, which led to dsh's sign-in.
     expect(facts).toMatchObject({ pageMode: 0o600, holdsToken: false, first: 303, toSignIn: true, signin: 303, pageGone: true })
-    // dsh's cookie lasts 30 days, as fieldbook --help and the README say.
-    expect(facts['maxAge']).toBe(String(30 * 24 * 60 * 60))
+    // dsh's cookie lasts one day: the patch's connection row says so (the guard branch).
+    expect(facts['maxAge']).toBe(String(24 * 60 * 60))
     expect((await fieldbook(['--help'])).stdout).toContain('a sign-in cookie for 30 days')
     expect(readdirSync(home.paths.runDir).filter((name) => name.endsWith('.html'))).toEqual([])
   })

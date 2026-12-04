@@ -61,11 +61,15 @@ const PUBLIC_API: string[] = [
   'presetRowId',
   'SUBAGENT_WAIT_SENTENCE',
   // rows
+  'GUARD_ROW_ID',
   'MODEL_MAX_OUTPUT_TOKENS',
   'NOT_FOR_THIS_PANEL',
   'NOTHING_ELSE_IS_CONTACTED',
   'patchModel',
   'PROVIDER_ID',
+  // guard
+  'GUARD_PLUGIN_SHA256',
+  'guardPluginDigest',
   // sandbox-runner
   'sandboxFolders',
   'sandboxRunnerCommand',

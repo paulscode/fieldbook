@@ -46,8 +46,9 @@ export {
   SUBAGENT_WAIT_SENTENCE,
 } from './presets.ts'
 export type { AgentPresetId, PluginRow, PresetChoices, PresetId, PresetSettings } from './presets.ts'
-export { MODEL_MAX_OUTPUT_TOKENS, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel, PROVIDER_ID } from './rows.ts'
-export type { InsertedRow, PatchModel, PatchOptions, PatchSection, RowRule } from './rows.ts'
+export { GUARD_ROW_ID, MODEL_MAX_OUTPUT_TOKENS, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel, PROVIDER_ID } from './rows.ts'
+export type { InsertedPlugin, InsertedRow, PatchModel, PatchOptions, PatchSection, RowRule } from './rows.ts'
+export { GUARD_PLUGIN_SHA256, guardPluginDigest } from './guard.ts'
 export { sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript } from './sandbox-runner.ts'
 export type { SandboxRunnerOptions } from './sandbox-runner.ts'
 export { checkSessionFolder } from './session-folder.ts'

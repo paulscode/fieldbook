@@ -785,12 +785,15 @@
 # == @deepseek-ai/dsh-web-app
 - id: modules
   name: '@deepseek-ai/dsh-client-modules'
+# == @deepseek-ai/dsh-web-app, patched by /home/YOU/.config/fieldbook/dsh.patch.yml
 - id: connection
   name: '@deepseek-ai/dsh-client-connection'
   inject:
     - webStartup
   config:
     trustedHosts: !!js ctx.webStartup.trustedHosts
+    cookieMaxAgeDays: 1
+# == @deepseek-ai/dsh-web-app
 - id: file-upload
   name: '@deepseek-ai/dsh-client-file-upload'
 - id: api-remotes
@@ -889,14 +892,12 @@
 - id: deliverable-file-references
   name: '@deepseek-ai/dsh-deliverable-file-references'
   disabled: true
-# == @deepseek-ai/dsh-web-app
 - id: ui-deliverables
   name: '@deepseek-ai/dsh-client-ui-deliverables'
-# == @deepseek-ai/dsh-web-app, patched by /home/YOU/.config/fieldbook/dsh.patch.yml
+  disabled: true
 - id: workspace-changes
   name: '@deepseek-ai/dsh-workspace-changes'
-  config:
-    timeoutMs: 3000
+  disabled: true
 # == @deepseek-ai/dsh-web-app
 - id: ui-workspace
   name: '@deepseek-ai/dsh-client-ui-workspace'
@@ -1580,6 +1581,8 @@
         disabled: !!js '!ctx.get(''profileContext'')'
   disabled: true
 # == /home/YOU/.config/fieldbook/dsh.patch.yml
+- id: fieldbook-guard
+  name: file:///home/YOU/.local/share/fieldbook/core/dsh-plugins/fieldbook-guard.mjs
 - id: preset-fieldbook
   name: '@deepseek-ai/dsh-agent-preset'
   config:

@@ -168,10 +168,19 @@
     publicUrl: !!js "ctx.webStartup.publicUrl"
     surfaceContext: false
 
-# dsh's list of changed files per turn; its default makes a turn's first tool call wait up to 30 s in a big folder
+# runs git add --all in the session's folder at every turn's start, outside any sandbox, so git would run whatever a .git/config written there names (core.fsmonitor, a filter) with the person's rights; Fieldbook's own checkpoints take its place
 - id: workspace-changes
+  disabled: true
+
+# the pane of dsh's own web UI that shows a turn's changes: it needs workspace-changes, and would not load without it
+- id: ui-deliverables
+  disabled: true
+
+# dsh's sign-in cookie lasts one day, not dsh's 30, so that a copied cookie opens dsh for no longer
+- id: connection
   config:
-    timeoutMs: 3000
+    trustedHosts: !!js "ctx.webStartup.trustedHosts"
+    cookieMaxAgeDays: 1
 
 # session search, which is off as shipped
 - id: session-query-sqlite
@@ -332,6 +341,11 @@
 - id: agent-preset-registry
   config:
     default: fieldbook
+
+# Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)
+- insert:
+    - id: fieldbook-guard
+      name: "/home/you/.local/share/fieldbook/core/dsh-plugins/fieldbook-guard.mjs"
 
 - insert:
     - id: preset-fieldbook

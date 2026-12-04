@@ -11,7 +11,7 @@ import type { FieldbookPaths } from '../src/paths.ts'
 import type { DumpCheckInput, LockdownCode, LockdownResult, RunningCheckInput } from '../src/lockdown.ts'
 import { ALL_PRESET_IDS } from '../src/presets.ts'
 import { allRules, patchModel } from '../src/rows.ts'
-import { FIXTURE_RUNNER } from './fixtures/runner.ts'
+import { FIXTURE_GUARD, FIXTURE_RUNNER } from './fixtures/runner.ts'
 
 // The real dump of the pinned dsh (0.2.2-rc.5) for the patch Fieldbook generates for this configuration and this
 // script, with the patch's own path written as it would be on a person's computer. The integration test
@@ -27,7 +27,10 @@ const PINNED = parsePinnedRows(readFileSync(new URL('../../pin/rows-web.json', i
 const PINNED_DEFAULTS = parsePinnedDefaults(readFileSync(new URL('../../pin/dump-default-web.yml', import.meta.url), 'utf8'))
 const CONFIG = defaultConfig('YOUR-SERVER.local')
 const RUNNER = FIXTURE_RUNNER
-const INPUT: DumpCheckInput = { dump: GOOD, stderr: '', config: CONFIG, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: '0.1.0', sandboxRunner: RUNNER }
+const GUARD = FIXTURE_GUARD
+/** The guard's row in the good dump. */
+const GUARD_ROW = `- id: fieldbook-guard\n  name: file://${GUARD}\n`
+const INPUT: DumpCheckInput = { dump: GOOD, stderr: '', config: CONFIG, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: '0.1.0', sandboxRunner: RUNNER, guardPlugin: GUARD }
 
 /** The sandbox row's configuration in the good dump, as dsh prints it: the script, folded, and the signature. */
 const SANDBOX_CONFIG = (/^ {2}config:\n {4}runnerCommand:\n(?:(?: {6}.*)?\n)*? {4}runnerFailureSignatures:\n {6}- 'bwrap: '\n/m.exec(GOOD) ?? [''])[0]
@@ -61,12 +64,13 @@ describe('checkDump: the real dump of the pinned dsh', () => {
   })
 
   it('is a dump of the patch for that configuration: the rows are named as coming from the patch file', () => {
-    expect(GOOD).toContain('# == /home/YOU/.config/fieldbook/dsh.patch.yml\n- id: preset-fieldbook\n')
+    // Fieldbook's guard first, which dsh names by its file: URL, then Fieldbook's presets.
+    expect(GOOD).toContain(`# == /home/YOU/.config/fieldbook/dsh.patch.yml\n- id: fieldbook-guard\n  name: file://${GUARD}\n- id: preset-fieldbook\n`)
     expect(GOOD).toContain('# == @deepseek-ai/dsh-base, patched by /home/YOU/.config/fieldbook/dsh.patch.yml\n')
   })
 
   it('has every row the patch states', () => {
-    for (const rule of allRules(patchModel(CONFIG, { appVersion: '0.1.0', sandboxRunner: RUNNER }))) expect(GOOD).toMatch(new RegExp(`^- id: ${rule.id}$`, 'm'))
+    for (const rule of allRules(patchModel(CONFIG, { appVersion: '0.1.0', sandboxRunner: RUNNER, guardPlugin: GUARD }))) expect(GOOD).toMatch(new RegExp(`^- id: ${rule.id}$`, 'm'))
   })
 })
 
@@ -193,6 +197,16 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
     ['one of our presets given services of its own', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  isolate:\n    - llm\n") }, ['preset-differs']],
     ['one of our presets with an inject list', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  inject:\n    - shell\n") }, ['preset-differs']],
     ['one of our presets with an interceptor', { dump: edit("- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n", "- id: preset-fieldbook\n  name: '@deepseek-ai/dsh-agent-preset'\n  intercept:\n    llm: {}\n") }, ['preset-differs']],
+    ["Fieldbook's guard removed", { dump: without('fieldbook-guard') }, ['guard-missing']],
+    ["Fieldbook's guard loading another file", { dump: edit(GUARD_ROW, '- id: fieldbook-guard\n  name: file:///home/YOU/other/fieldbook-guard.mjs\n') }, ['guard-differs']],
+    ["Fieldbook's guard loading a package of its name", { dump: edit(GUARD_ROW, '- id: fieldbook-guard\n  name: fieldbook-guard\n') }, ['guard-differs']],
+    ["Fieldbook's guard switched off", { dump: edit(GUARD_ROW, `${GUARD_ROW}  disabled: true\n`) }, ['guard-differs']],
+    ["Fieldbook's guard switched off by an expression", { dump: edit(GUARD_ROW, `${GUARD_ROW}  disabled: !!js process.env.NO_GUARD !== undefined\n`) }, ['guard-differs']],
+    ["Fieldbook's guard with a disabled: false that Fieldbook did not write", { dump: edit(GUARD_ROW, `${GUARD_ROW}  disabled: false\n`) }, ['guard-differs']],
+    ["Fieldbook's guard made a group", { dump: edit(GUARD_ROW, `${GUARD_ROW}  group: true\n`) }, ['guard-differs']],
+    ["Fieldbook's guard given a configuration", { dump: edit(GUARD_ROW, `${GUARD_ROW}  config:\n    protected: []\n`) }, ['guard-differs']],
+    ["Fieldbook's guard given services of its own", { dump: edit(GUARD_ROW, `${GUARD_ROW}  isolate:\n    - fs\n`) }, ['guard-differs']],
+    ["Fieldbook's guard there twice", { dump: `${GOOD}${GUARD_ROW}` }, ['row-twice']],
     [
       'a network tool switched off only by an expression, which is not proof',
       { dump: edit('    fetch: true\n    searchTimeoutMs: 60000\n  disabled: true\n', "    fetch: true\n    searchTimeoutMs: 60000\n  disabled: !!js 'true'\n") },
@@ -279,6 +293,15 @@ describe('checkDump: what the findings say', () => {
     )
   })
 
+  it("says what is missing without Fieldbook's guard, and what differs in it", () => {
+    expect(message({ dump: without('fieldbook-guard') })).toBe(
+      `Fieldbook's guard (row "fieldbook-guard", ${GUARD}) is not in dsh's configuration, so dsh's file tools would change the files other programs run without asking. Run \`fieldbook doctor\` to see where it comes from; if dsh's installed files were changed, \`fieldbook setup\` installs the pinned dsh again.`,
+    )
+    expect(message({ dump: edit(GUARD_ROW, '- id: fieldbook-guard\n  name: file:///home/YOU/other/fieldbook-guard.mjs\n  disabled: true\n') })).toContain(
+      `Fieldbook's guard (row "fieldbook-guard") is not as Fieldbook wrote it: it loads "file:///home/YOU/other/fieldbook-guard.mjs", not "file://${GUARD}"; it `,
+    )
+  })
+
   it('shows an expression as dsh has it', () => {
     expect(message({ dump: edit('    mode: workspace-write\n', "    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\n") })).toContain(
       `mode is !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write', not "workspace-write"`,
@@ -328,6 +351,12 @@ describe('checkDump: what it compares against', () => {
     // dsh reads a configuration of null as none.
     expect(withoutPresets({ dump: edit(SANDBOX_CONFIG, '  config: null\n') })).toEqual([])
     expect(withoutPresets({ dump: edit("- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n", "- id: sandbox\n  name: '@deepseek-ai/dsh-sandbox-local'\n  disabled: true\n", ownRunner) })).toEqual(['sandbox-runner'])
+  })
+
+  it("requires Fieldbook's guard at the path Fieldbook gives, and no guard row when it gives none", () => {
+    expect(codes({ guardPlugin: '/opt/fieldbook/core/dsh-plugins/fieldbook-guard.mjs' })).toEqual(['guard-differs'])
+    expect(codes({ guardPlugin: undefined })).toEqual(['unknown-row'])
+    expect(codes({ guardPlugin: undefined, dump: without('fieldbook-guard') })).toEqual([])
   })
 
   it('accepts the subagent limits Fieldbook sets while dsh runs, as dsh writes them, and nothing more', () => {

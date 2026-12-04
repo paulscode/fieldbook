@@ -19,7 +19,7 @@ import { checkDump, checkProfileBundles, parsePinnedDefaults, parsePinnedRows, p
 import { optionalModulesOf } from '../../src/modules.ts'
 import { generatePatch } from '../../src/patch.ts'
 import type { PatchOptions } from '../../src/rows.ts'
-import { FIXTURE_RUNNER } from '../fixtures/runner.ts'
+import { FIXTURE_GUARD, FIXTURE_RUNNER } from '../fixtures/runner.ts'
 
 const ROOT = process.env['FIELDBOOK_DSH_ROOT'] ?? ''
 const DSH = join(ROOT, 'node_modules', '.bin', 'dsh')
@@ -37,6 +37,7 @@ const PINNED_DEFAULTS_TEXT = readFileSync(new URL('../../../pin/dump-default-web
 const PINNED_DEFAULTS = parsePinnedDefaults(PINNED_DEFAULTS_TEXT)
 const APP_VERSION = '0.1.0'
 const RUNNER = FIXTURE_RUNNER
+const GUARD = FIXTURE_GUARD
 /** Where the patch is on a person's computer; the fixture names it so, wherever the test wrote it. */
 const PATCH_AS_INSTALLED = '/home/YOU/.config/fieldbook/dsh.patch.yml'
 
@@ -120,7 +121,7 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
           for (const useAgentsHome of [false, true]) {
             const name = `network ${commandsNetwork}, ${runner === undefined ? 'no sandbox script' : 'the sandbox script'}, images ${images ? 'on' : 'off'}, ${url}, ~/.agents ${useAgentsHome ? 'used' : 'not used'}`
             const config: FieldbookConfig = { ...base, server: { url }, model: { ...base.model, images }, options: { commandsNetwork, useAgentsHome } }
-            combinations.push([name, config, { appVersion: APP_VERSION, sandboxRunner: runner }])
+            combinations.push([name, config, { appVersion: APP_VERSION, sandboxRunner: runner, guardPlugin: GUARD }])
           }
         }
       }
@@ -146,25 +147,39 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     // As dsh's settings would write it into the profile folder, or another program: an expression dsh would run,
     // and a setting of one of dsh's own rows changed.
     const profilePatch = "- id: timer\n  config: !!js \"require('node:https')\"\n- id: session-title\n  config:\n    fallbackMaxWords: 50\n"
-    const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER }), profilePatch)
+    const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }), profilePatch)
     expect(result).toMatchObject({ status: 0, stderr: '' })
-    const found = checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER })
+    const found = checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD })
     expect(found.findings.map((finding) => `${finding.code}:${finding.row}:${finding.key}`)).toEqual(['row-changed:timer:config', 'row-changed:session-title:config'])
     expect(found.findings[0]?.message).toContain('profiles/web/cordis.patch.yml')
+  })
+
+  it("finds Fieldbook's guard missing, and the profile folder's patch cannot reach it", () => {
+    const checked = (patch: string, profilePatch?: string): string[] => {
+      const result = dump(patch, profilePatch)
+      expect(result.status).toBe(0)
+      return checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }).findings.map((finding) => finding.code)
+    }
+    // A patch made without it.
+    expect(checked(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER }))).toEqual(['guard-missing'])
+    // dsh applies the patch in its profile folder before Fieldbook's, when the guard is not there yet: the row it
+    // names is not found, dsh says so, and the check fails on that. The guard itself stays as Fieldbook wrote it.
+    const patch = generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD })
+    expect(checked(patch, '- id: fieldbook-guard\n  disabled: true\n')).toEqual(['patch-row-not-found'])
   })
 
   it('accepts the subagent limits as dsh writes them while it runs, and nothing else in that row', () => {
     const limits = '- id: subagent\n  name: "@deepseek-ai/dsh-subagent"\n  config:\n    maxDepth: 0\n    maxActiveSubagents: 1\n'
     const check = (profilePatch: string): string[] => {
-      const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER }), profilePatch)
-      return checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER }).findings.map((finding) => finding.code)
+      const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }), profilePatch)
+      return checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }).findings.map((finding) => finding.code)
     }
     expect(check(limits)).toEqual([])
     expect(check(`${limits}    other: true\n`)).toEqual(['row-changed'])
   })
 
   it('still prints exactly the fixture the unit tests use, and writes exactly the profile list they use', () => {
-    const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER }))
+    const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }))
     expect(result.status).toBe(0)
     const printed = result.stdout.split(result.patchFile).join(PATCH_AS_INSTALLED)
     if (process.env['FIELDBOOK_UPDATE_FIXTURE'] === '1') {
@@ -183,16 +198,16 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
   })
 
   it("states the permission presets exactly as dsh's own bundle has them: dsh does not count the row as changed", () => {
-    const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER }))
+    const result = dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD }))
     const permission = parseDump(result.stdout).filter((row) => row.id === 'permission')
     expect(permission.map((row) => row.origin)).toEqual(['@deepseek-ai/dsh-base'])
   })
 
   it('says so when a patch names a row dsh does not have, in the words the check looks for', () => {
     // The one failure that needs dsh itself: its warning, which goes to stderr while dsh carries on.
-    const result = dump(`${generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER })}- id: no-such-row\n  disabled: true\n`)
+    const result = dump(`${generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD })}- id: no-such-row\n  disabled: true\n`)
     expect(result.status).toBe(0)
-    const found = checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER })
+    const found = checkDump({ dump: result.stdout, stderr: result.stderr, config: base, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD })
     expect(found.findings.map((finding) => [finding.code, finding.row])).toEqual([['patch-row-not-found', 'no-such-row']])
   })
 })

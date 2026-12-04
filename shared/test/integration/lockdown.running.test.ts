@@ -1,8 +1,10 @@
 // The pinned dsh, started with Fieldbook's patch against an Outcrop dev stack whose engine follows the tool calls a
 // prompt scripts ("[[call <tool> <json>]]"). It shows that dsh works as Fieldbook configures it (the hot-reload rows
-// switched off among the rest): a session runs a tool call and answers, a command that leaves the sandbox asks
-// first, the event stream carries the approval, the subagent limits Fieldbook sets while dsh runs take effect, and
-// dsh's own settings cannot change a row the patch states. Then the checks before and after a start pass.
+// and workspace-changes switched off among the rest, the sign-in cookie good for a day): a session runs a tool call
+// and answers, a command that leaves the sandbox asks first, the event stream carries the approval, dsh's own file
+// tools ask before they change a file other programs run (Fieldbook's guard, the repository's copy), the subagent
+// limits Fieldbook sets while dsh runs take effect, and dsh's own settings cannot change a row the patch states. Then
+// the checks before and after a start pass.
 //
 // Needs FIELDBOOK_DSH_ROOT (the pinned dsh), FIELDBOOK_TEST_SERVER (the dev stack's address, for example
 // http://127.0.0.1:18188) and FIELDBOOK_TEST_TOKEN_FILE (a file holding a token for it, which the test copies
@@ -10,11 +12,13 @@
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import WebSocket from 'ws'
+import { REFUSAL } from '../../dsh-plugins/fieldbook-guard.mjs'
 import { defaultConfig } from '../../src/config.ts'
 import type { FieldbookConfig } from '../../src/config.ts'
 import { writeToken } from '../../src/credentials.ts'
@@ -31,6 +35,8 @@ const TOKEN_FILE = process.env['FIELDBOOK_TEST_TOKEN_FILE'] ?? ''
 const PINNED = parsePinnedRows(readFileSync(new URL('../../../pin/rows-web.json', import.meta.url), 'utf8'))
 const PINNED_DEFAULTS = parsePinnedDefaults(readFileSync(new URL('../../../pin/dump-default-web.yml', import.meta.url), 'utf8'))
 const APP_VERSION = '0.1.0'
+/** Fieldbook's guard: the repository's copy of what setup installs into the core. */
+const GUARD = fileURLToPath(new URL('../../dsh-plugins/fieldbook-guard.mjs', import.meta.url))
 
 function whyNot(): string | undefined {
   if (ROOT === '') return 'FIELDBOOK_DSH_ROOT is not set'
@@ -59,6 +65,8 @@ function messageText(data: WebSocket.RawData): string {
 }
 
 interface Gateway {
+  /** How long the sign-in cookie lasts, in seconds, as dsh set it. */
+  readonly cookieMaxAge: string | undefined
   rpc(method: string, args: unknown): Promise<unknown>
   open(endpoint: string, args: unknown, onFrame: (frame: { type: string; value?: unknown }) => void): void
   close(): void
@@ -67,7 +75,8 @@ interface Gateway {
 /** A minimal client of dsh's web gateway: sign in with the launch URL's token, then calls and streams. */
 async function connect(launchUrl: string, onEvent: (event: Record<string, unknown>, answer: (outcome: unknown) => Promise<unknown>) => void): Promise<Gateway> {
   const signIn = await fetch(launchUrl, { redirect: 'manual' })
-  const cookie = (signIn.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+  const setCookie = signIn.headers.get('set-cookie') ?? ''
+  const cookie = setCookie.split(';', 1)[0] ?? ''
   const origin = new URL(launchUrl).origin
   const rpc = async (method: string, args: unknown): Promise<unknown> => {
     const response = await fetch(`${origin}/api/${method}`, {
@@ -107,7 +116,7 @@ async function connect(launchUrl: string, onEvent: (event: Record<string, unknow
       onEvent(value, (outcome) => rpc('$events/result', { clientId, eventId: value['eventId'], outcome }))
     })
   })
-  return { rpc, open, close: () => socket.close() }
+  return { cookieMaxAge: /;\s*Max-Age=(\d+)/i.exec(setCookie)?.[1], rpc, open, close: () => socket.close() }
 }
 
 describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's patch${SKIPPED === undefined ? '' : ` (skipped: ${SKIPPED})`}`, () => {
@@ -118,6 +127,10 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
   let config: FieldbookConfig
   let sandboxRunner: PatchOptions['sandboxRunner']
   const approvals: string[] = []
+  /** Each approval asked for, as the person sees it: the tool, and the reason dsh shows. */
+  const reasons: string[] = []
+  /** How the person answers approvals. */
+  let answer: 'allowed-once' | 'rejected' = 'allowed-once'
   const env = (): NodeJS.ProcessEnv => ({
     PATH: process.env['PATH'] ?? '',
     HOME: scratch,
@@ -159,7 +172,7 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     const bwrap = usableBwrap()
     // The patch carries the script, made for this home.
     if (bwrap !== undefined) sandboxRunner = { bwrapPath: bwrap, ...sandboxFolders(paths()), home: scratch }
-    writeFileSync(patchFile(), generatePatch(config, { appVersion: APP_VERSION, sandboxRunner }))
+    writeFileSync(patchFile(), generatePatch(config, { appVersion: APP_VERSION, sandboxRunner, guardPlugin: GUARD }))
   }, 60_000)
 
   afterAll(async () => {
@@ -170,12 +183,12 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
   it('passes the checks before a start', async () => {
     const result = dump()
     expect(result).toMatchObject({ status: 0, stderr: '' })
-    expect(checkDump({ dump: result.stdout, stderr: result.stderr, config, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner })).toEqual({ ok: true, findings: [] })
+    expect(checkDump({ dump: result.stdout, stderr: result.stderr, config, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner, guardPlugin: GUARD })).toEqual({ ok: true, findings: [] })
     expect(checkProfileBundles(readFileSync(paths().profilePackageJson, 'utf8'))).toEqual({ ok: true, findings: [] })
     expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
   })
 
-  it('starts with the hot-reload rows switched off, and passes the checks after a start', async () => {
+  it('starts with the hot-reload rows switched off and a cookie good for a day, and passes the checks after a start', async () => {
     const started = spawn(process.execPath, [DSH, 'web', '--patch', patchFile(), '--no-open', '--port', '0'], { cwd: paths().runDir, env: env(), stdio: ['ignore', 'pipe', 'pipe'] })
     child = started
     const launchUrl = await new Promise<string>((resolve, reject) => {
@@ -195,30 +208,35 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
         reject(new Error(`dsh web ended with ${String(code)} before it was ready`))
       })
     })
-    gateway = await connect(launchUrl, (event, answer) => {
+    gateway = await connect(launchUrl, (event, reply) => {
       if (event['type'] !== 'waterfall') return
-      const request = event['request'] as { toolName?: string } | undefined
+      const request = event['request'] as { toolName?: string; displayReason?: { en?: string } } | undefined
       approvals.push(`${String(event['event'])}:${request?.toolName ?? ''}`)
-      if (event['event'] === 'approval/request') void answer({ kind: 'result', value: 'allowed-once' })
+      if (event['event'] !== 'approval/request') return
+      reasons.push(`${request?.toolName ?? ''}: ${request?.displayReason?.en ?? ''}`)
+      void reply({ kind: 'result', value: answer })
     })
+    expect(gateway.cookieMaxAge).toBe(String(24 * 60 * 60))
     const presets = await gateway.rpc('agentPresets/list', {})
     const catalog = await gateway.rpc('session/modelCatalog', {})
     expect(checkRunning({ presets, providers: catalog, output })).toEqual({ ok: true, findings: [] })
   }, 90_000)
 
-  /** A session of one preset, its events as they come, and a way to prompt it and wait until it is idle. */
-  async function session(agentPreset: string): Promise<{ events: Record<string, unknown>[]; ask: (text: string) => Promise<void> }> {
+  /**
+   * A session of one preset, in a folder: its events as they come, a way to prompt it and wait until it is idle, and a
+   * way to wait until it is idle again.
+   */
+  async function session(agentPreset: string, cwd = project()): Promise<{ events: Record<string, unknown>[]; ask: (text: string) => Promise<void>; idle: () => Promise<void> }> {
     const live = gateway
     if (live === undefined) throw new Error('dsh is not running')
-    const created = (await live.rpc('session/create', { request: { cwd: project(), agentPreset } })) as { sessionId: string; agentPreset?: string }
+    const created = (await live.rpc('session/create', { request: { cwd, agentPreset } })) as { sessionId: string; agentPreset?: string }
     expect(created.agentPreset).toBe(agentPreset)
     const events: Record<string, unknown>[] = []
     live.open('session/follow', { request: { address: { kind: 'session', sessionId: created.sessionId }, activate: true } }, (frame) => {
       const value = frame.value as { type?: string; event?: Record<string, unknown> } | undefined
       if (frame.type === 'item' && value?.type === 'event' && value.event !== undefined) events.push(value.event)
     })
-    const ask = async (text: string): Promise<void> => {
-      await live.rpc('session/prompt', { request: { requestId: randomUUID(), sessionId: created.sessionId, mode: 'queue', content: [{ type: 'text', text }] } })
+    const idle = async (): Promise<void> => {
       const end = Date.now() + 120_000
       for (;;) {
         const waited = (await live.rpc('session/wait', { request: { sessionId: created.sessionId, timeoutMs: 10_000, maxMessages: 1 } })) as { reason: string }
@@ -228,7 +246,11 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
       // The last events arrive on the stream just after the session goes idle.
       await new Promise((resolve) => setTimeout(resolve, 500))
     }
-    return { events, ask }
+    const ask = async (text: string): Promise<void> => {
+      await live.rpc('session/prompt', { request: { requestId: randomUUID(), sessionId: created.sessionId, mode: 'queue', content: [{ type: 'text', text }] } })
+      await idle()
+    }
+    return { events, ask, idle }
   }
   const call = (name: string, args: unknown): string => `[[call ${name} ${JSON.stringify(args)}]]`
   const results = (events: readonly Record<string, unknown>[]): { isError: boolean; text: string }[] =>
@@ -257,6 +279,100 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     expect(types).toContain('approval/asked')
     expect(types).toContain('approval/decided')
   }, 150_000)
+
+  it("asks before dsh's own file tools change a file other programs run, and changes it only when allowed", async () => {
+    // A project with a repository, a nested one, VS Code's settings, a link into .git and an ordinary file.
+    const folder = join(scratch, 'guarded')
+    const gitConfig = '[core]\n\trepositoryformatversion = 0\n'
+    const changed = '[core]\n\tchanged = true\n'
+    for (const sub of ['.git', join('sub', '.git'), '.vscode']) mkdirSync(join(folder, sub), { recursive: true })
+    writeFileSync(join(folder, '.git', 'config'), gitConfig)
+    writeFileSync(join(folder, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    writeFileSync(join(folder, 'sub', '.git', 'config'), gitConfig)
+    writeFileSync(join(folder, '.vscode', 'settings.json'), '{}\n')
+    writeFileSync(join(folder, 'notes.txt'), 'one\n')
+    symlinkSync('.git', join(folder, 'link-to-git'))
+    const file = (...parts: string[]): string => readFileSync(join(folder, ...parts), 'utf8')
+    // The preset with subagents, for the last case.
+    const { events, ask, idle } = await session('fieldbook-s', folder)
+    /** One prompt, the person answering so: what each call returned, and what the person was asked. */
+    const turn = async (text: string, reply: typeof answer): Promise<{ results: { isError: boolean; text: string }[]; asked: string[] }> => {
+      const [resultsBefore, askedBefore] = [results(events).length, reasons.length]
+      answer = reply
+      try {
+        await ask(text)
+      } finally {
+        answer = 'allowed-once'
+      }
+      return { results: results(events).slice(resultsBefore), asked: reasons.slice(askedBefore) }
+    }
+    const readWrite = (path: string, content: string): string => `${call('read', { file_path: path })} ${call('write', { file_path: path, content })}`
+    const asking = (tool: string, path: string): string => `${tool}: The agent wants to change ${path}; other programs run what is in it.`
+    const refused = (path: string): { isError: boolean; text: string } => ({ isError: true, text: `Error: ${REFUSAL.replace('{path}', path)}` })
+
+    // An ordinary file: changed as before, without a question.
+    const ordinary = await turn(`Ordinary. ${readWrite('notes.txt', 'two\n')}`, 'rejected')
+    expect(ordinary.asked).toEqual([])
+    expect(ordinary.results.map((result) => result.isError)).toEqual([false, false])
+    expect(file('notes.txt')).toBe('two\n')
+
+    // The repository's settings: the person is asked and says no; the file is as it was, and the model is told to ask.
+    const repository = await turn(`Repository. ${readWrite('.git/config', changed)}`, 'rejected')
+    expect(repository.asked).toEqual([asking('write', '.git/config')])
+    expect(repository.results[1]).toEqual(refused('.git/config'))
+    expect(file('.git', 'config')).toBe(gitConfig)
+
+    // A nested repository's: the same.
+    const nested = await turn(`Nested. ${readWrite('sub/.git/config', changed)}`, 'rejected')
+    expect(nested.asked).toEqual([asking('write', 'sub/.git/config')])
+    expect(nested.results[1]).toEqual(refused('sub/.git/config'))
+    expect(file('sub', '.git', 'config')).toBe(gitConfig)
+
+    // Through a link into .git: asked about by both names.
+    const linked = await turn(`Linked. ${readWrite('link-to-git/config', changed)}`, 'rejected')
+    expect(linked.asked).toEqual([asking('write', 'link-to-git/config (.git/config)')])
+    expect(linked.results[1]).toEqual(refused('link-to-git/config (.git/config)'))
+    expect(file('.git', 'config')).toBe(gitConfig)
+
+    // edit as well as write.
+    const edited = await turn(`Edit. ${call('read', { file_path: '.git/HEAD' })} ${call('edit', { file_path: '.git/HEAD', old_string: 'main', new_string: 'other' })}`, 'rejected')
+    expect(edited.asked).toEqual([asking('edit', '.git/HEAD')])
+    expect(edited.results[1]).toEqual(refused('.git/HEAD'))
+    expect(file('.git', 'HEAD')).toBe('ref: refs/heads/main\n')
+
+    // VS Code's settings: the person is asked and allows it once, and the change is made.
+    const allowed = await turn(`Allowed. ${readWrite('.vscode/settings.json', '{"a": 1}\n')}`, 'allowed-once')
+    expect(allowed.asked).toEqual([asking('write', '.vscode/settings.json')])
+    expect(allowed.results.map((result) => result.isError)).toEqual([false, false])
+    expect(file('.vscode', 'settings.json')).toBe('{"a": 1}\n')
+
+    // A subagent's file tools, in the same folder. dsh never lets a subagent ask the person: it rejects every approval
+    // a subagent asks for, without a question. So the change is refused at once, and the subagent says so when it
+    // has finished; its ordinary file is written. Its calls go in its prompt, their brackets as JSON escapes, so that
+    // the engine reads them as the subagent's and not as the end of this call.
+    const askedBefore = reasons.length
+    const subagentPrompt = `${call('write', { file_path: 'from-subagent.txt', content: 'hi\n' })} ${readWrite('.vscode/settings.json', '{"b": 2}\n')}`
+    const escaped = JSON.stringify({ description: 'Change files', prompt: subagentPrompt }).replace(/\[/g, '\\u005b').replace(/\]/g, '\\u005d')
+    const delegated = await turn(`Delegate. [[call subagent ${escaped}]]`, 'allowed-once')
+    expect(delegated.results).toMatchObject([{ isError: false, text: expect.stringMatching(/^started subagent /) as unknown }])
+    // It runs in the background: its closing message comes to this session, which then takes a turn of its own.
+    const end = Date.now() + 120_000
+    let closing: string | undefined
+    while ((closing = events.map((event) => JSON.stringify(event)).find((text) => text.includes('finished and will do no further work'))) === undefined) {
+      if (Date.now() > end) throw new Error('the subagent did not finish in 120 s')
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+    await idle()
+    expect(closing).toContain('Error: Changing .vscode/settings.json was not allowed')
+    expect(reasons.slice(askedBefore)).toEqual([])
+    expect(file('from-subagent.txt')).toBe('hi\n')
+    expect(file('.vscode', 'settings.json')).toBe('{"a": 1}\n')
+
+    // dsh keeps its own record of each question and its answer.
+    const types = events.map((event) => event['type'])
+    expect(types).toContain('approval/asked')
+    expect(types).toContain('approval/decided')
+  }, 300_000)
 
   it("applies the subagent limits Fieldbook sets while dsh runs at once, without dsh's hot reload", async () => {
     const live = gateway
@@ -288,6 +404,6 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     expect(await checkHomeFiles(paths())).toEqual({ ok: true, findings: [] })
     const result = dump()
     expect(result).toMatchObject({ status: 0, stderr: '' })
-    expect(checkDump({ dump: result.stdout, stderr: result.stderr, config, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner })).toEqual({ ok: true, findings: [] })
+    expect(checkDump({ dump: result.stdout, stderr: result.stderr, config, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, appVersion: APP_VERSION, sandboxRunner, guardPlugin: GUARD })).toEqual({ ok: true, findings: [] })
   }, 60_000)
 })

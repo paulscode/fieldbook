@@ -29,6 +29,8 @@ export function generatePatch(config: FieldbookConfig, options: PatchOptions): s
     lines.push('', `# --- ${index + 1}. ${section.title} ---`)
     for (const rule of section.rules) lines.push('', `# ${rule.why}`, ...yamlLines([patchEntry(rule)]))
   })
+  // Fieldbook's own plugins, each a row naming its module by path, then Fieldbook's agent presets.
+  for (const plugin of model.plugins) lines.push('', `# ${plugin.why}`, ...yamlLines([{ insert: [{ id: plugin.id, name: plugin.path }] }]))
   lines.push('', ...yamlLines([{ insert: model.inserted }]))
   return `${lines.join('\n')}\n`
 }

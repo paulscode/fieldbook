@@ -1,0 +1,223 @@
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { apply, inject, isProtectedChange, isProtectedPath, name, PROTECTED_AT_TOP, REFUSAL } from '../dsh-plugins/fieldbook-guard.mjs'
+import { GUARD_PLUGIN_SHA256, guardPluginDigest } from '../src/guard.ts'
+import { GUARD_ROW_ID } from '../src/rows.ts'
+
+const PLUGIN = fileURLToPath(new URL('../dsh-plugins/fieldbook-guard.mjs', import.meta.url))
+const FOLDER = '/home/you/projects/app'
+
+describe('the guard plugin: which paths are protected', () => {
+  it.each([
+    '/home/you/projects/app/.git/config',
+    '/home/you/projects/app/.git/hooks/post-commit',
+    '/home/you/projects/app/.git',
+    '/home/you/projects/app/sub/.git/config',
+    '/home/you/projects/app/vendor/lib/.git/modules/x/config',
+    // Anywhere, in the session's folder or not: git reads .git wherever it is.
+    '/home/you/elsewhere/.git/config',
+    '/home/you/projects/app/.GIT/config',
+    '/home/you/projects/app/.vscode/settings.json',
+    '/home/you/projects/app/.vscode/tasks.json',
+    '/home/you/projects/app/.vscode',
+    '/home/you/projects/app/.envrc',
+    '/home/you/projects/app/.devcontainer/devcontainer.json',
+    '/home/you/projects/app/.devcontainer.json',
+    '/home/you/projects/app/.husky/pre-commit',
+    '/home/you/projects/app/app.code-workspace',
+    '/home/you/projects/app/.team.code-workspace',
+    '/home/you/projects/app/APP.CODE-WORKSPACE',
+  ])('protects %s', (path) => {
+    expect(isProtectedPath(path, FOLDER)).toBe(true)
+  })
+
+  it.each([
+    '/home/you/projects/app/notes.txt',
+    '/home/you/projects/app/src/.gitignore',
+    '/home/you/projects/app/.gitignore',
+    '/home/you/projects/app/.github/workflows/ci.yml',
+    '/home/you/projects/app/my.git/config',
+    // Only at the top of the session's folder.
+    '/home/you/projects/app/sub/.vscode/settings.json',
+    '/home/you/projects/app/sub/.envrc',
+    '/home/you/projects/app/docs/app.code-workspace',
+    '/home/you/projects/app/app.code-workspace/inside',
+    '/home/you/projects/.vscode/settings.json',
+    '/home/you/projects/app..vscode',
+    '/home/you/projects/app',
+  ])('leaves %s alone', (path) => {
+    expect(isProtectedPath(path, FOLDER)).toBe(false)
+  })
+
+  it("applies the names at the top only when there is a session's folder", () => {
+    expect(isProtectedPath('/home/you/projects/app/.vscode/settings.json', undefined)).toBe(false)
+    expect(isProtectedPath('/home/you/projects/app/.git/config', undefined)).toBe(true)
+  })
+
+  it("lists the names at the top as Fieldbook's sandbox script does, but .git, which is protected at any depth", () => {
+    expect(PROTECTED_AT_TOP).toEqual(['.vscode', '.envrc', '.devcontainer', '.devcontainer.json', '.husky'])
+    expect(name).toBe(GUARD_ROW_ID)
+  })
+})
+
+describe('the guard plugin: links', () => {
+  let root = ''
+  beforeAll(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-guard-')))
+    mkdirSync(join(root, 'app', '.git'), { recursive: true })
+    mkdirSync(join(root, 'repo.git'))
+    mkdirSync(join(root, 'real-app'))
+    symlinkSync(join(root, 'app', '.git'), join(root, 'app', 'notes'))
+    symlinkSync(join(root, 'real-app'), join(root, 'app-link'))
+  })
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  it('protects a path whose real place is in .git, though the path as given is not', () => {
+    const given = join(root, 'app', 'notes', 'config')
+    expect(isProtectedPath(given, join(root, 'app'))).toBe(false)
+    expect(isProtectedChange({ given, real: join(root, 'app', '.git', 'config'), folder: join(root, 'app') })).toBe(true)
+  })
+
+  it('protects a .git that is a link to a folder of another name, as given', () => {
+    expect(isProtectedChange({ given: join(root, 'app', '.git', 'config'), real: join(root, 'repo.git', 'config'), folder: join(root, 'app') })).toBe(true)
+  })
+
+  it("finds the names at the top when the session's folder is named through a link", () => {
+    expect(isProtectedChange({ given: join(root, 'app-link', 'x.txt'), real: join(root, 'real-app', '.vscode', 'settings.json'), folder: join(root, 'app-link') })).toBe(true)
+    expect(isProtectedChange({ given: join(root, 'app-link', 'x.txt'), real: join(root, 'real-app', 'x.txt'), folder: join(root, 'app-link') })).toBe(false)
+  })
+})
+
+describe("the guard plugin: its decisions, in dsh's place", () => {
+  /** A target as dsh resolves one: the path as the tool gave it, and its real path (dsh's processPath). */
+  interface Target {
+    readonly displayPath: string
+    readonly real?: string
+  }
+  type Listener = (target: Target, actor: unknown, next: () => Promise<unknown>) => Promise<unknown>
+  type Request = (request: Record<string, unknown>) => Promise<string>
+
+  /** The guard's listeners, given dsh's approval service (or none), with what it was asked. */
+  function guard(request?: Request): { listeners: Record<string, Listener>; asked: Record<string, unknown>[] } {
+    const listeners: Record<string, Listener> = {}
+    const asked: Record<string, unknown>[] = []
+    const approval = request === undefined ? undefined : { request: async (req: Record<string, unknown>) => (asked.push(req), request(req)) }
+    apply({
+      fs: { processPath: (target: Target) => target.real ?? target.displayPath },
+      get: (service: string) => (service === 'approval' ? approval : undefined),
+      on: (event: string, listener: Listener, options: unknown) => {
+        // First on each decision, before dsh's own policy, which takes it without passing it on.
+        expect(options).toEqual({ prepend: true })
+        listeners[event] = listener
+      },
+    })
+    return { listeners, asked }
+  }
+  const signal = new AbortController().signal
+  const actor = { callId: 'call-1', name: 'write', signal, agent: { session: { header: { cwd: FOLDER } } } }
+  const at = (path: string, real?: string): Target => ({ displayPath: `${FOLDER}/${path}`, ...(real === undefined ? {} : { real: `${FOLDER}/${real}` }) })
+  /** What the listener decides for this target and tool call (this test's, when none is given; undefined is none). */
+  const decided = async (listener: Listener | undefined, target: Target, ...by: [unknown?]): Promise<{ next: number; value: unknown }> => {
+    const next = vi.fn(() => Promise.resolve('intent'))
+    if (listener === undefined) throw new Error('no listener')
+    return { value: await listener(target, by.length === 0 ? actor : by[0], next), next: next.mock.calls.length }
+  }
+  const refusal = (path: string): string => REFUSAL.replace('{path}', path)
+
+  it("listens on dsh's three decisions before a change, with dsh's file service", () => {
+    expect(Object.keys(guard(() => Promise.resolve('allowed-once')).listeners).sort()).toEqual(['fs/delete-intent', 'fs/edit-intent', 'fs/write-intent'])
+    expect(inject).toEqual(['fs'])
+  })
+
+  it('passes an ordinary file on to dsh without asking', async () => {
+    const { listeners, asked } = guard(() => Promise.resolve('rejected'))
+    expect(await decided(listeners['fs/write-intent'], at('notes.txt'))).toEqual({ value: 'intent', next: 1 })
+    expect(asked).toEqual([])
+  })
+
+  it('asks the person through dsh, for the tool call, and passes the change on when allowed once', async () => {
+    const { listeners, asked } = guard(() => Promise.resolve('allowed-once'))
+    expect(await decided(listeners['fs/write-intent'], at('.git/config'))).toEqual({ value: 'intent', next: 1 })
+    expect(asked).toEqual([
+      {
+        agent: actor.agent,
+        toolName: 'write',
+        callId: 'call-1',
+        reason: 'change .git/config: other programs run what is in it',
+        displayReason: { en: 'The agent wants to change .git/config; other programs run what is in it.' },
+        signal,
+      },
+    ])
+  })
+
+  it.each(['rejected', 'unavailable', 'cancelled', 'something else'])('refuses the change when the answer is %s', async (outcome) => {
+    const { listeners } = guard(() => Promise.resolve(outcome))
+    await expect(decided(listeners['fs/edit-intent'], at('.vscode/settings.json'))).rejects.toThrow(refusal('.vscode/settings.json'))
+  })
+
+  it('refuses the change, without asking, when it cannot ask', async () => {
+    await expect(decided(guard().listeners['fs/write-intent'], at('.envrc'))).rejects.toThrow(refusal('.envrc'))
+    const { listeners, asked } = guard(() => Promise.resolve('allowed-once'))
+    // Without the agent there is no session's folder either: the path in full.
+    await expect(decided(listeners['fs/write-intent'], at('.git/config'), { ...actor, agent: undefined })).rejects.toThrow(refusal(`${FOLDER}/.git/config`))
+    await expect(decided(listeners['fs/write-intent'], at('.git/config'), undefined)).rejects.toThrow(refusal(`${FOLDER}/.git/config`))
+    expect(asked).toEqual([])
+    // dsh's approval failing to ask (outside a turn, say).
+    await expect(decided(guard(() => Promise.reject(new Error('outside an open turn'))).listeners['fs/write-intent'], at('.git/config'))).rejects.toThrow(refusal('.git/config'))
+  })
+
+  it("ends with the call's own cancellation when the call was cancelled", async () => {
+    const controller = new AbortController()
+    controller.abort(new Error('the call was cancelled'))
+    const { listeners } = guard(() => Promise.resolve('cancelled'))
+    await expect(decided(listeners['fs/write-intent'], at('.git/config'), { ...actor, signal: controller.signal })).rejects.toThrow('the call was cancelled')
+  })
+
+  it('says delete for a deletion, and names a link by both its names', async () => {
+    const { listeners, asked } = guard(() => Promise.resolve('rejected'))
+    await expect(decided(listeners['fs/delete-intent'], at('.husky/pre-commit'))).rejects.toThrow(refusal('.husky/pre-commit'))
+    await expect(decided(listeners['fs/write-intent'], at('notes/config', '.git/config'))).rejects.toThrow(refusal('notes/config (.git/config)'))
+    expect(asked.map((request) => (request['displayReason'] as { en: string }).en)).toEqual([
+      'The agent wants to delete .husky/pre-commit; other programs run what is in it.',
+      'The agent wants to change notes/config (.git/config); other programs run what is in it.',
+    ])
+  })
+
+  it('without a session folder, still protects .git, and names the path in full', async () => {
+    const { listeners, asked } = guard(() => Promise.resolve('rejected'))
+    const outside = { ...actor, agent: { session: { header: {} } } }
+    expect(await decided(listeners['fs/write-intent'], at('.vscode/settings.json'), outside)).toEqual({ value: 'intent', next: 1 })
+    await expect(decided(listeners['fs/write-intent'], at('.git/config'), outside)).rejects.toThrow(refusal(`${FOLDER}/.git/config`))
+    expect(asked).toHaveLength(1)
+  })
+})
+
+describe('the guard plugin: what the model is told', () => {
+  it('is this text, word for word, with the path in it', () => {
+    expect(REFUSAL).toBe(
+      'Changing {path} was not allowed: other programs run what is in it, so the person decides each change to it. Leave it as it is, and do not change it another way. If the change is needed, tell the person exactly what to change and ask them to make it.',
+    )
+    expect(REFUSAL.split('{path}')).toHaveLength(2)
+  })
+})
+
+describe("the guard plugin's digest", () => {
+  it('is built into the core as the SHA-256 of the module: scripts/guard-digest.mjs writes it again when it changes', async () => {
+    expect(GUARD_PLUGIN_SHA256).toBe(createHash('sha256').update(readFileSync(PLUGIN)).digest('hex'))
+    expect(await guardPluginDigest(PLUGIN)).toBe(GUARD_PLUGIN_SHA256)
+  })
+
+  it('differs for a module changed by one byte', async () => {
+    const copy = join(mkdtempSync(join(tmpdir(), 'fieldbook-guard-copy-')), 'fieldbook-guard.mjs')
+    writeFileSync(copy, `${readFileSync(PLUGIN, 'utf8')} `)
+    expect(await guardPluginDigest(copy)).not.toBe(GUARD_PLUGIN_SHA256)
+    rmSync(join(copy, '..'), { recursive: true, force: true })
+    await expect(guardPluginDigest(copy)).rejects.toThrow(/ENOENT/)
+  })
+})
