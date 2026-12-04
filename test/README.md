@@ -1,10 +1,70 @@
 # Tests
 
+## The layers, and where each runs
+
+Every layer of the plan's testing (PLAN §7), what it is here, and where it runs: on every push (the light CI jobs), on
+request (the heavy ones, below), or by hand.
+
+| Layer | What and where | On GitHub | Locally |
+| --- | --- | --- | --- |
+| Unit | `npm test`: the projector against recorded sessions, the patch and sandbox script against golden files, the lockdown check against dumps, rules, sizes, the privacy test's rules (`shared/test/connection-trace.test.ts`), the evaluation's checks against their reference solutions (`test/eval/tasks.test.ts`) | `checks`, every push | `scripts/ci-local.sh` |
+| Contract | The adapter against the pinned dsh and Outcrop's dev stack: `extension/test/integration/backend.test.ts`, `sessions.test.ts`, the daily features' `agent-suite.ts` suites, and `shared/test/integration/gateway.test.ts`, `lockdown.running.test.ts` | `integration`, on request | `--heavy` |
+| Privacy | A scripted session under `strace -f`: every address the agent and all it starts give the kernel must be the test server's, or their own (`shared/test/integration/privacy.test.ts`) | `privacy`, on request | `--heavy` |
+| Setup | From the release bundle on this computer (`setup/cli/test/integration/setup.test.ts`), and on a clean virtual machine of each distribution, install, again (nothing changed), doctor, a task, uninstall (nothing left): `test/vm/run.sh` | `integration`; `setup-matrix` (KVM), on request | by hand (`test/vm/README.md`) |
+| Sandbox | The sandbox script under the real bwrap, every escape tried in review among its tests (below): `shared/test/integration/sandbox-runner.test.ts`, `network.test.ts`, `netns.test.ts`, `session-folder.test.ts` | `integration`, on request | `--heavy` |
+| Panel | Every state from a scripted host, screenshots, axe: `npm run test:panel --workspace extension` | `panel`, every push | `scripts/ci-local.sh` |
+| Extension | VS Code with stand-ins, and the gateway suite with the dev stack: `extension/test/vscode` | `vscode`, or in `integration`, on request | `--heavy` |
+| Scripts | shellcheck 0.11.0 on `setup.sh`, `ci-local.sh`, `test/vm/run.sh`, `test/vm/image.sh` (`npm run lint:sh`) | `checks`, every push | `scripts/ci-local.sh` |
+| Agent | The shared agent: two clients at once, found by a second, restarted after dsh is killed, stopping when idle, surviving a client leaving (`shared/test/integration/agent.test.ts`, `extension/test/integration/agent.test.ts`) | `integration`, on request | `--heavy` |
+| Tasks | Real coding tasks through the pinned dsh against a real server (`test/eval/README.md`); results in `internal_docs/` | never: it needs a real server | by hand, before a release and when the pin or a preset changes |
+
+The arm64 job runs the checks that need no server (type check, unit tests, the setup bundle) on GitHub's arm64
+runner, on request. The clean-machine test on arm64 stays by hand (`test/vm/run.sh --arch aarch64`, emulated): GitHub's
+arm64 runners have no KVM.
+
+### The gate for moving the dsh pin
+
+A change to `pin/` (another dsh) must pass the contract tests and the privacy test before it is merged: the contract
+tests show that every event and call the extension relies on is still there, and the privacy test that the new dsh
+reaches nothing but the server. On GitHub, **Run workflow** with `dsh_pin_gate` runs both (the `integration` and
+`privacy` jobs), whatever else is ticked; locally, `scripts/ci-local.sh --heavy` runs both. The lockdown dump tests
+(`lockdown.dump.test.ts`, in `integration`) and the evaluation (`test/eval`) belong with them for a new pin too.
+
+### The sandbox's escapes, each a test
+
+Each escape tried in a review, and the test that keeps it closed (in `shared/test/integration/sandbox-runner.test.ts`
+unless named). They run wherever bwrap can make its namespaces: a computer of ours, and the `integration` job, which
+lifts Ubuntu 24.04's AppArmor restriction for it. Not in an ordinary container, which cannot make them.
+
+| Escape | Test | Needs |
+| --- | --- | --- |
+| `systemd-run --user`, to run a command outside | "neither setting lets a command ask the user's systemd…", and the per-site and every-site test of the user's systemd, bus and resolver | a user systemd (a desktop session; the `integration` job starts one with `loginctl enable-linger`); skipped without |
+| The session bus | `/run` empty, its socket among those checked, `DBUS_SESSION_BUS_ADDRESS` removed; a bus on an abstract socket, as the abstract socket test | — |
+| A DNS lookup through systemd-resolved | ask: no `io.systemd.Resolve`, `getent` fails; allow: through the system's resolver; per-site and every-site: neither the system's resolver nor a command's own | the stub resolver for the allow test |
+| The Docker socket | `/run/docker.sock` among the service sockets, and Docker Desktop's in the home, `/dev/null` in the sandbox | — |
+| X11 | `/tmp` empty, `.X11-unix` with it; its abstract socket out of reach unless "Allowed" (which says so) | — |
+| tmux | a server where tmux puts its socket (`/tmp/tmux-UID/`), out of reach with `$TMUX` naming it | — |
+| The removed variables | the desktop's and the agents' variables, and `NODE_EXTRA_CA_CERTS`, not there | — |
+| A write to `.git/config` and `.vscode/` | the git repository tests (`.git/config`, hooks, `commondir`, moving `.git` aside, a worktree's `.git`), VS Code's, direnv's, the dev containers' and husky's files, links at protected names | git |
+| The token and the run folder | none of Fieldbook's files there, `agent.json` of the run folder among them; a runtime folder's run folder under `/run`, which is empty | — |
+| Inherited descriptors | the command gets none of the script's, keeps dsh's on 7; the forwarder neither | — |
+| The hidden sockets' list | the list is read as each command starts, and nothing runs without it | — |
+| `NODE_EXTRA_CA_CERTS` | removed in the sandbox (above), and the golden scripts (`shared/test/sandbox-runner.test.ts`) | — |
+
+Only on a virtual machine: the stock Ubuntu 24.04 restriction, detected and explained by setup, and the sandbox as a
+real install of the bundle makes it (`test/vm/run.sh --expect-sandbox apparmor`, and `--fix-sandbox --expect-sandbox
+works`; the `setup-matrix` job's two Ubuntu 24.04 runs). A CI runner's own Ubuntu 24.04 is changed by the jobs
+before the tests, so it cannot show the stock case.
+
+## The unit tests
+
 `npm test` runs the unit tests: no network, no dsh, nothing outside the temporary folder. The checkpoint tests run this
 computer's `git` (2.25 or newer) on folders they make there.
 
 `test/vm/run.sh` is the clean-machine test: it installs Fieldbook from the release bundle on a fresh virtual machine of
 one distribution, uses it and removes it (`test/vm/README.md`; what it found is in `test/vm/RESULTS.md`).
+
+## The integration tests
 
 `npm run test:integration` runs the integration tests (`test/vitest.integration.config.ts`, every
 `test/integration/` folder) against real programs on this computer. Each suite needs some of the variables
@@ -18,6 +78,7 @@ below; without them it is skipped and says why.
 | `FIELDBOOK_TEST_NODE_ARCHIVE` | The pinned Node's archive for this computer (`node-v<version>-linux-x64.tar.xz`), checked against `pin/pin.json`; beside the Node that runs the tests, when that is the pinned one unpacked, if unset. Put where a download would have left it, so that nothing is downloaded | `setup.test.ts` (setup from the bundle) |
 | `FIELDBOOK_TEST_OUTCROP` | A program that runs Outcrop's `outcrop` command for the test server (its state), for `outcrop pair open`, `close`, `approve` and `reject`. With a test server that can pair and offers HTTPS with its own certificate authority (Outcrop's dev stack with an HTTPS port), setup's pairing runs: closed, rejected, approved and moved to HTTPS, a task through the agent over it, the check refusing a changed authority, a pasted token with `--ca-sha256`. Without one, the runs that give a token use `--http` where the server offers HTTPS | `setup.test.ts` |
 | `npm_config_cache` | npm's cache, holding the pin's packages (one `npm ci` of the pin with it fills it): setup's npm installs DeepSeek Harness from it, offline | `setup.test.ts` |
+| `FIELDBOOK_PRIVACY_EXECVE` | Optional: `1` has the privacy test's trace name each program started too, to tell which made a connection it refuses (the trace is kept as `privacy-trace-PID.txt` in the temporary folder when the test fails) | `privacy.test.ts` |
 | `FIELDBOOK_DSH_RUN_DIR` | Optional: an empty folder for the dump test's dsh to start in; a new one in the temporary folder when unset. Never this repository: dsh reads a `.env` in the folder it starts in | `lockdown.dump.test.ts` |
 
 The chat and web search tests (`shared/test/integration/chat.test.ts`, `web-search.test.ts`) put a proxy of their own
@@ -49,6 +110,14 @@ into their home (`cp -al`), so `TMPDIR` must be on the same file system as `FIEL
 The tests start `dsh web` processes and agent supervisors, each with a throwaway home in the temporary
 folder, and stop them when they end.
 
+The privacy test needs `strace` (it traces its own children, which needs no privilege where Yama's ptrace scope is 0
+or 1) and a bwrap that can make its sandbox; it is skipped without them, and the `privacy` CI job and
+`scripts/ci-local.sh --heavy` fail rather than let it skip. It allows the test server's address, the traced processes'
+own ports and sockets, Unix sockets in the test's folder, the kernel's netlink, and a short list of this computer's
+own Unix sockets, each with its reason (`shared/test/integration/connection-trace.ts`): the user's systemd, which dsh
+asks for a scope per command; the name service cache, only where it is not running; systemd's user database; the
+proxy's socket inside the sandbox.
+
 To write expected output again after a change that is meant: `FIELDBOOK_UPDATE_GOLDEN=1 npm test` (the
 generated patch and sandbox script) and `FIELDBOOK_UPDATE_FIXTURE=1` with the integration tests (the dump
 fixtures).
@@ -62,28 +131,41 @@ on this computer, for when GitHub's minutes run out. No job uses a secret.
 | --- | --- | --- | --- |
 | `checks` | The pinned Node (its archive checked against `pin/pin.json`), `npm ci --ignore-scripts`, `npm run typecheck`, `npm run lint`, `npm run lint:sh` (shellcheck 0.11.0, checked against its SHA-256), `npm test`, `npm run build:setup` twice with the two bundles compared byte for byte, `npm run package --workspace extension` (the `.vsix`, kept 5 days as an artifact) | every push, and pull requests from forks | `scripts/ci-local.sh` |
 | `panel` | `npm run test:panel --workspace extension`: Playwright, Chromium only | the same | the same |
-| `integration` | The pinned dsh installed as setup installs it (`npm ci --ignore-scripts` of `pin/` into a folder), Outcrop's dev stack (`console/dev.py --no-traffic --fast --profile m6000-32g`, from a pinned commit of `paulscode/outcrop`) with its `laptop` token, bwrap with user namespaces allowed, then `npm run test:integration`; with `vscode`, VS Code's tests too, the gateway suite among them | on request | `scripts/ci-local.sh --heavy` |
+| `integration` | The pinned dsh installed as setup installs it (`npm ci --ignore-scripts` of `pin/` into a folder), Outcrop's dev stack (`console/dev.py --no-traffic --fast --profile m6000-32g`, from a pinned commit of `paulscode/outcrop`; `.github/actions/outcrop-dev-stack`) with its `laptop` token, bwrap with user namespaces allowed, the user's own systemd (`loginctl enable-linger`), then `npm run test:integration`; with `vscode`, VS Code's tests too, the gateway suite among them | on request | `scripts/ci-local.sh --heavy` |
+| `privacy` | strace and bwrap, the pinned dsh and the dev stack as above, then `privacy.test.ts` alone, which must not skip itself; the trace kept as an artifact when it fails | on request | the same |
 | `vscode` | `xvfb-run -a npm run test:vscode --workspace extension`: the suite with stand-ins (the gateway suite needs the dev stack, so it runs in `integration` when both are asked for) | on request | the same |
-| clean machine | `test/vm/run.sh` | never: its virtual machines need KVM, which GitHub's runners do not offer | by hand, as above |
+| `setup-matrix` | For each of Ubuntu 24.04 (as it comes, and with `--fix-sandbox`), Ubuntu 22.04, Debian 12 and 13, Fedora 45: KVM opened to the runner's user, QEMU, the release bundle built, the image fetched and checked against its pinned checksum (`test/vm/image.sh`; cached by it), the dev stack, then `test/vm/run.sh` against it at `10.0.2.2` with 4 GB and 2 processors; its logs kept as an artifact | on request, and a release's tag | by hand (`test/vm/README.md`) |
+| `arm64` | On `ubuntu-24.04-arm`: the pinned Node for linux-arm64, `npm ci`, type check, unit tests, the setup bundle | on request | — |
 
 ### Running the heavy jobs on GitHub
 
-- **Actions → ci → Run workflow**, on a branch: tick the jobs (`light`, `integration`, `vscode`) and, if need be, give
-  another Outcrop commit (`outcrop_ref`). Or `gh workflow run ci --ref BRANCH -f integration=true -f vscode=true`.
-- **The label `heavy-ci` on a pull request**: `integration` runs, with VS Code's tests in it, when the label is added
-  and again on each new commit while it stays. Remove the label to stop.
+- **Actions → ci → Run workflow**, on a branch: tick the jobs (`light`, `integration`, `privacy`, `vscode`,
+  `setup_matrix`, `arm64`, or `dsh_pin_gate` for the pin's gate) and, if need be, give another Outcrop commit
+  (`outcrop_ref`). Or `gh workflow run ci --ref BRANCH -f dsh_pin_gate=true`.
+- **The label `heavy-ci` on a pull request**: `integration`, with VS Code's tests in it, and `privacy` run when the
+  label is added and again on each new commit while it stays. Remove the label to stop.
+- **A release's tag** (`v*`): every job but `arm64`.
+
+GitHub's ubuntu runners offer KVM to a job that opens `/dev/kvm` to its user, which `setup-matrix` does; it fails at
+once, saying so, on a runner without it. The arm64 runners (`ubuntu-24.04-arm`) are free for public repositories;
+for a private one they may not be offered on its plan, and the job then waits for a runner that never comes: cancel
+it. Each distribution's image is fetched from the distribution on the runner; Ubuntu's `current` and Debian's
+`latest` move every few weeks, and a fetched image whose checksum is not the pinned one fails its run, saying so,
+until the pin in `test/vm/image.sh` is moved (after a run by hand on the new image).
 
 ### Running them locally
 
 ```sh
 scripts/ci-local.sh            # checks and panel
-scripts/ci-local.sh --heavy    # and integration and vscode
+scripts/ci-local.sh --heavy    # and integration, privacy and vscode
 ```
 
 It runs with the Node first on `PATH`, which must be the pinned one, and the variables above; for `--heavy`, `TMPDIR`
 outside `/tmp`, `FIELDBOOK_TEST_SERVER` and `FIELDBOOK_TEST_TOKEN_FILE` (it starts no server: start Outcrop's dev stack
 yourself, `cd console && uv run python dev.py --no-traffic --fast`), and `FIELDBOOK_DSH_ROOT` if the pinned
-dsh is installed already (without it, the pin is installed into a folder of the run). With `npm_config_offline=true`
+dsh is installed already (without it, the pin is installed into a folder of the run); for its privacy job, `strace`
+(without it that job fails, saying so). The clean-machine matrix is not among its jobs: run `test/vm/run.sh` by hand
+for each distribution (`test/vm/README.md`). With `npm_config_offline=true`
 nothing is downloaded: npm works from `npm_config_cache`, Playwright's Chromium must be in `PLAYWRIGHT_BROWSERS_PATH`
 already, and VS Code in `extension/.vscode-test/`, or that step fails and says why.
 

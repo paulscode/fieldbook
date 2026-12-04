@@ -19,7 +19,8 @@ cloud-init seed and an SSH key made for the run, and in the VM:
 7. runs `fieldbook uninstall --purge --keep-token --yes` (`--revoke-token` for a paired token), lists the home folder again, and compares the two lists; and
    checks that no process of Fieldbook's is left.
 
-Then it stops the VM and deletes its disk, seed and key. Each step's output and time, the console and both lists go to
+Then it stops the VM and deletes its disk, seed and key. The test user in the VM has this user's ID (where that is
+1000 or above), so that the share's files, the token's mode 0600 among them, read in the VM as they do here. Each step's output and time, the console and both lists go to
 a log folder under `--dir`; the last line says `PASSED` or `FAILED` and why. Its exit code is 0 when everything passed.
 
 ## What it needs
@@ -46,12 +47,32 @@ test/vm/run.sh --image ~/vm/noble-server-cloudimg-amd64.img --name ubuntu-24.04 
 ```
 
 `--port` chooses the port on 127.0.0.1 that reaches the VM's SSH (2240 by default): give each VM running at the same
-time its own. `--keep` leaves the VM running at the end, for a look inside (`ssh -i <dir>/run-*/key -p PORT
+time its own. `--memory MB` and `--cpus N` size the VM (6144 and 4 by default; CI gives 4096 and 2).
+
+`--boot-only` checks an image and this script without setup and without the network: QEMU's `restrict=on` lets
+nothing out of the VM but the SSH it forwards here, and the run boots, checks the test user's ID, mounts the share,
+checks the token file is readable there, and stops. It needs no `--bundle` or `--server`:
+
+```sh
+test/vm/run.sh --boot-only --image "$(test/vm/image.sh debian-13 ~/vm --offline)" --share ~/fieldbook-tokens \
+  --token dev-stack-token --dir ~/vm/runs
+``` `--keep` leaves the VM running at the end, for a look inside (`ssh -i <dir>/run-*/key -p PORT
 tester@127.0.0.1`); stop it with `kill $(cat <dir>/run-*/pid)`.
+
+## On GitHub
+
+The `setup-matrix` job of `.github/workflows/ci.yml` runs this script for each distribution below (Ubuntu 24.04 twice),
+on request and on a release's tag, in a KVM virtual machine on the runner, against Outcrop's dev stack running beside
+it (`http://10.0.2.2:18088` from the VM); each run's logs are kept as an artifact (`test/README.md`, "CI"). The
+arm64 image is not among them: GitHub's arm64 runners have no KVM, and emulated it takes most of an hour.
 
 ## The images
 
-Each from the distribution's own site, checked against the checksums published beside it before use:
+`image.sh NAME DIR` fetches one into a folder, or finds it there, and checks it against the checksum pinned in the
+script (`image.sh --list` lists them; `--offline` fetches nothing). An image whose checksum is not the pinned one
+fails: Ubuntu's `current` and Debian's `latest` addresses move every few weeks. Move the pin, to the checksum the
+distribution publishes beside the new image, after a run of the test on it. The images, each from the distribution's
+own site:
 
 | Distribution | Image | Checksums |
 | --- | --- | --- |
@@ -60,6 +81,7 @@ Each from the distribution's own site, checked against the checksums published b
 | Debian 12 | `https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.qcow2` | `SHA512SUMS` beside it |
 | Debian 13 | `https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2` | `SHA512SUMS` beside it |
 | Fedora 45 | `https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2` | `Fedora-Cloud-45-1.4-x86_64-CHECKSUM` beside it |
+| Ubuntu 24.04, arm64 | `https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64.img` | `SHA256SUMS` beside it |
 
 For Debian, the `generic` images, with Debian's full kernel (the share needs its 9p support).
 
