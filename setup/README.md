@@ -10,8 +10,9 @@ and Windows later.
   Ubuntu 24.04, Debian 12 and Fedora 45 with the current bundle, and Ubuntu 22.04 and Debian 13 with an earlier one
   (`test/vm/RESULTS.md`).
 - 1.5 GB free where Fieldbook's files go, and `curl` or `wget`, `tar`, `xz` and `sha256sum`.
-- Your Outcrop server's name (the one in its console's address), and a token for this computer, made in the
-  console under Tokens.
+- Your Outcrop server's name (the one in its console's address), and a way to approve this computer there: pairing
+  (Connect → Pair a device in the console, or `outcrop pair` on the server), or a token made in the console under
+  Tokens.
 - Worth having: `git` (Fieldbook's undo uses it) and `bwrap`, from the package `bubblewrap` (the sandbox for the
   agent's commands).
 
@@ -39,9 +40,11 @@ rest, in seven steps, saying what it finds in each:
 1. **This computer:** the system, glibc, free space, git, a proxy, and the sandbox, by trying it.
 2. **DeepSeek Harness**, installed with npm from Fieldbook's lockfile (about 300 MB to download, 1.3 GB on disk; no
    package's install script runs), and Fieldbook's own core beside it.
-3. **The server:** it must answer as Outcrop. HTTPS where this computer already trusts the server's certificate,
-   otherwise plain HTTP, with a note on what that means.
-4. **The token:** the server must accept it. It is kept in dsh's credentials file, readable by you alone.
+3. **The server:** it must answer as Outcrop. Over HTTPS where the server offers it (see "HTTPS" below), otherwise
+   plain HTTP, with a note on what that means.
+4. **The token:** by pairing, where the server can pair: setup shows a code, you approve it in the console, and the
+   token comes to this computer; or one you paste. The server must accept it. It is kept in dsh's credentials file,
+   readable by you alone, and never shown or logged.
 5. **The configuration:** `config.json`, and dsh's patch, generated from it.
 6. **The check:** the privacy check of dsh's configuration; then the agent starts and the server answers a first
    question, asked as a new session would ask it, so that your first session finds its beginning ready: "Your server
@@ -51,19 +54,67 @@ rest, in seven steps, saying what it finds in each:
 Run it again at any time (`./setup.sh`, or `fieldbook setup`): it changes only what is not as it should be, and says
 "Nothing changed" when everything is.
 
-Without a person at the keyboard: `--server NAME`, `--token-file FILE` (the token alone, on one line), `--https` or
-`--http`, and `--yes`. `--dry-run` says what setup would do, and writes and starts nothing. Each step that fails has
+Without a person at the keyboard: `--server NAME`, `--token-file FILE` (the token alone, on one line) or `--pair`
+(setup prints `Pairing code: WXYZ-4821` on a line of its own, and waits for it to be approved), `--ca-sha256
+FINGERPRINT` (see "HTTPS"), `--https` or `--http`, and `--yes`. `--dry-run` says what setup would do, and writes and starts nothing. Each step that fails has
 its own exit code, 10 to 16, and a failed privacy check 4 (`fieldbook setup --help` lists them); `setup.sh` has its
 own, 20 to 29, for what stops it before Node is there (`./setup.sh --help`). `--yes` is needed where there is no
 terminal to ask on. Setup's log is
 `~/.local/state/fieldbook/setup.log`, with the token taken out.
+
+## Pairing
+
+Where the server can pair (Outcrop with pairing, its `/health` says so) and this computer has no token for it, setup
+offers pairing first; answer no to paste a token instead. Pairing must be open on the server first: Connect → Pair a
+device in the console, or `outcrop pair open` on the server (it stays open ten minutes). Setup asks under this
+computer's name (its host name, which you can change), for the model only, and shows a code:
+
+```text
+   Approve this computer in YOUR-SERVER.local's Outcrop console. Its code:
+
+        W X Y Z  -  4 8 2 1
+
+   It asks to be called "my-laptop", and to use the model. In the Outcrop console, open Connect → Pair a device and type the last four characters; or run `outcrop pair approve WXYZ-4821` on the server.
+   Waiting for the approval (10 min left; Ctrl-C stops)...
+```
+
+Approve it where the code matches, by typing its last four characters. The token comes straight to this computer and
+is stored as a pasted one is. Rejected, or not approved in time, setup says so and asks whether to start again. Over
+plain HTTP, someone on the network can read the token as it comes, as they could read a pasted token on every request
+after; setup then moves to HTTPS (below), with the fingerprint pairing gives, so that what follows is encrypted.
+
+## HTTPS
+
+Outcrop's API answers over HTTPS too, signed by a certificate authority of its own (the console's, which can sign only
+for the server's own names and addresses; on StartOS, StartOS's root). Setup uses it by default, without putting
+anything in the system's store:
+
+- It fetches the authority from the server and trusts it only once its SHA-256 fingerprint matches one that came
+  another way: the one pairing gives, the one given with `--ca-sha256`, or, at a terminal, the one you compare with
+  the console's Connect page (HTTPS for apps) or with what `outcrop console ca` prints on the server. Then it checks
+  that the server answers over HTTPS with it, before it writes anything.
+- It keeps the authority in `server-ca.pem` beside `config.json` (readable by you alone), its fingerprint in
+  `config.json`, and trusts it for that server's address only: Fieldbook's own requests add it to the certificates
+  the computer trusts for that one address, and the agent gets it as `NODE_EXTRA_CA_CERTS`. The check before every
+  start of the agent refuses a `server-ca.pem` that is not the one `config.json` names, or that others may change.
+- **The commands the agent runs inherit `NODE_EXTRA_CA_CERTS`**, so Node programs among them trust that authority
+  too. For Outcrop's own, that is narrow (it signs only for this server); for a StartOS root, wider (anything that
+  StartOS server signs).
+- A server whose certificate this computer already trusts (a public one, or an authority you added to the system)
+  is used over HTTPS as it is, with no file of Fieldbook's.
+
+Without a terminal and without a fingerprint, a first setup stops and says how to give one (`--ca-sha256`, or
+`--pair`); an install on plain HTTP from before stays there, and setup and `fieldbook doctor` say the server offers
+HTTPS. `--http` keeps plain HTTP on purpose. When the server's authority changes, doctor says so; compare the new
+fingerprint with the console's, and run `fieldbook setup --server http://YOUR-SERVER.local:8080` (its plain HTTP
+address) to fetch it.
 
 ## Where it puts things
 
 | Folder | What |
 | --- | --- |
 | `~/.local/share/fieldbook` | Node, DeepSeek Harness and Fieldbook's core, each in a folder of its version; dsh's own home (your sessions, and the token in `.credentials.yaml`); `install.json` |
-| `~/.config/fieldbook` | `config.json` (the server, and how commands may use the network) and `dsh.patch.yml`, generated from it |
+| `~/.config/fieldbook` | `config.json` (the server, and how commands may use the network), `dsh.patch.yml`, generated from it, and `server-ca.pem`, the server's certificate authority, where it has one |
 | `~/.local/state/fieldbook` | `setup.log`, `agent.log`, doctor's reports |
 | `~/.cache/fieldbook` | downloads, and npm's cache |
 | `~/.local/bin/fieldbook` | the command |
@@ -137,7 +188,8 @@ instead, such as `~/projects/app`.
 ## Checking, repairing, removing
 
 - `fieldbook doctor` checks everything, one line each: the install (Fieldbook's guard plugin included), `config.json`,
-  the token, the server (its preset and speeds, where it reports them), the privacy check, the sandbox, the agent, a
+  the token, the server (its preset and speeds, where it reports them), HTTPS (the server's certificate authority
+  Fieldbook keeps, and that the server is signed by it), the privacy check, the sandbox, the agent, a
   proxy, free space, whether the data folder is on a network file system, and git. Each line marked ✗ says what to
   do; `--report` writes the same, with secrets taken out, to a file you can share.
 - `fieldbook update` checks that what is installed is what this Fieldbook's pin says, and installs again what is

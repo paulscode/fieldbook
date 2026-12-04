@@ -764,7 +764,7 @@ class Setup {
   /** The code, large, and where to approve it; without a terminal, also alone on a plain line of its own. */
   #showCode(request: PairRequest, host: string): void {
     const report = this.#report
-    const minutes = Math.max(1, Math.round((request.expiresAt - Date.now()) / 60_000))
+    const minutes = Math.max(1, Math.ceil((request.expiresAt - Date.now()) / 60_000))
     if (!this.#io.interactive) report.say(`Pairing code: ${request.code}`)
     report.note(`Approve this computer in ${host}'s Outcrop console. Its code:`)
     report.say('')
