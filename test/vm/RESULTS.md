@@ -1,5 +1,13 @@
 # Clean-machine test results
 
+## The bundle of commit ea92b65 (after the reviews of pairing and HTTPS)
+
+The bundle of commit ea92b65 (SHA-256 `829109c5…00e2`): Ubuntu 24.04.5 (kernel 6.8.0-147, bubblewrap 0.9.0) with
+`--fix-sandbox`, paired (`--approve`) against the same dev stack, whose console authority is name-constrained to the
+server's names and `10.0.2.2`: passed on 2026-12-04. Setup took the fingerprint pairing gave for that limited authority
+and moved to HTTPS, saying who trusts it (setup 65 s, doctor 4 s, run 3 s, setup again 5 s, "Nothing changed",
+uninstall 12 s, revoking the paired token, 126 s in all; the home folder as before).
+
 ## The bundle of commit 8180f40 (pairing, and HTTPS with the server's own certificate authority)
 
 The bundle of commit 8180f40 (SHA-256 `5f38dc3e…443f`): Ubuntu 24.04.5 (kernel 6.8.0-147, bubblewrap 0.9.0) with
