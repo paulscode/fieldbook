@@ -177,15 +177,15 @@ what the open session's commands were allowed and denied; "Forget" takes an answ
 closes the connections open to a site that was allowed. With "Ask per site" the site is asked about again the next
 time a command reaches it (to allow a site you denied, forget it, have the command run again, and allow it then,
 through VS Code's dialog as the first time); with "Every site" a site on the internet forgotten then goes through
-without asking, and one on your local network is asked about again. `fieldbook run` has no such list. dsh unloading a session it has not used for a while, or being started
-again, keeps them; a session deleted outside Fieldbook (in dsh's own web page, say) keeps them until the supervisor
-stops. A site denied is refused from then on without being looked up. With nothing to ask (no window open and no
-`fieldbook run` on a terminal) a site is refused after 30 seconds, and one nobody answers after ten minutes; either is
-asked again next time. `fieldbook run` without a terminal cannot answer: while a window is open it leaves the question
-to the window, and otherwise refuses the site this once, keeping nothing. A command often gives up waiting
-before you answer (dsh stops a command after two minutes by default, and some tools sooner, pip after 15 seconds),
-and the agent is told to stop then, and to say which site the task needs, rather than run it again or try another
-site: once you have answered, ask it to run the command again.
+without asking, and one on your local network is asked about again. `fieldbook run` has no such list. dsh unloading
+a session it has not used for a while, or being started again, keeps them; a session deleted outside Fieldbook (in
+dsh's own web page, say) keeps them until the supervisor stops. A site denied is refused from then on without being
+looked up. With nothing to ask (no window open and no `fieldbook run` on a terminal) a site is refused after 30
+seconds, and one nobody answers after ten minutes; either is asked again next time. `fieldbook run` without a terminal
+cannot answer: while a window is open it leaves the question to the window, and otherwise refuses the site this once,
+keeping nothing. A command often gives up waiting before you answer (dsh stops a command after two minutes by default,
+and some tools sooner, pip after 15 seconds), and the agent is told to stop then, and to say which site the task
+needs, rather than run it again or try another site: once you have answered, ask it to run the command again.
 
 Whatever is allowed, the proxy never reaches this computer: loopback (where the agent's own sign-in page listens) and
 every address of this computer's network interfaces, read at each connection, in every form; nor link-local
