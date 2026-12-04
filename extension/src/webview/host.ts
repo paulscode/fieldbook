@@ -19,6 +19,8 @@ export interface PanelHost {
   subscribe(listener: () => void): () => void
   /** Put the focus in the message box: asked by the host ("Fieldbook: Focus Message Box"). */
   onFocus(listener: () => void): () => void
+  /** Steer what the message box holds into the running turn: asked by the host ("Fieldbook: Steer"). */
+  onSteer(listener: () => void): () => void
   send(intent: Intent): void
 }
 
@@ -41,6 +43,7 @@ export function connectPanel(
   let seq = 0
   const listeners = new Set<() => void>()
   const focusListeners = new Set<() => void>()
+  const steerListeners = new Set<() => void>()
   const changed = (): void => {
     for (const listener of [...listeners]) listener()
   }
@@ -102,6 +105,8 @@ export function connectPanel(
       state = applyPatches(state, message.patches)
       seq = message.seq
       changed()
+    } else if (message.type === 'steer') {
+      for (const listener of [...steerListeners]) listener()
     } else {
       for (const listener of [...focusListeners]) listener()
     }
@@ -121,6 +126,10 @@ export function connectPanel(
     onFocus(listener) {
       focusListeners.add(listener)
       return () => focusListeners.delete(listener)
+    },
+    onSteer(listener) {
+      steerListeners.add(listener)
+      return () => steerListeners.delete(listener)
     },
     send(intent) {
       post({ type: 'intent', intent })

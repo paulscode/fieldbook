@@ -206,6 +206,8 @@ interface InboxEntry {
   readonly text: string
   readonly chips: readonly ContextChip[]
   readonly user: boolean
+  /** Its content as dsh holds it: what an edit keeps of it (the chips' parts). */
+  readonly content: readonly unknown[]
 }
 
 export interface Memory {
@@ -892,7 +894,8 @@ class Draft {
       // Steered: taken from the part of the inbox that goes into a running turn. Without the inbox in view (history
       // that starts later), a message after the turn's first step was steered into it.
       const from = id === undefined ? undefined : this.#memory.claimed.get(id)
-      const steered = from === undefined ? (turn?.steps ?? 0) > 1 : from === 'step'
+      // A message that opened its turn went into none: steered while nothing ran, it began a turn of its own.
+      const steered = !opening && (from === undefined ? (turn?.steps ?? 0) > 1 : from === 'step')
       this.#put({ kind: 'user', id: `u:${id ?? seq}`, turn: turn?.turn, time, text: typed, chips, steered })
       return
     }
@@ -946,8 +949,9 @@ class Draft {
           const fields = record(entry)
           const id = text(fields['id'])
           if (id === undefined) return []
-          const { text: typed, chips } = readPrompt(fields['content'])
-          return [{ id, text: typed, chips, user: text(record(fields['source'])['kind']) === 'user' }]
+          const content = Array.isArray(fields['content']) ? (fields['content'] as readonly unknown[]) : []
+          const { text: typed, chips } = readPrompt(content)
+          return [{ id, text: typed, chips, user: text(record(fields['source'])['kind']) === 'user', content }]
         })
       : []
     const list = [...this.#memory.inbox[target]]
@@ -1622,14 +1626,34 @@ function toolTargetOf(args: string): string | undefined {
   return match?.[1]
 }
 
+/** Whether content holds only text: dsh's edit of a queued message takes text alone. */
+function isTextOnly(content: readonly unknown[]): boolean {
+  return content.every((part) => record(part)['type'] === 'text' && typeof record(part)['text'] === 'string')
+}
+
+/**
+ * A waiting message's content with its words changed and its chips kept: for dsh's edit, which takes text alone. The
+ * words the panel shows are every part but the chips' (readPrompt), so all of those are replaced. `undefined` when it
+ * no longer waits, or holds more than text.
+ */
+export function editedQueued(state: Projection, id: string, words: string): readonly { readonly type: 'text'; readonly text: string }[] | undefined {
+  const entry = [...state.memory.inbox.step, ...state.memory.inbox.turn].find((candidate) => candidate.id === id && candidate.user)
+  if (entry === undefined || !isTextOnly(entry.content)) return undefined
+  const chips = entry.content.slice(1).flatMap((part) => {
+    const said = String(record(part)['text'])
+    return readPrompt([{ type: 'text', text: '' }, { type: 'text', text: said }]).chips.length > 0 ? [{ type: 'text' as const, text: said }] : []
+  })
+  return [{ type: 'text', text: words }, ...chips]
+}
+
 function queuedOf(inbox: Memory['inbox'], previous: readonly QueuedMessage[]): readonly QueuedMessage[] {
   const next: QueuedMessage[] = [
-    ...inbox.step.filter((entry) => entry.user).map((entry) => ({ id: entry.id, text: entry.text, chips: entry.chips, steering: true })),
-    ...inbox.turn.filter((entry) => entry.user).map((entry) => ({ id: entry.id, text: entry.text, chips: entry.chips, steering: false })),
+    ...inbox.step.filter((entry) => entry.user).map((entry) => ({ id: entry.id, text: entry.text, chips: entry.chips, steering: true, editable: isTextOnly(entry.content) })),
+    ...inbox.turn.filter((entry) => entry.user).map((entry) => ({ id: entry.id, text: entry.text, chips: entry.chips, steering: false, editable: isTextOnly(entry.content) })),
   ]
   const same = next.length === previous.length && next.every((entry, index) => {
     const old = previous[index]
-    return old !== undefined && old.id === entry.id && old.text === entry.text && old.steering === entry.steering
+    return old !== undefined && old.id === entry.id && old.text === entry.text && old.steering === entry.steering && old.editable === entry.editable && old.chips.length === entry.chips.length
   })
   return same ? previous : next
 }

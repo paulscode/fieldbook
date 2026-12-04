@@ -1151,3 +1151,23 @@ button.tool-line:hover:not(:disabled) {
   overflow: hidden;
   font-size: 0.9em;
 }
+.queued-lost {
+  flex-shrink: 0;
+  font-size: 0.9em;
+}
+
+.plan-feedback textarea,
+.queued-edit {
+  width: 100%;
+  resize: vertical;
+  padding: 2px 4px;
+}
+
+.queued-message {
+  overflow-wrap: anywhere;
+}
+
+.queued-actions {
+  white-space: nowrap;
+}
+

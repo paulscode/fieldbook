@@ -862,3 +862,43 @@ describe('a message, its answer, and an approval, through the host', () => {
     await until(() => h.state.conversation?.mode === 'askBeforeEdits', 'the mode')
   })
 })
+describe('messages that wait, through the host (PLAN §4.4)', () => {
+  it('changes, takes back or steers only a message the conversation shows waiting, keeping its chips', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.newSession()
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    backend.record(sessionId, 'turn/start', { turn: 1 })
+    backend.record(sessionId, 'agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      inserted: [
+        { content: [{ type: 'text', text: 'Then run it.' }, { type: 'text', text: '@src/a.ts' }], source: { kind: 'user' }, role: 'user', id: 'm1' },
+        { content: [{ type: 'text', text: 'And this.' }, { type: 'image', attachment: { name: 'shot.png' } }], source: { kind: 'user' }, role: 'user', id: 'm2' },
+      ],
+    })
+    backend.record(sessionId, 'agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [{ content: [{ type: 'text', text: 'Not that.' }], source: { kind: 'user' }, role: 'user', id: 'm3' }] })
+    expect(h.state.conversation?.queued.map((message) => [message.id, message.steering, message.editable])).toEqual([
+      ['m3', true, true],
+      ['m1', false, true],
+      ['m2', false, false],
+    ])
+    await h.handle({ type: 'editQueued', id: 'm1', text: 'Then run it twice.' })
+    await h.handle({ type: 'removeQueued', id: 'm2' })
+    await h.handle({ type: 'steerQueued', id: 'm1' })
+    // Already going into the turn; a picture it cannot keep; one that does not wait.
+    await h.handle({ type: 'steerQueued', id: 'm3' })
+    await h.handle({ type: 'editQueued', id: 'm2', text: 'x' })
+    expect(h.state.notices.at(-1)?.text).toBe('That message can be taken back, not changed: it carries a picture.')
+    await h.handle({ type: 'removeQueued', id: 'made-up' })
+    expect(backend.queueUpdates).toEqual([
+      { sessionId, itemId: 'm1', action: { kind: 'edit', content: [{ type: 'text', text: 'Then run it twice.' }, { type: 'text', text: '@src/a.ts' }] } },
+      { sessionId, itemId: 'm2', action: { kind: 'remove' } },
+      { sessionId, itemId: 'm1', action: { kind: 'steer' } },
+    ])
+    // One that no longer waits (the agent took it): said, not only logged.
+    expect(h.state.notices.at(-1)?.text).toBe('That message no longer waits: the agent took it, or it was taken back. Nothing was changed.')
+    await h.dispose()
+  })
+})
+

@@ -19,6 +19,8 @@ export type HostMessage =
   | { readonly type: 'patch'; readonly seq: number; readonly patches: readonly Patch[] }
   /** Put the keyboard focus in the message box. */
   | { readonly type: 'focus' }
+  /** "Fieldbook: Steer": send what the message box holds into the running turn (or put the focus there). */
+  | { readonly type: 'steer' }
 
 /** The fields of the state other than the conversation, which has patches of its own. */
 export type TopKey = Exclude<keyof PanelState, 'conversation'>
@@ -100,6 +102,12 @@ export type Intent =
    * (`state.conversation.items[3].state`), by its name alone, for the log.
    */
   | { readonly type: 'unreadable'; readonly where: string }
+  /** Change the words of a message waiting to be taken (its id, from the conversation's `queued`). */
+  | { readonly type: 'editQueued'; readonly id: string; readonly text: string }
+  /** Take a waiting message back before the agent takes it. */
+  | { readonly type: 'removeQueued'; readonly id: string }
+  /** Send a queued message into the running turn now, at its next step, rather than after it. */
+  | { readonly type: 'steerQueued'; readonly id: string }
 
 /** One question's answer, as the panel sends it. */
 export interface QuestionChoice {
@@ -287,6 +295,8 @@ export function readHostMessage(value: unknown): { readonly message: HostMessage
   switch (value['type']) {
     case 'focus':
       return { message: { type: 'focus' } }
+    case 'steer':
+      return { message: { type: 'steer' } }
     case 'state': {
       const seq = value['seq']
       if (!isSeq(seq)) return { problem: 'seq' }
@@ -456,6 +466,16 @@ function parseIntent(value: unknown): Intent | undefined {
     case 'openLink': {
       const href = value['href']
       return isShortText(href) ? { type: 'openLink', href } : undefined
+    }
+    case 'editQueued': {
+      const id = value['id']
+      const text = value['text']
+      return isShortText(id) && typeof text === 'string' && text.trim() !== '' && text.length <= MAX_MESSAGE_LENGTH ? { type: 'editQueued', id, text } : undefined
+    }
+    case 'removeQueued':
+    case 'steerQueued': {
+      const id = value['id']
+      return isShortText(id) ? { type: value['type'], id } : undefined
     }
     case 'action': {
       const action = value['action']

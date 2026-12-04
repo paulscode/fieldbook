@@ -70,6 +70,12 @@
         "enablement": "fieldbook.turnRunning"
       },
       {
+        "command": "fieldbook.steer",
+        "title": "Steer",
+        "category": "Fieldbook",
+        "enablement": "fieldbook.turnRunning"
+      },
+      {
         "command": "fieldbook.switchMode",
         "title": "Switch Mode",
         "category": "Fieldbook"

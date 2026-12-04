@@ -1,6 +1,6 @@
 // One session, open in this window: its follow, its projection, the approvals this window may answer, and what the
 // panel asks of it (send, stop, allow once or deny, change the mode, show older history).
-import type { PromptPart, QuestionAnswer } from '@fieldbook/shared'
+import type { PromptPart, QuestionAnswer, QueueAction } from '@fieldbook/shared'
 import type { ApprovalAnswer } from '../../shared/bridge.ts'
 import type { Mode } from '../../shared/model.ts'
 import type { AgentBackend, ApprovalRequest, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../backend/AgentBackend.ts'
@@ -124,6 +124,11 @@ export class SessionController {
     this.requestGone(request.interaction.eventId)
     await request.decline(message)
     return true
+  }
+
+  /** Change, remove, or steer a message waiting in the session's inbox. */
+  async updateQueue(itemId: string, action: QueueAction): Promise<void> {
+    await this.#require().updateQueue(itemId, action)
   }
 
   /** The request a question item can be answered by, while this window can answer it. */

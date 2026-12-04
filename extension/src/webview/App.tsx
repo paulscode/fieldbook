@@ -61,6 +61,9 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
   const [escArmed, setEscArmed] = useState(false)
   const box = useRef<HTMLTextAreaElement>(null)
   useEffect(() => host.onFocus(() => box.current?.focus()), [host])
+  // "Fieldbook: Steer": the message box sends what it holds into the running turn, as its Steer button does.
+  const steer = useRef<() => void>(() => box.current?.focus())
+  useEffect(() => host.onSteer(() => steer.current()), [host])
   const running = state.conversation?.running === true
   // Esc asks before it stops ("Press Esc again to stop the turn"), because a slip costs minutes here.
   useEffect(() => {
@@ -122,7 +125,7 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
       <footer className="dock">
         {state.conversation?.todos !== undefined && state.conversation.todos.length > 0 ? <TodoList todos={state.conversation.todos} label="The agent's to-do list" /> : null}
         <Status line={state.status} agent={state.agent} send={send} escArmed={escArmed} />
-        <Composer state={state} send={send} draft={{ text, setText }} box={box} newSession={newSession} />
+        <Composer state={state} send={send} draft={{ text, setText }} box={box} newSession={newSession} steer={steer} />
       </footer>
       <Announcer state={state} escArmed={escArmed} />
     </main>

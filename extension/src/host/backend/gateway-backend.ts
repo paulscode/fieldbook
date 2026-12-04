@@ -15,6 +15,7 @@ import {
   selectModel,
   sessionEvents,
   setAgentSubagentLimit,
+  updateQueue,
 } from '@fieldbook/shared'
 import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
@@ -214,6 +215,7 @@ export class GatewayBackend implements AgentBackend {
       },
       fork: async (atSeq) => (await call((client) => forkSession(client, sessionId, atSeq))).sessionId,
       compact: () => command('/compact'),
+      updateQueue: (itemId, action) => call((client) => updateQueue(client, sessionId, itemId, action)),
       close: () => {
         this.#followers.delete(follower)
         follower.close()

@@ -249,6 +249,29 @@ describe("what the panel sends is checked before the host acts on it", () => {
   })
 })
 
+describe('the intents of the sessions list, plans and waiting messages', () => {
+  const read = (intent: unknown): unknown => parsePanelMessage({ type: 'intent', intent })
+
+  it('reads each, with exactly its fields', () => {
+    const good: unknown[] = [
+      { type: 'editQueued', id: 'm1', text: 'Then run it twice.' },
+      { type: 'removeQueued', id: 'm1' },
+      { type: 'steerQueued', id: 'm1' },
+    ]
+    for (const intent of good) expect(read(intent)).toEqual({ type: 'intent', intent })
+  })
+
+  it('refuses what is not one: a decision it does not know, words for a plan sent anywhere but back, empty titles and edits, long searches', () => {
+    for (const bad of [
+      { type: 'editQueued', id: 'm1', text: '   ' },
+      { type: 'editQueued', id: 'm1' },
+      { type: 'removeQueued' },
+    ]) {
+      expect(read(bad)).toBeUndefined()
+    }
+  })
+})
+
 describe('diffConversation', () => {
   it('is empty for the same conversation', () => {
     const c = conversation([text('a', 'x')])

@@ -66,7 +66,7 @@ const tests: [string, () => Promise<void>][] = [
     'its commands are registered',
     async () => {
       const commands = await vscode.commands.getCommands(true)
-      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.stop', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus']) {
+      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus']) {
         assert.ok(commands.includes(id), `${id} is registered`)
       }
     },

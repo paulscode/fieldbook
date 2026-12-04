@@ -22,7 +22,7 @@ import { isProtectedPath } from './approvals/protected.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
-import { approvalSource, interactionFor } from './sessions/projector.ts'
+import { approvalSource, editedQueued, interactionFor } from './sessions/projector.ts'
 import { promptParts } from './sessions/prompt.ts'
 import { SANDBOX_UNAVAILABLE } from './sessions/tools.ts'
 import type { ResolvedChip } from './sessions/prompt.ts'
@@ -279,6 +279,15 @@ export class FieldbookHost {
         case 'unreadable':
           this.#env.log.warn(`The panel could not read what Fieldbook sent it (at ${intent.where}), and asked for all of it again.`)
           return
+        case 'editQueued':
+          await this.#updateQueued(intent.id, 'edit', intent.text)
+          return
+        case 'removeQueued':
+          await this.#updateQueued(intent.id, 'remove')
+          return
+        case 'steerQueued':
+          await this.#updateQueued(intent.id, 'steer')
+          return
       }
     } catch (error) {
       this.#env.log.error(`${intent.type}: ${message(error)}`)
@@ -400,6 +409,30 @@ export class FieldbookHost {
   async declineQuestion(itemId: string): Promise<void> {
     const declined = await this.#controller?.declineQuestion(itemId, 'The user chose not to answer these questions. Do not ask them again; go on without the answers, or stop and say what you need.')
     if (declined !== true) this.#env.log.warn(`The question ${itemId} can no longer be answered here.`)
+  }
+
+  /** Change, take back, or steer into the running turn, a message that waits: only one the conversation shows waiting. */
+  async #updateQueued(id: string, how: 'edit' | 'remove' | 'steer', text?: string): Promise<void> {
+    const controller = this.#controller
+    const queued = controller?.projection.conversation.queued.find((message) => message.id === id)
+    if (controller === undefined || queued === undefined) {
+      this.#env.log.warn(`The message ${id} no longer waits: it was not changed.`)
+      this.#notice(words.failedAction('queue', 'That message no longer waits: the agent took it, or it was taken back. Nothing was changed.'))
+      return
+    }
+    if (how === 'edit') {
+      const content = text === undefined ? undefined : editedQueued(controller.projection, id, text)
+      if (content === undefined) {
+        this.#notice(words.failedAction('queue', 'That message can be taken back, not changed: it carries a picture.'))
+        return
+      }
+      await controller.updateQueue(id, { kind: 'edit', content })
+    } else if (how === 'remove') {
+      await controller.updateQueue(id, { kind: 'remove' })
+    } else {
+      if (queued.steering) return
+      await controller.updateQueue(id, { kind: 'steer' })
+    }
   }
 
   /** A new session in the folder; the one open stays as it is in the agent. */

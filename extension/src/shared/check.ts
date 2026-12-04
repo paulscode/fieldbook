@@ -234,7 +234,7 @@ export const isItem: Guard<Item> = tagged<Item>('kind', {
   summary: isSummary,
 })
 
-const isQueued = record<QueuedMessage>({ id: isString, text: isString, chips: arrayOf(isChip), steering: isBoolean })
+const isQueued = record<QueuedMessage>({ id: isString, text: isString, chips: arrayOf(isChip), steering: isBoolean, editable: isBoolean })
 
 const CONVERSATION_FIELDS = {
   sessionId: isString,

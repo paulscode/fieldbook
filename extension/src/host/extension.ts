@@ -100,6 +100,11 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       await state.host.handle({ type: 'action', action: 'newSession' })
     }),
     vscode.commands.registerCommand('fieldbook.stop', () => state.host.handle({ type: 'stop' })),
+    // "Fieldbook: Steer": what the message box holds goes into the running turn, as its Steer button sends it.
+    vscode.commands.registerCommand('fieldbook.steer', async () => {
+      await reveal()
+      bridge.steer()
+    }),
     vscode.commands.registerCommand('fieldbook.switchMode', async () => {
       const picked = await vscode.window.showQuickPick(
         state.host.state.composer.modes.map((mode) => ({ label: mode.label, detail: mode.description, mode: mode.mode })),

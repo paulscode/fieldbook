@@ -341,8 +341,8 @@ export const TURN: readonly Fixture[] = [
       phase({ running: true, runningTool: { callId: 'x', itemId: 'c:x', tool: 'command', title: '$ npm test -- net.test.ts', command: 'npm test -- net.test.ts', since: secondsAgo(12), jobId: 'job-1' } }),
       {
         queued: [
-          { id: 'm1', text: 'Then run the whole suite once.', chips: [], steering: false },
-          { id: 'm2', text: 'Use vi.useFakeTimers, not sinon.', chips: [], steering: true },
+          { id: 'm1', text: 'Then run the whole suite once.', chips: [], steering: false, editable: true },
+          { id: 'm2', text: 'Use vi.useFakeTimers, not sinon.', chips: [], steering: true, editable: true },
         ],
       },
     ),

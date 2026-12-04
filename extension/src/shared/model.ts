@@ -398,6 +398,8 @@ export interface QueuedMessage {
   readonly text: string
   readonly chips: readonly ContextChip[]
   readonly steering: boolean
+  /** Its words can be changed before the agent takes it: not when it carries a picture, which dsh's edit would drop. */
+  readonly editable: boolean
 }
 
 /** One session's conversation. */

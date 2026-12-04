@@ -79,6 +79,11 @@ export class PanelBridge {
     if (this.#sent !== undefined) this.#send({ type: 'focus' })
   }
 
+  /** Ask the panel to steer what its message box holds into the running turn. */
+  steer(): void {
+    if (this.#sent !== undefined) this.#send({ type: 'steer' })
+  }
+
   /** The page went away; the next one starts with the whole state. */
   detach(): void {
     clearTimeout(this.#timer)

@@ -10,6 +10,7 @@ import type {
   PresetId,
   PromptPart,
   QuestionAnswer,
+  QueueAction,
   QuestionsInteraction,
   SessionEvent,
   SessionNotice,
@@ -101,6 +102,8 @@ export interface SessionHandle {
   /** A new session with this one's history up to `atSeq` (the last finished turn when left out). */
   fork(atSeq?: number): Promise<string>
   compact(): Promise<void>
+  /** Change, remove, or steer into the running turn, a message waiting in the session's inbox (its id). */
+  updateQueue(itemId: string, action: QueueAction): Promise<void>
   /** Stop following. The session goes on in the agent. */
   close(): void
 }

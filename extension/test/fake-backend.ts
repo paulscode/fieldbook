@@ -1,6 +1,6 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
-import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QuestionsInteraction, SessionEvent, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
 import type { Mode } from '../src/shared/model.ts'
@@ -38,6 +38,8 @@ export class FakeBackend implements AgentBackend {
   readonly answers: { readonly eventId: string; readonly decision: ApprovalDecision }[] = []
   /** What questions were answered with, or the message they were declined with. */
   readonly questionAnswers: { readonly eventId: string; readonly answers?: readonly QuestionAnswer[]; readonly declined?: string }[] = []
+  /** Every change asked of a waiting message, in order. */
+  readonly queueUpdates: { readonly sessionId: string; readonly itemId: string; readonly action: QueueAction }[] = []
   readonly #questionListeners = new Set<(request: QuestionRequest) => void>()
   readonly created: NewSession[] = []
   /** The modes sessions were switched to. */
@@ -133,6 +135,9 @@ export class FakeBackend implements AgentBackend {
       rename: async () => undefined,
       fork: async () => sessionId,
       compact: async () => undefined,
+      updateQueue: async (itemId, action) => {
+        this.queueUpdates.push({ sessionId, itemId, action })
+      },
       close: () => {
         session.handlers.splice(session.handlers.indexOf(handlers), 1)
       },

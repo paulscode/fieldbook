@@ -142,7 +142,7 @@ describe("the session's mode, in the message box", () => {
     folder: { path: FOLDER, name: 'project', several: false },
     privacy: [],
   })
-  const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, send: () => undefined } }))
+  const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, send: () => undefined } }))
 
   it('is the mode dsh says, never one it is not', () => {
     const askBefore = page(state('askBeforeEdits'))
@@ -176,7 +176,7 @@ describe('the folder, named in the panel', () => {
     privacy: [],
   })
   const text = (panel: PanelState): string =>
-    renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, send: () => undefined } }))
+    renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, send: () => undefined } }))
       .replace(/<[^>]+>/g, ' ')
       .replace(/\s+/g, ' ')
 

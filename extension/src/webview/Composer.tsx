@@ -5,7 +5,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import { MODES } from '../shared/model.ts'
-import type { ContextChip, Mode, PanelState, ServerView } from '../shared/model.ts'
+import type { ContextChip, Mode, PanelState, QueuedMessage, ServerView } from '../shared/model.ts'
 import { chipDescription, chipLabel } from './items.tsx'
 import { aboutDuration, contextMeter, serverWords, speedLine } from './view.ts'
 
@@ -50,7 +50,22 @@ export function keyAction(event: { readonly key: string; readonly ctrlKey: boole
  * goes into the running turn instead. Typing @ at the start of a word opens VS Code's own picker of the folder's
  * files. Enter here never answers an approval.
  */
-export function Composer({ state, send, draft, box, newSession }: { state: PanelState; send: Send; draft: Draft; box: RefObject<HTMLTextAreaElement | null>; newSession: NewSession }) {
+export function Composer({
+  state,
+  send,
+  draft,
+  box,
+  newSession,
+  steer,
+}: {
+  state: PanelState
+  send: Send
+  draft: Draft
+  box: RefObject<HTMLTextAreaElement | null>
+  newSession: NewSession
+  /** What "Fieldbook: Steer" does: set here, where the message box is. */
+  steer?: RefObject<() => void>
+}) {
   const [removed, setRemoved] = useState<readonly string[]>([])
   const running = state.conversation?.running === true
   const offered = state.composer.offered
@@ -65,6 +80,24 @@ export function Composer({ state, send, draft, box, newSession }: { state: Panel
     send({ type: 'send', text, chips, how, ...(state.conversation === undefined ? { session: { mode: newSession.mode, thinking: newSession.thinking } } : {}) })
     draft.setText('')
   }
+  if (steer !== undefined) {
+    steer.current = () => {
+      if (running && sendable) submit('steer')
+      else box.current?.focus()
+    }
+  }
+  /** Words typed into a waiting message the agent took meanwhile: put in the box, and said so. */
+  const [lostNote, setLostNote] = useState(false)
+  const lost = (words: string): void => {
+    if (words.trim() === '') return
+    draft.setText(draft.text.trim() === '' ? words : `${draft.text}\n\n${words}`)
+    setLostNote(true)
+  }
+  useEffect(() => {
+    if (!lostNote) return
+    const timer = setTimeout(() => setLostNote(false), 10_000)
+    return () => clearTimeout(timer)
+  }, [lostNote])
   const onKey = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.nativeEvent.isComposing) return
     const action = keyAction(event, state.settings.sendWithEnter)
@@ -87,14 +120,16 @@ export function Composer({ state, send, draft, box, newSession }: { state: Panel
     <div className="composer">
       {queued.length > 0 ? (
         // Its own scroll, so that a long message pasted does not push the message box and Stop out of view.
-        <ul className="queued" aria-label="Waiting to be sent" tabIndex={0}>
+        <ul className="queued" aria-label="Waiting to be sent">
           {queued.map((message) => (
-            <li key={message.id}>
-              <span className="muted">{message.steering ? 'Into the running turn: ' : 'Queued for when the turn ends: '}</span>
-              <span className="queued-text">{message.text}</span>
-            </li>
+            <QueuedRow key={message.id} message={message} send={send} running={running} lost={lost} />
           ))}
         </ul>
+      ) : null}
+      {lostNote ? (
+        <div className="muted queued-lost" role="status">
+          The agent took that message before your change was kept: what you typed is in the message box.
+        </div>
       ) : null}
       <div className="box">
         {chips.length > 0 ? (
@@ -153,6 +188,100 @@ export function Composer({ state, send, draft, box, newSession }: { state: Panel
       </div>
       <ThinkingCost state={state} />
     </div>
+  )
+}
+
+/**
+ * A message waiting to be taken (PLAN §4.4): it can be changed or taken back until the agent takes it, and one queued
+ * for after the turn can go into it now instead ("Steer now"). Every button is reached with Tab; in the box that
+ * changes it, Enter keeps the change (Shift+Enter is a new line) and Escape leaves it as it was.
+ */
+function QueuedRow({ message, send, running, lost }: { message: QueuedMessage; send: Send; running: boolean; lost: (words: string) => void }) {
+  const [editing, setEditing] = useState<string | undefined>(undefined)
+  // Taken by the agent (or elsewhere) while it was being changed: the words typed are not lost.
+  const typed = useRef<{ words: string | undefined; lost: (words: string) => void }>({ words: undefined, lost })
+  typed.current = { words: editing !== undefined && editing !== message.text ? editing : undefined, lost }
+  useEffect(
+    () => () => {
+      const { words, lost: keepIt } = typed.current
+      if (words !== undefined) keepIt(words)
+    },
+    [],
+  )
+  const editButton = useRef<HTMLButtonElement>(null)
+  const field = useRef<HTMLTextAreaElement>(null)
+  // Into the box when a change starts; back to "Change" once it ends, when that button is drawn again.
+  const editingNow = editing !== undefined
+  const started = useRef(false)
+  useEffect(() => {
+    if (editingNow) field.current?.focus()
+    else if (started.current) editButton.current?.focus()
+    started.current = editingNow
+  }, [editingNow])
+  const what = message.steering ? 'Into the running turn' : 'Queued for when the turn ends'
+  const stop = (): void => setEditing(undefined)
+  const keep = (): void => {
+    const words = editing?.trim() ?? ''
+    if (words !== '' && words !== message.text.trim()) send({ type: 'editQueued', id: message.id, text: editing ?? '' })
+    stop()
+  }
+  return (
+    <li className="queued-message">
+      <span className="muted">{what}: </span>
+      {editing === undefined ? (
+        <span className="queued-text">{message.text}</span>
+      ) : (
+        <textarea
+          ref={field}
+          className="queued-edit"
+          rows={2}
+          aria-label="The waiting message"
+          value={editing}
+          onChange={(event) => setEditing(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return
+            if (event.key === 'Escape') {
+              // This Esc leaves the change: it is not the first of two that stop the turn.
+              event.preventDefault()
+              event.stopPropagation()
+              stop()
+            } else if (event.key === 'Enter' && !event.shiftKey && !event.altKey) {
+              event.preventDefault()
+              keep()
+            }
+          }}
+        />
+      )}
+      {message.chips.length > 0 ? <span className="muted"> (with {message.chips.length === 1 ? '1 attachment' : `${message.chips.length} attachments`})</span> : null}
+      <span className="queued-actions">
+        {editing === undefined ? (
+          <>
+            {message.editable ? (
+              <button ref={editButton} type="button" className="link" aria-label={`Change: ${message.text.slice(0, 80)}`} onClick={() => setEditing(message.text)}>
+                Change
+              </button>
+            ) : null}
+            {!message.steering && running ? (
+              <button type="button" className="link" aria-label={`Steer now: ${message.text.slice(0, 80)}`} title="Send it into the running turn now, at its next step" onClick={() => send({ type: 'steerQueued', id: message.id })}>
+                Steer now
+              </button>
+            ) : null}
+            <button type="button" className="link" aria-label={`Take back: ${message.text.slice(0, 80)}`} onClick={() => send({ type: 'removeQueued', id: message.id })}>
+              Take back
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" className="link" onClick={keep}>
+              Keep the change
+            </button>
+            <button type="button" className="link" onClick={stop}>
+              Cancel
+            </button>
+          </>
+        )}
+      </span>
+    </li>
   )
 }
 
