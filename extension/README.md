@@ -69,10 +69,26 @@ What it holds to, where the code does it:
   it with), and gets no web search. **Explain** (on a selection, from the editor's context menu, or "Fieldbook:
   Explain") opens a new chat with "Explain this code." and that selection, to the character, from a file of this
   folder: not the open file, not the chips the panel offers. Where the server keeps one conversation ready (or does not
-  say), a chat begun while another session runs says what it costs that session: a re-read at its next step.
+  say), a chat begun while another session runs says what it costs that session: a re-read at its next step. What a
+  chat's requests still carry is dsh's own context for every session, which no preset can leave out at the pin (it
+  comes from dsh's sandbox, approval and working-folder services, which agent sessions need): the session's folder,
+  its file policy ("workspace-write … may modify files", though a chat has no tool to do so), its approval policy, the
+  time and the time zone.
 - **Web search** is per folder: the 🌐 switch under the message box, or "Fieldbook: Turn Web Search On or Off for This
-  Folder". On is asked in VS Code's own dialog, which says what it gives the model (web_search and open_page, through
-  your server, called without asking) and what a page can do; off is at once. New agent sessions in the folder then
+  Folder". On is asked in VS Code's own dialog, which says what leaves the computer and what can steer the agent: each
+  search's words go from your server to public search engines, and a model misled by what it read (a file, a page) can
+  put what it read, code or a key, into a search, in every mode, Plan included, whatever the network setting; open_page
+  is held only by the server's own rule (links from this computer's searches), which the server's admin can lift; a
+  page can be written to steer the agent; and whether this computer's commands can use the network now. Its two
+  buttons choose **ask before each search** (the first, recommended) or **search without asking**. Off is at once.
+  - **Each call asks first.** Fieldbook's guard plugin listens on dsh's `tools/pre-execute` decision at the pin and
+    answers "ask" for every tool that reaches an MCP server (`mcp__web__…`, and dsh's MCP resource tools), with the
+    words or the address it sends; dsh then asks through its own approval, and the card shows them. In a folder set to
+    search without asking, the window that has the session open answers "Allow once" for the person, and the card
+    says so; nothing else (no command, no file change) is answered that way. Where nobody can be asked (Full access,
+    whose approval policy is "never"; a subagent), dsh refuses the call.
+  - The panel says, in words beside the switch, what the open session has: web tools on, none, or not loaded (its
+    preset has them but the agent does not load them now). New agent sessions in the folder then
   get the preset with web search (`fieldbook-x`, …): Outcrop's two tools from the configured server's `/tools/mcp`,
   with this computer's own token, named in dsh's configuration by reference and filled in by dsh from its credentials
   file. Sessions already started keep their tools, chats never get them. The folders are kept in VS Code's global
@@ -83,11 +99,14 @@ What it holds to, where the code does it:
     web search, when it starts, whether or not a session uses them. So the web tools are in those presets only while
     config.json's `options.webSearch` is on: the panel turns it on with the first folder (restarting the agent when
     nothing runs, and otherwise saying so, with **Restart agent**), and off when no folder has web search on. Off, the
-    presets with web search are the same as the ones without, and dsh never contacts the endpoint.
+    presets with web search are the same as the ones without, and dsh never contacts the endpoint. `fieldbook setup`
+    keeps it as it is. While it is on, each start of the agent waits up to 5 s for the endpoint (`startupTimeoutMs`), so
+    a server whose endpoint does not answer makes every start of the agent up to 5 s longer; a refused token is tried
+    twice more, not ten times (Outcrop alerts on 20 refused requests in 5 minutes).
   - The server must let the token use the web tools (its `web` scope) and have Internet access on; its status says
-    whether it does, and the panel says when it does not, with what to do. A token without the scope gets the
-    presets' web tools refused at the endpoint: the session works without them. Pairing that asks for
-    `["inference","web"]` belongs to setup's pairing (branch `client-pairing`, not merged here).
+    whether it does, and the panel says when it does not, and where to grant it: in the Outcrop console, Access, edit
+    this computer's token and give it the web scope; Settings → Chat, Internet access on; then restart the agent. A
+    token without the scope gets the presets' web tools refused at the endpoint: the session works without them.
   - What a search or a page returns is a tool's result: the model reads it as it reads a file, and its card says it
     came from the web and can say anything. dsh's own MCP resource tools (`list_mcp_resources`, …) come with any MCP
     client; they reach the same server.
@@ -97,8 +116,12 @@ What it holds to, where the code does it:
   desktop session and every file you can; the file tools may change any file but those other programs run, which with
   nobody asked they may not change at all; Undo covers the folder only; rules do not apply). While a session is in it
   the panel says so at its top, in red, with **Leave Full access** (no dialog: it narrows), and the status bar says
-  "Full access". A plan is never carried out in it. A session left in it (from dsh's own page, or before the setting
-  was turned off) takes no message while the setting does not offer it. dsh's lockdown rows are unchanged: Full access
+  "Full access", with every other session that runs in it; the sessions list marks each session in it. A plan is never
+  carried out in it. While the setting does not offer it, a session in it is handed no work by any path (a message,
+  Continue, Send again, a waiting message changed or steered, a plan's answer), and every session dsh's list says is in
+  it, the open one included, is put back in "Edit this folder" through dsh's own `/permission`, which the panel says:
+  dsh then runs nothing more of it without the sandbox, a queued message or a goal round included. Full access is
+  shown as such in plan mode too: plan mode's rules are words to the model, not a sandbox. dsh's lockdown rows are unchanged: Full access
   is a session's permission preset, which the patch states as dsh ships it.
 - **Always-allow rules** cover edits only (A13): a change the agent's file tools ask to make (dsh's `edit` or `write`
   asking to leave the read-only sandbox for `workspace-write`), in "Ask before edits", to one plain file of the
@@ -107,10 +130,14 @@ What it holds to, where the code does it:
   such a change has **Always allow this file…**, which only asks for VS Code's own dialog, where the rule is made (and
   that change allowed). Then, whenever a session in that folder is in "Ask before edits" and the file tools ask to
   change that file, the window that has the session open answers "Allow once" for the person, looking at the file on
-  disk first, and the card says "Allowed by your rule". dsh has no such thing at the pin (its approvals are one-shot),
+  disk first, and the card says "Allowed by your rule". A path is resolved as dsh resolves it (a leading `~/` is the
+  home folder; a `..` is kept as written, for the system to walk through any link on the way), and a path with a `..`
+  part or a leading `~` gets no rule at all: its card says where it lands cannot be told from its name. A rule answers
+  a call once: a second question about the same call (Fieldbook's guard asking after dsh's sandbox did) waits for the
+  person. dsh has no such thing at the pin (its approvals are one-shot),
   so the rule is Fieldbook's: an approval of a session no window has open waits until one opens it. Rules are kept in
-  VS Code's global storage, outside every project (the agent's sandboxed commands write only the project folder), are
-  not made in a folder that holds VS Code's own storage, and are listed and removed with "Fieldbook: Manage
+  VS Code's global state (its `globalStorage/state.vscdb`), outside every project (the agent's sandboxed commands write
+  only the project folder), are not made in a folder that holds VS Code's global storage folder, and are listed and removed with "Fieldbook: Manage
   Always-Allow Rules" (VS Code's own list; removing asks nothing).
 
 ## What each turn changed: Review and Undo
