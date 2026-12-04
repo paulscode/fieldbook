@@ -99,11 +99,13 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'fieldbook-setup-'))
-    // The release bundle as setup.sh runs it: the core, with its pin beside it.
+    // The release bundle as setup.sh runs it: the core, with its pin and Fieldbook's guard plugin beside it.
     bundle = join(root, 'bundle')
     mkdirSync(join(bundle, 'pin'), { recursive: true })
+    mkdirSync(join(bundle, 'dsh-plugins'))
     writeFileSync(join(bundle, 'fieldbook.js'), '// the core\n')
     for (const name of PIN_COPY) writeFileSync(join(bundle, 'pin', name), readFileSync(join(REPO_PIN, name)))
+    writeFileSync(join(bundle, 'dsh-plugins', 'fieldbook-guard.mjs'), readFileSync(fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))))
     mkdirSync(join(root, 'home'))
     writeFileSync(join(root, 'token'), `${TOKEN}\n`)
   })

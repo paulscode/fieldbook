@@ -18,6 +18,7 @@ import { main } from '../src/main.ts'
 import { dshBwrapArguments, findBwrap } from '../src/sandbox.ts'
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
+const REPO_GUARD = fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))
 // Obviously not real.
 const TOKEN = 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv'
 const HEALTH = { status: 'ok', service: 'strata', model: 'qwen3.8-flash-next', max_context: 262144, images: true, loaded: true, api_key: true, auth: 'enforced', gateway: '0.1.0', features: ['status'] }
@@ -60,6 +61,8 @@ beforeEach(() => {
   mkdirSync(join(root, 'bundle', 'pin'), { recursive: true })
   writeFileSync(join(root, 'bundle', 'fieldbook.js'), '// the core\n')
   for (const name of PIN_COPY) writeFileSync(join(root, 'bundle', 'pin', name), readFileSync(join(REPO_PIN, name)))
+  mkdirSync(join(root, 'bundle', 'dsh-plugins'))
+  writeFileSync(join(root, 'bundle', 'dsh-plugins', 'fieldbook-guard.mjs'), readFileSync(REPO_GUARD))
 })
 
 afterEach(() => {
@@ -114,6 +117,23 @@ describe('fieldbook doctor', () => {
     expect(out.stdout).toMatch(/✓ The agent is not running; it starts when VS Code or fieldbook run needs it\n/)
     expect(out.stdout).toMatch(/\nSomething that matters is not working: the lines marked ✗ say what to do\.\n$/)
     expect(out.stdout).not.toContain(TOKEN)
+  })
+
+  it("says when Fieldbook's guard plugin is missing or not the one built in, and what to do", async () => {
+    await setUp()
+    const guard = join(root, 'bundle', 'dsh-plugins', 'fieldbook-guard.mjs')
+    const first = io()
+    await main(['doctor'], first)
+    expect(first.stdout).not.toContain("Fieldbook's guard")
+    writeFileSync(guard, `${readFileSync(REPO_GUARD, 'utf8')} `)
+    const changed = io()
+    expect(await main(['doctor'], changed)).toBe(EXIT.failed)
+    expect(changed.stdout).toContain(`Fieldbook's guard, ${guard}, is not the one this Fieldbook was built with: it was changed.`)
+    expect(changed.stdout).toContain("Run fieldbook update: it installs Fieldbook's core, and its guard, again.")
+    rmSync(guard)
+    const missing = io()
+    expect(await main(['doctor'], missing)).toBe(EXIT.failed)
+    expect(missing.stdout).toContain(`Fieldbook's guard, ${guard}, is missing.`)
   })
 
   it('says that Fieldbook is not installed when only config.json is there', async () => {

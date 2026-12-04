@@ -2,13 +2,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, wr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { fieldbookPaths, PIN_DIGEST } from '@fieldbook/shared'
+import { checkGuardPlugin, fieldbookPaths, PIN_DIGEST } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { coreSource, installCore, isOurLauncher, launcherText, PIN_COPY, readOwnPin } from '../src/core.ts'
 import { BOOTSTRAP_MADE_VARIABLE, bootstrapMade, missingFolders, outerFolders, removeEmptyFolders } from '../src/folders.ts'
 import { architectureName, freeSpace, installCommand, isOnPath, parseOsRelease, proxyVariables, sizeText, versionAtLeast } from '../src/system.ts'
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
+const REPO_GUARD = fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))
 
 let root = ''
 beforeEach(() => {
@@ -102,6 +103,8 @@ describe("Fieldbook's core in the home, and the launcher", () => {
     mkdirSync(join(folder, 'pin'), { recursive: true })
     writeFileSync(join(folder, 'fieldbook.js'), '// the core\n')
     for (const name of PIN_COPY) writeFileSync(join(folder, 'pin', name), readFileSync(join(REPO_PIN, name)))
+    mkdirSync(join(folder, 'dsh-plugins'))
+    writeFileSync(join(folder, 'dsh-plugins', 'fieldbook-guard.mjs'), readFileSync(REPO_GUARD))
     return folder
   }
 
@@ -124,12 +127,24 @@ describe("Fieldbook's core in the home, and the launcher", () => {
     expect(dry.changed).toBe(true)
     expect(() => statSync(dry.file)).toThrow()
     const first = await installCore(paths, source, '0.1.0', { dryRun: false })
-    expect(first).toEqual({ file: join(paths.dataDir, 'core', '0.1.0', 'fieldbook.js'), pinDir: join(paths.dataDir, 'core', '0.1.0', 'pin'), guard: source.guard, changed: true })
+    expect(first).toEqual({
+      file: join(paths.dataDir, 'core', '0.1.0', 'fieldbook.js'),
+      pinDir: join(paths.dataDir, 'core', '0.1.0', 'pin'),
+      guard: join(paths.dataDir, 'core', '0.1.0', 'dsh-plugins', 'fieldbook-guard.mjs'),
+      changed: true,
+    })
     for (const name of PIN_COPY) expect(readFileSync(join(first.pinDir, name))).toEqual(readFileSync(join(source.pinDir, name)))
+    expect(readFileSync(first.guard)).toEqual(readFileSync(REPO_GUARD))
+    expect(await checkGuardPlugin(first.guard)).toEqual([])
     expect((statSync(first.file).mode & 0o777).toString(8)).toBe('600')
     expect((await installCore(paths, source, '0.1.0', { dryRun: false })).changed).toBe(false)
     // Run from where it is installed, it is already there.
     expect((await installCore(paths, { file: first.file, pinDir: first.pinDir, guard: first.guard }, '0.1.0', { dryRun: false })).changed).toBe(false)
+    // A guard that is not the one built in is not installed: the bundle is damaged.
+    writeFileSync(source.guard, `${readFileSync(REPO_GUARD, 'utf8')} `)
+    await expect(installCore(paths, source, '0.1.0', { dryRun: false })).rejects.toThrow(/guard plugin in .* is not the one this Fieldbook was built with\. Download Fieldbook's release bundle again\./)
+    rmSync(source.guard)
+    await expect(installCore(paths, source, '0.1.0', { dryRun: false })).rejects.toThrow(/guard plugin is missing from/)
   })
 
   it("runs the core with the private Node, sets FIELDBOOK_HOME where it is used, and is known by its first lines", () => {

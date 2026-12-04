@@ -8,6 +8,7 @@ import { rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
   agentStatus,
+  checkGuardPlugin,
   checkPlan,
   checkToken,
   ConfigError,
@@ -188,7 +189,7 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: { readon
   return { checks, secrets }
 }
 
-/** Node and dsh: there, the pinned versions, whole; and the pin files the core was built with. */
+/** Node and dsh: there, the pinned versions, whole; the pin files the core was built with; and the guard plugin. */
 async function installCheck(install: InstallRecord, pin: PinJson | undefined): Promise<DoctorCheck> {
   const problems: string[] = []
   const fixes = new Set<string>()
@@ -204,6 +205,11 @@ async function installCheck(install: InstallRecord, pin: PinJson | undefined): P
   if (dshProblems.length > 0) {
     problems.push(`DeepSeek Harness is not whole: ${dshProblems.join(' ')}`)
     fixes.add('Run fieldbook update: it installs it again.')
+  }
+  // The guard plugin dsh loads, exactly as built: the agent does not start without it (checkGuardPlugin).
+  for (const finding of await checkGuardPlugin(install.core.guard)) {
+    problems.push(finding.message.replace(/ Run fieldbook setup again\.$/, ''))
+    fixes.add("Run fieldbook update: it installs Fieldbook's core, and its guard, again.")
   }
   if (problems.length > 0) return check('install', 'fail', 'The install is not as Fieldbook put it.', ...problems, ...fixes)
   const installed = `Fieldbook ${install.core.version ?? VERSION}, Node ${install.node.version}, DeepSeek Harness ${install.dsh.version}`

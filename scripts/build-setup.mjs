@@ -2,6 +2,7 @@
 //   setup.sh          setup/linux/setup.sh, with the pinned Node's version, address and SHA-256 written in
 //   fieldbook.js      the core, built into one file (setup/cli/build.mjs), with the pin's digest built in
 //   pin/              the pin files the core checks and installs from, exactly as in pin/
+//   dsh-plugins/      Fieldbook's guard plugin, exactly as built beside the core (its digest is built into it)
 //   LICENSE, THIRD_PARTY_NOTICES.md (with the licences of the packages built into fieldbook.js), README.md
 // and beside it its SHA-256, in sha256sum's format.
 //
@@ -57,11 +58,14 @@ const name = `fieldbook-setup-${version}-linux`
 const folder = at('dist', name)
 rmSync(folder, { recursive: true, force: true })
 mkdirSync(join(folder, 'pin'), { recursive: true })
+mkdirSync(join(folder, 'dsh-plugins'), { recursive: true })
 writeFileSync(join(folder, 'setup.sh'), script)
 chmodSync(join(folder, 'setup.sh'), 0o755)
 copyFileSync(at('setup', 'cli', 'dist', 'fieldbook.js'), join(folder, 'fieldbook.js'))
 chmodSync(join(folder, 'fieldbook.js'), 0o644)
 for (const file of PIN_COPY) copyFileSync(at('pin', file), join(folder, 'pin', file))
+copyFileSync(at('setup', 'cli', 'dist', 'dsh-plugins', 'fieldbook-guard.mjs'), join(folder, 'dsh-plugins', 'fieldbook-guard.mjs'))
+chmodSync(join(folder, 'dsh-plugins', 'fieldbook-guard.mjs'), 0o644)
 copyFileSync(at('LICENSE'), join(folder, 'LICENSE'))
 copyFileSync(at('setup', 'linux', 'bundle-README.md'), join(folder, 'README.md'))
 const notices = [readFileSync(at('THIRD_PARTY_NOTICES.md'), 'utf8').trimEnd(), '', '## Packages built into fieldbook.js', '']

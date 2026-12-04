@@ -1,12 +1,13 @@
-// Fieldbook's own installed files: the core (this program, built into one file) with its pin folder beside it, in
-// core/<version>/ in the Fieldbook home, and the `fieldbook` launcher that runs it with the private Node.
+// Fieldbook's own installed files: the core (this program, built into one file) with its pin folder and Fieldbook's
+// guard plugin (dsh-plugins/fieldbook-guard.mjs) beside it, in core/<version>/ in the Fieldbook home, and the
+// `fieldbook` launcher that runs it with the private Node.
 //
-// The pin files are copied exactly as built: the supervisor checks their digest, built into the core, before every
-// start (readPinFiles). A new version goes into a folder of its own beside the older one, which install.json then names.
+// The pin files and the guard are copied exactly as built: the supervisor checks their digests, built into the core,
+// before every start (readPinFiles, checkGuardPlugin). A new version goes into a folder of its own beside the older one, which install.json then names.
 import { readFileSync, realpathSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { PIN_DIGEST, pinDigest, shellQuote, writeFileAtomic } from '@fieldbook/shared'
+import { GUARD_PLUGIN_SHA256, guardPluginDigest, PIN_DIGEST, pinDigest, shellQuote, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 
 /** What pin.json says: the dsh and Node versions, and Node's archive for each platform. */
@@ -46,19 +47,40 @@ export async function readOwnPin(pinDir: string): Promise<PinJson> {
   return JSON.parse(await readFile(join(pinDir, 'pin.json'), 'utf8')) as PinJson
 }
 
+/**
+ * Check the guard plugin beside the core: the one this core was built with.
+ * @throws when it is missing or not that one: the release bundle is damaged.
+ */
+export async function checkOwnGuard(guard: string): Promise<void> {
+  let digest: string
+  try {
+    digest = await guardPluginDigest(guard)
+  } catch {
+    throw new Error(`Fieldbook's guard plugin is missing from ${dirname(guard)}, or cannot be read. Download Fieldbook's release bundle again.`)
+  }
+  if (digest !== GUARD_PLUGIN_SHA256) throw new Error(`Fieldbook's guard plugin in ${dirname(guard)} is not the one this Fieldbook was built with. Download Fieldbook's release bundle again.`)
+}
+
 /** Where a version of the core goes in the Fieldbook home. */
 export function coreDir(paths: FieldbookPaths, version: string): string {
   return join(paths.dataDir, 'core', version)
 }
 
 /**
- * Copy the running core and its pin into core/<version>/, each file only where it differs.
- * @returns the installed core's file and pin folder, and whether anything was written.
+ * Copy the running core, its pin and the guard plugin into core/<version>/, each file only where it differs. The guard
+ * is checked first (checkOwnGuard): install.json names the copy, which dsh loads.
+ * @returns the installed core's file, pin folder and guard, and whether anything was written.
+ * @throws when the guard beside the running core is not the one it was built with.
  */
 export async function installCore(paths: FieldbookPaths, source: CoreSource, version: string, { dryRun }: { dryRun: boolean }): Promise<CoreSource & { changed: boolean }> {
   const dir = coreDir(paths, version)
-  const target = { file: join(dir, 'fieldbook.js'), pinDir: join(dir, 'pin') }
-  const copies: [string, string][] = [[source.file, target.file], ...PIN_COPY.map((name): [string, string] => [join(source.pinDir, name), join(target.pinDir, name)])]
+  await checkOwnGuard(source.guard)
+  const target = { file: join(dir, 'fieldbook.js'), pinDir: join(dir, 'pin'), guard: join(dir, 'dsh-plugins', 'fieldbook-guard.mjs') }
+  const copies: [string, string][] = [
+    [source.file, target.file],
+    ...PIN_COPY.map((name): [string, string] => [join(source.pinDir, name), join(target.pinDir, name)]),
+    [source.guard, target.guard],
+  ]
   let changed = false
   for (const [from, to] of copies) {
     if (from === to) continue
@@ -70,8 +92,7 @@ export async function installCore(paths: FieldbookPaths, source: CoreSource, ver
     await mkdir(dirname(to), { recursive: true, mode: 0o700 })
     await writeFileAtomic(to, content.toString('utf8'), { mode: 0o600, dirMode: 0o700 })
   }
-  // The guard plugin is not copied yet: install.json names the one beside the running core.
-  return { ...target, guard: source.guard, changed }
+  return { ...target, changed }
 }
 
 /** The first lines of the launcher: how setup knows a `fieldbook` file is its own. */

@@ -17,6 +17,7 @@ import { main } from '../src/main.ts'
 import { dshProjectKey, questionFolder } from '../src/question.ts'
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
+const REPO_GUARD = fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))
 // Obviously not real.
 const TOKEN = 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv'
 
@@ -53,6 +54,8 @@ beforeEach(() => {
   mkdirSync(join(root, 'bundle', 'pin'), { recursive: true })
   writeFileSync(join(root, 'bundle', 'fieldbook.js'), '// the core\n')
   for (const name of PIN_COPY) writeFileSync(join(root, 'bundle', 'pin', name), readFileSync(join(REPO_PIN, name)))
+  mkdirSync(join(root, 'bundle', 'dsh-plugins'))
+  writeFileSync(join(root, 'bundle', 'dsh-plugins', 'fieldbook-guard.mjs'), readFileSync(REPO_GUARD))
 })
 afterEach(() => {
   rmSync(root, { recursive: true, force: true })
@@ -201,7 +204,7 @@ for (const [path, entry] of Object.entries(lock.packages)) {
     expect(out.stdout).toContain('✓ Repaired DeepSeek Harness 0.2.2-rc.5')
     expect(out.stdout).toMatch(/✓ Repaired the fieldbook command/)
     expect(out.stdout).toContain("✓ Repaired DeepSeek Harness's patch, generated again from config.json")
-    expect((await readInstall(paths.installJson))?.core).toEqual({ pin: join(paths.dataDir, 'core', '0.1.0', 'pin'), guard: expect.stringMatching(/\/dsh-plugins\/fieldbook-guard\.mjs$/), file: join(paths.dataDir, 'core', '0.1.0', 'fieldbook.js'), version: '0.1.0' })
+    expect((await readInstall(paths.installJson))?.core).toEqual({ pin: join(paths.dataDir, 'core', '0.1.0', 'pin'), guard: join(paths.dataDir, 'core', '0.1.0', 'dsh-plugins', 'fieldbook-guard.mjs'), file: join(paths.dataDir, 'core', '0.1.0', 'fieldbook.js'), version: '0.1.0' })
     const again = io()
     expect(await main(['update'], again)).toBe(EXIT.ok)
     expect(again.stdout).toMatch(/Everything is as the pin says; nothing was repaired\.\n$/)
