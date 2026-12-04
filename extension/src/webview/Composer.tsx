@@ -285,8 +285,9 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
  * "Think before each step": off by default (faster), one click to turn on for a harder task. For a new session it is
  * chosen with its first message; for the open one, the host switches it between turns (while one runs the box is
  * disabled, and says why). The box shows what the host says: a click asks once, and asks nothing more until the
- * session's thinking has changed (or the host has said why not). The server reuses nothing of the conversation across
- * the switch: `ThinkingCost` says so beside it, until the session's thinking has first changed.
+ * session's thinking has changed, the host has said why not, or THINKING_PENDING_MS have passed. The server reuses
+ * nothing of the conversation across the switch: `ThinkingCost` says so beside it, until the session's thinking has
+ * first changed.
  */
 function ThinkingChoice({ state, send, newSession }: { state: PanelState; send: Send; newSession: NewSession }) {
   const conversation = state.conversation
@@ -296,6 +297,12 @@ function ThinkingChoice({ state, send, newSession }: { state: PanelState; send: 
   const running = conversation?.running === true
   // Asked, and answered: the state changed, or something else did that says it will not (a turn began, a notice).
   useEffect(() => setPending(undefined), [thinking, conversation?.sessionId, running, state.notices])
+  // Or nothing changed at all (the host failed the same way as before, and its notice is the same): asked long enough.
+  useEffect(() => {
+    if (pending === undefined) return
+    const timer = setTimeout(() => setPending(undefined), THINKING_PENDING_MS)
+    return () => clearTimeout(timer)
+  }, [pending])
   useNoteSwitch(conversation?.sessionId, thinking)
   useSwitchRedraw()
   if (conversation === undefined) {
@@ -331,6 +338,9 @@ function ThinkingChoice({ state, send, newSession }: { state: PanelState; send: 
     </>
   )
 }
+
+/** How long a click on the thinking switch waits for the host's state to change before another click asks again. */
+export const THINKING_PENDING_MS = 2000
 
 /** The cost line's id: there is one at a time. */
 const COST_ID = 'fieldbook-thinking-cost'
