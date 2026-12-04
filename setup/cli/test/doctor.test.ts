@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import type { Server } from 'node:http'
+import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { createServer as createSocketServer } from 'node:net'
 import type { AddressInfo, Server as SocketServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -229,5 +229,80 @@ describe('fieldbook doctor', () => {
     } finally {
       await Promise.all(sockets.map((each) => new Promise((resolve) => each.close(resolve))))
     }
+  })
+})
+
+describe('fieldbook doctor and the server\'s own certificate authority', () => {
+  const at = (name: string): string => join(root, name)
+  function openssl(...args: string[]): boolean {
+    return spawnSync('openssl', args, { encoding: 'utf8' }).status === 0
+  }
+  /** An authority, and a certificate for 127.0.0.1 it signed, in the test's folder; false without openssl. */
+  function authority(name: string): boolean {
+    return (
+      openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at(`${name}.key`), '-out', at(`${name}.pem`), '-days', '2', '-subj', `/CN=${name}, throwaway`, '-addext', 'basicConstraints=critical,CA:TRUE') &&
+      openssl('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at(`${name}-server.key`), '-out', at(`${name}-server.csr`), '-subj', '/CN=127.0.0.1') &&
+      (writeFileSync(at('san.cnf'), 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n'), true) &&
+      openssl('x509', '-req', '-in', at(`${name}-server.csr`), '-CA', at(`${name}.pem`), '-CAkey', at(`${name}.key`), '-CAcreateserial', '-out', at(`${name}-server.pem`), '-days', '1', '-extfile', at('san.cnf'))
+    )
+  }
+  const hasOpenssl = spawnSync('openssl', ['version']).status === 0
+
+  it.skipIf(!hasOpenssl)('checks the file, HTTPS with it, and says what to do when the server is no longer signed by it', async () => {
+    const { createServer: createHttpsServer } = await import('node:https')
+    const { parseServerCa, writeServerCa } = await import('@fieldbook/shared')
+    expect(authority('ours') && authority('theirs')).toBe(true)
+    let signer = 'ours'
+    const handler = (request: IncomingMessage, response: ServerResponse): void => {
+      const json = (status: number, body: unknown): void => void response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+      const ok = request.headers.authorization === `Bearer ${TOKEN}`
+      if (request.url === '/health') return json(200, HEALTH)
+      if (request.url === '/v1/models') return ok ? json(200, { data: [] }) : json(401, {})
+      json(404, {})
+    }
+    const servers = ['ours', 'theirs'].map((name) => createHttpsServer({ key: readFileSync(at(`${name}-server.key`)), cert: readFileSync(at(`${name}-server.pem`)) }, handler))
+    for (const each of servers) await new Promise<void>((resolve) => each.listen(0, '127.0.0.1', resolve))
+    const httpsUrl = (): string => `https://127.0.0.1:${((signer === 'ours' ? servers[0] : servers[1])?.address() as AddressInfo).port}`
+    try {
+      const ca = parseServerCa(readFileSync(at('ours.pem'), 'utf8'))
+      const configure = async (): Promise<void> => saveConfig(paths.configJson, { ...defaultConfig(httpsUrl()), server: { url: httpsUrl(), caSha256: ca.sha256 } })
+      await setUp()
+      await configure()
+      await writeServerCa(paths.serverCa, ca)
+      const line = async (id: string): Promise<string> => {
+        const found = await runChecks(io(), paths, { question: false })
+        return found.checks
+          .filter((entry) => entry.id === id)
+          .map((entry) => [`${entry.mark} ${entry.headline}`, ...entry.lines].join('\n'))
+          .join('\n')
+      }
+      expect(await line('https')).toBe(`ok HTTPS with the server's own certificate authority (SHA-256 ${ca.sha256}), trusted for 127.0.0.1:${new URL(httpsUrl()).port} alone\nThe commands the agent runs inherit that trust (NODE_EXTRA_CA_CERTS).`)
+      expect(await line('server')).toMatch(/^ok The server answers: https:\/\/127\.0\.0\.1:\d+, Outcrop .*over HTTPS/)
+      // The server signed by another authority now.
+      signer = 'theirs'
+      await configure()
+      expect(await line('server')).toMatch(/^fail The server's certificate authority changed: its certificate is not signed by the one Fieldbook keeps for it .*\nThe server's certificate authority may have changed\. Compare the fingerprint on the console's Connect page \(HTTPS for apps\), or what `outcrop console ca` prints on the server, then run fieldbook setup --server http:\/\/127\.0\.0\.1:PORT/s)
+      // The file changed, or open to others.
+      signer = 'ours'
+      await configure()
+      writeFileSync(paths.serverCa, readFileSync(at('theirs.pem')), { mode: 0o600 })
+      expect(await line('https')).toMatch(/^fail .*server-ca\.pem is not the certificate authority config\.json names: its fingerprint is [0-9A-F:]+, and config\.json's is [0-9A-F:]+\.\nRun fieldbook setup again: it fetches the server's certificate authority anew/)
+      expect(await line('server')).toBe("fail The server's certificate cannot be checked: the certificate authority Fieldbook keeps for it is not as it should be (below).")
+      await writeServerCa(paths.serverCa, ca)
+      const { chmodSync } = await import('node:fs')
+      chmodSync(paths.serverCa, 0o644)
+      expect(await line('https')).toMatch(/may be read or changed by others \(mode 644; Fieldbook writes it 600\)\./)
+    } finally {
+      for (const each of servers) {
+        each.closeAllConnections()
+        await new Promise((resolve) => each.close(resolve))
+      }
+    }
+  })
+
+  it('over plain HTTP, says when the server offers HTTPS, and how to move to it or keep HTTP', async () => {
+    await setUp()
+    const found = await runChecks(io(), paths, { question: false })
+    expect(found.checks.find((entry) => entry.id === 'https')).toMatchObject({ mark: 'warn', headline: 'Plain HTTP: the server offers no HTTPS that Fieldbook knows of, so the token and your prompts cross the network unencrypted.' })
   })
 })

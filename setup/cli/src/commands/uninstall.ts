@@ -27,6 +27,7 @@ import {
   readToken,
   readWhere,
   revokeToken,
+  serverTrustOf,
   RUN_FOLDERS_FILE,
   runDirName,
   SOCKETS_FILE,
@@ -235,7 +236,9 @@ async function settleToken(io: Io, report: Report, paths: FieldbookPaths, config
     report.note(`The token cannot be revoked from here: ${elsewhere}.`)
     return 'kept'
   }
-  const health = await getHealth(server, { timeoutMs: 10_000 }).catch(() => undefined)
+  // The server's own certificate authority, for its origin alone, where config.json names one.
+  const trust = await serverTrustOf(paths.serverCa, config).catch(() => undefined)
+  const health = await getHealth(server, { timeoutMs: 10_000, trust }).catch(() => undefined)
   if (health === undefined || !canRevokeItself(health)) {
     const cannot = health === undefined ? `${server} does not answer` : `${server} cannot revoke a token at the token's own request`
     if (options.token === 'revoke') {
@@ -259,7 +262,7 @@ async function settleToken(io: Io, report: Report, paths: FieldbookPaths, config
     return 'kept'
   }
   try {
-    const { name } = await revokeToken(server, token, { timeoutMs: 15_000 })
+    const { name } = await revokeToken(server, token, { timeoutMs: 15_000, trust })
     report.ok(`Revoked this computer's token on the server${name === null ? '' : ` ("${name}")`}`)
     return 'revoked'
   } catch (error) {
@@ -306,7 +309,7 @@ async function stopEverything(report: Report, paths: FieldbookPaths, options: Un
  */
 const OWN_ENTRIES = {
   data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, 'agent.where', 'agent.where.lock'],
-  config: ['config.json', 'dsh.patch.yml'],
+  config: ['config.json', 'dsh.patch.yml', 'server-ca.pem'],
   state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*'],
   cache: ['npm', 'first-question', 'node-v*'],
 } as const
@@ -384,7 +387,7 @@ async function removeFiles(
   }
   const what: Record<string, string> = {
     [paths.dataDir]: keepSessions ? "Node, DeepSeek Harness, Fieldbook's core and this computer's token" : "Node, DeepSeek Harness, Fieldbook's core, this computer's token and your sessions",
-    [paths.configDir]: "config.json and DeepSeek Harness's patch",
+    [paths.configDir]: "config.json, DeepSeek Harness's patch and the server's certificate authority",
     [paths.stateDir]: 'the logs and doctor reports',
     [paths.cacheDir]: 'the downloads',
   }
