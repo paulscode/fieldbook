@@ -77,7 +77,7 @@ describe('the walkthrough', () => {
     }
   })
 
-  it('is opened by its own command, "How Fieldbook Works", and never by VS Code at start-up', () => {
+  it('is opened by its own command, "How Fieldbook Works", and the extension is not activated at start-up to open it', () => {
     expect(manifest.contributes.commands.find((command) => command.command === 'fieldbook.showWalkthrough')?.title).toBe('How Fieldbook Works')
     expect(manifest.activationEvents ?? []).not.toContain('*')
     expect(manifest.activationEvents ?? []).not.toContain('onStartupFinished')

@@ -94,9 +94,12 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(tabs().length, 0, `no editor opened by itself: ${tabs().map((tab) => tab.label).join(', ')}`)
       await vscode.commands.executeCommand('fieldbook.showWalkthrough')
       await until(() => tabs().length === 1, "the walkthrough's editor")
+      // VS Code's page of walkthroughs, at Fieldbook's own: it names its tab after the walkthrough it shows
+      // ("Walkthrough: Fieldbook", the extension's display name), not "Welcome", which is the page with none chosen.
+      await until(() => tabs()[0]?.label === 'Walkthrough: Fieldbook', `the walkthrough's own tab (${tabs()[0]?.label ?? 'none'})`, 10_000).catch(() => undefined)
       const opened = tabs()[0]
-      // VS Code's own page of walkthroughs, at Fieldbook's (not a file, nor a webview of Fieldbook's).
-      assert.ok(opened !== undefined && opened.input === undefined, `the walkthrough's page: ${opened?.label ?? ''}`)
+      assert.equal(opened?.label, 'Walkthrough: Fieldbook')
+      assert.equal(opened?.input, undefined, 'not a file, nor a webview of Fieldbook\'s')
       await vscode.commands.executeCommand('workbench.action.closeAllEditors')
     },
   ],
