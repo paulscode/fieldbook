@@ -40,3 +40,42 @@ folder, and stop them when they end.
 To write expected output again after a change that is meant: `FIELDBOOK_UPDATE_GOLDEN=1 npm test` (the
 generated patch and sandbox script) and `FIELDBOOK_UPDATE_FIXTURE=1` with the integration tests (the dump
 fixtures).
+
+## CI
+
+`.github/workflows/ci.yml` runs on GitHub Actions; `scripts/ci-local.sh` runs the same jobs, with the same commands,
+on this computer, for when GitHub's minutes run out. No job uses a secret.
+
+| Job | What it runs | On GitHub | Locally |
+| --- | --- | --- | --- |
+| `checks` | The pinned Node (its archive checked against `pin/pin.json`), `npm ci --ignore-scripts`, `npm run typecheck`, `npm run lint`, `npm run lint:sh` (shellcheck 0.11.0, checked against its SHA-256), `npm test`, `npm run build:setup` twice with the two bundles compared byte for byte, `npm run package --workspace extension` (the `.vsix`, kept 5 days as an artifact) | every push, and pull requests from forks | `scripts/ci-local.sh` |
+| `panel` | `npm run test:panel --workspace extension`: Playwright, Chromium only | the same | the same |
+| `integration` | The pinned dsh installed as setup installs it (`npm ci --ignore-scripts` of `pin/` into a folder), Outcrop's dev stack (`console/dev.py --no-traffic --fast --profile m6000-32g`, from a pinned commit of `paulscode/outcrop`) with its `laptop` token, bwrap with user namespaces allowed, then `npm run test:integration`; with `vscode`, VS Code's tests too, the gateway suite among them | on request | `scripts/ci-local.sh --heavy` |
+| `vscode` | `xvfb-run -a npm run test:vscode --workspace extension`: the suite with stand-ins (the gateway suite needs the dev stack, so it runs in `integration` when both are asked for) | on request | the same |
+| clean machine | `test/vm/run.sh` | never: its virtual machines need KVM, which GitHub's runners do not offer | by hand, as above |
+
+### Running the heavy jobs on GitHub
+
+- **Actions → ci → Run workflow**, on a branch: tick the jobs (`light`, `integration`, `vscode`) and, if need be, give
+  another Outcrop commit (`outcrop_ref`). Or `gh workflow run ci --ref BRANCH -f integration=true -f vscode=true`.
+- **The label `heavy-ci` on a pull request**: `integration` runs, with VS Code's tests in it, when the label is added
+  and again on each new commit while it stays. Remove the label to stop.
+
+### Running them locally
+
+```sh
+scripts/ci-local.sh            # checks and panel
+scripts/ci-local.sh --heavy    # and integration and vscode
+```
+
+It runs with the Node first on `PATH`, which must be the pinned one, and the variables above: `TMPDIR` outside
+`/tmp`; for `--heavy`, `FIELDBOOK_TEST_SERVER` and `FIELDBOOK_TEST_TOKEN_FILE` (it starts no server: start Outcrop's
+dev stack yourself, `cd console && uv run python dev.py --no-traffic --fast`), and `FIELDBOOK_DSH_ROOT` if the pinned
+dsh is installed already (without it, the pin is installed into a folder of the run). With `npm_config_offline=true`
+nothing is downloaded: npm works from `npm_config_cache`, Playwright's Chromium must be in `PLAYWRIGHT_BROWSERS_PATH`
+already, and VS Code in `extension/.vscode-test/`, or that step fails and says why.
+
+`--no-install` skips `npm ci`; `--keep` keeps the folder of logs, which is otherwise deleted when every step passed.
+Each step's output goes to its log there, and a failed step's last lines are shown. It ends with a table of the steps
+(job, step, `ok` or `FAIL`, seconds, and how many test suites skipped themselves), and exits with 1 if any step
+failed.
