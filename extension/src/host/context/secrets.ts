@@ -29,6 +29,10 @@ const SECRET_NAMES = [
   /^secrets?(\..*)?$/i,
   /[-_.]secrets?\.(json|ya?ml|toml|ini|txt|env)$/i,
   /^client_secret.*\.json$/i,
+  /^firebase-adminsdk.*\.json$/i,
+  /^auth\.json$/i,
+  /^\.vault-token$/i,
+  /\.env\.(bak|old|orig|save|backup|swp)$/i,
   /^service[-_]?account.*\.json$/i,
   /^token(s)?(\.(txt|json))?$/i,
 ]

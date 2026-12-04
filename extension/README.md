@@ -168,7 +168,8 @@ What it holds to, where the code does it:
   folder such as `secrets/`, `.kube/`, `.docker/`, `.ssh/`: `context/secrets.ts`; `.env.example` and its kind are
   ordinary) is never offered by itself (the open file, the selection in it), nor is a file whose real path's name is
   one (a link named innocently) or that has other names (hard links): it goes only when the person attaches it (@
-  File, "Add File to Fieldbook", "Add Selection to Fieldbook"). By the name alone: a secret in a file named otherwise
+  File, "Add File to Fieldbook", "Add Selection to Fieldbook"). The editor's own chip is looked at again, uncached,
+  when the message goes: one swapped for such a link since it was offered is left out, and said. By the name alone: a secret in a file named otherwise
   is not found.
 - **The message box's "More" menu**, and "Fieldbook: Insert @-Mention": the problems VS Code reports in the open file
   or in the folder (`@problems`: only files of the folder, errors first, at most 100, each message cut at 600

@@ -2729,6 +2729,13 @@ export class FieldbookHost {
         else this.#env.log.warn(`Left out an attachment (${chip.kind}) Fieldbook no longer has.`)
         continue
       }
+      // The editor's own chip (not one the person attached): looked at again now, uncached. It may have become a link
+      // to a secret, or gained another name, since it was offered.
+      if (kept === undefined && !(await mayOfferByItself(folder.path, chip.path).catch(() => false))) {
+        this.#env.log.warn(`Left out ${chip.path}: it may hold secrets now (its real name, or another name of it).`)
+        this.#notice(words.failedAction('chips', `Fieldbook left out ${showControls(chip.path)}: it may hold secrets now (it leads to a file whose name says so, or has another name). Attach it yourself to send it.`))
+        continue
+      }
       if ((await underFolder(resolve(folder.path, chip.path), folder.path)) === undefined) {
         this.#env.log.warn(`Left out ${chip.path}: it is not inside the folder.`)
         this.#notice(words.failedAction('chips', `Fieldbook left out ${showControls(chip.path)}: it is not inside this folder.`))
@@ -2918,7 +2925,7 @@ export class FieldbookHost {
       // A goal that goes on (its next round starts by itself) keeps the session busy too: no "finished" between rounds.
       const goalOn = session.sessionId === this.#controller?.sessionId ? this.#controller.projection.conversation.goal?.phase === 'active' && this.#goals.view(this.#controller)?.waiting !== true : (this.#goalGoesOn.get(session.sessionId) ?? listedGoalActive(session))
       const busy = running || goalOn || all.some((child) => child.parentSessionId === session.sessionId && child.running)
-      stands.set(session.sessionId, { title: session.title, busy, waiting: waiting.get(session.sessionId), stamp: asked.get(session.sessionId) ?? String(session.updatedAt ?? '') })
+      stands.set(session.sessionId, { title: session.title, busy, waiting: waiting.get(session.sessionId), stamp: asked.get(session.sessionId) ?? (session.sessionId === this.#controller?.sessionId ? (this.#controller.projection.activity.lastTurn?.summaryId ?? String(session.updatedAt ?? '')) : String(session.updatedAt ?? '')) })
     }
     const setting = this.#env.settings().notify
     const notifications = this.#notifier.observe(stands, setting === 'always' || (setting === 'whenHidden' && !this.#visible))

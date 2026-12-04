@@ -77,6 +77,7 @@ describe('secrets', () => {
     '.env', '.env.local', 'prod.env', 'id_ed25519', 'server.pem', '.npmrc', 'credentials.json', 'secrets.yaml', 'service-account-prod.json',
     '.env-local', '.env_production', 'env.local', '.env~', '.env ', 'secrets/prod.yaml', 'client_secret_123.apps.googleusercontent.com.json',
     'prod.tfvars', 'terraform.tfstate', '.secrets', 'app-secrets.json', '.my.cnf', 'key.ppk', 'AuthKey_X.p8', '.kube/config', '.docker/config.json', 'htpasswd', '.ssh/known_hosts',
+    'auth.json', '.vault-token', 'firebase-adminsdk-x1y2.json', 'prod.env.bak', 'app.env.orig',
   ])('takes %s for a file that may hold secrets', (name) => {
     expect(isSecretName(`config/${name}`)).toBe(true)
   })
@@ -254,6 +255,26 @@ describe('context, through the host', () => {
     expect(sent(h)).toEqual([{ type: 'text', text: 'Read it.' }, { type: 'text', text: '@.env\n```env\nAPI_KEY=TESTTEST\n\n```' }])
     // What was attached went with that message.
     expect(h.host.state.composer.offered).toEqual([])
+    await h.host.dispose()
+  })
+
+  it('looks at the editor\'s file again when the message goes: one swapped for a link to .env since it was offered is left out', async () => {
+    const at = join(root, 'swap')
+    await mkdir(at, { recursive: true })
+    await writeFile(join(at, '.env'), 'API_KEY=TESTTEST\n')
+    await writeFile(join(at, 'notes.txt'), 'innocent\n')
+    const h = harness({ folder: at })
+    await h.host.start()
+    h.offered = [{ kind: 'file', path: 'notes.txt' }]
+    h.host.environmentChanged()
+    await until(() => h.host.state.composer.offered.length === 1, 'offered')
+    // Swapped while the person types (the offer's own look is kept a while).
+    await rm(join(at, 'notes.txt'))
+    await symlink('.env', join(at, 'notes.txt'))
+    await h.host.send('look', [{ kind: 'file', path: 'notes.txt' }])
+    expect(h.backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'look' }])
+    expect(JSON.stringify(h.backend.prompts)).not.toContain('TESTTEST')
+    expect(h.host.state.notices.at(-1)?.text).toContain('Fieldbook left out notes.txt: it may hold secrets now')
     await h.host.dispose()
   })
 
