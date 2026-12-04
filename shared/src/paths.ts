@@ -3,7 +3,7 @@
 // PathOptions); tests pass a stand-in for that.
 import { createHash } from 'node:crypto'
 import { lstatSync } from 'node:fs'
-import { basename, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 
 /** The environment variables that decide where Fieldbook's files live. `process.env` fits. */
 export interface PathEnvironment {
@@ -130,11 +130,20 @@ export function runDirName(dataDir: string): string {
 
 /**
  * Whether a folder is one that fieldbookPaths gives for this Fieldbook home, whatever the XDG_RUNTIME_DIR: `run` in
- * its data folder, or a folder named runDirName of its data folder. A folder that a record names is trusted only then.
+ * its data folder, or a folder named runDirName of its data folder in a runtime folder of the person's: the one this
+ * process uses, `/run/user/<their user ID>` (systemd's, which every session of theirs has as its XDG_RUNTIME_DIR), or
+ * another that is a runtime folder by the XDG rules (the person's own, mode 0700, not a link), as another session's
+ * XDG_RUNTIME_DIR may be. A folder that a record names is trusted only then.
+ * @param uid - the person's user ID; this process's when left out.
  */
-export function isOwnRunDir(paths: Pick<FieldbookPaths, 'dataDir'>, folder: string): boolean {
-  if (!isAbsolute(folder)) return false
-  return folder === join(paths.dataDir, 'run') || (basename(folder) === runDirName(paths.dataDir) && folder === join(folder, '.'))
+export function isOwnRunDir(paths: Pick<FieldbookPaths, 'dataDir' | 'runDir'>, folder: string, { uid = process.getuid?.(), isPrivateFolder = isPrivateFolderOnDisk }: { uid?: number | undefined; isPrivateFolder?: (folder: string) => boolean } = {}): boolean {
+  if (!isAbsolute(folder) || folder !== join(folder, '.')) return false
+  if (folder === join(paths.dataDir, 'run')) return true
+  if (basename(folder) !== runDirName(paths.dataDir)) return false
+  const parent = dirname(folder)
+  if (paths.runDir !== join(paths.dataDir, 'run') && parent === dirname(paths.runDir)) return true
+  if (uid !== undefined && parent === `/run/user/${uid}`) return true
+  return isPrivateFolder(parent)
 }
 
 interface BaseFolders {

@@ -19,6 +19,7 @@ import {
   getHealth,
   getStatus,
   loadConfig,
+  fileSystemOf,
   networkFileSystemFindings,
   makeRunFolder,
   OutcropError,
@@ -31,7 +32,7 @@ import {
   writeInstall,
   writePlanCopies,
 } from '@fieldbook/shared'
-import type { AgentStatus, FieldbookConfig, FieldbookPaths, InstallRecord, OutcropHealth, OutcropStatus, StartPlan } from '@fieldbook/shared'
+import type { AgentStatus, FieldbookConfig, FieldbookPaths, FileSystemKind, InstallRecord, OutcropHealth, OutcropStatus, StartPlan } from '@fieldbook/shared'
 import { parseArgs } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
@@ -122,7 +123,7 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
   try {
     install = await readInstall(paths.installJson)
   } catch (error) {
-    checks.push(check('install', 'fail', messageOf(error), 'Run fieldbook setup again: it writes install.json anew.'))
+    checks.push(check('install', 'fail', messageOf(error).replace(/ Run fieldbook setup again\.$/, ''), 'Run fieldbook setup again: it writes install.json anew.'))
   }
   let config: FieldbookConfig | undefined
   let configError: string | undefined
@@ -153,7 +154,11 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
     token = await readToken(paths.credentialsFile)
     if (token === undefined) tokenProblem = check('token', 'fail', 'This computer has no token for the server.', 'Give it one: fieldbook setup --token-file FILE.')
   } catch (error) {
-    tokenProblem = check('token', 'fail', error instanceof CredentialsError ? error.message : messageOf(error))
+    // A file others can read says how to put that right; any other, setup writes the token into anew.
+    tokenProblem =
+      error instanceof CredentialsError && error.code === 'readable-by-others'
+        ? check('token', 'fail', error.message)
+        : check('token', 'fail', messageOf(error), "Give it its token again: fieldbook setup --token-file FILE (setup writes dsh's credentials file anew).")
   }
   if (token !== undefined) secrets.push(token)
   // The token goes only to the server it was stored for (token-host.ts).
@@ -206,13 +211,25 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
         : check('space', 'ok', `${sizeText(space.bytes)} free in ${tilde(space.measured, env)}`),
     )
   }
-  // The supervisor's own detection, as its status warns of it (network-fs.ts).
-  const [shared] = await networkFileSystemFindings(paths.dataDir, options.fileSystemOf)
-  checks.push(
-    shared === undefined
-      ? check('data-folder', 'ok', `Fieldbook's data folder is not on a network file system (${tilde(paths.dataDir, env)})`)
-      : check('data-folder', 'warn', shared.message),
-  )
+  // The supervisor's own detection, as its status warns of it (network-fs.ts); and, where that cannot tell (FUSE, a file
+  // system it does not know, one that does not answer), that it cannot.
+  const where = tilde(paths.dataDir, env)
+  const fileSystem: FileSystemKind = options.fileSystemOf === undefined ? await fileSystemOf(paths.dataDir) : await options.fileSystemOf(paths.dataDir).then((name) => (name === undefined ? { kind: 'local', name: 'a local file system' } : { kind: 'network', name }))
+  if (fileSystem.kind === 'network') {
+    const [shared] = await networkFileSystemFindings(paths.dataDir, async () => fileSystem.name)
+    checks.push(check('data-folder', 'warn', shared?.message ?? `Fieldbook's data folder is on a network file system (${fileSystem.name}).`))
+  } else if (fileSystem.kind === 'local') {
+    checks.push(check('data-folder', 'ok', `Fieldbook's data folder is not on a network file system: it is on ${fileSystem.name} (${where})`))
+  } else {
+    checks.push(
+      check(
+        'data-folder',
+        'warn',
+        `Whether Fieldbook's data folder (${where}) is on a network file system could not be told: ${fileSystem.why}.`,
+        'If it is, use this Fieldbook home from one computer at a time, or give each computer its own (FIELDBOOK_HOME, or XDG_DATA_HOME, on a local disk).',
+      ),
+    )
+  }
   const git = gitVersion(env)
   checks.push(git === undefined ? check('git', 'warn', "git is not installed: Fieldbook's undo needs it.", `Install it: ${installCommand(osRelease(), 'git') ?? "install the package git with your system's package manager"}.`) : check('git', 'ok', `git ${git} (Fieldbook's undo uses it)`))
   return { checks, secrets }
@@ -222,15 +239,25 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
 async function installCheck(install: InstallRecord, pin: PinJson | undefined): Promise<DoctorCheck> {
   const problems: string[] = []
   const fixes = new Set<string>()
-  if (pin !== undefined && install.node.version !== pin.node.version) problems.push(`Node is ${install.node.version}, and this Fieldbook is pinned to ${pin.node.version}.`)
+  if (pin === undefined) {
+    problems.push("The pin files beside this fieldbook command cannot be read, or are not the ones it was built with, so what is installed cannot be checked against them.")
+    fixes.add("Run setup.sh from Fieldbook's release bundle again: it installs Fieldbook's core and its pin files anew.")
+  }
+  if (pin !== undefined && install.node.version !== pin.node.version) {
+    problems.push(`Node is ${install.node.version}, and this Fieldbook is pinned to ${pin.node.version}.`)
+    fixes.add("Run setup.sh from this Fieldbook's release bundle again: it installs the Node it is pinned to.")
+  }
   const nodeDir = dirname(dirname(install.node.path))
   // Against the pin's SHA-256 of the list of Node's files: where the pin cannot be read, said above.
-  const nodeProblems = pin === undefined ? undefined : await checkNodeFiles(nodeDir, nodeFilesSha256(pin))
+  const nodeProblems = pin === undefined ? [] : await checkNodeFiles(nodeDir, nodeFilesSha256(pin))
   if (nodeProblems !== undefined && nodeProblems.length > 0) {
     problems.push(`Fieldbook's copy of Node is not whole: ${nodeProblems.join(' ')}`)
     fixes.add("Run setup.sh from Fieldbook's release bundle again: it installs Node anew.")
   }
-  if (pin !== undefined && install.dsh.version !== pin.dsh.version) problems.push(`DeepSeek Harness is ${install.dsh.version}, and this Fieldbook is pinned to ${pin.dsh.version}.`)
+  if (pin !== undefined && install.dsh.version !== pin.dsh.version) {
+    problems.push(`DeepSeek Harness is ${install.dsh.version}, and this Fieldbook is pinned to ${pin.dsh.version}.`)
+    fixes.add('Run fieldbook update: it installs the DeepSeek Harness this Fieldbook is pinned to.')
+  }
   const dshProblems = await checkDshInstall(install.dsh.root, install.core.pin, install.dsh.version).catch((error: unknown) => [messageOf(error)])
   if (dshProblems.length > 0) {
     problems.push(`DeepSeek Harness is not whole: ${dshProblems.join(' ')}`)
@@ -302,7 +329,9 @@ async function lockdownCheck(io: Io, paths: FieldbookPaths): Promise<{ plan: Sta
     const { dshRoot, nodePath } = overrides(io.env)
     plan = await planStart({ paths, appVersion: VERSION, env: io.env, dshRoot, nodePath })
   } catch (error) {
-    return { plan: undefined, check: check('privacy', 'fail', `The privacy check could not run: ${messageOf(error)}`) }
+    const said = messageOf(error)
+    // Most such messages end with what to do; one that does not gets setup's.
+    return { plan: undefined, check: check('privacy', 'fail', `The privacy check could not run: ${said}`, ...(/Run fieldbook (setup|update)/.test(said) ? [] : ['Run fieldbook setup again: it writes what the check reads anew.'])) }
   }
   // A real 0700 folder of the person's, as the supervisor's own (run-folder.ts).
   await makeRunFolder(paths.runDir)

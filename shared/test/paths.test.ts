@@ -82,10 +82,18 @@ describe('fieldbookPaths', () => {
 
   it("tells this home's runtime folders, whatever the XDG_RUNTIME_DIR, from any other folder", () => {
     const paths = fieldbookPaths({ HOME: '/home/you' })
-    for (const folder of ['/home/you/.local/share/fieldbook/run', '/run/user/1000/fieldbook-75ddc95322152a48', '/elsewhere/fieldbook-75ddc95322152a48']) {
-      expect(isOwnRunDir(paths, folder)).toBe(true)
+    const options = { uid: 1000, isPrivateFolder: (folder: string) => folder === '/var/run-of-mine' }
+    for (const folder of ['/home/you/.local/share/fieldbook/run', '/run/user/1000/fieldbook-75ddc95322152a48', '/var/run-of-mine/fieldbook-75ddc95322152a48']) {
+      expect(isOwnRunDir(paths, folder, options)).toBe(true)
     }
+    // In the runtime folder this process uses, wherever that is.
+    const elsewhere = fieldbookPaths({ HOME: '/home/you', XDG_RUNTIME_DIR: '/elsewhere' }, { isPrivateFolder: () => true })
+    expect(isOwnRunDir(elsewhere, '/elsewhere/fieldbook-75ddc95322152a48', options)).toBe(true)
     for (const folder of [
+      // The right name, in a folder that is no runtime folder of the person's: not theirs alone, or not there.
+      '/elsewhere/fieldbook-75ddc95322152a48',
+      '/home/you/projects/fieldbook-75ddc95322152a48',
+      '/run/user/1001/fieldbook-75ddc95322152a48',
       '/run/user/1000/fieldbook',
       '/run/user/1000/fieldbook-51146dd631bb554b',
       '/data/fieldbook/run',
@@ -94,7 +102,7 @@ describe('fieldbookPaths', () => {
       '/run/user/1000/../fieldbook-75ddc95322152a48',
       '/home/you/.local/share/fieldbook/run/inner',
     ]) {
-      expect(isOwnRunDir(paths, folder)).toBe(false)
+      expect(isOwnRunDir(paths, folder, options)).toBe(false)
     }
   })
 

@@ -176,6 +176,17 @@ describe('fieldbook doctor', () => {
     expect(out.stdout).not.toContain('The server accepts')
   })
 
+  it('says what to do about each failure, once: a damaged install.json, and a credentials file it cannot read', async () => {
+    await setUp()
+    writeFileSync(paths.installJson, '{ not json')
+    writeFileSync(paths.credentialsFile, 'not: [a credentials file', { mode: 0o600 })
+    const out = io()
+    expect(await main(['doctor'], out)).toBe(EXIT.failed)
+    expect(out.stdout.split('Run fieldbook setup again').length - 1).toBe(1)
+    expect(out.stdout).toMatch(/✗ .*install\.json is not JSON\.\n {5}Run fieldbook setup again: it writes install\.json anew\./)
+    expect(out.stdout).toMatch(/✗ .*\n {5}Give it its token again: fieldbook setup --token-file FILE/)
+  })
+
   it('prints the checks as JSON, and writes a report readable by the person alone, neither with the token', async () => {
     await setUp()
     const json = io()
