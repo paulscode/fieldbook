@@ -341,7 +341,8 @@ class Setup {
           if (this.#stopsItself > 0) return
           held.releaseNow()
           const exit = this.#io.exit ?? ((code: number) => process.exit(code))
-          if (this.#markedStopped) void clearStoppedOnPurpose(this.#paths).finally(() => exit(EXIT.cancelled))
+          // The word this run left (or is leaving: its write is waited for), taken back before the run ends.
+          if (this.#markedStopped) void this.#takeBackMark().finally(() => exit(EXIT.cancelled))
           else exit(EXIT.cancelled)
         })
       }
@@ -383,7 +384,7 @@ class Setup {
     } finally {
       // Stopped by this run, and not started again (it ended before step 6, or failed there): VS Code windows may start
       // it again, as they would have.
-      if (this.#markedStopped) await clearStoppedOnPurpose(this.#paths).catch(() => undefined)
+      if (this.#markedStopped) await this.#takeBackMark()
       this.#unlistenStops?.()
       await this.#lock?.release()
       this.#log?.close()
@@ -1355,8 +1356,33 @@ class Setup {
     if (outcome === 'stopped') this.#report.note('Stopped the agent, which nothing used, while setup writes its configuration and checks it; it starts again in step 6.')
   }
 
-  /** This run left word that it stopped the agent on purpose, and has not started it again since. */
+  /**
+   * This run left (or is leaving) word that it stopped the agent on purpose, and has not started it again since. Set
+   * before the word is written, and kept until the stop is known not to have happened: a stop signal that comes at any
+   * moment in between takes the word back (#takeBackMark), and none is left behind by a run that ends.
+   */
   #markedStopped = false
+  /** The word being written, while it is. */
+  #marking: Promise<void> | undefined
+
+  /** Leave the word that the agent is stopped on purpose; noted first (#markedStopped), so that an end takes it back. */
+  async #mark(): Promise<void> {
+    this.#markedStopped = true
+    await makeRunFolder(this.#paths.runDir)
+    this.#marking = markStoppedOnPurpose(this.#paths, 'fieldbook setup')
+    try {
+      await this.#marking
+    } finally {
+      this.#marking = undefined
+    }
+  }
+
+  /** Take back the word this run left, once a write of it under way has ended. */
+  async #takeBackMark(): Promise<void> {
+    await this.#marking?.catch(() => undefined)
+    await clearStoppedOnPurpose(this.#paths).catch(() => undefined)
+    this.#markedStopped = false
+  }
 
   /**
    * Stop the agent where no session runs in it, as its supervisor decides (stopAgentIfIdle), with word left first that
@@ -1364,11 +1390,11 @@ class Setup {
    */
   async #stopAgentIfIdle(): Promise<'stopped' | 'not-running' | 'busy'> {
     if ((await agentStatus(this.#paths).catch(() => undefined)) === undefined) return 'not-running'
-    await makeRunFolder(this.#paths.runDir)
-    await markStoppedOnPurpose(this.#paths, 'fieldbook setup')
+    // The word goes first, and is counted as this run's from before it is written: the stop can take a while (the
+    // supervisor ends dsh), and a stop signal meanwhile must take it back.
+    await this.#mark()
     const outcome = await stopAgentIfIdle(this.#paths).catch((): 'busy' => 'busy')
-    if (outcome === 'stopped') this.#markedStopped = true
-    else await clearStoppedOnPurpose(this.#paths)
+    if (outcome !== 'stopped') await this.#takeBackMark()
     return outcome
   }
 
@@ -1388,13 +1414,8 @@ class Setup {
    * it again while what it runs is replaced; taken back if the stop fails. The supervisor setup starts clears it.
    */
   async #stopAgent(): Promise<void> {
-    await makeRunFolder(this.#paths.runDir)
-    await markStoppedOnPurpose(this.#paths, 'fieldbook setup')
-    this.#markedStopped = true
-    await stopAgent(this.#paths, { timeoutMs: 0 }).catch(async () => {
-      this.#markedStopped = false
-      await clearStoppedOnPurpose(this.#paths)
-    })
+    await this.#mark()
+    await stopAgent(this.#paths, { timeoutMs: 0 }).catch(async () => this.#takeBackMark())
   }
 
   /**

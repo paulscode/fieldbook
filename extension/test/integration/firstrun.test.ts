@@ -272,12 +272,30 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
   })
 
   it('says, after a Cancel during the check, that the token and configuration are stored, and leaves no word that the agent was stopped on purpose', async () => {
+    // First a Cancel as soon as the configuration step begins: while setup is stopping the agent before its first
+    // write (the word that it was stopped on purpose written, the stop under way), which is where the word was left
+    // behind once. The connection changes the network setting each time, so that setup writes, and stops the agent.
+    const early = firstRun()
+    await early.connect(settings?.server ?? '', 'per-site', false)
+    expect(early.view().connect.state).toBe('todo')
+    const earlyConnecting = early.token(token)
+    // The moment setup has left its word and the agent's stop is under way: the Cancel lands there.
+    for (let tries = 0; tries < 30_000 && (await readStoppedOnPurpose(paths())) === undefined && early.running; tries += 1) await new Promise((resolve) => setTimeout(resolve, 2))
+    expect(await readStoppedOnPurpose(paths())).toMatchObject({ by: 'fieldbook setup' })
+    early.cancel()
+    await earlyConnecting
+    expect(early.view().check.lines.at(-1)?.text, `${JSON.stringify(early.view())}\n${details.slice(-30).join('\n')}`).toMatch(/^Stopped while (checking|writing the configuration)\./)
+    expect(await readStoppedOnPurpose(paths())).toBeUndefined()
+    await early.retry('connect')
+    expect(early.view().ready).toBe(true)
+
     const run = firstRun()
-    await run.connect(settings?.server ?? '', 'per-site', false)
+    await run.connect(settings?.server ?? '', 'ask', false)
+    const from = details.length
     const connecting = run.token(token)
     for (let tries = 0; tries < 3000 && run.view().check.state !== 'running'; tries += 1) await new Promise((resolve) => setTimeout(resolve, 50))
-    // Into step 6: the configuration is written.
-    for (let tries = 0; tries < 3000 && !details.some((line) => line === '6. The check'); tries += 1) await new Promise((resolve) => setTimeout(resolve, 50))
+    // Into this run's step 6: the configuration is written.
+    for (let tries = 0; tries < 3000 && !details.slice(from).some((line) => line === '6. The check'); tries += 1) await new Promise((resolve) => setTimeout(resolve, 50))
     run.cancel()
     await connecting
     expect(run.view().check.lines.at(-1)?.text).toMatch(/^Stopped (while checking\. The token and configuration are stored; Try again checks them|while writing the configuration\. The token is stored)/)
