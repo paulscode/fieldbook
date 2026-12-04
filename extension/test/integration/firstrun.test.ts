@@ -24,7 +24,7 @@ import { eventually, integrationSettings, scripted } from '../../../shared/test/
 import { processesIn, stopProcesses } from '../../../setup/cli/src/processes.ts'
 import { AGENT_BUSY_TEXT, directHealth, FirstRun, setupEnvironment, spawnSetup, whatExists } from '../../src/host/install/firstrun.ts'
 import type { FirstRunEnvironment } from '../../src/host/install/firstrun.ts'
-import { addressReach, privacyLines, readPrivacyFiles, runPrivacyCheck } from '../../src/host/privacy.ts'
+import { addressReach, APP_VERSION, privacyLines, readPrivacyFiles, runPrivacyCheck } from '../../src/host/privacy.ts'
 
 vi.setConfig({ testTimeout: 900_000, hookTimeout: 600_000 })
 
@@ -144,7 +144,7 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     if (settings === undefined) return
     const built = spawnSync(process.execPath, [join(REPO, 'scripts', 'build-setup.mjs')], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`the build of the bundle failed: ${built.stderr}`)
-    bundle = join(REPO, 'dist', 'fieldbook-setup-0.1.0-linux')
+    bundle = join(REPO, 'dist', `fieldbook-setup-${APP_VERSION}-linux`)
     // The extension's own copy of setup, built from its folder as `npm run build --workspace extension` builds it, is
     // the release bundle's, byte for byte.
     const extension = spawnSync(process.execPath, [join(REPO, 'extension', 'build.mjs')], { cwd: join(REPO, 'extension'), encoding: 'utf8' })

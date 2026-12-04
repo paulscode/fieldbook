@@ -20,7 +20,7 @@ import type { NetworkQuestion } from '@fieldbook/shared'
 import type { RunTiming } from '../src/commands/run.ts'
 import { describeServer, describeStatus, statusCommand, trustSystemCertificates } from '../src/commands/status.ts'
 import { openInBrowser, redirectPage } from '../src/commands/web.ts'
-import { describeAgentError, EXIT, exitCodeFor, overrides, supervisorCommand } from '../src/context.ts'
+import { describeAgentError, EXIT, exitCodeFor, overrides, supervisorCommand, VERSION } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { HELP, main } from '../src/main.ts'
 import type { Signals, StopSignal } from '../src/signals.ts'
@@ -88,7 +88,7 @@ describe('the command line', () => {
     expect(await main([], io())).toBe(EXIT.usage)
     const version = io()
     expect(await main(['--version'], version)).toBe(EXIT.ok)
-    expect(version.stdout).toBe('0.1.0\n')
+    expect(version.stdout).toBe(`${VERSION}\n`)
   })
 
   it.each([
