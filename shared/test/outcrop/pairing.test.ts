@@ -332,4 +332,32 @@ describe('one connection to one address for a whole pairing', () => {
     expect(new Set(seen.map((entry) => entry.port)).size).toBe(1)
     expect(seen.every((entry) => entry.headers.host === `pairing.test:${port}`)).toBe(true)
   })
+
+  it("tries each of the name's addresses, both families, and keeps to the one that answered, as localhost on IPv6 first with a server on IPv4 alone", async () => {
+    const lookups: string[] = []
+    const lookup = ((hostname: string, options: { all?: boolean }, callback: (error: null, address: string | { address: string; family: number }[], family?: number) => void) => {
+      lookups.push(hostname)
+      // Nothing listens on ::1 at the server's port: the server listens on 127.0.0.1 alone.
+      const addresses = [
+        { address: '::1', family: 6 },
+        { address: '127.0.0.1', family: 4 },
+      ]
+      if (options.all === true) callback(null, addresses)
+      else callback(null, addresses[0]!.address, addresses[0]!.family)
+    }) as unknown as LookupFunction
+    const port = (server.address() as AddressInfo).port
+    const named = `http://pairing.test:${port}`
+    answer = (path) => (path === '/v1/outcrop/pair' ? { status: 201, body: ASKED } : { status: 202, body: { status: 'waiting', expires_in: 500, poll_s: 1 } })
+    const connection = pairingConnection(named, { lookup })
+    try {
+      const request = await askToPair(named, { name: 'my-laptop' }, { fetch: connection.fetch })
+      // A new connection, once the first is gone: to the address that answered, with no new lookup.
+      server.closeAllConnections()
+      await collectPairing(named, request, { fetch: connection.fetch })
+    } finally {
+      connection.close()
+    }
+    expect(lookups).toEqual(['pairing.test'])
+    expect(seen.map((entry) => entry.path)).toEqual(['/v1/outcrop/pair', '/v1/outcrop/pair/collect'])
+  })
 })

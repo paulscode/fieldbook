@@ -9,7 +9,7 @@
 import { lookup as dnsLookup } from 'node:dns'
 import { Agent as HttpAgent } from 'node:http'
 import { Agent as HttpsAgent } from 'node:https'
-import type { LookupFunction } from 'node:net'
+import type { LookupFunction, Socket } from 'node:net'
 import { isIP } from 'node:net'
 import type { OutcropHealth } from './health.ts'
 import { OutcropError, postJson, serverOrigin } from './http.ts'
@@ -332,31 +332,46 @@ export async function waitForApproval(serverUrl: string, request: PairRequest, o
 }
 
 /**
- * One connection to one address, for a whole pairing: the server's name is looked up once, and every request goes to
- * that address, over the same connection while it stays open (the server gives the token only to the address, and
- * the address family, that asked). With `trust`, the server's certificate authority, for an HTTPS address.
+ * One connection to one address, for a whole pairing: the server's name is looked up once, its addresses are tried in
+ * turn, both families (as Node tries them for any connection: `localhost` is often ::1 first, with a server listening
+ * on 127.0.0.1 alone), and every request after the first connection goes to the address that answered, over the same
+ * connection while it stays open (the server gives the token only to the address, and the address family, that
+ * asked). With `trust`, the server's certificate authority, for an HTTPS address.
  */
 export function pairingConnection(serverUrl: string, options: { readonly lookup?: LookupFunction } = {}): { readonly fetch: Fetcher; close(): void } {
   const secure = new URL(serverUrl).protocol === 'https:'
   const agent = secure ? new HttpsAgent({ keepAlive: true, maxSockets: 1 }) : new HttpAgent({ keepAlive: true, maxSockets: 1 })
   const resolve = options.lookup ?? (dnsLookup as unknown as LookupFunction)
-  let pinned: { address: string; family: number } | undefined
+  let found: readonly Address[] | undefined
+  let pinned: Address | undefined
+  // The address the first connection reached: every later one goes there.
+  const connect = agent.createConnection.bind(agent) as (...args: unknown[]) => Socket
+  agent.createConnection = ((...args: unknown[]) => {
+    const socket = connect(...args)
+    socket.once('connect', () => {
+      const address = socket.remoteAddress
+      if (pinned === undefined && address !== undefined) pinned = { address, family: socket.remoteFamily === 'IPv6' ? 6 : 4 }
+    })
+    return socket
+  }) as typeof agent.createConnection
   const lookup: LookupFunction = (hostname, lookupOptions, callback) => {
     if (isIP(hostname) !== 0) {
-      reply(callback, lookupOptions, hostname, isIP(hostname))
+      reply(callback, lookupOptions, [{ address: hostname, family: isIP(hostname) }])
       return
     }
-    if (pinned !== undefined) {
-      reply(callback, lookupOptions, pinned.address, pinned.family)
+    const known = pinned === undefined ? found : [pinned]
+    if (known !== undefined) {
+      reply(callback, lookupOptions, known)
       return
     }
-    resolve(hostname, { ...lookupOptions, all: false }, (error, address, family) => {
+    resolve(hostname, { ...lookupOptions, all: true }, (error, addresses, family) => {
       if (error !== null) {
         callback(error, '', 0)
         return
       }
-      pinned = { address: String(address), family: Number(family ?? 4) }
-      reply(callback, lookupOptions, pinned.address, pinned.family)
+      const list = Array.isArray(addresses) ? addresses.map((each) => ({ address: String(each.address), family: Number(each.family) })) : [{ address: String(addresses), family: Number(family ?? 4) }]
+      found = list
+      reply(callback, lookupOptions, list)
     })
   }
   return {
@@ -365,11 +380,17 @@ export function pairingConnection(serverUrl: string, options: { readonly lookup?
   }
 }
 
-/** Answer a lookup the way it was asked: one address, or a list of one (`all`, as Node's own connections ask). */
-function reply(callback: Parameters<LookupFunction>[2], options: { all?: boolean }, address: string, family: number): void {
-  const call = callback as unknown as (error: null, address: string | { address: string; family: number }[], family?: number) => void
-  if (options.all === true) call(null, [{ address, family }])
-  else call(null, address, family)
+interface Address {
+  readonly address: string
+  readonly family: number
+}
+
+/** Answer a lookup the way it was asked: the first address, or the list (`all`, as Node's own connections ask). */
+function reply(callback: Parameters<LookupFunction>[2], options: { all?: boolean }, addresses: readonly Address[]): void {
+  const call = callback as unknown as (error: null, address: string | Address[], family?: number) => void
+  const [first = { address: '', family: 4 }] = addresses
+  if (options.all === true) call(null, [...addresses])
+  else call(null, first.address, first.family)
 }
 
 /** The pace of collecting: what the server says, at least a second and at most half a minute; 2 s when it says nothing. */
