@@ -77,9 +77,43 @@ folder in it instead (`FIELDBOOK_HOME=/some/folder/fieldbook`).
 
 The agent runs commands (tests, builds, `git status`) in dsh's sandbox, which Fieldbook tightens: commands can write
 only in the project's folder, cannot see Fieldbook's own files (the token among them) or your desktop session, find
-the project's `.git` and editor settings read-only, and ask before they use the network. With "Commands and the
-network" set to "Allowed" they keep the network, and with it your desktop's X11 server, through its abstract socket,
-which only the sandbox's own network hides. The sockets of services that run what they are asked to are hidden from
+the project's `.git` and editor settings read-only, and have no network of their own.
+
+### Commands and the network
+
+`config.json`'s `options.commandsNetwork` says how commands reach the network; setup chooses the first where the
+sandbox can give it, and keeps what you set by hand:
+
+- **Ask per site** (`per-site`, the default where the sandbox works): the agent's supervisor offers each command an
+  HTTP and HTTPS proxy, and its environment names it (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their lower-case
+  forms, npm's, `NODE_USE_ENV_PROXY=1`; `NO_PROXY` is this computer's own names only). The first time a session's
+  command reaches a site (a host and a port), you are asked: "Allow registry.npmjs.org for this session?", in VS
+  Code (Allow goes through VS Code's own dialog) or by `fieldbook run` on its terminal. Nothing goes through until you
+  answer, and the answer lasts as long as the session does in the agent; a session's subagents share it. Once a site
+  is allowed, the session's commands can send it anything they can read, your files included. With nothing to ask
+  (no window open and no `fieldbook run`) a site is refused after 30 seconds, and one nobody answers after ten
+  minutes; either is asked again next time.
+- **Every site** (`every-site`): the same proxy lets every site on the internet through without asking.
+- **Off** (`ask`): no network at all. A command that needs it asks to run outside the sandbox, which is one approval
+  each time, and runs with full access.
+- **Allowed** (`allow`): commands keep the network as dsh ships it, and with it your desktop's X11 server, through its
+  abstract socket, which only the sandbox's own network hides. Only where the sandbox cannot take the network away;
+  setup replaces it with "Every site" where it can.
+
+Whatever is allowed, the proxy never reaches this computer (loopback, where the agent's own sign-in page listens),
+link-local addresses and the clouds' metadata addresses, multicast and reserved ranges, or your Outcrop server on any
+other port than the one the agent uses. A host on your local network is reached only by a name you allowed, at the
+addresses the question showed (in "Every site" too); an address there written as an address is refused. The proxy
+looks a name up once per connection and connects to the address it judged, so a name's DNS cannot be changed to lead
+an allowed site to this computer or your network. Each session's commands get a socket of the proxy of their own,
+chosen by the sandbox script from the session dsh names for the command, outside the sandbox: one session cannot use
+another's answers. Limits per session: 64 connections at once, 16 GiB through it, and a connection closed after five
+minutes with nothing sent.
+
+What it does not cover: a tool that ignores proxy settings (ssh, git over ssh, a database client) has no network, and
+asks to run outside the sandbox, as with "Off"; `localhost` in one command does not reach a server another command
+started; and the proxy does not go through a proxy of your own (a company's): the agent's supervisor connects to the sites
+itself. The sockets of services that run what they are asked to are hidden from
 commands: those in `/run` and `/tmp`, a few known ones elsewhere (Docker Desktop's, LXD's, Incus's, the Guix and Nix
 daemons'), the sockets in `~/.ssh` (ssh's shared connections) and `~/.gnupg` as they are when each command starts, and those
 setup and `fieldbook doctor` find in each file system mounted, to eight folders below its mount point, and in the
