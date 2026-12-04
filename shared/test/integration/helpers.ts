@@ -168,6 +168,8 @@ export interface TestSupervisorOptions {
   readonly restartPolicy?: { firstDelayMs: number; maxDelayMs: number; maxFailures: number; windowMs: number }
   /** Have the supervisor take the data folder to be on this network file system (`NFS`, say). */
   readonly networkFileSystem?: string
+  /** The network proxy's stand-in DNS and where its addresses really connect (serve.ts). */
+  readonly network?: { readonly dnsFile: string; readonly connectTo: Readonly<Record<string, string>>; readonly noClientMs?: number }
 }
 
 const SERVE = fileURLToPath(new URL('./serve.ts', import.meta.url))

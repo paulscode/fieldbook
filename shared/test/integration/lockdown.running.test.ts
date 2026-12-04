@@ -170,8 +170,8 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     const base = defaultConfig(STACK)
     config = { ...base, model: { id: health.model, contextWindow: health.max_context, images: health.images } }
     const bwrap = usableBwrap()
-    // The patch carries the script, made for this home.
-    if (bwrap !== undefined) sandboxRunner = { bwrapPath: bwrap, ...sandboxFolders(paths()), home: scratch }
+    // The patch carries the script, made for this home, with "Ask per site" (the default): the proxy's folder too.
+    if (bwrap !== undefined) sandboxRunner = { bwrapPath: bwrap, ...sandboxFolders(paths()), home: scratch, proxy: { socketsDir: join(paths().dataDir, 'proxy'), nodePath: process.execPath } }
     writeFileSync(patchFile(), generatePatch(config, { appVersion: APP_VERSION, sandboxRunner, guardPlugin: GUARD }))
   }, 60_000)
 

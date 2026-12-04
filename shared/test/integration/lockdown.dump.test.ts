@@ -19,7 +19,7 @@ import { checkDump, checkProfileBundles, parsePinnedDefaults, parsePinnedRows, p
 import { optionalModulesOf } from '../../src/modules.ts'
 import { generatePatch } from '../../src/patch.ts'
 import type { PatchOptions } from '../../src/rows.ts'
-import { FIXTURE_GUARD, FIXTURE_RUNNER } from '../fixtures/runner.ts'
+import { FIXTURE_GUARD, FIXTURE_PROXY_RUNNER, FIXTURE_RUNNER } from '../fixtures/runner.ts'
 
 const ROOT = process.env['FIELDBOOK_DSH_ROOT'] ?? ''
 const DSH = join(ROOT, 'node_modules', '.bin', 'dsh')
@@ -112,10 +112,12 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     }
   }
 
-  const base = defaultConfig('YOUR-SERVER.local')
+  // "Off": the setting the fixture was made with.
+  const base: FieldbookConfig = { ...defaultConfig('YOUR-SERVER.local'), options: { commandsNetwork: 'ask', useAgentsHome: false } }
   const combinations: [name: string, config: FieldbookConfig, options: PatchOptions][] = []
-  for (const commandsNetwork of ['ask', 'allow'] as const) {
-    for (const runner of [RUNNER, undefined]) {
+  for (const commandsNetwork of ['ask', 'allow', 'per-site', 'every-site'] as const) {
+    const proxied = commandsNetwork === 'per-site' || commandsNetwork === 'every-site'
+    for (const runner of [proxied ? FIXTURE_PROXY_RUNNER : RUNNER, undefined]) {
       for (const images of [true, false]) {
         for (const url of ['http://YOUR-SERVER.local:8080', 'https://YOUR-SERVER.local']) {
           for (const useAgentsHome of [false, true]) {
