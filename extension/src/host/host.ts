@@ -144,6 +144,17 @@ export function modeAfterPlan(settings: HostSettings): Mode {
 /** What can end a line, for a reader of Markdown or for an editor: each is one line break of a quote. */
 export const LINE_BREAKS = /\r\n|[\r\v\f\u0085\u2028\u2029]/g
 
+/**
+ * Hidden characters named, but for the tab and the zero-width joiner of emoji (U+200D), which cannot take a line out
+ * of a quote and are part of what was written.
+ */
+function namedExceptTabsAndJoiners(text: string): string {
+  return text
+    .split(/([\t\u200d])/)
+    .map((part) => (part === '\t' || part === '\u200d' ? part : showControls(part)))
+    .join('')
+}
+
 /** Fieldbook's own words for a session that carries out a plan: the plan follows, quoted, as the agent's. */
 export const PLAN_PROMPT = 'Carry out the plan below, which the agent wrote in an earlier session and I chose to carry out.'
 
@@ -154,7 +165,7 @@ export const PLAN_PROMPT = 'Carry out the plan below, which the agent wrote in a
 export function planPrompt(plan: string): PromptPart[] {
   // Every line break Markdown or a reader takes for one (CR, CR LF, NEL, U+2028, U+2029, and the vertical tab and form
   // feed) is made a line of the quote, so that none of the plan can stand outside it; any other hidden character named.
-  const quoted = showControls(plan.replace(LINE_BREAKS, '\n'))
+  const quoted = namedExceptTabsAndJoiners(plan.replace(LINE_BREAKS, '\n'))
     .trim()
     .split('\n')
     .map((line) => (line === '' ? '>' : `> ${line}`))

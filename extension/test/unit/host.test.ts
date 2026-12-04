@@ -1474,4 +1474,9 @@ describe('words not sent, given back', () => {
     await h.dispose()
   })
 
+  it("leaves tabs and the emoji joiner of a plan as they are, and names the other hidden characters", async () => {
+    const { planPrompt } = await import('../../src/host/host.ts')
+    const [part] = planPrompt('# Plan\n\n1.\tIndent 👩‍💻 here‮.')
+    expect(part?.type === 'text' ? part.text : '').toContain('> 1.\tIndent 👩‍💻 here⟨U+202E⟩.')
+  })
 })
