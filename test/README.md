@@ -78,7 +78,6 @@ below; without them it is skipped and says why.
 | `FIELDBOOK_TEST_NODE_ARCHIVE` | The pinned Node's archive for this computer (`node-v<version>-linux-x64.tar.xz`), checked against `pin/pin.json`; beside the Node that runs the tests, when that is the pinned one unpacked, if unset. Put where a download would have left it, so that nothing is downloaded | `setup.test.ts` (setup from the bundle) |
 | `FIELDBOOK_TEST_OUTCROP` | A program that runs Outcrop's `outcrop` command for the test server (its state), for `outcrop pair open`, `close`, `approve` and `reject`. With a test server that can pair and offers HTTPS with its own certificate authority (Outcrop's dev stack with an HTTPS port), setup's pairing runs: closed, rejected, approved and moved to HTTPS, a task through the agent over it, the check refusing a changed authority, a pasted token with `--ca-sha256`. Without one, the runs that give a token use `--http` where the server offers HTTPS | `setup.test.ts` |
 | `npm_config_cache` | npm's cache, holding the pin's packages (one `npm ci` of the pin with it fills it): setup's npm installs DeepSeek Harness from it, offline | `setup.test.ts` |
-| `FIELDBOOK_PRIVACY_EXECVE` | Optional: `1` has the privacy test's trace name each program started too, to tell which made a connection it refuses (the trace is kept as `privacy-trace-PID.txt` in the temporary folder when the test fails) | `privacy.test.ts` |
 | `FIELDBOOK_DSH_RUN_DIR` | Optional: an empty folder for the dump test's dsh to start in; a new one in the temporary folder when unset. Never this repository: dsh reads a `.env` in the folder it starts in | `lockdown.dump.test.ts` |
 
 The chat and web search tests (`shared/test/integration/chat.test.ts`, `web-search.test.ts`) put a proxy of their own
@@ -115,8 +114,12 @@ or 1) and a bwrap that can make its sandbox; it is skipped without them, and the
 `scripts/ci-local.sh --heavy` fail rather than let it skip. It allows the test server's address, the traced processes'
 own ports and sockets, Unix sockets in the test's folder, the kernel's netlink, and a short list of this computer's
 own Unix sockets, each with its reason (`shared/test/integration/connection-trace.ts`): the user's systemd, which dsh
-asks for a scope per command; the name service cache and the session bus, only where the connection fails; systemd's user database; the
-proxy's socket inside the sandbox.
+asks for a scope per command; the name service cache and the session bus, only where the connection fails; systemd's
+user database; the proxy's socket inside the sandbox. Each process is placed in its network namespace (from the
+`clone` that made it), so a loopback port of the sandbox's is not taken for this computer's. It also refuses
+anything sent that asks systemd to start a unit other than a scope, `systemd-run` without `--user --scope`,
+`systemctl` that changes something, D-Bus client programs, and an io_uring ring set up by anything but Node. When it
+fails, the whole trace is kept as `privacy-trace-PID.txt` in the temporary folder (and as the job's artifact).
 
 To write expected output again after a change that is meant: `FIELDBOOK_UPDATE_GOLDEN=1 npm test` (the
 generated patch and sandbox script) and `FIELDBOOK_UPDATE_FIXTURE=1` with the integration tests (the dump
@@ -149,9 +152,13 @@ on this computer, for when GitHub's minutes run out. No job uses a secret.
 GitHub's ubuntu runners offer KVM to a job that opens `/dev/kvm` to its user, which `setup-matrix` does; it fails at
 once, saying so, on a runner without it. The arm64 runners (`ubuntu-24.04-arm`) are free for public repositories;
 for a private one they may not be offered on its plan, and the job then waits for a runner that never comes: cancel
-it. Each distribution's image is fetched from the distribution on the runner; Ubuntu's `current` and Debian's
-`latest` move every few weeks, and a fetched image whose checksum is not the pinned one fails its run, saying so,
-until the pin in `test/vm/image.sh` is moved (after a run by hand on the new image).
+it. Each distribution's image is fetched on the runner from the dated build `test/vm/image.sh` pins, and checked
+against its pinned checksum. The distributions remove old builds after a while (Ubuntu's serials after some months);
+the fetch then fails, saying so, until the pin is moved to a newer build (after a run by hand on it).
+
+Every step runs under bash with `-e` and `-o pipefail` (the workflow's `defaults`), so a failure on the left of a
+pipe fails the step. `test/ci/workflow.test.ts`, in `npm test`, holds every step that pipes to it, every action to a
+commit, and every input an expression names to one declared.
 
 ### Running them locally
 
