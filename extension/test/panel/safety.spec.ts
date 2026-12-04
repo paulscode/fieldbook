@@ -1,17 +1,20 @@
 // What the model could try through the panel (PLAN §4.5, §4.13), and what the panel does about it: a card's buttons do
 // nothing in the first moments they are there, however late that is; what the model chose (a folder, a file's name)
 // is drawn with its hidden characters named; what it wrote stays inside its own box; its headings cannot stand among
-// the cards'.
+// the cards'; and however much the dock holds, a card that waits and the Stop button stay within reach.
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
 import type { Page } from '@playwright/test'
 import type { Item, PanelState } from '../../src/shared/model.ts'
 import { ARM_MS } from '../../src/webview/items.tsx'
-import { answer, approval, base, conversation, edit, finishedTurn, FOLDER, question, read } from './fixtures.ts'
-import { openPanel, settle } from './harness.ts'
+import { answer, approval, base, conversation, edit, finishedTurn, fixture, FOLDER, question, read } from './fixtures.ts'
+import { openPanel, settle, SHOTS } from './harness.ts'
 import type { Panel } from './harness.ts'
 import { DARK } from './themes.ts'
 
 test.use({ viewport: { width: 320, height: 900 } })
+mkdirSync(SHOTS, { recursive: true })
 
 async function panelWith(page: Page, state: PanelState): Promise<Panel> {
   const panel = await openPanel(page, DARK)
@@ -125,4 +128,69 @@ test("the model's headings sit below the cards' own: an answer cannot pose as a 
   expect(await page.locator('.answer [role="heading"]').evaluateAll((headings) => headings.map((heading) => heading.getAttribute('aria-level')))).toEqual(['6', '4'])
   // And the row says whose it is.
   await expect(page.locator('[role="article"]', { has: page.locator('.answer', { hasText: 'Nothing here is a card' }) })).toHaveAttribute('aria-label', "The agent's answer")
+})
+
+// --- Room for what waits ---
+
+/** The conversation's height, where the card and Stop are, and whether the page itself scrolls. */
+function layout(page: Page) {
+  return page.evaluate(() => {
+    const box = (selector: string) => document.querySelector(selector)?.getBoundingClientRect()
+    const stop = [...document.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Stop')?.getBoundingClientRect()
+    return { conversation: box('.conversation')?.height ?? 0, heading: box('.approval-heading'), stop, height: innerHeight, pageScrolls: document.documentElement.scrollHeight > innerHeight }
+  })
+}
+
+function inView(rect: { top: number; bottom: number } | undefined, height: number): boolean {
+  return rect !== undefined && rect.top >= 0 && rect.bottom <= height
+}
+
+test('a crowded dock leaves the conversation its room: the card that waits and Stop stay in view', async ({ page }) => {
+  const state = withItems([...finishedTurn(), approval()])
+  const crowded: PanelState = {
+    ...state,
+    notices: Array.from({ length: 12 }, (_, index) => ({ id: `n${index}`, tone: 'warning' as const, text: `Notice ${index}: another session in this folder is waiting for your OK.`, actions: [] })),
+    conversation: {
+      ...(state.conversation as NonNullable<PanelState['conversation']>),
+      todos: Array.from({ length: 30 }, (_, index) => ({ content: `Step ${index}`, status: 'pending' })),
+      queued: Array.from({ length: 12 }, (_, index) => ({ id: `q${index}`, text: `queued message number ${index} `.repeat(4), chips: [], steering: false })),
+    },
+    composer: { ...state.composer, offered: Array.from({ length: 15 }, (_, index) => ({ kind: 'file' as const, path: `src/file${index}.ts` })) },
+    status: { ...(fixture('approval-full-access').status as NonNullable<PanelState['status']>), note: 'You can keep working. '.repeat(10) },
+  }
+  await panelWith(page, crowded)
+  await settle(page)
+  await page.screenshot({ path: join(SHOTS, 'crowded-dock--dark--320x900.png') })
+  const seen = await layout(page)
+  expect(seen.pageScrolls).toBe(false)
+  expect(seen.conversation).toBeGreaterThanOrEqual(seen.height * 0.25 - 1)
+  expect(inView(seen.heading, seen.height)).toBe(true)
+  expect(inView(seen.stop, seen.height)).toBe(true)
+})
+
+test('a long message waiting to be sent scrolls on its own', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 760 })
+  const log = Array.from({ length: 40 }, (_, index) => `    at frame${index} (src/x.ts:${index}:1)`).join('\n')
+  await panelWith(page, base({ conversation: conversation([...finishedTurn(), approval()], { running: true, queued: [{ id: 'q', text: `Here is the log:\n${log}`, chips: [], steering: false }] }) }))
+  await settle(page)
+  const seen = await layout(page)
+  expect(seen.pageScrolls).toBe(false)
+  expect(seen.conversation).toBeGreaterThanOrEqual(seen.height * 0.25 - 1)
+  expect(inView(seen.stop, seen.height)).toBe(true)
+})
+
+test("on a short side bar the card's heading is in view, its buttons a scroll away, and Stop in view", async ({ page }) => {
+  await page.setViewportSize({ width: 300, height: 420 })
+  await panelWith(page, fixture('approval-full-access'))
+  await settle(page)
+  const seen = await layout(page)
+  expect(seen.pageScrolls).toBe(false)
+  expect(seen.conversation).toBeGreaterThanOrEqual(seen.height * 0.25 - 1)
+  expect(inView(seen.heading, seen.height)).toBe(true)
+  expect(inView(seen.stop, seen.height)).toBe(true)
+  await page.screenshot({ path: join(SHOTS, 'short-approval--dark--300x420.png') })
+  const allow = page.getByRole('button', { name: /Allow once/ })
+  await allow.scrollIntoViewIfNeeded()
+  await expect(allow).toBeInViewport()
+  await expect(page.getByRole('button', { name: 'Stop' })).toBeInViewport()
 })

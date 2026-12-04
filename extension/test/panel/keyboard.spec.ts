@@ -294,6 +294,33 @@ test('with "send with Enter" off, Enter starts a line and Ctrl+Enter sends', asy
   expect(await panel.intents()).toEqual([{ type: 'send', text: 'one\ntwo', chips: [{ kind: 'selection', path: 'src/net/retry.ts', lines: { start: 40, end: 62 } }], how: 'queue' }])
 })
 
+test('with "send with Enter" off and a turn running, Ctrl+Enter queues as Queue says, and Ctrl+Shift+Enter steers as Steer says', async ({ page }) => {
+  const panel = await panelWith(page, { ...running(), settings: { sendWithEnter: false, showThinking: 'folded' } })
+  const queue = page.getByRole('button', { name: 'Queue' })
+  const steer = page.getByRole('button', { name: 'Steer' })
+  await expect(queue).toHaveAttribute('title', 'Send it when the turn ends (Ctrl+Enter)')
+  await expect(queue).toHaveAttribute('aria-keyshortcuts', 'Control+Enter')
+  await expect(steer).toHaveAttribute('title', 'Send it into the running turn, at its next step (Ctrl+Shift+Enter)')
+  await expect(steer).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+Enter')
+  await expect(page.locator('textarea')).toHaveAttribute('aria-keyshortcuts', 'Control+Enter Control+Shift+Enter')
+  await page.locator('textarea').focus()
+  await page.keyboard.type('later please')
+  await page.keyboard.press('Control+Enter')
+  await page.keyboard.type('now please')
+  await page.keyboard.press('Control+Shift+Enter')
+  expect(await panel.intents()).toEqual([
+    { type: 'send', text: 'later please', chips: [], how: 'queue' },
+    { type: 'send', text: 'now please', chips: [], how: 'steer' },
+  ])
+})
+
+test('with "send with Enter" on, the buttons say Enter queues and Ctrl+Enter steers', async ({ page }) => {
+  await panelWith(page, running())
+  await expect(page.getByRole('button', { name: 'Queue' })).toHaveAttribute('aria-keyshortcuts', 'Enter')
+  await expect(page.getByRole('button', { name: 'Steer' })).toHaveAttribute('title', 'Send it into the running turn, at its next step (Ctrl+Enter)')
+  await expect(page.locator('textarea')).toHaveAttribute('aria-keyshortcuts', 'Enter Control+Enter')
+})
+
 test('a chip is removed from the keyboard, and what is sent is what is shown', async ({ page }) => {
   const panel = await panelWith(page, fixture('mode-ask-before-edits'))
   await page.getByRole('button', { name: 'Do not send retry.ts' }).focus()
@@ -321,6 +348,12 @@ test('a new session: its mode and thinking are chosen from the keyboard before t
   await expect(page.locator('textarea')).toHaveValue('Explain this file.')
   // A starting point fills the box: it sends nothing by itself.
   expect(await panel.intents()).toEqual([])
+  // Into a box with words in it, it goes where the caret is: nothing typed is lost.
+  await page.locator('textarea').fill('Please, then add the fix.')
+  await page.locator('textarea').evaluate((box: HTMLTextAreaElement) => box.setSelectionRange(7, 7))
+  await page.getByRole('button', { name: 'Explain this file' }).click()
+  await expect(page.locator('textarea')).toHaveValue('Please, Explain this file. then add the fix.')
+  await page.locator('textarea').fill('Explain this file.')
   await page.keyboard.press('Enter')
   expect(await panel.intents()).toEqual([
     {
@@ -383,18 +416,37 @@ test("an open session's thinking is one click away, and the cost of the switch i
   await expect(choice).toHaveAccessibleDescription('Turning thinking on makes the server read this conversation again: about 4 min.')
   await choice.focus()
   await page.keyboard.press('Space')
+  // The page does not decide that it is on: the host's state says so when dsh has switched.
+  await expect(choice).not.toBeChecked()
+  // Asked once: another press while the host acts asks nothing more, and the cost is still said.
+  await page.keyboard.press('Space')
   expect(await panel.intents()).toEqual([{ type: 'setThinking', on: true }])
-  // Said once: the page does not decide that it is on; the host's state says so when dsh has switched.
-  await expect(cost).toHaveCount(0)
+  await expect(cost).toHaveCount(1)
   const done = fixture('done')
   await panel.patch([{ op: 'meta', value: { ...(({ items: _items, ...meta }) => meta)(done.conversation as NonNullable<PanelState['conversation']>), thinking: true } }])
   await expect(choice).toBeChecked()
+  // Switched: said once, so it is gone.
   await expect(cost).toHaveCount(0)
 })
 
-test('thinking cannot be switched while a turn runs, and a new session chooses it with its first message', async ({ page }) => {
+test('a switch the host refused can be asked for again, and the cost is still said', async ({ page }) => {
+  const panel = await panelWith(page, fixture('done'))
+  const choice = page.getByRole('checkbox', { name: 'Think before each step' })
+  await choice.click()
+  await panel.patch([{ op: 'set', key: 'notices', value: [{ id: 'failed:thinking', tone: 'error', text: 'Thinking can be changed between turns: wait for this one to end, or stop it.', actions: [] }] }])
+  await expect(page.locator('.thinking-cost')).toHaveCount(1)
+  await choice.click()
+  expect(await panel.intents()).toEqual([
+    { type: 'setThinking', on: true },
+    { type: 'setThinking', on: true },
+  ])
+})
+
+test('thinking cannot be switched while a turn runs, and says why to a screen reader too; a new session chooses it with its first message', async ({ page }) => {
   await panelWith(page, running())
-  await expect(page.getByRole('checkbox', { name: 'Think before each step' })).toBeDisabled()
+  const choice = page.getByRole('checkbox', { name: 'Think before each step' })
+  await expect(choice).toBeDisabled()
+  await expect(choice).toHaveAccessibleDescription(/can be changed between turns/)
   await panelWith(page, fixture('empty'))
   await expect(page.locator('.thinking-cost')).toHaveCount(0)
 })

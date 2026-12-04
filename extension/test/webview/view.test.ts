@@ -1,6 +1,7 @@
 // What the panel works out from the state to draw it: rows, line diffs, what a screen reader is told, numbers in words.
 import { describe, expect, it } from 'vitest'
 import type { Item, PanelSettings, ToolItem } from '../../src/shared/model.ts'
+import { keyAction } from '../../src/webview/Composer.tsx'
 import { approvalKey } from '../../src/webview/items.tsx'
 import { clock, contextMeter, exploredTitle, finishedSentences, lineDiff, rowsOf, speedLine, spoken, statusLead, statusParts, statusWords, tokensShort } from '../../src/webview/view.ts'
 
@@ -100,6 +101,18 @@ describe('the status line', () => {
 })
 
 describe('the keys', () => {
+  it('of the message box are what its buttons say, with "send with Enter" on and off', () => {
+    const key = (extra: Partial<{ ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; altKey: boolean }>) => ({ key: 'Enter', ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...extra })
+    expect(keyAction(key({}), true)).toBe('send')
+    expect(keyAction(key({ ctrlKey: true }), true)).toBe('steer')
+    expect(keyAction(key({ metaKey: true }), true)).toBe('steer')
+    expect(keyAction(key({ shiftKey: true }), true)).toBeUndefined()
+    expect(keyAction(key({}), false)).toBeUndefined()
+    expect(keyAction(key({ ctrlKey: true }), false)).toBe('send')
+    expect(keyAction(key({ ctrlKey: true, shiftKey: true }), false)).toBe('steer')
+    expect(keyAction(key({ altKey: true }), true)).toBeUndefined()
+  })
+
   it("of an approval go by the letter typed, and by the key's place only when no plain letter was typed", () => {
     expect(approvalKey({ key: 'a', code: 'KeyA' })).toBe('a')
     expect(approvalKey({ key: 'D', code: 'KeyD' })).toBe('d')

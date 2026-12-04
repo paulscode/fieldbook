@@ -17,10 +17,38 @@ export interface Draft {
   readonly setText: (text: string) => void
 }
 
+/** A key, as `aria-keyshortcuts` names it and as the panel's words say it. */
+interface Key {
+  readonly aria: string
+  readonly words: string
+}
+
 /**
- * Enter sends (the setting swaps it with Ctrl+Enter), Shift+Enter is a new line, Ctrl+Enter steers while a turn runs.
- * While a turn runs, a message is queued for when it ends; Steer sends it into the running turn instead. Typing @ at
- * the start of a word opens VS Code's own picker of the folder's files. Enter here never answers an approval.
+ * The message box's keys, from the "send with Enter" setting: sending (queued while a turn runs), and steering into
+ * the running turn. Every title and `aria-keyshortcuts` says what is here, and `keyAction` reads the same table.
+ */
+export const SEND_KEYS: Readonly<Record<'enter' | 'controlEnter', { readonly send: Key; readonly steer: Key }>> = {
+  enter: { send: { aria: 'Enter', words: 'Enter' }, steer: { aria: 'Control+Enter', words: 'Ctrl+Enter' } },
+  controlEnter: { send: { aria: 'Control+Enter', words: 'Ctrl+Enter' }, steer: { aria: 'Control+Shift+Enter', words: 'Ctrl+Shift+Enter' } },
+}
+
+export function sendKeys(sendWithEnter: boolean): { readonly send: Key; readonly steer: Key } {
+  return SEND_KEYS[sendWithEnter ? 'enter' : 'controlEnter']
+}
+
+/** What a key in the message box does, by the table: Cmd counts as Ctrl. A new line is the textarea's own. */
+export function keyAction(event: { readonly key: string; readonly ctrlKey: boolean; readonly metaKey: boolean; readonly shiftKey: boolean; readonly altKey: boolean }, sendWithEnter: boolean): 'send' | 'steer' | undefined {
+  if (event.key !== 'Enter' || event.altKey) return undefined
+  const typed = `${event.ctrlKey || event.metaKey ? 'Control+' : ''}${event.shiftKey ? 'Shift+' : ''}Enter`
+  const keys = sendKeys(sendWithEnter)
+  return typed === keys.send.aria ? 'send' : typed === keys.steer.aria ? 'steer' : undefined
+}
+
+/**
+ * Enter sends (with the setting off, Ctrl+Enter does, and Enter is a new line), Shift+Enter is a new line; while a turn
+ * runs, a message sent is queued for when it ends, and Ctrl+Enter (Ctrl+Shift+Enter with the setting off) steers: it
+ * goes into the running turn instead. Typing @ at the start of a word opens VS Code's own picker of the folder's
+ * files. Enter here never answers an approval.
  */
 export function Composer({ state, send, draft, box, newSession }: { state: PanelState; send: Send; draft: Draft; box: RefObject<HTMLTextAreaElement | null>; newSession: NewSession }) {
   const [removed, setRemoved] = useState<readonly string[]>([])
@@ -38,14 +66,14 @@ export function Composer({ state, send, draft, box, newSession }: { state: Panel
     draft.setText('')
   }
   const onKey = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
-    const control = event.ctrlKey || event.metaKey
-    if (running && control) {
-      event.preventDefault()
-      submit('steer')
-    } else if (state.settings.sendWithEnter ? !event.shiftKey && !control && !event.altKey : control) {
+    if (event.nativeEvent.isComposing) return
+    const action = keyAction(event, state.settings.sendWithEnter)
+    if (action === 'send') {
       event.preventDefault()
       submit('queue')
+    } else if (action === 'steer' && running) {
+      event.preventDefault()
+      submit('steer')
     }
   }
   const onChange = (value: string, caret: number | null): void => {
@@ -53,13 +81,13 @@ export function Composer({ state, send, draft, box, newSession }: { state: Panel
     if (caret !== null && value.length === text.length + 1 && value[caret - 1] === '@' && (caret === 1 || /\s/.test(value[caret - 2] ?? ''))) send({ type: 'pickFile' })
     draft.setText(value)
   }
-  const sendKey = state.settings.sendWithEnter ? 'Enter' : 'Control+Enter'
-  const sendKeyWords = state.settings.sendWithEnter ? 'Enter' : 'Ctrl+Enter'
+  const keys = sendKeys(state.settings.sendWithEnter)
   const queued = state.conversation?.queued ?? []
   return (
     <div className="composer">
       {queued.length > 0 ? (
-        <ul className="queued" aria-label="Waiting to be sent">
+        // Its own scroll, so that a long message pasted does not push the message box and Stop out of view.
+        <ul className="queued" aria-label="Waiting to be sent" tabIndex={0}>
           {queued.map((message) => (
             <li key={message.id}>
               <span className="muted">{message.steering ? 'Into the running turn: ' : 'Queued for when the turn ends: '}</span>
@@ -87,7 +115,7 @@ export function Composer({ state, send, draft, box, newSession }: { state: Panel
           rows={3}
           placeholder={state.composer.placeholder}
           aria-label="Message to Fieldbook"
-          aria-keyshortcuts={running ? `${sendKey} Control+Enter` : sendKey}
+          aria-keyshortcuts={running ? `${keys.send.aria} ${keys.steer.aria}` : keys.send.aria}
           disabled={!state.composer.enabled}
           onChange={(event) => onChange(event.target.value, event.target.selectionStart)}
           onKeyDown={onKey}
@@ -107,11 +135,11 @@ export function Composer({ state, send, draft, box, newSession }: { state: Panel
             </button>
           ) : null}
           {running ? (
-            <button type="button" className="secondary" disabled={!sendable} title="Send it into the running turn, at its next step (Ctrl+Enter)" aria-keyshortcuts="Control+Enter" onClick={() => submit('steer')}>
+            <button type="button" className="secondary" disabled={!sendable} title={`Send it into the running turn, at its next step (${keys.steer.words})`} aria-keyshortcuts={keys.steer.aria} onClick={() => submit('steer')}>
               Steer
             </button>
           ) : null}
-          <button type="button" disabled={!sendable} title={running ? `Send it when the turn ends (${sendKeyWords})` : `Send (${sendKeyWords})`} aria-keyshortcuts={sendKey} onClick={() => submit('queue')}>
+          <button type="button" disabled={!sendable} title={running ? `Send it when the turn ends (${keys.send.words})` : `Send (${keys.send.words})`} aria-keyshortcuts={keys.send.aria} onClick={() => submit('queue')}>
             {running ? 'Queue' : 'Send'}
           </button>
         </span>
@@ -214,6 +242,8 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
           aria-label="The server"
           onKeyDown={(event) => {
             if (event.key !== 'Escape') return
+            // This Esc closes the details: it is not the first of two that stop the turn.
+            event.preventDefault()
             event.stopPropagation()
             close()
           }}
@@ -253,12 +283,21 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
 
 /**
  * "Think before each step": off by default (faster), one click to turn on for a harder task. For a new session it is
- * chosen with its first message; for the open one, the host switches it between turns (it says why it will not while
- * one runs). The server reuses nothing of the conversation across the switch: `ThinkingCost` says so beside it.
+ * chosen with its first message; for the open one, the host switches it between turns (while one runs the box is
+ * disabled, and says why). The box shows what the host says: a click asks once, and asks nothing more until the
+ * session's thinking has changed (or the host has said why not). The server reuses nothing of the conversation across
+ * the switch: `ThinkingCost` says so beside it, until the session's thinking has first changed.
  */
 function ThinkingChoice({ state, send, newSession }: { state: PanelState; send: Send; newSession: NewSession }) {
   const conversation = state.conversation
-  const switched = useSwitched()
+  const [pending, setPending] = useState<boolean | undefined>(undefined)
+  const why = useId()
+  const thinking = conversation?.thinking
+  const running = conversation?.running === true
+  // Asked, and answered: the state changed, or something else did that says it will not (a turn began, a notice).
+  useEffect(() => setPending(undefined), [thinking, conversation?.sessionId, running, state.notices])
+  useNoteSwitch(conversation?.sessionId, thinking)
+  useSwitchRedraw()
   if (conversation === undefined) {
     return (
       <label className="thinking-choice" title="Slower: the model thinks before each step. For problems that need long reasoning.">
@@ -266,43 +305,55 @@ function ThinkingChoice({ state, send, newSession }: { state: PanelState; send: 
       </label>
     )
   }
-  const running = conversation.running
   const costShown = thinkingCost(state) !== undefined
+  const describedBy = [running ? why : undefined, costShown ? COST_ID : undefined].filter((id) => id !== undefined).join(' ')
   return (
-    <label className="thinking-choice" title={running ? 'Thinking can be changed between turns.' : 'Slower: the model thinks before each step. For problems that need long reasoning.'}>
-      <input
-        type="checkbox"
-        checked={conversation.thinking}
-        disabled={running || !state.composer.enabled}
-        aria-describedby={costShown ? COST_ID : undefined}
-        onChange={(event) => {
-          switched.note(conversation.sessionId)
-          send({ type: 'setThinking', on: event.target.checked })
-        }}
-      />{' '}
-      Think before each step
-    </label>
+    <>
+      <label className="thinking-choice" title={running ? 'Thinking can be changed between turns.' : 'Slower: the model thinks before each step. For problems that need long reasoning.'}>
+        <input
+          type="checkbox"
+          checked={conversation.thinking}
+          disabled={running || !state.composer.enabled}
+          aria-describedby={describedBy === '' ? undefined : describedBy}
+          onChange={(event) => {
+            if (pending !== undefined) return
+            setPending(event.target.checked)
+            send({ type: 'setThinking', on: event.target.checked })
+          }}
+        />{' '}
+        Think before each step
+      </label>
+      {running ? (
+        <span className="visually-hidden" id={why}>
+          Thinking can be changed between turns.
+        </span>
+      ) : null}
+    </>
   )
 }
 
 /** The cost line's id: there is one at a time. */
 const COST_ID = 'fieldbook-thinking-cost'
 
-/** Sessions whose thinking the person has switched from this page: the cost line is said once per session. */
+/** Sessions whose thinking has changed while this page showed them: the cost line is said until then. */
 const switchedSessions = new Set<string>()
 const switchListeners = new Set<() => void>()
-function useSwitched(): { note: (sessionId: string) => void } {
-  return {
-    note: (sessionId) => {
-      switchedSessions.add(sessionId)
-      for (const listener of [...switchListeners]) listener()
-    },
-  }
+
+/** Notes a session whose thinking the page saw change: by the host's state, not by a click the host may not act on. */
+function useNoteSwitch(sessionId: string | undefined, thinking: boolean | undefined): void {
+  const seen = useRef<{ sessionId: string | undefined; thinking: boolean | undefined }>({ sessionId, thinking })
+  useEffect(() => {
+    const before = seen.current
+    seen.current = { sessionId, thinking }
+    if (sessionId === undefined || before.sessionId !== sessionId || before.thinking === thinking || switchedSessions.has(sessionId)) return
+    switchedSessions.add(sessionId)
+    for (const listener of [...switchListeners]) listener()
+  }, [sessionId, thinking])
 }
 
 /**
- * "Turning thinking on makes the server read this conversation again: about 4 min." Said beside the choice until it is
- * first used in the session, and only once there is a conversation to read again.
+ * "Turning thinking on makes the server read this conversation again: about 4 min." Said beside the choice until the
+ * session's thinking first changes, and only once there is a conversation to read again.
  */
 export function thinkingCost(state: PanelState): string | undefined {
   const conversation = state.conversation
@@ -314,7 +365,8 @@ export function thinkingCost(state: PanelState): string | undefined {
   return `Turning thinking ${conversation.thinking ? 'off' : 'on'} makes the server read this conversation again${time}.`
 }
 
-function ThinkingCost({ state }: { state: PanelState }) {
+/** Draws again when a session is noted as switched: the cost line, and what refers to it, go. */
+function useSwitchRedraw(): void {
   const [, redraw] = useState(0)
   useEffect(() => {
     const listener = (): void => redraw((n) => n + 1)
@@ -323,6 +375,10 @@ function ThinkingCost({ state }: { state: PanelState }) {
       switchListeners.delete(listener)
     }
   }, [])
+}
+
+function ThinkingCost({ state }: { state: PanelState }) {
+  useSwitchRedraw()
   const cost = thinkingCost(state)
   return cost === undefined ? null : (
     <div className="muted thinking-cost" id={COST_ID}>

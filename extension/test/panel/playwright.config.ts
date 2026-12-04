@@ -1,5 +1,6 @@
-// The panel in a headless browser (npm run test:panel --workspace extension): every state drawn from fixtures, with
-// screenshots in light, dark and high contrast at two widths, axe, the keyboard, and the page's security. Chromium
+// The panel in a headless browser (npm run test:panel --workspace extension): each fixture's state drawn, with its
+// words checked and screenshots in light, dark and high contrast at two widths; axe, the keyboard, the live regions,
+// the page's security, and what the model could try through the panel. Chromium
 // is Playwright's own (PLAYWRIGHT_BROWSERS_PATH says where it is cached); nothing is opened on the display.
 import { join } from 'node:path'
 import { defineConfig } from '@playwright/test'

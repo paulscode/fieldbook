@@ -1,6 +1,6 @@
 // The panel (PLAN §4.2): what blocks it, or the session's title, the conversation, the to-do list, the status line and
 // the message box. Everything it draws comes from the host's state; everything it does is an intent sent to the host.
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { KeyboardEvent } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import type { Blocker, ContextChip, Mode, PanelNotice, PanelState } from '../shared/model.ts'
@@ -67,10 +67,28 @@ function Panel({ state, host, send }: { state: PanelState; host: PanelHost; send
     return () => window.removeEventListener('keydown', onKey)
   }, [])
   const newSession: NewSession = { mode: newMode, thinking: newThinking, setMode: setNewMode, setThinking: setNewThinking }
+  // A starting point fills an empty box; with words in it already, it goes in where the caret is.
+  const caret = useRef<number | undefined>(undefined)
   const start = (words: string): void => {
-    setText(words)
-    box.current?.focus()
+    const element = box.current
+    if (text.trim() === '' || element === null) {
+      setText(words)
+      caret.current = words.length
+    } else {
+      const at = element.selectionStart ?? text.length
+      const before = text.slice(0, at)
+      const after = text.slice(element.selectionEnd ?? at)
+      const inserted = `${before !== '' && !/\s$/.test(before) ? ' ' : ''}${words}${after !== '' && !/^\s/.test(after) ? ' ' : ''}`
+      setText(before + inserted + after)
+      caret.current = before.length + inserted.length
+    }
+    element?.focus()
   }
+  useLayoutEffect(() => {
+    if (caret.current === undefined) return
+    box.current?.setSelectionRange(caret.current, caret.current)
+    caret.current = undefined
+  }, [text])
   return (
     <main className="panel">
       <h1 className="visually-hidden">Fieldbook</h1>
@@ -166,7 +184,7 @@ function Notices({ notices, send }: { notices: readonly PanelNotice[]; send: (in
   )
 }
 
-/** Starting points drawn from what the editor offers: they fill the box, and send nothing by themselves. */
+/** Starting points drawn from what the editor offers: they fill an empty box, and send nothing by themselves. */
 function starters(offered: readonly ContextChip[]): string[] {
   const file = offered.find((chip) => chip.kind === 'file')
   const selection = offered.find((chip) => chip.kind === 'selection')
