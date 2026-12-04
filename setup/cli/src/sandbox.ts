@@ -4,9 +4,10 @@
 //
 // Nothing here changes the system but fixApparmor, which runs two commands with sudo, and only when asked to.
 import { spawnSync } from 'node:child_process'
-import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import type { Stats } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { findReachableSockets, sandboxFolders, sandboxRunnerCommand, shellQuote } from '@fieldbook/shared'
 import type { CommandsNetwork, FieldbookPaths, SandboxProblem, SandboxProblemKind, SandboxRecord } from '@fieldbook/shared'
 
@@ -15,8 +16,8 @@ export function dshBwrapArguments(workspace: string): string[] {
   return ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent', '--tmpfs', '/tmp', '--bind', workspace, workspace]
 }
 
-/** Where bwrap is looked for first: the system's own folders, before PATH. */
-const SYSTEM_FOLDERS = ['/usr/bin', '/bin', '/usr/sbin', '/usr/local/bin', '/run/current-system/sw/bin']
+/** Where bwrap is looked for: the system's own folders, never PATH, where a folder of the person's could come first. */
+const SYSTEM_FOLDERS = ['/usr/bin', '/bin', '/usr/sbin', '/sbin', '/usr/local/bin', '/run/current-system/sw/bin']
 
 /** The system's setting that Ubuntu 24.04 and later turn on: AppArmor then decides who may make a user namespace. */
 const APPARMOR_RESTRICTION = '/proc/sys/kernel/apparmor_restrict_unprivileged_userns'
@@ -56,19 +57,35 @@ export interface SandboxCheckOptions {
   readonly bwrap?: string | null
 }
 
-/** Find bwrap: in the system's folders, then on PATH. */
-export function findBwrap(env: NodeJS.ProcessEnv): string | undefined {
-  const onPath = (env['PATH'] ?? '').split(':').filter((folder) => isAbsolute(folder))
-  for (const folder of [...SYSTEM_FOLDERS, ...onPath]) {
+/**
+ * Find bwrap in the system's folders (SYSTEM_FOLDERS), never on PATH: the sandbox script runs it, and --fix-sandbox
+ * writes an AppArmor profile for it as root, so it must be the system's. It counts only where it is the system's
+ * (systemBwrap): owned by root and writable by root alone, as is the folder it is really in.
+ * @param _env - the environment, which no longer decides where bwrap is.
+ */
+export function findBwrap(_env?: NodeJS.ProcessEnv): string | undefined {
+  for (const folder of SYSTEM_FOLDERS) {
     const candidate = join(folder, 'bwrap')
-    try {
-      accessSync(candidate, constants.X_OK)
-      return candidate
-    } catch {
-      // not here
-    }
+    if (systemBwrap(candidate)) return candidate
   }
   return undefined
+}
+
+/**
+ * Whether a bwrap is the system's: a program, owned by root and writable by no one else, and so is the folder its
+ * real file is in (its links followed: NixOS's is in the Nix store).
+ */
+export function systemBwrap(candidate: string, { rootUid = 0 }: { rootUid?: number } = {}): boolean {
+  try {
+    accessSync(candidate, constants.X_OK)
+    const real = realpathSync(candidate)
+    const file = statSync(real)
+    const folder = statSync(dirname(real))
+    const rootOnly = (stats: Stats): boolean => stats.uid === rootUid && (stats.mode & 0o022) === 0
+    return file.isFile() && rootOnly(file) && rootOnly(folder)
+  } catch {
+    return false
+  }
 }
 
 /** Whether AppArmor decides who may make a user namespace here (stock Ubuntu 24.04 and later). */

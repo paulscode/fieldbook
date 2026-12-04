@@ -23,7 +23,7 @@ function makeArchive(folder: string): string {
   const top = join(folder, 'src', 'node-v24.22.3-linux-x64')
   mkdirSync(join(top, 'bin'), { recursive: true })
   mkdirSync(join(top, 'lib'), { recursive: true })
-  writeFileSync(join(top, 'bin', 'node'), '#!/bin/sh\nprintf "node ran: %s\\n" "$*"\nprintf "made: [%s]\\n" "$FIELDBOOK_BOOTSTRAP_MADE"\n')
+  writeFileSync(join(top, 'bin', 'node'), '#!/bin/sh\nprintf "node ran: %s\\n" "$*"\nprintf "made: [%s]\\n" "$FIELDBOOK_BOOTSTRAP_MADE"\nprintf "path: [%s]\\n" "$PATH"\nprintf "node options: [%s]\\n" "${NODE_OPTIONS:-}"\n')
   chmodSync(join(top, 'bin', 'node'), 0o755)
   writeFileSync(join(top, 'lib', 'some.js'), '// part of Node\n')
   const file = join(folder, ARCHIVE)
@@ -123,6 +123,21 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
     expect(result.status).toBe(28)
     expect(result.stderr).toMatch(/FIELDBOOK_HOME, .*fb, already holds config, and it is not Fieldbook's\. Give it a new folder of its own, such as FIELDBOOK_HOME=.*\/fb\/fieldbook\./)
     expect(existsSync(join(root, 'fb', 'data'))).toBe(false)
+  })
+
+  it("uses the system's tools, not those of a folder PATH names first, and gives the core the person's PATH back, without NODE_OPTIONS", () => {
+    const fake = join(root, 'fake-bin')
+    mkdirSync(fake)
+    for (const tool of ['sha256sum', 'tar', 'xz', 'curl', 'mktemp']) {
+      writeFileSync(join(fake, tool), `#!/bin/sh\necho "fake ${tool} ran" >> ${join(root, 'fake-ran')}\nexit 1\n`)
+      chmodSync(join(fake, tool), 0o755)
+    }
+    const result = bootstrap(['--yes'], { env: { PATH: `${fake}:${process.env['PATH'] ?? ''}`, NODE_OPTIONS: '--require /nowhere.js' } })
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    expect(existsSync(join(root, 'fake-ran'))).toBe(false)
+    expect(result.stdout).toContain(`path: [${fake}:`)
+    expect(result.stdout).toContain('node options: []')
   })
 
   it('says the download failed, with what to do, when the archive is not there yet', () => {

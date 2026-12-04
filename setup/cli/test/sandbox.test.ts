@@ -11,7 +11,9 @@ import {
   checkSandbox,
   describeSandbox,
   dshBwrapArguments,
+  findBwrap,
   sandboxRecordOf,
+  systemBwrap,
 } from '../src/sandbox.ts'
 import type { SandboxFinding } from '../src/sandbox.ts'
 
@@ -32,6 +34,26 @@ function fakeBwrap(onRun: string): string {
   chmodSync(file, 0o755)
   return file
 }
+
+describe('which bwrap is used', () => {
+  it("is the system's only: never one that PATH names, nor one that anyone but root may change", () => {
+    const own = fakeBwrap('exit 0')
+    // A bwrap of the person's, first on PATH: not taken.
+    const found = findBwrap({ PATH: `${root}:/usr/bin:/bin` })
+    expect(found).not.toBe(own)
+    if (found !== undefined) expect(found.startsWith(root)).toBe(false)
+    // Owned by the person, it is not the system's; owned by "root" (the person, here), in a folder only they may write, it is.
+    expect(systemBwrap(own)).toBe(false)
+    chmodSync(root, 0o755)
+    expect(systemBwrap(own, { rootUid: process.getuid?.() ?? 0 })).toBe(true)
+    chmodSync(own, 0o775)
+    expect(systemBwrap(own, { rootUid: process.getuid?.() ?? 0 })).toBe(false)
+    chmodSync(own, 0o755)
+    chmodSync(root, 0o777)
+    expect(systemBwrap(own, { rootUid: process.getuid?.() ?? 0 })).toBe(false)
+    chmodSync(root, 0o700)
+  })
+})
 
 describe('the arguments the sandbox is tried with', () => {
   it("are dsh's own for workspace-write, as dsh 0.2.2-rc.5 builds them", () => {

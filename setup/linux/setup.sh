@@ -20,6 +20,13 @@
 set -eu
 unset CDPATH
 
+# The tools it runs (sha256sum, tar, curl, mktemp, ...) are the system's: a folder the person's PATH names first could
+# hold others of the same names. The person's PATH comes back for fieldbook setup, which says whether the fieldbook
+# command's folder is on it.
+person_path=${PATH:-}
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin
+export PATH
+
 # Written in by the build from pin/pin.json.
 NODE_VERSION='@NODE_VERSION@'
 NODE_BASE_URL='@NODE_BASE_URL@'
@@ -185,7 +192,7 @@ if [ "$dry_run" = yes ] && ! whole "$node_dir"; then
   download "$temp/$file"
   unpack "$temp/$file" "$temp/node"
   status=0
-  "$temp/node/bin/node" "$core" setup "$@" || status=$?
+  PATH=$person_path "$temp/node/bin/node" "$core" setup "$@" || status=$?
   exit "$status"
 fi
 
@@ -220,4 +227,5 @@ fi
 
 FIELDBOOK_BOOTSTRAP_MADE=$made
 export FIELDBOOK_BOOTSTRAP_MADE
+PATH=$person_path
 exec "$node_dir/bin/node" "$core" setup "$@"
