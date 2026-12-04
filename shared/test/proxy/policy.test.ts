@@ -448,6 +448,53 @@ describe('NetworkPolicy: forgetting an answer', () => {
     expect(asked).toHaveLength(2)
   })
 
+  it('starts a connection over from the question by name when the answer it waited on a lookup for is forgotten: one card for the site, not two', async () => {
+    let release: (found: string[]) => void = () => undefined
+    let slow = false
+    const policy = make({ resolve: async () => (slow ? new Promise<string[]>((resolve) => (release = resolve)) : ['93.184.216.34']) })
+    const site = { host: 'registry.example', port: 443 }
+    const first = policy.check('s1', site, signal())
+    policy.answer((await nextQuestion(policy)).id, true)
+    expect(await first).toMatchObject({ ok: true })
+    slow = true
+    const during = policy.check('s1', site, signal())
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(policy.forgetSite('s1', site)).toBe(true)
+    const after = policy.check('s1', site, signal())
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    slow = false
+    release(['93.184.216.34'])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    // The lookup's answer is not acted on: both connections wait on the one question by name.
+    expect(policy.questions()).toMatchObject([{ label: 'registry.example', lookedUp: false, addresses: [] }])
+    policy.answer(policy.questions()[0]?.id ?? '', false)
+    expect(await during).toMatchObject({ ok: false, code: 'denied' })
+    expect(await after).toMatchObject({ ok: false, code: 'denied' })
+    expect(policy.questions()).toEqual([])
+  })
+
+  it("ends the questions waiting about a site when its answer is forgotten, and wakes the clients following them", async () => {
+    // Allowed on the internet; its name now leads to the local network: a card that says it was allowed so.
+    let lan = false
+    const policy = make({ resolve: async () => (lan ? ['192.168.1.20'] : ['93.184.216.34']) })
+    const site = { host: 'registry.example', port: 443 }
+    const first = policy.check('s1', site, signal())
+    policy.answer((await nextQuestion(policy)).id, true)
+    await first
+    lan = true
+    const waiting = policy.check('s1', site, signal())
+    expect(await nextQuestion(policy)).toMatchObject({ lan: true, allowedAsInternet: true })
+    const { version } = await policy.waitQuestions(undefined, 0)
+    const woken = policy.waitQuestions(version, 5000)
+    policy.forgetSite('s1', site)
+    expect((await woken).version).toBeGreaterThan(version)
+    // Not that card again: the connection starts over, by name.
+    expect(await nextQuestion(policy)).toMatchObject({ lan: false, lookedUp: false, allowedAsInternet: false })
+    expect(policy.questions()).toHaveLength(1)
+    policy.answer(policy.questions()[0]?.id ?? '', false)
+    expect(await waiting).toMatchObject({ ok: false, code: 'denied' })
+  })
+
   it("forgets one session's answer for one site only, a subagent's answers being its session's, and says when there was none", async () => {
     const policy = make()
     person(policy, () => true)
@@ -466,6 +513,23 @@ describe('NetworkPolicy: forgetting an answer', () => {
 })
 
 describe('NetworkPolicy: Every site', () => {
+  it('lets a site on the internet through without a question once its refusal is forgotten, and asks again about one on the local network', async () => {
+    let lan = true
+    const policy = make({ mode: 'every-site', resolve: async () => (lan ? ['192.168.1.20'] : ['93.184.216.34']) })
+    const site = { host: 'nas.example', port: 443 }
+    const first = policy.check('s1', site, signal())
+    policy.answer((await nextQuestion(policy)).id, false)
+    expect(await first).toMatchObject({ ok: false, code: 'denied' })
+    policy.forgetSite('s1', site)
+    const again = policy.check('s1', site, signal())
+    expect(await nextQuestion(policy)).toMatchObject({ lan: true, addresses: ['192.168.1.20'] })
+    policy.answer(policy.questions()[0]?.id ?? '', false)
+    await again
+    policy.forgetSite('s1', site)
+    lan = false
+    expect(await policy.check('s1', site, signal())).toEqual({ ok: true, addresses: ['93.184.216.34'] })
+  })
+
   it('lets every site on the internet through without asking, and still asks for a host on the local network', async () => {
     const policy = make({ mode: 'every-site' })
     expect(await policy.check('s1', { host: 'two.example', port: 443 }, signal())).toEqual({ ok: true, addresses: ['93.184.216.35', '2606:4700::1'] })

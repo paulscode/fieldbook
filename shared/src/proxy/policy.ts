@@ -13,8 +13,11 @@
 // What an answer allows: a site allowed by name, or as a site on the internet, is reached at its addresses on the
 // internet only; one allowed on the local network at the addresses the question showed only. When a name later leads
 // elsewhere (DNS changes), it is asked about again with the new addresses, or refused; it never goes there silently.
-// Answers last until the person forgets one (forgetSite: the site is asked about again next time), the session is
-// deleted, the setting changes, or the supervisor stops (network.ts).
+// Answers last until the person forgets one (forgetSite), the session is deleted, the setting changes, or the
+// supervisor stops (network.ts). A site forgotten is as if never answered: with "Ask per site" it is asked about again,
+// by name, the next time a command reaches it; with "Every site" one on the internet goes through without a question
+// (only a host on the local network is asked about again). The questions waiting about it are ended, and a connection
+// that was being decided by the answer forgotten starts over, from the question by name.
 //
 // Lookups (getaddrinfo, on libuv's thread pool) are capped: LOOKUPS_PER_SESSION at once for a session, LOOKUPS_IN_ALL
 // in all, each counted until the resolver has really answered; connections that want the same name share one lookup,
@@ -153,6 +156,9 @@ interface Waiting {
 /** Too many lookups under way, for longer than a connection waits. */
 class LookupsBusy extends Error {}
 
+/** What a check returns when the answer it was decided by was forgotten meanwhile: it is decided again. */
+const START_OVER = Symbol('start over')
+
 /** A signal that never aborts: for a lookup, which is let finish whoever stops waiting for it. */
 const NEVER = new AbortController().signal
 
@@ -208,6 +214,9 @@ export class NetworkPolicy {
   readonly #inflight = new Map<string, Promise<readonly string[]>>()
   /** Connections waiting for a lookup's slot to be given back. */
   readonly #slotWaiters: (() => void)[] = []
+  /** How many times each session's answer for each site was forgotten (by root, then siteKey): a check started before
+   * a forget starts over. */
+  readonly #forgets = new Map<string, number>()
 
   constructor(options: PolicyOptions) {
     this.#options = options
@@ -223,6 +232,15 @@ export class NetworkPolicy {
    * waits for the answer (or until `signal` aborts: the connection closed; the question stays).
    */
   async check(sessionId: string, site: Site, signal: AbortSignal): Promise<Verdict> {
+    // The answer it was decided by was forgotten meanwhile: decided again, from the start (twice at most).
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const verdict = await this.#checkOnce(sessionId, site, signal)
+      if (verdict !== START_OVER) return verdict
+    }
+    return { ok: false, status: 503, code: 'busy', reason: `The person kept forgetting the answer for ${siteLabel(site)} while this connection was decided, so it was refused. Try again.` }
+  }
+
+  async #checkOnce(sessionId: string, site: Site, signal: AbortSignal): Promise<Verdict | typeof START_OVER> {
     const label = siteLabel(site)
     const refuse = (status: 403 | 502 | 503 | 504, code: VerdictCode, reason: string): Verdict => ({ ok: false, status, code, reason })
     const denied = (): Verdict => refuse(403, 'denied', `The person did not allow ${label} for this session.`)
@@ -240,6 +258,10 @@ export class NetworkPolicy {
     const key = siteKey(site)
     const literal = isIP(site.host) !== 0
     const kept = (): Kept | undefined => this.#answers.get(info.root)?.get(key)
+    const forgets = (): number => this.#forgets.get(`${info.root}\0${key}`) ?? 0
+    const started = forgets()
+    /** The answer this was decided by was forgotten since it started. */
+    const forgotten = (): boolean => forgets() !== started
     if (kept()?.denied === true) return denied()
 
     // An address written as one: judged as it is, with no lookup.
@@ -253,7 +275,9 @@ export class NetworkPolicy {
     let byName = false
     if (this.mode === 'per-site' && kept() === undefined) {
       byName = !literal
-      const refused = this.#refusal(await this.#ask(info, sessionId, site, literal ? 'internet' : 'name', literal ? [site.host] : [], signal), label)
+      const outcome = await this.#ask(info, sessionId, site, literal ? 'internet' : 'name', literal ? [site.host] : [], signal)
+      if (forgotten()) return START_OVER
+      const refused = this.#refusal(outcome, label)
       if (refused !== undefined) return refused
       if (kept() === undefined || kept()?.denied === true) return denied()
     }
@@ -267,9 +291,11 @@ export class NetworkPolicy {
       try {
         addresses = await this.#lookup(info.root, site.host, signal)
       } catch (error) {
+        if (forgotten()) return START_OVER
         if (error instanceof LookupsBusy) return refuse(503, 'busy', `Fieldbook's proxy is looking up as many names as it allows at once, so ${label} was refused. Try again in a moment.`)
         return notReached('its name could not be looked up')
       }
+      if (forgotten()) return START_OVER
       const judged = addresses.map((address) => ({ address, kind: this.#judge(address, site.port).kind }))
       const publicOnes = judged.filter((entry) => entry.kind === 'public').map((entry) => entry.address)
       const lanOnes = judged.filter((entry) => entry.kind === 'lan').map((entry) => entry.address)
@@ -290,7 +316,9 @@ export class NetworkPolicy {
       const next: { kind: Kind; addresses: string[] } | undefined =
         lanOnes.length > 0 ? { kind: 'lan', addresses: lanOnes } : publicOnes.length > 0 && !internet ? { kind: 'internet', addresses: publicOnes } : undefined
       if (next === undefined) return notReached(addresses.length === 0 ? 'its name has no address' : `its name leads only to addresses never reached (${addresses.join(', ')})`)
-      const refused = this.#refusal(await this.#ask(info, sessionId, site, next.kind, next.addresses, signal, next.kind === 'lan' && allowedAsInternet), label)
+      const outcome = await this.#ask(info, sessionId, site, next.kind, next.addresses, signal, next.kind === 'lan' && allowedAsInternet)
+      if (forgotten()) return START_OVER
+      const refused = this.#refusal(outcome, label)
       if (refused !== undefined) return refused
       if (kept()?.denied === true) return denied()
     }
@@ -554,10 +582,11 @@ export class NetworkPolicy {
   }
 
   /**
-   * The person takes back what they answered for a session's site: the answer goes, and the next connection to the
-   * site asks again, as the first did. Forgetting allows nothing: a refusal forgotten is asked about again, never let
-   * through. A question waiting about the site still waits. Connections open to it are the caller's to close
-   * (network.ts).
+   * The person takes back what they answered for a session's site: the answer goes, as if never given. With "Ask per
+   * site" the next connection asks again, by name, as the first did; with "Every site" one on the internet goes
+   * through (a host on the local network is asked about again). The questions waiting about the site are ended, and a
+   * connection being decided by the answer starts over, from the question by name. Every client following the
+   * questions hears of it (the version changes). Connections open to the site are the caller's to close (network.ts).
    * @returns whether there was an answer to forget.
    */
   forgetSite(sessionId: string, site: Site): boolean {
@@ -567,13 +596,20 @@ export class NetworkPolicy {
     if (sites === undefined || kept === undefined) return false
     sites.delete(key)
     if (sites.size === 0) this.#answers.delete(sessionId)
-    this.#options.log?.(`network: ${kept.label} forgotten for session ${sessionId} (it was ${kept.denied ? 'denied' : 'allowed'}): asked again next time`)
+    const counted = `${sessionId}\0${key}`
+    this.#forgets.set(counted, (this.#forgets.get(counted) ?? 0) + 1)
+    this.#options.log?.(`network: ${kept.label} forgotten for session ${sessionId} (it was ${kept.denied ? 'denied' : 'allowed'})`)
+    for (const waiting of [...this.#waiting.values()]) {
+      if (waiting.question.sessionId === sessionId && siteKey(waiting.question) === key) this.#end(waiting.key, 'gone')
+    }
+    this.#changed()
     return true
   }
 
   /** A session was deleted: its answers go, and its questions are refused. */
   forget(sessionId: string): void {
     this.#answers.delete(sessionId)
+    for (const counted of [...this.#forgets.keys()]) if (counted.startsWith(`${sessionId}\0`)) this.#forgets.delete(counted)
     for (const waiting of [...this.#waiting.values()]) if (waiting.question.sessionId === sessionId) this.#end(waiting.key, 'gone')
   }
 
@@ -581,5 +617,6 @@ export class NetworkPolicy {
   close(): void {
     for (const key of [...this.#waiting.keys()]) this.#end(key, 'gone')
     this.#answers.clear()
+    this.#forgets.clear()
   }
 }
