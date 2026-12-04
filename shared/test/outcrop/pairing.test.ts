@@ -13,8 +13,8 @@ const FINGERPRINT = Array.from({ length: 32 }, (_, index) => (index * 7).toStrin
 
 describe('the name a computer pairs under', () => {
   it.each([
-    ['pauls-laptop', 'pauls-laptop'],
-    ['Paul’s MacBook Pro', 'Paul-s MacBook Pro'],
+    ['my-laptop', 'my-laptop'],
+    ['Sam’s MacBook Pro', 'Sam-s MacBook Pro'],
     ['__weird__name__', 'weird__name'],
     ['ünïcödé-box', 'unicode-box'],
     ['日本語', 'fieldbook'],

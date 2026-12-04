@@ -123,7 +123,7 @@ export interface PairedToken {
   readonly tokenId: string | null
   readonly name: string | null
   readonly scopes: readonly string[]
-  /** Where the token works from: `192.168.1.0/24`, or this computer's address alone. */
+  /** Where the token works from: `192.0.2.0/24`, or this computer's address alone. */
   readonly networks: readonly string[]
   /** When it expires, in seconds since 1970; null when it does not. */
   readonly expiresAt: number | null
