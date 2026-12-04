@@ -294,6 +294,13 @@ jobs:
           bwrap --unshare-all --ro-bind / / true && echo "bwrap works"
           strace -V | head -n 1
           echo "ptrace scope: $(cat /proc/sys/kernel/yama/ptrace_scope 2> /dev/null || echo none)"
+      - name: The user's own systemd, as on a desktop, where dsh puts each command in a scope of it
+        run: |
+          sudo loginctl enable-linger "$USER"
+          for i in $(seq 30); do
+            if [ -S "/run/user/$(id -u)/systemd/private" ]; then echo "the user's systemd answers after ${i} s"; break; fi
+            sleep 1
+          done
       - uses: ./.github/actions/pinned-node
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

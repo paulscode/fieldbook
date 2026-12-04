@@ -115,7 +115,7 @@ or 1) and a bwrap that can make its sandbox; it is skipped without them, and the
 `scripts/ci-local.sh --heavy` fail rather than let it skip. It allows the test server's address, the traced processes'
 own ports and sockets, Unix sockets in the test's folder, the kernel's netlink, and a short list of this computer's
 own Unix sockets, each with its reason (`shared/test/integration/connection-trace.ts`): the user's systemd, which dsh
-asks for a scope per command; the name service cache, only where it is not running; systemd's user database; the
+asks for a scope per command; the name service cache and the session bus, only where the connection fails; systemd's user database; the
 proxy's socket inside the sandbox.
 
 To write expected output again after a change that is meant: `FIELDBOOK_UPDATE_GOLDEN=1 npm test` (the

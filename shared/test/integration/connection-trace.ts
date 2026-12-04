@@ -7,7 +7,7 @@
 //   - a socket of the traced processes' own: a loopback port or a Unix socket that one of them bound or listens on
 //     (dsh's web server, the supervisor's gateway, the proxy's forwarder in the sandbox), reached by another of them;
 //   - a Unix socket in the test's own folder (the agent's and the proxy's sockets);
-//   - one of ALLOWED_UNIX below, each with its reason; nscd's only where it is not running, since a host lookup could
+//   - one of ALLOWED_UNIX below, each with its reason; nscd's and the session bus's only where the connection fails,
 //     go through it;
 //   - the kernel itself over netlink (the list of this computer's addresses that getaddrinfo asks for), AF_UNSPEC,
 //     which takes a socket's address away rather than gives one, or an unnamed socket's own end.
@@ -28,6 +28,9 @@ export const ALLOWED_UNIX: Readonly<Record<string, string>> = {
   // --user to watch it), to stop all of its processes at once: the service manager of this person's session, on this
   // computer. A command in the sandbox reaches no such thing (/run is empty there: sandbox-runner.test.ts).
   [`/run/user/${process.getuid?.() ?? 0}/systemd/private`]: "the user's own systemd, which dsh asks for a scope per command",
+  // Where there is no user systemd (a CI runner without a session), systemd's tools may look for the session bus
+  // instead and find nothing: allowed only where the connection fails, as a bus would reach other services.
+  [`/run/user/${process.getuid?.() ?? 0}/bus`]: "the user's session bus, tried by systemd's tools; only where it is not there",
   // nss-systemd's user database, for the same lookups of users and groups where systemd provides them.
   '/run/systemd/userdb/io.systemd.Multiplexer': "systemd's user database, for this computer's users and groups",
   '/run/systemd/userdb/io.systemd.DynamicUser': "systemd's dynamic users, the same",
@@ -55,7 +58,8 @@ export function listeningPort(line: string): number | undefined {
   return found === null ? undefined : Number(found[2])
 }
 
-const NSCD = new Set(['/var/run/nscd/socket', '/run/nscd/socket'])
+/** Allowed only where the connection failed: through these, a lookup or another service could be reached. */
+const ONLY_FAILED = new Set(['/var/run/nscd/socket', '/run/nscd/socket', `/run/user/${process.getuid?.() ?? 0}/bus`])
 
 const SOCKADDR = /\{sa_family=(AF_[A-Z0-9]+)(.*?)\}/
 /** The address a line of strace's gives, for the calls traced; nothing for a call without one (sendto(..., NULL, 0)). */
@@ -127,7 +131,7 @@ export function judgeTrace(trace: string, server: { readonly hosts: readonly str
     } else if (contact.kind === 'unix') {
       const path = contact.path ?? ''
       const failed = / = -1 E[A-Z]+/.test(contact.line)
-      ok = path.startsWith(`${ownFolder}/`) || boundPaths.has(`unix:${path}`) || (ALLOWED_UNIX[path] !== undefined && (!NSCD.has(path) || failed))
+      ok = path.startsWith(`${ownFolder}/`) || boundPaths.has(`unix:${path}`) || (ALLOWED_UNIX[path] !== undefined && (!ONLY_FAILED.has(path) || failed))
     } else if (contact.kind === 'abstract') {
       ok = boundPaths.has(`abstract:${contact.path ?? ''}`)
     } else {

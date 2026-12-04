@@ -37,6 +37,7 @@ describe("the privacy test's reading of a connection trace", () => {
       `5 connect(3, {sa_family=AF_UNIX, sun_path="/run/user/${uid}/systemd/private"}, 33) = 0`,
       '5 bind(3, {sa_family=AF_UNIX, sun_path=@"ddacdb655d34c5aa/bus/systemd-run/"}, 36) = 0',
       '6 connect(3, {sa_family=AF_UNIX, sun_path="/var/run/nscd/socket"}, 110) = -1 ENOENT (No such file or directory)',
+      `6 connect(3, {sa_family=AF_UNIX, sun_path="/run/user/${uid}/bus"}, 21) = -1 ENOENT (No such file or directory)`,
       '6 sendto(5, [{nlmsg_len=20}], 20, 0, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12) = 20',
       '6 connect(5, {sa_family=AF_UNSPEC, sa_data="\\0\\0"}, 16) = 0',
     ]
