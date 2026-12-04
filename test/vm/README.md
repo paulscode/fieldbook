@@ -69,19 +69,21 @@ arm64 image is not among them: GitHub's arm64 runners have no KVM, and emulated 
 ## The images
 
 `image.sh NAME DIR` fetches one into a folder, or finds it there, and checks it against the checksum pinned in the
-script (`image.sh --list` lists them; `--offline` fetches nothing). An image whose checksum is not the pinned one
-fails: Ubuntu's `current` and Debian's `latest` addresses move every few weeks. Move the pin, to the checksum the
-distribution publishes beside the new image, after a run of the test on it. The images, each from the distribution's
-own site:
+script (`image.sh --list` lists them, `--checksum NAME` prints one's; `--offline` fetches nothing). Each is a dated
+build, which does not change: Ubuntu's serial (in the image's `/etc/cloud/build.info`), Debian's build (its
+`/etc/cloud-release`), Fedora's release. The file keeps the name the distribution's `current` or `latest` folder
+gives it. The distributions remove old builds after a while (Ubuntu's serials after some months): a fetch then fails,
+and the pin must move to a newer build, with the checksum the distribution publishes beside it, after a run of the
+test on it. The images, each from the distribution's own site:
 
 | Distribution | Image | Checksums |
 | --- | --- | --- |
-| Ubuntu 24.04 | `https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img` | `SHA256SUMS` beside it |
-| Ubuntu 22.04 | `https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img` | `SHA256SUMS` beside it |
-| Debian 12 | `https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.qcow2` | `SHA512SUMS` beside it |
-| Debian 13 | `https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2` | `SHA512SUMS` beside it |
+| Ubuntu 24.04 | `https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img` | `SHA256SUMS` beside it |
+| Ubuntu 22.04 | `https://cloud-images.ubuntu.com/jammy/20261109/jammy-server-cloudimg-amd64.img` | `SHA256SUMS` beside it |
+| Debian 12 | `https://cloud.debian.org/images/cloud/bookworm/20261130-2678/debian-12-generic-amd64-20261130-2678.qcow2` | `SHA512SUMS` beside it |
+| Debian 13 | `https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-generic-amd64-20261130-2678.qcow2` | `SHA512SUMS` beside it |
 | Fedora 45 | `https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2` | `Fedora-Cloud-45-1.4-x86_64-CHECKSUM` beside it |
-| Ubuntu 24.04, arm64 | `https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64.img` | `SHA256SUMS` beside it |
+| Ubuntu 24.04, arm64 | `https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-arm64.img` | `SHA256SUMS` beside it |
 
 For Debian, the `generic` images, with Debian's full kernel (the share needs its 9p support).
 
