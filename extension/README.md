@@ -208,7 +208,7 @@ blocker says when that fails), and what the server does with what it is sent.
   - At the pin, dsh connects to a preset's MCP server when it loads the preset, once for each of the six presets with
     web search, when it starts, whether or not a session uses them. So the web tools are in those presets only while
     config.json's `options.webSearch` is on: the panel turns it on with the first folder (restarting the agent when
-    nothing runs, and otherwise saying so, with **Restart agent**), and off when no folder has web search on. Off, the
+    nothing runs, and otherwise saying so, with **Restart the agent**), and off when no folder has web search on. Off, the
     presets with web search are the same as the ones without, and dsh never contacts the endpoint. `fieldbook setup`
     keeps it as it is. While it is on, each start of the agent waits up to 5 s for the endpoint (`startupTimeoutMs`), so
     a server whose endpoint does not answer makes every start of the agent up to 5 s longer; a refused token is tried

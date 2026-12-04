@@ -204,10 +204,10 @@ const PRIVACY_CHECK_FAILED = "Fieldbook won't start the agent: a privacy check f
 const DUMP_FAILED = 'DeepSeek Harness could not read its configuration, so Fieldbook did not start it.'
 
 /** The headline when the watch saw a name the check refuses come into dsh's home while dsh ran or started. */
-const NAME_REFUSED = "Fieldbook stopped the agent: something the privacy check refuses was put into dsh's home while it ran."
+const NAME_REFUSED = "Fieldbook stopped the agent: something the privacy check refuses was put into DeepSeek Harness's home while it ran."
 
 /** The headline when a check of dsh's home while dsh ran failed. */
-const HOME_CHECK_FAILED = "Fieldbook stopped the agent: something changed in dsh's home while it ran, and the privacy check of it then failed."
+const HOME_CHECK_FAILED = "Fieldbook stopped the agent: something changed in DeepSeek Harness's home while it ran, and the privacy check of it then failed."
 
 /**
  * How long asking dsh what its sessions and jobs are doing may take: well within the 10 s a client waits for the
@@ -653,10 +653,10 @@ class Supervisor {
       }
     } catch (error) {
       // dsh's home could not be looked at, in time or at all: nothing about it holds.
-      return { result: { ok: false, findings: [stepFinding(error, "The privacy check could not look at what is in dsh's home")] }, headline: PRIVACY_CHECK_FAILED, print: '' }
+      return { result: { ok: false, findings: [stepFinding(error, "The privacy check could not look at what is in DeepSeek Harness's home")] }, headline: PRIVACY_CHECK_FAILED, print: '' }
     }
     return {
-      result: { ok: false, findings: [{ code: 'home-changing', message: "dsh's home kept changing while Fieldbook checked it, so the check could not finish. Something is writing there." }] },
+      result: { ok: false, findings: [{ code: 'home-changing', message: "DeepSeek Harness's home kept changing while Fieldbook checked it, so the check could not finish. Something is writing there." }] },
       headline: PRIVACY_CHECK_FAILED,
       print: '',
       changing: true,
@@ -768,7 +768,7 @@ class Supervisor {
         checked = await this.#checkWhileRunning(prepared)
       } catch (error) {
         // A check that could not be made is a check that failed: dsh does not go on unchecked.
-        checked = { result: { ok: false, findings: [stepFinding(error, "The privacy check could not look at what is in dsh's home")] }, headline: PRIVACY_CHECK_FAILED, print: '' }
+        checked = { result: { ok: false, findings: [stepFinding(error, "The privacy check could not look at what is in DeepSeek Harness's home")] }, headline: PRIVACY_CHECK_FAILED, print: '' }
       }
       watch.renew()
       if (this.#stopped || this.#state !== 'ready' || this.#prepared !== prepared) return
@@ -822,10 +822,10 @@ class Supervisor {
   #onHomeUnsettled(seen: readonly string[]): void {
     if (this.#state !== 'ready' || this.#halt !== undefined) return
     const seconds = Math.round(SETTLE_MS / 1000)
-    void this.#haltDsh('failed', `Fieldbook stopped the agent: dsh's home kept changing while it ran, so the privacy check of it could not finish.`, [
+    void this.#haltDsh('failed', `Fieldbook stopped the agent: DeepSeek Harness's home kept changing while it ran, so the privacy check of it could not finish.`, [
       {
         code: 'home-changing',
-        message: `dsh's home kept changing for more than ${seconds} s while dsh ran${seen.length === 0 ? '' : ` (the last changes: ${seen.join(', ')})`}, with no pause in which a check of it could finish. dsh reads its configuration files there again at every settings change, so Fieldbook does not let it run unchecked. Stop what keeps writing there, then start the agent again.`,
+        message: `DeepSeek Harness's home kept changing for more than ${seconds} s while it ran${seen.length === 0 ? '' : ` (the last changes: ${seen.join(', ')})`}, with no pause in which a check of it could finish. DeepSeek Harness reads its configuration files there again at every settings change, so Fieldbook does not let it run unchecked. Stop what keeps writing there, then start the agent again.`,
       },
     ])
   }
@@ -1105,7 +1105,7 @@ class Supervisor {
       }
       const before = await this.#checkWhileRunning(prepared)
       if (!before.result.ok) {
-        const message = 'Fieldbook did not change the subagent limit: dsh reads its home again when its settings change, and a privacy check of it failed. The agent is started again through the full check.'
+        const message = 'Fieldbook did not change the subagent limit: DeepSeek Harness reads its home again when its settings change, and a privacy check of it failed. The agent is started again through the full check.'
         await this.#haltDsh('restart', message, before.result.findings)
         throw new ControlRefusal('check-failed', message, { findings: before.result.findings })
       }

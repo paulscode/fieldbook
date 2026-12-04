@@ -81,9 +81,9 @@ export function parseDumpMappings(text: string): { readonly mapping: { readonly 
     version: '1.2',
   })
   const problems = [...document.errors, ...document.warnings]
-  if (problems.length > 0) throw new DumpError(`dsh's configuration dump is not valid YAML (${problems.slice(0, 3).map(whereAndWhat).join('; ')}).`)
+  if (problems.length > 0) throw new DumpError(`DeepSeek Harness's configuration dump is not valid YAML (${problems.slice(0, 3).map(whereAndWhat).join('; ')}).`)
   const list = document.contents
-  if (!isSeq(list)) throw new DumpError("dsh's configuration dump is not a list of rows.")
+  if (!isSeq(list)) throw new DumpError("DeepSeek Harness's configuration dump is not a list of rows.")
   // dsh writes its dump without aliases (`*name`). One would make the same value appear in two rows, and one that
   // refers to itself would make a value with no end.
   let alias = false
@@ -93,19 +93,19 @@ export function parseDumpMappings(text: string): { readonly mapping: { readonly 
       return visit.BREAK
     },
   })
-  if (alias) throw new DumpError("dsh's configuration dump repeats a value by a YAML alias (*name), which dsh never writes.")
+  if (alias) throw new DumpError("DeepSeek Harness's configuration dump repeats a value by a YAML alias (*name), which it never writes.")
 
   let values: unknown
   try {
     values = document.toJS({ maxAliasCount: 0 })
   } catch {
-    throw new DumpError("dsh's configuration dump could not be read.")
+    throw new DumpError("DeepSeek Harness's configuration dump could not be read.")
   }
   // dsh's comments, each with the place in the text where it stands.
   const origins = [...text.matchAll(/^# == (.*)$/gm)].map((match) => ({ offset: match.index ?? 0, label: match[1] ?? '' }))
 
   return (values as unknown[]).map((value, index) => {
-    if (!isMapping(value)) throw new DumpError(`Row ${index + 1} of dsh's configuration dump is not a mapping.`)
+    if (!isMapping(value)) throw new DumpError(`Row ${index + 1} of DeepSeek Harness's configuration dump is not a mapping.`)
     const node = list.items[index]
     const start = isNode(node) && node.range ? node.range[0] : 0
     return { mapping: value, origin: origins.findLast((origin) => origin.offset < start)?.label }

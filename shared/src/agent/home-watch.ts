@@ -99,30 +99,30 @@ export function refusedName(paths: FieldbookPaths, folder: string, name: string,
   const profiles = join(paths.dshHome, 'profiles')
   const web = dirname(paths.profilePackageJson)
   const instructions = (what: string): CheckFinding =>
-    saw(what, `dsh adds an AGENTS.md in ${what} to the instructions of every session, in every project, where nobody sees it.`, 'home-instructions')
-  const skills = (what: string): CheckFinding => saw(what, `dsh offers the agent every skill in a skills folder in ${what}, in every session, and a skill can tell it to do anything.`, 'home-skills')
+    saw(what, `DeepSeek Harness adds an AGENTS.md in ${what} to the instructions of every session, in every project, where nobody sees it.`, 'home-instructions')
+  const skills = (what: string): CheckFinding => saw(what, `DeepSeek Harness offers the agent every skill in a skills folder in ${what}, in every session, and a skill can tell it to do anything.`, 'home-skills')
   const packages = (what: string): CheckFinding =>
-    saw(what, "dsh loads a package from a node_modules folder in its profiles before its own installed copy, so a package there would run in place of dsh's own.", 'profile-node-modules')
+    saw(what, "DeepSeek Harness loads a package from a node_modules folder in its profiles before its own installed copy, so a package there would run in place of its own.", 'profile-node-modules')
   if (folder === paths.dshHome) {
-    if (name === '.env') return saw("dsh's home", 'dsh reads a .env file there and takes settings and keys from it, which could change what dsh does or where it connects.', 'env-file')
-    if (name === 'cordis.patch.yml') return saw("dsh's home", "dsh applies a cordis.patch.yml in its home after its profile's, at its next settings change too, so it could change any row of dsh's configuration.", 'home-patch')
-    if (name === 'AGENTS.md') return instructions("dsh's home")
-    if (name === 'skills') return skills("dsh's home")
+    if (name === '.env') return saw("DeepSeek Harness's home", 'DeepSeek Harness reads a .env file there and takes settings and keys from it, which could change what it does or where it connects.', 'env-file')
+    if (name === 'cordis.patch.yml') return saw("DeepSeek Harness's home", "DeepSeek Harness applies a cordis.patch.yml in its home after its profile's, at its next settings change too, so it could change any row of its configuration.", 'home-patch')
+    if (name === 'AGENTS.md') return instructions("DeepSeek Harness's home")
+    if (name === 'skills') return skills("DeepSeek Harness's home")
   } else if (folder === profiles) {
-    if (name === 'node_modules') return packages("dsh's profiles")
+    if (name === 'node_modules') return packages("DeepSeek Harness's profiles")
   } else if (folder === web) {
-    if (name === 'node_modules') return packages("dsh's profile folder")
+    if (name === 'node_modules') return packages("DeepSeek Harness's profile folder")
     if (!isDshProfileName(name)) {
-      return saw("dsh's profile folder", 'dsh does not write it there itself, and composes its configuration from that folder, so Fieldbook cannot tell what it does.', 'profile-file')
+      return saw("DeepSeek Harness's profile folder", 'DeepSeek Harness does not write it there itself, and composes its configuration from that folder, so Fieldbook cannot tell what it does.', 'profile-file')
     }
   }
   // Not `else`: the person's ~/.agents could be any of the folders above, though it should not be.
   if (folder === agentsHome.path) {
-    const where = agentsHome.persons ? 'your ~/.agents, the agents\' home dsh is given' : "the agents' home Fieldbook gives dsh"
+    const where = agentsHome.persons ? 'your ~/.agents, the agents\' home DeepSeek Harness is given' : "the agents' home Fieldbook gives DeepSeek Harness"
     if (!agentsHome.persons && name === 'AGENTS.md') return instructions(where)
     if (!agentsHome.persons && name === 'skills') return skills(where)
     if (name === 'cordis.patch.yml' || name === 'node_modules') {
-      return saw(where, 'The pinned dsh reads only instructions and skills there, but Fieldbook keeps patch layers and package folders out of every folder dsh reads its files from.', 'agents-home-file')
+      return saw(where, 'The pinned DeepSeek Harness reads only instructions and skills there, but Fieldbook keeps patch layers and package folders out of every folder it reads its files from.', 'agents-home-file')
     }
   }
   return undefined

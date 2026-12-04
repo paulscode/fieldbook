@@ -311,7 +311,7 @@ export async function checkPlan(paths: FieldbookPaths, plan: StartPlan, patchFil
 export function timeoutFinding(error: DeadlineError): CheckFinding {
   return {
     code: 'check-timeout',
-    message: `${error.message} The privacy check cannot pass without it, so dsh does not run. A file system that does not answer, or a very busy computer, can cause this: start the agent again, and run \`fieldbook doctor\` if it happens again.`,
+    message: `${error.message} The privacy check cannot pass without it, so DeepSeek Harness does not run. A file system that does not answer, or a very busy computer, can cause this: start the agent again, and run \`fieldbook doctor\` if it happens again.`,
   }
 }
 
@@ -333,7 +333,7 @@ async function profileBundleFindings(file: string): Promise<CheckFinding[]> {
     return [
       {
         code: 'profile-unreadable',
-        message: `${error.message} dsh writes its profile list there as a small plain file, and Fieldbook checks no other kind, so it cannot tell which bundles dsh would load. Delete it (dsh writes it again, with its own bundles and no packages, at its next start), then run \`fieldbook doctor\`.`,
+        message: `${error.message} DeepSeek Harness writes its profile list there as a small plain file, and Fieldbook checks no other kind, so it cannot tell which bundles it would load. Delete it (DeepSeek Harness writes it again, with its own bundles and no packages, at its next start), then run \`fieldbook doctor\`.`,
       },
     ]
   }

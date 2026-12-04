@@ -79,7 +79,7 @@ async function refused(target: TestHome): Promise<AgentError> {
 }
 
 const PRIVACY_CHECK_FAILED = "Fieldbook won't start the agent: a privacy check failed."
-const NAME_REFUSED = "Fieldbook stopped the agent: something the privacy check refuses was put into dsh's home while it ran."
+const NAME_REFUSED = "Fieldbook stopped the agent: something the privacy check refuses was put into DeepSeek Harness's home while it ran."
 
 /** bwrap, where it can make dsh's sandbox here; otherwise why not. */
 function usableBwrap(): { bwrap: string } | { why: string } {
@@ -911,7 +911,7 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
     expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
     const status = await agentStatus(target.paths)
     expect(status?.lastError?.message).toBe(NAME_REFUSED)
-    expect(status?.lastError?.findings).toEqual([{ code: 'home-patch', message: expect.stringMatching(new RegExp(`^Fieldbook saw ${layer} appear in dsh's home \\(it may be gone again\\)\\. `)) }])
+    expect(status?.lastError?.findings).toEqual([{ code: 'home-patch', message: expect.stringMatching(new RegExp(`^Fieldbook saw ${layer} appear in DeepSeek Harness's home \\(it may be gone again\\)\\. `)) }])
     expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain(`stopping DeepSeek Harness: ${NAME_REFUSED}`)
     // It stays stopped: the next client's start goes through the full check, which still finds it.
     await expect(refused(target)).resolves.toMatchObject({ message: PRIVACY_CHECK_FAILED, findings: [expect.objectContaining({ code: 'home-patch' })] })
@@ -1065,7 +1065,7 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
     expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
     await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 20_000, 'the failed state')
     const status = await agentStatus(target.paths)
-    expect(status?.lastError?.message).toBe("Fieldbook stopped the agent: something changed in dsh's home while it ran, and the privacy check of it then failed.")
+    expect(status?.lastError?.message).toBe("Fieldbook stopped the agent: something changed in DeepSeek Harness's home while it ran, and the privacy check of it then failed.")
     // Whichever check sees the write first: the file in the profile (profile-patch), or the row it changed in dsh's
     // configuration (row-changed). Either stops dsh, rightly.
     expect(status?.lastError?.findings.map((finding) => finding.code).some((code) => code === 'profile-patch' || code === 'row-changed')).toBe(true)
@@ -1088,9 +1088,9 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
     expect(await waitForExit(connection.status.dshPid ?? 0, 10_000)).toBe(true)
     await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 20_000, 'the failed state')
     const status = await agentStatus(target.paths)
-    expect(status?.lastError?.message).toBe("Fieldbook stopped the agent: dsh's home kept changing while it ran, so the privacy check of it could not finish.")
+    expect(status?.lastError?.message).toBe("Fieldbook stopped the agent: DeepSeek Harness's home kept changing while it ran, so the privacy check of it could not finish.")
     expect(status?.lastError?.findings).toEqual([{ code: 'home-changing', message: expect.stringContaining(join(target.paths.agentsHome, 'notes.txt')) }])
-    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain("stopping DeepSeek Harness: Fieldbook stopped the agent: dsh's home kept changing")
+    expect(readFileSync(agentFiles(target.paths).log, 'utf8')).toContain("stopping DeepSeek Harness: Fieldbook stopped the agent: DeepSeek Harness's home kept changing")
   })
 
   it('stops dsh when a named pipe takes the place of a file of its profile while it runs, and answers meanwhile', async () => {
