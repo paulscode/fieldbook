@@ -167,6 +167,18 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
     expect(doctor.code).toBe(0)
   })
 
+  it('notes the server the token is for again when the same token is given for the same server by another name', async () => {
+    const other = (settings?.server ?? '').replace('127.0.0.1', 'localhost')
+    const renamed = await fieldbook(['setup', '--server', other, '--token-file', settings?.tokenFile ?? '', '--yes'])
+    expect(renamed.code).toBe(0)
+    expect(readFileSync(join(paths().dataDir, 'token-for'), 'utf8')).toBe(`${other.replace(/\/$/, '')}\n`)
+    // Run again without the file, the token it has goes to that server, and doctor agrees.
+    expect((await fieldbook(['setup', '--yes'])).code).toBe(0)
+    expect((await fieldbook(['doctor'])).code).toBe(0)
+    // And back, for the rest.
+    expect((await fieldbook(['setup', '--server', settings?.server ?? '', '--token-file', settings?.tokenFile ?? '', '--yes'])).code).toBe(0)
+  })
+
   it('repairs a damaged guard with fieldbook update, from the module built into the core, and stops the agent on purpose', async () => {
     const guard = join(paths().dataDir, 'core', '0.1.0', 'dsh-plugins', 'fieldbook-guard.mjs')
     writeFileSync(guard, 'export default { name: "not the guard" }\n')

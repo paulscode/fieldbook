@@ -324,7 +324,7 @@ describe('fieldbook uninstall', () => {
     writeFileSync(join(paths.dataDir, 'token-for'), 'your-server.local\n')
     const out = io()
     expect(await main(['uninstall', '--revoke-token', '--yes'], out)).toBe(EXIT.failed)
-    expect(out.stdout).toMatch(/✗ The token was not revoked: this computer's token was stored for your-server\.local, and config\.json names http:\/\/127\.0\.0\.1:\d+\. Nothing was removed\./)
+    expect(out.stdout).toMatch(/✗ The token was not revoked: this computer's token was stored for http:\/\/your-server\.local, and config\.json names http:\/\/127\.0\.0\.1:\d+\. Nothing was removed\./)
     expect(revoked).toEqual([])
   })
 

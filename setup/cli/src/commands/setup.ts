@@ -47,7 +47,7 @@ import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders,
 import { checkDshInstall, DSH_DOWNLOAD, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
-import { hostOf, readTokenHost, tokenIsFor, writeTokenHost } from '../token-host.ts'
+import { hostOf, originOf, readTokenHost, tokenIsFor, writeTokenHost } from '../token-host.ts'
 import { NO_LOG, Report, tilde } from '../report.ts'
 import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, describeSandbox, fixApparmor, realBwrap, sandboxRecordOf, socketsToKeep } from '../sandbox.ts'
 import type { SandboxFinding } from '../sandbox.ts'
@@ -430,8 +430,9 @@ class Setup {
     const accepted = `The server accepts ${from === 'stored' ? "this computer's token" : 'the token'}${name === null || name === undefined ? '' : ` (it is called "${name}" there)`}`
     const changed = token !== stored
     if (!changed) {
-      // A home set up before setup noted which server its token is for: noted now.
-      if (!this.#options.dryRun && (await readTokenHost(this.#paths)) === undefined) await writeTokenHost(this.#paths, server.url)
+      // The server accepted it: the note says this server, whatever it said before (another name of the same server,
+      // HTTPS now, a note of a host alone, or none).
+      if (!this.#options.dryRun && (await readTokenHost(this.#paths)) !== originOf(server.url)) await writeTokenHost(this.#paths, server.url)
       report.ok(`${accepted}; it is stored in ${tilde(this.#paths.credentialsFile, env)}`)
     } else if (this.#options.dryRun) {
       report.ok(`${accepted}. Would store it in ${tilde(this.#paths.credentialsFile, env)}.`)

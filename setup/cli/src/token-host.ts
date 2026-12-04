@@ -1,45 +1,69 @@
 // Which server this computer's token is for. The token goes only to the server it was stored for: a run of setup
 // with another --server, or a config.json that names another, does not send it there (and so never over plain HTTP to
-// a host it was not made for), but asks for that server's own token. Setup notes the server's host name when it
-// stores a token, in the data folder (TOKEN_FOR_FILE); a home set up before that note was kept takes config.json's.
+// a server it was not made for), but asks for that server's own token. Setup notes the server's origin (scheme, host
+// and port) in the data folder (TOKEN_FOR_FILE) once the server has accepted the token, whenever the note says
+// otherwise. The one move allowed without a new token is from HTTP to HTTPS on the same host, to any port (Outcrop's
+// HTTPS is on its own port, 8443 beside 8080): the token then goes encrypted to the very host it was made for. A note
+// of a host alone (written before origins were) counts as that host over HTTP; a home with no note takes config.json's
+// server.
 import { join } from 'node:path'
 import { readPlainFile, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 
-/** The note, in the data folder: the host name, alone on a line. */
+/** The note, in the data folder: the origin, alone on a line. */
 export const TOKEN_FOR_FILE = 'token-for'
 
-/** A server address's host name, as compared: in lower case, whatever its scheme and port. `undefined` for no URL. */
+/** A server address's origin, as compared: `scheme://host:port`, host in lower case, the port always written. */
+export function originOf(address: string): string | undefined {
+  try {
+    const url = new URL(address.includes('://') ? address : `http://${address}`)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+    const port = url.port !== '' ? url.port : url.protocol === 'https:' ? '443' : '80'
+    return `${url.protocol}//${url.hostname.toLowerCase()}:${port}`
+  } catch {
+    return undefined
+  }
+}
+
+/** A server address's host name, in lower case: what the messages name. */
 export function hostOf(address: string): string | undefined {
-  try {
-    return new URL(address.includes('://') ? address : `http://${address}`).hostname.toLowerCase()
-  } catch {
-    return undefined
-  }
+  const origin = originOf(address)
+  return origin === undefined ? undefined : new URL(origin).hostname
 }
 
-/** The host name the stored token is for; `undefined` when there is no note. */
+/** The origin the stored token is for, as noted; `undefined` when there is no note. A host alone is that host on HTTP. */
 export async function readTokenHost(paths: FieldbookPaths): Promise<string | undefined> {
+  let noted: string | undefined
   try {
-    const host = (await readPlainFile(join(paths.dataDir, TOKEN_FOR_FILE), { maxBytes: 1024 }))?.toString('utf8').trim().toLowerCase()
-    return host === undefined || host === '' ? undefined : host
+    noted = (await readPlainFile(join(paths.dataDir, TOKEN_FOR_FILE), { maxBytes: 1024 }))?.toString('utf8').trim()
   } catch {
     return undefined
   }
+  if (noted === undefined || noted === '') return undefined
+  return noted.includes('://') ? originOf(noted) : `http://${noted.toLowerCase()}:*`
 }
 
-/** Note the host name of the server the stored token is for. */
+/** Note the origin of the server the stored token is for. */
 export async function writeTokenHost(paths: FieldbookPaths, serverUrl: string): Promise<void> {
-  const host = hostOf(serverUrl)
-  if (host !== undefined) await writeFileAtomic(join(paths.dataDir, TOKEN_FOR_FILE), `${host}\n`, { mode: 0o600, dirMode: 0o700 })
+  const origin = originOf(serverUrl)
+  if (origin !== undefined) await writeFileAtomic(join(paths.dataDir, TOKEN_FOR_FILE), `${origin}\n`, { mode: 0o600, dirMode: 0o700 })
+}
+
+/** Whether a token stored for `stored` may go to `target`: the same origin, or HTTPS on the same host as an HTTP one. */
+export function mayGo(stored: string, target: string): boolean {
+  const [from, to] = [new URL(stored.replace(/:\*$/, '')), new URL(target)]
+  const anyPort = stored.endsWith(':*')
+  if (from.hostname !== to.hostname) return false
+  if (to.protocol === 'https:' && from.protocol === 'http:') return true
+  return from.protocol === to.protocol && (anyPort || stored === target)
 }
 
 /**
- * Whether the stored token may be sent to a server: the one it was noted for, or, without a note, the one config.json
- * names (`configured`); never when neither is known.
+ * Whether the stored token may be sent to a server: the one it was noted for (mayGo), or, without a note, the one
+ * config.json names (`configured`); never when neither is known.
  */
 export async function tokenIsFor(paths: FieldbookPaths, serverUrl: string, configured: string | undefined): Promise<{ readonly ok: boolean; readonly storedFor: string | undefined }> {
-  const storedFor = (await readTokenHost(paths)) ?? (configured === undefined ? undefined : hostOf(configured))
-  const host = hostOf(serverUrl)
-  return { ok: storedFor !== undefined && host !== undefined && storedFor === host, storedFor }
+  const storedFor = (await readTokenHost(paths)) ?? (configured === undefined ? undefined : originOf(configured))
+  const target = originOf(serverUrl)
+  return { ok: storedFor !== undefined && target !== undefined && mayGo(storedFor, target), storedFor: storedFor?.replace(/:\*$/, '') }
 }
