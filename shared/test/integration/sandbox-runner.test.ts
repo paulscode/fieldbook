@@ -68,7 +68,9 @@ const SERVICE_SOCKETS = [
 // The Outcrop test server, when the tests are given it (FIELDBOOK_TEST_SERVER, test/README.md): a server on this
 // computer, for a fetch from inside.
 const TEST_SERVER = process.env['FIELDBOOK_TEST_SERVER']
-const VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO']
+// The variables the script removes: the desktop's and the agents' sockets, and a certificate authority of the
+// person's that Node in a command would otherwise trust (dsh is given Fieldbook's own, for the server alone).
+const VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO', 'NODE_EXTRA_CA_CERTS']
 
 /** Wait for a file to appear, for at most ten seconds. */
 async function appears(path: string): Promise<void> {
@@ -271,7 +273,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect(readFileSync(join(source, 'written'), 'utf8')).toBe('inside\n')
   })
 
-  it.each(['ask', 'allow'] as const)('%s: the desktop\'s and the agents\' variables are not there', async (network) => {
+  it.each(['ask', 'allow'] as const)("%s: the desktop's and the agents' variables are not there, nor NODE_EXTRA_CA_CERTS", async (network) => {
     const env = { ...process.env, ...Object.fromEntries(VARIABLES.map((name) => [name, `fieldbook-test-${name}`])) }
     const listed = ['sh', '-c', 'env | grep fieldbook-test- | cut -d= -f1 | sort']
     expect((await plain(dshArguments(project()), listed, env)).stdout.trim().split('\n')).toEqual([...VARIABLES].sort())
@@ -339,6 +341,41 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       }
     },
   )
+
+  it.each(['ask', 'allow'] as const)("%s: tmux's server, whose socket is in a folder of /tmp, is out of reach, even with $TMUX naming it", async (network) => {
+    // A server where tmux puts its own (/tmp/tmux-UID/default), made by the test in a folder of its own in /tmp, which
+    // dsh's read-only mode leaves in reach.
+    const folder = mkdtempSync('/tmp/fieldbook-tmux-')
+    const socket = join(folder, 'default')
+    const listening = createServer((connection) => connection.end())
+    await new Promise<void>((resolve) => listening.listen(socket, resolve))
+    try {
+      const env = { ...process.env, TMUX: `${socket},1234,0` }
+      const reach = [process.execPath, '-e', "const s = require('net').connect(process.env.TMUX.split(',')[0]); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => { console.log(e.code); process.exitCode = 3 })"]
+      expect(await plain(dshArguments(), reach, env)).toEqual({ status: 0, stdout: 'connected\n', stderr: '' })
+      for (const dsh of [dshArguments(), dshArguments(project())]) expect(await sandboxed(network, dsh, reach, env)).toEqual({ status: 3, stdout: 'ENOENT\n', stderr: '' })
+    } finally {
+      await new Promise((resolve) => listening.close(resolve))
+      rmSync(folder, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps abstract sockets, X11's and a session bus's way, out of reach with ask, and in reach with allow, as its words say", async () => {
+    // An abstract socket has no file to hide: only a network namespace of its own keeps a command from it. X11 listens
+    // on one (@/tmp/.X11-unix/X0) as well as on its file, and a session bus may (unix:abstract=). This one is the test's.
+    const name = `fieldbook-test-abstract-${process.pid}`
+    const listening = createServer((connection) => connection.end())
+    await new Promise<void>((resolve) => listening.listen(`\0${name}`, resolve))
+    try {
+      const reach = [process.execPath, '-e', "const s = require('net').connect('\\0' + process.argv[1]); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => { console.log(e.code); process.exitCode = 3 })", name]
+      expect(await plain(dshArguments(project()), reach)).toEqual({ status: 0, stdout: 'connected\n', stderr: '' })
+      expect(await sandboxed('ask', dshArguments(project()), reach)).toEqual({ status: 3, stdout: 'ECONNREFUSED\n', stderr: '' })
+      // Allowed keeps the network, and with it this: the cost "Allowed" names (config.ts, and the script's own words).
+      expect(await sandboxed('allow', dshArguments(project()), reach)).toEqual({ status: 0, stdout: 'connected\n', stderr: '' })
+    } finally {
+      await new Promise((resolve) => listening.close(resolve))
+    }
+  })
 
   describe.skipIf(onPath('git') === undefined)('a git repository as the project', () => {
     // git with no settings of this computer's, and a name for commits.
@@ -643,6 +680,27 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       expect(seen.stdout).toContain('http://127.0.0.1:3128 localhost,127.0.0.1,::1')
       // No network of its own: this computer's port is out of reach.
       expect((await proxied(network, [...CONNECT, String(port)], 'session-a')).status).toBe(3)
+    })
+
+    it.each(['per-site', 'every-site'] as const)("%s: no user systemd, no session bus, no name resolver and no abstract socket in reach", async (network) => {
+      const userRun = `/run/user/${userInfo().uid}`
+      for (const socket of [`${userRun}/bus`, `${userRun}/systemd/private`, '/run/systemd/resolve/io.systemd.Resolve', '/run/dbus/system_bus_socket', '/run/docker.sock']) {
+        expect((await proxied(network, ['test', '-e', socket], 'session-a')).status, socket).not.toBe(0)
+      }
+      // Names are the proxy's to look up, once allowed: a command cannot, with the system's resolver or its own.
+      expect((await proxied(network, ['getent', 'hosts', 'example.com'], 'session-a')).status).not.toBe(0)
+      const resolve = [process.execPath, '-e', "require('dns').resolve4('example.com', (e, a) => console.log(e ? 'refused' : a.join(',')))"]
+      expect((await proxied(network, resolve, 'session-a')).stdout).toBe('refused\n')
+      if (SYSTEMD_RUN !== undefined) expect((await proxied(network, [SYSTEMD_RUN, '--user', '--wait', '--pipe', '--quiet', 'true'], 'session-a')).status).not.toBe(0)
+      const name = `fieldbook-test-abstract-proxied-${process.pid}`
+      const listening = createServer((connection) => connection.end())
+      await new Promise<void>((resolve) => listening.listen(`\0${name}`, resolve))
+      try {
+        const reach = [process.execPath, '-e', "const s = require('net').connect('\\0' + process.argv[1]); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => console.log(e.code))", name]
+        expect((await proxied(network, reach, 'session-a')).stdout).toBe('ECONNREFUSED\n')
+      } finally {
+        await new Promise((resolve) => listening.close(resolve))
+      }
     })
 
     it("cannot reach another session's socket by running the script again from inside with that session's ID", async () => {
