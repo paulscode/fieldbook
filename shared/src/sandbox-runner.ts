@@ -197,6 +197,12 @@ const DESCRIPTORS = [3, 4, 5, 6, 8, 9]
  */
 const READLINK_PATHS = ['/usr/bin/readlink', '/bin/readlink', '/run/current-system/sw/bin/readlink', '/run/current-system/profile/bin/readlink']
 
+/**
+ * Where the script looks for bash, which closes the descriptors above 9 it was given (a POSIX sh names only 0 to 9 in
+ * a redirection): the system's folders only, never PATH, as for readlink.
+ */
+const BASH_PATHS = ['/usr/bin/bash', '/bin/bash', '/run/current-system/sw/bin/bash', '/run/current-system/profile/bin/bash']
+
 /** The name the script runs under, its $0: in its messages and in the list of processes. */
 const SCRIPT_NAME = 'fieldbook-sandbox'
 
@@ -273,6 +279,30 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
           "# They keep the network, and with it the desktop's X11 server, through its abstract socket.",
         ]),
     "IFS=' '",
+    "# Every descriptor the script was given but 0, 1, 2 and dsh's 7 is closed before anything else: one that whatever",
+    '# started dsh left open without close-on-exec would reach the command, as bwrap passes on all it has. Those from 3',
+    '# to 9 the shell closes; those above 9, which a POSIX sh cannot name, bash closes as it starts bwrap (as bash -p,',
+    '# which reads no file and no function from the environment). Without bash then, the command does not run.',
+    "above=''",
+    'for f in "/proc/$$/fd/"*; do',
+    '  n=${f##*/}',
+    '  case $n in',
+    "    0 | 1 | 2 | 7 | '' | *[!0-9]*) ;;",
+    '    [3-9]) eval "exec $n>&-" ;;',
+    '    # Not the folder the pattern was read from, closed since.',
+    '    *) if [ -L "$f" ]; then above="$above $n"; fi ;;',
+    '  esac',
+    'done',
+    "closer=''",
+    'if [ -n "$above" ]; then',
+    `  for b in ${BASH_PATHS.join(' ')}; do`,
+    '    if [ -x "$b" ]; then closer=$b; break; fi',
+    '  done',
+    '  if [ -z "$closer" ]; then',
+    `    printf 'fieldbook-sandbox: descriptors%s are open, and there is no bash in the system folders to close those above 9, so the command was not run\\n' "$above" >&2`,
+    '    exit 1',
+    '  fi',
+    'fi',
     "# Where dsh's arguments end; which of its mounts are into a folder made empty below, to be made again; and which",
     '# let commands write, to keep some files in them read-only. Each by the place of its option among the arguments.',
     "n=$#; d=0; j=0; at=0; writes=0; again=''; writable=''",
@@ -408,6 +438,9 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '  a=$1; shift; set -- "$@" "$a"',
     '  i=$((i + 1))',
     'done',
+    'if [ -n "$closer" ]; then',
+    `  exec "$closer" -p -c 'for n in $1; do eval "exec $n>&-"; done; shift; exec "$@"' ${SCRIPT_NAME} "$above" ${bwrap} "$@"`,
+    'fi',
     `exec ${bwrap} "$@"`,
     '',
   ].join('\n')
