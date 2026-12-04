@@ -193,17 +193,29 @@ const tests: [string, () => Promise<void>][] = [
       const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
       const other = fake.addSession({ cwd: workspace, title: 'An earlier session', updatedAt: 1000 })
       await vscode.commands.executeCommand('fieldbook.sessionsList')
-      await until(() => panelState(testing.messages.sent)?.sessions.shown === true, 'the list in the panel')
+      await until(() => panelState(testing.messages.sent)?.sessions.shown === true, 'the list in the panel', 60_000)
       assert.ok(host.state.sessions.rows.some((row) => row.id === other && row.title === 'An earlier session'))
       await vscode.commands.executeCommand('fieldbook.sessionsList')
-      await until(() => panelState(testing.messages.sent)?.sessions.shown === false, 'the list closed')
-      const showing = vscode.commands.executeCommand('fieldbook.showSessions')
-      await new Promise((resolve) => setTimeout(resolve, 1500))
-      // Newest first: the session open now, then the earlier one. Down once, and accept.
+      await until(() => panelState(testing.messages.sent)?.sessions.shown === false, 'the list closed', 60_000)
+      // Newest first: the session open now, then the earlier one. Each step waits for what VS Code reports of the
+      // picker: on the screen (an item active), the earlier one active once moved to; then it is accepted.
+      // Should the picker close before it has an item active (it did, once, on a loaded machine), it is shown again.
+      let showing: Promise<unknown> = Promise.resolve()
+      const deadline = Date.now() + 120_000
+      for (;;) {
+        let settled = false
+        showing = Promise.resolve(vscode.commands.executeCommand('fieldbook.showSessions')).finally(() => {
+          settled = true
+        })
+        await until(() => testing.sessionsPicker()?.active !== undefined || settled, 'the picker on the screen', Math.max(1000, deadline - Date.now()))
+        if (testing.sessionsPicker()?.active !== undefined) break
+        await showing
+      }
       await vscode.commands.executeCommand('workbench.action.quickOpenSelectNext')
+      await until(() => testing.sessionsPicker()?.active === other, 'the earlier session active in the picker', 60_000)
       await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem')
       await showing
-      await until(() => host.state.conversation?.sessionId === other, 'the session picked, open')
+      await until(() => host.state.conversation?.sessionId === other, 'the session picked, open', 60_000)
     },
   ],
   [
@@ -213,14 +225,28 @@ const tests: [string, () => Promise<void>][] = [
       assert.ok(testing)
       const host = testing.host()
       assert.deepEqual(host.state.composer.modes.map((mode) => mode.mode), ['edit', 'askBeforeEdits', 'plan'])
-      const sessionId = host.state.conversation?.sessionId ?? ''
+      // A session of this test's own, opened here: whatever the tests before it left open.
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
+      const sessionId = fake.addSession({ cwd: workspace, title: 'A session to export', updatedAt: 2000 })
+      await host.reloadSessions()
+      await host.handle({ type: 'openSession', id: sessionId })
+      await until(() => host.state.conversation?.sessionId === sessionId, 'the session open', 60_000)
       await host.handle({ type: 'exportSession', id: sessionId })
-      await until(() => vscode.window.activeTextEditor?.document.languageId === 'markdown' && vscode.window.activeTextEditor.document.isUntitled, 'the export in an editor')
-      assert.match(vscode.window.activeTextEditor?.document.getText() ?? '', /^# An earlier session\n/)
+      await until(() => vscode.window.activeTextEditor?.document.languageId === 'markdown' && vscode.window.activeTextEditor.document.isUntitled, 'the export in an editor', 60_000)
+      assert.match(vscode.window.activeTextEditor?.document.getText() ?? '', /^# A session to export\n/)
       await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor')
+      // VS Code's global storage, written by this window, can for a moment read as an earlier write of its own while
+      // its main process echoes that one back (seen under load): the restart waits until the session reads as
+      // remembered for a whole second.
+      const key = `fieldbook.session:${workspace}`
+      let since = Date.now()
+      await until(() => {
+        if (testing.recall(key) !== sessionId) since = Date.now()
+        return Date.now() - since >= 1000
+      }, 'the session remembered', 60_000)
       // Restarted (another window, as far as the host can tell): the same session opens again.
       testing.restart({ backend: () => fake, findInstall: async () => OK, monitor: async () => undefined })
-      await until(() => testing.host().state.conversation?.sessionId === sessionId, 'the session reopened')
+      await until(() => testing.host().state.conversation?.sessionId === sessionId, 'the session reopened', 60_000)
     },
   ],
   [

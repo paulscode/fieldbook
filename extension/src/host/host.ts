@@ -1404,7 +1404,7 @@ export class FieldbookHost {
       }
       throw error
     }
-    this.#adopt(controller, folder.path)
+    await this.#adopt(controller, folder.path)
     return controller
   }
 
@@ -1415,19 +1415,21 @@ export class FieldbookHost {
     const listed = this.#sessions.get(sessionId)
     const controller = await SessionController.open(backend, sessionId, listed?.cwd ?? folder.path, () => this.#refresh())
     if (listed?.running === true) controller.listedRunning(true)
-    this.#adopt(controller, folder.path)
+    await this.#adopt(controller, folder.path)
   }
 
-  #adopt(controller: SessionController, folder: string): void {
+  /** The session the panel shows now; settles once the folder's last session is remembered for every window. */
+  async #adopt(controller: SessionController, folder: string): Promise<void> {
     if (this.#controller !== undefined && this.#controller.sessionId !== controller.sessionId) this.#previous = this.#controller.sessionId
     this.#controller?.close()
     this.#controller = controller
     this.#sessionFolder = folder
     for (const request of this.#pendingApprovals.values()) if (request.interaction.sessionId === controller.sessionId) controller.addApproval(request)
     for (const request of this.#pendingQuestions.values()) if (request.interaction.sessionId === controller.sessionId) controller.addQuestion(request)
-    void this.#env.remember(sessionKey(folder), controller.sessionId)
-    if (this.#folderReal !== undefined && this.#folderReal !== folder) void this.#env.remember(sessionKey(this.#folderReal), controller.sessionId)
     this.#refresh()
+    // Kept before the open is done: a window closed (or another opened) right after reopens this one.
+    await this.#env.remember(sessionKey(folder), controller.sessionId)
+    if (this.#folderReal !== undefined && this.#folderReal !== folder) await this.#env.remember(sessionKey(this.#folderReal), controller.sessionId)
   }
 
   /** What chips carry, read now: only files whose real path is inside the folder (a link in it may lead out). */
