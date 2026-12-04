@@ -12,7 +12,7 @@ import { defaultConfig, validateConfig } from '../src/config.ts'
 import type { FieldbookConfig } from '../src/config.ts'
 import { getHealth } from '../src/outcrop/health.ts'
 import { OutcropError } from '../src/outcrop/http.ts'
-import { fetchServerCa, fingerprintOf, isFingerprint, isLimitedTo, nameConstraintsOf, normalizeFingerprint, parseServerCa, readServerCa, serverTrustOf, writeServerCa } from '../src/server-ca.ts'
+import { fetchServerCa, fingerprintOf, isFingerprint, isLimitedTo, isPrivateAddress, nameConstraintsOf, normalizeFingerprint, parseServerCa, readServerCa, serverTrustOf, writeServerCa } from '../src/server-ca.ts'
 
 // Certificates of the test's own, made with openssl; the tests that need them are skipped where there is none.
 const folder = mkdtempSync(join(tmpdir(), 'fieldbook-server-ca-'))
@@ -28,12 +28,18 @@ const made =
   (writeFileSync(at('san.cnf'), 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n'), true) &&
   openssl('x509', '-req', '-in', at('server.csr'), '-CA', at('ca.pem'), '-CAkey', at('ca.key'), '-CAcreateserial', '-out', at('server.pem'), '-days', '1', '-extfile', at('san.cnf')) &&
   openssl('x509', '-req', '-in', at('server.csr'), '-CA', at('other.pem'), '-CAkey', at('other.key'), '-CAcreateserial', '-out', at('public.pem'), '-days', '1', '-extfile', at('san.cnf')) &&
-  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('limited.key'), '-out', at('limited.pem'), '-days', '2', '-subj', '/CN=Limited authority, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:your-server.local,permitted;DNS:your-server,permitted;DNS:localhost,permitted;IP:127.0.0.1/255.255.255.255,permitted;IP:192.0.2.10/255.255.255.255,permitted;IP:fd00::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff') &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('limited.key'), '-out', at('limited.pem'), '-days', '2', '-subj', '/CN=Limited authority, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:your-server.local,permitted;DNS:your-server,permitted;DNS:localhost,permitted;IP:127.0.0.1/255.255.255.255,permitted;IP:192.168.1.10/255.255.255.255,permitted;IP:fd00::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff') &&
   // What a hostile server could send with a pairing (as the adversarial review made them): top-level names and two
   // halves of every IPv4 address; one-bit masks that cover every address; a name with a leading dot.
   openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('tld.key'), '-out', at('tld.pem'), '-days', '2', '-subj', '/CN=TLD, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:com,permitted;DNS:org,permitted;DNS:net,permitted;DNS:io,permitted;DNS:local,permitted;IP:127.0.0.1/255.255.255.255,permitted;IP:0.0.0.0/128.0.0.0,permitted;IP:128.0.0.0/128.0.0.0') &&
   openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('oddmask.key'), '-out', at('oddmask.pem'), '-days', '2', '-subj', '/CN=Odd mask, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:outcrop.test,permitted;IP:0.0.0.0/0.0.0.1,permitted;IP:0.0.0.1/0.0.0.1') &&
   openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('dotted.key'), '-out', at('dotted.pem'), '-days', '2', '-subj', '/CN=Dotted, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:.test,permitted;IP:127.0.0.1/255.255.255.255') &&
+  // A server named after a top-level domain (dev.local, app.local), and one beside public addresses.
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('gtld.key'), '-out', at('gtld.pem'), '-days', '2', '-subj', '/CN=gTLD, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:dev.local,permitted;DNS:dev,permitted;IP:192.168.1.5/255.255.255.255') &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('appl.key'), '-out', at('appl.pem'), '-days', '2', '-subj', '/CN=app, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:app.local,permitted;DNS:app,permitted;IP:10.0.0.2/255.255.255.255') &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('pubip.key'), '-out', at('pubip.pem'), '-days', '2', '-subj', '/CN=Public addresses, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:srv.local,permitted;DNS:localhost,permitted;IP:1.1.1.1/255.255.255.255,permitted;IP:8.8.8.8/255.255.255.255') &&
+  // As Outcrop's console makes one for a server called laptop, with its LAN and private addresses.
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('laptop.key'), '-out', at('laptop.pem'), '-days', '2', '-subj', '/CN=laptop, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:laptop.local,permitted;DNS:laptop,permitted;DNS:localhost,permitted;IP:127.0.0.1/255.255.255.255,permitted;IP:::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,permitted;IP:192.168.1.20/255.255.255.255,permitted;IP:172.16.0.4/255.255.255.255,permitted;IP:100.64.0.9/255.255.255.255,permitted;IP:169.254.3.3/255.255.255.255,permitted;IP:fd12::7/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,permitted;IP:fe80::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff') &&
   openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('wildcard.key'), '-out', at('wildcard.pem'), '-days', '2', '-subj', '/CN=Wider, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:your-server.local,permitted;DNS:lan,permitted;IP:192.0.2.0/255.255.255.0') &&
   openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('dnsonly.key'), '-out', at('dnsonly.pem'), '-days', '2', '-subj', '/CN=DNS only, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:your-server.local') &&
   openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('notcritical.key'), '-out', at('notcritical.pem'), '-days', '2', '-subj', '/CN=Not critical, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=permitted;DNS:your-server.local,permitted;IP:192.0.2.10/255.255.255.255')
@@ -127,7 +133,7 @@ describe.skipIf(!made)('name constraints', () => {
     expect(isLimitedTo(limited, 'localhost')).toBe(false)
     for (const host of ['evil.example', 'other.local', 'xyour-server.local', 'box.your-server.local']) expect(isLimitedTo(limited, host), host).toBe(false)
     // Reached by an address, its names cannot be told from the address: only localhost may stand beside it.
-    for (const host of ['192.0.2.10', '127.0.0.1', '[fd00::1]']) expect(isLimitedTo(limited, host), host).toBe(false)
+    for (const host of ['192.168.1.10', '127.0.0.1', '[fd00::1]']) expect(isLimitedTo(limited, host), host).toBe(false)
     expect(isLimitedTo(parseServerCa(read('ca.pem')), '127.0.0.1')).toBe(false)
   })
 
@@ -141,6 +147,26 @@ describe.skipIf(!made)('name constraints', () => {
       for (const host of hosts) expect(isLimitedTo(parseServerCa(read(name)), host), `${name} ${host}`).toBe(false)
     }
     expect(nameConstraintsOf(parseServerCa(read('tld.pem')).der)?.dns).toEqual(['com', 'org', 'net', 'io', 'local'])
+  })
+
+  it("refuses a first label that is a top-level domain, and public addresses but the server's own", () => {
+    for (const host of ['dev.local', 'dev', 'app.local', '192.168.1.5']) expect(isLimitedTo(parseServerCa(read('gtld.pem')), host), `gtld ${host}`).toBe(false)
+    for (const host of ['app.local', 'app', '10.0.0.2']) expect(isLimitedTo(parseServerCa(read('appl.pem')), host), `appl ${host}`).toBe(false)
+    for (const host of ['srv.local', 'localhost', '1.1.1.1']) expect(isLimitedTo(parseServerCa(read('pubip.pem')), host), `pubip ${host}`).toBe(false)
+    // A server called laptop, which is no top-level domain, with private addresses of every kind: limited.
+    for (const host of ['laptop.local', 'laptop']) expect(isLimitedTo(parseServerCa(read('laptop.pem')), host), host).toBe(true)
+  })
+
+  it('tells private addresses from public ones', () => {
+    const v4 = (text: string): Uint8Array => Uint8Array.from(text.split('.').map(Number))
+    for (const address of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.0.1', '169.254.1.1', '100.64.0.1', '100.127.255.255']) expect(isPrivateAddress(v4(address)), address).toBe(true)
+    for (const address of ['1.1.1.1', '8.8.8.8', '172.32.0.1', '192.169.0.1', '100.128.0.1', '100.63.255.255', '0.0.0.0']) expect(isPrivateAddress(v4(address)), address).toBe(false)
+    const v6 = (first: number[], last = 0): Uint8Array => Uint8Array.from([...first, ...Array<number>(16 - first.length - 1).fill(0), last])
+    expect(isPrivateAddress(v6([], 1))).toBe(true)
+    expect(isPrivateAddress(v6([0xfd, 0x12]))).toBe(true)
+    expect(isPrivateAddress(v6([0xfe, 0x80]))).toBe(true)
+    expect(isPrivateAddress(v6([0x20, 0x01], 1))).toBe(false)
+    expect(isPrivateAddress(v6([0xfe, 0xc0]))).toBe(false)
   })
 
   it('counts none limited without constraints, with constraints on names alone, or not marked critical', () => {

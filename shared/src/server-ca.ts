@@ -14,6 +14,7 @@ import type { FileHandle } from 'node:fs/promises'
 import { writeFileAtomic } from './atomic.ts'
 import type { FieldbookConfig } from './config.ts'
 import type { FieldbookPaths } from './paths.ts'
+import { TLDS } from './tlds.ts'
 import { getText, OutcropError, serverOrigin } from './outcrop/http.ts'
 import type { RequestOptions, ServerTrust } from './outcrop/http.ts'
 
@@ -263,8 +264,10 @@ export function nameConstraintsOf(der: Uint8Array): NameConstraints | undefined 
  * /128) and every name is one of the server's own, exactly as Outcrop's console writes them: the host itself, its
  * first label, that label with `.local`, or `localhost`; never a name with a leading dot or a wildcard, nor any other
  * name, a domain (a top-level one such as `com` among them) covering every name below it. The host must be among them.
- * Reached by an address, the server's names cannot be told from its address, so only `localhost` may be named beside
- * the addresses. A StartOS root, or anything wider, is not limited: the person compares its fingerprint instead.
+ * A single label that is a top-level domain of the DNS root zone (tlds.ts: a server called dev.local) is not the
+ * server's own, it is every site below it. Every address must be of a private network, or the very address the server
+ * is reached at. Reached by an address, the server's names cannot be told from its address, so only `localhost` may
+ * be named beside the addresses. A StartOS root, or anything wider, is not limited: the person compares its fingerprint instead.
  * @param host - the server's host as a URL gives it: a name, an IPv4 address, or an IPv6 address in brackets.
  */
 export function isLimitedTo(ca: { readonly der: Uint8Array }, host: string): boolean {
@@ -279,12 +282,27 @@ export function isLimitedTo(ca: { readonly der: Uint8Array }, host: string): boo
   if (!constraints.ips.every((range) => (range.mask.length === 4 || range.mask.length === 16) && range.mask.length === range.address.length && range.mask.every((byte) => byte === 0xff))) return false
   const bare = host.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '')
   const address = addressBytes(bare)
+  // Every address one of a private network (loopback, RFC 1918, link-local, CGNAT, IPv6 ULA); a public one only as
+  // the address the server is reached at.
+  if (!constraints.ips.every((range) => isPrivateAddress(range.address) || (address !== undefined && range.address.length === address.length && range.address.every((byte, index) => byte === address[index])))) return false
   const first = bare.split('.')[0] ?? ''
   const own = address !== undefined ? new Set(['localhost']) : new Set([bare, first, `${first}.local`, 'localhost'])
-  // Every name one of the server's own, exactly.
-  if (!constraints.dns.every((name) => /^[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(name) && own.has(name))) return false
+  // Every name one of the server's own, exactly; a single label never a top-level domain (`dev` permits every *.dev).
+  if (!constraints.dns.every((name) => /^[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(name) && own.has(name) && (name.includes('.') || name === 'localhost' || !TLDS.has(name)))) return false
   if (address !== undefined) return constraints.ips.some((range) => range.address.length === address.length && address.every((byte, index) => byte === range.address[index]))
   return constraints.dns.includes(bare)
+}
+
+/**
+ * Whether an address (4 or 16 bytes) is of a network no one is given on the Internet: loopback, RFC 1918, link-local,
+ * CGNAT (100.64.0.0/10); IPv6 loopback, unique local (fc00::/7), link-local (fe80::/10).
+ */
+export function isPrivateAddress(address: Uint8Array): boolean {
+  const [a = 0, b = 0] = address
+  if (address.length === 4) return a === 127 || a === 10 || (a === 172 && (b & 0xf0) === 16) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && (b & 0xc0) === 64)
+  if (address.length !== 16) return false
+  const loopback = address.subarray(0, 15).every((byte) => byte === 0) && address[15] === 1
+  return loopback || (a & 0xfe) === 0xfc || (a === 0xfe && (b & 0xc0) === 0x80)
 }
 
 /** An IPv4 or IPv6 address as bytes; `undefined` for a name. */
