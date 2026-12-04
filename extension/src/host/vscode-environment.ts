@@ -7,7 +7,7 @@ import type { Problem } from './context/problems.ts'
 import { MAX_IMAGE_BYTES } from './context/images.ts'
 import type { HostEnvironment, HostSettings, ReviewFile } from './host.ts'
 import { realPathOf } from './paths.ts'
-import { PERSON_ONLY, readSettings } from './settings.ts'
+import { PERSON_ONLY, proxyShown, readSettings } from './settings.ts'
 
 /** The most files the "@ File" picker lists. */
 const MAX_LISTED = 20_000
@@ -353,10 +353,8 @@ export class VsCodeEnvironment implements HostEnvironment {
   }
 
   proxy(): string | undefined {
-    const value = vscode.workspace.getConfiguration('http').get<unknown>('proxy')
-    if (typeof value !== 'string' || value.trim() === '') return undefined
-    // A proxy's address can carry a user and a password: never shown.
-    return value.trim().replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, '$1')
+    // A proxy's address can carry a user and a password: never shown (proxyShown).
+    return proxyShown(vscode.workspace.getConfiguration('http').get<unknown>('proxy'))
   }
 
   async openLink(href: string): Promise<void> {

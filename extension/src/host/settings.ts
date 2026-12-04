@@ -55,3 +55,16 @@ function subagentSetting(value: unknown): SubagentSetting {
  * let the agent carry on, or start more conversations, by itself. Only the person's own value is read for them.
  */
 export const PERSON_ONLY = ['goals', 'subagents', 'workflows'] as const
+
+/**
+ * VS Code's proxy setting (`http.proxy`) as it may be shown: its user and password left out, that is everything up to
+ * the last `@` (a password may hold an `@`, or a `/`, of its own), with or without a scheme. `undefined` when none is set.
+ */
+export function proxyShown(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.trim() === '') return undefined
+  const text = value.trim()
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(text)?.[0] ?? ''
+  const rest = text.slice(scheme.length)
+  const shown = `${scheme}${rest.slice(rest.lastIndexOf('@') + 1)}`
+  return shown === scheme ? undefined : shown
+}

@@ -83,3 +83,18 @@ describe('a file tool\'s path, resolved as dsh resolves it at the pin', () => {
     for (const clear of ['src/a.ts', '/p/a', 'a..b', '.../x']) expect(isUnclearPath(clear), clear).toBe(false)
   })
 })
+
+describe("VS Code's proxy setting, as Fieldbook may show it", () => {
+  it('never shows a user or a password, an @ in the password included, with or without a scheme', async () => {
+    const { proxyShown } = await import('../../src/host/settings.ts')
+    expect(proxyShown('http://proxy.example:3128')).toBe('http://proxy.example:3128')
+    expect(proxyShown('http://me:secret@proxy.example:3128')).toBe('http://proxy.example:3128')
+    expect(proxyShown('http://me:p@ss@word@proxy.example:3128/')).toBe('http://proxy.example:3128/')
+    expect(proxyShown('me:p@ss/w@rd@proxy.example:3128')).toBe('proxy.example:3128')
+    expect(proxyShown('me:secret@proxy.example')).toBe('proxy.example')
+    for (const shown of ['http://me:p@ss@word@proxy.example:3128', 'me:p@ss@proxy.example']) expect(proxyShown(shown)).not.toMatch(/me|p@ss|word|ss@/)
+    expect(proxyShown('  ')).toBeUndefined()
+    expect(proxyShown(5)).toBeUndefined()
+    expect(proxyShown('http://me@')).toBeUndefined()
+  })
+})
