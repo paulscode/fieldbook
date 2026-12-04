@@ -45,8 +45,9 @@ describe("the privacy test's reading of a trace", () => {
 
   it('joins a call strace split in two, and takes a translated PID', () => {
     const calls = callsOf(['7 connect(3<TCP:[9]>, {sa_family=AF_INET, sin_port=htons(443), <unfinished ...>', '8 listen(4<TCP:[127.0.0.1:9]>, 5) = 0', '7 <... connect resumed>sin_addr=inet_addr("1.1.1.1")}, 16) = 0', "1 clone(flags=SIGCHLD) = 2 /* 55 in strace's PID NS */"].join('\n'))
-    expect(calls.map((call) => [call.pid, call.name, call.result])).toEqual([['8', 'listen', 0], ['7', 'connect', 0], ['1', 'clone', 55]])
-    expect(addressOf(calls[1]?.args[1])).toEqual({ kind: 'inet', host: '1.1.1.1', port: 443 })
+    // In the order the calls began: the split connect where its first line was.
+    expect(calls.map((call) => [call.pid, call.name, call.result])).toEqual([['7', 'connect', 0], ['8', 'listen', 0], ['1', 'clone', 55]])
+    expect(addressOf(calls[0]?.args[1])).toEqual({ kind: 'inet', host: '1.1.1.1', port: 443 })
   })
 
   it('reads each message of sendmsg and sendmmsg by its msg_name, not by what the message holds', () => {
@@ -231,6 +232,35 @@ describe("the privacy test's reading of a trace", () => {
     expect(judged(...lines).refused).toEqual([lines[5]])
     const any = [...SANDBOX, '102 bind(21<TCP:[1]>, {sa_family=AF_INET, sin_port=htons(9000), sin_addr=inet_addr("0.0.0.0")}, 16) = 0', '102 connect(22<TCP:[2]>, {sa_family=AF_INET, sin_port=htons(9000), sin_addr=inet_addr("127.0.0.2")}, 16) = 0']
     expect(judged(...any).refused).toEqual([])
+  })
+
+  it("finds a thread's parent when the thread's first call is logged before the clone that made it returns", () => {
+    // Lines 154 to 156 of a real trace: Node's clone3 split, its new thread's io_uring_setup logged in between.
+    const split = [
+      '4126074 execve("/opt/node/bin/node", ["node", "dsh"], 0x7ffd /* 9 vars */) = 0',
+      "4126074 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x7af9e30ef990, parent_tid=0x7af9e30ef990, exit_signal=0, stack=0x7af9e28ef000, stack_size=0x7ffdc0, tls=0x7af9e30ef6c0} <unfinished ...>",
+      "4126088 io_uring_setup(256, {flags=IORING_SETUP_NO_SQARRAY, sq_thread_cpu=0, sq_thread_idle=0, sq_entries=256, cq_entries=512, features=IORING_FEAT_SINGLE_MMAP|IORING_FEAT_NODROP|IORING_FEAT_SUBMIT_STABLE|IORING_FEAT_RW_CUR_POS|IORING_FEAT_CUR_PERSONALITY|IORING_FEAT_FAST_POLL|IORING_FEAT_POLL_32BITS|IORING_FEAT_SQPOLL_NONFIXED|IORING_FEAT_EXT_ARG|IORING_FEAT_NATIVE_WORKERS|IORING_FEAT_RSRC_TAGS|IORING_FEAT_CQE_SKIP|IORING_FEAT_LINKED_FILE|IORING_FEAT_REG_REG_RING, sq_off={head=0, tail=4, ring_mask=16, ring_entries=24, flags=36, dropped=32, array=0, user_addr=0}, cq_off={head=8, tail=12, ring_mask=20, ring_entries=28, overflow=44, cqes=64, flags=40, user_addr=0}}) = 11<anon_inode:[io_uring]>",
+      "4126074 <... clone3 resumed> => {parent_tid=[4126088]}, 88) = 4126088",
+    ]
+    expect(split[1]).toMatch(/clone3\(.* <unfinished \.\.\.>$/)
+    expect(split[2]).toMatch(/^4126088 io_uring_setup\(/)
+    expect(split[3]).toMatch(/^4126074 <\.\.\. clone3 resumed> .* = 4126088$/)
+    expect(judged(...split).refused).toEqual([])
+    // Ordered by the clone's end, the thread would have no parent, and its ring would be no program's.
+    expect(callsOf(split.join('\n')).map((call) => call.name)).toEqual(['execve', 'clone3', 'io_uring_setup'])
+  })
+
+  it('puts a child made by a split clone3 into a network namespace in that namespace, from its first call', () => {
+    const lines = [
+      '1 clone3({flags=CLONE_NEWNET|CLONE_NEWUSER, exit_signal=SIGCHLD, stack=NULL, stack_size=0} <unfinished ...>',
+      '9 bind(21<TCP:[1]>, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+      '1 <... clone3 resumed>, 88) = 9',
+      '9 connect(5<TCP:[3]>, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+      '1 connect(4<TCP:[2]>, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+    ]
+    // The child's bind is in its own namespace from the start: its own connect there is to its own port; the parent's,
+    // on this computer's loopback, is not.
+    expect(judged(...lines).refused).toEqual([lines[4]])
   })
 
   it('takes a clone3 into a network namespace as one (O), and keeps a Unix socket bound in a sandbox there (P)', () => {

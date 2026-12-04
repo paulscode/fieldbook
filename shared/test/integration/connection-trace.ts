@@ -151,15 +151,22 @@ export function fieldsOf(struct: string): Map<string, string> {
   return fields
 }
 
-/** The calls of a trace, each split call joined. */
+/**
+ * The calls of a trace, each split call joined, in the order they began: a call strace split (`<unfinished ...>`, then
+ * `<... name resumed>`) takes the place of its first line. A thread's first call can be logged before the clone that
+ * made it returns, and it is the clone's beginning that comes first; ordered by its end, the clone would come after
+ * the child's call, which would then have no parent.
+ */
 export function callsOf(trace: string): Call[] {
-  const pending = new Map<string, string>()
-  const calls: Call[] = []
+  const pending = new Map<string, { readonly text: string; readonly slot: number }>()
+  const slots: (Omit<Call, 'index'> | undefined)[] = []
   for (const raw of trace.split('\n')) {
     let line = raw
+    let slot = slots.length
     const unfinished = /^(\d+)\s+(.*) <unfinished \.\.\.>$/.exec(line)
     if (unfinished !== null) {
-      pending.set(unfinished[1] ?? '', unfinished[2] ?? '')
+      pending.set(unfinished[1] ?? '', { text: unfinished[2] ?? '', slot })
+      slots.push(undefined)
       continue
     }
     const resumed = /^(\d+)\s+<\.\.\. \w+ resumed>(.*)$/.exec(line)
@@ -167,7 +174,8 @@ export function callsOf(trace: string): Call[] {
       const before = pending.get(resumed[1] ?? '')
       if (before === undefined) continue
       pending.delete(resumed[1] ?? '')
-      line = `${resumed[1] ?? ''} ${before}${resumed[2] ?? ''}`
+      line = `${resumed[1] ?? ''} ${before.text}${resumed[2] ?? ''}`
+      slot = before.slot
     }
     const head = /^(\d+)\s+(\w+)\(/.exec(line)
     if (head === null) continue
@@ -177,9 +185,12 @@ export function callsOf(trace: string): Call[] {
     const value = /^\s*=\s*(-?\d+|0x[0-9a-f]+|\?)/.exec(rest)
     const translated = /\/\* (\d+) in strace's PID NS \*\//.exec(rest)
     const result = translated !== null ? Number(translated[1]) : value === null || value[1] === '?' ? undefined : Number(value[1])
-    calls.push({ index: calls.length, pid: head[1] ?? '', name: head[2] ?? '', args: parts, result, line })
+    const call = { pid: head[1] ?? '', name: head[2] ?? '', args: parts, result, line }
+    if (slot === slots.length) slots.push(call)
+    else slots[slot] = call
   }
-  return calls
+  // A call left unfinished (its process ended first) has no result, and is left out.
+  return slots.flatMap((call) => (call === undefined ? [] : [call])).map((call, index) => ({ index, ...call }))
 }
 
 /** An address as strace writes a sockaddr, `{sa_family=AF_INET, ...}`. */
