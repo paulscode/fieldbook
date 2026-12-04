@@ -11,7 +11,7 @@ import type { Activity } from '../../src/host/sessions/projector.ts'
 import { MODES, NO_SESSIONS } from '../../src/shared/model.ts'
 import type { TurnCheckpoint } from '@fieldbook/shared'
 import { checkpointsView, offText } from '../../src/host/checkpoints/view.ts'
-import type { ApprovalItem, Conversation, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
+import type { ApprovalItem, Conversation, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, SiteQuestionView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
 /** The page's clock is fixed here: 14:02 on 2 December 2026, UTC. */
 export const NOW = Date.UTC(2026, 11, 2, 14, 2, 0)
@@ -281,6 +281,11 @@ function phase(activity: Partial<Activity>, facts: { server?: Partial<ServerFact
   return line
 }
 
+/** A site a command waits to reach through Fieldbook's proxy (PLAN §4.5). */
+export function site(extra: Partial<SiteQuestionView> = {}): SiteQuestionView {
+  return { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true, ...extra }
+}
+
 const WAITING_OK = phase({ running: true, waitingApproval: true })
 const WAITING_ANSWER = phase({ running: true, waitingQuestion: true })
 const figures = { files: 1, durationMs: 192_000, tokens: { read: 1900, reused: 18_200, written: 640 } }
@@ -521,6 +526,19 @@ export const SAFETY: readonly Fixture[] = [
   },
   { name: 'mode-full-access', about: 'a session in Full access, which this panel does not offer: shown in red', state: base({ conversation: conversation(finishedTurn(), { mode: 'fullAccess' }), notices: [words.modeNotOffered(MODES.fullAccess.label, MODES.fullAccess.description)] }) },
   { name: 'mode-ask-before-edits', about: 'a session in Ask before edits, with chips offered', state: base({ conversation: conversation(finishedTurn(), { mode: 'askBeforeEdits' }), composer: { ...base().composer, offered: [{ kind: 'file', path: 'src/net/retry.ts' }, { kind: 'selection', path: 'tests/net.test.ts', lines: { start: 12, end: 12 } }] } }) },
+  { name: 'site-question', about: "a command waits on Fieldbook's proxy: may this session reach registry.npmjs.org?", state: running([], phase({ running: true }), {}, { network: [site()] }) },
+  {
+    name: 'site-questions-lan',
+    about: 'two sites waiting: one a subagent asked for, and a host on the local network, by its addresses',
+    state: running([], phase({ running: true }), {}, {
+      network: [site(), site({ id: 'q2', label: 'nas.local:5000', host: 'nas.local', port: 5000, lan: true, addresses: ['192.168.1.20', 'fd00::20'], subagent: true })],
+    }),
+  },
+  {
+    name: 'site-elsewhere',
+    about: 'a session in another folder waits on a site: a notice here',
+    state: base({ conversation: conversation(finishedTurn()), notices: [{ id: 'site-elsewhere:s9', tone: 'info', text: 'A session in /home/you/other wants to reach pypi.org; open that folder to answer.', actions: [] }] }),
+  },
 ]
 
 /** When something goes wrong (§4.12): blockers alone, then notices, then the status line and the turn's end. */

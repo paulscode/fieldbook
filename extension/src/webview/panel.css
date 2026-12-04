@@ -943,8 +943,8 @@ button.tool-line:hover:not(:disabled) {
 }
 
 .dock > .site-cards {
-  flex: 0 10 auto;
-  min-height: 3em;
+  flex: 0 100 auto;
+  min-height: 4em;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
