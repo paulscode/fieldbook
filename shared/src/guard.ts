@@ -19,9 +19,12 @@ export { GUARD_PLUGIN_SHA256, GUARD_PLUGIN_SOURCE } from './guard-digest.ts'
 /** The copy's name in the runtime folder. */
 export const GUARD_COPY_NAME = 'fieldbook-guard.mjs'
 
-/** Where the guard's copy for a runtime folder is: what the patch names. */
-export function guardCopyIn(runDir: string): string {
-  return join(runDir, GUARD_COPY_NAME)
+/** The folder of the guard's copy, in the data folder: mode 0700, the person's, never a link (makeRunFolder). */
+export const GUARD_COPY_FOLDER = 'guard'
+
+/** Where the guard's copy for a Fieldbook home is: what the patch names. */
+export function guardCopyIn(dataDir: string): string {
+  return join(dataDir, GUARD_COPY_FOLDER, GUARD_COPY_NAME)
 }
 
 /** Write the copy for a start, from the text built in, mode 0600, in one step. */

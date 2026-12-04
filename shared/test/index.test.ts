@@ -47,6 +47,7 @@ const PUBLIC_API: string[] = [
   // paths
   'fieldbookPaths',
   'isOwnRunDir',
+  'runDirName',
   'fileSystemOf',
   'networkFileSystemFindings',
   'networkFileSystemOf',
@@ -181,6 +182,8 @@ const PUBLIC_API: string[] = [
   'writePlanCopies',
   'locateAgent',
   'makeRunFolder',
+  'readRunFolders',
+  'RUN_FOLDERS_FILE',
   'readWhere',
   'runningElsewhere',
   'agentConfigHash',

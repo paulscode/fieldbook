@@ -215,11 +215,11 @@ describe("the guard plugin's digest", () => {
     expect(Buffer.from(GUARD_PLUGIN_SOURCE, 'utf8').equals(readFileSync(PLUGIN))).toBe(true)
   })
 
-  it("gives dsh a copy of its own for each start, in the runtime folder, which must stay exactly as written", async () => {
+  it("gives dsh a copy of its own for each start, in a folder of the data folder, which must stay exactly as written", async () => {
     const runDir = mkdtempSync(join(tmpdir(), 'fieldbook-guard-run-'))
     try {
-      const copy = guardCopyIn(runDir)
-      expect(copy).toBe(join(runDir, 'fieldbook-guard.mjs'))
+      const copy = join(runDir, 'fieldbook-guard.mjs')
+      expect(guardCopyIn('/home/you/.local/share/fieldbook')).toBe('/home/you/.local/share/fieldbook/guard/fieldbook-guard.mjs')
       expect(await checkGuardCopy(copy)).toEqual([{ code: 'guard-plugin', message: expect.stringContaining('is missing') }])
       await writeGuardCopy(copy)
       expect(await checkGuardCopy(copy)).toEqual([])

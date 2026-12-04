@@ -1,11 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { agentFiles, checkGuardPlugin, defaultConfig, fieldbookPaths, makeRunFolder, readInstall, readStoppedOnPurpose, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
+import { agentFiles, checkGuardPlugin, defaultConfig, runDirName, fieldbookPaths, makeRunFolder, readInstall, readStoppedOnPurpose, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { UNINSTALL_HELP } from '../src/commands/uninstall.ts'
@@ -326,6 +326,24 @@ describe('fieldbook uninstall', () => {
     expect(await main(['uninstall', '--revoke-token', '--yes'], out)).toBe(EXIT.failed)
     expect(out.stdout).toMatch(/✗ The token was not revoked: this computer's token was stored for http:\/\/your-server\.local, and config\.json names http:\/\/127\.0\.0\.1:\d+\. Nothing was removed\./)
     expect(revoked).toEqual([])
+  })
+
+  it("removes the runtime folders an agent of this home noted it used from other terminals, and no other folder", async () => {
+    await installed()
+    const runtime = join(root, 'runtime')
+    mkdirSync(runtime, { mode: 0o700 })
+    chmodSync(runtime, 0o700)
+    const other = join(runtime, runDirName(paths.dataDir))
+    const notOwn = join(root, 'shared-folder', runDirName(paths.dataDir))
+    for (const folder of [other, notOwn]) {
+      mkdirSync(folder, { recursive: true })
+      writeFileSync(join(folder, 'agent.json'), '{}')
+    }
+    chmodSync(join(root, 'shared-folder'), 0o755)
+    writeFileSync(join(paths.dataDir, 'run-folders'), `${other}\n${notOwn}\n`)
+    expect(await main(['uninstall', '--purge', '--keep-token', '--yes'], io())).toBe(EXIT.ok)
+    expect(existsSync(other)).toBe(false)
+    expect(existsSync(join(notOwn, 'agent.json'))).toBe(true)
   })
 
   it('says how to remove the AppArmor profile only where setup wrote it', async () => {

@@ -6,7 +6,7 @@
 // of truth: the patch is generated from it here, whatever the patch file on disk holds. Every step of the checks has a
 // deadline (STEPS, deadline.ts), and every file they read is read only as a plain file (plain-file.ts).
 import { execFile } from 'node:child_process'
-import { isAbsolute } from 'node:path'
+import { dirname, isAbsolute } from 'node:path'
 import { loadConfig } from '../config.ts'
 import type { FieldbookConfig } from '../config.ts'
 import { checkGuardCopy, checkGuardPlugin, guardCopyIn, writeGuardCopy } from '../guard.ts'
@@ -29,6 +29,7 @@ import { agentConfigHash, agentsHomeFor, dshDumpCommand, dshEnvironment, dshWebC
 import type { AgentsHome } from './launch.ts'
 import { networkFileSystemFindings } from './network-fs.ts'
 import { NotSetUp } from './prepare-failure.ts'
+import { makeRunFolder } from './run-folder.ts'
 import { checkStartPatch, writeStartPatch } from './start-patch.ts'
 
 /** Fieldbook is not set up: install.json or config.json is missing. Setup is the remedy (prepare-failure.ts). */
@@ -127,8 +128,8 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
   // The home folder, for the sockets Docker Desktop keeps there: as this environment has it.
   const home = env['HOME'] !== undefined && isAbsolute(env['HOME']) ? env['HOME'] : undefined
   const sandbox = sandboxRunnerFor(paths, install?.sandbox ?? null, config.options.commandsNetwork, home)
-  // dsh loads the guard from a copy of its own in the runtime folder, never from where it is installed.
-  const guardPlugin = guardCopyIn(paths.runDir)
+  // dsh loads the guard from a copy of its own in the data folder, never from where it is installed.
+  const guardPlugin = guardCopyIn(paths.dataDir)
   const patchOptions = { appVersion, sandboxRunner: sandbox, guardPlugin }
   const patch = generatePatch(config, patchOptions)
   const homes = { dshHome: paths.dshHome, agentsHome: paths.agentsHome, useAgentsHome: config.options.useAgentsHome }
@@ -198,11 +199,12 @@ export async function checkPlanFiles(paths: FieldbookPaths, plan: StartPlan, opt
 }
 
 /**
- * Write dsh's copies for a start of this plan: the patch, at `patchFile`, and the guard plugin, where the patch names
- * it (plan.guardPlugin), from the module built in. Both mode 0600, in the runtime folder.
+ * Write dsh's copies for a start of this plan: the patch, at `patchFile` in the runtime folder, and the guard plugin,
+ * where the patch names it (plan.guardPlugin, in a folder of the person's alone), from the module built in. Mode 0600.
  */
 export async function writePlanCopies(plan: StartPlan, patchFile: string): Promise<void> {
   await writeStartPatch(patchFile, plan.patch)
+  await makeRunFolder(dirname(plan.guardPlugin))
   await writeGuardCopy(plan.guardPlugin)
 }
 

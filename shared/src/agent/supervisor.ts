@@ -67,7 +67,7 @@ import type { StartPlan } from './plan.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
 import { prepareFailure } from './prepare-failure.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
-import { makeRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
+import { makeRunFolder, noteRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
 import type { RestartPolicy } from './restart.ts'
 import { startPatchIn } from './start-patch.ts'
 import { isLive, readWhere, removeWhere, runningElsewhere, writeWhere } from './where.ts'
@@ -297,6 +297,8 @@ class Supervisor {
     const tooLong = socketPathProblem(this.#files.socket)
     if (tooLong !== undefined) throw new RunFolderError(tooLong)
     await makeRunFolder(this.#files.runDir)
+    // For uninstall, which removes it whatever runtime folder its own terminal has.
+    await noteRunFolder(this.#options.paths.dataDir, this.#files.runDir).catch(() => undefined)
     await mkdir(this.#files.clientsDir, { recursive: true, mode: 0o700 })
     await mkdir(dirname(this.#files.log), { recursive: true, mode: 0o700 })
     // agent.where first: while the supervisor recorded there is alive, in this runtime folder or another, this one

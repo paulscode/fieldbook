@@ -728,11 +728,11 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     const missing = await refused(target)
     expect(missing.findings).toEqual([{ code: 'guard-plugin', message: expect.stringContaining(`Fieldbook's guard, ${guard}, is missing.`) }])
     await stopAgent(target.paths, { force: true })
-    // The module as built, there: dsh starts, and its patch names dsh's own copy of it, in the runtime folder, which
+    // The module as built, there: dsh starts, and its patch names dsh's own copy of it, in the data folder, which
     // nothing can change between the check and dsh's import of it.
     copyFileSync(REPO_GUARD, guard)
     await connect(target)
-    const copy = join(target.paths.runDir, 'fieldbook-guard.mjs')
+    const copy = join(target.paths.dataDir, 'guard', 'fieldbook-guard.mjs')
     expect(readFileSync(target.paths.patchFile, 'utf8')).toContain(`- id: fieldbook-guard\n      name: "${copy}"\n`)
     expect(readFileSync(copy).equals(readFileSync(REPO_GUARD))).toBe(true)
     expect(statSync(copy).mode & 0o777).toBe(0o600)
@@ -781,7 +781,7 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     chmodSync(target.paths.patchFile, 0o644)
     const connection = await connect(target)
     expect(connection.status.state).toBe('ready')
-    const patch = generatePatch(config, { appVersion: '0.1.0', guardPlugin: join(target.paths.runDir, 'fieldbook-guard.mjs') })
+    const patch = generatePatch(config, { appVersion: '0.1.0', guardPlugin: join(target.paths.dataDir, 'guard', 'fieldbook-guard.mjs') })
     expect(readFileSync(target.paths.patchFile, 'utf8')).toBe(patch)
     expect(statSync(target.paths.patchFile).mode & 0o777).toBe(0o600)
     // dsh was given its own copy, for this start, in the runtime folder.

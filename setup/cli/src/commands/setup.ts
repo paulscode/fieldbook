@@ -494,8 +494,8 @@ class Setup {
     await this.#write('install.json', sameRecord, 'what is installed, and where', () => writeInstall(this.#paths.installJson, record), this.#paths.installJson)
 
     const home = env['HOME']
-    // dsh loads the guard from a copy of its own in the runtime folder (guard.ts), as planStart has it.
-    const patch = generatePatch(config, { appVersion: VERSION, guardPlugin: guardCopyIn(this.#paths.runDir), sandboxRunner: sandboxRunnerFor(this.#paths, record.sandbox, config.options.commandsNetwork, home !== undefined && home.startsWith('/') ? home : undefined) })
+    // dsh loads the guard from a copy of its own in the data folder (guard.ts), as planStart has it.
+    const patch = generatePatch(config, { appVersion: VERSION, guardPlugin: guardCopyIn(this.#paths.dataDir), sandboxRunner: sandboxRunnerFor(this.#paths, record.sandbox, config.options.commandsNetwork, home !== undefined && home.startsWith('/') ? home : undefined) })
     const currentPatch = await readFile(this.#paths.patchFile, 'utf8').catch(() => undefined)
     await this.#write(
       "DeepSeek Harness's patch",

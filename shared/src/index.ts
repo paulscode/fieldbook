@@ -26,7 +26,7 @@ export type { DumpRow } from './dump.ts'
 export { checkDump, checkHomeFiles, checkProfileBundles, checkRunning, parsePinnedDefaults, parsePinnedRows, pinnedRowsOf, PROFILE_BUNDLES } from './lockdown.ts'
 export type { DumpCheckInput, Finding, LockdownCode, LockdownResult, PinnedRow, RunningCheckInput } from './lockdown.ts'
 export { generatePatch } from './patch.ts'
-export { fieldbookPaths, isOwnRunDir } from './paths.ts'
+export { fieldbookPaths, isOwnRunDir, runDirName } from './paths.ts'
 export type { FieldbookPaths, PathEnvironment } from './paths.ts'
 export {
   AGENT_PERSONA_PREFIX,
@@ -181,7 +181,7 @@ export { checkPlan, checkPlanDump, checkPlanFiles, dumpProgram, NotSetUpError, p
 export type { DumpCheck, PlanOptions, StartPlan } from './agent/plan.ts'
 export { PIN_DIGEST } from './agent/pin-digest.ts'
 export { locateAgent, readWhere, runningElsewhere } from './agent/where.ts'
-export { makeRunFolder } from './agent/run-folder.ts'
+export { makeRunFolder, readRunFolders, RUN_FOLDERS_FILE } from './agent/run-folder.ts'
 export { fileSystemOf, networkFileSystemFindings, networkFileSystemOf } from './agent/network-fs.ts'
 export type { FileSystemKind } from './agent/network-fs.ts'
 export { clearStoppedOnPurpose, markStoppedOnPurpose, readStoppedOnPurpose, stoppedOnPurposePath } from './agent/stopped.ts'

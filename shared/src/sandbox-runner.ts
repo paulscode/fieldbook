@@ -77,12 +77,15 @@ export interface SandboxRunnerOptions {
 
 /**
  * Fieldbook's folders as the sandbox treats them: all hidden (data, configuration, state, cache and run; one inside
- * another goes with it), and in the data folder Fieldbook's copies of Node and dsh readable. Those are published
+ * another goes with it, and the run folder with /run or /tmp, where it is in one), and in the data folder Fieldbook's copies of Node and dsh readable. Those are published
  * software and nothing of the person's, and dsh needs them in the sandbox: it runs its workflow worker there with
  * that Node and a file of that dsh, and gives commands that Node as DSH_NODE_EXECUTABLE.
  */
 export function sandboxFolders(paths: FieldbookPaths): Pick<SandboxRunnerOptions, 'hiddenFolders' | 'readableFolders'> {
-  const all = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir, paths.runDir]
+  // The runtime folder in /run or /tmp, which the script empties whole, needs no line of its own: so the script, and
+  // the patch that carries it, are the same whatever XDG_RUNTIME_DIR a terminal has (/run/user/<uid>, or none).
+  const emptied = ['/run/', '/tmp/'].some((folder) => paths.runDir.startsWith(folder))
+  const all = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir, ...(emptied ? [] : [paths.runDir])]
   return {
     hiddenFolders: all.filter((folder, index) => all.indexOf(folder) === index && !all.some((other) => isInside(folder, other))),
     readableFolders: [paths.nodeFolder, paths.dshFolder],

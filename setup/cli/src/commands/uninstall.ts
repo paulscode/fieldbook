@@ -23,9 +23,12 @@ import {
   makeRunFolder,
   markStoppedOnPurpose,
   readInstall,
+  readRunFolders,
   readToken,
   readWhere,
   revokeToken,
+  RUN_FOLDERS_FILE,
+  runDirName,
   stopAgent,
 } from '@fieldbook/shared'
 import type { FieldbookConfig, FieldbookPaths, InstallRecord } from '@fieldbook/shared'
@@ -171,12 +174,13 @@ async function uninstall(io: Io, options: UninstallOptions): Promise<number> {
   const made = onlyOuter(paths, env, [...(install?.madeFolders ?? []), ...(await readMadeFolders(paths, env))])
   const ownFolders = install !== undefined || env['FIELDBOOK_HOME'] === undefined || env['FIELDBOOK_HOME'] === ''
   if (options.dryRun) {
-    const named = (await namedEntries(paths, elsewhere?.runDir, keepSessions)).map((entry) => tilde(entry, env))
+    const named = (await namedEntries(paths, [...(elsewhere === undefined ? [] : [elsewhere.runDir]), ...(await readRunFolders(paths.dataDir))], keepSessions)).map((entry) => tilde(entry, env))
     report.note(named.length === 0 ? 'Would remove nothing: none of what Fieldbook names is there.' : `Would remove: ${named.join(', ')}.`)
     report.note(keepSessions ? `Would keep your sessions, in ${tilde(sessions, env)}.` : 'Would keep nothing.')
     return EXIT.ok
   }
-  const { done, left } = await removeFiles(io, report, paths, elsewhere?.runDir, keepSessions, made, ownFolders)
+  const others = [...(elsewhere === undefined ? [] : [elsewhere.runDir]), ...(await readRunFolders(paths.dataDir))]
+  const { done, left } = await removeFiles(io, report, paths, others, keepSessions, made, ownFolders)
   for (const line of done) report.ok(line)
   report.say('')
   if (keepSessions) report.say(`Kept: your sessions, in ${tilde(sessions, env)}. fieldbook setup uses them again; to remove them, delete that folder.`)
@@ -300,7 +304,7 @@ async function stopEverything(report: Report, paths: FieldbookPaths, options: Un
  * write that was stopped left (`<name>.<hex>.tmp`) goes too.
  */
 const OWN_ENTRIES = {
-  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, 'agent.where', 'agent.where.lock'],
+  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, RUN_FOLDERS_FILE, 'agent.where', 'agent.where.lock'],
   config: ['config.json', 'dsh.patch.yml'],
   state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*'],
   cache: ['npm', 'first-question', 'node-v*'],
@@ -313,7 +317,7 @@ function isOwnName(names: readonly string[], name: string): boolean {
 }
 
 /** The entries uninstall would remove, as paths: those of OWN_ENTRIES that are there, and the runtime folders. */
-async function namedEntries(paths: FieldbookPaths, otherRunDir: string | undefined, keepSessions: boolean): Promise<string[]> {
+async function namedEntries(paths: FieldbookPaths, otherRunDirs: readonly string[], keepSessions: boolean): Promise<string[]> {
   const found: string[] = []
   const launcher = readLauncher(paths.binLink)
   if (launcher !== undefined && isOurLauncher(launcher)) found.push(paths.binLink)
@@ -323,7 +327,7 @@ async function namedEntries(paths: FieldbookPaths, otherRunDir: string | undefin
       found.push(name === 'dsh-home' && folder === paths.dataDir && keepSessions ? `${join(folder, name)} (but for the sessions)` : join(folder, name))
     }
   }
-  for (const folder of runFolders(paths, otherRunDir)) if (existsSync(folder) && !found.includes(folder)) found.push(folder)
+  for (const folder of runFolders(paths, otherRunDirs)) if (existsSync(folder) && !found.includes(folder)) found.push(folder)
   return found
 }
 
@@ -337,11 +341,14 @@ function folderEntries(paths: FieldbookPaths): (readonly [string, readonly strin
 }
 
 /**
- * The runtime folders: this one, and the one the agent ran in if that was another, only when it is a runtime folder
- * of this home (isOwnRunDir), since agent.where could name any folder.
+ * The runtime folders: this one; the one the agent ran in if that was another; this home's in /run/user/<uid>; and
+ * every one an agent of this home noted it used (RUN_FOLDERS_FILE), from a terminal with another XDG_RUNTIME_DIR. Each
+ * only when it is a runtime folder of this home (isOwnRunDir), since a record could name any folder.
  */
-function runFolders(paths: FieldbookPaths, otherRunDir: string | undefined): string[] {
-  return [...new Set([paths.runDir, ...(otherRunDir !== undefined && isOwnRunDir(paths, otherRunDir) ? [otherRunDir] : [])])]
+function runFolders(paths: FieldbookPaths, others: readonly string[]): string[] {
+  const uid = process.getuid?.()
+  const candidates = [...others, ...(uid === undefined ? [] : [join(`/run/user/${uid}`, runDirName(paths.dataDir))])]
+  return [...new Set([paths.runDir, ...candidates.filter((folder) => isOwnRunDir(paths, folder))])]
 }
 
 /**
@@ -355,7 +362,7 @@ async function removeFiles(
   io: Io,
   report: Report,
   paths: FieldbookPaths,
-  otherRunDir: string | undefined,
+  otherRunDirs: readonly string[],
   keepSessions: boolean,
   made: readonly string[],
   ownFolders: boolean,
@@ -371,7 +378,7 @@ async function removeFiles(
     report.warn(`${tilde(paths.binLink, env)} is not Fieldbook's, and was left as it is.`)
   }
   // The runtime folders first: one may be in the data folder (run), and the stopped-on-purpose word goes with them.
-  for (const folder of runFolders(paths, otherRunDir)) {
+  for (const folder of runFolders(paths, otherRunDirs)) {
     if (existsSync(folder) && !isLink(folder)) await rm(folder, { recursive: true, force: true })
   }
   const what: Record<string, string> = {

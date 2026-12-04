@@ -1,8 +1,9 @@
 // The runtime folder (paths.runDir) on disk: made when missing, and used only when it is a real folder of the
 // person's, mode 0700, not a link. The agent's socket, agent.json, leases and dsh's copy of the patch are there, and
 // dsh is started in it: a link would put them wherever it leads, and a folder others may enter would show them.
-import { lstat, mkdir, readlink } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { lstat, mkdir, readFile, readlink } from 'node:fs/promises'
+import { dirname, isAbsolute, join } from 'node:path'
+import { writeFileAtomic } from '../atomic.ts'
 
 /** The runtime folder is not one Fieldbook uses. The message says what to do. */
 export class RunFolderError extends Error {
@@ -62,4 +63,23 @@ export function socketPathProblem(socket: string, limit: number = SOCKET_PATH_LI
     `The agent's control socket would be ${socket}, a path of ${bytes} bytes, and this system allows at most ${limit} for a socket. ` +
     "Give Fieldbook a shorter data folder (FIELDBOOK_HOME, or XDG_DATA_HOME), or set XDG_RUNTIME_DIR to a short folder of your own of mode 0700 (such as /run/user/<your user ID>), where Fieldbook then keeps the agent's files."
   )
+}
+
+/**
+ * The note, in the data folder, of every runtime folder an agent of this home has used (a terminal's XDG_RUNTIME_DIR
+ * may differ from another's): `fieldbook uninstall` removes each that is still this home's (isOwnRunDir).
+ */
+export const RUN_FOLDERS_FILE = 'run-folders'
+
+/** The runtime folders the note names. */
+export async function readRunFolders(dataDir: string): Promise<string[]> {
+  const text = await readFile(join(dataDir, RUN_FOLDERS_FILE), 'utf8').catch(() => '')
+  return text.split('\n').filter((line) => isAbsolute(line) && !/[\0\r]/.test(line))
+}
+
+/** Add a runtime folder to the note, where it is not there yet. */
+export async function noteRunFolder(dataDir: string, folder: string): Promise<void> {
+  const known = await readRunFolders(dataDir)
+  if (known.includes(folder)) return
+  await writeFileAtomic(join(dataDir, RUN_FOLDERS_FILE), [...known, folder].map((line) => `${line}\n`).join(''), { mode: 0o600, dirMode: 0o700 })
 }
