@@ -5,6 +5,7 @@
 // the person has seen its whole address in VS Code's own dialog, and a file link (`src/retry.ts#L24`) in the editor,
 // only when the file really is inside the folder. No picture is drawn: an image is shown as a line naming it, since an
 // image's address is a well-known way to leak text (and the sanitizer would keep only http and https ones anyway).
+// The model's headings are kept below the level of the cards' own (`ModelHeading`).
 import type { KeyboardEvent, ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import type { Components } from 'react-markdown'
@@ -58,6 +59,19 @@ export function rawAsText() {
   return (tree: HtmlNode): void => walk(tree, true)
 }
 
+/**
+ * A heading the model wrote. Fieldbook's cards have theirs at level 3 ("The agent wants to run a command outside the
+ * sandbox"); the model's are put below them, at 4 to 6, so that in the list of headings a screen reader gives, what the
+ * model wrote cannot stand among the cards.
+ */
+function ModelHeading({ level, children }: { level: number; children: ReactNode }) {
+  return (
+    <div role="heading" aria-level={Math.min(6, level + 3)} className="md-heading">
+      {children}
+    </div>
+  )
+}
+
 export function Markdown({ text, send }: { text: string; send: (intent: Intent) => void }) {
   const open = (href: string): void => {
     if (/^https?:\/\//i.test(href)) {
@@ -92,6 +106,12 @@ export function Markdown({ text, send }: { text: string; send: (intent: Intent) 
     img({ alt }): ReactNode {
       return <span className="muted">[picture: {alt === undefined || alt === '' ? 'not loaded' : alt}]</span>
     },
+    h1: ({ children }) => <ModelHeading level={1}>{children}</ModelHeading>,
+    h2: ({ children }) => <ModelHeading level={2}>{children}</ModelHeading>,
+    h3: ({ children }) => <ModelHeading level={3}>{children}</ModelHeading>,
+    h4: ({ children }) => <ModelHeading level={4}>{children}</ModelHeading>,
+    h5: ({ children }) => <ModelHeading level={5}>{children}</ModelHeading>,
+    h6: ({ children }) => <ModelHeading level={6}>{children}</ModelHeading>,
   }
   return (
     <div className="markdown">

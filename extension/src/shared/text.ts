@@ -1,10 +1,14 @@
 // Making text show what it is. A command can look different from what it runs: a right-to-left override reorders
 // what follows it, a carriage return or an escape can hide what came before in a terminal, a zero-width or
-// non-breaking space changes how a shell splits words without showing. Wherever the panel draws what the model wrote
-// among Fieldbook's own words (a tool's title, a path, the agent's reason, its questions, the session's title), such
-// characters are named instead (`showControls`). A command on an approval card goes further: every character outside
-// printable ASCII is shown as its code point (`showCodePoints`), since a letter of another script can look exactly like
-// a Latin one. The Markdown the model writes, and what a tool printed, are drawn as they are, as its own.
+// non-breaking space changes how a shell splits words without showing. Where the panel draws what the model wrote or
+// chose among Fieldbook's own words, such characters are named instead (`showControls`): the host does it for the
+// texts it builds (a tool's title, the agent's reason, its questions, the session's title, the files a turn changed),
+// and the panel for the paths it is sent raw because the host checks them (where a command runs, the file an approval
+// is about and where it really is, the agent's working folder, a diff's file, the names of files read), and for the
+// status line, a command's description and the to-do list. A command on an approval card goes further: every
+// character outside printable ASCII is shown as its code point (`showCodePoints`), since a letter of another script
+// can look exactly like a Latin one. The Markdown the model writes, and what a tool printed, are drawn as they are, as
+// its own (inside its own box, so that combining marks stacked on a letter cannot draw over Fieldbook's words).
 
 /**
  * Control characters (but the line break), format characters (bidirectional controls, zero-width characters, the

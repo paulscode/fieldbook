@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import type { KeyboardEvent } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import type { Blocker, ContextChip, Mode, PanelNotice, PanelState } from '../shared/model.ts'
+import { showControls } from '../shared/text.ts'
 import { Composer } from './Composer.tsx'
 import type { NewSession } from './Composer.tsx'
 import type { PanelHost } from './host.ts'
@@ -38,7 +39,7 @@ function Panel({ state, host, send }: { state: PanelState; host: PanelHost; send
   const box = useRef<HTMLTextAreaElement>(null)
   useEffect(() => host.onFocus(() => box.current?.focus()), [host])
   const running = state.conversation?.running === true
-  // Esc asks once ("Press Esc again to stop"), because a slip costs minutes here.
+  // Esc asks before it stops ("Press Esc again to stop the turn"), because a slip costs minutes here.
   useEffect(() => {
     if (!escArmed) return
     const timer = setTimeout(() => setEscArmed(false), ESC_WINDOW_MS)
@@ -47,21 +48,31 @@ function Panel({ state, host, send }: { state: PanelState; host: PanelHost; send
   useEffect(() => {
     if (!running) setEscArmed(false)
   }, [running])
-  const onKey = (event: KeyboardEvent<HTMLElement>): void => {
-    if (event.key !== 'Escape' || event.defaultPrevented || !running) return
-    event.preventDefault()
-    if (escArmed) {
-      setEscArmed(false)
-      send({ type: 'stop' })
-    } else setEscArmed(true)
-  }
+  // On the window, so that Esc works wherever the focus is (on the page itself once a card's buttons are gone, say).
+  const escape = useRef({ running, escArmed, send })
+  escape.current = { running, escArmed, send }
+  useEffect(() => {
+    const onKey = (event: globalThis.KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing || !escape.current.running) return
+      // Esc in a field of its own (a card's answer, the mode) belongs to that field; the message box's is the panel's.
+      const target = event.target
+      if (target instanceof HTMLElement && target !== box.current && target.matches('input:not([type="checkbox"]):not([type="radio"]), select, textarea')) return
+      event.preventDefault()
+      if (escape.current.escArmed) {
+        setEscArmed(false)
+        escape.current.send({ type: 'stop' })
+      } else setEscArmed(true)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
   const newSession: NewSession = { mode: newMode, thinking: newThinking, setMode: setNewMode, setThinking: setNewThinking }
   const start = (words: string): void => {
     setText(words)
     box.current?.focus()
   }
   return (
-    <main className="panel" onKeyDown={onKey}>
+    <main className="panel">
       <h1 className="visually-hidden">Fieldbook</h1>
       <Header state={state} send={send} />
       <Notices notices={state.notices} send={send} />
@@ -112,11 +123,13 @@ function Header({ state, send }: { state: PanelState; send: (intent: Intent) => 
       <h2 className="title">{conversation === undefined ? 'New session' : <bdi>{conversation.title ?? 'Untitled session'}</bdi>}</h2>
       {folder !== undefined ? (
         <div className="folder-line muted">
-          <span title={folder.path}>Folder: {folder.name}</span>
+          <span title={folder.path}>
+            Folder: <bdi>{showControls(folder.name)}</bdi>
+          </span>
           {working !== undefined && cwd !== undefined && working !== cwd ? (
             <span className="folder-working" title={working}>
               {' '}
-              · the agent works in {working}
+              · the agent works in <bdi>{showControls(working)}</bdi>
             </span>
           ) : null}
           {folder.several ? (
@@ -161,7 +174,7 @@ function starters(offered: readonly ContextChip[]): string[] {
   if (file !== undefined) words.push('Explain this file.')
   if (selection !== undefined) words.push('Find a bug in the selection.')
   const named = file ?? selection
-  if (named !== undefined) words.push(`Write tests for ${baseName(named.path)}.`)
+  if (named !== undefined) words.push(`Write tests for ${showControls(baseName(named.path))}.`)
   if (words.length === 0) words.push("Explain how this folder's code is laid out.")
   return words
 }

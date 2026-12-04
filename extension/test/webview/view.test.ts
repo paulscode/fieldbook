@@ -1,6 +1,7 @@
 // What the panel works out from the state to draw it: rows, line diffs, what a screen reader is told, numbers in words.
 import { describe, expect, it } from 'vitest'
 import type { Item, PanelSettings, ToolItem } from '../../src/shared/model.ts'
+import { approvalKey } from '../../src/webview/items.tsx'
 import { clock, contextMeter, exploredTitle, finishedSentences, lineDiff, rowsOf, speedLine, spoken, statusLead, statusParts, statusWords, tokensShort } from '../../src/webview/view.ts'
 
 const FOLDED: PanelSettings = { sendWithEnter: true, showThinking: 'folded' }
@@ -95,6 +96,18 @@ describe('the status line', () => {
     expect(statusLead('Reading the prompt: about 12,400 of 20,100 tokens')).not.toBe(statusLead('The server is reading this conversation again: about 9,000 of 31,000 tokens'))
     expect(statusLead("Can't reach ai-server.local. Trying again in 10 s")).toBe(statusLead("Can't reach ai-server.local. Trying again in 9 s"))
     expect(statusLead('Writing · 38 tokens a second')).toBe(statusLead('Writing'))
+  })
+})
+
+describe('the keys', () => {
+  it("of an approval go by the letter typed, and by the key's place only when no plain letter was typed", () => {
+    expect(approvalKey({ key: 'a', code: 'KeyA' })).toBe('a')
+    expect(approvalKey({ key: 'D', code: 'KeyD' })).toBe('d')
+    expect(approvalKey({ key: 'q', code: 'KeyA' })).toBeUndefined()
+    expect(approvalKey({ key: 'e', code: 'KeyD' })).toBeUndefined()
+    expect(approvalKey({ key: 'a', code: 'KeyQ' })).toBe('a')
+    expect(approvalKey({ key: 'å', code: 'KeyA' })).toBe('a')
+    expect(approvalKey({ key: '∂', code: 'KeyD' })).toBe('d')
   })
 })
 

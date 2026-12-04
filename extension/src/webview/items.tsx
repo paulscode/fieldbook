@@ -1,10 +1,11 @@
 // The conversation's items, one component each (PLAN §4.2, §4.5). Every card is drawn from the host's item alone;
 // what a button does is an intent the host checks.
-import { useEffect, useId, useState } from 'react'
-import type { KeyboardEvent } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import type { ApprovalItem, ContextChip, FileDiff, Item, NoticeItem, PanelSettings, PlanItem, ProposedChange, QuestionItem, SummaryItem, TextItem, ThinkingItem, Todo, ToolItem, UserItem } from '../shared/model.ts'
 import { count, duration, turnFigures } from '../shared/summary.ts'
+import { showControls } from '../shared/text.ts'
 import { Markdown } from './Markdown.tsx'
 import { baseName, exploredTitle, lineDiff } from './view.ts'
 import type { Row } from './view.ts'
@@ -51,7 +52,7 @@ export function rowLabel(row: Row): string {
     case 'thinking':
       return 'Thinking'
     case 'text':
-      return 'Fieldbook'
+      return "The agent's answer"
     case 'tool':
       return item.title
     case 'approval':
@@ -209,16 +210,20 @@ function ToolCard({ item, folder, send }: { item: ToolItem; folder: string | und
       )}
       {detail.tool === 'command' && detail.runsIn !== undefined && detail.runsIn !== folder ? (
         <div className={detail.outsideFolder ? 'tool-where warning' : 'tool-where'}>
-          In {detail.runsIn}
+          In <bdi>{showControls(detail.runsIn)}</bdi>
           {detail.outsideFolder ? ": outside this session's folder" : ''}
         </div>
       ) : null}
       {open ? (
         <div className="tool-body" id={body}>
-          {detail.tool === 'command' && detail.description !== undefined ? <div className="muted">{detail.description}</div> : null}
+          {detail.tool === 'command' && detail.description !== undefined ? (
+            <div className="muted">
+              <bdi>{showControls(detail.description)}</bdi>
+            </div>
+          ) : null}
           {file !== undefined ? (
             <button type="button" className="link" onClick={() => send({ type: 'openFile', ...file })}>
-              Open {baseName(file.path)}
+              Open <bdi>{showControls(baseName(file.path))}</bdi>
               {file.line === undefined ? '' : file.endLine === undefined || file.endLine === file.line ? ` at line ${file.line}` : `, lines ${file.line}–${file.endLine}`}
             </button>
           ) : null}
@@ -276,8 +281,10 @@ function DiffView({ diff }: { diff: FileDiff }) {
   const lines = lineDiff(diff.oldText, diff.newText)
   return (
     <figure className="diff">
-      <figcaption className="muted">{diff.path}</figcaption>
-      <pre role="group" tabIndex={0} aria-label={`What changed in ${baseName(diff.path)}`}>
+      <figcaption className="muted">
+        <bdi>{showControls(diff.path)}</bdi>
+      </figcaption>
+      <pre role="group" tabIndex={0} aria-label={`What changed in ${showControls(baseName(diff.path))}`}>
         {lines.map((line, index) => (
           <span key={index} className={`diff-line ${line.op}`}>
             <span className="diff-mark" aria-hidden="true">
@@ -305,7 +312,9 @@ export function TodoList({ todos, label }: { todos: readonly Todo[]; label?: str
           <span className="todo-mark" aria-hidden="true">
             {TODO_MARKS[todo.status] ?? '·'}
           </span>
-          <span>{todo.content}</span>
+          <span>
+            <bdi>{showControls(todo.content)}</bdi>
+          </span>
           <span className="visually-hidden">, {TODO_WORDS[todo.status] ?? todo.status}</span>
         </li>
       ))}
@@ -331,43 +340,112 @@ export function approvalAnnouncement(item: ApprovalItem): string {
   return `${approvalHeading(item)}. The card is in the conversation; nothing runs until you answer.`
 }
 
-/** A card's buttons do nothing for this long after it appears: a click meant for what was there is not an answer. */
+/** A card's buttons do nothing for this long after they appear: a click meant for what was there is not an answer. */
 export const ARM_MS = 600
+
+/**
+ * After a first answer is sent, the card's buttons and keys do nothing more until the host changes the card, or for
+ * this long: a double click, or a key held down, is one answer. (The host keeps it to one of VS Code's dialogs as
+ * well.) Once it has passed with the card unchanged (its dialog cancelled, say), the card can be answered again.
+ */
+export const LATCH_MS = 2000
+
+/**
+ * Whether a card can be answered now: `ready` (the host says it can be) for ARM_MS without a change to `what` it shows.
+ * Counted from when the card becomes answerable here, not from when it appeared: a card that waited for its call, or
+ * for another window, arms only once its buttons are there.
+ */
+export function useArmed(ready: boolean, what: string): boolean {
+  const [armed, setArmed] = useState<string | undefined>(undefined)
+  const key = ready ? what : undefined
+  useEffect(() => {
+    setArmed(undefined)
+    if (key === undefined) return
+    const timer = setTimeout(() => setArmed(key), ARM_MS)
+    return () => clearTimeout(timer)
+  }, [key])
+  return key !== undefined && armed === key
+}
+
+/** One answer per gesture: `once(send)` sends, then nothing more until `item` changes or LATCH_MS has passed. */
+export function useLatch(item: object): (send: () => void) => void {
+  const sent = useRef<{ item: object; at: number } | undefined>(undefined)
+  return (send) => {
+    const last = sent.current
+    if (last !== undefined && last.item === item && Date.now() - last.at < LATCH_MS) return
+    sent.current = { item, at: Date.now() }
+    send()
+  }
+}
+
+/**
+ * When a card stops waiting while the focus is on one of its controls (they go, or are disabled), the focus goes to the
+ * card itself rather than to nowhere: the keyboard stays where it was, and Esc and Tab go on from there.
+ */
+function useFocusKept(card: RefObject<HTMLElement | null>, waiting: boolean): void {
+  // Read before React takes the controls away: whether the focus was in the card.
+  const held = useRef(false)
+  if (card.current !== null) held.current = card.current.contains(document.activeElement) && document.activeElement !== card.current
+  useLayoutEffect(() => {
+    if (waiting || !held.current) return
+    const active = document.activeElement
+    if (active === null || active === document.body || (card.current?.contains(active) === true && active.matches(':disabled'))) card.current?.focus()
+  }, [waiting, card])
+}
+
+/** The letter of an approval's key (Alt+A, Alt+D): by the character typed; by the key's place only when that is not a plain Latin letter (macOS's Alt+A types å). */
+export function approvalKey(event: { readonly key: string; readonly code: string }): 'a' | 'd' | undefined {
+  const typed = /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() : event.code === 'KeyA' ? 'a' : event.code === 'KeyD' ? 'd' : undefined
+  return typed === 'a' || typed === 'd' ? typed : undefined
+}
 
 /**
  * The approval card (PLAN §4.5): the call as the model wrote it (a command line with every character outside printable
  * ASCII as its code point and every line break marked, or a file and the change asked for), where it runs, Fieldbook's
  * warnings (the files this session changed that the command runs), and after them the agent's reason, framed as its
  * own words. What a command then runs (a project's scripts) the card names where it can, never in full. Neither
- * button takes the focus when the card appears, a click in its first moments does nothing, and the message box's
- * Enter never answers it: its keys (Alt+A, Alt+D) work only with the focus inside the card. Allow once, for a call
- * that leaves the sandbox or changes a protected file, only asks for VS Code's own dialog. There is no "always allow".
+ * button takes the focus when the card appears; a click in the first moments its buttons are there does nothing, nor
+ * one in the first moments after what it shows changed (`useArmed`); a double click or a held key sends one answer
+ * (`useLatch`); and the message box's Enter never answers it: its keys (Alt+A, Alt+D) work only with the focus inside
+ * the card. Allow once, for a call that leaves the sandbox or changes a protected file, only asks for VS Code's own
+ * dialog. There is no "always allow".
  */
 function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
-  const [armed, setArmed] = useState(false)
   const headingId = useId()
-  useEffect(() => {
-    const timer = setTimeout(() => setArmed(true), ARM_MS)
-    return () => clearTimeout(timer)
-  }, [])
+  const card = useRef<HTMLDivElement>(null)
   const command = item.toolName === 'bash'
   const heading = approvalHeading(item)
   const answered = item.state === 'allowed' ? 'Allowed once.' : item.state === 'denied' ? 'Denied.' : item.state === 'gone' ? 'No longer needed: the turn ended first.' : undefined
   // Answerable only as the host says: it got the request and knows the call.
   const canAnswer = answered === undefined && item.callKnown && item.answerable
+  const armed = useArmed(canAnswer, JSON.stringify([item.subjectShown, item.runsIn, item.path, item.realPath, item.outsideFolder, item.fullAccess, item.change, item.confirmation, item.changedFilesItRuns]))
+  const once = useLatch(item)
+  useFocusKept(card, canAnswer)
   const answer = (decision: 'allow-once' | 'deny'): void => {
     if (!armed || !canAnswer) return
-    send({ type: 'answerApproval', id: item.id, decision })
+    once(() => send({ type: 'answerApproval', id: item.id, decision }))
   }
   const onKey = (event: KeyboardEvent<HTMLElement>): void => {
     if (!event.altKey || event.ctrlKey || event.metaKey || !canAnswer) return
-    const key = event.key.toLowerCase()
-    if (key !== 'a' && key !== 'd' && event.code !== 'KeyA' && event.code !== 'KeyD') return
+    const key = approvalKey(event)
+    if (key === undefined) return
     event.preventDefault()
-    answer(key === 'a' || event.code === 'KeyA' ? 'allow-once' : 'deny')
+    if (event.repeat) return
+    answer(key === 'a' ? 'allow-once' : 'deny')
   }
+  const where = (path: string, label: string) => (
+    <div className="approval-where">
+      {label} <bdi>{showControls(path)}</bdi>
+      {item.realPath !== undefined ? (
+        <>
+          {' '}
+          (really <bdi>{showControls(item.realPath)}</bdi>)
+        </>
+      ) : null}
+    </div>
+  )
   return (
-    <div role="group" id={itemElementId(item.id)} className={`approval ${item.state}${item.fullAccess ? ' full-access' : ''}`} aria-labelledby={headingId} onKeyDown={onKey}>
+    <div role="group" ref={card} tabIndex={-1} id={itemElementId(item.id)} className={`approval ${item.state}${item.fullAccess ? ' full-access' : ''}`} aria-labelledby={headingId} onKeyDown={onKey}>
       <h3 className="approval-heading" id={headingId}>
         {heading}
       </h3>
@@ -381,24 +459,14 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
       <pre className="approval-subject" role="group" tabIndex={0} aria-label={command ? 'The command' : 'What it changes'}>
         {command ? `$ ${item.subjectShown}` : item.subjectShown}
       </pre>
-      {item.runsIn !== undefined ? (
-        <div className="approval-where">
-          In {item.runsIn}
-          {item.realPath !== undefined ? ` (really ${item.realPath})` : ''}
-        </div>
-      ) : null}
-      {item.path !== undefined && (item.path !== item.subject || item.realPath !== undefined) ? (
-        <div className="approval-where">
-          The file {item.path}
-          {item.realPath !== undefined ? ` (really ${item.realPath})` : ''}
-        </div>
-      ) : null}
+      {item.runsIn !== undefined ? where(item.runsIn, 'In') : null}
+      {item.path !== undefined && (item.path !== item.subject || item.realPath !== undefined) ? where(item.path, 'The file') : null}
       {item.outsideFolder ? <div className="approval-warning">⚠ {command ? 'It runs' : 'The file is'} outside this session's folder</div> : null}
       {item.background ? <div className="approval-where">It keeps running in the background once allowed.</div> : null}
       {item.change !== undefined ? <ChangeView change={item.change} /> : null}
       {item.changedFilesItRuns.map((path) => (
         <div key={path} className="approval-changed">
-          ⚠ This session changed {path}, which this command runs
+          ⚠ This session changed <bdi>{path}</bdi>, which this command runs
         </div>
       ))}
       {/* The agent's own words come after everything Fieldbook says, framed as the agent's: they can say anything. */}
@@ -480,11 +548,13 @@ export function ChangeView({ change }: { change: ProposedChange }) {
 
 /**
  * The agent's questions: each with its options (one, or several when it says so) and room for an answer of one's
- * own. The turn waits for them: Send answers them, Decline tells the agent no answer is coming.
+ * own. The turn waits for them: Send answers them, Decline tells the agent no answer is coming. Its buttons are armed
+ * and latched as an approval's are: a click in their first moments does nothing, and a double click is one answer.
  */
 function QuestionCard({ item, send }: { item: QuestionItem; send: Send }) {
   const [chosen, setChosen] = useState<Readonly<Record<string, { readonly options: readonly number[]; readonly text: string }>>>({})
   const headingId = useId()
+  const card = useRef<HTMLDivElement>(null)
   const choiceOf = (id: string) => chosen[id] ?? { options: [], text: '' }
   // A question left without an answer is skipped (dsh tells the agent so); at least one is answered.
   const ready = item.questions.some((question) => {
@@ -493,8 +563,15 @@ function QuestionCard({ item, send }: { item: QuestionItem; send: Send }) {
   })
   const done = item.state === 'answered' ? 'Answered.' : item.state === 'gone' ? 'No longer needed: the turn ended first.' : undefined
   const canAnswer = done === undefined && item.answerable
+  const armed = useArmed(canAnswer, JSON.stringify(item.questions))
+  const once = useLatch(item)
+  useFocusKept(card, canAnswer)
+  const act = (intent: Intent): void => {
+    if (!armed || !canAnswer) return
+    once(() => send(intent))
+  }
   return (
-    <div role="group" id={itemElementId(item.id)} className={`question ${item.state}`} aria-labelledby={headingId}>
+    <div role="group" ref={card} tabIndex={-1} id={itemElementId(item.id)} className={`question ${item.state}`} aria-labelledby={headingId}>
       <h3 className="approval-heading" id={headingId}>
         The agent asks
       </h3>
@@ -542,11 +619,11 @@ function QuestionCard({ item, send }: { item: QuestionItem; send: Send }) {
           <button
             type="button"
             disabled={!ready}
-            onClick={() => send({ type: 'answerQuestion', id: item.id, answers: item.questions.map((question) => ({ id: question.id, options: choiceOf(question.id).options, text: choiceOf(question.id).text })) })}
+            onClick={() => act({ type: 'answerQuestion', id: item.id, answers: item.questions.map((question) => ({ id: question.id, options: choiceOf(question.id).options, text: choiceOf(question.id).text })) })}
           >
             Send answer
           </button>
-          <button type="button" className="secondary" onClick={() => send({ type: 'declineQuestion', id: item.id })}>
+          <button type="button" className="secondary" onClick={() => act({ type: 'declineQuestion', id: item.id })}>
             Decline
           </button>
         </div>

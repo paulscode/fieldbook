@@ -1,6 +1,7 @@
 // The keyboard (PLAN §4.13, §4.5): everything reachable without a mouse, with a visible focus; the conversation
 // navigable; cards open with Enter; no button has the focus when an approval card appears, and Enter in the message
-// box never approves; an approval's keys work only inside its card; Esc twice stops.
+// box never approves; an approval's keys work only inside its card, by the letter typed, once per press; Esc twice
+// stops, wherever the focus is, but not from a field of its own; the message box's keys are what its buttons say.
 import { expect, test } from '@playwright/test'
 import type { Page } from '@playwright/test'
 import { ARM_MS } from '../../src/webview/items.tsx'
@@ -132,7 +133,7 @@ test('an approval card that arrives takes no focus, and Enter in the message box
   expect(intents).toContainEqual({ type: 'send', text: 'Use the real network for this one', chips: [], how: 'queue' })
 })
 
-test("an approval's keys are shown on its buttons and work with the focus in its card, after it has been there a moment", async ({ page }) => {
+test("an approval's keys are shown on its buttons and work with the focus in its card, once its buttons have been there a moment, and once per answer", async ({ page }) => {
   const card = approval({ confirmation: undefined, fullAccess: false })
   const panel = await panelWith(page, { ...running(), conversation: { ...(running().conversation as NonNullable<PanelState['conversation']>), items: [...finishedTurn(), card] } })
   const allow = page.getByRole('button', { name: /Allow once/ })
@@ -146,8 +147,61 @@ test("an approval's keys are shown on its buttons and work with the focus in its
   await page.locator('.approval-subject').focus()
   await page.keyboard.press('Alt+D')
   expect(await panel.intents()).toContainEqual({ type: 'answerApproval', id: card.id, decision: 'deny' })
+  // One answer: a second key right after it sends nothing until the host has changed the card.
   await page.keyboard.press('Alt+A')
-  expect(await panel.intents()).toContainEqual({ type: 'answerApproval', id: card.id, decision: 'allow-once' })
+  expect((await panel.intents()).filter((intent) => (intent as { type: string }).type === 'answerApproval')).toEqual([{ type: 'answerApproval', id: card.id, decision: 'deny' }])
+})
+
+test('Alt+A and Alt+D go by the letter typed: Alt+Q on AZERTY (where A is) does nothing; macOS\'s å is still A', async ({ page }) => {
+  const card = approval({ confirmation: undefined, fullAccess: false })
+  const panel = await panelWith(page, { ...running(), conversation: { ...(running().conversation as NonNullable<PanelState['conversation']>), items: [...finishedTurn(), card] } })
+  await page.waitForTimeout(ARM_MS + 100)
+  const subject = page.locator('.approval-subject')
+  await subject.focus()
+  const key = (key: string, code: string) => subject.evaluate((element, init) => element.dispatchEvent(new KeyboardEvent('keydown', { ...init, altKey: true, bubbles: true, cancelable: true })), { key, code })
+  // AZERTY's Q is where QWERTY's A is; Dvorak's E is where D is.
+  await key('q', 'KeyA')
+  await key('e', 'KeyD')
+  expect(await panel.intents()).toEqual([])
+  // macOS: Alt+A types å, Alt+D types ∂: the key's place is read.
+  await key('∂', 'KeyD')
+  expect(await panel.intents()).toEqual([{ type: 'answerApproval', id: card.id, decision: 'deny' }])
+})
+
+test('a double click, or Alt+A held down, sends one answer', async ({ page }) => {
+  const card = approval({ confirmation: undefined, fullAccess: false })
+  const panel = await panelWith(page, base({ conversation: conversation([...finishedTurn(), card], { running: true }) }))
+  await page.waitForTimeout(ARM_MS + 100)
+  await page.getByRole('button', { name: /Allow once/ }).dblclick()
+  const answers = async () => (await panel.intents()).filter((intent) => (intent as { type: string }).type === 'answerApproval')
+  expect(await answers()).toHaveLength(1)
+  // Another card: the key held down repeats; only the first press counts.
+  const other = approval({ confirmation: undefined, fullAccess: false })
+  const second = await panelWith(page, base({ conversation: conversation([...finishedTurn(), other], { running: true }) }))
+  await page.waitForTimeout(ARM_MS + 100)
+  await page.locator('.approval-subject').focus()
+  await page.keyboard.down('Alt')
+  await page.keyboard.down('a')
+  await page.keyboard.down('a')
+  await page.keyboard.down('a')
+  await page.keyboard.up('a')
+  await page.keyboard.up('Alt')
+  expect((await second.intents()).filter((intent) => (intent as { type: string }).type === 'answerApproval')).toEqual([{ type: 'answerApproval', id: other.id, decision: 'allow-once' }])
+})
+
+test('the card answered with the focus on its button keeps the focus, and Esc twice still stops the turn', async ({ page }) => {
+  const card = approval({ confirmation: undefined, fullAccess: false })
+  const items = [...finishedTurn(), card]
+  const panel = await panelWith(page, base({ conversation: conversation(items, { running: true }) }))
+  await page.waitForTimeout(ARM_MS + 100)
+  await page.getByRole('button', { name: /Deny/ }).focus()
+  await page.keyboard.press('Enter')
+  await panel.patch([{ op: 'upsert', item: { ...card, state: 'denied', answerable: false }, index: items.length - 1 }])
+  await expect(page.locator('.approval button')).toHaveCount(0)
+  await expect(page.locator('.approval')).toBeFocused()
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Escape')
+  expect(await panel.intents()).toEqual([{ type: 'answerApproval', id: card.id, decision: 'deny' }, { type: 'stop' }])
 })
 
 test('an approval the host says cannot be answered here has no buttons, and its keys do nothing', async ({ page }) => {
@@ -162,7 +216,7 @@ test('an approval the host says cannot be answered here has no buttons, and its 
   }
 })
 
-test('Esc asks once, and stops on the second press; a single Esc is forgotten', async ({ page }) => {
+test('Esc asks before it stops, and stops on the second press; a single Esc is forgotten', async ({ page }) => {
   const panel = await panelWith(page, running())
   await page.locator('textarea').focus()
   await page.keyboard.press('Escape')
@@ -176,6 +230,30 @@ test('Esc asks once, and stops on the second press; a single Esc is forgotten', 
   await expect(page.locator('.status')).not.toContainText('Press Esc again')
   await page.keyboard.press('Escape')
   expect(await panel.intents()).toEqual([{ type: 'stop' }])
+})
+
+test('Esc works with the focus nowhere in particular; held down, it only asks', async ({ page }) => {
+  const panel = await panelWith(page, running())
+  await page.locator('textarea').focus()
+  await page.evaluate(() => (document.activeElement as HTMLElement).blur())
+  // Held down: the key repeats, and only the first press counts.
+  await page.keyboard.down('Escape')
+  await page.keyboard.down('Escape')
+  await page.keyboard.up('Escape')
+  await expect(page.locator('.status')).toContainText('Press Esc again to stop the turn.')
+  expect(await panel.intents()).toEqual([])
+  await page.keyboard.press('Escape')
+  expect(await panel.intents()).toEqual([{ type: 'stop' }])
+})
+
+test("Esc in a card's text field is the field's: it does not start stopping the turn", async ({ page }) => {
+  const card = question()
+  const panel = await panelWith(page, base({ conversation: conversation([...finishedTurn(), card], { running: true }), status: fixture('question').status }))
+  await page.getByRole('textbox', { name: 'Another answer' }).focus()
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.status')).not.toContainText('Press Esc again')
+  expect(await panel.intents()).toEqual([])
 })
 
 test('Esc does nothing when no turn runs', async ({ page }) => {
@@ -288,6 +366,7 @@ test('the context meter says its full words to the keyboard too', async ({ page 
 test('a question is answered from the keyboard', async ({ page }) => {
   const card = question()
   const panel = await panelWith(page, base({ conversation: conversation([...finishedTurn(), card], { running: true }) }))
+  await page.waitForTimeout(ARM_MS + 100)
   await page.getByRole('radio', { name: /jest/ }).check()
   await page.getByRole('textbox', { name: 'Another answer' }).fill('and keep it fast')
   await page.getByRole('button', { name: 'Send answer' }).press('Enter')

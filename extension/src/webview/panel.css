@@ -378,6 +378,31 @@ kbd.key {
   font-style: italic;
 }
 
+/*
+ * What the model and the agent wrote stays inside its own box: combining marks stacked on a letter draw far above and
+ * below it, over Fieldbook's warnings and buttons, unless clipped. The margin keeps a focus ring whole.
+ */
+.answer,
+.markdown,
+.question-option,
+.approval-reason blockquote {
+  overflow: clip;
+  overflow-clip-margin: 2px;
+}
+
+/* Clipped, a wide table would lose its right side: it scrolls on its own instead. */
+.markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* The model's headings, at levels below the cards' own. */
+.md-heading {
+  font-weight: 600;
+  margin: 0.6em 0 0.3em;
+}
+
 .markdown > :first-child {
   margin-top: 0;
 }
@@ -896,6 +921,8 @@ button.tool-line:hover:not(:disabled) {
   flex-direction: column;
   gap: 2px;
   font-size: 0.9em;
+  max-height: 5.5em;
+  overflow-y: auto;
 }
 
 .queued-text {

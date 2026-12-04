@@ -11,10 +11,11 @@ import { Markdown } from '../../src/webview/Markdown.tsx'
 const SETTINGS: PanelSettings = { sendWithEnter: true, showThinking: 'folded' }
 const FOLDER = '/home/you/project'
 
-/** The text a card shows, tags left out. */
+/** The text a card shows, tags left out (`<bdi>`, which isolates a path's direction, without a space). */
 function drawn(item: Item, folder: string | undefined = FOLDER): string {
   const markup = renderToStaticMarkup(createElement(ItemView, { item, send: () => undefined, settings: SETTINGS, folder }))
   return markup
+    .replace(/<\/?bdi>/g, '')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&#x27;/g, "'")
     .replace(/&quot;/g, '"')

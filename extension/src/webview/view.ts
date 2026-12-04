@@ -52,13 +52,16 @@ export function baseName(path: string): string {
   return parts.at(-1) ?? path
 }
 
-/** "Read retry.ts, net.test.ts", "Explored 8 files · 2 searches", "Searched 3 times". */
+/**
+ * "Read retry.ts, net.test.ts", "Explored 8 files · 2 searches", "Searched 3 times". The model chose the files' names:
+ * their hidden characters are named.
+ */
 export function exploredTitle(tools: readonly ToolItem[]): string {
   const files: string[] = []
   let searches = 0
   for (const tool of tools) {
     if (tool.detail.tool === 'read') {
-      const name = baseName(tool.detail.path)
+      const name = showControls(baseName(tool.detail.path))
       if (!files.includes(name)) files.push(name)
     } else searches += 1
   }
