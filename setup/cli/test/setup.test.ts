@@ -6,13 +6,23 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_MODEL, fieldbookPaths, parseHealth, parseStatus, writeToken } from '@fieldbook/shared'
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { commandsNetwork, modelOf, networkChangeNote, optionsFor, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
 import { HELP, main } from '../src/main.ts'
+import { checkSandbox } from '../src/sandbox.ts'
+import type * as Sandbox from '../src/sandbox.ts'
 import type { SandboxFinding } from '../src/sandbox.ts'
+
+// Setup's try of the sandbox (step 1): the real one, but where a test says what it finds, so that what that test sees
+// does not depend on whether this computer has a bwrap that works (CI's runners have none).
+vi.mock('../src/sandbox.ts', async (importOriginal) => {
+  const real = await importOriginal<typeof Sandbox>()
+  return { ...real, checkSandbox: vi.fn(real.checkSandbox) }
+})
+const realCheckSandbox = (await vi.importActual<typeof Sandbox>('../src/sandbox.ts')).checkSandbox
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
 // Obviously not real.
@@ -152,6 +162,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
   })
 
   afterEach(() => {
+    vi.mocked(checkSandbox).mockImplementation(realCheckSandbox)
     rmSync(root, { recursive: true, force: true })
   })
 
@@ -178,9 +189,16 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     const out = io()
     expect(await main(['setup', '--dry-run', '--network', 'sometimes'], out)).toBe(EXIT.usage)
     expect(out.stderr).toContain('--network is per-site, every-site or off.')
+    vi.mocked(checkSandbox).mockResolvedValue(WORKS)
     const off = io()
     expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token', '--network', 'off'], off)).toBe(EXIT.ok)
     expect(off.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands have no network/)
+    // Without a sandbox, commands may use the network whatever was chosen, and setup says so; the choice is kept.
+    vi.mocked(checkSandbox).mockResolvedValue(MISSING)
+    const none = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token', '--network', 'off'], none)).toBe(EXIT.ok)
+    expect(none.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands may use the network \("Allowed"\)/)
+    expect(none.stdout).toContain('This computer\'s sandbox cannot give the setting you chose (off), which is kept for when it can; until then commands may use the network ("Allowed").')
   })
 
   it('with --dry-run, says what it would do in every step, and writes nothing at all', async () => {

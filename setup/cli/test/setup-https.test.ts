@@ -13,19 +13,32 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defaultConfig, fieldbookPaths, parseServerCa, saveConfig, writeServerCa, writeToken } from '@fieldbook/shared'
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Asker } from '../src/ask.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
 import { staleServerCas } from '../src/commands/setup.ts'
 import { main } from '../src/main.ts'
+import { checkSandbox } from '../src/sandbox.ts'
+import type * as Sandbox from '../src/sandbox.ts'
+import type { SandboxFinding } from '../src/sandbox.ts'
 import { UNLIMITED_NOTE } from '../src/server.ts'
 import { writeTokenCa, writeTokenHost } from '../src/token-host.ts'
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
 // Obviously not real.
 const TOKEN = 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv'
+
+// Setup's try of the sandbox (step 1): the real one, but where a test says what it finds, so that what that test sees
+// does not depend on whether this computer has a bwrap that works (CI's runners have none).
+vi.mock('../src/sandbox.ts', async (importOriginal) => {
+  const real = await importOriginal<typeof Sandbox>()
+  return { ...real, checkSandbox: vi.fn(real.checkSandbox) }
+})
+const realCheckSandbox = (await vi.importActual<typeof Sandbox>('../src/sandbox.ts')).checkSandbox
+const WORKS: SandboxFinding = { kind: 'works', bwrap: '/usr/bin/bwrap', version: '0.9.0', extraSockets: [], socketsComplete: true, unusable: {}, detail: undefined }
+const MISSING: SandboxFinding = { ...WORKS, kind: 'bwrap-missing', bwrap: undefined }
 
 const folder = mkdtempSync(join(tmpdir(), 'fieldbook-setup-https-'))
 const at = (name: string): string => join(folder, name)
@@ -104,7 +117,10 @@ describe.skipIf(!made)(`fieldbook setup, with a server that offers HTTPS with it
     mkdirSync(join(root, 'home'))
     writeFileSync(join(root, 'token'), `${TOKEN}\n`)
   })
-  afterEach(() => rmSync(root, { recursive: true, force: true }))
+  afterEach(() => {
+    vi.mocked(checkSandbox).mockImplementation(realCheckSandbox)
+    rmSync(root, { recursive: true, force: true })
+  })
 
   /** The paths of a Fieldbook home an earlier setup made: its note of the folders it made says they are its own. */
   function earlier(): ReturnType<typeof fieldbookPaths> {
@@ -241,10 +257,18 @@ describe.skipIf(!made)(`fieldbook setup, with a server that offers HTTPS with it
     expect(first.stdout).not.toContain(fingerprint('limited'))
     const paths = earlier()
     await saveConfig(paths.configJson, defaultConfig(http))
+    // With a sandbox that gives the setting config.json has, config.json stays as it is.
+    vi.mocked(checkSandbox).mockResolvedValue(WORKS)
     const again = io()
     expect(await main(['setup', '--dry-run', '--token-file', 'token'], again)).toBe(EXIT.ok)
     expect(again.stdout).toMatch(/! 127\.0\.0\.1 offers HTTPS now, with a certificate authority of its own; Fieldbook stays on plain HTTP until its fingerprint is compared/)
     expect(again.stdout).toMatch(/config\.json is as it should be/)
+    // Without one, config.json is written again for the network ("Allowed"), still with the server on plain HTTP.
+    vi.mocked(checkSandbox).mockResolvedValue(MISSING)
+    const unsandboxed = io()
+    expect(await main(['setup', '--dry-run', '--token-file', 'token'], unsandboxed)).toBe(EXIT.ok)
+    expect(unsandboxed.stdout).toMatch(/! 127\.0\.0\.1 offers HTTPS now, with a certificate authority of its own; Fieldbook stays on plain HTTP until its fingerprint is compared/)
+    expect(unsandboxed.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands may use the network \("Allowed"\)/)
     const plain = io()
     expect(await main(['setup', '--dry-run', '--http', '--token-file', 'token'], plain)).toBe(EXIT.ok)
     expect(plain.stdout).toContain('Using plain HTTP, as asked (--http)')
