@@ -23,13 +23,14 @@ describe('fieldbookPaths', () => {
       agentLog: '/home/you/.local/state/fieldbook/agent.log',
       configJson: '/home/you/.config/fieldbook/config.json',
       patchFile: '/home/you/.config/fieldbook/dsh.patch.yml',
-      serverCa: '/home/you/.config/fieldbook/server-ca.pem',
       binLink: '/home/you/.local/bin/fieldbook',
       nodeFolder: '/home/you/.local/share/fieldbook/node',
       dshFolder: '/home/you/.local/share/fieldbook/dsh',
     })
     expect(paths.nodeDir('24.22.3')).toBe('/home/you/.local/share/fieldbook/node/24.22.3')
     expect(paths.dshDir('0.2.2-rc.5')).toBe('/home/you/.local/share/fieldbook/dsh/0.2.2-rc.5')
+    // The server's authority, in a file named after the start of its fingerprint.
+    expect(paths.serverCa('C9:42:28:26:CD:EF:70:29:A3:D7:1E:0C:F3:57:97:E3:93:EF:28:75:FF:A7:53:75:9C:DC:9B:7A:1E:4C:D7:96')).toBe('/home/you/.config/fieldbook/server-ca-c9422826cdef7029.pem')
   })
 
   it('honours each XDG variable', () => {
@@ -153,6 +154,7 @@ describe('fieldbookPaths', () => {
       ...Object.values(paths).filter((value): value is string => typeof value === 'string'),
       paths.nodeDir('24.22.3'),
       paths.dshDir('0.2.2-rc.5'),
+      paths.serverCa('00:11'),
     ]
     expect(everyPath).toHaveLength(21)
     for (const path of everyPath) expect(path.startsWith('/tmp/fb/')).toBe(true)

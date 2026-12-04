@@ -77,7 +77,7 @@ describe('findServer', () => {
     const twin = (): string => `https://${httpsAt}`
     const untrusted = await findServer(`http://${httpAt}`, 'auto', { twin })
     expect(untrusted.url).toBe(`http://${httpAt}`)
-    expect(untrusted.httpNote).toMatch(/did not work over HTTPS \(.*certificate.*\).*trust the server's certificate on this computer/)
+    expect(untrusted.httpNote).toMatch(/did not work over HTTPS \(.*certificate.*\).*gives no certificate authority of its own/)
     await expect(findServer(`http://${httpAt}`, 'https', { twin })).rejects.toThrow(/does not work over HTTPS from this computer/)
     await expect(findServer(`https://${httpsAt}`, 'auto')).rejects.toThrow(ServerProblem)
     // Trusted, as the system's certificates are once the person has added the server's.
@@ -106,7 +106,8 @@ describe("what the server says, and what this computer trusts", () => {
       const error = await findServer(`https://${fresh}`, 'https').catch((thrown: unknown) => thrown)
       expect(error).toBeInstanceOf(ServerProblem)
       expect((error as ServerProblem).fix).toEqual([HTTPS_FIX])
-      expect(HTTPS_FIX).toMatch(/trust it \(the Outcrop console's Connect page shows how\).*or use plain HTTP: --http/)
+      expect(HTTPS_FIX).toMatch(/give its plain HTTP address \(fieldbook setup --server http:\/\/NAME:PORT\).*Or keep plain HTTP: --server NAME --http\./)
+      expect(HTTPS_FIX).not.toMatch(/system|trust it/)
     } finally {
       if (before !== undefined) process.env['NODE_TLS_REJECT_UNAUTHORIZED'] = before
     }

@@ -12,7 +12,7 @@ import { defaultConfig, validateConfig } from '../src/config.ts'
 import type { FieldbookConfig } from '../src/config.ts'
 import { getHealth } from '../src/outcrop/health.ts'
 import { OutcropError } from '../src/outcrop/http.ts'
-import { fetchServerCa, fingerprintOf, isFingerprint, normalizeFingerprint, parseServerCa, readServerCa, serverTrustOf, writeServerCa } from '../src/server-ca.ts'
+import { fetchServerCa, fingerprintOf, isFingerprint, isLimitedTo, nameConstraintsOf, normalizeFingerprint, parseServerCa, readServerCa, serverTrustOf, writeServerCa } from '../src/server-ca.ts'
 
 // Certificates of the test's own, made with openssl; the tests that need them are skipped where there is none.
 const folder = mkdtempSync(join(tmpdir(), 'fieldbook-server-ca-'))
@@ -26,7 +26,11 @@ const made =
   openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('leaf.key'), '-out', at('leaf.pem'), '-days', '2', '-subj', '/CN=not an authority', '-addext', 'basicConstraints=critical,CA:FALSE') &&
   openssl('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('server.key'), '-out', at('server.csr'), '-subj', '/CN=127.0.0.1') &&
   (writeFileSync(at('san.cnf'), 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n'), true) &&
-  openssl('x509', '-req', '-in', at('server.csr'), '-CA', at('ca.pem'), '-CAkey', at('ca.key'), '-CAcreateserial', '-out', at('server.pem'), '-days', '1', '-extfile', at('san.cnf'))
+  openssl('x509', '-req', '-in', at('server.csr'), '-CA', at('ca.pem'), '-CAkey', at('ca.key'), '-CAcreateserial', '-out', at('server.pem'), '-days', '1', '-extfile', at('san.cnf')) &&
+  openssl('x509', '-req', '-in', at('server.csr'), '-CA', at('other.pem'), '-CAkey', at('other.key'), '-CAcreateserial', '-out', at('public.pem'), '-days', '1', '-extfile', at('san.cnf')) &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('limited.key'), '-out', at('limited.pem'), '-days', '2', '-subj', '/CN=Limited authority, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:your-server.local,permitted;DNS:.lan,permitted;IP:192.0.2.10/255.255.255.255,permitted;IP:fd00::/ffff:ffff:ffff:ffff::') &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('dnsonly.key'), '-out', at('dnsonly.pem'), '-days', '2', '-subj', '/CN=DNS only, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=critical,permitted;DNS:your-server.local') &&
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('notcritical.key'), '-out', at('notcritical.pem'), '-days', '2', '-subj', '/CN=Not critical, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'nameConstraints=permitted;DNS:your-server.local,permitted;IP:192.0.2.10/255.255.255.255')
 const read = (name: string): string => readFileSync(at(name), 'utf8')
 const opensslFingerprint = (name: string): string => spawnSync('openssl', ['x509', '-in', at(name), '-noout', '-fingerprint', '-sha256'], { encoding: 'utf8' }).stdout.trim().split('=')[1] ?? ''
 
@@ -100,9 +104,21 @@ describe.skipIf(!made)('the authority Fieldbook keeps', () => {
 
   it("is what Fieldbook's requests trust, for the server's origin alone, where config.json names it", async () => {
     const config: FieldbookConfig = { ...defaultConfig('https://127.0.0.1:8443'), server: { url: 'https://127.0.0.1:8443', caSha256: sha256 } }
-    expect(await serverTrustOf(file, config)).toEqual({ origin: 'https://127.0.0.1:8443', ca: parseServerCa(read('ca.pem')).pem })
-    expect(await serverTrustOf(file, defaultConfig('https://127.0.0.1:8443'))).toBeUndefined()
-    await expect(serverTrustOf(at('none.pem'), config)).rejects.toThrow(/is not there/)
+    expect(await serverTrustOf({ serverCa: () => file }, config)).toEqual({ origin: 'https://127.0.0.1:8443', ca: parseServerCa(read('ca.pem')).pem })
+    expect(await serverTrustOf({ serverCa: () => file }, defaultConfig('https://127.0.0.1:8443'))).toBeUndefined()
+    await expect(serverTrustOf({ serverCa: () => at('none.pem') }, config)).rejects.toThrow(/is not there/)
+  })
+})
+
+describe.skipIf(!made)('name constraints', () => {
+  it("count an authority as limited to the server only where they are critical, permit both names and addresses, and include the server's host", () => {
+    const limited = parseServerCa(read('limited.pem'))
+    expect(nameConstraintsOf(limited.der)).toMatchObject({ critical: true, dns: ['your-server.local', '.lan'] })
+    for (const host of ['your-server.local', 'YOUR-SERVER.local', 'box.lan', '192.0.2.10', '[fd00::1]', '[fd00:0:0:0:ffff::2]']) expect(isLimitedTo(limited, host), host).toBe(true)
+    for (const host of ['evil.example', 'local', 'xyour-server.local', '192.0.2.11', '[fd01::1]', '[::1]']) expect(isLimitedTo(limited, host), host).toBe(false)
+    // No constraints, constraints on names alone (any address left open), or not marked critical: not limited.
+    for (const name of ['ca.pem', 'dnsonly.pem', 'notcritical.pem']) expect(isLimitedTo(parseServerCa(read(name)), 'your-server.local'), name).toBe(false)
+    expect(nameConstraintsOf(parseServerCa(read('ca.pem')).der)).toBeUndefined()
   })
 })
 
@@ -144,6 +160,23 @@ describe.skipIf(!made)("requests to a server signed by its own authority", () =>
     // Nor by another authority.
     const other = await getHealth(https, { trust: { origin: https, ca: read('other.pem') } }).catch((error: unknown) => error)
     expect((other as OutcropError).code).toBe('certificate')
+  })
+
+  it("keeps the computer's own trust beside the server's authority: a server signed by an authority the system trusts still answers", async () => {
+    const tls = await import('node:tls')
+    const before = tls.getCACertificates('default')
+    // The other authority stands in for one in the system's store.
+    tls.setDefaultCACertificates([...before, read('other.pem')])
+    const publicServer = createHttpsServer({ key: read('server.key'), cert: read('public.pem') }, (_request, response) => response.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"ok","service":"strata"}'))
+    await new Promise<void>((resolve) => publicServer.listen(0, '127.0.0.1', resolve))
+    try {
+      const url = `https://127.0.0.1:${(publicServer.address() as AddressInfo).port}`
+      expect((await getHealth(url, { trust: { origin: url, ca: read('ca.pem') } })).service).toBe('strata')
+    } finally {
+      tls.setDefaultCACertificates(before)
+      publicServer.closeAllConnections()
+      await new Promise((resolve) => publicServer.close(resolve))
+    }
   })
 
   it('fetches the authority from the CA route, and says when the server has none', async () => {

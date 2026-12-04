@@ -9,9 +9,11 @@
 import { createHash, X509Certificate } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, open } from 'node:fs/promises'
+import { isIPv4, isIPv6 } from 'node:net'
 import type { FileHandle } from 'node:fs/promises'
 import { writeFileAtomic } from './atomic.ts'
 import type { FieldbookConfig } from './config.ts'
+import type { FieldbookPaths } from './paths.ts'
 import { getText, OutcropError, serverOrigin } from './outcrop/http.ts'
 import type { RequestOptions, ServerTrust } from './outcrop/http.ts'
 
@@ -37,6 +39,8 @@ export interface ServerCa {
   readonly sha256: string
   /** Its subject, for a message: `CN=Outcrop local CA (…)`. */
   readonly subject: string
+  /** Its DER bytes. */
+  readonly der: Uint8Array
 }
 
 /** Whether a text is a fingerprint in the form config.json keeps. */
@@ -84,7 +88,7 @@ export function parseServerCa(text: string, now: Date = new Date()): ServerCa {
   if (!certificate.ca) throw new ServerCaError('It is a certificate, but not that of a certificate authority (its basic constraints do not say CA).')
   if (certificate.validToDate.getTime() <= now.getTime()) throw new ServerCaError(`It ended on ${certificate.validToDate.toISOString().slice(0, 10)}.`)
   if (certificate.validFromDate.getTime() > now.getTime()) throw new ServerCaError(`It begins only on ${certificate.validFromDate.toISOString().slice(0, 10)}.`)
-  return { pem: certificate.toString(), sha256: fingerprintOf(certificate.raw), subject: certificate.subject.replace(/\n/g, ', ') }
+  return { pem: certificate.toString(), sha256: fingerprintOf(certificate.raw), subject: certificate.subject.replace(/\n/g, ', '), der: new Uint8Array(certificate.raw) }
 }
 
 /**
@@ -159,10 +163,149 @@ export async function readServerCa(file: string, expected: string, { uid = proce
  * config.json names one; nothing more where it does not.
  * @throws ServerCaError when config.json names one and the file is not it (readServerCa's message).
  */
-export async function serverTrustOf(file: string, config: FieldbookConfig): Promise<ServerTrust | undefined> {
+export async function serverTrustOf(paths: Pick<FieldbookPaths, 'serverCa'>, config: FieldbookConfig): Promise<ServerTrust | undefined> {
   const expected = config.server.caSha256
   if (expected === undefined) return undefined
-  const read = await readServerCa(file, expected)
+  const read = await readServerCa(paths.serverCa(expected), expected)
   if (!read.ok) throw new ServerCaError(read.problem.message)
   return { origin: new URL(config.server.url).origin, ca: read.ca.pem }
+}
+
+// --- Name constraints ---
+
+/** What a certificate authority's name constraints permit, as far as a server's certificate goes: names and addresses. */
+export interface NameConstraints {
+  /** The extension is marked critical: a verifier that does not understand it must refuse the certificate. */
+  readonly critical: boolean
+  /** The DNS names permitted, and the names below them; none when the extension permits no DNS name subtree. */
+  readonly dns: readonly string[]
+  /** The address ranges permitted: the address and its mask, as bytes (4 for IPv4, 16 for IPv6). */
+  readonly ips: readonly { readonly address: Uint8Array; readonly mask: Uint8Array }[]
+}
+
+/** The OID of name constraints, 2.5.29.30, as DER. */
+const NAME_CONSTRAINTS_OID = Buffer.from([0x06, 0x03, 0x55, 0x1d, 0x1e])
+
+/** One DER element: its tag, and where its content is. */
+interface Element {
+  readonly tag: number
+  readonly start: number
+  readonly end: number
+}
+
+function element(der: Uint8Array, at: number, limit: number): Element {
+  if (at + 2 > limit) throw new ServerCaError('Its DER is cut short.')
+  const tag = der[at] ?? 0
+  let length = der[at + 1] ?? 0
+  let start = at + 2
+  if (length & 0x80) {
+    const bytes = length & 0x7f
+    if (bytes === 0 || bytes > 4 || start + bytes > limit) throw new ServerCaError('Its DER has a length Fieldbook cannot read.')
+    length = 0
+    for (let index = 0; index < bytes; index += 1) length = length * 256 + (der[start + index] ?? 0)
+    start += bytes
+  }
+  if (start + length > limit) throw new ServerCaError('Its DER is cut short.')
+  return { tag, start, end: start + length }
+}
+
+function children(der: Uint8Array, parent: Element): Element[] {
+  const found: Element[] = []
+  for (let at = parent.start; at < parent.end; ) {
+    const child = element(der, at, parent.end)
+    found.push(child)
+    at = child.end
+  }
+  return found
+}
+
+/**
+ * The name constraints of a certificate, from its DER: `undefined` when it has none.
+ * @throws ServerCaError when its DER cannot be read.
+ */
+export function nameConstraintsOf(der: Uint8Array): NameConstraints | undefined {
+  const certificate = element(der, 0, der.length)
+  const [tbs] = children(der, certificate)
+  if (tbs === undefined) throw new ServerCaError('It is not a certificate Fieldbook can read.')
+  // The extensions are the [3] element at the end of the TBSCertificate.
+  const extensions = children(der, tbs).find((child) => child.tag === 0xa3)
+  if (extensions === undefined) return undefined
+  const [list] = children(der, extensions)
+  if (list === undefined) return undefined
+  for (const extension of children(der, list)) {
+    const parts = children(der, extension)
+    const oid = parts[0]
+    if (oid === undefined || !Buffer.from(der.subarray(oid.start - 2, oid.end)).equals(NAME_CONSTRAINTS_OID)) continue
+    const critical = parts.length === 3 && parts[1]?.tag === 0x01 && der[parts[1].start] !== 0
+    const value = parts[parts.length - 1]
+    if (value === undefined || value.tag !== 0x04) throw new ServerCaError('Its name constraints cannot be read.')
+    const inner = element(der, value.start, value.end)
+    const dns: string[] = []
+    const ips: { address: Uint8Array; mask: Uint8Array }[] = []
+    // Only the permitted subtrees ([0]); excluded ones ([1]) narrow it further, which only makes it safer.
+    for (const subtrees of children(der, inner).filter((child) => child.tag === 0xa0)) {
+      for (const subtree of children(der, subtrees)) {
+        const [base] = children(der, subtree)
+        if (base === undefined) continue
+        const bytes = der.subarray(base.start, base.end)
+        if (base.tag === 0x82) dns.push(Buffer.from(bytes).toString('latin1').toLowerCase())
+        else if (base.tag === 0x87 && (bytes.length === 8 || bytes.length === 32)) ips.push({ address: bytes.subarray(0, bytes.length / 2), mask: bytes.subarray(bytes.length / 2) })
+      }
+    }
+    return { critical, dns, ips }
+  }
+  return undefined
+}
+
+/**
+ * Whether a certificate authority can sign only for a narrow set of names that includes this server's host: name
+ * constraints marked critical that permit DNS names and addresses (so that neither kind is left open), none of them
+ * everything (an empty name, a /0), and among them the host the server is reached at. Outcrop's console makes its
+ * authority so; a StartOS root is not, and signs for anything.
+ * @param host - the server's host as a URL gives it: a name, an IPv4 address, or an IPv6 address in brackets.
+ */
+export function isLimitedTo(ca: { readonly der: Uint8Array }, host: string): boolean {
+  let constraints: NameConstraints | undefined
+  try {
+    constraints = nameConstraintsOf(ca.der)
+  } catch {
+    return false
+  }
+  if (constraints === undefined || !constraints.critical || constraints.dns.length === 0 || constraints.ips.length === 0) return false
+  if (constraints.dns.some((name) => name.replace(/^\./, '') === '')) return false
+  if (constraints.ips.some((range) => range.mask.every((byte) => byte === 0))) return false
+  const bare = host.replace(/^\[|\]$/g, '').toLowerCase()
+  const address = addressBytes(bare)
+  if (address !== undefined) {
+    return constraints.ips.some((range) => range.address.length === address.length && address.every((byte, index) => (byte & (range.mask[index] ?? 0)) === ((range.address[index] ?? 0) & (range.mask[index] ?? 0))))
+  }
+  return constraints.dns.some((name) => {
+    const permitted = name.replace(/^\./, '')
+    return bare === permitted || bare.endsWith(`.${permitted}`)
+  })
+}
+
+/** An IPv4 or IPv6 address as bytes; `undefined` for a name. */
+function addressBytes(host: string): Uint8Array | undefined {
+  if (isIPv4(host)) return Uint8Array.from(host.split('.').map(Number))
+  if (!isIPv6(host)) return undefined
+  const [head = '', tail = ''] = host.includes('::') ? host.split('::') : [host, '']
+  const groups = (part: string): string[] => (part === '' ? [] : part.split(':'))
+  let left = groups(head)
+  let right = groups(tail)
+  const last = (right.length > 0 ? right : left).at(-1) ?? ''
+  if (isIPv4(last)) {
+    const [a = 0, b = 0, c = 0, d = 0] = last.split('.').map(Number)
+    const replace = [((a << 8) | b).toString(16), ((c << 8) | d).toString(16)]
+    if (right.length > 0) right = [...right.slice(0, -1), ...replace]
+    else left = [...left.slice(0, -1), ...replace]
+  }
+  const all = host.includes('::') ? [...left, ...Array<string>(8 - left.length - right.length).fill('0'), ...right] : left
+  const bytes = new Uint8Array(16)
+  all.forEach((group, index) => {
+    const value = Number.parseInt(group, 16)
+    bytes[index * 2] = value >> 8
+    bytes[index * 2 + 1] = value & 0xff
+  })
+  return bytes
 }

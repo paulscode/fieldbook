@@ -29,19 +29,33 @@ export interface ServerFound {
 export class ServerProblem extends Error {
   override name = 'ServerProblem'
   readonly fix: readonly string[]
+  /** The server's certificate is not signed by the authority Fieldbook keeps for it. */
+  readonly certificate: boolean
 
-  constructor(message: string, fix: readonly string[] = []) {
+  constructor(message: string, fix: readonly string[] = [], certificate = false) {
     super(message)
     this.fix = fix
+    this.certificate = certificate
   }
 }
 
-/** What to do when HTTPS does not work: most often, this computer does not trust the server's certificate yet. */
-export const HTTPS_FIX = "If this computer does not trust the server's certificate yet, trust it (the Outcrop console's Connect page shows how), then run setup again; or use plain HTTP: --http."
+/**
+ * What to do when HTTPS does not work: give the server's plain HTTP address, from which setup fetches its own
+ * certificate authority for you to compare; or keep plain HTTP on purpose. Never a change to the system's store.
+ */
+export const HTTPS_FIX = "If the server signs its HTTPS with a certificate authority of its own, give its plain HTTP address (fieldbook setup --server http://NAME:PORT): setup fetches the authority there and has you compare its fingerprint with the console's. Or keep plain HTTP: --server NAME --http."
 
-/** What to do when the server's certificate is not signed by the authority Fieldbook keeps for it. */
-export function changedCaFix(host: string): string {
-  return `The server's certificate authority may have changed. Compare the fingerprint on the console's Connect page (HTTPS for apps), or what \`outcrop console ca\` prints on the server, then run fieldbook setup --server http://${host}:PORT (its plain HTTP address, 8080 unless it says otherwise) to fetch the new one; or use plain HTTP: --http.`
+/**
+ * What to do when the server's certificate is not signed by the authority Fieldbook keeps for it.
+ * @param httpUrl - the server's plain HTTP address, where config.json remembers it: setup fetches the authority there.
+ */
+export function changedCaFix(host: string, httpUrl?: string): string {
+  const compare = "Compare the fingerprint the console's Connect page (HTTPS for apps) shows, or that `outcrop console ca` prints on the server"
+  const fetch =
+    httpUrl === undefined
+      ? `Run fieldbook setup --server http://${host}:PORT (its plain HTTP address, 8080 unless it says otherwise): it fetches the authority there`
+      : `Run fieldbook setup again: it fetches the authority from ${httpUrl}`
+  return `The server's certificate authority may have changed. ${fetch} and shows its fingerprint to compare (without a terminal, give the console's: --ca-sha256 FINGERPRINT). ${compare}. Or keep plain HTTP: --server ${host} --http.`
 }
 
 export interface FindServerOptions {
@@ -82,7 +96,7 @@ export async function findServer(given: string, scheme: SchemeChoice, options: F
     return {
       url,
       health,
-      httpNote: `Using plain HTTP: ${candidate} did not work over HTTPS (${why}). The token and your prompts cross your network unencrypted; to use HTTPS, trust the server's certificate on this computer (its console shows how), then run fieldbook setup again.`,
+      httpNote: `Using plain HTTP: ${candidate} did not work over HTTPS (${why}). The token and your prompts cross your network unencrypted; the server gives no certificate authority of its own for Fieldbook to trust for it alone (an Outcrop server older than that, or one whose HTTPS is signed elsewhere).`,
     }
   }
 }
@@ -110,7 +124,7 @@ export async function outcropHealth(url: string, https: boolean, trust?: ServerT
   } catch (error) {
     const host = new URL(url).host
     if (error instanceof OutcropError && error.code === 'certificate' && trust !== undefined) {
-      throw new ServerProblem(`${error.message.replace(/\.?$/, '.')} Fieldbook trusts the certificate authority it keeps for ${host}, and the server's certificate is not signed by it.`, [changedCaFix(new URL(url).hostname)])
+      throw new ServerProblem(`${error.message.replace(/\.?$/, '.')} Fieldbook trusts the certificate authority it keeps for ${host}, and the server's certificate is not signed by it.`, [changedCaFix(new URL(url).hostname)], true)
     }
     if (error instanceof OutcropError && (error.code === 'unreachable' || error.code === 'timeout' || error.code === 'certificate')) {
       throw new ServerProblem(
@@ -138,3 +152,17 @@ export function describeFound(health: OutcropHealth): string {
     health.status === 'ok' && health.loaded !== false ? '' : health.status === 'loading' ? '; it is loading its model' : health.status === 'switching' ? '; it is switching presets' : `; it says "${health.status ?? 'nothing'}"`
   return `an Outcrop server (${facts.join(', ')})${state}`
 }
+
+/**
+ * What trusting the server's authority means, said where setup moves to it: Fieldbook's own requests trust it for the
+ * server alone; dsh (one Node process) for whatever the authority may sign; sandboxed commands not at all (the sandbox
+ * leaves NODE_EXTRA_CA_CERTS out); a command allowed to run outside the sandbox inherits it, which dsh cannot prevent.
+ */
+export function trustNote(limited: boolean): string {
+  return limited
+    ? "The agent (dsh) trusts it for whatever it may sign, and its name constraints keep that to this server's names and addresses. Commands in the sandbox do not get it; a command you let run outside the sandbox inherits it (NODE_EXTRA_CA_CERTS)."
+    : 'The agent (dsh) trusts it for every site it may sign, and so does a command you let run outside the sandbox (it inherits NODE_EXTRA_CA_CERTS); commands in the sandbox do not get it.'
+}
+
+/** The warning for an authority without name constraints that keep it to the server (a StartOS root). */
+export const UNLIMITED_NOTE = "This certificate authority is not limited to the server's names: whatever it signs, for any site, dsh and the commands you let run outside the sandbox will trust."

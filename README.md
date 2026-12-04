@@ -34,8 +34,8 @@ tar -xzf dist/fieldbook-setup-0.1.0-linux.tar.gz && cd fieldbook-setup-0.1.0-lin
 ```
 
 It pairs this computer with the server (it shows a code; you approve it in the Outcrop console), or asks for a token
-(or give it with `--token-file FILE`); moves to the server's HTTPS, trusting its certificate authority for that server
-alone once its fingerprint is confirmed (`setup/README.md`, "HTTPS"); installs everything in
+(or give it with `--token-file FILE`); moves to the server's HTTPS once the fingerprint of its certificate authority is
+confirmed, never putting it in the system's store (`setup/README.md`, "HTTPS", says who then trusts it); installs everything in
 `~/.local/share/fieldbook`; and ends by asking your server a first question: "Your server answered in 24 s (the first question is the slow one)."
 
 ## Use, check, remove

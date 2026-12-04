@@ -4,7 +4,7 @@
 // Node's --use-system-ca, so it trusts Node's own list and the system's store. The command then says what dsh would
 // find.
 import tls from 'node:tls'
-import { agentStatus, getHealth, getStatus, loadConfig, OutcropError, readToken, serverTrustOf } from '@fieldbook/shared'
+import { agentStatus, getHealth, getStatus, loadConfig, readToken, serverTrustOf } from '@fieldbook/shared'
 import type { OutcropHealth, OutcropStatus, ServerTrust } from '@fieldbook/shared'
 import { parseArgs } from '../args.ts'
 import { EXIT, pathsOf } from '../context.ts'
@@ -31,10 +31,10 @@ export async function statusCommand(argv: readonly string[], io: Io, options: St
   let trust: ServerTrust | undefined
   try {
     // The server's own certificate authority, for its origin alone, where config.json names one.
-    trust = await serverTrustOf(paths.serverCa, config)
+    trust = await serverTrustOf(paths, config)
     health = await getHealth(server, { timeoutMs: 5000, trust })
   } catch (error) {
-    healthError = error instanceof OutcropError ? error.message : String(error)
+    healthError = error instanceof Error ? error.message : String(error)
   }
   let status: OutcropStatus | null | undefined
   let statusError: string | undefined

@@ -5,7 +5,7 @@
 // is there before it writes, and dsh's patch is generated from config.json, never edited. With --dry-run it says what
 // it would do, and writes and starts nothing. Every step that fails ends the run with its own exit code.
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -25,13 +25,16 @@ import {
   guardCopyIn,
   HOW_TO_OPEN,
   howToApprove,
+  isLimitedTo,
   isPairingName,
   loadConfig,
   makeRunFolder,
   markStoppedOnPurpose,
   normalizeFingerprint,
+  normalizeServer,
   OutcropError,
   PairingError,
+  PairingLostError,
   pairingConnection,
   pairingName,
   planStart,
@@ -62,11 +65,11 @@ import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders,
 import { checkDshInstall, DSH_DOWNLOAD, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
-import { originOf, readTokenHost, tokenIsFor, writeTokenHost } from '../token-host.ts'
+import { originOf, readTokenCa, readTokenHost, tokenIsFor, writeTokenCa, writeTokenHost } from '../token-host.ts'
 import { NO_LOG, Report, tilde } from '../report.ts'
 import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, describeSandbox, fixApparmor, LONG_SOCKET_SEARCH_MS, realBwrap, sandboxRecordOf, searchSockets, socketsToKeep } from '../sandbox.ts'
 import type { SandboxFinding } from '../sandbox.ts'
-import { changedCaFix, describeFound, findServer, outcropHealth, ServerProblem } from '../server.ts'
+import { changedCaFix, describeFound, findServer, outcropHealth, ServerProblem, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import type { SchemeChoice, ServerFound } from '../server.ts'
 import { processSignals } from '../signals.ts'
 import { architectureName, freeSpace, gitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
@@ -88,10 +91,11 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
   --ca-sha256 FINGERPRINT
                      the SHA-256 fingerprint of the server's certificate authority, as the console's Connect page
                      (HTTPS for apps) or outcrop console ca on the server shows it: needed to move to HTTPS without
-                     a terminal to compare it on, unless pairing gives it.
+                     a terminal to compare it on, unless pairing gives it for an authority limited to the server.
   --https, --http    reach the server over HTTPS, or over plain HTTP. Without either: HTTPS where the server offers
-                     it, with its own certificate authority (trusted for this server alone, once its fingerprint is
-                     confirmed) or one this computer already trusts; otherwise HTTP.
+                     it, with its own certificate authority once its fingerprint is confirmed (Fieldbook's requests
+                     trust it for this server alone; the agent, for whatever it may sign), or one this computer
+                     already trusts; otherwise HTTP.
   --fix-sandbox      on Ubuntu 24.04 and later, add the AppArmor profile that lets the sandbox start, with sudo,
                      after showing it and what it costs.
   --yes              answer yes to every question (needed when there is no terminal to ask on).
@@ -189,6 +193,12 @@ class Setup {
   #httpsAfterPairing = false
   /** config.json already names this server, over plain HTTP. */
   #existingHttp = false
+  /** The exit code of a step that stops now: the server's (3) or the token's (4). */
+  #stepCode: number = EXIT.server
+  /** --pair, with a stored token that fits, pairs again to have the server give its authority's fingerprint. */
+  #pairAgain = false
+  /** This run stored a token pairing gave, so a step that stops after it says so. */
+  #pairedStored = false
 
   constructor(io: Io, options: SetupOptions) {
     this.#io = io
@@ -238,7 +248,7 @@ class Setup {
         return error.code
       }
       if (error instanceof Cancelled) {
-        report.say('\nSetup stopped at a question; nothing after that step was done.')
+        report.say(error.at === 'waiting' ? '\nSetup stopped while it waited for the approval; nothing after that step was done.' : '\nSetup stopped at a question; nothing after that step was done.')
         return EXIT.cancelled
       }
       throw error
@@ -405,6 +415,7 @@ class Setup {
   async #findServer(): Promise<Server> {
     const report = this.#report
     report.step(3, 'The server')
+    this.#stepCode = EXIT.server
     const current = await this.#currentConfig()
     let given = this.#options.server ?? current?.server.url
     if (given === undefined) {
@@ -414,26 +425,41 @@ class Setup {
     // A server set up with HTTPS stays on HTTPS unless asked otherwise: setup never moves it to HTTP silently.
     const sameHost = current !== undefined && sameServerHost(current.server.url, given)
     const scheme = this.#options.scheme === 'auto' && sameHost && current.server.url.startsWith('https://') ? 'https' : this.#options.scheme
-    // The authority kept for this server (server-ca.pem), for its HTTPS address.
+    // The authority kept for this server, for its HTTPS address.
     const kept = sameHost ? await this.#keptCa(current) : undefined
+    // Where the kept authority no longer works (its file is not as it should be, or the server's certificate is not
+    // signed by it), the authority is fetched again from the server's plain HTTP address, which config.json remembers.
+    const refetchFrom = sameHost && given === current.server.url && current.server.caSha256 !== undefined ? current.server.httpUrl : undefined
     let found: ServerFound
     try {
-      found = await findServer(given, scheme, { trust: kept?.trust })
+      if (kept === undefined && refetchFrom !== undefined) {
+        report.note(`Fetching the server's certificate authority again from ${refetchFrom}, to compare it with the one Fieldbook kept.`)
+        found = await findServer(refetchFrom, 'https')
+      } else {
+        try {
+          found = await findServer(given, scheme, { trust: kept?.trust })
+        } catch (error) {
+          if (!(error instanceof ServerProblem && error.certificate && refetchFrom !== undefined)) throw error
+          report.warn(error.message)
+          report.note(`Fetching the server's certificate authority again from ${refetchFrom}, to compare it with the one Fieldbook kept.`)
+          found = await findServer(refetchFrom, 'https')
+        }
+      }
     } catch (error) {
-      // The authority kept for it is not as it should be: fetched again over the server's plain HTTP address.
+      const hostName = new URL(normalizeServer(given)).hostname
       const again = kept === undefined && sameHost && current.server.caSha256 !== undefined && given.startsWith('https://')
-      if (error instanceof ServerProblem) throw new StepFailed(EXIT.server, error.message, again ? [changedCaFix(new URL(current.server.url).hostname)] : error.fix)
+      if (error instanceof ServerProblem) throw new StepFailed(EXIT.server, error.message, again ? [changedCaFix(hostName, current.server.httpUrl)] : error.fix)
       if (error instanceof ServerAddressError) throw new StepFailed(EXIT.server, error.message)
       throw error
     }
-    let server: Server = kept !== undefined && new URL(found.url).origin === kept.trust.origin ? { ...found, ca: kept.ca } : found
+    let server: Server = kept !== undefined && new URL(found.url).origin === kept.trust.origin ? { ...found, ca: kept.ca, httpUrl: current?.server.httpUrl } : found
     report.ok(`${server.url} is ${describeFound(server.health)}${server.ca === undefined ? '' : ", over HTTPS with the server's own certificate authority, which Fieldbook keeps for it"}`)
     this.#existingHttp = sameHost && current.server.url.startsWith('http://')
     if (server.offersCa !== undefined && scheme !== 'http') {
-      const expected = this.#options.caSha256 !== undefined ? { sha256: this.#options.caSha256, from: 'option' as const } : current?.server.caSha256 !== undefined && sameHost ? { sha256: current.server.caSha256, from: 'kept' as const } : undefined
-      if (expected === undefined && (await this.#willPair(server, current))) {
+      const expected = await this.#expectedCa(current, sameHost, server.url)
+      if (await this.#willPair(server, current, expected)) {
         this.#httpsAfterPairing = true
-        report.note("It offers HTTPS with a certificate authority of its own: Fieldbook moves to it once this computer is paired, checking the authority against the fingerprint pairing gives.")
+        report.note('It offers HTTPS with a certificate authority of its own: Fieldbook moves to it once this computer is paired, checking the authority against the fingerprint pairing gives.')
       } else {
         server = await this.#moveToHttps(server, server.offersCa.httpsUrl, expected)
       }
@@ -443,11 +469,25 @@ class Setup {
     return server
   }
 
+  /**
+   * The fingerprint the server's authority must have, where one came another way: --ca-sha256; the one config.json
+   * keeps for this server; or the one pairing gave with the token this computer has for it (token-ca).
+   */
+  async #expectedCa(current: FieldbookConfig | undefined, sameHost: boolean, serverUrl: string): Promise<Expected | undefined> {
+    if (this.#options.caSha256 !== undefined) return { sha256: this.#options.caSha256, from: 'option' }
+    if (current?.server.caSha256 !== undefined && sameHost) return { sha256: current.server.caSha256, from: 'kept' }
+    // The fingerprint kept with the stored token, for the server that token is for (a run that paired and stopped
+    // before config.json was written leaves only the token's own note of its server).
+    const paired = await readTokenCa(this.#paths)
+    if (paired === undefined || !(await tokenIsFor(this.#paths, serverUrl, current?.server.url)).ok) return undefined
+    return { sha256: paired, from: 'pairing' }
+  }
+
   /** The server's certificate authority Fieldbook keeps, where config.json names one and the file is that one. */
   async #keptCa(current: FieldbookConfig): Promise<{ readonly ca: ServerCa; readonly trust: ServerTrust } | undefined> {
     const expected = current.server.caSha256
     if (expected === undefined) return undefined
-    const read = await readServerCa(this.#paths.serverCa, expected)
+    const read = await readServerCa(this.#paths.serverCa(expected), expected)
     if (!read.ok) {
       this.#report.warn(read.problem.message.replace(/ Run fieldbook setup again:.*$/, ''))
       return undefined
@@ -456,41 +496,52 @@ class Setup {
   }
 
   /**
-   * Whether step 4 will pair: no token file, no stored token for this server, a server that can pair, and someone to
-   * approve it with (a terminal, or --pair).
+   * Whether step 4 will pair: no token file, a server that can pair, someone to approve it with (a terminal, or
+   * --pair), and either no stored token for this server, or --pair where no fingerprint of the server's authority came
+   * another way: pairing again brings one (the stored token is kept otherwise, and step 4 says so).
    */
-  async #willPair(server: Server, current: FieldbookConfig | undefined): Promise<boolean> {
+  async #willPair(server: Server, current: FieldbookConfig | undefined, expected: Expected | undefined): Promise<boolean> {
     if (this.#options.tokenFile !== undefined || !canPair(server.health)) return false
     if (!this.#io.interactive && !this.#options.pair) return false
     const stored = await readToken(this.#paths.credentialsFile).catch(() => undefined)
-    if (stored === undefined) return true
-    return !(await tokenIsFor(this.#paths, server.offersCa?.httpsUrl ?? server.url, current?.server.url)).ok
+    const fits = stored !== undefined && (await tokenIsFor(this.#paths, server.offersCa?.httpsUrl ?? server.url, current?.server.url)).ok
+    if (!fits) return expected === undefined
+    this.#pairAgain = this.#options.pair && (expected === undefined || expected.from === 'pairing')
+    return this.#pairAgain
   }
 
   /**
-   * Move to the server's HTTPS address, trusting the certificate authority it gives (fetched from its CA route) for
-   * that server alone: only once its fingerprint matches the one expected (from pairing, --ca-sha256, or the one kept
-   * before), or the person, comparing it with the console's, says it is the same; and only once the server answers
-   * over HTTPS with it. Nothing is written here: step 5 writes the authority and config.json.
+   * Move to the server's HTTPS address, trusting the certificate authority it gives (fetched from its CA route): only
+   * once its fingerprint matches one that came another way, and only once the server answers over HTTPS with it.
+   * The fingerprint pairing gave is enough by itself only for an authority whose name constraints keep it to this
+   * server's names (isLimitedTo); any other (a StartOS root) the person must compare at a terminal, or give with
+   * --ca-sha256, and setup says it is trusted beyond this server. Nothing is written here: step 5 writes the authority
+   * and config.json.
    */
-  async #moveToHttps(server: Server, httpsUrl: string, expected: { readonly sha256: string; readonly from: 'pairing' | 'option' | 'kept' } | undefined): Promise<Server> {
+  async #moveToHttps(server: Server, httpsUrl: string, expected: Expected | undefined): Promise<Server> {
     const report = this.#report
+    const code = this.#stepCode
     const host = new URL(server.url).hostname
+    // What is on disk when this step stops: pairing stored its token already.
+    const nothing = this.#pairedStored ? `Fieldbook trusts nothing it sent; it stored only the token pairing gave (in ${tilde(this.#paths.credentialsFile, this.#io.env)}), with the fingerprint pairing gave, which the next run checks the server's authority against.` : 'Fieldbook trusts nothing it sent, and wrote nothing.'
     let ca: ServerCa
     try {
       ca = await fetchServerCa(server.url, { timeoutMs: 10_000 })
     } catch (error) {
-      throw new StepFailed(EXIT.server, `${host} offers HTTPS, but Fieldbook could not fetch the certificate authority that signs it: ${error instanceof Error ? error.message : String(error)}`, [
-        'Run fieldbook setup again in a moment; or use plain HTTP: --http.',
+      throw new StepFailed(code, `${host} offers HTTPS, but Fieldbook could not fetch the certificate authority that signs it: ${error instanceof Error ? error.message : String(error)} ${this.#pairedStored ? nothing : ''}`.trim(), [
+        `Run fieldbook setup again in a moment; or keep plain HTTP: --server ${host} --http.`,
       ])
     }
+    const limited = isLimitedTo(ca, new URL(httpsUrl).hostname)
     let confirmed = false
     if (expected !== undefined && ca.sha256 === expected.sha256) {
-      confirmed = true
+      // Pairing's word is enough only for an authority that can sign for nothing but this server.
+      confirmed = expected.from !== 'pairing' || limited
+      if (!confirmed) report.warn(`The certificate authority ${host} gives has the fingerprint pairing gave, but it is not limited to this server's names: it can sign for any site. Fieldbook takes it only once you compare it with the console's.`)
     } else if (expected !== undefined && expected.from !== 'kept') {
-      const named = expected.from === 'pairing' ? "the fingerprint pairing gave" : 'the fingerprint given with --ca-sha256'
-      throw new StepFailed(EXIT.server, `The certificate authority ${host} sent is not the one ${named} names: its fingerprint is ${ca.sha256}, and ${expected.sha256} was expected. Something on the network may be between this computer and the server; Fieldbook trusts nothing it sent, and wrote nothing.`, [
-        "Compare the fingerprint on the console's Connect page (HTTPS for apps), or what `outcrop console ca` prints on the server, then run fieldbook setup again; or use plain HTTP: --http.",
+      const named = expected.from === 'pairing' ? 'the fingerprint pairing gave' : 'the fingerprint given with --ca-sha256'
+      throw new StepFailed(code, `The certificate authority ${host} sent is not the one ${named} names: its fingerprint is ${ca.sha256}, and ${expected.sha256} was expected. Something on the network may be between this computer and the server. ${nothing}`, [
+        `Compare the fingerprint on the console's Connect page (HTTPS for apps), or what \`outcrop console ca\` prints on the server, then run fieldbook setup again${expected.from === 'pairing' ? ' with --pair, to pair again,' : ''}; or keep plain HTTP: --server ${host} --http.`,
       ])
     } else if (expected !== undefined) {
       report.warn(`The server's certificate authority has changed: Fieldbook kept one with the fingerprint ${expected.sha256}, and ${host} now gives ${ca.sha256}.`)
@@ -505,15 +556,15 @@ class Setup {
             httpNote: `${host} offers HTTPS now, with a certificate authority of its own; Fieldbook stays on plain HTTP until its fingerprint is compared with ${where}. Run fieldbook setup in a terminal, or give it: --ca-sha256 FINGERPRINT.`,
           }
         }
-        throw new StepFailed(EXIT.server, `${host} offers HTTPS with a certificate authority of its own, and Fieldbook trusts it only once its fingerprint is compared with ${where}. There is no terminal to compare it on.`, [
-          'Give the fingerprint the console shows: --ca-sha256 FINGERPRINT; or pair this computer (--pair), which brings it; or use plain HTTP: --http.',
+        throw new StepFailed(code, `${host} offers HTTPS with a certificate authority of its own, and Fieldbook trusts it only once its fingerprint is compared with ${where}. There is no terminal to compare it on.${this.#pairedStored ? ` ${nothing}` : ''}`, [
+          `Give the fingerprint the console shows: --ca-sha256 FINGERPRINT${limited && !this.#pairedStored && canPair(server.health) ? '; or pair this computer (--pair), which brings it' : ''}; or keep plain HTTP: --server ${host} --http.`,
         ])
       }
       report.note(`${host} offers HTTPS with a certificate authority of its own. Before Fieldbook trusts it, compare its fingerprint with ${where}:`)
       report.more('', `SHA-256  ${ca.sha256}`, '')
       if (!(await this.#asker().yesNo('Is it the same fingerprint?', false))) {
-        throw new StepFailed(EXIT.server, 'The fingerprints differ, or were not compared, so Fieldbook trusts nothing the server sent, and wrote nothing.', [
-          'If they differ, something on the network may be between this computer and the server. Run fieldbook setup again once they match; or use plain HTTP: --http.',
+        throw new StepFailed(code, `The fingerprints differ, or were not compared. ${nothing}`, [
+          `If they differ, something on the network may be between this computer and the server. Run fieldbook setup again once they match; or keep plain HTTP: --server ${host} --http.`,
         ])
       }
     }
@@ -523,13 +574,14 @@ class Setup {
     try {
       health = await outcropHealth(httpsUrl, true, trust)
     } catch (error) {
-      throw new StepFailed(EXIT.server, `${httpsUrl} does not answer over HTTPS with the server's certificate authority: ${error instanceof Error ? error.message : String(error)}`, [
-        'Run fieldbook setup again in a moment; or use plain HTTP: --http.',
+      throw new StepFailed(code, `${httpsUrl} does not answer over HTTPS with the server's certificate authority: ${error instanceof Error ? error.message : String(error)}${this.#pairedStored ? ` ${nothing}` : ''}`, [
+        `Run fieldbook setup again in a moment; or keep plain HTTP: --server ${host} --http.`,
       ])
     }
-    report.ok(`HTTPS: ${httpsUrl} answers, signed by the server's own certificate authority (SHA-256 ${ca.sha256}), which Fieldbook and the agent trust for this server alone, never in the system's store`)
-    report.more(TRUST_NOTE)
-    return { url: httpsUrl, health, httpNote: undefined, ca }
+    report.ok(`HTTPS: ${httpsUrl} answers, signed by the server's own certificate authority (SHA-256 ${ca.sha256}), which Fieldbook's own requests trust for this server alone, never in the system's store`)
+    if (limited) report.more(trustNote(true))
+    else report.warn(UNLIMITED_NOTE, trustNote(false))
+    return { url: httpsUrl, health, httpNote: undefined, ca, httpUrl: server.url }
   }
 
   /** Step 4: this computer's token, which the server must accept: the one it has, one given, or one from pairing. */
@@ -537,6 +589,7 @@ class Setup {
     const report = this.#report
     const env = this.#io.env
     report.step(4, 'The token')
+    this.#stepCode = EXIT.token
     let server = found
     let stored: string | undefined
     try {
@@ -552,12 +605,17 @@ class Setup {
     if (this.#options.tokenFile !== undefined) {
       token = await readTokenFile(this.#options.tokenFile)
       from = 'file'
-    } else if (stored !== undefined && storedFits?.ok === true) {
+    } else if (stored !== undefined && storedFits?.ok === true && !this.#pairAgain) {
       token = stored
       from = 'stored'
+      if (this.#options.pair) report.note('--pair: this computer has a token for this server already, and the fingerprint of its certificate authority came another way, so the token is kept and no new one is asked for.')
     } else {
       const target = originOf(server.url) ?? server.url
-      const other = stored === undefined ? undefined : `This computer's token was stored for ${storedFits?.storedFor ?? 'another server'}, so Fieldbook does not send it to ${target}.`
+      const other = this.#pairAgain
+        ? '--pair: Fieldbook knows no fingerprint of the server\'s certificate authority but one pairing gave, so it pairs again to have the server give it with a new token.'
+        : stored === undefined
+          ? undefined
+          : `This computer's token was stored for ${storedFits?.storedFor ?? 'another server'}, so Fieldbook does not send it to ${target}.`
       const got = await this.#newToken(server, other)
       if (got === undefined) return { token: '', changed: false, status: null, server }
       ;({ token, server } = got)
@@ -583,8 +641,8 @@ class Setup {
           from = got.from
           continue
         }
-        throw new StepFailed(EXIT.token, `${from === 'stored' ? 'The token this computer has' : 'The token'} did not work: ${error.message}`, [
-          from === 'stored' ? 'Give a new one: --token-file FILE, or pair: --pair.' : from === 'paired' ? 'Run fieldbook setup again to pair again.' : 'Check that it is the whole token, for this server.',
+        throw new StepFailed(EXIT.token, `${from === 'stored' ? 'The token this computer has' : from === 'paired' ? 'The token pairing gave, which is stored,' : 'The token'} did not work: ${error.message}`, [
+          from === 'stored' ? 'Give a new one: --token-file FILE, or pair: --pair.' : from === 'paired' ? 'Run fieldbook setup again with --pair to pair again.' : 'Check that it is the whole token, for this server.',
         ])
       }
     }
@@ -603,6 +661,8 @@ class Setup {
       try {
         await writeToken(this.#paths.credentialsFile, token)
         await writeTokenHost(this.#paths, server.url)
+        // A token given another way came with no fingerprint from pairing.
+        await writeTokenCa(this.#paths, undefined)
       } catch (error) {
         if (!(error instanceof CredentialsError)) throw error
         throw new StepFailed(EXIT.token, error.message)
@@ -623,7 +683,10 @@ class Setup {
     const pairing = canPair(found.health)
     let server = found
     if (!this.#io.interactive) {
-      if (pairing && this.#options.pair) return this.#pair(server)
+      if (pairing && this.#options.pair) {
+        if (why !== undefined) report.note(why)
+        return this.#pair(server)
+      }
       const target = originOf(server.url) ?? server.url
       throw new StepFailed(EXIT.token, why ?? 'This computer has no token for the server.', [
         why === undefined
@@ -649,7 +712,7 @@ class Setup {
 
   /**
    * Pair: ask under this computer's name, show the code, wait for the approval (Ctrl-C stops), store the token as a
-   * pasted one is stored, then move to HTTPS with the fingerprint pairing gave.
+   * pasted one is stored, with the fingerprint pairing gave beside it, then move to HTTPS with that fingerprint.
    * @returns the token and the server; a token of '' when pairing is not open and the person chose to paste instead;
    * `undefined` in a dry run.
    */
@@ -667,6 +730,8 @@ class Setup {
     // One connection to one address for the whole pairing: the server gives the token only to the address that asked.
     const connection = pairingConnection(server.url)
     const options = { fetch: connection.fetch, trust: trustOf(server), timeoutMs: 15_000, signal: stop.signal }
+    const revoke = (tokenName: string | undefined): string =>
+      `The server may have made a token for this computer that nobody holds: revoke the token named "${tokenName ?? name}" in the Outcrop console (Tokens), then run fieldbook setup again.`
     let paired: PairedToken
     try {
       for (;;) {
@@ -687,24 +752,34 @@ class Setup {
         }
         this.#showCode(request, host)
         let minutesShown = Math.ceil((request.expiresAt - Date.now()) / 60_000)
-        const outcome = await waitForApproval(server.url, request, {
-          ...options,
-          onWaiting: (msLeft) => {
-            const minutes = Math.ceil(msLeft / 60_000)
-            if (minutes < minutesShown) {
-              minutesShown = minutes
-              report.note(`Still waiting for the approval (${minutes === 1 ? 'less than a minute' : `${minutes} min`} left)...`)
-            }
-          },
-          onTrouble: (error) => report.note(`The server did not answer (${error.message}); asking again.`),
-        })
+        let outcome
+        try {
+          outcome = await waitForApproval(server.url, request, {
+            ...options,
+            onWaiting: (msLeft) => {
+              const minutes = Math.ceil(msLeft / 60_000)
+              if (minutes < minutesShown) {
+                minutesShown = minutes
+                report.note(`Still waiting for the approval (${minutes <= 1 ? 'less than a minute' : `${minutes} min`} left)...`)
+              }
+            },
+            onTrouble: (error) => report.note(`The server did not answer (${error.message}); asking again.`),
+          })
+        } catch (error) {
+          if (stop.signal.aborted) throw this.#stoppedPairing()
+          // The server answered what no Outcrop server sends while this computer waited: if it had approved it, a
+          // token may be left that nobody holds.
+          if (error instanceof PairingLostError) throw new StepFailed(EXIT.token, `${error.message} Nothing was stored.`, [revoke(error.tokenName)])
+          if (error instanceof OutcropError) throw new StepFailed(EXIT.token, `Waiting for the approval stopped: ${error.message} Nothing was stored.`, [`If it was approved meanwhile: ${revoke(request.name)}`])
+          throw error
+        }
         if (outcome.state === 'approved') {
           paired = outcome.paired
           break
         }
         if (outcome.state === 'cancelled') throw this.#stoppedPairing()
         if (outcome.state === 'rejected') {
-          throw new StepFailed(EXIT.token, "The request to pair was rejected in the Outcrop console, so this computer has no token.", ['Run fieldbook setup again to ask again; or give a token made in the console: --token-file FILE.'])
+          throw new StepFailed(EXIT.token, 'The request to pair was rejected in the Outcrop console, so this computer has no token.', ['Run fieldbook setup again to ask again; or give a token made in the console: --token-file FILE.'])
         }
         const ended = outcome.state === 'expired' ? 'The request to pair ended before it was approved (pairing is open for ten minutes at most, and an approved token waits two to be collected).' : 'The server no longer knows the request to pair (it restarted, or answered it already).'
         if (!this.#io.interactive) throw new StepFailed(EXIT.token, ended, [`Start over: ${HOW_TO_OPEN} Then run setup again.`])
@@ -715,15 +790,17 @@ class Setup {
       unlisten()
       connection.close()
     }
-    // Stored at once, exactly as a pasted token is: the server gives it once.
+    // Stored at once, exactly as a pasted token is: the server gives it once. The fingerprint pairing gave goes beside
+    // it, for this run's move to HTTPS and, should that stop, the next run's.
     this.#log?.addSecret(paired.token)
     try {
       await writeToken(this.#paths.credentialsFile, paired.token)
       await writeTokenHost(this.#paths, server.url)
+      await writeTokenCa(this.#paths, paired.https?.caSha256 ?? undefined)
     } catch (error) {
-      if (!(error instanceof CredentialsError)) throw error
-      throw new StepFailed(EXIT.token, error.message)
+      throw new StepFailed(EXIT.token, `The token pairing gave could not be stored: ${error instanceof Error ? error.message : String(error)}`, [revoke(paired.name ?? name)])
     }
+    this.#pairedStored = true
     this.#changes.push('paired this computer and stored its token')
     const scopes = paired.scopes.length === 0 ? '' : `; it may use: ${paired.scopes.map((scope) => (scope === 'inference' ? 'the model' : scope === 'web' ? 'the web tools' : scope)).join(', ')}`
     const networks = paired.networks.length === 0 ? '' : `; from ${paired.networks.join(', ')}`
@@ -776,7 +853,7 @@ class Setup {
 
   #stoppedPairing(): Cancelled {
     this.#report.note('Stopped waiting for the approval. Nothing was stored; a token approved now is revoked by the server after two minutes.')
-    return new Cancelled()
+    return new Cancelled('waiting')
   }
 
   /** Step 5: config.json, install.json and the patch, each written only where it is not already so. */
@@ -790,25 +867,30 @@ class Setup {
     const base = defaultConfig(server.url)
     const config: FieldbookConfig = {
       ...base,
-      server: server.ca === undefined ? base.server : { ...base.server, caSha256: server.ca.sha256 },
+      server: server.ca === undefined ? base.server : { ...base.server, caSha256: server.ca.sha256, ...(server.httpUrl === undefined ? {} : { httpUrl: server.httpUrl }) },
       model: modelOf(server, token.status, base.model),
       options: { commandsNetwork: network, useAgentsHome: current?.options.useAgentsHome ?? base.options.useAgentsHome },
     }
     const networkWords = network === 'ask' ? 'commands ask before using the network' : 'commands may use the network ("Allowed")'
-    // The server's certificate authority before config.json, which names it: config.json never names one not there.
+    // The server's certificate authority before config.json, in a file named after its fingerprint: a run stopped
+    // between the two leaves config.json naming the file it named before, which is still there.
     const ca = server.ca
     if (ca !== undefined) {
-      const kept = await readServerCa(this.#paths.serverCa, ca.sha256)
-      await this.#write("the server's certificate authority", kept.ok, `SHA-256 ${ca.sha256}, trusted for ${new URL(server.url).host} alone`, () => writeServerCa(this.#paths.serverCa, ca), this.#paths.serverCa)
-    } else if (existsSync(this.#paths.serverCa)) {
-      if (this.#options.dryRun) report.note(`Would remove ${tilde(this.#paths.serverCa, env)}: the server's certificate authority is no longer used.`)
-      else {
-        await rm(this.#paths.serverCa, { force: true })
-        report.ok(`Removed ${tilde(this.#paths.serverCa, env)}: the server's certificate authority is no longer used`)
-        this.#changes.push("removed the server's certificate authority")
-      }
+      const file = this.#paths.serverCa(ca.sha256)
+      const kept = await readServerCa(file, ca.sha256)
+      const scope = isLimitedTo(ca, new URL(server.url).hostname) ? `which its name constraints keep to ${new URL(server.url).hostname}` : 'not limited to the server\'s names'
+      await this.#write("the server's certificate authority", kept.ok, `SHA-256 ${ca.sha256}, ${scope}`, () => writeServerCa(file, ca), file)
     }
     await this.#write('config.json', current !== undefined && canonicalJson(current) === canonicalJson(config), `server ${config.server.url}, ${networkWords}`, () => saveConfig(this.#paths.configJson, config), this.#paths.configJson)
+    // Then every other authority's file goes: the one config.json named before, or one a stopped run left.
+    for (const stale of await staleServerCas(this.#paths.configDir, ca === undefined ? undefined : this.#paths.serverCa(ca.sha256))) {
+      if (this.#options.dryRun) report.note(`Would remove ${tilde(stale, env)}: that certificate authority is no longer used.`)
+      else {
+        await rm(stale, { force: true })
+        report.ok(`Removed ${tilde(stale, env)}: that certificate authority is no longer used`)
+        this.#changes.push('removed a certificate authority no longer used')
+      }
+    }
     if (current !== undefined && current.options.commandsNetwork !== network) {
       report.note(network === 'ask' ? 'The sandbox works now, so commands ask before using the network again.' : 'The sandbox cannot keep commands off the network here, so "Commands and the network" is now "Allowed".')
     }
@@ -1121,6 +1203,15 @@ export function modelOf(server: ServerFound, status: OutcropStatus | null, fallb
   return { id, contextWindow, images: server.health.images ?? fallback.images }
 }
 
+/** The files of server certificate authorities in the config folder (server-ca-*.pem, server-ca.pem) but `keep`. */
+async function staleServerCas(configDir: string, keep: string | undefined): Promise<string[]> {
+  const names = await readdir(configDir).catch(() => [] as string[])
+  return names
+    .filter((name) => /^server-ca(-[0-9a-f]{16})?\.pem$/.test(name))
+    .map((name) => join(configDir, name))
+    .filter((file) => file !== keep)
+}
+
 /** Whether two addresses name the same host, whatever their scheme and port. */
 function sameServerHost(configured: string, given: string): boolean {
   try {
@@ -1131,17 +1222,22 @@ function sameServerHost(configured: string, given: string): boolean {
   }
 }
 
-/** The server as setup has found it: with its own certificate authority, where Fieldbook trusts that for it. */
-type Server = ServerFound & { readonly ca?: ServerCa | undefined }
+/**
+ * The server as setup has found it: with its own certificate authority, where Fieldbook trusts that for it, and the
+ * plain HTTP address it moved to HTTPS from, where it did.
+ */
+type Server = ServerFound & { readonly ca?: ServerCa | undefined; readonly httpUrl?: string | undefined }
+
+/** A fingerprint the server's authority must have, and where it came from. */
+interface Expected {
+  readonly sha256: string
+  readonly from: 'pairing' | 'option' | 'kept'
+}
 
 /** What Fieldbook's requests to the server trust beyond the computer's own: its authority, for its origin alone. */
 function trustOf(server: Server): ServerTrust | undefined {
   return server.ca === undefined ? undefined : { origin: new URL(server.url).origin, ca: server.ca.pem }
 }
-
-/** What trusting the server's authority means for the commands the agent runs, said where setup moves to it. */
-export const TRUST_NOTE =
-  "The commands the agent runs inherit that trust (NODE_EXTRA_CA_CERTS): Node programs among them trust this authority too. Outcrop's own authority can sign only for this server's names and addresses; a StartOS root authority, for the StartOS server's."
 
 /** The options of a run, for the log: never the token, which no option holds. */
 function describeOptions(options: SetupOptions): string {

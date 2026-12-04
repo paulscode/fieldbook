@@ -141,7 +141,7 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
   const patchOptions = { appVersion, sandboxRunner: sandbox, guardPlugin }
   const patch = generatePatch(config, patchOptions)
   const homes = { dshHome: paths.dshHome, agentsHome: paths.agentsHome, useAgentsHome: config.options.useAgentsHome }
-  const serverCa = config.server.caSha256 === undefined ? undefined : { file: paths.serverCa, sha256: config.server.caSha256 }
+  const serverCa = config.server.caSha256 === undefined ? undefined : { file: paths.serverCa(config.server.caSha256), sha256: config.server.caSha256 }
   // The fingerprint the file has now, for the plan's own: a file that is not the one config.json names fails the checks.
   const caNow = serverCa === undefined ? undefined : await readServerCa(serverCa.file, serverCa.sha256)
   const serverCaSha256 = caNow === undefined ? undefined : caNow.ok ? caNow.ca.sha256 : `not-as-named:${caNow.problem.code}`

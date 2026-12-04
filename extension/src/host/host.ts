@@ -1173,7 +1173,7 @@ function serverView(monitor: ServerMonitor | undefined): ServerView | undefined 
 async function defaultMonitor(paths: FieldbookPaths): Promise<ServerMonitor | undefined> {
   const config = await loadConfig(paths.configJson)
   if (config === undefined) return undefined
-  return new ServerMonitor({ serverUrl: config.server.url, token: () => readToken(paths.credentialsFile), trust: () => serverTrustOf(paths.serverCa, config) })
+  return new ServerMonitor({ serverUrl: config.server.url, token: () => readToken(paths.credentialsFile), trust: () => serverTrustOf(paths, config) })
 }
 
 function message(error: unknown): string {

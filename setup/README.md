@@ -79,42 +79,52 @@ computer's name (its host name, which you can change), for the model only, and s
 ```
 
 Approve it where the code matches, by typing its last four characters. The token comes straight to this computer and
-is stored as a pasted one is. Rejected, or not approved in time, setup says so and asks whether to start again. Over
-plain HTTP, someone on the network can read the token as it comes, as they could read a pasted token on every request
-after; setup then moves to HTTPS (below), with the fingerprint pairing gives, so that what follows is encrypted.
+is stored as a pasted one is, with the fingerprint of the certificate authority pairing gave beside it. Rejected in the
+console, setup stops and says so (run it again to ask again); not approved in time, or forgotten by the server (it
+restarted), setup says so and, at a terminal, asks whether to start again. Setup shows a code only in the form Outcrop
+makes one, and a name only when a token could have it. If the server approves and then sends an answer Fieldbook
+cannot use, setup names the token to revoke in the console. Over plain HTTP, someone on the network can read the token
+as it comes, as they could read a pasted token on every request after; setup then moves to HTTPS (below), so that what
+follows is encrypted.
 
 ## HTTPS
 
-Outcrop's API answers over HTTPS too, signed by a certificate authority of its own (the console's, which can sign only
-for the server's own names and addresses; on StartOS, StartOS's root). Setup uses it by default, without putting
-anything in the system's store:
+Outcrop's API answers over HTTPS too, signed by a certificate authority of its own: the console's, whose name
+constraints let it sign only for the server's own names and addresses; or, on StartOS, StartOS's root, which can sign
+for any site. Setup uses it by default, without putting anything in the system's store:
 
 - It fetches the authority from the server and trusts it only once its SHA-256 fingerprint matches one that came
-  another way: the one pairing gives, the one given with `--ca-sha256`, or, at a terminal, the one you compare with
-  the console's Connect page (HTTPS for apps) or with what `outcrop console ca` prints on the server. Then it checks
-  that the server answers over HTTPS with it, before it writes anything.
-- It keeps the authority in `server-ca.pem` beside `config.json` (readable by you alone), its fingerprint in
-  `config.json`, and trusts it for that server's address only: Fieldbook's own requests add it to the certificates
-  the computer trusts for that one address, and the agent gets it as `NODE_EXTRA_CA_CERTS`. The check before every
-  start of the agent refuses a `server-ca.pem` that is not the one `config.json` names, or that others may change.
-- **The commands the agent runs inherit `NODE_EXTRA_CA_CERTS`**, so Node programs among them trust that authority
-  too. For Outcrop's own, that is narrow (it signs only for this server); for a StartOS root, wider (anything that
-  StartOS server signs).
+  another way: the one given with `--ca-sha256`, or, at a terminal, the one you compare with the console's Connect
+  page (HTTPS for apps) or with what `outcrop console ca` prints on the server; or the one pairing gives, but only
+  for an authority whose name constraints (marked critical, for names and addresses both) keep it to this server.
+  Then it checks that the server answers over HTTPS with it, before it writes anything. An authority that is not
+  limited so, setup says plainly.
+- It keeps the authority beside `config.json`, in `server-ca-<the start of its fingerprint>.pem` (readable by you
+  alone), with its fingerprint, and the server's plain HTTP address, in `config.json`. The check before every start of
+  the agent refuses an authority file that is not the one `config.json` names, or that others may change.
+- **Who trusts it.** Fieldbook's own requests (setup, doctor, status, uninstall, the extension's) add it to the
+  certificates the computer trusts, for the server's address alone. The agent, dsh, gets it as `NODE_EXTRA_CA_CERTS`,
+  which Node applies to every connection: dsh trusts it for whatever it may sign. For Outcrop's own authority that is
+  the server alone; for a StartOS root it is any site. Commands the agent runs in the sandbox do not get the variable
+  (the sandbox leaves it out, and the file is out of their sight). A command you let run outside the sandbox inherits
+  it, and so trusts the authority as dsh does: dsh gives such commands its own environment less only names that look
+  like secrets, and Fieldbook cannot have it leave this one out.
 - A server whose certificate this computer already trusts (a public one, or an authority you added to the system)
   is used over HTTPS as it is, with no file of Fieldbook's.
 
 Without a terminal and without a fingerprint, a first setup stops and says how to give one (`--ca-sha256`, or
 `--pair`); an install on plain HTTP from before stays there, and setup and `fieldbook doctor` say the server offers
-HTTPS. `--http` keeps plain HTTP on purpose. When the server's authority changes, doctor says so; compare the new
-fingerprint with the console's, and run `fieldbook setup --server http://YOUR-SERVER.local:8080` (its plain HTTP
-address) to fetch it.
+HTTPS. `--server NAME --http` keeps plain HTTP on purpose (with a token for it: one stored for HTTPS is not sent over
+plain HTTP). When the kept authority no longer works (its file was changed, or the server's authority changed), setup
+fetches it again from the server's plain HTTP address and compares it with the fingerprint it kept, asking you when
+they differ; doctor says what happened.
 
 ## Where it puts things
 
 | Folder | What |
 | --- | --- |
 | `~/.local/share/fieldbook` | Node, DeepSeek Harness and Fieldbook's core, each in a folder of its version; dsh's own home (your sessions, and the token in `.credentials.yaml`); `install.json` |
-| `~/.config/fieldbook` | `config.json` (the server, and how commands may use the network), `dsh.patch.yml`, generated from it, and `server-ca.pem`, the server's certificate authority, where it has one |
+| `~/.config/fieldbook` | `config.json` (the server, and how commands may use the network), `dsh.patch.yml`, generated from it, and `server-ca-*.pem`, the server's certificate authority, where it has one |
 | `~/.local/state/fieldbook` | `setup.log`, `agent.log`, doctor's reports |
 | `~/.cache/fieldbook` | downloads, and npm's cache |
 | `~/.local/bin/fieldbook` | the command |

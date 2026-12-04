@@ -252,7 +252,7 @@ function retryAfter(value: string | null): number | undefined {
 /** The errors of a certificate that cannot be trusted, as Node's TLS names them, on the error or the one it wraps. */
 function isCertificateError(error: unknown): boolean {
   const codes = [error, error instanceof Error ? error.cause : undefined].map((entry) => (entry !== null && typeof entry === 'object' && 'code' in entry ? String(entry.code) : ''))
-  return codes.some((code) => /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|ALTNAME/.test(code))
+  return codes.some((code) => /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|ALTNAME|SUBTREE|NAME_CONSTRAINT/.test(code))
 }
 
 function describe(error: unknown): string {

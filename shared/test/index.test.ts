@@ -172,6 +172,8 @@ const PUBLIC_API: string[] = [
   'fetchServerCa',
   'fingerprintOf',
   'isFingerprint',
+  'isLimitedTo',
+  'nameConstraintsOf',
   'normalizeFingerprint',
   'parseServerCa',
   'readServerCa',

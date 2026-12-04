@@ -21,7 +21,7 @@ const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
 const REPO_GUARD = fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))
 // Obviously not real.
 const TOKEN = 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv'
-const HEALTH = { status: 'ok', service: 'strata', model: 'qwen3.8-flash-next', max_context: 262144, images: true, loaded: true, api_key: true, auth: 'enforced', gateway: '0.1.0', features: ['status'] }
+let HEALTH: Record<string, unknown> = { status: 'ok', service: 'strata', model: 'qwen3.8-flash-next', max_context: 262144, images: true, loaded: true, api_key: true, auth: 'enforced', gateway: '0.1.0', features: ['status'] }
 const STATUS = { engine: { state: 'ready', preset: 'speed' }, speed: { reads_tok_s: 198.4, writes_tok_s: 44 }, you: { token: { name: 'your-laptop', scopes: ['inference'] } } }
 
 /** Whether bwrap can make its sandbox here (not on stock Ubuntu 24.04 without the profile, nor in most containers). */
@@ -238,10 +238,10 @@ describe('fieldbook doctor and the server\'s own certificate authority', () => {
     return spawnSync('openssl', args, { encoding: 'utf8' }).status === 0
   }
   /** An authority, and a certificate for 127.0.0.1 it signed, in the test's folder; false without openssl. */
-  function authority(name: string): boolean {
+  function authority(name: string, constraints?: string): boolean {
     return (
-      openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at(`${name}.key`), '-out', at(`${name}.pem`), '-days', '2', '-subj', `/CN=${name}, throwaway`, '-addext', 'basicConstraints=critical,CA:TRUE') &&
-      openssl('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at(`${name}-server.key`), '-out', at(`${name}-server.csr`), '-subj', '/CN=127.0.0.1') &&
+      openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at(`${name}.key`), '-out', at(`${name}.pem`), '-days', '2', '-subj', `/CN=${name}, throwaway`, '-addext', 'basicConstraints=critical,CA:TRUE', ...(constraints === undefined ? [] : ['-addext', `nameConstraints=critical,${constraints}`])) &&
+      openssl('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at(`${name}-server.key`), '-out', at(`${name}-server.csr`), '-subj', '/CN=localhost') &&
       (writeFileSync(at('san.cnf'), 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n'), true) &&
       openssl('x509', '-req', '-in', at(`${name}-server.csr`), '-CA', at(`${name}.pem`), '-CAkey', at(`${name}.key`), '-CAcreateserial', '-out', at(`${name}-server.pem`), '-days', '1', '-extfile', at('san.cnf'))
     )
@@ -251,7 +251,7 @@ describe('fieldbook doctor and the server\'s own certificate authority', () => {
   it.skipIf(!hasOpenssl)('checks the file, HTTPS with it, and says what to do when the server is no longer signed by it', async () => {
     const { createServer: createHttpsServer } = await import('node:https')
     const { parseServerCa, writeServerCa } = await import('@fieldbook/shared')
-    expect(authority('ours') && authority('theirs')).toBe(true)
+    expect(authority('ours', 'permitted;DNS:localhost,permitted;IP:127.0.0.1/255.255.255.255') && authority('theirs')).toBe(true)
     let signer = 'ours'
     const handler = (request: IncomingMessage, response: ServerResponse): void => {
       const json = (status: number, body: unknown): void => void response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
@@ -268,7 +268,7 @@ describe('fieldbook doctor and the server\'s own certificate authority', () => {
       const configure = async (): Promise<void> => saveConfig(paths.configJson, { ...defaultConfig(httpsUrl()), server: { url: httpsUrl(), caSha256: ca.sha256 } })
       await setUp()
       await configure()
-      await writeServerCa(paths.serverCa, ca)
+      await writeServerCa(paths.serverCa(ca.sha256), ca)
       const line = async (id: string): Promise<string> => {
         const found = await runChecks(io(), paths, { question: false })
         return found.checks
@@ -276,21 +276,23 @@ describe('fieldbook doctor and the server\'s own certificate authority', () => {
           .map((entry) => [`${entry.mark} ${entry.headline}`, ...entry.lines].join('\n'))
           .join('\n')
       }
-      expect(await line('https')).toBe(`ok HTTPS with the server's own certificate authority (SHA-256 ${ca.sha256}), trusted for 127.0.0.1:${new URL(httpsUrl()).port} alone\nThe commands the agent runs inherit that trust (NODE_EXTRA_CA_CERTS).`)
+      expect(await line('https')).toBe(
+        `ok HTTPS with the server's own certificate authority (SHA-256 ${ca.sha256}), which Fieldbook's requests trust for 127.0.0.1:${new URL(httpsUrl()).port} alone\nThe agent (dsh) trusts it for whatever it may sign, and its name constraints keep that to this server's names and addresses. Commands in the sandbox do not get it; a command you let run outside the sandbox inherits it (NODE_EXTRA_CA_CERTS).`,
+      )
       expect(await line('server')).toMatch(/^ok The server answers: https:\/\/127\.0\.0\.1:\d+, Outcrop .*over HTTPS/)
       // The server signed by another authority now.
       signer = 'theirs'
       await configure()
-      expect(await line('server')).toMatch(/^fail The server's certificate authority changed: its certificate is not signed by the one Fieldbook keeps for it .*\nThe server's certificate authority may have changed\. Compare the fingerprint on the console's Connect page \(HTTPS for apps\), or what `outcrop console ca` prints on the server, then run fieldbook setup --server http:\/\/127\.0\.0\.1:PORT/s)
+      expect(await line('server')).toMatch(/^fail The server's certificate authority changed: its certificate is not signed by the one Fieldbook keeps for it .*\nThe server's certificate authority may have changed\. Run fieldbook setup --server http:\/\/127\.0\.0\.1:PORT \(its plain HTTP address, 8080 unless it says otherwise\): it fetches the authority there and shows its fingerprint to compare/s)
       // The file changed, or open to others.
       signer = 'ours'
       await configure()
-      writeFileSync(paths.serverCa, readFileSync(at('theirs.pem')), { mode: 0o600 })
-      expect(await line('https')).toMatch(/^fail .*server-ca\.pem is not the certificate authority config\.json names: its fingerprint is [0-9A-F:]+, and config\.json's is [0-9A-F:]+\.\nRun fieldbook setup again: it fetches the server's certificate authority anew/)
+      writeFileSync(paths.serverCa(ca.sha256), readFileSync(at('theirs.pem')), { mode: 0o600 })
+      expect(await line('https')).toMatch(/^fail .*server-ca-[0-9a-f]{16}\.pem is not the certificate authority config\.json names: its fingerprint is [0-9A-F:]+, and config\.json's is [0-9A-F:]+\.\nRun fieldbook setup again: it fetches the server's certificate authority anew/)
       expect(await line('server')).toBe("fail The server's certificate cannot be checked: the certificate authority Fieldbook keeps for it is not as it should be (below).")
-      await writeServerCa(paths.serverCa, ca)
+      await writeServerCa(paths.serverCa(ca.sha256), ca)
       const { chmodSync } = await import('node:fs')
-      chmodSync(paths.serverCa, 0o644)
+      chmodSync(paths.serverCa(ca.sha256), 0o644)
       expect(await line('https')).toMatch(/may be read or changed by others \(mode 644; Fieldbook writes it 600\)\./)
     } finally {
       for (const each of servers) {
@@ -304,5 +306,39 @@ describe('fieldbook doctor and the server\'s own certificate authority', () => {
     await setUp()
     const found = await runChecks(io(), paths, { question: false })
     expect(found.checks.find((entry) => entry.id === 'https')).toMatchObject({ mark: 'warn', headline: 'Plain HTTP: the server offers no HTTPS that Fieldbook knows of, so the token and your prompts cross the network unencrypted.' })
+    const before = HEALTH
+    HEALTH = { ...HEALTH, https: { port: 8443, ca: '/v1/outcrop/ca.crt' } }
+    try {
+      const offered = await runChecks(io(), paths, { question: false })
+      expect(offered.checks.find((entry) => entry.id === 'https')).toMatchObject({
+        mark: 'warn',
+        headline: 'The server offers HTTPS, and Fieldbook uses plain HTTP: the token and your prompts cross the network unencrypted, and a device on it could pose as the server.',
+        lines: ["Run fieldbook setup to move to HTTPS (you compare the fingerprint of the server's certificate authority with the console's); fieldbook setup --server NAME --http keeps plain HTTP on purpose."],
+      })
+    } finally {
+      HEALTH = before
+    }
+  })
+
+  it.skipIf(spawnSync('openssl', ['version']).status !== 0)('says plainly when the authority it keeps is not limited to the server', async () => {
+    const { createServer: createHttpsServer } = await import('node:https')
+    const { parseServerCa, writeServerCa } = await import('@fieldbook/shared')
+    expect(authority('open')).toBe(true)
+    const server = createHttpsServer({ key: readFileSync(at('open-server.key')), cert: readFileSync(at('open-server.pem')) }, (_request, response) => void response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(HEALTH)))
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const url = `https://127.0.0.1:${(server.address() as AddressInfo).port}`
+      const ca = parseServerCa(readFileSync(at('open.pem'), 'utf8'))
+      await setUp()
+      await saveConfig(paths.configJson, { ...defaultConfig(url), server: { url, caSha256: ca.sha256 } })
+      await writeServerCa(paths.serverCa(ca.sha256), ca)
+      const found = await runChecks(io(), paths, { question: false })
+      const https = found.checks.find((entry) => entry.id === 'https')
+      expect(https?.mark).toBe('warn')
+      expect(https?.headline).toContain("This certificate authority is not limited to the server's names")
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 })

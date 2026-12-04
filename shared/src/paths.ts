@@ -65,10 +65,12 @@ export interface FieldbookPaths {
   /** dsh's configuration, generated from `config.json`. Never edited by hand. */
   readonly patchFile: string
   /**
-   * The server's own certificate authority, PEM, mode 0600, where config.json's `server.caSha256` names one: trusted
-   * for that server alone, by Fieldbook's requests and by dsh (server-ca.ts).
+   * The server's own certificate authority, PEM, mode 0600, where config.json's `server.caSha256` names one, in a file
+   * named after the start of that fingerprint: a run stopped between writing it and writing config.json leaves
+   * config.json naming the file it named before. Fieldbook's requests trust it for the server alone; dsh, for whatever
+   * it may sign (server-ca.ts).
    */
-  readonly serverCa: string
+  readonly serverCa: (sha256: string) => string
   /** The `fieldbook` command. */
   readonly binLink: string
   /** The private copies of Node, one folder for each version: Node as nodejs.org publishes it. */
@@ -182,7 +184,7 @@ function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: 
     agentLog: join(stateDir, 'agent.log'),
     configJson: join(configDir, 'config.json'),
     patchFile: join(configDir, 'dsh.patch.yml'),
-    serverCa: join(configDir, 'server-ca.pem'),
+    serverCa: (sha256) => join(configDir, `server-ca-${sha256.replace(/:/g, '').slice(0, 16).toLowerCase()}.pem`),
     binLink: join(binDir, 'fieldbook'),
     nodeFolder,
     dshFolder,
