@@ -150,6 +150,19 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
     expect(result.stdout).toContain('node options: []')
   })
 
+  it.skipIf(process.getuid?.() === 0)("says, with a code of its own, when Fieldbook's folders cannot be made where they go", () => {
+    const locked = join(root, 'locked')
+    mkdirSync(locked)
+    chmodSync(locked, 0o555)
+    try {
+      const result = spawnSync(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: join(root, 'home'), FIELDBOOK_HOME: join(locked, 'fb') } })
+      expect(result.status).toBe(29)
+      expect(result.stderr).toMatch(/^setup\.sh: Fieldbook's folders cannot be made in .*locked\/fb: you may not write there, it is on a read-only file system, or the disk is full\. .*FIELDBOOK_HOME=/m)
+    } finally {
+      chmodSync(locked, 0o755)
+    }
+  })
+
   it('says the download failed, with what to do, when the archive is not there yet', () => {
     const result = bootstrap(['--yes'], { cached: false })
     expect(result.status).toBe(24)

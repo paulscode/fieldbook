@@ -16,7 +16,8 @@
 #   22  no glibc, or one older than 2.28   27  this folder is not a whole release bundle
 #   23  a tool it needs is missing         28  HOME or FIELDBOOK_HOME does not say where Fieldbook goes, or
 #                                              FIELDBOOK_HOME is not a folder Fieldbook may use
-#   24  the download failed
+#   24  the download failed                29  Fieldbook's folders cannot be written (no permission, a read-only
+#                                              file system, a full disk)
 set -eu
 unset CDPATH
 
@@ -65,7 +66,8 @@ for arg in "$@"; do
       say "It installs Node $NODE_VERSION for Fieldbook, then runs fieldbook setup with these options."
       say "Its own exit codes: 20 not Linux, 21 not x86-64 or arm64, 22 no glibc 2.28 or newer, 23 a tool missing"
       say "(curl or wget, tar, xz, sha256sum), 24 the download failed, 25 the archive is not the pinned one, 26 it"
-      say "could not be unpacked, 27 the bundle is not whole, 28 HOME or FIELDBOOK_HOME is not usable."
+      say "could not be unpacked, 27 the bundle is not whole, 28 HOME or FIELDBOOK_HOME is not usable, 29 Fieldbook's"
+      say "folders cannot be written (no permission, a read-only file system, a full disk)."
       say "fieldbook setup --help says the rest, once Node is installed."
       exit 0
       ;;
@@ -93,13 +95,6 @@ minor=${glibc#*.}
 minor=${minor%%.*}
 if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 28 ]; }; then
   fail 22 "this system has glibc $glibc, and Node $NODE_VERSION needs 2.28 or newer (Ubuntu 20.04, Debian 10, Fedora 29 or later)."
-fi
-if command -v curl > /dev/null 2>&1; then
-  fetch=curl
-elif command -v wget > /dev/null 2>&1; then
-  fetch=wget
-else
-  fail 23 'it needs curl or wget to download Node: install one (sudo apt install curl, or sudo dnf install curl), then run it again.'
 fi
 for tool in tar xz sha256sum; do
   command -v "$tool" > /dev/null 2>&1 || fail 23 "it needs $tool: install it (the package is xz-utils for xz on Debian and Ubuntu, xz on Fedora), then run it again."
@@ -175,14 +170,31 @@ pinned() {
   printf '%s  %s\n' "$sha" "$1" | sha256sum -c - > /dev/null 2>&1
 }
 
-# Download the archive to $1, and check it.
+# Download the archive to $1, and check it. curl or wget is needed only here: a Node already whole is not downloaded.
 download() {
+  if command -v curl > /dev/null 2>&1; then
+    fetch=curl
+  elif command -v wget > /dev/null 2>&1; then
+    fetch=wget
+  else
+    fail 23 'it needs curl or wget to download Node: install one (sudo apt install curl, or sudo dnf install curl), then run it again.'
+  fi
   say "Downloading Node $NODE_VERSION for $arch from nodejs.org..."
   rm -f "$1"
+  status=0
   case $fetch in
-    curl) curl -fsSL --proto '=https' --retry 3 -o "$1" "$url" || fail 24 "the download of $url failed. Check the network connection (and the proxy, if one is set), then run setup.sh again." ;;
-    wget) wget -q --https-only -O "$1" "$url" || fail 24 "the download of $url failed. Check the network connection (and the proxy, if one is set), then run setup.sh again." ;;
+    curl) curl -fsSL --proto '=https' --retry 3 -o "$1" "$url" || status=$? ;;
+    wget) wget -q --https-only -O "$1" "$url" || status=$? ;;
   esac
+  # curl's 23 and wget's 3: what came could not be written here (a full disk), which is no network failure.
+  if { [ "$fetch" = curl ] && [ "$status" = 23 ]; } || { [ "$fetch" = wget ] && [ "$status" = 3 ]; }; then
+    rm -f "$1"
+    fail 29 "the download of $url could not be written in $(dirname -- "$1"). Is the disk full? Make room there, or give Fieldbook a new folder of its own on a disk with room: FIELDBOOK_HOME=/a/disk/with/room/fieldbook ./setup.sh."
+  fi
+  if [ "$status" != 0 ]; then
+    rm -f "$1"
+    fail 24 "the download of $url failed. Check the network connection (and the proxy, if one is set), then run setup.sh again."
+  fi
   if ! pinned "$1"; then
     rm -f "$1"
     fail 25 "the archive downloaded from $url is not the one Fieldbook pins: its SHA-256 differs. It was deleted. Run setup.sh again; if it happens again, the download is being changed on its way."
@@ -237,8 +249,9 @@ else
   made=$(missing_above "$data"; missing_above "$cache")
   # Fieldbook's own folders are the person's alone. The folders made on the way are noted beside install.json at once
   # (fieldbook setup adds its own to the note), so that uninstall finds them even if this run stops here.
-  (umask 077 && mkdir -p "$data/node" "$cache")
-  if [ -n "$made" ]; then (umask 077 && printf '%s\n' "$made" >> "$data/made-folders"); fi
+  if ! (umask 077 && mkdir -p "$data/node" "$cache") 2> /dev/null || ! (umask 077 && printf '%s\n' "$made" | sed '/^$/d' >> "$data/made-folders") 2> /dev/null; then
+    fail 29 "Fieldbook's folders cannot be made in $(dirname -- "$data"): you may not write there, it is on a read-only file system, or the disk is full. Run it where you may write, or give Fieldbook a new folder of its own elsewhere: FIELDBOOK_HOME=/a/folder/you/own/fieldbook ./setup.sh."
+  fi
   archive=$cache/$file
   if [ -f "$archive" ] && pinned "$archive"; then
     say "Using the Node archive downloaded before ($archive)."
