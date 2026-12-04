@@ -8,11 +8,14 @@
 #      them, and makes a project folder outside the home folder;
 #   2. lists the home folder;
 #   3. unpacks the release bundle and runs ./setup.sh --server URL --token-file TOKEN --yes (and --fix-sandbox when
-#      asked), and checks that its output says the server answered, and what it says of the sandbox (--expect-sandbox);
+#      asked), or with --approve, ./setup.sh --server URL --pair --yes, approving the code it prints with the program
+#      given; and checks that its output says the server answered (and, paired, that it moved to HTTPS), and what it
+#      says of the sandbox (--expect-sandbox);
 #   4. runs fieldbook doctor, which must end with exit code 0;
 #   5. runs fieldbook run "say hello" in the project folder, which must answer;
 #   6. runs setup again, which must report that nothing changed;
-#   7. runs fieldbook uninstall --purge --keep-token --yes, lists the home folder again, and compares the two lists.
+#   7. runs fieldbook uninstall --purge --keep-token --yes (--revoke-token, paired), lists the home folder again, and
+#      compares the two lists.
 # Then it stops the VM and deletes its disk, seed and key (--keep keeps them). Each step's output, its time and the two
 # lists go to a log folder; the last line says how it went.
 #
@@ -27,14 +30,16 @@ fieldbook='"$HOME/.local/bin/fieldbook"'
 
 usage() {
   cat <<'EOF'
-Usage: test/vm/run.sh --image IMAGE --bundle BUNDLE.tar.gz --share FOLDER --token PATH --server URL --dir DIR
-                      [--name NAME] [--port PORT] [--fix-sandbox] [--no-bwrap] [--expect-sandbox WHAT]
-                      [--arch x86_64 | aarch64] [--keep]
+Usage: test/vm/run.sh --image IMAGE --bundle BUNDLE.tar.gz --share FOLDER (--token PATH | --approve PROGRAM)
+                      --server URL --dir DIR [--name NAME] [--port PORT] [--fix-sandbox] [--no-bwrap]
+                      [--expect-sandbox WHAT] [--arch x86_64 | aarch64] [--keep]
 
   --image IMAGE       a cloud image (qcow2) with cloud-init; it is not changed
   --bundle FILE       the release bundle, dist/fieldbook-setup-<version>-linux.tar.gz (npm run build:setup)
   --share FOLDER      a folder of this computer the VM reads, read-only, at /mnt/share
   --token PATH        the token file's path inside FOLDER
+  --approve PROGRAM   pair instead of giving a token: setup runs with --pair, and PROGRAM CODE is run on this
+                      computer with the code it prints, to approve it (outcrop pair approve CODE, for the server)
   --server URL        the Outcrop server as the VM reaches it; this computer is 10.0.2.2 from the VM
   --dir DIR           where the VM's disk, seed, key and the logs go
   --name NAME         a name for the run (the image's, by default)
@@ -48,13 +53,14 @@ Usage: test/vm/run.sh --image IMAGE --bundle BUNDLE.tar.gz --share FOLDER --toke
 EOF
 }
 
-image='' bundle='' share='' token='' server='' dir='' name='' port=2240 fix='' bwrap=yes expect=any arch=x86_64 keep=no
+image='' bundle='' share='' token='' approve='' server='' dir='' name='' port=2240 fix='' bwrap=yes expect=any arch=x86_64 keep=no
 while [ $# -gt 0 ]; do
   case $1 in
     --image) image=$2; shift 2 ;;
     --bundle) bundle=$2; shift 2 ;;
     --share) share=$2; shift 2 ;;
     --token) token=$2; shift 2 ;;
+    --approve) approve=$2; shift 2 ;;
     --server) server=$2; shift 2 ;;
     --dir) dir=$2; shift 2 ;;
     --name) name=$2; shift 2 ;;
@@ -68,12 +74,13 @@ while [ $# -gt 0 ]; do
     *) echo "run.sh: $1 is not an option of this script." >&2; usage >&2; exit 2 ;;
   esac
 done
-for required in image bundle share token server dir; do
+for required in image bundle share server dir; do
   if [ -z "${!required}" ]; then echo "run.sh: --$required is needed." >&2; usage >&2; exit 2; fi
 done
+if [ -z "$token" ] && [ -z "$approve" ]; then echo "run.sh: --token or --approve is needed." >&2; usage >&2; exit 2; fi
 [ -f "$image" ] || { echo "run.sh: there is no image $image." >&2; exit 2; }
 [ -f "$bundle" ] || { echo "run.sh: there is no bundle $bundle (npm run build:setup makes it)." >&2; exit 2; }
-[ -f "$share/$token" ] || { echo "run.sh: there is no token file $share/$token." >&2; exit 2; }
+[ -z "$token" ] || [ -f "$share/$token" ] || { echo "run.sh: there is no token file $share/$token." >&2; exit 2; }
 name=${name:-$(basename "$image" | sed 's/\.[^.]*$//')}
 image=$(realpath "$image")
 share=$(realpath "$share")
@@ -175,7 +182,7 @@ step prepare "set -e
   sudo mkdir -p /mnt/share /srv/fieldbook-project
   sudo mount -t 9p -o trans=virtio,version=9p2000.L,ro share /mnt/share
   sudo chown tester /srv/fieldbook-project
-  test -r /mnt/share/$token
+  ${token:+test -r /mnt/share/$token}
   bwrap --version 2> /dev/null || echo 'no bwrap'
   sysctl kernel.apparmor_restrict_unprivileged_userns 2> /dev/null || true"
 [ "$code" = 0 ] || { note 'FAILED: the VM could not be prepared'; exit 1; }
@@ -189,10 +196,32 @@ guest "$list" > "$logs/home-before.txt"
 failed=''
 fail() { failed="$failed; $*"; note "FAILED: $*"; }
 
-# 3. Setup.
-setup="cd /tmp/bundle/fieldbook-setup-*-linux && ./setup.sh --server '$server' --token-file '/mnt/share/$token' --yes"
+# 3. Setup: with the token file, or by pairing, the code it prints approved here by --approve's program.
+if [ -n "$approve" ]; then
+  setup="cd /tmp/bundle/fieldbook-setup-*-linux && ./setup.sh --server '$server' --pair --yes"
+  (
+    for _ in $(seq 1 1200); do
+      paired_code=$(grep -m1 -oE '^Pairing code: [A-Z0-9]{4}-[A-Z0-9]{4}' "$logs/setup.txt" 2> /dev/null | cut -d' ' -f3 || true)
+      if [ -n "$paired_code" ]; then
+        sleep 2
+        "$approve" "$paired_code" > "$logs/approve.txt" 2>&1 || true
+        break
+      fi
+      sleep 1
+    done
+  ) &
+  approver=$!
+else
+  setup="cd /tmp/bundle/fieldbook-setup-*-linux && ./setup.sh --server '$server' --token-file '/mnt/share/$token' --yes"
+fi
 step setup "$setup $fix"
 setup_code=$code setup_seconds=$seconds
+if [ -n "$approve" ]; then
+  kill "$approver" 2> /dev/null || true
+  wait "$approver" 2> /dev/null || true
+  grep -q '^   ✓ Approved: the server made a token for this computer' "$logs/setup.txt" || fail 'setup did not say that the pairing was approved'
+  grep -q '^   ✓ HTTPS: https://' "$logs/setup.txt" || fail "setup did not move to the server's HTTPS"
+fi
 [ "$setup_code" = 0 ] || fail "setup ended with exit code $setup_code"
 grep -q 'Your server answered in' "$logs/setup.txt" || fail 'setup did not say that the server answered'
 case $expect in
@@ -222,7 +251,7 @@ again_code=$code again_seconds=$seconds
 grep -q 'Nothing changed' "$logs/setup-again.txt" || fail 'setup, run again, did not report that nothing changed'
 
 # 7. Uninstall, and the home folder after.
-step uninstall "$fieldbook uninstall --purge --keep-token --yes"
+step uninstall "$fieldbook uninstall --purge $([ -n "$approve" ] && echo --revoke-token || echo --keep-token) --yes"
 uninstall_code=$code uninstall_seconds=$seconds
 [ "$uninstall_code" = 0 ] || fail "uninstall ended with exit code $uninstall_code"
 guest "$list" > "$logs/home-after.txt"
