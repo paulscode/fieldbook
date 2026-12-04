@@ -81,40 +81,61 @@ the project's `.git` and editor settings read-only, and have no network of their
 
 ### Commands and the network
 
-`config.json`'s `options.commandsNetwork` says how commands reach the network; setup chooses the first where the
-sandbox can give it, and keeps what you set by hand:
+`config.json`'s `options.commandsNetwork` says how commands reach the network. `fieldbook setup --network per-site`,
+`every-site` or `off` sets it and records it as your choice (`commandsNetworkChosen`), which setup then keeps wherever
+the sandbox can give it; a value you write by hand is kept the same way once you also set
+`"commandsNetworkChosen": true`. Without a choice of yours setup uses its default, "Ask per site": an install from
+before it had "Off" as setup's default, and setup moves it to "Ask per site" and says so. "Allowed" becomes "Every
+site", chosen or not, wherever the sandbox can do that.
 
 - **Ask per site** (`per-site`, the default where the sandbox works): the agent's supervisor offers each command an
   HTTP and HTTPS proxy, and its environment names it (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their lower-case
   forms, npm's, `NODE_USE_ENV_PROXY=1`; `NO_PROXY` is this computer's own names only). The first time a session's
   command reaches a site (a host and a port), you are asked: "Allow registry.npmjs.org for this session?", in VS
-  Code (Allow goes through VS Code's own dialog) or by `fieldbook run` on its terminal. Nothing goes through until you
-  answer, and the answer lasts as long as the session does in the agent; a session's subagents share it. Once a site
-  is allowed, the session's commands can send it anything they can read, your files included. With nothing to ask
-  (no window open and no `fieldbook run`) a site is refused after 30 seconds, and one nobody answers after ten
-  minutes; either is asked again next time.
-- **Every site** (`every-site`): the same proxy lets every site on the internet through without asking.
+  Code (Allow goes through VS Code's own dialog) or by `fieldbook run` on its terminal. The name is not looked up
+  before you allow it (a lookup alone would carry what a command put in the name to whoever runs its DNS), so the
+  question shows the name only, and where it leads is checked once you allow it: a name that turns out to lead to
+  your local network is asked about again, with its addresses; one that leads to this computer, or nowhere, is
+  refused. Nothing goes through until you answer. A session's subagents share its answers. Once a site is allowed,
+  the session's commands can send it anything they can read, your files included.
+- **Every site** (`every-site`): the same proxy lets every site on the internet through without asking. Names are
+  looked up first; a host on your local network is asked about, with its addresses.
 - **Off** (`ask`): no network at all. A command that needs it asks to run outside the sandbox, which is one approval
   each time, and runs with full access.
 - **Allowed** (`allow`): commands keep the network as dsh ships it, and with it your desktop's X11 server, through its
-  abstract socket, which only the sandbox's own network hides. Only where the sandbox cannot take the network away;
-  setup replaces it with "Every site" where it can.
+  abstract socket, which only the sandbox's own network hides. Only where the sandbox cannot take the network away.
 
-Whatever is allowed, the proxy never reaches this computer (loopback, where the agent's own sign-in page listens),
-link-local addresses and the clouds' metadata addresses, multicast and reserved ranges, or your Outcrop server on any
-other port than the one the agent uses. A host on your local network is reached only by a name you allowed, at the
-addresses the question showed (in "Every site" too); an address there written as an address is refused. The proxy
-looks a name up once per connection and connects to the address it judged, so a name's DNS cannot be changed to lead
-an allowed site to this computer or your network. Each session's commands get a socket of the proxy of their own,
-chosen by the sandbox script from the session dsh names for the command, outside the sandbox: one session cannot use
-another's answers. Limits per session: 64 connections at once, 16 GiB through it, and a connection closed after five
-minutes with nothing sent.
+How long answers last: until the session is deleted, the setting changes, or the agent's supervisor stops (they are
+kept in its memory only). dsh unloading a session it has not used for a while, or being started again, keeps them. A
+site denied is refused from then on without being looked up. With nothing to ask (no window open and no `fieldbook
+run`) a site is refused after 30 seconds, and one nobody answers after ten minutes; either is asked again next time.
+`fieldbook run` without a terminal refuses a site this once, and keeps nothing. A command often gives up waiting
+before you answer (dsh stops a command after two minutes by default, and some tools sooner, pip after 15 seconds):
+run it again once you have answered.
 
-What it does not cover: a tool that ignores proxy settings (ssh, git over ssh, a database client) has no network, and
-asks to run outside the sandbox, as with "Off"; `localhost` in one command does not reach a server another command
-started; and the proxy does not go through a proxy of your own (a company's): the agent's supervisor connects to the sites
-itself. The sockets of services that run what they are asked to are hidden from
-commands: those in `/run` and `/tmp`, a few known ones elsewhere (Docker Desktop's, LXD's, Incus's, the Guix and Nix
+Whatever is allowed, the proxy never reaches this computer: loopback (where the agent's own sign-in page listens) and
+every address of this computer's network interfaces, read at each connection, in every form; nor link-local
+addresses and the clouds' metadata addresses, multicast and reserved ranges, or your Outcrop server on any other port
+than the one the agent uses (its name is looked up when the agent starts and every minute after; while no address of
+it is known, nothing is reached on another port). A host on your local network is reached only by a name you allowed,
+at the addresses the question showed; an address there written as an address is refused, and so is a name that is an
+address in another form (`10.1`, `0x7f.1`). An answer for a host on your local network allows those addresses only: if
+its name later leads to the internet, you are asked again ("Every site" lets the internet through). The proxy looks a
+name up once per connection and connects only to an address it judged, so a name's DNS cannot lead an allowed site to
+this computer, or to your network unasked. At most two lookups run at once for a session's commands, and three for
+all of them; past that a connection is refused (503) rather than kept waiting. Each session's commands get a socket of
+the proxy of their own, chosen by the sandbox script from the session dsh names for the command, outside the sandbox:
+one session cannot use another's answers. Limits per session: 64 connections at once, 16 GiB through it, and a
+connection closed after five minutes with nothing sent (not while it waits for your answer).
+
+What it does not cover: the proxy sees only a site's name and port, not what goes inside an HTTPS connection: an
+allowed site's other users (other tenants of a shared host, any account on an allowed service, a code host's every
+repository) can be sent anything too. A tool that ignores proxy settings (ssh, git over ssh, a database client) has no
+network, and asks to run outside the sandbox, as with "Off"; `localhost` in one command does not reach a server
+another command started; and the proxy does not go through a proxy of your own (a company's): the agent's supervisor
+connects to the sites itself.
+
+The sockets of services that run what they are asked to are hidden from commands: those in `/run` and `/tmp`, a few known ones elsewhere (Docker Desktop's, LXD's, Incus's, the Guix and Nix
 daemons'), the sockets in `~/.ssh` (ssh's shared connections) and `~/.gnupg` as they are when each command starts, and those
 setup and `fieldbook doctor` find in each file system mounted, to eight folders below its mount point, and in the
 home folder, to eight below it, within 20 seconds (doctor's within 60, which setup keeps when its own runs out of
