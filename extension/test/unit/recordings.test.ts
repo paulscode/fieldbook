@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { emptyProjection, project } from '../../src/host/sessions/projector.ts'
+import { isConversation } from '../../src/shared/check.ts'
 import { findRecordings, followHeader, followInputs, readText, sessionLogInputs, withoutTimeZone } from '../recordings.ts'
 
 const folders = (process.env['FIELDBOOK_RECORDINGS'] ?? '').split(':').filter((folder) => folder !== '')
@@ -33,6 +34,7 @@ describe.skipIf(folders.length === 0)('every recorded session in FIELDBOOK_RECOR
     for (const input of recorded.inputs) state = project(state, input)
     const { items } = state.conversation
     expect(new Set(items.map((item) => item.id)).size).toBe(items.length)
+    expect(isConversation(JSON.parse(JSON.stringify(state.conversation)))).toBe(true)
     for (const item of items) {
       if (item.kind === 'text' || item.kind === 'thinking') expect(item.streaming).toBe(false)
       if (item.kind === 'tool') expect(item.state === 'running' || item.state === 'preparing').toBe(false)

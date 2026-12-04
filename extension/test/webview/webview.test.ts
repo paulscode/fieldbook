@@ -56,6 +56,24 @@ describe("the panel's end of the bridge", () => {
     expect(host.state).toEqual(STATE)
   })
 
+  it('applies nothing that does not have the shape of the state, and asks for the whole state again, once', () => {
+    const { host, posted, deliver } = page()
+    deliver({ type: 'state', seq: 1, state: STATE })
+    deliver({ type: 'state', seq: 2, state: { nonsense: true } })
+    expect(host.state).toEqual(STATE)
+    expect(posted.at(-1)).toEqual({ type: 'resync' })
+    // Until the whole state comes, nothing more is applied, and it is not asked for again.
+    deliver({ type: 'patch', seq: 2, patches: [{ op: 'set', key: 'notices', value: [] }] })
+    deliver({ type: 'patch', seq: 3, patches: [{ op: 'nonsense' }] })
+    expect(posted.filter((message) => message.type === 'resync')).toHaveLength(1)
+    deliver({ type: 'state', seq: 5, state: { ...STATE, notices: [{ id: 'n', tone: 'info', text: 'Back', actions: [] }] } })
+    deliver({ type: 'patch', seq: 6, patches: [{ op: 'set', key: 'notices', value: [] }] })
+    expect(host.state?.notices).toEqual([])
+    // A message that is not the host's is let be.
+    deliver({ type: 'something-else' })
+    expect(posted.filter((message) => message.type === 'resync')).toHaveLength(1)
+  })
+
   it('passes the host\'s "focus the message box" on', () => {
     const { host, deliver } = page()
     let focused = 0

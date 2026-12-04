@@ -7,6 +7,7 @@
 // `diffState` and `applyPatches` are each other's inverse: `applyPatches(a, diffState(a, b))` equals `b`. The host
 // diffs what it sent last against what it has now; the panel applies. Text being written grows by `append` patches,
 // a few characters each, so a long answer is not sent again with every token.
+import { isConversation, isConversationMeta, isItem, isPanelState, isString, STATE_FIELDS } from './check.ts'
 import type { ActionId, ContextChip, Conversation, Item, Mode, PanelState } from './model.ts'
 
 // --- Host to panel ---
@@ -267,6 +268,59 @@ export function sameValue(a: unknown, b: unknown): boolean {
   const keys = new Set([...Object.keys(left), ...Object.keys(right)])
   for (const key of keys) if (!sameValue(left[key], right[key])) return false
   return true
+}
+
+// --- Reading what the host sends ---
+
+/**
+ * A message from the host, checked field by field against the model (check.ts); `undefined` for anything else. The
+ * page applies nothing it cannot read, and asks for the whole state again instead.
+ */
+export function parseHostMessage(value: unknown): HostMessage | undefined {
+  if (!isRecord(value)) return undefined
+  switch (value['type']) {
+    case 'focus':
+      return { type: 'focus' }
+    case 'state': {
+      const seq = value['seq']
+      const state = value['state']
+      return isSeq(seq) && isPanelState(state) ? { type: 'state', seq, state } : undefined
+    }
+    case 'patch': {
+      const seq = value['seq']
+      const patches = value['patches']
+      if (!isSeq(seq) || !Array.isArray(patches) || !patches.every(isPatch)) return undefined
+      return { type: 'patch', seq, patches }
+    }
+    default:
+      return undefined
+  }
+}
+
+function isSeq(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isPatch(value: unknown): value is Patch {
+  if (!isRecord(value)) return false
+  switch (value['op']) {
+    case 'set': {
+      const key = value['key']
+      return typeof key === 'string' && Object.hasOwn(STATE_FIELDS, key) && STATE_FIELDS[key as TopKey](value['value'])
+    }
+    case 'conversation':
+      return value['value'] === undefined || isConversation(value['value'])
+    case 'meta':
+      return isConversationMeta(value['value'])
+    case 'upsert':
+      return isItem(value['item']) && typeof value['index'] === 'number' && Number.isSafeInteger(value['index']) && value['index'] >= 0
+    case 'append':
+      return isString(value['id']) && isString(value['text'])
+    case 'remove':
+      return isString(value['id'])
+    default:
+      return false
+  }
 }
 
 // --- Reading what the panel sends ---

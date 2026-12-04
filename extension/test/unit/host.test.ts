@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { fieldbookPaths, parseHealth } from '@fieldbook/shared'
+import { parseHostMessage } from '../../src/shared/bridge.ts'
 import type { ContextChip, PanelState } from '../../src/shared/model.ts'
 import { FolderRefusedError } from '../../src/host/backend/AgentBackend.ts'
 import { FieldbookHost } from '../../src/host/host.ts'
@@ -428,6 +429,8 @@ describe('a message, its answer, and an approval, through the host', () => {
     backend.askApproval(sessionId, 'npm install')
     const card = h.state.conversation?.items.find((item) => item.kind === 'approval')
     expect(card).toMatchObject({ kind: 'approval', state: 'waiting', answerable: true, subject: 'npm install', fullAccess: true, reason: 'It needs the network.' })
+    // The page reads the host's state as it is carried: every field has the shape the page checks for.
+    expect(parseHostMessage(JSON.parse(JSON.stringify({ type: 'state', seq: 1, state: h.state })))).toBeDefined()
     expect(h.state.status).toMatchObject({ phase: 'waiting-you' })
     // "Allow once" on a card that leaves the sandbox only asks for VS Code's dialog: refused, nothing is answered.
     await h.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'allow-once' })

@@ -1,8 +1,8 @@
 // The panel's end of the bridge: it keeps the state the host sent, applies the patches in order, asks for the whole
-// state again when it misses one, and sends the person's intents. Nothing here reaches the network: the page has no
+// state again when it misses one or gets a message it cannot read, and sends the person's intents. Nothing here reaches the network: the page has no
 // connection of any kind (its content security policy allows none).
-import { applyPatches } from '../shared/bridge.ts'
-import type { HostMessage, Intent, PanelMessage } from '../shared/bridge.ts'
+import { applyPatches, parseHostMessage } from '../shared/bridge.ts'
+import type { Intent, PanelMessage } from '../shared/bridge.ts'
 import type { PanelState } from '../shared/model.ts'
 
 interface VsCodeApi {
@@ -38,23 +38,36 @@ export function connectPanel(
   const changed = (): void => {
     for (const listener of [...listeners]) listener()
   }
+  // Asked for the whole state, and not had it yet: asked once, however many messages it cannot use arrive meanwhile.
+  let resyncing = false
+  const resync = (): void => {
+    if (resyncing) return
+    resyncing = true
+    post({ type: 'resync' })
+  }
   listen((data) => {
-    const message = data as HostMessage
-    if (typeof message !== 'object' || message === null) return
+    const message = parseHostMessage(data)
+    if (message === undefined) {
+      // A message of the host's that does not have the model's shape is not applied, nor anything after it.
+      const type = typeof data === 'object' && data !== null ? (data as { type?: unknown }).type : undefined
+      if (type === 'state' || type === 'patch') resync()
+      return
+    }
     if (message.type === 'state') {
       state = message.state
       seq = message.seq
+      resyncing = false
       changed()
     } else if (message.type === 'patch') {
-      if (state === undefined || message.seq !== seq + 1) {
+      if (state === undefined || resyncing || message.seq !== seq + 1) {
         // A patch was missed: what this page has can no longer be patched.
-        post({ type: 'resync' })
+        resync()
         return
       }
       state = applyPatches(state, message.patches)
       seq = message.seq
       changed()
-    } else if (message.type === 'focus') {
+    } else {
       for (const listener of [...focusListeners]) listener()
     }
   })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyPatches, diffConversation, diffState, parsePanelMessage, sameValue } from '../../src/shared/bridge.ts'
+import { applyPatches, diffConversation, diffState, parseHostMessage, parsePanelMessage, sameValue } from '../../src/shared/bridge.ts'
 import type { Conversation, Item, PanelState, TextItem } from '../../src/shared/model.ts'
 
 function text(id: string, value: string, streaming = true): TextItem {
@@ -46,6 +46,8 @@ function roundTrip(before: PanelState, after: PanelState): ReturnType<typeof dif
   // Through JSON, as postMessage carries them.
   const carried = JSON.parse(JSON.stringify(patches)) as typeof patches
   expect(sameValue(applyPatches(before, carried), after)).toBe(true)
+  // And the page can read every one of them.
+  expect(parseHostMessage({ type: 'patch', seq: 2, patches: carried })).toEqual({ type: 'patch', seq: 2, patches: carried })
   return patches
 }
 
@@ -160,6 +162,38 @@ describe('patches between host and panel', () => {
     const [patch] = roundTrip(a, b)
     expect(patch?.op).toBe('meta')
     expect(patch !== undefined && 'value' in patch && patch.value !== undefined && 'items' in patch.value).toBe(false)
+  })
+})
+
+describe('what the host sends is checked before the page applies it', () => {
+  const carried = (value: unknown): unknown => JSON.parse(JSON.stringify(value))
+
+  it("reads every state of the panel's fixtures, and the focus", async () => {
+    const { FIXTURES } = await import('../panel/fixtures.ts')
+    for (const each of FIXTURES) expect(parseHostMessage(carried({ type: 'state', seq: 1, state: each.state })), each.name).toBeDefined()
+    expect(parseHostMessage({ type: 'focus' })).toEqual({ type: 'focus' })
+  })
+
+  it('refuses a state, or a patch, that does not have the shape of the model', () => {
+    const good = state(conversation([text('x', 'Hi')]))
+    expect(parseHostMessage(carried({ type: 'state', seq: 1, state: good }))).toBeDefined()
+    const bad: unknown[] = [
+      { type: 'state', seq: 1, state: { nonsense: true } },
+      { type: 'state', seq: -1, state: good },
+      { type: 'state', seq: 1, state: { ...good, notices: [{ id: 'n', tone: 'loud', text: 'Hi', actions: [] }] } },
+      { type: 'state', seq: 1, state: { ...good, conversation: { ...good.conversation, items: [{ kind: 'text', id: 'x', text: 'Hi' }] } } },
+      { type: 'state', seq: 1, state: { ...good, conversation: { ...good.conversation, items: [{ kind: 'nonsense', id: 'x', turn: 1, time: 0 }] } } },
+      { type: 'patch', seq: 2, patches: [{ op: 'set', key: 'nonsense', value: 1 }] },
+      { type: 'patch', seq: 2, patches: [{ op: 'set', key: 'settings', value: { sendWithEnter: 'yes', showThinking: 'folded' } }] },
+      { type: 'patch', seq: 2, patches: [{ op: 'upsert', item: text('x', 'Hi'), index: -1 }] },
+      { type: 'patch', seq: 2, patches: [{ op: 'append', id: 'x', text: 3 }] },
+      { type: 'patch', seq: 2, patches: [{ op: 'meta', value: { sessionId: 'session-1' } }] },
+      { type: 'patch', seq: 2, patches: [{ op: 'nonsense' }] },
+      { type: 'patch', seq: 2, patches: 'all of them' },
+      { type: 'nonsense' },
+      null,
+    ]
+    for (const message of bad) expect(parseHostMessage(carried(message)), JSON.stringify(message)).toBeUndefined()
   })
 })
 

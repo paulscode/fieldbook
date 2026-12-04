@@ -4,6 +4,7 @@ import { readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import type { AssistantStreamFrame, FollowSnapshot, Interaction, SessionEvent, StreamChunk } from '@fieldbook/shared'
+import { isConversation } from '../../src/shared/check.ts'
 import { emptyProjection, interactionFor, project, projectAll } from '../../src/host/sessions/projector.ts'
 import type { Projection, ProjectorInput } from '../../src/host/sessions/projector.ts'
 import type { ApprovalItem, Conversation, Item, SummaryItem, TextItem, ThinkingItem, ToolItem } from '../../src/shared/model.ts'
@@ -47,11 +48,13 @@ const RECORDINGS = [
 ]
 
 describe('every recorded session in the repository', () => {
-  it.each(RECORDINGS)('%s projects without an error, and leaves nothing half done', (name) => {
+  it.each(RECORDINGS)('%s projects without an error, in the shape the page reads, and leaves nothing half done', (name) => {
     let final: Projection | undefined
     for (const state of states(name)) {
       const ids = state.conversation.items.map((item) => item.id)
       expect(new Set(ids).size).toBe(ids.length)
+      // In the shape the page checks for (check.ts), as postMessage carries it: what it cannot read it does not draw.
+      expect(isConversation(JSON.parse(JSON.stringify(state.conversation)))).toBe(true)
       final = state
     }
     const conversation = (final as Projection).conversation
