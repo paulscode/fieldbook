@@ -25,7 +25,7 @@ describe('what a notification says', () => {
     // Not told (the panel is in view): taken in all the same.
     expect(notifier.observe(new Map([['s', stand(false)]]), false)).toEqual([])
     expect(notifier.observe(new Map([['s', stand(true)]]), true)).toEqual([])
-    expect(notifier.observe(new Map([['s', stand(false)]]), true)).toEqual([{ sessionId: 's', key: 's:finished:', text: 'Fieldbook finished: “Fix it”' }])
+    expect(notifier.observe(new Map([['s', stand(false)]]), true)).toEqual([{ sessionId: 's', key: 's:finished::2', text: 'Fieldbook finished: “Fix it”' }])
     expect(badgeTooltip(1, 2)).toBe('Fieldbook: 1 session needs you, 2 finished unread')
   })
 })
@@ -140,6 +140,37 @@ describe('notifications and the badge, through the host', () => {
     h.backend.askApproval(other, 'npm test')
     await new Promise((resolve) => setTimeout(resolve, 30))
     expect(h.notifications).toHaveLength(1)
+    await h.host.dispose()
+  })
+
+  it('tells each turn that ends, though dsh\'s time for the session did not move; and once though two windows see it', async () => {
+    const h = harness()
+    await h.host.start()
+    h.host.setVisible(false)
+    await h.host.send('Hello.', [])
+    await until(() => h.notifications.length === 1, 'the first')
+    await h.host.send('Again.', [])
+    await until(() => h.notifications.length === 2, 'the second')
+    // Another session, whose turns end with no new time from dsh.
+    const other = h.backend.addSession({ cwd: '/home/you/project', title: 'Other', running: true })
+    await h.host.reloadSessions()
+    h.backend.touch(other, { running: false })
+    await until(() => h.notifications.length === 3, 'its first')
+    h.backend.touch(other, { running: true })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    // Another window told its second turn's end already: this one does not.
+    const told = JSON.parse(h.memory.get('fieldbook.notified') ?? '[]') as string[]
+    expect(told.at(-1)).toBe(`${other}:finished:0:1`)
+    h.memory.set('fieldbook.notified', JSON.stringify([...told, `${other}:finished:0:2`]))
+    h.backend.touch(other, { running: false })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(h.notifications).toHaveLength(3)
+    // Its third is told.
+    h.backend.touch(other, { running: true })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    h.backend.touch(other, { running: false })
+    await until(() => h.notifications.length === 4, 'its third')
+    expect(h.notifications).toEqual(['Fieldbook finished: “Untitled session”', 'Fieldbook finished: “Untitled session”', 'Fieldbook finished: “Other”', 'Fieldbook finished: “Other”'])
     await h.host.dispose()
   })
 })

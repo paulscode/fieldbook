@@ -27,7 +27,10 @@ export interface SessionStand {
   readonly busy: boolean
   /** It waits for an approval (`ok`) or answers (`answer`). */
   readonly waiting: 'ok' | 'answer' | undefined
-  /** What tells this change from another of the same session: the request's id, or when the session last changed. */
+  /**
+   * What tells this change from another of the same session, the same in every window: the request's id while it
+   * waits; otherwise its last turn's (the open session's summary), or when dsh says it last changed.
+   */
   readonly stamp?: string
 }
 
@@ -41,6 +44,8 @@ export interface Notification {
 /** Turns the sessions' changes into notifications: each change once, and nothing for how things stood at first. */
 export class Notifier {
   #was: ReadonlyMap<string, SessionStand> | undefined
+  /** Turns seen ending under each stamp, by session: turns that end with the same stamp are told apart by it. */
+  readonly #ended = new Map<string, { stamp: string; count: number }>()
 
   /**
    * The sessions as they stand now (those this window tells of): what changed since last time, in words.
@@ -49,7 +54,7 @@ export class Notifier {
   observe(now: ReadonlyMap<string, SessionStand>, tell: boolean): Notification[] {
     const was = this.#was
     this.#was = now
-    if (was === undefined || !tell) return []
+    if (was === undefined) return []
     const out: Notification[] = []
     for (const [sessionId, stand] of now) {
       const before = was.get(sessionId)
@@ -57,10 +62,17 @@ export class Notifier {
       if (stand.waiting !== undefined && before.waiting === undefined) {
         out.push({ sessionId, key: `${sessionId}:needs:${stand.stamp ?? ''}`, text: stand.waiting === 'ok' ? `Fieldbook needs your OK: ${plainTitle(stand.title)}` : `Fieldbook has a question for you: ${plainTitle(stand.title)}` })
       } else if (before.busy && !stand.busy && stand.waiting === undefined) {
-        out.push({ sessionId, key: `${sessionId}:finished:${stand.stamp ?? ''}`, text: `Fieldbook finished: ${plainTitle(stand.title)}` })
+        // Each turn that ends is a change of its own, though dsh's time for the session did not move: the second under
+        // the same stamp is :2, as it is in another window that saw the same turns end.
+        const stamp = stand.stamp ?? ''
+        const last = this.#ended.get(sessionId)
+        const count = last !== undefined && last.stamp === stamp ? last.count + 1 : 1
+        this.#ended.set(sessionId, { stamp, count })
+        out.push({ sessionId, key: `${sessionId}:finished:${stamp}:${count}`, text: `Fieldbook finished: ${plainTitle(stand.title)}` })
       }
     }
-    return out
+    // Not told (the panel is in view): taken in all the same, its turns counted.
+    return tell ? out : []
   }
 }
 
