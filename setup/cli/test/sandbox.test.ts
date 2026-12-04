@@ -5,6 +5,7 @@ import { fieldbookPaths } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   apparmorCommands,
+  apparmorParser,
   apparmorProfile,
   apparmorRestrictsNamespaces,
   canAsk,
@@ -130,7 +131,7 @@ describe('what a finding means, in words', () => {
     expect(words.headline).toMatch(/AppArmor stops bwrap/)
     const text = words.lines.join('\n')
     expect(text).toContain('profile bwrap /usr/bin/bwrap flags=(unconfined) {')
-    expect(text).toContain('sudo apparmor_parser -r /etc/apparmor.d/bwrap')
+    expect(text).toMatch(/sudo \/(usr\/)?sbin\/apparmor_parser -r \/etc\/apparmor\.d\/bwrap/)
     expect(text).toMatch(/What it costs: any program on this computer can then make a user namespace through bwrap/)
     expect(text).toContain('fieldbook setup --fix-sandbox')
     expect(text).toMatch(/"Commands and the network" is "Allowed"/)
@@ -155,7 +156,10 @@ describe('the AppArmor profile', () => {
       'abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n\n  include if exists <local/bwrap>\n}\n',
     )
     expect(() => apparmorProfile('/opt/my bwrap/bwrap')).toThrow(/cannot be written into an AppArmor profile/)
-    expect(apparmorCommands()).toEqual(['sudo tee /etc/apparmor.d/bwrap > /dev/null    (with the profile above as its input)', 'sudo apparmor_parser -r /etc/apparmor.d/bwrap'])
+    expect(apparmorCommands()).toEqual(['sudo /usr/bin/tee /etc/apparmor.d/bwrap > /dev/null    (with the profile above as its input)', `sudo ${apparmorParser()} -r /etc/apparmor.d/bwrap`])
+    // The system's own programs, never by a name PATH would find.
+    expect(apparmorParser(() => true)).toBe('/usr/sbin/apparmor_parser')
+    expect(apparmorParser((path) => path === '/sbin/apparmor_parser')).toBe('/sbin/apparmor_parser')
   })
 
 })

@@ -4,7 +4,7 @@
 //
 // Nothing here changes the system but fixApparmor, which runs two commands with sudo, and only when asked to.
 import { spawnSync } from 'node:child_process'
-import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -291,9 +291,17 @@ export function apparmorProfile(bwrap: string): string {
   return ['abi <abi/4.0>,', 'include <tunables/global>', '', `profile bwrap ${bwrap} flags=(unconfined) {`, '  userns,', '', '  include if exists <local/bwrap>', '}', ''].join('\n')
 }
 
+/** tee, from the system's own folder, as sudo runs it: never one PATH names. */
+export const TEE = '/usr/bin/tee'
+
+/** apparmor_parser, from the system's own folders (/usr/sbin, or /sbin where that is not the same). */
+export function apparmorParser(exists: (path: string) => boolean = existsSync): string {
+  return ['/usr/sbin/apparmor_parser', '/sbin/apparmor_parser'].find(exists) ?? '/usr/sbin/apparmor_parser'
+}
+
 /** The two commands of the fix, as they are shown to the person. */
 export function apparmorCommands(): string[] {
-  return [`sudo tee ${APPARMOR_FILE} > /dev/null    (with the profile above as its input)`, `sudo apparmor_parser -r ${APPARMOR_FILE}`]
+  return [`sudo ${TEE} ${APPARMOR_FILE} > /dev/null    (with the profile above as its input)`, `sudo ${apparmorParser()} -r ${APPARMOR_FILE}`]
 }
 
 /** The real file bwrap is: AppArmor attaches a profile to the program's path with its links followed. */
@@ -323,11 +331,12 @@ export function fixApparmor(bwrap: string): { readonly failed: string } | { read
     return { failed: `${APPARMOR_FILE} is already there, with other content. Fieldbook does not change it: compare it with the profile above, or remove it, then run fieldbook setup --fix-sandbox again.` }
   }
   if (existing === undefined) {
-    const written = spawnSync(SUDO, ['tee', APPARMOR_FILE], { input: profile, stdio: ['pipe', 'ignore', 'inherit'], timeout: 300_000 })
-    if (written.status !== 0) return { failed: `sudo tee ${shellQuote(APPARMOR_FILE)} did not succeed${written.error === undefined ? '' : ` (${written.error.message})`}.` }
+    const written = spawnSync(SUDO, [TEE, APPARMOR_FILE], { input: profile, stdio: ['pipe', 'ignore', 'inherit'], timeout: 300_000 })
+    if (written.status !== 0) return { failed: `sudo ${TEE} ${shellQuote(APPARMOR_FILE)} did not succeed${written.error === undefined ? '' : ` (${written.error.message})`}.` }
   }
-  const loaded = spawnSync(SUDO, ['apparmor_parser', '-r', APPARMOR_FILE], { stdio: 'inherit', timeout: 300_000 })
-  if (loaded.status !== 0) return { failed: `sudo apparmor_parser -r ${APPARMOR_FILE} did not succeed${loaded.error === undefined ? '' : ` (${loaded.error.message})`}.` }
+  const parser = apparmorParser()
+  const loaded = spawnSync(SUDO, [parser, '-r', APPARMOR_FILE], { stdio: 'inherit', timeout: 300_000 })
+  if (loaded.status !== 0) return { failed: `sudo ${parser} -r ${APPARMOR_FILE} did not succeed${loaded.error === undefined ? '' : ` (${loaded.error.message})`}.` }
   return { wrote: existing === undefined }
 }
 
