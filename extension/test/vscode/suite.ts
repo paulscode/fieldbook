@@ -576,11 +576,11 @@ const tests: [string, () => Promise<void>][] = [
       await testing.host().handle({ type: 'setupInstall' })
       assert.deepEqual(runs, [['--install-only', '--yes', '--events']])
       await until(() => panelState(testing.messages.sent)?.firstRun?.install.state === 'done', 'the install ticked in the panel')
-      // "Every site" widens what commands may reach: asked in VS Code's own dialog, which VS Code refuses while its
+      // Where the prompts go is asked in VS Code's own dialog before any connection, which VS Code refuses while its
       // tests run, so nothing runs.
       await testing.host().handle({ type: 'setupConnect', server: 'your-server.local', network: 'every-site', webSearch: false })
       assert.equal(runs.length, 1)
-      assert.ok(testing.dialogs.some((dialog) => dialog === "Let the agent's commands reach every site on the internet without asking?"), 'the dialog was asked for')
+      assert.ok(testing.dialogs.some((dialog) => dialog === 'Send your prompts and code to your-server.local?'), 'the dialog was asked for')
     },
   ],
   [
