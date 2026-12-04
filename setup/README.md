@@ -7,7 +7,8 @@ and Windows later.
 ## What it needs
 
 - Linux on x86-64 or arm64, with glibc 2.28 or newer: Ubuntu 20.04, Debian 10, Fedora 29 or later. It is tested on
-  Ubuntu 22.04 and 24.04, Debian 12 and 13, and Fedora 45 (`test/vm/RESULTS.md`).
+  Ubuntu 24.04, Debian 12 and Fedora 45 with the current bundle, and Ubuntu 22.04 and Debian 13 with an earlier one
+  (`test/vm/RESULTS.md`).
 - 1.5 GB free where Fieldbook's files go, and `curl` or `wget`, `tar`, `xz` and `sha256sum`.
 - Your Outcrop server's name (the one in its console's address), and a token for this computer, made in the
   console under Tokens.

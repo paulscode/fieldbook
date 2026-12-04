@@ -1,5 +1,27 @@
 # Clean-machine test results
 
+## The bundle of commit 7474139 (setup fixes, after the reviews of setup, doctor, update and uninstall)
+
+`run.sh`, run on 2026-12-04 with the release bundle of Fieldbook 0.1.0 built from commit 7474139
+(`fieldbook-setup-0.1.0-linux.tar.gz`, SHA-256 `238ae3ee…7ec9`), against Outcrop's dev stack on the host as below. The
+share the VM reads the token from held the token alone: a first round shared a busy folder of the host, where other
+programs' tests make and remove sockets all the time, and setup's search, which now looks in every file system mounted
+(the share is one), found new ones on the second run, so it did not report "Nothing changed" on Ubuntu with
+`--fix-sandbox` and on Debian 12. That is the search doing its work; the round below is with a quiet share.
+
+| Distribution | Kernel | bubblewrap | The sandbox, as setup found it | Setup | Doctor | Run | Setup again | Uninstall | In all | Outcome |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Ubuntu 24.04.5, as it comes | 6.8.0-147 | 0.9.0 | AppArmor refuses bwrap a namespace: explained, "Allowed" | 55 s | 4 s | 1 s | 3 s | 7 s | 100 s | passed |
+| Ubuntu 24.04.5, with `--fix-sandbox` | 6.8.0-147 | 0.9.0 | profile applied with sudo, then works | 47 s | 4 s | 0 s | 3 s | 13 s | 98 s | passed |
+| Debian 12 | 6.1.0-57 | 0.8.0 | works | 63 s | 4 s | 0 s | 4 s | 5 s | 130 s | passed |
+| Fedora 45 | 7.2.11 | 0.13.1 | works | 34 s | 4 s | 1 s | 4 s | 4 s | 87 s | passed |
+
+Each as listed under "In every run" below, with `fieldbook uninstall --purge --keep-token --yes` (uninstall now needs
+`--yes` where there is no terminal). Ubuntu 22.04 and Debian 13 were not run again on this bundle; their results below
+are of the bundle of commit 55c0b2a.
+
+## The bundle of commit 55c0b2a
+
 `run.sh` (`README.md` beside it says what each step checks), run on 2026-12-03 with the release bundle of Fieldbook
 0.1.0 built from commit 55c0b2a (`fieldbook-setup-0.1.0-linux.tar.gz`, SHA-256 `3b8ae261…d97d`). The server was
 Outcrop's dev stack (its real gateway, with a fake engine that answers at once) on the host, which each VM reached at
