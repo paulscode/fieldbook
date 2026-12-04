@@ -15,4 +15,5 @@ test('says when conversations take turns, and the server details say what subage
   const details = page.getByRole('group', { name: 'The server' })
   await expect(details).toContainText('Subagents: up to 1 at a time, taking turns. You allow one subagent at a time. This server keeps one conversation ready: each time the work passes between the agent and a subagent, the prompt is read again.')
   await expect(details).toContainText('Workflows: on. A workflow runs up to 16 subagents, one at a time, whatever the server.')
+  await expect(details).toContainText("This computer's token may make 20 requests a minute")
 })

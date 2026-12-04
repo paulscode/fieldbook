@@ -12,7 +12,8 @@ import { chipKey, MODES, NO_SESSIONS } from '../../src/shared/model.ts'
 import type { TurnCheckpoint } from '@fieldbook/shared'
 import { checkpointsView, offText } from '../../src/host/checkpoints/view.ts'
 import { budgetNotice, HANDOFF_WAITING } from '../../src/host/meter.ts'
-import { decide, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
+import { decide, rateLine, rateNotice, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
+import { FULL_ACCESS_PAUSED } from '../../src/host/goals.ts'
 import { NO_SCOPE_TEXT, RESTART_TEXT } from '../../src/host/web-search.ts'
 import type { ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, PanelNotice, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, SiteQuestionView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
@@ -827,6 +828,18 @@ export const GOALS: readonly Fixture[] = [
     state: running([notice('woke', 'info', 'The agent works on toward its goal (round 3 of 12).')], phase(asking(9)), { preset: 'fieldbook-g', goal: goalView() }),
   },
   { name: 'goal-paused', about: 'a goal paused: Resume and Clear', state: base({ conversation: conversation([...finishedTurn(), notice('goal', 'info', 'Goal paused: Make every test in tests/net pass, and keep them passing.')], { preset: 'fieldbook-g', goal: goalView({ phase: 'paused' }) }) }) },
+  {
+    name: 'goal-paused-full-access',
+    about: 'a goal paused because it ran in Full access without the person having started it there; and the rate warning',
+    state: base({
+      conversation: conversation(finishedTurn(), { preset: 'fieldbook-g', mode: 'fullAccess', goal: goalView({ phase: 'paused' }) }),
+      composer: { ...base().composer, modes: [...base().composer.modes, { mode: 'fullAccess', ...MODES.fullAccess }] },
+      notices: [
+        { id: 'goal-full-access', tone: 'warning', text: FULL_ACCESS_PAUSED, actions: [] },
+        rateNotice(parseStatus({ server: { version: '0.1.0', features: ['status'] }, you: { token: { rpm: 20, concurrency: null } } }), 17) as PanelNotice,
+      ],
+    }),
+  },
   { name: 'goal-waiting', about: 'a goal the agent will not start again by itself (it restarted): Resume', state: base({ conversation: conversation(finishedTurn(), { preset: 'fieldbook-g', goal: goalView({ waiting: true }) }) }) },
   {
     name: 'goal-exhausted',
@@ -855,7 +868,7 @@ export const CONVERSATIONS: readonly Fixture[] = [
     about: 'two sessions take turns on a server that keeps one conversation ready, and the server says what subagents mean here',
     state: running([], phase(asking(9), { server: { status: outcrop({ phase: 'queued', ahead: 1 }) } }), {}, {
       notices: [takingTurns(ONE_SLOT, 2, 0, 8000, 196) as PanelNotice],
-      server: { host: HOST, state: 'ok', preset: 'speed', readsPerSecond: 196, checkedAt: secondsAgo(1), subagents: subagentsLine(1, ONE_SLOT_DECISION), workflows: workflowsLine(true, ONE_SLOT_DECISION) },
+      server: { host: HOST, state: 'ok', preset: 'speed', readsPerSecond: 196, checkedAt: secondsAgo(1), subagents: subagentsLine(1, ONE_SLOT_DECISION), workflows: workflowsLine(true, ONE_SLOT_DECISION), rate: rateLine(parseStatus({ server: { version: '0.1.0', features: ['status'] }, you: { token: { rpm: 20, concurrency: null } } })) },
     }),
   },
 ]
