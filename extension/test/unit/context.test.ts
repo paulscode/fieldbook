@@ -1,6 +1,6 @@
 // Giving context (PLAN §4.7): what each chip costs, what goes in the message and what is named, pictures, the problems
 // VS Code reports, the uncommitted changes, the editor's menus and the quick fix; what is never sent.
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -12,9 +12,9 @@ import { changesText, CHANGES_HEADER, MAX_CHANGES } from '../../src/host/context
 import { inlineCost, INLINE_BYTES, readTime, roundTokens, tokensOf } from '../../src/host/context/estimate.ts'
 import { readForMessage } from '../../src/host/context/files.ts'
 import { imageType, MAX_IMAGE_BYTES, pictureName, takePicture } from '../../src/host/context/images.ts'
-import { linesAround, problemsText, problemText } from '../../src/host/context/problems.ts'
+import { linesAround, MAX_LINE, problemsText, problemText } from '../../src/host/context/problems.ts'
 import type { Problem } from '../../src/host/context/problems.ts'
-import { isSecretName } from '../../src/host/context/secrets.ts'
+import { isSecretName, mayOfferByItself } from '../../src/host/context/secrets.ts'
 import { promptParts, readPrompt } from '../../src/host/sessions/prompt.ts'
 import { messageCost } from '../../src/webview/view.ts'
 import { harness, until } from './host-harness.ts'
@@ -73,12 +73,32 @@ describe('a file, for the message', () => {
 })
 
 describe('secrets', () => {
-  it.each(['.env', '.env.local', 'prod.env', 'id_ed25519', 'server.pem', '.npmrc', 'credentials.json', 'secrets.yaml', 'service-account-prod.json'])('takes %s for a file that may hold secrets', (name) => {
+  it.each([
+    '.env', '.env.local', 'prod.env', 'id_ed25519', 'server.pem', '.npmrc', 'credentials.json', 'secrets.yaml', 'service-account-prod.json',
+    '.env-local', '.env_production', 'env.local', '.env~', '.env ', 'secrets/prod.yaml', 'client_secret_123.apps.googleusercontent.com.json',
+    'prod.tfvars', 'terraform.tfstate', '.secrets', 'app-secrets.json', '.my.cnf', 'key.ppk', 'AuthKey_X.p8', '.kube/config', '.docker/config.json', 'htpasswd', '.ssh/known_hosts',
+  ])('takes %s for a file that may hold secrets', (name) => {
     expect(isSecretName(`config/${name}`)).toBe(true)
   })
 
-  it.each(['.env.example', 'environment.ts', 'src/env.ts', 'README.md', 'keys.ts', 'token.ts'])('takes %s for an ordinary file', (name) => {
+  it.each(['.env.example', '.env.sample', 'environment.ts', 'src/env.ts', 'README.md', 'keys.ts', 'token.ts', 'docs/secrets-management.md'])('takes %s for an ordinary file', (name) => {
     expect(isSecretName(name)).toBe(false)
+  })
+})
+
+describe('the editor\'s file, offered by itself', () => {
+  it('not when its real path is a secret\'s (a link named innocently), nor when it has other names', async () => {
+    const at = join(root, 'offer')
+    await mkdir(at, { recursive: true })
+    await writeFile(join(at, '.env'), 'API_KEY=TESTTEST\n')
+    await symlink(join(at, '.env'), join(at, 'notes.txt'))
+    await writeFile(join(at, 'plain.ts'), 'x\n')
+    await writeFile(join(at, 'shared.ts'), 'y\n')
+    await link(join(at, 'shared.ts'), join(at, 'other-name.ts'))
+    expect(await mayOfferByItself(at, 'notes.txt')).toBe(false)
+    expect(await mayOfferByItself(at, 'shared.ts')).toBe(false)
+    expect(await mayOfferByItself(at, '.env')).toBe(false)
+    expect(await mayOfferByItself(at, 'plain.ts')).toBe(true)
   })
 })
 
@@ -123,6 +143,12 @@ describe('@problems and the quick fix', () => {
     expect(text).toBe(
       ['A problem VS Code reports in src/retry.ts at line 40, with the lines around it:', "- src/retry.ts:40:3 error 2322 (ts): Type 'string' is not assignable to type 'number'.", '```typescript', '  39    let n = 0', "  40    n = 'x'", '  41    return n', '```'].join('\n'),
     )
+  })
+
+  it('cuts a long line around a problem, and fences what holds backticks with more of them', () => {
+    const text = problemText(problem(), 'src/min.js', 40, ['x'.repeat(5000), 'a ```` b'], 'javascript')
+    expect(text.split('\n').every((line) => line.length <= MAX_LINE + 10)).toBe(true)
+    expect(text).toContain('`````javascript')
   })
 
   it('reads its chips back from the message as Fieldbook wrote them', () => {

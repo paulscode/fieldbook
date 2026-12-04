@@ -3,7 +3,7 @@
 // again once open (a link swapped in meanwhile is not followed out of the folder), at most INLINE_BYTES of it; text
 // only. Anything else is named, and the model reads it, or not, with its own tools, in its own sandbox.
 import { constants } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { open, readlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isInside, realPathOf } from '../paths.ts'
 import { INLINE_BYTES } from './estimate.ts'
@@ -36,9 +36,10 @@ export async function readForMessage(folder: string, path: string, maxBytes = IN
     return { kind: 'other', why: 'it cannot be read here' }
   }
   try {
-    // Opened where it was looked at: the folders on the way were not swapped for links meanwhile.
-    const again = await realPathOf(real)
-    if (again !== real) return { kind: 'refused', why: 'it moved out of the folder while it was read' }
+    // What was opened, as the kernel names it: a folder on the way swapped for a link between the look and the open
+    // (a command of the agent's can do that, again and again) shows here, and nothing of it is read.
+    const opened = await openedPath(handle.fd)
+    if (opened === undefined || !isInside(opened, realFolder) || opened === realFolder) return { kind: 'refused', why: 'it moved out of the folder while it was read' }
     const status = await handle.stat()
     if (!status.isFile()) return { kind: 'other', why: status.isDirectory() ? 'it is a folder' : 'it is not a regular file' }
     if (status.size > maxBytes) return { kind: 'large', bytes: status.size }
@@ -68,4 +69,17 @@ export async function readForMessage(folder: string, path: string, maxBytes = IN
 export function fenceLanguage(path: string): string {
   const match = /\.([A-Za-z0-9]{1,10})$/.exec(path)
   return match?.[1]?.toLowerCase() ?? ''
+}
+
+/**
+ * The path the kernel has for an open descriptor (`/proc/self/fd/<fd>`): where the file really is, whatever links led
+ * there. `undefined` when it cannot be told (no /proc), which is taken as outside.
+ */
+export async function openedPath(fd: number): Promise<string | undefined> {
+  try {
+    const path = await readlink(`/proc/self/fd/${fd}`)
+    return path.startsWith('/') && !path.endsWith(' (deleted)') ? path : undefined
+  } catch {
+    return undefined
+  }
 }

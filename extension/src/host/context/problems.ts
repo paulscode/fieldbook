@@ -20,6 +20,9 @@ export interface Problem {
 /** The most problems one chip carries, and the longest message of one, in characters. */
 export const MAX_PROBLEMS = 100
 const MAX_MESSAGE = 600
+/** The longest line around a problem the quick fix sends, in characters. */
+export const MAX_LINE = 400
+
 /** The lines around a problem the quick fix sends, before and after it. */
 export const AROUND = 3
 
@@ -75,8 +78,10 @@ export function problemsText(problems: readonly Problem[], folder: string, path:
  * @param lines - the file's lines from `first` on, as the editor has them.
  */
 export function problemText(problem: Problem, shownPath: string, first: number, lines: readonly string[], language: string | undefined): string {
-  const numbered = lines.map((line, index) => `${String(first + index).padStart(4)}  ${line}`).join('\n')
-  const fence = numbered.includes('```') ? '````' : '```'
+  // Each line cut at MAX_LINE characters: a minified file's one line is not sent whole.
+  const numbered = lines.map((line, index) => `${String(first + index).padStart(4)}  ${line.length > MAX_LINE ? `${line.slice(0, MAX_LINE - 1)}…` : line}`).join('\n')
+  let fence = '```'
+  while (numbered.includes(fence)) fence += '`'
   return [problemHeader(shownPath, problem.line), problemLine(problem, shownPath), `${fence}${language ?? ''}`, numbered, fence].join('\n')
 }
 

@@ -272,7 +272,10 @@ export class VsCodeEnvironment implements HostEnvironment {
     const folder = this.folder()
     if (folder.kind !== 'ok') return undefined
     const uri = vscode.Uri.joinPath(vscode.Uri.file(folder.path), path)
-    const document = await vscode.workspace.openTextDocument(uri)
+    // Only a document the editor has open (the selection's own): its text as the person sees it. Nothing is read from
+    // the disk here, where a folder on the way could be swapped for a link meanwhile.
+    const document = vscode.workspace.textDocuments.find((open) => open.uri.scheme === 'file' && open.uri.fsPath === uri.fsPath)
+    if (document === undefined) return undefined
     const last = Math.min(lines.end, document.lineCount)
     if (lines.start > last) return undefined
     const range = new vscode.Range(lines.start - 1, 0, last - 1, document.lineAt(last - 1).text.length)

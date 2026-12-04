@@ -687,7 +687,8 @@ describe('a message, its answer, and an approval, through the host', () => {
       await linked.host.start()
       await linked.host.handle({ type: 'send', text: 'And this.', chips: [{ kind: 'file', path: 'notes.md' }], how: 'queue' })
       expect(linked.backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'And this.' }])
-      expect(linked.host.state.notices.at(-1)?.text).toBe('Fieldbook left out notes.md: it is not inside this folder.')
+      // A link to a file whose name says it may hold a secret is not even offered: left out as not offered.
+      expect(linked.host.state.notices.at(-1)?.text).toBe('Fieldbook left out an attachment it did not offer.')
       await linked.host.dispose()
     } finally {
       await rm(root, { recursive: true, force: true })
@@ -2069,6 +2070,8 @@ describe('chats: sessions with no tools (PLAN §4.7)', () => {
     // A selection goes in whole.
     env.offer([{ kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }])
     h.environmentChanged()
+    // Offered once its file has been looked at (its real name, its other names).
+    await until(() => h.state.composer.offered.length === 1, 'the selection offered')
     expect(h.state.composer.offered).toEqual([{ kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }])
     await h.send('And this?', [{ kind: 'selection', path: 'src/b.ts', lines: { start: 3, end: 4 } }])
     expect(backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: 'And this?' }, { type: 'text', text: '@src/b.ts#L3-L4\n```typescript\nconst a = 1\n```' }])

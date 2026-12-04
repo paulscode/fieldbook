@@ -210,13 +210,14 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
           ? problem
           : vscode.languages.getDiagnostics(uri).find((each) => each.range.start.line === problem && each.range.start.character === character && each.message === said)
       if (diagnostic === undefined) return
-      const document = await vscode.workspace.openTextDocument(uri)
+      // The lines as the editor has them open; a file not open is not read from the disk here: the problem goes alone.
+      const document = vscode.workspace.textDocuments.find((open) => open.uri.scheme === 'file' && open.uri.fsPath === uri.fsPath)
       const line = diagnostic.range.start.line + 1
-      const around = linesAround(line, document.lineCount)
+      const around = document === undefined ? { start: line, end: line - 1 } : linesAround(line, document.lineCount)
       const lines: string[] = []
-      for (let at = around.start; at <= around.end; at += 1) lines.push(document.lineAt(at - 1).text)
+      for (let at = around.start; at <= around.end; at += 1) lines.push(document?.lineAt(at - 1).text ?? '')
       await reveal()
-      await state.host.fixProblem(problemOf(uri.fsPath, diagnostic), around.start, lines, document.languageId)
+      await state.host.fixProblem(problemOf(uri.fsPath, diagnostic), around.start, lines, document?.languageId)
       bridge.focus()
     }),
     vscode.commands.registerCommand('fieldbook.mention', async () => {

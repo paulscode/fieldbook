@@ -42,7 +42,7 @@ import { fenceLanguage, readForMessage } from './context/files.ts'
 import { MAX_IMAGES, takePicture } from './context/images.ts'
 import type { Problem } from './context/problems.ts'
 import { inFolder, problemsText, problemText } from './context/problems.ts'
-import { isSecretName } from './context/secrets.ts'
+import { isSecretName, mayOfferByItself } from './context/secrets.ts'
 import type { AgentBackend, ApprovalRequest, Disposable, QuestionRequest } from './backend/AgentBackend.ts'
 import type { ConnectionState } from './backend/connection.ts'
 import { approvalConfirmation, fullAccessConfirmation, plainCommand } from './approvals/confirm.ts'
@@ -486,7 +486,7 @@ export class FieldbookHost {
    * folder last had. Nothing starts until the panel is first shown (or a command needs it).
    */
   start(): Promise<void> {
-    this.#starting ??= this.#start().catch((error: unknown) => {
+    this.#starting ??= this.#start().then(() => this.#offerSettled()).catch((error: unknown) => {
       this.#env.log.error(`Fieldbook could not start: ${message(error)}`)
       this.#notice(words.failedAction('start', `Fieldbook could not start: ${showControls(message(error))}`))
     })
@@ -720,6 +720,9 @@ export class FieldbookHost {
 
   async #send(text: string, chips: readonly ContextChip[], how: 'queue' | 'steer', session: { readonly mode: Mode; readonly thinking: boolean } | undefined, goal: boolean): Promise<void> {
     if (text.trim() === '' && chips.length === 0) return
+    // What the editor offers now, looked at (its real name, its other names) before any chip is taken.
+    this.#refresh()
+    await this.#offerSettled()
     // Only what the host offered, for this folder: a page can name any file, and a chip sends what it names to the model.
     const here = this.#env.folder()
     const keys = new Set<string>()
@@ -3104,10 +3107,44 @@ export class FieldbookHost {
   #offeredChips(): ContextChip[] {
     const folder = this.#env.folder()
     if (folder.kind !== 'ok') return []
-    const editor = this.#env.offeredChips().filter((chip) => !('path' in chip) || chip.path === undefined || !isSecretName(chip.path))
+    // Each looked at once in a while (its real path's name, its other names): until it has been, it is not offered.
+    const version = Math.floor(this.#now() / 30_000)
+    const editor = this.#env.offeredChips().filter((chip) => !('path' in chip) || chip.path === undefined || this.#mayOffer(folder.path, chip.path, version))
     const chips: ContextChip[] = []
     for (const chip of [...editor, ...this.#attachments.chips(folder.path)]) if (!chips.some((other) => chipKey(other) === chipKey(chip))) chips.push(chip)
     return chips
+  }
+
+  /** Whether the editor's file may be offered by itself, as last looked at (`mayOfferByItself`); looked at when not known. */
+  readonly #offerChecks = new Map<string, boolean | 'working'>()
+  /** The looks not finished yet: a message sent meanwhile waits for them. */
+  readonly #offerPending = new Set<Promise<void>>()
+
+  /** Every look at the editor's file finished, and drawn: before a message's chips are taken, and once started. */
+  async #offerSettled(): Promise<void> {
+    if (this.#offerPending.size === 0) return
+    await Promise.all([...this.#offerPending])
+    this.#refresh()
+  }
+
+  #mayOffer(folder: string, path: string, version: number): boolean {
+    if (isSecretName(path)) return false
+    const key = `${folder}\0${path}\0${version}`
+    const known = this.#offerChecks.get(key)
+    if (typeof known === 'boolean') return known
+    if (known === undefined) {
+      this.#offerChecks.set(key, 'working')
+      if (this.#offerChecks.size > 200) this.#offerChecks.delete(this.#offerChecks.keys().next().value as string)
+      const pending: Promise<void> = mayOfferByItself(folder, path)
+        .catch(() => false)
+        .then((may) => {
+          this.#offerChecks.set(key, may)
+          this.#offerPending.delete(pending)
+          if (may) this.#refresh()
+        })
+      this.#offerPending.add(pending)
+    }
+    return false
   }
 
   /** What each chip offered costs: an attachment's from when it was attached, the editor's worked out in the background. */
@@ -3230,7 +3267,10 @@ export class FieldbookHost {
           this.#notice(words.failedAction('chips', 'No file of this folder is open in the editor: its problems cannot be attached.'))
           return
         }
-        const found = problemsText(this.#env.problems(), folder.path, path)
+        // Only problems of files really inside the folder (their real paths: a link in it may lead out).
+        const reported = this.#env.problems().filter((problem) => inFolder(problem.path, folder.path) !== undefined)
+        const inside = (await Promise.all(reported.slice(0, 2000).map(async (problem) => ((await underFolder(problem.path, folder.path)) === undefined ? [] : [problem])))).flat()
+        const found = problemsText(inside, folder.path, path)
         if (found === undefined) {
           this.#notice({ id: 'failed:chips', tone: 'info', text: `VS Code reports no problems in ${path === undefined ? 'this folder' : showControls(path)}.`, actions: [] })
           return
