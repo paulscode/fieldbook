@@ -35,8 +35,9 @@ test('scrolled to its top, the conversation asks for one earlier page, and keeps
   const firstBefore = await page.locator('[role="article"]').first().boundingBox()
   const older = [user('An earlier question.', { turn: 0 }), answer('An earlier answer, long enough to take some room.\n\n'.repeat(6), { turn: 0 })]
   await panel.state(base({ conversation: conversation([...older, ...items], { hasOlder: false }) }))
-  // What was at the top is still where it was: the page did not jump to the end, nor to the new top.
+  // What was at the top is still where it was: the page did not jump to the end, nor to the new top. Within a pixel:
+  // the rows' heights have fractions (with some fonts, as on CI's runners), and scrollHeight and scrollTop are whole.
   const was = page.locator('[role="article"]').nth(older.length)
-  await expect.poll(async () => Math.round((await was.boundingBox())?.y ?? -1)).toBe(Math.round(firstBefore?.y ?? 0) + 0)
+  await expect.poll(async () => Math.abs(((await was.boundingBox())?.y ?? Infinity) - (firstBefore?.y ?? 0))).toBeLessThanOrEqual(1)
   await expect(page.getByRole('button', { name: /earlier messages/ })).toHaveCount(0)
 })
