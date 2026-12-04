@@ -976,7 +976,9 @@ describe.skipIf(settings === undefined)("the shared agent while dsh runs: dsh's 
     await eventually(async () => (await agentStatus(target.paths))?.state === 'failed', 20_000, 'the failed state')
     const status = await agentStatus(target.paths)
     expect(status?.lastError?.message).toBe("Fieldbook stopped the agent: something changed in dsh's home while it ran, and the privacy check of it then failed.")
-    expect(status?.lastError?.findings.map((finding) => finding.code)).toContain('profile-patch')
+    // Whichever check sees the write first: the file in the profile (profile-patch), or the row it changed in dsh's
+    // configuration (row-changed). Either stops dsh, rightly.
+    expect(status?.lastError?.findings.map((finding) => finding.code).some((code) => code === 'profile-patch' || code === 'row-changed')).toBe(true)
   })
 
   it('stops dsh when its home keeps changing for more than 5 s, and says what changed', async () => {
