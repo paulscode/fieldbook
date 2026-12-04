@@ -1,11 +1,11 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../src/paths.ts'
 import type { PathEnvironment } from '../src/paths.ts'
 import { checkSessionFolder } from '../src/session-folder.ts'
 import type { SessionFolderProblem } from '../src/session-folder.ts'
+import { testFolder } from './test-folder.ts'
 
 const ENV: PathEnvironment = { HOME: '/home/you' }
 const PATHS = fieldbookPaths(ENV)
@@ -180,9 +180,9 @@ describe('checkSessionFolder', () => {
   })
 })
 
-// Real folders and links, in a folder of the test's own. Skipped where that folder is in /tmp, which is refused.
-const TEMPORARY = realpathSync(tmpdir())
-describe.skipIf(TEMPORARY === '/tmp' || TEMPORARY.startsWith('/tmp/'))('checkSessionFolder, through links', () => {
+// Real folders and links, in a folder of the test's own, never in /tmp, which is refused (test-folder.ts).
+const TEMPORARY = testFolder()
+describe('checkSessionFolder, through links', () => {
   let root = ''
   // A home folder with Fieldbook's folders in it, a project beside them, and links to each.
   const at = (...parts: string[]): string => join(root, ...parts)
@@ -193,7 +193,7 @@ describe.skipIf(TEMPORARY === '/tmp' || TEMPORARY.startsWith('/tmp/'))('checkSes
   }
 
   beforeAll(() => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-folders-')))
+    root = realpathSync(mkdtempSync(join(TEMPORARY, 'fieldbook-folders-')))
     // The folder of projects is a git repository: dsh takes it as the project, whatever is above the test's folder.
     for (const folder of [['home', 'you', '.local', 'share', 'fieldbook', 'dsh-home'], ['home', 'you', '.local', 'bin'], ['home', 'you', '.config', 'fieldbook'], ['home', 'you', 'projects', 'app'], ['home', 'you', 'projects', '.git'], ['home', 'you', '.ssh'], ['elsewhere', 'fb', 'data']]) {
       mkdirSync(at(...folder), { recursive: true })
@@ -254,8 +254,8 @@ describe.skipIf(TEMPORARY === '/tmp' || TEMPORARY.startsWith('/tmp/'))('checkSes
 })
 
 // The project dsh takes for a session: the nearest folder with a .git, from the session's folder up. Real folders in a
-// folder of the test's own; skipped where that folder is in /tmp, or in a git repository (whose root would hold every
-// home folder made here).
+// folder of the test's own (test-folder.ts); skipped where that folder is in a git repository (whose root would hold
+// every home folder made here), as it is when TMPDIR is /tmp.
 function repositoryAbove(folder: string): boolean {
   for (let current = folder; ; current = dirname(current)) {
     if (existsSync(join(current, '.git'))) return true
@@ -263,7 +263,7 @@ function repositoryAbove(folder: string): boolean {
   }
 }
 const IN_A_REPOSITORY = repositoryAbove(TEMPORARY)
-describe.skipIf(TEMPORARY === '/tmp' || TEMPORARY.startsWith('/tmp/') || IN_A_REPOSITORY)('checkSessionFolder, and the project dsh takes', () => {
+describe.skipIf(IN_A_REPOSITORY)('checkSessionFolder, and the project dsh takes', () => {
   let root = ''
   const at = (...parts: string[]): string => join(root, ...parts)
   const check = (folder: string, home: string): ReturnType<typeof checkSessionFolder> => {
@@ -276,7 +276,7 @@ describe.skipIf(TEMPORARY === '/tmp' || TEMPORARY.startsWith('/tmp/') || IN_A_RE
   }
 
   beforeAll(() => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-repositories-')))
+    root = realpathSync(mkdtempSync(join(TEMPORARY, 'fieldbook-repositories-')))
     for (const folder of [
       // A home folder that is a git repository (of dotfiles), with folders in it that are not, and projects that are.
       ['dotfiles', '.git'],

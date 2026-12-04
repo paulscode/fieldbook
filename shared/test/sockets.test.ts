@@ -1,11 +1,11 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import type { Server } from 'node:net'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { hiddenByRule } from '../src/sandbox-runner.ts'
 import { findReachableSockets, searchRoots } from '../src/sockets.ts'
+import { testFolder } from './test-folder.ts'
 
 // Real sockets, each with a server listening on it, in a folder of the test's own. A socket's path must be short
 // (about 108 bytes), so the names are.
@@ -21,7 +21,7 @@ describe.skipIf(process.platform !== 'linux')('findReachableSockets', () => {
   }
 
   beforeAll(async () => {
-    root = mkdtempSync(join(tmpdir(), 'fb-sock-'))
+    root = mkdtempSync(join(testFolder(), 'fb-sock-'))
     mkdirSync(join(root, 'a', 'b', 'c', 'd'), { recursive: true })
     mkdirSync(join(root, 'closed'))
     mkdirSync(join(root, 'skip'))

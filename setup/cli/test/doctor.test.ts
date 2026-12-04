@@ -16,6 +16,7 @@ import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
 import { main } from '../src/main.ts'
 import { dshBwrapArguments, findBwrap } from '../src/sandbox.ts'
+import { testFolder } from '../../../shared/test/test-folder.ts'
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
 const REPO_GUARD = fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))
@@ -55,7 +56,7 @@ afterAll(async () => {
 })
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'fieldbook-doctor-'))
+  root = mkdtempSync(join(testFolder(), 'fieldbook-doctor-'))
   paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fb') })
   mkdirSync(join(root, 'home'))
   mkdirSync(join(root, 'bundle', 'pin'), { recursive: true })

@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../src/paths.ts'
 import { sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript } from '../src/sandbox-runner.ts'
 import type { SandboxRunnerOptions } from '../src/sandbox-runner.ts'
+import { testFolder } from './test-folder.ts'
 
 const PATHS = {
   bwrapPath: '/usr/bin/bwrap',
@@ -135,7 +136,7 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
   })
   beforeAll(() => {
     // As the kernel names it, which is how the script and the stand-in see the folders in it.
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-runner-')))
+    root = mkdtempSync(join(testFolder(), 'fieldbook-runner-'))
     mkdirSync(awkward())
     for (const folder of [join(awkward(), 'data'), join(awkward(), "run 'folder'"), join(awkward(), 'state $x')]) mkdirSync(folder)
     writeFileSync(
