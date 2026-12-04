@@ -7,7 +7,7 @@ import type { AddressInfo, Server as SocketServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defaultConfig, fieldbookPaths, readInstall, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
+import { defaultConfig, fieldbookPaths, markStoppedOnPurpose, readInstall, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { DOCTOR_HELP, runChecks } from '../src/commands/doctor.ts'
@@ -115,6 +115,11 @@ describe('fieldbook doctor', () => {
     // The install is not there: that matters, and says what to do.
     expect(out.stdout).toMatch(/✗ The install is not as Fieldbook put it\.\n.*DeepSeek Harness is not whole.*\n.*Run fieldbook update: it installs it again\./)
     expect(out.stdout).toMatch(/✓ The agent is not running; it starts when VS Code or fieldbook run needs it\n/)
+    // Stopped on purpose, windows do not start it: doctor says so, and what does.
+    await markStoppedOnPurpose(paths, 'fieldbook agent stop')
+    const stopped = io()
+    await main(['doctor'], stopped)
+    expect(stopped.stdout).toContain('✓ The agent is stopped (fieldbook agent stop): VS Code windows do not start it by themselves; Start the agent there, fieldbook agent start or fieldbook run starts it\n')
     expect(out.stdout).toMatch(/\nSomething that matters is not working: the lines marked ✗ say what to do\.\n$/)
     expect(out.stdout).not.toContain(TOKEN)
   })
