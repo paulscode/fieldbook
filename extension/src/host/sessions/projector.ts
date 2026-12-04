@@ -775,7 +775,9 @@ class Draft {
         return
       case 'compaction/end':
         this.#remember({ compactingSince: undefined })
-        this.#notice(`n:compaction:${text(data['compactionId']) ?? event.seq}`, 'compaction', 'info', 'The conversation so far was summarised: the model now reads the summary and the newest part.', time)
+        // A summary that failed (cut off, or empty): dsh keeps the conversation as it was (PLAN §4.12).
+        if (data['error'] !== undefined && data['error'] !== null) this.#notice(`n:compaction:${text(data['compactionId']) ?? event.seq}`, 'compaction', 'warning', 'The server could not summarise this long session, so it goes on as it was. Starting fresh will work: "Continue in a new session".', time)
+        else this.#notice(`n:compaction:${text(data['compactionId']) ?? event.seq}`, 'compaction', 'info', 'The conversation so far was summarised: the model now reads the summary and the newest part.', time)
         return
       case 'llm/retry':
         this.#retry(data, time)

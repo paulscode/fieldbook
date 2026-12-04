@@ -34,7 +34,7 @@ function state(conv: Conversation | undefined, extra: Partial<PanelState> = {}):
     server: undefined,
     status: undefined,
     conversation: conv,
-    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [], newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true } },
+    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [], newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true }, meter: { compact: true, continueNew: true } },
     notices: [],
     settings: { sendWithEnter: true, showThinking: 'folded' },
     folder: undefined,

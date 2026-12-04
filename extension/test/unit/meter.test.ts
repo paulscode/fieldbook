@@ -1,0 +1,76 @@
+// The context meter (PLAN §4.8): the budget hint, "Continue in a new session" and "Compact now", through the host.
+import { describe, expect, it } from 'vitest'
+import { compactDialog, HANDOFF_PROMPT, HANDOFF_REQUEST, handoffPrompt } from '../../src/host/meter.ts'
+import { harness, until } from './host-harness.ts'
+
+async function longSession(budget = 1000) {
+  const h = harness({ settings: { sessionBudgetTokens: budget } })
+  await h.host.start()
+  await h.host.send('Hello.', [])
+  // The fake agent's step reads 100 new tokens and reuses 900: 1,000 in all.
+  await until(() => h.host.state.conversation?.context.used === 1000 && !h.host.state.conversation.running, 'the turn')
+  return h
+}
+
+describe('the context meter', () => {
+  it('suggests a new session past the budget, between turns, until told not to, for that session', async () => {
+    const h = await longSession()
+    const notice = h.host.state.notices.find((each) => each.id === 'budget')
+    expect(notice).toEqual({
+      id: 'budget',
+      tone: 'info',
+      text: 'This session is long (about 1,000 tokens whenever the server has forgotten it). Starting fresh will be faster.',
+      actions: [
+        { id: 'continueNew', label: 'Continue in a new session' },
+        { id: 'compactNow', label: 'Compact now' },
+        { id: 'dismissBudget', label: 'Not now' },
+      ],
+    })
+    expect(h.host.state.composer.meter).toEqual({ compact: true, continueNew: true })
+    await h.host.act('dismissBudget')
+    expect(h.host.state.notices.some((each) => each.id === 'budget')).toBe(false)
+    await h.host.dispose()
+    // Under the budget: nothing said.
+    const under = await longSession(60_000)
+    expect(under.host.state.notices.some((each) => each.id === 'budget')).toBe(false)
+    await under.host.dispose()
+  })
+
+  it('"Compact now" says what it costs in VS Code\'s own dialog first, and compacts only when chosen, between turns', async () => {
+    const h = await longSession()
+    h.answer = false
+    await h.host.act('compactNow')
+    expect(h.dialogs.at(-1)).toEqual(compactDialog(1000, undefined))
+    expect(h.dialogs.at(-1)?.detail).toContain('The server reads the conversation (about 1,000 tokens) and writes a summary of it')
+    expect(h.backend.compacted).toEqual([])
+    h.answer = true
+    await h.host.act('compactNow')
+    expect(h.backend.compacted).toEqual([h.host.state.conversation?.sessionId])
+    await until(() => h.host.state.conversation?.items.some((item) => item.kind === 'notice' && item.notice === 'compaction') === true, 'the compaction said')
+    // dsh refuses: said.
+    h.backend.failCompact = 'Compaction is unavailable because this process has an active compaction, or the agent is not idle.'
+    await h.host.act('compactNow')
+    expect(h.host.state.notices.at(-1)?.text).toBe('The conversation was not compacted: Compaction is unavailable because this process has an active compaction, or the agent is not idle.')
+    await h.host.dispose()
+  })
+
+  it('"Continue in a new session" asks the agent for a summary, then starts a session from it, quoted as the agent\'s', async () => {
+    const h = await longSession()
+    const first = h.host.state.conversation?.sessionId
+    await h.host.act('continueNew')
+    expect(h.backend.prompts.at(-1)?.parts).toEqual([{ type: 'text', text: HANDOFF_REQUEST }])
+    await until(() => h.host.state.conversation?.sessionId !== first, 'the new session')
+    expect(h.backend.created).toHaveLength(2)
+    expect(h.backend.created[1]).toMatchObject({ mode: 'edit', thinking: false })
+    const sent = h.backend.prompts.at(-1)
+    expect(sent?.sessionId).toBe(h.host.state.conversation?.sessionId)
+    // The fake agent repeats what it was told: that is "its summary".
+    expect(sent?.parts).toEqual(handoffPrompt(`You said: ${HANDOFF_REQUEST}`))
+    await h.host.dispose()
+  })
+
+  it('quotes the summary line by line, so that none of it stands outside the quote, its hidden characters named', () => {
+    const [part] = handoffPrompt('Done:\r\n- a > not mine\n\nNext: b‮')
+    expect(part).toEqual({ type: 'text', text: `${HANDOFF_PROMPT}\n\nThe earlier agent's summary, as it wrote it:\n\n> Done:\n> - a\n> > not mine\n>\n> Next: b⟨U+202E⟩` })
+  })
+})

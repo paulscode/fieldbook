@@ -114,7 +114,7 @@ export function tagged<T>(tag: string, shapes: Readonly<Record<string, Guard<T>>
 // --- The model, field by field ---
 
 const MODES = oneOf<Mode>('edit', 'askBeforeEdits', 'plan', 'fullAccess')
-const ACTION_IDS = oneOf<ActionId>('install', 'update', 'checkAgain', 'startAgent', 'openFolder', 'manageTrust', 'runDoctor', 'showLog', 'retry', 'tryNow', 'sendAgain', 'continue', 'newSession', 'chooseFolder', 'openSession', 'showOutput', 'restoreSession')
+const ACTION_IDS = oneOf<ActionId>('install', 'update', 'checkAgain', 'startAgent', 'openFolder', 'manageTrust', 'runDoctor', 'showLog', 'retry', 'tryNow', 'sendAgain', 'continue', 'newSession', 'chooseFolder', 'openSession', 'showOutput', 'restoreSession', 'compactNow', 'continueNew', 'dismissBudget')
 const TONES = oneOf('info', 'warning', 'error')
 
 const isLineRange = record<LineRange>({ start: isNumber, end: isNumber })
@@ -321,6 +321,7 @@ const isComposer = record<Composer>({
   goalRounds: isNumber,
   costs: arrayOf(record<ChipCost>({ key: isString, tokens: isNumber, inline: isBoolean, text: isString, detail: isString })),
   attach: record<Composer['attach']>({ images: isBoolean, problems: isBoolean, changes: isBoolean }),
+  meter: record<Composer['meter']>({ compact: isBoolean, continueNew: isBoolean }),
 })
 const isNotice = record<PanelNotice>({ id: isString, tone: TONES, text: isString, actions: arrayOf(isAction) })
 const isSettings = record<PanelSettings>({ sendWithEnter: isBoolean, showThinking: oneOf('folded', 'open', 'hidden') })

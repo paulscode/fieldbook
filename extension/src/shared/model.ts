@@ -123,6 +123,12 @@ export type ActionId =
   | 'showOutput'
   /** Restore an archived session (its `target`) and open it. */
   | 'restoreSession'
+  /** Summarise the open session now (dsh's compaction), once VS Code's own dialog has said what it costs. */
+  | 'compactNow'
+  /** Ask the agent for a summary of the open session, and start a new session from it. */
+  | 'continueNew'
+  /** Say no more about this session's length. */
+  | 'dismissBudget'
 
 // --- The conversation ---
 
@@ -643,6 +649,8 @@ export interface Composer {
    * changes (VS Code's Git knows the folder's repository).
    */
   readonly attach: { readonly images: boolean; readonly problems: boolean; readonly changes: boolean }
+  /** What the context meter offers for the open session now (between turns): "Compact now", "Continue in a new session". */
+  readonly meter: { readonly compact: boolean; readonly continueNew: boolean }
 }
 
 /** A notice about the panel rather than the conversation: another folder's session waits for an OK, say. */

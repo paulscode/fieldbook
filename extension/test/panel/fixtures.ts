@@ -11,6 +11,7 @@ import type { Activity } from '../../src/host/sessions/projector.ts'
 import { chipKey, MODES, NO_SESSIONS } from '../../src/shared/model.ts'
 import type { TurnCheckpoint } from '@fieldbook/shared'
 import { checkpointsView, offText } from '../../src/host/checkpoints/view.ts'
+import { budgetNotice, HANDOFF_WAITING } from '../../src/host/meter.ts'
 import type { ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
 /** The page's clock is fixed here: 14:02 on 2 December 2026, UTC. */
@@ -225,7 +226,7 @@ export function base(extra: Partial<PanelState> = {}): PanelState {
     server: { host: HOST, state: 'ok', preset: 'speed', readsPerSecond: 196, checkedAt: secondsAgo(4) },
     status: undefined,
     conversation: undefined,
-    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: MODE_OPTIONS, newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true } },
+    composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: MODE_OPTIONS, newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true }, meter: { compact: true, continueNew: true } },
     notices: [],
     settings: { sendWithEnter: true, showThinking: 'folded' },
     sessions: NO_SESSIONS,
@@ -769,6 +770,19 @@ export const CONTEXT: readonly Fixture[] = [
     name: 'context-costs',
     about: 'every kind of chip, with what each costs, and what the whole message adds',
     state: base({ conversation: conversation(finishedTurn()), composer: { ...base().composer, offered: CONTEXT_CHIPS, costs: CONTEXT_COSTS } }),
+  },
+  {
+    name: 'context-budget',
+    about: 'a session past its budget: the hint with "Continue in a new session" and "Compact now", and the meter\'s own',
+    state: base({
+      conversation: conversation(finishedTurn(), { context: { window: 262_144, used: 64_000 } }),
+      notices: [budgetNotice(64_000, 196, true)],
+    }),
+  },
+  {
+    name: 'context-handoff',
+    about: 'the agent writes the summary a new session will start from',
+    state: running([], phase(asking(20)), { context: { window: 262_144, used: 64_000 } }, { notices: [{ id: 'handoff', tone: 'info', text: HANDOFF_WAITING, actions: [] }], composer: { ...base().composer, meter: { compact: false, continueNew: false } } }),
   },
   {
     name: 'context-nothing-more',

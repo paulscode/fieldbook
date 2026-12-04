@@ -115,3 +115,36 @@ test('a picture pasted or dropped into the message box goes to the host to check
   })
   expect(await panel.intents()).toHaveLength(2)
 })
+
+test('past the budget, the hint and the meter offer a new session and Compact now, each asking the host', async ({ page }) => {
+  const panel = await panelWith(page, fixture('context-budget'))
+  const hint = page.locator('.panel-notices > .notice')
+  await expect(hint).toContainText('This session is long (about 64,000 tokens, about 5 min to read again whenever the server has forgotten it). Starting fresh will be faster.')
+  await hint.getByRole('button', { name: 'Continue in a new session' }).click()
+  await hint.getByRole('button', { name: 'Compact now' }).click()
+  await hint.getByRole('button', { name: 'Not now' }).click()
+  const options = page.getByRole('button', { name: 'What to do about the context' })
+  await options.click()
+  const group = page.getByRole('group', { name: 'The context' })
+  await expect(group).toContainText('64K of 262K tokens · about 5 min to re-read if the server forgets this conversation')
+  await group.getByRole('button', { name: 'Compact now' }).click()
+  await expect(options).toBeFocused()
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Escape')
+  await expect(group).toHaveCount(0)
+  await options.click()
+  await group.getByRole('button', { name: 'Continue in a new session' }).click()
+  expect(await panel.intents()).toEqual([
+    { type: 'action', action: 'continueNew' },
+    { type: 'action', action: 'compactNow' },
+    { type: 'action', action: 'dismissBudget' },
+    { type: 'action', action: 'compactNow' },
+    { type: 'action', action: 'continueNew' },
+  ])
+})
+
+test('offers neither while a turn runs, nor while the summary is written', async ({ page }) => {
+  await panelWith(page, fixture('context-handoff'))
+  await expect(page.getByRole('button', { name: 'What to do about the context' })).toHaveCount(0)
+  await expect(page.locator('.panel-notices > .notice')).toContainText('The agent is writing a summary of this session')
+})

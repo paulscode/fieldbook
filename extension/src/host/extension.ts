@@ -228,6 +228,11 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       },
       { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] },
     ),
+    vscode.commands.registerCommand('fieldbook.compact', () => state.host.compactNow()),
+    vscode.commands.registerCommand('fieldbook.continueInNewSession', async () => {
+      await reveal()
+      await state.host.continueInNewSession()
+    }),
     vscode.commands.registerCommand('fieldbook.reviewChanges', () => state.host.reviewLast()),
     vscode.commands.registerCommand('fieldbook.undoLastTurn', () => state.host.undoLast()),
     vscode.commands.registerCommand('fieldbook.runDoctor', () => state.host.runDoctor()),

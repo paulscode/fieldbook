@@ -29,6 +29,7 @@ import type {
 } from '../shared/model.ts'
 import { FolderRefusedError } from './backend/AgentBackend.ts'
 import { GoalKeeper } from './goals.ts'
+import { budgetNotice, compactDialog, HANDOFF_REQUEST, HANDOFF_WAITING, handoffPrompt } from './meter.ts'
 import { Attachments, CostBook, fileCost, pictureCost, textCost } from './context/attach.ts'
 import { changesText } from './context/changes.ts'
 import { INLINE_TOKENS, tokensOf } from './context/estimate.ts'
@@ -336,6 +337,10 @@ export class FieldbookHost {
   readonly #undoing = new Set<string>()
   /** The open session's goal: its limit kept, Pause and Clear, whether dsh starts its next round by itself. */
   readonly #goals: GoalKeeper
+  /** Sessions whose length the person said to say no more about. */
+  readonly #budgetDismissed = new Set<string>()
+  /** "Continue in a new session": the session asked for its summary, and how many turns it had ended then. */
+  #handoff: { readonly sessionId: string; readonly ended: number; starting: boolean } | undefined
 
   constructor(setup: HostSetup) {
     this.#setup = setup
@@ -1564,6 +1569,92 @@ export class FieldbookHost {
         await this.archiveSession(target, false)
         await this.openListed(target)
         return
+      case 'compactNow':
+        await this.compactNow()
+        return
+      case 'continueNew':
+        await this.continueInNewSession()
+        return
+      case 'dismissBudget':
+        if (this.#controller !== undefined) this.#budgetDismissed.add(this.#controller.sessionId)
+        this.#refresh()
+        return
+    }
+  }
+
+  // --- The context meter (PLAN §4.8) ---
+
+  /** "Compact now": dsh's own compaction of the open session, between turns, once VS Code's dialog has said its cost. */
+  async compactNow(): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined || this.#backend?.capabilities.compact !== true) return
+    const conversation = controller.projection.conversation
+    if (conversation.running) {
+      this.#notice(words.failedAction('compact', 'A conversation is compacted between turns: wait for this one to end, or stop it.'))
+      return
+    }
+    const dialog = compactDialog(conversation.context.used, this.#monitor?.facts.status?.speed.readsTokS ?? undefined)
+    if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) return
+    try {
+      const said = await controller.compact()
+      this.#env.log.info(`Compacted: ${said}`)
+      this.#budgetDismissed.add(controller.sessionId)
+      if (/^No compactable history/i.test(said)) this.#notice({ id: 'failed:compact', tone: 'info', text: 'There is nothing to compact in this session yet.', actions: [] })
+    } catch (error) {
+      this.#notice(words.failedAction('compact', `The conversation was not compacted: ${showControls(message(error))}`))
+    }
+  }
+
+  /**
+   * "Continue in a new session": the agent is asked for a summary of the open session, and once that turn has ended, a
+   * new session in the same folder, mode and thinking starts from it, quoted as the agent's.
+   */
+  async continueInNewSession(): Promise<void> {
+    const controller = this.#controller
+    if (controller === undefined || this.#handoff !== undefined) return
+    const conversation = controller.projection.conversation
+    if (conversation.running) {
+      this.#notice(words.failedAction('continueNew', 'Wait for this turn to end, or stop it: the summary is written in a turn of its own.'))
+      return
+    }
+    if (conversation.items.length === 0) return
+    this.#handoff = { sessionId: controller.sessionId, ended: conversation.items.filter((item) => item.kind === 'summary').length, starting: false }
+    try {
+      await controller.send([{ type: 'text', text: HANDOFF_REQUEST }], 'queue')
+    } catch (error) {
+      this.#handoff = undefined
+      throw error
+    }
+    this.#refresh()
+  }
+
+  /** The summary's turn ended: a new session starts from what the agent wrote last, or the panel says why not. */
+  async #handOff(): Promise<void> {
+    const handoff = this.#handoff
+    const controller = this.#controller
+    if (handoff === undefined || handoff.starting) return
+    if (controller?.sessionId !== handoff.sessionId) {
+      this.#handoff = undefined
+      this.#env.log.info('Continue in a new session: the session was left before its summary was written.')
+      return
+    }
+    const conversation = controller.projection.conversation
+    const summaries = conversation.items.filter((item) => item.kind === 'summary')
+    if (conversation.running || summaries.length <= handoff.ended) return
+    handoff.starting = true
+    const last = summaries.at(-1)
+    const written = last?.kind === 'summary' && last.outcome === 'completed' ? conversation.items.findLast((item) => item.kind === 'text' && item.turn === last.turn && !item.streaming) : undefined
+    try {
+      if (written?.kind !== 'text' || written.text.trim() === '') {
+        this.#notice(words.failedAction('continueNew', 'The agent did not write a summary, so no new session was started. Try again, or start one yourself.'))
+        return
+      }
+      const mode = conversation.mode !== undefined && offeredModes(this.#env.settings()).some((option) => option.mode === conversation.mode) && conversation.mode !== 'fullAccess' && conversation.mode !== 'plan' ? conversation.mode : modeAfterPlan(this.#env.settings())
+      const next = await this.#create(mode, conversation.thinking, this.#env.settings().goals)
+      if (next !== undefined) await next.send(handoffPrompt(written.text), 'queue')
+    } finally {
+      this.#handoff = undefined
+      this.#refresh()
     }
   }
 
@@ -2065,6 +2156,7 @@ export class FieldbookHost {
     this.#watchCheckpoints()
     const open = this.#controller
     if (open !== undefined && this.#backend?.capabilities.goals === true) this.#goals.observe(open, (mode) => offeredModes(this.#env.settings()).some((option) => option.mode === mode))
+    if (this.#handoff !== undefined) void this.#handOff()
     // The open session, in view: seen up to now.
     const listed = open === undefined ? undefined : this.#sessions.get(open.sessionId)
     if (this.#visible && listed !== undefined) this.#seen.mark(listed.sessionId, listed.updatedAt)
@@ -2135,6 +2227,10 @@ export class FieldbookHost {
         newSession: { mode: settings.defaultMode, thinking: settings.thinking, keepGoing: settings.goals },
         keepGoing: this.#controller === undefined || this.#backend?.capabilities.goals !== true ? false : this.#controller.projection.conversation.goal === undefined && (this.#hasGoalTools(this.#controller) || isBlank(this.#controller)),
         goalRounds: this.#goals.limit,
+        meter: {
+          compact: this.#backend?.capabilities.compact === true && projection !== undefined && !projection.conversation.running && projection.conversation.items.length > 0,
+          continueNew: projection !== undefined && !projection.conversation.running && projection.conversation.items.length > 0 && this.#handoff === undefined,
+        },
       },
       notices: this.#panelNotices(projection?.conversation.sessionId),
       settings: { sendWithEnter: settings.sendWithEnter, showThinking: settings.showThinking },
@@ -2217,6 +2313,12 @@ export class FieldbookHost {
     const checkpoints = this.#checkpoints
     const off = checkpoints !== undefined && checkpoints.sessionId === openSession ? offText(checkpoints.availability) : undefined
     if (off !== undefined) notices.push({ id: 'checkpoints-off', tone: 'info', text: off, actions: [] })
+    // The session is long: starting fresh will be faster (PLAN §4.8), said between turns until dismissed.
+    const used = conversation?.context.used
+    if (this.#handoff !== undefined && this.#handoff.sessionId === openSession) notices.push({ id: 'handoff', tone: 'info', text: HANDOFF_WAITING, actions: [] })
+    else if (conversation !== undefined && used !== undefined && used >= this.#env.settings().sessionBudgetTokens && !conversation.running && !this.#budgetDismissed.has(conversation.sessionId)) {
+      notices.push(budgetNotice(used, this.#monitor?.facts.status?.speed.readsTokS ?? undefined, this.#backend?.capabilities.compact === true))
+    }
     return notices
   }
 

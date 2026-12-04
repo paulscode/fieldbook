@@ -124,6 +124,18 @@
         "category": "Fieldbook"
       },
       {
+        "command": "fieldbook.compact",
+        "title": "Compact Now",
+        "category": "Fieldbook",
+        "enablement": "!fieldbook.turnRunning"
+      },
+      {
+        "command": "fieldbook.continueInNewSession",
+        "title": "Continue in a New Session",
+        "category": "Fieldbook",
+        "enablement": "!fieldbook.turnRunning"
+      },
+      {
         "command": "fieldbook.reviewChanges",
         "title": "Review Changes",
         "category": "Fieldbook"

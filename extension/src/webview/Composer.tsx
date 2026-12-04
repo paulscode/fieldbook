@@ -242,7 +242,7 @@ export function Composer({
           <ServerChip server={state.server} state={state} send={send} />
           <ThinkingChoice state={state} send={send} newSession={newSession} />
         </span>
-        <ContextMeter state={state} />
+        <ContextMeter state={state} send={send} />
       </div>
       <ThinkingCost state={state} />
     </div>
@@ -774,11 +774,66 @@ function ThinkingCost({ state }: { state: PanelState }) {
   )
 }
 
-/** "context 18%": how full the model's window is; its full words say how long a re-read would take. */
-function ContextMeter({ state }: { state: PanelState }) {
+/**
+ * "context 18%": how full the model's window is; its full words say how long a re-read would take. Beside it, between
+ * turns, what can be done about a long session (PLAN §4.8): Compact now, Continue in a new session.
+ */
+function ContextMeter({ state, send }: { state: PanelState; send: Send }) {
   const context = state.conversation?.context
   const meter = contextMeter(context?.used, context?.window, state.server?.readsPerSecond)
+  const [open, setOpen] = useState(false)
+  const button = useRef<HTMLButtonElement>(null)
+  const options = useId()
   if (meter === undefined || context?.used === undefined || context.window === undefined) return null
+  const offers = state.composer.meter
+  const close = (): void => {
+    setOpen(false)
+    button.current?.focus()
+  }
+  const act = (action: 'compactNow' | 'continueNew'): void => {
+    send({ type: 'action', action })
+    close()
+  }
+  return (
+    <span
+      className="context-meter"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !open) return
+        // This Esc closes the options: it is not the first of two that stop the turn.
+        event.preventDefault()
+        event.stopPropagation()
+        close()
+      }}
+    >
+      <MeterValue context={{ used: context.used, window: context.window }} meter={meter} />
+      {offers.compact || offers.continueNew ? (
+        <button ref={button} type="button" className="chip-button" aria-expanded={open} aria-controls={open ? options : undefined} aria-label="What to do about the context" title="Compact now, or continue in a new session" onClick={() => setOpen(!open)}>
+          ▾
+        </button>
+      ) : null}
+      {open ? (
+        <div className="context-options" id={options} role="group" aria-label="The context">
+          <div>{meter.text}</div>
+          {offers.continueNew ? (
+            <button type="button" className="link" title="The agent writes a summary of this session, and a new session starts from it" onClick={() => act('continueNew')}>
+              Continue in a new session
+            </button>
+          ) : null}
+          {offers.compact ? (
+            <button type="button" className="link" title="Summarise the conversation now: Fieldbook says what it costs first" onClick={() => act('compactNow')}>
+              Compact now
+            </button>
+          ) : null}
+          <button type="button" className="link" onClick={close}>
+            Close
+          </button>
+        </div>
+      ) : null}
+    </span>
+  )
+}
+
+function MeterValue({ context, meter }: { context: { readonly used: number; readonly window: number }; meter: { readonly percent: number; readonly text: string } }) {
   return (
     <span
       className={meter.percent >= 80 ? 'context warning' : 'context'}
