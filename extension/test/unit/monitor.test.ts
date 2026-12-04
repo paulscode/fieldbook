@@ -41,6 +41,38 @@ describe('asking the server how it is', () => {
     vi.useRealTimers()
   })
 
+  it("passes the server's own certificate authority with each request, read anew each time, and counts the server not reached when it cannot be read", async () => {
+    const trusts: unknown[] = []
+    const trust = { origin: 'https://YOUR-SERVER.local:8443', ca: '-----BEGIN CERTIFICATE-----' }
+    let readable = true
+    const logged: string[] = []
+    const secure = new ServerMonitor({
+      serverUrl: 'https://YOUR-SERVER.local:8443',
+      token: async () => 'lls_TESTTEST_token',
+      trust: async () => {
+        if (!readable) throw new Error('server-ca.pem is not the certificate authority config.json names')
+        return trust
+      },
+      log: (line) => logged.push(line),
+      getHealth: async (_url, options) => {
+        trusts.push(options?.trust)
+        return parseHealth({ status: 'ok', service: 'strata' })
+      },
+      now: () => Date.now(),
+    })
+    try {
+      await secure.checkHealth()
+      expect(trusts).toEqual([trust])
+      readable = false
+      await secure.checkHealth()
+      expect(trusts).toHaveLength(1)
+      expect(secure.facts.unreachable).toBe(true)
+      expect(logged.at(-1)).toContain('server-ca.pem is not the certificate authority config.json names')
+    } finally {
+      secure.dispose()
+    }
+  })
+
   it('asks /health every ten seconds while the panel is shown, and not while it is hidden', async () => {
     monitor.setVisible(true)
     await vi.advanceTimersByTimeAsync(0)
