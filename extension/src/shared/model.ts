@@ -583,6 +583,10 @@ export interface ServerView {
   readonly readsPerSecond: number | undefined
   /** When it was last asked, in ms since 1970. */
   readonly checkedAt: number | undefined
+  /** What the subagent setting means here, and why (PLAN §4.9): "Subagents: none. This server answers …". */
+  readonly subagents?: string | undefined
+  /** What the workflows setting means here, when it is on. */
+  readonly workflows?: string | undefined
 }
 
 /** The phases of a turn, PLAN §4.4. */

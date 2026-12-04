@@ -30,6 +30,7 @@ import type {
 import { FolderRefusedError } from './backend/AgentBackend.ts'
 import { GoalKeeper } from './goals.ts'
 import { budgetNotice, compactDialog, HANDOFF_REQUEST, HANDOFF_WAITING, handoffPrompt } from './meter.ts'
+import { decide, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from './conversations.ts'
 import { Attachments, CostBook, fileCost, pictureCost, textCost } from './context/attach.ts'
 import { changesText } from './context/changes.ts'
 import { INLINE_TOKENS, tokensOf } from './context/estimate.ts'
@@ -339,6 +340,8 @@ export class FieldbookHost {
   readonly #goals: GoalKeeper
   /** Sessions whose length the person said to say no more about. */
   readonly #budgetDismissed = new Set<string>()
+  /** Sets the agent's subagent limit as the server and the setting say (PLAN §3.4). */
+  #governor: SubagentGovernor | undefined
   /** "Continue in a new session": the session asked for its summary, and how many turns it had ended then. */
   #handoff: { readonly sessionId: string; readonly ended: number; starting: boolean } | undefined
 
@@ -1726,6 +1729,7 @@ export class FieldbookHost {
 
   async dispose(): Promise<void> {
     this.#disposed = true
+    this.#governor?.dispose()
     clearTimeout(this.#checkpointTimer)
     for (const itemId of [...this.#followedJobs.keys()]) this.#stopFollowing(itemId)
     clearInterval(this.#ticker)
@@ -1777,6 +1781,9 @@ export class FieldbookHost {
     if (backend === undefined) {
       backend = this.#setup.backend(install, paths, env)
       this.#backend = backend
+      const made = backend
+      this.#governor?.dispose()
+      this.#governor = new SubagentGovernor((limit) => made.setSubagentLimit(limit), this.#env.log)
       this.#backendHome = paths.dataDir
       this.#watch(backend)
       this.#monitor = await (this.#setup.monitor ?? defaultMonitor)(paths).catch((error: unknown) => {
@@ -1894,6 +1901,8 @@ export class FieldbookHost {
     else this.#notices.delete('agent-reconnecting')
     if (state.kind === 'ready') {
       const backend = this.#backend
+      // The agent may have started again: its limit is set again.
+      this.#governor?.forget()
       if (backend !== undefined) void this.#loadSessions(backend).then(() => this.#refresh())
     }
     this.#refresh()
@@ -1980,9 +1989,25 @@ export class FieldbookHost {
     return controller
   }
 
-  /** The preset a new session gets: dsh fixes its tools when it is made. */
+  /**
+   * The preset a new session gets: dsh fixes its tools when it is made. The subagent tools only when the limit for it
+   * (counted as running, with the sessions running now) is above 0 (PLAN §3.4); the workflow tool with them, when the
+   * setting says.
+   */
   #presetFor(goals: boolean): PresetId {
-    return presetIdFor({ goals, subagents: false, workflows: false })
+    const settings = this.#env.settings()
+    const subagents = decide(settings.subagents, this.#monitor?.facts.status, this.#rootsRunning() + 1).atOnce > 0
+    return presetIdFor({ goals, subagents, workflows: subagents && settings.workflows })
+  }
+
+  /** This computer's sessions with a turn running, in any window and folder (dsh's list): subagents not counted. */
+  #rootsRunning(): number {
+    return [...this.#sessions.values()].filter((session) => session.running && session.parentSessionId === undefined && !this.#isDeleted(session.sessionId)).length
+  }
+
+  /** Subagents at work now, of any of this computer's sessions. */
+  #subagentsRunning(): number {
+    return [...this.#sessions.values()].filter((session) => session.running && session.parentSessionId !== undefined).length
   }
 
   async #open(sessionId: string): Promise<void> {
@@ -2157,6 +2182,9 @@ export class FieldbookHost {
     const open = this.#controller
     if (open !== undefined && this.#backend?.capabilities.goals === true) this.#goals.observe(open, (mode) => offeredModes(this.#env.settings()).some((option) => option.mode === mode))
     if (this.#handoff !== undefined) void this.#handOff()
+    // The limit follows the server and the sessions running: set in the agent when it changes.
+    const settings = this.#env.settings()
+    if (this.#backend?.state.kind === 'ready' && this.#backend.capabilities.subagents) this.#governor?.want(decide(settings.subagents, this.#monitor?.facts.status, this.#rootsRunning()))
     // The open session, in view: seen up to now.
     const listed = open === undefined ? undefined : this.#sessions.get(open.sessionId)
     if (this.#visible && listed !== undefined) this.#seen.mark(listed.sessionId, listed.updatedAt)
@@ -2214,7 +2242,7 @@ export class FieldbookHost {
     return {
       blocker: this.#blocker,
       agent: agentView(backendState),
-      server: serverView(this.#monitor),
+      server: this.#serverView(),
       status: withoutWordsNotWritten(status, projection?.conversation),
       conversation: this.#conversationView(),
       composer: {
@@ -2239,6 +2267,15 @@ export class FieldbookHost {
       sessions: this.#sessionsView(),
       checkpoints: this.#checkpointsView(),
     }
+  }
+
+  /** The server, with what the subagent and workflow settings mean on it now (PLAN §4.9). */
+  #serverView(): ServerView | undefined {
+    const view = serverView(this.#monitor)
+    if (view === undefined) return undefined
+    const settings = this.#env.settings()
+    const decision = decide(settings.subagents, this.#monitor?.facts.status, this.#rootsRunning())
+    return { ...view, subagents: subagentsLine(settings.subagents, decision), workflows: workflowsLine(settings.workflows, decision) }
   }
 
   /** The open session's conversation, with its goal as the keeper knows it (whether dsh starts its rounds by itself). */
@@ -2313,6 +2350,9 @@ export class FieldbookHost {
     const checkpoints = this.#checkpoints
     const off = checkpoints !== undefined && checkpoints.sessionId === openSession ? offText(checkpoints.availability) : undefined
     if (off !== undefined) notices.push({ id: 'checkpoints-off', tone: 'info', text: off, actions: [] })
+    // This computer's conversations taking turns on the server (PLAN §4.9).
+    const turns = takingTurns(this.#monitor?.facts.status, this.#rootsRunning(), this.#subagentsRunning(), conversation?.context.used, this.#monitor?.facts.status?.speed.readsTokS ?? undefined)
+    if (turns !== undefined) notices.push(turns)
     // The session is long: starting fresh will be faster (PLAN §4.8), said between turns until dismissed.
     const used = conversation?.context.used
     if (this.#handoff !== undefined && this.#handoff.sessionId === openSession) notices.push({ id: 'handoff', tone: 'info', text: HANDOFF_WAITING, actions: [] })

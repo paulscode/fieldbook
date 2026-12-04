@@ -630,6 +630,8 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
           </div>
           {server.preset !== undefined ? <div>Running the preset {server.preset}</div> : null}
           {speedLine(server) !== undefined ? <div className="muted">{speedLine(server)}</div> : null}
+          {server.subagents !== undefined ? <div className="server-subagents">{server.subagents}</div> : null}
+          {server.workflows !== undefined ? <div className="muted">{server.workflows}</div> : null}
           {conversation !== undefined ? (
             <div className="muted">
               This session {conversation.thinking ? 'thinks' : 'does not think'} before each step.

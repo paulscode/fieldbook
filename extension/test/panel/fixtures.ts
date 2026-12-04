@@ -12,7 +12,8 @@ import { chipKey, MODES, NO_SESSIONS } from '../../src/shared/model.ts'
 import type { TurnCheckpoint } from '@fieldbook/shared'
 import { checkpointsView, offText } from '../../src/host/checkpoints/view.ts'
 import { budgetNotice, HANDOFF_WAITING } from '../../src/host/meter.ts'
-import type { ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
+import { decide, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
+import type { ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, PanelNotice, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
 /** The page's clock is fixed here: 14:02 on 2 December 2026, UTC. */
 export const NOW = Date.UTC(2026, 11, 2, 14, 2, 0)
@@ -819,7 +820,22 @@ export const GOALS: readonly Fixture[] = [
   },
 ]
 
-export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS, ...CHECKPOINTS, ...CONTEXT, ...GOALS]
+/** Conversations (PLAN §3.4, §4.9): sessions and subagents taking turns, and what the subagent setting means here. */
+const ONE_SLOT = parseStatus({ server: { version: '0.1.0', features: ['status'] }, conversations: { at_once: 1, kept_ready: 1 }, queue: { running: 0 }, speed: { reads_tok_s: 196 }, you: { token: { concurrency: null }, requests: [] } })
+const ONE_SLOT_DECISION = decide(1, ONE_SLOT, 1)
+
+export const CONVERSATIONS: readonly Fixture[] = [
+  {
+    name: 'taking-turns',
+    about: 'two sessions take turns on a server that keeps one conversation ready, and the server says what subagents mean here',
+    state: running([], phase(asking(9), { server: { status: outcrop({ phase: 'queued', ahead: 1 }) } }), {}, {
+      notices: [takingTurns(ONE_SLOT, 2, 0, 8000, 196) as PanelNotice],
+      server: { host: HOST, state: 'ok', preset: 'speed', readsPerSecond: 196, checkedAt: secondsAgo(1), subagents: subagentsLine(1, ONE_SLOT_DECISION), workflows: workflowsLine(true, ONE_SLOT_DECISION) },
+    }),
+  },
+]
+
+export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS, ...CHECKPOINTS, ...CONTEXT, ...GOALS, ...CONVERSATIONS]
 
 export function fixture(name: string): PanelState {
   const found = FIXTURES.find((each) => each.name === name)

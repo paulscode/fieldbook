@@ -301,6 +301,8 @@ const isServer = record<ServerView>({
   preset: optional(isString),
   readsPerSecond: optional(isNumber),
   checkedAt: optional(isNumber),
+  subagents: optional(isString),
+  workflows: optional(isString),
 })
 const isStatus = record<StatusLine>({
   phase: oneOf<Phase>('server-off', 'model-loading', 'switching', 'queued', 'waiting-server', 'reading', 'thinking', 'writing', 'preparing-tool', 'running-tool', 'waiting-you', 'waiting-subagent', 'retrying', 'compacting', 'lost-request', 'done'),

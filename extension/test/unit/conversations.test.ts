@@ -1,0 +1,115 @@
+// Subagents and conversations (PLAN §3.4, §4.9): the limit that follows the server and the setting, set in the agent
+// when it changes; the subagent and workflow tools only when allowed; what the panel says when conversations take turns.
+import { describe, expect, it, vi } from 'vitest'
+import { parseStatus } from '@fieldbook/shared'
+import { decide, SETTLE_MS, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
+import { harness, until } from './host-harness.ts'
+
+/** A server's status: answering `atOnce` conversations at once, keeping `keptReady`, with `running` requests now. */
+const status = (atOnce: number, keptReady: number, running = 0, concurrency: number | null = null) =>
+  parseStatus({ server: { version: '0.1.0', features: ['status'] }, conversations: { at_once: atOnce, kept_ready: keptReady }, queue: { running }, speed: { reads_tok_s: 200 }, you: { token: { concurrency }, requests: [] } })
+
+describe('the subagent limit', () => {
+  it('follows the server with Auto: none on a server that answers one conversation at a time, or does not say', () => {
+    expect(decide('auto', status(1, 2), 1)).toMatchObject({ depth: 0, atOnce: 0 })
+    expect(subagentsLine('auto', decide('auto', status(1, 2), 1))).toBe(
+      'Subagents: none. This server answers one conversation at a time, so new sessions do not start subagents. Set fieldbook.subagents to a number to allow them anyway: they then take turns with the agent.',
+    )
+    expect(decide('auto', null, 1)).toMatchObject({ depth: 0, atOnce: 0 })
+    expect(decide('auto', undefined, 1)).toMatchObject({ depth: 0, atOnce: 0 })
+    expect(decide('auto', status(4, 4), 1)).toMatchObject({ depth: 1, atOnce: 3 })
+  })
+
+  it('takes a number as the person letting subagents take turns, and says what that costs here', () => {
+    expect(subagentsLine(2, decide(2, status(1, 5), 1))).toBe('Subagents: up to 2 at a time, taking turns. You allow 2 subagents at a time. This server keeps 5 conversations ready: 4 subagents fit.')
+    expect(subagentsLine(1, decide(1, status(1, 1), 1))).toBe(
+      'Subagents: up to 1 at a time, taking turns. You allow one subagent at a time. This server keeps one conversation ready: each time the work passes between the agent and a subagent, the prompt is read again.',
+    )
+    // The token's own limit counts too.
+    expect(decide(2, status(1, 5, 0, 1), 1)).toMatchObject({ depth: 0, atOnce: 0 })
+    expect(decide('off', status(4, 4), 1)).toMatchObject({ depth: 0, atOnce: 0, reason: 'Subagents are off in your settings.' })
+  })
+
+  it('says what the workflows setting means: nothing without subagents', () => {
+    expect(workflowsLine(false, decide(2, status(1, 5), 1))).toBeUndefined()
+    expect(workflowsLine(true, decide('auto', status(1, 1), 1))).toContain('not allowed here now')
+    expect(workflowsLine(true, decide(2, status(1, 5), 1))).toBe('Workflows: on. A workflow runs up to 16 subagents, one at a time, whatever the server.')
+  })
+
+  it('is set in the agent once it has stayed the same a moment, and only when it changed', async () => {
+    vi.useFakeTimers()
+    try {
+      const set: { depth: 0 | 1; atOnce: number }[] = []
+      const governor = new SubagentGovernor(async (limit) => void set.push(limit), { info: () => undefined, warn: () => undefined })
+      governor.want(decide(2, status(1, 5), 1))
+      governor.want(decide(2, status(1, 5), 2))
+      await vi.advanceTimersByTimeAsync(SETTLE_MS + 10)
+      expect(set).toEqual([{ depth: 1, atOnce: 1 }])
+      governor.want(decide(2, status(1, 5), 2))
+      await vi.advanceTimersByTimeAsync(SETTLE_MS + 10)
+      expect(set).toHaveLength(1)
+      // The agent started again: set again.
+      governor.forget()
+      governor.want(decide(2, status(1, 5), 2))
+      await vi.advanceTimersByTimeAsync(SETTLE_MS + 10)
+      expect(set).toHaveLength(2)
+      governor.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('conversations taking turns', () => {
+  it('says plainly when sessions take turns on a server that keeps one ready, and what each step costs', () => {
+    expect(takingTurns(status(1, 1), 2, 0, 8000, 200)?.text).toBe(
+      'Two of your sessions are taking turns. This server answers one conversation at a time and keeps one conversation ready, so each step reads its prompt again (about 40 s here). Finishing one first is faster.',
+    )
+    expect(takingTurns(status(1, 5), 1, 2, 8000, 200)?.text).toBe(
+      "This session and its 2 subagents are taking turns. This server answers one conversation at a time; it keeps 5 conversations ready, so nothing is read again, but each waits for the others' steps.",
+    )
+    expect(takingTurns(null, 2, 1, undefined, undefined)?.text).toBe('3 of your conversations (2 sessions and 1 subagent) are taking turns. This server answers one conversation at a time and keeps one conversation ready, so each step reads its prompt again. Finishing one first is faster.')
+    // One alone, or no more than the server answers at once: nothing to say.
+    expect(takingTurns(status(1, 1), 1, 0, 8000, 200)).toBeUndefined()
+    expect(takingTurns(status(4, 4), 2, 1, 8000, 200)).toBeUndefined()
+  })
+})
+
+describe('subagents, through the host', () => {
+  it('gives new sessions the subagent tools only when the limit allows one, with workflows when the setting says', async () => {
+    const off = harness({ settings: { subagents: 'auto' }, status: status(1, 2) })
+    await off.host.start()
+    await off.host.newSession()
+    expect(off.backend.created.at(-1)?.preset).toBe('fieldbook')
+    await off.host.dispose()
+    const two = harness({ settings: { subagents: 2, workflows: true, goals: true }, status: status(1, 5) })
+    await two.host.start()
+    await two.host.newSession()
+    expect(two.backend.created.at(-1)?.preset).toBe('fieldbook-gsw')
+    expect(two.host.state.server?.subagents).toBe('Subagents: up to 2 at a time, taking turns. You allow 2 subagents at a time. This server keeps 5 conversations ready: 4 subagents fit.')
+    expect(two.host.state.server?.workflows).toBe('Workflows: on. A workflow runs up to 16 subagents, one at a time, whatever the server.')
+    await two.host.dispose()
+  })
+
+  it('sets the limit in the agent as it follows the server, and to depth 0 when the setting is off', async () => {
+    const h = harness({ settings: { subagents: 2 }, status: status(1, 5) })
+    await h.host.start()
+    await until(() => h.backend.subagentLimits.length === 1, 'the limit', SETTLE_MS + 2000)
+    expect(h.backend.subagentLimits).toEqual([{ depth: 1, atOnce: 2 }])
+    // Two sessions running here: each gets its share.
+    const project = '/home/you/project'
+    h.backend.addSession({ cwd: project, title: 'one', running: true })
+    h.backend.addSession({ cwd: '/home/you/other', title: 'two', running: true })
+    await h.host.reloadSessions()
+    await until(() => h.backend.subagentLimits.length === 2, 'the shared limit', SETTLE_MS + 2000)
+    expect(h.backend.subagentLimits.at(-1)).toEqual({ depth: 1, atOnce: 1 })
+    expect(h.host.state.notices.find((notice) => notice.id === 'taking-turns')?.text).toBe(
+      "Two of your sessions are taking turns. This server answers one conversation at a time; it keeps 5 conversations ready, so nothing is read again, but each waits for the others' steps.",
+    )
+    h.settings = { subagents: 'off' }
+    h.host.environmentChanged()
+    await until(() => h.backend.subagentLimits.length === 3, 'subagents off', SETTLE_MS + 2000)
+    expect(h.backend.subagentLimits.at(-1)).toEqual({ depth: 0, atOnce: 0 })
+    await h.host.dispose()
+  })
+})
