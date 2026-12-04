@@ -2,6 +2,8 @@
 import * as tls from 'node:tls'
 import { withoutNodeTrust } from './context.ts'
 import { main } from './main.ts'
+import { processSignals } from './signals.ts'
+import { stdinChannel } from './stdin.ts'
 
 // No variable of the person's decides what this process, or anything it starts, trusts over HTTPS (context.ts).
 withoutNodeTrust(process.env)
@@ -18,7 +20,11 @@ if (typeof tls.setDefaultCACertificates === 'function' && typeof tls.getCACertif
   tls.setDefaultCACertificates([...tls.getCACertificates('bundled'), ...tls.getCACertificates('system')])
 }
 
-const code = await main(process.argv.slice(2), {
+// Run by another program (setup --events): stdin carries the token where asked, and its end says that program is gone.
+const argv = process.argv.slice(2)
+const channel = argv[0] === 'setup' && argv.includes('--events') && process.stdin.isTTY !== true ? stdinChannel(process.stdin, processSignals) : undefined
+
+const code = await main(argv, {
   out: (text) => process.stdout.write(text),
   err: (text) => process.stderr.write(text),
   env: process.env,
@@ -27,6 +33,7 @@ const code = await main(process.argv.slice(2), {
   sharedTerminal: process.stdout.isTTY === true && process.stderr.isTTY === true,
   script: process.argv[1] ?? '',
   colour: process.stdout.isTTY === true && (process.env['NO_COLOR'] ?? '') === '' && process.env['TERM'] !== 'dumb',
+  ...(channel === undefined ? {} : { signals: channel.signals, stdinLine: () => channel.firstLine() }),
 })
 process.exitCode = code
 // Whatever is left (a socket closing, a timer) must not keep a finished command waiting.

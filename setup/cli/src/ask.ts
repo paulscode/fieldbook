@@ -4,13 +4,13 @@ import { createInterface } from 'node:readline/promises'
 
 /**
  * Ctrl-C (or Ctrl-D on an empty answer) at a question, or Ctrl-C while setup waits for a pairing's approval
- * (`waiting`): the command stops, with exit code 130.
+ * (`waiting`) or while npm installs DeepSeek Harness (`install`): the command stops, with exit code 130.
  */
 export class Cancelled extends Error {
   override name = 'Cancelled'
-  readonly at: 'question' | 'waiting'
-  constructor(at: 'question' | 'waiting' = 'question') {
-    super(at === 'question' ? 'Stopped at a question.' : 'Stopped while waiting for an approval.')
+  readonly at: 'question' | 'waiting' | 'install'
+  constructor(at: 'question' | 'waiting' | 'install' = 'question') {
+    super(at === 'question' ? 'Stopped at a question.' : at === 'waiting' ? 'Stopped while waiting for an approval.' : 'Stopped while installing DeepSeek Harness.')
     this.at = at
   }
 }

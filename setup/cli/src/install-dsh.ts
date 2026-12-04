@@ -123,6 +123,8 @@ export interface InstallDshOptions {
   readonly onOutput: (line: string) => void
   /** Every so often while npm runs, with the seconds so far. */
   readonly onProgress?: (seconds: number) => void
+  /** Stops npm when aborted: the install fails, and its folder is removed. */
+  readonly signal?: AbortSignal
 }
 
 /** The install did not succeed. Its message says why; npm's own output went to onOutput. */
@@ -193,7 +195,13 @@ function runNpm(options: InstallDshOptions, folder: string): Promise<void> {
   const args = [npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund', '--no-update-notifier', '--prefer-offline', '--cache', join(options.paths.cacheDir, 'npm'), '--loglevel', 'warn']
   options.onOutput(`npm ci: ${[options.nodePath, ...args].join(' ')}`)
   return new Promise((resolve, reject) => {
+    if (options.signal?.aborted === true) {
+      reject(new DshInstallError('the install was stopped before npm began'))
+      return
+    }
     const child = spawn(options.nodePath, args, { cwd: folder, env: { ...options.env, npm_config_update_notifier: 'false' }, stdio: ['ignore', 'pipe', 'pipe'] })
+    const stop = (): void => void child.kill('SIGTERM')
+    options.signal?.addEventListener('abort', stop, { once: true })
     const started = Date.now()
     const ticker = setInterval(() => options.onProgress?.(Math.round((Date.now() - started) / 1000)), 30_000)
     let pending = ''
@@ -211,10 +219,12 @@ function runNpm(options: InstallDshOptions, folder: string): Promise<void> {
     child.stderr.on('data', take)
     child.once('error', (error) => {
       clearInterval(ticker)
+      options.signal?.removeEventListener('abort', stop)
       reject(new DshInstallError(`npm could not be started: ${error.message}`))
     })
     child.once('close', (code, signal) => {
       clearInterval(ticker)
+      options.signal?.removeEventListener('abort', stop)
       if (pending !== '') options.onOutput(pending)
       if (code === 0) resolve()
       else {

@@ -4,6 +4,9 @@
 #
 #   ./setup.sh [--server NAME] [--token-file FILE] [--https | --http] [--fix-sandbox] [--yes] [--dry-run]
 #
+# With --events (Fieldbook's VS Code extension runs it so), what it says goes to stderr, and stdout has one JSON
+# object a line saying where it is, as fieldbook setup --events does after it.
+#
 # It checks the system, the architecture, glibc and the tools it needs; downloads the pinned Node for this
 # architecture from nodejs.org; checks the archive's SHA-256 against the one written below when this bundle was
 # built (never fetched); unpacks it into the Fieldbook home, with the SHA-256 of each file it unpacked beside them;
@@ -41,7 +44,17 @@ NODE_FILES_SHA256_ARM64='@NODE_FILES_SHA256_LINUX_ARM64@'
 # its SHA-256 is the pinned one above).
 SUMS=.fieldbook-sha256sums
 
-say() { printf '%s\n' "$*"; }
+events=no
+for arg in "$@"; do
+  [ "$arg" = --events ] && events=yes
+done
+say() {
+  if [ "$events" = yes ]; then printf '%s\n' "$*" >&2; else printf '%s\n' "$*"; fi
+}
+# An event for the program that runs setup.sh with --events: its type and one word of state, nothing else.
+event() {
+  if [ "$events" = yes ]; then printf '{"type":"node","state":"%s"}\n' "$1"; fi
+}
 fail() {
   code=$1
   shift
@@ -62,7 +75,8 @@ dry_run=no
 for arg in "$@"; do
   case $arg in
     -h | --help)
-      say "Usage: ./setup.sh [--server NAME] [--token-file FILE] [--https | --http] [--fix-sandbox] [--yes] [--dry-run]"
+      say "Usage: ./setup.sh [--server NAME] [--token-file FILE] [--https | --http] [--network SETTING] [--web-search on|off]"
+      say "                  [--fix-sandbox] [--yes] [--dry-run], or ./setup.sh --install-only"
       say "It installs Node $NODE_VERSION for Fieldbook, then runs fieldbook setup with these options."
       say "Its own exit codes: 20 not Linux, 21 not x86-64 or arm64, 22 no glibc 2.28 or newer, 23 a tool missing"
       say "(curl or wget, tar, xz, sha256sum), 24 the download failed, 25 the archive is not the pinned one, 26 it"
@@ -191,6 +205,7 @@ download() {
     fail 23 'it needs curl or wget to download Node: install one (sudo apt install curl, or sudo dnf install curl), then run it again.'
   fi
   say "Downloading Node $NODE_VERSION for $arch from nodejs.org..."
+  event downloading
   rm -f "$1"
   status=0
   case $fetch in
@@ -212,8 +227,16 @@ download() {
   fi
 }
 
-# Unpack the archive $1 into the folder $2, with the list of its files, all or nothing.
+# Unpack the archive $1 into the folder $2, with the list of its files, all or nothing. What a run that was stopped
+# while it unpacked left beside it goes first.
 unpack() {
+  event unpacking
+  for left in "$2".part-*; do
+    case $left in
+      *'.part-*' | *'.part-*.sums') ;;
+      *) rm -rf "$left" ;;
+    esac
+  done
   part=$2.part-$$
   rm -rf "$part"
   mkdir -p "$part"
@@ -253,8 +276,10 @@ missing_above() {
   done
 }
 
+event checking
 if whole "$node_dir"; then
   say "Node $NODE_VERSION is installed in $node_dir, and whole."
+  event ready
   made=''
 else
   made=$(missing_above "$data"; missing_above "$cache")
@@ -272,6 +297,7 @@ else
   fi
   unpack "$archive" "$node_dir"
   say "Installed Node $NODE_VERSION in $node_dir."
+  event ready
 fi
 
 FIELDBOOK_BOOTSTRAP_MADE=$made

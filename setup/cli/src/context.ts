@@ -55,6 +55,11 @@ export interface Io {
   readonly signals?: Signals
   /** The computer's host name, which setup asks to pair under: the system's when left out. */
   readonly hostName?: string
+  /**
+   * The first line of stdin, for `setup --token-stdin` (the token, which then never touches the disk but in dsh's
+   * credentials file); `undefined` when stdin is not there to read.
+   */
+  readonly stdinLine?: () => Promise<string>
 }
 
 /**

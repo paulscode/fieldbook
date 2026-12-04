@@ -274,6 +274,7 @@ const PUBLIC_API: string[] = [
   'isSafeRelative',
   'MAX_UNDO_PATHS',
   'checkpointSettingsOf',
+  'classifyAddress',
   'DEFAULT_CHECKPOINT_SETTINGS',
   // the network proxy's questions
   'answerNetworkQuestion',

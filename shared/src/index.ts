@@ -232,3 +232,5 @@ export { answerNetworkQuestion, networkQuestions, parseNetworkQuestion, POLL_WAI
 export type { NetworkMode, NetworkQuestions, NetworkWatchOptions } from './proxy/client.ts'
 export type { NetworkQuestion, SiteAnswer } from './proxy/policy.ts'
 export { siteLabel } from './proxy/sites.ts'
+export { classifyAddress } from './proxy/addresses.ts'
+export type { AddressKind, AddressVerdict } from './proxy/addresses.ts'

@@ -4,6 +4,8 @@
 // said comes from the server, or from a file.
 import { redactSecrets, safeText } from '@fieldbook/shared'
 import type { Io } from './context.ts'
+import { NO_EVENTS } from './events.ts'
+import type { EventSink } from './events.ts'
 
 export type Mark = 'ok' | 'warn' | 'fail'
 
@@ -22,16 +24,20 @@ export class Report {
   readonly #io: Io
   readonly #log: LogSink | undefined
   readonly #colour: boolean
+  readonly #events: EventSink
 
-  constructor(io: Io, log?: LogSink) {
+  /** @param events - where the steps, marks and notes go as events too (setup --events), besides the words. */
+  constructor(io: Io, log?: LogSink, events: EventSink = NO_EVENTS) {
     this.#io = io
     this.#log = log
     this.#colour = io.colour === true
+    this.#events = events
   }
 
   /** A step's heading: "1. This computer", with an empty line before it. */
   step(number: number, title: string): void {
     this.#print(`\n${number}. ${title}`)
+    this.#events({ type: 'step', step: number, title })
   }
 
   /** A line of its own, unmarked: a heading, or the last word. */
@@ -63,6 +69,7 @@ export class Report {
   /** Something done or found on the way, indented like a finding but unmarked. */
   note(text: string): void {
     this.#print(`   ${text}`)
+    this.#events({ type: 'line', mark: 'note', text: safeText(text) })
   }
 
   /** Only to the log: what the person does not need to read, but a report of a problem does. */
@@ -75,6 +82,7 @@ export class Report {
     const [first = '', ...rest] = safeText(text, { newlines: true }).split('\n')
     this.#io.out(`   ${symbol} ${first}\n`)
     this.#log?.line(`   ${SYMBOLS[mark]} ${first}`)
+    this.#events({ type: 'line', mark, text: first })
     this.more(...rest, ...more)
   }
 

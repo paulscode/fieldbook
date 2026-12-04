@@ -183,6 +183,67 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     expect(off.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands have no network/)
   })
 
+  /** The events a run with --events wrote on its stdout: every line one JSON object. */
+  function events(stdout: string): Record<string, unknown>[] {
+    return stdout
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+  }
+
+  it('with --events, says where it is in JSON on stdout and what a person reads on stderr, never the token', async () => {
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--events', '--server', url, '--token-file', 'token', '--web-search', 'on', '--network', 'every-site'], out)).toBe(EXIT.ok)
+    const said = events(out.stdout)
+    expect(said.filter((event) => event['type'] === 'step').map((event) => event['step'])).toEqual([1, 2, 3, 4, 5, 6, 7])
+    expect(said).toContainEqual({ type: 'token', name: null, scopes: null })
+    expect(said).toContainEqual(expect.objectContaining({ type: 'server', url, model: 'qwen3.8-flash-next', context: 262144 }))
+    expect(said).toContainEqual({ type: 'web', on: true })
+    expect(said).toContainEqual(expect.objectContaining({ type: 'network', chosen: 'every-site' }))
+    expect(said).toContainEqual(expect.objectContaining({ type: 'sandbox' }))
+    expect(said.at(-1)).toEqual({ type: 'done', code: 0 })
+    expect(out.stderr).toMatch(/^Fieldbook setup 0\.1\.0: a dry run/)
+    expect(out.stderr).toMatch(/Would write config\.json/)
+    expect(out.stdout + out.stderr).not.toContain(TOKEN)
+  })
+
+  it('takes the token from stdin with --token-stdin and --events, and from nowhere else', async () => {
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--events', '--server', url, '--token-stdin'], { ...out, stdinLine: async () => `${TOKEN}\r` })).toBe(EXIT.ok)
+    expect(out.stderr).toMatch(/✓ The server accepts the token\. Would store it in /)
+    expect(authorizations).toContain(`Bearer ${TOKEN}`)
+    expect(out.stdout + out.stderr).not.toContain(TOKEN)
+    const none = io()
+    expect(await main(['setup', '--dry-run', '--events', '--server', url, '--token-stdin'], { ...none, stdinLine: async () => '' })).toBe(EXIT.token)
+    expect(events(none.stdout)).toContainEqual({ type: 'failed', code: EXIT.token, message: 'No token came on stdin.', fix: [] })
+    const plain = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--token-stdin'], plain)).toBe(EXIT.usage)
+    expect(plain.stderr).toContain('--token-stdin is for a program that runs setup with --events')
+  })
+
+  it('installs alone with --install-only: steps 1, 2 and 7, no server, and refuses what connects to one', async () => {
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--events', '--install-only'], out)).toBe(EXIT.ok)
+    expect(events(out.stdout).filter((event) => event['type'] === 'step').map((event) => event['step'])).toEqual([1, 2, 7])
+    expect(authorizations).toEqual([])
+    for (const extra of [['--server', url], ['--pair'], ['--web-search', 'on'], ['--network', 'off'], ['--http']]) {
+      const refused = io()
+      expect(await main(['setup', '--dry-run', '--install-only', ...extra], refused)).toBe(EXIT.usage)
+      expect(refused.stderr).toContain('--install-only installs and connects to no server')
+    }
+  })
+
+  it('takes --web-search on or off, keeps what config.json has when it is not given, and refuses anything else', async () => {
+    const wrong = io()
+    expect(await main(['setup', '--dry-run', '--events', '--server', url, '--token-file', 'token', '--web-search', 'yes'], wrong)).toBe(EXIT.usage)
+    expect(events(wrong.stdout)).toEqual([{ type: 'failed', code: EXIT.usage, message: '--web-search is on or off.', fix: [] }, { type: 'done', code: EXIT.usage }])
+    const off = io()
+    expect(await main(['setup', '--dry-run', '--events', '--server', url, '--token-file', 'token'], off)).toBe(EXIT.ok)
+    expect(events(off.stdout)).toContainEqual({ type: 'web', on: false })
+    expect(optionsFor({ commandsNetwork: 'ask', useAgentsHome: false, webSearch: true }, 'ask', undefined, false)).toEqual({ commandsNetwork: 'ask', useAgentsHome: false })
+    expect(optionsFor({ commandsNetwork: 'ask', useAgentsHome: false }, 'ask', undefined, true)).toEqual({ commandsNetwork: 'ask', useAgentsHome: false, webSearch: true })
+  })
+
   it('with --dry-run, says what it would do in every step, and writes nothing at all', async () => {
     const out = io()
     expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token'], out)).toBe(EXIT.ok)
