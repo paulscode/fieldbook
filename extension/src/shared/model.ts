@@ -963,6 +963,8 @@ export interface FirstRunView {
     /** When it began, in ms since 1970: the panel shows the time since. */
     readonly since: number | undefined
     readonly problem: SetupProblem | undefined
+    /** Where setup puts things here, as the host finds them (the Fieldbook home in use), and what it takes. */
+    readonly where: { readonly data: string; readonly config: string; readonly command: string; readonly size: string }
   }
   readonly connect: {
     readonly state: FirstRunStepState
@@ -985,6 +987,11 @@ export interface FirstRunView {
   }
   /** Every step is done: the panel shows how it works here, and "Start". */
   readonly ready: boolean
+  /**
+   * What "How it works here" says of commands and the network, as setup left it: "Commands and the network" in use
+   * (`allow` where the sandbox cannot keep commands off the network), and whether the sandbox works.
+   */
+  readonly works: { readonly network: 'per-site' | 'every-site' | 'ask' | 'allow'; readonly sandbox: boolean } | undefined
   /** A run of setup is going: Cancel stops it, and leaves nothing half-written. */
   readonly running: boolean
 }

@@ -20,8 +20,8 @@ import { filesList } from './node-files.ts'
 /** The list of the install's files and their SHA-256, in the install's folder, as made right after npm ci. */
 export const DSH_FILES = '.fieldbook-files'
 
-/** What the install takes, as SPIKE.md §1 measured it: for the person, before it starts. */
-export const DSH_DOWNLOAD = 'about 300 MB to download, 1.3 GB on disk, about two minutes'
+/** What the install takes, as SPIKE.md §1 measured it: for the person, before it starts (the shared words). */
+export { DSH_DOWNLOAD } from '@fieldbook/shared'
 
 /** Folders npm was installing into when it stopped: `.<version>.partial-<hex>`. */
 const PARTIAL = /^\.[0-9A-Za-z.+-]+\.(partial|old)-[0-9a-f]{12}$/

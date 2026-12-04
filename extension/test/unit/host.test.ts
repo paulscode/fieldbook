@@ -2609,8 +2609,8 @@ describe('web search, per folder (PLAN §3.4)', () => {
     await until(() => h.state.composer.webSearch?.state === 'no-scope', 'the status')
     expect(h.state.notices.find((notice) => notice.id === 'web-scope')).toMatchObject({
       tone: 'warning',
-      text: expect.stringMatching(/^Web search is on for this folder, but the server says this computer's token may not use the web tools.*Pairing this computer again with web search on asks the server for them.*fieldbook setup --pair --web-search on.*in the Outcrop console, open Access, edit this computer's token and give it the web scope/),
-      actions: [{ id: 'pairAgain', label: 'Pair again' }, { id: 'restartAgent', label: 'Restart agent' }],
+      text: "This computer's token doesn't include web search.",
+      actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart agent' }],
     })
     monitor.dispose()
     await h.dispose()

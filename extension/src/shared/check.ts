@@ -443,7 +443,15 @@ const STEP_STATES = oneOf<FirstRunStepState>('todo', 'running', 'done', 'failed'
 const isProblem = record<SetupProblem>({ text: isString, fix: arrayOf(isString), actions: arrayOf(isAction) })
 const isProgress = record<{ readonly done: number; readonly total: number }>({ done: isNumber, total: isNumber })
 const isFirstRun = record<FirstRunView>({
-  install: record<FirstRunView['install']>({ state: STEP_STATES, already: isBoolean, progress: optional(isProgress), doing: optional(isString), since: optional(isNumber), problem: optional(isProblem) }),
+  install: record<FirstRunView['install']>({
+    state: STEP_STATES,
+    already: isBoolean,
+    progress: optional(isProgress),
+    doing: optional(isString),
+    since: optional(isNumber),
+    problem: optional(isProblem),
+    where: record<FirstRunView['install']['where']>({ data: isString, config: isString, command: isString, size: isString }),
+  }),
   connect: record<FirstRunView['connect']>({
     state: STEP_STATES,
     how: optional(oneOf('pair', 'paste')),
@@ -456,6 +464,7 @@ const isFirstRun = record<FirstRunView>({
   }),
   check: record<FirstRunView['check']>({ state: STEP_STATES, lines: arrayOf(record<CheckLine>({ mark: oneOf('ok', 'warn', 'fail'), text: isString })) }),
   ready: isBoolean,
+  works: optional(record<NonNullable<FirstRunView['works']>>({ network: oneOf('per-site', 'every-site', 'ask', 'allow'), sandbox: isBoolean })),
   running: isBoolean,
 })
 const isPrivacyLine = record<PrivacyLine>({

@@ -18,7 +18,7 @@ import { NO_SCOPE_TEXT, RESTART_TEXT } from '../../src/host/web-search.ts'
 import { checkLines } from '../../src/host/install/firstrun.ts'
 import { privacyView } from '../../src/host/privacy.ts'
 import type { PrivacyFacts } from '../../src/host/privacy.ts'
-import { defaultConfig } from '@fieldbook/shared'
+import { defaultConfig, DSH_DOWNLOAD, fieldbookPaths } from '@fieldbook/shared'
 import type { FirstRunView } from '../../src/shared/model.ts'
 import type { ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, PanelNotice, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, SiteQuestionView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
@@ -1021,12 +1021,13 @@ export const MODES_AND_RULES: readonly Fixture[] = [
 // --- The first run (PLAN §4.3) and the privacy panel (§4.10) ---
 
 /** The first run, as the host makes it: nothing done yet, but what is given. */
-export function firstRun(extra: { install?: Partial<FirstRunView['install']>; connect?: Partial<FirstRunView['connect']>; check?: Partial<FirstRunView['check']>; ready?: boolean; running?: boolean } = {}): FirstRunView {
+export function firstRun(extra: { install?: Partial<FirstRunView['install']>; connect?: Partial<FirstRunView['connect']>; check?: Partial<FirstRunView['check']>; ready?: boolean; running?: boolean; works?: FirstRunView['works'] } = {}): FirstRunView {
   return {
-    install: { state: 'todo', already: false, progress: undefined, doing: undefined, since: undefined, problem: undefined, ...extra.install },
+    install: { state: 'todo', already: false, progress: undefined, doing: undefined, since: undefined, problem: undefined, where: { data: '~/.local/share/fieldbook', config: '~/.config/fieldbook', command: '~/.local/bin/fieldbook', size: DSH_DOWNLOAD }, ...extra.install },
     connect: { state: 'todo', how: undefined, server: undefined, network: 'per-site', webSearch: false, pairing: undefined, doing: undefined, problem: undefined, ...extra.connect },
     check: { state: 'todo', lines: [], ...extra.check },
     ready: extra.ready ?? false,
+    works: extra.works,
     running: extra.running ?? false,
   }
 }
@@ -1114,12 +1115,17 @@ export const FIRST_RUN: readonly Fixture[] = [
       ...NOT_SET_UP,
       firstRun: firstRun({
         install: INSTALLED,
-        connect: { state: 'failed', how: 'pair', server: SERVER, problem: { text: 'Pairing is not open on your-server.local.', fix: ['In the Outcrop console, choose Connect → Pair a device (or run `outcrop pair open` on the server). Then run setup again: pairing stays open for ten minutes.'], actions: [{ id: 'openConsole', label: 'Open the console' }, { id: 'showSetupDetails', label: 'Show details' }] } },
+        connect: { state: 'failed', how: 'pair', server: SERVER, problem: { text: 'Pairing is not open on your-server.local.', fix: ['In the Outcrop console, choose Connect → Pair a device (or run `outcrop pair open` on the server). Then run setup again: pairing stays open for ten minutes.'], actions: [{ id: 'openConsole', label: "Open the server's page" }, { id: 'showSetupDetails', label: 'Show details' }] } },
       }),
     }),
   },
   { name: 'first-run-checking', about: 'connected, and the check running, with what it found so far', state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: INSTALLED, connect: { state: 'done', how: 'pair', server: SERVER }, check: { state: 'running', lines: CHECKED.slice(0, 4) }, running: true }) }) },
-  { name: 'first-run-ready', about: 'everything done: the check in plain words, and how it works here, with Start', state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: INSTALLED, connect: { state: 'done', how: 'pair', server: SERVER }, check: { state: 'done', lines: CHECKED }, ready: true }) }) },
+  { name: 'first-run-ready', about: 'everything done: the check in plain words, and how it works here, with Start', state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: INSTALLED, connect: { state: 'done', how: 'pair', server: SERVER }, check: { state: 'done', lines: CHECKED }, ready: true, works: { network: 'per-site', sandbox: true } }) }) },
+  {
+    name: 'first-run-ready-no-sandbox',
+    about: "everything done where the sandbox cannot start: how it works here says commands can use the network",
+    state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: INSTALLED, connect: { state: 'done', how: 'paste', server: SERVER }, check: { state: 'done', lines: CHECKED.slice(0, 4) }, ready: true, works: { network: 'allow', sandbox: false } }) }),
+  },
   {
     name: 'first-run-check-failed',
     about: 'the check failed: what failed, Try again, Run doctor',
@@ -1137,6 +1143,8 @@ function privacy(facts: Partial<PrivacyFacts>, checking = false): PanelState['pr
     config: { ...base, server: { ...base.server, caSha256: 'AB:CD' } },
     configProblem: undefined,
     install: { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g' }, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [] } },
+    installedAt: NOW - 86_400_000,
+    paths: fieldbookPaths({ FIELDBOOK_HOME: '/home/you/fb' }),
     address: { kind: 'private', why: 'your network' },
     check: { state: 'passed', findings: [] },
     webFolders: 0,

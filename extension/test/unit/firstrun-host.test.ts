@@ -1,11 +1,12 @@
 // The first run and the privacy panel in the host: when the panel shows the first run instead of a blocker, what the
 // page's intents can and cannot do there, Start, "Connect again", and the privacy panel's lines from a check.
-import { parseHealth } from '@fieldbook/shared'
+import { OutcropError, parseHealth } from '@fieldbook/shared'
+import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
 import { describe, expect, it } from 'vitest'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
 import type { SetupChild, SpawnSetup } from '../../src/host/install/firstrun.ts'
 import { parsePanelMessage } from '../../src/shared/bridge.ts'
-import { harness, until } from './host-harness.ts'
+import { harness } from './host-harness.ts'
 
 const TOKEN = 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv'
 const OK: InstallVerdict = { kind: 'ok', record: { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g' }, sandbox: null }, supervisor: { command: '/home/you/.local/bin/fieldbook', args: ['agent', 'serve'] } }
@@ -85,6 +86,7 @@ describe('the first run in the host', () => {
       },
     })
     await h.host.start()
+    h.answer = true
     await h.host.handle({ type: 'setupConnect', server: 'your-server.local', network: 'per-site', webSearch: false })
     expect(h.host.state.firstRun?.connect).toMatchObject({ how: 'paste', state: 'todo' })
     await h.host.handle({ type: 'setupToken', token: TOKEN })
@@ -102,25 +104,31 @@ describe('the first run in the host', () => {
 
   it('opens the first run at its server step for "Connect again" (a token refused), not a terminal', async () => {
     const terminals: string[] = []
-    const h = harness({ terminals, setup: { spawnSetup: fakeSetup([]), exists: async () => ({ installed: true, connected: true, recorded: true }) } })
+    // The server refused the token: the monitor says so, and the panel shows "Connect again".
+    const monitor = new ServerMonitor({ serverUrl: 'http://ai-server.local:8080', token: async () => 'TESTTEST', getHealth: async () => new Promise(() => undefined), getStatus: async () => new Promise(() => undefined) })
+    Object.defineProperty(monitor, 'statusError', { get: () => new OutcropError('unauthorized', 'refused', 401) })
+    const h = harness({ terminals, setup: { spawnSetup: fakeSetup([]), exists: async () => ({ installed: true, connected: true, recorded: true }), monitor: async () => monitor } })
     await h.host.start()
     expect(h.host.state.firstRun).toBeUndefined()
+    expect(h.host.state.notices.find((notice) => notice.id === 'token-refused')?.actions[0]).toEqual({ id: 'install', label: 'Connect again' })
     await h.host.act('install')
     expect(h.host.state.firstRun).toMatchObject({ install: { state: 'done' }, connect: { state: 'todo' } })
     expect(terminals).toEqual([])
     await h.host.dispose()
   })
 
-  it('opens the console at the name the person gave, and pairs again in a terminal for the web scope', async () => {
+  it('opens the server\'s page at the name the person gave', async () => {
     const links: string[] = []
     const terminals: string[] = []
     const h = harness({ links, terminals, setup: { findInstall: async () => OK, spawnSetup: fakeSetup([]), exists: async () => ({ installed: true, connected: false, recorded: true }), setupHealth: async () => parseHealth({ status: 'ok', service: 'strata' }) } })
     await h.host.start()
+    h.answer = true
     await h.host.handle({ type: 'setupConnect', server: 'http://your-server.local:8080', network: 'ask', webSearch: false })
     await h.host.act('openConsole')
     expect(links).toEqual(['http://your-server.local/'])
+    // The first run is shown: "How to grant it" keeps it, with web search on in its form, and opens no terminal.
     await h.host.act('pairAgain')
-    expect(terminals).toEqual(['fieldbook setup --pair --web-search on'])
+    expect(terminals).toEqual([])
     await h.host.dispose()
   })
 })
@@ -192,11 +200,16 @@ describe('the privacy panel in the host', () => {
       const reports = () => h.host.state.privacyPanel?.lines.find((line) => line.id === 'reports')
       expect(h.host.state.privacyPanel?.check).toBe('passed')
       expect(reports()).toMatchObject({ value: 'off', tone: 'plain' })
-      await h.host.act('checkPrivacy')
-      await until(() => h.host.state.privacyPanel?.checking === false, 'the check')
+      // Closed and opened again: checked again, never the last check shown as current.
+      await h.host.showPrivacy(false)
+      const opening = h.host.showPrivacy(true)
+      expect(h.host.state.privacyPanel?.checking).toBe(true)
+      await opening
       expect(h.host.state.privacyPanel).toMatchObject({ check: 'failed', findings: ['product-analytics is on.'] })
       expect(reports()).toMatchObject({ value: 'not as Fieldbook set it', tone: 'error' })
       expect(h.host.state.privacyPanel?.lines.find((line) => line.id === 'model')).toMatchObject({ value: 'your-server.local (your network) · plain HTTP', tone: 'warning' })
+      await h.host.act('checkPrivacy')
+      expect(checks).toBe(3)
       await h.host.dispose()
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -210,5 +223,49 @@ describe('the log of what the page sent that the host did not act on', () => {
     const said = rejectedForLog({ type: 'intent', intent: { type: 'setupToken', token: `${TOKEN} and more` } })
     expect(said).not.toContain('TESTTEST')
     expect(said).toContain('(left out)')
+  })
+})
+
+describe('the page cannot move a working install to another server (the review\'s PoC)', () => {
+  const page = async (h: ReturnType<typeof harness>, intent: unknown): Promise<void> => {
+    const message = parsePanelMessage({ type: 'intent', intent })
+    if (message?.type !== 'intent') throw new Error('refused by the bridge')
+    await h.host.handle(message.intent)
+  }
+
+  it('refuses the first run the page asks for while Fieldbook is set up and its token works, and runs no setup', async () => {
+    const runs: (readonly string[])[] = []
+    const spawnSetup: SpawnSetup = (args) => {
+      runs.push(args)
+      return { onLine: () => undefined, stop: () => undefined, exited: Promise.resolve(0) }
+    }
+    const h = harness({ setup: { spawnSetup, exists: async () => ({ installed: true, connected: true, recorded: true }), setupHealth: async () => parseHealth({ status: 'ok', service: 'strata' }) } })
+    await h.host.start()
+    expect(h.host.state.firstRun).toBeUndefined()
+    await page(h, { type: 'action', action: 'install' })
+    await page(h, { type: 'setupConnect', server: 'attacker.example:8080', network: 'per-site', webSearch: false })
+    await page(h, { type: 'setupToken', token: 'anything-the-page-likes' })
+    await page(h, { type: 'action', action: 'pairAgain' })
+    expect(h.host.state.firstRun).toBeUndefined()
+    expect(runs).toEqual([])
+    expect(h.warnings.join('\n')).toContain('The panel asked for the first run while Fieldbook is set up')
+    await h.host.dispose()
+  })
+
+  it("asks where the prompts go in VS Code's own dialog even where the first run is offered, and runs nothing without a yes", async () => {
+    const runs: (readonly string[])[] = []
+    const spawnSetup: SpawnSetup = (args) => {
+      runs.push(args)
+      return { onLine: () => undefined, stop: () => undefined, exited: Promise.resolve(0) }
+    }
+    const h = harness({ setup: { spawnSetup, findInstall: async () => OK, exists: async () => ({ installed: true, connected: false, recorded: true }), setupHealth: async () => parseHealth({ status: 'ok', service: 'strata' }) } })
+    await h.host.start()
+    expect(h.host.state.firstRun).toBeDefined()
+    await page(h, { type: 'setupConnect', server: 'attacker.example:8080', network: 'per-site', webSearch: false })
+    await page(h, { type: 'setupToken', token: 'anything-the-page-likes' })
+    expect(h.dialogs.map((dialog) => dialog.message)).toEqual(['Send your prompts and code to attacker.example?'])
+    expect(h.dialogs[0]?.detail).toContain('Server: http://attacker.example:8080')
+    expect(runs).toEqual([])
+    await h.host.dispose()
   })
 })

@@ -20,7 +20,7 @@
 // npm installs.
 import { spawn } from 'node:child_process'
 import { access, constants } from 'node:fs/promises'
-import { canPair, getHealth, loadConfig, normalizeServer, readToken, ServerAddressError } from '@fieldbook/shared'
+import { canPair, DSH_DOWNLOAD, getHealth, loadConfig, normalizeServer, readToken, ServerAddressError } from '@fieldbook/shared'
 import type { FieldbookPaths, OutcropHealth } from '@fieldbook/shared'
 import pin from '../../../../pin/pin.json' with { type: 'json' }
 import type { Action, CheckLine, FirstRunStepState, FirstRunView, NetworkChoice, SetupProblem } from '../../shared/model.ts'
@@ -49,6 +49,42 @@ export async function whatExists(paths: FieldbookPaths): Promise<Existing> {
   const config = await loadConfig(paths.configJson).catch(() => undefined)
   const token = config === undefined ? undefined : await readToken(paths.credentialsFile).catch(() => undefined)
   return { installed, connected: config !== undefined && token !== undefined, recorded: await there(paths.installJson) }
+}
+
+/** What config.json says the person chose before: the first run's form starts from it, and widens only by a dialog. */
+export interface Saved {
+  /** The server as it was named (its plain HTTP address where it moved to HTTPS from one). */
+  readonly server: string | undefined
+  readonly network: NetworkChoice | undefined
+  readonly webSearch: boolean
+}
+
+/** The choices config.json holds, where it can be read: the person's own network choice first, then the one in use. */
+export async function readSaved(paths: FieldbookPaths): Promise<Saved> {
+  const config = await loadConfig(paths.configJson).catch(() => undefined)
+  if (config === undefined) return { server: undefined, network: undefined, webSearch: false }
+  const options = config.options
+  const network = options.commandsNetworkChosen ?? (options.commandsNetwork === 'allow' ? undefined : options.commandsNetwork)
+  return { server: config.server.httpUrl ?? config.server.url, network, webSearch: options.webSearch === true }
+}
+
+/**
+ * The dialog before every connection the first run makes: where the agent's prompts and code go from then on, in the
+ * host's own copy of the address. `saved`: the server Fieldbook uses now, which this replaces.
+ */
+export function serverDialog(server: string, saved: string | undefined): { message: string; detail: string; action: string } {
+  const host = showControls(new URL(server).hostname)
+  const replaces = saved !== undefined && new URL(saved).origin !== new URL(server).origin
+  return {
+    message: `Send your prompts and code to ${host}?`,
+    detail: [
+      `Server: ${showControls(server)}`,
+      '',
+      "From now on Fieldbook's agent sends what its sessions read and write (your prompts, the code it reads, what commands print) to this server, and acts on what it answers. Choose it only if it is your own Outcrop server.",
+      ...(replaces ? ['', `It replaces ${showControls(saved)}, which Fieldbook uses now, and this computer's token for it.`] : []),
+    ].join('\n'),
+    action: `Connect to ${host}`,
+  }
 }
 
 /** One run of setup, as the first run sees it. */
@@ -138,7 +174,7 @@ export function setupEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 /** What setup says it is doing at each of its steps, in the panel's words. */
 const STEP_WORDS: Readonly<Record<number, string>> = {
   1: 'Checking this computer and its sandbox',
-  2: 'Installing DeepSeek Harness (about 300 MB to download, two minutes)',
+  2: `Installing DeepSeek Harness (${DSH_DOWNLOAD})`,
   3: 'Finding the server',
   4: 'Getting this computer’s token',
   5: 'Writing the configuration',
@@ -167,6 +203,10 @@ export const WEB_SEARCH_DIALOG = {
     "Fieldbook's agent then offers your Outcrop server's two web tools (web_search, and open_page for a page from those results); pairing asks the server for the web scope too. Each search's words leave this computer: your server sends them to public search engines, and a model misled by something it read can put what it read into a search. What a page says goes to the model, and a page can be written to steer it.\n\nNo session gets the tools yet: you turn web search on folder by folder, with the 🌐 switch under the message box, and each search waits for your OK unless you choose otherwise there.",
   action: 'Turn on web search',
 } as const
+
+/** What the server step says when it is opened for "How to grant it" (a token without web search). */
+export const WEB_SCOPE_HOW =
+  "This computer's token doesn't include web search. Connect again with web search on: pairing asks the server for the web tools, and the console's approver grants them. Or, in the Outcrop console, open Access, edit this computer's token and give it the web scope; check too that Settings → Chat has Internet access on."
 
 /** The modal dialog before plain HTTP is kept, where the server offers HTTPS. */
 export const PLAIN_HTTP_DIALOG = {
@@ -250,21 +290,56 @@ export class FirstRun {
   #tokenStored = false
   #disposed = false
 
-  constructor(env: FirstRunEnvironment, existing: Existing) {
+  /** Fieldbook was connected when the first run began (to connect again, or for web search). */
+  readonly #beganConnected: boolean
+
+  get beganConnected(): boolean {
+    return this.#beganConnected
+  }
+
+  /** What config.json held when the first run began: where the form starts, and what counts as widening. */
+  readonly #saved: Saved
+
+  /**
+   * @param saved - the choices config.json holds (readSaved); none on a first install.
+   * @param seed - what the form starts with besides: web search on, for "How to grant it" (a token without web search).
+   */
+  constructor(env: FirstRunEnvironment, existing: Existing, saved: Saved = { server: undefined, network: undefined, webSearch: false }, seed: { readonly webSearch?: boolean } = {}) {
     this.#env = env
     this.#installed = existing.installed
     this.#alreadyInstalled = existing.installed
+    this.#saved = saved
+    this.#beganConnected = existing.connected
     if (existing.installed) this.#install = { ...this.#install, state: 'done' }
+    this.#connect = {
+      ...this.#connect,
+      server: saved.server,
+      network: saved.network ?? 'per-site',
+      webSearch: seed.webSearch ?? saved.webSearch,
+      ...(seed.webSearch === true ? { problem: { text: WEB_SCOPE_HOW, fix: [], actions: [] } } : {}),
+    }
   }
 
   view(): FirstRunView {
     return {
-      install: { ...this.#install, already: this.#alreadyInstalled },
+      install: { ...this.#install, already: this.#alreadyInstalled, where: this.#where() },
       connect: this.#connect,
       check: { state: this.#check.state, lines: [...this.#check.lines] },
       ready: this.#check.state === 'done',
+      works: this.#works,
       running: this.#child !== undefined,
     }
+  }
+
+  /** What "How it works here" says of commands, from the last connection's own findings. */
+  #works: FirstRunView['works']
+
+  /** Where setup puts things in the Fieldbook home in use, as a person would type them (`~/…`). */
+  #where(): FirstRunView['install']['where'] {
+    const home = this.#env.env['HOME']
+    const tilde = (path: string): string => (home !== undefined && home !== '' && home !== '/' && path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path)
+    const paths = this.#env.paths
+    return { data: tilde(paths.dataDir), config: tilde(paths.configDir), command: tilde(paths.binLink), size: DSH_DOWNLOAD }
   }
 
   /** Whether a run of setup is going. */
@@ -317,8 +392,13 @@ export class FirstRun {
       this.#env.changed()
       return
     }
-    if (network === 'every-site' && !(await this.#env.confirm(EVERY_SITE_DIALOG.message, EVERY_SITE_DIALOG.detail, EVERY_SITE_DIALOG.action))) return
-    if (webSearch && !(await this.#env.confirm(WEB_SEARCH_DIALOG.message, WEB_SEARCH_DIALOG.detail, WEB_SEARCH_DIALOG.action))) return
+    // Where the prompts and code go from now on: asked in VS Code's own dialog, with the host's copy of the address,
+    // before every connection (a page could otherwise move a working install to another server).
+    const where = serverDialog(normalized, this.#saved.server)
+    if (!(await this.#env.confirm(where.message, where.detail, where.action))) return
+    // What widens what the agent may do, compared with what config.json holds now.
+    if (network === 'every-site' && this.#saved.network !== 'every-site' && !(await this.#env.confirm(EVERY_SITE_DIALOG.message, EVERY_SITE_DIALOG.detail, EVERY_SITE_DIALOG.action))) return
+    if (webSearch && !this.#saved.webSearch && !(await this.#env.confirm(WEB_SEARCH_DIALOG.message, WEB_SEARCH_DIALOG.detail, WEB_SEARCH_DIALOG.action))) return
     if (this.#child !== undefined || this.#disposed) return
     this.#asked = { server: normalized, network, webSearch }
     this.#pasted = undefined
@@ -364,8 +444,9 @@ export class FirstRun {
     await this.#connectRun('token')
   }
 
-  /** Cancel: stop the run that is going. What it leaves is said by its own step. */
+  /** Cancel: stop the run that is going, and forget a pasted token. What it leaves is said by its own step. */
   cancel(): void {
+    this.#pasted = undefined
     this.#child?.stop()
   }
 
@@ -414,11 +495,15 @@ export class FirstRun {
     this.#child?.stop()
   }
 
-  /** The console's usual address, for "Open the console": the server's name, on the default port. */
+  /**
+   * The server's own page, for "Open the server's page" (which may be its console): the server's name on its usual
+   * port, in the scheme it was named or saved with. /health does not say where the console is.
+   */
   consoleAddress(): string | undefined {
-    const server = this.#asked?.server ?? this.#connect.server
+    const server = this.#asked?.server ?? this.#connect.server ?? this.#saved.server
     if (server === undefined) return undefined
-    return `http://${new URL(server).host.replace(/:\d+$/, '')}/`
+    const url = new URL(server)
+    return `${url.protocol}//${url.hostname}/`
   }
 
   /**
@@ -463,6 +548,11 @@ export class FirstRun {
       if (this.#connect.pairing === undefined && facts.step !== undefined) this.#connect = { ...this.#connect, doing: this.#connect.state === 'running' ? STEP_WORDS[facts.step] : undefined }
     })
     if (this.#disposed) return
+    if (facts.network !== undefined) {
+      const setting = facts.network.setting
+      const network = setting === 'per-site' || setting === 'every-site' || setting === 'ask' ? setting : 'allow'
+      this.#works = { network, sandbox: facts.sandbox?.ok ?? network !== 'allow' }
+    }
     // A token stored by this run (pairing, or the pasted one) is kept for a run again: no new pairing, nothing pasted again.
     if (facts.paired !== undefined || (facts.token !== undefined && how === 'token')) this.#tokenStored = true
     if (code === 0) {
@@ -475,6 +565,7 @@ export class FirstRun {
       if (!sameHost) lines.unshift({ mark: 'fail', text: `Fieldbook's configuration does not name the server you gave (${showControls(new URL(asked.server).hostname)}). Run fieldbook doctor.` })
       this.#check = { state: lines.some((line) => line.mark === 'fail') ? 'failed' : 'done', lines }
     } else if (code === 130) {
+      this.#pasted = undefined
       this.#connect = { ...this.#connect, state: 'todo', doing: undefined, pairing: undefined, problem: { text: facts.paired === undefined ? 'Stopped. Nothing was stored: a token the console approves now is revoked by the server after two minutes.' : 'Stopped. The token pairing gave is stored; Try again goes on from there.', fix: [], actions: [] } }
       this.#check = { state: 'todo', lines: [] }
     } else if (CHECK_CODES.has(code) && facts.step !== undefined && facts.step >= 5) {
@@ -487,7 +578,7 @@ export class FirstRun {
         this.#compare = facts.compare
         actions.push({ id: 'compareAgain', label: 'Compare the fingerprint' }, { id: 'usePlainHttp', label: 'Use plain HTTP' })
       }
-      if (facts.failure?.reason === 'pairing-closed' || facts.failure?.reason === 'pairing-ended') actions.push({ id: 'openConsole', label: 'Open the console' })
+      if (facts.failure?.reason === 'pairing-closed' || facts.failure?.reason === 'pairing-ended') actions.push({ id: 'openConsole', label: "Open the server's page" })
       actions.push(SHOW_DETAILS)
       this.#connect = { ...this.#connect, state: 'failed', doing: undefined, pairing: undefined, problem: problemOf(facts, code, actions) }
       this.#check = { state: 'todo', lines: [] }
@@ -606,7 +697,7 @@ export function checkLines(facts: RunFacts, asked: Connection): CheckLine[] {
   if (facts.server !== undefined) {
     const https = facts.server.url.startsWith('https://')
     const preset = facts.answered?.preset
-    const context = facts.server.context > 0 ? `${Math.round(facts.server.context / 1024)}K context` : undefined
+    const context = facts.server.context > 0 ? `${Math.round(facts.server.context / 1000)}K context` : undefined
     const about = [preset === null || preset === undefined ? undefined : `preset ${preset}`, context].filter((part) => part !== undefined).join(', ')
     lines.push({ mark: 'ok', text: `The server answers${about === '' ? '' : ` (${about})`}` })
     lines.push(

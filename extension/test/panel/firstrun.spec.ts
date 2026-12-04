@@ -25,7 +25,7 @@ test('shows only the steps still needed, in order, with the install first and In
   const panel = await panelWith(page, fixture('first-run-new'))
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Welcome to Fieldbook')
   await expect(page.locator('.step-title')).toHaveText(['1Install the agent, step 1 of 3, to do', '2Connect your server, step 2 of 3, to do', '3Check, step 3 of 3, to do'])
-  await expect(page.locator('.step').first()).toContainText('About 330 MB to download, 1.5 GB on disk.')
+  await expect(page.locator('.step').first()).toContainText('is installed into ~/.local/share/fieldbook. Fieldbook’s settings go in ~/.config/fieldbook and a fieldbook command at ~/.local/bin/fieldbook. Nothing else is touched. DeepSeek Harness takes about 300 MB to download, 1.3 GB on disk, about two minutes.')
   await page.getByRole('button', { name: 'Install' }).click()
   expect(await panel.intents()).toEqual([{ type: 'setupInstall' }])
 })
@@ -75,7 +75,7 @@ test("shows the code and the name the host gives, the time left by the clock, an
   await expect(step).toContainText('Waiting for approval… 8:35 left')
   await page.clock.fastForward(NOW + 600_000 - (await page.evaluate(() => Date.now())))
   await expect(step).toContainText('The request has ended: it was not approved in time.')
-  await step.getByRole('button', { name: 'Open the console' }).click()
+  await step.getByRole('button', { name: 'Open the server’s page' }).click()
   await step.getByRole('button', { name: 'Paste a token instead' }).click()
   await step.getByRole('button', { name: 'Cancel' }).click()
   expect(await panel.intents()).toEqual([{ type: 'action', action: 'openConsole' }, { type: 'setupPaste' }, { type: 'setupCancel' }])
@@ -96,7 +96,7 @@ test('takes the token in a hidden field, sends it once, and keeps nothing of it 
   await expect(page.getByRole('button', { name: 'Connect' })).toBeDisabled()
   expect(await page.content()).not.toContain(TOKEN)
   await page.getByRole('button', { name: 'Back' }).click()
-  await page.getByRole('button', { name: '(open it)' }).click()
+  await page.getByRole('button', { name: '(open the server’s page, which may be its console)' }).click()
   expect((await panel.intents()).slice(1)).toEqual([{ type: 'setupChange' }, { type: 'action', action: 'openConsole' }])
 })
 
@@ -114,14 +114,14 @@ test("offers comparing the fingerprint and plain HTTP as the host's buttons, and
 test('says the check in plain words, then how it works here, and starts with Start', async ({ page }) => {
   const panel = await panelWith(page, fixture('first-run-ready'))
   await expect(page.locator('.check-line')).toHaveText([
-    '✓Done: The server answers (preset speed, 256K context)',
+    '✓Done: The server answers (preset speed, 262K context)',
     '✓Done: Your prompts and the token go to it over HTTPS',
     '✓Done: This computer\'s token works (it is called “pauls-laptop” on the server, and may use the model)',
     '✓Done: Nothing is configured to leave your network',
     '✓Done: The sandbox works, and commands ask before reaching each new site',
     '✓Done: A test question was answered in 24 s (the first one is the slow one)',
   ])
-  await expect(page.getByRole('region', { name: 'How it works here' })).toContainText('Fieldbook works inside a sandbox. It can read your files and run commands. It can change files only in this folder; to change anything outside it, or to use the network, it has to ask you first. What a turn changed can be undone.')
+  await expect(page.getByRole('region', { name: 'How it works here' })).toContainText('Fieldbook works inside a sandbox. It can read your files and run commands. It can change files only in this folder; to change anything outside it, it has to ask you first. Its commands ask you before they reach each new site on the network. What a turn changed can be undone.')
   await page.getByRole('button', { name: 'Start' }).click()
   expect(await panel.intents()).toEqual([{ type: 'setupFinish' }])
 })
@@ -157,4 +157,17 @@ test('asks nothing more while it checks, and says that it checks', async ({ page
   await again.focus()
   await page.keyboard.press('Enter')
   expect(await panel.intents()).toEqual([])
+})
+
+test("says how it works as setup left it: with no sandbox, that commands can use the network", async ({ page }) => {
+  await panelWith(page, fixture('first-run-ready-no-sandbox'))
+  await expect(page.getByRole('region', { name: 'How it works here' })).toContainText('Its commands can use the network without asking, reach your desktop session and read Fieldbook\'s token')
+})
+
+test('offers Cancel and Show details while the check runs', async ({ page }) => {
+  const panel = await panelWith(page, fixture('first-run-checking'))
+  const step = page.locator('.step').nth(2)
+  await step.getByRole('button', { name: 'Cancel' }).click()
+  await step.getByRole('button', { name: 'Show details' }).click()
+  expect(await panel.intents()).toEqual([{ type: 'setupCancel' }, { type: 'action', action: 'showSetupDetails' }])
 })

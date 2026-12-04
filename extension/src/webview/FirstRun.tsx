@@ -58,7 +58,7 @@ export function FirstRun({ view, send }: { view: FirstRunView; send: (intent: In
           <CheckStep view={view} send={send} />
         </Step>
       </ol>
-      {view.ready ? <HowItWorks send={send} /> : null}
+      {view.ready ? <HowItWorks works={view.works} send={send} /> : null}
       <FirstRunAnnouncer view={view} />
     </main>
   )
@@ -110,10 +110,11 @@ function InstallStep({ view, send }: { view: FirstRunView; send: (intent: Intent
   if (install.state === 'done') {
     return <p className="muted">{install.already ? 'Installed already: Fieldbook’s setup has been run on this computer.' : 'Installed.'}</p>
   }
+  const where = install.where
   const about = (
     <p className="muted">
-      DeepSeek Harness, an open-source coding agent, is installed into ~/.local/share/fieldbook. Fieldbook’s settings go in ~/.config/fieldbook and a <code>fieldbook</code> command in ~/.local/bin. Nothing else is
-      touched. About 330 MB to download, 1.5 GB on disk.
+      DeepSeek Harness, an open-source coding agent, is installed into <bdi>{where.data}</bdi>. Fieldbook’s settings go in <bdi>{where.config}</bdi> and a <code>fieldbook</code> command at{' '}
+      <bdi>{where.command}</bdi>. Nothing else is touched. DeepSeek Harness takes {where.size}.
     </p>
   )
   if (install.state === 'running') {
@@ -277,9 +278,10 @@ function Pairing({ view, send }: { view: FirstRunView; send: (intent: Intent) =>
         In the console, open Connect → Pair a device, and type the code’s last four characters. It asks to use {pairing.web ? 'the model and the web tools' : 'the model'}.
       </p>
       <p>{left > 0 ? <>Waiting for approval… {clock(left)} left</> : 'The request has ended: it was not approved in time.'}</p>
+      <p className="muted">“Open the server’s page” opens the server’s own address, which may be its console.</p>
       <div className="actions">
         <button type="button" onClick={() => send({ type: 'action', action: 'openConsole' })}>
-          Open the console
+          Open the server’s page
         </button>
         <button type="button" className="secondary" onClick={() => send({ type: 'setupCancel' })}>
           Cancel
@@ -312,7 +314,7 @@ function PasteToken({ view, send }: { view: FirstRunView; send: (intent: Intent)
       <p>
         Paste a token made in {connect.server === undefined ? 'your' : <bdi>{new URL(connect.server).hostname}</bdi>}’s Outcrop console, on its Connect page{' '}
         <button type="button" className="link" onClick={() => send({ type: 'action', action: 'openConsole' })}>
-          (open it)
+          (open the server’s page, which may be its console)
         </button>
         .
       </p>
@@ -351,7 +353,19 @@ function CheckStep({ view, send }: { view: FirstRunView; send: (intent: Intent) 
           </li>
         ))}
       </ul>
-      {check.state === 'running' ? <p className="muted">Checking…</p> : null}
+      {check.state === 'running' ? (
+        <>
+          <p className="muted">Checking…</p>
+          <div className="actions">
+            <button type="button" className="secondary" onClick={() => send({ type: 'setupCancel' })}>
+              Cancel
+            </button>
+            <button type="button" className="secondary" onClick={() => send({ type: 'action', action: 'showSetupDetails' })}>
+              Show details
+            </button>
+          </div>
+        </>
+      ) : null}
       {check.state === 'failed' ? (
         <div className="actions">
           <button type="button" onClick={() => send({ type: 'setupRetry', step: 'connect' })}>
@@ -370,14 +384,26 @@ function CheckStep({ view, send }: { view: FirstRunView; send: (intent: Intent) 
 }
 
 /** The one screen on how it works here, because it differs from Claude Code (PLAN §4.3). */
-function HowItWorks({ send }: { send: (intent: Intent) => void }) {
+export function howItWorks(works: FirstRunView['works']): string {
+  if (works !== undefined && !works.sandbox) {
+    return "Fieldbook works inside DeepSeek Harness's own sandbox here, because this system's stronger one cannot start. It can read your files and run commands. It can change files only in this folder; to change anything outside it, it has to ask you first. Its commands can use the network without asking, reach your desktop session and read Fieldbook's token: fieldbook doctor says how to change that. What a turn changed can be undone."
+  }
+  const network =
+    works?.network === 'every-site'
+      ? 'Its commands reach every site on the internet without asking, as you chose; hosts on your own network are asked about.'
+      : works?.network === 'ask'
+        ? 'Its commands have no network: one that needs it asks you first, to run outside the sandbox.'
+        : works?.network === 'allow'
+          ? 'Its commands can use the network without asking.'
+          : 'Its commands ask you before they reach each new site on the network.'
+  return `Fieldbook works inside a sandbox. It can read your files and run commands. It can change files only in this folder; to change anything outside it, it has to ask you first. ${network} What a turn changed can be undone.`
+}
+
+function HowItWorks({ works, send }: { works: FirstRunView['works']; send: (intent: Intent) => void }) {
   return (
     <section className="how-it-works" aria-labelledby="how-it-works">
       <h2 id="how-it-works">How it works here</h2>
-      <p>
-        Fieldbook works inside a sandbox. It can read your files and run commands. It can change files only in this folder; to change anything outside it, or to use the network, it has to ask you first. What a
-        turn changed can be undone.
-      </p>
+      <p>{howItWorks(works)}</p>
       <p className="muted">
         The sandbox does not hide files from reading, and what the agent writes in the project can be run later by other programs. DeepSeek Harness describes its sandbox as not security-audited: use Fieldbook for
         your own projects, and for code you would run yourself. “Privacy”, in the panel’s menu, says what this computer is configured to do.

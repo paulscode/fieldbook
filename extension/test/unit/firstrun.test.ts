@@ -8,7 +8,7 @@ import { defaultConfig, fieldbookPaths, parseHealth, saveConfig, writeToken } fr
 import type { FieldbookPaths, OutcropHealth } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { checkLines, EVERY_SITE_DIALOG, FirstRun, PLAIN_HTTP_DIALOG, WEB_SEARCH_DIALOG, whatExists } from '../../src/host/install/firstrun.ts'
-import type { FirstRunEnvironment, SetupChild } from '../../src/host/install/firstrun.ts'
+import type { FirstRunEnvironment, Saved, SetupChild } from '../../src/host/install/firstrun.ts'
 import pin from '../../../pin/pin.json' with { type: 'json' }
 
 const TOKEN = 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv'
@@ -35,7 +35,7 @@ beforeEach(() => {
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
-function setup(options: { health?: OutcropHealth | Error; answers?: boolean[]; installed?: boolean } = {}) {
+function setup(options: { health?: OutcropHealth | Error; answers?: boolean[]; installed?: boolean; server?: boolean; saved?: Saved; seed?: { webSearch?: boolean } } = {}) {
   const runs: Played[] = []
   const dialogs: { message: string; detail: string; action: string }[] = []
   const details: string[] = []
@@ -74,6 +74,8 @@ function setup(options: { health?: OutcropHealth | Error; answers?: boolean[]; i
     },
     confirm: async (message, detail, action) => {
       dialogs.push({ message, detail, action })
+      // The dialog that names the server is answered by `server` (yes unless said otherwise); the others in turn.
+      if (message.startsWith('Send your prompts and code to ')) return options.server ?? true
       return answers.shift() ?? false
     },
     details: { line: (text) => void details.push(text) },
@@ -81,7 +83,7 @@ function setup(options: { health?: OutcropHealth | Error; answers?: boolean[]; i
     changed: () => void (changes += 1),
     log: { info: () => undefined, warn: () => undefined },
   }
-  const firstRun = new FirstRun(env, { installed: options.installed ?? false, connected: false, recorded: false })
+  const firstRun = new FirstRun(env, { installed: options.installed ?? false, connected: false, recorded: false }, options.saved, options.seed)
   return { firstRun, runs, dialogs, details, changes: () => changes }
 }
 
@@ -156,7 +158,8 @@ describe('the first run: connecting', () => {
     await settle()
     await settle()
     // Web search on widens what leaves the computer: asked in VS Code's own dialog first.
-    expect(dialogs.map((dialog) => dialog.message)).toEqual([WEB_SEARCH_DIALOG.message])
+    expect(dialogs.map((dialog) => dialog.message)).toEqual(['Send your prompts and code to your-server.local?', WEB_SEARCH_DIALOG.message])
+    expect(dialogs[0]?.detail).toContain('Server: http://YOUR-SERVER.local:8080')
     const run = runs[0]
     if (run === undefined) throw new Error('setup did not run')
     expect(run.args).toEqual(['--server', 'http://YOUR-SERVER.local:8080', '--network', 'per-site', '--web-search', 'on', '--yes', '--events', '--pair'])
@@ -175,7 +178,7 @@ describe('the first run: connecting', () => {
     await connecting
     expect(firstRun.view()).toMatchObject({ ready: true, running: false, check: { state: 'done' } })
     expect(firstRun.view().check.lines.map((line) => `${line.mark} ${line.text}`)).toEqual([
-      'ok The server answers (preset speed, 256K context)',
+      'ok The server answers (preset speed, 262K context)',
       'ok Your prompts and the token go to it over HTTPS',
       'ok This computer\'s token works (it is called “my-laptop” on the server, and may use the model and the web tools)',
       'ok Nothing is configured to leave your network',
@@ -191,7 +194,7 @@ describe('the first run: connecting', () => {
     expect(firstRun.view().connect).toMatchObject({ state: 'failed', problem: { text: 'A server address has no spaces in it.' } })
     // Every site, refused in the dialog: nothing runs.
     await firstRun.connect('your-server.local', 'every-site', false)
-    expect(dialogs.map((dialog) => dialog.message)).toEqual([EVERY_SITE_DIALOG.message])
+    expect(dialogs.map((dialog) => dialog.message)).toEqual(['Send your prompts and code to your-server.local?', EVERY_SITE_DIALOG.message])
     expect(runs).toEqual([])
   })
 
@@ -244,8 +247,8 @@ describe('the first run: connecting', () => {
     runs[0]?.exit(12)
     await settle()
     await settle()
-    expect(dialogs[0]?.detail).toContain(`SHA-256  ${sha256}`)
-    expect(dialogs[0]?.detail).toContain("This authority is not limited to the server's names")
+    expect(dialogs[1]?.detail).toContain(`SHA-256  ${sha256}`)
+    expect(dialogs[1]?.detail).toContain("This authority is not limited to the server's names")
     const again = runs[1]
     if (again === undefined) throw new Error('setup did not run again')
     expect(again.args).toEqual(['--server', 'http://your-server.local:8080', '--network', 'per-site', '--web-search', 'off', '--yes', '--events', '--ca-sha256', sha256, '--token-stdin'])
@@ -295,6 +298,37 @@ describe('the first run: connecting', () => {
     const { firstRun } = setup({ installed: true, health: OLD_HEALTH })
     await firstRun.connect('your-server.local:9000', 'per-site', false)
     expect(firstRun.consoleAddress()).toBe('http://your-server.local/')
+    const secure = setup({ installed: true, health: OLD_HEALTH })
+    await secure.firstRun.connect('https://your-server.local:8443', 'per-site', false)
+    expect(secure.firstRun.consoleAddress()).toBe('https://your-server.local/')
+    expect(setup({ saved: { server: 'https://[fd00::5]:8443', network: 'ask', webSearch: false } }).firstRun.consoleAddress()).toBe('https://[fd00::5]/')
+  })
+
+  it("asks where the prompts go, in VS Code's own dialog, before every connection, and runs nothing without a yes", async () => {
+    const refused = setup({ installed: true, server: false })
+    await refused.firstRun.connect('attacker.example:8080', 'per-site', false)
+    expect(refused.runs).toEqual([])
+    expect(refused.dialogs.map((dialog) => dialog.message)).toEqual(['Send your prompts and code to attacker.example?'])
+    expect(refused.firstRun.view().connect.state).toBe('todo')
+    // Connecting a set-up computer to another server says what it replaces.
+    const moving = setup({ installed: true, server: false, saved: { server: 'http://your-server.local:8080', network: 'per-site', webSearch: false } })
+    await moving.firstRun.connect('attacker.example:8080', 'per-site', false)
+    expect(moving.dialogs[0]?.detail).toContain("It replaces http://your-server.local:8080, which Fieldbook uses now, and this computer's token for it.")
+  })
+
+  it('starts from the choices config.json holds, and asks only for what widens them', async () => {
+    const { firstRun, runs, dialogs } = setup({ installed: true, saved: { server: 'http://your-server.local:8080', network: 'every-site', webSearch: true } })
+    expect(firstRun.view().connect).toMatchObject({ server: 'http://your-server.local:8080', network: 'every-site', webSearch: true })
+    const connecting = firstRun.connect('http://your-server.local:8080', 'every-site', true)
+    await settle()
+    await settle()
+    expect(dialogs.map((dialog) => dialog.message)).toEqual(['Send your prompts and code to your-server.local?'])
+    expect(runs[0]?.args).toEqual(['--server', 'http://your-server.local:8080', '--network', 'every-site', '--web-search', 'on', '--yes', '--events', '--pair'])
+    firstRun.cancel()
+    await connecting
+    // "How to grant it": web search on in the form, whatever config.json holds.
+    expect(setup({ seed: { webSearch: true } }).firstRun.view().connect.webSearch).toBe(true)
+    expect(setup({ saved: { server: undefined, network: 'ask', webSearch: false } }).firstRun.view().connect.network).toBe('ask')
   })
 })
 
