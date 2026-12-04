@@ -13,6 +13,13 @@ What it holds to, where the code does it:
   allowed only in VS Code's own dialog, which shows the host's copy of the call (`approvals/confirm.ts`); the panel's
   button only asks for it. The host takes only the modes it offers, Full access only behind its setting and that
   dialog, and only the chips it offered, for files really inside the folder.
+- **Sites, with "Ask per site":** the agent's commands reach the network only through Fieldbook's proxy, which asks
+  the first time a session reaches a site. The card ("Allow registry.npmjs.org for this session?") is drawn above the
+  status line for a session in this window's folder, with a notice in the other windows; it says when the host is on
+  your local network, and that once a site is allowed the session's commands can send it anything they can read.
+  "Allow for this session" is allowed only in VS Code's own dialog, made from the host's copy of the question
+  (`approvals/sites.ts`); Deny needs none. The answer lasts as long as the session does in the agent. With no window
+  and no `fieldbook run` following the questions, the agent refuses the site after a while, and asks again next time.
 - The page has no connection of its own and draws no picture; a link has no address it could follow by itself: the
   host opens a web link only after VS Code's dialog has shown its whole address, and a file only inside the folder.
 - The server is asked straight, never through VS Code's proxy (`outcrop/direct.ts`).
@@ -129,7 +136,7 @@ src/host/             the extension host (Node)
   sessions/           the projector (events and stream to the conversation), the open session, prompts and chips;
                       the sessions list (list.ts), the sessions seen (seen.ts), the Markdown export (export.ts)
   outcrop/            /health and the status endpoint, asked straight (no proxy); the status line's phases
-  approvals/          VS Code's dialog before an approval, protected files, which changed files a command runs
+  approvals/          VS Code's dialog before an approval or a site, protected files, which changed files a command runs
   checkpoints/        what each turn changed, in the panel's words: the summary's line, its warnings and limits, the
                       undo dialog, the note the next message carries
   paths.ts            what is inside the folder, by name and by real path
