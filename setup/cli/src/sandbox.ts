@@ -203,7 +203,7 @@ export function describeSandbox(finding: SandboxFinding, install: string | undef
         return {
           ok: false,
           headline: `The sandbox works${version}, but cannot keep commands off the network here: ${finding.unusable.ask}`,
-          lines: ["Commands the agent runs still write only in the project folder and cannot see Fieldbook's files or your desktop session.", network],
+          lines: ["Commands the agent runs still write only in the project folder and cannot see Fieldbook's files; with the network, they can reach your desktop's X11 server, through its abstract socket.", network],
         }
       }
       return {

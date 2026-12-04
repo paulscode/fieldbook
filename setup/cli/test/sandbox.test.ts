@@ -118,6 +118,12 @@ describe('what a finding means, in words', () => {
     expect(old.lines.join(' ')).toMatch(/"Allowed", this bwrap cannot run Fieldbook's script \(bwrap: x\)/)
   })
 
+  it('does not say commands cannot see the desktop where they keep the network', () => {
+    const allowOnly = describeSandbox({ ...WORKS, unusable: { ask: 'bwrap: no network namespace' } }, undefined)
+    expect([allowOnly.headline, ...allowOnly.lines].join(' ')).not.toMatch(/cannot see [^.;]*desktop/)
+    expect(allowOnly.lines.join(' ')).toMatch(/can reach your desktop's X11 server, through its abstract socket/)
+  })
+
   it('shows the AppArmor profile, the two commands, what the fix costs, and --fix-sandbox', () => {
     const words = describeSandbox({ ...WORKS, kind: 'apparmor', unusable: {}, detail: 'bwrap: setting up uid map: Permission denied' }, 'sudo apt install bubblewrap')
     expect(words.ok).toBe(false)

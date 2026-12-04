@@ -27,9 +27,10 @@ export const UPDATE_HELP = `fieldbook update: check that what is installed is wh
 
 Usage: fieldbook update [--dry-run]
 
-It checks Fieldbook's Node, DeepSeek Harness, Fieldbook's core and pin files, the fieldbook command and DeepSeek
-Harness's patch, and installs again what is missing or damaged. The agent is stopped first if what it runs is
-replaced and no session is running.
+It checks Fieldbook's Node, DeepSeek Harness, Fieldbook's core, pin files and guard, the fieldbook command and
+DeepSeek Harness's patch, and installs again what is missing or changed: every file of Node and of DeepSeek Harness
+against the lists of them made when they were installed (Node's, the one Fieldbook was built with), the rest against
+what is built into Fieldbook. The agent is stopped first if what it runs is replaced and no session is running.
 
   --dry-run   say what would be repaired; change nothing
 

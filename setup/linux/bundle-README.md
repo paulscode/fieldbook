@@ -22,4 +22,7 @@ Then:
 On Ubuntu 24.04 and later, AppArmor stops the sandbox from starting until a profile allows it. Setup says so, shows
 the profile, and still completes; `./setup.sh --fix-sandbox` applies it with `sudo`, after saying what it costs.
 
+The `.sha256` file beside this bundle's archive tells a damaged download from a whole one, not a changed one: to know
+the bundle is the one built, compare its SHA-256 with one you have by another way you trust.
+
 `LICENSE` is Fieldbook's licence; `THIRD_PARTY_NOTICES.md` holds those of the code it includes.

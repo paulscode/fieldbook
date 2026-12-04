@@ -639,7 +639,12 @@ class Setup {
     const folder = dirname(file)
     if (!isOnPath(folder, env)) {
       // Ubuntu's and Debian's ~/.profile, and Fedora's ~/.bashrc, put ~/.local/bin on PATH; nothing puts FIELDBOOK_HOME's there.
-      const later = folder === join(env['HOME'] ?? '/nonexistent', '.local', 'bin') ? 'Many systems add it when you next log in, now that it exists. ' : `To type just fieldbook, add ${tilde(folder, env)} to PATH. `
+      const usual = folder === join(env['HOME'] ?? '/nonexistent', '.local', 'bin')
+      const later = usual
+        ? this.#options.dryRun && !existsSync(folder)
+          ? 'Many systems add it when you log in once it exists, which setup makes it. '
+          : 'Many systems add it when you next log in, now that it exists. '
+        : `To type just fieldbook, add ${tilde(folder, env)} to PATH. `
       report.warn(`${tilde(folder, env)} is not on your PATH in this terminal.`, `${later}Until then, run it as ${tilde(file, env)}.`)
     }
   }

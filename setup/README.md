@@ -26,8 +26,14 @@ cd fieldbook-setup-0.1.0-linux
 ./setup.sh --server YOUR-SERVER.local
 ```
 
+The `.sha256` file beside the archive tells a damaged download from a whole one, not a changed one: whoever could
+change the archive on its way could change that file too. To know a bundle is the one built, compare its SHA-256 with
+one you have by another way you trust (from the person who built it, or a release page over HTTPS), or build it
+yourself from this repository at the same commit (`npm run build:setup` makes the same bytes from the same sources).
+
 `setup.sh` downloads Node 24.22.3 from nodejs.org and checks it against the SHA-256 written into the script when the
-bundle was built; then `fieldbook setup` does the rest, in seven steps, saying what it finds in each:
+bundle was built, and the files it unpacks against the list of them written in too; then `fieldbook setup` does the
+rest, in seven steps, saying what it finds in each:
 
 1. **This computer:** the system, glibc, free space, git, a proxy, and the sandbox, by trying it.
 2. **DeepSeek Harness**, installed with npm from Fieldbook's lockfile (about 300 MB to download, 1.3 GB on disk; no
@@ -47,7 +53,8 @@ Run it again at any time (`./setup.sh`, or `fieldbook setup`): it changes only w
 Without a person at the keyboard: `--server NAME`, `--token-file FILE` (the token alone, on one line), `--https` or
 `--http`, and `--yes`. `--dry-run` says what setup would do, and writes and starts nothing. Each step that fails has
 its own exit code, 10 to 16, and a failed privacy check 4 (`fieldbook setup --help` lists them); `setup.sh` has its
-own, 20 to 28, for what stops it before Node is there (`./setup.sh --help`). Setup's log is
+own, 20 to 29, for what stops it before Node is there (`./setup.sh --help`). `--yes` is needed where there is no
+terminal to ask on. Setup's log is
 `~/.local/state/fieldbook/setup.log`, with the token taken out.
 
 ## Where it puts things
@@ -60,13 +67,21 @@ own, 20 to 28, for what stops it before Node is there (`./setup.sh --help`). Set
 | `~/.cache/fieldbook` | downloads, and npm's cache |
 | `~/.local/bin/fieldbook` | the command |
 
-With `FIELDBOOK_HOME=/some/folder`, all of it goes in that one folder instead.
+With `FIELDBOOK_HOME=/some/folder`, all of it goes in that one folder instead, in folders named `data`, `config`,
+`state`, `cache` and `bin`. It must be a folder of Fieldbook's own: setup refuses your home folder, a folder that holds
+it, and a folder that already holds a `data`, `config`, `state` or `cache` of something else's, and suggests a new
+folder in it instead (`FIELDBOOK_HOME=/some/folder/fieldbook`).
 
 ## The sandbox
 
 The agent runs commands (tests, builds, `git status`) in dsh's sandbox, which Fieldbook tightens: commands can write
 only in the project's folder, cannot see Fieldbook's own files (the token among them) or your desktop session, find
-the project's `.git` and editor settings read-only, and ask before they use the network. It needs `bwrap`.
+the project's `.git` and editor settings read-only, and ask before they use the network. With "Commands and the
+network" set to "Allowed" they keep the network, and with it your desktop's X11 server, through its abstract socket,
+which only the sandbox's own network hides. The sockets of services that run what they are asked to are hidden from
+commands: those in `/run` and `/tmp`, a few known ones elsewhere (Docker Desktop's, LXD's, Incus's, the Guix and Nix
+daemons'), every socket in `~/.ssh` (ssh's shared connections) and `~/.gnupg`, and those setup and `fieldbook doctor`
+find on every disk mounted. It needs `bwrap`, the system's own (setup uses none that `PATH` alone names).
 
 **On Ubuntu 24.04 and later**, AppArmor stops `bwrap` from making the user namespace it needs, until a profile allows
 it. Setup says so, shows the profile, and completes without it: dsh then uses its own, weaker sandbox, in which
@@ -111,14 +126,20 @@ instead, such as `~/projects/app`.
   proxy, free space, whether the data folder is on a network file system, and git. Each line marked ✗ says what to
   do; `--report` writes the same, with secrets taken out, to a file you can share.
 - `fieldbook update` checks that what is installed is what this Fieldbook's pin says, and installs again what is
-  missing or damaged.
+  missing or changed: every file of Node against the list of its files Fieldbook was built with, every file of
+  DeepSeek Harness against the list made when npm had installed it, and Fieldbook's core, its pin files and its guard
+  against the digests built into the core. Node it cannot install from here (it runs on it): it says to run setup.sh.
 - `fieldbook uninstall` stops the agent and removes the command, Node, DeepSeek Harness, Fieldbook's core, the
-  configuration, the logs and the downloads. Your sessions are kept unless `--purge`. Where the server can do it, it
-  offers to revoke this computer's token first (`--revoke-token`, `--keep-token`). The AppArmor profile, a change to
-  the system, stays; uninstall says how to remove it.
+  configuration, the logs and the downloads: only the files and folders Fieldbook names in its own folders, never
+  anything through a link; whatever else is there stays, and it says what. Your sessions are kept unless `--purge`.
+  Where the server can do it, it offers to revoke this computer's token first (`--revoke-token`, `--keep-token`). It
+  asks before it removes anything, or takes `--yes` (needed where there is no terminal). Without `install.json` it
+  removes nothing unless `--clean`. The AppArmor profile, a change to the system, stays; where setup wrote it,
+  uninstall says how to remove it.
 
 ## Development
 
 `setup/cli/` is the core, the `fieldbook` command; `setup/linux/setup.sh` is the bootstrap (POSIX `sh`, checked by
-`npm run lint:sh`, which needs `shellcheck`). `npm run build:setup` builds the bundle, `npm test` runs the unit tests,
+`npm run lint:sh`, which needs `shellcheck` on `PATH`, or named by `SHELLCHECK`). `scripts/pin-node-files.mjs` writes
+into the pin the SHA-256 of the list of files of each Linux Node archive, when the pin moves to another Node. `npm run build:setup` builds the bundle, `npm test` runs the unit tests,
 and `test/vm/` holds the clean-machine tests.
