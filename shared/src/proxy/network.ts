@@ -7,6 +7,9 @@
 //   network-answer    {questionId, allow, once?} → {outcome: allowed | denied | gone | waiting}
 //                                        (once: a no not kept, and left to a window that follows the questions)
 //   network-sites     {sessionId}        → {sites: SiteAnswer[]}
+//   network-forget    {sessionId, host, port} → {outcome: forgotten | gone, closed}
+//                                        (the person takes back an answer: the site is asked about again next time,
+//                                        and the connections let through to it are closed; gone when there was none)
 //
 // A session's socket is opened as soon as the supervisor hears of the session (dsh's `api-session/added`, a status or
 // an activity of it, or its list when dsh is ready): before its first turn, and so before its first command. The
@@ -35,6 +38,8 @@ import { proxySocketsDir } from '../agent/install.ts'
 import { NetworkPolicy } from './policy.ts'
 import type { ProxyMode, SessionInfo } from './policy.ts'
 import { SessionProxy } from './server.ts'
+import { normalHost, siteKey } from './sites.ts'
+import type { Site } from './sites.ts'
 
 /** A session ID the sandbox script takes as the name of a socket: letters, digits, `-` and `_`, at most 64. */
 export const SESSION_SOCKET_NAME = /^[A-Za-z0-9_-]{1,64}$/
@@ -264,6 +269,25 @@ export class AgentNetwork {
     if (this.#closing.get(sessionId) === closing) this.#closing.delete(sessionId)
   }
 
+  /**
+   * The person forgets their answer for a session's site (policy.forgetSite): the next connection to it asks again,
+   * and every connection the answer let through, from the session's commands or its subagents', is closed now.
+   * @returns whether there was an answer, and how many connections were closed.
+   */
+  async forgetSite(sessionId: string, site: Site): Promise<{ readonly forgotten: boolean; readonly closed: number }> {
+    if (!this.policy.forgetSite(sessionId, site)) return { forgotten: false, closed: 0 }
+    const key = siteKey(site)
+    let closed = 0
+    for (const [proxySession, opening] of [...this.#proxies]) {
+      const proxy = await opening
+      if (proxy === undefined) continue
+      if (proxySession !== sessionId && (await this.#sessionInfo(proxySession)).root !== sessionId) continue
+      closed += proxy.closeSite(key)
+    }
+    if (closed > 0) this.#options.log(`network: ${closed} connection${closed === 1 ? '' : 's'} to ${siteKey(site)} of session ${sessionId} closed`)
+    return { forgotten: true, closed }
+  }
+
   /** Sessions deleted (a window says so): their answers go, with their sockets. */
   async forgetSessions(sessionIds: readonly string[]): Promise<void> {
     await Promise.all(sessionIds.map((sessionId) => this.closeSession(sessionId, { forget: true })))
@@ -359,6 +383,19 @@ export function networkHandlers(network: AgentNetwork | undefined): Record<strin
       const sessionId = request['sessionId']
       if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > 200) throw new ControlRefusal('bad-request', 'sessionId is missing.')
       return { mode: network?.policy.mode ?? 'off', sites: network?.policy.answers(sessionId) ?? [] }
+    },
+    'network-forget': async (request): Promise<ControlAnswer> => {
+      // Taken from the same clients as an answer: whoever may use the control socket (the person's own, 0600).
+      const sessionId = request['sessionId']
+      const rawHost = request['host']
+      const port = request['port']
+      const host = typeof rawHost === 'string' && rawHost.length <= 300 ? normalHost(rawHost) : undefined
+      if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > 200 || host === undefined || typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new ControlRefusal('bad-request', 'A site to forget is named by its session (sessionId), its host and its port.')
+      }
+      if (network === undefined) return { outcome: 'gone', closed: 0 }
+      const { forgotten, closed } = await network.forgetSite(sessionId, { host, port })
+      return { outcome: forgotten ? 'forgotten' : 'gone', closed }
     },
   }
 }

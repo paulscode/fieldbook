@@ -422,6 +422,49 @@ describe('NetworkPolicy: Ask per site', () => {
   })
 })
 
+describe('NetworkPolicy: forgetting an answer', () => {
+  it('asks again about a site denied once its answer is forgotten, and lets it through only once the person allows it then', async () => {
+    const policy = make()
+    const first = policy.check('s1', { host: 'registry.example', port: 443 }, signal())
+    policy.answer((await nextQuestion(policy)).id, false)
+    expect(await first).toMatchObject({ ok: false, code: 'denied' })
+    expect(policy.forgetSite('s1', { host: 'registry.example', port: 443 })).toBe(true)
+    expect(policy.answers('s1')).toEqual([])
+    // Forgetting allowed nothing: the next connection is asked about, by name, before any lookup.
+    const again = policy.check('s1', { host: 'registry.example', port: 443 }, signal())
+    const question = await nextQuestion(policy)
+    expect(question).toMatchObject({ label: 'registry.example', lookedUp: false })
+    expect(policy.looked).toEqual([])
+    policy.answer(question.id, true)
+    expect(await again).toEqual({ ok: true, addresses: ['93.184.216.34'] })
+  })
+
+  it('asks again about a site allowed once its answer is forgotten, and refuses it if the person then says no', async () => {
+    const policy = make()
+    const asked = person(policy, () => asked.length === 1)
+    expect(await policy.check('s1', { host: 'registry.example', port: 443 }, signal())).toMatchObject({ ok: true })
+    expect(policy.forgetSite('s1', { host: 'registry.example', port: 443 })).toBe(true)
+    expect(await policy.check('s1', { host: 'registry.example', port: 443 }, signal())).toMatchObject({ ok: false, code: 'denied' })
+    expect(asked).toHaveLength(2)
+  })
+
+  it("forgets one session's answer for one site only, a subagent's answers being its session's, and says when there was none", async () => {
+    const policy = make()
+    person(policy, () => true)
+    for (const [session, host] of [['parent', 'registry.example'], ['parent', 'two.example'], ['other', 'registry.example']] as const) {
+      expect(await policy.check(session, { host, port: 443 }, signal())).toMatchObject({ ok: true })
+    }
+    // Not the subagent's own: its answers are kept as its session's.
+    expect(policy.forgetSite('child', { host: 'registry.example', port: 443 })).toBe(false)
+    expect(policy.forgetSite('parent', { host: 'registry.example', port: 80 })).toBe(false)
+    expect(policy.forgetSite('nobody', { host: 'registry.example', port: 443 })).toBe(false)
+    expect(policy.forgetSite('parent', { host: 'registry.example', port: 443 })).toBe(true)
+    expect(policy.forgetSite('parent', { host: 'registry.example', port: 443 })).toBe(false)
+    expect(policy.answers('parent').map((answer) => answer.label)).toEqual(['two.example'])
+    expect(policy.answers('other').map((answer) => answer.label)).toEqual(['registry.example'])
+  })
+})
+
 describe('NetworkPolicy: Every site', () => {
   it('lets every site on the internet through without asking, and still asks for a host on the local network', async () => {
     const policy = make({ mode: 'every-site' })

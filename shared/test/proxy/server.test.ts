@@ -227,6 +227,19 @@ describe('SessionProxy', () => {
     first.socket.destroy()
   })
 
+  it('closes the connections let through to a site when its answer is forgotten, and no other', async () => {
+    const { path, proxy } = await start()
+    const site = await raw(path, 'CONNECT site.example:443 HTTP/1.1\r\n\r\n')
+    const other = await raw(path, 'CONNECT other.example:443 HTTP/1.1\r\n\r\n')
+    expect(site.text).toMatch(/^HTTP\/1\.1 200 /)
+    const closed = new Promise<void>((resolve) => site.socket.on('close', () => resolve()))
+    expect(proxy.closeSite('other.example:80')).toBe(0)
+    expect(proxy.closeSite('site.example:443')).toBe(1)
+    await closed
+    expect(other.socket.destroyed).toBe(false)
+    other.socket.destroy()
+  })
+
   it('closes a connection with nothing sent for the idle time', async () => {
     const { path } = await start({ limits: { idleMs: 200 } })
     const { socket } = await raw(path, 'CONNECT site.example:443 HTTP/1.1\r\n\r\n')

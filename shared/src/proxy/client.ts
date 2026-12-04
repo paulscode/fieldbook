@@ -4,7 +4,7 @@
 import { askControl } from '../agent/control.ts'
 import { locateAgent } from '../agent/where.ts'
 import type { FieldbookPaths } from '../paths.ts'
-import type { NetworkQuestion } from './policy.ts'
+import type { NetworkQuestion, SiteAnswer } from './policy.ts'
 
 /** What the supervisor says of its proxy: `off` when commands do not go through it. */
 export type NetworkMode = 'per-site' | 'every-site' | 'off'
@@ -83,6 +83,44 @@ export async function answerNetworkQuestion(paths: FieldbookPaths, id: string, a
   const answer = await askControl(files.socket, { type: 'network-answer', questionId: id, allow, ...(once ? { once: true } : {}) }, { timeoutMs: 10_000 })
   const outcome = answer['outcome']
   return answer['ok'] === true && (outcome === 'allowed' || outcome === 'denied' || outcome === 'waiting') ? outcome : 'gone'
+}
+
+/** Parse what the supervisor keeps of a site (`network-sites`); `undefined` when it is not that. */
+export function parseSiteAnswer(value: unknown): SiteAnswer | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const v = value as Record<string, unknown>
+  const site = v['site'] as Record<string, unknown> | null | undefined
+  const host = typeof site === 'object' && site !== null ? site['host'] : undefined
+  const port = typeof site === 'object' && site !== null ? site['port'] : undefined
+  const label = v['label']
+  const addresses = v['addresses']
+  if (typeof host !== 'string' || host === '' || typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) return undefined
+  if (typeof label !== 'string' || label === '' || !Array.isArray(addresses) || !addresses.every((address) => typeof address === 'string')) return undefined
+  const flag = (key: string): boolean => v[key] === true
+  return { site: { host, port }, label, allowed: flag('allowed'), denied: flag('denied'), internet: flag('internet'), lan: flag('lan'), addresses: addresses as string[], at: typeof v['at'] === 'string' ? v['at'] : '' }
+}
+
+/**
+ * What a session's commands have been allowed or denied, site by site (its subagents' answers are the session's).
+ * Empty when the supervisor has no proxy.
+ * @throws AgentUnreachableError when the supervisor cannot be asked.
+ */
+export async function networkSites(paths: FieldbookPaths, sessionId: string): Promise<readonly SiteAnswer[]> {
+  const files = await locateAgent(paths)
+  const answer = await askControl(files.socket, { type: 'network-sites', sessionId }, { timeoutMs: 10_000 })
+  if (answer['ok'] !== true || !Array.isArray(answer['sites'])) return []
+  return answer['sites'].flatMap((site) => parseSiteAnswer(site) ?? [])
+}
+
+/**
+ * Forget the answer for a session's site: its next connection asks again, and the connections it let through are
+ * closed. @returns `forgotten`, or `gone` when there was no such answer (forgotten elsewhere, or the session is over).
+ * @throws AgentUnreachableError when the supervisor cannot be asked.
+ */
+export async function forgetNetworkSite(paths: FieldbookPaths, sessionId: string, site: { readonly host: string; readonly port: number }): Promise<'forgotten' | 'gone'> {
+  const files = await locateAgent(paths)
+  const answer = await askControl(files.socket, { type: 'network-forget', sessionId, host: site.host, port: site.port }, { timeoutMs: 10_000 })
+  return answer['ok'] === true && answer['outcome'] === 'forgotten' ? 'forgotten' : 'gone'
 }
 
 export interface NetworkWatchOptions {

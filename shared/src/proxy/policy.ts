@@ -13,7 +13,8 @@
 // What an answer allows: a site allowed by name, or as a site on the internet, is reached at its addresses on the
 // internet only; one allowed on the local network at the addresses the question showed only. When a name later leads
 // elsewhere (DNS changes), it is asked about again with the new addresses, or refused; it never goes there silently.
-// Answers last until the session is deleted, the setting changes, or the supervisor stops (network.ts).
+// Answers last until the person forgets one (forgetSite: the site is asked about again next time), the session is
+// deleted, the setting changes, or the supervisor stops (network.ts).
 //
 // Lookups (getaddrinfo, on libuv's thread pool) are capped: LOOKUPS_PER_SESSION at once for a session, LOOKUPS_IN_ALL
 // in all, each counted until the resolver has really answered; connections that want the same name share one lookup,
@@ -550,6 +551,24 @@ export class NetworkPolicy {
       addresses: [...kept.lanAddresses],
       at: kept.at,
     }))
+  }
+
+  /**
+   * The person takes back what they answered for a session's site: the answer goes, and the next connection to the
+   * site asks again, as the first did. Forgetting allows nothing: a refusal forgotten is asked about again, never let
+   * through. A question waiting about the site still waits. Connections open to it are the caller's to close
+   * (network.ts).
+   * @returns whether there was an answer to forget.
+   */
+  forgetSite(sessionId: string, site: Site): boolean {
+    const sites = this.#answers.get(sessionId)
+    const key = siteKey(site)
+    const kept = sites?.get(key)
+    if (sites === undefined || kept === undefined) return false
+    sites.delete(key)
+    if (sites.size === 0) this.#answers.delete(sessionId)
+    this.#options.log?.(`network: ${kept.label} forgotten for session ${sessionId} (it was ${kept.denied ? 'denied' : 'allowed'}): asked again next time`)
+    return true
   }
 
   /** A session was deleted: its answers go, and its questions are refused. */

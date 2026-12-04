@@ -12,7 +12,8 @@
 // Limits, per session: MAX_CONNECTIONS connections at once (one more is refused with 503); MAX_BYTES through it in
 // all, both ways (then every connection is closed, and new ones refused, until the session is over); and each
 // connection closed after IDLE_MS with nothing sent either way. When the session ends, or dsh or the supervisor
-// stops, every connection is closed at once.
+// stops, every connection is closed at once; when the person forgets their answer for a site, every connection let
+// through to it (closeSite).
 import { closeSync, constants, openSync } from 'node:fs'
 import { chmod, lstat, rm } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
@@ -22,7 +23,7 @@ import { connect as netConnect } from 'node:net'
 import type { Socket } from 'node:net'
 import type { Duplex } from 'node:stream'
 import type { NetworkPolicy, Verdict } from './policy.ts'
-import { connectSite, httpTarget } from './sites.ts'
+import { connectSite, httpTarget, siteKey } from './sites.ts'
 import type { Site } from './sites.ts'
 
 /** The most connections a session's commands may have open through the proxy at once. */
@@ -64,6 +65,8 @@ export class SessionProxy {
   readonly #server: Server
   readonly #clients = new Set<Socket>()
   readonly #upstreams = new Set<Socket>()
+  /** The sites each client's connection was let through to (a plain HTTP client may ask for several), by siteKey. */
+  readonly #reached = new Map<Socket, Set<string>>()
   readonly #closing = new AbortController()
   #bytes = 0
   #overLimit = false
@@ -166,7 +169,10 @@ export class SessionProxy {
       return
     }
     this.#clients.add(socket)
-    socket.once('close', () => this.#clients.delete(socket))
+    socket.once('close', () => {
+      this.#clients.delete(socket)
+      this.#reached.delete(socket)
+    })
     socket.on('error', () => socket.destroy())
     socket.setTimeout(idleMs, () => socket.destroy())
     this.#meter(socket)
@@ -184,6 +190,20 @@ export class SessionProxy {
     })
   }
 
+  /**
+   * Close every connection let through to a site (by siteKey), and whatever it was connected to: the person forgot the
+   * answer that let it through. One being connected now is closed as well. @returns how many were closed.
+   */
+  closeSite(key: string): number {
+    let closed = 0
+    for (const [client, keys] of [...this.#reached]) {
+      if (!keys.has(key)) continue
+      client.destroy()
+      closed += 1
+    }
+    return closed
+  }
+
   /** Ask the policy, with a signal that aborts when the client goes or the proxy closes. */
   async #decide(client: Socket, site: Site): Promise<Verdict> {
     const gone = new AbortController()
@@ -192,7 +212,13 @@ export class SessionProxy {
     // Not idle while it waits for the person's answer, which may take longer than IDLE_MS: it gets that answer.
     client.setTimeout(0)
     try {
-      return await this.#options.policy.check(this.sessionId, site, AbortSignal.any([gone.signal, this.#closing.signal]))
+      const verdict = await this.#options.policy.check(this.sessionId, site, AbortSignal.any([gone.signal, this.#closing.signal]))
+      if (verdict.ok && !client.destroyed) {
+        const keys = this.#reached.get(client) ?? new Set<string>()
+        keys.add(siteKey(site))
+        this.#reached.set(client, keys)
+      }
+      return verdict
     } finally {
       client.off('close', onClose)
       if (!client.destroyed) client.setTimeout(this.#limits.idleMs, () => client.destroy())

@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdtempSync, rmSync } from 'node:fs'
-import { connect } from 'node:net'
-import type { Socket } from 'node:net'
+import { connect, createServer as createNetServer } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import { join } from 'node:path'
 import type { GatewayClient } from '../../src/gateway/client.ts'
 import type { SessionNotice } from '../../src/gateway/wire.ts'
@@ -45,6 +45,27 @@ describe("the control socket's network requests", () => {
     expect(await askControl(socket, { type: 'network-sites', sessionId: 's1' })).toMatchObject({ ok: true, mode: 'per-site', sites: [{ label: 'registry.example', allowed: true }] })
     expect(await askControl(socket, { type: 'network-answer', id: 'not the field', allow: true })).toMatchObject({ ok: false, error: { code: 'bad-request' } })
   })
+
+  it('forget an answer for one session and site, which is then asked about again; gone for one not kept, and refused when malformed', async () => {
+    const offSocket = await serve(undefined)
+    expect(await askControl(offSocket, { type: 'network-forget', sessionId: 's1', host: 'registry.example', port: 443 })).toMatchObject({ ok: true, outcome: 'gone' })
+    const network = new AgentNetwork({ paths: { dataDir: '/nonexistent' }, mode: 'per-site', log: () => undefined, resolve: async () => ['93.184.216.34'] })
+    cleanup.push(() => network.dispose())
+    const socket = await serve(network)
+    const denied = network.policy.check('s1', { host: 'registry.example', port: 443 }, new AbortController().signal)
+    const asked = await askControl(socket, { type: 'network-questions', after: 0, waitMs: 5000 })
+    await askControl(socket, { type: 'network-answer', questionId: (asked['questions'] as { id: string }[])[0]?.id, allow: false })
+    expect(await denied).toMatchObject({ ok: false, code: 'denied' })
+    for (const bad of [{ host: 'registry.example', port: 443 }, { sessionId: 's1', host: 'a/b', port: 443 }, { sessionId: 's1', host: 'registry.example', port: 0 }, { sessionId: 's1', host: 'registry.example', port: '443' }, { sessionId: '', host: 'registry.example', port: 443 }]) {
+      expect(await askControl(socket, { type: 'network-forget', ...bad })).toMatchObject({ ok: false, error: { code: 'bad-request' } })
+    }
+    expect(await askControl(socket, { type: 'network-forget', sessionId: 's2', host: 'registry.example', port: 443 })).toMatchObject({ ok: true, outcome: 'gone' })
+    // The host is written as the proxy writes it: in another case, with a final dot, it is the same site.
+    expect(await askControl(socket, { type: 'network-forget', sessionId: 's1', host: 'Registry.Example.', port: 443 })).toMatchObject({ ok: true, outcome: 'forgotten', closed: 0 })
+    expect(await askControl(socket, { type: 'network-sites', sessionId: 's1' })).toMatchObject({ ok: true, sites: [] })
+    void network.policy.check('s1', { host: 'registry.example', port: 443 }, new AbortController().signal)
+    expect(await askControl(socket, { type: 'network-questions', after: 0, waitMs: 5000 })).toMatchObject({ questions: [{ label: 'registry.example' }] })
+  })
 })
 
 
@@ -70,6 +91,23 @@ function fakeGateway(sessions: { sessionId: string; parentSessionId?: string; cw
       return state.opened
     },
   }
+}
+
+/** A CONNECT tunnel to registry.example through a session's socket, once it is let through. */
+function tunnel(path: string): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(path)
+    let got = ''
+    socket.setEncoding('utf8')
+    socket.on('connect', () => socket.write('CONNECT registry.example:443 HTTP/1.1\r\n\r\n'))
+    socket.on('data', (chunk: string) => {
+      got += chunk
+      if (!got.includes('\r\n\r\n')) return
+      if (got.startsWith('HTTP/1.1 200 ')) resolve(socket)
+      else reject(new Error(got))
+    })
+    socket.on('error', reject)
+  })
 }
 
 const until = async (check: () => boolean): Promise<void> => {
@@ -110,6 +148,30 @@ describe('AgentNetwork, while dsh runs, is ready again, and stops', () => {
     await net.forgetSessions(['session-b'])
     expect(net.policy.answers('session-b')).toEqual([])
     expect(existsSync(join(dir, 'session-b'))).toBe(false)
+  })
+
+  it("closes the connections a forgotten answer let through, from the session's commands and its subagents', and not another session's", async () => {
+    const upstream = createNetServer((socket) => socket.on('error', () => undefined))
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+    const upstreamPort = (upstream.address() as AddressInfo).port
+    cleanup.push(() => new Promise<void>((resolve) => upstream.close(() => resolve())))
+    const { network: net, dir } = network({ connect: () => connect({ host: '127.0.0.1', port: upstreamPort }) })
+    const gw = fakeGateway([{ sessionId: 'session-p', running: true }, { sessionId: 'session-k', parentSessionId: 'session-p', running: true }, { sessionId: 'session-o', running: true }])
+    await net.attach(gw.gateway)
+    await until(() => ['session-p', 'session-k', 'session-o'].every((id) => existsSync(join(dir, id))))
+    const answering = setInterval(() => {
+      for (const question of net.policy.questions()) net.policy.answer(question.id, true)
+    }, 10)
+    cleanup.push(() => clearInterval(answering))
+    const tunnels = await Promise.all(['session-p', 'session-k', 'session-o'].map((id) => tunnel(join(dir, id))))
+    const closed = tunnels.map((socket) => new Promise<boolean>((resolve) => {
+      socket.once('close', () => resolve(true))
+      setTimeout(() => resolve(false), 1500)
+    }))
+    expect(await net.forgetSite('session-p', { host: 'registry.example', port: 443 })).toEqual({ forgotten: true, closed: 2 })
+    expect(await Promise.all(closed)).toEqual([true, true, false])
+    for (const socket of tunnels) socket.destroy()
+    expect(await net.forgetSite('session-p', { host: 'registry.example', port: 443 })).toEqual({ forgotten: false, closed: 0 })
   })
 
   it('never removes a socket opened again while the one before it was closing', async () => {

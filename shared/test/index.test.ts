@@ -283,6 +283,10 @@ const PUBLIC_API: string[] = [
   'rebindingWords',
   'watchNetworkQuestions',
   'siteLabel',
+  // the sites a session answered, and forgetting one
+  'networkSites',
+  'parseSiteAnswer',
+  'forgetNetworkSite',
 ]
 
 describe('the package entry point', () => {
