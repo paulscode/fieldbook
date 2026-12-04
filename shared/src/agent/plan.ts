@@ -23,7 +23,7 @@ import { DeadlineError, withDeadline } from './deadline.ts'
 import { providerBaseUrl, runDump } from './dsh.ts'
 import type { CheckResult, DshProgram } from './dsh.ts'
 import type { CheckFinding, EnvironmentReport } from './files.ts'
-import { readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor } from './install.ts'
+import { checkSocketsFile, readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor, writeSocketsFile } from './install.ts'
 import type { InstallRecord, PinFiles } from './install.ts'
 import { agentConfigHash, agentsHomeFor, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
 import type { AgentsHome } from './launch.ts'
@@ -65,6 +65,8 @@ export interface StartPlan {
   readonly guardPlugin: string
   /** The guard plugin as installed with the core (install.json's core.guard): checked against the digest built in. */
   readonly guardSource: string
+  /** The sockets the sandbox script hides besides its own (install.json's), from the file it reads (socketsFileOf). */
+  readonly sockets: readonly string[]
   /** What the sandbox script the patch carries is made for; `undefined` where dsh's own sandbox is used. */
   readonly sandbox: Omit<SandboxRunnerOptions, 'network'> | undefined
   /** Where the running dsh must send prompts: the patch's address for Outcrop. */
@@ -141,6 +143,7 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
     patch,
     guardPlugin,
     guardSource,
+    sockets: install?.sandbox?.extraSockets ?? [],
     sandbox,
     providerBaseUrl: providerBaseUrl(config, patchOptions),
     modules: { dshRoot, nodePath, home, optionalModules: pin.optionalModules },
@@ -206,6 +209,7 @@ export async function writePlanCopies(plan: StartPlan, patchFile: string): Promi
   await writeStartPatch(patchFile, plan.patch)
   await makeRunFolder(dirname(plan.guardPlugin))
   await writeGuardCopy(plan.guardPlugin)
+  if (plan.sandbox?.socketsFile !== undefined) await writeSocketsFile({ dataDir: dirname(plan.sandbox.socketsFile) }, plan.sockets)
 }
 
 /**
@@ -219,6 +223,7 @@ export async function checkPlanCopy(plan: StartPlan, patchFile: string): Promise
     ...(await checkStartPatch(patchFile, plan.patch)),
     ...(await checkGuardCopy(plan.guardPlugin)),
     ...(await checkGuardPlugin(plan.guardSource)),
+    ...(plan.sandbox?.socketsFile === undefined ? [] : await checkSocketsFile({ dataDir: dirname(plan.sandbox.socketsFile) }, plan.sockets)),
   ]).catch((error: unknown) => [stepFinding(error, `The privacy check could not read ${patchFile}, ${plan.guardPlugin} or ${plan.guardSource}`)])
 }
 

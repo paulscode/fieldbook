@@ -33,6 +33,20 @@ describe("sandboxFolders: Fieldbook's folders, as the sandbox treats them", () =
     })
   })
 
+  it('names the folders as the system does, links followed, so that bwrap can mount on them', () => {
+    const real = mkdtempSync(join(tmpdir(), 'fieldbook-real-'))
+    const link = `${real}-link`
+    symlinkSync(real, link)
+    try {
+      const folders = sandboxFolders(fieldbookPaths({ FIELDBOOK_HOME: link }))
+      expect(folders.hiddenFolders).toEqual(['data', 'config', 'state', 'cache'].map((name) => join(realpathSync(real), name)))
+      expect(folders.readableFolders).toEqual([join(realpathSync(real), 'data', 'node'), join(realpathSync(real), 'data', 'dsh')])
+    } finally {
+      rmSync(link)
+      rmSync(real, { recursive: true })
+    }
+  })
+
   it('hides a folder once, and none that another one holds, whatever the order', () => {
     // The configuration in the data folder, the cache the same folder as the state.
     const nested = fieldbookPaths({ HOME: '/home/YOU', XDG_CONFIG_HOME: '/home/YOU/.local/share/fieldbook/etc', XDG_CACHE_HOME: '/home/YOU/.local/state' })

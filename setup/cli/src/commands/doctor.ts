@@ -31,6 +31,7 @@ import {
   writeFileAtomic,
   writeInstall,
   writePlanCopies,
+  writeSocketsFile,
 } from '@fieldbook/shared'
 import type { AgentStatus, FieldbookConfig, FieldbookPaths, FileSystemKind, InstallRecord, OutcropHealth, OutcropStatus, StartPlan } from '@fieldbook/shared'
 import { parseArgs } from '../args.ts'
@@ -43,12 +44,9 @@ import { checkNodeFiles } from '../node-files.ts'
 import { askFirstQuestion } from '../question.ts'
 import { redacted, Report, tilde } from '../report.ts'
 import type { Mark } from '../report.ts'
-import { checkSandbox, describeSandbox, socketsToKeep } from '../sandbox.ts'
+import { checkSandbox, describeSandbox, LONG_SOCKET_SEARCH_MS, socketsToKeep } from '../sandbox.ts'
 import { tokenIsFor } from '../token-host.ts'
 import { architectureName, freeSpace, gitVersion, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW } from '../system.ts'
-
-/** How long doctor's search for sockets may take. */
-const DOCTOR_SOCKET_SEARCH_MS = 60_000
 
 export const DOCTOR_HELP = `fieldbook doctor: check everything Fieldbook needs, one line each, with what to do about what is not right
 
@@ -363,7 +361,7 @@ async function lockdownCheck(io: Io, paths: FieldbookPaths): Promise<{ plan: Sta
  */
 async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallRecord, config: FieldbookConfig | undefined): Promise<DoctorCheck[]> {
   // Longer than setup's search: doctor restarts nothing, and its list is what setup keeps when its own runs out of time.
-  const found = await checkSandbox({ paths, env: io.env, socketRoots: overrides(io.env).socketRoots, socketTimeMs: DOCTOR_SOCKET_SEARCH_MS })
+  const found = await checkSandbox({ paths, env: io.env, socketRoots: overrides(io.env).socketRoots, socketTimeMs: LONG_SOCKET_SEARCH_MS })
   const words = describeSandbox(found, installCommand(osRelease(), 'bubblewrap'))
   const checks: DoctorCheck[] = []
   if (install.sandbox === null) {
@@ -394,6 +392,8 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
       const added = now.filter((socket) => !before.includes(socket))
       const gone = before.filter((socket) => !now.includes(socket))
       await writeInstall(paths.installJson, { ...install, sandbox: { ...install.sandbox, extraSockets: now } })
+      // The sandbox script reads the list at each command's start: the running agent hides them from its next command.
+      await writeSocketsFile(paths, now)
       checks.push(
         check(
           'sockets',
@@ -401,7 +401,7 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
           'The sockets the sandbox hides from commands have changed; install.json has the new list.',
           ...added.map((socket) => `Now hidden: ${socket}`),
           ...gone.map((socket) => `No longer there: ${socket}`),
-          'The agent uses the new list from its next start: fieldbook agent stop, when no session is running.',
+          "The agent's next command is kept from them already: the sandbox reads the list when each command starts.",
         ),
       )
     }

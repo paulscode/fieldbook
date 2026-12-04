@@ -220,6 +220,8 @@ describe('fieldbook doctor', () => {
       expect(out.stdout).toContain(`Now hidden: ${socket}`)
       expect(out.stdout).toContain('No longer there: /var/lib/gone/socket')
       expect((await readInstall(paths.installJson))?.sandbox?.extraSockets).toContain(socket)
+      // And in the list the sandbox script reads when each command starts: the running agent hides it at once.
+      expect(readFileSync(join(paths.dataDir, 'hidden-sockets'), 'utf8')).toContain(`${socket}\n`)
       // Looked for again, they are as install.json has them: nothing to say.
       const again = io()
       await main(['doctor'], again)

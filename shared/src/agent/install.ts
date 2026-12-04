@@ -1,6 +1,7 @@
 // install.json: what setup installed, and where. Setup writes it; the agent reads it to know what to start and what
 // to check it against. Options can name dsh and Node instead (tests, and development, use FIELDBOOK_DSH_ROOT and the
 // running Node).
+import { lstat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CommandsNetwork } from '../config.ts'
@@ -115,7 +116,29 @@ export function sandboxRunnerFor(
   home: string | undefined,
 ): Omit<SandboxRunnerOptions, 'network'> | undefined {
   if (sandbox === null || sandbox.unusable?.[network] !== undefined) return undefined
-  return { bwrapPath: sandbox.bwrap, ...sandboxFolders(paths), home, extraSockets: sandbox.extraSockets }
+  return { bwrapPath: sandbox.bwrap, ...sandboxFolders(paths), home, socketsFile: socketsFileOf(paths) }
+}
+
+/**
+ * The file the sandbox script reads the sockets to hide from when each command starts (SandboxRunnerOptions'
+ * socketsFile): install.json's extraSockets, one a line, in the data folder, which commands do not see. Written from
+ * install.json before each start of dsh and whenever setup or doctor add to the list; not in the patch, so that a
+ * socket added changes nothing in the agent's configuration but what its next command is kept from.
+ */
+export const SOCKETS_FILE = 'hidden-sockets'
+
+export function socketsFileOf(paths: Pick<FieldbookPaths, 'dataDir'>): string {
+  return join(paths.dataDir, SOCKETS_FILE)
+}
+
+/** The file's text for a list of sockets. */
+export function socketsFileText(sockets: readonly string[]): string {
+  return sockets.map((socket) => `${socket}\n`).join('')
+}
+
+/** Write the file of sockets to hide, mode 0600, in one step. */
+export async function writeSocketsFile(paths: Pick<FieldbookPaths, 'dataDir'>, sockets: readonly string[]): Promise<void> {
+  await writeFileAtomic(socketsFileOf(paths), socketsFileText(sockets), { mode: 0o600, dirMode: 0o700 })
 }
 
 /** install.json is not one this code can read. */
@@ -302,4 +325,36 @@ export async function resolveDshLauncher(dshRoot: string): Promise<DshLauncher> 
   const inside = relative(packageDir, launcher)
   if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) throw new InstallError(`${packageDir}/package.json names a launcher outside dsh's package.`)
   return { launcher, version }
+}
+
+/**
+ * Check the file of sockets to hide just before dsh starts: a plain file of the person's, mode 0600, holding exactly
+ * the list install.json has. The sandbox script reads it at each command's start; what it holds only adds to what is
+ * hidden, but a list cut short would hide less.
+ * @returns the findings; none when it is as written.
+ */
+export async function checkSocketsFile(paths: Pick<FieldbookPaths, 'dataDir'>, sockets: readonly string[], uid: number = process.getuid?.() ?? -1): Promise<{ readonly code: string; readonly message: string }[]> {
+  const file = socketsFileOf(paths)
+  const found = (what: string): { code: string; message: string }[] => [
+    { code: 'sockets-file', message: `The list of sockets the sandbox hides, ${file}, ${what}. The sandbox script reads it at each command's start, so Fieldbook does not start dsh with it.` },
+  ]
+  let stats
+  try {
+    stats = await lstat(file)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return found('is missing')
+    throw error
+  }
+  if (!stats.isFile()) return found('is not a plain file')
+  if (stats.uid !== uid) return found('belongs to another user')
+  if ((stats.mode & 0o777) !== 0o600) return found(`has mode ${(stats.mode & 0o777).toString(8).padStart(4, '0')}, not 0600`)
+  const text = socketsFileText(sockets)
+  let written: Buffer | undefined
+  try {
+    written = await readPlainFile(file, { maxBytes: Math.max(1, Buffer.byteLength(text)) })
+  } catch (error) {
+    if (!(error instanceof NotPlainFileError)) throw error
+    return found(error.tooLarge ? 'is not the list install.json has' : `is not a plain file: it is ${error.found}`)
+  }
+  return (written?.toString('utf8') ?? '') === text ? [] : found('is not the list install.json has')
 }

@@ -30,9 +30,10 @@
 //   there (`.vscode -> ../../../run`) would have it mount whatever the link leads to, hidden folders included, where
 //   commands can read it. The descriptors are closed in the sandbox before the command starts;
 // - then /dev/null in place of each socket, outside /run and /tmp, of a service that runs what it is asked to: those
-//   of LXD, Incus, the Guix and Nix daemons and Docker Desktop (in the home folder), every socket in the home's ssh
+//   of LXD, Incus, the Guix and Nix daemons and Docker Desktop (in the home folder), the sockets in the home's ssh
 //   and gpg folders (ssh's shared connections, gpg's agent), and those install.json lists, which setup and
-//   `fieldbook doctor` fill with what `findReachableSockets` finds on this computer. Each where it is a socket when the
+//   `fieldbook doctor` fill with what `findReachableSockets` finds on this computer, and write into a file of the data
+//   folder the script reads at each start (so that one they add needs no new patch). Each where it is a socket when the
 //   command starts; any other socket outside /run and /tmp stays in reach, one made after the last search until
 //   doctor searches again;
 // - last, each of Fieldbook's own folders as an empty folder: data (the token, the secret of dsh's web UI, every
@@ -45,6 +46,7 @@
 //
 // bwrap 0.4 (Debian 11, Ubuntu 20.04, RHEL 8 and 9) cannot mount a file over a socket, so on such a system with one
 // of those sockets every command fails: setup is to try the script in both settings before it uses it.
+import { realpathSync } from 'node:fs'
 import { posix } from 'node:path'
 import type { CommandsNetwork } from './config.ts'
 import type { FieldbookPaths } from './paths.ts'
@@ -67,10 +69,16 @@ export interface SandboxRunnerOptions {
   /** The person's home folder, where Docker Desktop keeps its sockets; without it, those two are not looked for. */
   readonly home?: string | undefined
   /**
-   * More sockets to hide, as absolute paths: those `findReachableSockets` found on this computer, which setup and
-   * `fieldbook doctor` keep in install.json.
+   * More sockets to hide, as absolute paths, written into the script: for setup's and doctor's tries of it.
    */
   readonly extraSockets?: readonly string[] | undefined
+  /**
+   * A file the script reads when each command starts, one absolute path a line: the sockets `findReachableSockets`
+   * found on this computer, which setup and `fieldbook doctor` keep in install.json and write there (SOCKETS_FILE, in
+   * the data folder, which commands do not see). So that a socket they add is hidden from the next command on, without
+   * the patch, and so the agent's configuration, changing. Read only where it is a plain file, not a link.
+   */
+  readonly socketsFile?: string | undefined
   /** `ask`: commands have no network, and leaving the sandbox for it takes an approval. `allow`: they have it. */
   readonly network: CommandsNetwork
 }
@@ -85,10 +93,26 @@ export function sandboxFolders(paths: FieldbookPaths): Pick<SandboxRunnerOptions
   // The runtime folder in /run or /tmp, which the script empties whole, needs no line of its own: so the script, and
   // the patch that carries it, are the same whatever XDG_RUNTIME_DIR a terminal has (/run/user/<uid>, or none).
   const emptied = ['/run/', '/tmp/'].some((folder) => paths.runDir.startsWith(folder))
-  const all = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir, ...(emptied ? [] : [paths.runDir])]
+  // As the system names them, links followed (a FIELDBOOK_HOME reached through a link): bwrap mounts on a path, and
+  // cannot make the folders on the way to one that goes through a link.
+  const all = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir, ...(emptied ? [] : [paths.runDir])].map(realFolder)
   return {
     hiddenFolders: all.filter((folder, index) => all.indexOf(folder) === index && !all.some((other) => isInside(folder, other))),
-    readableFolders: [paths.nodeFolder, paths.dshFolder],
+    readableFolders: [paths.nodeFolder, paths.dshFolder].map(realFolder),
+  }
+}
+
+/** A folder as the system names it, the part of it that exists with its links followed; as it is when none does. */
+function realFolder(folder: string): string {
+  let rest = ''
+  for (let at = folder; ; at = posix.dirname(at)) {
+    try {
+      const real = realpathSync(at)
+      return rest === '' ? real : posix.join(real, rest)
+    } catch {
+      if (at === posix.dirname(at)) return folder
+      rest = rest === '' ? posix.basename(at) : posix.join(posix.basename(at), rest)
+    }
   }
 }
 
@@ -191,7 +215,7 @@ export function sandboxRunnerCommand(options: SandboxRunnerOptions): string[] {
  * ones, or `network` is neither `ask` nor `allow`.
  */
 export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
-  const { bwrapPath, hiddenFolders, readableFolders, home, extraSockets = [], network } = options
+  const { bwrapPath, hiddenFolders, readableFolders, home, extraSockets = [], socketsFile, network } = options
   const word = (name: keyof SandboxRunnerOptions, path: string): string => {
     if (typeof path !== 'string' || !posix.isAbsolute(path) || /[\n\r\0]/.test(path)) {
       throw new Error(`sandboxRunnerScript: ${name} must be an absolute path on one line.`)
@@ -209,6 +233,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     return quoted
   })
   if (home !== undefined) word('home', home)
+  const listFile = socketsFile === undefined ? undefined : word('socketsFile', socketsFile)
   const found = extraSockets.map((socket) => word('extraSockets', socket))
   const builtIn = [...SERVICE_SOCKETS, ...(home === undefined ? [] : SERVICE_SOCKETS_IN_HOME.map((socket) => posix.join(home, socket)))].map(shellQuote)
   const sockets = [...new Set([...builtIn, ...found])]
@@ -337,6 +362,16 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     `for s in ${sockets.join(' ')}; do`,
     '  if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi',
     'done',
+    ...(listFile === undefined
+      ? []
+      : [
+          "# And those found on this computer, as Fieldbook's list of them is when the command starts: one a line.",
+          `if [ -f ${listFile} ] && [ ! -L ${listFile} ]; then`,
+          "  while IFS= read -r s || [ -n \"$s\" ]; do",
+          '    case $s in /*) if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi ;; esac',
+          `  done < ${listFile}`,
+          'fi',
+        ]),
     ...(sshFolder === undefined || gpgFolder === undefined
       ? []
       : [

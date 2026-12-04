@@ -158,7 +158,10 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
       const again = await fieldbook(['setup', '--yes'])
       expect(again.stderr).toBe('')
       expect(again.code).toBe(0)
-      expect(again.stdout, again.stdout).toContain('\nNothing changed: Fieldbook was already set up like this.\n')
+      // Nothing, but perhaps sockets the search found now (on a large computer a search ends with its time, and sees
+      // more each run): those are added to the list the sandbox reads at each command's start, without a restart.
+      expect(again.stdout, again.stdout).toMatch(/\nNothing changed: Fieldbook was already set up like this(\.|, but for (a socket|\d+ sockets) more that the sandbox hides from the next command on\.)\n/)
+      expect(again.stdout).not.toContain('Wrote ')
       expect(again.stdout).not.toContain('Stopped the agent')
     } finally {
       await Promise.all(sockets.map((each) => new Promise((resolve) => each.close(resolve))))

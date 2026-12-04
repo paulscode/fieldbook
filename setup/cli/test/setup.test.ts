@@ -227,7 +227,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     writeFileSync(join(paths.dataDir, 'made-folders'), '')
     const out = io()
     expect(await main(['setup', '--dry-run', '--server', url], out)).toBe(EXIT.token)
-    expect(out.stdout).toMatch(/✗ This computer's token was stored for http:\/\/your-server\.local, so Fieldbook does not send it to 127\.0\.0\.1\.\n {5}Give the token for 127\.0\.0\.1: --token-file FILE/)
+    expect(out.stdout).toMatch(/✗ This computer's token was stored for http:\/\/your-server\.local, so Fieldbook does not send it to http:\/\/127\.0\.0\.1:\d+\.\n {5}Give the token for http:\/\/127\.0\.0\.1:\d+: --token-file FILE/)
     expect(authorizations.every((header) => header === '-')).toBe(true)
     // Stored for this one, it is used.
     writeFileSync(join(paths.dataDir, 'token-for'), '127.0.0.1\n')

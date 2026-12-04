@@ -33,6 +33,7 @@ import {
   writeFileAtomic,
   writeInstall,
   writePlanCopies,
+  writeSocketsFile,
   writeToken,
 } from '@fieldbook/shared'
 import type { AgentConnection, CommandsNetwork, FieldbookConfig, FieldbookPaths, InstallRecord, OutcropStatus } from '@fieldbook/shared'
@@ -47,9 +48,9 @@ import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders,
 import { checkDshInstall, DSH_DOWNLOAD, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
-import { hostOf, originOf, readTokenHost, tokenIsFor, writeTokenHost } from '../token-host.ts'
+import { originOf, readTokenHost, tokenIsFor, writeTokenHost } from '../token-host.ts'
 import { NO_LOG, Report, tilde } from '../report.ts'
-import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, describeSandbox, fixApparmor, realBwrap, sandboxRecordOf, socketsToKeep } from '../sandbox.ts'
+import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, describeSandbox, fixApparmor, LONG_SOCKET_SEARCH_MS, realBwrap, sandboxRecordOf, searchSockets, socketsToKeep } from '../sandbox.ts'
 import type { SandboxFinding } from '../sandbox.ts'
 import { describeFound, findServer, ServerProblem } from '../server.ts'
 import type { SchemeChoice, ServerFound } from '../server.ts'
@@ -143,6 +144,8 @@ class Setup {
   readonly #report: Report
   /** What this run changed, in a few words each, for the last line. */
   readonly #changes: string[] = []
+  /** Sockets this run added to those the sandbox hides, and nothing else in install.json. */
+  #socketsAdded = 0
   /** This run wrote the AppArmor profile for bwrap (--fix-sandbox): install.json says so, for uninstall. */
   #wroteApparmor = false
   /** The folders on the way to Fieldbook's own that were not there when this run began. */
@@ -262,7 +265,16 @@ class Setup {
     else if (this.#options.fixSandbox && sandbox.kind !== 'works') report.note('--fix-sandbox applies only where AppArmor stops bwrap (Ubuntu 24.04 and later), which is not the case here.')
     const words = describeSandbox(sandbox, installCommand(os, 'bubblewrap'))
     report.mark(words.ok ? 'ok' : 'warn', words.headline, ...words.lines)
-    if (sandbox.kind === 'works' && sandbox.socketsStopped === 'time') report.more('The search for sockets of services that commands could reach ran out of time; fieldbook doctor looks again, for longer, and adds what it finds.')
+    if (sandbox.kind === 'works' && sandbox.socketsStopped === 'time') {
+      // A first setup has no list from before to keep: it looks as long as doctor does before the agent starts.
+      const previous = await readInstall(this.#paths.installJson).catch(() => undefined)
+      if (previous?.sandbox === null || previous?.sandbox === undefined) {
+        report.more('Looking further for sockets, up to a minute...')
+        const further = await searchSockets(this.#paths, env, LONG_SOCKET_SEARCH_MS, overrides(env).socketRoots)
+        sandbox = { ...sandbox, extraSockets: [...new Set([...sandbox.extraSockets, ...further.sockets])].sort(), socketsComplete: further.complete, socketsStopped: further.stopped }
+      }
+      if (sandbox.socketsStopped === 'time') report.more('The search for sockets of services that commands could reach ran out of time; fieldbook doctor looks again, for longer, and adds what it finds.')
+    }
     return { nodePath, sandbox, dshIntact }
   }
 
@@ -395,10 +407,11 @@ class Setup {
       token = stored
       from = 'stored'
     } else if (stored !== undefined) {
-      const other = `This computer's token was stored for ${storedFits?.storedFor ?? 'another server'}, so Fieldbook does not send it to ${hostOf(server.url) ?? server.url}.`
-      if (!this.#io.interactive) throw new StepFailed(EXIT.token, other, [`Give the token for ${hostOf(server.url) ?? server.url}: --token-file FILE, a file with the token alone on one line. Make one in its Outcrop console (Tokens).`])
+      const target = originOf(server.url) ?? server.url
+      const other = `This computer's token was stored for ${storedFits?.storedFor ?? 'another server'}, so Fieldbook does not send it to ${target}.`
+      if (!this.#io.interactive) throw new StepFailed(EXIT.token, other, [`Give the token for ${target}: --token-file FILE, a file with the token alone on one line. Make one in its Outcrop console (Tokens).`])
       report.note(other)
-      token = await this.#asker().hidden(`Paste this computer's token for ${hostOf(server.url) ?? server.url} (made in its Outcrop console, under Tokens; it is not shown): `)
+      token = await this.#asker().hidden(`Paste this computer's token for ${target} (made in its Outcrop console, under Tokens; it is not shown): `)
       from = 'typed'
     } else {
       if (!this.#io.interactive) throw new StepFailed(EXIT.token, 'This computer has no token for the server.', ['Give one: --token-file FILE, a file with the token alone on one line. Make one in the Outcrop console (Tokens).'])
@@ -472,15 +485,13 @@ class Setup {
 
     const recorded = sandboxRecordOf(computer.sandbox, describeSandbox(computer.sandbox, undefined).headline)
     const { sandboxProblem } = recorded
-    // The sockets kept before stay (socketsToKeep): one gone since does not change the patch, and so the agent. A search
-    // that ran out of time sees a part of this computer, another part each time: then the list before stands, as it
-    // is, and fieldbook doctor, which takes longer and restarts nothing, adds what it finds.
-    const before = previous?.sandbox?.extraSockets
-    const timedOut = computer.sandbox.socketsStopped === 'time' && before !== undefined
+    // The sockets kept before stay, with those found now (socketsToKeep). They are not in the patch but in a file the
+    // sandbox script reads at each command's start (install.ts, socketsFileOf), so one added changes nothing in the
+    // agent's configuration: the agent hides it from its next command, without a restart.
     const sandbox =
       recorded.sandbox === null
         ? null
-        : { ...recorded.sandbox, extraSockets: timedOut ? [...before] : socketsToKeep(before ?? [], { sockets: recorded.sandbox.extraSockets, complete: computer.sandbox.socketsComplete }, { keep: true }) }
+        : { ...recorded.sandbox, extraSockets: socketsToKeep(previous?.sandbox?.extraSockets ?? [], { sockets: recorded.sandbox.extraSockets, complete: computer.sandbox.socketsComplete }, { keep: true }) }
     // The note of the folders setup made (folders.ts), with install.json's copy of it before: outer folders only.
     const made = onlyOuter(this.#paths, env, [...(previous?.madeFolders ?? []), ...(await readMadeFolders(this.#paths, env)), ...(this.#options.dryRun ? this.#missingAtStart : [])])
     const record: InstallRecord = {
@@ -495,7 +506,23 @@ class Setup {
       ...(this.#wroteApparmor || previous?.apparmorProfile === true ? { apparmorProfile: true } : {}),
     }
     const sameRecord = previous !== undefined && canonicalJson(previous) === canonicalJson(record)
-    await this.#write('install.json', sameRecord, 'what is installed, and where', () => writeInstall(this.#paths.installJson, record), this.#paths.installJson)
+    // Only sockets added to the list: written, and said, but no change to how Fieldbook is set up.
+    const withoutSockets = (entry: InstallRecord): string => canonicalJson({ ...entry, sandbox: entry.sandbox === null ? null : { ...entry.sandbox, extraSockets: [] } })
+    const added = sameRecord || previous === undefined || withoutSockets(previous) !== withoutSockets(record) ? 0 : (record.sandbox?.extraSockets.length ?? 0) - (previous.sandbox?.extraSockets.length ?? 0)
+    if (added > 0 && !this.#options.dryRun) {
+      try {
+        await writeInstall(this.#paths.installJson, record)
+        await writeSocketsFile(this.#paths, record.sandbox?.extraSockets ?? [])
+      } catch (error) {
+        throw new StepFailed(EXIT.config, `install.json could not be written: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      report.ok(`install.json is as it should be, with ${added === 1 ? 'a socket' : `${added} sockets`} more for the sandbox to hide, from the next command on (${tilde(this.#paths.installJson, env)})`)
+      this.#socketsAdded = added
+    } else if (added > 0) {
+      report.note(`Would add ${added === 1 ? 'a socket' : `${added} sockets`} to those the sandbox hides.`)
+    } else {
+      await this.#write('install.json', sameRecord, 'what is installed, and where', () => writeInstall(this.#paths.installJson, record), this.#paths.installJson)
+    }
 
     const home = env['HOME']
     // dsh loads the guard from a copy of its own in the data folder (guard.ts), as planStart has it.
@@ -657,6 +684,7 @@ class Setup {
   #finish(): void {
     const report = this.#report
     if (this.#options.dryRun) report.say('\nA dry run: nothing was written or started.')
+    else if (this.#changes.length === 0 && this.#socketsAdded > 0) report.say(`\nNothing changed: Fieldbook was already set up like this, but for ${this.#socketsAdded === 1 ? 'a socket' : `${this.#socketsAdded} sockets`} more that the sandbox hides from the next command on.`)
     else if (this.#changes.length === 0) report.say('\nNothing changed: Fieldbook was already set up like this.')
     else report.say(`\nDone. This run ${this.#changes.join(', ')}.`)
     report.say('Check it at any time with: fieldbook doctor')

@@ -121,8 +121,11 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
     const unusable: Partial<Record<CommandsNetwork, string>> = {}
     for (const network of SETTINGS) {
       const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), extraSockets: sockets.sockets, network })
-      const tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', 'true'])
-      if (tried.status !== 0) unusable[network] = firstLine(tried.stderr) || `it ended with exit code ${tried.status ?? 'none'}`
+      // Tried twice before it counts: a socket the script saw can go before bwrap mounts over it (a program that
+      // ended meanwhile), and bwrap then fails on its path, which says nothing of the setting.
+      let tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', 'true'])
+      if (tried.status !== 0) tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', 'true'])
+      if (tried.status !== 0 && !namesASocket(tried.stderr, sockets.sockets, homeOf(env))) unusable[network] = firstLine(tried.stderr) || `it ended with exit code ${tried.status ?? 'none'}`
     }
     const kind = Object.keys(unusable).length === SETTINGS.length ? 'script' : 'works'
     return { kind, bwrap, version, extraSockets: sockets.sockets, socketsComplete: sockets.complete, socketsStopped: sockets.stopped, unusable, detail: undefined }
@@ -150,6 +153,9 @@ export async function searchSockets(paths: FieldbookPaths, env: NodeJS.ProcessEn
   return { sockets: sockets.filter((socket) => !hiddenByRule(socket, home)), complete: stopped === undefined, ...(stopped === undefined ? {} : { stopped }) }
 }
 
+/** How long the longer search for sockets may take: doctor's, and a first setup's when its own runs out of time. */
+export const LONG_SOCKET_SEARCH_MS = 60_000
+
 /** How many folders below a mount point, or the home folder, the search looks. */
 export const SOCKET_DEPTH = 8
 
@@ -164,6 +170,14 @@ export const SOCKET_SEARCH_MS = 20_000
  */
 export function socketsToKeep(before: readonly string[], found: { readonly sockets: readonly string[]; readonly complete: boolean }, { keep = false }: { keep?: boolean } = {}): string[] {
   return [...new Set([...(found.complete && !keep ? [] : before), ...found.sockets])].sort()
+}
+
+/**
+ * Whether bwrap's words name a socket the script hides: one in the list, or one in the home's ssh and gpg folders. A
+ * failure on such a path is a socket that went while the script ran, not a setting the sandbox cannot give.
+ */
+export function namesASocket(stderr: string, sockets: readonly string[], home: string | undefined): boolean {
+  return sockets.some((socket) => stderr.includes(socket)) || (home !== undefined && (stderr.includes(`${home}/.ssh/`) || stderr.includes(`${home}/.gnupg/`)))
 }
 
 /** What install.json records for a finding: the script where it works, and otherwise why there is none. */

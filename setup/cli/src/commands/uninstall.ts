@@ -29,6 +29,7 @@ import {
   revokeToken,
   RUN_FOLDERS_FILE,
   runDirName,
+  SOCKETS_FILE,
   stopAgent,
 } from '@fieldbook/shared'
 import type { FieldbookConfig, FieldbookPaths, InstallRecord } from '@fieldbook/shared'
@@ -304,7 +305,7 @@ async function stopEverything(report: Report, paths: FieldbookPaths, options: Un
  * write that was stopped left (`<name>.<hex>.tmp`) goes too.
  */
 const OWN_ENTRIES = {
-  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, RUN_FOLDERS_FILE, 'agent.where', 'agent.where.lock'],
+  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, 'agent.where', 'agent.where.lock'],
   config: ['config.json', 'dsh.patch.yml'],
   state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*'],
   cache: ['npm', 'first-question', 'node-v*'],

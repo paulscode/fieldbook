@@ -13,6 +13,7 @@ import {
   describeSandbox,
   dshBwrapArguments,
   findBwrap,
+  namesASocket,
   sandboxRecordOf,
   socketsToKeep,
   systemBwrap,
@@ -43,6 +44,14 @@ describe('the sockets kept in install.json after a search', () => {
     expect(socketsToKeep(before, { sockets: ['/srv/b.sock', '/mnt/c.sock'], complete: true })).toEqual(['/mnt/c.sock', '/srv/b.sock'])
     expect(socketsToKeep(before, { sockets: ['/mnt/c.sock'], complete: false })).toEqual(['/mnt/c.sock', '/srv/b.sock', '/var/lib/a/socket'])
     expect(socketsToKeep(before, { sockets: ['/srv/b.sock'], complete: true }, { keep: true })).toEqual(['/srv/b.sock', '/var/lib/a/socket'])
+  })
+})
+
+describe('a failed try of the sandbox script', () => {
+  it("counts against the setting only where bwrap's words name no socket the script hides: one may go while it runs", () => {
+    expect(namesASocket("bwrap: Can't create file at /srv/app/x.sock: No such file or directory", ['/srv/app/x.sock'], '/home/you')).toBe(true)
+    expect(namesASocket("bwrap: Can't create file at /home/you/.ssh/cm-x: No such file", [], '/home/you')).toBe(true)
+    expect(namesASocket('bwrap: No permissions to create new namespace', ['/srv/app/x.sock'], '/home/you')).toBe(false)
   })
 })
 

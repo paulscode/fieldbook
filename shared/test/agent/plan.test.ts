@@ -64,11 +64,16 @@ describe('planStart', () => {
     mkdirSync(paths.configDir, { recursive: true })
     writeFileSync(paths.patchFile, '- {id: llm-deepseek, disabled: false}\n')
     const plan = await planStart({ paths, appVersion: '0.1.0', env: ENV })
-    const sandbox = { bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', extraSockets: ['/var/lib/x/socket'] }
+    const sandbox = { bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets') }
     expect(plan.sandbox).toEqual(sandbox)
     // The guard dsh loads is its own copy, in the data folder; the one installed with the core is checked.
     expect(plan.patch).toBe(generatePatch(config, { appVersion: '0.1.0', sandboxRunner: sandbox, guardPlugin: join(paths.dataDir, 'guard', 'fieldbook-guard.mjs') }))
     expect(plan).toMatchObject({ guardPlugin: join(paths.dataDir, 'guard', 'fieldbook-guard.mjs'), guardSource: GUARD })
+    expect(plan.sockets).toEqual(['/var/lib/x/socket'])
+    // Sockets added to install.json change nothing in the patch, nor the agent's configuration: the script reads them.
+    await install({ bwrap: '/usr/bin/bwrap', extraSockets: ['/var/lib/x/socket', '/srv/new.sock'] })
+    expect((await planStart({ paths, appVersion: '0.1.0', env: ENV })).configHash).toBe(plan.configHash)
+    await install({ bwrap: '/usr/bin/bwrap', extraSockets: ['/var/lib/x/socket'] })
     // The same from a terminal whose runtime folder is another (in /run): the patch, and so the agent's configuration.
     const elsewhere = await planStart({ paths: { ...paths, runDir: '/run/user/1000/fieldbook-0123456789abcdef' }, appVersion: '0.1.0', env: ENV })
     expect(elsewhere.patch).toBe(plan.patch)

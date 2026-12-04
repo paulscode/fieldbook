@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parseAgentStatus } from '../../src/agent/client.ts'
 import { isCurrentRecord, parseAgentRecord, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
 import type { AgentRecord } from '../../src/agent/files.ts'
-import { InstallError, parseInstall, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor, writeInstall } from '../../src/agent/install.ts'
+import { checkSocketsFile, InstallError, parseInstall, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor, writeInstall, writeSocketsFile } from '../../src/agent/install.ts'
 import { PIN_DIGEST } from '../../src/agent/pin-digest.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import { PIN_FILES, pinDigest } from '../../src/pin.ts'
@@ -199,13 +199,24 @@ describe('install.json', () => {
   it('gives the sandbox script for a setting of the network only where bwrap works and the script did with it', () => {
     const paths = fieldbookPaths({ FIELDBOOK_HOME: '/home/you/fb' })
     const record = { bwrap: '/usr/bin/bwrap', extraSockets: ['/var/lib/x/socket'] }
-    expect(sandboxRunnerFor(paths, record, 'ask', '/home/you')).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', extraSockets: ['/var/lib/x/socket'] })
+    // The sockets found are not in the script, but in the file it reads at each command's start.
+    expect(sandboxRunnerFor(paths, record, 'ask', '/home/you')).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets') })
     expect(sandboxRunnerFor(paths, record, 'allow', undefined)).toMatchObject({ bwrapPath: '/usr/bin/bwrap', home: undefined })
     expect(sandboxRunnerFor(paths, null, 'ask', '/home/you')).toBeUndefined()
     // bubblewrap 0.4 cannot run "allow": dsh's own sandbox for that setting, the script for the other.
     const old = { ...record, unusable: { allow: 'bwrap: Can\'t create file at /run/x.sock' } }
     expect(sandboxRunnerFor(paths, old, 'allow', '/home/you')).toBeUndefined()
     expect(sandboxRunnerFor(paths, old, 'ask', '/home/you')).toBeDefined()
+  })
+
+  it("checks the list of sockets the sandbox script reads: the person's plain file, mode 0600, as install.json has it", async () => {
+    const home = { dataDir: join(folder, 'sockets-home') }
+    expect(await checkSocketsFile(home, ['/srv/a.sock'])).toEqual([{ code: 'sockets-file', message: expect.stringContaining('is missing') }])
+    await writeSocketsFile(home, ['/srv/a.sock'])
+    expect(await checkSocketsFile(home, ['/srv/a.sock'])).toEqual([])
+    expect(await checkSocketsFile(home, ['/srv/a.sock', '/srv/b.sock'])).toEqual([{ code: 'sockets-file', message: expect.stringContaining('is not the list install.json has') }])
+    await writeFile(join(home.dataDir, 'hidden-sockets'), '')
+    expect(await checkSocketsFile(home, ['/srv/a.sock'])).toEqual([{ code: 'sockets-file', message: expect.stringContaining('is not the list install.json has') }])
   })
 
   it("finds dsh's launcher from its package's bin, and only inside its package", async () => {

@@ -555,6 +555,30 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect((await running).stdout).toBe('ENOENT\n')
   })
 
+  it("runs commands, Fieldbook's folders hidden, where FIELDBOOK_HOME is reached through a link", async () => {
+    const link = join(root, 'linked-fb')
+    symlinkSync(join(root, 'fieldbook'), link)
+    const linked = fieldbookPaths({ FIELDBOOK_HOME: link })
+    const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...sandboxFolders(linked), home: homeFolder(), network: 'ask' })
+    const result = await run(shell, [...rest, ...dshArguments(project()), '--', ...READ_ALL, join(link, 'data', 'dsh-home', '.credentials.yaml'), paths.credentialsFile])
+    expect(result).toEqual({ status: 0, stdout: '', stderr: '' })
+  })
+
+  it("hides the sockets in the list the script reads when each command starts, as the list is then", async () => {
+    const list = join(root, 'hidden-sockets')
+    const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home: homeFolder(), socketsFile: list, network: 'ask' })
+    const reach = [process.execPath, '-e', "const s = require('net').connect(process.argv[1]); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => { console.log(e.code) })"]
+    // Not in the list (nor the script): reached. Then added to the list, with the script as it was: hidden.
+    expect((await run(shell, [...rest, ...dshArguments(project()), '--', ...reach, foundSocket()])).stdout).toBe('connected\n')
+    writeFileSync(list, `/nowhere/gone.sock\n${foundSocket()}`, { mode: 0o600 })
+    expect((await run(shell, [...rest, ...dshArguments(project()), '--', ...reach, foundSocket()])).stdout).toBe('ECONNREFUSED\n')
+    // A list that is a link is not read.
+    rmSync(list)
+    writeFileSync(join(root, 'elsewhere-list'), `${foundSocket()}\n`)
+    symlinkSync(join(root, 'elsewhere-list'), list)
+    expect((await run(shell, [...rest, ...dshArguments(project()), '--', ...reach, foundSocket()])).stdout).toBe('connected\n')
+  })
+
   it('ask: a connection to a port on this computer fails', async () => {
     const result = await sandboxed('ask', dshArguments(project()), [...CONNECT, String(port)])
     expect(result.status).toBe(3)

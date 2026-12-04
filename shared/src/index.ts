@@ -175,7 +175,7 @@ export { capacityFromStatus, subagentLimit, UNREPORTED_CAPACITY } from './outcro
 export type { ServerCapacity, SubagentLimitDecision, SubagentLimitInput, SubagentSetting } from './outcrop/limit.ts'
 export { agentFiles, readAgentRecord } from './agent/files.ts'
 export type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './agent/files.ts'
-export { InstallError, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor, writeInstall } from './agent/install.ts'
+export { checkSocketsFile, InstallError, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor, SOCKETS_FILE, socketsFileOf, writeInstall, writeSocketsFile } from './agent/install.ts'
 export type { DshLauncher, InstallRecord, PinFiles, SandboxProblem, SandboxProblemKind, SandboxRecord } from './agent/install.ts'
 export { checkPlan, checkPlanDump, checkPlanFiles, dumpProgram, NotSetUpError, planStart, webProgram, writePlanCopies } from './agent/plan.ts'
 export type { DumpCheck, PlanOptions, StartPlan } from './agent/plan.ts'
