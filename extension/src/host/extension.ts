@@ -140,6 +140,8 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       )
       if (picked !== undefined) await state.host.handle({ type: 'setMode', mode: picked.mode satisfies Mode })
     }),
+    vscode.commands.registerCommand('fieldbook.reviewChanges', () => state.host.reviewLast()),
+    vscode.commands.registerCommand('fieldbook.undoLastTurn', () => state.host.undoLast()),
     vscode.commands.registerCommand('fieldbook.runDoctor', () => state.host.runDoctor()),
     vscode.commands.registerCommand('fieldbook.showLog', () => log.show()),
     vscode.commands.registerCommand('fieldbook.updateAgent', () => state.host.handle({ type: 'action', action: 'update' })),

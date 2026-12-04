@@ -804,6 +804,66 @@ button.tool-line:hover:not(:disabled) {
   border-left: 3px solid var(--vscode-errorForeground);
 }
 
+.summary-line button.link,
+.summary-warning button.link {
+  margin-left: 6px;
+}
+
+.summary-undone {
+  margin-left: 6px;
+  font-style: italic;
+}
+
+.summary-warning {
+  color: var(--vscode-foreground);
+  padding-left: 6px;
+  margin: 2px 0;
+  border-left: 3px solid var(--vscode-editorWarning-foreground, var(--vscode-contrastBorder));
+  overflow-wrap: anywhere;
+}
+
+.summary-files li {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.summary-file-facts {
+  font-size: 0.9em;
+  white-space: nowrap;
+}
+
+.summary-notes {
+  margin: 2px 0;
+  padding-left: 16px;
+}
+
+.summary-note {
+  font-style: italic;
+}
+
+.summary-more {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+}
+
+.tool-diff {
+  font-size: 0.9em;
+  margin-left: 22px;
+  min-height: 24px;
+}
+
+/* Every button of a turn's end is at least 24 px high: a target easy to hit (WCAG 2.5.8). */
+.summary-files button.link,
+.summary-line button.link,
+.summary-warning button.link,
+.summary-more button.link {
+  min-height: 24px;
+}
+
 /* --- An empty session --- */
 
 .empty {

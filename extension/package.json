@@ -97,6 +97,16 @@
         "category": "Fieldbook"
       },
       {
+        "command": "fieldbook.reviewChanges",
+        "title": "Review Changes",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.undoLastTurn",
+        "title": "Undo Last Turn",
+        "category": "Fieldbook"
+      },
+      {
         "command": "fieldbook.runDoctor",
         "title": "Run Doctor",
         "category": "Fieldbook"
@@ -201,7 +211,7 @@
           "type": "boolean",
           "default": true,
           "scope": "resource",
-          "description": "Save unsaved editors before a turn this window starts, so that the agent reads what you see."
+          "description": "Save unsaved editors before a turn this window starts, so that the agent reads what you see, and the snapshot Undo goes back to holds it."
         },
         "fieldbook.sendWithEnter": {
           "type": "boolean",

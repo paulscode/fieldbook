@@ -224,6 +224,69 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
+    "Review opens what a turn changed in VS Code's multi-file diff editor, before the turn on the left and the live files on the right; a file's Diff opens it alone",
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const host = testing.host()
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
+      const sessionId = host.state.conversation?.sessionId ?? ''
+      // The next turn of the open session: its checkpoint as the agent will give it.
+      const turn = (host.state.conversation?.items.findLast((item) => item.kind === 'summary')?.turn ?? 0) + 1
+      writeFileSync(join(workspace, 'math.js'), 'export const add = (a, b) => a + b + 0\n')
+      fake.checkpointFiles.set(`${turn}:math.js`, 'export const add = (a, b) => a + b\n')
+      fake.checkpointFiles.set(`${turn}:gone.txt`, 'it was here\n')
+      fake.checkpoints.set(sessionId, [
+        {
+          sessionId,
+          turn,
+          state: 'done',
+          problem: null,
+          message: null,
+          startedAt: 1,
+          endedAt: 2,
+          files: [
+            { path: 'math.js', status: 'modified', added: 1, removed: 1, protected: false },
+            { path: 'gone.txt', status: 'deleted', added: 0, removed: 1, protected: false },
+          ],
+          filesTotal: 2,
+          added: 1,
+          removed: 2,
+          protectedGit: [],
+          newRepos: [],
+          skipped: [],
+          late: false,
+          overlap: null,
+          undoneAt: null,
+        },
+      ])
+      await host.handle({ type: 'send', text: 'Change math.js', chips: [], how: 'queue' })
+      await until(() => host.state.checkpoints?.turns.some((record) => record.turn === turn && record.state === 'done') === true, 'the checkpoint in the panel')
+      const title = `Turn ${turn}: 2 files changed (+1 −2)`
+      await host.handle({ type: 'reviewTurn', turn })
+      const tabs = (): vscode.Tab[] => vscode.window.tabGroups.all.flatMap((group) => group.tabs)
+      // VS Code adds the count to the title: "(2 files)".
+      await until(() => tabs().some((tab) => tab.label.startsWith(title)), 'the multi-file diff editor').catch((error: unknown) => {
+        throw new Error(`${String(error)}: tabs ${JSON.stringify(tabs().map((tab) => tab.label))}, notices ${JSON.stringify(host.state.notices.map((notice) => notice.text))}`)
+      })
+      // Its left side is what the agent's checkpoint held, read through Fieldbook's own read-only documents.
+      await until(() => vscode.workspace.textDocuments.some((document) => document.uri.scheme === 'fieldbook-before' && document.getText() === 'export const add = (a, b) => a + b\n'), "math.js before the turn")
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors')
+      await host.handle({ type: 'diffChanged', turn, index: 0 })
+      await until(() => tabs().some((tab) => tab.input instanceof vscode.TabInputTextDiff), 'the diff editor')
+      const diff = tabs().find((tab) => tab.input instanceof vscode.TabInputTextDiff)?.input as vscode.TabInputTextDiff
+      assert.equal(diff.original.scheme, 'fieldbook-before')
+      assert.equal(diff.modified.scheme, 'file')
+      assert.equal(diff.modified.fsPath, join(workspace, 'math.js'))
+      // The live side is the file itself, still editable.
+      const live = await vscode.workspace.openTextDocument(diff.modified)
+      assert.equal(live.getText(), 'export const add = (a, b) => a + b + 0\n')
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors')
+      const commands = await vscode.commands.getCommands(true)
+      for (const id of ['fieldbook.reviewChanges', 'fieldbook.undoLastTurn']) assert.ok(commands.includes(id), `${id} is registered`)
+    },
+  ],
+  [
     '"Fieldbook: Run Doctor" runs fieldbook doctor in a terminal: the fieldbook command of the Fieldbook home in use',
     async () => {
       // A Fieldbook home of the test's own, whose fieldbook command only notes that it ran: never the tester's own.

@@ -311,7 +311,8 @@ function ConversationView({ state, send }: { state: PanelState; send: (intent: I
     if (waiting === undefined) end.current?.scrollIntoView({ block: 'end' })
   }, [count, lastText, waiting, prepended])
   if (conversation === undefined) return null
-  const context: CardContext = { sessionId: conversation.sessionId, running: conversation.running, reread: rereadTime(state), branch: state.sessions.can.branch }
+  const changes = new Map((state.checkpoints?.turns ?? []).map((turn) => [turn.turn, turn]))
+  const context: CardContext = { sessionId: conversation.sessionId, running: conversation.running, reread: rereadTime(state), branch: state.sessions.can.branch, changes: (turn) => changes.get(turn) }
   const tabbable = rows.some((row) => row.id === current) ? current : rows.at(-1)?.id
   const onKey = (event: KeyboardEvent<HTMLDivElement>): void => {
     const target = event.target as HTMLElement

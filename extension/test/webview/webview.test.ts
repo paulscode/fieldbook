@@ -19,6 +19,7 @@ const STATE = {
   folder: undefined,
   privacy: [],
   sessions: NO_SESSIONS,
+  checkpoints: undefined,
 } as PanelState
 
 function page() {

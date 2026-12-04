@@ -1,5 +1,6 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
+import type { CheckpointAvailability, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionMatch, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
@@ -21,6 +22,7 @@ const CAPABILITIES: BackendCapabilities = {
   search: true,
   archive: true,
   deleteSessions: true,
+  checkpoints: true,
 }
 
 interface FakeSession {
@@ -454,6 +456,82 @@ export class FakeBackend implements AgentBackend {
   /** A running command writes: what follows it gets it. */
   jobOutput(jobId: string, text: string): void {
     for (const listener of [...(this.#jobFollowers.get(jobId) ?? [])]) listener.onOutput(text)
+  }
+
+  // --- Checkpoints: what a test sets, and what was asked ---
+
+  /** Whether checkpoints work, for every folder. */
+  checkpointAvailability: CheckpointAvailability = { available: true, problem: null, message: null }
+  /** Each session's turns' checkpoints, as the agent would give them. */
+  readonly checkpoints = new Map<string, TurnCheckpoint[]>()
+  /** Files as they were before a turn, by `<turn>:<path>`. */
+  readonly checkpointFiles = new Map<string, string>()
+  /** The plan an undo is shown, by `<session>:<turn>`; one made from the turn's files when there is none. */
+  readonly undoPlans = new Map<string, UndoPlan>()
+  /** The sessions a "before" snapshot was asked for, in order. */
+  readonly befores: string[] = []
+  /** The folders whose first snapshot was asked for. */
+  readonly prepared: string[] = []
+  /** Every undo made: the turn, its token and the extra paths ticked. */
+  readonly undos: { readonly sessionId: string; readonly turn: number; readonly token: string; readonly extra: readonly string[] }[] = []
+  /** What the next undo refuses with: the agent's refusal code. */
+  undoRefusal: string | undefined
+  /** Sessions whose checkpoints were forgotten. */
+  readonly forgotten: string[] = []
+
+  async checkpointBefore(sessionId: string): Promise<string> {
+    this.befores.push(sessionId)
+    return this.#sessions.get(sessionId)?.running === true ? 'running' : 'taken'
+  }
+
+  async prepareCheckpoints(folder: string): Promise<void> {
+    this.prepared.push(folder)
+  }
+
+  async turnCheckpoints(_folder: string, sessionId: string): Promise<{ availability: CheckpointAvailability; turns: TurnCheckpoint[] }> {
+    return { availability: this.checkpointAvailability, turns: this.checkpointAvailability.available ? [...(this.checkpoints.get(sessionId) ?? [])] : [] }
+  }
+
+  async checkpointFile(_folder: string, _sessionId: string, turn: number, path: string): Promise<Uint8Array | undefined> {
+    const text = this.checkpointFiles.get(`${turn}:${path}`)
+    return text === undefined ? undefined : new TextEncoder().encode(text)
+  }
+
+  async undoPlan(_folder: string, sessionId: string, turn: number): Promise<UndoPlan> {
+    const set = this.undoPlans.get(`${sessionId}:${turn}`)
+    if (set !== undefined) return set
+    const record = this.checkpoints.get(sessionId)?.find((candidate) => candidate.turn === turn)
+    if (record === undefined) throw new Error('There is no checkpoint of that turn.')
+    return {
+      sessionId,
+      turn,
+      token: `token-${turn}`,
+      entries: record.files.map((file) => ({ path: file.path, action: file.status === 'added' ? 'delete' : 'restore', owner: 'turn', changedSince: false, protected: file.protected })),
+      notRestorable: [],
+      protectedGit: record.protectedGit,
+      newRepos: record.newRepos,
+      late: record.late,
+      overlap: record.overlap,
+    }
+  }
+
+  async undoTurn(_folder: string, sessionId: string, turn: number, token: string, extra: readonly string[]): Promise<UndoOutcome> {
+    if (this.undoRefusal !== undefined) {
+      const code = this.undoRefusal
+      this.undoRefusal = undefined
+      throw Object.assign(new Error(code === 'changed' ? 'Files of this turn changed since the undo was shown. Look at it again.' : 'A session is running in this folder.'), { code })
+    }
+    this.undos.push({ sessionId, turn, token, extra })
+    const plan = await this.undoPlan('', sessionId, turn)
+    const chosen = plan.entries.filter((entry) => entry.owner === 'turn' || extra.includes(entry.path))
+    const records = this.checkpoints.get(sessionId) ?? []
+    this.checkpoints.set(sessionId, records.map((record) => (record.turn === turn ? { ...record, undoneAt: Date.now() } : record)))
+    return { restored: chosen.filter((entry) => entry.action === 'restore').map((entry) => entry.path), deleted: chosen.filter((entry) => entry.action === 'delete').map((entry) => entry.path), failed: [] }
+  }
+
+  async forgetCheckpoints(sessionIds: readonly string[]): Promise<void> {
+    this.forgotten.push(...sessionIds)
+    for (const id of sessionIds) this.checkpoints.delete(id)
   }
 
   async dispose(): Promise<void> {

@@ -17,6 +17,7 @@ const BASE: PanelState = {
   folder: undefined,
   privacy: [],
   sessions: NO_SESSIONS,
+  checkpoints: undefined,
 }
 
 /** A panel that keeps what it was sent, as the webview does. */

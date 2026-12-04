@@ -12,6 +12,8 @@ import type {
   ApprovalItem,
   Blocker,
   BlockerKind,
+  ChangedFileView,
+  CheckpointsView,
   Composer,
   ContextChip,
   Conversation,
@@ -45,6 +47,7 @@ import type {
   ToolDetail,
   ToolItem,
   ToolState,
+  TurnChanges,
   TurnOutcome,
   UserItem,
 } from './model.ts'
@@ -332,6 +335,27 @@ const isSessions = record<SessionsView>({
   can: record<SessionsView['can']>({ search: isBoolean, branch: isBoolean, archive: isBoolean, delete: isBoolean }),
 })
 
+const isChangedFile = record<ChangedFileView>({
+  path: isString,
+  status: oneOf('added', 'modified', 'deleted', 'type'),
+  added: optional(isNumber),
+  removed: optional(isNumber),
+  protected: isBoolean,
+})
+const isTurnChanges = record<TurnChanges>({
+  turn: isNumber,
+  state: oneOf('running', 'done', 'unavailable'),
+  files: arrayOf(isChangedFile),
+  filesTotal: isNumber,
+  added: isNumber,
+  removed: isNumber,
+  protected: arrayOf(isString),
+  notes: arrayOf(isString),
+  undone: isBoolean,
+  canBranch: isBoolean,
+})
+const isCheckpoints = record<CheckpointsView>({ off: optional(isString), turns: arrayOf(isTurnChanges) })
+
 /** Every field of the state but the conversation: a `set` patch is checked by its key's guard. */
 export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversation'>]-?: Guard<PanelState[K]> } = {
   blocker: optional(isBlocker),
@@ -344,6 +368,7 @@ export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversat
   notices: arrayOf(isNotice),
   settings: isSettings,
   sessions: isSessions,
+  checkpoints: optional(isCheckpoints),
 }
 
 export const isPanelState = record<PanelState>({ ...STATE_FIELDS, conversation: optional(isConversation) })

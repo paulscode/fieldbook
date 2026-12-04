@@ -16,6 +16,10 @@ import type {
   SessionMatch,
   SessionNotice,
   SessionSummary,
+  CheckpointAvailability,
+  TurnCheckpoint,
+  UndoOutcome,
+  UndoPlan,
 } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import type { ConnectionState } from './connection.ts'
@@ -49,6 +53,8 @@ export interface BackendCapabilities {
   readonly archive: boolean
   /** A session's files can be deleted. */
   readonly deleteSessions: boolean
+  /** The agent keeps checkpoints of each turn's start and end: the turn summary's changes, Review, Undo (PLAN §4.6). */
+  readonly checkpoints: boolean
 }
 
 /** An approval, as this window got it, with the way to answer it. Every window gets it; the first answer settles it. */
@@ -168,6 +174,24 @@ export interface AgentBackend {
    * each piece as it comes, `onEnd` once the job has settled and all of it was read.
    */
   followJob(sessionId: string, jobId: string, listener: { onOutput(text: string): void; onEnd(): void }): Promise<Disposable>
+  /**
+   * Have the agent take the snapshot a session's next turn begins from, now, before a message is sent to it: waits at
+   * most `timeoutMs`, and never fails (a turn is never held up for it).
+   * @returns what the agent said: `taken`, `running` (the next turn begins where the running one ends), or why not.
+   */
+  checkpointBefore(sessionId: string, timeoutMs: number): Promise<string>
+  /** Have the agent take a folder's first snapshot in the background, if it has none. Never fails. */
+  prepareCheckpoints(folder: string): Promise<void>
+  /** A session's turns' checkpoints in its folder, and whether checkpoints work there. */
+  turnCheckpoints(folder: string, sessionId: string): Promise<{ readonly availability: CheckpointAvailability; readonly turns: readonly TurnCheckpoint[] }>
+  /** A file (relative to the folder) as it was when a turn began; `undefined` when it did not exist then. */
+  checkpointFile(folder: string, sessionId: string, turn: number, path: string): Promise<Uint8Array | undefined>
+  /** What undoing a turn would do now. */
+  undoPlan(folder: string, sessionId: string, turn: number): Promise<UndoPlan>
+  /** Undo a turn as its plan (`token`) said, with `extra`: files of another owner the person ticked. */
+  undoTurn(folder: string, sessionId: string, turn: number, token: string, extra: readonly string[]): Promise<UndoOutcome>
+  /** Forget the checkpoints of deleted sessions. */
+  forgetCheckpoints(sessionIds: readonly string[]): Promise<void>
   /** Close this window's connection; the agent keeps running. */
   dispose(): Promise<void>
 }
