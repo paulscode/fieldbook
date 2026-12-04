@@ -59,7 +59,7 @@ test('web search for the folder is a switch: on only asks the host, off is said 
 test('web search waiting for the agent, or refused by the server, says so, with the way to restart', async ({ page }) => {
   const panel = await panelWith(page, fixture('web-search-restart'))
   await expect(page.getByRole('button', { name: /Web search: on after a restart/ })).toBeVisible()
-  await page.locator('.panel-notices .notice').nth(1).getByRole('button', { name: 'Restart agent' }).click()
+  await page.locator('.panel-notices .notice').nth(1).getByRole('button', { name: 'Restart the agent' }).click()
   expect(await panel.intents()).toEqual([{ type: 'action', action: 'restartAgent' }])
   await panel.state(fixture('web-search-no-scope'))
   await expect(page.getByRole('button', { name: /Web search: on, not allowed/ })).toBeVisible()

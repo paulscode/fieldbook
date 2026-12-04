@@ -118,7 +118,7 @@ export function undoDialog(plan: UndoPlan, ticked: ReadonlySet<string>, options:
   if (restore.length > 0) lines.push(`Put back as before the turn: ${names(restore)}.`)
   if (remove.length > 0) lines.push(`Removed, as the turn made ${remove.length === 1 ? 'it' : 'them'}: ${names(remove)}.`)
   const protectedChosen = chosen.filter((entry) => entry.protected).map((entry) => entry.path)
-  if (protectedChosen.length > 0) lines.push(`Among them, files other programs run what is in: ${names(protectedChosen)}.`)
+  if (protectedChosen.length > 0) lines.push(`Among them, files whose contents other programs run: ${names(protectedChosen)}.`)
   if (left.length > 0) lines.push(`Left as they are (not ticked): ${names(left.map((entry) => entry.path))}.`)
   if (plan.notRestorable.length > 0) lines.push(`Not put back: ${plan.notRestorable.slice(0, NAMED).map((item) => `“${shownPath(item.path)}” (${item.why.replace(/\.$/, '')})`).join('; ')}.`)
   if (plan.protectedGit.length > 0) lines.push(`The turn changed ${names(plan.protectedGit)}. Undo never writes into .git: look at ${plan.protectedGit.length === 1 ? 'it' : 'them'} yourself.`)

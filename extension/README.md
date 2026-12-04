@@ -4,11 +4,11 @@ A chat panel in the secondary side bar that drives the DeepSeek Harness installe
 VS Code (one chosen among several in a multi-root workspace). It reopens the session the folder last had, in any
 window.
 
-**Status:** the MVP, and the daily-driver features of PLAN Phase 4 so far: the sessions list, plan mode with its
-review, questions, messages that wait, what each turn changed with Review and Undo, chats, web search per folder, the
-Full access mode behind its setting, always-allow rules for edits; context with its cost, goals, subagents that
-follow the server, the context meter, notifications and workspaces of several folders; and of Phase 5, the first run in
-the panel and the privacy panel. Not released yet.
+**Status:** not released yet. It has the panel and its sessions list, plan mode with its review, questions, messages
+that wait, what each turn changed with Review and Undo, chats, web search per folder, the Full access mode behind its
+setting, always-allow rules for edits; context with its cost, goals, subagents that follow the server, the context
+meter, notifications and workspaces of several folders; the first run in the panel, the privacy panel, and a
+walkthrough of what works differently from Claude Code.
 
 What it holds to, where the code does it:
 

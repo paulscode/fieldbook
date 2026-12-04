@@ -53,7 +53,7 @@ export function rateNotice(status: KnownStatus, recent: number): PanelNotice | u
 /** The server menu's line about subagents (PLAN §4.9): what the setting means here, and why. */
 export function subagentsLine(setting: SubagentSetting, decision: SubagentLimitDecision): string {
   const allowed = decision.atOnce === 0 ? 'none' : `up to ${decision.atOnce} at a time${setting === 'auto' ? '' : ', taking turns'}`
-  const anyway = setting === 'auto' && decision.atOnce === 0 ? ' Set fieldbook.subagents to a number to allow them anyway: they then take turns with the agent.' : ''
+  const anyway = setting === 'auto' && decision.atOnce === 0 ? ' Set "Fieldbook: Subagents" in your settings to a number to allow them anyway: they then take turns with the agent.' : ''
   return `Subagents: ${allowed}. ${decision.reason}${anyway}`
 }
 

@@ -12,7 +12,7 @@ import { actionIntent } from './status.tsx'
 /** "Commands and the network", as setup offers it, with its default first. */
 export const NETWORK_CHOICES: readonly { readonly value: NetworkChoice; readonly label: string; readonly about: string }[] = [
   { value: 'per-site', label: 'Ask per site (recommended)', about: "Commands reach the network only through Fieldbook's proxy, which asks you the first time a session reaches each site." },
-  { value: 'every-site', label: 'Every site', about: 'Commands reach every site on the internet without asking. Asked again in a dialog of VS Code’s.' },
+  { value: 'every-site', label: 'Every site', about: 'Commands reach every site on the internet without asking. VS Code asks you to confirm it.' },
   { value: 'ask', label: 'Off', about: 'Commands have no network: one that needs it asks to run outside the sandbox.' },
 ]
 
@@ -233,7 +233,7 @@ function ConnectForm({ view, send }: { view: FirstRunView; send: (intent: Intent
         <input type="checkbox" checked={webSearch} onChange={(event) => setWebSearch(event.target.checked)} />
         <span>
           Web search
-          <span className="muted choice-about"> Off unless you turn it on. On, your server’s web tools can be turned on folder by folder; pairing asks for them too. Asked again in a dialog of VS Code’s.</span>
+          <span className="muted choice-about"> Off unless you turn it on. On, your server’s web tools can be turned on folder by folder; pairing asks for them too. VS Code asks you to confirm it.</span>
         </span>
       </label>
       <div className="actions">

@@ -10,7 +10,7 @@ one: the sandbox is what keeps them in bounds.
 | changes files outside this folder | no: the agent asks you first |
 | changes the folder's `.git` and editor settings | no: they are read-only |
 | sees Fieldbook's own files, its token among them | no |
-| reaches your desktop session | no |
+| reaches your desktop session | no, except with "Allowed" (next step) |
 | reaches the network | as "Commands and the network" says (next step) |
 
 **When the agent asks to run a command outside the sandbox,** the card in the panel shows exactly what will run, and

@@ -182,7 +182,7 @@ describe('the first run: connecting', () => {
       'ok Your prompts and the token go to it over HTTPS',
       'ok This computer\'s token works (it is called “my-laptop” on the server, and may use the model and the web tools)',
       'ok Nothing is configured to leave your network',
-      'ok The sandbox works, and commands ask before reaching each new site',
+      'ok The sandbox works, and commands ask before reaching each new site (Ask per site)',
       'ok A test question was answered in 24 s (the first one is the slow one)',
     ])
   })

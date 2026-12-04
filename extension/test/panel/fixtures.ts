@@ -644,7 +644,7 @@ export const ERRORS: readonly Fixture[] = [
         ...finishedTurn(),
         summary({ turn: 2, outcome: 'error', reason: 'error', filesChanged: [], tokens: undefined, durationMs: 120_000, error: failure('TIMEOUT') }),
         summary({ turn: 3, outcome: 'error', reason: 'error', filesChanged: [], tokens: undefined, durationMs: 60_000, error: failure('MODEL_SWITCH_COMPACTION_FAILED') }),
-        notice('unknown', 'info', 'dsh recorded something this version of Fieldbook does not know: team/vote.', '{"type":"team/vote","seq":812}'),
+        notice('unknown', 'info', 'The agent recorded something this version of Fieldbook does not show: "team/vote"', '{"type":"team/vote","seq":812}'),
         summary({ turn: 4, outcome: 'max-tokens', reason: 'max_tokens', filesChanged: [], tokens: { read: 300, reused: 21_000, written: 8192 } }),
       ]),
       status: phase(ended('error', { error: { text: failure('EMPTY_RESPONSE'), sendAgain: true } })),
@@ -978,15 +978,15 @@ export const MODES_AND_RULES: readonly Fixture[] = [
     state: base({
       composer: { ...base().composer, webSearch: { on: true, state: 'restart', ask: true } },
       notices: [
-        { id: 'restart-agent', tone: 'info', text: "Fieldbook's agent was not restarted: a session is running, here or in another window. Choose Restart agent once it has finished.", actions: [{ id: 'restartAgent', label: 'Restart agent' }] },
-        { id: 'web-restart', tone: 'info', text: RESTART_TEXT, actions: [{ id: 'restartAgent', label: 'Restart agent' }] },
+        { id: 'restart-agent', tone: 'info', text: "Fieldbook's agent was not restarted: a session is running, here or in another window. Choose Restart the agent once it has finished.", actions: [{ id: 'restartAgent', label: 'Restart the agent' }] },
+        { id: 'web-restart', tone: 'info', text: RESTART_TEXT, actions: [{ id: 'restartAgent', label: 'Restart the agent' }] },
       ],
     }),
   },
   {
     name: 'web-search-no-scope',
     about: "web search on, but the server does not let this computer's token use it",
-    state: base({ composer: { ...base().composer, webSearch: { on: true, state: 'no-scope', ask: true } }, notices: [{ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart agent' }] }] }),
+    state: base({ composer: { ...base().composer, webSearch: { on: true, state: 'no-scope', ask: true } }, notices: [{ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart the agent' }] }] }),
   },
   {
     name: 'web-tools',

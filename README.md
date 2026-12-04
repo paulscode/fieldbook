@@ -12,7 +12,7 @@ agent starts. It has two parts:
 - **The VS Code extension** (`extension/`): a chat panel in VS Code's secondary side bar, beside Chat and Claude Code.
   It works on the folder you have open, and keeps a history of sessions you can reopen and continue.
 
-**Status:** early. Setup works on Linux; the extension is not ready yet.
+**Status:** early, and not released yet. Setup and the extension work on Linux; macOS and Windows come later.
 
 ## What it needs
 

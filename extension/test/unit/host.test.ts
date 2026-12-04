@@ -2695,7 +2695,7 @@ describe('web search, per folder (PLAN §3.4)', () => {
     await h.handle({ type: 'setWebSearch', on: true })
     expect(h.state.composer.webSearch).toEqual({ on: true, state: 'restart', ask: true })
     expect(h.state.notices.map((notice) => notice.id)).toEqual(expect.arrayContaining(['restart-agent', 'web-restart']))
-    expect(h.state.notices.find((notice) => notice.id === 'restart-agent')?.actions).toEqual([{ id: 'restartAgent', label: 'Restart agent' }])
+    expect(h.state.notices.find((notice) => notice.id === 'restart-agent')?.actions).toEqual([{ id: 'restartAgent', label: 'Restart the agent' }])
     agent.state.busy = false
     await h.handle({ type: 'action', action: 'restartAgent' })
     expect(agent.state.restarts).toBe(2)
@@ -2724,7 +2724,7 @@ describe('web search, per folder (PLAN §3.4)', () => {
     expect(h.state.notices.find((notice) => notice.id === 'web-scope')).toMatchObject({
       tone: 'warning',
       text: "This computer's token doesn't include web search.",
-      actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart agent' }],
+      actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart the agent' }],
     })
     monitor.dispose()
     await h.dispose()

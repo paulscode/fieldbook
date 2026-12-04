@@ -130,7 +130,7 @@ export function turnCutOff(): PanelNotice {
   return {
     id: 'turn-cut-off',
     tone: 'warning',
-    text: 'The last turn was cut off: the agent stopped while it ran. Your session is saved.',
+    text: 'The agent stopped and was started again. Your session is saved; the turn that was running was cut off.',
     actions: [{ id: 'continue', label: 'Continue' }, SHOW_LOG],
   }
 }

@@ -1981,7 +1981,7 @@ export class FieldbookHost {
       return
     }
     if (answer === 'busy') {
-      this.#notice({ id: 'restart-agent', tone: 'info', text: BUSY_TEXT, actions: [{ id: 'restartAgent', label: 'Restart agent' }] })
+      this.#notice({ id: 'restart-agent', tone: 'info', text: BUSY_TEXT, actions: [{ id: 'restartAgent', label: 'Restart the agent' }] })
       return
     }
     this.#notices.delete('restart-agent')
@@ -3369,8 +3369,8 @@ export class FieldbookHost {
     if (mode === 'fullAccess') notices.unshift(words.fullAccessOn(offered))
     else if (mode !== undefined && !offered) notices.push(words.modeNotOffered(MODES[mode].label, MODES[mode].description))
     const web = this.#webSearchView()
-    if (web?.state === 'restart') notices.push({ id: 'web-restart', tone: 'info', text: RESTART_TEXT, actions: [{ id: 'restartAgent', label: 'Restart agent' }] })
-    else if (web?.state === 'no-scope') notices.push({ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart agent' }] })
+    if (web?.state === 'restart') notices.push({ id: 'web-restart', tone: 'info', text: RESTART_TEXT, actions: [{ id: 'restartAgent', label: 'Restart the agent' }] })
+    else if (web?.state === 'no-scope') notices.push({ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart the agent' }] })
     const lastError = conversation?.items.findLast((item) => item.kind === 'summary')
     if (statusError !== undefined) notices.push(words.tokenRefused(statusError.code === 'forbidden'))
     else if (lastError?.kind === 'summary' && lastError.error?.startsWith("The server no longer accepts this computer's token") === true) notices.push(words.tokenRefused(false))

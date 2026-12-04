@@ -118,7 +118,7 @@ test('says the check in plain words, then how it works here, and starts with Sta
     '✓Done: Your prompts and the token go to it over HTTPS',
     '✓Done: This computer\'s token works (it is called “pauls-laptop” on the server, and may use the model)',
     '✓Done: Nothing is configured to leave your network',
-    '✓Done: The sandbox works, and commands ask before reaching each new site',
+    '✓Done: The sandbox works, and commands ask before reaching each new site (Ask per site)',
     '✓Done: A test question was answered in 24 s (the first one is the slow one)',
   ])
   await expect(page.getByRole('region', { name: 'How it works here' })).toContainText('Fieldbook works inside a sandbox. It can read your files and run commands. It can change files only in this folder; to change anything outside it, it has to ask you first. Its commands ask you before they reach each new site on the network. What a turn changed can be undone.')

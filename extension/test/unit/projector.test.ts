@@ -624,7 +624,7 @@ describe('what the recordings do not show', () => {
     ])
     const notices = of(state.conversation, 'notice')
     expect(notices.map((notice) => [notice.notice, notice.text])).toEqual([
-      ['unknown', 'dsh recorded something this version of Fieldbook does not show: "future/thing" (2 times)'],
+      ['unknown', 'The agent recorded something this version of Fieldbook does not show: "future/thing" (2 times)'],
       ['unknown', "The model's stream held something this version of Fieldbook does not show."],
     ])
     expect(of(state.conversation, 'summary')[0]).toMatchObject({ outcome: 'other', reason: 'brand-new-reason' })
@@ -706,7 +706,7 @@ describe('what the recordings do not show', () => {
       event('step/start', { turn: 4, step: 1 }),
       event('user/message', { content: [], source: { kind: 'retry' }, role: 'user', id: 'm3' }),
     ])
-    expect(of(state.conversation, 'notice').map((notice) => notice.text)).toEqual(['A turn began that you did not start (dsh says it came from "cron-thing").', 'The turn the server failed goes on.'])
+    expect(of(state.conversation, 'notice').map((notice) => notice.text)).toEqual(['A turn began that you did not start (the agent says it came from "cron-thing").', 'The turn the server failed goes on.'])
   })
 
   it('marks a command that went on running after it answered, and finishes it when its job does', () => {
