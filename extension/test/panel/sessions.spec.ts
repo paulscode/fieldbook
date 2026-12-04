@@ -141,3 +141,12 @@ test("a session that does not open here (a subagent's, an archived one) is still
   await page.keyboard.press('ArrowDown')
   expect(await name(page)).toContain('Add CSV export')
 })
+
+test("a subagent's session archived with its parent offers no Restore of its own", async ({ page }) => {
+  const every = fixture('sessions-every-folder')
+  const rows = [...every.sessions.rows, { ...every.sessions.rows[2], id: 's10', title: 'Its subagent', editTitle: 'Its subagent', parentId: 's9' }]
+  await panelWith(page, { ...every, sessions: { ...every.sessions, rows: rows.filter((row) => row !== undefined) } as typeof every.sessions })
+  await expect(page.getByRole('button', { name: 'Restore An old idea' })).toHaveCount(1)
+  await expect(page.getByRole('button', { name: 'Restore Its subagent' })).toHaveCount(0)
+  await expect(page.locator('.session-children .session-facts')).toContainText('A subagent of the session above: it is opened there.')
+})

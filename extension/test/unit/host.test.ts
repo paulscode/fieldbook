@@ -1113,7 +1113,7 @@ describe('a plan reviewed through the host (PLAN §4.5)', () => {
     await h.dispose()
   })
 
-  it('"Do it here": the session goes to the mode first, then the plan is approved with the label dsh offered', async () => {
+  it('"Do it here": the plan is approved with the label dsh offered, then the session goes to the mode', async () => {
     const { host: h, backend, eventId, card } = await planning({ defaultMode: 'askBeforeEdits' })
     await h.handle({ type: 'answerPlan', id: card?.id ?? '', decision: 'here' })
     expect(backend.modes).toEqual(['askBeforeEdits'])
@@ -1402,6 +1402,16 @@ describe('what the final pass found', () => {
     await h.dispose()
   })
 
+  it("says in the delete dialog that outputs set aside in the temporary folder stay, and gives the rename box dsh's whole title", async () => {
+    const env = environment()
+    const { host: h, backend } = host({ env })
+    const long = `A ${'very '.repeat(60)}long title`
+    const id = backend.addSession({ cwd: FOLDER, title: long })
+    await h.start()
+    expect(h.state.sessions.rows[0]?.editTitle).toBe(long)
+    await h.handle({ type: 'deleteSession', id })
+    expect(env.dialogs.at(-1)?.detail).toContain('long command outputs the agent set aside in the temporary folder, until the agent clears them')
+  })
 })
 
 describe('the plan a new session starts from', () => {

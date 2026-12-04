@@ -208,7 +208,7 @@ function SessionItem({
   const facts = rowFacts(row, now, view.allFolders)
   // A subagent's session opens only through its parent (dsh's rule); an archived one does not run until restored.
   const canOpen = row.parentId === undefined && !row.archived
-  const why = row.archived ? 'Archived: restore it to open it.' : row.parentId !== undefined ? 'A subagent of the session above: it is opened there.' : undefined
+  const why = row.parentId !== undefined ? 'A subagent of the session above: it is opened there.' : row.archived ? 'Archived: restore it to open it.' : undefined
   // The focus goes back to the session once its button is drawn again.
   const [refocus, setRefocus] = useState(false)
   useEffect(() => {
@@ -260,7 +260,8 @@ function SessionItem({
         {why !== undefined ? ` · ${why}` : ''}
       </div>
       {snippet !== undefined ? <div className="session-snippet muted">“{snippet}”</div> : null}
-      {row.archived && view.can.archive && !renaming ? (
+      {/* A subagent's session is archived with its parent, and restored with it. */}
+      {row.archived && row.parentId === undefined && view.can.archive && !renaming ? (
         <button type="button" className="link session-restore" tabIndex={tabbable ? 0 : -1} aria-label={`Restore ${row.title}`} onClick={() => send({ type: 'archiveSession', id: row.id, archived: false })}>
           Restore
         </button>

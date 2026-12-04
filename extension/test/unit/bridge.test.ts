@@ -290,7 +290,7 @@ describe('the intents of the sessions list, plans and waiting messages', () => {
       { type: 'sessionFilter', allFolders: true },
       { type: 'searchSessions', query: 'x'.repeat(501) },
       { type: 'renameSession', id: 'session-1', title: ' ' },
-      { type: 'renameSession', id: 'session-1', title: 'x'.repeat(201) },
+      { type: 'renameSession', id: 'session-1', title: 'x'.repeat(4097) },
       { type: 'branchSession', id: 'session-1', at: 3 },
       { type: 'archiveSession', id: 'session-1' },
       { type: 'deleteSession', id: '' },

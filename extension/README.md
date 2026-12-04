@@ -18,7 +18,7 @@ What it holds to, where the code does it:
 - The server is asked straight, never through VS Code's proxy (`outcrop/direct.ts`).
 - A plan's review is answered with the host's own copy of dsh's request: the labels dsh takes, and the plan a new
   session starts from, never what the page drew. Deleting a session is asked in VS Code's own dialog, and deletes
-  only a folder named as dsh names a session's, in Fieldbook's own dsh home.
+  only what is named as dsh names a session's, in Fieldbook's own dsh home: its folder and its projection cache.
 
 ## Sessions, plans, waiting messages
 
@@ -34,7 +34,10 @@ What it holds to, where the code does it:
 - **Delete:** dsh never deletes a session. Fieldbook, once its dialog has said so, stops the session and archives it,
   then deletes its folder and its projection cache (and its subagents') in its dsh home. dsh keeps the session's ID in
   its archived set, and what it read of it in memory until it next starts (it would still list it and find its
-  words): every window hides it, and refuses anything asked of it, until then.
+  words): every window hides it, and refuses anything asked of it, until then; a window reads what others deleted
+  each time it acts on a session, and reads its list again when the panel is shown. Long command outputs the agent
+  set aside in the temporary folder stay until it clears them. A session open in a window when another archives it is
+  left, with Restore offered, at the next message or when the panel is shown again.
 - **Another folder's session** opens in a new window on that folder, once VS Code's own dialog has named it.
 - **Not in the list's lines:** a session's count of turns and files changed (PLAN §4.8's "9 turns · 3 files
   changed"). dsh's session list carries neither, and working them out means reading each session's whole history.

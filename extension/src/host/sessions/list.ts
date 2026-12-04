@@ -91,7 +91,8 @@ function rowOf(session: SessionSummary, facts: ListFacts, archived: boolean): Se
   return {
     id: session.sessionId,
     title: title ?? UNTITLED,
-    editTitle: session.title === undefined ? '' : oneLine(session.title),
+    // Whole: the rename box starts from dsh's own title, and dsh's own limit applies to what it is given.
+    editTitle: session.title === undefined ? '' : session.title.replace(/\s+/g, ' ').trim(),
     folderName: session.cwd === undefined ? '' : showControls(basename(session.cwd) || session.cwd),
     inFolder: facts.inFolder(session.cwd),
     status,

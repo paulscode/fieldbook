@@ -413,8 +413,8 @@ const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
 /** The longest message the person can send through the panel, in characters. */
 export const MAX_MESSAGE_LENGTH = 200_000
 
-/** The longest title a session can be given here, in characters. */
-export const MAX_TITLE_LENGTH = 200
+/** The longest title the host passes on, in characters: a bound on what the page sends; dsh's own limit applies. */
+export const MAX_TITLE_LENGTH = 4096
 
 /** The longest search the sessions list sends dsh, in characters (dsh takes 500). */
 export const MAX_SEARCH_LENGTH = 500
