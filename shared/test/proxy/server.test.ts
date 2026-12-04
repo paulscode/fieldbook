@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, request } from 'node:http'
 import type { IncomingHttpHeaders, Server } from 'node:http'
 import { connect, createServer as createNetServer } from 'node:net'
@@ -52,6 +52,7 @@ async function start(options: { mode?: 'per-site' | 'every-site'; limits?: { max
   const policy = new NetworkPolicy({
     mode: options.mode ?? 'every-site',
     resolve: async (host) => DNS[host] ?? [],
+    localAddresses: () => ['127.0.0.1', '::1'],
     sessionInfo: async (sessionId) => ({ root: sessionId, folder: undefined }),
     noClientMs: 60_000,
   })
@@ -107,6 +108,25 @@ describe('SessionProxy', () => {
     await proxy.close()
     proxies.splice(0)
     expect(() => statSync(path)).toThrow()
+  })
+
+  it('listens through its folder when its path is longer than a socket can have, and removes only its own file when it closes', async () => {
+    const deep = join(root, 'd'.repeat(60), 'e'.repeat(40))
+    mkdirSync(deep, { recursive: true })
+    const policy = new NetworkPolicy({ mode: 'every-site', resolve: async () => [], sessionInfo: async (sessionId) => ({ root: sessionId, folder: undefined }) })
+    policies.push(policy)
+    const path = join(deep, 'session-00000000-0000-0000-0000-000000000000')
+    const first = await SessionProxy.listen({ socketPath: path, sessionId: 's', policy })
+    expect(statSync(path).isSocket()).toBe(true)
+    // Opened and closed while another of the same session is made at the path: the new one stays.
+    const closing = first.close()
+    await closing
+    const second = await SessionProxy.listen({ socketPath: path, sessionId: 's', policy })
+    proxies.push(second)
+    expect(statSync(path).isSocket()).toBe(true)
+    const third = await SessionProxy.listen({ socketPath: join(deep, 'other'), sessionId: 't', policy })
+    await third.close()
+    expect(statSync(path).isSocket()).toBe(true)
   })
 
   it('takes the place of a socket left by an earlier supervisor, and refuses a path that is something else', async () => {
@@ -171,10 +191,14 @@ describe('SessionProxy', () => {
 
   it('refuses what the policy refuses, with its status and reason, for CONNECT and for plain HTTP', async () => {
     const { path } = await start()
-    const tunnel = await raw(path, 'CONNECT loop.example:443 HTTP/1.1\r\n\r\n', /\n$/)
+    const tunnel = await raw(path, 'CONNECT localhost:443 HTTP/1.1\r\n\r\n', /\n$/)
     expect(tunnel.text).toMatch(/^HTTP\/1\.1 403 Forbidden\r\n/)
     expect(tunnel.text).toMatch(/X-Fieldbook-Proxy: never\r\n/)
     expect(tunnel.text).toMatch(/this computer/)
+    // A name that leads to this computer: refused, saying nothing of where it led.
+    const named = await raw(path, 'CONNECT loop.example:443 HTTP/1.1\r\n\r\n', /\n$/)
+    expect(named.text).toMatch(/X-Fieldbook-Proxy: not-reached\r\n/)
+    expect(named.text).not.toMatch(/127\.0\.0\.1|this computer/)
     const plain = await viaProxy(path, 'http://127.0.0.1:1/')
     expect(plain.status).toBe(403)
     expect(plain.body).toMatch(/never reach/)
@@ -222,6 +246,39 @@ describe('SessionProxy', () => {
     const after = await raw(path, 'CONNECT site.example:443 HTTP/1.1\r\n\r\n', /\n$/)
     expect(after.text).toMatch(/^HTTP\/1\.1 503 /)
     expect(after.text).toMatch(/as much through Fieldbook's proxy as it allows/)
+  })
+
+  it('keeps a connection that waits for the person past the idle time, and gives it the answer', async () => {
+    const { path, policy } = await start({ mode: 'per-site', limits: { idleMs: 200 } })
+    const answer = viaProxy(path, 'http://other.example/late')
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    const question = policy.questions()[0]
+    expect(question).toBeDefined()
+    policy.answer(question?.id ?? '', true)
+    expect((await answer).body).toBe('hello /late')
+  })
+
+  it('answers a client that ends its side once it has sent its request (HTTP/1.0, half closed)', async () => {
+    const { path } = await start()
+    const got = await new Promise<string>((resolve) => {
+      const socket = connect({ path, allowHalfOpen: true })
+      let text = ''
+      socket.setEncoding('utf8')
+      socket.on('data', (chunk: string) => (text += chunk))
+      socket.on('close', () => resolve(text))
+      socket.on('connect', () => socket.end('GET http://site.example/half HTTP/1.0\r\n\r\n'))
+      setTimeout(() => socket.destroy(), 3000)
+    })
+    expect(got).toMatch(/^HTTP\/1\.1 200 OK/)
+    expect(got).toContain('hello /half')
+  })
+
+  it('sends on a body in chunks, whatever the method, and a request after it on the same connection apart', async () => {
+    const { path } = await start()
+    const got = await raw(path, 'DELETE http://site.example/x HTTP/1.1\r\nHost: site.example\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n', /hello \/x/)
+    expect(got.text).toContain('hello /x')
+    expect(received).toMatchObject({ method: 'DELETE', url: '/x', body: 'hello' })
+    got.socket.destroy()
   })
 
   it('closes every open connection when it closes', async () => {

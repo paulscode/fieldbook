@@ -67,12 +67,18 @@ export class SessionProxy {
   readonly #closing = new AbortController()
   #bytes = 0
   #overLimit = false
+  /** The descriptor of the socket's folder, while the server listens through it (a long path). */
+  #folder: number | undefined
+  /** The socket file's inode, once listening. */
+  #inode: number | undefined
 
   private constructor(options: SessionProxyOptions) {
     this.#options = options
     this.sessionId = options.sessionId
     this.socketPath = options.socketPath
     this.#server = createServer({ maxHeaderSize: 16 * 1024, headersTimeout: HEADERS_MS, requestTimeout: 0, keepAliveTimeout: 5000 })
+    // A client that ends its side once it has sent its request (HTTP/1.0 clients, `nc -N`) still gets the answer.
+    ;(this.#server as Server & { httpAllowHalfOpen: boolean }).httpAllowHalfOpen = true
     this.#server.on('connection', (socket: Socket) => this.#accept(socket))
     this.#server.on('connect', (req: IncomingMessage, socket: Duplex, head: Buffer) => void this.#tunnel(req, socket as Socket, head))
     this.#server.on('request', (req: IncomingMessage, res: ServerResponse) => void this.#forward(req, res))
@@ -96,9 +102,12 @@ export class SessionProxy {
     }
     const proxy = new SessionProxy(options)
     // A socket's path holds 107 bytes at most, and a session's in a long data folder can be longer: then it is made
-    // through the folder's descriptor, /proc/self/fd/N/<name>, which is short, and names the same place.
+    // through the folder's descriptor, /proc/self/fd/N/<name>, which is short, and names the same place. Node removes
+    // the socket file when the server closes, by the path it listened on: so the descriptor stays open as long as the
+    // server does, and that path names the same folder until then.
     const long = Buffer.byteLength(options.socketPath) > MAX_SOCKET_PATH
     const folder = long ? openSync(dirname(options.socketPath), constants.O_RDONLY | constants.O_DIRECTORY) : undefined
+    proxy.#folder = folder
     try {
       const at = folder === undefined ? options.socketPath : `/proc/self/fd/${folder}/${basename(options.socketPath)}`
       await new Promise<void>((resolve, reject) => {
@@ -108,11 +117,19 @@ export class SessionProxy {
           resolve()
         })
       })
-    } finally {
-      if (folder !== undefined) closeSync(folder)
+      await chmod(options.socketPath, 0o600)
+      proxy.#inode = (await lstat(options.socketPath)).ino
+    } catch (error) {
+      await new Promise<void>((resolve) => proxy.#server.close(() => resolve()))
+      proxy.#releaseFolder()
+      throw error
     }
-    await chmod(options.socketPath, 0o600)
     return proxy
+  }
+
+  #releaseFolder(): void {
+    if (this.#folder !== undefined) closeSync(this.#folder)
+    this.#folder = undefined
   }
 
   /** Bytes sent and received through it so far, and the connections open now. */
@@ -126,7 +143,11 @@ export class SessionProxy {
     const closed = new Promise<void>((resolve) => this.#server.close(() => resolve()))
     for (const socket of [...this.#clients, ...this.#upstreams]) socket.destroy()
     await closed
-    await rm(this.socketPath, { force: true }).catch(() => undefined)
+    this.#releaseFolder()
+    // Node removed the file as the server closed; whatever is at the path now is removed only if it is still this
+    // proxy's own socket (the same file), never one made there since.
+    const there = await lstat(this.socketPath).catch(() => undefined)
+    if (there !== undefined && there.isSocket() && there.ino === this.#inode) await rm(this.socketPath, { force: true }).catch(() => undefined)
   }
 
   get #limits(): { maxConnections: number; maxBytes: number; idleMs: number } {
@@ -168,10 +189,13 @@ export class SessionProxy {
     const gone = new AbortController()
     const onClose = (): void => gone.abort()
     client.once('close', onClose)
+    // Not idle while it waits for the person's answer, which may take longer than IDLE_MS: it gets that answer.
+    client.setTimeout(0)
     try {
       return await this.#options.policy.check(this.sessionId, site, AbortSignal.any([gone.signal, this.#closing.signal]))
     } finally {
       client.off('close', onClose)
+      if (!client.destroyed) client.setTimeout(this.#limits.idleMs, () => client.destroy())
     }
   }
 
@@ -271,6 +295,9 @@ export class SessionProxy {
     }
     headers['Host'] = site.port === 80 ? hostForHeader(site.host) : `${hostForHeader(site.host)}:${site.port}`
     headers['Connection'] = 'close'
+    // A body sent in chunks, without a length: sent on in chunks too, whatever the method (Node frames no body of a
+    // GET, DELETE or OPTIONS by itself, and the body would be lost or read as a next request).
+    if (req.headers['content-length'] === undefined && req.headers['transfer-encoding'] !== undefined) headers['Transfer-Encoding'] = 'chunked'
     const outgoing = httpRequest({ method: req.method, path, headers, setHost: false, createConnection: () => upstream })
     outgoing.on('response', (incoming) => {
       const back: [string, string][] = []
