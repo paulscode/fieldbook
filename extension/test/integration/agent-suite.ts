@@ -127,7 +127,7 @@ export interface HostSuite {
    * What the person's settings say, changed by a test as it goes; how they answer VS Code's dialogs (yes, unless a
    * test says otherwise); each dialog shown; and what the host remembers in VS Code's global storage.
    */
-  readonly person: { settings: Partial<HostSettings>; answer: boolean; choice: number; readonly dialogs: string[]; readonly memory: Map<string, string | undefined> }
+  readonly person: { settings: Partial<HostSettings>; answer: boolean; choice: number; readonly dialogs: string[]; readonly details: string[]; readonly memory: Map<string, string | undefined> }
   /** Another window's host, on the same home, folder and remembered values: disposed by the caller. */
   makeHost(): FieldbookHost
 }
@@ -138,7 +138,7 @@ export function useHost(settings: IntegrationSettings | undefined): HostSuite {
   let host: FieldbookHost | undefined
   const documents: string[] = []
   const memory = new Map<string, string | undefined>()
-  const person: HostSuite['person'] = { settings: {}, answer: true, choice: 0, dialogs: [], memory }
+  const person: HostSuite['person'] = { settings: {}, answer: true, choice: 0, dialogs: [], details: [], memory }
   const environment = (folder: string): HostEnvironment => ({
     folder: () => ({ kind: 'ok', path: folder }),
     chooseFolder: async () => false,
@@ -156,8 +156,9 @@ export function useHost(settings: IntegrationSettings | undefined): HostSuite {
     openDocument: async (content) => void documents.push(content),
     openFolderWindow: async () => undefined,
     // The person confirms in VS Code's own dialog: here, by answering as the test says (yes, unless it says otherwise).
-    confirm: async (message) => {
+    confirm: async (message, detail) => {
       person.dialogs.push(message)
+      person.details.push(detail)
       return person.answer
     },
     choose: async (message) => {

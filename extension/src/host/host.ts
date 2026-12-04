@@ -1922,7 +1922,8 @@ export class FieldbookHost {
     for (const item of controller.projection.conversation.items) {
       if (item.kind !== 'approval' || item.state !== 'waiting') continue
       const path = item.runsIn ?? item.path
-      const key = `${controller.sessionId}\n${item.id}\n${path ?? ''}`
+      // Looked at again when dsh asks again about the same call (Fieldbook's guard after dsh's sandbox): the card is new.
+      const key = `${controller.sessionId}\n${item.id}\n${path ?? ''}\n${item.guardReason ?? ''}`
       if (path === undefined || this.#lookedAt.has(key)) continue
       this.#lookedAt.add(key)
       void realFacts(path, folder).then((facts) => {

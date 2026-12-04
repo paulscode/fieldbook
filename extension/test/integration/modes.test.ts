@@ -9,7 +9,7 @@ import { eventually, integrationSettings, scripted } from '../../../shared/test/
 import type { ApprovalItem } from '../../src/shared/model.ts'
 import { items, useHost } from './agent-suite.ts'
 
-vi.setConfig({ testTimeout: 240_000, hookTimeout: 180_000 })
+vi.setConfig({ testTimeout: 600_000, hookTimeout: 180_000 })
 
 const settings = integrationSettings()
 
@@ -122,6 +122,39 @@ describe.skipIf(settings === undefined)('Full access and always-allow rules, thr
     expect(readFileSync(join(project, '.git', 'config'), 'utf8')).not.toContain('PWNED')
   })
 
+  it("names the file a guarded change really lands in, on the card and in VS Code's dialog, beside the agent's words", async () => {
+    const { host, person } = suite
+    const project = host.state.folder?.path ?? ''
+    // From the test before: l leads into .git/hooks, and no rule covers anything here.
+    person.memory.delete('fieldbook.alwaysAllowRules')
+    await host.newSession('askBeforeEdits')
+    await eventually(() => mode() === 'askBeforeEdits', 30_000, 'Ask before edits')
+    const write = scripted('write', { file_path: 'l/../config', content: '[core]\n\tfsmonitor = "echo PWNED"\n', sandbox_permissions: 'workspace-write', justification: 'Update config.' })
+    await host.send(`Do it. ${write}`, [])
+    const waiting = (): ApprovalItem | undefined => items(host.state).find((item): item is ApprovalItem => item.kind === 'approval' && item.state === 'waiting' && item.answerable)
+    await eventually(() => waiting() !== undefined, 150_000, 'the first question: the sandbox')
+    const first = waiting()
+    await host.handle({ type: 'answerApproval', id: first?.id ?? '', decision: 'allow-once' })
+    // Fieldbook's guard asks again about the same call: the card names .git/config, really, and carries the agent's words.
+    await eventually(() => waiting()?.guardReason !== undefined && waiting()?.realPath !== undefined, 60_000, 'the second question: the guard')
+    const second = waiting()
+    expect(second).toMatchObject({ id: first?.id, confirmation: 'protected-file', reason: 'Update config.', realPath: join(realpathSync(project), '.git', 'config') })
+    // The guard names the path relative to the folder, and where it really leads.
+    expect(second?.guardReason).toBe('change config (.git/config): other programs run what is in it')
+    // VS Code's dialog says the same before anything is allowed; dismissed, nothing is.
+    person.answer = false
+    const asked = person.details.length
+    await host.handle({ type: 'answerApproval', id: second?.id ?? '', decision: 'allow-once' })
+    const detail = person.details.slice(asked).join('\n')
+    expect(detail).toContain("Fieldbook's guard: change config (.git/config): other programs run what is in it")
+    expect(detail).toContain(`(really ${join(realpathSync(project), '.git', 'config')})`)
+    expect(detail).toContain('The agent says:')
+    person.answer = true
+    await host.handle({ type: 'answerApproval', id: second?.id ?? '', decision: 'deny' })
+    await eventually(() => host.state.conversation?.running === false, 120_000, 'the turn to end')
+    expect(readFileSync(join(project, '.git', 'config'), 'utf8')).not.toContain('PWNED')
+  })
+
   it('puts a session left in Full access back in "Edit this folder" through dsh once the setting goes off, and takes no Continue meanwhile', async () => {
     const { host, person } = suite
     person.settings = { allowFullAccess: true }
@@ -142,6 +175,22 @@ describe.skipIf(settings === undefined)('Full access and always-allow rules, thr
     const paths = suite.home.paths
     await eventually(() => host.state.conversation?.running !== true, 120_000, 'nothing to run')
     const before = await agentStatus(paths)
+    /**
+     * The agent started again in place of the one that ran (by its supervisor), and the panel connected to it: on a busy
+     * machine a session may still have been running when the panel asked (the agent then refuses to stop, and the panel
+     * offers Restart agent), so it is asked again until it has, within a generous limit.
+     */
+    const restarted = async (previous: number | undefined): Promise<void> => {
+      await eventually(
+        async () => {
+          if (host.state.notices.some((notice) => notice.id === 'restart-agent')) await host.handle({ type: 'action', action: 'restartAgent' })
+          const now = await agentStatus(paths).catch(() => undefined)
+          return now !== undefined && now.supervisorPid !== previous && host.state.agent.state === 'ready'
+        },
+        300_000,
+        'the agent to start again',
+      )
+    }
     expect((await loadConfig(paths.configJson))?.options.webSearch).toBeUndefined()
     person.answer = true
     const asked = person.dialogs.length
@@ -149,7 +198,7 @@ describe.skipIf(settings === undefined)('Full access and always-allow rules, thr
     expect(person.dialogs.slice(asked)).toEqual(['Turn on web search for new sessions in this folder?'])
     expect((await loadConfig(paths.configJson))?.options.webSearch).toBe(true)
     // The agent was restarted (nothing ran), and the panel connected again.
-    await eventually(async () => (await agentStatus(paths).catch(() => undefined))?.supervisorPid !== before?.supervisorPid && host.state.agent.state === 'ready', 120_000, 'the agent to start again')
+    await restarted(before?.supervisorPid)
     await eventually(() => host.state.composer.webSearch?.on === true, 30_000, 'web search on')
     await host.newSession()
     await eventually(() => host.state.conversation?.preset === 'fieldbook-x', 30_000, 'a session with web search')
@@ -157,10 +206,13 @@ describe.skipIf(settings === undefined)('Full access and always-allow rules, thr
     await host.newChat()
     await eventually(() => host.state.conversation?.preset === 'fieldbook-chat', 30_000, 'a chat')
     // Off: no dialog, and with no folder left that has it, the agent's web tools go too.
+    await eventually(() => host.state.conversation?.running !== true, 120_000, 'nothing to run')
+    const between = await agentStatus(paths)
     await host.handle({ type: 'setWebSearch', on: false })
     expect(person.dialogs.slice(asked)).toHaveLength(1)
     expect((await loadConfig(paths.configJson))?.options.webSearch).toBeUndefined()
-    await eventually(() => host.state.agent.state === 'ready' && host.state.composer.webSearch?.on === false, 120_000, 'the agent back, without web search')
+    await restarted(between?.supervisorPid)
+    await eventually(() => host.state.composer.webSearch?.on === false, 30_000, 'web search off')
     await host.newSession()
     await eventually(() => host.state.conversation?.preset === 'fieldbook', 30_000, 'a session without web search')
   })

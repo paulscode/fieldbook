@@ -60,7 +60,7 @@ export function isMcpTool(tool) {
 }
 
 /**
- * Whether a session's preset can have MCP tools: Fieldbook's presets with web search, `fieldbook-x`, `fieldbook-gx` and the rest
+ * Whether a session's preset can have MCP tools: Fieldbook's presets with web search, `fieldbook-x`, `fieldbook-gx` and the rest.
  * A session whose preset is not known is taken to have them, and asked about.
  */
 function hasMcpTools(agent) {

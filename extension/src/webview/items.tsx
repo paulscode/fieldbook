@@ -520,6 +520,7 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
           ⚠ This session changed <bdi>{path}</bdi>, which this command runs
         </div>
       ))}
+      {item.guardReason !== undefined ? <div className="approval-warning">⚠ Fieldbook's guard: {item.guardReason}</div> : null}
       {/* The agent's own words come after everything Fieldbook says, framed as the agent's: they can say anything. */}
       {item.reason !== undefined ? (
         <figure className="approval-reason">

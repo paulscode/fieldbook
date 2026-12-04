@@ -359,6 +359,11 @@ export interface ApprovalItem extends ItemBase {
    * card's path says by its name. No rule answers for it.
    */
   readonly pathUnclear?: boolean
+  /**
+   * Fieldbook's guard asks about this change: its own words, which name the file the change really lands in, whatever
+   * the path's spelling (`change l/../config (.git/config): other programs run what is in it`). Not the agent's.
+   */
+  readonly guardReason?: string
 }
 
 /** One question the agent asks. Its texts have their hidden characters named: the model writes them. */

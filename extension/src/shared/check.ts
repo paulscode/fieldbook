@@ -224,6 +224,7 @@ const isApproval = record<ApprovalItem>({
   byRule: optional(isBoolean),
   byFolder: optional(isBoolean),
   pathUnclear: optional(isBoolean),
+  guardReason: optional(isString),
 })
 const isQuestion = record<Question>({
   id: isString,

@@ -83,6 +83,7 @@ export function approvalConfirmation(item: ApprovalItem, sessionFolder: string |
   const parts: string[] = []
   if (item.confirmation === 'protected-file') {
     parts.push('Other programs run what is in this file on their own (git, VS Code, direnv and the like), outside the sandbox.')
+    if (item.guardReason !== undefined) parts.push(`Fieldbook's guard: ${inline(item.guardReason)}`)
   } else {
     parts.push(command ? 'It runs outside the sandbox: with the network, and with every file you can change.' : 'It acts outside the sandbox: on every file you can change.')
   }

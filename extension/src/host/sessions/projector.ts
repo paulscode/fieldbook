@@ -1335,6 +1335,8 @@ class Draft {
       answerable: state === 'waiting' && joined && call !== undefined,
       confirmation,
       ...(path !== undefined && command === undefined && isUnclearPath(path) ? { pathUnclear: true } : {}),
+      // Fieldbook's guard's own words, which name the file a change really lands in (`l/../config (.git/config)`).
+      ...(guarded && reason !== undefined ? { guardReason: showControls(reason) } : {}),
     }
   }
 
