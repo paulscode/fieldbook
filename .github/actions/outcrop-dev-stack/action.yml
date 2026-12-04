@@ -1,0 +1,59 @@
+# Outcrop's dev stack (its real gateway, on a fake engine that follows the tool calls a prompt scripts), from a pinned
+# commit of paulscode/outcrop, at test speed, on 127.0.0.1:18088. It sets FIELDBOOK_TEST_SERVER and
+# FIELDBOOK_TEST_TOKEN_FILE (the dev stack's "laptop" token, made in the job, by path only and masked) and
+# OUTCROP_DEV_STATE; its log is $RUNNER_TEMP/dev-stack.log. A job that uses it stops it in a step of its own, with
+# `if: always()`: pkill -TERM -f 'dev.py --no-traffic --fast'.
+name: Outcrop's dev stack
+description: Outcrop's dev stack from a pinned commit, on its fake engine, with a token for it in a file
+inputs:
+  ref:
+    description: The commit of paulscode/outcrop
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: The dev stack's folders and variables
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/token"
+        {
+          echo "OUTCROP_DEV_STATE=$RUNNER_TEMP/outcrop-dev"
+          echo "FIELDBOOK_TEST_SERVER=http://127.0.0.1:18088"
+          echo "FIELDBOOK_TEST_TOKEN_FILE=$RUNNER_TEMP/token/dev-stack-token"
+        } >> "$GITHUB_ENV"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: paulscode/outcrop
+        ref: ${{ inputs.ref }}
+        path: outcrop
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: "0.9.30"
+        python-version: "3.12"
+        enable-cache: true
+        cache-dependency-glob: outcrop/console/uv.lock
+    - name: Outcrop's dev stack on its fake engine, at test speed
+      shell: bash
+      run: |
+        cd outcrop/console
+        uv sync --frozen
+        (uv run python dev.py --no-traffic --fast --profile m6000-32g > "$RUNNER_TEMP/dev-stack.log" 2>&1 &)
+        for i in $(seq 90); do
+          if [ -s "$OUTCROP_DEV_STATE/tokens.json" ]; then break; fi
+          sleep 1
+        done
+        # the "laptop" token, by path only: never printed
+        umask 077
+        jq -r '.laptop' "$OUTCROP_DEV_STATE/tokens.json" > "$FIELDBOOK_TEST_TOKEN_FILE"
+        echo "::add-mask::$(cat "$FIELDBOOK_TEST_TOKEN_FILE")"
+        for i in $(seq 90); do
+          # the step runs with bash -e: a refused connection must not end it, so the check goes in an `if`
+          if curl -sf -o /dev/null -H "Authorization: Bearer $(cat "$FIELDBOOK_TEST_TOKEN_FILE")" "$FIELDBOOK_TEST_SERVER/v1/models"; then
+            echo "the gateway answers after ${i} s"
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "the gateway did not answer"
+        exit 1

@@ -3,12 +3,13 @@
 # - the light jobs run on every push, and on a pull request from a fork (one from this repository is already
 #   tested by the push of its branch): checks (type check, lint, shellcheck, unit tests, the setup bundle built twice
 #   and compared, the .vsix) and panel (the extension's Playwright tests);
-# - the heavy jobs run on request only: "Run workflow" (workflow_dispatch, choosing which), or the label heavy-ci on a
-#   pull request (again on each new commit while it is there). integration installs the pinned dsh and starts
-#   Outcrop's dev stack on its fake engine, from a pinned commit; vscode runs the extension's tests in VS Code.
-#
-# The clean-machine test (test/vm/run.sh) never runs here: it needs KVM for its virtual machines, which GitHub's
-# runners do not offer. It stays on a computer of ours (test/vm/README.md).
+# - the heavy jobs run on request: "Run workflow" (workflow_dispatch, choosing which), the label heavy-ci on a pull
+#   request (integration, with VS Code's tests, and privacy; again on each new commit while it is there), and a
+#   release's tag (v*: all of them). integration installs the pinned dsh and starts Outcrop's dev stack on its fake
+#   engine, from a pinned commit; privacy traces the agent's connections through a session (strace); vscode runs the
+#   extension's tests in VS Code; setup-matrix runs the clean-machine test (test/vm/run.sh) on each distribution, in
+#   a KVM virtual machine on the runner; arm64 runs the checks on an arm64 runner.
+# - dsh_pin_gate runs the gate for moving the dsh pin: the contract tests (in integration) and privacy.
 #
 # scripts/ci-local.sh runs the same jobs locally (test/README.md, "CI"). No job uses a secret: the dev stack's token
 # is made in the job.
@@ -16,6 +17,7 @@ name: ci
 on:
   push:
     branches: ['**']
+    tags: ['v*']
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
@@ -28,10 +30,26 @@ on:
         description: The integration tests against the pinned dsh and Outcrop's dev stack (and VS Code's gateway suite, with vscode)
         type: boolean
         default: true
+      privacy:
+        description: The privacy test, the agent's connections traced through a session
+        type: boolean
+        default: true
+      dsh_pin_gate:
+        description: The gate for moving the dsh pin, whatever is ticked above - the contract tests (integration) and privacy
+        type: boolean
+        default: false
       vscode:
         description: The extension's tests in VS Code
         type: boolean
         default: true
+      setup_matrix:
+        description: The clean-machine test on each distribution, in KVM virtual machines (long)
+        type: boolean
+        default: false
+      arm64:
+        description: The checks on an arm64 runner (ubuntu-24.04-arm)
+        type: boolean
+        default: false
       outcrop_ref:
         description: The commit of paulscode/outcrop whose dev stack the integration tests use
         type: string
@@ -146,9 +164,12 @@ jobs:
           retention-days: 5
 
   integration:
-    # On request: Run workflow with "integration", or the label heavy-ci on a pull request.
+    # On request: Run workflow with "integration" or "dsh_pin_gate", the label heavy-ci on a pull request, a release's
+    # tag. The contract tests are among them (extension/test/integration/backend.test.ts, sessions.test.ts and the
+    # daily features' agent-suite.ts), with the privacy job the gate for moving the dsh pin.
     if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.integration) ||
+      (github.event_name == 'workflow_dispatch' && (inputs.integration || inputs.dsh_pin_gate)) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'heavy-ci') &&
        (github.event.action != 'labeled' || github.event.label.name == 'heavy-ci'))
     runs-on: ubuntu-24.04
@@ -159,14 +180,11 @@ jobs:
           persist-credentials: false
       - name: The tests' folders (TMPDIR outside /tmp, on the dsh install's file system) and variables
         run: |
-          mkdir -p "$RUNNER_TEMP/tmp" "$RUNNER_TEMP/dsh" "$RUNNER_TEMP/npm-cache" "$RUNNER_TEMP/token"
+          mkdir -p "$RUNNER_TEMP/tmp" "$RUNNER_TEMP/dsh" "$RUNNER_TEMP/npm-cache"
           {
             echo "TMPDIR=$RUNNER_TEMP/tmp"
             echo "npm_config_cache=$RUNNER_TEMP/npm-cache"
             echo "FIELDBOOK_DSH_ROOT=$RUNNER_TEMP/dsh"
-            echo "OUTCROP_DEV_STATE=$RUNNER_TEMP/outcrop-dev"
-            echo "FIELDBOOK_TEST_SERVER=http://127.0.0.1:18088"
-            echo "FIELDBOOK_TEST_TOKEN_FILE=$RUNNER_TEMP/token/dev-stack-token"
           } >> "$GITHUB_ENV"
       - name: bwrap, and user namespaces for it (Ubuntu 24.04's AppArmor restricts them), xvfb for VS Code
         run: |
@@ -174,6 +192,14 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends bubblewrap xvfb xauth
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --unshare-all --ro-bind / / true && echo "bwrap works"
+      - name: The user's own systemd, for the sandbox tests that try systemd-run --user and the session bus from inside
+        run: |
+          sudo loginctl enable-linger "$USER"
+          for i in $(seq 30); do
+            if [ -S "/run/user/$(id -u)/systemd/private" ]; then echo "the user's systemd answers after ${i} s"; break; fi
+            sleep 1
+          done
+          ls -l "/run/user/$(id -u)/" || echo "no user systemd: those sandbox tests skip themselves"
       - uses: ./.github/actions/pinned-node
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -186,41 +212,9 @@ jobs:
           cp pin/package.json pin/package-lock.json "$FIELDBOOK_DSH_ROOT/"
           (cd "$FIELDBOOK_DSH_ROOT" && npm ci --ignore-scripts)
           "$FIELDBOOK_DSH_ROOT/node_modules/.bin/dsh" --version
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/outcrop-dev-stack
         with:
-          repository: paulscode/outcrop
           ref: ${{ env.OUTCROP_REF }}
-          path: outcrop
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.9.30"
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: outcrop/console/uv.lock
-      - name: Outcrop's dev stack on its fake engine, at test speed
-        run: |
-          cd outcrop/console
-          uv sync --frozen
-          (uv run python dev.py --no-traffic --fast --profile m6000-32g > "$RUNNER_TEMP/dev-stack.log" 2>&1 &)
-          for i in $(seq 90); do
-            if [ -s "$OUTCROP_DEV_STATE/tokens.json" ]; then break; fi
-            sleep 1
-          done
-          # the "laptop" token, by path only: never printed
-          umask 077
-          jq -r '.laptop' "$OUTCROP_DEV_STATE/tokens.json" > "$FIELDBOOK_TEST_TOKEN_FILE"
-          echo "::add-mask::$(cat "$FIELDBOOK_TEST_TOKEN_FILE")"
-          for i in $(seq 90); do
-            # the step runs with bash -e: a refused connection must not end it, so the check goes in an `if`
-            if curl -sf -o /dev/null -H "Authorization: Bearer $(cat "$FIELDBOOK_TEST_TOKEN_FILE")" "$FIELDBOOK_TEST_SERVER/v1/models"; then
-              echo "the gateway answers after ${i} s"
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "the gateway did not answer"
-          exit 1
       - name: The integration tests
         run: npm run test:integration
       # VS Code itself, the version extension/test/vscode/run.mjs names, downloaded into extension/.vscode-test/
@@ -229,7 +223,7 @@ jobs:
           path: extension/.vscode-test
           key: vscode-${{ runner.os }}-${{ hashFiles('extension/test/vscode/run.mjs') }}
       - name: The extension in VS Code (its own suite and the gateway suite)
-        if: github.event_name == 'pull_request' || inputs.vscode
+        if: github.event_name != 'workflow_dispatch' || inputs.vscode
         run: xvfb-run -a npm run test:vscode --workspace extension
       - if: failure()
         run: tail -n 150 "$RUNNER_TEMP/dev-stack.log" "$OUTCROP_DEV_STATE"/*.log || true
@@ -240,7 +234,7 @@ jobs:
   vscode:
     # On request, without the integration job (with it, VS Code runs there, beside the dev stack): the extension's own
     # suite in VS Code, with stand-ins for the agent and the server.
-    if: github.event_name == 'workflow_dispatch' && inputs.vscode && !inputs.integration
+    if: github.event_name == 'workflow_dispatch' && inputs.vscode && !(inputs.integration || inputs.dsh_pin_gate)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -268,3 +262,176 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tmp"
           TMPDIR="$RUNNER_TEMP/tmp" xvfb-run -a npm run test:vscode --workspace extension
+
+  privacy:
+    # On request: Run workflow with "privacy" or "dsh_pin_gate", the label heavy-ci on a pull request, a release's tag.
+    # The agent and all it starts under strace -f through a session with a command in the sandbox: every address they
+    # give the kernel must be the dev stack's, or their own (shared/test/integration/privacy.test.ts).
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.privacy || inputs.dsh_pin_gate)) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'heavy-ci') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'heavy-ci'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tests' folders (TMPDIR outside /tmp) and variables
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp" "$RUNNER_TEMP/dsh" "$RUNNER_TEMP/npm-cache"
+          {
+            echo "TMPDIR=$RUNNER_TEMP/tmp"
+            echo "npm_config_cache=$RUNNER_TEMP/npm-cache"
+            echo "FIELDBOOK_DSH_ROOT=$RUNNER_TEMP/dsh"
+          } >> "$GITHUB_ENV"
+      - name: strace, bwrap, and user namespaces for it
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends strace bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --ro-bind / / true && echo "bwrap works"
+          strace -V | head -n 1
+          echo "ptrace scope: $(cat /proc/sys/kernel/yama/ptrace_scope 2> /dev/null || echo none)"
+      - uses: ./.github/actions/pinned-node
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/npm-cache
+          key: npm-integration-${{ runner.os }}-${{ hashFiles('package-lock.json', 'pin/package-lock.json') }}
+      - name: Install
+        run: npm ci --ignore-scripts
+      - name: The pinned dsh, as setup installs it (npm ci --ignore-scripts of pin/)
+        run: |
+          cp pin/package.json pin/package-lock.json "$FIELDBOOK_DSH_ROOT/"
+          (cd "$FIELDBOOK_DSH_ROOT" && npm ci --ignore-scripts)
+          "$FIELDBOOK_DSH_ROOT/node_modules/.bin/dsh" --version
+      - uses: ./.github/actions/outcrop-dev-stack
+        with:
+          ref: ${{ env.OUTCROP_REF }}
+      - name: The privacy test (it must not skip itself)
+        run: |
+          npx vitest run --config test/vitest.integration.config.ts shared/test/integration/privacy.test.ts 2>&1 | tee "$RUNNER_TEMP/privacy.log"
+          if grep -q '(skipped: ' "$RUNNER_TEMP/privacy.log"; then echo "the privacy test skipped itself here"; exit 1; fi
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: privacy-trace
+          path: ${{ runner.temp }}/tmp/privacy-trace-*.txt
+          if-no-files-found: ignore
+          retention-days: 5
+      - if: failure()
+        run: tail -n 150 "$RUNNER_TEMP/dev-stack.log" "$OUTCROP_DEV_STATE"/*.log || true
+      - name: Stop the dev stack
+        if: always()
+        run: pkill -TERM -f 'dev.py --no-traffic --fast' || true
+
+  setup-matrix:
+    # On request (Run workflow with "setup_matrix"), and on a release's tag: the clean-machine test (test/vm/run.sh)
+    # on each distribution of PLAN §7, in a KVM virtual machine on the runner, against the dev stack running beside it
+    # (10.0.2.2 from the VM): setup, doctor, a task, setup again (nothing changed), uninstall (nothing left). Each image
+    # is fetched from the distribution and checked against its pinned checksum (test/vm/image.sh), and cached by it.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.setup_matrix) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { run: ubuntu-24.04, image: ubuntu-24.04, flags: --expect-sandbox apparmor }
+          - { run: ubuntu-24.04-fix, image: ubuntu-24.04, flags: --fix-sandbox --expect-sandbox works }
+          - { run: ubuntu-22.04, image: ubuntu-22.04, flags: --expect-sandbox works }
+          - { run: debian-12, image: debian-12, flags: --expect-sandbox works }
+          - { run: debian-13, image: debian-13, flags: --expect-sandbox works }
+          - { run: fedora-45, image: fedora-45, flags: --expect-sandbox works }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: KVM for this user, QEMU and what run.sh needs
+        run: |
+          [ -e /dev/kvm ] || { echo "This runner has no /dev/kvm: the clean-machine test needs KVM."; exit 1; }
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils genisoimage openssh-client
+          qemu-system-x86_64 --version | head -n 1
+      - uses: ./.github/actions/pinned-node
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: The release bundle
+        run: |
+          npm ci --ignore-scripts
+          npm run build:setup
+          ls -l dist/
+      - id: image
+        name: The image's pinned checksum, for the cache's key
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: echo "sum=$(awk -v n="$IMAGE" '$1 == n { print $5 }' test/vm/image.sh)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/images
+          key: vm-image-${{ matrix.image }}-${{ steps.image.outputs.sum }}
+      - name: The image, checked against its pinned checksum
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: echo "IMAGE_FILE=$(test/vm/image.sh "$IMAGE" "$RUNNER_TEMP/images")" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/outcrop-dev-stack
+        with:
+          ref: ${{ env.OUTCROP_REF }}
+      - name: The clean-machine test
+        env:
+          RUN: ${{ matrix.run }}
+          FLAGS: ${{ matrix.flags }}
+        run: |
+          # The share holds the token alone (a busy folder would give setup's socket search new sockets to find).
+          mkdir -m 700 "$RUNNER_TEMP/share"
+          cp -p "$FIELDBOOK_TEST_TOKEN_FILE" "$RUNNER_TEMP/share/dev-stack-token"
+          # shellcheck disable=SC2086 # FLAGS is a list of options
+          test/vm/run.sh --image "$IMAGE_FILE" --name "$RUN" --bundle "$(ls dist/fieldbook-setup-*-linux.tar.gz)" \
+            --share "$RUNNER_TEMP/share" --token dev-stack-token --server http://10.0.2.2:18088 \
+            --dir "$RUNNER_TEMP/vm" --memory 4096 --cpus 2 $FLAGS
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clean-machine-${{ matrix.run }}
+          path: ${{ runner.temp }}/vm/logs
+          if-no-files-found: ignore
+          retention-days: 10
+      - if: failure()
+        run: tail -n 100 "$RUNNER_TEMP/dev-stack.log" || true
+      - name: Stop the dev stack
+        if: always()
+        run: pkill -TERM -f 'dev.py --no-traffic --fast' || true
+
+  arm64:
+    # On request only (Run workflow with "arm64"): GitHub's arm64 runners (ubuntu-24.04-arm) are free for public
+    # repositories; for a private one they may not be offered on the plan, and the job then waits for a runner. The
+    # pinned Node for linux-arm64, then the checks that need no server: type check, unit tests, the setup bundle.
+    # The clean-machine test on arm64 stays by hand (test/vm/run.sh --arch aarch64): these runners have no KVM.
+    if: github.event_name == 'workflow_dispatch' && inputs.arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pinned-node
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-arm64-${{ hashFiles('package-lock.json') }}
+      - name: Install
+        run: npm ci --ignore-scripts
+      - name: Type check
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      - name: The setup bundle
+        run: npm run build:setup && cat dist/fieldbook-setup-*-linux.tar.gz.sha256
