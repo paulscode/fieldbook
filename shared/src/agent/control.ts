@@ -38,8 +38,15 @@ export class AgentUnreachableError extends Error {
   override name = 'AgentUnreachableError'
 }
 
-/** The longest request line accepted; anything longer closes the connection. */
-const MAX_LINE_BYTES = 64 * 1024
+/**
+ * The longest request line accepted; anything longer closes the connection. The longest request is an undo's
+ * (checkpoints/agent.ts): MAX_UNDO_PATHS paths of up to 4096 bytes, each up to six times as long in JSON (`\u0001`),
+ * which this holds.
+ */
+export const MAX_LINE_BYTES = 4 * 1024 * 1024
+
+/** The most paths an undo request names (checkpoints/agent.ts): MAX_LINE_BYTES holds them whatever they are. */
+export const MAX_UNDO_PATHS = 100
 
 /** How long a supervisor that is starting waits for an existing one to answer before calling it stale. */
 const PING_TIMEOUT_MS = 3000

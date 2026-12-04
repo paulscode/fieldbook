@@ -6,6 +6,13 @@ import {
   archivedSessions,
   archiveSession,
   cancelTurn,
+  checkpointBefore,
+  checkpointFile,
+  forgetCheckpoints,
+  prepareCheckpoints,
+  turnCheckpoints,
+  undoPlan,
+  undoTurn,
   checkSessionFolder,
   createSession,
   executeCommand,
@@ -22,6 +29,7 @@ import {
   unarchiveSession,
   updateQueue,
 } from '@fieldbook/shared'
+import type { CheckpointAvailability, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionEvent, SessionMatch, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import { FolderRefusedError } from './AgentBackend.ts'
@@ -57,6 +65,7 @@ export const GATEWAY_CAPABILITIES: BackendCapabilities = {
   search: true,
   archive: true,
   deleteSessions: true,
+  checkpoints: true,
 }
 
 /**
@@ -232,6 +241,49 @@ export class GatewayBackend implements AgentBackend {
       found = true
     }
     return found
+  }
+
+  async checkpointBefore(sessionId: string, timeoutMs: number): Promise<string> {
+    try {
+      const answer = await checkpointBefore(this.#options.paths, sessionId, timeoutMs)
+      if (answer.state === 'failed') this.#options.log?.(`The snapshot before the turn was not taken: ${answer.message ?? answer.problem ?? 'no reason given'}`)
+      return answer.state
+    } catch (error) {
+      // The agent did not answer in time (a first snapshot of a large folder, say): the turn goes on, and is marked
+      // late if the snapshot finishes after its first tool call.
+      this.#options.log?.(`The snapshot before the turn did not come in time: ${error instanceof Error ? error.message : String(error)}`)
+      return 'timeout'
+    }
+  }
+
+  async prepareCheckpoints(folder: string): Promise<'ready' | 'preparing' | 'off'> {
+    try {
+      const answer = await prepareCheckpoints(this.#options.paths, folder)
+      return 'state' in answer ? answer.state : 'off'
+    } catch (error) {
+      this.#options.log?.(`Checkpoints could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
+      return 'off'
+    }
+  }
+
+  turnCheckpoints(folder: string, sessionId: string): Promise<{ availability: CheckpointAvailability; turns: TurnCheckpoint[] }> {
+    return turnCheckpoints(this.#options.paths, folder, sessionId)
+  }
+
+  async checkpointFile(folder: string, sessionId: string, turn: number, path: string): Promise<Uint8Array | undefined> {
+    return checkpointFile(this.#options.paths, folder, sessionId, turn, 'before', path)
+  }
+
+  undoPlan(folder: string, sessionId: string, turn: number): Promise<UndoPlan> {
+    return undoPlan(this.#options.paths, folder, sessionId, turn)
+  }
+
+  undoTurn(folder: string, sessionId: string, turn: number, token: string, extra: readonly string[]): Promise<UndoOutcome> {
+    return undoTurn(this.#options.paths, folder, sessionId, turn, token, extra)
+  }
+
+  async forgetCheckpoints(sessionIds: readonly string[]): Promise<void> {
+    if (sessionIds.length > 0) await forgetCheckpoints(this.#options.paths, sessionIds)
   }
 
   async createSession(options: NewSession, handlers: SessionHandlers): Promise<SessionHandle> {

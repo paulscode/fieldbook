@@ -12,6 +12,8 @@ import type { HostMessage } from '../../src/shared/bridge.ts'
 import type { ApprovalItem, Item, PanelState } from '../../src/shared/model.ts'
 import { openAgent } from '../../src/host/backend/connection.ts'
 import { GatewayBackend } from '../../src/host/backend/gateway-backend.ts'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { FieldbookHost } from '../../src/host/host.ts'
 import type { HostEnvironment } from '../../src/host/host.ts'
 import { PanelBridge } from '../../src/host/panel/bridge.ts'
@@ -45,6 +47,9 @@ function environment(folder: string, statusBar: string[], dialogs: string[]): Ho
     command: async () => undefined,
     showLog: () => undefined,
     saveAll: async () => undefined,
+    showChanges: async () => undefined,
+    showDiff: async () => undefined,
+    pickMany: async () => [],
     statusBar: (text) => void statusBar.push(text),
     setContext: () => undefined,
     log: { info: () => undefined, warn: () => undefined, error: () => undefined },
@@ -133,6 +138,31 @@ describe.skipIf(settings === undefined)('end to end: a prompt, an approval answe
     bridge.flush()
     expect(panel).toEqual(host.state)
     expect(seen.some((state) => state.status?.phase === 'waiting-you')).toBe(true)
+  })
+
+  it('says in the turn summary what the turn changed, opens nothing it should not, and undoes it once confirmed, telling the agent', async () => {
+    const write = scripted('write', { file_path: 'notes.md', content: '# Notes\n' })
+    const command = scripted('bash', { description: 'Edit', command: "sed -i 's/a + b/a + b + 0/' math.js" })
+    const turns = items(host.state).filter((item) => item.kind === 'summary').length
+    bridge.receive({ type: 'intent', intent: { type: 'send', text: `Change it. ${write} ${command}`, chips: [], how: 'queue' } })
+    await eventually(() => items(host.state).filter((item) => item.kind === 'summary').length === turns + 1, 60_000, 'the turn to end')
+    const turn = items(host.state).findLast((item) => item.kind === 'summary')?.turn ?? -1
+    await eventually(() => host.state.checkpoints?.turns.some((record) => record.turn === turn && record.state === 'done') === true, 30_000, "the turn's checkpoint")
+    const changes = host.state.checkpoints?.turns.find((record) => record.turn === turn)
+    expect(changes).toMatchObject({ filesTotal: 2, added: 2, removed: 1, protected: [], undone: false })
+    expect(changes?.files.map((file) => [file.path, file.status])).toEqual([
+      ['math.js', 'modified'],
+      ['notes.md', 'added'],
+    ])
+    bridge.receive({ type: 'intent', intent: { type: 'undoTurn', turn, branch: false } })
+    await eventually(() => host.state.checkpoints?.turns.find((record) => record.turn === turn)?.undone === true, 30_000, 'the undo')
+    expect(dialogs.at(-1)).toContain('Undo the 2 changes this turn made to files?')
+    expect(readFileSync(join(home.project, 'math.js'), 'utf8')).toBe('export function add(a, b) {\n  return a + b\n}\n')
+    expect(existsSync(join(home.project, 'notes.md'))).toBe(false)
+    // The next message tells the agent; its words show in the conversation as the person's.
+    bridge.receive({ type: 'intent', intent: { type: 'send', text: 'Thanks.', chips: [], how: 'queue' } })
+    await eventually(() => items(host.state).some((item) => item.kind === 'user' && item.text.includes('I undid the file changes')), 60_000, 'the note in the next message')
+    await eventually(() => host.state.conversation?.running === false && items(host.state).filter((item) => item.kind === 'summary').length === turns + 2, 60_000, 'the turn to end')
   })
 
   it('leaves the agent running when the window closes', async () => {

@@ -3,7 +3,7 @@
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import * as vscode from 'vscode'
 import type { ContextChip } from '../shared/model.ts'
-import type { HostEnvironment, HostSettings } from './host.ts'
+import type { HostEnvironment, HostSettings, ReviewFile } from './host.ts'
 import { realPathOf } from './paths.ts'
 import { readSettings } from './settings.ts'
 
@@ -13,17 +13,87 @@ const MAX_LISTED = 20_000
 /** Where the folder chosen among a workspace's several is remembered (for the workspace). */
 const CHOSEN_FOLDER = 'fieldbook.folder'
 
+/** The scheme of a file as it was before a turn: read-only documents whose text the agent's checkpoints give. */
+export const BEFORE_SCHEME = 'fieldbook-before'
+
+/** The most documents of files before a turn kept known at once; the oldest are let go. */
+const MAX_BEFORE = 2000
+
 export class VsCodeEnvironment implements HostEnvironment {
   readonly #context: vscode.ExtensionContext
   readonly #status: vscode.StatusBarItem
   readonly log: HostEnvironment['log']
   readonly #showLog: () => void
 
+  /** What each `fieldbook-before:` document holds, by its query: read from the agent when VS Code asks. */
+  readonly #before = new Map<string, () => Promise<Uint8Array | undefined>>()
+  #nextBefore = 0
+
   constructor(context: vscode.ExtensionContext, status: vscode.StatusBarItem, log: vscode.LogOutputChannel) {
     this.#context = context
     this.#status = status
     this.#showLog = () => log.show()
     this.log = { info: (line) => log.info(line), warn: (line) => log.warn(line), error: (line) => log.error(line) }
+    context.subscriptions.push(
+      vscode.workspace.registerTextDocumentContentProvider(BEFORE_SCHEME, {
+        provideTextDocumentContent: async (uri) => {
+          const read = this.#before.get(uri.query)
+          if (read === undefined) return ''
+          try {
+            const bytes = await read()
+            return bytes === undefined ? '' : new TextDecoder().decode(bytes)
+          } catch (error) {
+            this.log.warn(`A file as it was before the turn could not be read: ${error instanceof Error ? error.message : String(error)}`)
+            return ''
+          }
+        },
+      }),
+    )
+  }
+
+  /** A read-only document holding what `read` gives, named by the file's label (its path in the folder). */
+  #beforeUri(label: string, read: () => Promise<Uint8Array | undefined>): vscode.Uri {
+    const id = `b${(this.#nextBefore += 1)}`
+    this.#before.set(id, read)
+    for (const old of this.#before.keys()) {
+      if (this.#before.size <= MAX_BEFORE) break
+      this.#before.delete(old)
+    }
+    return vscode.Uri.from({ scheme: BEFORE_SCHEME, path: `/${label}`, query: id })
+  }
+
+  /** The two sides of a file's diff: before the turn, and the file now (an empty document when it is gone). */
+  #sides(file: ReviewFile): [vscode.Uri, vscode.Uri] {
+    const before = this.#beforeUri(file.label, file.before)
+    const note = file.note
+    const now =
+      note !== undefined
+        ? this.#beforeUri(`${file.label} (a link)`, async () => new TextEncoder().encode(`${note}\n`))
+        : file.exists
+          ? vscode.Uri.file(file.path)
+          : this.#beforeUri(`${file.label} (removed)`, async () => undefined)
+    return [before, now]
+  }
+
+  async showChanges(title: string, files: readonly ReviewFile[]): Promise<void> {
+    await vscode.commands.executeCommand(
+      'vscode.changes',
+      title,
+      files.map((file) => [vscode.Uri.file(file.path), ...this.#sides(file)]),
+    )
+  }
+
+  async showDiff(title: string, file: ReviewFile): Promise<void> {
+    const [before, now] = this.#sides(file)
+    await vscode.commands.executeCommand('vscode.diff', before, now, title)
+  }
+
+  async pickMany(title: string, placeholder: string, items: readonly { readonly label: string; readonly description: string }[]): Promise<number[] | undefined> {
+    const picked = await vscode.window.showQuickPick(
+      items.map((item, index) => ({ label: item.label, description: item.description, picked: false, index })),
+      { title, placeHolder: placeholder, canPickMany: true, ignoreFocusOut: true },
+    )
+    return picked?.map((item) => item.index)
   }
 
   folder(): ReturnType<HostEnvironment['folder']> {

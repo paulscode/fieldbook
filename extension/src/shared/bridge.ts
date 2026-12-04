@@ -141,6 +141,17 @@ export type Intent =
   | { readonly type: 'archiveSession'; readonly id: string; readonly archived: boolean }
   /** Delete a session's files; the host asks first, in a dialog of VS Code's own. */
   | { readonly type: 'deleteSession'; readonly id: string }
+  /** Open what a turn of the open session changed in VS Code's multi-file diff editor: before it, and the files now. */
+  | { readonly type: 'reviewTurn'; readonly turn: number }
+  /**
+   * Put back the files a turn of the open session changed, as they were before it, once VS Code's own dialog has said
+   * what will happen; with `branch`, then start a new session from the conversation before that turn.
+   */
+  | { readonly type: 'undoTurn'; readonly turn: number; readonly branch: boolean }
+  /** The diff of one file a turn changed (its place in the turn's list): before the turn, and now. */
+  | { readonly type: 'diffChanged'; readonly turn: number; readonly index: number }
+  /** The diff of the file an edit card's call changed: before its turn, and now. */
+  | { readonly type: 'diffEdit'; readonly id: string }
 
 /** One question's answer, as the panel sends it. */
 export interface QuestionChoice {
@@ -181,6 +192,7 @@ const TOP_KEY_SET = {
   notices: true,
   settings: true,
   sessions: true,
+  checkpoints: true,
 } as const satisfies Record<TopKey, true>
 const TOP_KEYS = Object.keys(TOP_KEY_SET) as readonly TopKey[]
 
@@ -447,6 +459,11 @@ function parseChoice(value: unknown): QuestionChoice | undefined {
   return text === undefined ? { id, options: options as number[] } : { id, options: options as number[], text }
 }
 
+/** A turn's number, or a place in a list: a whole number, 0 or more. */
+function isTurnNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
 function parseIntent(value: unknown): Intent | undefined {
   if (!isRecord(value)) return undefined
   switch (value['type']) {
@@ -530,9 +547,24 @@ function parseIntent(value: unknown): Intent | undefined {
     case 'steerQueued':
     case 'openSession':
     case 'exportSession':
-    case 'deleteSession': {
+    case 'deleteSession':
+    case 'diffEdit': {
       const id = value['id']
       return isShortText(id) ? { type: value['type'], id } : undefined
+    }
+    case 'reviewTurn': {
+      const turn = value['turn']
+      return isTurnNumber(turn) ? { type: 'reviewTurn', turn } : undefined
+    }
+    case 'undoTurn': {
+      const turn = value['turn']
+      const branch = value['branch']
+      return isTurnNumber(turn) && typeof branch === 'boolean' ? { type: 'undoTurn', turn, branch } : undefined
+    }
+    case 'diffChanged': {
+      const turn = value['turn']
+      const index = value['index']
+      return isTurnNumber(turn) && isTurnNumber(index) && index < 100_000 ? { type: 'diffChanged', turn, index } : undefined
     }
     case 'showSessions': {
       const show = value['show']

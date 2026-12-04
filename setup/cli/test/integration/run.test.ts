@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { agentStatus, readStoppedOnPurpose, resolveDshLauncher, stopAgent, writeInstall } from '@fieldbook/shared'
+import { agentStatus, findAgent, GatewayClient, listSessions, readStoppedOnPurpose, resolveDshLauncher, stopAgent, turnCheckpoints, undoPlan, undoTurn, writeInstall } from '@fieldbook/shared'
+import type { TurnCheckpoint } from '@fieldbook/shared'
 import { eventually, integrationSettings, linkedDsh, makeHome, scripted, testInstall } from '../../../../shared/test/integration/helpers.ts'
 import type { TestHome } from '../../../../shared/test/integration/helpers.ts'
 
@@ -80,6 +81,30 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
     // The run's lease went with it; the agent it started is still there for the next one.
     const status = await agentStatus(home.paths)
     expect(status).toMatchObject({ state: 'ready', startedBy: 'cli', leases: 0 })
+  })
+
+  it("gets snapshots of its turns, as every turn does: the supervisor takes them, and undo puts the files back", async () => {
+    const write = scripted('write', { file_path: 'from-run.txt', content: 'written by fieldbook run\n' })
+    const result = await fieldbook(['run', `Write it. ${write}`])
+    expect(result.code).toBe(0)
+    const agent = await findAgent(home.paths, { client: 'cli', lease: 'none' })
+    if (agent === undefined) throw new Error('the agent is not running')
+    const gw = await GatewayClient.signIn(agent.launchUrl)
+    try {
+      const session = (await listSessions(gw)).filter((listed) => listed.cwd === realpathSync(home.project)).sort((one, other) => (other.updatedAt ?? 0) - (one.updatedAt ?? 0))[0]
+      if (session === undefined) throw new Error('no session of the run')
+      let record: TurnCheckpoint | undefined
+      await eventually(async () => {
+        record = (await turnCheckpoints(home.paths, home.project, session.sessionId)).turns.find((turn) => turn.state === 'done')
+        return record !== undefined
+      }, 30_000, "the run's checkpoint")
+      expect(record?.files.map((file) => [file.path, file.status])).toEqual([['from-run.txt', 'added']])
+      const plan = await undoPlan(home.paths, home.project, session.sessionId, record?.turn ?? 0)
+      expect((await undoTurn(home.paths, home.project, session.sessionId, plan.turn, plan.token, [])).deleted).toEqual(['from-run.txt'])
+      expect(existsSync(join(home.project, 'from-run.txt'))).toBe(false)
+    } finally {
+      gw.close()
+    }
   })
 
   it('answers a plain question with text', async () => {

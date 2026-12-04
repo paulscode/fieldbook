@@ -3,8 +3,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import type { ApprovalItem, ContextChip, FileDiff, Item, NoticeItem, PanelSettings, PlanDecision, PlanItem, ProposedChange, QuestionItem, SummaryItem, TextItem, ThinkingItem, Todo, ToolItem, UserItem } from '../shared/model.ts'
-import { count, duration, turnFigures } from '../shared/summary.ts'
+import type { ApprovalItem, ContextChip, FileDiff, Item, NoticeItem, PanelSettings, PlanDecision, PlanItem, ProposedChange, QuestionItem, SummaryItem, TextItem, ThinkingItem, Todo, ToolItem, TurnChanges, UserItem } from '../shared/model.ts'
+import { changedText, count, duration, turnFigures } from '../shared/summary.ts'
 import { showControls } from '../shared/text.ts'
 import { Markdown } from './Markdown.tsx'
 import { baseName, exploredTitle, lineDiff } from './view.ts'
@@ -22,6 +22,8 @@ export interface CardContext {
   readonly reread: string | undefined
   /** A branch can be made from the end of a turn. */
   readonly branch: boolean
+  /** What a turn changed in the folder, from the agent's checkpoints, when they say. */
+  readonly changes?: (turn: number) => TurnChanges | undefined
 }
 
 const NO_CONTEXT: CardContext = { sessionId: undefined, running: false, reread: undefined, branch: false }
@@ -36,7 +38,7 @@ export function ItemView({ item, send, settings, folder, context = NO_CONTEXT }:
     case 'text':
       return <Answer item={item} send={send} />
     case 'tool':
-      return <ToolCard item={item} folder={folder} send={send} />
+      return <ToolCard item={item} folder={folder} send={send} context={context} />
     case 'approval':
       return <ApprovalCard item={item} send={send} />
     case 'notice':
@@ -187,7 +189,7 @@ function fileOf(item: ToolItem): { path: string; line?: number; endLine?: number
 }
 
 /** One line until opened: a command opens to its output, an edit to what it changed, a read to what it read. */
-function ToolCard({ item, folder, send }: { item: ToolItem; folder: string | undefined; send: Send }) {
+function ToolCard({ item, folder, send, context = NO_CONTEXT }: { item: ToolItem; folder: string | undefined; send: Send; context?: CardContext }) {
   const [open, setOpen] = useState(item.following)
   const body = useId()
   // "Show output": the card opens on what the command writes.
@@ -222,6 +224,11 @@ function ToolCard({ item, folder, send }: { item: ToolItem; folder: string | und
           {line}
         </div>
       )}
+      {detail.tool === 'edit' && item.state === 'done' && item.turn !== undefined && context.changes?.(item.turn)?.state === 'done' ? (
+        <button type="button" className="link tool-diff" title="This file before the turn, and as it is now" onClick={() => send({ type: 'diffEdit', id: item.id })}>
+          Diff
+        </button>
+      ) : null}
       {detail.tool === 'command' && detail.runsIn !== undefined && detail.runsIn !== folder ? (
         <div className={detail.outsideFolder ? 'tool-where warning' : 'tool-where'}>
           In <bdi>{showControls(detail.runsIn)}</bdi>
@@ -772,8 +779,12 @@ function Notice({ item }: { item: NoticeItem }) {
 }
 
 /** "1 file changed · 3 min 12 s · read 1,900 new tokens (18,200 reused) · wrote 640" */
-export function summaryText(item: SummaryItem): string {
-  return turnFigures({ files: item.filesChanged.length, durationMs: item.durationMs, tokens: item.tokens })
+export function summaryText(item: SummaryItem, changes?: TurnChanges): string {
+  // What the checkpoints saw changed, however it changed, rather than what the file tools did.
+  const counted = changes?.state === 'done'
+  const figures = turnFigures({ files: counted ? 0 : item.filesChanged.length, durationMs: item.durationMs, tokens: item.tokens })
+  if (!counted || changes.filesTotal === 0) return figures
+  return figures === '' ? changedText(changes) : `${changedText(changes)} · ${figures}`
 }
 
 const OUTCOME_WORDS: Readonly<Record<SummaryItem['outcome'], string>> = {
@@ -786,16 +797,66 @@ const OUTCOME_WORDS: Readonly<Record<SummaryItem['outcome'], string>> = {
   other: '',
 }
 
-/** The line under a finished turn, with the files it changed: each opens in the editor; a branch can start from it. */
+const STATUS_MARKS: Readonly<Record<TurnChanges['files'][number]['status'], string>> = { added: 'new', modified: '', deleted: 'removed', type: 'type changed' }
+
+/** "+6 −2", "new · +12", "removed", "not text". */
+function fileFacts(file: TurnChanges['files'][number]): string {
+  const lines = file.added === undefined || file.removed === undefined ? 'not text' : `+${file.added} −${file.removed}`
+  const status = STATUS_MARKS[file.status]
+  return file.status === 'deleted' ? status : status === '' ? lines : `${status} · ${lines}`
+}
+
+/**
+ * The line under a finished turn: what it changed in the folder (from the checkpoints, with Review and Undo) or the
+ * files its file tools changed, its time and tokens; a warning when it changed files other programs run; the limits
+ * that bite; and a branch can start from it.
+ */
 function Summary({ item, send, context }: { item: SummaryItem; send: Send; context: CardContext }) {
   const outcome = item.outcome === 'other' ? `Ended (${item.reason})` : OUTCOME_WORDS[item.outcome]
+  const changes = item.turn === undefined ? undefined : context.changes?.(item.turn)
+  const done = changes?.state === 'done' && changes.filesTotal > 0 ? changes : undefined
+  const turn = item.turn ?? 0
+  const actions =
+    done !== undefined ? (
+      <>
+        <button type="button" className="link" title="What it changed, in VS Code's diff editor: before the turn, and the files now" onClick={() => send({ type: 'reviewTurn', turn })}>
+          Review
+        </button>
+        {!context.running && !done.undone ? (
+          <button type="button" className="link" title="Put the files it changed back as they were before it" onClick={() => send({ type: 'undoTurn', turn, branch: false })}>
+            Undo
+          </button>
+        ) : null}
+      </>
+    ) : null
   return (
     <div className={`summary ${item.outcome}`}>
       <div className="summary-line">
         {outcome !== '' ? <span className="summary-outcome">{outcome}</span> : null}
-        <span>{summaryText(item)}</span>
+        <span>{summaryText(item, changes)}</span>
+        {done?.undone === true ? <span className="summary-undone">undone</span> : null}
+        {changes?.state === 'done' && changes.protected.length > 0 ? null : actions}
       </div>
-      {item.filesChanged.length > 0 ? (
+      {changes?.state === 'done' && changes.protected.length > 0 ? (
+        <div className="summary-warning" role="note">
+          <span aria-hidden="true">⚠ </span>
+          It changed {changes.protected.length === 1 ? 'a file' : 'files'} other programs run on their own:{' '}
+          <bdi>{changes.protected.join(', ')}</bdi>. {done !== undefined ? actions : 'Undo never changes .git: look at it yourself.'}
+        </div>
+      ) : null}
+      {done !== undefined ? (
+        <ul className="summary-files" aria-label="Files it changed">
+          {done.files.map((file, index) => (
+            <li key={index}>
+              <button type="button" className="link" title="This file before the turn, and as it is now" onClick={() => send({ type: 'diffChanged', turn, index })}>
+                <bdi>{file.path}</bdi>
+              </button>
+              <span className="muted summary-file-facts">{fileFacts(file)}</span>
+            </li>
+          ))}
+          {done.filesTotal > done.files.length ? <li className="muted">and {(done.filesTotal - done.files.length).toLocaleString('en-US')} more (Review shows them)</li> : null}
+        </ul>
+      ) : changes === undefined && item.filesChanged.length > 0 ? (
         <ul className="summary-files" aria-label="Files it changed">
           {item.filesChanged.map((path) => (
             <li key={path}>
@@ -806,12 +867,27 @@ function Summary({ item, send, context }: { item: SummaryItem; send: Send; conte
           ))}
         </ul>
       ) : null}
-      {item.error !== undefined ? <div className="summary-error">{item.error}</div> : null}
-      {context.branch && context.sessionId !== undefined && !context.running ? (
-        <button type="button" className="link summary-branch" title="A new session with this conversation up to here" onClick={() => send({ type: 'branchSession', id: context.sessionId ?? '', at: item.id })}>
-          Branch from here
-        </button>
+      {changes?.state === 'running' ? <div className="muted summary-note">Taking the snapshot of its end…</div> : null}
+      {changes !== undefined && changes.notes.length > 0 ? (
+        <ul className="summary-notes muted" aria-label="Limits">
+          {changes.notes.map((note, index) => (
+            <li key={index}>{note}</li>
+          ))}
+        </ul>
       ) : null}
+      {item.error !== undefined ? <div className="summary-error">{item.error}</div> : null}
+      <div className="summary-more">
+        {context.branch && context.sessionId !== undefined && !context.running ? (
+          <button type="button" className="link summary-branch" title="A new session with this conversation up to here" onClick={() => send({ type: 'branchSession', id: context.sessionId ?? '', at: item.id })}>
+            Branch from here
+          </button>
+        ) : null}
+        {done !== undefined && done.canBranch && context.branch && !context.running && !done.undone ? (
+          <button type="button" className="link summary-branch" title="Put the files back as they were before this turn, and start a new session from the conversation before it" onClick={() => send({ type: 'undoTurn', turn, branch: true })}>
+            Undo and branch
+          </button>
+        ) : null}
+      </div>
     </div>
   )
 }

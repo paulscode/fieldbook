@@ -166,6 +166,7 @@ describe('a switch into or out of Plan mode', () => {
       server: { host: 'h', state: 'ok', preset: undefined, readsPerSecond: 200, checkedAt: undefined },
       conversation: { sessionId: 's', cwd: '/p', workingDirectory: '/p', title: undefined, preset: undefined, mode, thinking: false, running: false, todos: undefined, items: Array.from({ length: items }, (_, index) => ({ kind: 'notice', id: `n${index}`, turn: 1, time: 0, notice: 'mode', tone: 'info', text: 'x', detail: undefined })), queued: [], hasOlder: false, context: { window: 262_144, used } },
       sessions: NO_SESSIONS,
+      checkpoints: undefined,
     }) as unknown as PanelState
 
   it('says what it costs before it happens, only with a conversation to read again, and only to or from Plan', () => {

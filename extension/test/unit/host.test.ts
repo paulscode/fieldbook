@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { fieldbookPaths, parseHealth } from '@fieldbook/shared'
+import type { TurnCheckpoint } from '@fieldbook/shared'
 import { parseHostMessage } from '../../src/shared/bridge.ts'
 import type { ContextChip, PanelState } from '../../src/shared/model.ts'
 import { FolderRefusedError } from '../../src/host/backend/AgentBackend.ts'
-import { FieldbookHost } from '../../src/host/host.ts'
-import type { HostEnvironment, HostSettings, HostSetup } from '../../src/host/host.ts'
+import { FieldbookHost, PREPARING_TEXT } from '../../src/host/host.ts'
+import type { HostEnvironment, ReviewFile, HostSettings, HostSetup } from '../../src/host/host.ts'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
 import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
 import { FakeBackend } from '../fake-backend.ts'
@@ -34,7 +35,16 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
   const memory = new Map<string, string | undefined>()
   const documents: { content: string; language: string }[] = []
   const windows: string[] = []
+  /** What VS Code's diff editors were asked to show: the title, and each file with its two sides read. */
+  const reviews: { title: string; files: { path: string; label: string; exists: boolean; before: string | undefined }[] }[] = []
+  /** What the next "tick the files" list answers: the places ticked, or `undefined` for dismissed. */
+  let ticks: number[] | undefined = []
+  const tickLists: { title: string; labels: string[] }[] = []
   let saves = 0
+  const showReview = async (title: string, files: readonly ReviewFile[]): Promise<void> => {
+    const read = await Promise.all(files.map(async (file) => ({ path: file.path, label: file.label, exists: file.exists, before: await file.before().then((bytes) => (bytes === undefined ? undefined : new TextDecoder().decode(bytes))) })))
+    reviews.push({ title, files: read })
+  }
   const env: HostEnvironment = {
     folder: () => current,
     chooseFolder: async () => {
@@ -63,12 +73,24 @@ function environment(folder: ReturnType<HostEnvironment['folder']> = { kind: 'ok
     command: async (id) => void commands.push(id),
     showLog: () => void commands.push('showLog'),
     saveAll: async () => void (saves += 1),
+    showChanges: showReview,
+    showDiff: async (title, file) => showReview(title, [file]),
+    pickMany: async (title, _placeholder, items) => {
+      tickLists.push({ title, labels: items.map((item) => item.label) })
+      return ticks
+    },
     statusBar: () => undefined,
     setContext: () => undefined,
     log: { info: () => undefined, warn: (line: string) => void warnings.push(line), error: () => undefined },
   }
   return {
     env,
+    reviews,
+    tickLists,
+    /** What the next list of files to tick answers. */
+    willTick: (places: number[] | undefined) => {
+      ticks = places
+    },
     terminals,
     commands,
     opened,
@@ -1478,5 +1500,395 @@ describe('words not sent, given back', () => {
     const { planPrompt } = await import('../../src/host/host.ts')
     const [part] = planPrompt('# Plan\n\n1.\tIndent 👩‍💻 here‮.')
     expect(part?.type === 'text' ? part.text : '').toContain('> 1.\tIndent 👩‍💻 here⟨U+202E⟩.')
+  })
+})
+
+describe('what each turn changed: the turn summary, Review and Undo (PLAN §4.6)', () => {
+  /** A checkpoint of a turn, as the agent gives it. */
+  function checkpoint(sessionId: string, turn: number, overrides: Partial<TurnCheckpoint> = {}): TurnCheckpoint {
+    return {
+      sessionId,
+      turn,
+      state: 'done',
+      problem: null,
+      message: null,
+      startedAt: 1,
+      endedAt: 2,
+      files: [
+        { path: 'src/retry.ts', status: 'modified', added: 6, removed: 2, protected: false },
+        { path: 'src/new.ts', status: 'added', added: 36, removed: 0, protected: false },
+        { path: 'old.txt', status: 'deleted', added: 0, removed: 5, protected: false },
+      ],
+      filesTotal: 3,
+      added: 42,
+      removed: 7,
+      protectedFiles: [],
+      protectedGit: [],
+      newRepos: [],
+      skipped: [],
+      late: false,
+      overlap: null,
+      undoneAt: null,
+      ...overrides,
+    }
+  }
+
+  /** A host with a session that ran `turns` turns, each with the checkpoint `make` gives. */
+  async function ran(turns: number, make: (sessionId: string, turn: number) => TurnCheckpoint = (sessionId, turn) => checkpoint(sessionId, turn)) {
+    const env = environment()
+    const { host: h, backend } = host({ env })
+    await h.start()
+    for (let turn = 1; turn <= turns; turn += 1) {
+      await h.send(`Message ${turn}.`, [])
+      const sessionId = h.state.conversation?.sessionId ?? ''
+      backend.checkpoints.set(sessionId, [...(backend.checkpoints.get(sessionId) ?? []).filter((record) => record.turn !== turn), make(sessionId, turn)])
+      await until(() => h.state.conversation?.items.filter((item) => item.kind === 'summary').length === turn, `turn ${turn}`)
+      await until(() => h.state.checkpoints?.turns.some((record) => record.turn === turn) === true, `the checkpoint of turn ${turn}`)
+    }
+    return { h, backend, env, sessionId: h.state.conversation?.sessionId ?? '' }
+  }
+
+  it('asks for the snapshot a turn begins from just before the message goes, after saving the editors, and not while a turn runs', async () => {
+    const env = environment()
+    const { host: h, backend } = host({ env })
+    await h.start()
+    await h.send('Fix the retry.', [])
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    expect(backend.befores).toEqual([sessionId])
+    expect(env.saves()).toBe(1)
+    // The folder's first snapshot was asked for when the session opened.
+    expect(backend.prepared).toHaveLength(1)
+    await until(() => h.state.conversation?.running === false, 'the turn to end')
+    backend.touch(sessionId, { running: true })
+    await h.send('And again.', [])
+    expect(backend.befores).toEqual([sessionId])
+    await h.dispose()
+  })
+
+  it('says in the turn summary what the turn changed in the folder, however it changed it, with each file and its lines', async () => {
+    const { h } = await ran(1)
+    const view = h.state.checkpoints
+    expect(view?.off).toBeUndefined()
+    expect(view?.turns).toEqual([
+      {
+        turn: 1,
+        state: 'done',
+        files: [
+          { path: 'src/retry.ts', status: 'modified', added: 6, removed: 2, protected: false },
+          { path: 'src/new.ts', status: 'added', added: 36, removed: 0, protected: false },
+          { path: 'old.txt', status: 'deleted', added: 0, removed: 5, protected: false },
+        ],
+        filesTotal: 3,
+        added: 42,
+        removed: 7,
+        protected: [],
+        notes: [],
+        undone: false,
+        canBranch: false,
+      },
+    ])
+    // The state crosses to the page whole, and the page reads it back as it was sent.
+    expect(parseHostMessage({ type: 'state', seq: 1, state: h.state })).toMatchObject({ type: 'state' })
+    await h.dispose()
+  })
+
+  it('flags what a turn changed that other programs run, names what bites, and names hidden characters in file names', async () => {
+    const { h } = await ran(1, (sessionId, turn) =>
+      checkpoint(sessionId, turn, {
+        files: [
+          { path: '.vscode/tasks.json', status: 'added', added: 3, removed: 0, protected: true },
+          { path: 'a‮b\nc.ts', status: 'modified', added: 1, removed: 1, protected: false },
+        ],
+        filesTotal: 2,
+        protectedFiles: ['.vscode/tasks.json'],
+        protectedGit: ['.git/config'],
+        newRepos: ['vendor/lib'],
+        skipped: ['data.bin'],
+        late: true,
+        overlap: { sessions: 1, backgroundCommands: false },
+      }),
+    )
+    const [turn] = h.state.checkpoints?.turns ?? []
+    expect(turn?.protected).toEqual(['.vscode/tasks.json', '.git/config', 'vendor/lib/.git'])
+    expect(turn?.files[1]?.path).toBe('a⟨U+202E⟩b⟨LF⟩c.ts')
+    expect(turn?.notes).toEqual([
+      'The snapshot before this turn was finished after its first tool had begun: what it changed first may not show here, and may not be undone.',
+      'A file larger than 5 MB is not covered: data.bin.',
+      'Another session ran in this folder meanwhile: a change a command made cannot be told apart, so undo asks about those files.',
+    ])
+    await h.dispose()
+  })
+
+  it('says when undo is off, and why: no git', async () => {
+    const env = environment()
+    const backend = new FakeBackend()
+    backend.checkpointAvailability = { available: false, problem: 'no-git', message: 'Undo is off: it needs git (2.25 or newer).' }
+    const { host: h } = host({ env, backend })
+    await h.start()
+    await h.send('Hello.', [])
+    await until(() => h.state.notices.some((notice) => notice.id === 'checkpoints-off'), 'the notice')
+    expect(h.state.notices.find((notice) => notice.id === 'checkpoints-off')?.text).toBe("Undo is off: it needs git. Install it with your system's package manager, then open the panel again.")
+    expect(h.state.checkpoints?.off).toMatch(/^Undo is off: it needs git/)
+    await h.dispose()
+  })
+
+  it('opens Review in the multi-file diff editor: before the turn on the left, the live files on the right; and one file on its own', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'fieldbook-review-'))
+    try {
+      const env = environment({ kind: 'ok', path: base })
+      const { host: h, backend } = host({ env })
+      await h.start()
+      await h.send('Change it.', [])
+      const sessionId = h.state.conversation?.sessionId ?? ''
+      backend.checkpoints.set(sessionId, [checkpoint(sessionId, 1)])
+      backend.checkpointFiles.set('1:src/retry.ts', 'old retry\n')
+      backend.checkpointFiles.set('1:old.txt', 'was here\n')
+      await mkdir(join(base, 'src'))
+      await writeFile(join(base, 'src', 'retry.ts'), 'new retry\n')
+      await writeFile(join(base, 'src', 'new.ts'), 'new\n')
+      await until(() => h.state.checkpoints?.turns.length === 1, 'the checkpoint')
+      await h.handle({ type: 'reviewTurn', turn: 1 })
+      expect(env.reviews).toEqual([
+        {
+          title: 'Turn 1: 3 files changed (+42 −7)',
+          files: [
+            { path: join(base, 'src', 'retry.ts'), label: 'src/retry.ts', exists: true, before: 'old retry\n' },
+            { path: join(base, 'src', 'new.ts'), label: 'src/new.ts', exists: true, before: undefined },
+            { path: join(base, 'old.txt'), label: 'old.txt', exists: false, before: 'was here\n' },
+          ],
+        },
+      ])
+      await h.handle({ type: 'diffChanged', turn: 1, index: 0 })
+      expect(env.reviews.at(-1)).toEqual({ title: 'src/retry.ts (before turn 1 ↔ now)', files: [{ path: join(base, 'src', 'retry.ts'), label: 'src/retry.ts', exists: true, before: 'old retry\n' }] })
+      // A turn with no checkpoint: nothing opens, and the panel says why.
+      await h.handle({ type: 'reviewTurn', turn: 7 })
+      expect(env.reviews).toHaveLength(2)
+      expect(h.state.notices.at(-1)?.text).toBe('That turn has no checkpoint, so its changes cannot be shown or undone.')
+      await h.dispose()
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+
+  it('undoes a turn once VS Code\'s dialog has said what will happen, naming first what changed since, and tells the agent in the next message', async () => {
+    const { h, backend, env, sessionId } = await ran(1)
+    backend.undoPlans.set(`${sessionId}:1`, {
+      sessionId,
+      turn: 1,
+      token: 't1',
+      entries: [
+        { path: 'src/retry.ts', action: 'restore', owner: 'turn', changedSince: true, protected: false },
+        { path: 'src/new.ts', action: 'delete', owner: 'turn', changedSince: false, protected: false },
+      ],
+      notRestorable: [{ path: 'data.bin', why: 'It is larger than the size checkpoints keep.' }],
+      protectedGit: ['.git/config'],
+      newRepos: [],
+      late: false,
+      overlap: null,
+    })
+    await h.handle({ type: 'undoTurn', turn: 1, branch: false })
+    const dialog = env.dialogs.at(-1)
+    expect(dialog?.message).toBe('Undo the 2 changes this turn made to files?')
+    expect(dialog?.action).toBe('Undo')
+    expect(dialog?.detail.split('\n\n')).toEqual([
+      'You changed “src/retry.ts” after this turn. Undo will discard that too.',
+      'Put back as before the turn: “src/retry.ts”.',
+      'Removed, as the turn made it: “src/new.ts”.',
+      'Not put back: “data.bin” (It is larger than the size checkpoints keep).',
+      'The turn changed “.git/config”. Undo never writes into .git: look at it yourself.',
+      'Files .gitignore leaves out, and files over 5 MB, are not covered. The conversation is not rewound: your next message tells the agent what was undone.',
+    ])
+    // Not confirmed: nothing undone.
+    expect(backend.undos).toEqual([])
+    env.answerDialogs(true)
+    await h.handle({ type: 'undoTurn', turn: 1, branch: false })
+    expect(backend.undos).toEqual([{ sessionId, turn: 1, token: 't1', extra: [] }])
+    await until(() => h.state.checkpoints?.turns[0]?.undone === true, 'the turn marked undone')
+    await h.send('Now try another way.', [])
+    const parts = backend.prompts.at(-1)?.parts ?? []
+    expect(parts.map((part) => (part.type === 'text' ? part.text : ''))).toEqual([
+      'Now try another way.',
+      '(Fieldbook: I undid the file changes of an earlier turn of this conversation, turn 1. Files put back as they were before that turn: "src/retry.ts"; files removed, as that turn made them: "src/new.ts". The conversation above still shows those changes; the files no longer have them.)',
+    ])
+    // Said once.
+    await until(() => h.state.conversation?.running === false, 'the turn to end')
+    await h.send('Thanks.', [])
+    expect(backend.prompts.at(-1)?.parts).toHaveLength(1)
+    await h.dispose()
+  })
+
+  it('asks which files another session may have changed are to be put back too, none ticked, and leaves the others', async () => {
+    const { h, backend, env, sessionId } = await ran(1)
+    backend.undoPlans.set(`${sessionId}:1`, {
+      sessionId,
+      turn: 1,
+      token: 't1',
+      entries: [
+        { path: 'mine.ts', action: 'restore', owner: 'turn', changedSince: false, protected: false },
+        { path: 'theirs.ts', action: 'restore', owner: 'other', changedSince: false, protected: false },
+        { path: '$(alert) unknown.ts', action: 'delete', owner: 'uncertain', changedSince: false, protected: false },
+      ],
+      notRestorable: [],
+      protectedGit: [],
+      newRepos: [],
+      late: false,
+      overlap: { sessions: 1, backgroundCommands: false },
+    })
+    env.answerDialogs(true)
+    env.willTick(undefined)
+    await h.handle({ type: 'undoTurn', turn: 1, branch: false })
+    expect(env.tickLists.at(-1)).toEqual({ title: 'Undo turn 1: files it may not have changed', labels: ['theirs.ts', '\\$(alert) unknown.ts'] })
+    // The list dismissed: nothing undone, no dialog.
+    expect(backend.undos).toEqual([])
+    expect(env.dialogs).toEqual([])
+    env.willTick([1])
+    await h.handle({ type: 'undoTurn', turn: 1, branch: false })
+    expect(env.dialogs.at(-1)?.detail).toContain('Left as they are (not ticked): “theirs.ts”.')
+    expect(backend.undos).toEqual([{ sessionId, turn: 1, token: 't1', extra: ['$(alert) unknown.ts'] }])
+    await h.dispose()
+  })
+
+  it('does nothing when the files changed since the dialog, or a turn runs, and says so', async () => {
+    const { h, backend, env, sessionId } = await ran(1)
+    env.answerDialogs(true)
+    backend.undoRefusal = 'changed'
+    await h.handle({ type: 'undoTurn', turn: 1, branch: false })
+    expect(h.state.notices.at(-1)?.text).toBe('Nothing was undone: Files of this turn changed since the undo was shown. Look at it again.')
+    // Its answer lost: the undo may have run, and the notice says to look.
+    backend.undoRefusal = 'not-running'
+    await h.handle({ type: 'undoTurn', turn: 1, branch: false })
+    expect(h.state.notices.at(-1)?.text).toBe("Fieldbook lost the agent's answer, so the files may have been undone or not: look with Review before you undo again. (The agent did not answer within 300 s.)")
+    // A turn that waits for an approval runs.
+    backend.askApproval(sessionId, 'curl example.org')
+    await until(() => h.state.conversation?.running === true, 'the session to run')
+    await h.handle({ type: 'undoTurn', turn: 1, branch: false })
+    expect(h.state.notices.at(-1)?.text).toBe('Undo waits until the turn running now has ended: a command could change a file while it is put back.')
+    expect(backend.undos).toEqual([])
+    await h.dispose()
+  })
+
+  it('undoes and branches: the files, then a new session from the conversation before that turn', async () => {
+    const { h, backend, env, sessionId } = await ran(2)
+    expect(h.state.checkpoints?.turns.map((turn) => turn.canBranch)).toEqual([false, true])
+    env.answerDialogs(true)
+    await h.handle({ type: 'undoTurn', turn: 2, branch: true })
+    expect(env.dialogs.at(-1)).toMatchObject({ action: 'Undo and branch' })
+    expect(env.dialogs.at(-1)?.detail).toContain('Then a new session starts from the conversation as it was before this turn.')
+    expect(backend.undos.map((undo) => undo.turn)).toEqual([2])
+    const fork = backend.forks.at(-1)
+    expect(fork?.from).toBe(sessionId)
+    expect(h.state.conversation?.sessionId).toBe(fork?.id)
+    expect(h.state.conversation?.items.filter((item) => item.kind === 'user').map((item) => (item.kind === 'user' ? item.text : ''))).toEqual(['Message 1.'])
+    await h.dispose()
+  })
+
+  it('"Review Changes" and "Undo Last Turn" act on the last turn that changed files', async () => {
+    const { h, backend, env, sessionId } = await ran(2, (id, turn) => (turn === 2 ? checkpoint(id, turn, { files: [], filesTotal: 0, added: 0, removed: 0 }) : checkpoint(id, turn)))
+    await h.reviewLast()
+    expect(env.reviews.at(-1)?.title).toBe('Turn 1: 3 files changed (+42 −7)')
+    env.answerDialogs(true)
+    await h.undoLast()
+    expect(backend.undos).toEqual([{ sessionId, turn: 1, token: 'token-1', extra: [] }])
+    await until(() => h.state.checkpoints?.turns[0]?.undone === true, 'undone')
+    await h.undoLast()
+    expect(h.state.notices.at(-1)?.text).toBe('The last turn that changed files was undone already.')
+    await h.dispose()
+  })
+
+  it('deletes a session\'s checkpoints with it, its subagents\' too', async () => {
+    const env = environment()
+    const { host: h, backend } = host({ env })
+    const id = backend.addSession({ cwd: '/home/you/project', title: 'To go' })
+    const child = backend.addSession({ cwd: '/home/you/project', title: 'Its subagent', parent: id })
+    await h.start()
+    env.answerDialogs(true)
+    await h.handle({ type: 'deleteSession', id })
+    expect(env.dialogs.at(-1)?.detail).toContain('Its checkpoints go too, so its turns can no longer be undone.')
+    expect(backend.forgotten).toEqual([id, child])
+    await h.dispose()
+  })
+
+  it("says while a folder's first snapshot is taken in the background, until it is done", async () => {
+    const env = environment()
+    const backend = new FakeBackend()
+    backend.preparing.push('preparing', 'preparing')
+    const { host: h } = host({ env, backend })
+    await h.start()
+    await h.send('Hello.', [])
+    await until(() => h.state.notices.some((notice) => notice.id === 'checkpoints-preparing'), 'the notice')
+    expect(h.state.notices.find((notice) => notice.id === 'checkpoints-preparing')?.text).toBe(PREPARING_TEXT)
+    await new Promise((resolve) => setTimeout(resolve, 6000))
+    expect(h.state.notices.some((notice) => notice.id === 'checkpoints-preparing')).toBe(false)
+    expect(backend.prepared.length).toBe(3)
+    await h.dispose()
+  }, 15_000)
+
+  it('asks the agent again for a deleted session\'s checkpoints to go, until it does', async () => {
+    const env = environment()
+    const { host: h, backend } = host({ env })
+    const id = backend.addSession({ cwd: '/home/you/project', title: 'To go' })
+    await h.start()
+    // The agent does not take it: at the delete, nor when the list is read again just after.
+    backend.failForget = 2
+    env.answerDialogs(true)
+    await h.handle({ type: 'deleteSession', id })
+    await until(() => backend.failForget === 0, 'the second try')
+    expect(backend.forgotten).toEqual([])
+    expect(h.state.notices.some((notice) => notice.id === 'checkpoints-forget')).toBe(true)
+    // Another window, or this one when it connects again: asked again, and done.
+    const later = host({ env, backend })
+    await later.host.start()
+    await until(() => backend.forgotten.includes(id), 'the forget asked again')
+    expect(env.memory.get('fieldbook.forgetCheckpoints')).toBeUndefined()
+    await h.dispose()
+    await later.host.dispose()
+  })
+
+  it("never opens a link's target as the editable side of Review: it says what the link is instead", async () => {
+    const base = await mkdtemp(join(tmpdir(), 'fieldbook-review-link-'))
+    try {
+      const outside = join(base, 'outside.txt')
+      await writeFile(outside, 'secret elsewhere\n')
+      const folder = join(base, 'project')
+      await mkdir(folder)
+      await symlink(outside, join(folder, 'notes.txt'))
+      const env = environment({ kind: 'ok', path: folder })
+      const { host: h, backend } = host({ env })
+      await h.start()
+      await h.send('Change it.', [])
+      const sessionId = h.state.conversation?.sessionId ?? ''
+      backend.checkpoints.set(sessionId, [checkpoint(sessionId, 1, { files: [{ path: 'notes.txt', status: 'type', added: null, removed: null, protected: false }], filesTotal: 1 })])
+      await until(() => h.state.checkpoints?.turns.length === 1, 'the checkpoint')
+      await h.handle({ type: 'reviewTurn', turn: 1 })
+      expect(env.reviews.at(-1)?.files).toEqual([{ path: join(folder, 'notes.txt'), label: 'notes.txt', exists: false, before: undefined }])
+      await h.dispose()
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps asking while the snapshot of a turn\'s end is taken, however long it takes', async () => {
+    const { h, backend, sessionId } = await ran(1, (id, turn) => checkpoint(id, turn, { state: 'running', endedAt: null }))
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    backend.checkpoints.set(sessionId, [checkpoint(sessionId, 1)])
+    await until(() => h.state.checkpoints?.turns[0]?.state === 'done', 'the record done')
+    await h.dispose()
+  })
+
+  it('refuses more ticked files than one undo takes, and undoes nothing', async () => {
+    const { h, backend, env, sessionId } = await ran(1)
+    const entries = Array.from({ length: 120 }, (_, index) => ({ path: `f${index}`, action: 'restore' as const, owner: 'uncertain' as const, changedSince: false, protected: false }))
+    backend.undoPlans.set(`${sessionId}:1`, { sessionId, turn: 1, token: 't', entries, notRestorable: [], protectedGit: [], newRepos: [], late: false, overlap: { sessions: 1, backgroundCommands: false } })
+    env.willTick(entries.map((_, index) => index))
+    await h.handle({ type: 'undoTurn', turn: 1, branch: false })
+    expect(backend.undos).toEqual([])
+    expect(h.state.notices.at(-1)?.text).toBe('Undo takes at most 100 ticked files at once; 120 were ticked. Nothing was undone.')
+    await h.dispose()
+  })
+
+  it('names protected changes in the summary even when the turn changed no file of the folder', async () => {
+    const { h } = await ran(1, (id, turn) => checkpoint(id, turn, { files: [], filesTotal: 0, added: 0, removed: 0, protectedGit: ['.git/config'] }))
+    expect(h.state.checkpoints?.turns[0]?.protected).toEqual(['.git/config'])
+    await h.dispose()
   })
 })

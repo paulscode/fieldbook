@@ -640,6 +640,55 @@ export interface SessionsView {
 /** The list before anything is known of the sessions: closed, empty, nothing it can do. */
 export const NO_SESSIONS: SessionsView = { shown: false, allFolders: false, archived: false, rows: [], search: undefined, can: { search: false, branch: false, archive: false, delete: false } }
 
+// --- What each turn changed, from the agent's checkpoints (PLAN §4.6) ---
+
+/** One file a turn changed, as the turn summary lists it. */
+export interface ChangedFileView {
+  /** Relative to the session's folder, with its hidden characters named. */
+  readonly path: string
+  readonly status: 'added' | 'modified' | 'deleted' | 'type'
+  /** Lines added and removed; `undefined` for a file that is not text. */
+  readonly added: number | undefined
+  readonly removed: number | undefined
+  /** A file other programs run what is in: .vscode, .envrc, .devcontainer, a workspace file. */
+  readonly protected: boolean
+}
+
+/** What a turn changed in the folder, however it changed it: from the snapshots of its start and its end. */
+export interface TurnChanges {
+  readonly turn: number
+  /**
+   * - `running`: its end's snapshot is not taken yet.
+   * - `done`: both snapshots exist: `files` is what changed.
+   * - `unavailable`: it has no checkpoint; `notes` says why.
+   */
+  readonly state: 'running' | 'done' | 'unavailable'
+  /** At most a screenful; `filesTotal` counts them all. */
+  readonly files: readonly ChangedFileView[]
+  readonly filesTotal: number
+  readonly added: number
+  readonly removed: number
+  /**
+   * What it changed that other programs run on their own (A11), however it changed it: `.git/config`, a hook,
+   * `.vscode/…`, `.envrc`, `.devcontainer/…`, or a new `.git` folder. Shown names.
+   */
+  readonly protected: readonly string[]
+  /** The limits that bite here, one sentence each: why there is no checkpoint, files too large, overlap, late. */
+  readonly notes: readonly string[]
+  /** Its changes were undone. */
+  readonly undone: boolean
+  /** "Undo and branch" can start a new session from the conversation before this turn. */
+  readonly canBranch: boolean
+}
+
+/** The open session's checkpoints. */
+export interface CheckpointsView {
+  /** Why checkpoints are off for this folder ("Undo is off: it needs git."), or `undefined` when they work. */
+  readonly off: string | undefined
+  /** The turns the agent has checkpoints of, by turn number. */
+  readonly turns: readonly TurnChanges[]
+}
+
 /** Settings that change how the panel draws. */
 export interface PanelSettings {
   readonly sendWithEnter: boolean
@@ -674,4 +723,6 @@ export interface PanelState {
   readonly notices: readonly PanelNotice[]
   readonly settings: PanelSettings
   readonly sessions: SessionsView
+  /** What the open session's turns changed in the folder; `undefined` until it is known. */
+  readonly checkpoints: CheckpointsView | undefined
 }

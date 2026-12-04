@@ -2,17 +2,18 @@
 // the server how it is, follows the session the panel shows, and turns all of it into the panel's state. The panel's
 // intents come back here. What only VS Code can do (open a file, a terminal, read the editor's selection) goes through
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
-import { access } from 'node:fs/promises'
-import { basename, isAbsolute, relative, resolve } from 'node:path'
-import { clearStoppedOnPurpose, loadConfig, readToken, shellQuote } from '@fieldbook/shared'
-import type { FieldbookPaths, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary } from '@fieldbook/shared'
+import { access, lstat, readlink } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, isSafeRelative, loadConfig, MAX_UNDO_PATHS, readToken, shellQuote } from '@fieldbook/shared'
+import type { CheckpointAvailability, FieldbookPaths, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, TurnCheckpoint } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { MODES } from '../shared/model.ts'
-import { showControls } from '../shared/text.ts'
+import { noIcons, showControls } from '../shared/text.ts'
 import type {
   ActionId,
   AgentView,
   ApprovalItem,
+  CheckpointsView,
   Composer,
   ContextChip,
   Mode,
@@ -43,6 +44,7 @@ import { approvalSource, editedQueued, emptyProjection, interactionFor, project,
 import { SeenSessions } from './sessions/seen.ts'
 import { promptParts } from './sessions/prompt.ts'
 import { SANDBOX_UNAVAILABLE } from './sessions/tools.ts'
+import { changedText, checkpointsView, offText, shownPath, undecidedEntries, undecidedReason, undoDialog, undoNote } from './checkpoints/view.ts'
 import type { ResolvedChip } from './sessions/prompt.ts'
 
 /** The `fieldbook.*` settings the host reads, for the folder. */
@@ -103,10 +105,36 @@ export interface HostEnvironment {
   command(id: 'openFolder' | 'manageTrust'): Promise<void>
   showLog(): void
   saveAll(): Promise<void>
+  /**
+   * VS Code's multi-file diff editor, titled `title`: for each file, what `before` gives on the left (read-only), and on
+   * the right the file as it is now (still editable), or nothing when it is gone.
+   */
+  showChanges(title: string, files: readonly ReviewFile[]): Promise<void>
+  /** VS Code's diff editor for one file: before, and the file now. */
+  showDiff(title: string, file: ReviewFile): Promise<void>
+  /**
+   * A Quick Pick of VS Code's own where several can be ticked, none ticked to begin with.
+   * @returns the places of those ticked, or `undefined` when it was dismissed.
+   */
+  pickMany(title: string, placeholder: string, items: readonly { readonly label: string; readonly description: string }[]): Promise<number[] | undefined>
   /** The status bar item and the context keys the commands use. */
   statusBar(text: string, tooltip: string, attention: boolean): void
   setContext(key: string, value: boolean): void
   readonly log: { info(line: string): void; warn(line: string): void; error(line: string): void }
+}
+
+/** A file for VS Code's diff editors: its live path, and its content before a turn. */
+export interface ReviewFile {
+  /** The file's absolute path. */
+  readonly path: string
+  /** Its path relative to the folder, as its label. */
+  readonly label: string
+  /** It exists now. */
+  readonly exists: boolean
+  /** Its bytes before the turn; `undefined` when it did not exist then. */
+  readonly before: () => Promise<Uint8Array | undefined>
+  /** Why the right side is not the file itself (a link): shown there instead, read-only. */
+  readonly note?: string
 }
 
 /** What the host is built from. Tests give stand-ins. */
@@ -180,6 +208,19 @@ const SEEN_KEY = 'fieldbook.seenSessions'
 /** How long after an export the same session's is not made again: one editor per click. */
 export const EXPORT_PAUSE_MS = 1500
 
+/**
+ * The longest a message waits for the snapshot its turn begins from (PLAN §4.6): the first of a large folder can take
+ * minutes, and a turn is never held up for it (the snapshot goes on, and the turn is marked late if it ends after the
+ * turn's first tool call began).
+ */
+export const BEFORE_WAIT_MS = 5000
+
+/** What the panel says while a folder's first snapshot is taken. */
+export const PREPARING_TEXT = "Fieldbook is taking this folder's first snapshot for Undo, in the background. A turn that begins meanwhile may not be fully covered."
+
+/** Where the forgets of deleted sessions' checkpoints the agent has not taken yet wait (every window's). */
+const FORGET_KEY = 'fieldbook.forgetCheckpoints'
+
 const PLACEHOLDER = 'Ask Fieldbook…'
 
 export class FieldbookHost {
@@ -236,6 +277,19 @@ export class FieldbookHost {
   /** A folder dsh refused to open a session in, and what the panel says about it. */
   #refused: { readonly folder: string; readonly blocker: NonNullable<PanelState['blocker']> } | undefined
   readonly #unsubscribe: (() => void)[] = []
+  /** The open session's checkpoints, as the agent last said. */
+  #checkpoints: { readonly sessionId: string; readonly availability: CheckpointAvailability; readonly turns: readonly TurnCheckpoint[] } | undefined
+  /** When the checkpoints are asked again while a turn's end has none yet. */
+  #checkpointTimer: ReturnType<typeof setTimeout> | undefined
+  #checkpointPolls = 0
+  /** The open session's last summary item and whether it ran, when the checkpoints were last asked for. */
+  #checkpointsAskedFor = ''
+  /** The folders whose first snapshot the agent was asked to take. */
+  readonly #prepared = new Set<string>()
+  /** What the next message to a session tells the agent about files undone, by session. */
+  readonly #undoNotes = new Map<string, string[]>()
+  /** Turns being undone: one dialog per turn, however often the page asks. */
+  readonly #undoing = new Set<string>()
 
   constructor(setup: HostSetup) {
     this.#setup = setup
@@ -425,6 +479,18 @@ export class FieldbookHost {
         case 'deleteSession':
           await this.deleteSession(intent.id)
           return
+        case 'reviewTurn':
+          await this.reviewTurn(intent.turn)
+          break
+        case 'undoTurn':
+          await this.undoTurn(intent.turn, intent.branch)
+          break
+        case 'diffChanged':
+          await this.#diffChanged(intent.turn, intent.index)
+          break
+        case 'diffEdit':
+          await this.#diffEdit(intent.id)
+          break
         case 'openPlan':
           await this.#openPlan(intent.id)
           return
@@ -474,7 +540,15 @@ export class FieldbookHost {
     if (settings.saveBeforeTurn) await this.#env.saveAll()
     const resolved = await this.#resolve(offered)
     this.#notices.delete('failed:send')
-    await controller.send(promptParts(text, resolved), how)
+    // The snapshot this turn begins from, taken before the message goes (the agent waits a few seconds at most for it;
+    // a turn is never held up longer): not while a turn runs, whose end the next turn begins from.
+    const backend = this.#backend
+    if (backend?.capabilities.checkpoints === true && !controller.projection.conversation.running) await backend.checkpointBefore(controller.sessionId, BEFORE_WAIT_MS)
+    const parts = promptParts(text, resolved)
+    const notes = this.#undoNotes.get(controller.sessionId) ?? []
+    for (const note of notes) parts.push({ type: 'text', text: note })
+    await controller.send(parts, how)
+    this.#undoNotes.delete(controller.sessionId)
     // What was picked went with this message.
     this.#picked = []
     this.#refresh()
@@ -830,7 +904,7 @@ export class FieldbookHost {
       [
         "If it is running, it is stopped first. Its conversation is then deleted from Fieldbook's agent: the session's own files, with its subagents' if it had any. This cannot be undone.",
         'Until the agent next starts, it still holds what it read of the session in memory, and keeps its ID among the archived sessions; Fieldbook hides it in every window meanwhile.',
-        "The files it changed in your folder stay as they are, and so do long command outputs the agent set aside in the temporary folder, until the agent clears them.",
+        "Its checkpoints go too, so its turns can no longer be undone. What stays: the files it changed in your folder, as they are; copies of them in the checkpoints of other sessions' turns in the same folder, until those are deleted or pruned; and long command outputs the agent set aside in the temporary folder, until the agent clears them.",
       ].join('\n\n'),
       'Delete',
     )
@@ -846,10 +920,290 @@ export class FieldbookHost {
         await this.#markDeleted(id)
         await backend.deleteSessionFiles(id)
       }
+      // Its checkpoints (undo's snapshots of its turns) go with it: asked again until the agent has done it.
+      if (backend.capabilities.checkpoints) await this.#forget(backend, all)
     } finally {
       await this.#loadSessions(backend)
       if (this.#search !== undefined) this.#search = { ...this.#search, matches: this.#search.matches.filter((match) => !this.#deleted.has(match.id)) }
       this.#refresh()
+    }
+  }
+
+  // --- What each turn changed: the checkpoints, Review, Undo (PLAN §4.6) ---
+
+  /**
+   * The folder's first snapshot, taken in the background: while it is, the panel says so (a turn begun meanwhile is
+   * covered late), asking again every few seconds until it is done.
+   */
+  async #prepare(backend: AgentBackend, folder: string): Promise<void> {
+    for (let round = 0; !this.#disposed && this.#backend === backend; round += 1) {
+      const state = await backend.prepareCheckpoints(folder)
+      if (state !== 'preparing') break
+      if (!this.#notices.has('checkpoints-preparing')) this.#notice({ id: 'checkpoints-preparing', tone: 'info', text: PREPARING_TEXT, actions: [] })
+      await new Promise((resolve) => setTimeout(resolve, Math.min(10_000, 2000 + round * 500)).unref?.())
+    }
+    if (this.#notices.delete('checkpoints-preparing')) this.#refresh()
+  }
+
+  /** Forgets of deleted sessions' checkpoints the agent has not taken yet: asked again until it does. */
+  async #forget(backend: AgentBackend, ids: readonly string[]): Promise<void> {
+    const waiting = [...new Set([...parseIds(this.#env.recall(FORGET_KEY)), ...ids])]
+    if (waiting.length === 0) return
+    try {
+      await backend.forgetCheckpoints(waiting)
+      await this.#env.remember(FORGET_KEY, undefined)
+      if (this.#notices.delete('checkpoints-forget')) this.#refresh()
+    } catch (error) {
+      this.#env.log.warn(`The deleted sessions' checkpoints were not deleted yet: ${message(error)}`)
+      await this.#env.remember(FORGET_KEY, JSON.stringify(waiting.slice(-1000)))
+      this.#notice({ id: 'checkpoints-forget', tone: 'warning', text: "The agent did not delete the deleted session's checkpoints yet: Fieldbook asks again each time it connects.", actions: [] })
+    }
+  }
+
+  /**
+   * Ask the agent for the open session's checkpoints again when a turn of it has ended (its last summary item, or
+   * whether it runs, changed): once now, then each second while the last turn's end has none yet, a minute at most.
+   */
+  #watchCheckpoints(): void {
+    const controller = this.#controller
+    if (controller === undefined || this.#backend?.capabilities.checkpoints !== true) return
+    const conversation = controller.projection.conversation
+    const lastSummary = conversation.items.findLast((item) => item.kind === 'summary')?.id ?? ''
+    const key = `${conversation.sessionId}\0${lastSummary}\0${conversation.running}`
+    if (key === this.#checkpointsAskedFor) return
+    this.#checkpointsAskedFor = key
+    this.#checkpointPolls = 0
+    this.#askCheckpointsIn(150)
+  }
+
+  #askCheckpointsIn(ms: number): void {
+    clearTimeout(this.#checkpointTimer)
+    this.#checkpointTimer = setTimeout(() => void this.#loadCheckpoints(), ms)
+    this.#checkpointTimer.unref?.()
+  }
+
+  /** The folder the open session's checkpoints are of: its own, as dsh names it (its real path). */
+  #checkpointFolder(): string | undefined {
+    return this.#controller?.projection.conversation.cwd ?? this.#folderReal ?? this.#sessionFolder
+  }
+
+  async #loadCheckpoints(): Promise<void> {
+    const controller = this.#controller
+    const backend = this.#backend
+    const folder = this.#checkpointFolder()
+    if (controller === undefined || backend === undefined || folder === undefined || this.#disposed) return
+    const sessionId = controller.sessionId
+    let answer: Awaited<ReturnType<AgentBackend['turnCheckpoints']>>
+    try {
+      answer = await backend.turnCheckpoints(folder, sessionId)
+    } catch (error) {
+      this.#env.log.warn(`The checkpoints of this session could not be read: ${message(error)}`)
+      return
+    }
+    await this.#readMaxFileMB()
+    if (this.#controller?.sessionId !== sessionId) return
+    this.#checkpoints = { sessionId, availability: answer.availability, turns: answer.turns }
+    // The last turn's end has no checkpoint yet (its snapshot is being taken): asked again in a second.
+    const conversation = controller.projection.conversation
+    const last = conversation.items.findLast((item) => item.kind === 'summary')?.turn
+    const record = last === undefined ? undefined : answer.turns.findLast((turn) => turn.turn === last)
+    // A record not there yet: asked for a minute. One whose end's snapshot is being taken (it may take minutes):
+    // asked for as long as it is, less often as time goes on.
+    const missing = answer.availability.available && last !== undefined && !conversation.running && record === undefined
+    const taking = answer.availability.available && answer.turns.some((turn) => turn.state === 'running') && !conversation.running
+    if ((missing && this.#checkpointPolls < 60) || taking) {
+      this.#checkpointPolls += 1
+      this.#askCheckpointsIn(Math.min(5000, 1000 + this.#checkpointPolls * 100))
+    }
+    this.#refresh()
+  }
+
+  /** config.json's size limit for snapshots, in MB, for the words that name it. */
+  #maxFileMB = DEFAULT_CHECKPOINT_SETTINGS.maxFileBytes / (1024 * 1024)
+
+  async #readMaxFileMB(): Promise<void> {
+    if (this.#paths === undefined) return
+    const config = await loadConfig(this.#paths.configJson).catch(() => undefined)
+    const mb = config?.checkpoints?.maxFileMB
+    this.#maxFileMB = mb ?? DEFAULT_CHECKPOINT_SETTINGS.maxFileBytes / (1024 * 1024)
+  }
+
+  #checkpointsView(): CheckpointsView | undefined {
+    const known = this.#checkpoints
+    if (known === undefined || known.sessionId !== this.#controller?.sessionId) return undefined
+    return checkpointsView(known.availability, known.turns, (turn) => this.#summaryBefore(turn) !== undefined, this.#maxFileMB)
+  }
+
+  /** The summary item of the open session's turn before this one, which a branch before this turn starts from. */
+  #summaryBefore(turn: number): string | undefined {
+    const projection = this.#controller?.projection
+    if (projection === undefined) return undefined
+    const previous = projection.conversation.items.findLast((item) => item.kind === 'summary' && item.turn !== undefined && item.turn < turn)
+    return previous !== undefined && turnEndSeq(projection, previous.id) !== undefined ? previous.id : undefined
+  }
+
+  /** A turn's checkpoint, with both snapshots; a notice says why there is none. */
+  #doneTurn(turn: number): TurnCheckpoint | undefined {
+    const record = this.#checkpoints?.sessionId === this.#controller?.sessionId ? this.#checkpoints?.turns.findLast((candidate) => candidate.turn === turn) : undefined
+    if (record?.state === 'done') return record
+    this.#notice({ id: 'checkpoint', tone: 'info', text: record?.state === 'running' ? 'The snapshot of that turn\'s end is still being taken. Try again in a moment.' : 'That turn has no checkpoint, so its changes cannot be shown or undone.', actions: [] })
+    return undefined
+  }
+
+  /** A file of the folder for VS Code's diff editors: before the turn (from the agent), and as it is now. */
+  async #reviewFile(folder: string, sessionId: string, turn: number, path: string): Promise<ReviewFile> {
+    const live = join(folder, ...path.split('/'))
+    const backend = this.#backend
+    const before = async (): Promise<Uint8Array | undefined> => (backend === undefined ? undefined : backend.checkpointFile(folder, sessionId, turn, path))
+    // The right side is the file itself only when it is a file of the folder, reached through no link: a link, or a
+    // folder on the way that is one, would open (editable, under this file's name) whatever it leads to.
+    let status
+    try {
+      status = await lstat(live)
+    } catch {
+      return { path: live, label: shownPath(path), exists: false, before }
+    }
+    const throughLink = status.isSymbolicLink() || (await realPathOf(dirname(live))) !== join(folder, ...path.split('/').slice(0, -1))
+    if (throughLink) {
+      const where = status.isSymbolicLink() ? await readlink(live).catch(() => undefined) : undefined
+      const note = where === undefined ? 'This file is reached through a link now: Fieldbook does not open where it leads.' : `This is a link now, to ${showControls(where)}: Fieldbook does not open where it leads.`
+      return { path: live, label: shownPath(path), exists: false, before, note }
+    }
+    return { path: live, label: shownPath(path), exists: true, before }
+  }
+
+  /** Review: what a turn changed, in VS Code's multi-file diff editor, before it on the left and the live files on the right. */
+  async reviewTurn(turn: number): Promise<void> {
+    const controller = this.#controller
+    const folder = this.#checkpointFolder()
+    const record = this.#doneTurn(turn)
+    if (controller === undefined || folder === undefined || record === undefined) return
+    if (record.filesTotal === 0) {
+      this.#notice({ id: 'checkpoint', tone: 'info', text: 'That turn changed no files.', actions: [] })
+      return
+    }
+    const files = await Promise.all(record.files.filter((file) => isSafeRelative(file.path)).map((file) => this.#reviewFile(folder, controller.sessionId, turn, file.path)))
+    const shown = record.filesTotal > files.length ? ` (the first ${files.length})` : ''
+    await this.#env.showChanges(`Turn ${turn}: ${changedText(record)}${shown}`, files)
+  }
+
+  /** The file a turn's summary lists at `index`: before the turn, and now. */
+  async #diffChanged(turn: number, index: number): Promise<void> {
+    const controller = this.#controller
+    const folder = this.#checkpointFolder()
+    const record = this.#doneTurn(turn)
+    const file = record?.files[index]
+    if (controller === undefined || folder === undefined || file === undefined || !isSafeRelative(file.path)) return
+    await this.#env.showDiff(`${shownPath(file.path)} (before turn ${turn} ↔ now)`, await this.#reviewFile(folder, controller.sessionId, turn, file.path))
+  }
+
+  /** An edit card's "Diff": the file its call changed, before the call's turn and now. */
+  async #diffEdit(itemId: string): Promise<void> {
+    const controller = this.#controller
+    const folder = this.#checkpointFolder()
+    const item = controller?.projection.conversation.items.find((candidate) => candidate.id === itemId)
+    if (controller === undefined || folder === undefined || item?.kind !== 'tool' || item.detail.tool !== 'edit' || item.turn === undefined) return
+    const path = item.detail.path
+    const inside = [folder, this.#folderReal, this.#sessionFolder].flatMap((base) => {
+      if (base === undefined || !isAbsolute(path)) return []
+      const relativePath = relative(base, path).split(sep).join('/')
+      return isSafeRelative(relativePath) ? [relativePath] : []
+    })[0]
+    if (inside === undefined) {
+      this.#notice({ id: 'checkpoint', tone: 'info', text: 'That file is outside the session\'s folder: checkpoints cover only the folder.', actions: [] })
+      return
+    }
+    if (this.#doneTurn(item.turn) === undefined) return
+    await this.#env.showDiff(`${shownPath(inside)} (before turn ${item.turn} ↔ now)`, await this.#reviewFile(folder, controller.sessionId, item.turn, inside))
+  }
+
+  /** "Fieldbook: Review Changes": the last turn of the open session that changed files. */
+  async reviewLast(): Promise<void> {
+    const last = this.#checkpoints?.turns.findLast((record) => record.state === 'done' && record.filesTotal > 0)
+    if (last === undefined) {
+      this.#notice({ id: 'checkpoint', tone: 'info', text: 'No turn of this session has changes to review.', actions: [] })
+      return
+    }
+    await this.reviewTurn(last.turn)
+  }
+
+  /** "Fieldbook: Undo Last Turn": the last turn of the open session that changed files and was not undone. */
+  async undoLast(): Promise<void> {
+    const last = this.#checkpoints?.turns.findLast((record) => record.state === 'done' && record.filesTotal > 0)
+    if (last === undefined || last.undoneAt !== null) {
+      this.#notice({ id: 'checkpoint', tone: 'info', text: last === undefined ? 'No turn of this session has changes to undo.' : 'The last turn that changed files was undone already.', actions: [] })
+      return
+    }
+    await this.undoTurn(last.turn, false)
+  }
+
+  /**
+   * Undo: put back the files a turn changed as they were before it, and remove the files it made, once VS Code's own
+   * dialog has said what will happen (files changed since named first). Files another session may have changed are
+   * left unless ticked in VS Code's own list. With `branch`, a new session then starts from the conversation before the
+   * turn; without, the next message tells the agent what was undone.
+   */
+  async undoTurn(turn: number, branch: boolean): Promise<void> {
+    const controller = this.#controller
+    const backend = this.#backend
+    const folder = this.#checkpointFolder()
+    if (controller === undefined || backend === undefined || folder === undefined) return
+    const sessionId = controller.sessionId
+    const key = `${sessionId}:${turn}`
+    if (this.#undoing.has(key) || this.#doneTurn(turn) === undefined) return
+    this.#undoing.add(key)
+    try {
+      if (controller.projection.conversation.running) {
+        this.#notice({ id: 'checkpoint', tone: 'info', text: 'Undo waits until the turn running now has ended: a command could change a file while it is put back.', actions: [] })
+        return
+      }
+      const plan = await backend.undoPlan(folder, sessionId, turn)
+      const undecided = undecidedEntries(plan)
+      let ticked = new Set<string>()
+      if (undecided.length > 0) {
+        const picks = await this.#env.pickMany(
+          `Undo turn ${turn}: files it may not have changed`,
+          'Another session ran in this folder meanwhile. Tick the files to put back too; the others stay as they are.',
+          undecided.map((entry) => ({ label: noIcons(shownPath(entry.path)), description: undecidedReason(entry) })),
+        )
+        if (picks === undefined) return
+        ticked = new Set(picks.flatMap((index) => undecided[index]?.path ?? []))
+        if (ticked.size > MAX_UNDO_PATHS) {
+          this.#notice({ id: 'checkpoint', tone: 'info', text: `Undo takes at most ${MAX_UNDO_PATHS} ticked files at once; ${ticked.size} were ticked. Nothing was undone.`, actions: [] })
+          return
+        }
+      }
+      const chosen = plan.entries.filter((entry) => entry.owner === 'turn' || ticked.has(entry.path))
+      const dialog = undoDialog(plan, ticked, { branch, maxFileMB: this.#maxFileMB })
+      if (chosen.length === 0) {
+        this.#notice({ id: 'checkpoint', tone: 'info', text: `${dialog.message} ${dialog.detail.split('\n\n')[0] ?? ''}`.trim(), actions: [] })
+        return
+      }
+      if (!(await this.#env.confirm(dialog.message, dialog.detail, branch ? 'Undo and branch' : 'Undo'))) return
+      const outcome = await backend.undoTurn(folder, sessionId, turn, plan.token, [...ticked])
+      if (outcome.failed.length > 0) {
+        const failures = outcome.failed.slice(0, 5).map((failure) => `${shownPath(failure.path)}: ${showControls(failure.why)}`)
+        this.#notice({ id: 'checkpoint', tone: 'warning', text: `Undo could not put back ${outcome.failed.length === 1 ? 'a file' : `${outcome.failed.length} files`}: ${failures.join(' ')}`, actions: [{ id: 'showLog', label: 'Show log' }] })
+        this.#env.log.warn(`Undo of turn ${turn}: ${outcome.failed.map((failure) => `${JSON.stringify(failure.path)}: ${failure.why}`).join('; ')}`)
+      } else {
+        this.#notices.delete('checkpoint')
+      }
+      await this.#loadCheckpoints()
+      if (branch) {
+        const at = this.#summaryBefore(turn)
+        if (at !== undefined) await this.branchSession(sessionId, at)
+        return
+      }
+      const note = undoNote(turn, outcome)
+      if (note !== undefined) this.#undoNotes.set(sessionId, [...(this.#undoNotes.get(sessionId) ?? []), note])
+    } catch (error) {
+      // The agent refused (nothing was written), or its answer was lost (the undo may have run to its end without it).
+      const refused = error instanceof CheckpointRequestError && error.code !== 'not-running'
+      const text = refused ? `Nothing was undone: ${showControls(message(error))}` : `Fieldbook lost the agent's answer, so the files may have been undone or not: look with Review before you undo again. (${showControls(message(error))})`
+      this.#notice({ id: 'checkpoint', tone: 'warning', text, actions: [] })
+      if (!refused) await this.#loadCheckpoints()
+    } finally {
+      this.#undoing.delete(key)
     }
   }
 
@@ -919,6 +1273,7 @@ export class FieldbookHost {
 
   /** The panel leaves the session it shows (archived or deleted): it shows a new one, not started yet. */
   #leaveSession(): void {
+    this.#checkpoints = undefined
     this.#controller?.close()
     this.#controller = undefined
     this.#sessionFolder = undefined
@@ -1156,6 +1511,7 @@ export class FieldbookHost {
 
   async dispose(): Promise<void> {
     this.#disposed = true
+    clearTimeout(this.#checkpointTimer)
     for (const itemId of [...this.#followedJobs.keys()]) this.#stopFollowing(itemId)
     clearInterval(this.#ticker)
     for (const unsubscribe of this.#unsubscribe.splice(0)) unsubscribe()
@@ -1329,6 +1685,7 @@ export class FieldbookHost {
   }
 
   async #loadSessions(backend: AgentBackend): Promise<void> {
+    if (backend.capabilities.checkpoints && this.#env.recall(FORGET_KEY) !== undefined) void this.#forget(backend, [])
     if (backend.capabilities.archive) {
       try {
         this.#archived = new Set(await backend.archivedSessions())
@@ -1427,6 +1784,14 @@ export class FieldbookHost {
     for (const request of this.#pendingQuestions.values()) if (request.interaction.sessionId === controller.sessionId) controller.addQuestion(request)
     void this.#env.remember(sessionKey(folder), controller.sessionId)
     if (this.#folderReal !== undefined && this.#folderReal !== folder) void this.#env.remember(sessionKey(this.#folderReal), controller.sessionId)
+    this.#checkpoints = undefined
+    this.#checkpointsAskedFor = ''
+    // A folder's first snapshot reads every file: taken now, in the background, so that the first turn does not wait.
+    const backend = this.#backend
+    if (backend?.capabilities.checkpoints === true && !this.#prepared.has(folder)) {
+      this.#prepared.add(folder)
+      void this.#prepare(backend, this.#folderReal ?? folder)
+    }
     this.#refresh()
   }
 
@@ -1541,6 +1906,7 @@ export class FieldbookHost {
   #refresh(): void {
     if (this.#disposed) return
     this.#lookAtRealLocations()
+    this.#watchCheckpoints()
     // The open session, in view: seen up to now.
     const open = this.#controller === undefined ? undefined : this.#sessions.get(this.#controller.sessionId)
     if (this.#visible && open !== undefined) this.#seen.mark(open.sessionId, open.updatedAt)
@@ -1611,6 +1977,7 @@ export class FieldbookHost {
       folder: folderView(this.#env.folder()),
       privacy: this.#privacyNotes(),
       sessions: this.#sessionsView(),
+      checkpoints: this.#checkpointsView(),
     }
   }
 
@@ -1673,6 +2040,10 @@ export class FieldbookHost {
     if (this.#monitor?.facts.notOutcrop === true) notices.push(words.notOutcrop(this.#monitor.host))
     // From dsh's structured error, never from what a tool printed: a command can print anything.
     if (conversation?.items.some((item) => item.kind === 'tool' && item.errorCode === SANDBOX_UNAVAILABLE) === true) notices.push(words.noSandbox())
+    // Undo is off for this folder (no git, say): said once, where the panel's notices are (PLAN §4.12).
+    const checkpoints = this.#checkpoints
+    const off = checkpoints !== undefined && checkpoints.sessionId === openSession ? offText(checkpoints.availability) : undefined
+    if (off !== undefined) notices.push({ id: 'checkpoints-off', tone: 'info', text: off, actions: [] })
     return notices
   }
 

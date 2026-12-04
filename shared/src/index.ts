@@ -202,3 +202,12 @@ export { serveAgent } from './agent/supervisor.ts'
 export type { AgentStatus, ServeAgentOptions, ServeOutcome } from './agent/supervisor.ts'
 export { AgentError, agentStatus, findAgent, findOrStartAgent, setAgentSubagentLimit, stopAgent } from './agent/client.ts'
 export type { AgentConnection, AgentErrorCode, FindOrStartOptions, SupervisorCommand } from './agent/client.ts'
+
+// Undo's checkpoints (PLAN §4.6): the supervisor keeps them; clients ask through its control socket.
+export { checkpointBefore, checkpointFile, CheckpointRequestError, forgetCheckpoints, parseTurnCheckpoint, parseUndoPlan, prepareCheckpoints, turnCheckpoints, undoPlan, undoTurn } from './checkpoints/client.ts'
+export type { ChangedFile, CheckpointAvailability, CheckpointProblem, TurnCheckpoint, UndoEntry, UndoOutcome, UndoPlan } from './checkpoints/types.ts'
+export { isProtectedRelative, isSafeRelative } from './checkpoints/changes.ts'
+export { MAX_UNDO_PATHS } from './agent/control.ts'
+export { checkpointSettingsOf, DEFAULT_CHECKPOINT_SETTINGS } from './checkpoints/service.ts'
+export type { CheckpointSettings } from './checkpoints/service.ts'
+export type { CheckpointOptions } from './config.ts'

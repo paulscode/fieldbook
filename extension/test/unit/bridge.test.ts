@@ -39,6 +39,7 @@ function state(conv: Conversation | undefined, extra: Partial<PanelState> = {}):
     folder: undefined,
     privacy: [],
     sessions: NO_SESSIONS,
+    checkpoints: undefined,
     ...extra,
   }
 }
@@ -52,6 +53,26 @@ function roundTrip(before: PanelState, after: PanelState): ReturnType<typeof dif
   expect(parseHostMessage({ type: 'patch', seq: 2, patches: carried })).toEqual({ type: 'patch', seq: 2, patches: carried })
   return patches
 }
+
+describe("the turn summary's Review, Undo and Diff", () => {
+  it('carry a turn number, a place in its list, or an item, and nothing else', () => {
+    for (const intent of [{ type: 'reviewTurn', turn: 3 }, { type: 'undoTurn', turn: 3, branch: false }, { type: 'undoTurn', turn: 1, branch: true }, { type: 'diffChanged', turn: 2, index: 0 }, { type: 'diffEdit', id: 't:1:1:call_1' }]) {
+      expect(parsePanelMessage({ type: 'intent', intent })).toEqual({ type: 'intent', intent })
+    }
+    for (const intent of [
+      { type: 'reviewTurn', turn: -1 },
+      { type: 'reviewTurn', turn: 1.5 },
+      { type: 'reviewTurn', turn: '1' },
+      { type: 'undoTurn', turn: 1 },
+      { type: 'undoTurn', turn: 1, branch: 'yes' },
+      { type: 'diffChanged', turn: 1, index: -1 },
+      { type: 'diffChanged', turn: 1 },
+      { type: 'diffEdit', id: 7 },
+    ]) {
+      expect(parsePanelMessage({ type: 'intent', intent })).toBeUndefined()
+    }
+  })
+})
 
 describe('answers to the agent\'s questions', () => {
   it('carry the choices by their place and any text, checked like every intent', () => {

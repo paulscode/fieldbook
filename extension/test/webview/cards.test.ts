@@ -3,7 +3,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { MODES, NO_SESSIONS } from '../../src/shared/model.ts'
-import type { ApprovalItem, Item, PanelSettings, PanelState, ToolItem } from '../../src/shared/model.ts'
+import type { TurnChanges, ApprovalItem, Item, PanelSettings, PanelState, ToolItem } from '../../src/shared/model.ts'
 import { App } from '../../src/webview/App.tsx'
 import { ItemView } from '../../src/webview/items.tsx'
 import { Markdown } from '../../src/webview/Markdown.tsx'
@@ -142,6 +142,7 @@ describe("the session's mode, in the message box", () => {
     folder: { path: FOLDER, name: 'project', several: false },
     privacy: [],
     sessions: NO_SESSIONS,
+    checkpoints: undefined,
   })
   const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
 
@@ -176,6 +177,7 @@ describe('the folder, named in the panel', () => {
     folder: { path: FOLDER, name: 'project', several: false },
     privacy: [],
     sessions: NO_SESSIONS,
+    checkpoints: undefined,
   })
   const text = (panel: PanelState): string =>
     renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
@@ -306,6 +308,81 @@ describe('a turn that ended', () => {
   })
 })
 
+describe('a turn that ended, with what it changed in the folder', () => {
+  const SUMMARY = { kind: 'summary', id: 's:2', turn: 2, time: 0, outcome: 'completed', reason: 'completed', durationMs: 192_000, tokens: undefined, steps: 1, filesChanged: ['/p/a.ts'], error: undefined } as const
+  const CHANGES: TurnChanges = {
+    turn: 2,
+    state: 'done',
+    files: [
+      { path: 'src/net/retry.ts', status: 'modified', added: 6, removed: 2, protected: false },
+      { path: 'logo.png', status: 'added', added: undefined, removed: undefined, protected: false },
+      { path: 'old.txt', status: 'deleted', added: 0, removed: 3, protected: false },
+    ],
+    filesTotal: 3,
+    added: 42,
+    removed: 7,
+    protected: [],
+    notes: [],
+    undone: false,
+    canBranch: true,
+  }
+  const sent: unknown[] = []
+  const card = (changes: TurnChanges | undefined, extra: Partial<{ running: boolean; branch: boolean }> = {}): string =>
+    renderToStaticMarkup(
+      createElement(ItemView, {
+        item: SUMMARY,
+        send: (intent) => void sent.push(intent),
+        settings: SETTINGS,
+        folder: FOLDER,
+        context: { sessionId: 's', running: extra.running ?? false, reread: undefined, branch: extra.branch ?? true, changes: (turn) => (turn === changes?.turn ? changes : undefined) },
+      }),
+    )
+
+  it('says how many files changed and by how many lines, however they changed, with Review and Undo, and lists each', () => {
+    const markup = card(CHANGES)
+    expect(markup).toContain('3 files changed (+42 −7) · 3 min 12 s')
+    expect(markup).toContain('>Review<')
+    expect(markup).toContain('>Undo<')
+    expect(markup).toContain('Undo and branch')
+    expect(markup).toContain('<bdi>src/net/retry.ts</bdi></button><span class="muted summary-file-facts">+6 −2</span>')
+    expect(markup).toContain('<bdi>logo.png</bdi></button><span class="muted summary-file-facts">new · not text</span>')
+    expect(markup).toContain('<span class="muted summary-file-facts">removed</span>')
+    // The files the file tools named are not listed again.
+    expect(markup).not.toContain('/p/a.ts')
+  })
+
+  it('offers no Undo while a turn runs or once undone, and no "Undo and branch" without an earlier turn', () => {
+    expect(card(CHANGES, { running: true })).not.toContain('>Undo<')
+    const undone = card({ ...CHANGES, undone: true })
+    expect(undone).toContain('undone')
+    expect(undone).not.toContain('>Undo<')
+    expect(undone).toContain('>Review<')
+    expect(card({ ...CHANGES, canBranch: false })).not.toContain('Undo and branch')
+  })
+
+  it('warns, with Review and Undo, when the turn changed files other programs run, and says the limits that bite', () => {
+    const markup = card({ ...CHANGES, protected: ['.vscode/tasks.json', '.git/config'], notes: ['A file larger than 5 MB is not covered: data.bin.'] })
+    expect(markup).toContain('role="note"')
+    expect(markup).toContain('It changed files other programs run on their own: <bdi>.vscode/tasks.json, .git/config</bdi>.')
+    expect(markup.match(/>Review</g)).toHaveLength(1)
+    expect(markup).toContain('<li>A file larger than 5 MB is not covered: data.bin.</li>')
+  })
+
+  it('warns of files other programs run though the turn changed no file of the folder, and says undo leaves .git', () => {
+    const markup = card({ ...CHANGES, files: [], filesTotal: 0, added: 0, removed: 0, protected: ['.git/config'] })
+    expect(markup).toContain('It changed a file other programs run on their own: <bdi>.git/config</bdi>. Undo never changes .git: look at it yourself.')
+    expect(markup).not.toContain('>Undo<')
+  })
+
+  it('says while the snapshot of its end is taken, and why there is none, and lists what the file tools changed without one', () => {
+    expect(card({ ...CHANGES, state: 'running', files: [], filesTotal: 0 })).toContain('Taking the snapshot of its end…')
+    const none = card({ ...CHANGES, state: 'unavailable', files: [], filesTotal: 0, notes: ['No checkpoint: undo needs git.'] })
+    expect(none).toContain('No checkpoint: undo needs git.')
+    expect(none).not.toContain('>Undo<')
+    expect(card(undefined)).toContain('/p/a.ts')
+  })
+})
+
 describe('the sessions list and the waiting messages, drawn', () => {
   const state = (extra: Partial<PanelState>): PanelState => ({
     blocker: undefined,
@@ -319,6 +396,7 @@ describe('the sessions list and the waiting messages, drawn', () => {
     folder: { path: FOLDER, name: 'project', several: false },
     privacy: [],
     sessions: NO_SESSIONS,
+    checkpoints: undefined,
     ...extra,
   })
   const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))

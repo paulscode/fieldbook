@@ -1,6 +1,7 @@
 # Tests
 
-`npm test` runs the unit tests: no network, no dsh, nothing outside the temporary folder.
+`npm test` runs the unit tests: no network, no dsh, nothing outside the temporary folder. The checkpoint tests run this
+computer's `git` (2.25 or newer) on folders they make there.
 
 `test/vm/run.sh` is the clean-machine test: it installs Fieldbook from the release bundle on a fresh virtual machine of
 one distribution, uses it and removes it (`test/vm/README.md`; what it found is in `test/vm/RESULTS.md`).

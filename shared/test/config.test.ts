@@ -212,6 +212,16 @@ describe('validateConfig', () => {
     expect(() => parseConfig(value)).toThrow(message)
   })
 
+  it('takes checkpoint settings, each optional, and refuses wrong ones', () => {
+    const base = { version: 1, server: { url: 'http://box.local:8080' } }
+    const ok = validateConfig({ ...base, checkpoints: { enabled: false, maxFileMB: 2.5, keepDays: 7 } })
+    expect(ok.ok && ok.config.checkpoints).toEqual({ enabled: false, maxFileMB: 2.5, keepDays: 7 })
+    const none = validateConfig(base)
+    expect(none.ok && none.config.checkpoints).toBeUndefined()
+    const bad = validateConfig({ ...base, checkpoints: { enabled: 'yes', maxFileMB: 0, keepDays: 1.5, other: 1 } })
+    expect(bad.ok ? [] : bad.problems.map((problem) => problem.field).sort()).toEqual(['checkpoints.enabled', 'checkpoints.keepDays', 'checkpoints.maxFileMB', 'checkpoints.other'])
+  })
+
   it('reports every problem at once', () => {
     const result = validateConfig({ version: 3, server: { url: 'x y' }, model: { images: 0 }, options: { commandsNetwork: 'no' } })
     expect(result.ok).toBe(false)
@@ -367,6 +377,10 @@ describe('configHash', () => {
     ]
     const hashes = new Set([configHash(GOOD), ...variants.map((variant) => configHash(variant))])
     expect(hashes.size).toBe(variants.length + 1)
+  })
+
+  it('does not change with the checkpoint settings, which change nothing of dsh\'s', () => {
+    expect(configHash({ ...GOOD, checkpoints: { keepDays: 3 } })).toBe(configHash(GOOD))
   })
 
   it('changes with the other facts', () => {

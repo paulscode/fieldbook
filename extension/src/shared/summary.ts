@@ -30,3 +30,9 @@ export function duration(ms: number): string {
 export function count(value: number): string {
   return value.toLocaleString('en-US')
 }
+
+/** "3 files changed (+42 −7)": what a turn changed in the folder, from its checkpoints. */
+export function changedText(view: { readonly filesTotal: number; readonly added: number; readonly removed: number }): string {
+  const files = view.filesTotal === 1 ? '1 file changed' : `${count(view.filesTotal)} files changed`
+  return view.added + view.removed === 0 ? files : `${files} (+${count(view.added)} −${count(view.removed)})`
+}

@@ -9,6 +9,8 @@ import type { ServerFacts } from '../../src/host/outcrop/phases.ts'
 import * as words from '../../src/host/panel/blockers.ts'
 import type { Activity } from '../../src/host/sessions/projector.ts'
 import { MODES, NO_SESSIONS } from '../../src/shared/model.ts'
+import type { TurnCheckpoint } from '@fieldbook/shared'
+import { checkpointsView, offText } from '../../src/host/checkpoints/view.ts'
 import type { ApprovalItem, Conversation, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionsView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
 
 /** The page's clock is fixed here: 14:02 on 2 December 2026, UTC. */
@@ -226,6 +228,7 @@ export function base(extra: Partial<PanelState> = {}): PanelState {
     notices: [],
     settings: { sendWithEnter: true, showThinking: 'folded' },
     sessions: NO_SESSIONS,
+    checkpoints: undefined,
     ...extra,
   }
 }
@@ -641,7 +644,103 @@ export const SESSIONS: readonly Fixture[] = [
   },
 ]
 
-export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS]
+/** What a turn changed, from the agent's checkpoints, as the agent gives it: the host's own view makes the panel's. */
+function checkpoint(turn: number, extra: Partial<TurnCheckpoint> = {}): TurnCheckpoint {
+  return {
+    sessionId: 'session-1',
+    turn,
+    state: 'done',
+    problem: null,
+    message: null,
+    startedAt: secondsAgo(200),
+    endedAt: secondsAgo(10),
+    files: [
+      { path: 'src/net/retry.ts', status: 'modified', added: 6, removed: 2, protected: false },
+      { path: 'tests/net.test.ts', status: 'modified', added: 30, removed: 5, protected: false },
+      { path: 'tests/fixtures/slow-server.ts', status: 'added', added: 6, removed: 0, protected: false },
+    ],
+    filesTotal: 3,
+    added: 42,
+    removed: 7,
+    protectedFiles: [],
+    protectedGit: [],
+    newRepos: [],
+    skipped: [],
+    late: false,
+    overlap: null,
+    undoneAt: null,
+    ...extra,
+  }
+}
+
+const AVAILABLE = { available: true, problem: null, message: null } as const
+
+/** Two finished turns, the second the one the checkpoints describe. */
+function twoTurns(): Item[] {
+  return [...finishedTurn(), user('Now add a regression test.', { turn: 2 }), edit('tests/net.test.ts', { turn: 2 }), answer('Added a test that fails without the fix.', { turn: 2 }), summary({ turn: 2, id: 's:2' })]
+}
+
+/** What each turn changed (PLAN §4.6): the turn summary with Review and Undo, its warnings and its limits. */
+export const CHECKPOINTS: readonly Fixture[] = [
+  {
+    name: 'changes',
+    about: 'the turn summary says what each turn changed however it changed it, with Review, Undo and "Undo and branch"',
+    state: base({
+      conversation: conversation(twoTurns()),
+      sessions: { ...NO_SESSIONS, can: ALL_CAN },
+      checkpoints: checkpointsView(AVAILABLE, [checkpoint(1, { files: [{ path: 'src/net/retry.ts', status: 'modified', added: 6, removed: 2, protected: false }], filesTotal: 1, added: 6, removed: 2, undoneAt: secondsAgo(30) }), checkpoint(2)], (turn) => turn > 1, 5),
+    }),
+  },
+  {
+    name: 'changes-protected',
+    about: 'a turn that changed files other programs run, with the limits that bite: a large file, another session, a late snapshot',
+    state: base({
+      conversation: conversation(finishedTurn()),
+      checkpoints: checkpointsView(
+        AVAILABLE,
+        [
+          checkpoint(1, {
+            files: [
+              { path: '.vscode/tasks.json', status: 'modified', added: 1, removed: 1, protected: true },
+              { path: 'src/net/retry\u202Egnp.ts', status: 'modified', added: 6, removed: 2, protected: false },
+              { path: 'assets/logo.png', status: 'added', added: null, removed: null, protected: false },
+              { path: 'old/notes.txt', status: 'deleted', added: 0, removed: 12, protected: false },
+            ],
+            filesTotal: 4,
+            added: 7,
+            removed: 15,
+            protectedFiles: ['.vscode/tasks.json'],
+            protectedGit: ['.git/config', '.git/hooks/pre-commit'],
+            skipped: ['data/dump.sql'],
+            late: true,
+            overlap: { sessions: 1, backgroundCommands: false },
+          }),
+        ],
+        () => false,
+        5,
+      ),
+    }),
+  },
+  {
+    name: 'changes-pending',
+    about: 'the snapshot of a turn\'s end still being taken, and a turn with no checkpoint, which says why',
+    state: base({
+      conversation: conversation([...finishedTurn(), user('And the docs?', { turn: 2 }), answer('Updated the README.', { turn: 2 }), summary({ turn: 2, id: 's:2', filesChanged: ['README.md'] })]),
+      checkpoints: checkpointsView(AVAILABLE, [checkpoint(1, { state: 'unavailable', problem: 'too-many-files', files: [], filesTotal: 0, added: 0, removed: 0 }), checkpoint(2, { state: 'running', endedAt: null, files: [], filesTotal: 0 })], () => true, 5),
+    }),
+  },
+  {
+    name: 'undo-off',
+    about: 'undo is off: git is not installed, and the panel says so',
+    state: base({
+      conversation: conversation(finishedTurn()),
+      checkpoints: checkpointsView({ available: false, problem: 'no-git', message: null }, [], () => false, 5),
+      notices: [{ id: 'checkpoints-off', tone: 'info', text: offText({ available: false, problem: 'no-git', message: null }) ?? '', actions: [] }],
+    }),
+  },
+]
+
+export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS, ...CHECKPOINTS]
 
 export function fixture(name: string): PanelState {
   const found = FIXTURES.find((each) => each.name === name)
