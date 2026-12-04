@@ -1215,6 +1215,7 @@ button.tool-line:hover:not(:disabled) {
 /* --- The title, which opens the sessions list --- */
 
 .title-button {
+  min-height: 24px;
   font: inherit;
   font-weight: 600;
   color: var(--vscode-foreground);
@@ -1527,4 +1528,16 @@ button.danger {
   background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
   border: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border, var(--vscode-contrastBorder)));
   box-shadow: 0 0 8px 2px var(--vscode-widget-shadow, transparent);
+}
+
+/* A folder's name can be long: the choice stays within the side bar, and the full path is in each option's title. */
+.folder-row {
+  display: flex;
+  min-width: 0;
+}
+
+.folder-choice {
+  min-width: 0;
+  width: 100%;
+  text-overflow: ellipsis;
 }

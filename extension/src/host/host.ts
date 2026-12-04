@@ -53,7 +53,7 @@ import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
 import { conversationMarkdown, planDocument } from './sessions/export.ts'
-import { sessionRows, withDescendants } from './sessions/list.ts'
+import { isUnread, sessionRows, withDescendants } from './sessions/list.ts'
 import { approvalSource, editedQueued, emptyProjection, interactionFor, project, turnEndSeq } from './sessions/projector.ts'
 import { SeenSessions } from './sessions/seen.ts'
 import { promptParts } from './sessions/prompt.ts'
@@ -463,6 +463,31 @@ export class FieldbookHost {
     this.environmentChanged()
   }
 
+  /**
+   * In a workspace of several folders: the next session starts in this one. The panel moves there, to a new session
+   * (the one it showed goes on in the agent, in its own folder: a session's folder never changes). Only one of the
+   * workspace's folders.
+   */
+  async newSessionIn(path: string): Promise<void> {
+    const folder = this.#env.folder()
+    const roots = folder.kind === 'ok' ? (folder.roots ?? [folder.path]) : folder.kind === 'choose' ? folder.roots : []
+    if (!roots.includes(path)) {
+      this.#env.log.warn('The panel asked for a folder that is not one of the workspace\'s: nothing was changed.')
+      return
+    }
+    if (folder.kind === 'ok' && folder.path === path) {
+      if (this.#controller !== undefined && !isBlank(this.#controller)) this.#leaveSession()
+      this.#refresh()
+      return
+    }
+    this.#fresh = path
+    await this.#env.useFolder(path)
+    await this.#leaveFolder()
+  }
+
+  /** A folder chosen for a new session: the panel shows none of its sessions when it moves there. */
+  #fresh: string | undefined
+
   /** An intent from the panel. */
   async handle(intent: Intent): Promise<void> {
     try {
@@ -505,6 +530,9 @@ export class FieldbookHost {
           return
         case 'loadOlder':
           await this.#controller?.loadOlder()
+          return
+        case 'newSessionIn':
+          await this.newSessionIn(intent.path)
           return
         case 'pickFile':
           await this.#pickFile()
@@ -940,6 +968,16 @@ export class FieldbookHost {
       return
     }
     if (listed.cwd === undefined) return
+    // Another folder of this workspace: the panel moves there, and opens it (its folder stays its own).
+    const root = await this.#workspaceRoot(listed.cwd)
+    if (root !== undefined) {
+      await this.#env.remember(sessionKey(root), sessionId)
+      this.#list = { ...this.#list, shown: false }
+      this.#search = undefined
+      await this.#env.useFolder(root)
+      await this.#leaveFolder()
+      return
+    }
     const name = showControls(basename(listed.cwd) || listed.cwd)
     const sure = await this.#env.confirm(`Open the folder "${name}" in a new window?`, `${showControls(listed.cwd)}\n\nThe session is another folder's: it opens there, in a window of its own.`, 'Open folder')
     if (!sure) return
@@ -1715,6 +1753,23 @@ export class FieldbookHost {
     if (sessionId !== this.#controller?.sessionId) await this.#open(sessionId)
   }
 
+  /** The folder of this workspace's several a session's folder is (by its name, or its real path, which is dsh's). */
+  async #workspaceRoot(cwd: string): Promise<string | undefined> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok' || folder.several !== true) return undefined
+    for (const root of folder.roots ?? []) {
+      if (root === folder.path) continue
+      if (cwd === root || cwd === (await realPathOf(root))) return root
+    }
+    return undefined
+  }
+
+  /** A session's folder is one of this workspace's (the one the panel works on, or another of its several). */
+  #inWorkspace(cwd: string | undefined): boolean {
+    const folder = this.#env.folder()
+    return this.#inFolder(cwd) || (cwd !== undefined && folder.kind === 'ok' && (folder.roots ?? []).includes(cwd))
+  }
+
   /** A session's folder (dsh names it by its real path) is the one the panel works on. */
   #inFolder(cwd: string | undefined): boolean {
     const folder = this.#env.folder()
@@ -1804,7 +1859,10 @@ export class FieldbookHost {
     }
     if (backend.state.kind !== 'ready') return
     await this.#loadSessions(backend)
-    const last = this.#lastSession(folder.path)
+    // Moved here to start a new session: none is opened.
+    const fresh = this.#fresh === folder.path
+    this.#fresh = undefined
+    const last = fresh ? undefined : this.#lastSession(folder.path)
     if (last !== undefined && this.#controller === undefined) {
       await this.#open(last).catch((error: unknown) => this.#env.log.warn(`Could not open the session this folder last had: ${message(error)}`))
     }
@@ -2230,7 +2288,7 @@ export class FieldbookHost {
     const all = [...this.#sessions.values()].filter((session) => !this.#isDeleted(session.sessionId) && !this.#archived.has(session.sessionId))
     const stands = new Map<string, SessionStand>()
     for (const session of all) {
-      if (session.parentSessionId !== undefined || !this.#inFolder(session.cwd)) continue
+      if (session.parentSessionId !== undefined || !this.#inWorkspace(session.cwd)) continue
       // The open session's own turn, as its events say; the others', as dsh's list says.
       const running = session.sessionId === this.#controller?.sessionId ? this.#controller.projection.conversation.running : session.running
       const busy = running || all.some((child) => child.parentSessionId === session.sessionId && child.running)
@@ -2246,7 +2304,11 @@ export class FieldbookHost {
       })
     }
     const needs = [...stands.entries()].filter(([, stand]) => stand.waiting !== undefined).length
-    const unread = this.#state.sessions.rows.filter((row) => row.inFolder && row.parentId === undefined && row.unread && !row.current && row.status !== 'waiting').length
+    const seen = this.#seen.all
+    const unread = all.filter((session) => {
+      const stand = stands.get(session.sessionId)
+      return stand !== undefined && session.sessionId !== this.#controller?.sessionId && stand.waiting === undefined && isUnread(session, seen.get(session.sessionId), stand.busy ? 'running' : 'finished')
+    }).length
     const key = `${needs}:${unread}`
     if (key !== this.#badge) {
       this.#badge = key
@@ -2669,7 +2731,8 @@ async function realFacts(path: string | undefined, folder: string | undefined): 
 
 function folderView(folder: ReturnType<HostEnvironment['folder']>): PanelState['folder'] {
   if (folder.kind !== 'ok') return undefined
-  return { path: folder.path, name: basename(folder.path) || folder.path, several: folder.several === true }
+  const roots = folder.several === true ? (folder.roots ?? []).map((path) => ({ path, name: basename(path) || path })) : []
+  return { path: folder.path, name: basename(folder.path) || folder.path, several: folder.several === true, roots }
 }
 
 /**

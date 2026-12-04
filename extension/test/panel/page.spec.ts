@@ -225,7 +225,7 @@ test('a patch that does not follow the last is not applied: the page asks for th
 test('the folder chosen after the page opened reaches it', async ({ page }) => {
   const panel = await openPanel(page, DARK)
   await panel.state(fixture('done'))
-  await panel.patch([{ op: 'set', key: 'folder', value: { path: '/home/you/other', name: 'other', several: true } }])
+  await panel.patch([{ op: 'set', key: 'folder', value: { path: '/home/you/other', name: 'other', several: true, roots: [] } }])
   await expect(page.locator('.folder-line')).toContainText('Folder: other')
 })
 

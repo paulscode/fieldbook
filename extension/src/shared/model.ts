@@ -795,6 +795,8 @@ export interface FolderView {
   readonly name: string
   /** The workspace has several folders: this one was chosen, and another can be. */
   readonly several: boolean
+  /** The workspace's folders, when it has several: a new session is started in the one chosen among them. */
+  readonly roots: readonly { readonly path: string; readonly name: string }[]
 }
 
 /** Everything the panel draws. */

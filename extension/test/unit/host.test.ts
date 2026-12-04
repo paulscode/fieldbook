@@ -576,7 +576,7 @@ describe('a message, its answer, and an approval, through the host', () => {
     env.willChoose('/home/you/other')
     await h.handle({ type: 'action', action: 'chooseFolder' })
     await until(() => h.state.blocker === undefined && backend.state.kind === 'ready', 'the start')
-    expect(h.state.folder).toEqual({ path: '/home/you/other', name: 'other', several: true })
+    expect(h.state.folder).toEqual({ path: '/home/you/other', name: 'other', several: true, roots: [] })
     await h.send('Hello', [])
     expect(backend.created.at(-1)?.cwd).toBe('/home/you/other')
     const first = h.state.conversation?.sessionId

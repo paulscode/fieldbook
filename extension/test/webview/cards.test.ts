@@ -139,7 +139,7 @@ describe("the session's mode, in the message box", () => {
     composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }, { mode: 'askBeforeEdits', ...MODES.askBeforeEdits }], newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true }, meter: { compact: true, continueNew: true } },
     notices: [],
     settings: SETTINGS,
-    folder: { path: FOLDER, name: 'project', several: false },
+    folder: { path: FOLDER, name: 'project', several: false, roots: [] },
     privacy: [],
     sessions: NO_SESSIONS,
     checkpoints: undefined,
@@ -174,7 +174,7 @@ describe('the folder, named in the panel', () => {
     composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }], newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true }, meter: { compact: true, continueNew: true } },
     notices: [],
     settings: SETTINGS,
-    folder: { path: FOLDER, name: 'project', several: false },
+    folder: { path: FOLDER, name: 'project', several: false, roots: [] },
     privacy: [],
     sessions: NO_SESSIONS,
     checkpoints: undefined,
@@ -187,7 +187,7 @@ describe('the folder, named in the panel', () => {
   it('says which folder, with a way to choose another when the workspace has several', () => {
     expect(text(base())).toContain('Folder: project')
     expect(text(base())).not.toContain('Change')
-    expect(text({ ...base(), folder: { path: FOLDER, name: 'project', several: true } })).toContain('Folder: project Change')
+    expect(text({ ...base(), folder: { path: FOLDER, name: 'project', several: true, roots: [] } })).toContain('Folder: project Change')
   })
 
   it('says where the agent works when it moved out of the folder', () => {
@@ -393,7 +393,7 @@ describe('the sessions list and the waiting messages, drawn', () => {
     composer: { enabled: true, placeholder: 'Ask Fieldbook…', offered: [], modes: [{ mode: 'edit', ...MODES.edit }, { mode: 'plan', ...MODES.plan }], newSession: { mode: 'edit', thinking: false, keepGoing: false }, keepGoing: false, goalRounds: 12, costs: [], attach: { images: true, problems: true, changes: true }, meter: { compact: true, continueNew: true } },
     notices: [],
     settings: SETTINGS,
-    folder: { path: FOLDER, name: 'project', several: false },
+    folder: { path: FOLDER, name: 'project', several: false, roots: [] },
     privacy: [],
     sessions: NO_SESSIONS,
     checkpoints: undefined,

@@ -103,6 +103,11 @@ export type Intent =
   | { readonly type: 'action'; readonly action: ActionId; readonly target?: string | undefined }
   /** Show older history. */
   | { readonly type: 'loadOlder' }
+  /**
+   * In a workspace of several folders, start the next session in this one (one of `folder.roots`): the panel moves
+   * there, to a new session. The host takes only a folder of the workspace.
+   */
+  | { readonly type: 'newSessionIn'; readonly path: string }
   /** Pick a file of the folder to attach (VS Code's own picker): it joins what the message box offers. */
   | { readonly type: 'pickFile' }
   /**
@@ -507,6 +512,10 @@ function parseIntent(value: unknown): Intent | undefined {
     case 'goal': {
       const action = value['action']
       return action === 'pause' || action === 'resume' || action === 'clear' ? { type: 'goal', action } : undefined
+    }
+    case 'newSessionIn': {
+      const path = value['path']
+      return isShortText(path) ? { type: 'newSessionIn', path } : undefined
     }
     case 'stop':
     case 'loadOlder':

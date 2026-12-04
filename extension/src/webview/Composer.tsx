@@ -202,6 +202,7 @@ export function Composer({
           }}
         />
       </div>
+      <FolderChoice state={state} send={send} />
       <div className="composer-row">
         <span className="composer-choices">
           <ModeChoice state={state} send={send} newSession={newSession} ask={setAsking} />
@@ -503,6 +504,27 @@ export function modeSwitchCost(state: PanelState, to: Mode): string | undefined 
   const speed = state.server?.readsPerSecond
   const time = used === undefined || used <= 0 || speed === undefined || speed <= 0 ? '' : `: about ${aboutDuration(used / speed)}`
   return `${to === 'plan' ? 'Plan mode' : 'Leaving plan mode'} makes the server read this conversation again at the next step${time}.`
+}
+
+/**
+ * In a workspace of several folders, the folder a new session starts in (PLAN §6, multi-root): chosen before its first
+ * message. A session's folder never changes; choosing another moves the panel there, to a new session.
+ */
+function FolderChoice({ state, send }: { state: PanelState; send: Send }) {
+  const folder = state.folder
+  const conversation = state.conversation
+  if (folder === undefined || !folder.several || folder.roots.length < 2 || (conversation !== undefined && (conversation.items.length > 0 || conversation.running))) return null
+  return (
+    <div className="folder-row">
+      <select className="folder-choice" aria-label="Folder of the new session" title="The folder this session works on: it cannot change once the session has started" value={folder.path} disabled={!state.composer.enabled} onChange={(event) => send({ type: 'newSessionIn', path: event.target.value })}>
+        {folder.roots.map((root) => (
+          <option key={root.path} value={root.path} title={root.path}>
+            In {root.name}
+          </option>
+        ))}
+      </select>
+    </div>
+  )
 }
 
 /** The session's own mode, as dsh says: one the panel does not offer is drawn as such, in red, and not to be chosen. */

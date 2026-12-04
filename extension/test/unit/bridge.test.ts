@@ -110,7 +110,7 @@ describe('a button that says what it acts on', () => {
 describe('patches between host and panel', () => {
   it('carry every field of the state: the folder chosen, and what the configuration means for privacy', () => {
     const before = state(undefined)
-    const after = state(undefined, { folder: { path: '/home/you/b', name: 'b', several: true }, privacy: ['VS Code is set to use a proxy.'] })
+    const after = state(undefined, { folder: { path: '/home/you/b', name: 'b', several: true, roots: [] }, privacy: ['VS Code is set to use a proxy.'] })
     const patches = roundTrip(before, after)
     expect(patches.map((patch) => (patch.op === 'set' ? patch.key : patch.op))).toEqual(['folder', 'privacy'])
   })

@@ -221,7 +221,7 @@ const MODE_OPTIONS = (['edit', 'askBeforeEdits', 'plan'] as const).map((mode) =>
 export function base(extra: Partial<PanelState> = {}): PanelState {
   return {
     blocker: undefined,
-    folder: { path: FOLDER, name: 'project', several: false },
+    folder: { path: FOLDER, name: 'project', several: false, roots: [] },
     privacy: [],
     agent: { state: 'ready', dshVersion: '0.2.2-rc.5' },
     server: { host: HOST, state: 'ok', preset: 'speed', readsPerSecond: 196, checkedAt: secondsAgo(4) },
@@ -835,7 +835,19 @@ export const CONVERSATIONS: readonly Fixture[] = [
   },
 ]
 
-export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS, ...CHECKPOINTS, ...CONTEXT, ...GOALS, ...CONVERSATIONS]
+/** Workspaces of several folders: the folder a new session starts in, chosen before its first message. */
+const ROOTS = [
+  { path: FOLDER, name: 'project' },
+  { path: '/home/you/project-docs', name: 'project-docs' },
+  { path: '/home/you/a-folder-with-a-rather-long-name-for-a-side-bar', name: 'a-folder-with-a-rather-long-name-for-a-side-bar' },
+]
+
+export const FOLDERS: readonly Fixture[] = [
+  { name: 'several-folders-new', about: 'a workspace of three folders: a new session, with the folder it starts in', state: base({ folder: { path: FOLDER, name: 'project', several: true, roots: ROOTS } }) },
+  { name: 'several-folders-open', about: 'a session of one of three folders: its folder is its own, and another is chosen with Change', state: base({ folder: { path: FOLDER, name: 'project', several: true, roots: ROOTS }, conversation: conversation(finishedTurn()) }) },
+]
+
+export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS, ...CHECKPOINTS, ...CONTEXT, ...GOALS, ...CONVERSATIONS, ...FOLDERS]
 
 export function fixture(name: string): PanelState {
   const found = FIXTURES.find((each) => each.name === name)

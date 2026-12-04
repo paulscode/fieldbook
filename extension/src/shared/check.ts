@@ -293,7 +293,7 @@ const isBlocker = record<Blocker>({
   details: arrayOf(isString),
   actions: arrayOf(isAction),
 })
-const isFolder = record<FolderView>({ path: isString, name: isString, several: isBoolean })
+const isFolder = record<FolderView>({ path: isString, name: isString, several: isBoolean, roots: arrayOf(record<FolderView['roots'][number]>({ path: isString, name: isString })) })
 const isAgent = record<AgentView>({ state: oneOf('off', 'starting', 'ready', 'reconnecting', 'failed'), dshVersion: optional(isString) })
 const isServer = record<ServerView>({
   host: isString,
