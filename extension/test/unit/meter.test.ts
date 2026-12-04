@@ -97,3 +97,45 @@ describe('chats take none of the work only an agent session can do', () => {
     await h.host.dispose()
   })
 })
+
+describe('"Continue in a new session" keeps what the person chose', () => {
+  it('continues a Plan session in Plan, and an Ask-before-edits one in Ask before edits, asking nothing', async () => {
+    for (const mode of ['plan', 'askBeforeEdits'] as const) {
+      const h = harness()
+      await h.host.start()
+      await h.host.send('Plan the refactor.', [], 'queue', { mode, thinking: false })
+      await until(() => h.host.state.conversation?.running === false && (h.host.state.conversation?.items.length ?? 0) > 1, 'the turn')
+      const first = h.host.state.conversation?.sessionId
+      await h.host.act('continueNew')
+      await until(() => h.host.state.conversation?.sessionId !== first, 'the new session')
+      expect(h.backend.created.map((made) => made.mode)).toEqual([mode, mode])
+      expect(h.dialogs).toEqual([])
+      await h.host.dispose()
+    }
+  })
+
+  it('takes the text of the turn its request opened, not of a turn that ended after it', async () => {
+    const h = await longSession()
+    const first = h.host.state.conversation?.sessionId ?? ''
+    await h.host.act('continueNew')
+    // Another turn, nobody's message (a background command finished), ends right after the summary's.
+    h.backend.record(first, 'turn/start', { turn: 9 })
+    h.backend.record(first, 'assistant/message', { turn: 9, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'The build finished.' }] } })
+    h.backend.record(first, 'turn/end', { turn: 9, reason: { kind: 'completed' } })
+    await until(() => h.host.state.conversation?.sessionId !== first, 'the new session')
+    expect(h.backend.prompts.at(-1)?.parts).toEqual(handoffPrompt(`You said: ${HANDOFF_REQUEST}`))
+    await h.host.dispose()
+  })
+
+  it('refuses while the session has a goal still going', async () => {
+    const h = harness({ settings: { sessionBudgetTokens: 1000 } })
+    await h.host.start()
+    await h.host.send('Make every test pass.', [], 'queue', { mode: 'edit', thinking: false }, true)
+    await until(() => h.host.state.conversation?.goal !== undefined && !h.host.state.conversation.running, 'the goal')
+    const prompts = h.backend.prompts.length
+    await h.host.act('continueNew')
+    expect(h.backend.prompts).toHaveLength(prompts)
+    expect(h.host.state.notices.some((notice) => notice.text.startsWith('This session has a goal that is still going'))).toBe(true)
+    await h.host.dispose()
+  })
+})

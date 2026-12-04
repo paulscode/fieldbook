@@ -239,8 +239,9 @@ What it holds to, where the code does it:
 
 - Its tooltip says how much of the window the session takes and how long a re-read would take. Past
   `fieldbook.sessionBudgetTokens` (60,000), between turns, the panel says the session is long, with **Continue in a
-  new session** (the agent is asked for a summary in a turn of its own; once it ends, a new session in the same
-  folder, mode and thinking starts from it, quoted line by line as the agent's under one line of Fieldbook's, never
+  new session** (the agent is asked for a summary in a turn of its own; once that turn, found by the request's own
+  words, ends, a new session in the same folder, mode (Plan and Ask before edits included; a Full access session's
+  in the mode new sessions get) and thinking starts from it; refused while the session's goal is still going, quoted line by line as the agent's under one line of Fieldbook's, never
   as the person's words), **Compact now**, and Not now (for that session). Both are also beside the meter and in the
   palette.
 - **Compact now** is dsh's own compaction, between turns only (dsh refuses while a turn runs), once VS Code's dialog

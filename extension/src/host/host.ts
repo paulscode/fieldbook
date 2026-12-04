@@ -2219,6 +2219,11 @@ export class FieldbookHost {
       return
     }
     if (conversation.items.length === 0) return
+    // A goal still going would start its next round in the old session meanwhile: the person decides first.
+    if (conversation.goal !== undefined && conversation.goal.phase === 'active') {
+      this.#notice(words.failedAction('continueNew', 'This session has a goal that is still going: pause or clear it first, then continue in a new session.'))
+      return
+    }
     this.#handoff = { sessionId: controller.sessionId, ended: conversation.items.filter((item) => item.kind === 'summary').length, starting: false }
     try {
       await controller.send([{ type: 'text', text: HANDOFF_REQUEST }], 'queue')
@@ -2242,15 +2247,21 @@ export class FieldbookHost {
     const conversation = controller.projection.conversation
     const summaries = conversation.items.filter((item) => item.kind === 'summary')
     if (conversation.running || summaries.length <= handoff.ended) return
+    // The turn Fieldbook's request opened, found by its words: not whichever turn ended last. Until it has ended, the
+    // panel waits.
+    const asked = conversation.items.findLast((item) => item.kind === 'user' && item.text === HANDOFF_REQUEST)
+    const last = asked === undefined ? undefined : summaries.findLast((item) => item.turn === asked.turn)
+    if (last === undefined) return
     handoff.starting = true
-    const last = summaries.at(-1)
     const written = last?.kind === 'summary' && last.outcome === 'completed' ? conversation.items.findLast((item) => item.kind === 'text' && item.turn === last.turn && !item.streaming) : undefined
     try {
       if (written?.kind !== 'text' || written.text.trim() === '') {
         this.#notice(words.failedAction('continueNew', 'The agent did not write a summary, so no new session was started. Try again, or start one yourself.'))
         return
       }
-      const mode = conversation.mode !== undefined && offeredModes(this.#env.settings()).some((option) => option.mode === conversation.mode) && conversation.mode !== 'fullAccess' && conversation.mode !== 'plan' ? conversation.mode : modeAfterPlan(this.#env.settings())
+      // The same mode, Plan and Ask before edits included: never a wider one than the person chose. A session in Full
+      // access continues in the mode new sessions get (Full access is asked for each time).
+      const mode = conversation.mode !== undefined && conversation.mode !== 'fullAccess' && offeredModes(this.#env.settings()).some((option) => option.mode === conversation.mode) ? conversation.mode : this.#env.settings().defaultMode
       const next = await this.#create(mode, conversation.thinking, 'agent')
       if (next !== undefined) await next.send(handoffPrompt(written.text), 'queue')
     } finally {
