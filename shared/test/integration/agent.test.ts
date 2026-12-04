@@ -5,7 +5,7 @@ import { createServer } from 'node:net'
 import { hostname } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { agentStatus, findOrStartAgent, setAgentSubagentLimit, stopAgent } from '../../src/agent/client.ts'
+import { agentStatus, findOrStartAgent, setAgentSubagentLimit, stopAgent, stopAgentIfIdle } from '../../src/agent/client.ts'
 import type { AgentConnection, AgentError } from '../../src/agent/client.ts'
 import { agentFiles, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
 import { resolveDshLauncher, writeInstall } from '../../src/agent/install.ts'
@@ -224,6 +224,26 @@ describe.skipIf(settings === undefined)('the shared agent, with the pinned dsh',
     await cancelTurn(gw, sessionId)
     gw.close()
     expect(await stopAgent(target.paths, { timeoutMs: 30_000 })).toBe('stopped')
+  })
+
+  it('stops only if idle, as the supervisor decides: never with a turn running, at once without one', async () => {
+    const target = await home()
+    const connection = await connect(target)
+    const gw = await GatewayClient.signIn(connection.launchUrl)
+    const { sessionId } = await createSession(gw, { cwd: target.project })
+    await promptSession(gw, { sessionId, content: `Wait. ${scripted('bash', { description: 'Wait', command: 'sleep 30' })}` })
+    await eventually(async () => (await sessionState(gw, sessionId)).running, 30_000, 'the turn to run')
+    expect(await stopAgentIfIdle(target.paths)).toBe('busy')
+    // Still there, and still letting clients in: the refusal left it ready.
+    expect(isAlive(connection.status.supervisorPid)).toBe(true)
+    expect((await agentStatus(target.paths))?.state).toBe('ready')
+    expect((await sessionState(gw, sessionId)).running).toBe(true)
+    await cancelTurn(gw, sessionId)
+    await eventually(async () => !(await sessionState(gw, sessionId)).running, 30_000, 'the turn to end')
+    gw.close()
+    expect(await stopAgentIfIdle(target.paths)).toBe('stopped')
+    expect(isAlive(connection.status.supervisorPid)).toBe(false)
+    expect(await stopAgentIfIdle(target.paths)).toBe('not-running')
   })
 
   it('starts dsh again when it is killed', async () => {

@@ -217,7 +217,7 @@ export { DEFAULT_RESTART_POLICY } from './agent/restart.ts'
 export type { RestartPolicy } from './agent/restart.ts'
 export { serveAgent } from './agent/supervisor.ts'
 export type { AgentStatus, ServeAgentOptions, ServeOutcome } from './agent/supervisor.ts'
-export { AgentError, agentStatus, findAgent, findOrStartAgent, setAgentSubagentLimit, stopAgent } from './agent/client.ts'
+export { AgentError, agentStatus, findAgent, findOrStartAgent, setAgentSubagentLimit, stopAgent, stopAgentIfIdle } from './agent/client.ts'
 export type { AgentConnection, AgentErrorCode, FindOrStartOptions, SupervisorCommand } from './agent/client.ts'
 
 // Undo's checkpoints (PLAN §4.6): the supervisor keeps them; clients ask through its control socket.

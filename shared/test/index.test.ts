@@ -259,6 +259,7 @@ const PUBLIC_API: string[] = [
   'findOrStartAgent',
   'setAgentSubagentLimit',
   'stopAgent',
+  'stopAgentIfIdle',
   // checkpoints
   'checkpointBefore',
   'checkpointFile',
