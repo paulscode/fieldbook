@@ -351,6 +351,14 @@ export interface ApprovalItem extends ItemBase {
   readonly ruleOffered?: boolean
   /** It was allowed by one of the person's always-allow rules, not by a click: the transcript says so. */
   readonly byRule?: boolean
+  /** A web search or page this folder lets run without asking was allowed so, not by a click. */
+  readonly byFolder?: boolean
+  /**
+   * The file tool's path, as the model wrote it, has a `..` part or starts with `~`: where it lands is worked out by
+   * the system (through links on the way, or in the home folder of whoever runs the agent), and may not be what the
+   * card's path says by its name. No rule answers for it.
+   */
+  readonly pathUnclear?: boolean
 }
 
 /** One question the agent asks. Its texts have their hidden characters named: the model writes them. */
@@ -619,6 +627,13 @@ export interface Composer {
 export interface WebSearchView {
   readonly on: boolean
   readonly state: 'ready' | 'restart' | 'agent-off' | 'no-scope'
+  /** Each search and page waits for the person's OK (the default), or the folder lets them run without asking. */
+  readonly ask: boolean
+  /**
+   * The open agent session's own web tools, fixed when it began: it has them (`on`), its preset has them but the agent
+   * does not load them now (`not-loaded`), or none (`off`). `undefined` with no agent session open.
+   */
+  readonly session?: 'on' | 'off' | 'not-loaded'
 }
 
 /** A notice about the panel rather than the conversation: another folder's session waits for an OK, say. */
@@ -665,6 +680,8 @@ export interface SessionRow {
   readonly archived: boolean
   /** For a subagent's session: the session that started it. It is listed under that one. */
   readonly parentId: string | undefined
+  /** It is in Full access: no sandbox, and it never asks. The list says so, in red. */
+  readonly fullAccess?: boolean
 }
 
 /** The sessions list (the ≡ button, a click on the title, or "Fieldbook: Show Sessions"). */

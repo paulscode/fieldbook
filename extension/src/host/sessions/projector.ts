@@ -47,7 +47,7 @@ import type { TurnFigures } from '../../shared/summary.ts'
 import { canSendAgain, describeFailure } from '../errors.ts'
 import { readPrompt } from './prompt.ts'
 import { resolveWorkdir } from '../paths.ts'
-import { changeOf, detailOf, isOutside, lineChanges, parseArguments, proposedChange, resolvedPath, resultFacts, shortDiffs, shownPath, titleOf, todosOf } from './tools.ts'
+import { changeOf, detailOf, isOutside, isUnclearPath, lineChanges, parseArguments, proposedChange, resolvedPath, resultFacts, shortDiffs, shownPath, titleOf, todosOf } from './tools.ts'
 import type { FileChange, Whereabouts } from './tools.ts'
 
 // --- Input and output ---
@@ -1276,11 +1276,15 @@ class Draft {
     // dsh records it while the call it is about runs: that call (the newest with its ID), when it is known.
     const key = this.#runningCall(callId)
     const id = key === undefined ? `a:x:${askedId}` : `a:${key}`
+    const known = this.#memory.askedItems.has(askedId)
     this.#remember({ askedItems: new Map([...this.#memory.askedItems, [askedId, id]]) })
     const old = this.#find(id, 'approval')
     const toolName = text(data['toolName']) ?? old?.toolName ?? 'tool'
     const joined = [...this.#memory.requestItems.values()].includes(id)
-    this.#put(this.#approvalItem(id, key, callId, toolName, text(data['reason']), old?.time ?? time, old?.state ?? 'waiting', joined))
+    // A second question about the same call (Fieldbook's guard asks after dsh's sandbox did, say) waits for its own
+    // answer: the card is asked again, whatever the first answer was.
+    const again = old !== undefined && !known
+    this.#put(this.#approvalItem(id, key, callId, toolName, text(data['reason']), old?.time ?? time, again ? 'waiting' : (old?.state ?? 'waiting'), joined))
   }
 
   /**
@@ -1293,13 +1297,17 @@ class Draft {
     const args = parseArguments(call?.args ?? '')
     const command = typeof args?.['command'] === 'string' ? args['command'] : undefined
     const path = typeof args?.['file_path'] === 'string' ? args['file_path'] : undefined
-    const subject = command ?? path ?? call?.args ?? ''
+    // A web tool's question is about what it sends: the words searched for, or the page's address.
+    const sent = toolName.startsWith('mcp__') ? (typeof args?.['query'] === 'string' ? args['query'] : typeof args?.['url'] === 'string' ? args['url'] : undefined) : undefined
+    const subject = command ?? path ?? sent ?? call?.args ?? ''
     const said = agentReason(args, reason)
     const fullAccess = args?.['sandbox_permissions'] === 'danger-full-access' || /^escalate sandbox to danger-full-access/i.test(reason ?? '')
     // Where it acts, resolved as dsh will: against the agent's working folder now.
     const runsIn = command === undefined ? undefined : resolveWorkdir(typeof args?.['workdir'] === 'string' ? args['workdir'] : undefined, this.#memory.workdir)
     const file = command === undefined && path !== undefined ? resolvedPath(path, this.#memory.workdir) : undefined
-    const confirmation = fullAccess ? 'full-access' : file !== undefined && isProtectedPath(file, this.#memory.cwd) ? 'protected-file' : undefined
+    // Fieldbook's guard says why it asks: a file other programs run, wherever the path's spelling leads.
+    const guarded = /: other programs run what is in it$/.test(reason ?? '')
+    const confirmation = fullAccess ? 'full-access' : guarded || (file !== undefined && isProtectedPath(file, this.#memory.cwd)) ? 'protected-file' : undefined
     const turn = key === undefined ? undefined : whole(Number(key.split(':')[0]))
     return {
       kind: 'approval',
@@ -1326,6 +1334,7 @@ class Draft {
       state,
       answerable: state === 'waiting' && joined && call !== undefined,
       confirmation,
+      ...(path !== undefined && command === undefined && isUnclearPath(path) ? { pathUnclear: true } : {}),
     }
   }
 
@@ -1544,6 +1553,8 @@ class Draft {
       const old = this.#find(id, 'approval')
       if (old !== undefined) {
         if (old.state === 'waiting') this.#put({ ...old, answerable: old.callKnown })
+        // A new request about a call already answered: dsh asks again (the guard after the sandbox), and it waits.
+        else if (previous === undefined) this.#put(this.#approvalItem(id, key, interaction.callId, interaction.toolName, interaction.reason, old.time, 'waiting', true))
         return
       }
       this.#put(this.#approvalItem(id, key, interaction.callId, interaction.toolName, interaction.reason, this.#memory.now, 'waiting', true))
@@ -1716,6 +1727,8 @@ function queuedOf(inbox: Memory['inbox'], previous: readonly QueuedMessage[]): r
 }
 
 function modeOf(permission: string | undefined, planActive: boolean): Mode | undefined {
+  // No sandbox is said as such, plan mode or not: plan mode's own rules are words to the model, not a sandbox.
+  if (permission === 'danger-full-access') return 'fullAccess'
   if (planActive) return 'plan'
   switch (permission) {
     case 'workspace-write':

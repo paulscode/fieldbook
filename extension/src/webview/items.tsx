@@ -350,6 +350,9 @@ export function TodoList({ todos, label }: { todos: readonly Todo[]; label?: str
 
 function approvalHeading(item: ApprovalItem): string {
   const command = item.toolName === 'bash'
+  if (item.toolName.endsWith('__web_search')) return 'The agent asks to search the web'
+  if (item.toolName.endsWith('__open_page')) return 'The agent asks to open a web page'
+  if (item.toolName.startsWith('mcp__') || item.toolName.endsWith('_mcp_resource') || item.toolName.endsWith('_mcp_resources') || item.toolName.endsWith('_mcp_resource_templates')) return `The agent asks to use ${item.toolName} on your server`
   return item.fullAccess
     ? command
       ? 'The agent wants to run a command outside the sandbox'
@@ -447,7 +450,9 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
     item.state === 'allowed'
       ? item.byRule === true
         ? 'Allowed by your rule.'
-        : 'Allowed once.'
+        : item.byFolder === true
+          ? 'Allowed without asking, as this folder chose.'
+          : 'Allowed once.'
       : item.state === 'denied'
         ? 'Denied.'
         : item.state === 'gone'
@@ -504,6 +509,10 @@ function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
       {item.runsIn !== undefined ? where(item.runsIn, 'In') : null}
       {item.path !== undefined && (item.path !== item.subject || item.realPath !== undefined) ? where(item.path, 'The file') : null}
       {item.outsideFolder ? <div className="approval-warning">⚠ {command ? 'It runs' : 'The file is'} outside this session's folder</div> : null}
+      {item.pathUnclear === true ? (
+        <div className="approval-warning">⚠ Its path has ".." in it, or starts with ~: the system works out where it lands, through any link on the way, and that may not be the file named here</div>
+      ) : null}
+      {/^mcp__/.test(item.toolName) ? <div className="approval-where">What it sends leaves this computer: your server passes it to a public search engine or the page's site.</div> : null}
       {item.background ? <div className="approval-where">It keeps running in the background once allowed.</div> : null}
       {item.change !== undefined ? <ChangeView change={item.change} /> : null}
       {item.changedFilesItRuns.map((path) => (

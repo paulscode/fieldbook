@@ -9,7 +9,7 @@
 // (`.git`, `.vscode`, … — the guard's list), and never in another mode: in "Edit this folder" such a change does not
 // ask, and in Plan nothing should change.
 import { lstat } from 'node:fs/promises'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { isSafeRelative } from '@fieldbook/shared'
 import type { ApprovalItem, Mode } from '../../shared/model.ts'
 import { showControls } from '../../shared/text.ts'
@@ -22,6 +22,9 @@ export const RULES_KEY = 'fieldbook.alwaysAllowRules'
 
 /** Where the approvals a rule answered are remembered, so that the transcript says so when the session is read again. */
 export const BY_RULE_KEY = 'fieldbook.allowedByRule'
+
+/** Where the web asks answered for the person in a folder that searches without asking are remembered. */
+export const BY_FOLDER_KEY = 'fieldbook.allowedByFolder'
 
 /** The most rules kept; the oldest go first. */
 export const MAX_RULES = 200
@@ -82,7 +85,8 @@ export function ruleCandidate(item: ApprovalItem, mode: Mode | undefined): boole
     item.path !== undefined &&
     isAbsolute(item.path) &&
     !item.outsideFolder &&
-    item.realPath === undefined
+    item.realPath === undefined &&
+    item.pathUnclear !== true
   )
 }
 
@@ -90,13 +94,16 @@ export function ruleCandidate(item: ApprovalItem, mode: Mode | undefined): boole
  * The file a rule is for, as it is on disk now: its path relative to the session's folder, both real; or why not.
  * Refused: a path that leads outside the folder, or through a link anywhere on the way (a rule is for one file, not
  * where a link leads), a file that is not a plain file, a file other programs run (`.git`, `.vscode`, …), and a folder
- * that holds VS Code's own storage, where the rules themselves are (`storage`).
+ * that holds VS Code's global storage, the folder above this extension's own (`storage`), where the rules themselves are.
  */
 export async function ruleTarget(path: string, sessionFolder: string, storage: string | undefined): Promise<{ readonly folder: string; readonly path: string } | { readonly refused: string }> {
   if (!isAbsolute(path) || !isAbsolute(sessionFolder)) return { refused: 'its path is not absolute' }
+  // dsh lets the system walk a `..` through any link on the way: what it names cannot be told by its spelling.
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(path)) return { refused: 'its path has a ".." in it, so where it lands cannot be told from its name' }
   const [folder, real] = await Promise.all([realPathOf(sessionFolder), realPathOf(path)])
   if (folder === undefined || real === undefined) return { refused: "the session's folder cannot be found" }
-  if (storage !== undefined && isInside(storage, folder)) return { refused: "this folder holds VS Code's own storage, where the rules are kept" }
+  // VS Code keeps the rules in its global state (state.vscdb), in the folder above this extension's own storage.
+  if (storage !== undefined && isInside(dirname(storage), folder)) return { refused: "this folder holds VS Code's global storage, where the rules are kept" }
   // As written and as it really is, the same place in the folder: no link on the way, nor the file itself a link.
   const named = relative(sessionFolder, path).split(sep).join('/')
   const inFolder = relative(folder, real).split(sep).join('/')

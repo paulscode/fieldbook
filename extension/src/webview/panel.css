@@ -252,6 +252,14 @@ kbd.key {
   font-weight: 600;
 }
 
+/* Said in words, in the theme's text colour, marked with VS Code's error colour (red text fails contrast in some themes). */
+.session-full-access {
+  color: var(--vscode-foreground);
+  font-weight: 600;
+  border-left: 3px solid var(--vscode-errorForeground);
+  padding-left: 3px;
+}
+
 .notice.full-access-on .link {
   color: inherit;
   text-decoration: underline;
@@ -1204,6 +1212,17 @@ button.tool-line:hover:not(:disabled) {
 /* Web search for new sessions in this folder: pressed while it is on. */
 .web-choice.on {
   border-color: var(--vscode-focusBorder);
+}
+
+.web-search {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.web-session {
+  color: var(--vscode-descriptionForeground);
 }
 
 .web-note {

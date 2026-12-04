@@ -324,10 +324,14 @@ const tests: [string, () => Promise<void>][] = [
         await until(() => host.state.composer.modes.some((mode) => mode.mode === 'fullAccess'), 'Full access offered')
         await host.newSession()
         const modes = fake.modes.length
+        const raised = testing.dialogs.length
         await host.handle({ type: 'setMode', mode: 'fullAccess' })
+        // The host raised VS Code's own dialog, which VS Code refused to show here: nothing changed.
+        assert.deepEqual(testing.dialogs.slice(raised), ['Switch this session to Full access?'])
         assert.equal(fake.modes.length, modes)
         assert.notEqual(host.state.conversation?.mode, 'fullAccess')
         await host.handle({ type: 'setWebSearch', on: true })
+        assert.deepEqual(testing.dialogs.slice(raised + 1), ['Turn on web search for new sessions in this folder?'])
         assert.notEqual(host.state.composer.webSearch?.on, true)
       } finally {
         await fieldbook.update('allowFullAccess', undefined, vscode.ConfigurationTarget.Global)

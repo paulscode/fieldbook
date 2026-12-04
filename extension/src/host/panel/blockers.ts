@@ -169,7 +169,6 @@ export function approvalElsewhere(sessionId: string, cwd: string | undefined, he
   return { id: `elsewhere:${sessionId}`, tone: 'info', text: `A session in ${where} is waiting for your ${what}.`, actions: [] }
 }
 
-/** The open session is in a mode the panel does not offer (it was set elsewhere): said in red, with what it means. */
 /**
  * The open session is in Full access: said at the top of the panel, in red, for as long as it is, with the way out.
  * `offered` is false when the person's settings no longer offer it: the session then takes no message until it leaves.
@@ -180,11 +179,12 @@ export function fullAccessOn(offered: boolean): PanelNotice {
     tone: 'error',
     text: offered
       ? 'Full access: this session runs every command without the sandbox and never asks. Its commands can use the network and change every file you can.'
-      : 'Full access: this session runs every command without the sandbox and never asks, and your settings no longer offer it. It takes no message until it leaves Full access.',
+      : 'Full access: this session runs every command without the sandbox and never asks, and your settings no longer offer it. Fieldbook puts it back in "Edit this folder", and it takes no message until then.',
     actions: [{ id: 'leaveFullAccess', label: 'Leave Full access' }],
   }
 }
 
+/** The open session is in a mode the panel does not offer (it was set elsewhere): said in red, with what it means. */
 export function modeNotOffered(label: string, description: string): PanelNotice {
   return {
     id: 'mode-not-offered',

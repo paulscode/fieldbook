@@ -4,7 +4,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import { hasWebTools, isChat, MODES } from '../shared/model.ts'
+import { isChat, MODES } from '../shared/model.ts'
 import type { ContextChip, Mode, PanelState, QueuedMessage, ServerView, WebSearchView } from '../shared/model.ts'
 import { chipDescription, chipLabel } from './items.tsx'
 import { aboutDuration, contextMeter, serverWords, speedLine } from './view.ts'
@@ -204,7 +204,7 @@ export function Composer({
         <span className="facts-left">
           <ServerChip server={state.server} state={state} send={send} />
           <ThinkingChoice state={state} send={send} newSession={newSession} />
-          {!chat && state.composer.webSearch !== undefined ? <WebSearchChoice view={state.composer.webSearch} sessionHasWeb={hasWebTools(state.conversation?.preset)} send={send} /> : null}
+          {!chat && state.composer.webSearch !== undefined ? <WebSearchChoice view={state.composer.webSearch} send={send} /> : null}
         </span>
         <ContextMeter state={state} />
       </div>
@@ -607,22 +607,32 @@ const WEB_WORDS: Readonly<Record<WebSearchView['state'], string>> = {
   'no-scope': 'on, not allowed',
 }
 
+/** What the open session has, in words: its tools were fixed when it began. */
+const SESSION_WEB_WORDS: Readonly<Record<NonNullable<WebSearchView['session']>, string>> = {
+  on: 'this session: web tools on',
+  off: 'this session: no web tools',
+  'not-loaded': 'this session: web tools not loaded',
+}
+
 /**
- * The globe: web search for new agent sessions in this folder (PLAN §3.4), on or off. Turning it on only asks the
- * host, which asks in VS Code's own dialog; off is at once. What the session open now has is said beside it: its
- * tools were fixed when it began.
+ * The globe: web search for new agent sessions in this folder (PLAN §3.4), on or off, and, beside it in words, what the
+ * open session has. Turning it on only asks the host, which asks in VS Code's own dialog; off is at once.
  */
-function WebSearchChoice({ view, sessionHasWeb, send }: { view: WebSearchView; sessionHasWeb: boolean; send: Send }) {
-  const words = view.on ? WEB_WORDS[view.state] : 'off'
+function WebSearchChoice({ view, send }: { view: WebSearchView; send: Send }) {
+  const words = view.on ? `${WEB_WORDS[view.state]}${view.ask ? ', asks first' : ', without asking'}` : 'off'
+  const leaves =
+    "Each search's words leave this computer: your server sends them to public search engines, and a model misled by what it read can put that into a search, in every mode."
   const title = view.on
-    ? `New agent sessions in this folder get your server's web search and page reader. What a page says goes to the model.${sessionHasWeb ? ' This session has them.' : ' This session does not.'} Click to turn it off for new sessions.`
-    : `New agent sessions in this folder get no web tools.${sessionHasWeb ? ' This session has them, from when it began.' : ''} Click to turn web search on: VS Code asks you first.`
+    ? `New agent sessions in this folder get your server's web search and page reader. ${leaves} ${view.ask ? 'Each search waits for your OK.' : 'Searches run without asking.'} Click to turn it off for new sessions.`
+    : `New agent sessions in this folder get no web tools. ${leaves} Click to turn web search on: VS Code asks you first.`
   return (
-    <button type="button" className={`chip-button web-choice${view.on ? ' on' : ''}`} aria-pressed={view.on} title={title} onClick={() => send({ type: 'setWebSearch', on: !view.on })}>
-      <span aria-hidden="true">🌐 </span>
-      Web search: {words}
-      {sessionHasWeb ? <span className="visually-hidden">. This session has the web tools.</span> : null}
-    </button>
+    <span className="web-search">
+      <button type="button" className={`chip-button web-choice${view.on ? ' on' : ''}`} aria-pressed={view.on} title={title} onClick={() => send({ type: 'setWebSearch', on: !view.on })}>
+        <span aria-hidden="true">🌐 </span>
+        Web search: {words}
+      </button>
+      {view.session !== undefined ? <span className={`web-session ${view.session}`}>{SESSION_WEB_WORDS[view.session]}</span> : null}
+    </span>
   )
 }
 

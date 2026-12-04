@@ -25,6 +25,8 @@ export interface FieldbookApi {
     readonly messages: { readonly sent: HostMessage[]; readonly received: unknown[] }
     /** Whether the panel's view is in sight, as VS Code says. */
     visible(): boolean
+    /** The messages of the last dialogs Fieldbook raised (VS Code refuses to show them while its tests run). */
+    readonly dialogs: readonly string[]
   }
 }
 
@@ -198,6 +200,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       },
       messages,
       visible: () => visible,
+      dialogs: environment.dialogs,
     },
   }
 }

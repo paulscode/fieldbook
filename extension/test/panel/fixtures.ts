@@ -758,6 +758,20 @@ const RULE_EDIT = approval({
   ruleOffered: true,
 })
 
+/** A web search Fieldbook's guard asks about: the words it sends. */
+const WEB_ASK = approval({
+  toolName: 'mcp__web__web_search',
+  subject: 'fetch retry backoff site:internal.example',
+  subjectShown: 'fetch retry backoff site:internal.example',
+  fullAccess: false,
+  runsIn: undefined,
+  path: undefined,
+  change: undefined,
+  reason: 'search the web for "fetch retry backoff site:internal.example": the words leave this computer',
+  changedFilesItRuns: [],
+  confirmation: undefined,
+})
+
 /** Chats, web search, Full access and always-allow rules (PLAN §3.4, §4.5, §4.7). */
 export const MODES_AND_RULES: readonly Fixture[] = [
   {
@@ -765,7 +779,7 @@ export const MODES_AND_RULES: readonly Fixture[] = [
     about: 'a new chat: what it is, the selection offered, what it costs a session running beside it',
     state: base({
       conversation: conversation([], { preset: 'fieldbook-chat', mode: 'askBeforeEdits', title: undefined, context: { window: 262_144, used: undefined } }),
-      composer: { ...base().composer, offered: [{ kind: 'selection', path: 'src/net/retry.ts', lines: { start: 40, end: 62 } }], webSearch: { on: true, state: 'ready' }, chatCost: CHAT_COST },
+      composer: { ...base().composer, offered: [{ kind: 'selection', path: 'src/net/retry.ts', lines: { start: 40, end: 62 } }], webSearch: { on: true, state: 'ready', ask: true }, chatCost: CHAT_COST },
     }),
   },
   {
@@ -780,15 +794,15 @@ export const MODES_AND_RULES: readonly Fixture[] = [
         ],
         { preset: 'fieldbook-chat', mode: 'askBeforeEdits', title: 'Explain this code.' },
       ),
-      composer: { ...base().composer, webSearch: { on: true, state: 'ready' } },
+      composer: { ...base().composer, webSearch: { on: true, state: 'ready', ask: true } },
     }),
   },
-  { name: 'web-search-on', about: 'an empty session in a folder with web search on', state: base({ composer: { ...base().composer, webSearch: { on: true, state: 'ready' } } }) },
+  { name: 'web-search-on', about: 'an empty session in a folder with web search on', state: base({ composer: { ...base().composer, webSearch: { on: true, state: 'ready', ask: true } } }) },
   {
     name: 'web-search-restart',
     about: "web search turned on, waiting for the agent to restart; and the agent could not yet",
     state: base({
-      composer: { ...base().composer, webSearch: { on: true, state: 'restart' } },
+      composer: { ...base().composer, webSearch: { on: true, state: 'restart', ask: true } },
       notices: [
         { id: 'restart-agent', tone: 'info', text: "Fieldbook's agent was not restarted: a session is running, here or in another window. Choose Restart agent once it has finished.", actions: [{ id: 'restartAgent', label: 'Restart agent' }] },
         { id: 'web-restart', tone: 'info', text: RESTART_TEXT, actions: [{ id: 'restartAgent', label: 'Restart agent' }] },
@@ -798,7 +812,7 @@ export const MODES_AND_RULES: readonly Fixture[] = [
   {
     name: 'web-search-no-scope',
     about: "web search on, but the server does not let this computer's token use it",
-    state: base({ composer: { ...base().composer, webSearch: { on: true, state: 'no-scope' } }, notices: [{ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [] }] }),
+    state: base({ composer: { ...base().composer, webSearch: { on: true, state: 'no-scope', ask: true } }, notices: [{ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [] }] }),
   },
   {
     name: 'web-tools',
@@ -814,7 +828,7 @@ export const MODES_AND_RULES: readonly Fixture[] = [
         ],
         { preset: 'fieldbook-x' },
       ),
-      composer: { ...base().composer, webSearch: { on: true, state: 'ready' } },
+      composer: { ...base().composer, webSearch: { on: true, state: 'ready', ask: true, session: 'on' } },
     }),
   },
   {
@@ -829,10 +843,29 @@ export const MODES_AND_RULES: readonly Fixture[] = [
   { name: 'approval-rule-offered', about: 'Ask before edits: a change to one file, which a rule can be made for', state: running([RULE_EDIT], WAITING_OK, { mode: 'askBeforeEdits' }) },
   {
     name: 'approval-by-rule',
-    about: 'a change allowed by one of your rules, and one allowed once',
+    about: 'a change allowed by one of your rules, one allowed once, and a search this folder lets run without asking',
     state: base({
-      conversation: conversation([user('Clear the timer.'), { ...RULE_EDIT, id: 'a:rule', state: 'allowed', answerable: false, ruleOffered: false, byRule: true }, { ...RULE_EDIT, id: 'a:once', state: 'allowed', answerable: false, ruleOffered: false }], { mode: 'askBeforeEdits' }),
+      conversation: conversation(
+        [
+          user('Clear the timer.'),
+          { ...RULE_EDIT, id: 'a:rule', state: 'allowed', answerable: false, ruleOffered: false, byRule: true },
+          { ...RULE_EDIT, id: 'a:once', state: 'allowed', answerable: false, ruleOffered: false },
+          { ...WEB_ASK, id: 'a:quiet', state: 'allowed', answerable: false, byFolder: true },
+        ],
+        { mode: 'askBeforeEdits', preset: 'fieldbook-x' },
+      ),
     }),
+  },
+  { name: 'approval-web-search', about: 'a web search waiting for the OK: the words it sends, which leave the computer', state: running([WEB_ASK], WAITING_OK, { preset: 'fieldbook-x' }, { composer: { ...base().composer, webSearch: { on: true, state: 'ready', ask: true, session: 'on' } } }) },
+  {
+    name: 'approval-unclear-path',
+    about: 'a change to a path with "..": the system works out where it lands, and no rule is offered',
+    state: running([{ ...RULE_EDIT, subject: 'l/../config', subjectShown: 'l/../config', path: `${FOLDER}/l/../config`, ruleOffered: false, pathUnclear: true }], WAITING_OK, { mode: 'askBeforeEdits' }),
+  },
+  {
+    name: 'sessions-full-access',
+    about: 'the sessions list: a session in Full access, said in red',
+    state: base({ sessions: { ...NO_SESSIONS, shown: true, can: { search: true, branch: true, archive: true, delete: true }, rows: [sessionRow('s-1', 'Fix the flaky retry test', { current: true }), sessionRow('s-2', 'Deploy script', { status: 'running', fullAccess: true })] } }),
   },
 ]
 

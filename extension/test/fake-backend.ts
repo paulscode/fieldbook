@@ -121,7 +121,7 @@ export class FakeBackend implements AgentBackend {
         parentSessionId: session.parent,
         origin: session.parent === undefined ? undefined : 'subagent',
         title: session.title,
-        projections: session.title === undefined ? {} : { title: session.title },
+        projections: { ...(session.title === undefined ? {} : { title: session.title }), permissions: { currentValue: session.mode === 'fullAccess' ? 'danger-full-access' : session.mode === 'edit' ? 'workspace-write' : 'read-only' } },
       }))
   }
 
@@ -268,6 +268,11 @@ export class FakeBackend implements AgentBackend {
   record(sessionId: string, type: string, data: unknown): void {
     const session = this.#sessions.get(sessionId)
     if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    // A change of permission another client makes is the session's mode from then on, in the list too.
+    const preset = type === 'permission/preset' ? (data as { preset?: unknown }).preset : undefined
+    if (preset === 'danger-full-access') session.mode = 'fullAccess'
+    else if (preset === 'workspace-write') session.mode = 'edit'
+    else if (preset === 'read-only' && session.mode !== 'plan') session.mode = 'askBeforeEdits'
     this.#emit(session, type, data)
   }
 
@@ -443,6 +448,24 @@ export class FakeBackend implements AgentBackend {
   }
 
   async setSubagentLimit(): Promise<void> {}
+
+  /** Give a session another preset, as if it had been made with it. */
+  setPreset(sessionId: string, preset: string): void {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    session.preset = preset
+  }
+
+  /** Sessions taken out of Full access by `leaveFullAccess`, in order. */
+  readonly leftFullAccess: string[] = []
+
+  async leaveFullAccess(sessionId: string): Promise<void> {
+    const session = this.#sessions.get(sessionId)
+    if (session === undefined) throw new Error(`No session ${sessionId}.`)
+    this.leftFullAccess.push(sessionId)
+    session.mode = 'edit'
+    this.#emit(session, 'permission/preset', { preset: 'workspace-write' })
+  }
 
   readonly #jobFollowers = new Map<string, Set<{ onOutput(text: string): void; onEnd(): void }>>()
   /** Jobs whose output a client follows, by ID. */

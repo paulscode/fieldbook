@@ -378,6 +378,11 @@ export class GatewayBackend implements AgentBackend {
     await setAgentSubagentLimit(this.#options.paths, limit)
   }
 
+  async leaveFullAccess(sessionId: string): Promise<void> {
+    const outcome = await this.#call((client) => executeCommand(client, sessionId, `/permission ${PERMISSION.edit}`))
+    if (outcome.kind !== 'success') throw new Error(outcome.text ?? 'dsh did not change the permission of the session.')
+  }
+
   async followJob(sessionId: string, jobId: string, listener: { onOutput(text: string): void; onEnd(): void }): Promise<Disposable> {
     // dsh's job stream: an `opened` frame, `output` batches as the command writes, a `status` once it has settled.
     const stream = await this.#client().openStream(

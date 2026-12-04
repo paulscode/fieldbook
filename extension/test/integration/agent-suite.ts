@@ -127,7 +127,7 @@ export interface HostSuite {
    * What the person's settings say, changed by a test as it goes; how they answer VS Code's dialogs (yes, unless a
    * test says otherwise); each dialog shown; and what the host remembers in VS Code's global storage.
    */
-  readonly person: { settings: Partial<HostSettings>; answer: boolean; readonly dialogs: string[]; readonly memory: Map<string, string | undefined> }
+  readonly person: { settings: Partial<HostSettings>; answer: boolean; choice: number; readonly dialogs: string[]; readonly memory: Map<string, string | undefined> }
   /** Another window's host, on the same home, folder and remembered values: disposed by the caller. */
   makeHost(): FieldbookHost
 }
@@ -138,7 +138,7 @@ export function useHost(settings: IntegrationSettings | undefined): HostSuite {
   let host: FieldbookHost | undefined
   const documents: string[] = []
   const memory = new Map<string, string | undefined>()
-  const person: HostSuite['person'] = { settings: {}, answer: true, dialogs: [], memory }
+  const person: HostSuite['person'] = { settings: {}, answer: true, choice: 0, dialogs: [], memory }
   const environment = (folder: string): HostEnvironment => ({
     folder: () => ({ kind: 'ok', path: folder }),
     chooseFolder: async () => false,
@@ -159,6 +159,10 @@ export function useHost(settings: IntegrationSettings | undefined): HostSuite {
     confirm: async (message) => {
       person.dialogs.push(message)
       return person.answer
+    },
+    choose: async (message) => {
+      person.dialogs.push(message)
+      return person.answer ? person.choice : undefined
     },
     terminal: () => undefined,
     command: async () => undefined,

@@ -236,12 +236,33 @@ export class VsCodeEnvironment implements HostEnvironment {
     await vscode.window.showTextDocument(vscode.Uri.file(path), options)
   }
 
+  /** The last dialogs raised, by their message: for the extension's own tests in VS Code, which refuses to show them. */
+  readonly dialogs: string[] = []
+
+  #raised(message: string): void {
+    this.dialogs.push(message)
+    this.dialogs.splice(0, Math.max(0, this.dialogs.length - 50))
+  }
+
   async confirm(message: string, detail: string, action: string): Promise<boolean> {
+    this.#raised(message)
     try {
       return (await vscode.window.showWarningMessage(message, { modal: true, detail }, action)) === action
     } catch {
       // No dialog could be shown (VS Code refuses dialogs while its tests run): nothing is confirmed.
       return false
+    }
+  }
+
+  async choose(message: string, detail: string, actions: readonly string[]): Promise<number | undefined> {
+    this.#raised(message)
+    try {
+      const chosen = await vscode.window.showWarningMessage(message, { modal: true, detail }, ...actions)
+      const index = chosen === undefined ? -1 : actions.indexOf(chosen)
+      return index === -1 ? undefined : index
+    } catch {
+      // No dialog could be shown (VS Code refuses dialogs while its tests run): nothing is chosen.
+      return undefined
     }
   }
 

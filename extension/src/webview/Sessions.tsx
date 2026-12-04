@@ -254,6 +254,7 @@ function SessionItem({
         </button>
       )}
       <div className="session-facts muted" id={factsId}>
+        {row.fullAccess === true ? <span className="session-full-access">Full access · </span> : null}
         {child ? 'subagent · ' : ''}
         {facts}
         {row.current ? ' · open here' : ''}

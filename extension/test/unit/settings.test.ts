@@ -39,3 +39,27 @@ describe('the presets the panel knows by name, as the shared core defines them',
     for (const other of [undefined, '', 'standard', 'fieldbook-wx']) expect(hasWebTools(other) || isChat(other)).toBe(false)
   })
 })
+
+describe("the tools Fieldbook's guard asks about, as the panel knows them", () => {
+  it('are the same in the guard and the panel', async () => {
+    const guard = await import('../../../shared/dsh-plugins/fieldbook-guard.mjs')
+    const { isMcpTool } = await import('../../src/host/approvals/web.ts')
+    for (const tool of ['mcp__web__web_search', 'mcp__web__open_page', 'mcp__x__y', 'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource', 'bash', 'write', 'web_search', 'mcp', 'xmcp__a']) {
+      expect(isMcpTool(tool), tool).toBe(guard.isMcpTool(tool))
+    }
+  })
+})
+
+describe('a file tool\'s path, resolved as dsh resolves it at the pin', () => {
+  it('keeps a ".." as written, expands a leading "~/", and normalizes anything else', async () => {
+    const { homedir } = await import('node:os')
+    const { isUnclearPath, resolvedPath } = await import('../../src/host/sessions/tools.ts')
+    expect(resolvedPath('l/../config', '/p')).toBe('/p/l/../config')
+    expect(resolvedPath('/p/a/../b', '/q')).toBe('/p/a/../b')
+    expect(resolvedPath('~/x/.bashrc', '/p')).toBe(`${homedir()}/x/.bashrc`)
+    expect(resolvedPath('./src//a.ts', '/p')).toBe('/p/src/a.ts')
+    expect(resolvedPath('/p/./b', '/q')).toBe('/p/b')
+    for (const unclear of ['l/../config', '../x', '~/a', '~', '~other/a']) expect(isUnclearPath(unclear), unclear).toBe(true)
+    for (const clear of ['src/a.ts', '/p/a', 'a..b', '.../x']) expect(isUnclearPath(clear), clear).toBe(false)
+  })
+})

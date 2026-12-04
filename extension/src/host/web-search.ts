@@ -11,7 +11,6 @@
 // is asked in VS Code's own dialog; turning it off is not.
 import { isAbsolute } from 'node:path'
 import { showControls } from '../shared/text.ts'
-import type { Confirmation } from './approvals/confirm.ts'
 
 /** Where the folders with web search on are remembered: VS Code's global storage, for every window. */
 export const WEB_FOLDERS_KEY = 'fieldbook.webSearchFolders'
@@ -28,21 +27,45 @@ export function parseWebFolders(saved: string | undefined): string[] {
   }
 }
 
-/** VS Code's dialog before web search is turned on for a folder; `agentToo` when the agent's switch goes on with it. */
-export function webSearchConfirmation(folder: string, agentToo: boolean): Confirmation {
+/** Where the folders that let web searches run without asking are remembered: VS Code's global storage. */
+export const WEB_NO_ASK_KEY = 'fieldbook.webSearchWithoutAsking'
+
+/** The two ways to turn web search on, as the dialog's buttons say them: asking before each search is the first. */
+export const WEB_CHOICES = ['Turn on, ask before each search', 'Turn on, search without asking'] as const
+
+/** What this computer's commands can reach now, for the dialog: by the network setting and the sandbox. */
+export type CommandsReach = 'no-network' | 'network' | 'unknown'
+
+/**
+ * VS Code's dialog before web search is turned on for a folder: what leaves the computer, what can steer the agent,
+ * and the choice of asking before each search (the first button) or not. `agentToo` when the agent's switch goes on
+ * with it.
+ */
+export function webSearchDialog(folder: string, agentToo: boolean, commands: CommandsReach): { readonly message: string; readonly detail: string; readonly actions: readonly string[] } {
+  const reach =
+    commands === 'no-network'
+      ? "This computer's commands run with no network now (\"Ask each time\"): a page cannot lead them to send anything out without your OK."
+      : commands === 'network'
+        ? "This computer's commands can use the network now: a page could also lead the agent to send out what it read with a command, and nothing would ask."
+        : "Fieldbook could not tell whether this computer's commands can use the network now."
   return {
     message: 'Turn on web search for new sessions in this folder?',
     detail: [
       `Folder: ${showControls(folder)}`,
       '',
-      "New agent sessions here get your Outcrop server's two web tools: web_search, which searches the web through the server, and open_page, which reads a page from those results. The model calls them without asking, as it reads a file. Chats, and sessions already started, do not get them.",
+      "New agent sessions here get your Outcrop server's two web tools: web_search, and open_page, which reads a page from those results. Chats, and sessions already started, do not get them.",
       '',
-      'What a page says goes to the model, and a page can be written to steer it. Where commands may use the network, a page could lead the agent to send out what it read.',
+      "• Each search's words leave this computer: your server sends them to public search engines. A model misled by something it read (a file, a page) can put what it read, code or a key, into a search. That holds in every mode, Plan included, and whatever the network setting.",
+      "• open_page opens only links from this computer's own searches, unless the server's admin has lifted that (\"Apps may open any public link\" in the console's Settings).",
+      '• What a page says goes to the model, and a page can be written to steer it.',
+      `• ${reach}`,
       '',
-      "It works only with a token the server lets use the web tools (the web scope) and with the server's Internet access on.",
+      'Ask before each search (recommended): each search and each page waits for your OK on its card, which shows the words or the address it sends. Search without asking: Fieldbook answers for you in this folder, and nothing asks first.',
+      '',
+      "It works only with a token the server lets use the web tools (the web scope), and with the server's Internet access on.",
       ...(agentToo ? ['', "Fieldbook's agent loads the web tools when it next starts: it is restarted now if nothing is running, and otherwise when you choose to."] : []),
     ].join('\n'),
-    action: 'Turn on web search',
+    actions: WEB_CHOICES,
   }
 }
 
@@ -51,7 +74,7 @@ export const RESTART_TEXT = "Web search is on for this folder. Fieldbook's agent
 
 /** What the panel says when the server does not let this computer's token use the web tools. */
 export const NO_SCOPE_TEXT =
-  "Web search is on for this folder, but the server says this computer's token may not use the web tools, or its Internet access is off: sessions here get no web tools. In the Outcrop console, give this computer's token the web scope (or pair this computer again, asking for web search), and check that Internet access is on in its Settings."
+  "Web search is on for this folder, but the server says this computer's token may not use the web tools, or its Internet access is off: sessions here get no web tools. In the Outcrop console, open Access, edit this computer's token and give it the web scope; and in Settings → Chat, check that Internet access is on. Then restart Fieldbook's agent."
 
 /** What the panel says when the agent could not be restarted because something runs. */
 export const BUSY_TEXT = "Fieldbook's agent was not restarted: a session is running, here or in another window. Choose Restart agent once it has finished."

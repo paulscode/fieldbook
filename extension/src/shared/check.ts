@@ -222,6 +222,8 @@ const isApproval = record<ApprovalItem>({
   confirmation: optional(oneOf('full-access', 'protected-file')),
   ruleOffered: optional(isBoolean),
   byRule: optional(isBoolean),
+  byFolder: optional(isBoolean),
+  pathUnclear: optional(isBoolean),
 })
 const isQuestion = record<Question>({
   id: isString,
@@ -327,7 +329,7 @@ const isComposer = record<Composer>({
   offered: arrayOf(isChip),
   modes: arrayOf(record<Composer['modes'][number]>({ mode: MODES, label: isString, description: isString })),
   newSession: record<Composer['newSession']>({ mode: MODES, thinking: isBoolean }),
-  webSearch: optional(record<WebSearchView>({ on: isBoolean, state: oneOf('ready', 'restart', 'agent-off', 'no-scope') })),
+  webSearch: optional(record<WebSearchView>({ on: isBoolean, state: oneOf('ready', 'restart', 'agent-off', 'no-scope'), ask: isBoolean, session: optional(oneOf('on', 'off', 'not-loaded')) })),
   chatCost: optional(isString),
 })
 const isNotice = record<PanelNotice>({ id: isString, tone: TONES, text: isString, actions: arrayOf(isAction) })
@@ -345,6 +347,7 @@ const isSessionRow = record<SessionRow>({
   current: isBoolean,
   archived: isBoolean,
   parentId: optional(isString),
+  fullAccess: optional(isBoolean),
 })
 const isSessions = record<SessionsView>({
   shown: isBoolean,

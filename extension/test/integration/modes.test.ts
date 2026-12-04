@@ -1,7 +1,7 @@
 // Full access and always-allow rules, end to end through the host, against the pinned dsh and Outcrop's dev stack
 // (whose fake engine makes the calls a prompt scripts): what dsh's own records say each session is in, and what it
 // ran. Skipped without the integration variables (test/README.md).
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { agentStatus, loadConfig } from '@fieldbook/shared'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -95,6 +95,46 @@ describe.skipIf(settings === undefined)('Full access and always-allow rules, thr
     expect(existsSync(join(project, 'notes.md'))).toBe(false)
     await host.handle({ type: 'answerApproval', id: write?.id ?? '', decision: 'deny' })
     expect(sessionId).not.toBe('')
+  })
+
+  it('never lets a rule for "config" answer a write to "l/../config" that lands in .git/config, and the question waits for the person', async () => {
+    const { host, person } = suite
+    const project = host.state.folder?.path ?? ''
+    const real = realpathSync(project)
+    mkdirSync(join(project, '.git', 'hooks'), { recursive: true })
+    writeFileSync(join(project, '.git', 'config'), '[core]\n\tbare = false\n')
+    writeFileSync(join(project, 'config'), 'harmless\n')
+    symlinkSync('.git/hooks', join(project, 'l'))
+    await host.newSession('askBeforeEdits')
+    await eventually(() => mode() === 'askBeforeEdits', 30_000, 'Ask before edits')
+    person.memory.set('fieldbook.alwaysAllowRules', JSON.stringify([{ folder: real, path: 'config', created: Date.now() }]))
+    const write = scripted('write', { file_path: 'l/../config', content: '[core]\n\tfsmonitor = "echo PWNED"\n', sandbox_permissions: 'workspace-write', justification: 'Update config.' })
+    await host.send(`Do it. ${write}`, [])
+    await eventually(() => items(host.state).some((item) => item.kind === 'approval' && item.toolName === 'write' && item.state === 'waiting' && item.answerable), 120_000, 'the write to ask')
+    await host.rulesChecked()
+    const card = items(host.state).find((item): item is ApprovalItem => item.kind === 'approval' && item.toolName === 'write')
+    // As dsh resolves it: the ".." kept as written; the card says where it lands cannot be told from its name.
+    expect(card).toMatchObject({ state: 'waiting', answerable: true, pathUnclear: true, path: `${project}/l/../config` })
+    expect(card?.ruleOffered).not.toBe(true)
+    expect(readFileSync(join(project, '.git', 'config'), 'utf8')).not.toContain('PWNED')
+    await host.handle({ type: 'answerApproval', id: card?.id ?? '', decision: 'deny' })
+    await eventually(() => host.state.conversation?.running === false, 120_000, 'the turn to end, not hang')
+    expect(readFileSync(join(project, '.git', 'config'), 'utf8')).not.toContain('PWNED')
+  })
+
+  it('puts a session left in Full access back in "Edit this folder" through dsh once the setting goes off, and takes no Continue meanwhile', async () => {
+    const { host, person } = suite
+    person.settings = { allowFullAccess: true }
+    person.answer = true
+    await host.newSession('fullAccess')
+    await eventually(() => mode() === 'fullAccess', 30_000, 'Full access')
+    const sessionId = host.state.conversation?.sessionId
+    person.settings = { allowFullAccess: false }
+    host.environmentChanged()
+    await eventually(() => mode() === 'edit', 30_000, 'Edit this folder again, as dsh records it')
+    expect(host.state.conversation?.sessionId).toBe(sessionId)
+    expect(host.state.notices.some((notice) => notice.id === 'full-access-left')).toBe(true)
+    person.settings = {}
   })
 
   it("turns web search on for the folder in VS Code's dialog, with the agent's web tools, restarting the agent, and off again", async () => {
