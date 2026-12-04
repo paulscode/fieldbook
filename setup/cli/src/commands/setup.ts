@@ -262,7 +262,7 @@ class Setup {
     else if (this.#options.fixSandbox && sandbox.kind !== 'works') report.note('--fix-sandbox applies only where AppArmor stops bwrap (Ubuntu 24.04 and later), which is not the case here.')
     const words = describeSandbox(sandbox, installCommand(os, 'bubblewrap'))
     report.mark(words.ok ? 'ok' : 'warn', words.headline, ...words.lines)
-    if (sandbox.kind === 'works' && sandbox.socketsStopped === 'time') report.more('The search for sockets of services that commands could reach ran out of time; fieldbook doctor looks again.')
+    if (sandbox.kind === 'works' && sandbox.socketsStopped === 'time') report.more('The search for sockets of services that commands could reach ran out of time; fieldbook doctor looks again, for longer, and adds what it finds.')
     return { nodePath, sandbox, dshIntact }
   }
 
@@ -472,11 +472,15 @@ class Setup {
 
     const recorded = sandboxRecordOf(computer.sandbox, describeSandbox(computer.sandbox, undefined).headline)
     const { sandboxProblem } = recorded
-    // The sockets kept before stay (socketsToKeep): one gone since does not change the patch, and so the agent.
+    // The sockets kept before stay (socketsToKeep): one gone since does not change the patch, and so the agent. A search
+    // that ran out of time sees a part of this computer, another part each time: then the list before stands, as it
+    // is, and fieldbook doctor, which takes longer and restarts nothing, adds what it finds.
+    const before = previous?.sandbox?.extraSockets
+    const timedOut = computer.sandbox.socketsStopped === 'time' && before !== undefined
     const sandbox =
       recorded.sandbox === null
         ? null
-        : { ...recorded.sandbox, extraSockets: socketsToKeep(previous?.sandbox?.extraSockets ?? [], { sockets: recorded.sandbox.extraSockets, complete: computer.sandbox.socketsComplete }, { keep: true }) }
+        : { ...recorded.sandbox, extraSockets: timedOut ? [...before] : socketsToKeep(before ?? [], { sockets: recorded.sandbox.extraSockets, complete: computer.sandbox.socketsComplete }, { keep: true }) }
     // The note of the folders setup made (folders.ts), with install.json's copy of it before: outer folders only.
     const made = onlyOuter(this.#paths, env, [...(previous?.madeFolders ?? []), ...(await readMadeFolders(this.#paths, env)), ...(this.#options.dryRun ? this.#missingAtStart : [])])
     const record: InstallRecord = {

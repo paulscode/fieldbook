@@ -47,6 +47,9 @@ import { checkSandbox, describeSandbox, socketsToKeep } from '../sandbox.ts'
 import { tokenIsFor } from '../token-host.ts'
 import { architectureName, freeSpace, gitVersion, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW } from '../system.ts'
 
+/** How long doctor's search for sockets may take. */
+const DOCTOR_SOCKET_SEARCH_MS = 60_000
+
 export const DOCTOR_HELP = `fieldbook doctor: check everything Fieldbook needs, one line each, with what to do about what is not right
 
 Usage: fieldbook doctor [--report] [--json] [--question]
@@ -359,7 +362,8 @@ async function lockdownCheck(io: Io, paths: FieldbookPaths): Promise<{ plan: Sta
  * install.json when they changed.
  */
 async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallRecord, config: FieldbookConfig | undefined): Promise<DoctorCheck[]> {
-  const found = await checkSandbox({ paths, env: io.env, socketRoots: overrides(io.env).socketRoots })
+  // Longer than setup's search: doctor restarts nothing, and its list is what setup keeps when its own runs out of time.
+  const found = await checkSandbox({ paths, env: io.env, socketRoots: overrides(io.env).socketRoots, socketTimeMs: DOCTOR_SOCKET_SEARCH_MS })
   const words = describeSandbox(found, installCommand(osRelease(), 'bubblewrap'))
   const checks: DoctorCheck[] = []
   if (install.sandbox === null) {

@@ -5,7 +5,7 @@
 // (sandbox-runner.ts). Any other service that listens on a socket in a folder commands can see is in their reach: a
 // VPN daemon's, a Tor control socket in the home folder, a database's, on any disk mounted anywhere. Setup and
 // `fieldbook doctor` look for such sockets here: each file system mounted (searchRoots) to eight folders below its
-// mount point, and the home folder to eight below it, for 20 seconds at most (setup/cli/src/sandbox.ts); they keep
+// mount point, and the home folder to eight below it, for 20 seconds at most (doctor: 60; setup/cli/src/sandbox.ts); they keep
 // what they find in install.json, and the script hides each socket listed there. A search that stops at that depth,
 // or when the time is up, says it is not complete, and the list before is kept beside what it found. A socket made
 // after a search, or deeper than it looked, stays in reach until a search finds it.

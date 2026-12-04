@@ -158,7 +158,7 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
       const again = await fieldbook(['setup', '--yes'])
       expect(again.stderr).toBe('')
       expect(again.code).toBe(0)
-      expect(again.stdout).toContain('\nNothing changed: Fieldbook was already set up like this.\n')
+      expect(again.stdout, again.stdout).toContain('\nNothing changed: Fieldbook was already set up like this.\n')
       expect(again.stdout).not.toContain('Stopped the agent')
     } finally {
       await Promise.all(sockets.map((each) => new Promise((resolve) => each.close(resolve))))
