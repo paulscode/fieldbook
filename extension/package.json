@@ -162,6 +162,12 @@
         "category": "Fieldbook"
       },
       {
+        "command": "fieldbook.showPrivacy",
+        "title": "Privacy",
+        "category": "Fieldbook",
+        "icon": "$(shield)"
+      },
+      {
         "command": "fieldbook.runDoctor",
         "title": "Run Doctor",
         "category": "Fieldbook"
@@ -198,6 +204,11 @@
           "command": "fieldbook.sessionsList",
           "when": "view == fieldbook.panel",
           "group": "navigation"
+        },
+        {
+          "command": "fieldbook.showPrivacy",
+          "when": "view == fieldbook.panel",
+          "group": "fieldbook@1"
         }
       ],
       "commandPalette": [

@@ -83,6 +83,18 @@ describe('installing the pinned dsh', () => {
     expect(readdirSync(paths.dshFolder)).toEqual([])
   })
 
+  it('stops npm when it is told to, and keeps nothing of the install', async () => {
+    fakeNpm("setInterval(() => undefined, 1000); console.log('npm started')")
+    const stop = new AbortController()
+    const lines: string[] = []
+    const running = installDsh({ paths, pinDir, version: '0.2.2-rc.5', nodePath, env: process.env, signal: stop.signal, onOutput: (line) => {
+      lines.push(line)
+      if (line === 'npm started') stop.abort()
+    } })
+    await expect(running).rejects.toThrow(/npm ci ended with signal SIGTERM/)
+    expect(readdirSync(paths.dshFolder)).toEqual([])
+  })
+
   it('refuses what npm left that is not whole, and replaces a damaged install with a whole one', async () => {
     fakeNpm('process.exit(0)')
     await expect(install()).rejects.toThrow(/npm finished, but the install is not whole/)

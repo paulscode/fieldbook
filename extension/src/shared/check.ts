@@ -14,6 +14,12 @@ import type {
   Blocker,
   BlockerKind,
   ChangedFileView,
+  CheckLine,
+  FirstRunStepState,
+  FirstRunView,
+  PrivacyLine,
+  PrivacyView,
+  SetupProblem,
   ChipCost,
   CheckpointsView,
   Composer,
@@ -143,6 +149,12 @@ const ACTION_IDS = oneOf<ActionId>(
   'compactNow',
   'continueNew',
   'dismissBudget',
+  'showSetupDetails',
+  'openConsole',
+  'compareAgain',
+  'usePlainHttp',
+  'checkPrivacy',
+  'pairAgain',
 )
 const TONES = oneOf('info', 'warning', 'error')
 
@@ -437,6 +449,48 @@ const isAnsweredSite = record<AnsweredSiteView>({
   lanAddresses: arrayOf(isString),
 })
 const isSessionSites = record<SessionSitesView>({ sessionId: isString, everySite: isBoolean, sites: arrayOf(isAnsweredSite) })
+const STEP_STATES = oneOf<FirstRunStepState>('todo', 'running', 'done', 'failed')
+const isProblem = record<SetupProblem>({ text: isString, fix: arrayOf(isString), actions: arrayOf(isAction) })
+const isProgress = record<{ readonly done: number; readonly total: number }>({ done: isNumber, total: isNumber })
+const isFirstRun = record<FirstRunView>({
+  install: record<FirstRunView['install']>({
+    state: STEP_STATES,
+    already: isBoolean,
+    progress: optional(isProgress),
+    doing: optional(isString),
+    since: optional(isNumber),
+    problem: optional(isProblem),
+    where: record<FirstRunView['install']['where']>({ data: isString, config: isString, command: isString, size: isString }),
+  }),
+  connect: record<FirstRunView['connect']>({
+    state: STEP_STATES,
+    how: optional(oneOf('pair', 'paste')),
+    server: optional(isString),
+    network: oneOf('per-site', 'every-site', 'ask'),
+    webSearch: isBoolean,
+    pairing: optional(record<NonNullable<FirstRunView['connect']['pairing']>>({ code: isString, name: isString, host: isString, expiresAt: isNumber, web: isBoolean })),
+    doing: optional(isString),
+    problem: optional(isProblem),
+  }),
+  check: record<FirstRunView['check']>({ state: STEP_STATES, lines: arrayOf(record<CheckLine>({ mark: oneOf('ok', 'warn', 'fail'), text: isString })) }),
+  ready: isBoolean,
+  works: optional(record<NonNullable<FirstRunView['works']>>({ network: oneOf('per-site', 'every-site', 'ask', 'allow'), sandbox: isBoolean })),
+  running: isBoolean,
+})
+const isPrivacyLine = record<PrivacyLine>({
+  id: oneOf('model', 'web', 'commands', 'tools', 'reports', 'upload', 'providers', 'extension'),
+  label: isString,
+  value: isString,
+  detail: optional(isString),
+  tone: oneOf('plain', 'warning', 'error'),
+})
+const isPrivacyView = record<PrivacyView>({
+  lines: arrayOf(isPrivacyLine),
+  checkedAt: optional(isNumber),
+  checking: isBoolean,
+  check: oneOf('passed', 'failed', 'not-run', 'unknown'),
+  findings: arrayOf(isString),
+})
 
 /** Every field of the state but the conversation: a `set` patch is checked by its key's guard. */
 export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversation'>]-?: Guard<PanelState[K]> } = {
@@ -453,6 +507,8 @@ export const STATE_FIELDS: { readonly [K in Exclude<keyof PanelState, 'conversat
   checkpoints: optional(isCheckpoints),
   network: arrayOf(isSiteQuestion),
   answeredSites: optional(isSessionSites),
+  firstRun: optional(isFirstRun),
+  privacyPanel: optional(isPrivacyView),
 }
 
 export const isPanelState = record<PanelState>({ ...STATE_FIELDS, conversation: optional(isConversation) })

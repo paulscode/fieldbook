@@ -7,7 +7,8 @@ window.
 **Status:** the MVP, and the daily-driver features of PLAN Phase 4 so far: the sessions list, plan mode with its
 review, questions, messages that wait, what each turn changed with Review and Undo, chats, web search per folder, the
 Full access mode behind its setting, always-allow rules for edits; context with its cost, goals, subagents that
-follow the server, the context meter, notifications and workspaces of several folders. Not released yet.
+follow the server, the context meter, notifications and workspaces of several folders; and of Phase 5, the first run in
+the panel and the privacy panel. Not released yet.
 
 What it holds to, where the code does it:
 
@@ -35,6 +36,92 @@ What it holds to, where the code does it:
 - A plan's review is answered with the host's own copy of dsh's request: the labels dsh takes, and the plan a new
   session starts from, never what the page drew. Deleting a session is asked in VS Code's own dialog, and deletes
   only what is named as dsh names a session's, in Fieldbook's own dsh home: its folder and its projection cache.
+
+## The first run
+
+Where Fieldbook is not set up (no `install.json`, or no server connected: no `config.json`, or no token), the panel is
+the setup guide (PLAN §4.3), once a folder is open and trusted. It shows three steps, each ticked when what it makes is
+there, and only the ones still needed can be done: a computer where setup ran in a terminal has its install ticked.
+
+- **It runs Fieldbook's own setup, not a copy of it.** The extension carries the release bundle's setup in
+  `dist/setup/` (`setup.sh`, the core `fieldbook.js` and its `pin/`, made by `scripts/setup-folder.mjs` at the build),
+  and runs `setup.sh` with `--events` (`setup/README.md`): its words go to "Show details" (the output channel "Fieldbook
+  Setup"), and the JSON it writes on stdout drives the steps. The checks are setup's own: Node's SHA-256 and the list of
+  its files, npm's lockfile and the list of dsh's files, the pin's digest, the certificate authority's rules, the
+  lockdown check. Its environment is the person's, VS Code's own variables left out, with `fieldbook.home` as
+  `FIELDBOOK_HOME`.
+- **What the page can steer.** The command line is made by the host alone: `--install-only --yes` for the install;
+  for the connection `--server` with the name as Fieldbook's address check takes it (a space or anything else that is
+  not an address is refused before setup runs), `--network per-site | every-site | off`, `--web-search on | off`, and
+  `--pair` or `--token-stdin`; after VS Code's own dialog only, `--ca-sha256` with the fingerprint setup itself gave, or
+  `--http`. No path, no other option. **Every connection is asked first in VS Code's own dialog**, which names the
+  server in the host's copy of the address ("Send your prompts and code to NAME?", and what it replaces where Fieldbook
+  is connected already): a page that could reach the first run could otherwise move a working install to a server of
+  its own. "Every site" and web search on widen what the agent may do, and are asked in VS Code's own dialog too, where
+  config.json does not have them already (web search is then still turned on folder by folder, as below).
+- **Only where the host offers it.** The first run is shown where Fieldbook is not installed or not connected; a set-up
+  computer opens it only from the panel's own notices: "Connect again" (a token the server refused) and "How to grant
+  it" (a token without web search, which opens the server step with web search on). A page that asks for it otherwise
+  is refused, and the log says so. Its form starts from what config.json holds (the server, the person's own network
+  choice, web search). A first run that nothing runs in goes when setup connected Fieldbook in a terminal meanwhile.
+- **One setup at a time.** setup holds a lock in the Fieldbook home for its whole run (`setup/README.md`): a second
+  window's install or connection stops at once and says that setup runs elsewhere. A connection that would change what
+  the agent runs while a session runs changes nothing, and the panel says "Fieldbook is working in a session; try
+  again when it finishes." "Off" widened to "Ask per site" is asked in VS Code's own dialog, as "Every site" is; the
+  form and "Open the server's page" start from the address config.json uses (HTTPS, where setup moved there). A Cancel
+  says what is stored: once the configuration is written, "The token and configuration are stored; Try again checks
+  them".
+- **1. Install the agent** runs setup's steps 1, 2 and 7 (this computer and its sandbox, DeepSeek Harness and the core,
+  the `fieldbook` command), with a bar of its four stages (Node, this computer, DeepSeek Harness, the command), what it
+  is doing and the time so far. Cancel stops setup's process group: npm is stopped by setup, which keeps nothing of
+  that install; Node's download is kept for the next try, and what an unpack stopped half way left is removed by the
+  next run of setup.sh.
+- **2. Connect your server**: its name, "Commands and the network" (Ask per site, setup's default; Every site; Off) and
+  web search (off, setup's default). The host asks the server's `/health` straight (never through VS Code's proxy):
+  where it can pair, setup pairs (`--pair`), and the panel shows the code and the name setup asked under, from setup's
+  own event, the time left by the request's end, "Open the server's page", Cancel and "Paste a token instead" (which stops the
+  pairing: nothing is stored). A server older than pairing gets the hidden field for a token made in its console. The
+  token goes from the field to the host, which gives it to setup on its stdin (`--token-stdin`) and keeps it only while
+  a run with it may have to be made again (after the fingerprint is compared); it is never in the panel's state, a log
+  (a refused message's `token` is left out of the log) or a file but dsh's credentials file. With web search on,
+  pairing asks for the web tools too. A server whose HTTPS needs its certificate authority's fingerprint compared
+  (setup cannot take pairing's word for an authority not limited to the server) has VS Code's own dialog show the
+  fingerprint setup gave; only "They are the same" runs setup again with it; otherwise the panel offers to compare again,
+  or plain HTTP, after its own dialog. The server setup saved must have the name the person gave, or the check says so.
+- **3. Check**: what setup found, in plain words: the server answers (its preset and context), HTTPS or plain HTTP,
+  this computer's token works (its name on the server, and what it may use; a token without the web tools while web
+  search is on is said, with how to fix it), nothing is configured to leave your network, the sandbox and the network
+  setting, and how long the test question took; Cancel and Show details while it runs. Then the one screen on how it
+  works here, which says what commands may do with the network as setup left it (asking per site, every site, no
+  network, or, without a sandbox, the network and the desktop session), and **Start**.
+- **The window closing mid-pairing**: the extension host's end closes setup's stdin, which setup takes as a stop while
+  it waits for the approval (nothing is stored; a token approved meanwhile is revoked by the server after two minutes)
+  or while npm installs; and the host stops setup's process group when it is disposed. A stopped install or pairing is
+  started again from the panel, which shows what exists then.
+- **What it cannot do, at this Outcrop:** `/health` does not say where the console is, so "Open the server's page"
+  opens the server's name on the usual port, in the scheme it was named or saved with (`https://NAME/` for a server on
+  HTTPS, `http://NAME/` otherwise), through VS Code's own prompt, and the panel says it may be the console; where it is
+  not, open the console yourself. The first run does not apply `--fix-sandbox` (it needs `sudo`): setup says what to run in a
+  terminal. A pairing's code and name are the server's; the name asked under is this computer's host name, as setup
+  makes it without a terminal (setup at a terminal lets you change it).
+
+## Privacy
+
+"Privacy", in the view's "…" menu, the status bar's menu and the palette ("Fieldbook: Privacy"), opens a short panel
+(PLAN §4.10) that reports what this computer is configured to do, read from disk and checked, not promised: the model's
+server (its name, and where it leads: your network, this computer, or, in amber, an address on the internet, or one
+of no network of yours (link-local, a cloud's metadata address, documentation, reserved); HTTPS or
+plain HTTP, named, with what plain HTTP means and how to switch); web search (off, or the folders it is on for and that
+its queries go through your Outcrop server to the search engines; or on for folders while the agent's is off); agent
+commands (the network setting as config.json has it, with the sandbox the agent would start with worked out as it works
+it out, `sandboxRunnerFor`: its fallbacks, and none where it has none, with the date setup found it); the agent's tools (and Full access, where the settings offer it); reports and
+session upload to DeepSeek, and other model providers, each vouched for only by a lockdown check that passed; and this
+extension. Each time it opens, and on **Check again** ("Last checked" says when): config.json and install.json are read again, the lockdown check runs as
+the agent runs it before a start (a private copy of the patch, the files, dsh's own `--dump-config`; nothing is
+started), and the server's name is looked up. A check that failed is said above the lines, with what it found, and in
+each line it covers ("not as Fieldbook set it", or "not confirmed"); one that could not run says why. Nothing from an
+earlier check is left standing. What it does not cover: the running agent's own check after its start (the panel's
+blocker says when that fails), and what the server does with what it is sent.
 
 ## Sessions, plans, waiting messages
 
@@ -119,8 +206,10 @@ What it holds to, where the code does it:
     a server whose endpoint does not answer makes every start of the agent up to 5 s longer; a refused token is tried
     twice more, not ten times (Outcrop alerts on 20 refused requests in 5 minutes).
   - The server must let the token use the web tools (its `web` scope) and have Internet access on; its status says
-    whether it does, and the panel says when it does not, and where to grant it: in the Outcrop console, Access, edit
-    this computer's token and give it the web scope; Settings → Chat, Internet access on; then restart the agent. A
+    whether it does, and the panel says when it does not ("This computer's token doesn't include web search.", PLAN
+    §4.12), with **How to grant it**, which opens the first run's server step with web search on: pairing then asks the
+    server for the web tools (or, in the Outcrop console, Access: give this computer's token the web scope; Settings →
+    Chat, Internet access on; then restart the agent). A
     token without the scope gets the presets' web tools refused at the endpoint: the session works without them.
   - What a search or a page returns is a tool's result: the model reads it as it reads a file, and its card says it
     came from the web and can say anything. dsh's own MCP resource tools (`list_mcp_resources`, …) come with any MCP
@@ -352,7 +441,9 @@ src/host/             the extension host (Node)
   extension.ts        activation, commands, the status bar, the view
   host.ts             FieldbookHost: everything below put together, without VS Code
   vscode-environment.ts, settings.ts   what only VS Code does for it, and its settings
-  install/            install.json and the dsh versions this build supports (from pin/)
+  install/            install.json and the dsh versions this build supports (from pin/); the first run (firstrun.ts),
+                      which runs the setup the extension carries
+  privacy.ts          the privacy panel's lines, from config.json, install.json and the lockdown check
   backend/            AgentBackend (the one interface), the connection to the shared agent, the gateway adapter
   sessions/           the projector (events and stream to the conversation), the open session, prompts and chips;
                       the sessions list (list.ts), the sessions seen (seen.ts), the Markdown export (export.ts)
@@ -371,8 +462,8 @@ src/host/             the extension host (Node)
   paths.ts            what is inside the folder, by name and by real path
   panel/              the page and its security policy, the bridge's host end, blockers in plain words
 src/webview/          the panel (React): its bridge end, the cards, the status line and its live regions, the message
-                      box and the row under it, the sessions list (Sessions.tsx), sanitized Markdown; view.ts works
-                      out rows, diffs and words
+                      box and the row under it, the sessions list (Sessions.tsx), the first run (FirstRun.tsx), the
+                      privacy panel (Privacy.tsx), sanitized Markdown; view.ts works out rows, diffs and words
 test/unit             pure code, recorded sessions, the host with stand-ins (npm test, from the repository root)
 test/webview          the panel's own logic, and its cards drawn by React (to static markup)
 test/panel            the panel in headless Chromium with a scripted host: each fixture (a state of every phase,
@@ -392,7 +483,8 @@ it is hidden. Every item of the conversation has an id that the same events alwa
 
 From the repository root:
 
-- `npm run build --workspace extension`: `dist/`.
+- `npm run build --workspace extension`: `dist/`, with `dist/setup/` (setup.sh, the core and its pin, as the release
+  bundle has them).
 - `npm run package --workspace extension`: `fieldbook-<version>.vsix`, from `dist/` alone, with
   `dist/THIRD_PARTY_LICENSES.txt`: every bundled package with its licence, from the build's metafiles.
 - `npm test`: the unit tests, the extension's among them.

@@ -32,6 +32,10 @@ export const EXIT = {
   verify: 15,
   /** setup, step 7 (and update): the fieldbook command could not be installed. */
   command: 16,
+  /** setup or update: another setup or update is running in this Fieldbook home. */
+  setupRunning: 17,
+  /** setup: a session runs in the agent, and the run would change what it runs; nothing was changed. */
+  agentBusy: 18,
   cancelled: 130,
 } as const
 
@@ -55,6 +59,13 @@ export interface Io {
   readonly signals?: Signals
   /** The computer's host name, which setup asks to pair under: the system's when left out. */
   readonly hostName?: string
+  /**
+   * The first line of stdin, for `setup --token-stdin` (the token, which then never touches the disk but in dsh's
+   * credentials file); `undefined` when stdin is not there to read.
+   */
+  readonly stdinLine?: () => Promise<string>
+  /** End the process at once, with this code (a stop signal while setup holds its lock): process.exit when left out. */
+  readonly exit?: (code: number) => void
 }
 
 /**

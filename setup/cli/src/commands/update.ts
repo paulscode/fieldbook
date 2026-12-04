@@ -21,6 +21,8 @@ import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, nodeFilesSha256, readLauncher, readOwnPin } from '../core.ts'
 import { checkDshInstall, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { checkNodeFiles } from '../node-files.ts'
+import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
+import { processSignals } from '../signals.ts'
 import { Report, tilde } from '../report.ts'
 
 export const UPDATE_HELP = `fieldbook update: check that what is installed is what this Fieldbook's pin says, and repair it
@@ -47,7 +49,33 @@ export async function updateCommand(argv: readonly string[], io: Io): Promise<nu
     return EXIT.ok
   }
   if (args.words.length > 0) throw new UsageError(`fieldbook update takes options only, not "${(args.words[0] ?? '').slice(0, 40)}".`)
-  return update(io, args.flags.has('dry-run'))
+  const dryRun = args.flags.has('dry-run')
+  // One setup or update at a time in this home (setup-lock.ts): a dry run changes nothing, and takes none.
+  const paths = pathsOf(io)
+  let lock
+  try {
+    lock = dryRun || (await readInstall(paths.installJson).catch(() => undefined)) === undefined ? undefined : await takeSetupLock(paths)
+  } catch (error) {
+    if (!(error instanceof LockPathError)) throw error
+    new Report(io).fail(error.message)
+    return EXIT.failed
+  }
+  if (lock !== undefined && !lock.held) {
+    new Report(io).fail(setupRunningMessage(lock.holder))
+    return EXIT.setupRunning
+  }
+  // A stop signal lets go of the lock at once.
+  const held = lock
+  const unlisten = held?.held === true ? (io.signals ?? processSignals).on(() => {
+    held.releaseNow()
+    ;(io.exit ?? ((code: number) => process.exit(code)))(EXIT.cancelled)
+  }) : undefined
+  try {
+    return await update(io, dryRun)
+  } finally {
+    unlisten?.()
+    if (lock?.held === true) await lock.release()
+  }
 }
 
 async function update(io: Io, dryRun: boolean): Promise<number> {

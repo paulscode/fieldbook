@@ -48,6 +48,12 @@ import type { ConnectionState } from './backend/connection.ts'
 import { approvalConfirmation, fullAccessConfirmation, plainCommand } from './approvals/confirm.ts'
 import type { RealLocation } from './approvals/confirm.ts'
 import type { InstallVerdict } from './install/find.ts'
+import { agentEnvironment } from './install/find.ts'
+import { directHealth, FirstRun, readSaved, setupEnvironment, whatExists } from './install/firstrun.ts'
+import type { Existing, SpawnSetup } from './install/firstrun.ts'
+import { addressReach, privacyView, readPrivacyFiles, runPrivacyCheck } from './privacy.ts'
+import type { AddressReach, PrivacyCheck, PrivacyFacts } from './privacy.ts'
+import type { OutcropHealth } from '@fieldbook/shared'
 import { ServerMonitor } from './outcrop/monitor.ts'
 import { isInside, realPathOf, underFolder } from './paths.ts'
 import { isProtectedPath } from './approvals/protected.ts'
@@ -161,6 +167,8 @@ export interface HostEnvironment {
   proxy(): string | undefined
   /** A terminal with a command in it: run at once, or typed for the person to run. */
   terminal(name: string, text: string, run: boolean, env: Readonly<Record<string, string>>): void
+  /** "Show details" of the first run: setup's own words, line by line, in an output channel of their own. */
+  readonly setupDetails?: { line(text: string): void; show(): void }
   command(id: 'openFolder' | 'manageTrust' | 'showPanel'): Promise<void>
   showLog(): void
   saveAll(): Promise<void>
@@ -215,6 +223,19 @@ export interface HostSetup {
   readonly now?: () => number
   /** Fieldbook's agent settings in config.json, and restarting the agent: the default reads and writes the files. */
   readonly agentSettings?: AgentSettings
+  /**
+   * How the first run starts Fieldbook's setup (setup.sh, from the extension's own dist/setup/); without it, Install
+   * opens a terminal with what to run instead.
+   */
+  readonly spawnSetup?: SpawnSetup
+  /** What exists of Fieldbook (the default looks at its files). */
+  readonly exists?: (paths: FieldbookPaths) => Promise<Existing>
+  /** The server's /health for the first run (the default asks it straight). */
+  readonly setupHealth?: (server: string) => Promise<OutcropHealth>
+  /** The lockdown check the privacy panel runs (the default runs it as the agent does, without starting dsh). */
+  readonly privacyCheck?: (paths: FieldbookPaths, env: NodeJS.ProcessEnv) => Promise<PrivacyCheck>
+  /** Where the server's name leads, for the privacy panel (the default looks it up). */
+  readonly addressReach?: (host: string) => Promise<AddressReach>
 }
 
 /** What the panel changes of the agent's own settings (config.json), and how it restarts the agent to load them. */
@@ -441,6 +462,10 @@ export class FieldbookHost {
   readonly #ruleLooked = new Set<string>()
   /** Calls a rule answered, by session and call: never answered by a rule again. */
   readonly #ruleAnswered = new Set<string>()
+  /** The first run (PLAN §4.3), while it is shown: until the person chooses Start once everything is done. */
+  #firstRun: FirstRun | undefined
+  /** The privacy panel: whether it is open, and what it last read and checked. */
+  readonly #privacy: { shown: boolean; facts: PrivacyFacts | undefined; checkedAt: number | undefined; checking: boolean } = { shown: false, facts: undefined, checkedAt: undefined, checking: false }
 
   constructor(setup: HostSetup) {
     this.#setup = setup
@@ -713,6 +738,33 @@ export class FieldbookHost {
           break
         case 'openPlan':
           await this.#openPlan(intent.id)
+          return
+        case 'setupInstall':
+          await this.#firstRun?.install()
+          return
+        case 'setupConnect':
+          await this.#firstRun?.connect(intent.server, intent.network, intent.webSearch)
+          return
+        case 'setupPaste':
+          await this.#firstRun?.paste()
+          return
+        case 'setupToken':
+          await this.#firstRun?.token(intent.token)
+          return
+        case 'setupCancel':
+          this.#firstRun?.cancel()
+          return
+        case 'setupRetry':
+          await this.#firstRun?.retry(intent.step)
+          return
+        case 'setupChange':
+          await this.#firstRun?.change()
+          return
+        case 'setupFinish':
+          await this.#finishFirstRun()
+          return
+        case 'showPrivacy':
+          await this.showPrivacy(intent.show)
           return
       }
     } catch (error) {
@@ -2093,6 +2145,17 @@ export class FieldbookHost {
     const env: Record<string, string> = home === '' ? {} : { FIELDBOOK_HOME: home }
     switch (action) {
       case 'install':
+        // The first run in the panel, where the extension carries setup: it shows only the steps still needed. Only
+        // where the host itself offers it (not installed, not connected, or a token the server refused): a page may
+        // send this at any time, and the first run can connect the agent to another server.
+        if (this.#setup.spawnSetup !== undefined) {
+          if (await this.#mayOpenFirstRun('token-refused')) {
+            if (await this.#beginFirstRun()) return
+          } else {
+            this.#env.log.warn('The panel asked for the first run while Fieldbook is set up and its server accepts its token: nothing was done.')
+            return
+          }
+        }
         this.#env.terminal(
           'Fieldbook setup',
           paths !== undefined && (await this.#commandExists(paths)) ? `${shellQuote(paths.binLink)} setup` : "# Fieldbook's agent is not installed: unpack Fieldbook's setup bundle and run ./setup.sh in it (its README says how).",
@@ -2105,6 +2168,33 @@ export class FieldbookHost {
         return
       case 'runDoctor':
         this.runDoctor()
+        return
+      case 'showSetupDetails':
+        if (this.#env.setupDetails !== undefined) this.#env.setupDetails.show()
+        else this.#env.showLog()
+        return
+      case 'openConsole': {
+        // The host's own address, made from the server the person named: the console's usual place, the server's name.
+        const address = this.#firstRun?.consoleAddress()
+        if (address !== undefined) await this.#env.openLink(address)
+        return
+      }
+      case 'compareAgain':
+        await this.#firstRun?.compareAgain()
+        return
+      case 'usePlainHttp':
+        await this.#firstRun?.plainHttp()
+        return
+      case 'checkPrivacy':
+        await this.checkPrivacy()
+        return
+      case 'pairAgain':
+        // "How to grant it": the first run's server step, with web search on, only while the host says the token lacks it.
+        if (this.#setup.spawnSetup !== undefined && (await this.#mayOpenFirstRun('web-scope'))) {
+          await this.#beginFirstRun({ webSearch: true })
+          return
+        }
+        this.#env.terminal('Fieldbook setup', paths !== undefined && (await this.#commandExists(paths)) ? `${shellQuote(paths.binLink)} setup --pair --web-search on` : 'fieldbook setup --pair --web-search on', false, env)
         return
       case 'startAgent':
         // The person says to start it: stopped on purpose no longer, and the connection starts it.
@@ -2372,6 +2462,7 @@ export class FieldbookHost {
 
   async dispose(): Promise<void> {
     this.#disposed = true
+    this.#firstRun?.dispose()
     this.#governor?.dispose()
     clearTimeout(this.#checkpointTimer)
     for (const itemId of [...this.#followedJobs.keys()]) this.#stopFollowing(itemId)
@@ -2402,6 +2493,19 @@ export class FieldbookHost {
     const { paths, env } = this.#setup.paths(this.#env.settings().home)
     this.#paths = paths
     const install = await this.#setup.findInstall(paths, env)
+    // The first run, where setup has not run, or has not connected a server: only the steps still needed. Once shown,
+    // it stays until the person chooses Start.
+    const connected = install.kind === 'ok' && (await this.#exists(paths)).connected
+    // A first run that nothing runs in, and that did not end itself, goes once setup has connected Fieldbook another
+    // way (in a terminal): the panel starts. One that ended keeps its check and Start.
+    const firstRun = this.#firstRun
+    if (firstRun !== undefined && connected && !firstRun.beganConnected && !firstRun.running && !firstRun.view().ready) {
+      firstRun.dispose()
+      this.#firstRun = undefined
+    }
+    if (this.#firstRun !== undefined || (this.#setup.spawnSetup !== undefined && (install.kind === 'not-installed' || (install.kind === 'ok' && !connected)))) {
+      if (await this.#beginFirstRun()) return
+    }
     switch (install.kind) {
       case 'not-installed':
         return this.#block(words.notInstalled())
@@ -3020,7 +3124,7 @@ export class FieldbookHost {
         ...(this.#webSearchView() === undefined ? {} : { webSearch: this.#webSearchView() }),
         ...(this.#chatCost() === undefined ? {} : { chatCost: this.#chatCost() }),
       },
-      notices: this.#panelNotices(projection?.conversation.sessionId),
+      notices: this.#firstRun !== undefined ? [] : this.#panelNotices(projection?.conversation.sessionId),
       settings: { sendWithEnter: settings.sendWithEnter, showThinking: settings.showThinking },
       folder: folderView(this.#env.folder()),
       privacy: this.#privacyNotes(),
@@ -3028,6 +3132,125 @@ export class FieldbookHost {
       checkpoints: this.#checkpointsView(),
       answeredSites: this.#blocker === undefined ? this.#sessionSites.view : undefined,
       network: this.#blocker === undefined ? siteViews(this.#siteQuestions, (cwd) => this.#siteHere(cwd), projection?.conversation.sessionId, (id) => this.#sessionName(id)) : [],
+      firstRun: this.#firstRun?.view(),
+      privacyPanel: this.#privacy.shown ? privacyView(this.#privacy.facts, this.#privacy.checkedAt, this.#privacy.checking) : undefined,
+    }
+  }
+
+  // --- The first run (PLAN §4.3) ---
+
+  /** What exists of Fieldbook, by its files. */
+  #exists(paths: FieldbookPaths): Promise<Existing> {
+    return (this.#setup.exists ?? whatExists)(paths)
+  }
+
+  /**
+   * Show the first run (or keep it): only after the folder's own checks (a folder is open and trusted), with what
+   * exists ticked. `false` where it cannot run here (no setup to run, or no usable folder).
+   */
+  async #beginFirstRun(seed: { readonly webSearch?: boolean } = {}): Promise<boolean> {
+    const spawnSetup = this.#setup.spawnSetup
+    if (spawnSetup === undefined || this.#env.folder().kind !== 'ok') return false
+    if (this.#firstRun === undefined) {
+      const { paths, env } = this.#setup.paths(this.#env.settings().home)
+      const existing = await this.#exists(paths)
+      const saved = await readSaved(paths)
+      if (this.#firstRun !== undefined) return true
+      this.#firstRun = new FirstRun(
+        {
+          paths,
+          env: setupEnvironment(env),
+          spawn: spawnSetup,
+          health: this.#setup.setupHealth ?? directHealth,
+          confirm: (message, detail, action) => this.#env.confirm(message, detail, action),
+          details: this.#env.setupDetails ?? { line: (text) => this.#env.log.info(`setup: ${text}`) },
+          now: () => this.#now(),
+          changed: () => this.#refresh(),
+          log: this.#env.log,
+        },
+        existing,
+        saved,
+        seed,
+      )
+    }
+    this.#blocker = undefined
+    this.#starting = undefined
+    this.#refresh()
+    return true
+  }
+
+  /**
+   * Whether the host offers the first run now: it shows it already, or Fieldbook is not installed or not connected,
+   * or the panel's own notice (`notice`) is up: a token the server refused, or one without web search.
+   */
+  async #mayOpenFirstRun(notice: 'token-refused' | 'web-scope'): Promise<boolean> {
+    if (this.#firstRun !== undefined) return true
+    if (this.#blocker !== undefined && ['not-installed', 'install-broken'].includes(this.#blocker.kind)) return true
+    if (this.#state.notices.some((each) => each.id === notice)) return true
+    const { paths } = this.#setup.paths(this.#env.settings().home)
+    return !(await this.#exists(paths)).connected
+  }
+
+  /** Start: the first run is left once every step is done (or nothing runs, and the person chose to leave it). */
+  async #finishFirstRun(): Promise<void> {
+    const firstRun = this.#firstRun
+    if (firstRun === undefined || firstRun.running || !firstRun.view().ready) return
+    firstRun.dispose()
+    this.#firstRun = undefined
+    this.#starting = undefined
+    // The agent may run with what setup changed: the connection is made again from the files as they are now.
+    await this.#disconnect()
+    this.#refresh()
+    await this.start()
+  }
+
+  // --- The privacy panel (PLAN §4.10) ---
+
+  /**
+   * Open or close the privacy panel. Each time it opens it reads and checks again: what it showed before is said as
+   * being checked until then, never as current.
+   */
+  async showPrivacy(show: boolean): Promise<void> {
+    this.#privacy.shown = show
+    this.#refresh()
+    if (show) await this.checkPrivacy()
+  }
+
+  /**
+   * "Check again": read config.json and install.json again, run the lockdown check as the agent does before a start,
+   * and look up where the server's name leads. Each line is made from this, and nothing from before.
+   */
+  async checkPrivacy(): Promise<void> {
+    if (this.#privacy.checking) return
+    this.#privacy.checking = true
+    this.#refresh()
+    try {
+      const { paths, env } = this.#setup.paths(this.#env.settings().home)
+      const files = await readPrivacyFiles(paths)
+      const check: PrivacyCheck = files.config === undefined ? { state: 'not-run', why: files.configProblem ?? 'Fieldbook is not set up on this computer.' } : await (this.#setup.privacyCheck ?? runPrivacyCheck)(paths, agentEnvironment(env))
+      const host = files.config === undefined ? undefined : new URL(files.config.server.url).hostname
+      const address = host === undefined ? undefined : await (this.#setup.addressReach ?? addressReach)(host).catch((): AddressReach => ({ kind: 'unknown', why: 'its name could not be looked up here' }))
+      const folders = this.#webFolders()
+      this.#privacy.facts = {
+        ...files,
+        address,
+        check,
+        webFolders: folders.length,
+        webHere: this.#folderReal !== undefined && folders.includes(this.#folderReal),
+        fullAccessOffered: this.#env.settings().allowFullAccess,
+        vscodeProxy: this.#env.proxy(),
+      }
+      this.#privacy.checkedAt = this.#now()
+    } catch (error) {
+      // Nothing from before is left standing: every line says the configuration could not be read now.
+      const why = `Fieldbook's configuration could not be read: ${message(error)}`
+      this.#privacy.facts = { config: undefined, configProblem: why, install: undefined, address: undefined, check: { state: 'not-run', why }, webFolders: 0, webHere: false, fullAccessOffered: this.#env.settings().allowFullAccess, vscodeProxy: this.#env.proxy() }
+      this.#privacy.checkedAt = this.#now()
+      this.#env.log.error(`The privacy panel could not read Fieldbook's configuration: ${message(error)}`)
+      this.#notice(words.failedAction('privacy', `The privacy panel could not read Fieldbook's configuration: ${showControls(message(error))}`))
+    } finally {
+      this.#privacy.checking = false
+      this.#refresh()
     }
   }
 
@@ -3138,7 +3361,7 @@ export class FieldbookHost {
     else if (mode !== undefined && !offered) notices.push(words.modeNotOffered(MODES[mode].label, MODES[mode].description))
     const web = this.#webSearchView()
     if (web?.state === 'restart') notices.push({ id: 'web-restart', tone: 'info', text: RESTART_TEXT, actions: [{ id: 'restartAgent', label: 'Restart agent' }] })
-    else if (web?.state === 'no-scope') notices.push({ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [{ id: 'restartAgent', label: 'Restart agent' }] })
+    else if (web?.state === 'no-scope') notices.push({ id: 'web-scope', tone: 'warning', text: NO_SCOPE_TEXT, actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart agent' }] })
     const lastError = conversation?.items.findLast((item) => item.kind === 'summary')
     if (statusError !== undefined) notices.push(words.tokenRefused(statusError.code === 'forbidden'))
     else if (lastError?.kind === 'summary' && lastError.error?.startsWith("The server no longer accepts this computer's token") === true) notices.push(words.tokenRefused(false))

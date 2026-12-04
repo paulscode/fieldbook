@@ -2,7 +2,12 @@
 # Fieldbook's setup for Linux. It installs the Node that Fieldbook runs on, then hands over to `fieldbook setup`
 # with the options it was given:
 #
-#   ./setup.sh [--server NAME] [--token-file FILE] [--https | --http] [--fix-sandbox] [--yes] [--dry-run]
+#   ./setup.sh [--server NAME] [--pair | --token-file FILE] [--ca-sha256 FINGERPRINT] [--https | --http]
+#              [--network SETTING] [--web-search on|off] [--fix-sandbox] [--yes] [--dry-run] [--events [--token-stdin]]
+#   ./setup.sh --install-only [--fix-sandbox] [--yes] [--dry-run] [--events]
+#
+# With --events (Fieldbook's VS Code extension runs it so), what it says goes to stderr, and stdout has one JSON
+# object a line saying where it is, as fieldbook setup --events does after it.
 #
 # It checks the system, the architecture, glibc and the tools it needs; downloads the pinned Node for this
 # architecture from nodejs.org; checks the archive's SHA-256 against the one written below when this bundle was
@@ -16,6 +21,7 @@
 #   22  no glibc, or one older than 2.28   27  this folder is not a whole release bundle
 #   23  a tool it needs is missing         28  HOME or FIELDBOOK_HOME does not say where Fieldbook goes, or
 #                                              FIELDBOOK_HOME is not a folder Fieldbook may use
+#   17  another setup is running in this Fieldbook home (fieldbook setup's own code for it too)
 #   24  the download failed                29  Fieldbook's folders cannot be written (no permission, a read-only
 #                                              file system, a full disk)
 set -eu
@@ -41,7 +47,17 @@ NODE_FILES_SHA256_ARM64='@NODE_FILES_SHA256_LINUX_ARM64@'
 # its SHA-256 is the pinned one above).
 SUMS=.fieldbook-sha256sums
 
-say() { printf '%s\n' "$*"; }
+events=no
+for arg in "$@"; do
+  [ "$arg" = --events ] && events=yes
+done
+say() {
+  if [ "$events" = yes ]; then printf '%s\n' "$*" >&2; else printf '%s\n' "$*"; fi
+}
+# An event for the program that runs setup.sh with --events: its type and one word of state, nothing else.
+event() {
+  if [ "$events" = yes ]; then printf '{"type":"node","state":"%s"}\n' "$1"; fi
+}
 fail() {
   code=$1
   shift
@@ -62,12 +78,15 @@ dry_run=no
 for arg in "$@"; do
   case $arg in
     -h | --help)
-      say "Usage: ./setup.sh [--server NAME] [--token-file FILE] [--https | --http] [--fix-sandbox] [--yes] [--dry-run]"
+      say "Usage: ./setup.sh [--server NAME] [--pair | --token-file FILE] [--ca-sha256 FINGERPRINT] [--https | --http]"
+      say "                  [--network SETTING] [--web-search on|off] [--fix-sandbox] [--yes] [--dry-run] [--events [--token-stdin]]"
+      say "       ./setup.sh --install-only [--fix-sandbox] [--yes] [--dry-run] [--events]"
       say "It installs Node $NODE_VERSION for Fieldbook, then runs fieldbook setup with these options."
       say "Its own exit codes: 20 not Linux, 21 not x86-64 or arm64, 22 no glibc 2.28 or newer, 23 a tool missing"
       say "(curl or wget, tar, xz, sha256sum), 24 the download failed, 25 the archive is not the pinned one, 26 it"
       say "could not be unpacked, 27 the bundle is not whole, 28 HOME or FIELDBOOK_HOME is not usable, 29 Fieldbook's"
-      say "folders cannot be written (no permission, a read-only file system, a full disk)."
+      say "folders cannot be written (no permission, a read-only file system, a full disk); and 17, another setup is running"
+      say "in this Fieldbook home."
       say "fieldbook setup --help says the rest, once Node is installed."
       exit 0
       ;;
@@ -191,6 +210,7 @@ download() {
     fail 23 'it needs curl or wget to download Node: install one (sudo apt install curl, or sudo dnf install curl), then run it again.'
   fi
   say "Downloading Node $NODE_VERSION for $arch from nodejs.org..."
+  event downloading
   rm -f "$1"
   status=0
   case $fetch in
@@ -212,8 +232,23 @@ download() {
   fi
 }
 
-# Unpack the archive $1 into the folder $2, with the list of its files, all or nothing.
+# Unpack the archive $1 into the folder $2, with the list of its files, all or nothing. What a run that was stopped
+# while it unpacked left beside it goes first.
 unpack() {
+  event unpacking
+  for left in "$2".part-*; do
+    case $left in
+      *'.part-*' | *'.part-*.sums') continue ;;
+    esac
+    # Only what a run that is gone left: the process ID is the name's end (and setup.lock keeps runs apart anyway).
+    owner=${left##*.part-}
+    owner=${owner%.sums}
+    case $owner in
+      '' | *[!0-9]*) continue ;;
+    esac
+    if [ "$owner" != "$$" ] && { [ -d "/proc/$owner" ] || kill -0 "$owner" 2> /dev/null; }; then continue; fi
+    rm -rf "$left"
+  done
   part=$2.part-$$
   rm -rf "$part"
   mkdir -p "$part"
@@ -244,6 +279,76 @@ if [ "$dry_run" = yes ] && ! whole "$node_dir"; then
   exit "$status"
 fi
 
+# One setup at a time in this home: the lock fieldbook setup keeps for its whole run (setup/cli/src/setup-lock.ts), in
+# the data folder, holding this process's ID, which the core keeps (exec). A lock whose holder is gone is taken over,
+# under a claim of its own, so that two runs that find it so do not both take it.
+lock=$data/setup.lock
+locked=no
+# When a process started, in clock ticks since the boot: field 22 of /proc/PID/stat (the name in field 2 may hold
+# spaces and parentheses, so the fields are counted from after the last ")").
+start_of() {
+  stat=$(cat "/proc/$1/stat" 2> /dev/null) || return 1
+  rest=${stat##*) }
+  # shellcheck disable=SC2086 # the fields, split on their spaces
+  set -- $rest
+  [ "$#" -ge 20 ] || return 1
+  shift 19
+  printf '%s' "$1"
+}
+# This process, as the lock names it: its ID, and when it started (the core it becomes keeps both).
+me="$$ $(start_of "$$" || true)"
+# Whether the holder a lock (or claim) file names is there: its process exists, whoever's it is (as the core judges
+# it), and started when the file says.
+running() {
+  line=$(sed -n 1p "$1" 2> /dev/null)
+  holder=${line%% *}
+  case $holder in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  if [ -d /proc ]; then [ -d "/proc/$holder" ] || return 1; else kill -0 "$holder" 2> /dev/null || return 1; fi
+  case $line in
+    *' '*) said=${line#* } ;;
+    *) said='' ;;
+  esac
+  now=$(start_of "$holder" || true)
+  [ -z "$said" ] || [ -z "$now" ] || [ "$said" = "$now" ]
+}
+# A lock path that is a link, or not a plain file, is not used.
+plain_or_none() {
+  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+    fail 29 "$1 is not a plain file (a link, or a folder): Fieldbook does not use it as its setup lock. Remove it, then run setup again."
+  fi
+}
+take_lock() {
+  tries=0
+  while [ "$tries" -lt 5 ]; do
+    tries=$((tries + 1))
+    plain_or_none "$lock"
+    plain_or_none "$lock.claim"
+    if (umask 077 && set -C && printf '%s\n' "$me" > "$lock") 2> /dev/null; then
+      plain_or_none "$lock"
+      locked=yes
+      # Let go of it at the end, and on a stop signal, until the core takes it over (exec, below).
+      trap 'rm -f "$lock"' EXIT
+      trap 'rm -f "$lock"; exit 130' INT TERM HUP
+      return 0
+    fi
+    if running "$lock"; then
+      if [ "$events" = yes ]; then printf '{"type":"failed","code":17,"reason":"setup-running","message":"Fieldbook'"'"'s setup is running already (process %s), in another window or a terminal. Wait for it to end, then run setup again.","fix":[]}\n' "$holder"; printf '{"type":"done","code":17}\n'; fi
+      fail 17 "Fieldbook's setup is running already (process $holder), in another window or a terminal. Wait for it to end, then run setup again."
+    fi
+    if (umask 077 && set -C && printf '%s\n' "$me" > "$lock.claim") 2> /dev/null; then
+      plain_or_none "$lock.claim"
+      if ! running "$lock"; then rm -f "$lock"; fi
+      rm -f "$lock.claim"
+    elif ! running "$lock.claim"; then
+      rm -f "$lock.claim"
+    fi
+  done
+  fail 17 "Fieldbook's setup lock ($lock) could not be taken. Is another setup running? If not, remove the file and run setup again."
+}
+if [ -d "$data" ]; then take_lock; fi
+
 # The folders on the way that are not there yet: fieldbook setup notes them, and uninstall removes them when empty.
 missing_above() {
   folder=$(dirname -- "$1")
@@ -253,8 +358,10 @@ missing_above() {
   done
 }
 
+event checking
 if whole "$node_dir"; then
   say "Node $NODE_VERSION is installed in $node_dir, and whole."
+  event ready
   made=''
 else
   made=$(missing_above "$data"; missing_above "$cache")
@@ -263,6 +370,7 @@ else
   if ! (umask 077 && mkdir -p "$data/node" "$cache") 2> /dev/null || ! (umask 077 && printf '%s\n' "$made" | sed '/^$/d' >> "$data/made-folders") 2> /dev/null; then
     fail 29 "Fieldbook's folders cannot be made in $(dirname -- "$data"): you may not write there, it is on a read-only file system, or the disk is full. Run it where you may write, or give Fieldbook a new folder of its own elsewhere: FIELDBOOK_HOME=/a/folder/you/own/fieldbook ./setup.sh."
   fi
+  if [ "$locked" = no ]; then take_lock; fi
   archive=$cache/$file
   if [ -f "$archive" ] && pinned "$archive"; then
     say "Using the Node archive downloaded before ($archive)."
@@ -272,9 +380,12 @@ else
   fi
   unpack "$archive" "$node_dir"
   say "Installed Node $NODE_VERSION in $node_dir."
+  event ready
 fi
 
 FIELDBOOK_BOOTSTRAP_MADE=$made
 export FIELDBOOK_BOOTSTRAP_MADE
 PATH=$person_path
+# The core keeps the lock under this same process ID and start time, and lets it go when it ends or is stopped.
+trap - EXIT INT TERM HUP
 exec "$node_dir/bin/node" "$core" setup "$@"

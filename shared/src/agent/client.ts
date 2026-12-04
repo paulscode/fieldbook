@@ -270,6 +270,32 @@ export async function stopAgent(
 }
 
 /**
+ * Stop the agent only where no session runs in it, as the supervisor itself decides (`stop {ifIdle}`): a turn that
+ * starts between a look and the stop keeps it running. A supervisor from before `ifIdle` takes the request as a stop
+ * that waits for no session (`timeoutMs: 0`), which it refuses as busy while one runs.
+ * @returns `stopped`, `not-running`, or `busy` (a session runs; the agent goes on).
+ */
+export async function stopAgentIfIdle(paths: FieldbookPaths): Promise<'stopped' | 'not-running' | 'busy'> {
+  const files = await locateAgent(paths)
+  const status = await askStatus(paths, files)
+  if (status === undefined) return 'not-running'
+  let answer
+  try {
+    answer = await askControl(files.socket, { type: 'stop', ifIdle: true, force: false, timeoutMs: 0 }, { timeoutMs: 15_000 })
+  } catch (error) {
+    if (error instanceof AgentUnreachableError && (await waitForExit(status.supervisorPid, 1000))) return 'stopped'
+    throw error
+  }
+  if (answer['ok'] !== true) {
+    const refusal = answer['error'] as { code?: unknown; message?: unknown } | undefined
+    if (refusal?.code === 'busy') return 'busy'
+    throw new AgentError('refused', typeof refusal?.message === 'string' ? refusal.message : 'The agent refused to stop.')
+  }
+  if (!(await waitForExit(status.supervisorPid, 60_000))) throw new AgentError('timeout', 'The agent said it would stop, and has not.')
+  return 'stopped'
+}
+
+/**
  * Change the subagent limit of the running agent. The supervisor makes the change (settings/update), with a check of
  * dsh before and after it: dsh reads its home's configuration layers again at every settings write.
  * @returns the limit then in effect.

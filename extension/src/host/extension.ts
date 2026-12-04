@@ -11,7 +11,8 @@ import { FieldbookHost } from './host.ts'
 import type { HostSetup } from './host.ts'
 import { linesAround } from './context/problems.ts'
 import { findInstall, pathsFor } from './install/find.ts'
-import { PanelBridge } from './panel/bridge.ts'
+import { spawnSetup } from './install/firstrun.ts'
+import { PanelBridge, rejectedForLog } from './panel/bridge.ts'
 import { FieldbookView, VIEW_ID } from './panel/view.ts'
 import { problemOf, VsCodeEnvironment } from './vscode-environment.ts'
 
@@ -59,6 +60,8 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     paths: (home) => pathsFor(process.env, home),
     findInstall,
     backend: (install, paths, env) => new GatewayBackend({ paths, env, open: (signal) => openAgent(paths, install.supervisor, signal), log: (line) => log.info(line) }),
+    // Fieldbook's setup as the extension carries it (dist/setup/, the release bundle's), for the first run in the panel.
+    spawnSetup: spawnSetup(vscode.Uri.joinPath(context.extensionUri, 'dist', 'setup', 'setup.sh').fsPath),
   }
   const testing = context.extensionMode === vscode.ExtensionMode.Test
   const messages = { sent: [] as HostMessage[], received: [] as unknown[] }
@@ -73,7 +76,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       return post === undefined ? Promise.resolve(false) : post(message)
     },
     onIntent: (intent) => void state.host.handle(intent),
-    onRejected: (message) => log.warn(`The panel sent something Fieldbook does not act on: ${JSON.stringify(message).slice(0, 200)}`),
+    onRejected: (message) => log.warn(`The panel sent something Fieldbook does not act on: ${rejectedForLog(message)}`),
   })
   let unsubscribe = state.host.onState((next) => bridge.update(next))
   let unsubscribeDraft = state.host.onDraft((text) => bridge.draft(text))
@@ -259,12 +262,24 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     vscode.commands.registerCommand('fieldbook.reviewChanges', () => state.host.reviewLast()),
     vscode.commands.registerCommand('fieldbook.undoLastTurn', () => state.host.undoLast()),
     vscode.commands.registerCommand('fieldbook.runDoctor', () => state.host.runDoctor()),
+    // "Privacy", in the view's menu and the palette: what this computer is configured to do, as read and checked now.
+    vscode.commands.registerCommand('fieldbook.showPrivacy', async () => {
+      await reveal()
+      await state.host.showPrivacy(true)
+    }),
     vscode.commands.registerCommand('fieldbook.showLog', () => log.show()),
     vscode.commands.registerCommand('fieldbook.updateAgent', () => state.host.handle({ type: 'action', action: 'update' })),
     vscode.commands.registerCommand('fieldbook.statusMenu', async () => {
       const choices = [
         { label: 'Show Fieldbook', run: reveal },
         { label: 'Run Doctor', run: async () => state.host.runDoctor() },
+        {
+          label: 'Privacy',
+          run: async () => {
+            await reveal()
+            await state.host.showPrivacy(true)
+          },
+        },
         { label: 'Manage Always-Allow Rules', run: () => state.host.manageRules() },
         { label: 'Show Log', run: async () => log.show() },
       ]

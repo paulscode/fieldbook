@@ -74,6 +74,12 @@ export interface InstallRecord {
   readonly apparmorProfile?: boolean
 }
 
+/**
+ * What installing DeepSeek Harness takes, as SPIKE.md §1 measured it: said by setup before it installs, and by the
+ * extension's first run, in the same words.
+ */
+export const DSH_DOWNLOAD = 'about 300 MB to download, 1.3 GB on disk, about two minutes'
+
 /** The sandbox script where bwrap works: see InstallRecord. */
 export interface SandboxRecord {
   readonly bwrap: string

@@ -1,5 +1,7 @@
 // Builds the extension into dist/: the extension host's code (one CommonJS file VS Code loads) and the panel's (one
-// script and one style sheet the webview loads from the extension's own folder, never from anywhere else).
+// script and one style sheet the webview loads from the extension's own folder, never from anywhere else); and
+// dist/setup/, Fieldbook's setup for Linux as the release bundle has it (scripts/setup-folder.mjs), which the panel's
+// first run runs.
 //
 //   node build.mjs                 a development build, with source maps
 //   node build.mjs --production    what the .vsix carries: minified, no source maps
@@ -7,6 +9,7 @@ import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import { build } from 'esbuild'
+import { makeSetupFolder } from '../scripts/setup-folder.mjs'
 import { noticesText } from './scripts/notices.mjs'
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url))
@@ -61,3 +64,10 @@ writeFileSync(
 )
 // The notice for text Fieldbook copies from DeepSeek Harness (shared/src/presets.ts), which the host bundle may carry.
 copyFileSync(here('../THIRD_PARTY_NOTICES.md'), here('./dist/THIRD_PARTY_NOTICES.md'))
+// Setup, which the first run in the panel runs (setup.sh, then the core it hands over to).
+try {
+  makeSetupFolder(here('./dist/setup'))
+} catch (error) {
+  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+  process.exit(1)
+}

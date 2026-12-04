@@ -202,6 +202,8 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
     status = server.status
     checks.push(...server.checks)
     checks.push(caCheck ?? httpsCheck(config, health, trust, keptCa))
+    const web = webScopeCheck(config, status)
+    if (web !== undefined) checks.push(web)
   } else if (tokenProblem !== undefined) {
     checks.push(tokenProblem)
   }
@@ -320,6 +322,18 @@ function httpsCheck(config: FieldbookConfig, health: OutcropHealth | undefined, 
     return check('https', 'warn', 'The server offers HTTPS, and Fieldbook uses plain HTTP: the token and your prompts cross the network unencrypted, and a device on it could pose as the server.', `Run fieldbook setup to move to HTTPS (you compare the fingerprint of the server's certificate authority with the console's); fieldbook setup --server NAME --http keeps plain HTTP on purpose.`)
   }
   return check('https', 'warn', 'Plain HTTP: the server offers no HTTPS that Fieldbook knows of, so the token and your prompts cross the network unencrypted.')
+}
+
+/** What the panel's NO_SCOPE notice says too: pairing again with web search on asks the server for the web tools. */
+export const WEB_SCOPE_FIX = "Pair this computer again with web search on, which asks the server for the web tools too: fieldbook setup --pair --web-search on. Or, in the Outcrop console, open Access, edit this computer's token and give it the web scope."
+
+/** With web search on for the agent: whether the server says this computer's token may use the web tools. */
+export function webScopeCheck(config: FieldbookConfig, status: OutcropStatus | null): DoctorCheck | undefined {
+  if (config.options.webSearch !== true) return undefined
+  const scopes = status?.you.token.scopes
+  if (scopes === null || scopes === undefined) return undefined
+  if (scopes.includes('web')) return check('web', 'ok', "Web search is on, and the server lets this computer's token use the web tools")
+  return check('web', 'warn', "Web search is on, and the server says this computer's token may not use the web tools: sessions get none.", WEB_SCOPE_FIX)
 }
 
 /** /health, then the token against /v1/models, then the status for the preset and speeds. */

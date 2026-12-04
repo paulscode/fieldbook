@@ -158,6 +158,18 @@ export type ActionId =
   | 'manageRules'
   /** Start a chat: a session with no tools. */
   | 'newChat'
+  /** The first run: Fieldbook's setup's own words, in an output channel ("Show details"). */
+  | 'showSetupDetails'
+  /** The first run: open the server's Outcrop console (its name, on its usual address), once VS Code's dialog has shown it. */
+  | 'openConsole'
+  /** The first run: compare the server's certificate authority's fingerprint again, in VS Code's own dialog. */
+  | 'compareAgain'
+  /** The first run: keep plain HTTP, once VS Code's own dialog has said what it means. */
+  | 'usePlainHttp'
+  /** The privacy panel: run the lockdown check again, and read the configuration again. */
+  | 'checkPrivacy'
+  /** "Pair this computer again with web search on" (a token without the web scope): Fieldbook's setup in a terminal. */
+  | 'pairAgain'
 
 // --- The conversation ---
 
@@ -940,6 +952,100 @@ export interface SessionSitesView {
   readonly sites: readonly AnsweredSiteView[]
 }
 
+// --- The first run (PLAN §4.3) ---
+
+/** "Commands and the network", as the first run offers it: setup's `--network` choices, "Ask per site" first. */
+export type NetworkChoice = 'per-site' | 'every-site' | 'ask'
+
+/** One step of the first run. */
+export type FirstRunStepState = 'todo' | 'running' | 'done' | 'failed'
+
+/** What a run of setup said when it stopped: its words, what to do, and the buttons for what can be done here. */
+export interface SetupProblem {
+  readonly text: string
+  readonly fix: readonly string[]
+  readonly actions: readonly Action[]
+}
+
+/** One line of the check, in plain words: ✓ done, ! worth a look, ✗ failed. */
+export interface CheckLine {
+  readonly mark: 'ok' | 'warn' | 'fail'
+  readonly text: string
+}
+
+/**
+ * The first run in the panel: what exists, and only the steps still needed, each with where it stands. Everything here
+ * is the host's: the code and name to show come from the pairing setup asked for, never from the page. No token is
+ * ever in it.
+ */
+export interface FirstRunView {
+  readonly install: {
+    readonly state: FirstRunStepState
+    /** Setup was run before (in a terminal, say): the agent is installed, and the step is ticked. */
+    readonly already: boolean
+    /** How far the install is, in its stages (Node, this computer, DeepSeek Harness, the command). */
+    readonly progress: { readonly done: number; readonly total: number } | undefined
+    /** What it is doing now, in a few words. */
+    readonly doing: string | undefined
+    /** When it began, in ms since 1970: the panel shows the time since. */
+    readonly since: number | undefined
+    readonly problem: SetupProblem | undefined
+    /** Where setup puts things here, as the host finds them (the Fieldbook home in use), and what it takes. */
+    readonly where: { readonly data: string; readonly config: string; readonly command: string; readonly size: string }
+  }
+  readonly connect: {
+    readonly state: FirstRunStepState
+    /** How the token comes: pairing, a pasted token (a server too old to pair, or the person's choice), or not chosen. */
+    readonly how: 'pair' | 'paste' | undefined
+    /** The server's name as the person gave it, as the host took it (normalized). */
+    readonly server: string | undefined
+    /** The choices the connection was made with, or the defaults (setup's): "Ask per site", web search off. */
+    readonly network: NetworkChoice
+    readonly webSearch: boolean
+    /** Waiting for the approval in the console: the code and name setup asked under, and when the request ends. */
+    readonly pairing: { readonly code: string; readonly name: string; readonly host: string; readonly expiresAt: number; readonly web: boolean } | undefined
+    /** What setup is doing, while it runs and is not waiting for the approval. */
+    readonly doing: string | undefined
+    readonly problem: SetupProblem | undefined
+  }
+  readonly check: {
+    readonly state: FirstRunStepState
+    readonly lines: readonly CheckLine[]
+  }
+  /** Every step is done: the panel shows how it works here, and "Start". */
+  readonly ready: boolean
+  /**
+   * What "How it works here" says of commands and the network, as setup left it: "Commands and the network" in use
+   * (`allow` where the sandbox cannot keep commands off the network), and whether the sandbox works.
+   */
+  readonly works: { readonly network: 'per-site' | 'every-site' | 'ask' | 'allow'; readonly sandbox: boolean } | undefined
+  /** A run of setup is going: Cancel stops it, and leaves nothing half-written. */
+  readonly running: boolean
+}
+
+// --- Privacy made visible (PLAN §4.10) ---
+
+/** One line of the privacy panel: what it is about, what is so, and a line under it, in a tone. */
+export interface PrivacyLine {
+  readonly id: 'model' | 'web' | 'commands' | 'tools' | 'reports' | 'upload' | 'providers' | 'extension'
+  readonly label: string
+  readonly value: string
+  readonly detail: string | undefined
+  /** `warning` in amber (a public server address, plain HTTP, commands with the network); `error`: the check failed here. */
+  readonly tone: 'plain' | 'warning' | 'error'
+}
+
+/** The privacy panel: what this computer's configuration and the lockdown check say, as last read. */
+export interface PrivacyView {
+  readonly lines: readonly PrivacyLine[]
+  /** When the configuration was last read and checked, in ms since 1970; `undefined` before the first check ended. */
+  readonly checkedAt: number | undefined
+  readonly checking: boolean
+  /** The lockdown check's outcome: passed, failed (with `findings`), or could not run (with `findings` saying why). */
+  readonly check: 'passed' | 'failed' | 'not-run' | 'unknown'
+  readonly findings: readonly string[]
+}
+
 /** Everything the panel draws. */
 export interface PanelState {
   /** When set, the panel draws this alone. */
@@ -965,4 +1071,8 @@ export interface PanelState {
   readonly network: readonly SiteQuestionView[]
   /** The sites the open session's commands were allowed or denied, by name; `undefined` with no proxy, or no session. */
   readonly answeredSites: SessionSitesView | undefined
+  /** The first run (PLAN §4.3): while set, the panel draws it alone. */
+  readonly firstRun?: FirstRunView | undefined
+  /** The privacy panel (PLAN §4.10), while it is open: drawn in place of the conversation. */
+  readonly privacyPanel?: PrivacyView | undefined
 }

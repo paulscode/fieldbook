@@ -8,6 +8,9 @@ import type { FieldbookApi } from '../../src/host/extension.ts'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
 import { FakeBackend } from '../fake-backend.ts'
 
+/** Fieldbook as a person's computer has it once set up: the first run is not shown (the suites use a home of their own). */
+const SET_UP = async (): Promise<{ installed: boolean; connected: boolean; recorded: boolean }> => ({ installed: true, connected: true, recorded: true })
+
 const OK: InstallVerdict = {
   kind: 'ok',
   record: { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g' }, sandbox: null },
@@ -35,7 +38,7 @@ const tests: [string, () => Promise<void>][] = [
       const api = await extension?.activate()
       const testing = api?.testing
       assert.ok(testing)
-      testing.restart({ backend: () => fake, findInstall: async () => OK, monitor: async () => undefined })
+      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined })
       await vscode.commands.executeCommand('fieldbook.panel.focus')
       const host = testing.host()
       // None chosen yet: the panel says so (VS Code's own picker is shown too; it is dismissed here).

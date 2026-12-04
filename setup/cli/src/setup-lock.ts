@@ -1,0 +1,187 @@
+// One setup at a time in a Fieldbook home. Two runs at once (two VS Code windows' first runs, or a window and a
+// terminal) would undo each other: one's sweep of what an install that stopped left would remove the other's install
+// as it is made, and both would write Node, DeepSeek Harness and the configuration. So `fieldbook setup` and
+// `fieldbook update` hold `setup.lock` in the data folder for the whole run, and setup.sh takes it before it touches
+// Node (and hands it to the core it runs, which keeps its process ID and start time).
+//
+// The lock is a plain file created exclusively, never through a link (O_NOFOLLOW; a lock path that is a link, or not a
+// plain file, is refused), holding the holder's process ID and its start time (field 22 of /proc/PID/stat) on its first
+// line, so that a process ID given since to another process is not taken for the holder. A holder counts as there when
+// its process exists, whoever's it is (setup.sh judges so too, by /proc), and started when the lock says. A lock whose
+// holder is gone is taken over under a claim file of its own (`setup.lock.claim`, created the same way), so that two
+// runs that both find a dead lock do not both take it. The holder lets go of it at its end, and on a stop signal.
+import { closeSync, constants, lstatSync, openSync, readFileSync, rmSync } from 'node:fs'
+import { lstat, open, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { FieldbookPaths } from '@fieldbook/shared'
+
+/** The lock's file, in the data folder (setup.sh names the same one). */
+export function setupLockFile(paths: Pick<FieldbookPaths, 'dataDir'>): string {
+  return join(paths.dataDir, 'setup.lock')
+}
+
+/** A process as a lock names it: its ID, and when it started (`undefined` where /proc does not say). */
+export interface LockHolder {
+  readonly pid: number
+  readonly start: string | undefined
+}
+
+/** How processes are looked at: whether one exists, and when it started. /proc, or a test's stand-in. */
+export interface ProcessProbe {
+  exists(pid: number): boolean
+  startOf(pid: number): string | undefined
+}
+
+/** This computer's processes, by /proc (by a signal 0 where there is none: another user's counts as there). */
+export const PROC: ProcessProbe = {
+  exists(pid) {
+    try {
+      lstatSync(`/proc/${pid}`)
+      return true
+    } catch {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'EPERM'
+      }
+    }
+  },
+  startOf(pid) {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[22 - 3]
+      return start !== undefined && /^\d+$/.test(start) ? start : undefined
+    } catch {
+      return undefined
+    }
+  },
+}
+
+/** The lock path is a link, or something else than a plain file: refused, and said. */
+export class LockPathError extends Error {
+  override name = 'LockPathError'
+}
+
+/** What taking the lock gave: held (with how to let it go, also at once for a signal), or another run holds it. */
+export type SetupLock = { readonly held: true; release(): Promise<void>; releaseNow(): void } | { readonly held: false; readonly holder: number }
+
+function parseHolder(text: string): LockHolder {
+  const [pid, start] = (text.split('\n')[0] ?? '').trim().split(/\s+/)
+  const number = Number(pid)
+  return { pid: Number.isSafeInteger(number) && number > 0 ? number : 0, start: start !== undefined && /^\d+$/.test(start) ? start : undefined }
+}
+
+const notPlain = (file: string): LockPathError => new LockPathError(`${file} is not a plain file (a link, or a folder): Fieldbook does not use it as its setup lock. Remove it, then run setup again.`)
+
+/** The holder a lock or claim file names; `undefined` when there is none. */
+async function holderOf(file: string): Promise<LockHolder | undefined> {
+  const found = await lstat(file).catch(() => undefined)
+  if (found === undefined) return undefined
+  if (!found.isFile()) throw notPlain(file)
+  try {
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW)
+    try {
+      return parseHolder(await handle.readFile('utf8'))
+    } finally {
+      await handle.close()
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return undefined
+    if (code === 'ELOOP') throw notPlain(file)
+    throw error
+  }
+}
+
+/** Create `file` holding `holder`, only if nothing is there (a link included), never through a link. */
+async function create(file: string, holder: LockHolder): Promise<boolean> {
+  let handle
+  try {
+    handle = await open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
+    throw error
+  }
+  try {
+    await handle.writeFile(`${holder.pid}${holder.start === undefined ? '' : ` ${holder.start}`}\n`)
+  } finally {
+    await handle.close()
+  }
+  return true
+}
+
+/** The same process: the same ID, and the same start time where both say one. */
+const same = (a: LockHolder | undefined, b: LockHolder): boolean => a !== undefined && a.pid === b.pid && (a.start === undefined || b.start === undefined || a.start === b.start)
+
+/** Whether the holder a file names is there: its process exists, and started when the file says. */
+function there(holder: LockHolder | undefined, probe: ProcessProbe): boolean {
+  if (holder === undefined || holder.pid === 0 || !probe.exists(holder.pid)) return false
+  const now = probe.startOf(holder.pid)
+  return holder.start === undefined || now === undefined || now === holder.start
+}
+
+/** This process, as a lock names it. */
+export function selfHolder(probe: ProcessProbe = PROC): LockHolder {
+  return { pid: process.pid, start: probe.startOf(process.pid) }
+}
+
+/**
+ * Take the setup lock for this process: it may hold it already (setup.sh took it and ran this core in its place, the
+ * same process), or take it, or a dead holder's.
+ * @throws LockPathError where the lock's path (or its claim's) is a link, or not a plain file.
+ */
+export async function takeSetupLock(paths: Pick<FieldbookPaths, 'dataDir'>, self: LockHolder = selfHolder(), probe: ProcessProbe = PROC): Promise<SetupLock> {
+  const lock = setupLockFile(paths)
+  const claim = `${lock}.claim`
+  const held: SetupLock = {
+    held: true,
+    release: async () => {
+      if (same(await holderOf(lock).catch(() => undefined), self)) await rm(lock, { force: true })
+    },
+    // For a stop signal: at once, and never through a link.
+    releaseNow: () => {
+      try {
+        if (!lstatSync(lock).isFile()) return
+        const fd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW)
+        let text: string
+        try {
+          text = readFileSync(fd, 'utf8')
+        } finally {
+          closeSync(fd)
+        }
+        if (same(parseHolder(text), self)) rmSync(lock, { force: true })
+      } catch {
+        // Gone, or not ours: nothing to let go of.
+      }
+    },
+  }
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (await create(lock, self)) return held
+    const holder = await holderOf(lock)
+    if (same(holder, self)) return held
+    if (there(holder, probe)) return { held: false, holder: holder?.pid ?? 0 }
+    // The holder is gone (or the file names none): taken over under the claim.
+    if (!(await create(claim, self))) {
+      const claimer = await holderOf(claim)
+      if (claimer !== undefined && !same(claimer, self) && there(claimer, probe)) return { held: false, holder: claimer.pid }
+      await rm(claim, { force: true })
+      continue
+    }
+    try {
+      // Looked at again under the claim: another run may have taken it meanwhile.
+      const now = await holderOf(lock)
+      if (now !== undefined && there(now, probe) && !same(now, self)) return { held: false, holder: now.pid }
+      await rm(lock, { force: true })
+      if (await create(lock, self)) return held
+    } finally {
+      await rm(claim, { force: true })
+    }
+  }
+  return { held: false, holder: (await holderOf(lock))?.pid ?? 0 }
+}
+
+/** What a run says when another holds the lock. */
+export function setupRunningMessage(holder: number): string {
+  return `Fieldbook's setup is running already (process ${holder}), in another window or a terminal. Wait for it to end, then run setup again.`
+}

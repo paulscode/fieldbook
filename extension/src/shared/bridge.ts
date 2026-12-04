@@ -8,7 +8,7 @@
 // diffs what it sent last against what it has now; the panel applies. Text being written grows by `append` patches,
 // a few characters each, so a long answer is not sent again with every token.
 import { failed, isConversation, isConversationMeta, isItem, isPanelState, isString, STATE_FIELDS, whereItFails } from './check.ts'
-import type { ActionId, ContextChip, Conversation, Item, Mode, PanelState, PlanDecision } from './model.ts'
+import type { ActionId, ContextChip, Conversation, Item, Mode, NetworkChoice, PanelState, PlanDecision } from './model.ts'
 
 // --- Host to panel ---
 
@@ -195,6 +195,31 @@ export type Intent =
   | { readonly type: 'diffChanged'; readonly turn: number; readonly index: number }
   /** The diff of the file an edit card's call changed: before its turn, and now. */
   | { readonly type: 'diffEdit'; readonly id: string }
+  /** The first run: install the agent (Fieldbook's setup, its steps 1, 2 and 7). */
+  | { readonly type: 'setupInstall' }
+  /**
+   * The first run: connect to the server named, with these choices: pairing where the server can, otherwise the page is
+   * asked for a token. Every site, and web search on, are asked first in VS Code's own dialog.
+   */
+  | { readonly type: 'setupConnect'; readonly server: string; readonly network: NetworkChoice; readonly webSearch: boolean }
+  /** The first run: paste a token instead of pairing (pairing, if it waits, is stopped). */
+  | { readonly type: 'setupPaste' }
+  /**
+   * The first run: the token the person pasted into the hidden field, for the server the connection was asked for.
+   * It goes to the host alone, which hands it to setup on its stdin: never into the state, a log or a file but dsh's
+   * credentials file.
+   */
+  | { readonly type: 'setupToken'; readonly token: string }
+  /** The first run: stop what setup is doing (nothing half-written is left). */
+  | { readonly type: 'setupCancel' }
+  /** The first run: try the step that failed again, with the same choices. */
+  | { readonly type: 'setupRetry'; readonly step: 'install' | 'connect' }
+  /** The first run: back to the server's step, to change the name or the choices. */
+  | { readonly type: 'setupChange' }
+  /** The first run is done: the panel starts. */
+  | { readonly type: 'setupFinish' }
+  /** Open or close the privacy panel. */
+  | { readonly type: 'showPrivacy'; readonly show: boolean }
 
 /** One question's answer, as the panel sends it. */
 export interface QuestionChoice {
@@ -238,6 +263,8 @@ const TOP_KEY_SET = {
   checkpoints: true,
   network: true,
   answeredSites: true,
+  firstRun: true,
+  privacyPanel: true,
 } as const satisfies Record<TopKey, true>
 const TOP_KEYS = Object.keys(TOP_KEY_SET) as readonly TopKey[]
 
@@ -477,6 +504,12 @@ const ACTION_SET = {
   restartAgent: true,
   manageRules: true,
   newChat: true,
+  showSetupDetails: true,
+  openConsole: true,
+  compareAgain: true,
+  usePlainHttp: true,
+  checkPrivacy: true,
+  pairAgain: true,
 } as const satisfies Record<ActionId, true>
 const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
 
@@ -491,6 +524,12 @@ export const MAX_TITLE_LENGTH = 4096
 
 /** The longest search the sessions list sends dsh, in characters (dsh takes 500). */
 export const MAX_SEARCH_LENGTH = 500
+
+/** The longest server name or address the first run takes, in characters (a host name is at most 253). */
+export const MAX_SERVER_LENGTH = 300
+
+/** The longest token the paste field sends, in characters: Outcrop's are about 50. */
+export const MAX_TOKEN_LENGTH = 1024
 
 /**
  * A message from the panel, checked field by field; `undefined` for anything else. The panel is Fieldbook's own page,
@@ -697,6 +736,33 @@ function parseIntent(value: unknown): Intent | undefined {
       const id = value['id']
       const archived = value['archived']
       return isShortText(id) && typeof archived === 'boolean' ? { type: 'archiveSession', id, archived } : undefined
+    }
+    case 'setupInstall':
+    case 'setupPaste':
+    case 'setupCancel':
+    case 'setupChange':
+    case 'setupFinish':
+      return { type: value['type'] }
+    case 'setupConnect': {
+      const server = value['server']
+      const network = value['network']
+      const webSearch = value['webSearch']
+      if (typeof server !== 'string' || server.trim() === '' || server.length > MAX_SERVER_LENGTH) return undefined
+      if ((network !== 'per-site' && network !== 'every-site' && network !== 'ask') || typeof webSearch !== 'boolean') return undefined
+      return { type: 'setupConnect', server, network, webSearch }
+    }
+    case 'setupToken': {
+      const token = value['token']
+      // A token is one word of printable ASCII: anything else is not one, and is not passed on.
+      return typeof token === 'string' && token.length <= MAX_TOKEN_LENGTH && /^[\x21-\x7e]+$/.test(token.trim()) ? { type: 'setupToken', token: token.trim() } : undefined
+    }
+    case 'setupRetry': {
+      const step = value['step']
+      return step === 'install' || step === 'connect' ? { type: 'setupRetry', step } : undefined
+    }
+    case 'showPrivacy': {
+      const show = value['show']
+      return typeof show === 'boolean' ? { type: 'showPrivacy', show } : undefined
     }
     case 'action': {
       const action = value['action']

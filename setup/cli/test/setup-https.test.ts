@@ -274,6 +274,22 @@ describe.skipIf(!made)(`fieldbook setup, with a server that offers HTTPS with it
     expect(plain.stdout).toContain('Using plain HTTP, as asked (--http)')
   })
 
+  it('with --events, gives the fingerprint for the program that runs it to have the person compare, and moves once given it', async () => {
+    const lines = (stdout: string): Record<string, unknown>[] => stdout.split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, unknown>)
+    for (const which of ['limited', 'open'] as const) {
+      signer = which
+      seen.length = 0
+      const first = io()
+      expect(await main(['setup', '--dry-run', '--events', '--server', http, '--token-file', 'token'], first)).toBe(EXIT.server)
+      expect(lines(first.stdout)).toContainEqual({ type: 'compare', host: '127.0.0.1', sha256: fingerprint(which), limited: which === 'limited' })
+      // Nothing was sent the token before the fingerprint was compared.
+      expect(seen.filter((entry) => entry.authorization !== '-')).toEqual([])
+      const compared = io()
+      expect(await main(['setup', '--dry-run', '--events', '--server', http, '--token-file', 'token', '--ca-sha256', fingerprint(which)], compared)).toBe(EXIT.ok)
+      expect(lines(compared.stdout)).toContainEqual(expect.objectContaining({ type: 'server', url: https() }))
+    }
+  })
+
   it("at a terminal, shows the fingerprint to compare with the console's, and moves only when the person says it is the same", async () => {
     const paths = earlier()
     await saveConfig(paths.configJson, defaultConfig(http))

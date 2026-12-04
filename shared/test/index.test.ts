@@ -259,6 +259,7 @@ const PUBLIC_API: string[] = [
   'findOrStartAgent',
   'setAgentSubagentLimit',
   'stopAgent',
+  'stopAgentIfIdle',
   // checkpoints
   'checkpointBefore',
   'checkpointFile',
@@ -274,6 +275,8 @@ const PUBLIC_API: string[] = [
   'isSafeRelative',
   'MAX_UNDO_PATHS',
   'checkpointSettingsOf',
+  'classifyAddress',
+  'DSH_DOWNLOAD',
   'DEFAULT_CHECKPOINT_SETTINGS',
   // the network proxy's questions
   'answerNetworkQuestion',

@@ -63,7 +63,9 @@ test('web search waiting for the agent, or refused by the server, says so, with 
   expect(await panel.intents()).toEqual([{ type: 'action', action: 'restartAgent' }])
   await panel.state(fixture('web-search-no-scope'))
   await expect(page.getByRole('button', { name: /Web search: on, not allowed/ })).toBeVisible()
-  await expect(page.locator('.panel-notices')).toContainText("the server says this computer's token may not use the web tools")
+  await expect(page.locator('.panel-notices')).toContainText("This computer's token doesn't include web search.")
+  await page.getByRole('button', { name: 'How to grant it' }).click()
+  expect((await panel.intents()).at(-1)).toEqual({ type: 'action', action: 'pairAgain' })
 })
 
 test("what the web returned is drawn as the web's, never as the agent's words", async ({ page }) => {

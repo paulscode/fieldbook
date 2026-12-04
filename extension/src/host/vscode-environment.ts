@@ -7,7 +7,7 @@ import type { Problem } from './context/problems.ts'
 import { MAX_IMAGE_BYTES } from './context/images.ts'
 import type { HostEnvironment, HostSettings, ReviewFile } from './host.ts'
 import { realPathOf } from './paths.ts'
-import { PERSON_ONLY, readSettings } from './settings.ts'
+import { PERSON_ONLY, proxyShown, readSettings } from './settings.ts'
 
 /** The most files the "@ File" picker lists. */
 const MAX_LISTED = 20_000
@@ -29,6 +29,20 @@ export class VsCodeEnvironment implements HostEnvironment {
   #badge: vscode.ViewBadge | undefined
   readonly log: HostEnvironment['log']
   readonly #showLog: () => void
+  /** "Show details" of the first run: an output channel of setup's own words, made when first used. */
+  #setupChannel: vscode.OutputChannel | undefined
+  readonly setupDetails: NonNullable<HostEnvironment['setupDetails']> = {
+    line: (text) => this.#setup().appendLine(text),
+    show: () => this.#setup().show(true),
+  }
+
+  #setup(): vscode.OutputChannel {
+    if (this.#setupChannel === undefined) {
+      this.#setupChannel = vscode.window.createOutputChannel('Fieldbook Setup')
+      this.#context.subscriptions.push(this.#setupChannel)
+    }
+    return this.#setupChannel
+  }
 
   /** What each `fieldbook-before:` document holds, by its query: read from the agent when VS Code asks. */
   readonly #before = new Map<string, () => Promise<Uint8Array | undefined>>()
@@ -339,10 +353,8 @@ export class VsCodeEnvironment implements HostEnvironment {
   }
 
   proxy(): string | undefined {
-    const value = vscode.workspace.getConfiguration('http').get<unknown>('proxy')
-    if (typeof value !== 'string' || value.trim() === '') return undefined
-    // A proxy's address can carry a user and a password: never shown.
-    return value.trim().replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, '$1')
+    // A proxy's address can carry a user and a password: never shown (proxyShown).
+    return proxyShown(vscode.workspace.getConfiguration('http').get<unknown>('proxy'))
   }
 
   async openLink(href: string): Promise<void> {

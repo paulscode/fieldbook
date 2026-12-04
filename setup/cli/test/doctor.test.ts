@@ -7,10 +7,10 @@ import type { AddressInfo, Server as SocketServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defaultConfig, fieldbookPaths, markStoppedOnPurpose, readInstall, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
-import type { FieldbookPaths } from '@fieldbook/shared'
+import { defaultConfig, fieldbookPaths, markStoppedOnPurpose, parseStatus, readInstall, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
+import type { FieldbookConfig, FieldbookPaths, OutcropStatus } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { DOCTOR_HELP, runChecks } from '../src/commands/doctor.ts'
+import { DOCTOR_HELP, runChecks, WEB_SCOPE_FIX, webScopeCheck } from '../src/commands/doctor.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
@@ -341,5 +341,20 @@ describe('fieldbook doctor and the server\'s own certificate authority', () => {
       server.closeAllConnections()
       await new Promise((resolve) => server.close(resolve))
     }
+  })
+})
+
+describe("doctor and web search's scope", () => {
+  const config = (webSearch: boolean): FieldbookConfig => ({ ...defaultConfig('http://YOUR-SERVER.local:8080'), options: { commandsNetwork: 'per-site', useAgentsHome: false, ...(webSearch ? { webSearch: true } : {}) } })
+  const status = (scopes: string[] | null): OutcropStatus => parseStatus({ you: { token: { name: 'my-laptop', scopes } } })
+
+  it('says, with web search on, when the token may not use the web tools, and that pairing again with web search on fixes it', () => {
+    expect(webScopeCheck(config(false), status(['inference']))).toBeUndefined()
+    expect(webScopeCheck(config(true), status(null))).toBeUndefined()
+    expect(webScopeCheck(config(true), status(['inference', 'web']))?.mark).toBe('ok')
+    const missing = webScopeCheck(config(true), status(['inference']))
+    expect(missing?.mark).toBe('warn')
+    expect(missing?.lines).toEqual([WEB_SCOPE_FIX])
+    expect(WEB_SCOPE_FIX).toContain('fieldbook setup --pair --web-search on')
   })
 })

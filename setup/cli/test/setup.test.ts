@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
@@ -127,6 +128,8 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
   /** The Authorization header of each request the server had, or "-". */
   const authorizations: string[] = []
   let health: Record<string, unknown> = HEALTH
+  /** What the status says the token may use. */
+  let scopes = ['inference']
 
   beforeAll(async () => {
     server = createServer((request, response) => {
@@ -135,6 +138,9 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
       if (request.url === '/v1/models') {
         const ok = request.headers.authorization === `Bearer ${TOKEN}`
         return void response.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' }).end(ok ? '{"data":[{"id":"qwen3.8-flash-next"}]}' : '{}')
+      }
+      if (request.url === '/v1/outcrop/status' && request.headers.authorization === `Bearer ${TOKEN}` && Array.isArray(health['features'])) {
+        return void response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ you: { token: { name: 'pc', scopes } } }))
       }
       response.writeHead(404).end()
     })
@@ -149,6 +155,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
   beforeEach(() => {
     authorizations.length = 0
     health = HEALTH
+    scopes = ['inference']
     root = mkdtempSync(join(tmpdir(), 'fieldbook-setup-'))
     // The release bundle as setup.sh runs it: the core, with its pin and Fieldbook's guard plugin beside it.
     bundle = join(root, 'bundle')
@@ -201,6 +208,67 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     expect(none.stdout).toContain('This computer\'s sandbox cannot give the setting you chose (off), which is kept for when it can; until then commands may use the network ("Allowed").')
   })
 
+  /** The events a run with --events wrote on its stdout: every line one JSON object. */
+  function events(stdout: string): Record<string, unknown>[] {
+    return stdout
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+  }
+
+  it('with --events, says where it is in JSON on stdout and what a person reads on stderr, never the token', async () => {
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--events', '--server', url, '--token-file', 'token', '--web-search', 'on', '--network', 'every-site'], out)).toBe(EXIT.ok)
+    const said = events(out.stdout)
+    expect(said.filter((event) => event['type'] === 'step').map((event) => event['step'])).toEqual([1, 2, 3, 4, 5, 6, 7])
+    expect(said).toContainEqual({ type: 'token', name: null, scopes: null })
+    expect(said).toContainEqual(expect.objectContaining({ type: 'server', url, model: 'qwen3.8-flash-next', context: 262144 }))
+    expect(said).toContainEqual({ type: 'web', on: true })
+    expect(said).toContainEqual(expect.objectContaining({ type: 'network', chosen: 'every-site' }))
+    expect(said).toContainEqual(expect.objectContaining({ type: 'sandbox' }))
+    expect(said.at(-1)).toEqual({ type: 'done', code: 0 })
+    expect(out.stderr).toMatch(/^Fieldbook setup 0\.1\.0: a dry run/)
+    expect(out.stderr).toMatch(/Would write config\.json/)
+    expect(out.stdout + out.stderr).not.toContain(TOKEN)
+  })
+
+  it('takes the token from stdin with --token-stdin and --events, and from nowhere else', async () => {
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--events', '--server', url, '--token-stdin'], { ...out, stdinLine: async () => `${TOKEN}\r` })).toBe(EXIT.ok)
+    expect(out.stderr).toMatch(/✓ The server accepts the token\. Would store it in /)
+    expect(authorizations).toContain(`Bearer ${TOKEN}`)
+    expect(out.stdout + out.stderr).not.toContain(TOKEN)
+    const none = io()
+    expect(await main(['setup', '--dry-run', '--events', '--server', url, '--token-stdin'], { ...none, stdinLine: async () => '' })).toBe(EXIT.token)
+    expect(events(none.stdout)).toContainEqual({ type: 'failed', code: EXIT.token, message: 'No token came on stdin.', fix: [] })
+    const plain = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--token-stdin'], plain)).toBe(EXIT.usage)
+    expect(plain.stderr).toContain('--token-stdin is for a program that runs setup with --events')
+  })
+
+  it('installs alone with --install-only: steps 1, 2 and 7, no server, and refuses what connects to one', async () => {
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--events', '--install-only'], out)).toBe(EXIT.ok)
+    expect(events(out.stdout).filter((event) => event['type'] === 'step').map((event) => event['step'])).toEqual([1, 2, 7])
+    expect(authorizations).toEqual([])
+    for (const extra of [['--server', url], ['--pair'], ['--web-search', 'on'], ['--network', 'off'], ['--http']]) {
+      const refused = io()
+      expect(await main(['setup', '--dry-run', '--install-only', ...extra], refused)).toBe(EXIT.usage)
+      expect(refused.stderr).toContain('--install-only installs and connects to no server')
+    }
+  })
+
+  it('takes --web-search on or off, keeps what config.json has when it is not given, and refuses anything else', async () => {
+    const wrong = io()
+    expect(await main(['setup', '--dry-run', '--events', '--server', url, '--token-file', 'token', '--web-search', 'yes'], wrong)).toBe(EXIT.usage)
+    expect(events(wrong.stdout)).toEqual([{ type: 'failed', code: EXIT.usage, message: '--web-search is on or off.', fix: [] }, { type: 'done', code: EXIT.usage }])
+    const off = io()
+    expect(await main(['setup', '--dry-run', '--events', '--server', url, '--token-file', 'token'], off)).toBe(EXIT.ok)
+    expect(events(off.stdout)).toContainEqual({ type: 'web', on: false })
+    expect(optionsFor({ commandsNetwork: 'ask', useAgentsHome: false, webSearch: true }, 'ask', undefined, false)).toEqual({ commandsNetwork: 'ask', useAgentsHome: false })
+    expect(optionsFor({ commandsNetwork: 'ask', useAgentsHome: false }, 'ask', undefined, true)).toEqual({ commandsNetwork: 'ask', useAgentsHome: false, webSearch: true })
+  })
+
   it('with --dry-run, says what it would do in every step, and writes nothing at all', async () => {
     const out = io()
     expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token'], out)).toBe(EXIT.ok)
@@ -230,6 +298,37 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     expect(out.stdout).toMatch(said)
     expect(out.stdout).toMatch(/✗ /)
     expect(out.stdout).not.toContain('lls_TESTTEST')
+  })
+
+  it('stops at once while another setup runs in the home, says so, and lets go of no lock but its own', async () => {
+    const other = spawn('sleep', ['60'], { stdio: 'ignore' })
+    try {
+      mkdirSync(join(root, 'fb', 'data'), { recursive: true })
+      writeFileSync(join(root, 'fb', 'data', 'made-folders'), '')
+      writeFileSync(join(root, 'fb', 'data', 'setup.lock'), `${other.pid}\n`)
+      const out = io()
+      expect(await main(['setup', '--events', '--server', url, '--token-file', 'token', '--yes'], out)).toBe(EXIT.setupRunning)
+      expect(events(out.stdout)).toContainEqual({ type: 'failed', code: 17, reason: 'setup-running', message: `Fieldbook's setup is running already (process ${other.pid}), in another window or a terminal. Wait for it to end, then run setup again.`, fix: [] })
+      expect(readFileSync(join(root, 'fb', 'data', 'setup.lock'), 'utf8')).toBe(`${other.pid}\n`)
+    } finally {
+      const gone = new Promise((resolve) => other.once('exit', resolve))
+      other.kill()
+      await gone
+    }
+    // Once it is gone, a run takes the lock, and lets it go as it ends.
+    const out = io()
+    expect(await main(['setup', '--server', url, '--token-file', 'token', '--yes'], out)).toBe(EXIT.system)
+    expect(existsSync(join(root, 'fb', 'data', 'setup.lock'))).toBe(false)
+  })
+
+  it('lets go of its lock at once on a stop signal while no step stops by itself, and ends with 130', async () => {
+    const lock = join(root, 'fb', 'data', 'setup.lock')
+    const ended: { code: number; lockThere: boolean }[] = []
+    // A stop signal as soon as the run listens for one: it holds its lock then.
+    const signals = { on: (listener: (signal: 'SIGTERM') => void) => (queueMicrotask(() => listener('SIGTERM')), () => undefined) }
+    const out = io()
+    await main(['setup', '--server', url, '--token-file', 'token', '--yes'], { ...out, signals, exit: (code) => void ended.push({ code, lockThere: existsSync(lock) }) })
+    expect(ended).toEqual([{ code: EXIT.cancelled, lockThere: false }])
   })
 
   it('stops at step 1 when Node is not where setup.sh puts it', async () => {
@@ -296,6 +395,47 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     const again = io()
     expect(await main(['setup', '--dry-run', '--server', url], again)).toBe(EXIT.ok)
     expect(again.stdout).toContain("✓ The server accepts this computer's token; it is stored in")
+  })
+
+  /** A home whose stored token is for the test server: as a setup that ran before left it. */
+  async function storedToken(token: string): Promise<void> {
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fb') })
+    await writeToken(paths.credentialsFile, token)
+    mkdirSync(paths.dataDir, { recursive: true })
+    writeFileSync(join(paths.dataDir, 'token-for'), '127.0.0.1\n')
+    writeFileSync(join(paths.dataDir, 'made-folders'), '')
+  }
+
+  it('pairs again with --pair --web-search on where the server says the stored token may not use the web tools, and not where it may', async () => {
+    health = { ...HEALTH, features: ['status', 'pairing'], pairing: 'open' }
+    await storedToken(TOKEN)
+    const lacking = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--web-search', 'on'], lacking)).toBe(EXIT.ok)
+    expect(lacking.stdout).toContain("--pair with web search on: the server says this computer's token may not use the web tools, so Fieldbook pairs again, asking for them too.")
+    expect(lacking.stdout).toContain('Would pair this computer with 127.0.0.1')
+    scopes = ['inference', 'web']
+    const having = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--web-search', 'on'], having)).toBe(EXIT.ok)
+    expect(having.stdout).not.toContain('Would pair')
+    expect(having.stdout).toContain("✓ The server accepts this computer's token")
+    // Without web search on, a stored token that fits is kept.
+    scopes = ['inference']
+    const plain = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair'], plain)).toBe(EXIT.ok)
+    expect(plain.stdout).not.toContain('Would pair')
+  })
+
+  it('pairs anew with --pair, without a terminal, where the server refuses the stored token', async () => {
+    health = { ...HEALTH, features: ['status', 'pairing'], pairing: 'open' }
+    await storedToken('lls_TESTTEST_refused_token_000000000000000')
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair'], out)).toBe(EXIT.ok)
+    expect(out.stdout).toContain('The server does not accept the token this computer has')
+    expect(out.stdout).toContain('Would pair this computer with 127.0.0.1')
+    // Without --pair and no terminal, it says what to do instead.
+    const without = io()
+    expect(await main(['setup', '--dry-run', '--server', url], without)).toBe(EXIT.token)
+    expect(without.stdout).toMatch(/✗ The token this computer has did not work/)
   })
 
   it("shows none of the control characters the server's answers hold", async () => {

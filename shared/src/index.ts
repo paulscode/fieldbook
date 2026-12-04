@@ -197,7 +197,7 @@ export { capacityFromStatus, subagentLimit, UNREPORTED_CAPACITY } from './outcro
 export type { ServerCapacity, SubagentLimitDecision, SubagentLimitInput, SubagentSetting } from './outcrop/limit.ts'
 export { agentFiles, readAgentRecord } from './agent/files.ts'
 export type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './agent/files.ts'
-export { checkSocketsFile, InstallError, PinFilesError, readInstall, readPinFiles, proxySocketsDir, resolveDshLauncher, sandboxRunnerFor, SOCKETS_FILE, socketsFileOf, writeInstall, writeSocketsFile } from './agent/install.ts'
+export { checkSocketsFile, DSH_DOWNLOAD, InstallError, PinFilesError, readInstall, readPinFiles, proxySocketsDir, resolveDshLauncher, sandboxRunnerFor, SOCKETS_FILE, socketsFileOf, writeInstall, writeSocketsFile } from './agent/install.ts'
 export type { DshLauncher, InstallRecord, PinFiles, SandboxProblem, SandboxProblemKind, SandboxRecord } from './agent/install.ts'
 export { checkPlan, checkPlanDump, checkPlanFiles, dumpProgram, NotSetUpError, planStart, webProgram, writePlanCopies } from './agent/plan.ts'
 export type { DumpCheck, PlanOptions, StartPlan } from './agent/plan.ts'
@@ -217,7 +217,7 @@ export { DEFAULT_RESTART_POLICY } from './agent/restart.ts'
 export type { RestartPolicy } from './agent/restart.ts'
 export { serveAgent } from './agent/supervisor.ts'
 export type { AgentStatus, ServeAgentOptions, ServeOutcome } from './agent/supervisor.ts'
-export { AgentError, agentStatus, findAgent, findOrStartAgent, setAgentSubagentLimit, stopAgent } from './agent/client.ts'
+export { AgentError, agentStatus, findAgent, findOrStartAgent, setAgentSubagentLimit, stopAgent, stopAgentIfIdle } from './agent/client.ts'
 export type { AgentConnection, AgentErrorCode, FindOrStartOptions, SupervisorCommand } from './agent/client.ts'
 
 // Undo's checkpoints (PLAN §4.6): the supervisor keeps them; clients ask through its control socket.
@@ -232,3 +232,5 @@ export { answerNetworkQuestion, forgetNetworkSite, networkQuestions, networkSite
 export type { NetworkMode, NetworkQuestions, NetworkWatchOptions } from './proxy/client.ts'
 export type { NetworkQuestion, SiteAnswer } from './proxy/policy.ts'
 export { siteLabel } from './proxy/sites.ts'
+export { classifyAddress } from './proxy/addresses.ts'
+export type { AddressKind, AddressVerdict } from './proxy/addresses.ts'

@@ -1173,6 +1173,7 @@ class Supervisor {
    * left out); if any is still running then, the agent keeps running and the answer says so (`busy`).
    */
   async #stopRequest(request: Readonly<Record<string, unknown>>): Promise<ControlAnswer> {
+    if (request['ifIdle'] === true && request['force'] !== true) return this.#stopIfIdle()
     const force = request['force'] === true
     const asked = request['timeoutMs']
     const waitMs = Math.min(typeof asked === 'number' && asked >= 0 ? asked : 60_000, this.#options.maxStopWaitMs ?? 10 * 60_000)
@@ -1195,6 +1196,30 @@ class Supervisor {
       }
     }
     // After the answer has gone out.
+    setImmediate(() => this.#stop('stopped'))
+    return { stopping: true }
+  }
+
+  /**
+   * `stop {ifIdle: true}`: stop only where no session runs, decided here, at once: no new client is let in from the
+   * moment it is decided (the state is `stopping`, so no sign-in address is handed out), and the sessions are looked at
+   * again under that; a turn that began meanwhile keeps the agent running, and the answer is `busy`. So a program that
+   * stops the agent before it changes its home (setup) never cuts a turn that starts between its look and its stop.
+   */
+  async #stopIfIdle(): Promise<ControlAnswer> {
+    const busy = (running: number | null): ControlRefusal =>
+      new ControlRefusal('busy', running === null ? 'The agent could not tell whether a session is running, so it was not stopped.' : `${running === 1 ? 'A session is' : `${running} sessions are`} running, so the agent was not stopped.`, { sessionsRunning: running })
+    if (this.#state === 'ready') {
+      const first = (await this.#activity())?.sessionsRunning ?? null
+      if (first !== 0) throw busy(first)
+      if (this.#state !== 'ready') return { stopping: true }
+      this.#state = 'stopping'
+      const again = (await this.#activity())?.sessionsRunning ?? null
+      if (again !== 0) {
+        if (this.#state === 'stopping' && !this.#stopped) this.#state = 'ready'
+        throw busy(again)
+      }
+    }
     setImmediate(() => this.#stop('stopped'))
     return { stopping: true }
   }

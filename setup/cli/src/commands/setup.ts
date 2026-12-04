@@ -46,6 +46,7 @@ import {
   saveConfig,
   ServerAddressError,
   stopAgent,
+  stopAgentIfIdle,
   waitForApproval,
   writeFileAtomic,
   writeInstall,
@@ -54,7 +55,7 @@ import {
   writeSocketsFile,
   writeToken,
 } from '@fieldbook/shared'
-import type { AgentConnection, ChosenNetwork, CommandsNetwork, FieldbookConfig, FieldbookPaths, InstallRecord, OutcropStatus, PairedToken, PairRequest, ServerCa, ServerTrust } from '@fieldbook/shared'
+import type { AgentConnection, ChosenNetwork, CommandsNetwork, FieldbookConfig, FieldbookPaths, InstallRecord, OutcropStatus, PairedToken, PairRequest, PairWants, ServerCa, ServerTrust } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { Cancelled, terminalAsker } from '../ask.ts'
 import type { Asker } from '../ask.ts'
@@ -68,17 +69,23 @@ import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
 import { originOf, readTokenCa, readTokenHost, tokenIsFor, writeTokenCa, writeTokenHost } from '../token-host.ts'
 import { NO_LOG, Report, tilde } from '../report.ts'
+import { jsonLines, NO_EVENTS } from '../events.ts'
+import type { EventSink } from '../events.ts'
 import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, commandsNetworkWords, describeSandbox, fixApparmor, LONG_SOCKET_SEARCH_MS, realBwrap, sandboxRecordOf, searchSockets, socketsToKeep } from '../sandbox.ts'
 import type { SandboxFinding } from '../sandbox.ts'
 import { changedCaFix, describeFound, findServer, outcropHealth, ServerProblem, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import type { SchemeChoice, ServerFound } from '../server.ts'
 import { processSignals } from '../signals.ts'
+import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
+import type { SetupLock } from '../setup-lock.ts'
+import type { Signals } from '../signals.ts'
 import { architectureName, freeSpace, gitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
 
 export const SETUP_HELP = `fieldbook setup: install Fieldbook on this computer and connect it to your Outcrop server
 
 Usage: fieldbook setup [--server NAME] [--pair | --token-file FILE] [--ca-sha256 FINGERPRINT] [--https | --http]
-                       [--network SETTING] [--fix-sandbox] [--yes] [--dry-run]
+                       [--network SETTING] [--web-search on|off] [--fix-sandbox] [--yes] [--dry-run]
+       fieldbook setup --install-only [--fix-sandbox] [--yes] [--dry-run]
 
 Run from Fieldbook's release bundle as ./setup.sh with the same options; it installs Node first.
 
@@ -100,10 +107,20 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
   --network SETTING  how the agent's commands reach the network, kept from then on: per-site (ask for each
                      site, the default), every-site, or off (no network; a command asks to leave the sandbox).
                      Where the sandbox cannot give it, setup says so and uses what it can.
+  --web-search on|off
+                     whether Fieldbook's agent offers your Outcrop server's web tools (web search is then turned on
+                     folder by folder in VS Code), kept from then on; off unless you say. With on, pairing asks the
+                     server for the web scope too, and a token that lacks it is paired again with --pair.
+  --install-only     steps 1, 2 and 7 alone: this computer, DeepSeek Harness and Fieldbook's core, and the fieldbook
+                     command. No server, no token, no configuration: run setup again for those.
   --fix-sandbox      on Ubuntu 24.04 and later, add the AppArmor profile that lets the sandbox start, with sudo,
                      after showing it and what it costs.
   --yes              answer yes to every question (needed when there is no terminal to ask on).
   --dry-run          say what setup would do; write nothing and start nothing.
+  --events           for a program that runs setup (Fieldbook's VS Code extension): what setup says goes to stderr,
+                     and stdout has one JSON object a line saying where it is (the pairing code among them; never the
+                     token). With --token-stdin the token is the first line of stdin; and the end of stdin stops
+                     setup as Ctrl-C would, while it waits for a pairing's approval or installs DeepSeek Harness.
 
 Steps, each with its exit code when it fails:
   10  1. this computer: Linux on x86-64 or arm64, glibc ${GLIBC_NEEDED} or newer, 1.5 GB free, the sandbox;
@@ -114,6 +131,8 @@ Steps, each with its exit code when it fails:
   14  5. the configuration: config.json, install.json and DeepSeek Harness's patch
   15  6. the check: the agent starts and answers a first question (4 when the privacy check fails)
   16  7. the fieldbook command, in ~/.local/bin
+  17  another setup is running in this Fieldbook home (in another window, or a terminal)
+  18  a session is running in the agent, and setup would change what it runs: it changed nothing
 Exit code 0 means done; 2, the command line was not understood, or setup had a question and no terminal
 to ask on (use --yes); 130, stopped with Ctrl-C.
 `
@@ -131,17 +150,40 @@ export interface SetupOptions {
   readonly dryRun: boolean
   /** --network: the person's own choice of "Commands and the network". */
   readonly network?: ChosenNetwork | undefined
+  /** --web-search: the person's choice of the agent's web tools; kept as it is when left out. */
+  readonly webSearch?: boolean | undefined
+  /** --install-only: steps 1, 2 and 7. */
+  readonly installOnly?: boolean
+  /** --token-stdin: the token is the first line of stdin (with --events). */
+  readonly tokenStdin?: boolean
 }
 
 /** --network's words, and the settings they name. */
 const NETWORK_WORDS: Readonly<Record<string, ChosenNetwork>> = { 'per-site': 'per-site', 'every-site': 'every-site', off: 'ask' }
 
 export async function setupCommand(argv: readonly string[], io: Io): Promise<number> {
-  const args = parseArgs(argv, ['https', 'http', 'pair', 'fix-sandbox', 'yes', 'dry-run', 'help'], ['server', 'token-file', 'ca-sha256', 'network'])
+  const args = parseArgs(argv, ['https', 'http', 'pair', 'fix-sandbox', 'yes', 'dry-run', 'help', 'install-only', 'events', 'token-stdin'], ['server', 'token-file', 'ca-sha256', 'network', 'web-search'])
   if (args.flags.has('help')) {
     io.out(SETUP_HELP)
     return EXIT.ok
   }
+  // --events: the words to stderr, the events to stdout, and nothing asked (there is no terminal).
+  const events = args.flags.has('events') ? jsonLines(io.out) : NO_EVENTS
+  const said: Io = args.flags.has('events') ? { ...io, out: io.err, interactive: false, colour: false } : io
+  try {
+    const code = await runSetup(args, said, events)
+    events({ type: 'done', code })
+    return code
+  } catch (error) {
+    if (error instanceof UsageError) {
+      events({ type: 'failed', code: EXIT.usage, message: error.message, fix: [] })
+      events({ type: 'done', code: EXIT.usage })
+    } else events({ type: 'done', code: EXIT.failed })
+    throw error
+  }
+}
+
+async function runSetup(args: ReturnType<typeof parseArgs>, io: Io, events: EventSink): Promise<number> {
   if (args.words.length > 0) throw new UsageError(`fieldbook setup takes options only, not "${(args.words[0] ?? '').slice(0, 40)}".`)
   if (args.flags.has('https') && args.flags.has('http')) throw new UsageError('Give --https or --http, not both.')
   const tokenFile = args.values.get('token-file')
@@ -153,8 +195,21 @@ export async function setupCommand(argv: readonly string[], io: Io): Promise<num
   const caSha256 = givenFingerprint === undefined ? undefined : normalizeFingerprint(givenFingerprint)
   if (givenFingerprint !== undefined && caSha256 === undefined) throw new UsageError('--ca-sha256 takes a SHA-256 fingerprint: 64 hex digits, in pairs separated by colons, as the console shows it.')
   if (caSha256 !== undefined && args.flags.has('http')) throw new UsageError('--ca-sha256 is for HTTPS, and --http asks for plain HTTP: give one of them.')
+  const webWord = args.values.get('web-search')
+  if (webWord !== undefined && webWord !== 'on' && webWord !== 'off') throw new UsageError('--web-search is on or off.')
+  const installOnly = args.flags.has('install-only')
+  const tokenStdin = args.flags.has('token-stdin')
+  if (installOnly) {
+    const other = ['server', 'token-file', 'ca-sha256', 'network', 'web-search'].find((name) => args.values.has(name)) ?? ['pair', 'https', 'http', 'token-stdin'].find((name) => args.flags.has(name))
+    if (other !== undefined) throw new UsageError(`--install-only installs and connects to no server: give --${other} in the run of setup after it.`)
+  }
+  if (tokenStdin && (tokenFile !== undefined || args.flags.has('pair'))) throw new UsageError('Give one of --token-stdin, --token-file and --pair.')
+  if (tokenStdin && (!args.flags.has('events') || io.stdinLine === undefined)) throw new UsageError('--token-stdin is for a program that runs setup with --events, and gives the token on stdin.')
   return new Setup(io, {
     network,
+    webSearch: webWord === undefined ? undefined : webWord === 'on',
+    installOnly,
+    tokenStdin,
     server: args.values.get('server'),
     tokenFile: tokenFile === undefined ? undefined : resolve(io.cwd, tokenFile),
     pair: args.flags.has('pair'),
@@ -163,7 +218,7 @@ export async function setupCommand(argv: readonly string[], io: Io): Promise<num
     fixSandbox: args.flags.has('fix-sandbox'),
     yes: args.flags.has('yes'),
     dryRun: args.flags.has('dry-run'),
-  }).run()
+  }, events).run()
 }
 
 /** A step failed: the run ends, with the step's exit code. The message says what happened; `fix`, what to do. */
@@ -171,13 +226,22 @@ class StepFailed extends Error {
   override name = 'StepFailed'
   readonly code: number
   readonly fix: readonly string[]
+  /** For a program that runs setup (--events): which of the pairing's ends it was, where it was one. */
+  readonly reason: PairingEnd | undefined
 
-  constructor(code: number, message: string, fix: readonly string[] = []) {
+  constructor(code: number, message: string, fix: readonly string[] = [], reason?: PairingEnd) {
     super(message)
     this.code = code
     this.fix = fix
+    this.reason = reason
   }
 }
+
+/**
+ * For a program that runs setup: how a pairing ended without a token (not open on the server, rejected in the
+ * console, or the request ended), or that another setup runs.
+ */
+type PairingEnd = 'pairing-closed' | 'pairing-rejected' | 'pairing-ended' | 'setup-running' | 'agent-busy'
 
 /** What step 1 found, for the steps after it. */
 interface Computer {
@@ -212,13 +276,32 @@ class Setup {
   #pairAgain = false
   /** This run stored a token pairing gave, so a step that stops after it says so. */
   #pairedStored = false
+  /** Where setup says where it is, for a program that runs it (--events). */
+  readonly #events: EventSink
+  /** The setup lock, while this run holds it. */
+  #lock: Extract<SetupLock, { held: true }> | undefined
+  /** How many steps listen for stop signals and stop themselves (pairing's wait, npm's install). */
+  #stopsItself = 0
+  /** Stops listening for the stop signals the run lets go of its lock on. */
+  #unlistenStops: (() => void) | undefined
 
-  constructor(io: Io, options: SetupOptions) {
+  constructor(io: Io, options: SetupOptions, events: EventSink = NO_EVENTS) {
     this.#io = io
     this.#options = options
+    this.#events = events
     this.#paths = pathsOf(io)
     this.#missingAtStart = missingFolders(this.#paths, io.env)
-    this.#report = new Report(io, { line: (text) => (this.#log ?? NO_LOG).line(text) })
+    this.#report = new Report(io, { line: (text) => (this.#log ?? NO_LOG).line(text) }, events)
+  }
+
+  /** Where stop signals come from: the process's (and stdin's end, with --events), or a test's. */
+  #signals(): Signals {
+    return this.#io.signals ?? processSignals
+  }
+
+  /** Web search for the agent, as this run leaves it: as asked (--web-search), or as config.json has it. */
+  async #webSearch(): Promise<boolean> {
+    return this.#options.webSearch ?? (await this.#currentConfig())?.options.webSearch === true
   }
 
   async run(): Promise<number> {
@@ -241,11 +324,37 @@ class Setup {
           ])
         }
         this.#log.line(`--- fieldbook setup ${VERSION}, ${new Date().toISOString()}, options: ${describeOptions(this.#options)}`)
+        // One setup at a time in this home, for the whole run (setup-lock.ts).
+        let lock: SetupLock
+        try {
+          lock = await takeSetupLock(this.#paths)
+        } catch (error) {
+          if (!(error instanceof LockPathError)) throw error
+          throw new StepFailed(EXIT.system, error.message)
+        }
+        if (!lock.held) throw new StepFailed(EXIT.setupRunning, setupRunningMessage(lock.holder), [], 'setup-running')
+        this.#lock = lock
+        // A stop signal while no step stops by itself (they do while waiting for a pairing, and while npm installs):
+        // the lock is let go of at once, and the run ends.
+        const held = lock
+        this.#unlistenStops = this.#signals().on(() => {
+          if (this.#stopsItself > 0) return
+          held.releaseNow()
+          const exit = this.#io.exit ?? ((code: number) => process.exit(code))
+          // The word this run left (or is leaving: its write is waited for), taken back before the run ends.
+          if (this.#markedStopped) void this.#takeBackMark().finally(() => exit(EXIT.cancelled))
+          else exit(EXIT.cancelled)
+        })
       }
       const source = coreSource(this.#io.script)
       const pin = await this.#readPin(source)
       const computer = await this.#checkComputer(pin, source)
       const core = await this.#install(computer, source, pin)
+      if (this.#options.installOnly === true) {
+        await this.#installCommand(computer, core)
+        this.#finish()
+        return EXIT.ok
+      }
       const found = await this.#findServer()
       const token = await this.#getToken(found)
       const server = token.server
@@ -257,15 +366,27 @@ class Setup {
     } catch (error) {
       if (error instanceof StepFailed) {
         report.fail(error.message, ...error.fix)
+        this.#events({ type: 'failed', code: error.code, message: error.message, fix: error.fix, ...(error.reason === undefined ? {} : { reason: error.reason }) })
         report.say(`\nSetup stopped${this.#log === undefined ? '' : `. Its log is ${tilde(join(this.#paths.stateDir, 'setup.log'), this.#io.env)}`}.`)
         return error.code
       }
       if (error instanceof Cancelled) {
-        report.say(error.at === 'waiting' ? '\nSetup stopped while it waited for the approval; nothing after that step was done.' : '\nSetup stopped at a question; nothing after that step was done.')
+        report.say(
+          error.at === 'waiting'
+            ? '\nSetup stopped while it waited for the approval; nothing after that step was done.'
+            : error.at === 'install'
+              ? '\nSetup stopped while it installed DeepSeek Harness; nothing of that install was kept, and nothing after it was done.'
+              : '\nSetup stopped at a question; nothing after that step was done.',
+        )
         return EXIT.cancelled
       }
       throw error
     } finally {
+      // Stopped by this run, and not started again (it ended before step 6, or failed there): VS Code windows may start
+      // it again, as they would have.
+      if (this.#markedStopped) await this.#takeBackMark()
+      this.#unlistenStops?.()
+      await this.#lock?.release()
       this.#log?.close()
     }
   }
@@ -330,6 +451,7 @@ class Setup {
     else if (this.#options.fixSandbox && sandbox.kind !== 'works') report.note('--fix-sandbox applies only where AppArmor stops bwrap (Ubuntu 24.04 and later), which is not the case here.')
     const words = describeSandbox(sandbox, installCommand(os, 'bubblewrap'))
     report.mark(words.ok ? 'ok' : 'warn', words.headline, ...words.lines)
+    this.#events({ type: 'sandbox', ok: words.ok, headline: words.headline })
     if (sandbox.kind === 'works' && sandbox.socketsStopped === 'time') {
       // A first setup has no list from before to keep: it looks as long as doctor does before the agent starts.
       const previous = await readInstall(this.#paths.installJson).catch(() => undefined)
@@ -388,6 +510,14 @@ class Setup {
       await this.#stopIdleAgent('to replace DeepSeek Harness')
       report.note(`Installing DeepSeek Harness ${pin.dsh.version} with npm, from Fieldbook's lockfile (${DSH_DOWNLOAD}); no package's install script runs...`)
       const started = Date.now()
+      // A stop (Ctrl-C, SIGTERM, SIGHUP, or with --events the end of stdin) stops npm, and nothing of the install is kept.
+      const stop = new AbortController()
+      this.#stopsItself += 1
+      const listening = this.#signals().on(() => stop.abort())
+      const unlisten = (): void => {
+        this.#stopsItself -= 1
+        listening()
+      }
       try {
         await installDsh({
           paths: this.#paths,
@@ -395,14 +525,21 @@ class Setup {
           version: pin.dsh.version,
           nodePath: computer.nodePath,
           env,
+          signal: stop.signal,
           onOutput: (line) => report.detail(line),
-          onProgress: (seconds) => report.note(`still installing (${seconds} s)`),
+          onProgress: (seconds) => {
+            report.note(`still installing (${seconds} s)`)
+            this.#events({ type: 'installing', seconds })
+          },
         })
       } catch (error) {
+        if (stop.signal.aborted) throw new Cancelled('install')
         if (!(error instanceof DshInstallError)) throw error
         throw new StepFailed(EXIT.install, `DeepSeek Harness could not be installed: ${error.message}`, [
           `npm's own output is in ${tilde(join(this.#paths.stateDir, 'setup.log'), env)}. Check the network connection to registry.npmjs.org (and the proxy, if one is set), then run setup again.`,
         ])
+      } finally {
+        unlisten()
       }
       report.ok(`Installed DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} (${Math.round((Date.now() - started) / 1000)} s)`)
       this.#changes.push(`installed DeepSeek Harness ${pin.dsh.version}`)
@@ -571,6 +708,7 @@ class Setup {
             httpNote: `${host} offers HTTPS now, with a certificate authority of its own; Fieldbook stays on plain HTTP until its fingerprint is compared with ${where}. Run fieldbook setup in a terminal, or give it: --ca-sha256 FINGERPRINT.`,
           }
         }
+        this.#events({ type: 'compare', host, sha256: ca.sha256, limited })
         throw new StepFailed(code, `${host} offers HTTPS with a certificate authority of its own, and Fieldbook trusts it only once its fingerprint is compared with ${where}. There is no terminal to compare it on.${this.#pairedStored ? ` ${nothing}` : ''}`, [
           `Give the fingerprint the console shows: --ca-sha256 FINGERPRINT${limited && !this.#pairedStored && canPair(server.health) ? '; or pair this computer (--pair), which brings it' : ''}; or keep plain HTTP: --server ${host} --http.`,
         ])
@@ -617,16 +755,28 @@ class Setup {
     let from: 'file' | 'stored' | 'typed' | 'paired'
     // The stored token goes only to the server it was stored for (token-host.ts).
     const storedFits = stored === undefined ? undefined : await tokenIsFor(this.#paths, server.url, (await this.#currentConfig())?.server.url)
+    // --pair with web search on, and a token the server says may not use the web tools: paired again, asking for them.
+    let forWeb = false
+    if (!this.#pairAgain && this.#options.pair && stored !== undefined && storedFits?.ok === true && canPair(server.health) && (await this.#webSearch())) {
+      const scopes = (await getStatus(server.url, stored, { health: server.health, timeoutMs: 10_000, trust: trustOf(server) }).catch(() => null))?.you.token.scopes
+      forWeb = scopes !== null && scopes !== undefined && !scopes.includes('web')
+      this.#pairAgain = forWeb
+    }
     if (this.#options.tokenFile !== undefined) {
       token = await readTokenFile(this.#options.tokenFile)
       from = 'file'
+    } else if (this.#options.tokenStdin === true) {
+      token = await readTokenLine(this.#io)
+      from = 'typed'
     } else if (stored !== undefined && storedFits?.ok === true && !this.#pairAgain) {
       token = stored
       from = 'stored'
       if (this.#options.pair) report.note('--pair: this computer has a token for this server already, and the fingerprint of its certificate authority came another way, so the token is kept and no new one is asked for.')
     } else {
       const target = originOf(server.url) ?? server.url
-      const other = this.#pairAgain
+      const other = forWeb
+        ? "--pair with web search on: the server says this computer's token may not use the web tools, so Fieldbook pairs again, asking for them too."
+        : this.#pairAgain
         ? '--pair: Fieldbook knows no fingerprint of the server\'s certificate authority but one pairing gave, so it pairs again to have the server give it with a new token.'
         : stored === undefined
           ? undefined
@@ -648,7 +798,8 @@ class Setup {
       } catch (error) {
         if (!(error instanceof OutcropError)) throw error
         const refused = error.code === 'unauthorized' || error.code === 'forbidden' || error.code === 'bad-token'
-        if (refused && from === 'stored' && this.#io.interactive) {
+        // At a terminal the person is asked; with --pair, the server can pair, and the token it refused is replaced so.
+        if (refused && from === 'stored' && (this.#io.interactive || (this.#options.pair && canPair(server.health)))) {
           const got = await this.#newToken(server, `The server does not accept the token this computer has: ${error.message}`)
           if (got === undefined) return { token: '', changed: false, status: null, server }
           ;({ token, server } = got)
@@ -662,6 +813,7 @@ class Setup {
       }
     }
     const status = await getStatus(server.url, token, { health: server.health, timeoutMs: 10_000, trust: trustOf(server) }).catch(() => null)
+    this.#events({ type: 'token', name: status?.you.token.name ?? null, scopes: status?.you.token.scopes ?? null })
     const name = status?.you.token.name
     const accepted = `The server accepts ${from === 'stored' ? "this computer's token" : 'the token'}${name === null || name === undefined ? '' : ` (it is called "${name}" there)`}`
     const changed = token !== stored
@@ -673,6 +825,7 @@ class Setup {
     } else if (this.#options.dryRun) {
       report.ok(`${accepted}. Would store it in ${tilde(this.#paths.credentialsFile, env)}.`)
     } else {
+      await this.#stopIdleBeforeWriting()
       try {
         await writeToken(this.#paths.credentialsFile, token)
         await writeTokenHost(this.#paths, server.url)
@@ -739,9 +892,18 @@ class Setup {
       report.note(`Would pair this computer with ${host}: ask for a token under its name, show the code to approve in the Outcrop console, and store the token once approved.`)
       return undefined
     }
+    // Pairing ends in a token to store: the agent is stopped first where idle, and pairing refused while a session runs.
+    await this.#stopIdleBeforeWriting()
     const name = await this.#pairingName()
+    // With web search on, the token is asked for the web tools too; the console's approver can take that away.
+    const wants: PairWants = (await this.#webSearch()) ? ['inference', 'web'] : ['inference']
     const stop = new AbortController()
-    const unlisten = (this.#io.signals ?? processSignals).on(() => stop.abort())
+    this.#stopsItself += 1
+    const listening = this.#signals().on(() => stop.abort())
+    const unlisten = (): void => {
+      this.#stopsItself -= 1
+      listening()
+    }
     // One connection to one address for the whole pairing: the server gives the token only to the address that asked.
     const connection = pairingConnection(server.url)
     const options = { fetch: connection.fetch, trust: trustOf(server), timeoutMs: 15_000, signal: stop.signal }
@@ -752,11 +914,11 @@ class Setup {
       for (;;) {
         let request: PairRequest
         try {
-          request = await askToPair(server.url, { name, wants: ['inference'] }, options)
+          request = await askToPair(server.url, { name, wants }, options)
         } catch (error) {
           if (stop.signal.aborted) throw this.#stoppedPairing()
           if (error instanceof PairingError && error.reason === 'closed') {
-            if (!this.#io.interactive) throw new StepFailed(EXIT.token, `Pairing is not open on ${host}.`, [`${HOW_TO_OPEN} Then run setup again: pairing stays open for ten minutes.`])
+            if (!this.#io.interactive) throw new StepFailed(EXIT.token, `Pairing is not open on ${host}.`, [`${HOW_TO_OPEN} Then run setup again: pairing stays open for ten minutes.`], 'pairing-closed')
             report.warn(`Pairing is not open on ${host}.`, HOW_TO_OPEN)
             if (await this.#asker().yesNo('Ask again? (No: paste a token made in the console instead.)', true)) continue
             return { token: '', server, from: 'paired' }
@@ -766,6 +928,7 @@ class Setup {
           throw error
         }
         this.#showCode(request, host)
+        this.#events({ type: 'pairing', host, code: request.code, name: request.name, wants: request.wants, expiresAt: request.expiresAt })
         let minutesShown = Math.ceil((request.expiresAt - Date.now()) / 60_000)
         let outcome
         try {
@@ -794,10 +957,10 @@ class Setup {
         }
         if (outcome.state === 'cancelled') throw this.#stoppedPairing()
         if (outcome.state === 'rejected') {
-          throw new StepFailed(EXIT.token, 'The request to pair was rejected in the Outcrop console, so this computer has no token.', ['Run fieldbook setup again to ask again; or give a token made in the console: --token-file FILE.'])
+          throw new StepFailed(EXIT.token, 'The request to pair was rejected in the Outcrop console, so this computer has no token.', ['Run fieldbook setup again to ask again; or give a token made in the console: --token-file FILE.'], 'pairing-rejected')
         }
         const ended = outcome.state === 'expired' ? 'The request to pair ended before it was approved (pairing is open for ten minutes at most, and an approved token waits two to be collected).' : 'The server no longer knows the request to pair (it restarted, or answered it already).'
-        if (!this.#io.interactive) throw new StepFailed(EXIT.token, ended, [`Start over: ${HOW_TO_OPEN} Then run setup again.`])
+        if (!this.#io.interactive) throw new StepFailed(EXIT.token, ended, [`Start over: ${HOW_TO_OPEN} Then run setup again.`], 'pairing-ended')
         report.warn(ended)
         if (!(await this.#asker().yesNo('Ask again?', true))) throw new StepFailed(EXIT.token, 'This computer has no token for the server.', ['Run fieldbook setup again; or give a token made in the console: --token-file FILE.'])
       }
@@ -808,6 +971,7 @@ class Setup {
     // Stored at once, exactly as a pasted token is: the server gives it once. The fingerprint pairing gave goes beside
     // it, for this run's move to HTTPS and, should that stop, the next run's.
     this.#log?.addSecret(paired.token)
+    await this.#stopIdleBeforeWriting()
     try {
       await writeToken(this.#paths.credentialsFile, paired.token)
       await writeTokenHost(this.#paths, server.url)
@@ -817,6 +981,7 @@ class Setup {
     }
     this.#pairedStored = true
     this.#changes.push('paired this computer and stored its token')
+    this.#events({ type: 'paired', name: paired.name ?? name, scopes: paired.scopes })
     const scopes = paired.scopes.length === 0 ? '' : `; it may use: ${paired.scopes.map((scope) => (scope === 'inference' ? 'the model' : scope === 'web' ? 'the web tools' : scope)).join(', ')}`
     const networks = paired.networks.length === 0 ? '' : `; from ${paired.networks.join(', ')}`
     report.ok(`Approved: the server made a token for this computer, called "${paired.name ?? name}"${scopes}${networks}. Stored it in ${tilde(this.#paths.credentialsFile, this.#io.env)}, which only you can read.`)
@@ -862,7 +1027,7 @@ class Setup {
     report.say('')
     report.say(`        ${request.code.split('-').map((part) => part.split('').join(' ')).join('  -  ')}`)
     report.say('')
-    report.note(`It asks to be called "${request.name}", and to use the model. ${howToApprove(request.code)}`)
+    report.note(`It asks to be called "${request.name}", and to use ${request.wants.includes('web') ? 'the model and the web tools' : 'the model'}. ${howToApprove(request.code)}`)
     report.note(`Waiting for the approval (${minutes} min left${this.#io.interactive ? '; Ctrl-C stops' : ''})...`)
   }
 
@@ -887,8 +1052,11 @@ class Setup {
       ...base,
       server: server.ca === undefined ? base.server : { ...base.server, caSha256: server.ca.sha256, ...(server.httpUrl === undefined ? {} : { httpUrl: server.httpUrl }) },
       model: modelOf(server, token.status, base.model),
-      options: optionsFor(current?.options, network, chosen),
+      options: optionsFor(current?.options, network, chosen, this.#options.webSearch),
     }
+    this.#events({ type: 'server', url: config.server.url, model: config.model.id, context: config.model.contextWindow })
+    this.#events({ type: 'network', setting: network, chosen: chosen ?? null })
+    this.#events({ type: 'web', on: config.options.webSearch === true })
     const networkWords = commandsNetworkWords(network)
     // The server's certificate authority before config.json, in a file named after its fingerprint: a run stopped
     // between the two leaves config.json naming the file it named before, which is still there.
@@ -986,6 +1154,7 @@ class Setup {
       this.#report.note(`Would write ${name}: ${what} (${where}).`)
       return
     }
+    await this.#stopIdleBeforeWriting()
     try {
       await write()
     } catch (error) {
@@ -1008,6 +1177,16 @@ class Setup {
       report.note("Would check DeepSeek Harness's configuration (the privacy check), start the agent, and ask the server a first question through it.")
       return
     }
+    // Nothing was written, and a session runs: dsh's dump would rewrite a file of its profile under the agent that
+    // watches it. The agent checked this configuration when it started, and watches its home; setup leaves it be.
+    if (!this.#stoppedBeforeWriting) {
+      const running = await agentStatus(this.#paths).catch(() => undefined)
+      if (running?.state === 'ready' && running.sessionsRunning !== 0) {
+        report.warn("A session is running on this computer, and setup changed nothing, so it did not check DeepSeek Harness's configuration again under it: the agent checked it when it started, and watches its home. Run fieldbook doctor once the session has finished.")
+        this.#events({ type: 'question-skipped', why: 'session-running' })
+        return
+      }
+    }
     const plan = await planStart({ paths: this.#paths, appVersion: VERSION, env: this.#supervisorEnv() })
     if (plan.patch !== configured.patch) throw new StepFailed(EXIT.verify, "The patch the agent would start with is not the one setup wrote. This is Fieldbook's mistake: please report it.")
     // The dump reads a copy of the patch of its own, in the runtime folder, which only this person can enter.
@@ -1029,6 +1208,7 @@ class Setup {
       )
     }
     report.ok("Nothing is configured to leave your network: the privacy check of DeepSeek Harness's configuration passed.")
+    this.#events({ type: 'privacy', ok: true })
     for (const warning of checked.result.findings.filter((finding) => finding.warning === true)) report.warn(warning.message)
 
     // A session of this computer may be running: the question would push its conversation out of the server's memory.
@@ -1040,10 +1220,15 @@ class Setup {
           "A session is running on this computer, so setup did not ask the server its first question: it would push that session's conversation out of the server's memory.",
           ...(restart ? ['The agent keeps the configuration it started with until it starts again: fieldbook agent stop, once the session has finished.'] : []),
         )
+        this.#events({ type: 'question-skipped', why: 'session-running' })
         return
       }
       if (restart) {
-        await this.#stopAgent()
+        if ((await this.#stopAgentIfIdle()) === 'busy') {
+          report.warn("A session began on this computer, so setup did not restart the agent or ask the server its first question. The agent keeps the configuration it started with until it starts again: fieldbook agent stop, once the session has finished.")
+          this.#events({ type: 'question-skipped', why: 'session-running' })
+          return
+        }
         report.note('Stopped the agent, which ran with the configuration from before; it starts again now.')
       }
     }
@@ -1051,6 +1236,8 @@ class Setup {
     try {
       // The supervisor is the installed core, run by the private Node: what the fieldbook command runs.
       agent = await findOrStartAgent(this.#paths, { supervisor: { command: plan.nodePath, args: [core.file, 'agent', 'serve'], env: this.#supervisorEnv() }, client: 'setup' })
+      // The supervisor it started cleared the word that it was stopped on purpose.
+      this.#markedStopped = false
     } catch (error) {
       const code = exitCodeFor(error) === EXIT.checkFailed ? EXIT.checkFailed : EXIT.verify
       const said = describeAgentError(error)
@@ -1073,6 +1260,7 @@ class Setup {
       const preset = (await getStatus(server.url, token.token, { health: server.health, timeoutMs: 10_000, trust: trustOf(server) }).catch(() => null))?.engine.preset ?? token.status?.engine.preset
       const network = configured.config.options.commandsNetwork
       const commands = network === 'allow' ? ' (The commands the agent runs may use the network: see step 1.)' : network === 'every-site' ? ' (The commands the agent runs reach every site on the internet through Fieldbook\'s proxy.)' : ''
+      this.#events({ type: 'answered', seconds: answered.seconds, preset: preset ?? null })
       report.ok(`Your server answered in ${answered.seconds} s (the first question is the slow one).${preset === null || preset === undefined ? '' : ` Preset: ${preset}.`} Nothing is configured to leave your network.${commands}`)
     } finally {
       await agent.dispose()
@@ -1147,6 +1335,69 @@ class Setup {
     return this.#asker().yesNo(question, defaultAnswer)
   }
 
+  /** The agent was stopped (or found not to need it) before this run's first write: asked once a run. */
+  #stoppedBeforeWriting = false
+
+  /**
+   * Before the first thing this run writes (the token, the configuration): stop the agent where nothing runs in it, so
+   * that its watch of dsh's home does not see what setup writes, nor what dsh's own dump rewrites in step 6, half
+   * made. It starts again in step 6. A run that writes nothing leaves it running; with a session running it is left as
+   * it is, and step 6 says how it picks up a change.
+   */
+  async #stopIdleBeforeWriting(): Promise<void> {
+    if (this.#options.dryRun || this.#stoppedBeforeWriting) return
+    const outcome = await this.#stopAgentIfIdle()
+    // A session runs: setup changes nothing under it (its writes, and dsh's dump in step 6, could stop the agent and
+    // the session with it). Asked again at the next write, which this refusal ends before.
+    if (outcome === 'busy') {
+      throw new StepFailed(EXIT.agentBusy, 'Fieldbook is working in a session, so setup changed nothing: what it writes could stop that session. Try again when it finishes.', ['Run setup again once no session is running (fieldbook agent status says).'], 'agent-busy')
+    }
+    this.#stoppedBeforeWriting = true
+    if (outcome === 'stopped') this.#report.note('Stopped the agent, which nothing used, while setup writes its configuration and checks it; it starts again in step 6.')
+  }
+
+  /**
+   * This run left (or is leaving) word that it stopped the agent on purpose, and has not started it again since. Set
+   * before the word is written, and kept until the stop is known not to have happened: a stop signal that comes at any
+   * moment in between takes the word back (#takeBackMark), and none is left behind by a run that ends.
+   */
+  #markedStopped = false
+  /** The word being written, while it is. */
+  #marking: Promise<void> | undefined
+
+  /** Leave the word that the agent is stopped on purpose; noted first (#markedStopped), so that an end takes it back. */
+  async #mark(): Promise<void> {
+    this.#markedStopped = true
+    await makeRunFolder(this.#paths.runDir)
+    this.#marking = markStoppedOnPurpose(this.#paths, 'fieldbook setup')
+    try {
+      await this.#marking
+    } finally {
+      this.#marking = undefined
+    }
+  }
+
+  /** Take back the word this run left, once a write of it under way has ended. */
+  async #takeBackMark(): Promise<void> {
+    await this.#marking?.catch(() => undefined)
+    await clearStoppedOnPurpose(this.#paths).catch(() => undefined)
+    this.#markedStopped = false
+  }
+
+  /**
+   * Stop the agent where no session runs in it, as its supervisor decides (stopAgentIfIdle), with word left first that
+   * it was stopped on purpose, so that no VS Code window starts it again meanwhile; taken back where it was not stopped.
+   */
+  async #stopAgentIfIdle(): Promise<'stopped' | 'not-running' | 'busy'> {
+    if ((await agentStatus(this.#paths).catch(() => undefined)) === undefined) return 'not-running'
+    // The word goes first, and is counted as this run's from before it is written: the stop can take a while (the
+    // supervisor ends dsh), and a stop signal meanwhile must take it back.
+    await this.#mark()
+    const outcome = await stopAgentIfIdle(this.#paths).catch((): 'busy' => 'busy')
+    if (outcome !== 'stopped') await this.#takeBackMark()
+    return outcome
+  }
+
   /** Stop the agent if nothing runs in it, before what it runs is replaced. */
   async #stopIdleAgent(why: string): Promise<void> {
     const status = await agentStatus(this.#paths)
@@ -1163,9 +1414,8 @@ class Setup {
    * it again while what it runs is replaced; taken back if the stop fails. The supervisor setup starts clears it.
    */
   async #stopAgent(): Promise<void> {
-    await makeRunFolder(this.#paths.runDir)
-    await markStoppedOnPurpose(this.#paths, 'fieldbook setup')
-    await stopAgent(this.#paths, { timeoutMs: 0 }).catch(async () => clearStoppedOnPurpose(this.#paths))
+    await this.#mark()
+    await stopAgent(this.#paths, { timeoutMs: 0 }).catch(async () => this.#takeBackMark())
   }
 
   /**
@@ -1202,13 +1452,24 @@ export async function readTokenFile(file: string): Promise<string> {
  * of it kept apart (`chosen`), and what the person (or the panel) chose kept: ~/.agents, and web search (left out
  * while off, as the panel leaves it).
  */
-export function optionsFor(current: FieldbookConfig['options'] | undefined, network: FieldbookConfig['options']['commandsNetwork'], chosen?: ChosenNetwork): FieldbookConfig['options'] {
+export function optionsFor(current: FieldbookConfig['options'] | undefined, network: FieldbookConfig['options']['commandsNetwork'], chosen?: ChosenNetwork, webSearch?: boolean): FieldbookConfig['options'] {
   return {
     commandsNetwork: network,
     ...(chosen === undefined ? {} : { commandsNetworkChosen: chosen }),
     useAgentsHome: current?.useAgentsHome ?? DEFAULT_OPTIONS.useAgentsHome,
-    ...(current?.webSearch === true ? { webSearch: true } : {}),
+    ...((webSearch ?? current?.webSearch) === true ? { webSearch: true } : {}),
   }
+}
+
+/**
+ * The token, the first line of stdin (--token-stdin): what readTokenFile takes from a file.
+ * @throws StepFailed when there is none, or it is more than a token.
+ */
+export async function readTokenLine(io: Io): Promise<string> {
+  const token = ((await io.stdinLine?.()) ?? '').trim()
+  if (token === '') throw new StepFailed(EXIT.token, 'No token came on stdin.')
+  if (/\s/.test(token)) throw new StepFailed(EXIT.token, 'What came on stdin holds more than a token: it must be the token alone, on one line.')
+  return token
 }
 
 /**
@@ -1309,6 +1570,10 @@ function describeOptions(options: SetupOptions): string {
     options.caSha256 === undefined ? null : `--ca-sha256 ${options.caSha256}`,
     options.scheme === 'auto' ? null : `--${options.scheme}`,
     options.fixSandbox ? '--fix-sandbox' : null,
+    options.network === undefined ? null : `--network ${options.network === 'ask' ? 'off' : options.network}`,
+    options.webSearch === undefined ? null : `--web-search ${options.webSearch ? 'on' : 'off'}`,
+    options.installOnly === true ? '--install-only' : null,
+    options.tokenStdin === true ? '--token-stdin' : null,
     options.yes ? '--yes' : null,
     options.dryRun ? '--dry-run' : null,
   ].filter((part) => part !== null)

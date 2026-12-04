@@ -7,6 +7,8 @@ import { isChat } from '../shared/model.ts'
 import type { Blocker, ContextChip, Mode, PanelNotice, PanelState } from '../shared/model.ts'
 import { showControls } from '../shared/text.ts'
 import { Composer } from './Composer.tsx'
+import { FirstRun } from './FirstRun.tsx'
+import { Privacy } from './Privacy.tsx'
 import { SessionList } from './Sessions.tsx'
 import type { NewSession } from './Composer.tsx'
 import type { PanelHost } from './host.ts'
@@ -36,6 +38,9 @@ export function App({ host }: { host: PanelHost }) {
       </main>
     )
   }
+  // The privacy panel, asked for from the menu, comes before all else; then the first run, which is drawn alone.
+  if (state.privacyPanel !== undefined) return <Privacy view={state.privacyPanel} send={send} />
+  if (state.firstRun !== undefined) return <FirstRun view={state.firstRun} send={send} />
   if (state.blocker !== undefined) return <BlockerView blocker={state.blocker} send={send} />
   return <Panel state={state} host={host} send={send} unreadable={unreadable} />
 }

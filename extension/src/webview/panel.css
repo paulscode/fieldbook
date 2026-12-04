@@ -1653,3 +1653,285 @@ button.danger {
   width: 100%;
   text-overflow: ellipsis;
 }
+
+/* --- The first run (PLAN §4.3) --- */
+
+.first-run,
+.privacy-panel {
+  height: auto;
+  min-height: 100vh;
+  padding: 12px;
+  gap: 12px;
+}
+
+.first-run-head h1,
+.privacy-head h1 {
+  font-size: 1.1em;
+  margin: 0 0 2px;
+}
+
+.first-run-head p {
+  margin: 0;
+}
+
+.steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.step-title {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  font-weight: 600;
+}
+
+.step-number {
+  display: inline-block;
+  min-width: 1.6em;
+  text-align: center;
+  border: 1px solid var(--vscode-widget-border, var(--vscode-contrastBorder, var(--vscode-descriptionForeground)));
+  border-radius: 2px;
+}
+
+.step-done .step-number {
+  border-color: var(--vscode-testing-iconPassed, var(--vscode-charts-green, var(--vscode-focusBorder)));
+}
+
+.step-failed .step-number {
+  border-color: var(--vscode-errorForeground);
+}
+
+.step-later .step-title {
+  color: var(--vscode-descriptionForeground);
+}
+
+.step-body {
+  margin: 6px 0 0 calc(1.6em + 8px);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.step-body p {
+  margin: 0;
+}
+
+/* The bar does not pulse: it moves only when a stage of the install ends. */
+.setup-progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--vscode-progressBar-background, var(--vscode-focusBorder));
+}
+
+.setup-problem {
+  padding: 4px 8px;
+  border-left: 3px solid var(--vscode-errorForeground);
+  background: var(--vscode-textBlockQuote-background, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.setup-problem p {
+  margin: 0;
+}
+
+.setup-fix {
+  list-style: disc;
+  padding-left: 18px;
+}
+
+.connect-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.field input {
+  width: 100%;
+  padding: 3px 6px;
+}
+
+input[type='password'] {
+  font: inherit;
+  color: var(--vscode-input-foreground, var(--vscode-foreground));
+  background: var(--vscode-input-background, transparent);
+  border: 1px solid var(--vscode-input-border, var(--vscode-contrastBorder, var(--vscode-widget-border, transparent)));
+  border-radius: 2px;
+}
+
+input[type='password']:focus {
+  outline: 1px solid var(--vscode-focusBorder, var(--vscode-contrastActiveBorder));
+  outline-offset: -1px;
+}
+
+.choices {
+  border: 1px solid var(--vscode-widget-border, var(--vscode-contrastBorder, transparent));
+  border-radius: 2px;
+  margin: 0;
+  padding: 4px 8px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.choices legend {
+  padding: 0 4px;
+}
+
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.choice input {
+  margin-top: 3px;
+}
+
+.choice-about {
+  display: block;
+  font-size: 0.92em;
+}
+
+.pairing {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pairing-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin: 0;
+}
+
+.pairing-facts dt {
+  color: var(--vscode-descriptionForeground);
+}
+
+.pairing-facts dd {
+  margin: 0;
+}
+
+.pairing-code {
+  font-size: 1.3em;
+  letter-spacing: 0.12em;
+}
+
+.check-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.check-line {
+  padding-left: 1.4em;
+  text-indent: -1.4em;
+}
+
+.check-line.warn .tone-mark {
+  color: var(--vscode-editorWarning-foreground, var(--vscode-foreground));
+}
+
+.how-it-works {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--vscode-widget-border, var(--vscode-contrastBorder, transparent));
+  border-radius: 2px;
+}
+
+.how-it-works p {
+  margin: 0;
+}
+
+/* --- The privacy panel (PLAN §4.10) --- */
+
+.privacy-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.privacy-panel > p {
+  margin: 0;
+}
+
+.privacy-outcome {
+  padding: 4px 8px;
+  border-left: 3px solid var(--vscode-testing-iconPassed, var(--vscode-charts-green, var(--vscode-focusBorder)));
+  background: var(--vscode-textBlockQuote-background, transparent);
+  overflow-wrap: anywhere;
+}
+
+.privacy-outcome.failed {
+  border-left-color: var(--vscode-errorForeground);
+}
+
+.privacy-outcome p {
+  margin: 0;
+}
+
+.privacy-findings {
+  list-style: disc;
+  padding-left: 18px;
+}
+
+.privacy-lines {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.privacy-line dt {
+  font-weight: 600;
+}
+
+.privacy-line dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.privacy-detail {
+  display: block;
+  font-size: 0.92em;
+}
+
+/* Amber: a public address, plain HTTP, commands with the network. Said in words too (the mark, and "Worth a look"). */
+.privacy-line.warning dd {
+  border-left: 3px solid var(--vscode-editorWarning-foreground, var(--vscode-contrastBorder));
+  padding-left: 5px;
+}
+
+.privacy-line.warning .tone-mark {
+  color: var(--vscode-editorWarning-foreground, var(--vscode-foreground));
+}
+
+.privacy-line.error dd {
+  border-left: 3px solid var(--vscode-errorForeground);
+  padding-left: 5px;
+}
+
+.privacy-line.checked dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: baseline;
+}

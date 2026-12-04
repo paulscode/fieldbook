@@ -56,7 +56,38 @@ Run it again at any time (`./setup.sh`, or `fieldbook setup`): it changes only w
 
 Without a person at the keyboard: `--server NAME`, `--token-file FILE` (the token alone, on one line) or `--pair`
 (setup prints `Pairing code: WXYZ-4821` on a line of its own, and waits for it to be approved), `--ca-sha256
-FINGERPRINT` (see "HTTPS"), `--https` or `--http`, and `--yes`. `--dry-run` says what setup would do, and writes and starts nothing. Each step that fails has
+FINGERPRINT` (see "HTTPS"), `--https` or `--http`, and `--yes`. `--dry-run` says what setup would do, and writes and starts nothing.
+
+The person's choices, kept from then on: `--network per-site | every-site | off` ("Commands and the network", below;
+"Ask per site" unless you say), and `--web-search on | off` (whether Fieldbook's agent offers your server's web tools,
+which you then turn on folder by folder in VS Code; off unless you say, and kept as it is when not given).
+`--install-only` runs steps 1, 2 and 7 alone (this computer, DeepSeek Harness and Fieldbook's core, the command): no
+server, no token, no configuration, for a run of setup after it.
+
+`--events` is for a program that runs setup, as the VS Code extension's first run does (`extension/README.md`): what
+setup says goes to stderr, and stdout has one JSON object a line saying where it is (each step, each line it says, the
+pairing code and name with when the request ends, a fingerprint for the person to compare, what it found, and how it
+ended), never the token. With it, `--token-stdin` takes the token from the first line of stdin, so that it touches no
+file but dsh's credentials file; and the end of stdin (the program that started setup is gone) stops setup as Ctrl-C
+would, where that matters: while it waits for a pairing's approval, and while npm installs DeepSeek Harness. A stop
+while npm installs (Ctrl-C, SIGTERM, SIGHUP, or that end) stops npm, and nothing of that install is kept. setup.sh
+takes `--events` too: its own words go to stderr, and stdout says when it checks, downloads and unpacks Node.
+
+One setup at a time in a Fieldbook home: `setup.sh`, `fieldbook setup` and `fieldbook update` hold `setup.lock` in its
+data folder for their whole run (setup.sh takes it before it touches Node, and the core keeps it), and a second run
+stops at once with exit code 17, saying another runs. The lock names its holder's process ID and start time; a lock
+whose process is gone, or whose ID another process has now, is taken over; a lock path that is a link or not a plain
+file is refused; and the holder lets go of it on Ctrl-C, SIGTERM and SIGHUP too.
+
+Setup changes nothing under a running session: before the first thing it writes (a token pairing is about to bring,
+the token, the configuration) it asks the agent's supervisor to stop if no session runs, which the supervisor decides
+itself (no client is let in meanwhile, so a turn that starts between the look and the stop keeps it running). Where a
+session runs, setup stops with exit code 18 and changes nothing; once the session ends, run it again. The agent starts
+again in step 6, and where the run ends before that, the word that it was stopped on purpose is taken back, so that VS
+Code windows start it again. A run that writes nothing leaves the agent running, and while a session runs it does not
+run dsh's dump of the configuration under it (the agent checked it when it started, and watches its home).
+
+Each step that fails has
 its own exit code, 10 to 16, and a failed privacy check 4 (`fieldbook setup --help` lists them); `setup.sh` has its
 own, 20 to 29, for what stops it before Node is there (`./setup.sh --help`). `--yes` is needed where there is no
 terminal to ask on. Setup's log is
@@ -65,9 +96,13 @@ terminal to ask on. Setup's log is
 ## Pairing
 
 Where the server can pair (Outcrop with pairing, its `/health` says so) and this computer has no token for it, setup
-offers pairing first; answer no to paste a token instead. Pairing must be open on the server first: Connect → Pair a
+offers pairing first; answer no to paste a token instead. With web search on (`--web-search on`, or as config.json has
+it), pairing asks the server for the web tools too (`["inference", "web"]`), which the console's approver can take away;
+and `--pair --web-search on` pairs again a computer whose token the server says may not use them (doctor says so, and
+that this fixes it). Pairing must be open on the server first: Connect → Pair a
 device in the console, or `outcrop pair open` on the server (it stays open ten minutes). Setup asks under this
-computer's name (its host name, which you can change), for the model only, and shows a code:
+computer's name (its host name, which you can change), for the model (and for the web tools too, with web search on),
+and shows a code:
 
 ```text
    Approve this computer in YOUR-SERVER.local's Outcrop console. Its code:
@@ -292,5 +327,6 @@ instead, such as `~/projects/app`.
 
 `setup/cli/` is the core, the `fieldbook` command; `setup/linux/setup.sh` is the bootstrap (POSIX `sh`, checked by
 `npm run lint:sh`, which needs `shellcheck` on `PATH`, or named by `SHELLCHECK`). `scripts/pin-node-files.mjs` writes
-into the pin the SHA-256 of the list of files of each Linux Node archive, when the pin moves to another Node. `npm run build:setup` builds the bundle, `npm test` runs the unit tests,
+into the pin the SHA-256 of the list of files of each Linux Node archive, when the pin moves to another Node. `npm run build:setup` builds the bundle (its folder made by `scripts/setup-folder.mjs`, which the extension's build uses
+too, for the copy of setup its first run runs), `npm test` runs the unit tests,
 and `test/vm/` holds the clean-machine tests.
