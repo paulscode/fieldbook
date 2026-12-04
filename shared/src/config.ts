@@ -45,6 +45,11 @@ export interface FieldbookConfig {
   }
   readonly options: {
     readonly commandsNetwork: CommandsNetwork
+    /**
+     * The person chose `commandsNetwork` (fieldbook setup --network, or by hand): setup keeps it as it is wherever the
+     * sandbox can give it. Without it the setting is setup's own default, which setup may move to a newer one.
+     */
+    readonly commandsNetworkChosen?: boolean
     /** Let dsh read skills and instructions from `~/.agents`. */
     readonly useAgentsHome: boolean
   }
@@ -301,8 +306,12 @@ export function validateConfig(value: unknown): ConfigValidation {
     if (!isRecord(givenOptions)) {
       report('options', 'options must be an object.')
     } else {
-      reportUnknownKeys(givenOptions, ['commandsNetwork', 'useAgentsHome'], 'options', report)
-      const { commandsNetwork, useAgentsHome } = givenOptions
+      reportUnknownKeys(givenOptions, ['commandsNetwork', 'commandsNetworkChosen', 'useAgentsHome'], 'options', report)
+      const { commandsNetwork, commandsNetworkChosen, useAgentsHome } = givenOptions
+      if (commandsNetworkChosen !== undefined) {
+        if (typeof commandsNetworkChosen === 'boolean') options.commandsNetworkChosen = commandsNetworkChosen
+        else report('options.commandsNetworkChosen', `options.commandsNetworkChosen must be true or false (found ${shown(commandsNetworkChosen)}).`)
+      }
       if (commandsNetwork !== undefined) {
         if (COMMANDS_NETWORK_SETTINGS.includes(commandsNetwork as CommandsNetwork)) options.commandsNetwork = commandsNetwork as CommandsNetwork
         else report('options.commandsNetwork', `options.commandsNetwork must be "per-site", "every-site", "ask" or "allow" (found ${shown(commandsNetwork)}).`)

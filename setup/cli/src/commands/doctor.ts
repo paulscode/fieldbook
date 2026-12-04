@@ -32,6 +32,7 @@ import {
   writeInstall,
   writePlanCopies,
   writeSocketsFile,
+  throughProxy,
 } from '@fieldbook/shared'
 import type { AgentStatus, FieldbookConfig, FieldbookPaths, FileSystemKind, InstallRecord, OutcropHealth, OutcropStatus, StartPlan } from '@fieldbook/shared'
 import { parseArgs } from '../args.ts'
@@ -149,7 +150,12 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
 
   if (configError !== undefined) checks.push(check('config', 'fail', configError, 'Correct it, or run fieldbook setup again to write it anew.'))
   else if (config === undefined) checks.push(check('config', 'fail', `${tilde(paths.configJson, env)} is missing.`, 'Run fieldbook setup again.'))
-  else checks.push(check('config', 'ok', `config.json is valid: server ${config.server.url}, ${commandsNetworkWords(config.options.commandsNetwork)}`))
+  else {
+    const network = config.options.commandsNetwork
+    // A proxy setting this computer's sandbox cannot give: the agent uses the script that takes the network away.
+    const fallsBack = throughProxy(network) && install?.sandbox?.unusable?.[network] !== undefined && install.sandbox.unusable.ask === undefined
+    checks.push(check('config', 'ok', `config.json is valid: server ${config.server.url}, ${fallsBack ? `"Commands and the network" says ${network}, which this computer's sandbox cannot give, so commands have no network ("Off")` : commandsNetworkWords(network)}`))
+  }
 
   // The token and the server.
   let token: string | undefined
@@ -377,6 +383,14 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
   const setting = config?.options.commandsNetwork ?? 'per-site'
   const recordedUsable = install.sandbox.unusable?.[setting] === undefined
   const usableNow = found.kind === 'works' && found.unusable[setting] === undefined
+  // The proxy's settings fall back to the script that takes the network away (sandboxRunnerFor) where the proxy does
+  // not work: commands then run, with no network.
+  if (recordedUsable && !usableNow && throughProxy(setting) && found.kind === 'works' && found.unusable.ask === undefined) {
+    checks.push(
+      check('sandbox', 'warn', `Fieldbook's proxy worked in the sandbox when setup ran, and does not now: ${found.unusable[setting] ?? ''}`, 'Commands still run in the sandbox, with no network at all, from the next start of the agent. Run fieldbook setup again: it says what works here.'),
+    )
+    return checks
+  }
   if (recordedUsable && !usableNow) {
     checks.push(
       check('sandbox', 'fail', `The sandbox worked when setup ran, and does not now: ${found.kind === 'works' ? (found.unusable[setting] ?? '') : words.headline}`, 'Every command the agent runs would fail. Run fieldbook setup again: it uses what works here.'),

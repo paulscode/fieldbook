@@ -23,22 +23,29 @@ const WORKS: SandboxFinding = { kind: 'works', bwrap: '/usr/bin/bwrap', version:
 const MISSING: SandboxFinding = { ...WORKS, kind: 'bwrap-missing', bwrap: undefined }
 
 describe('what setup decides', () => {
-  it('keeps the setting of the network where the sandbox can give it, says Allowed where it cannot, and replaces Allowed with Every site where it can', () => {
+  it('keeps the setting of the network the person chose where the sandbox can give it, says Allowed where it cannot, and replaces Allowed with Every site where it can', () => {
     const noProxy = { ...WORKS, unusable: { 'per-site': 'x', 'every-site': 'x' } }
     // The first time: "Ask per site" where the proxy works, "Off" where only the sandbox does, "Allowed" without it.
     expect(commandsNetwork(undefined, WORKS)).toBe('per-site')
     expect(commandsNetwork(undefined, noProxy)).toBe('ask')
     expect(commandsNetwork(undefined, MISSING)).toBe('allow')
-    expect(commandsNetwork('ask', MISSING)).toBe('allow')
-    expect(commandsNetwork('per-site', MISSING)).toBe('allow')
-    expect(commandsNetwork('ask', { ...WORKS, unusable: { ask: 'bwrap: x' } })).toBe('allow')
-    // Every choice that the sandbox can give stays; "Off" stays even where the proxy works.
-    for (const setting of ['per-site', 'every-site', 'ask'] as const) expect(commandsNetwork(setting, WORKS)).toBe(setting)
-    // "Every site" replaces "Allowed" wherever the proxy works; "Off" where only the sandbox does.
+    expect(commandsNetwork('ask', MISSING, true)).toBe('allow')
+    expect(commandsNetwork('per-site', MISSING, true)).toBe('allow')
+    expect(commandsNetwork('ask', { ...WORKS, unusable: { ask: 'bwrap: x' } }, true)).toBe('allow')
+    // "Off" setup wrote as its earlier default moves to the new default; "Off" the person chose stays.
+    expect(commandsNetwork('ask', WORKS)).toBe('per-site')
+    expect(commandsNetwork('ask', WORKS, true)).toBe('ask')
+    expect(commandsNetwork('ask', noProxy)).toBe('ask')
+    for (const setting of ['per-site', 'every-site'] as const) {
+      expect(commandsNetwork(setting, WORKS)).toBe(setting)
+      expect(commandsNetwork(setting, WORKS, true)).toBe(setting)
+    }
+    // "Every site" replaces "Allowed", chosen or not, wherever the proxy works; "Off" where only the sandbox does.
     expect(commandsNetwork('allow', WORKS)).toBe('every-site')
+    expect(commandsNetwork('allow', WORKS, true)).toBe('every-site')
     expect(commandsNetwork('allow', noProxy)).toBe('ask')
     // The proxy's settings where the proxy no longer works: "Off", which keeps commands off the network.
-    expect(commandsNetwork('per-site', noProxy)).toBe('ask')
+    expect(commandsNetwork('per-site', noProxy, true)).toBe('ask')
     expect(commandsNetwork('every-site', noProxy)).toBe('ask')
   })
 
@@ -47,6 +54,7 @@ describe('what setup decides', () => {
     expect(networkChangeNote('per-site', 'ask')).toMatch(/proxy cannot run in the sandbox here/)
     expect(networkChangeNote('ask', 'allow')).toMatch(/now "Allowed"/)
     expect(networkChangeNote('allow', 'ask')).toMatch(/no network again/)
+    expect(networkChangeNote('ask', 'per-site')).toBe('"Commands and the network" is now "Ask per site", the new default: commands reach sites through Fieldbook\'s proxy, which asks you for each one. To keep "Off", run fieldbook setup --network off.')
   })
 
   it("takes the model from the server: its ID and images from /health, its context the smallest of this model's presets", () => {
@@ -151,6 +159,15 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     }
     return captured
   }
+
+  it('takes --network per-site, every-site or off, and refuses anything else', async () => {
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--network', 'sometimes'], out)).toBe(EXIT.usage)
+    expect(out.stderr).toContain('--network is per-site, every-site or off.')
+    const off = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token', '--network', 'off'], off)).toBe(EXIT.ok)
+    expect(off.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands have no network/)
+  })
 
   it('with --dry-run, says what it would do in every step, and writes nothing at all', async () => {
     const out = io()

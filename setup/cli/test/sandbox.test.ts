@@ -133,7 +133,7 @@ describe('what a finding means, in words', () => {
   it('says the sandbox works, and what "Allowed" would lose where bubblewrap cannot run its script', () => {
     expect(describeSandbox(WORKS, undefined)).toEqual({
       ok: true,
-      headline: "The sandbox works (bubblewrap 0.9.0): commands the agent runs write only in the project folder, cannot see Fieldbook's files or your desktop session, and reach the network only through Fieldbook's proxy, which asks you for each site, or not at all.",
+      headline: "The sandbox works (bubblewrap 0.9.0): commands the agent runs write only in the project folder, cannot see Fieldbook's files or your desktop session, and have no network of their own: only what \"Commands and the network\" gives them.",
       lines: [],
     })
     const noProxy = describeSandbox({ ...WORKS, unusable: { 'per-site': 'bwrap: y', 'every-site': 'bwrap: y' } }, undefined)

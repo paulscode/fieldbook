@@ -58,7 +58,8 @@ import { architectureName, freeSpace, gitVersion, GLIBC_NEEDED, glibcVersion, in
 
 export const SETUP_HELP = `fieldbook setup: install Fieldbook on this computer and connect it to your Outcrop server
 
-Usage: fieldbook setup [--server NAME] [--token-file FILE] [--https | --http] [--fix-sandbox] [--yes] [--dry-run]
+Usage: fieldbook setup [--server NAME] [--token-file FILE] [--https | --http] [--network SETTING] [--fix-sandbox]
+                       [--yes] [--dry-run]
 
 Run from Fieldbook's release bundle as ./setup.sh with the same options; it installs Node first.
 
@@ -68,6 +69,9 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
                      keeps the token it has, or asks for one (what you type is not shown).
   --https, --http    reach the server over HTTPS, or over plain HTTP. Without either: HTTPS where this computer
                      already trusts the server's certificate, otherwise HTTP.
+  --network SETTING  how the agent's commands reach the network, kept from then on: per-site (ask for each
+                     site, the default), every-site, or off (no network; a command asks to leave the sandbox).
+                     Where the sandbox cannot give it, setup says so and uses what it can.
   --fix-sandbox      on Ubuntu 24.04 and later, add the AppArmor profile that lets the sandbox start, with sudo,
                      after showing it and what it costs.
   --yes              answer yes to every question (needed when there is no terminal to ask on).
@@ -93,10 +97,15 @@ export interface SetupOptions {
   readonly fixSandbox: boolean
   readonly yes: boolean
   readonly dryRun: boolean
+  /** --network: the person's own choice of "Commands and the network". */
+  readonly network?: CommandsNetwork | undefined
 }
 
+/** --network's words, and the settings they name. */
+const NETWORK_WORDS: Readonly<Record<string, CommandsNetwork>> = { 'per-site': 'per-site', 'every-site': 'every-site', off: 'ask' }
+
 export async function setupCommand(argv: readonly string[], io: Io): Promise<number> {
-  const args = parseArgs(argv, ['https', 'http', 'fix-sandbox', 'yes', 'dry-run', 'help'], ['server', 'token-file'])
+  const args = parseArgs(argv, ['https', 'http', 'fix-sandbox', 'yes', 'dry-run', 'help'], ['server', 'token-file', 'network'])
   if (args.flags.has('help')) {
     io.out(SETUP_HELP)
     return EXIT.ok
@@ -104,7 +113,11 @@ export async function setupCommand(argv: readonly string[], io: Io): Promise<num
   if (args.words.length > 0) throw new UsageError(`fieldbook setup takes options only, not "${(args.words[0] ?? '').slice(0, 40)}".`)
   if (args.flags.has('https') && args.flags.has('http')) throw new UsageError('Give --https or --http, not both.')
   const tokenFile = args.values.get('token-file')
+  const networkWord = args.values.get('network')
+  const network = networkWord === undefined ? undefined : NETWORK_WORDS[networkWord]
+  if (networkWord !== undefined && network === undefined) throw new UsageError('--network is per-site, every-site or off.')
   return new Setup(io, {
+    network,
     server: args.values.get('server'),
     tokenFile: tokenFile === undefined ? undefined : resolve(io.cwd, tokenFile),
     scheme: args.flags.has('https') ? 'https' : args.flags.has('http') ? 'http' : 'auto',
@@ -470,16 +483,20 @@ class Setup {
     report.step(5, 'The configuration')
     const current = await this.#currentConfig()
     const previous = await readInstall(this.#paths.installJson).catch(() => undefined)
-    const network = commandsNetwork(current?.options.commandsNetwork, computer.sandbox, previous)
+    const chosenBefore = current?.options.commandsNetworkChosen === true
+    const requested = this.#options.network
+    const network = commandsNetwork(requested ?? current?.options.commandsNetwork, computer.sandbox, requested !== undefined || chosenBefore)
+    const chosen = requested !== undefined || chosenBefore
     const base = defaultConfig(server.url)
     const config: FieldbookConfig = {
       ...base,
       model: modelOf(server, token.status, base.model),
-      options: { commandsNetwork: network, useAgentsHome: current?.options.useAgentsHome ?? base.options.useAgentsHome },
+      options: { commandsNetwork: network, ...(chosen ? { commandsNetworkChosen: true } : {}), useAgentsHome: current?.options.useAgentsHome ?? base.options.useAgentsHome },
     }
     const networkWords = commandsNetworkWords(network)
     await this.#write('config.json', current !== undefined && canonicalJson(current) === canonicalJson(config), `server ${config.server.url}, ${networkWords}`, () => saveConfig(this.#paths.configJson, config), this.#paths.configJson)
-    if (current !== undefined && current.options.commandsNetwork !== network) report.note(networkChangeNote(current.options.commandsNetwork, network))
+    if (requested !== undefined && requested !== network) report.note(`This computer's sandbox cannot give the setting asked for (${requested === 'ask' ? 'off' : requested}), so ${commandsNetworkWords(network)}.`)
+    else if (current !== undefined && current.options.commandsNetwork !== network) report.note(networkChangeNote(current.options.commandsNetwork, network))
 
     const recorded = sandboxRecordOf(computer.sandbox, describeSandbox(computer.sandbox, undefined).headline)
     const { sandboxProblem } = recorded
@@ -767,18 +784,20 @@ export async function readTokenFile(file: string): Promise<string> {
 }
 
 /**
- * "Commands and the network": the person's setting, as long as the sandbox can give it (PLAN §4.5).
- * - Where the sandbox cannot keep commands off the network: "Allowed", which is what then happens.
- * - The first time, "Ask per site" where the proxy works in the sandbox, "Off" where it does not.
- * - "Allowed" where the sandbox can do better is replaced: "Every site" where the proxy works ("Every site" replaces
- *   "Allowed", without opening the desktop session's sockets), "Off" otherwise.
- * - "Ask per site" or "Every site" where the proxy does not work: "Off", which keeps commands off the network.
- * - "Off" stays: it is a choice to keep, and lets less through than any other.
+ * "Commands and the network", as setup leaves it (PLAN §4.5):
+ * - where the sandbox cannot keep commands off the network: "Allowed", which is what then happens;
+ * - the first time, and where the setting is setup's own earlier default ("Off" before the proxy, not `chosen`):
+ *   "Ask per site" where the proxy works in the sandbox, "Off" where it does not;
+ * - "Allowed" where the sandbox can do better, chosen or not: "Every site", which replaces it without opening the
+ *   desktop session's sockets ("Off" where the proxy does not work);
+ * - the proxy's settings where the proxy does not work: "Off", which keeps commands off the network;
+ * - "Off" the person chose: kept.
+ * @param chosen - the person chose `current` (--network now, or `commandsNetworkChosen` in config.json).
  */
-export function commandsNetwork(current: CommandsNetwork | undefined, sandbox: SandboxFinding, _previous?: InstallRecord | undefined): CommandsNetwork {
+export function commandsNetwork(current: CommandsNetwork | undefined, sandbox: SandboxFinding, chosen = false): CommandsNetwork {
   if (!canAsk(sandbox)) return 'allow'
   const proxy = sandbox.unusable['per-site'] === undefined && sandbox.unusable['every-site'] === undefined
-  if (current === undefined) return proxy ? 'per-site' : 'ask'
+  if (current === undefined || (current === 'ask' && !chosen)) return proxy ? 'per-site' : 'ask'
   if (current === 'allow') return proxy ? 'every-site' : 'ask'
   if (current === 'per-site' || current === 'every-site') return proxy ? current : 'ask'
   return current
@@ -790,6 +809,7 @@ export function networkChangeNote(before: CommandsNetwork, now: CommandsNetwork)
   if (before === 'allow' && now === 'every-site') {
     return '"Commands and the network" was "Allowed", which "Every site" replaces: commands reach sites on the internet through Fieldbook\'s proxy, and no longer your desktop session or this computer\'s own services. A tool that ignores proxy settings (ssh, for one) asks to run outside the sandbox.'
   }
+  if (before === 'ask' && now === 'per-site') return '"Commands and the network" is now "Ask per site", the new default: commands reach sites through Fieldbook\'s proxy, which asks you for each one. To keep "Off", run fieldbook setup --network off.'
   if (now === 'ask' && (before === 'per-site' || before === 'every-site')) return 'Fieldbook\'s proxy cannot run in the sandbox here, so "Commands and the network" is now "Off": commands have no network, and ask to run outside the sandbox when they need it.'
   if (now === 'ask') return 'The sandbox works now, so commands have no network again ("Off").'
   return `"Commands and the network" is now: ${commandsNetworkWords(now)}.`

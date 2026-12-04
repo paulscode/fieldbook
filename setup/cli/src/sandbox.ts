@@ -321,7 +321,7 @@ export function describeSandbox(finding: SandboxFinding, install: string | undef
       }
       return {
         ok: true,
-        headline: `The sandbox works${version}: commands the agent runs write only in the project folder, cannot see Fieldbook's files or your desktop session, and reach the network only through Fieldbook's proxy, which asks you for each site, or not at all.`,
+        headline: `The sandbox works${version}: commands the agent runs write only in the project folder, cannot see Fieldbook's files or your desktop session, and have no network of their own: only what "Commands and the network" gives them.`,
         lines: [
           ...(finding.unusable['per-site'] === undefined
             ? []
