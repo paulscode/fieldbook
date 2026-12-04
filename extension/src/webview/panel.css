@@ -274,6 +274,7 @@ kbd.key {
 }
 
 .blocker {
+  overflow-wrap: anywhere;
   padding: 12px;
   gap: 8px;
   height: auto;
@@ -1144,6 +1145,14 @@ button.tool-line:hover:not(:disabled) {
   background: var(--vscode-progressBar-background, var(--vscode-focusBorder));
 }
 
+/* Where the system forces its own colours (Windows' high contrast), a background is taken away: the bar keeps one. */
+@media (forced-colors: active) {
+  .bar-done {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+}
+
 .composer {
   display: flex;
   flex-direction: column;
@@ -1219,6 +1228,12 @@ button.tool-line:hover:not(:disabled) {
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
+  max-width: 100%;
+}
+
+/* A long mode's name ("Full access (not offered here)") is cut inside its box, on a narrow or zoomed side bar. */
+.composer-choices > select {
+  min-width: 0;
 }
 
 .composer-row.facts {
@@ -1563,7 +1578,8 @@ button.danger {
   overflow-wrap: anywhere;
 }
 
-.queued-actions {
+/* Each button whole, and the row of them wrapped between buttons where the side bar is narrow. */
+.queued-actions .link {
   white-space: nowrap;
 }
 

@@ -8,7 +8,7 @@ import { expect, test } from '@playwright/test'
 import { statusWords } from '../../src/webview/view.ts'
 import { FIXTURES } from './fixtures.ts'
 import { axe, openPanel, settle, SHOTS, WIDTHS } from './harness.ts'
-import { THEMES } from './themes.ts'
+import { DARK, THEMES } from './themes.ts'
 
 mkdirSync(SHOTS, { recursive: true })
 
@@ -67,3 +67,31 @@ for (const theme of THEMES) {
     }
   })
 }
+
+/**
+ * Zoomed to 200% (VS Code's own zoom, which the panel's page takes), a 300 px side bar is 150 px of the page's: every
+ * fixture's state still reflows into it, with nothing to scroll sideways and no control cut at its edge (WCAG 1.4.10).
+ */
+test.describe('zoomed to 200%', () => {
+  test.use({ viewport: { width: 150, height: 380 } })
+  test('every state reflows into a 300 px side bar at 200%: nothing scrolls sideways, no control is cut', async ({ page }) => {
+    const panel = await openPanel(page, DARK)
+    const found: string[] = []
+    for (const each of FIXTURES) {
+      await panel.state(each.state)
+      await settle(page)
+      const cut = await page.evaluate(() => {
+        const out: string[] = []
+        const doc = document.documentElement
+        if (doc.scrollWidth > doc.clientWidth) out.push(`the page scrolls sideways by ${doc.scrollWidth - doc.clientWidth} px`)
+        for (const element of document.querySelectorAll<HTMLElement>('button, a, input, select, textarea, summary, [tabindex]')) {
+          const box = element.getBoundingClientRect()
+          if (box.width > 0 && (box.right > innerWidth + 1 || box.left < -1)) out.push(`${element.tagName.toLowerCase()} "${(element.getAttribute('aria-label') ?? element.textContent ?? '').trim().slice(0, 40)}" is cut at the edge`)
+        }
+        return out
+      })
+      found.push(...cut.map((line) => `${each.name}: ${line}`))
+    }
+    expect(found).toEqual([])
+  })
+})
