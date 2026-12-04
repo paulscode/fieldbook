@@ -79,15 +79,18 @@ declare const __FIELDBOOK_BUILT__: boolean | undefined
 
 /**
  * The dsh and Node to run, when the environment names them instead of install.json: FIELDBOOK_DSH_ROOT and
- * FIELDBOOK_NODE; with only the first, the Node running this. Only when Fieldbook runs from source (the tests, and
- * development): the built command takes both from install.json alone, so that no variable in a person's environment
- * can swap the dsh or the Node the agent runs.
+ * FIELDBOOK_NODE; with only the first, the Node running this. And where to look for sockets (FIELDBOOK_SOCKET_ROOTS,
+ * folders separated by ":"), instead of every file system. Only when Fieldbook runs from source (the tests, and
+ * development): the built command takes dsh and Node from install.json alone, and looks for sockets everywhere, so that
+ * no variable in a person's environment can swap the dsh or the Node the agent runs, or narrow the search.
  */
-export function overrides(env: NodeJS.ProcessEnv): { dshRoot: string | undefined; nodePath: string | undefined } {
-  if (typeof __FIELDBOOK_BUILT__ !== 'undefined' && __FIELDBOOK_BUILT__) return { dshRoot: undefined, nodePath: undefined }
+export function overrides(env: NodeJS.ProcessEnv): { dshRoot: string | undefined; nodePath: string | undefined; socketRoots: string[] | undefined } {
+  if (typeof __FIELDBOOK_BUILT__ !== 'undefined' && __FIELDBOOK_BUILT__) return { dshRoot: undefined, nodePath: undefined, socketRoots: undefined }
   const dshRoot = nonEmpty(env['FIELDBOOK_DSH_ROOT'])
   const nodePath = nonEmpty(env['FIELDBOOK_NODE']) ?? (dshRoot === undefined ? undefined : process.execPath)
-  return { dshRoot, nodePath }
+  // The folders the search for sockets looks in besides the home folder, instead of every file system: tests.
+  const roots = nonEmpty(env['FIELDBOOK_SOCKET_ROOTS'])?.split(':').filter((root) => root.startsWith('/'))
+  return { dshRoot, nodePath, socketRoots: roots }
 }
 
 /** `fieldbook agent serve`, as this same program, with this environment. */

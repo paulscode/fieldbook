@@ -130,7 +130,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
       err: (text: string) => {
         captured.stderr += text
       },
-      env: { FIELDBOOK_HOME: join(root, 'fb'), HOME: join(root, 'home'), PATH: process.env['PATH'], ...env },
+      env: { FIELDBOOK_HOME: join(root, 'fb'), HOME: join(root, 'home'), PATH: process.env['PATH'], FIELDBOOK_SOCKET_ROOTS: join(root, 'sockets'), ...env },
       cwd: root,
       interactive: false,
       sharedTerminal: false,

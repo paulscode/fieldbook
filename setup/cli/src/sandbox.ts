@@ -8,7 +8,7 @@ import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync,
 import type { Stats } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
-import { findReachableSockets, sandboxFolders, sandboxRunnerCommand, shellQuote } from '@fieldbook/shared'
+import { findReachableSockets, hiddenByRule, sandboxFolders, sandboxRunnerCommand, searchRoots, shellQuote } from '@fieldbook/shared'
 import type { CommandsNetwork, FieldbookPaths, SandboxProblem, SandboxProblemKind, SandboxRecord } from '@fieldbook/shared'
 
 /** bwrap's own arguments as dsh 0.2.2-rc.5 builds them for `workspace-write` (dsh-sandbox-local, bwrapProfileArgs). */
@@ -51,10 +51,12 @@ export interface SandboxFinding {
 export interface SandboxCheckOptions {
   readonly paths: FieldbookPaths
   readonly env: NodeJS.ProcessEnv
-  /** How long the search for sockets may take. Ten seconds when left out. */
+  /** How long the search for sockets may take. SOCKET_SEARCH_MS when left out. */
   readonly socketTimeMs?: number
   /** The bwrap to try, instead of the one findBwrap finds; `null` for none (tests). */
   readonly bwrap?: string | null
+  /** Where to look for sockets besides the home folder, instead of every file system (tests: overrides). */
+  readonly socketRoots?: readonly string[] | undefined
 }
 
 /**
@@ -113,7 +115,7 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
     if (plain.status !== 0) {
       return { kind: apparmorRestrictsNamespaces() ? 'apparmor' : 'refused', bwrap, version, detail: firstLine(plain.stderr), ...none }
     }
-    const sockets = await searchSockets(paths, env, options.socketTimeMs)
+    const sockets = await searchSockets(paths, env, options.socketTimeMs, options.socketRoots)
     const unusable: Partial<Record<CommandsNetwork, string>> = {}
     for (const network of SETTINGS) {
       const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), extraSockets: sockets.sockets, network })
@@ -128,13 +130,34 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
 }
 
 /**
- * Look for sockets commands could reach that the script does not already hide (/run and /tmp are emptied): in the
- * home folder, /var, /srv and /opt, not in Fieldbook's own folders, which commands do not see.
+ * Look for sockets commands could reach that the script does not already hide (/run and /tmp are emptied, and the
+ * home's ssh and gpg folders are hidden by a rule of their own): in every file system mounted, and the home folder
+ * (searchRoots), not in Fieldbook's own folders, which commands do not see.
  */
-export async function searchSockets(paths: FieldbookPaths, env: NodeJS.ProcessEnv, timeLimitMs = 10_000): Promise<{ sockets: string[]; complete: boolean }> {
+export async function searchSockets(paths: FieldbookPaths, env: NodeJS.ProcessEnv, timeLimitMs = SOCKET_SEARCH_MS, roots?: readonly string[]): Promise<{ sockets: string[]; complete: boolean }> {
   const home = homeOf(env)
-  const roots = [...(home === undefined ? [] : [home]), '/var', '/srv', '/opt']
-  return findReachableSockets({ roots, maxDepth: 6, exclude: sandboxFolders(paths).hiddenFolders, timeLimitMs })
+  const exclude = sandboxFolders(paths).hiddenFolders
+  // Every file system to six folders below / (a mount point is looked in from where it is, even below a folder that
+  // cannot be read), and the home folder to six below it, where more is kept deeper; the two at once.
+  const [mounts, inHome] = await Promise.all([
+    findReachableSockets({ roots: (roots ?? (await searchRoots(undefined))).filter((root) => home === undefined || !(root === home || root.startsWith(`${home}/`))), maxDepth: 6, fromSlash: true, exclude: [...exclude, ...(home === undefined ? [] : [home])], timeLimitMs }),
+    home === undefined ? { sockets: [], complete: true } : findReachableSockets({ roots: [home], maxDepth: 6, exclude, timeLimitMs }),
+  ])
+  const sockets = [...new Set([...mounts.sockets, ...inHome.sockets])].sort()
+  return { sockets: sockets.filter((socket) => !hiddenByRule(socket, home)), complete: mounts.complete && inHome.complete }
+}
+
+/** How long the search for sockets may take. */
+export const SOCKET_SEARCH_MS = 20_000
+
+/**
+ * The sockets to keep in install.json after a search, given those kept before. A search that ran out of time adds
+ * what it found to the list before, and drops nothing: what it did not see may still be there. A whole search gives
+ * its own list; with `keep`, the list before is kept as well (setup, so that a socket gone since it last ran does not
+ * change the patch, and with it the agent; doctor drops it).
+ */
+export function socketsToKeep(before: readonly string[], found: { readonly sockets: readonly string[]; readonly complete: boolean }, { keep = false }: { keep?: boolean } = {}): string[] {
+  return [...new Set([...(found.complete && !keep ? [] : before), ...found.sockets])].sort()
 }
 
 /** What install.json records for a finding: the script where it works, and otherwise why there is none. */

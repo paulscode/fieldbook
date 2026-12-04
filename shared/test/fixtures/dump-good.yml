@@ -327,12 +327,16 @@
         done
 
         # /dev/null in place of the sockets of services that run what they are
-        asked to, outside /run and /tmp.
+        asked to, outside /run and /tmp, and of
+
+        # every socket in the home's ssh and gpg folders, as they are now.
 
         for s in '/var/snap/lxd/common/lxd/unix.socket'
         '/var/lib/incus/unix.socket' '/var/guix/daemon-socket/socket'
+        '/nix/var/nix/daemon-socket/socket'
         '/home/YOU/.docker/desktop/docker.sock'
-        '/home/YOU/.docker/run/docker.sock'; do
+        '/home/YOU/.docker/run/docker.sock' '/home/YOU'/.ssh/*
+        '/home/YOU'/.ssh/.[!.]* '/home/YOU'/.ssh/*/* '/home/YOU'/.gnupg/*; do
           if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi
         done
 

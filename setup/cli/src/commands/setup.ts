@@ -39,7 +39,7 @@ import type { AgentConnection, CommandsNetwork, FieldbookConfig, FieldbookPaths,
 import { parseArgs, UsageError } from '../args.ts'
 import { Cancelled, terminalAsker } from '../ask.ts'
 import type { Asker } from '../ask.ts'
-import { describeAgentError, EXIT, exitCodeFor, pathsOf, VERSION } from '../context.ts'
+import { describeAgentError, EXIT, exitCodeFor, overrides, pathsOf, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, readLauncher, readOwnPin } from '../core.ts'
 import type { CoreSource, InstalledCore, PinJson } from '../core.ts'
@@ -49,7 +49,7 @@ import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
 import { hostOf, readTokenHost, tokenIsFor, writeTokenHost } from '../token-host.ts'
 import { NO_LOG, Report, tilde } from '../report.ts'
-import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, describeSandbox, fixApparmor, realBwrap, sandboxRecordOf } from '../sandbox.ts'
+import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, describeSandbox, fixApparmor, realBwrap, sandboxRecordOf, socketsToKeep } from '../sandbox.ts'
 import type { SandboxFinding } from '../sandbox.ts'
 import { describeFound, findServer, ServerProblem } from '../server.ts'
 import type { SchemeChoice, ServerFound } from '../server.ts'
@@ -257,7 +257,7 @@ class Setup {
       report.warn(`A proxy is set in your environment (${proxies.join(', ')}).`, "The agent reaches the server directly, not through it: setup puts the server in no_proxy for the agent. The commands the agent runs use the proxy.")
     }
 
-    let sandbox = await checkSandbox({ paths: this.#paths, env })
+    let sandbox = await checkSandbox({ paths: this.#paths, env, socketRoots: overrides(env).socketRoots })
     if (sandbox.kind === 'apparmor' && this.#options.fixSandbox) sandbox = await this.#fixSandbox(sandbox)
     else if (this.#options.fixSandbox && sandbox.kind !== 'works') report.note('--fix-sandbox applies only where AppArmor stops bwrap (Ubuntu 24.04 and later), which is not the case here.')
     const words = describeSandbox(sandbox, installCommand(os, 'bubblewrap'))
@@ -288,7 +288,7 @@ class Setup {
     }
     if (fixed.wrote) this.#wroteApparmor = true
     this.#changes.push('added the AppArmor profile for bwrap')
-    const again = await checkSandbox({ paths: this.#paths, env: this.#io.env })
+    const again = await checkSandbox({ paths: this.#paths, env: this.#io.env, socketRoots: overrides(this.#io.env).socketRoots })
     report.note(again.kind === 'works' ? 'Applied: bwrap can make its sandbox now.' : 'Applied, but bwrap still cannot make its sandbox; see below.')
     return again
   }
@@ -469,7 +469,13 @@ class Setup {
       report.note(network === 'ask' ? 'The sandbox works now, so commands ask before using the network again.' : 'The sandbox cannot keep commands off the network here, so "Commands and the network" is now "Allowed".')
     }
 
-    const { sandbox, sandboxProblem } = sandboxRecordOf(computer.sandbox, describeSandbox(computer.sandbox, undefined).headline)
+    const recorded = sandboxRecordOf(computer.sandbox, describeSandbox(computer.sandbox, undefined).headline)
+    const { sandboxProblem } = recorded
+    // The sockets kept before stay (socketsToKeep): one gone since does not change the patch, and so the agent.
+    const sandbox =
+      recorded.sandbox === null
+        ? null
+        : { ...recorded.sandbox, extraSockets: socketsToKeep(previous?.sandbox?.extraSockets ?? [], { sockets: recorded.sandbox.extraSockets, complete: computer.sandbox.socketsComplete }, { keep: true }) }
     // The note of the folders setup made (folders.ts), with install.json's copy of it before: outer folders only.
     const made = onlyOuter(this.#paths, env, [...(previous?.madeFolders ?? []), ...(await readMadeFolders(this.#paths, env)), ...(this.#options.dryRun ? this.#missingAtStart : [])])
     const record: InstallRecord = {

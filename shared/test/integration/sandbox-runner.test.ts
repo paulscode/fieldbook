@@ -117,6 +117,10 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
   const foundSocket = (): string => join(root, 'svc.sock')
   const homeFolder = (): string => join(root, 'h')
   const dockerSocket = (): string => join(homeFolder(), '.docker', 'run', 'docker.sock')
+  // ssh's shared connection and gpg's agent, in the home: hidden by the rule for those folders, not by a list.
+  const sshSocket = (): string => join(homeFolder(), '.ssh', 'cm-you@host:22')
+  const sshDeeper = (): string => join(homeFolder(), '.ssh', 'cm', 'abc')
+  const gpgSocket = (): string => join(homeFolder(), '.gnupg', 'S.gpg-agent')
   // Fieldbook's home as setup lays it out (in one folder, as with FIELDBOOK_HOME), and a project folder beside it.
   let paths: FieldbookPaths
   const project = (): string => join(root, 'my project')
@@ -143,8 +147,8 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       writeFileSync(file, text, { mode: 0o600 })
     }
     mkdirSync(project())
-    mkdirSync(dirname(dockerSocket()), { recursive: true })
-    for (const path of [foundSocket(), dockerSocket()]) {
+    for (const path of [dockerSocket(), sshSocket(), sshDeeper(), gpgSocket()]) mkdirSync(dirname(path), { recursive: true })
+    for (const path of [foundSocket(), dockerSocket(), sshSocket(), sshDeeper(), gpgSocket()]) {
       const listening = createServer((socket) => socket.end())
       sockets.push(listening)
       await new Promise<void>((resolve) => listening.listen(path, resolve))
@@ -524,13 +528,13 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
 
   it.each(['ask', 'allow'] as const)("%s: the sockets of services outside /run and /tmp are /dev/null, where dsh's own sandbox reaches them", async (network) => {
     const reach = [process.execPath, '-e', "const s = require('net').connect(process.argv[1]); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => { console.log(e.code); process.exitCode = 3 })"]
-    for (const socket of [foundSocket(), dockerSocket()]) {
+    for (const socket of [foundSocket(), dockerSocket(), sshSocket(), sshDeeper(), gpgSocket()]) {
       expect(await plain(dshArguments(project()), [...reach, socket]), socket).toEqual({ status: 0, stdout: 'connected\n', stderr: '' })
       expect(await sandboxed(network, dshArguments(project()), [...reach, socket]), socket).toEqual({ status: 3, stdout: 'ECONNREFUSED\n', stderr: '' })
       expect(await sandboxed(network, dshArguments(project()), ['sh', '-c', 'test -c "$1" && ! test -S "$1"', 'sh', socket]), socket).toEqual({ status: 0, stdout: '', stderr: '' })
     }
     // The built-in ones this computer has (here, the Guix daemon's), without connecting to them.
-    for (const socket of ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus/unix.socket', '/var/guix/daemon-socket/socket'].filter(isSocket)) {
+    for (const socket of ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus/unix.socket', '/var/guix/daemon-socket/socket', '/nix/var/nix/daemon-socket/socket'].filter(isSocket)) {
       expect((await sandboxed(network, dshArguments(project()), ['test', '-S', socket])).status, socket).not.toBe(0)
     }
   })

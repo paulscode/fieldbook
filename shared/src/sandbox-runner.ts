@@ -30,10 +30,11 @@
 //   there (`.vscode -> ../../../run`) would have it mount whatever the link leads to, hidden folders included, where
 //   commands can read it. The descriptors are closed in the sandbox before the command starts;
 // - then /dev/null in place of each socket, outside /run and /tmp, of a service that runs what it is asked to: those
-//   of LXD, Incus, the Guix daemon and Docker Desktop (in the home folder), and those install.json lists, which setup
-//   and `fieldbook doctor` are to fill with what `findReachableSockets` finds on this computer. Each where it is a
-//   socket when the command starts; any other socket outside /run and /tmp stays in reach, one made after the last
-//   search until doctor searches again;
+//   of LXD, Incus, the Guix and Nix daemons and Docker Desktop (in the home folder), every socket in the home's ssh
+//   and gpg folders (ssh's shared connections, gpg's agent), and those install.json lists, which setup and
+//   `fieldbook doctor` fill with what `findReachableSockets` finds on this computer. Each where it is a socket when the
+//   command starts; any other socket outside /run and /tmp stays in reach, one made after the last search until
+//   doctor searches again;
 // - last, each of Fieldbook's own folders as an empty folder: data (the token, the secret of dsh's web UI, every
 //   session's transcript and checkpoints), configuration, state, cache and run (the agent's sign-in URL), with only
 //   Fieldbook's copies of Node and dsh readable in them, which dsh runs its workflow worker in the sandbox with.
@@ -112,12 +113,28 @@ const NAME_LOOKUP = ['/run/systemd/resolve', '/run/avahi-daemon/socket']
 
 /**
  * Sockets outside /run and /tmp of services that run what they are asked to, outside the sandbox: LXD's and Incus's
- * (containers given any of the host's folders), and the Guix daemon's (builds; anyone may connect).
+ * (containers given any of the host's folders), and the Guix and Nix daemons' (builds; anyone may connect).
  */
-const SERVICE_SOCKETS = ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus/unix.socket', '/var/guix/daemon-socket/socket']
+const SERVICE_SOCKETS = ['/var/snap/lxd/common/lxd/unix.socket', '/var/lib/incus/unix.socket', '/var/guix/daemon-socket/socket', '/nix/var/nix/daemon-socket/socket']
 
 /** Docker Desktop's sockets, in the home folder. */
 const SERVICE_SOCKETS_IN_HOME = ['.docker/desktop/docker.sock', '.docker/run/docker.sock']
+
+/**
+ * The folders of the home where ssh keeps the sockets of its shared connections (ControlMaster: any command could
+ * run a command on another computer through one, as the person) and gpg its agent's: every socket in them, and in the
+ * folders in ~/.ssh, is hidden as the script finds it when a command starts. They come and go with the connections,
+ * so they are not listed one by one (and the search for sockets leaves them out: hiddenByRule).
+ */
+const SOCKET_FOLDERS_IN_HOME = ['.ssh/*', '.ssh/.[!.]*', '.ssh/*/*', '.gnupg/*']
+
+/** Whether the script hides a socket by the rule for the home's ssh and gpg folders, without its being listed. */
+export function hiddenByRule(socket: string, home: string | undefined): boolean {
+  if (home === undefined) return false
+  const inside = posix.relative(posix.normalize(home), posix.normalize(socket)).split('/')
+  const [top, ...rest] = inside
+  return (top === '.ssh' && (rest.length === 1 || rest.length === 2)) || (top === '.gnupg' && rest.length === 1)
+}
 
 /** bwrap's options that mount a source on a destination writable: the two words after each are the two paths. */
 const WRITABLE_MOUNT_OPTIONS = ['--bind', '--bind-try', '--dev-bind', '--dev-bind-try']
@@ -188,6 +205,9 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
   const found = extraSockets.map((socket) => word('extraSockets', socket))
   const builtIn = [...SERVICE_SOCKETS, ...(home === undefined ? [] : SERVICE_SOCKETS_IN_HOME.map((socket) => posix.join(home, socket)))].map(shellQuote)
   const sockets = [...new Set([...builtIn, ...found])]
+  // The home's ssh and gpg folders, as patterns the shell expands when the command starts (a pattern that matches
+  // nothing stays as it is, and is no socket).
+  const byRule = home === undefined ? [] : SOCKET_FOLDERS_IN_HOME.map((pattern) => `${shellQuote(home)}/${pattern}`)
   // The system's folders the script mounts empty, and so the destinations of dsh's mounts to make again after.
   const emptied = ['/tmp', '/run']
   const again = (folders: readonly string[]): string[] => folders.flatMap((folder) => ['--ro-bind-try', folder, folder])
@@ -303,8 +323,9 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '    fi',
     '  done',
     'done',
-    '# /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp.',
-    `for s in ${sockets.join(' ')}; do`,
+    '# /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp, and of',
+    "# every socket in the home's ssh and gpg folders, as they are now.",
+    `for s in ${[...sockets, ...byRule].join(' ')}; do`,
     '  if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi',
     'done',
     "# Fieldbook's own folders, each an empty folder (one that is not there has nothing to hide), and in them the",

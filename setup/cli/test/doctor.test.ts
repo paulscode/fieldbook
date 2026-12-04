@@ -79,7 +79,7 @@ function io(): Io & { stdout: string; stderr: string } {
     err: (text: string) => {
       captured.stderr += text
     },
-    env: { FIELDBOOK_HOME: join(root, 'fb'), HOME: join(root, 'home'), PATH: process.env['PATH'] },
+    env: { FIELDBOOK_HOME: join(root, 'fb'), HOME: join(root, 'home'), PATH: process.env['PATH'], FIELDBOOK_SOCKET_ROOTS: join(root, 'sockets') },
     cwd: root,
     interactive: false,
     sharedTerminal: false,

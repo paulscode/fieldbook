@@ -1,13 +1,14 @@
 // Sockets on this computer that a command in the sandbox could connect to.
 //
 // The sandbox script empties /run and /tmp, where most services keep their sockets, and hides the sockets of a few
-// services that keep theirs elsewhere (sandbox-runner.ts). Any other service that listens on a socket in a folder
-// commands can see is in their reach: a VPN daemon's, a Tor control socket in the home folder, a database's. Setup
-// and `fieldbook doctor` are to look for such sockets here and keep what they find in install.json (they do not
-// yet), and the script hides each socket listed there. A socket made after that stays in reach until doctor looks
-// again.
+// services that keep theirs elsewhere, and every socket in the folders of the home where ssh and gpg keep theirs
+// (sandbox-runner.ts). Any other service that listens on a socket in a folder commands can see is in their reach: a
+// VPN daemon's, a Tor control socket in the home folder, a database's, on any disk mounted anywhere. Setup and
+// `fieldbook doctor` look for such sockets here, in every file system mounted (searchRoots), and keep what they find
+// in install.json, and the script hides each socket listed there. A socket made after that stays in reach until
+// doctor looks again.
 import { constants } from 'node:fs'
-import { access, readdir } from 'node:fs/promises'
+import { access, readdir, readFile } from 'node:fs/promises'
 import { posix } from 'node:path'
 
 /** Where to look, and for how long. */
@@ -16,6 +17,11 @@ export interface SocketSearch {
   readonly roots: readonly string[]
   /** How many folders down from each root to look; 0 looks in the root itself only. 8 when left out. */
   readonly maxDepth?: number
+  /**
+   * Count the depth from / instead of from each root: a folder n names below / is n deep, wherever the search came to
+   * it from (a root that is a mount point below another, or the other). Off when left out.
+   */
+  readonly fromSlash?: boolean
   /** Folders not to look in, as absolute paths, besides those the sandbox empties or the kernel makes up. */
   readonly exclude?: readonly string[]
   /** How long to look for, in milliseconds. 5000 when left out. */
@@ -35,14 +41,17 @@ export interface SocketSearchResult {
  */
 const NEVER_LOOKED_IN = ['/proc', '/sys', '/dev', '/run', '/tmp']
 
+/** How many folders are read at once. */
+const AT_ONCE = 16
+
 /**
- * Look for sockets this user could connect to, under each root. Symbolic links are not followed, so a folder is
- * read once at most and only where it is. A folder that cannot be read is passed over. The search stops when the time
- * is up, and says so: a folder that does not answer (a network share that is gone) does not hold it up.
+ * Look for sockets this user could connect to, under each root. Symbolic links are not followed, and each folder is
+ * read once at most, however many roots lead to it. A folder that cannot be read is passed over. The search stops when
+ * the time is up, and says so: a folder that does not answer (a network share that is gone) does not hold it up.
  * @throws when a root or an excluded folder is not an absolute path.
  */
 export async function findReachableSockets(search: SocketSearch): Promise<SocketSearchResult> {
-  const { roots, maxDepth = 8, exclude = [], timeLimitMs = 5000 } = search
+  const { roots, maxDepth = 8, exclude = [], timeLimitMs = 5000, fromSlash = false } = search
   for (const folder of [...roots, ...exclude]) {
     if (!posix.isAbsolute(folder)) throw new Error(`findReachableSockets: ${JSON.stringify(folder)} is not an absolute path.`)
   }
@@ -50,24 +59,77 @@ export async function findReachableSockets(search: SocketSearch): Promise<Socket
   const isSkipped = (path: string): boolean => skipped.some((folder) => path === folder || path.startsWith(folder === '/' ? '/' : `${folder}/`))
   const deadline = Date.now() + timeLimitMs
   const found = new Set<string>()
-  const queue: [string, number][] = roots.map((root) => [posix.normalize(root), 0])
-  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-    const [folder, depth] = next
-    if (isSkipped(folder)) continue
+  const seen = new Set<string>()
+  const queue: [string, number][] = []
+  const add = (folder: string, depth: number): void => {
+    if (seen.has(folder) || isSkipped(folder)) return
+    seen.add(folder)
+    queue.push([folder, depth])
+  }
+  for (const root of roots) {
+    const folder = posix.normalize(root)
+    const depth = fromSlash ? folder.split('/').filter((name) => name !== '').length : 0
+    if (depth <= maxDepth) add(folder, depth)
+  }
+  let late = false
+  /** Read one folder: its sockets noted, its folders queued. */
+  const visit = async (folder: string, depth: number): Promise<void> => {
     const entries = await withinTime(readdir(folder, { withFileTypes: true }), deadline)
-    if (entries === 'late') return { sockets: [...found].sort(), complete: false }
+    if (entries === 'late') {
+      late = true
+      return
+    }
     for (const entry of entries ?? []) {
+      if (late) return
       const path = posix.join(folder, entry.name)
       if (entry.isSocket()) {
         const writable = await withinTime(access(path, constants.W_OK).then(() => true), deadline)
-        if (writable === 'late') return { sockets: [...found].sort(), complete: false }
-        if (writable === true) found.add(path)
+        if (writable === 'late') late = true
+        else if (writable === true) found.add(path)
       } else if (entry.isDirectory() && depth < maxDepth) {
-        queue.push([path, depth + 1])
+        add(path, depth + 1)
       }
     }
   }
-  return { sockets: [...found].sort(), complete: true }
+  // AT_ONCE folders read at a time, each started as soon as one ends, until none is left or the time is up.
+  await new Promise<void>((resolve) => {
+    let active = 0
+    const pump = (): void => {
+      while (!late && active < AT_ONCE && queue.length > 0) {
+        const [folder, depth] = queue.shift() ?? ['', 0]
+        active += 1
+        void visit(folder, depth).finally(() => {
+          active -= 1
+          pump()
+        })
+      }
+      if (active === 0 && (late || queue.length === 0)) resolve()
+    }
+    pump()
+  })
+  return { sockets: [...found].sort(), complete: !late }
+}
+
+/**
+ * Where to look: the mount points of this computer's file systems, as /proc/self/mountinfo lists them, but /proc,
+ * /sys, /dev, /run and /tmp and what is mounted in them (the sandbox empties /run and /tmp; the others the kernel makes
+ * up); and the home folder. The sandbox shows commands the whole of / (dsh mounts it read-only), so every file system
+ * mounted in it is in their reach. Without /proc/self/mountinfo, / alone.
+ * @param mountinfo - the text of /proc/self/mountinfo; read from there when left out.
+ */
+export async function searchRoots(home: string | undefined, mountinfo?: string): Promise<string[]> {
+  let text = mountinfo
+  if (text === undefined) text = await readFile('/proc/self/mountinfo', 'utf8').catch(() => '')
+  const points = text
+    .split('\n')
+    .map((line) => line.split(' ')[4])
+    .filter((point): point is string => point !== undefined && point.startsWith('/'))
+    // mountinfo writes a space, a tab, a line break and a backslash in a path as octal escapes.
+    .map((point) => point.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(parseInt(octal, 8))))
+  const roots = [...(points.length === 0 ? ['/'] : points), ...(home === undefined ? [] : [home])]
+    .map((root) => posix.normalize(root))
+    .filter((root) => !NEVER_LOOKED_IN.some((folder) => root === folder || root.startsWith(`${folder}/`)))
+  return [...new Set(roots)].sort()
 }
 
 /** What `pending` gives, `undefined` when it fails, or 'late' when the deadline comes first. */

@@ -78,8 +78,9 @@ describe('the generated patch, byte for byte', () => {
   it("has no date, no host name of this computer and none of its paths: only those it was given, and the system's", () => {
     const patch = generatePatch(CONFIG, OPTIONS)
     expect(patch).not.toMatch(/20[0-9][0-9]-[0-9][0-9]/)
-    // In the script: Fieldbook's folders and Docker Desktop's sockets, all in the home folder it was given.
-    expect(patch.match(/\/home\/[^\s"']*/g)?.every((path) => path.startsWith('/home/you/'))).toBe(true)
+    // In the script: Fieldbook's folders, Docker Desktop's sockets and the ssh and gpg folders, all in the home folder
+    // it was given.
+    expect(patch.match(/\/home\/[^\s"']*/g)?.every((path) => path === '/home/you' || path.startsWith('/home/you/'))).toBe(true)
     expect(patch).not.toContain(process.cwd())
     if (process.env['HOME'] !== undefined && process.env['HOME'].length > 1) expect(patch).not.toContain(process.env['HOME'])
   })

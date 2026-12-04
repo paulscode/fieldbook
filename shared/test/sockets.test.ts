@@ -4,7 +4,8 @@ import type { Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { findReachableSockets } from '../src/sockets.ts'
+import { hiddenByRule } from '../src/sandbox-runner.ts'
+import { findReachableSockets, searchRoots } from '../src/sockets.ts'
 
 // Real sockets, each with a server listening on it, in a folder of the test's own. A socket's path must be short
 // (about 108 bytes), so the names are.
@@ -68,6 +69,17 @@ describe.skipIf(process.platform !== 'linux')('findReachableSockets', () => {
     expect(top.sockets.filter((socket) => /^\/(proc|sys|dev|run|tmp)\//.test(socket))).toEqual([])
   })
 
+  it('reads each folder once, however many roots lead to it, and counts depth from / when asked', async () => {
+    const twice = await findReachableSockets({ roots: [root, join(root, 'a'), join(root, 'a', 'b')], maxDepth: 1 })
+    // a/b is a root of its own: its sockets are found, at its depth 0, though a/ only went one deep.
+    expect(twice.sockets).toContain(join(root, 'a', 'b', 'two.sock'))
+    const depth = root.split('/').filter((name) => name !== '').length
+    const fromSlash = await findReachableSockets({ roots: [root, join(root, 'a', 'b')], maxDepth: depth + 1, fromSlash: true })
+    // From /, a/b is deeper than the limit: not looked in, whichever root leads there.
+    expect(fromSlash.sockets).toContain(join(root, 'top.sock'))
+    expect(fromSlash.sockets).not.toContain(join(root, 'a', 'b', 'two.sock'))
+  })
+
   it('says it did not finish when the time runs out', async () => {
     expect(await findReachableSockets({ roots: [root], timeLimitMs: 0 })).toEqual({ sockets: [], complete: false })
   })
@@ -75,5 +87,42 @@ describe.skipIf(process.platform !== 'linux')('findReachableSockets', () => {
   it('refuses a folder that is not given by its absolute path', async () => {
     await expect(findReachableSockets({ roots: ['relative'] })).rejects.toThrow('"relative" is not an absolute path')
     await expect(findReachableSockets({ roots: [root], exclude: ['skip'] })).rejects.toThrow('"skip" is not an absolute path')
+  })
+})
+
+describe('where the search for sockets looks', () => {
+  const MOUNTINFO = [
+    '22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw',
+    '23 22 0:21 / /proc rw,nosuid shared:12 - proc proc rw',
+    '24 22 0:22 / /sys rw shared:2 - sysfs sysfs rw',
+    '25 22 0:5 / /dev rw shared:3 - devtmpfs udev rw',
+    '26 25 0:23 / /dev/pts rw shared:4 - devpts devpts rw',
+    '27 22 0:25 / /run rw shared:5 - tmpfs tmpfs rw',
+    '28 27 0:26 / /run/user/1000 rw shared:6 - tmpfs tmpfs rw',
+    '29 22 0:27 / /tmp rw shared:7 - tmpfs tmpfs rw',
+    '30 22 8:17 / /mnt/data rw shared:8 - ext4 /dev/sdb1 rw',
+    '31 22 8:33 / /media/you/USB\\040KEY rw shared:9 - vfat /dev/sdc1 rw',
+    '32 22 0:44 / /nix/store ro shared:10 - ext4 /dev/sda2 rw',
+    '33 22 0:45 / /var/lib/docker/overlay2/abc/merged rw shared:11 - overlay overlay rw',
+    '',
+  ].join('\n')
+
+  it('is every file system mounted but those in /proc, /sys, /dev, /run and /tmp, and the home folder', async () => {
+    expect(await searchRoots('/home/you', MOUNTINFO)).toEqual(['/', '/home/you', '/media/you/USB KEY', '/mnt/data', '/nix/store', '/var/lib/docker/overlay2/abc/merged'])
+    expect(await searchRoots(undefined, '')).toEqual(['/'])
+    // This computer's own: / at least, and nothing the sandbox empties or the kernel makes up.
+    const here = await searchRoots(undefined)
+    expect(here).toContain('/')
+    expect(here.filter((root) => /^\/(proc|sys|dev|run|tmp)(\/|$)/.test(root))).toEqual([])
+  })
+
+  it("leaves out the sockets the sandbox hides by its rule for the home's ssh and gpg folders, and only those", () => {
+    expect(hiddenByRule('/home/you/.ssh/cm-you@host:22', '/home/you')).toBe(true)
+    expect(hiddenByRule('/home/you/.ssh/sockets/abc', '/home/you')).toBe(true)
+    expect(hiddenByRule('/home/you/.gnupg/S.gpg-agent', '/home/you')).toBe(true)
+    expect(hiddenByRule('/home/you/.ssh/a/b/c', '/home/you')).toBe(false)
+    expect(hiddenByRule('/home/you/.electrum/daemon_rpc_socket', '/home/you')).toBe(false)
+    expect(hiddenByRule('/home/other/.ssh/cm', '/home/you')).toBe(false)
+    expect(hiddenByRule('/home/you/.ssh/cm', undefined)).toBe(false)
   })
 })

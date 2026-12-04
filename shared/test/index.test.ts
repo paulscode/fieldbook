@@ -86,6 +86,7 @@ const PUBLIC_API: string[] = [
   'guardPluginDigest',
   'writeGuardCopy',
   // sandbox-runner
+  'hiddenByRule',
   'sandboxFolders',
   'sandboxRunnerCommand',
   'sandboxRunnerScript',
@@ -101,6 +102,7 @@ const PUBLIC_API: string[] = [
   'pinDigest',
   // sockets
   'findReachableSockets',
+  'searchRoots',
   // shell
   'shellQuote',
   // values

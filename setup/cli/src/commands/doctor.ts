@@ -41,7 +41,7 @@ import { checkNodeFiles } from '../node-files.ts'
 import { askFirstQuestion } from '../question.ts'
 import { redacted, Report, tilde } from '../report.ts'
 import type { Mark } from '../report.ts'
-import { checkSandbox, describeSandbox } from '../sandbox.ts'
+import { checkSandbox, describeSandbox, socketsToKeep } from '../sandbox.ts'
 import { tokenIsFor } from '../token-host.ts'
 import { architectureName, freeSpace, gitVersion, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW } from '../system.ts'
 
@@ -325,7 +325,7 @@ async function lockdownCheck(io: Io, paths: FieldbookPaths): Promise<{ plan: Sta
  * install.json when they changed.
  */
 async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallRecord, config: FieldbookConfig | undefined): Promise<DoctorCheck[]> {
-  const found = await checkSandbox({ paths, env: io.env })
+  const found = await checkSandbox({ paths, env: io.env, socketRoots: overrides(io.env).socketRoots })
   const words = describeSandbox(found, installCommand(osRelease(), 'bubblewrap'))
   const checks: DoctorCheck[] = []
   if (install.sandbox === null) {
@@ -350,7 +350,8 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
   checks.push(check('sandbox', words.ok ? 'ok' : 'warn', words.headline, ...words.lines))
   if (found.kind === 'works') {
     const before = [...install.sandbox.extraSockets].sort()
-    const now = [...found.extraSockets].sort()
+    // A search that ran out of time drops nothing it did not see (socketsToKeep).
+    const now = socketsToKeep(before, { sockets: found.extraSockets, complete: found.socketsComplete })
     if (before.join('\n') !== now.join('\n')) {
       const added = now.filter((socket) => !before.includes(socket))
       const gone = before.filter((socket) => !now.includes(socket))

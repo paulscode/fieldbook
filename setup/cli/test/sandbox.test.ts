@@ -13,6 +13,7 @@ import {
   dshBwrapArguments,
   findBwrap,
   sandboxRecordOf,
+  socketsToKeep,
   systemBwrap,
 } from '../src/sandbox.ts'
 import type { SandboxFinding } from '../src/sandbox.ts'
@@ -34,6 +35,15 @@ function fakeBwrap(onRun: string): string {
   chmodSync(file, 0o755)
   return file
 }
+
+describe('the sockets kept in install.json after a search', () => {
+  it("are what a whole search found; what one that ran out of time found, with the list before; and, for setup, never fewer than before", () => {
+    const before = ['/var/lib/a/socket', '/srv/b.sock']
+    expect(socketsToKeep(before, { sockets: ['/srv/b.sock', '/mnt/c.sock'], complete: true })).toEqual(['/mnt/c.sock', '/srv/b.sock'])
+    expect(socketsToKeep(before, { sockets: ['/mnt/c.sock'], complete: false })).toEqual(['/mnt/c.sock', '/srv/b.sock', '/var/lib/a/socket'])
+    expect(socketsToKeep(before, { sockets: ['/srv/b.sock'], complete: true }, { keep: true })).toEqual(['/srv/b.sock', '/var/lib/a/socket'])
+  })
+})
 
 describe('which bwrap is used', () => {
   it("is the system's only: never one that PATH names, nor one that anyone but root may change", () => {
