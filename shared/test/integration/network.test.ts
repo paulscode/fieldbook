@@ -21,7 +21,7 @@ import { loadConfig, saveConfig } from '../../src/config.ts'
 import type { CommandsNetwork } from '../../src/config.ts'
 import { createSession, promptSession, sessionEvents, sessionState } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
-import { answerNetworkQuestion, networkQuestions } from '../../src/proxy/client.ts'
+import { answerNetworkQuestion, forgetNetworkSite, networkQuestions, networkSites } from '../../src/proxy/client.ts'
 import type { NetworkQuestion } from '../../src/proxy/policy.ts'
 import { eventually, integrationSettings, makeHome, scripted, supervisorFor, testInstall } from './helpers.ts'
 import type { TestHome } from './helpers.ts'
@@ -199,6 +199,24 @@ describe.skipIf(SKIPPED !== undefined)(`the network proxy for commands, under th
     // In /run, the session's socket of the proxy and nothing of the agent's: no agent.sock, no other session's.
     expect(sockets).toContain('fieldbook-proxy.sock')
     expect(sockets).not.toContain('agent.sock')
+  })
+
+  it('asks again about a site whose refusal the person forgot, and lets the next connection through once they allow it', async () => {
+    const { home, gw } = await start('per-site')
+    const { sessionId } = await createSession(gw, { cwd: home.project })
+    // The person says no the first time, and yes when asked again.
+    const answers = answering(home, (question) => question.host === 'other.test' && answers.asked.filter((asked) => asked.host === 'other.test').length > 1)
+    const [refused] = await run(gw, sessionId, [curl(`http://other.test:${port}/first`)])
+    expect(refused).toContain('The person did not allow other.test')
+    expect(await networkSites(home.paths, sessionId)).toMatchObject([{ label: `other.test:${port}`, denied: true }])
+    // Another session's answer, or one never given, is not there to forget.
+    expect(await forgetNetworkSite(home.paths, 'session-none', { host: 'other.test', port })).toBe('gone')
+    expect(await forgetNetworkSite(home.paths, sessionId, { host: 'other.test', port })).toBe('forgotten')
+    expect(await networkSites(home.paths, sessionId)).toEqual([])
+    const [allowed] = await run(gw, sessionId, [curl(`http://other.test:${port}/again`)])
+    answers.stop()
+    expect(allowed).toContain(`site other answers GET /again for other.test:${port}`)
+    expect(answers.asked.map((question) => question.label)).toEqual([`other.test:${port}`, `other.test:${port}`])
   })
 
   it('refuses this computer, the sign-in port, link-local and metadata addresses and the local network by address, whatever is allowed, and a tool that ignores the proxy has no network', async () => {
