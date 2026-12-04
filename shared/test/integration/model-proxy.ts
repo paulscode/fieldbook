@@ -13,7 +13,8 @@ import type { AgentConnection } from '../../src/agent/client.ts'
 import { saveConfig } from '../../src/config.ts'
 import { createSession, followSession, promptSession } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
-import type { FollowFrame, SessionEvent } from '../../src/gateway/wire.ts'
+import type { EventChannel } from '../../src/gateway/client.ts'
+import type { ApprovalInteraction, FollowFrame, SessionEvent } from '../../src/gateway/wire.ts'
 import { turnEndOf } from '../../src/gateway/wire.ts'
 import { eventually, makeHome, supervisorFor } from './helpers.ts'
 import type { IntegrationSettings, TestHome } from './helpers.ts'
@@ -42,6 +43,10 @@ const FORCED = /\[\[force (\S+) (\{.*?\})\]\]/
 export class Rig {
   readonly model: ModelRequest[] = []
   readonly mcp: McpRequest[] = []
+  /** Every approval dsh asked for, answered as `approve` says (allowed once, unless a test says otherwise). */
+  readonly approvals: ApprovalInteraction[] = []
+  approve: 'allowed-once' | 'rejected' = 'allowed-once'
+  #events: EventChannel | undefined
   readonly #closers: (() => void)[] = []
   #proxy: Server | undefined
   home!: TestHome
@@ -94,10 +99,18 @@ export class Rig {
     }
     this.agent = await findOrStartAgent(this.home.paths, { supervisor: supervisorFor(this.home), client: 'cli' })
     this.gw = await GatewayClient.signIn(this.agent.launchUrl)
+    this.#events = await this.gw.openEvents({
+      onInteraction: (interaction, channel) => {
+        if (interaction.kind !== 'approval') return
+        this.approvals.push(interaction)
+        void channel.answerApproval(interaction.eventId, this.approve)
+      },
+    })
   }
 
   async stop(): Promise<void> {
     for (const close of this.#closers) close()
+    this.#events?.close()
     this.gw?.close()
     await this.agent?.dispose()
     await this.home?.remove()

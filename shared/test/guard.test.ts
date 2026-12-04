@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { apply, inject, isProtectedChange, isProtectedPath, name, PROTECTED_AT_TOP, REFUSAL } from '../dsh-plugins/fieldbook-guard.mjs'
+import { apply, inject, isMcpTool, isProtectedChange, isProtectedPath, mcpReason, name, PROTECTED_AT_TOP, REFUSAL } from '../dsh-plugins/fieldbook-guard.mjs'
 import { checkGuardCopy, checkGuardPlugin, GUARD_PLUGIN_SHA256, GUARD_PLUGIN_SOURCE, guardCopyIn, guardPluginDigest, writeGuardCopy } from '../src/guard.ts'
 import { GUARD_ROW_ID } from '../src/rows.ts'
 
@@ -132,7 +132,7 @@ describe("the guard plugin: its decisions, in dsh's place", () => {
   const refusal = (path: string): string => REFUSAL.replace('{path}', path)
 
   it("listens on dsh's three decisions before a change, with dsh's file service", () => {
-    expect(Object.keys(guard(() => Promise.resolve('allowed-once')).listeners).sort()).toEqual(['fs/delete-intent', 'fs/edit-intent', 'fs/write-intent'])
+    expect(Object.keys(guard(() => Promise.resolve('allowed-once')).listeners).sort()).toEqual(['fs/delete-intent', 'fs/edit-intent', 'fs/write-intent', 'tools/pre-execute'])
     expect(inject).toEqual(['fs'])
   })
 
@@ -277,5 +277,45 @@ describe("the check of the installed guard plugin, before each start of dsh", ()
     const fifo = join(folder, 'fifo.mjs')
     expect(spawnSync('mkfifo', [fifo]).status).toBe(0)
     expect(await checkGuardPlugin(fifo)).toEqual([{ code: 'guard-plugin', message: message(fifo, 'is not a plain file: it is a named pipe') }])
+  })
+})
+
+describe('the guard plugin: every call that reaches an MCP server asks first', () => {
+  type PreExecute = (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>
+  function preExecute(): PreExecute {
+    let found: PreExecute | undefined
+    apply({ fs: { processPath: () => '' }, get: () => undefined, on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) })
+    if (found === undefined) throw new Error('no tools/pre-execute listener')
+    return found
+  }
+  const agent = (preset: string | undefined) => ({ session: { header: { cwd: '/p', ...(preset === undefined ? {} : { agentPreset: preset }) } } })
+
+  it('knows the MCP tools: the servers\' own and dsh\'s resource tools, and no other', () => {
+    for (const tool of ['mcp__web__web_search', 'mcp__web__open_page', 'mcp__other__x', 'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource']) expect(isMcpTool(tool), tool).toBe(true)
+    for (const tool of ['bash', 'write', 'web_search', 'mcp', 'xmcp__web__x']) expect(isMcpTool(tool), tool).toBe(false)
+  })
+
+  it('asks, saying what leaves the computer, in the words of the call, on one line', () => {
+    expect(mcpReason('mcp__web__web_search', { query: 'retry backoff' })).toBe('search the web for "retry backoff": the words leave this computer')
+    expect(mcpReason('mcp__web__open_page', { url: 'https://example.org/a' })).toBe('open the page https://example.org/a: the address leaves this computer')
+    expect(mcpReason('read_mcp_resource', { uri: 'x' })).toBe('use read_mcp_resource on an MCP server: what it sends leaves this computer')
+    expect(mcpReason('mcp__web__web_search', { query: 'a\nb\u2028c' })).toBe('search the web for "a b c": the words leave this computer')
+    expect(mcpReason('mcp__web__web_search', { query: 'q'.repeat(400) }).length).toBeLessThan(360)
+  })
+
+  it('asks for an MCP tool in a preset with web search, and leaves every other call to dsh', async () => {
+    const listener = preExecute()
+    const next = vi.fn(() => Promise.resolve({ kind: 'allow' }))
+    expect(await listener({ name: 'mcp__web__web_search', arguments: { query: 'x' }, agent: agent('fieldbook-gx') }, next)).toEqual({
+      kind: 'ask',
+      reason: 'search the web for "x": the words leave this computer',
+      displayReason: { en: 'The agent wants to search the web for "x": the words leave this computer.' },
+    })
+    expect(await listener({ name: 'list_mcp_resources', arguments: {}, agent: agent(undefined) }, next)).toMatchObject({ kind: 'ask' })
+    expect(next).not.toHaveBeenCalled()
+    // A chat, or a preset without web search, has no such tool: dsh answers "unknown tool".
+    expect(await listener({ name: 'mcp__web__web_search', arguments: {}, agent: agent('fieldbook-chat') }, next)).toEqual({ kind: 'allow' })
+    expect(await listener({ name: 'bash', arguments: {}, agent: agent('fieldbook-x') }, next)).toEqual({ kind: 'allow' })
+    expect(next).toHaveBeenCalledTimes(2)
   })
 })

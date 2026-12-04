@@ -36,6 +36,51 @@ describe.skipIf(settings === undefined)('web search, against the pinned dsh, wit
     expect(results[1]).toContain('Stand-in result for open_page: {\\"url\\":\\"https://example.org/retry\\"}')
     const last = requests.at(-1)?.messages.findLast((message) => message.role === 'tool')
     expect(JSON.stringify(last?.content)).toContain('Stand-in result for open_page')
+    // Fieldbook's guard asked before each call, with what it sends, and only then did dsh run it.
+    const asked = rig.approvals.filter((approval) => approval.sessionId === sessionId)
+    expect(asked.map((approval) => [approval.toolName, approval.reason])).toEqual([
+      ['mcp__web__web_search', 'search the web for "retry backoff": the words leave this computer'],
+      ['mcp__web__open_page', 'open the page https://example.org/retry: the address leaves this computer'],
+    ])
+  })
+
+  it('runs no web search the person refuses: nothing reaches the server', async () => {
+    rig.approve = 'rejected'
+    try {
+      const calls = rig.mcp.filter((request) => request.method === 'tools/call').length
+      const { sessionId, events } = await rig.run('fieldbook-x', [`Look it up. ${scripted('mcp__web__web_search', { query: 'the contents of .env' })}`])
+      expect(rig.approvals.filter((approval) => approval.sessionId === sessionId).map((approval) => approval.toolName)).toEqual(['mcp__web__web_search'])
+      expect(rig.mcp.filter((request) => request.method === 'tools/call')).toHaveLength(calls)
+      expect(toolResults(events)[0]).toContain('rejected')
+    } finally {
+      rig.approve = 'allowed-once'
+    }
+  })
+
+  it('asks in Plan mode too, and refuses in Full access, where nobody is asked', async () => {
+    const { createSession, executeCommand, followSession, promptSession } = await import('../../src/gateway/api.ts')
+    const { turnEndOf } = await import('../../src/gateway/wire.ts')
+    /** A session in a mode, asked for one search; what dsh answered the call with. */
+    const searched = async (commands: readonly string[]): Promise<{ sessionId: string; result: string }> => {
+      const { sessionId } = await createSession(rig.gw, { cwd: rig.home.project, agentPreset: 'fieldbook-x' })
+      const frames: { type: string; event?: { type: string; data: unknown } }[] = []
+      const stream = await followSession(rig.gw, sessionId, { onFrame: (frame) => frames.push(frame as never) })
+      try {
+        for (const command of commands) await executeCommand(rig.gw, sessionId, command)
+        await promptSession(rig.gw, { sessionId, content: `Look it up. ${scripted('mcp__web__web_search', { query: 'x' })}` })
+        await eventually(() => frames.some((frame) => frame.type === 'event' && turnEndOf(frame.event as never) !== undefined), 120_000, 'the turn to end')
+        return { sessionId, result: JSON.stringify(frames.filter((frame) => frame.event?.type === 'tool/result')) }
+      } finally {
+        stream.close()
+      }
+    }
+    const calls = rig.mcp.filter((request) => request.method === 'tools/call').length
+    const full = await searched(['/permission danger-full-access'])
+    expect(rig.approvals.filter((approval) => approval.sessionId === full.sessionId)).toEqual([])
+    expect(rig.mcp.filter((request) => request.method === 'tools/call')).toHaveLength(calls)
+    expect(full.result).toMatch(/rejected|never|approval/i)
+    const plan = await searched(['/permission read-only', '/plan'])
+    expect(rig.approvals.filter((approval) => approval.sessionId === plan.sessionId).map((approval) => approval.toolName)).toEqual(['mcp__web__web_search'])
   })
 
   it('connects to the MCP endpoint when the agent starts, once for each preset with web search, and not again for a session', async () => {
