@@ -38,7 +38,7 @@ export function siteWords(site: SiteQuestionView): { readonly title: string; rea
  */
 export function SiteCards({ sites, send }: { sites: readonly SiteQuestionView[]; send: Send }) {
   const box = useRef<HTMLDivElement>(null)
-  useLeastHeight(box, sites.length > 0)
+  useLeastHeight(box, sites.length === 0 ? '' : JSON.stringify(sites))
   const [first, ...rest] = sites
   if (first === undefined) return null
   return (
@@ -98,38 +98,57 @@ function SiteCard({ site, send }: { site: SiteQuestionView; send: Send }) {
 
 /**
  * The least the first card, and the cards' area, may be given: the first card's heading, buttons and the first two
- * lines of its words (or all of them, when they are fewer), and two lines of the cards after it. The dock shrinks the
- * area down to that, and no further; the first card's words scroll on their own meanwhile. CSS alone cannot say it: a
- * scrolling area's content counts in full towards what holds it.
+ * lines of its words (or all of them, when they are fewer), and two lines of the cards after it; but never more than
+ * the dock has room for beside what else it must show whole (the status line, the message box and its rows), so that
+ * the page never scrolls and the message box and Stop stay in view. Where the room is less, the card scrolls as a whole
+ * instead. CSS alone cannot say it: a scrolling area's content counts in full towards what holds it. Looked at again
+ * whenever the cards, their words or anything in the dock changes size.
  */
-function useLeastHeight(box: RefObject<HTMLDivElement | null>, shown: boolean): void {
+function useLeastHeight(box: RefObject<HTMLDivElement | null>, key: string): void {
   useLayoutEffect(() => {
     const cards = box.current
-    if (!shown || cards === null) return
+    if (key === '' || cards === null) return
+    const px = (value: string): number => Number.parseFloat(value) || 0
+    const least = (element: Element): number => px(getComputedStyle(element).minHeight)
     const look = (): void => {
       const card = cards.querySelector<HTMLElement>(':scope > .site')
       const words = card?.querySelector<HTMLElement>(':scope > .site-words')
       if (card === null || card === undefined || words === null || words === undefined) return
-      const least = (element: Element): number => Number.parseFloat(getComputedStyle(element).minHeight) || 0
       const more = cards.querySelector<HTMLElement>(':scope > .site-more')
-      const gap = Number.parseFloat(getComputedStyle(cards).rowGap) || 0
+      const gap = px(getComputedStyle(cards).rowGap)
       // What the card holds, each as tall as it is but its words, and its own gaps, padding and border.
       const style = getComputedStyle(card)
-      const px = (value: string): number => Number.parseFloat(value) || 0
       const parts = [...card.children].map((child) => (child === words ? Math.min(words.scrollHeight, least(words)) : (child as HTMLElement).offsetHeight))
       const edges = px(style.paddingTop) + px(style.paddingBottom) + px(style.borderTopWidth) + px(style.borderBottomWidth)
-      const first = Math.ceil(parts.reduce((sum, part) => sum + part, 0) + px(style.rowGap) * Math.max(0, parts.length - 1) + edges)
-      const all = `${first + (more === null ? 0 : Math.ceil(gap + Math.min(more.scrollHeight, least(more))))}px`
+      const whole = Math.ceil(parts.reduce((sum, part) => sum + part, 0) + px(style.rowGap) * Math.max(0, parts.length - 1) + edges)
+      const below = more === null ? 0 : Math.ceil(gap + Math.min(more.scrollHeight, least(more)))
+      // The dock's room: its own limit, less its padding, its gaps and what its other parts need (those that give way
+      // down to their own least, the others whole).
+      const dock = cards.parentElement
+      let room = Infinity
+      if (dock !== null) {
+        const outer = getComputedStyle(dock)
+        const others = [...dock.children].filter((child) => child !== cards && getComputedStyle(child).position !== 'absolute') as HTMLElement[]
+        const need = others.reduce((sum, child) => sum + (child.matches('.todos, .session-sites') ? least(child) : child.scrollHeight), 0)
+        const limit = outer.maxHeight === 'none' ? Infinity : px(outer.maxHeight)
+        room = Math.max(0, Math.floor(limit - px(outer.paddingTop) - px(outer.paddingBottom) - px(outer.borderTopWidth) - px(outer.borderBottomWidth) - px(outer.rowGap) * others.length - need))
+      }
+      // However little the room, the card keeps its buttons' row whole: its heading and words then scroll above them.
+      const actions = card.querySelector<HTMLElement>(':scope > .approval-actions')
+      const floor = Math.ceil((actions?.offsetHeight ?? 0) + edges)
+      const first = Math.max(floor, Math.min(whole, room - below))
+      const all = Math.max(first, Math.min(whole + below, room))
       if (card.style.minHeight !== `${first}px`) card.style.minHeight = `${first}px`
-      if (cards.style.minHeight !== all) cards.style.minHeight = all
+      if (cards.style.minHeight !== `${all}px`) cards.style.minHeight = `${all}px`
     }
     look()
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(look)
     observer.observe(cards)
     for (const element of cards.querySelectorAll(':scope > .site, :scope > .site > *, :scope > .site > .site-words > *, :scope > .site-more')) observer.observe(element)
+    if (cards.parentElement !== null) for (const element of [cards.parentElement, ...cards.parentElement.children]) if (element !== cards) observer.observe(element)
     return () => observer.disconnect()
-  })
+  }, [box, key])
 }
 
 /** What a site of "Sites this session" was answered, in words. */
