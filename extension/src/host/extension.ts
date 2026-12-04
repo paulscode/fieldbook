@@ -61,6 +61,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     onRejected: (message) => log.warn(`The panel sent something Fieldbook does not act on: ${JSON.stringify(message).slice(0, 200)}`),
   })
   let unsubscribe = state.host.onState((next) => bridge.update(next))
+  let unsubscribeDraft = state.host.onDraft((text) => bridge.draft(text))
 
   const view = new FieldbookView(context.extensionUri, {
     onReady: (send) => {
@@ -159,6 +160,7 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     vscode.window.onDidChangeActiveTextEditor(changed),
     vscode.window.onDidChangeTextEditorSelection(changed),
     { dispose: () => unsubscribe() },
+    { dispose: () => unsubscribeDraft() },
   )
 
   if (!testing) return {}
@@ -167,9 +169,11 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
       host: () => state.host,
       restart: (overrides) => {
         unsubscribe()
+        unsubscribeDraft()
         void state.host.dispose()
         state.host = new FieldbookHost({ ...defaults, ...overrides })
         unsubscribe = state.host.onState((next) => bridge.update(next))
+        unsubscribeDraft = state.host.onDraft((text) => bridge.draft(text))
         state.host.setVisible(visible)
         bridge.update(state.host.state)
         return state.host

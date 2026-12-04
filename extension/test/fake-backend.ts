@@ -52,6 +52,8 @@ export class FakeBackend implements AgentBackend {
   readonly archived = new Set<string>()
   /** Sessions whose files were deleted. */
   readonly deletedFiles: string[] = []
+  /** dsh refuses changes to waiting messages (the agent took them meanwhile). */
+  failQueue = false
   /** dsh refuses answers to plan reviews (the review ended meanwhile). */
   failPlanAnswers = false
   /** Sessions whose files cannot be deleted. */
@@ -248,6 +250,7 @@ export class FakeBackend implements AgentBackend {
       fork: async (atSeq) => this.forkSession(sessionId, atSeq),
       compact: async () => undefined,
       updateQueue: async (itemId, action) => {
+        if (this.failQueue) throw new Error('session/queue-item-not-found: the message no longer waits')
         this.queueUpdates.push({ sessionId, itemId, action })
       },
       close: () => {

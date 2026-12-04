@@ -21,6 +21,8 @@ export type HostMessage =
   | { readonly type: 'focus' }
   /** "Fieldbook: Steer": send what the message box holds into the running turn (or put the focus there). */
   | { readonly type: 'steer' }
+  /** Words the person wrote that were not sent: back into the message box (after what it holds). */
+  | { readonly type: 'draft'; readonly text: string }
 
 /** The fields of the state other than the conversation, which has patches of its own. */
 export type TopKey = Exclude<keyof PanelState, 'conversation'>
@@ -329,6 +331,10 @@ export function readHostMessage(value: unknown): { readonly message: HostMessage
       return { message: { type: 'focus' } }
     case 'steer':
       return { message: { type: 'steer' } }
+    case 'draft': {
+      const text = value['text']
+      return typeof text === 'string' && text.length <= MAX_MESSAGE_LENGTH ? { message: { type: 'draft', text } } : { problem: 'text' }
+    }
     case 'state': {
       const seq = value['seq']
       if (!isSeq(seq)) return { problem: 'seq' }

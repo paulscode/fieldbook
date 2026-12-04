@@ -34,7 +34,7 @@ test('words typed into a waiting message the agent takes meanwhile are kept in t
   if (conversation === undefined) throw new Error('no conversation')
   await panel.state({ ...state, conversation: { ...conversation, queued: conversation.queued.filter((message) => message.id !== 'm1') } })
   await expect(page.locator('textarea[aria-label="Message to Fieldbook"]')).toHaveValue('Then run the whole suite once. Twice.')
-  await expect(page.getByRole('status').filter({ hasText: 'The agent took that message before your change was kept' })).toBeVisible()
+  await expect(page.getByRole('status').filter({ hasText: 'What you wrote was not sent, or not kept: it is back in the message box.' })).toBeVisible()
 })
 
 test('a waiting message is changed from the keyboard: Enter keeps the change, Escape leaves it and stops nothing', async ({ page }) => {
@@ -63,22 +63,28 @@ test('a waiting message is changed from the keyboard: Enter keeps the change, Es
   await expect(page.getByRole('button', { name: 'Steer now: Use vi.useFakeTimers, not sinon.' })).toHaveCount(0)
 })
 
-test('a change sent, and refused by dsh because the agent took the message as it was: the words go to the message box', async ({ page }) => {
+test('a change sent, and refused by dsh because the agent took the message as it was: the host gives the words back to the message box', async ({ page }) => {
   const panel = await panelWith(page, fixture('running-tool'))
   await page.getByRole('button', { name: 'Change: Then run the whole suite once.' }).click()
   await page.keyboard.press('End')
   await page.keyboard.type(' Twice.')
   await page.keyboard.press('Enter')
   expect(await panel.intents()).toEqual([{ type: 'editQueued', id: 'm1', text: 'Then run the whole suite once. Twice.' }])
-  // The agent took it as it was: it leaves the queue without ever showing the change.
+  // The agent took it as it was: it leaves the queue, and the page itself puts nothing in the box.
   const state = fixture('running-tool')
   const conversation = state.conversation
   if (conversation === undefined) throw new Error('no conversation')
   await panel.state({ ...state, conversation: { ...conversation, queued: conversation.queued.filter((message) => message.id !== 'm1') } })
-  await expect(page.locator('textarea[aria-label="Message to Fieldbook"]')).toHaveValue('Then run the whole suite once. Twice.')
+  const box = page.locator('textarea[aria-label="Message to Fieldbook"]')
+  await expect(box).toHaveValue('')
+  // dsh refused the change: the host gives the words back, after what the box holds.
+  await box.fill('Also this.')
+  await panel.raw({ type: 'draft', text: 'Then run the whole suite once. Twice.' })
+  await expect(box).toHaveValue('Also this.\n\nThen run the whole suite once. Twice.')
+  await expect(page.getByRole('status').filter({ hasText: 'What you wrote was not sent, or not kept' })).toBeVisible()
 })
 
-test('a change dsh made: nothing goes to the message box when the agent then takes the message', async ({ page }) => {
+test('a change dsh made, and the message taken within the same moment: nothing goes to the message box', async ({ page }) => {
   const panel = await panelWith(page, fixture('running-tool'))
   await page.getByRole('button', { name: 'Change: Then run the whole suite once.' }).click()
   await page.keyboard.press('End')
@@ -88,7 +94,6 @@ test('a change dsh made: nothing goes to the message box when the agent then tak
   const conversation = state.conversation
   if (conversation === undefined) throw new Error('no conversation')
   const changed = conversation.queued.map((message) => (message.id === 'm1' ? { ...message, text: 'Then run the whole suite once. Twice.' } : message))
-  await panel.state({ ...state, conversation: { ...conversation, queued: changed } })
   await panel.state({ ...state, conversation: { ...conversation, queued: changed.filter((message) => message.id !== 'm1') } })
   await expect(page.locator('textarea[aria-label="Message to Fieldbook"]')).toHaveValue('')
 })

@@ -250,6 +250,22 @@ export class FieldbookHost {
   }
 
   /**
+   * Words the person wrote that were not sent, given back to the message box: a message to a session archived
+   * meanwhile, a change to a waiting message that dsh did not make.
+   */
+  onDraft(listener: (text: string) => void): () => void {
+    this.#draftListeners.add(listener)
+    return () => this.#draftListeners.delete(listener)
+  }
+
+  readonly #draftListeners = new Set<(text: string) => void>()
+
+  #giveBack(text: string): void {
+    if (text.trim() === '') return
+    for (const listener of [...this.#draftListeners]) listener(text)
+  }
+
+  /**
    * Start: check the folder and the install, connect to the agent (starting it if need be), and open the session the
    * folder last had. Nothing starts until the panel is first shown (or a command needs it).
    */
@@ -440,7 +456,10 @@ export class FieldbookHost {
     }
     if (controller === undefined) return
     // Archived meanwhile (in another window, say): it would refuse every step.
-    if (await this.#openSessionArchived()) return
+    if (await this.#openSessionArchived()) {
+      this.#giveBack(text)
+      return
+    }
     if (settings.saveBeforeTurn) await this.#env.saveAll()
     const resolved = await this.#resolve(offered)
     this.#notices.delete('failed:send')
@@ -898,6 +917,7 @@ export class FieldbookHost {
     if (controller === undefined || queued === undefined) {
       this.#env.log.warn(`The message ${id} no longer waits: it was not changed.`)
       this.#notice(words.failedAction('queue', 'That message no longer waits: the agent took it, or it was taken back. Nothing was changed.'))
+      if (how === 'edit' && text !== undefined) this.#giveBack(text)
       return
     }
     if (how === 'edit') {
@@ -906,7 +926,13 @@ export class FieldbookHost {
         this.#notice(words.failedAction('queue', 'That message can be taken back, not changed: it carries a picture.'))
         return
       }
-      await controller.updateQueue(id, { kind: 'edit', content })
+      try {
+        await controller.updateQueue(id, { kind: 'edit', content })
+      } catch (error) {
+        // dsh did not make the change (the agent took the message as it was, say): the words go back to the box.
+        if (text !== undefined) this.#giveBack(text)
+        throw error
+      }
     } else if (how === 'remove') {
       await controller.updateQueue(id, { kind: 'remove' })
     } else {

@@ -143,7 +143,7 @@ describe("the session's mode, in the message box", () => {
     privacy: [],
     sessions: NO_SESSIONS,
   })
-  const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, send: () => undefined } }))
+  const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
 
   it('is the mode dsh says, never one it is not', () => {
     const askBefore = page(state('askBeforeEdits'))
@@ -178,7 +178,7 @@ describe('the folder, named in the panel', () => {
     sessions: NO_SESSIONS,
   })
   const text = (panel: PanelState): string =>
-    renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, send: () => undefined } }))
+    renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
       .replace(/<[^>]+>/g, ' ')
       .replace(/\s+/g, ' ')
 
@@ -321,7 +321,7 @@ describe('the sessions list and the waiting messages, drawn', () => {
     sessions: NO_SESSIONS,
     ...extra,
   })
-  const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, send: () => undefined } }))
+  const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
   const row = (id: string, extra: Partial<PanelState['sessions']['rows'][number]> = {}) => ({ id, title: `Session ${id}`, editTitle: `Session ${id}`, folderName: 'project', inFolder: true, status: 'finished' as const, updatedAt: 0, unread: false, current: false, archived: false, parentId: undefined, ...extra })
 
   it('draws the list instead of the conversation, each session with its status in words and its actions', () => {

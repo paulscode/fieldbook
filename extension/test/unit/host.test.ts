@@ -1426,3 +1426,39 @@ describe('the plan a new session starts from', () => {
     }
   })
 })
+
+describe('words not sent, given back', () => {
+  it('gives a message to a session archived meanwhile back to the message box', async () => {
+    const { host: h, backend } = host()
+    const given: string[] = []
+    h.onDraft((text) => given.push(text))
+    await h.start()
+    await h.send('Hello', [])
+    await until(() => h.state.conversation?.items.some((item) => item.kind === 'summary') === true, 'the answer')
+    backend.archived.add(h.state.conversation?.sessionId ?? '')
+    await h.send('Please go on with the tests.', [])
+    expect(given).toEqual(['Please go on with the tests.'])
+    await h.dispose()
+  })
+
+  it('gives back a change dsh did not make, and nothing for one it made', async () => {
+    const { host: h, backend } = host()
+    const given: string[] = []
+    h.onDraft((text) => given.push(text))
+    await h.start()
+    await h.newSession()
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    backend.record(sessionId, 'turn/start', { turn: 1 })
+    backend.record(sessionId, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ content: [{ type: 'text', text: 'Then run it.' }], source: { kind: 'user' }, role: 'user', id: 'm1' }] })
+    await h.handle({ type: 'editQueued', id: 'm1', text: 'Then run it twice.' })
+    expect(given).toEqual([])
+    backend.failQueue = true
+    await h.handle({ type: 'editQueued', id: 'm1', text: 'Then run it three times.' })
+    expect(given).toEqual(['Then run it three times.'])
+    // One that no longer waits at all.
+    await h.handle({ type: 'editQueued', id: 'gone', text: 'Lost words.' })
+    expect(given).toEqual(['Then run it three times.', 'Lost words.'])
+    await h.dispose()
+  })
+
+})

@@ -307,3 +307,10 @@ describe('diffConversation', () => {
     expect(diffConversation(c, c)).toEqual([])
   })
 })
+
+describe('words given back to the message box', () => {
+  it('are read as the host sends them, and refused when they are not text', () => {
+    expect(readHostMessage({ type: 'draft', text: 'Go on.' })).toEqual({ message: { type: 'draft', text: 'Go on.' } })
+    expect(readHostMessage({ type: 'draft', text: 3 })).toEqual({ problem: 'text' })
+  })
+})

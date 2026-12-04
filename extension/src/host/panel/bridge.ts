@@ -79,6 +79,11 @@ export class PanelBridge {
     if (this.#sent !== undefined) this.#send({ type: 'focus' })
   }
 
+  /** Give the panel's message box back words that were not sent. */
+  draft(text: string): void {
+    if (this.#sent !== undefined) this.#send({ type: 'draft', text })
+  }
+
   /** Ask the panel to steer what its message box holds into the running turn. */
   steer(): void {
     if (this.#sent !== undefined) this.#send({ type: 'steer' })

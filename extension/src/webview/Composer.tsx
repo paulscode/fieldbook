@@ -57,6 +57,7 @@ export function Composer({
   box,
   newSession,
   steer,
+  giveBack,
 }: {
   state: PanelState
   send: Send
@@ -65,6 +66,8 @@ export function Composer({
   newSession: NewSession
   /** What "Fieldbook: Steer" does: set here, where the message box is. */
   steer?: RefObject<() => void>
+  /** Where the host's words given back go: set here, where the message box is. */
+  giveBack?: RefObject<(text: string) => void>
 }) {
   const [removed, setRemoved] = useState<readonly string[]>([])
   /** A switch into or out of Plan mode, waiting for its cost to be read and the switch confirmed. */
@@ -88,13 +91,17 @@ export function Composer({
       else box.current?.focus()
     }
   }
-  /** Words typed into a waiting message the agent took meanwhile: put in the box, and said so. */
+  /**
+   * Words not sent: typed into a waiting message the agent took meanwhile, or given back by the host (a message to a
+   * session archived meanwhile, a change dsh did not make). Put in the box after what it holds, and said so.
+   */
   const [lostNote, setLostNote] = useState(false)
   const lost = (words: string): void => {
     if (words.trim() === '') return
     draft.setText(draft.text.trim() === '' ? words : `${draft.text}\n\n${words}`)
     setLostNote(true)
   }
+  if (giveBack !== undefined) giveBack.current = lost
   useEffect(() => {
     if (!lostNote) return
     const timer = setTimeout(() => setLostNote(false), 10_000)
@@ -132,7 +139,7 @@ export function Composer({
       ) : null}
       {lostNote ? (
         <div className="muted queued-lost" role="status">
-          The agent took that message before your change was kept: what you typed is in the message box.
+          What you wrote was not sent, or not kept: it is back in the message box.
         </div>
       ) : null}
       <div className="box">
@@ -202,14 +209,10 @@ export function Composer({
  */
 function QueuedRow({ message, send, running, lost }: { message: QueuedMessage; send: Send; running: boolean; lost: (words: string) => void }) {
   const [editing, setEditing] = useState<string | undefined>(undefined)
-  // A change sent, until the message shows it: dsh may answer that the message no longer waits (the agent took it as it
-  // was), and then these words would be lost.
-  const pending = useRef<string | undefined>(undefined)
-  if (pending.current !== undefined && message.text.trim() === pending.current.trim()) pending.current = undefined
-  // Taken by the agent (or elsewhere) while it was being changed, or before the change sent was made: the words typed
-  // are not lost.
+  // Taken by the agent (or elsewhere) while it was being changed: the words typed are not lost. A change sent and not
+  // made by dsh, the host gives back itself.
   const typed = useRef<{ words: string | undefined; lost: (words: string) => void }>({ words: undefined, lost })
-  typed.current = { words: editing !== undefined && editing !== message.text ? editing : pending.current, lost }
+  typed.current = { words: editing !== undefined && editing !== message.text ? editing : undefined, lost }
   useEffect(
     () => () => {
       const { words, lost: keepIt } = typed.current
@@ -231,10 +234,7 @@ function QueuedRow({ message, send, running, lost }: { message: QueuedMessage; s
   const stop = (): void => setEditing(undefined)
   const keep = (): void => {
     const words = editing?.trim() ?? ''
-    if (words !== '' && words !== message.text.trim()) {
-      pending.current = editing
-      send({ type: 'editQueued', id: message.id, text: editing ?? '' })
-    }
+    if (words !== '' && words !== message.text.trim()) send({ type: 'editQueued', id: message.id, text: editing ?? '' })
     stop()
   }
   return (
