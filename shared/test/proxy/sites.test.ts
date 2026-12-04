@@ -14,6 +14,11 @@ describe('sites', () => {
     expect(normalHost(host)).toBeUndefined()
   })
 
+  it.each(['10.1', '0x7f.1', '2130706433', '127.1', '1.2.3.4.', 'a.0x0a', 'example.123', 'x.0x'])('refuses %j, which URL parsers and getaddrinfo read as an IPv4 address', (host) => {
+    expect(normalHost(host)).toBeUndefined()
+    expect(connectSite(`${host}:80`)).toBeUndefined()
+  })
+
   it('reads the target of a CONNECT', () => {
     expect(connectSite('registry.npmjs.org:443')).toEqual({ host: 'registry.npmjs.org', port: 443 })
     expect(connectSite('[2606:4700::1]:8443')).toEqual({ host: '2606:4700::1', port: 8443 })

@@ -40,6 +40,9 @@ export function normalHost(raw: string): string | undefined {
   if (ascii === '' || ascii.length > MAX_NAME) return undefined
   const labels = ascii.toLowerCase().split('.')
   if (!labels.every((label) => /^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?$/.test(label))) return undefined
+  // A name whose last label is a number (`10.1`, `0x7f.1`, `2130706433`) is an IPv4 address to URL parsers and to
+  // getaddrinfo, written in a short or another base: not a name, and no address in the form this reads either.
+  if (/^(\d+|0x[0-9a-f]*)$/.test(labels[labels.length - 1] ?? '')) return undefined
   return labels.join('.')
 }
 
