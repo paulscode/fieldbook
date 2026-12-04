@@ -72,32 +72,45 @@ command finishing, a subagent settling). From them:
   turn. Undo will discard that too."), then what is put back and what is removed. The conversation is not rewound:
   the next message carries a line telling the agent what was undone. **Undo and branch** also starts a new session
   from the conversation before that turn. "Fieldbook: Undo Last Turn" undoes the last turn that changed files.
-- **Sessions that overlap:** when another session (or a subagent of it) ran in the same folder during the turn, or a
-  background command of another session was still running at its end, a change a command made cannot be told apart.
-  Undo then lists those files in VS Code's own list, none ticked; a file changed by the other session's file tools is
-  named as its. A session and the subagents it started are one turn.
-- **Files other programs run** (`.git/config` and hooks, `.vscode/`, `.envrc`, `.devcontainer/`, `.husky/`, a
-  workspace file, or a new `.git` folder) are named in a warning line of the summary with Review and Undo. Undo never
-  writes into `.git`: the dialog says what changed there.
+- **Sessions that overlap:** when another session (or a subagent of it) ran in the same folder, or in a folder inside
+  or above it, during the turn, or a background command of another session was still running at its end, a change a
+  command made cannot be told apart. Undo then lists those files in VS Code's own list, none ticked (100 at most); a
+  file changed by the other session's file tools alone is named as its, one both changed as uncertain. A session and
+  the subagents it started are one turn.
+- **Files other programs run** are named in a warning line of the summary, with Review and Undo, however the turn
+  changed them, and even when it changed no other file: `.vscode/`, `.envrc`, `.devcontainer/`, `.husky/`, a workspace
+  file; a `.git` that came or went, or any file in it but its objects, refs, logs, index and the files git rewrites as
+  it is used (`HEAD`, `*_HEAD`, `packed-refs`, commit and merge messages, locks): its config, `config.worktree`,
+  `commondir`, `gitdir`, hooks, `info/`; what its config names for hooks (`core.hooksPath`) and includes
+  (`include.path`), in the folder or outside it; and a folder that became a repository of its own. Undo never writes
+  into `.git`: the dialog says what changed there.
 - **Unsaved editors** are saved before a turn this window starts (`fieldbook.saveBeforeTurn`), and the snapshot is
   asked for just before the message goes (a few seconds at most: a turn is never held up for it).
 
-Limits, said where they bite: files `.gitignore` leaves out are not covered; files over 5 MB (config.json's
-`checkpoints.maxFileMB`) are left out and named; a folder with more than 200,000 files is not covered; a folder's
-first snapshot reads every file, and is taken in the background when the panel opens it; a turn whose snapshot of its
-start finished after its first tool began (one nobody sent from this window, on a slow disk) says that its first
-changes may not be undone. Undo waits until nothing runs in the folder. Checkpoints are deleted with their session,
-and pruned after 30 days (`checkpoints.keepDays`); `checkpoints.enabled: false` turns them off. Without git (2.25 or
-newer), undo is off and the panel says so.
+Limits, said where they bite: files `.gitignore` leaves out are not covered (a file it leaves out later leaves the
+checkpoints too); files over 5 MB (config.json's `checkpoints.maxFileMB`) are left out, named, and not counted in the
+numbers; a folder with more than 200,000 files is not covered (and not looked at again for ten minutes); a folder's
+first snapshot reads every file, and is taken in the background when the panel opens it, which the panel says while
+it does; a turn whose snapshot of its start finished after its first tool began (one nobody sent from this window, on
+a slow disk, or one already running when the agent began watching) says that its first changes may not be undone.
+Undo waits until nothing runs in the folder, a folder inside it or one above it: no session, subagent or background
+command, asked again just before it writes. Checkpoints are deleted with their session (asked again until the agent
+does it; when no other session's turn in the folder is left, its whole shadow repository goes), and pruned after 30
+days (`checkpoints.keepDays`), a folder that is not there now (a disk not mounted) only once its checkpoints are that
+old; `checkpoints.enabled: false` turns them off at the next snapshot. Without git (2.25 or newer, in the system's own
+folders), undo is off and the panel says so; installed meanwhile, it is found the next time the panel asks.
 
 How it is kept safe: the snapshots are a git repository of Fieldbook's own per folder, in its state folder
 (`~/.local/state/fieldbook/checkpoints/`, which the agent's commands cannot see), with the project as its work tree.
 git runs with an environment made from nothing and its configuration on its command line: nothing in the project (its
 `.git/config`, hooks, `.gitattributes` drivers, a repository nested in it) or in the agent's environment can make it
 run anything (`shared/src/checkpoints/git.ts`). The project's own `.git` is never read as a repository, nor written.
-Undo writes as you, so it refuses a path with a `.git` part or outside the folder, follows no link (a file that became
-a link is replaced, not written through; a folder on the way that became one is refused), and does nothing it has not
-said first.
+git is taken only from the system's folders (`/usr/bin`, `/bin`, and NixOS's), by a real path that only root or you
+can write to, never from the PATH a project's `bin/` could lead. Undo writes as you, so it refuses a path with a
+`.git` part or outside the folder, resolves each folder on the way once and holds it open (a folder swapped for a link
+at any moment is refused, never followed), replaces a file that became a link rather than writing through it, removes
+a folder only when the turn made it, and does nothing it has not said first. Review shows a file that is a link now as
+a note, not the file it leads to.
 
 ## How it is built
 
