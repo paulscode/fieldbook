@@ -1461,4 +1461,17 @@ describe('words not sent, given back', () => {
     await h.dispose()
   })
 
+  it('says when a row this window still shows was deleted in another window, and reads the list again', async () => {
+    const env = environment()
+    const { host: h, backend } = host({ env })
+    const id = backend.addSession({ cwd: '/home/you/project', title: 'Gone' })
+    await h.start()
+    expect(h.state.sessions.rows.map((row) => row.id)).toContain(id)
+    env.memory.set('fieldbook.deletedSessions', JSON.stringify([id]))
+    await h.handle({ type: 'openSession', id })
+    expect(h.state.notices.at(-1)?.text).toBe('This session was deleted in another window.')
+    await until(() => !h.state.sessions.rows.some((row) => row.id === id), 'the list read again')
+    await h.dispose()
+  })
+
 })

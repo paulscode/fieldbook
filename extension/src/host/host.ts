@@ -679,6 +679,11 @@ export class FieldbookHost {
     const listed = this.#sessions.get(sessionId)
     if (listed === undefined || this.#isDeleted(sessionId)) {
       this.#env.log.warn(`Not done: ${sessionId} is not one of the agent's sessions.`)
+      if (listed !== undefined) {
+        // A row this window still shows: deleted in another window. Said, and the list read again.
+        this.#notice(words.failedAction('deleted', 'This session was deleted in another window.'))
+        void this.reloadSessions()
+      }
       return undefined
     }
     return listed
