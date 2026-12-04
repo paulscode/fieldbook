@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { classifyAddress, ipv6Groups, sameAddress } from '../../src/proxy/addresses.ts'
+import { canonicalAddress, classifyAddress, ipv6Groups, sameAddress } from '../../src/proxy/addresses.ts'
 
 describe('classifyAddress', () => {
   it.each([
@@ -79,5 +79,17 @@ describe('ipv6Groups and sameAddress', () => {
     expect(sameAddress('10.0.0.1', '10.0.0.1')).toBe(true)
     expect(sameAddress('10.0.0.1', '10.0.0.2')).toBe(false)
     expect(sameAddress('10.0.0.1', '::ffff:10.0.0.1')).toBe(false)
+  })
+})
+
+describe('canonicalAddress', () => {
+  it('writes an IPv4 address the same way in every IPv6 form that carries it', () => {
+    for (const form of ['203.0.114.7', '::ffff:203.0.114.7', '::ffff:cb00:7207', '0:0:0:0:0:ffff:cb00:7207', '64:ff9b::cb00:7207', '2002:cb00:7207::1', '::203.0.114.7']) expect(canonicalAddress(form), form).toBe('203.0.114.7')
+  })
+
+  it('writes an IPv6 address in full, and leaves loopback and the unspecified address as IPv6', () => {
+    expect(canonicalAddress('2001:DB8::1')).toBe('2001:db8:0:0:0:0:0:1')
+    expect(canonicalAddress('::1')).toBe('0:0:0:0:0:0:0:1')
+    expect(canonicalAddress('not an address')).toBe('not an address')
   })
 })

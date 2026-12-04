@@ -124,3 +124,21 @@ export function sameAddress(one: string, other: string): boolean {
   const b = ipv6Groups(other)
   return a !== undefined && b !== undefined && a.every((group, index) => group === b[index])
 }
+
+/**
+ * An address in one form, to tell whether two are the same host: an IPv4 address as itself, and as the IPv6 forms
+ * that carry it (mapped, NAT64, 6to4, IPv4-compatible); any other IPv6 address in full, in lower case. Not an address:
+ * itself.
+ */
+export function canonicalAddress(address: string): string {
+  if (isIPv4(address)) return address
+  const g = ipv6Groups(address)
+  if (g === undefined) return address
+  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = g
+  const zero = (count: number): boolean => g.slice(0, count).every((group) => group === 0)
+  if (zero(5) && g5 === 0xffff) return embedded4(g6, g7)
+  if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return embedded4(g6, g7)
+  if (zero(6) && !(g6 === 0 && (g7 === 0 || g7 === 1))) return embedded4(g6, g7)
+  if (g0 === 0x2002) return embedded4(g1, g2)
+  return g.map((group) => group.toString(16)).join(':')
+}
