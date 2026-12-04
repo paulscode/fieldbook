@@ -28,8 +28,10 @@ import {
   setAgentSubagentLimit,
   unarchiveSession,
   updateQueue,
+  answerNetworkQuestion,
+  watchNetworkQuestions,
 } from '@fieldbook/shared'
-import type { CheckpointAvailability, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, NetworkMode, NetworkQuestion, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionEvent, SessionMatch, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import { FolderRefusedError } from './AgentBackend.ts'
@@ -111,6 +113,10 @@ export class GatewayBackend implements AgentBackend {
   /** Requests delivered on the current `$events` stream and not yet gone. */
   readonly #pending = new Set<string>()
   readonly #followers = new Set<Follower>()
+  /** Who follows the network proxy's questions, and the last ones, for a listener that comes later. */
+  readonly #siteListeners = new Set<(questions: readonly NetworkQuestion[], mode: NetworkMode) => void>()
+  #siteQuestions: { readonly questions: readonly NetworkQuestion[]; readonly mode: NetworkMode } = { questions: [], mode: 'off' }
+  #stopSites: (() => void) | undefined
 
   constructor(options: GatewayBackendOptions) {
     this.#options = options
@@ -401,7 +407,37 @@ export class GatewayBackend implements AgentBackend {
     return { dispose: () => stream.close() }
   }
 
+  onSiteQuestions(listener: (questions: readonly NetworkQuestion[], mode: NetworkMode) => void): Disposable {
+    this.#siteListeners.add(listener)
+    // Followed from the first listener on, a long poll on the agent's control socket after another.
+    this.#stopSites ??= watchNetworkQuestions(this.#options.paths, {
+      onQuestions: (questions, mode) => {
+        this.#siteQuestions = { questions, mode }
+        for (const each of [...this.#siteListeners]) each(questions, mode)
+      },
+    })
+    if (this.#siteQuestions.questions.length > 0) listener(this.#siteQuestions.questions, this.#siteQuestions.mode)
+    return {
+      dispose: () => {
+        this.#siteListeners.delete(listener)
+        if (this.#siteListeners.size === 0) this.#stopWatchingSites()
+      },
+    }
+  }
+
+  answerSiteQuestion(id: string, allow: boolean): Promise<'allowed' | 'denied' | 'gone'> {
+    return answerNetworkQuestion(this.#options.paths, id, allow)
+  }
+
+  #stopWatchingSites(): void {
+    this.#stopSites?.()
+    this.#stopSites = undefined
+    this.#siteQuestions = { questions: [], mode: 'off' }
+  }
+
   async dispose(): Promise<void> {
+    this.#siteListeners.clear()
+    this.#stopWatchingSites()
     for (const follower of this.#followers) follower.close()
     this.#followers.clear()
     await this.#connection.dispose()

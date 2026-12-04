@@ -20,6 +20,8 @@ import type {
   TurnCheckpoint,
   UndoOutcome,
   UndoPlan,
+  NetworkMode,
+  NetworkQuestion,
 } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import type { ConnectionState } from './connection.ts'
@@ -196,6 +198,14 @@ export interface AgentBackend {
   undoTurn(folder: string, sessionId: string, turn: number, token: string, extra: readonly string[]): Promise<UndoOutcome>
   /** Forget the checkpoints of deleted sessions. */
   forgetCheckpoints(sessionIds: readonly string[]): Promise<void>
+  /**
+   * The questions of the agent's network proxy for its commands (PLAN §4.5, "Ask per site"), for every session: all
+   * those waiting now, each time they change, with how the agent's commands reach the network (`off` when not through
+   * the proxy, or the agent cannot be asked). Following them tells the agent someone is there to answer.
+   */
+  onSiteQuestions(listener: (questions: readonly NetworkQuestion[], mode: NetworkMode) => void): Disposable
+  /** Allow a site for its session, or deny it: `gone` when the question no longer waits. */
+  answerSiteQuestion(id: string, allow: boolean): Promise<'allowed' | 'denied' | 'gone'>
   /** Close this window's connection; the agent keeps running. */
   dispose(): Promise<void>
 }

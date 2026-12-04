@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { fieldbookPaths, parseHealth } from '@fieldbook/shared'
-import type { TurnCheckpoint } from '@fieldbook/shared'
+import type { NetworkQuestion, TurnCheckpoint } from '@fieldbook/shared'
 import { parseHostMessage } from '../../src/shared/bridge.ts'
 import type { ContextChip, PanelState } from '../../src/shared/model.ts'
 import { FolderRefusedError } from '../../src/host/backend/AgentBackend.ts'
@@ -1889,6 +1889,107 @@ describe('what each turn changed: the turn summary, Review and Undo (PLAN §4.6)
   it('names protected changes in the summary even when the turn changed no file of the folder', async () => {
     const { h } = await ran(1, (id, turn) => checkpoint(id, turn, { files: [], filesTotal: 0, added: 0, removed: 0, protectedGit: ['.git/config'] }))
     expect(h.state.checkpoints?.turns[0]?.protected).toEqual(['.git/config'])
+    await h.dispose()
+  })
+})
+
+describe("the network proxy's questions, through the host (PLAN §4.5)", () => {
+  const question = (extra: Partial<NetworkQuestion> = {}): NetworkQuestion => ({
+    id: 'q1',
+    sessionId: 's1',
+    askingSessionId: 's1',
+    folder: '/home/you/project',
+    host: 'registry.npmjs.org',
+    port: 443,
+    label: 'registry.npmjs.org',
+    lan: false,
+    addresses: ['104.16.0.1'],
+    askedAt: '2026-12-04T10:00:00.000Z',
+    ...extra,
+  })
+
+  it('shows a card for a session in this folder, and a notice for one in another', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    backend.setSiteQuestions([
+      question(),
+      question({ id: 'q2', sessionId: 's2', askingSessionId: 'child', folder: '/home/you/project/sub', host: 'nas.local', port: 5000, label: 'nas.local:5000', lan: true, addresses: ['192.168.1.20'], askedAt: '2026-12-04T10:00:01.000Z' }),
+      question({ id: 'q3', sessionId: 's3', folder: '/home/you/other', label: 'pypi.org', host: 'pypi.org' }),
+      // A folder whose name only begins like this one's is another folder.
+      question({ id: 'q4', sessionId: 's4', folder: '/home/you/project-two', label: 'crates.io', host: 'crates.io' }),
+    ])
+    expect(h.state.network).toEqual([
+      { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: false },
+      { id: 'q2', label: 'nas.local:5000', host: 'nas.local', port: 5000, lan: true, addresses: ['192.168.1.20'], subagent: true, openSession: false },
+    ])
+    expect(h.state.notices.map((notice) => notice.text)).toEqual(expect.arrayContaining(['A session in /home/you/other wants to reach pypi.org; open that folder to answer.', 'A session in /home/you/project-two wants to reach crates.io; open that folder to answer.']))
+    expect(parseHostMessage(JSON.parse(JSON.stringify({ type: 'state', seq: 1, state: h.state })))).toBeDefined()
+    await h.dispose()
+  })
+
+  it('marks the open session\'s questions as its own, its subagents\' too', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    await h.send('Hello', [])
+    const sessionId = h.state.conversation?.sessionId ?? ''
+    backend.setSiteQuestions([question({ sessionId, askingSessionId: 'a-subagent' })])
+    expect(h.state.network[0]).toMatchObject({ openSession: true, subagent: true })
+    await h.dispose()
+  })
+
+  it('denies at once, and allows only after VS Code\'s own dialog, made from its own copy of the question', async () => {
+    const { host: h, backend, env } = host()
+    await h.start()
+    backend.setSiteQuestions([question(), question({ id: 'q2', host: 'nas.local', label: 'nas.local:5000', port: 5000, lan: true, addresses: ['192.168.1.20'] })])
+    // Closed: nothing is answered, and the question still waits.
+    await h.handle({ type: 'answerSite', id: 'q1', allow: true })
+    expect(env.dialogs.at(-1)).toEqual({
+      message: 'Allow registry.npmjs.org for this session?',
+      detail: 'Commands in the session in /home/you/project can then send registry.npmjs.org anything they can read, your files included, until the session ends. Tools that ignore proxy settings still ask to run outside the sandbox.',
+      action: 'Allow for this session',
+    })
+    expect(backend.siteAnswers).toEqual([])
+    expect(h.state.network.map((site) => site.id)).toEqual(['q1', 'q2'])
+    env.answerDialogs(true)
+    await h.handle({ type: 'answerSite', id: 'q2', allow: true })
+    expect(env.dialogs.at(-1)?.detail).toContain('nas.local:5000 is on your local network (192.168.1.20).')
+    await h.handle({ type: 'answerSite', id: 'q1', allow: false })
+    expect(backend.siteAnswers).toEqual([
+      { id: 'q2', allow: true },
+      { id: 'q1', allow: false },
+    ])
+    expect(h.state.network).toEqual([])
+    await h.dispose()
+  })
+
+  it('raises one dialog per question however often the page asks, and answers nothing it does not show', async () => {
+    const { host: h, backend, env } = host()
+    await h.start()
+    backend.setSiteQuestions([question(), question({ id: 'q3', sessionId: 's3', folder: '/home/you/other' })])
+    let open: () => void = () => undefined
+    env.holdDialogs(new Promise<void>((resolve) => (open = resolve)))
+    env.answerDialogs(true)
+    const first = h.handle({ type: 'answerSite', id: 'q1', allow: true })
+    await h.handle({ type: 'answerSite', id: 'q1', allow: true })
+    expect(env.dialogs).toHaveLength(1)
+    open()
+    await first
+    expect(backend.siteAnswers).toEqual([{ id: 'q1', allow: true }])
+    // Another folder's question, and one that is not there: neither is answered from here.
+    await h.handle({ type: 'answerSite', id: 'q3', allow: false })
+    await h.handle({ type: 'answerSite', id: 'nothing', allow: false })
+    expect(backend.siteAnswers).toEqual([{ id: 'q1', allow: true }])
+    await h.dispose()
+  })
+
+  it('names hidden characters in what a card shows, and in the dialog', async () => {
+    const { host: h, backend, env } = host()
+    await h.start()
+    backend.setSiteQuestions([question({ label: 'evil‮.example', host: 'evil‮.example' })])
+    expect(h.state.network[0]?.label).not.toContain('‮')
+    env.answerDialogs(false)
+    await h.handle({ type: 'answerSite', id: 'q1', allow: true })
+    expect(env.dialogs.at(-1)?.message).toBe('Allow evil⟨U+202E⟩.example for this session?')
     await h.dispose()
   })
 })

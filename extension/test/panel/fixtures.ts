@@ -229,6 +229,7 @@ export function base(extra: Partial<PanelState> = {}): PanelState {
     settings: { sendWithEnter: true, showThinking: 'folded' },
     sessions: NO_SESSIONS,
     checkpoints: undefined,
+    network: [],
     ...extra,
   }
 }

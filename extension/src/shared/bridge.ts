@@ -69,6 +69,11 @@ export type Intent =
   | { readonly type: 'stop' }
   | { readonly type: 'answerApproval'; readonly id: string; readonly decision: ApprovalAnswer }
   /**
+   * Answer a site's question from Fieldbook's proxy (`network` in the state, by its id): allow the site for the
+   * session, or deny it. Allow only asks for VS Code's own dialog, which shows the host's copy of the question.
+   */
+  | { readonly type: 'answerSite'; readonly id: string; readonly allow: boolean }
+  /**
    * Answer the questions a question item shows: for each, the options chosen (by their place in the item's list) and
    * any text typed. The host reads the options' labels from its own copy.
    */
@@ -193,6 +198,7 @@ const TOP_KEY_SET = {
   settings: true,
   sessions: true,
   checkpoints: true,
+  network: true,
 } as const satisfies Record<TopKey, true>
 const TOP_KEYS = Object.keys(TOP_KEY_SET) as readonly TopKey[]
 
@@ -488,6 +494,12 @@ function parseIntent(value: unknown): Intent | undefined {
       const decision = value['decision']
       if (!isShortText(id) || (decision !== 'allow-once' && decision !== 'deny')) return undefined
       return { type: 'answerApproval', id, decision }
+    }
+    case 'answerSite': {
+      const id = value['id']
+      const allow = value['allow']
+      if (!isShortText(id) || typeof allow !== 'boolean') return undefined
+      return { type: 'answerSite', id, allow }
     }
     case 'answerQuestion': {
       const id = value['id']

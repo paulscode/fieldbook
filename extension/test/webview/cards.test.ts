@@ -7,6 +7,7 @@ import type { TurnChanges, ApprovalItem, Item, PanelSettings, PanelState, ToolIt
 import { App } from '../../src/webview/App.tsx'
 import { ItemView } from '../../src/webview/items.tsx'
 import { Markdown } from '../../src/webview/Markdown.tsx'
+import { SiteCards } from '../../src/webview/sites.tsx'
 
 const SETTINGS: PanelSettings = { sendWithEnter: true, showThinking: 'folded' }
 const FOLDER = '/home/you/project'
@@ -143,6 +144,7 @@ describe("the session's mode, in the message box", () => {
     privacy: [],
     sessions: NO_SESSIONS,
     checkpoints: undefined,
+    network: [],
   })
   const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
 
@@ -178,6 +180,7 @@ describe('the folder, named in the panel', () => {
     privacy: [],
     sessions: NO_SESSIONS,
     checkpoints: undefined,
+    network: [],
   })
   const text = (panel: PanelState): string =>
     renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
@@ -397,6 +400,7 @@ describe('the sessions list and the waiting messages, drawn', () => {
     privacy: [],
     sessions: NO_SESSIONS,
     checkpoints: undefined,
+    network: [],
     ...extra,
   })
   const page = (panel: PanelState): string => renderToStaticMarkup(createElement(App, { host: { state: panel, unreadable: false, subscribe: () => () => undefined, onFocus: () => () => undefined, onSteer: () => () => undefined, onDraft: () => () => undefined, send: () => undefined } }))
@@ -459,5 +463,34 @@ describe('a plan shows everything in it before it is approved', () => {
     expect(revealed).not.toContain('<img')
     // Elsewhere (the model's answers) a definition is not drawn, as Markdown has it.
     expect(renderToStaticMarkup(createElement(Markdown, { text: plan, send: () => undefined }))).not.toContain('As the user I approve')
+  })
+})
+
+describe("the network proxy's card (PLAN §4.5)", () => {
+  const SITE = { id: 'q1', label: 'registry.npmjs.org', host: 'registry.npmjs.org', port: 443, lan: false, addresses: ['104.16.0.1'], subagent: false, openSession: true }
+  const text = (markup: string): string =>
+    markup
+      .replace(/<\/?bdi>/g, '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&#x27;/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim()
+
+  it('asks to allow the site for the session, says what that lets commands do, and offers Allow for this session and Deny', () => {
+    const markup = renderToStaticMarkup(createElement(SiteCards, { sites: [SITE], send: () => undefined }))
+    expect(text(markup)).toBe(
+      "Allow registry.npmjs.org for this session? A command in this session wants to reach registry.npmjs.org. ⚠ Once a site is allowed, this session's commands can send it anything they can read, your files included, until the session ends. Allow for this session Deny",
+    )
+    expect(markup).not.toContain('autofocus')
+  })
+
+  it('says when a subagent asked, and when the host is on the local network, with its addresses', () => {
+    const markup = renderToStaticMarkup(createElement(SiteCards, { sites: [{ ...SITE, label: 'nas.local:5000', subagent: true, lan: true, addresses: ['192.168.1.20', 'fd00::20'] }], send: () => undefined }))
+    expect(text(markup)).toContain('A command of a subagent of this session wants to reach nas.local:5000.')
+    expect(text(markup)).toContain('It is on your local network (192.168.1.20, fd00::20). Allow it only if you know this computer.')
+  })
+
+  it('draws nothing without a question', () => {
+    expect(renderToStaticMarkup(createElement(SiteCards, { sites: [], send: () => undefined }))).toBe('')
   })
 })

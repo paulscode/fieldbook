@@ -704,6 +704,30 @@ export interface FolderView {
   readonly several: boolean
 }
 
+/**
+ * A site a command of a session in this window's folder wants to reach through Fieldbook's proxy, waiting for the
+ * person's answer (PLAN §4.5, "Ask per site"): the card "Allow registry.npmjs.org for this session?". Nothing goes
+ * through until it is answered, and the answer lasts as long as the session does in the agent. Once answered (here,
+ * in another window or in `fieldbook run`), or refused because nobody answered in time, the agent drops it and the
+ * card goes.
+ */
+export interface SiteQuestionView {
+  /** The agent's ID for the question. */
+  readonly id: string
+  /** The site as the person reads it: the host, with `:port` when the port is not 443; hidden characters named. */
+  readonly label: string
+  /** The host alone, hidden characters named. */
+  readonly host: string
+  readonly port: number
+  /** The host is on the person's own network: the card says so, with `addresses`. */
+  readonly lan: boolean
+  readonly addresses: readonly string[]
+  /** A subagent of the session asked (its answer is the session's). */
+  readonly subagent: boolean
+  /** It is the session this panel shows (or a subagent of it). */
+  readonly openSession: boolean
+}
+
 /** Everything the panel draws. */
 export interface PanelState {
   /** When set, the panel draws this alone. */
@@ -725,4 +749,6 @@ export interface PanelState {
   readonly sessions: SessionsView
   /** What the open session's turns changed in the folder; `undefined` until it is known. */
   readonly checkpoints: CheckpointsView | undefined
+  /** Sites commands of sessions in this folder want to reach, waiting for the person's answer, oldest first. */
+  readonly network: readonly SiteQuestionView[]
 }

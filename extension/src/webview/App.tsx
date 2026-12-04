@@ -11,6 +11,7 @@ import type { NewSession } from './Composer.tsx'
 import type { PanelHost } from './host.ts'
 import { itemElementId, rowLabel, RowView, TodoList } from './items.tsx'
 import type { CardContext } from './items.tsx'
+import { SiteCards } from './sites.tsx'
 import { actionIntent, Announcer, Status } from './status.tsx'
 import { aboutDuration, baseName, rowsOf, serverWords, speedLine } from './view.ts'
 
@@ -135,6 +136,7 @@ function Panel({ state, host, send, unreadable }: { state: PanelState; host: Pan
       )}
       <footer className="dock">
         {state.conversation?.todos !== undefined && state.conversation.todos.length > 0 ? <TodoList todos={state.conversation.todos} label="The agent's to-do list" /> : null}
+        <SiteCards sites={state.network} send={send} />
         <Status line={state.status} agent={state.agent} send={send} escArmed={escArmed} />
         <Composer state={state} send={send} draft={{ text, setText }} box={box} newSession={newSession} steer={steer} giveBack={giveBack} />
       </footer>

@@ -942,6 +942,15 @@ button.tool-line:hover:not(:disabled) {
   overflow-y: auto;
 }
 
+.dock > .site-cards {
+  flex: 0 10 auto;
+  min-height: 3em;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .dock > .status,
 .composer-row {
   flex-shrink: 0;
@@ -959,6 +968,7 @@ button.tool-line:hover:not(:disabled) {
 .conversation,
 .panel-notices,
 .dock > .todos,
+.dock > .site-cards,
 .queued,
 .box .chips,
 .approval-subject,

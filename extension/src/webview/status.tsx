@@ -3,8 +3,9 @@
 // (not every token, and not the history), an approval or a question once it waits, and a notice once.
 import { useEffect, useRef, useState } from 'react'
 import type { Intent } from '../shared/bridge.ts'
-import type { Action, AgentView, Conversation, PanelNotice, PanelState, StatusLine } from '../shared/model.ts'
+import type { Action, AgentView, Conversation, PanelNotice, PanelState, SiteQuestionView, StatusLine } from '../shared/model.ts'
 import { approvalAnnouncement } from './items.tsx'
+import { siteWords } from './sites.tsx'
 import { clock, finishedSentences, statusLead, statusParts, statusWords } from './view.ts'
 
 type Send = (intent: Intent) => void
@@ -121,7 +122,7 @@ export function Announcer({ state, escArmed }: { state: PanelState; escArmed: bo
   // Only when the phase changes: the text's numbers move every second.
   useEffect(() => setStatusText(latest.current), [statusKey])
   const sentences = useSentences(state.conversation)
-  const arrived = useArrivals(state.conversation)
+  const arrived = useArrivals(state.conversation, state.network)
   const noticed = useNotices(state.notices)
   return (
     <div className="visually-hidden">
@@ -204,11 +205,25 @@ function useSentences(conversation: Conversation | undefined): Said {
  * reached this window). Several that arrive together are said together; each time is a new node, so that the same
  * words for a second card are said too.
  */
-function useArrivals(conversation: Conversation | undefined): Said {
+function useArrivals(conversation: Conversation | undefined, sites: readonly SiteQuestionView[]): Said {
   // Each card that waits, and whether it could be answered here when it was last said.
   const announced = useRef(new Map<string, boolean>())
   const [said, setSaid] = useState<Said>({ text: '', count: 0 })
   const items = conversation?.items
+  // The network proxy's cards, each once while it shows, by its question.
+  const sitesSaid = useRef(new Set<string>())
+  useEffect(() => {
+    const words: string[] = []
+    const showing = new Set(sites.map((site) => site.id))
+    for (const site of sites) {
+      if (sitesSaid.current.has(site.id)) continue
+      sitesSaid.current.add(site.id)
+      const said = siteWords(site)
+      words.push(`${said.title} ${said.line} The card is above the message box.`)
+    }
+    for (const id of [...sitesSaid.current]) if (!showing.has(id)) sitesSaid.current.delete(id)
+    if (words.length > 0) setSaid((before) => ({ text: words.join(' '), count: before.count + 1 }))
+  }, [sites])
   useEffect(() => {
     if (items === undefined) return
     const words: string[] = []

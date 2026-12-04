@@ -5,7 +5,7 @@
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, isSafeRelative, loadConfig, MAX_UNDO_PATHS, readToken, shellQuote } from '@fieldbook/shared'
-import type { CheckpointAvailability, FieldbookPaths, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, TurnCheckpoint } from '@fieldbook/shared'
+import type { CheckpointAvailability, FieldbookPaths, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, TurnCheckpoint } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { MODES } from '../shared/model.ts'
 import { noIcons, showControls } from '../shared/text.ts'
@@ -35,6 +35,7 @@ import type { InstallVerdict } from './install/find.ts'
 import { ServerMonitor } from './outcrop/monitor.ts'
 import { isInside, realPathOf, underFolder } from './paths.ts'
 import { isProtectedPath } from './approvals/protected.ts'
+import { folderHolds, siteConfirmation, siteNotices, siteViews } from './approvals/sites.ts'
 import { statusBarText, statusLine } from './outcrop/phases.ts'
 import * as words from './panel/blockers.ts'
 import { SessionController } from './sessions/controller.ts'
@@ -249,6 +250,10 @@ export class FieldbookHost {
   /** Approvals whose "Allow once" dialog is open: one dialog per approval, however often the page asks. */
   readonly #confirming = new Set<string>()
   #pendingQuestions = new Map<string, QuestionRequest>()
+  /** The questions of the agent's network proxy waiting now, every session's (PLAN §4.5). */
+  #siteQuestions: readonly NetworkQuestion[] = []
+  /** Sites whose "Allow for this session" dialog is open: one dialog per question, however often the page asks. */
+  readonly #siteConfirming = new Set<string>()
   #otherRequests = new Map<string, OtherInteraction>()
   #notices = new Map<string, PanelNotice>()
   /** The chips the host offered lately (the editor's file and selection), by `chipKey`: the only ones it accepts. */
@@ -405,6 +410,9 @@ export class FieldbookHost {
           return
         case 'answerApproval':
           await this.answerApproval(intent.id, intent.decision)
+          return
+        case 'answerSite':
+          await this.answerSite(intent.id, intent.allow)
           return
         case 'answerQuestion':
           await this.answerQuestion(intent.id, intent.answers)
@@ -596,6 +604,54 @@ export class FieldbookHost {
     }
     const answered = await controller.answerApproval(itemId, decision)
     if (!answered) this.#env.log.warn(`The approval ${itemId} can no longer be answered here.`)
+  }
+
+  /**
+   * Allow a site for its session, or deny it: a question of the agent's network proxy, which this window shows as a
+   * card (a session in its folder). Allow is answered only after VS Code's own dialog, made from the host's copy of the
+   * question; asking again while it is open raises no second one, and closing it leaves the question waiting. Deny
+   * needs no dialog.
+   */
+  async answerSite(id: string, allow: boolean): Promise<void> {
+    const backend = this.#backend
+    const question = this.#siteQuestions.find((candidate) => candidate.id === id)
+    if (backend === undefined || question === undefined || !this.#siteHere(question.folder)) {
+      this.#env.log.warn(`The site question ${id} can no longer be answered here.`)
+      return
+    }
+    if (allow) {
+      if (this.#siteConfirming.has(id)) {
+        this.#env.log.info(`The site question ${id} is already being confirmed.`)
+        return
+      }
+      this.#siteConfirming.add(id)
+      try {
+        const dialog = siteConfirmation(question)
+        if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) {
+          this.#env.log.info(`${question.label} was not allowed: the question still waits.`)
+          return
+        }
+      } finally {
+        this.#siteConfirming.delete(id)
+      }
+    }
+    try {
+      const outcome = await backend.answerSiteQuestion(id, allow)
+      if (outcome === 'gone') this.#env.log.warn(`The site question ${id} no longer waits: answered elsewhere, or over.`)
+      else this.#env.log.info(`${question.label} ${outcome} for session ${question.sessionId}.`)
+    } catch (error) {
+      this.#notice(words.failedAction('site', `Fieldbook could not answer for ${showControls(question.label)}: ${showControls(message(error))}`))
+    }
+    // Taken out at once; the agent's next list says the same.
+    this.#siteQuestions = this.#siteQuestions.filter((candidate) => candidate.id !== id)
+    this.#refresh()
+  }
+
+  /** A session's folder is this window's folder, or inside it (dsh names sessions' folders by their real paths). */
+  #siteHere(cwd: string | undefined): boolean {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return false
+    return folderHolds(folder.path, cwd) || (this.#folderReal !== undefined && folderHolds(this.#folderReal, cwd))
   }
 
   /**
@@ -1656,6 +1712,10 @@ export class FieldbookHost {
         if (request.interaction.sessionId === this.#controller?.sessionId) this.#controller.addQuestion(request)
         this.#refresh()
       }),
+      backend.onSiteQuestions((questions) => {
+        this.#siteQuestions = questions
+        this.#refresh()
+      }),
       backend.onOtherRequest((request) => {
         this.#otherRequests.set(request.eventId, request)
         this.#env.log.warn(`dsh asks for something this version of Fieldbook cannot show (${request.event}); another client may answer it.`)
@@ -1978,6 +2038,7 @@ export class FieldbookHost {
       privacy: this.#privacyNotes(),
       sessions: this.#sessionsView(),
       checkpoints: this.#checkpointsView(),
+      network: this.#blocker === undefined ? siteViews(this.#siteQuestions, (cwd) => this.#siteHere(cwd), projection?.conversation.sessionId) : [],
     }
   }
 
@@ -2027,6 +2088,7 @@ export class FieldbookHost {
       const cwd = this.#sessions.get(sessionId)?.cwd
       notices.push(words.approvalElsewhere(sessionId, cwd, this.#inFolder(cwd), request.interaction.kind === 'questions' ? 'answer' : 'OK'))
     }
+    notices.push(...siteNotices(this.#siteQuestions, (cwd) => this.#siteHere(cwd)))
     const statusError = this.#monitor?.statusError
     const conversation = this.#controller?.projection.conversation
     // Only when the open session's own last turn was cut off: a restart of the agent alone cuts nothing off.

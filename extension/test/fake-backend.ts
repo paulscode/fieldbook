@@ -1,7 +1,7 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
 import { CheckpointRequestError } from '@fieldbook/shared'
-import type { CheckpointAvailability, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, NetworkMode, NetworkQuestion, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionMatch, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
@@ -544,6 +544,34 @@ export class FakeBackend implements AgentBackend {
     }
     this.forgotten.push(...sessionIds)
     for (const id of sessionIds) this.checkpoints.delete(id)
+  }
+
+  readonly #siteListeners = new Set<(questions: readonly NetworkQuestion[], mode: NetworkMode) => void>()
+  /** The network proxy's questions waiting now, as `setSiteQuestions` last gave them. */
+  siteQuestions: readonly NetworkQuestion[] = []
+  siteMode: NetworkMode = 'per-site'
+  /** Every answer to a site's question, in order. */
+  readonly siteAnswers: { readonly id: string; readonly allow: boolean }[] = []
+
+  onSiteQuestions(listener: (questions: readonly NetworkQuestion[], mode: NetworkMode) => void): Disposable {
+    this.#siteListeners.add(listener)
+    if (this.siteQuestions.length > 0) listener(this.siteQuestions, this.siteMode)
+    return { dispose: () => this.#siteListeners.delete(listener) }
+  }
+
+  /** The agent's proxy asks these now (none answered meanwhile): every window hears it. */
+  setSiteQuestions(questions: readonly NetworkQuestion[], mode: NetworkMode = this.siteMode): void {
+    this.siteQuestions = questions
+    this.siteMode = mode
+    for (const listener of [...this.#siteListeners]) listener(questions, mode)
+  }
+
+  async answerSiteQuestion(id: string, allow: boolean): Promise<'allowed' | 'denied' | 'gone'> {
+    this.siteAnswers.push({ id, allow })
+    if (!this.siteQuestions.some((question) => question.id === id)) return 'gone'
+    // The agent drops the question once it is answered.
+    this.setSiteQuestions(this.siteQuestions.filter((question) => question.id !== id))
+    return allow ? 'allowed' : 'denied'
   }
 
   async dispose(): Promise<void> {
