@@ -233,8 +233,10 @@ describe('SessionProxy', () => {
     const other = await raw(path, 'CONNECT other.example:443 HTTP/1.1\r\n\r\n')
     expect(site.text).toMatch(/^HTTP\/1\.1 200 /)
     const closed = new Promise<void>((resolve) => site.socket.on('close', () => resolve()))
-    expect(proxy.closeSite('other.example:80')).toBe(0)
-    expect(proxy.closeSite('site.example:443')).toBe(1)
+    expect(proxy.closeSite('s1', 'other.example:80')).toBe(0)
+    // Only by the session whose answers let it through.
+    expect(proxy.closeSite('s2', 'site.example:443')).toBe(0)
+    expect(proxy.closeSite('s1', 'site.example:443')).toBe(1)
     await closed
     expect(other.socket.destroyed).toBe(false)
     other.socket.destroy()

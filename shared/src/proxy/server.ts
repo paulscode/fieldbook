@@ -65,7 +65,10 @@ export class SessionProxy {
   readonly #server: Server
   readonly #clients = new Set<Socket>()
   readonly #upstreams = new Set<Socket>()
-  /** The sites each client's connection was let through to (a plain HTTP client may ask for several), by siteKey. */
+  /**
+   * The sites each client's connection was let through to (a plain HTTP client may ask for several), each as the
+   * session whose answers let it through (the policy's root) and its siteKey: `root\0siteKey`.
+   */
   readonly #reached = new Map<Socket, Set<string>>()
   readonly #closing = new AbortController()
   #bytes = 0
@@ -191,13 +194,15 @@ export class SessionProxy {
   }
 
   /**
-   * Close every connection let through to a site (by siteKey), and whatever it was connected to: the person forgot the
-   * answer that let it through. One being connected now is closed as well. @returns how many were closed.
+   * Close every connection a session's answer for a site (by siteKey) let through, and whatever it was connected to:
+   * the person forgot that answer. `root` is the session whose answers they are, as the policy decided each connection
+   * under, never worked out again here. One being connected now is closed as well. @returns how many were closed.
    */
-  closeSite(key: string): number {
+  closeSite(root: string, key: string): number {
     let closed = 0
+    const reached = `${root}\0${key}`
     for (const [client, keys] of [...this.#reached]) {
-      if (!keys.has(key)) continue
+      if (!keys.has(reached)) continue
       client.destroy()
       closed += 1
     }
@@ -212,10 +217,11 @@ export class SessionProxy {
     // Not idle while it waits for the person's answer, which may take longer than IDLE_MS: it gets that answer.
     client.setTimeout(0)
     try {
-      const verdict = await this.#options.policy.check(this.sessionId, site, AbortSignal.any([gone.signal, this.#closing.signal]))
+      let root = this.sessionId
+      const verdict = await this.#options.policy.check(this.sessionId, site, AbortSignal.any([gone.signal, this.#closing.signal]), (decided) => (root = decided))
       if (verdict.ok && !client.destroyed) {
         const keys = this.#reached.get(client) ?? new Set<string>()
-        keys.add(siteKey(site))
+        keys.add(`${root}\0${siteKey(site)}`)
         this.#reached.set(client, keys)
       }
       return verdict

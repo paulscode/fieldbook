@@ -277,36 +277,18 @@ export class AgentNetwork {
 
   /**
    * The person forgets their answer for a session's site (policy.forgetSite): the next connection to it is decided
-   * afresh, and every connection the answer let through is closed: at once those of the session's own socket and of
-   * the subagents dsh has listed; those of sockets of sessions not listed yet once dsh's list has been asked for again
-   * (once, in the background: an answer is never held up by dsh).
-   * @returns whether there was an answer, and how many connections were closed at once.
+   * afresh, and every connection the answer let through is closed at once, through whichever socket it came (the
+   * session's own, or a subagent's, listed by dsh or not): each socket knows which session's answers let each of its
+   * connections through.
+   * @returns whether there was an answer, and how many connections were closed.
    */
   forgetSite(sessionId: string, site: Site): { readonly forgotten: boolean; readonly closed: number } {
     if (!this.policy.forgetSite(sessionId, site)) return { forgotten: false, closed: 0 }
     const key = siteKey(site)
-    const unknown: string[] = []
     let closed = 0
-    for (const proxySession of this.#proxies.keys()) {
-      const root = proxySession === sessionId ? sessionId : this.#sessions.has(proxySession) ? this.#rootOf(proxySession) : undefined
-      if (root === undefined) unknown.push(proxySession)
-      else if (root === sessionId) closed += this.#closeSiteOf(proxySession, key)
-    }
+    for (const proxy of this.#open.values()) closed += proxy.closeSite(sessionId, key)
     if (closed > 0) this.#options.log(`network: ${closed} connection${closed === 1 ? '' : 's'} to ${key} of session ${sessionId} closed`)
-    if (unknown.length > 0) {
-      void this.#refreshSessions(false).then(() => {
-        let late = 0
-        for (const proxySession of unknown) if (this.#sessions.has(proxySession) && this.#rootOf(proxySession) === sessionId) late += this.#closeSiteOf(proxySession, key)
-        if (late > 0) this.#options.log(`network: ${late} more connection${late === 1 ? '' : 's'} to ${key} of session ${sessionId} closed, of subagents dsh listed since`)
-      })
-    }
     return { forgotten: true, closed }
-  }
-
-  /** Close the connections to a site through one session's socket, if it is open: how many. */
-  #closeSiteOf(sessionId: string, key: string): number {
-    const proxy = this.#open.get(sessionId)
-    return proxy === undefined ? 0 : proxy.closeSite(key)
   }
 
   /** Sessions deleted (a window says so): their answers go, with their sockets. */

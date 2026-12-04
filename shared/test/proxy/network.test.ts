@@ -150,13 +150,14 @@ describe('AgentNetwork, while dsh runs, is ready again, and stops', () => {
     expect(existsSync(join(dir, 'session-b'))).toBe(false)
   })
 
-  it("closes the connections a forgotten answer let through, from the session's commands and its subagents', and not another session's", async () => {
+  it("closes the connections a forgotten answer let through, from the session's commands and its subagents' (one dsh no longer lists too), and not another session's", async () => {
     const upstream = createNetServer((socket) => socket.on('error', () => undefined))
     await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
     const upstreamPort = (upstream.address() as AddressInfo).port
     cleanup.push(() => new Promise<void>((resolve) => upstream.close(() => resolve())))
     const { network: net, dir } = network({ connect: () => connect({ host: '127.0.0.1', port: upstreamPort }) })
-    const gw = fakeGateway([{ sessionId: 'session-p', running: true }, { sessionId: 'session-k', parentSessionId: 'session-p', running: true }, { sessionId: 'session-o', running: true }])
+    const sessions = [{ sessionId: 'session-p', running: true }, { sessionId: 'session-k', parentSessionId: 'session-p', running: true }, { sessionId: 'session-o', running: true }]
+    const gw = fakeGateway(sessions)
     await net.attach(gw.gateway)
     await until(() => ['session-p', 'session-k', 'session-o'].every((id) => existsSync(join(dir, id))))
     const answering = setInterval(() => {
@@ -164,6 +165,9 @@ describe('AgentNetwork, while dsh runs, is ready again, and stops', () => {
     }, 10)
     cleanup.push(() => clearInterval(answering))
     const tunnels = await Promise.all(['session-p', 'session-k', 'session-o'].map((id) => tunnel(join(dir, id))))
+    // dsh's list no longer has the subagent, though its socket is open: a session it does not know makes it list again.
+    sessions.splice(1, 1)
+    await net.policy.check('session-z', { host: 'x.example', port: 443 }, AbortSignal.timeout(100)).catch(() => undefined)
     const closed = tunnels.map((socket) => new Promise<boolean>((resolve) => {
       socket.once('close', () => resolve(true))
       setTimeout(() => resolve(false), 1500)
@@ -174,7 +178,7 @@ describe('AgentNetwork, while dsh runs, is ready again, and stops', () => {
     expect(await net.forgetSite('session-p', { host: 'registry.example', port: 443 })).toEqual({ forgotten: false, closed: 0 })
   })
 
-  it('forgets at once, though dsh is slow to list its sessions, and asks it for its list once for every socket it has not listed', async () => {
+  it('forgets at once, though dsh is slow to list its sessions, without asking it for its list', async () => {
     const { network: net, dir } = network()
     let lists = 0
     let onNotice: ((notice: SessionNotice) => void) | undefined
@@ -201,7 +205,7 @@ describe('AgentNetwork, while dsh runs, is ready again, and stops', () => {
     expect(net.forgetSite('session-r', { host: 'registry.example', port: 443 })).toEqual({ forgotten: true, closed: 0 })
     expect(Date.now() - started).toBeLessThan(100)
     await new Promise((resolve) => setTimeout(resolve, 700))
-    expect(lists).toBe(1)
+    expect(lists).toBe(0)
   })
 
   it('never removes a socket opened again while the one before it was closing', async () => {

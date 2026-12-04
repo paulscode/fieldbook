@@ -230,17 +230,22 @@ export class NetworkPolicy {
   /**
    * Whether a session's command may reach a site now, and where: asks the person when that is theirs to decide, and
    * waits for the answer (or until `signal` aborts: the connection closed; the question stays).
+   * @param decided - told, when the connection may go, the session whose answers it was decided under (the session,
+   *   or its subagents' tree's root): the connection is that session's to close when an answer is forgotten.
    */
-  async check(sessionId: string, site: Site, signal: AbortSignal): Promise<Verdict> {
+  async check(sessionId: string, site: Site, signal: AbortSignal, decided?: (root: string) => void): Promise<Verdict> {
     // The answer it was decided by was forgotten meanwhile: decided again, from the start (twice at most).
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const verdict = await this.#checkOnce(sessionId, site, signal)
-      if (verdict !== START_OVER) return verdict
+      const under = { root: sessionId }
+      const verdict = await this.#checkOnce(sessionId, site, signal, under)
+      if (verdict === START_OVER) continue
+      if (verdict.ok) decided?.(under.root)
+      return verdict
     }
     return { ok: false, status: 503, code: 'busy', reason: `The person kept forgetting the answer for ${siteLabel(site)} while this connection was decided, so it was refused. Try again.` }
   }
 
-  async #checkOnce(sessionId: string, site: Site, signal: AbortSignal): Promise<Verdict | typeof START_OVER> {
+  async #checkOnce(sessionId: string, site: Site, signal: AbortSignal, under: { root: string }): Promise<Verdict | typeof START_OVER> {
     const label = siteLabel(site)
     const refuse = (status: 403 | 502 | 503 | 504, code: VerdictCode, reason: string): Verdict => ({ ok: false, status, code, reason })
     const denied = (): Verdict => refuse(403, 'denied', `The person did not allow ${label} for this session.`)
@@ -255,6 +260,7 @@ export class NetworkPolicy {
       return refuse(503, 'server-unknown', `Fieldbook's proxy does not know your Outcrop server's addresses yet, so it reaches nothing on port ${site.port} for now. Try again in a minute.`)
     }
     const info = await this.#options.sessionInfo(sessionId)
+    under.root = info.root
     const key = siteKey(site)
     const literal = isIP(site.host) !== 0
     const kept = (): Kept | undefined => this.#answers.get(info.root)?.get(key)
