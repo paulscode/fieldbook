@@ -178,8 +178,9 @@ stops. A site denied is refused from then on without being looked up. With nothi
 `fieldbook run` on a terminal) a site is refused after 30 seconds, and one nobody answers after ten minutes; either is
 asked again next time. `fieldbook run` without a terminal cannot answer: while a window is open it leaves the question
 to the window, and otherwise refuses the site this once, keeping nothing. A command often gives up waiting
-before you answer (dsh stops a command after two minutes by default, and some tools sooner, pip after 15 seconds):
-run it again once you have answered.
+before you answer (dsh stops a command after two minutes by default, and some tools sooner, pip after 15 seconds),
+and the agent is told to stop then, and to say which site the task needs, rather than run it again or try another
+site: once you have answered, ask it to run the command again.
 
 Whatever is allowed, the proxy never reaches this computer: loopback (where the agent's own sign-in page listens) and
 every address of this computer's network interfaces, read at each connection, in every form; nor link-local
