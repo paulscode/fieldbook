@@ -7,8 +7,8 @@ import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { checkPlan, classifyAddress, ConfigError, InstallError, loadConfig, makeRunFolder, planStart, readInstall, sandboxRunnerFor, throughProxy, writePlanCopies } from '@fieldbook/shared'
-import type { CheckFinding, FieldbookConfig, FieldbookPaths, InstallRecord } from '@fieldbook/shared'
+import { checkPlan, classifyAddress, ConfigError, InstallError, isSeatbeltRunner, loadConfig, makeRunFolder, planStart, readInstall, sandboxRunnerFor, throughProxy, writePlanCopies } from '@fieldbook/shared'
+import type { CheckFinding, FieldbookConfig, FieldbookPaths, InstallRecord, SandboxRunner } from '@fieldbook/shared'
 import root from '../../../package.json' with { type: 'json' }
 import type { PrivacyLine, PrivacyView } from '../shared/model.ts'
 import { showControls } from '../shared/text.ts'
@@ -49,6 +49,8 @@ export interface PrivacyFacts {
   readonly fullAccessOffered: boolean
   /** VS Code's own proxy setting (without user and password), which Fieldbook does not use for the server. */
   readonly vscodeProxy: string | undefined
+  /** The system: this process's when left out (the sandbox's line is worded for it). */
+  readonly platform?: NodeJS.Platform | undefined
 }
 
 /** dsh's rows that would report to DeepSeek (rows.ts), and that would upload sessions: what lines 5 and 6 vouch for. */
@@ -183,7 +185,7 @@ export function privacyLines(facts: PrivacyFacts): PrivacyLine[] {
     })
   }
 
-  lines.push(commandsLine(config, install, facts.paths, facts.installedAt))
+  lines.push(commandsLine(config, install, facts.paths, facts.installedAt, facts.platform ?? process.platform))
   lines.push({
     id: 'tools',
     label: "The agent's tools",
@@ -211,7 +213,7 @@ export function privacyLines(facts: PrivacyFacts): PrivacyLine[] {
  * "Commands and the network", as config.json and install.json have it now, with the sandbox the agent would be started
  * with worked out as it works it out (sandboxRunnerFor): its fallbacks, and none where it has none.
  */
-function commandsLine(config: FieldbookConfig | undefined, install: InstallRecord | undefined, paths: FieldbookPaths | undefined, installedAt: number | undefined): PrivacyLine {
+function commandsLine(config: FieldbookConfig | undefined, install: InstallRecord | undefined, paths: FieldbookPaths | undefined, installedAt: number | undefined, platform: NodeJS.Platform): PrivacyLine {
   const label = 'Agent commands'
   if (config === undefined) return { id: 'commands', label, value: 'not configured', detail: undefined, tone: 'error' }
   if (install === undefined || paths === undefined) return { id: 'commands', label, value: "not known: setup's record of this install is missing", detail: 'Run fieldbook setup: it says what the sandbox can do here.', tone: 'error' }
@@ -219,6 +221,8 @@ function commandsLine(config: FieldbookConfig | undefined, install: InstallRecor
   const hidden = "cannot read Fieldbook's token or reach your desktop session"
   const setting = config.options.commandsNetwork
   const runner = sandboxRunnerFor(paths, install.sandbox, setting, undefined, install.node.path)
+  // macOS: its own sandbox, with Fieldbook's profile (seatbelt-runner.ts), or dsh's, which confines writes only.
+  if (platform === 'darwin' || (runner !== undefined && isSeatbeltRunner(runner))) return macCommandsLine(label, setting, install, runner, found)
   if (runner === undefined) {
     const why = install.sandbox === null ? `This system's sandbox cannot start${install.sandboxProblem === undefined ? '' : ` (${showControls(install.sandboxProblem.message)})`}` : `Fieldbook's sandbox script did not work here with this setting (${showControls(install.sandbox.unusable?.[setting] ?? setting)})`
     return {
@@ -240,6 +244,32 @@ function commandsLine(config: FieldbookConfig | undefined, install: InstallRecor
       return { id: 'commands', label, value: `no network · ${hidden}`, detail: `A command that needs the network asks to run outside the sandbox ("Off").${found}`, tone: 'plain' }
     case 'allow':
       return { id: 'commands', label, value: `can use the network, and reach your desktop session · ${hidden}`, detail: `"Allowed": against a misled model that is as good as no sandbox for what it can send out.${found}`, tone: 'warning' }
+  }
+}
+
+/** "Agent commands" on macOS (DESIGN-platforms §3.5): the same settings, without a desktop session to reach. */
+function macCommandsLine(label: string, setting: FieldbookConfig['options']['commandsNetwork'], install: InstallRecord, runner: SandboxRunner | undefined, found: string): PrivacyLine {
+  const hidden = "cannot read Fieldbook's token or reach other programs (macOS sandbox)"
+  if (runner === undefined) {
+    const why = install.sandbox === null ? `macOS's sandbox did not hold Fieldbook's profile here${install.sandboxProblem === undefined ? '' : ` (${showControls(install.sandboxProblem.message)})`}` : `Fieldbook's sandbox profile did not work here with this setting (${showControls(install.sandbox.unusable?.[setting] ?? setting)})`
+    return {
+      id: 'commands',
+      label,
+      value: "can use the network, reach other programs on this Mac and read Fieldbook's token",
+      detail: `${why}: DeepSeek Harness's own, weaker sandbox keeps their writes in this folder only. fieldbook doctor says how to change that.${found}`,
+      tone: 'warning',
+    }
+  }
+  const effective = throughProxy(setting) && runner.proxy === undefined ? 'ask' : setting
+  switch (effective) {
+    case 'per-site':
+      return { id: 'commands', label, value: `ask before each new site · ${hidden}`, detail: `They reach the network only through Fieldbook's proxy, which asks you the first time a session reaches a site ("Ask per site").${found}`, tone: 'plain' }
+    case 'every-site':
+      return { id: 'commands', label, value: `reach every site on the internet without asking · ${hidden}`, detail: `Through Fieldbook's proxy ("Every site"): a command can send what it can read to any site. Hosts on your network are still asked about.${found}`, tone: 'warning' }
+    case 'ask':
+      return { id: 'commands', label, value: `ask before using the network · ${hidden}`, detail: `They have no network: a command that needs it asks to run outside the sandbox ("Off").${found}`, tone: 'plain' }
+    case 'allow':
+      return { id: 'commands', label, value: `can use the network · ${hidden}`, detail: `"Allowed": against a misled model that is as good as no sandbox for what it can send out. Unix sockets, and so other programs on this Mac, stay out of reach.${found}`, tone: 'warning' }
   }
 }
 

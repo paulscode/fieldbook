@@ -26,6 +26,7 @@ import {
   planStart,
   readInstall,
   isLimitedTo,
+  isSeatbeltRecord,
   readServerCa,
   readStoppedOnPurpose,
   readToken,
@@ -36,7 +37,7 @@ import {
   writeSocketsFile,
   throughProxy,
 } from '@fieldbook/shared'
-import type { AgentStatus, FieldbookConfig, FieldbookPaths, FileSystemKind, InstallRecord, OutcropHealth, OutcropStatus, ServerCa, ServerTrust, StartPlan } from '@fieldbook/shared'
+import type { AgentStatus, CommandsNetwork, FieldbookConfig, FieldbookPaths, FileSystemKind, InstallRecord, OutcropHealth, OutcropStatus, ServerCa, ServerTrust, SeatbeltRecord, StartPlan } from '@fieldbook/shared'
 import { parseArgs } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
@@ -48,6 +49,7 @@ import { askFirstQuestion } from '../question.ts'
 import { redacted, Report, tilde } from '../report.ts'
 import type { Mark } from '../report.ts'
 import { checkSandbox, commandsNetworkWords, describeSandbox, LONG_SOCKET_SEARCH_MS, socketsToKeep } from '../sandbox.ts'
+import { checkSeatbelt, describeSeatbelt } from '../seatbelt.ts'
 import { changedCaFix, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import { tokenIsFor } from '../token-host.ts'
 import { architectureName, freeSpace, gitVersion, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW } from '../system.ts'
@@ -425,6 +427,9 @@ async function lockdownCheck(io: Io, paths: FieldbookPaths): Promise<{ plan: Sta
  * install.json when they changed.
  */
 async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallRecord, config: FieldbookConfig | undefined): Promise<DoctorCheck[]> {
+  // macOS: its own sandbox, tried with Fieldbook's profile and checked to be enforced.
+  if (install.sandbox !== null && isSeatbeltRecord(install.sandbox)) return seatbeltChecks(paths, { ...install, sandbox: install.sandbox }, config)
+  if (install.sandbox === null && (io.platform ?? process.platform) === 'darwin') return seatbeltChecks(paths, { ...install, sandbox: null }, config)
   // Longer than setup's search: doctor restarts nothing, and its list is what setup keeps when its own runs out of time.
   const found = await checkSandbox({ paths, env: io.env, socketRoots: overrides(io.env).socketRoots, socketTimeMs: LONG_SOCKET_SEARCH_MS })
   const words = describeSandbox(found, installCommand(osRelease(), 'bubblewrap'))
@@ -482,6 +487,31 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
     if (found.socketsStopped === 'time') checks.push(check('sockets', 'warn', 'The search for sockets that commands could reach ran out of time, so some folders were not looked in.'))
   }
   return checks
+}
+
+/**
+ * macOS: Fieldbook's profile tried again, with the setting config.json has (and "Off"), and checked to be enforced (a
+ * write outside the project, a read of Fieldbook's files and a connection the setting does not allow, each refused:
+ * checkSeatbelt), against what install.json says. Nothing to look for: the profile reaches no socket.
+ */
+async function seatbeltChecks(paths: FieldbookPaths, install: InstallRecord & { readonly sandbox: SeatbeltRecord | null }, config: FieldbookConfig | undefined): Promise<DoctorCheck[]> {
+  const setting = config?.options.commandsNetwork ?? 'per-site'
+  const found = await checkSeatbelt({ paths, nodePath: install.node.path, settings: [...new Set<CommandsNetwork>([setting, 'ask'])] })
+  const words = describeSeatbelt(found)
+  if (install.sandbox === null) {
+    if (found.kind === 'works') return [check('sandbox', 'warn', "macOS's sandbox works now, and Fieldbook does not use it yet.", "Run fieldbook setup again to use it: commands then reach the network only through Fieldbook's proxy, which asks you for each site.")]
+    const network = config !== undefined && config.options.commandsNetwork !== 'allow' ? ['config.json says commands reach the network only as "Commands and the network" allows, but without the sandbox nothing keeps them off it.'] : []
+    return [check('sandbox', 'warn', words.headline, ...words.lines, ...network)]
+  }
+  const recordedUsable = install.sandbox.unusable?.[setting] === undefined
+  const usableNow = found.kind === 'works' && found.unusable[setting] === undefined
+  if (recordedUsable && !usableNow && throughProxy(setting) && found.kind === 'works' && found.unusable.ask === undefined) {
+    return [check('sandbox', 'warn', `Fieldbook's proxy worked in the sandbox when setup ran, and does not now: ${found.unusable[setting] ?? ''}`, 'Commands still run in the sandbox, with no network at all, from the next start of the agent. Run fieldbook setup again: it says what works here.')]
+  }
+  if (recordedUsable && !usableNow) {
+    return [check('sandbox', 'fail', `The sandbox worked when setup ran, and does not now: ${found.kind === 'works' ? (found.unusable[setting] ?? '') : words.headline}`, 'Every command the agent runs would fail, or run with less protection than Fieldbook says. Run fieldbook setup again: it uses what works here.')]
+  }
+  return [check('sandbox', words.ok ? 'ok' : 'warn', words.headline, ...words.lines)]
 }
 
 /** The agent: not running is fine; running, its own checks; failed, why. */

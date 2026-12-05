@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { createServer as createSocketServer } from 'node:net'
@@ -7,7 +7,7 @@ import type { AddressInfo, Server as SocketServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defaultConfig, fieldbookPaths, markStoppedOnPurpose, parseStatus, readInstall, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
+import { defaultConfig, extraSocketsOf, fieldbookPaths, markStoppedOnPurpose, parseStatus, readInstall, SANDBOX_EXEC, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
 import type { FieldbookConfig, FieldbookPaths, OutcropStatus } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { DOCTOR_HELP, runChecks, WEB_SCOPE_FIX, webScopeCheck } from '../src/commands/doctor.ts'
@@ -90,7 +90,7 @@ function io(): Io & { stdout: string; stderr: string } {
 }
 
 /** A Fieldbook home as setup leaves it, but with a dsh that is not there: its install check fails, and nothing starts. */
-async function setUp(sandbox: { bwrap: string; extraSockets: string[] } | null = null, token = TOKEN): Promise<void> {
+async function setUp(sandbox: { bwrap: string; extraSockets: string[] } | { seatbelt: string } | null = null, token = TOKEN): Promise<void> {
   await saveConfig(paths.configJson, defaultConfig(url))
   await writeInstall(paths.installJson, { version: 1, node: { path: join(paths.nodeDir('24.22.3'), 'bin', 'node'), version: '24.22.3' }, dsh: { root: paths.dshDir('0.2.2-rc.5'), version: '0.2.2-rc.5' }, core: { pin: join(root, 'bundle', 'pin'), guard: join(root, 'bundle', 'dsh-plugins', 'fieldbook-guard.mjs') }, sandbox })
   await writeToken(paths.credentialsFile, token)
@@ -206,6 +206,20 @@ describe('fieldbook doctor', () => {
     expect(statSync(join(paths.stateDir, file ?? '')).mode & 0o777).toBe(0o600)
   })
 
+  it.skipIf(existsSync(SANDBOX_EXEC))("on macOS, tries macOS's sandbox, and fails when the one setup found no longer works", async () => {
+    await setUp({ seatbelt: SANDBOX_EXEC })
+    const out = io()
+    await main(['doctor'], { ...out, platform: 'darwin' })
+    expect(out.stdout).toContain(`✗ The sandbox worked when setup ran, and does not now: The sandbox cannot start: ${SANDBOX_EXEC} is not on this Mac.`)
+    expect(out.stdout).not.toMatch(/bubblewrap|bwrap|sockets/)
+    // None recorded: what it found, and that commands are not kept off the network.
+    await setUp(null)
+    const none = io()
+    await main(['doctor'], { ...none, platform: 'darwin' })
+    expect(none.stdout).toContain(`! The sandbox cannot start: ${SANDBOX_EXEC} is not on this Mac.`)
+    expect(none.stdout).toContain('but without the sandbox nothing keeps them off it')
+  })
+
   it.skipIf(!bwrapWorks())('looks for the sockets the sandbox hides again, keeps the new list in install.json, and says what changed', async () => {
     const bwrap = findBwrap(process.env) ?? ''
     const sockets: SocketServer[] = []
@@ -220,7 +234,7 @@ describe('fieldbook doctor', () => {
       expect(out.stdout).toMatch(/! The sockets the sandbox hides from commands have changed; install\.json has the new list\.\n/)
       expect(out.stdout).toContain(`Now hidden: ${socket}`)
       expect(out.stdout).toContain('No longer there: /var/lib/gone/socket')
-      expect((await readInstall(paths.installJson))?.sandbox?.extraSockets).toContain(socket)
+      expect(extraSocketsOf((await readInstall(paths.installJson))?.sandbox ?? null)).toContain(socket)
       // And in the list the sandbox script reads when each command starts: the running agent hides it at once.
       expect(readFileSync(join(paths.dataDir, 'hidden-sockets'), 'utf8')).toContain(`${socket}\n`)
       // Looked for again, they are as install.json has them: nothing to say.

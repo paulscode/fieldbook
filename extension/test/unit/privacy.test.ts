@@ -30,6 +30,7 @@ function facts(extra: Partial<PrivacyFacts> = {}): PrivacyFacts {
     webHere: false,
     fullAccessOffered: false,
     vscodeProxy: undefined,
+    platform: 'linux',
     ...extra,
   }
 }
@@ -78,6 +79,21 @@ describe('the privacy panel', () => {
     const none = commands({ commandsNetwork: 'per-site' }, { ...INSTALL, sandbox: null, sandboxProblem: { kind: 'apparmor', message: 'AppArmor stops bwrap' } })
     expect(none).toMatchObject({ value: "can use the network, reach your desktop session and read Fieldbook's token", tone: 'warning' })
     expect(none?.detail).toContain('(AppArmor stops bwrap)')
+  })
+
+  it("says on macOS what its sandbox keeps commands from, with Fieldbook's profile or without it", () => {
+    const MAC: InstallRecord = { ...INSTALL, sandbox: { seatbelt: '/usr/bin/sandbox-exec' } }
+    const commands = (options: Partial<FieldbookConfig['options']>, install: InstallRecord = MAC) => line(privacyLines(facts({ config: config('https://s.local', options), install, platform: 'darwin', paths: fieldbookPaths({ FIELDBOOK_HOME: '/Users/you/fb' }) })), 'commands')
+    const hidden = "cannot read Fieldbook's token or reach other programs (macOS sandbox)"
+    expect(commands({ commandsNetwork: 'per-site' })).toMatchObject({ value: `ask before each new site · ${hidden}`, tone: 'plain' })
+    expect(commands({ commandsNetwork: 'ask' })).toMatchObject({ value: `ask before using the network · ${hidden}`, tone: 'plain' })
+    expect(commands({ commandsNetwork: 'allow' })).toMatchObject({ value: `can use the network · ${hidden}`, tone: 'warning' })
+    expect(commands({ commandsNetwork: 'every-site' })).toMatchObject({ value: `reach every site on the internet without asking · ${hidden}`, tone: 'warning' })
+    expect(commands({ commandsNetwork: 'per-site' }, { ...MAC, sandbox: { seatbelt: '/usr/bin/sandbox-exec', unusable: { 'per-site': 'x' } } })?.value).toBe(`ask before using the network · ${hidden}`)
+    const none = commands({ commandsNetwork: 'ask' }, { ...MAC, sandbox: null, sandboxProblem: { kind: 'refused', message: 'no sandbox-exec' } })
+    expect(none).toMatchObject({ value: "can use the network, reach other programs on this Mac and read Fieldbook's token", tone: 'warning' })
+    expect(none?.detail).toContain("macOS's sandbox did not hold Fieldbook's profile here (no sandbox-exec)")
+    for (const each of [commands({ commandsNetwork: 'allow' }), none]) expect(each?.value).not.toMatch(/desktop session/)
   })
 
   it('says, in every line the check covers, that a check that failed does not vouch for it, and what it found', () => {

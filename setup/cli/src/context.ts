@@ -45,6 +45,8 @@ export interface Io {
   readonly err: (text: string) => void
   readonly env: NodeJS.ProcessEnv
   readonly cwd: string
+  /** The system: this process's when left out (tests give another). */
+  readonly platform?: NodeJS.Platform
   /** Both stdin and stderr are a terminal: a question can be asked and answered. */
   readonly interactive: boolean
   /** stdout and stderr are the same terminal, so their lines interleave. */
