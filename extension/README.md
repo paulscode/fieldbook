@@ -111,8 +111,10 @@ there, and only the ones still needed can be done: a computer where setup ran in
   the panel's own notices only while they are up: "Connect again" (a token the server refused), "Change server" (the
   server cannot be reached) and "How to grant it" (a token without web search, which opens the server step with web
   search on). A page that asks for it otherwise is refused, and the log says so. Opened while connected, it can be left
-  as it began ("Keep using NAME") until a run of setup may have written a token or the configuration. Its form starts from what config.json holds (the server, the person's own network
-  choice, web search). A first run that nothing runs in goes when setup connected Fieldbook in a terminal meanwhile.
+  as it began ("Keep using NAME") until a run of setup may have written a token or the configuration, and never while
+  one of its dialogs or its ask of the server is open; a first run left runs nothing more. Its form starts from what
+  config.json holds (the server, the person's own network choice, web search). A first run that nothing runs in goes
+  when setup connected Fieldbook in a terminal meanwhile.
 - **One setup at a time.** setup holds a lock in the Fieldbook home for its whole run (`setup/README.md`): a second
   window's install or connection stops at once and says that setup runs elsewhere. A connection that would change what
   the agent runs while a session runs changes nothing, and the panel says "Fieldbook is working in a session; try
@@ -158,9 +160,9 @@ there, and only the ones still needed can be done: a computer where setup ran in
 - **The console's address:** where the server's `/health` says where its console is (`console`, a newer Outcrop),
   "Open the server's page" opens that; otherwise the server's name on the usual port, in the scheme it was named or
   saved with (`https://NAME/` for a server on HTTPS, `http://NAME/` otherwise), through VS Code's own prompt, and the
-  panel says it may be the console. The first run does not apply `--fix-sandbox` (it needs `sudo`): setup says what to run in a
-  terminal. A pairing's code and name are the server's; the name asked under is this computer's host name, as setup
-  makes it without a terminal (setup at a terminal lets you change it).
+  panel says it may be the console. The first run does not apply `--fix-sandbox` (it needs `sudo`): setup says what
+  to run in a terminal. A pairing's code and name are the server's; the name asked under is this computer's host name,
+  as setup makes it without a terminal (setup at a terminal lets you change it).
 
 ## The server: another one, its console, StartOS
 
@@ -171,17 +173,21 @@ there, and only the ones still needed can be done: a computer where setup ran in
 - **"Fieldbook: Open Outcrop Console"** (the palette, the status bar's menu) and **Open StartOS** on "Outcrop isn't
   answering yet". A newer Outcrop's `/health` says where its console is (`console`) and, on StartOS, where the box's
   dashboard is (`startos`). The host reads them from the `/health` it asks anyway (every ten seconds while the panel is
-  shown; once, for the command, if it has not been asked), takes only an `http:` or `https:` address on the configured
-  server's own host (any port) with no user or password, and ignores any other, saying so once in the log: `/health`
-  travels over plain HTTP. What was last seen is kept per server (VS Code's global storage, with the server it came
-  from), and checked again before use: when Outcrop isn't answering, `/health` may not answer either. They are opened
-  only by the host, through VS Code's own `openExternal`, which asks before a site the person has not trusted; the page
-  sends only the button's action. Where the server has said nothing, the console command asks in VS Code's dialog
-  whether to open the server's own page instead, said to be a guess; Open StartOS is not shown.
-- **Keys.** Two chords, neither bound by VS Code 1.106's defaults (its list of default keybindings, checked) nor by
-  the common extensions checked (Ctrl+Alt+letters are taken by several, Claude Code's among them): **Ctrl+K B** focuses the message box (anywhere but a quick pick, `!inQuickOpen`), and
-  **Ctrl+K N** starts a new session while the panel is shown (`view.fieldbook.panel.visible && !inQuickOpen`). In the
-  panel: Enter sends, Shift+Enter is a new line, Ctrl+Enter steers, Esc twice stops, Alt+A and Alt+D answer an approval.
+  shown; once, for the command, if it has not been asked: by the monitor, or straight, with the server's own
+  certificate authority, where the agent has not been started in this window), takes only an `http:` or `https:`
+  address on the configured server's own host (any port) with no user or password, and ignores any other, saying so
+  once in the log: `/health` may travel over plain HTTP. What was last seen is kept per server (VS Code's global
+  storage, with the server it came from), and checked again before use: when Outcrop isn't answering, `/health` may not
+  answer either. They are opened only by the host, through VS Code's own `openExternal`, which asks before a site the
+  person has not trusted; the page sends only the button's action. Where the server has said nothing, the console
+  command asks in VS Code's dialog whether to open the server's own page instead, said to be a guess; Open StartOS is
+  not shown.
+- **Keys.** Two chords (Cmd on macOS), neither bound by VS Code 1.106's defaults on desktop (its list of default
+  keybindings, checked) nor by the common extensions checked (Ctrl+Alt+letters are taken by several, Claude Code's
+  among them), and neither in a terminal: **Ctrl+K B** focuses the message box (`!inQuickOpen && !terminalFocus`), and
+  **Ctrl+K N** starts a new session while the panel is shown (`view.fieldbook.panel.visible && !inQuickOpen &&
+  !terminalFocus`). In the panel: Enter sends, Shift+Enter is a new line, Ctrl+Enter steers, Esc twice stops, Alt+A and
+  Alt+D answer an approval.
 
 ## Privacy
 

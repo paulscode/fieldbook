@@ -744,15 +744,16 @@ All commands are under "Fieldbook:" in the Command Palette (Ctrl+Shift+P).
 | Connect to a Server | Opens the panel's setup guide at its Connect step ([Connecting to another server](#connecting-to-another-server)). |
 | Open Outcrop Console | Opens your server's Outcrop console in the browser ([The Outcrop console](#the-outcrop-console)). |
 
-Fieldbook adds two keyboard shortcuts to VS Code, each a chord: press Ctrl+K, let go, then the letter.
+Fieldbook adds two keyboard shortcuts to VS Code, each a chord: press Ctrl+K (Cmd+K on macOS), let go, then the
+letter. Neither works while a terminal has the focus.
 
 | Key | What it does |
 | --- | --- |
 | Ctrl+K B | **Focus Message Box**: opens the panel with the focus in the message box. Anywhere but a quick pick. |
 | Ctrl+K N | **New Session**, while the Fieldbook panel is shown. |
 
-Neither is one of VS Code's own. You can change them, or bind any other command, in VS Code's Keyboard Shortcuts
-(search for "Fieldbook"). In the panel:
+Neither is one of VS Code's own on desktop. You can change them, or bind any other command, in VS Code's Keyboard
+Shortcuts (search for "Fieldbook"). In the panel:
 
 | Key | What it does |
 | --- | --- |

@@ -611,13 +611,13 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
-    'its two keys are contributed, each limited by a when clause: the panel, and a new session while the panel is shown',
+    'its two keys are contributed (Cmd on macOS), each limited by a when clause and never in a terminal: the panel, and a new session while the panel is shown',
     async () => {
       const extension = vscode.extensions.getExtension('paulscode.fieldbook')
       const manifest = extension?.packageJSON as { contributes: { keybindings: { command: string; key: string; when?: string; mac?: string }[]; menus: Record<string, { command: string; when?: string }[]> } }
       assert.deepEqual(manifest.contributes.keybindings, [
-        { command: 'fieldbook.focus', key: 'ctrl+k b', when: '!inQuickOpen' },
-        { command: 'fieldbook.newSession', key: 'ctrl+k n', when: 'view.fieldbook.panel.visible && !inQuickOpen' },
+        { command: 'fieldbook.focus', key: 'ctrl+k b', mac: 'cmd+k b', when: '!inQuickOpen && !terminalFocus' },
+        { command: 'fieldbook.newSession', key: 'ctrl+k n', mac: 'cmd+k n', when: 'view.fieldbook.panel.visible && !inQuickOpen && !terminalFocus' },
       ])
       const commands = await vscode.commands.getCommands(true)
       for (const binding of manifest.contributes.keybindings) assert.ok(commands.includes(binding.command), `${binding.command} is registered`)

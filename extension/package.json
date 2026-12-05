@@ -224,12 +224,14 @@
       {
         "command": "fieldbook.focus",
         "key": "ctrl+k b",
-        "when": "!inQuickOpen"
+        "mac": "cmd+k b",
+        "when": "!inQuickOpen && !terminalFocus"
       },
       {
         "command": "fieldbook.newSession",
         "key": "ctrl+k n",
-        "when": "view.fieldbook.panel.visible && !inQuickOpen"
+        "mac": "cmd+k n",
+        "when": "view.fieldbook.panel.visible && !inQuickOpen && !terminalFocus"
       }
     ],
     "menus": {
