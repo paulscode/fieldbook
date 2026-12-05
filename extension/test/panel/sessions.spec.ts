@@ -97,6 +97,8 @@ test("each session's actions are intents the host checks: branch, export, archiv
 test("the search box finds titles at once, and asks the host to search the sessions' words once typing pauses", async ({ page }) => {
   const panel = await openPanel(page, DARK, { clock: 'running' })
   await panel.state(fixture('sessions'))
+  // The search box takes the focus once the list is drawn: wait for it, or the first keys go elsewhere (a slow runner showed it).
+  await expect(page.getByRole('textbox', { name: 'Find a session by its title or its words' })).toBeFocused()
   await page.keyboard.type('csv')
   await expect(page.locator('.session-open')).toHaveCount(1)
   await expect(page.locator('.sessions-count')).toHaveText('1 session')
