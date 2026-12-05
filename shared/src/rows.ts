@@ -13,19 +13,25 @@ import { GOAL_ROUND_LIMIT } from './gateway/goals.ts'
 import { ALL_PRESET_IDS, DEFAULT_PRESET_ID, PRESET_PACKAGE, presetPlugins, presetRowId } from './presets.ts'
 import { sandboxRunnerCommand } from './sandbox-runner.ts'
 import type { SandboxRunnerOptions } from './sandbox-runner.ts'
+import { isSeatbeltRunner, SEATBELT_FAILURE_SIGNATURES, seatbeltRunnerCommand } from './seatbelt-runner.ts'
+import type { SeatbeltRunnerOptions } from './seatbelt-runner.ts'
 import { JsExpression } from './values.ts'
 import type { PatchValue } from './values.ts'
+
+/** What either sandbox script is made for, but the network setting: bwrap's on Linux, Seatbelt's on macOS. */
+export type SandboxRunner = Omit<SandboxRunnerOptions, 'network'> | Omit<SeatbeltRunnerOptions, 'network'>
 
 /** What the patch is made for, besides `config.json`. */
 export interface PatchOptions {
   /** Fieldbook's version. It goes to the server with each request, so its Requests page can say "Fieldbook". */
   readonly appVersion: string
   /**
-   * What Fieldbook's sandbox script is made for (sandbox-runner.ts), but the network setting, which config.json
-   * gives. The patch carries the whole script, which dsh runs every sandboxed command through. Leave it out when bwrap
-   * cannot be used on this computer; dsh then falls back to its own, weaker, sandbox.
+   * What Fieldbook's sandbox script is made for (sandbox-runner.ts on Linux, seatbelt-runner.ts on macOS), but the
+   * network setting, which config.json gives. The patch carries the whole script, which dsh runs every sandboxed
+   * command through. Leave it out when the system's sandbox cannot be used on this computer; dsh then falls back to its
+   * own, weaker, sandbox.
    */
-  readonly sandboxRunner?: Omit<SandboxRunnerOptions, 'network'> | undefined
+  readonly sandboxRunner?: SandboxRunner | undefined
   /**
    * Fieldbook's guard plugin (dsh-plugins/fieldbook-guard.mjs) as installed with the core, by absolute path
    * (install.json's core.guard): dsh loads it from there, and the check requires it at exactly that path. Every patch
@@ -201,20 +207,28 @@ function sandboxAndLimits(config: FieldbookConfig, options: PatchOptions): RowRu
       PERMISSION_PRESETS,
       "dsh's own permission presets and no default among them, so that a new session starts with the two rows above, whatever dsh's settings say",
     ),
-    ...(options.sandboxRunner === undefined
-      ? []
-      : [
-          set(
-            'sandbox',
-            {
-              runnerCommand: sandboxRunnerCommand({ ...options.sandboxRunner, network: scriptNetwork(config, options) }),
-              runnerFailureSignatures: ['bwrap: '],
-            },
-            "every sandboxed command runs through Fieldbook's script, written out here: it hides Fieldbook's folders and the services in /run and /tmp from the command, keeps the project's repository and editor settings read-only, and takes the network away unless commands are allowed it, leaving them only Fieldbook's proxy where it is on",
-          ),
-        ]),
+    ...(options.sandboxRunner === undefined ? [] : [sandboxRow(options.sandboxRunner, scriptNetwork(config, options))]),
     set('goal', { defaultMaxGoalRounds: GOAL_ROUND_LIMIT }, "dsh's default is 256 unattended rounds"),
   ]
+}
+
+/** The `sandbox` row: dsh runs every sandboxed command through Fieldbook's script, written out in it. */
+function sandboxRow(runner: SandboxRunner, network: FieldbookConfig['options']['commandsNetwork']): RowRule {
+  if (isSeatbeltRunner(runner)) {
+    return set(
+      'sandbox',
+      { runnerCommand: seatbeltRunnerCommand({ ...runner, network }), runnerFailureSignatures: [...SEATBELT_FAILURE_SIGNATURES] },
+      "every sandboxed command runs through Fieldbook's script, written out here: macOS's sandbox with Fieldbook's own profile, which hides Fieldbook's folders from the command, keeps the project's repository and editor settings read-only, keeps it from other programs and Unix sockets, and takes the network away unless commands are allowed it, leaving them only Fieldbook's proxy where it is on",
+    )
+  }
+  return set(
+    'sandbox',
+    {
+      runnerCommand: sandboxRunnerCommand({ ...runner, network }),
+      runnerFailureSignatures: ['bwrap: '],
+    },
+    "every sandboxed command runs through Fieldbook's script, written out here: it hides Fieldbook's folders and the services in /run and /tmp from the command, keeps the project's repository and editor settings read-only, and takes the network away unless commands are allowed it, leaving them only Fieldbook's proxy where it is on",
+  )
 }
 
 /**

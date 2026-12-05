@@ -20,12 +20,13 @@ import type { FieldbookPaths } from '../paths.ts'
 import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import { redactedTail, redactSecrets } from '../redact.ts'
 import { readServerCa } from '../server-ca.ts'
-import type { SandboxRunnerOptions } from '../sandbox-runner.ts'
+import type { SandboxRunner } from '../rows.ts'
+import { isSeatbeltRunner } from '../seatbelt-runner.ts'
 import { DeadlineError, withDeadline } from './deadline.ts'
 import { providerBaseUrl, runDump } from './dsh.ts'
 import type { CheckResult, DshProgram } from './dsh.ts'
 import type { CheckFinding, EnvironmentReport } from './files.ts'
-import { checkSocketsFile, readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor, writeSocketsFile } from './install.ts'
+import { checkSocketsFile, extraSocketsOf, readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor, writeSocketsFile } from './install.ts'
 import type { InstallRecord, PinFiles } from './install.ts'
 import { agentConfigHash, agentsHomeFor, dshDumpCommand, dshEnvironment, dshWebCommand } from './launch.ts'
 import type { AgentsHome } from './launch.ts'
@@ -70,7 +71,7 @@ export interface StartPlan {
   /** The sockets the sandbox script hides besides its own (install.json's), from the file it reads (socketsFileOf). */
   readonly sockets: readonly string[]
   /** What the sandbox script the patch carries is made for; `undefined` where dsh's own sandbox is used. */
-  readonly sandbox: Omit<SandboxRunnerOptions, 'network'> | undefined
+  readonly sandbox: SandboxRunner | undefined
   /** Where the running dsh must send prompts: the patch's address for Outcrop. */
   readonly providerBaseUrl: string
   /** Where Node would look for a module dsh's install leaves out: checkModuleFolders. */
@@ -157,7 +158,7 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
     patch,
     guardPlugin,
     guardSource,
-    sockets: install?.sandbox?.extraSockets ?? [],
+    sockets: extraSocketsOf(install?.sandbox ?? null),
     sandbox,
     providerBaseUrl: providerBaseUrl(config, patchOptions),
     modules: { dshRoot, nodePath, home, optionalModules: pin.optionalModules },
@@ -224,7 +225,13 @@ export async function writePlanCopies(plan: StartPlan, patchFile: string): Promi
   await writeStartPatch(patchFile, plan.patch)
   await makeRunFolder(dirname(plan.guardPlugin))
   await writeGuardCopy(plan.guardPlugin)
-  if (plan.sandbox?.socketsFile !== undefined) await writeSocketsFile({ dataDir: dirname(plan.sandbox.socketsFile) }, plan.sockets)
+  const socketsFile = socketsFileOfPlan(plan)
+  if (socketsFile !== undefined) await writeSocketsFile({ dataDir: dirname(socketsFile) }, plan.sockets)
+}
+
+/** The file of sockets the Linux script reads (macOS's sandbox reaches no socket, and has none). */
+function socketsFileOfPlan(plan: StartPlan): string | undefined {
+  return plan.sandbox === undefined || isSeatbeltRunner(plan.sandbox) ? undefined : plan.sandbox.socketsFile
 }
 
 /**
@@ -244,7 +251,7 @@ export async function checkPlanCopy(plan: StartPlan, patchFile: string): Promise
     ...(await checkStartPatch(patchFile, plan.patch)),
     ...(await checkGuardCopy(plan.guardPlugin)),
     ...(await checkGuardPlugin(plan.guardSource)),
-    ...(plan.sandbox?.socketsFile === undefined ? [] : await checkSocketsFile({ dataDir: dirname(plan.sandbox.socketsFile) }, plan.sockets)),
+    ...(socketsFileOfPlan(plan) === undefined ? [] : await checkSocketsFile({ dataDir: dirname(socketsFileOfPlan(plan) ?? '') }, plan.sockets)),
     ...(await serverCaFindings(plan)),
   ]).catch((error: unknown) => [stepFinding(error, `The privacy check could not read ${patchFile}, ${plan.guardPlugin} or ${plan.guardSource}`)])
 }

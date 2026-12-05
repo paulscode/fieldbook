@@ -43,6 +43,7 @@ import {
   readServerCa,
   readToken,
   sandboxRunnerFor,
+  extraSocketsOf,
   saveConfig,
   ServerAddressError,
   stopAgent,
@@ -1091,7 +1092,7 @@ class Setup {
     const sandbox =
       recorded.sandbox === null
         ? null
-        : { ...recorded.sandbox, extraSockets: socketsToKeep(previous?.sandbox?.extraSockets ?? [], { sockets: recorded.sandbox.extraSockets, complete: computer.sandbox.socketsComplete }, { keep: true }) }
+        : { ...recorded.sandbox, extraSockets: socketsToKeep(extraSocketsOf(previous?.sandbox ?? null), { sockets: recorded.sandbox.extraSockets, complete: computer.sandbox.socketsComplete }, { keep: true }) }
     // The note of the folders setup made (folders.ts), with install.json's copy of it before: outer folders only.
     const made = onlyOuter(this.#paths, env, [...(previous?.madeFolders ?? []), ...(await readMadeFolders(this.#paths, env)), ...(this.#options.dryRun ? this.#missingAtStart : [])])
     const record: InstallRecord = {
@@ -1108,7 +1109,7 @@ class Setup {
     const sameRecord = previous !== undefined && canonicalJson(previous) === canonicalJson(record)
     // Only sockets added to the list: written, and said, but no change to how Fieldbook is set up.
     const withoutSockets = (entry: InstallRecord): string => canonicalJson({ ...entry, sandbox: entry.sandbox === null ? null : { ...entry.sandbox, extraSockets: [] } })
-    const added = sameRecord || previous === undefined || withoutSockets(previous) !== withoutSockets(record) ? 0 : (record.sandbox?.extraSockets.length ?? 0) - (previous.sandbox?.extraSockets.length ?? 0)
+    const added = sameRecord || previous === undefined || withoutSockets(previous) !== withoutSockets(record) ? 0 : extraSocketsOf(record.sandbox).length - extraSocketsOf(previous.sandbox).length
     if (added > 0 && !this.#options.dryRun) {
       try {
         await writeInstall(this.#paths.installJson, record)
@@ -1125,7 +1126,7 @@ class Setup {
     // The list the sandbox script reads at each command's start, which refuses to run a command without it: there
     // before anything starts the agent (the supervisor writes it again before each start).
     if (!this.#options.dryRun && record.sandbox !== null) {
-      for (const dropped of await writeSocketsFile(this.#paths, record.sandbox.extraSockets)) this.#log?.line(`   | left out of the list of sockets, not being a path on one line: ${JSON.stringify(dropped)}`)
+      for (const dropped of await writeSocketsFile(this.#paths, extraSocketsOf(record.sandbox))) this.#log?.line(`   | left out of the list of sockets, not being a path on one line: ${JSON.stringify(dropped)}`)
     }
 
     const home = env['HOME']

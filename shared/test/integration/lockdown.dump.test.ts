@@ -19,7 +19,7 @@ import { checkDump, checkProfileBundles, parsePinnedDefaults, parsePinnedRows, p
 import { optionalModulesOf } from '../../src/modules.ts'
 import { generatePatch } from '../../src/patch.ts'
 import type { PatchOptions } from '../../src/rows.ts'
-import { FIXTURE_GUARD, FIXTURE_PROXY_RUNNER, FIXTURE_RUNNER } from '../fixtures/runner.ts'
+import { FIXTURE_GUARD, FIXTURE_PROXY_RUNNER, FIXTURE_RUNNER, FIXTURE_SEATBELT_PROXY_RUNNER, FIXTURE_SEATBELT_RUNNER } from '../fixtures/runner.ts'
 
 const ROOT = process.env['FIELDBOOK_DSH_ROOT'] ?? ''
 const DSH = join(ROOT, 'node_modules', '.bin', 'dsh')
@@ -132,6 +132,12 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
         }
       }
     }
+  }
+
+  // macOS's sandbox script, with each setting: the same rows, its own script.
+  for (const commandsNetwork of ['ask', 'allow', 'per-site', 'every-site'] as const) {
+    const runner = commandsNetwork === 'per-site' || commandsNetwork === 'every-site' ? FIXTURE_SEATBELT_PROXY_RUNNER : FIXTURE_SEATBELT_RUNNER
+    combinations.push([`network ${commandsNetwork}, the macOS sandbox script`, { ...base, options: { commandsNetwork, useAgentsHome: false } }, { appVersion: APP_VERSION, sandboxRunner: runner, guardPlugin: GUARD }])
   }
 
   it.each(combinations)('%s: dsh takes the patch without a warning, and the check passes', (_name, config, options) => {

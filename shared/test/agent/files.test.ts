@@ -7,11 +7,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parseAgentStatus } from '../../src/agent/client.ts'
 import { isCurrentRecord, parseAgentRecord, readAgentRecord, writeAgentRecord } from '../../src/agent/files.ts'
 import type { AgentRecord } from '../../src/agent/files.ts'
-import { checkSocketsFile, InstallError, parseInstall, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor, writeInstall, writeSocketsFile } from '../../src/agent/install.ts'
+import { checkSocketsFile, extraSocketsOf, InstallError, isSeatbeltRecord, parseInstall, PinFilesError, readInstall, readPinFiles, resolveDshLauncher, sandboxRunnerFor, writeInstall, writeSocketsFile } from '../../src/agent/install.ts'
 import { PIN_DIGEST } from '../../src/agent/pin-digest.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import { PIN_FILES, pinDigest } from '../../src/pin.ts'
 import { sandboxFolders } from '../../src/sandbox-runner.ts'
+import { seatbeltFolders } from '../../src/seatbelt-runner.ts'
 import { liveLeases, removeTimedLeases, takeLease, takeTimedLease } from '../../src/agent/leases.ts'
 import { AgentLog } from '../../src/agent/log.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from '../../src/agent/restart.ts'
@@ -162,6 +163,10 @@ describe('install.json', () => {
     [{ ...INSTALL, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [], unusable: ['allow'] } }],
     [{ ...INSTALL, sandbox: null, sandboxProblem: { kind: 'gremlins', message: 'x' } }],
     [{ ...INSTALL, sandbox: null, sandboxProblem: 'apparmor' }],
+    [{ ...INSTALL, sandbox: { seatbelt: 'sandbox-exec' } }],
+    [{ ...INSTALL, sandbox: { seatbelt: '/usr/bin/sandbox-exec', bwrap: '/usr/bin/bwrap', extraSockets: [] } }],
+    [{ ...INSTALL, sandbox: { seatbelt: '/usr/bin/sandbox-exec', extraSockets: [] } }],
+    [{ ...INSTALL, sandbox: { seatbelt: '/usr/bin/sandbox-exec', unusable: { never: 'x' } } }],
     [{ ...INSTALL, madeFolders: ['relative'] }],
     [{ ...INSTALL, madeFolders: '/home/you/.local' }],
     ['not an object'],
@@ -221,6 +226,25 @@ describe('install.json', () => {
     // Where the proxy does not work in the sandbox: the script without it, which takes the network away, never none.
     expect(sandboxRunnerFor(paths, { ...record, unusable: { 'per-site': 'no Node in the sandbox' } }, 'per-site', '/home/you', NODE)).toEqual({ bwrapPath: '/usr/bin/bwrap', ...sandboxFolders(paths), home: '/home/you', socketsFile: join(paths.dataDir, 'hidden-sockets') })
     expect(sandboxRunnerFor(paths, { ...record, unusable: { 'every-site': 'x', ask: 'y' } }, 'every-site', '/home/you', NODE)).toBeUndefined()
+  })
+
+  it("reads macOS's sandbox from install.json, and gives its script for a setting where it worked with it", () => {
+    const record = { seatbelt: '/usr/bin/sandbox-exec', unusable: { allow: 'no' } }
+    expect(parseInstall({ ...INSTALL, sandbox: record }).sandbox).toEqual(record)
+    expect(isSeatbeltRecord(record)).toBe(true)
+    expect(extraSocketsOf(record)).toEqual([])
+    expect(extraSocketsOf(null)).toEqual([])
+    expect(extraSocketsOf({ bwrap: '/usr/bin/bwrap', extraSockets: ['/a'] })).toEqual(['/a'])
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: '/Users/you/fb' })
+    const base = { kind: 'seatbelt', sandboxExecPath: '/usr/bin/sandbox-exec', ...seatbeltFolders(paths) }
+    expect(sandboxRunnerFor(paths, record, 'ask', '/Users/you', '/n')).toEqual(base)
+    expect(sandboxRunnerFor(paths, record, 'allow', '/Users/you', '/n')).toBeUndefined()
+    for (const network of ['per-site', 'every-site'] as const) {
+      expect(sandboxRunnerFor(paths, record, network, '/Users/you', '/n')).toEqual({ ...base, proxy: { portsDir: join(paths.dataDir, 'proxy') } })
+      // Where the proxy did not work: the script without it, which takes the network away, never none.
+      expect(sandboxRunnerFor(paths, { ...record, unusable: { [network]: 'x' } }, network, '/Users/you', '/n')).toEqual(base)
+      expect(sandboxRunnerFor(paths, { ...record, unusable: { [network]: 'x', ask: 'y' } }, network, '/Users/you', '/n')).toBeUndefined()
+    }
   })
 
   it("checks the list of sockets the sandbox script reads: the person's plain file, mode 0600, as install.json has it", async () => {

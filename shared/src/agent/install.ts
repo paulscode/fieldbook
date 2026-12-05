@@ -14,8 +14,10 @@ import type { PinnedRow } from '../lockdown.ts'
 import type { FieldbookPaths } from '../paths.ts'
 import { PIN_FILES, pinDigestOf, readPinBytes } from '../pin.ts'
 import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
+import type { SandboxRunner } from '../rows.ts'
 import { sandboxFolders } from '../sandbox-runner.ts'
-import type { SandboxRunnerOptions } from '../sandbox-runner.ts'
+import { seatbeltFolders } from '../seatbelt-runner.ts'
+import type { SeatbeltRunnerOptions } from '../seatbelt-runner.ts'
 import { PIN_DIGEST } from './pin-digest.ts'
 import { realPath } from '../own-folders.ts'
 
@@ -61,7 +63,7 @@ export interface InstallRecord {
    * the script to hide from commands, which setup and `fieldbook doctor` fill with what `findReachableSockets`
    * finds; empty when install.json leaves them out.
    */
-  readonly sandbox: SandboxRecord | null
+  readonly sandbox: SandboxRecord | SeatbeltRecord | null
   /** Why there is no sandbox script, where `sandbox` is null: what setup found when it tried bwrap. */
   readonly sandboxProblem?: SandboxProblem
   /**
@@ -82,6 +84,25 @@ export interface InstallRecord {
  * extension's first run, in the same words.
  */
 export const DSH_DOWNLOAD = 'about 300 MB to download, 1.3 GB on disk, about two minutes'
+
+/**
+ * The sandbox script on macOS, where setup found that sandbox-exec works with Fieldbook's profile (seatbelt-runner.ts):
+ * the sandbox-exec it tried, and the settings the script failed with, as for bwrap.
+ */
+export interface SeatbeltRecord {
+  readonly seatbelt: string
+  readonly unusable?: Readonly<Partial<Record<CommandsNetwork, string>>>
+}
+
+/** Whether install.json's sandbox is macOS's (Seatbelt) rather than bwrap's. */
+export function isSeatbeltRecord(sandbox: SandboxRecord | SeatbeltRecord): sandbox is SeatbeltRecord {
+  return 'seatbelt' in sandbox
+}
+
+/** The sockets install.json lists for the Linux script to hide: none for macOS's sandbox, which reaches no socket. */
+export function extraSocketsOf(sandbox: InstallRecord['sandbox']): readonly string[] {
+  return sandbox === null || isSeatbeltRecord(sandbox) ? [] : sandbox.extraSockets
+}
 
 /** The sandbox script where bwrap works: see InstallRecord. */
 export interface SandboxRecord {
@@ -126,8 +147,9 @@ export function sandboxRunnerFor(
   network: CommandsNetwork,
   home: string | undefined,
   nodePath: string,
-): Omit<SandboxRunnerOptions, 'network'> | undefined {
+): SandboxRunner | undefined {
   if (sandbox === null) return undefined
+  if (isSeatbeltRecord(sandbox)) return seatbeltRunnerFor(paths, sandbox, network)
   // "Ask per site" or "Every site" where the proxy could not be made to work in the sandbox: the script without it,
   // which takes the network away ("Off"), rather than none, which would leave commands the network.
   if (throughProxy(network) && sandbox.unusable?.[network] !== undefined && sandbox.unusable.ask === undefined) {
@@ -141,6 +163,17 @@ export function sandboxRunnerFor(
     socketsFile: socketsFileOf(paths),
     ...(throughProxy(network) ? { proxy: { socketsDir: proxySocketsDir(paths), nodePath } } : {}),
   }
+}
+
+/**
+ * The Seatbelt script's options (seatbelt-runner.ts), as sandboxRunnerFor's for bwrap: with a proxy setting the
+ * script failed with, the script that takes the network away, where that one works.
+ */
+function seatbeltRunnerFor(paths: FieldbookPaths, sandbox: SeatbeltRecord, network: CommandsNetwork): Omit<SeatbeltRunnerOptions, 'network'> | undefined {
+  const base = { kind: 'seatbelt' as const, sandboxExecPath: sandbox.seatbelt, ...seatbeltFolders(paths) }
+  if (throughProxy(network) && sandbox.unusable?.[network] !== undefined && sandbox.unusable.ask === undefined) return base
+  if (sandbox.unusable?.[network] !== undefined) return undefined
+  return { ...base, ...(throughProxy(network) ? { proxy: { portsDir: proxySocketsDir(paths) } } : {}) }
 }
 
 /**
@@ -244,7 +277,10 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
     sandboxRecord = null
   } else {
     const fields = typeof sandbox === 'object' ? (sandbox as Record<string, unknown>) : {}
+    const seatbelt = fields['seatbelt']
     const bwrap = fields['bwrap']
+    if (seatbelt !== undefined) sandboxRecord = parseSeatbelt(fields, problem)
+    else {
     if (typeof bwrap !== 'string' || !isAbsolute(bwrap)) throw problem('does not say whether the sandbox script is in use, or with which bwrap')
     const extraSockets = fields['extraSockets'] ?? []
     const usable = Array.isArray(extraSockets) && extraSockets.every((socket) => typeof socket === 'string' && isAbsolute(socket) && !/[\n\r\0]/.test(socket))
@@ -252,6 +288,7 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
     const unusable = parseUnusable(fields['unusable'])
     if (unusable === false) throw problem('lists settings the sandbox script failed with in a form Fieldbook does not know')
     sandboxRecord = { bwrap, extraSockets: extraSockets as string[], ...(unusable === undefined ? {} : { unusable }) }
+    }
   }
   const sandboxProblem = record['sandboxProblem']
   if (sandboxProblem !== undefined && !isSandboxProblem(sandboxProblem)) throw problem('says why there is no sandbox in a form Fieldbook does not know')
@@ -271,6 +308,17 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
     ...(madeFolders === undefined ? {} : { madeFolders: [...(madeFolders as string[])] }),
     ...(apparmorProfile === true ? { apparmorProfile } : {}),
   }
+}
+
+/** install.json's sandbox on macOS: `{seatbelt, unusable?}`, and nothing of bwrap's. */
+function parseSeatbelt(fields: Record<string, unknown>, problem: (what: string) => Error): SeatbeltRecord {
+  const seatbelt = fields['seatbelt']
+  if (typeof seatbelt !== 'string' || !isAbsolute(seatbelt) || fields['bwrap'] !== undefined || fields['extraSockets'] !== undefined) {
+    throw problem('does not say whether the sandbox script is in use, or with which sandbox-exec')
+  }
+  const unusable = parseUnusable(fields['unusable'])
+  if (unusable === false) throw problem('lists settings the sandbox script failed with in a form Fieldbook does not know')
+  return { seatbelt, ...(unusable === undefined ? {} : { unusable }) }
 }
 
 /** @returns the settings and why, `undefined` when there are none, or `false` when it is not such a list. */

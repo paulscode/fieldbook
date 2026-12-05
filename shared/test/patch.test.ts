@@ -10,6 +10,9 @@ import { allRules, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel } f
 import type { PatchOptions } from '../src/rows.ts'
 import { fieldbookPaths } from '../src/paths.ts'
 import { sandboxFolders, sandboxRunnerCommand } from '../src/sandbox-runner.ts'
+import { seatbeltRunnerCommand } from '../src/seatbelt-runner.ts'
+import type { SeatbeltRunnerOptions } from '../src/seatbelt-runner.ts'
+import { FIXTURE_SEATBELT_PROXY_RUNNER, FIXTURE_SEATBELT_RUNNER } from './fixtures/runner.ts'
 import { JsExpression } from '../src/values.ts'
 
 // "Off": the setting the fixtures and the golden files were made with.
@@ -92,6 +95,10 @@ describe('the generated patch, byte for byte', () => {
     ['patch-web.yml', withOptions({ webSearch: true }), OPTIONS],
     // Without a sandbox script (no usable bwrap), but with the guard, as on such a computer.
     ['patch-no-sandbox.yml', CONFIG, { appVersion: '0.1.0', guardPlugin: GUARD }],
+    // macOS's sandbox script, with each kind of setting.
+    ['patch-macos-ask.yml', CONFIG, { ...OPTIONS, sandboxRunner: FIXTURE_SEATBELT_RUNNER }],
+    ['patch-macos-allow.yml', withOptions({ commandsNetwork: 'allow' }), { ...OPTIONS, sandboxRunner: FIXTURE_SEATBELT_RUNNER }],
+    ['patch-macos-per-site.yml', withOptions({ commandsNetwork: 'per-site' }), { ...OPTIONS, sandboxRunner: FIXTURE_SEATBELT_PROXY_RUNNER }],
   ]
   it.each(golden)('%s', (name, config, options) => {
     const file = fileURLToPath(new URL(`./golden/${name}`, import.meta.url))
@@ -347,6 +354,15 @@ describe('the sandbox row, and the sentences about the repository and the networ
     }
     // As a block, line by line, as the script is written.
     expect(generatePatch(CONFIG, OPTIONS)).toContain(`    runnerCommand:\n      - "/bin/sh"\n      - "-c"\n      - |\n        # Fieldbook's sandbox script, generated`)
+  })
+
+  it("runs commands through macOS's script, with sandbox-exec's failures as dsh's sign that the sandbox failed", () => {
+    for (const network of ['ask', 'allow'] as const) {
+      const runnerCommand = seatbeltRunnerCommand({ ...FIXTURE_SEATBELT_RUNNER, network } as SeatbeltRunnerOptions)
+      expect(sandbox(withOptions({ commandsNetwork: network }), { ...OPTIONS, sandboxRunner: FIXTURE_SEATBELT_RUNNER })).toEqual([{ id: 'sandbox', config: { runnerCommand, runnerFailureSignatures: ['sandbox-exec: '] } }])
+    }
+    // A proxy setting with no folder of ports: the script that takes the network away.
+    expect(generatePatch(withOptions({ commandsNetwork: 'per-site' }), { ...OPTIONS, sandboxRunner: FIXTURE_SEATBELT_RUNNER })).toBe(generatePatch(CONFIG, { ...OPTIONS, sandboxRunner: FIXTURE_SEATBELT_RUNNER }))
   })
 
   it('sets no sandbox row without a script', () => {
