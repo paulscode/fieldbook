@@ -5,7 +5,8 @@
 //
 // Whatever starts a supervisor clears it (the supervisor itself, once it serves: supervisor.ts; and `fieldbook agent
 // start`); a window that finds it, and no agent running, says the agent is stopped instead of starting it.
-import { readFile, rm, writeFile, rename } from 'node:fs/promises'
+import { readFile, rm, rename } from 'node:fs/promises'
+import { writeOwnFile } from '../own-folders.ts'
 import { join } from 'node:path'
 import type { FieldbookPaths } from '../paths.ts'
 import { makeRunFolder } from './run-folder.ts'
@@ -32,7 +33,7 @@ export async function markStoppedOnPurpose(paths: FieldbookPaths, by: string, no
   await makeRunFolder(paths.runDir)
   const file = stoppedOnPurposePath(paths)
   const temporary = `${file}.${process.pid}.tmp`
-  await writeFile(temporary, `${JSON.stringify({ at: now, by } satisfies StoppedOnPurpose)}\n`, { mode: 0o600 })
+  await writeOwnFile(temporary, `${JSON.stringify({ at: now, by } satisfies StoppedOnPurpose)}\n`)
   await rename(temporary, file)
 }
 

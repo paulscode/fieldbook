@@ -1,6 +1,7 @@
 // run/agent.log: dsh's output and the supervisor's own notes, with every token redacted, and every value it is told
 // to hide (the secret dsh signs its sign-in cookies with), capped in size.
-import { appendFileSync, renameSync, statSync } from 'node:fs'
+import { closeSync, renameSync, statSync, writeSync } from 'node:fs'
+import { openOwnFileSync } from '../own-folders.ts'
 import { LineRedactor, REDACTED, redactSecrets } from '../redact.ts'
 
 /** The shortest value {@link AgentLog.hide} takes: hiding a shorter one could blank out ordinary words. */
@@ -103,7 +104,13 @@ export class AgentLog {
         renameSync(this.file, `${this.file}.1`)
         this.#size = 0
       }
-      appendFileSync(this.file, text, { mode: 0o600 })
+      // Not through a link at its name, nor into a file that is not a plain one of this user's (own-folders.ts).
+      const fd = openOwnFileSync(this.file, 'append')
+      try {
+        writeSync(fd, text)
+      } finally {
+        closeSync(fd)
+      }
       this.#size += bytes
     } catch {
       // The log is a convenience; the agent keeps running without it.

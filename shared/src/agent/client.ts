@@ -2,8 +2,7 @@
 // the control socket; hold a lease while in use; ask for its status; stop it. The agent is looked for where
 // agent.where says it runs, which may be another runtime folder than this process's own (where.ts).
 import { spawn } from 'node:child_process'
-import { open, realpath } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { realpath } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isOwnRunDir } from '../paths.ts'
 import type { FieldbookPaths } from '../paths.ts'
@@ -17,7 +16,7 @@ import { waitForExit } from './processes.ts'
 import type { AgentStatus } from './supervisor.ts'
 import { makeRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
 import { isLive, locateAgent, readWhere, thisMachine } from './where.ts'
-import { makeOwnFolder } from '../own-folders.ts'
+import { openOwnFile } from '../own-folders.ts'
 
 export type AgentErrorCode =
   /** The agent is not running because a check failed or Fieldbook is not set up; `findings` says what. */
@@ -219,8 +218,8 @@ async function startSupervisor(files: AgentFiles, options: FindOrStartOptions): 
     if (error instanceof RunFolderError) throw new AgentError('start-failed', error.message)
     throw error
   }
-  await makeOwnFolder(dirname(files.log))
-  const log = await open(files.log, 'a', 0o600)
+  // Not through a link at its name, nor into a file that is not a plain one of this user's (own-folders.ts).
+  const log = await openOwnFile(files.log, 'append')
   const state = { exited: false }
   try {
     const child = spawn(options.supervisor.command, [...options.supervisor.args], {

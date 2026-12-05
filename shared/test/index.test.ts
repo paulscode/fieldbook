@@ -113,7 +113,10 @@ const PUBLIC_API: string[] = [
   'forgetOwnFolders',
   'makeOwnFolder',
   'makeOwnFolderSync',
+  'openOwnFile',
+  'openOwnFileSync',
   'OwnFolderError',
+  'writeOwnFile',
   // session-folder
   'checkSessionFolder',
   // modules
