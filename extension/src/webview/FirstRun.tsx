@@ -202,9 +202,10 @@ function ConnectForm({ view, send }: { view: FirstRunView; send: (intent: Intent
   const [server, setServer] = useState(connect.server === undefined ? '' : new URL(connect.server).host)
   const [network, setNetwork] = useState<NetworkChoice>(connect.network)
   const [webSearch, setWebSearch] = useState(connect.webSearch)
+  const [allowSwitch, setAllowSwitch] = useState(connect.allowSwitch === true)
   const submit = (): void => {
     if (server.trim() === '') return
-    send({ type: 'setupConnect', server: server.trim(), network, webSearch })
+    send({ type: 'setupConnect', server: server.trim(), network, webSearch, ...(allowSwitch ? { allowSwitch } : {}) })
   }
   // No <form>: the page has none, so nothing can navigate it. Enter in the field connects, as a form's would.
   return (
@@ -246,6 +247,13 @@ function ConnectForm({ view, send }: { view: FirstRunView; send: (intent: Intent
           <span className="muted choice-about"> Off unless you turn it on. On, your server’s web tools can be turned on folder by folder; pairing asks for them too. Choosing it is confirmed in VS Code’s own dialog.</span>
         </span>
       </label>
+      <label className="choice">
+        <input type="checkbox" checked={allowSwitch} onChange={(event) => setAllowSwitch(event.target.checked)} />
+        <span>
+          Allow this computer to switch the server’s model
+          <span className="muted choice-about"> Off unless you turn it on. On, pairing asks the server that this computer may switch its model, for everyone using it, from the server menu; the console’s approver can leave that out, and the server’s owner must allow apps to switch.</span>
+        </span>
+      </label>
       <div className="actions">
         <button type="button" disabled={server.trim() === ''} onClick={submit}>
           Connect
@@ -285,7 +293,7 @@ function Pairing({ view, send }: { view: FirstRunView; send: (intent: Intent) =>
         </div>
       </dl>
       <p className="muted">
-        In the console, open Connect → Pair a device, and type the code’s last four characters. It asks to use {pairing.web ? 'the model and the web tools' : 'the model'}.
+        In the console, open Connect → Pair a device, and type the code’s last four characters. It asks to use {pairing.web ? 'the model and the web tools' : 'the model'}{pairing.switch === true ? ', and to switch the server’s model' : ''}.
       </p>
       <p>{left > 0 ? <>Waiting for approval… {clock(left)} left</> : 'The request has ended: it was not approved in time.'}</p>
       <p className="muted">“Open the server’s page” opens the server’s own address, which may be its console.</p>

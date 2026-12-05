@@ -201,6 +201,8 @@ describe('what the page may send for the first run', () => {
     expect(intent({ type: 'setupConnect', server: 'your-server.local', network: 'per-site', webSearch: 'yes' })).toBeUndefined()
     expect(intent({ type: 'setupConnect', server: '', network: 'per-site', webSearch: false })).toBeUndefined()
     expect(intent({ type: 'setupConnect', server: 'x'.repeat(301), network: 'per-site', webSearch: false })).toBeUndefined()
+    expect(intent({ type: 'setupConnect', server: 'your-server.local', network: 'per-site', webSearch: false, allowSwitch: true })).toEqual({ type: 'intent', intent: { type: 'setupConnect', server: 'your-server.local', network: 'per-site', webSearch: false, allowSwitch: true } })
+    expect(intent({ type: 'setupConnect', server: 'your-server.local', network: 'per-site', webSearch: false, allowSwitch: 'yes' })).toBeUndefined()
     expect(intent({ type: 'setupRetry', step: 'check' })).toBeUndefined()
     expect(intent({ type: 'showPrivacy', show: true })).toEqual({ type: 'intent', intent: { type: 'showPrivacy', show: true } })
   })

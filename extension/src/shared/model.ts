@@ -1008,8 +1008,10 @@ export interface FirstRunView {
     /** The choices the connection was made with, or the defaults (setup's): "Ask per site", web search off. */
     readonly network: NetworkChoice
     readonly webSearch: boolean
+    /** Pairing asks that this computer may switch the server's model too (setup's --allow-switch); off unless chosen. */
+    readonly allowSwitch?: boolean | undefined
     /** Waiting for the approval in the console: the code and name setup asked under, and when the request ends. */
-    readonly pairing: { readonly code: string; readonly name: string; readonly host: string; readonly expiresAt: number; readonly web: boolean } | undefined
+    readonly pairing: { readonly code: string; readonly name: string; readonly host: string; readonly expiresAt: number; readonly web: boolean; readonly switch?: boolean | undefined } | undefined
     /** What setup is doing, while it runs and is not waiting for the approval. */
     readonly doing: string | undefined
     readonly problem: SetupProblem | undefined

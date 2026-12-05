@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { defaultConfig, fieldbookPaths, parseHealth, saveConfig, writeToken } from '@fieldbook/shared'
 import type { FieldbookPaths, OutcropHealth } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { checkLines, EVERY_SITE_DIALOG, FirstRun, PER_SITE_DIALOG, PLAIN_HTTP_DIALOG, readSaved, WEB_SEARCH_DIALOG, whatExists } from '../../src/host/install/firstrun.ts'
+import { checkLines, EVERY_SITE_DIALOG, FirstRun, PER_SITE_DIALOG, PLAIN_HTTP_DIALOG, readSaved, SWITCH_SCOPE_HOW, WEB_SEARCH_DIALOG, whatExists } from '../../src/host/install/firstrun.ts'
 import type { FirstRunEnvironment, Saved, SetupChild } from '../../src/host/install/firstrun.ts'
 import pin from '../../../pin/pin.json' with { type: 'json' }
 
@@ -35,7 +35,7 @@ beforeEach(() => {
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
-function setup(options: { health?: OutcropHealth | Error; answers?: boolean[]; installed?: boolean; server?: boolean; saved?: Saved; seed?: { webSearch?: boolean } } = {}) {
+function setup(options: { health?: OutcropHealth | Error; answers?: boolean[]; installed?: boolean; server?: boolean; saved?: Saved; seed?: { webSearch?: boolean; allowSwitch?: boolean } } = {}) {
   const runs: Played[] = []
   const dialogs: { message: string; detail: string; action: string }[] = []
   const details: string[] = []
@@ -375,6 +375,29 @@ describe('the first run: connecting', () => {
     // "How to grant it": web search on in the form, whatever config.json holds.
     expect(setup({ seed: { webSearch: true } }).firstRun.view().connect.webSearch).toBe(true)
     expect(setup({ saved: { server: undefined, network: 'ask', webSearch: false } }).firstRun.view().connect.network).toBe('ask')
+  })
+
+  it("asks to switch the server's model only when the person ticks it, and opens with it ticked from the server menu", async () => {
+    const off = setup({ installed: true, answers: [true] })
+    const plain = off.firstRun.connect('your-server.local', 'per-site', false)
+    await settle()
+    await settle()
+    expect(off.runs[0]?.args).not.toContain('--allow-switch')
+    off.firstRun.cancel()
+    await plain
+    const on = setup({ installed: true, answers: [true] })
+    const asking = on.firstRun.connect('your-server.local', 'per-site', false, true)
+    await settle()
+    await settle()
+    expect(on.runs[0]?.args).toEqual(['--server', 'http://your-server.local:8080', '--network', 'per-site', '--web-search', 'off', '--allow-switch', '--yes', '--events', '--pair'])
+    on.runs[0]?.out({ type: 'step', step: 4, title: 'The token' })
+    on.runs[0]?.out({ type: 'pairing', host: 'your-server.local', code: 'WXYZ-4821', name: 'my-laptop', wants: ['inference', 'switch'], expiresAt: 1_600_000 })
+    expect(on.firstRun.view().connect).toMatchObject({ allowSwitch: true, pairing: { web: false, switch: true } })
+    on.firstRun.cancel()
+    await asking
+    const seeded = setup({ seed: { allowSwitch: true } }).firstRun.view().connect
+    expect(seeded).toMatchObject({ allowSwitch: true, problem: { text: SWITCH_SCOPE_HOW } })
+    expect(setup().firstRun.view().connect.allowSwitch).toBeUndefined()
   })
 })
 

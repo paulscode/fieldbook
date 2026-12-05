@@ -201,7 +201,7 @@ export type Intent =
    * The first run: connect to the server named, with these choices: pairing where the server can, otherwise the page is
    * asked for a token. Every site, and web search on, are asked first in VS Code's own dialog.
    */
-  | { readonly type: 'setupConnect'; readonly server: string; readonly network: NetworkChoice; readonly webSearch: boolean }
+  | { readonly type: 'setupConnect'; readonly server: string; readonly network: NetworkChoice; readonly webSearch: boolean; readonly allowSwitch?: boolean }
   /** The first run: paste a token instead of pairing (pairing, if it waits, is stopped). */
   | { readonly type: 'setupPaste' }
   /**
@@ -753,9 +753,11 @@ function parseIntent(value: unknown): Intent | undefined {
       const server = value['server']
       const network = value['network']
       const webSearch = value['webSearch']
+      const allowSwitch = value['allowSwitch']
       if (typeof server !== 'string' || server.trim() === '' || server.length > MAX_SERVER_LENGTH) return undefined
       if ((network !== 'per-site' && network !== 'every-site' && network !== 'ask') || typeof webSearch !== 'boolean') return undefined
-      return { type: 'setupConnect', server, network, webSearch }
+      if (allowSwitch !== undefined && typeof allowSwitch !== 'boolean') return undefined
+      return { type: 'setupConnect', server, network, webSearch, ...(allowSwitch === true ? { allowSwitch } : {}) }
     }
     case 'setupToken': {
       const token = value['token']

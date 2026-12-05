@@ -757,7 +757,7 @@ export class FieldbookHost {
           await this.#firstRun?.install()
           return
         case 'setupConnect':
-          await this.#firstRun?.connect(intent.server, intent.network, intent.webSearch)
+          await this.#firstRun?.connect(intent.server, intent.network, intent.webSearch, intent.allowSwitch === true)
           return
         case 'setupPaste':
           await this.#firstRun?.paste()
@@ -3274,7 +3274,7 @@ export class FieldbookHost {
    * Show the first run (or keep it): only after the folder's own checks (a folder is open and trusted), with what
    * exists ticked. `false` where it cannot run here (no setup to run, or no usable folder).
    */
-  async #beginFirstRun(seed: { readonly webSearch?: boolean } = {}): Promise<boolean> {
+  async #beginFirstRun(seed: { readonly webSearch?: boolean; readonly allowSwitch?: boolean } = {}): Promise<boolean> {
     const spawnSetup = this.#setup.spawnSetup
     if (spawnSetup === undefined || this.#env.folder().kind !== 'ok') return false
     if (this.#firstRun === undefined) {

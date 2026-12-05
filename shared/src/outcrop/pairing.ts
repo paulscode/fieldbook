@@ -29,8 +29,11 @@ export const MAX_POLL_MS = 30_000
 /** A code as Outcrop makes one: two groups of four characters. Anything else from a server is not shown. */
 const CODE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/
 
-/** What a computer may ask for: the model; `web` also for the web tools. */
-export type PairWants = readonly ['inference'] | readonly ['inference', 'web']
+/**
+ * What a computer may ask for: the model; `web` also for the web tools; `switch` also to switch the server's model for
+ * everyone (only from servers whose /health lists `switch`: older ones refuse the request with it).
+ */
+export type PairWants = readonly ['inference'] | readonly ['inference', 'web'] | readonly ['inference', 'switch'] | readonly ['inference', 'web', 'switch']
 
 /** Whether a server can pair: its /health lists `pairing`. */
 export function canPair(health: OutcropHealth): boolean {
@@ -121,7 +124,7 @@ export async function askToPair(serverUrl: string, ask: { readonly name: string;
     secret,
     // The name shown is the server's only when it is one a token can have; otherwise the one asked under.
     name: typeof answer['name'] === 'string' && isPairingName(answer['name']) ? answer['name'] : ask.name,
-    wants: (strings(answer['wants']) ?? [...(ask.wants ?? ['inference'])]).filter((want) => want === 'inference' || want === 'web'),
+    wants: (strings(answer['wants']) ?? [...(ask.wants ?? ['inference'])]).filter((want) => want === 'inference' || want === 'web' || want === 'switch'),
     expiresAt: now() + Math.min(expiresIn * 1000, MAX_WINDOW_MS),
     pollS: pollSeconds(wholeOrNull(answer['poll_s'])),
   }

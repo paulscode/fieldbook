@@ -109,6 +109,12 @@ describe('asking to pair', () => {
     expect(await askToPair(url, { name: 'my-laptop' })).toMatchObject({ name: 'my-laptop', wants: ['inference'] })
   })
 
+  it('asks for the switch scope when told to, and shows it among what the server says the request wants', async () => {
+    answer = () => ({ status: 201, body: { ...ASKED, wants: ['inference', 'web', 'switch'] } })
+    expect(await askToPair(url, { name: 'my-laptop', wants: ['inference', 'web', 'switch'] })).toMatchObject({ wants: ['inference', 'web', 'switch'] })
+    expect(seen.at(-1)).toMatchObject({ body: { name: 'my-laptop', wants: ['inference', 'web', 'switch'] } })
+  })
+
   it("keeps a request no longer than a window lasts, whatever the server says is left", async () => {
     answer = () => ({ status: 201, body: { ...ASKED, expires_in: 1e308 } })
     expect((await askToPair(url, { name: 'my-laptop' }, {}, () => 0)).expiresAt).toBe(10 * 60_000)

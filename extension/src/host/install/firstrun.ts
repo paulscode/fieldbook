@@ -224,6 +224,10 @@ export const WEB_SEARCH_DIALOG = {
 export const WEB_SCOPE_HOW =
   "This computer's token doesn't include web search. Connect again with web search on: pairing asks the server for the web tools, and the console's approver grants them. Or, in the Outcrop console, open Access, edit this computer's token and give it the web scope; check too that Settings → Chat has Internet access on."
 
+/** What the form says when it opens from the server menu for a token that may not switch the server's model. */
+export const SWITCH_SCOPE_HOW =
+  "This computer's token may not switch the server's model. Connect again with \"Allow this computer to switch the server's model\" on: pairing asks the server for it, and the console's approver grants it. Or, in the Outcrop console, edit this computer's token and give it \"Switch the model\". The server's owner must also allow apps to switch it (Apps may switch the model)."
+
 /** The modal dialog before plain HTTP is kept, where the server offers HTTPS. */
 export const PLAIN_HTTP_DIALOG = {
   message: 'Use plain HTTP with this server?',
@@ -277,6 +281,7 @@ interface Connection {
   readonly server: string
   readonly network: NetworkChoice
   readonly webSearch: boolean
+  readonly allowSwitch?: boolean | undefined
 }
 
 export class FirstRun {
@@ -322,9 +327,10 @@ export class FirstRun {
 
   /**
    * @param saved - the choices config.json holds (readSaved); none on a first install.
-   * @param seed - what the form starts with besides: web search on, for "How to grant it" (a token without web search).
+   * @param seed - what the form starts with besides: web search on, for "How to grant it" (a token without web search);
+   * switching the model allowed, for the server menu's "How to allow it" (a token without the switch scope).
    */
-  constructor(env: FirstRunEnvironment, existing: Existing, saved: Saved = { server: undefined, network: undefined, webSearch: false }, seed: { readonly webSearch?: boolean } = {}) {
+  constructor(env: FirstRunEnvironment, existing: Existing, saved: Saved = { server: undefined, network: undefined, webSearch: false }, seed: { readonly webSearch?: boolean; readonly allowSwitch?: boolean } = {}) {
     this.#env = env
     this.#installed = existing.installed
     this.#alreadyInstalled = existing.installed
@@ -336,6 +342,7 @@ export class FirstRun {
       server: saved.server,
       network: saved.network ?? 'per-site',
       webSearch: seed.webSearch ?? saved.webSearch,
+      ...(seed.allowSwitch === true ? { allowSwitch: true, problem: { text: SWITCH_SCOPE_HOW, fix: [], actions: [] } } : {}),
       ...(seed.webSearch === true ? { problem: { text: WEB_SCOPE_HOW, fix: [], actions: [] } } : {}),
     }
   }
@@ -429,7 +436,7 @@ export class FirstRun {
    * Step 2: connect to the server the person named, with their choices. "Every site" and web search on are asked in
    * VS Code's own dialog first. Pairing where the server can pair; otherwise the page asks for a token.
    */
-  async connect(server: string, network: NetworkChoice, webSearch: boolean): Promise<void> {
+  async connect(server: string, network: NetworkChoice, webSearch: boolean, allowSwitch = false): Promise<void> {
     if (this.#child !== undefined || !this.#installed) return
     let normalized: string
     try {
@@ -451,12 +458,12 @@ export class FirstRun {
     if (network === 'per-site' && was !== undefined && was < WIDENESS['per-site'] && !(await this.#confirm(PER_SITE_DIALOG.message, PER_SITE_DIALOG.detail, PER_SITE_DIALOG.action))) return
     if (webSearch && !this.#saved.webSearch && !(await this.#confirm(WEB_SEARCH_DIALOG.message, WEB_SEARCH_DIALOG.detail, WEB_SEARCH_DIALOG.action))) return
     if (this.#child !== undefined || this.#disposed) return
-    this.#asked = { server: normalized, network, webSearch }
+    this.#asked = { server: normalized, network, webSearch, allowSwitch }
     this.#pasted = undefined
     this.#compare = undefined
     this.#tokenStored = false
     this.#check = { state: 'todo', lines: [] }
-    this.#connect = { state: 'running', how: undefined, server: normalized, network, webSearch, pairing: undefined, doing: 'Asking the server whether it can pair', problem: undefined }
+    this.#connect = { state: 'running', how: undefined, server: normalized, network, webSearch, allowSwitch, pairing: undefined, doing: 'Asking the server whether it can pair', problem: undefined }
     this.#env.changed()
     let health: OutcropHealth
     try {
@@ -577,7 +584,7 @@ export class FirstRun {
       this.#env.changed()
       return
     }
-    const args = ['--server', asked.server, '--network', asked.network === 'ask' ? 'off' : asked.network, '--web-search', asked.webSearch ? 'on' : 'off', '--yes', '--events', ...extra]
+    const args = ['--server', asked.server, '--network', asked.network === 'ask' ? 'off' : asked.network, '--web-search', asked.webSearch ? 'on' : 'off', ...(asked.allowSwitch === true ? ['--allow-switch'] : []), '--yes', '--events', ...extra]
     if (how === 'pair') args.push('--pair')
     if (how === 'token') args.push('--token-stdin')
     const token = how === 'token' ? this.#pasted : undefined
@@ -591,7 +598,7 @@ export class FirstRun {
       if (event?.type === 'pairing') {
         this.#connect = {
           ...this.#connect,
-          pairing: { code: String(event['code']), name: String(event['name']), host: String(event['host']), expiresAt: Number(event['expiresAt']), web: Array.isArray(event['wants']) && (event['wants'] as unknown[]).includes('web') },
+          pairing: { code: String(event['code']), name: String(event['name']), host: String(event['host']), expiresAt: Number(event['expiresAt']), web: Array.isArray(event['wants']) && (event['wants'] as unknown[]).includes('web'), switch: Array.isArray(event['wants']) && (event['wants'] as unknown[]).includes('switch') },
           doing: undefined,
         }
         return

@@ -46,10 +46,11 @@ test("sends the server and the choices as the person made them, by keyboard, wit
   await expect(page.locator('.step').first()).toContainText('Installed already: Fieldbook’s setup has been run on this computer.')
   await expect(page.getByRole('radio', { name: /^Ask per site \(recommended\)/ })).toBeChecked()
   await expect(page.getByRole('checkbox', { name: /^Web search/ })).not.toBeChecked()
+  await expect(page.getByRole('checkbox', { name: /^Allow this computer to switch the server’s model/ })).not.toBeChecked()
   await expect(page.getByRole('button', { name: 'Connect' })).toBeDisabled()
   await page.getByRole('textbox', { name: 'Its name or address' }).focus()
   await page.keyboard.type('YOUR-SERVER.local')
-  // The radio group, then the box, then Connect: all by the keyboard.
+  // The radio group, then the boxes, then Connect: all by the keyboard.
   await page.keyboard.press('Tab')
   await expect(page.getByRole('radio', { name: /^Ask per site/ })).toBeFocused()
   await page.keyboard.press('ArrowDown')
@@ -58,9 +59,20 @@ test("sends the server and the choices as the person made them, by keyboard, wit
   await expect(page.getByRole('checkbox', { name: /^Web search/ })).toBeFocused()
   await page.keyboard.press('Space')
   await page.keyboard.press('Tab')
+  // Switching the server's model: off unless ticked, and left so here.
+  await expect(page.getByRole('checkbox', { name: /^Allow this computer to switch the server’s model/ })).toBeFocused()
+  await page.keyboard.press('Tab')
   await expect(page.getByRole('button', { name: 'Connect' })).toBeFocused()
   await page.keyboard.press('Enter')
   expect(await panel.intents()).toEqual([{ type: 'setupConnect', server: 'YOUR-SERVER.local', network: 'every-site', webSearch: true }])
+})
+
+test("asks that this computer may switch the server's model only when its box is ticked", async ({ page }) => {
+  const panel = await panelWith(page, fixture('first-run-connect'))
+  await page.getByRole('textbox', { name: 'Its name or address' }).fill('YOUR-SERVER.local')
+  await page.getByRole('checkbox', { name: /^Allow this computer to switch the server’s model/ }).check()
+  await page.getByRole('button', { name: 'Connect' }).click()
+  expect(await panel.intents()).toEqual([{ type: 'setupConnect', server: 'YOUR-SERVER.local', network: 'per-site', webSearch: false, allowSwitch: true }])
 })
 
 test('opened to connect to another server, starts from the server in use, and offers keeping it', async ({ page }) => {

@@ -96,6 +96,19 @@ describe('what setup decides', () => {
     expect(modelOf({ ...server, health: parseHealth({ service: 'strata', gateway: '0.1.0' }) }, null, DEFAULT_MODEL)).toEqual(DEFAULT_MODEL)
   })
 
+  it("keeps the server's own name with the model choice, whatever runs, and counts the dense preset's context among its presets", () => {
+    const server = { url: 'http://YOUR-SERVER.local:8080', health: parseHealth(HEALTH), httpNote: undefined }
+    // As Outcrop with the model choice answers while dense runs four at once: /health's model stays the server's name.
+    const status = parseStatus({
+      engine: { model: 'qwen3.8-flash-next', running_model: 'qwen3.8-27b', preset: 'dense', context: 32768 },
+      presets: [
+        { name: 'speed', model: 'qwen3.8-flash-next:speed', model_id: 'qwen3.8-flash-next', context: 262144 },
+        { name: 'dense', model: 'qwen3.8-flash-next:dense', model_id: 'qwen3.8-27b', context: 32768 },
+      ],
+    })
+    expect(modelOf(server, status, DEFAULT_MODEL)).toEqual({ id: 'qwen3.8-flash-next', contextWindow: 32768, images: true })
+  })
+
   it('reads a token file that holds the token alone, and says what is wrong with one that does not, never quoting it', async () => {
     const folder = mkdtempSync(join(tmpdir(), 'fieldbook-token-'))
     try {
@@ -423,6 +436,35 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     const plain = io()
     expect(await main(['setup', '--dry-run', '--server', url, '--pair'], plain)).toBe(EXIT.ok)
     expect(plain.stdout).not.toContain('Would pair')
+  })
+
+  it('pairs again with --pair --allow-switch where the stored token may not switch the model, only on a server that offers it', async () => {
+    health = { ...HEALTH, features: ['status', 'pairing', 'switch'], pairing: 'open' }
+    await storedToken(TOKEN)
+    scopes = ['inference']
+    const lacking = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch'], lacking)).toBe(EXIT.ok)
+    expect(lacking.stdout).toContain("--pair --allow-switch: the server says this computer's token may not switch its model, so Fieldbook pairs again, asking for that too.")
+    expect(lacking.stdout).toContain("Would pair this computer with 127.0.0.1: ask for a token under its name, asking that it may switch the server's model too,")
+    scopes = ['inference', 'switch']
+    const having = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch'], having)).toBe(EXIT.ok)
+    expect(having.stdout).not.toContain('Would pair')
+    // Not asked for by default.
+    scopes = ['inference']
+    const plain = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair'], plain)).toBe(EXIT.ok)
+    expect(plain.stdout).not.toContain('Would pair')
+    // An older server, without the switch: not asked for, and said so when pairing.
+    health = { ...HEALTH, features: ['status', 'pairing'], pairing: 'open' }
+    const older = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch'], older)).toBe(EXIT.ok)
+    expect(older.stdout).not.toContain('Would pair')
+    rmSync(join(root, 'fb'), { recursive: true, force: true })
+    const fresh = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch'], fresh)).toBe(EXIT.ok)
+    expect(fresh.stdout).toContain("--allow-switch: 127.0.0.1 cannot be asked to switch its model (its Outcrop is older than that), so the token is not asked for it.")
+    expect(fresh.stdout).toContain('Would pair this computer with 127.0.0.1: ask for a token under its name, show the code')
   })
 
   it('pairs anew with --pair, without a terminal, where the server refuses the stored token', async () => {
