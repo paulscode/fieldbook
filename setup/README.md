@@ -60,7 +60,8 @@ FINGERPRINT` (see "HTTPS"), `--https` or `--http`, and `--yes`. `--dry-run` says
 
 The person's choices, kept from then on: `--network per-site | every-site | off` ("Commands and the network", below;
 "Ask per site" unless you say), and `--web-search on | off` (whether Fieldbook's agent offers your server's web tools,
-which you then turn on folder by folder in VS Code; off unless you say, and kept as it is when not given).
+which you then turn on folder by folder in VS Code; off unless you say, and kept as it is when not given), and
+`--allow-switch on | off` (whether pairing asks that this computer may switch the server's model; off unless you say).
 `--install-only` runs steps 1, 2 and 7 alone (this computer, DeepSeek Harness and Fieldbook's core, the command): no
 server, no token, no configuration, for a run of setup after it.
 
@@ -99,10 +100,12 @@ Where the server can pair (Outcrop with pairing, its `/health` says so) and this
 offers pairing first; answer no to paste a token instead. With web search on (`--web-search on`, or as config.json has
 it), pairing asks the server for the web tools too (`["inference", "web"]`), which the console's approver can take away;
 and `--pair --web-search on` pairs again a computer whose token the server says may not use them (doctor says so, and
-that this fixes it). `--allow-switch` asks for the switch too (`"switch"` in `wants`): this computer may then switch the
-server's model, for everyone using it, from the server menu in VS Code. It is never asked for without the option (or
-the first run's box), only on a server whose `/health` lists `switch`, and `--pair --allow-switch` pairs again a
-computer whose token lacks it. The approver sees it on its own line and may leave it out. Pairing must be open on the server first: Connect → Pair a
+that this fixes it). With `--allow-switch on` (kept in config.json from then on, `options.allowSwitch`, until
+`--allow-switch off`), pairing asks for the switch too (`"switch"` in `wants`): this computer may then switch the
+server's model, for everyone using it, from the server menu in VS Code. It is never asked for unless chosen (here, or
+with the first run's box), only on a server whose `/health` lists `switch`, and `--pair` pairs again a computer whose
+token lacks it. The approver sees it on its own line and may leave it out; setup says so when the token came without
+it. Pairing must be open on the server first: Connect → Pair a
 device in the console, or `outcrop pair open` on the server (it stays open ten minutes). Setup asks under this
 computer's name (its host name, which you can change), for the model (and for the web tools too, with web search on),
 and shows a code:

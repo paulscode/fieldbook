@@ -389,7 +389,7 @@ describe('the first run: connecting', () => {
     const asking = on.firstRun.connect('your-server.local', 'per-site', false, true)
     await settle()
     await settle()
-    expect(on.runs[0]?.args).toEqual(['--server', 'http://your-server.local:8080', '--network', 'per-site', '--web-search', 'off', '--allow-switch', '--yes', '--events', '--pair'])
+    expect(on.runs[0]?.args).toEqual(['--server', 'http://your-server.local:8080', '--network', 'per-site', '--web-search', 'off', '--allow-switch', 'on', '--yes', '--events', '--pair'])
     on.runs[0]?.out({ type: 'step', step: 4, title: 'The token' })
     on.runs[0]?.out({ type: 'pairing', host: 'your-server.local', code: 'WXYZ-4821', name: 'my-laptop', wants: ['inference', 'switch'], expiresAt: 1_600_000 })
     expect(on.firstRun.view().connect).toMatchObject({ allowSwitch: true, pairing: { web: false, switch: true } })
@@ -398,6 +398,22 @@ describe('the first run: connecting', () => {
     const seeded = setup({ seed: { allowSwitch: true } }).firstRun.view().connect
     expect(seeded).toMatchObject({ allowSwitch: true, problem: { text: SWITCH_SCOPE_HOW } })
     expect(setup().firstRun.view().connect.allowSwitch).toBeUndefined()
+    // Kept in config.json: the box starts ticked, and unticking it says so to setup.
+    const saved = setup({ installed: true, answers: [true], saved: { server: undefined, network: undefined, webSearch: false, allowSwitch: true } })
+    expect(saved.firstRun.view().connect.allowSwitch).toBe(true)
+    const unticked = saved.firstRun.connect('your-server.local', 'per-site', false, false)
+    await settle()
+    await settle()
+    expect(saved.runs[0]?.args).toContain('--allow-switch')
+    expect(saved.runs[0]?.args[saved.runs[0].args.indexOf('--allow-switch') + 1]).toBe('off')
+    saved.firstRun.cancel()
+    await unticked
+  })
+
+  it("says when the token may not switch the server's model though it was asked for", () => {
+    const facts = { step: 5, failure: undefined, bootstrapError: undefined, compare: undefined, server: undefined, token: { name: 'my-laptop', scopes: ['inference'] }, sandbox: undefined, network: undefined, web: undefined, privacy: false, answered: undefined, questionSkipped: false, paired: undefined, nodeState: undefined }
+    const lines = checkLines(facts, { server: 'http://your-server.local:8080', network: 'per-site', webSearch: false, allowSwitch: true })
+    expect(lines.map((line) => line.text)).toContain('The token may not switch the server\'s model: the approver left that out. Give it "Switch the model" in the console (Tokens), or connect again and approve that line.')
   })
 })
 

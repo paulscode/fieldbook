@@ -75,6 +75,12 @@ export interface FieldbookConfig {
      * out, it is off: a file without it reads (and hashes) as it did before the option existed.
      */
     readonly webSearch?: boolean
+    /**
+     * Pairing asks that this computer may switch the server's model too (setup's --allow-switch, the first run's box),
+     * kept so that a later pairing asks again. It changes nothing of dsh's (configHash leaves it out). Left out, it is
+     * off: a file without it reads as it did before the option existed.
+     */
+    readonly allowSwitch?: boolean
   }
   /**
    * Undo's snapshots (PLAN §4.6), when the file says anything of them; their defaults otherwise. The supervisor reads
@@ -357,8 +363,8 @@ export function validateConfig(value: unknown): ConfigValidation {
     if (!isRecord(givenOptions)) {
       report('options', 'options must be an object.')
     } else {
-      reportUnknownKeys(givenOptions, ['commandsNetwork', 'commandsNetworkChosen', 'useAgentsHome', 'webSearch'], 'options', report)
-      const { commandsNetwork, commandsNetworkChosen, useAgentsHome, webSearch } = givenOptions
+      reportUnknownKeys(givenOptions, ['commandsNetwork', 'commandsNetworkChosen', 'useAgentsHome', 'webSearch', 'allowSwitch'], 'options', report)
+      const { commandsNetwork, commandsNetworkChosen, useAgentsHome, webSearch, allowSwitch } = givenOptions
       if (commandsNetworkChosen !== undefined) {
         if (commandsNetworkChosen === 'per-site' || commandsNetworkChosen === 'every-site' || commandsNetworkChosen === 'ask') options.commandsNetworkChosen = commandsNetworkChosen
         else report('options.commandsNetworkChosen', `options.commandsNetworkChosen must be "per-site", "every-site" or "ask" (found ${shown(commandsNetworkChosen)}).`)
@@ -374,6 +380,10 @@ export function validateConfig(value: unknown): ConfigValidation {
       if (webSearch !== undefined) {
         if (typeof webSearch === 'boolean') options.webSearch = webSearch
         else report('options.webSearch', `options.webSearch must be true or false (found ${shown(webSearch)}).`)
+      }
+      if (allowSwitch !== undefined) {
+        if (typeof allowSwitch === 'boolean') options.allowSwitch = allowSwitch
+        else report('options.allowSwitch', `options.allowSwitch must be true or false (found ${shown(allowSwitch)}).`)
       }
     }
   }
@@ -526,8 +536,11 @@ export function canonicalJson(value: unknown): string {
  * @returns a SHA-256 in hexadecimal.
  */
 export function configHash(config: FieldbookConfig, extra: unknown = null): string {
-  // The checkpoint settings change nothing of dsh's: a change to them does not ask for a restart.
+  // The checkpoint settings change nothing of dsh's: a change to them does not ask for a restart. Nor does whether
+  // pairing asks to switch the server's model.
   const { checkpoints, ...rest } = config
   void checkpoints
-  return createHash('sha256').update(canonicalJson({ config: rest, extra })).digest('hex')
+  const { allowSwitch, ...options } = rest.options
+  void allowSwitch
+  return createHash('sha256').update(canonicalJson({ config: { ...rest, options }, extra })).digest('hex')
 }

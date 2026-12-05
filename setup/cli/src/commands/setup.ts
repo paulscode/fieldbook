@@ -87,7 +87,7 @@ import { makeOwnFolder } from '@fieldbook/shared'
 export const SETUP_HELP = `fieldbook setup: install Fieldbook on this computer and connect it to your Outcrop server
 
 Usage: fieldbook setup [--server NAME] [--pair | --token-file FILE] [--ca-sha256 FINGERPRINT] [--https | --http]
-                       [--network SETTING] [--web-search on|off] [--allow-switch] [--fix-sandbox] [--yes] [--dry-run]
+                       [--network SETTING] [--web-search on|off] [--allow-switch on|off] [--fix-sandbox] [--yes] [--dry-run]
        fieldbook setup --install-only [--fix-sandbox] [--yes] [--dry-run]
 
 Run from Fieldbook's release bundle as ./setup.sh with the same options; it installs Node first.
@@ -114,9 +114,11 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
                      whether Fieldbook's agent offers your Outcrop server's web tools (web search is then turned on
                      folder by folder in VS Code), kept from then on; off unless you say. With on, pairing asks the
                      server for the web scope too, and a token that lacks it is paired again with --pair.
-  --allow-switch     pairing asks the server to let this computer switch its model (for everyone using it, from
-                     the server menu in VS Code); the approver sees it and can leave it out. With --pair, a token
-                     that lacks it is paired again. Only on servers that offer it; not asked for without this.
+  --allow-switch on|off
+                     whether pairing asks the server to let this computer switch its model (for everyone using it,
+                     from the server menu in VS Code), kept from then on; off unless you say. The approver sees it and
+                     can leave it out. With on, a token that lacks it is paired again with --pair. Only on servers
+                     that offer it.
   --install-only     steps 1, 2 and 7 alone: this computer, DeepSeek Harness and Fieldbook's core, and the fieldbook
                      command. No server, no token, no configuration: run setup again for those.
   --fix-sandbox      on Ubuntu 24.04 and later, add the AppArmor profile that lets the sandbox start, with sudo,
@@ -158,7 +160,7 @@ export interface SetupOptions {
   readonly network?: ChosenNetwork | undefined
   /** --web-search: the person's choice of the agent's web tools; kept as it is when left out. */
   readonly webSearch?: boolean | undefined
-  /** --allow-switch: pairing asks for the `switch` scope too, where the server offers it. */
+  /** --allow-switch: pairing asks for the `switch` scope too, where the server offers it; kept as it is when left out. */
   readonly allowSwitch?: boolean | undefined
   /** --install-only: steps 1, 2 and 7. */
   readonly installOnly?: boolean
@@ -170,7 +172,7 @@ export interface SetupOptions {
 const NETWORK_WORDS: Readonly<Record<string, ChosenNetwork>> = { 'per-site': 'per-site', 'every-site': 'every-site', off: 'ask' }
 
 export async function setupCommand(argv: readonly string[], io: Io): Promise<number> {
-  const args = parseArgs(argv, ['https', 'http', 'pair', 'fix-sandbox', 'yes', 'dry-run', 'help', 'install-only', 'events', 'token-stdin', 'allow-switch'], ['server', 'token-file', 'ca-sha256', 'network', 'web-search'])
+  const args = parseArgs(argv, ['https', 'http', 'pair', 'fix-sandbox', 'yes', 'dry-run', 'help', 'install-only', 'events', 'token-stdin'], ['server', 'token-file', 'ca-sha256', 'network', 'web-search', 'allow-switch'])
   if (args.flags.has('help')) {
     io.out(SETUP_HELP)
     return EXIT.ok
@@ -205,10 +207,12 @@ async function runSetup(args: ReturnType<typeof parseArgs>, io: Io, events: Even
   if (caSha256 !== undefined && args.flags.has('http')) throw new UsageError('--ca-sha256 is for HTTPS, and --http asks for plain HTTP: give one of them.')
   const webWord = args.values.get('web-search')
   if (webWord !== undefined && webWord !== 'on' && webWord !== 'off') throw new UsageError('--web-search is on or off.')
+  const switchWord = args.values.get('allow-switch')
+  if (switchWord !== undefined && switchWord !== 'on' && switchWord !== 'off') throw new UsageError('--allow-switch is on or off.')
   const installOnly = args.flags.has('install-only')
   const tokenStdin = args.flags.has('token-stdin')
   if (installOnly) {
-    const other = ['server', 'token-file', 'ca-sha256', 'network', 'web-search'].find((name) => args.values.has(name)) ?? ['pair', 'https', 'http', 'token-stdin', 'allow-switch'].find((name) => args.flags.has(name))
+    const other = ['server', 'token-file', 'ca-sha256', 'network', 'web-search', 'allow-switch'].find((name) => args.values.has(name)) ?? ['pair', 'https', 'http', 'token-stdin'].find((name) => args.flags.has(name))
     if (other !== undefined) throw new UsageError(`--install-only installs and connects to no server: give --${other} in the run of setup after it.`)
   }
   if (tokenStdin && (tokenFile !== undefined || args.flags.has('pair'))) throw new UsageError('Give one of --token-stdin, --token-file and --pair.')
@@ -216,7 +220,7 @@ async function runSetup(args: ReturnType<typeof parseArgs>, io: Io, events: Even
   return new Setup(io, {
     network,
     webSearch: webWord === undefined ? undefined : webWord === 'on',
-    allowSwitch: args.flags.has('allow-switch'),
+    allowSwitch: switchWord === undefined ? undefined : switchWord === 'on',
     installOnly,
     tokenStdin,
     server: args.values.get('server'),
@@ -308,9 +312,14 @@ class Setup {
     return this.#io.signals ?? processSignals
   }
 
-  /** --allow-switch, on a server that can be asked to switch its model (its /health lists `switch`). */
-  #allowSwitch(server: ServerFound): boolean {
-    return this.#options.allowSwitch === true && canSwitch(server.health)
+  /** Switching the model asked for when pairing, as this run leaves it: as asked (--allow-switch), or as config.json has it. */
+  async #allowSwitchChosen(): Promise<boolean> {
+    return this.#options.allowSwitch ?? (await this.#currentConfig())?.options.allowSwitch === true
+  }
+
+  /** That, on a server that can be asked to switch its model (its /health lists `switch`). */
+  async #allowSwitch(server: ServerFound): Promise<boolean> {
+    return (await this.#allowSwitchChosen()) && canSwitch(server.health)
   }
 
   /** Web search for the agent, as this run leaves it: as asked (--web-search), or as config.json has it. */
@@ -775,7 +784,7 @@ class Setup {
     let forWeb = false
     let forSwitch = false
     const web = await this.#webSearch()
-    const allowSwitch = this.#allowSwitch(server)
+    const allowSwitch = await this.#allowSwitch(server)
     if (!this.#pairAgain && this.#options.pair && stored !== undefined && storedFits?.ok === true && canPair(server.health) && (web || allowSwitch)) {
       const scopes = (await getStatus(server.url, stored, { health: server.health, timeoutMs: 10_000, trust: trustOf(server) }).catch(() => null))?.you.token.scopes
       const known = scopes !== null && scopes !== undefined
@@ -798,7 +807,7 @@ class Setup {
       const other = forWeb
         ? "--pair with web search on: the server says this computer's token may not use the web tools, so Fieldbook pairs again, asking for them too."
         : forSwitch
-        ? "--pair --allow-switch: the server says this computer's token may not switch its model, so Fieldbook pairs again, asking for that too."
+        ? "--pair, with switching the model allowed: the server says this computer's token may not switch its model, so Fieldbook pairs again, asking for that too."
         : this.#pairAgain
         ? '--pair: Fieldbook knows no fingerprint of the server\'s certificate authority but one pairing gave, so it pairs again to have the server give it with a new token.'
         : stored === undefined
@@ -914,8 +923,8 @@ class Setup {
     // With web search on, the token is asked for the web tools too; with --allow-switch, to switch the model too. The
     // console's approver can take either away.
     const web = await this.#webSearch()
-    const allowSwitch = this.#allowSwitch(server)
-    if (this.#options.allowSwitch === true && !allowSwitch) report.note(`--allow-switch: ${host} cannot be asked to switch its model (its Outcrop is older than that), so the token is not asked for it.`)
+    const allowSwitch = await this.#allowSwitch(server)
+    if ((await this.#allowSwitchChosen()) && !allowSwitch) report.note(`Switching the model: ${host} cannot be asked to switch its model (its Outcrop is older than that), so the token is not asked for it.`)
     const wants: PairWants = web ? (allowSwitch ? ['inference', 'web', 'switch'] : ['inference', 'web']) : allowSwitch ? ['inference', 'switch'] : ['inference']
     if (this.#options.dryRun) {
       const also = allowSwitch ? `, asking that it may switch the server's model too` : ''
@@ -1014,6 +1023,12 @@ class Setup {
     const networks = paired.networks.length === 0 ? '' : `; from ${paired.networks.join(', ')}`
     report.ok(`Approved: the server made a token for this computer, called "${paired.name ?? name}"${scopes}${networks}. Stored it in ${tilde(this.#paths.credentialsFile, this.#io.env)}, which only you can read.`)
     if (paired.replaced !== null) report.note(`It replaces the token "${paired.replaced}", which the server has revoked.`)
+    if ((wants as readonly string[]).includes('switch') && !paired.scopes.includes('switch') && !paired.scopes.includes('admin')) {
+      report.warn(
+        "The token may not switch the server's model: the approver left that out.",
+        'Give the token "Switch the model" in the Outcrop console (Tokens), or run fieldbook setup --pair again and approve it with that line.',
+      )
+    }
     // HTTPS, with the authority pairing named.
     if (server.url.startsWith('http://') && this.#options.scheme !== 'http') {
       if (paired.https?.caSha256 !== null && paired.https?.caSha256 !== undefined) {
@@ -1080,7 +1095,7 @@ class Setup {
       ...base,
       server: server.ca === undefined ? base.server : { ...base.server, caSha256: server.ca.sha256, ...(server.httpUrl === undefined ? {} : { httpUrl: server.httpUrl }) },
       model: modelOf(server, token.status, base.model),
-      options: optionsFor(current?.options, network, chosen, this.#options.webSearch),
+      options: optionsFor(current?.options, network, chosen, this.#options.webSearch, this.#options.allowSwitch),
     }
     this.#events({ type: 'server', url: config.server.url, model: config.model.id, context: config.model.contextWindow })
     this.#events({ type: 'network', setting: network, chosen: chosen ?? null })
@@ -1479,15 +1494,22 @@ export async function readTokenFile(file: string): Promise<string> {
 
 /**
  * config.json's options as setup writes them again: the network setting as setup works it out, the person's choice
- * of it kept apart (`chosen`), and what the person (or the panel) chose kept: ~/.agents, and web search (left out
- * while off, as the panel leaves it).
+ * of it kept apart (`chosen`), and what the person (or the panel) chose kept: ~/.agents, web search and switching
+ * the model when pairing (each left out while off, as the panel leaves it).
  */
-export function optionsFor(current: FieldbookConfig['options'] | undefined, network: FieldbookConfig['options']['commandsNetwork'], chosen?: ChosenNetwork, webSearch?: boolean): FieldbookConfig['options'] {
+export function optionsFor(
+  current: FieldbookConfig['options'] | undefined,
+  network: FieldbookConfig['options']['commandsNetwork'],
+  chosen?: ChosenNetwork,
+  webSearch?: boolean,
+  allowSwitch?: boolean,
+): FieldbookConfig['options'] {
   return {
     commandsNetwork: network,
     ...(chosen === undefined ? {} : { commandsNetworkChosen: chosen }),
     useAgentsHome: current?.useAgentsHome ?? DEFAULT_OPTIONS.useAgentsHome,
     ...((webSearch ?? current?.webSearch) === true ? { webSearch: true } : {}),
+    ...((allowSwitch ?? current?.allowSwitch) === true ? { allowSwitch: true } : {}),
   }
 }
 
@@ -1602,7 +1624,7 @@ function describeOptions(options: SetupOptions): string {
     options.fixSandbox ? '--fix-sandbox' : null,
     options.network === undefined ? null : `--network ${options.network === 'ask' ? 'off' : options.network}`,
     options.webSearch === undefined ? null : `--web-search ${options.webSearch ? 'on' : 'off'}`,
-    options.allowSwitch === true ? '--allow-switch' : null,
+    options.allowSwitch === undefined ? null : `--allow-switch ${options.allowSwitch ? 'on' : 'off'}`,
     options.installOnly === true ? '--install-only' : null,
     options.tokenStdin === true ? '--token-stdin' : null,
     options.yes ? '--yes' : null,

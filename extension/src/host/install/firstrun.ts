@@ -58,6 +58,8 @@ export interface Saved {
   readonly server: string | undefined
   readonly network: NetworkChoice | undefined
   readonly webSearch: boolean
+  /** Pairing asks to switch the server's model too (config.json's options.allowSwitch). */
+  readonly allowSwitch?: boolean | undefined
 }
 
 /** The choices config.json holds, where it can be read: the person's own network choice first, then the one in use. */
@@ -67,7 +69,7 @@ export async function readSaved(paths: FieldbookPaths): Promise<Saved> {
   const options = config.options
   const network = options.commandsNetworkChosen ?? (options.commandsNetwork === 'allow' ? undefined : options.commandsNetwork)
   // The server as Fieldbook reaches it now: its HTTPS address once setup moved there.
-  return { server: config.server.url, network, webSearch: options.webSearch === true }
+  return { server: config.server.url, network, webSearch: options.webSearch === true, ...(options.allowSwitch === true ? { allowSwitch: true } : {}) }
 }
 
 /**
@@ -342,6 +344,7 @@ export class FirstRun {
       server: saved.server,
       network: saved.network ?? 'per-site',
       webSearch: seed.webSearch ?? saved.webSearch,
+      ...(saved.allowSwitch === true ? { allowSwitch: true } : {}),
       ...(seed.allowSwitch === true ? { allowSwitch: true, problem: { text: SWITCH_SCOPE_HOW, fix: [], actions: [] } } : {}),
       ...(seed.webSearch === true ? { problem: { text: WEB_SCOPE_HOW, fix: [], actions: [] } } : {}),
     }
@@ -584,7 +587,7 @@ export class FirstRun {
       this.#env.changed()
       return
     }
-    const args = ['--server', asked.server, '--network', asked.network === 'ask' ? 'off' : asked.network, '--web-search', asked.webSearch ? 'on' : 'off', ...(asked.allowSwitch === true ? ['--allow-switch'] : []), '--yes', '--events', ...extra]
+    const args = ['--server', asked.server, '--network', asked.network === 'ask' ? 'off' : asked.network, '--web-search', asked.webSearch ? 'on' : 'off', ...(asked.allowSwitch === true || this.#saved.allowSwitch === true ? ['--allow-switch', asked.allowSwitch === true ? 'on' : 'off'] : []), '--yes', '--events', ...extra]
     if (how === 'pair') args.push('--pair')
     if (how === 'token') args.push('--token-stdin')
     const token = how === 'token' ? this.#pasted : undefined
@@ -812,6 +815,9 @@ export function checkLines(facts: RunFacts, asked: Connection): CheckLine[] {
     lines.push({ mark: 'ok', text: `This computer's token works${name}` })
     if (asked.webSearch && scopes !== null && !scopes.includes('web')) {
       lines.push({ mark: 'warn', text: "The token may not use the web tools: the console did not grant the web scope. Give it in the console (Access, this computer's token), or pair again with web search on." })
+    }
+    if (asked.allowSwitch === true && scopes !== null && !scopes.includes('switch') && !scopes.includes('admin')) {
+      lines.push({ mark: 'warn', text: 'The token may not switch the server\'s model: the approver left that out. Give it "Switch the model" in the console (Tokens), or connect again and approve that line.' })
     }
   }
   if (facts.privacy) lines.push({ mark: 'ok', text: 'Nothing is configured to leave your network' })

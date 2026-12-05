@@ -393,6 +393,12 @@ describe('configHash', () => {
     expect(configHash({ ...GOOD, checkpoints: { keepDays: 3 } })).toBe(configHash(GOOD))
   })
 
+  it('reads allowSwitch, true or false, and does not change the hash with it: it changes nothing of dsh\'s', () => {
+    expect(validateConfig({ ...GOOD, options: { ...GOOD.options, allowSwitch: true } })).toMatchObject({ ok: true, config: { options: { allowSwitch: true } } })
+    expect(validateConfig({ ...GOOD, options: { ...GOOD.options, allowSwitch: 'yes' } })).toMatchObject({ ok: false })
+    expect(configHash({ ...GOOD, options: { ...GOOD.options, allowSwitch: true } })).toBe(configHash(GOOD))
+  })
+
   it('changes with the other facts', () => {
     expect(configHash(GOOD, { dsh: '0.2.2-rc.5' })).not.toBe(configHash(GOOD))
     expect(configHash(GOOD, { dsh: '0.2.2-rc.5' })).not.toBe(configHash(GOOD, { dsh: '0.2.3' }))

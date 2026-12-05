@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_MODEL, fieldbookPaths, parseHealth, parseStatus, writeToken } from '@fieldbook/shared'
+import { DEFAULT_MODEL, defaultConfig, fieldbookPaths, parseHealth, parseStatus, saveConfig, writeToken } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { commandsNetwork, modelOf, networkChangeNote, optionsFor, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
 import { EXIT } from '../src/context.ts'
@@ -80,6 +80,10 @@ describe('what setup decides', () => {
     expect(optionsFor({ commandsNetwork: 'ask', useAgentsHome: false, webSearch: false }, 'ask')).toEqual({ commandsNetwork: 'ask', useAgentsHome: false })
     // The person's choice of the network, kept apart beside the setting in use.
     expect(optionsFor({ commandsNetwork: 'allow', useAgentsHome: false, webSearch: true }, 'allow', 'ask')).toEqual({ commandsNetwork: 'allow', commandsNetworkChosen: 'ask', useAgentsHome: false, webSearch: true })
+    // Switching the model when pairing: kept, set, and left out while off.
+    expect(optionsFor({ commandsNetwork: 'ask', useAgentsHome: false, allowSwitch: true }, 'ask')).toEqual({ commandsNetwork: 'ask', useAgentsHome: false, allowSwitch: true })
+    expect(optionsFor({ commandsNetwork: 'ask', useAgentsHome: false, allowSwitch: true }, 'ask', undefined, undefined, false)).toEqual({ commandsNetwork: 'ask', useAgentsHome: false })
+    expect(optionsFor(undefined, 'ask', undefined, undefined, true)).toEqual({ commandsNetwork: 'ask', useAgentsHome: false, allowSwitch: true })
   })
 
   it("takes the model from the server: its ID and images from /health, its context the smallest of this model's presets", () => {
@@ -438,32 +442,47 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     expect(plain.stdout).not.toContain('Would pair')
   })
 
-  it('pairs again with --pair --allow-switch where the stored token may not switch the model, only on a server that offers it', async () => {
+  it('pairs again with --pair --allow-switch on where the stored token may not switch the model, only on a server that offers it', async () => {
     health = { ...HEALTH, features: ['status', 'pairing', 'switch'], pairing: 'open' }
     await storedToken(TOKEN)
     scopes = ['inference']
     const lacking = io()
-    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch'], lacking)).toBe(EXIT.ok)
-    expect(lacking.stdout).toContain("--pair --allow-switch: the server says this computer's token may not switch its model, so Fieldbook pairs again, asking for that too.")
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch', 'on'], lacking)).toBe(EXIT.ok)
+    expect(lacking.stdout).toContain("--pair, with switching the model allowed: the server says this computer's token may not switch its model, so Fieldbook pairs again, asking for that too.")
     expect(lacking.stdout).toContain("Would pair this computer with 127.0.0.1: ask for a token under its name, asking that it may switch the server's model too,")
     scopes = ['inference', 'switch']
     const having = io()
-    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch'], having)).toBe(EXIT.ok)
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch', 'on'], having)).toBe(EXIT.ok)
     expect(having.stdout).not.toContain('Would pair')
     // Not asked for by default.
     scopes = ['inference']
     const plain = io()
     expect(await main(['setup', '--dry-run', '--server', url, '--pair'], plain)).toBe(EXIT.ok)
     expect(plain.stdout).not.toContain('Would pair')
+  })
+
+  it('keeps switching the model asked for when config.json says so, and says when the server cannot be asked', async () => {
+    health = { ...HEALTH, features: ['status', 'pairing', 'switch'], pairing: 'open' }
+    await storedToken(TOKEN)
+    scopes = ['inference']
+    // Chosen once and kept in config.json: asked for again without the option, and not with it off.
+    const config = defaultConfig(url)
+    await saveConfig(fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fb') }).configJson, { ...config, options: { ...config.options, allowSwitch: true } })
+    const kept = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair'], kept)).toBe(EXIT.ok)
+    expect(kept.stdout).toContain('Would pair this computer with 127.0.0.1: ask for a token under its name, asking that it may switch')
+    const off = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch', 'off'], off)).toBe(EXIT.ok)
+    expect(off.stdout).not.toContain('Would pair')
     // An older server, without the switch: not asked for, and said so when pairing.
     health = { ...HEALTH, features: ['status', 'pairing'], pairing: 'open' }
     const older = io()
-    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch'], older)).toBe(EXIT.ok)
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch', 'on'], older)).toBe(EXIT.ok)
     expect(older.stdout).not.toContain('Would pair')
     rmSync(join(root, 'fb'), { recursive: true, force: true })
     const fresh = io()
-    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch'], fresh)).toBe(EXIT.ok)
-    expect(fresh.stdout).toContain("--allow-switch: 127.0.0.1 cannot be asked to switch its model (its Outcrop is older than that), so the token is not asked for it.")
+    expect(await main(['setup', '--dry-run', '--server', url, '--pair', '--allow-switch', 'on'], fresh)).toBe(EXIT.ok)
+    expect(fresh.stdout).toContain("Switching the model: 127.0.0.1 cannot be asked to switch its model (its Outcrop is older than that), so the token is not asked for it.")
     expect(fresh.stdout).toContain('Would pair this computer with 127.0.0.1: ask for a token under its name, show the code')
   })
 
