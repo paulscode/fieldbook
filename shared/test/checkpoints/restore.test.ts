@@ -31,9 +31,10 @@ describe('restoreFiles', () => {
     // A command of the agent's, still running: it exchanges d and the link L as fast as it can.
     const swapper = spawn('/usr/bin/python3', ['-I', EXCHANGE, project, 'd', 'L'], { stdio: 'ignore' })
     try {
-      const until = Date.now() + 3000
+      // At least 3 s of racing and at least 50 tries, whichever is later (a busy machine makes fewer in 3 s), within 30 s.
+      const started = Date.now()
       let tries = 0
-      while (Date.now() < until) {
+      while ((Date.now() - started < 3000 || tries < 50) && Date.now() - started < 30_000) {
         tries += 1
         await restoreFiles(project, [{ path: 'd/f', action: 'restore', entry: { mode: '100644', oid: 'x' }, content: Buffer.from('written by undo\n') }], { foldersBefore: new Set(['d']), turnStartedAt: 0 })
         await restoreFiles(project, [{ path: 'd/keep', action: 'delete' }], { foldersBefore: new Set(['d']), turnStartedAt: 0 })
@@ -44,7 +45,7 @@ describe('restoreFiles', () => {
     }
     expect(await readdir(outside)).toEqual(['keep'])
     expect(await readFile(join(outside, 'keep'), 'utf8')).toBe('outside\n')
-  })
+  }, 40_000)
 
   it('removes a folder emptied by the undo only when the turn made it', async () => {
     const pause = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 30))
