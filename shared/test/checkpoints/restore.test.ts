@@ -59,6 +59,7 @@ describe('restoreFiles', () => {
     // turn (bornAfter: some file systems report the change as the birth): let the clock move before filling it.
     await pause()
     await mkdir(join(project, 'new', 'deep'))
+    await pause()
     await writeFile(join(project, 'new', 'deep', 'f'), 'x')
     expect((await lstat(join(project, 'new'))).birthtimeMs).toBeGreaterThan(0)
     const result = await restoreFiles(project, [{ path: 'old/f', action: 'delete' }, { path: 'new/deep/f', action: 'delete' }], { foldersBefore: new Set(), turnStartedAt })
