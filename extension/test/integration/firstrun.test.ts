@@ -4,10 +4,12 @@
 // left it (FIELDBOOK_TEST_NODE_ARCHIVE, or the pinned archive beside the Node that runs the tests), and npm installs
 // offline from npm's cache (npm_config_cache), as setup/cli/test/integration/setup.test.ts does.
 //
-// The test server (Outcrop's dev stack) cannot pair; a stand-in in front of it can: it adds pairing to /health,
-// answers the pairing requests as Outcrop does (it approves with the test server's own token), and passes everything
-// else to the test server, so that the agent's first question is answered by it. Then the same home connects to the
-// test server itself with a pasted token; a pairing is stopped by Cancel, and another by the end of setup's stdin (the
+// The test server (Outcrop's dev stack) opens no pairing window: an Outcrop older than pairing has none at all, and
+// one with pairing (the dev stack ci.yml pins) keeps it closed. A stand-in in front of it pairs: it adds pairing to
+// /health, answers the pairing requests as Outcrop does (it approves with the test server's own token), and passes
+// everything else to the test server, so that the agent's first question is answered by it. Then the same home connects
+// to the test server itself with a pasted token (where the server has pairing, after its pairing found the window
+// closed, through "Paste a token instead"); a pairing is stopped by Cancel, and another by the end of setup's stdin (the
 // window closing); and the privacy panel's check runs against the install.
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
@@ -19,7 +21,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { cancelTurn, createSession, fieldbookPaths, findAgent, GatewayClient, loadConfig, promptSession, readStoppedOnPurpose, readToken, sessionState, stopAgent } from '@fieldbook/shared'
+import { canPair, cancelTurn, createSession, fieldbookPaths, findAgent, GatewayClient, loadConfig, promptSession, readStoppedOnPurpose, readToken, sessionState, stopAgent } from '@fieldbook/shared'
 import { eventually, integrationSettings, scripted } from '../../../shared/test/integration/helpers.ts'
 import { processesIn, stopProcesses } from '../../../setup/cli/src/processes.ts'
 import { AGENT_BUSY_TEXT, directHealth, FirstRun, setupEnvironment, spawnSetup, whatExists } from '../../src/host/install/firstrun.ts'
@@ -114,6 +116,8 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
   let bundle = ''
   let front: PairingFront
   let token = ''
+  /** Whether the test server has pairing (with its window closed): Outcrop's dev stack from a commit with pairing. */
+  let serverPairs = false
   const fb = (): string => join(root, 'fb')
   const paths = () => fieldbookPaths({ FIELDBOOK_HOME: fb() })
   const env = (): NodeJS.ProcessEnv => setupEnvironment({ PATH: '/usr/bin:/bin', HOME: join(root, 'home'), FIELDBOOK_HOME: fb(), TMPDIR: tmpdir(), LANG: 'C.UTF-8', npm_config_offline: 'true' })
@@ -164,7 +168,25 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     if (copied.status !== 0) throw new Error("npm's cache could not be copied")
     token = readFileSync(settings.tokenFile, 'utf8').trim()
     front = await pairingFront(settings.server, token)
+    const health = await directHealth(settings.server)
+    serverPairs = canPair(health)
+    if (serverPairs && health.pairing !== 'closed') throw new Error(`the test server's pairing is ${String(health.pairing)}: these tests need it closed`)
   })
+
+  /**
+   * Connect `run` to the test server itself, where this home holds a token for it already; resolves when setup's run
+   * ends. An Outcrop older than pairing asks for the token, pasted; one with pairing has setup's --pair keep the one
+   * stored.
+   */
+  async function connectToTestServer(run: FirstRun, network: 'ask' | 'per-site'): Promise<void> {
+    await run.connect(settings?.server ?? '', network, false)
+    if (serverPairs) {
+      expect(run.view().connect.how).toBe('pair')
+      return
+    }
+    expect(run.view().connect).toMatchObject({ how: 'paste', state: 'todo' })
+    await run.token(token)
+  }
 
   afterAll(async () => {
     await front?.close()
@@ -224,6 +246,12 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     const run = firstRun()
     const before = details.length
     await run.connect(settings?.server ?? '', 'ask', false)
+    if (serverPairs) {
+      // Its pairing window is closed: setup stops at once, having stored nothing, and the page offers a token instead.
+      expect(run.view().connect).toMatchObject({ state: 'failed', how: 'pair', problem: { text: expect.stringMatching(/^Pairing is not open on /), actions: expect.arrayContaining([{ id: 'pasteToken', label: 'Paste a token instead' }]) } })
+      expect((await loadConfig(paths().configJson))?.server.url).toBe(front.url)
+      await run.paste()
+    }
     expect(run.view().connect).toMatchObject({ how: 'paste', state: 'todo' })
     await run.token(token)
     const view = run.view()
@@ -252,15 +280,13 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
       const before = readFileSync(paths().configJson, 'utf8')
       // A change ("Ask per site" for "Off"): refused, nothing written, the session goes on.
       const run = firstRun()
-      await run.connect(settings?.server ?? '', 'per-site', false)
-      await run.token(token)
+      await connectToTestServer(run, 'per-site')
       expect(run.view().connect).toMatchObject({ state: 'failed', problem: { text: AGENT_BUSY_TEXT } })
       expect(readFileSync(paths().configJson, 'utf8')).toBe(before)
       expect((await sessionState(gw, sessionId)).running).toBe(true)
       // No change: setup writes nothing, checks nothing under the session, and the session goes on.
       const same = firstRun()
-      await same.connect(settings?.server ?? '', 'ask', false)
-      await same.token(token)
+      await connectToTestServer(same, 'ask')
       expect(same.view().check.lines.filter((line) => line.mark === 'fail')).toEqual([])
       expect((await sessionState(gw, sessionId)).running).toBe(true)
       await cancelTurn(gw, sessionId)
@@ -276,9 +302,10 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     // write (the word that it was stopped on purpose written, the stop under way), which is where the word was left
     // behind once. The connection changes the network setting each time, so that setup writes, and stops the agent.
     const early = firstRun()
-    await early.connect(settings?.server ?? '', 'per-site', false)
-    expect(early.view().connect.state).toBe('todo')
-    const earlyConnecting = early.token(token)
+    const earlyConnecting = connectToTestServer(early, 'per-site')
+    // Setup starts once the server has answered /health (and, where it has no pairing, the token is pasted).
+    for (let tries = 0; tries < 3000 && !early.running; tries += 1) await new Promise((resolve) => setTimeout(resolve, 5))
+    expect(early.running).toBe(true)
     // The moment setup has left its word and the agent's stop is under way: the Cancel lands there.
     for (let tries = 0; tries < 30_000 && (await readStoppedOnPurpose(paths())) === undefined && early.running; tries += 1) await new Promise((resolve) => setTimeout(resolve, 2))
     expect(await readStoppedOnPurpose(paths())).toMatchObject({ by: 'fieldbook setup' })
@@ -290,9 +317,8 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     expect(early.view().ready).toBe(true)
 
     const run = firstRun()
-    await run.connect(settings?.server ?? '', 'ask', false)
     const from = details.length
-    const connecting = run.token(token)
+    const connecting = connectToTestServer(run, 'ask')
     for (let tries = 0; tries < 3000 && run.view().check.state !== 'running'; tries += 1) await new Promise((resolve) => setTimeout(resolve, 50))
     // Into this run's step 6: the configuration is written.
     for (let tries = 0; tries < 3000 && !details.slice(from).some((line) => line === '6. The check'); tries += 1) await new Promise((resolve) => setTimeout(resolve, 50))
