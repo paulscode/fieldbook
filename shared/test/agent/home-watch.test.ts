@@ -182,10 +182,25 @@ describe("the watch of dsh's home", () => {
     try {
       await rm(web, { recursive: true })
       await mkdir(web)
-      await pause(300)
+      // Wait for the checks the replacement itself brings to stop, rather than for a fixed time: a busy machine is late.
+      for (let seen = -1; seen !== checks.length; ) {
+        seen = checks.length
+        await pause(250)
+      }
       const before = checks.length
-      await writeFile(join(web, 'cordis.yml'), '[]\n')
-      await until('a check after a change in the new folder', () => checks.length > before)
+      // Then change the new folder until a check follows: the watch takes the new folder up when it sees it, which on a
+      // busy machine can be after a first write.
+      let writes = 0
+      let last = 0
+      await until('a check after a change in the new folder', () => {
+        if (checks.length > before) return true
+        if (Date.now() - last >= 200) {
+          last = Date.now()
+          writes += 1
+          void writeFile(join(web, 'cordis.yml'), `# ${String(writes)}\n[]\n`)
+        }
+        return false
+      })
     } finally {
       watch.close()
     }
