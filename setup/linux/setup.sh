@@ -92,10 +92,9 @@ for arg in "$@"; do
       say "It installs Node $NODE_VERSION for Fieldbook, then runs fieldbook setup with these options."
       say "Its own exit codes: 20 not Linux or macOS, 21 not x86-64 or arm64, 22 no glibc 2.28 or newer (Linux) or a"
       say "macOS older than $MACOS_NEEDED, 23 a tool missing (curl or wget, tar, xz, sha256sum; on macOS tar and shasum),"
-      say "24 the download failed, 25 the archive is not the pinned one, 26 it"
-      say "could not be unpacked, 27 the bundle is not whole, 28 HOME or FIELDBOOK_HOME is not usable, 29 Fieldbook's"
-      say "folders cannot be written (no permission, a read-only file system, a full disk); and 17, another setup is running"
-      say "in this Fieldbook home."
+      say "24 the download failed, 25 the archive is not the pinned one, 26 it could not be unpacked, 27 the bundle is"
+      say "not whole, 28 HOME or FIELDBOOK_HOME is not usable, 29 Fieldbook's folders cannot be written (no permission, a"
+      say "read-only file system, a full disk); and 17, another setup is running in this Fieldbook home."
       say "fieldbook setup --help says the rest, once Node is installed."
       exit 0
       ;;
