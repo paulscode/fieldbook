@@ -80,6 +80,7 @@ import type { WhereRecord } from './where.ts'
 import { clearStoppedOnPurpose } from './stopped.ts'
 import { AgentCheckpoints } from '../checkpoints/agent.ts'
 import { throughProxy } from '../config.ts'
+import { isSeatbeltRunner } from '../seatbelt-runner.ts'
 import { AgentNetwork, networkHandlers } from '../proxy/network.ts'
 import type { AgentNetworkOptions } from '../proxy/network.ts'
 import { makeOwnFolder } from '../own-folders.ts'
@@ -869,6 +870,12 @@ class Supervisor {
     const startPatch = startPatchIn(this.#files.runDir)
     // The patch, and the guard it names, each a copy of dsh's own in the runtime folder.
     await writePlanCopies(plan, startPatch)
+    // macOS: what commands of an earlier dsh left in their temp folders (the script removes each as its command ends,
+    // but not one whose command was killed), before this dsh runs any.
+    if (plan.sandbox !== undefined && isSeatbeltRunner(plan.sandbox)) {
+      await rm(plan.sandbox.tempFolder, { recursive: true, force: true })
+      await makeOwnFolder(plan.sandbox.tempFolder)
+    }
     await makeOwnFolder(paths.dshHome)
     await makeOwnFolder(paths.agentsHome)
     return { ...plan, web: webProgram(plan, startPatch), startPatch }
@@ -938,6 +945,8 @@ class Supervisor {
       this.#network = new AgentNetwork({
         paths: this.#options.paths,
         mode: wanted,
+        // macOS's sandbox gives each session's commands a loopback port of its proxy, not a socket.
+        ...(prepared.sandbox !== undefined && isSeatbeltRunner(prepared.sandbox) ? { transport: 'loopback' as const } : {}),
         server: serverOf(prepared.config.server.url),
         log: (line) => this.#log.note(line),
         ...this.#options.network,

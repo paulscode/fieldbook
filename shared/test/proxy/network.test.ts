@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { connect, createServer as createNetServer } from 'node:net'
 import type { AddressInfo, Socket } from 'node:net'
 import { join } from 'node:path'
@@ -241,6 +241,49 @@ describe('AgentNetwork, while dsh runs, is ready again, and stops', () => {
     void net.policy.check('session-o', { host: 'registry.example', port: 443 }, new AbortController().signal)
     await until(() => net.policy.questions().length === 1)
     expect(net.policy.questions()[0]).toMatchObject({ sessionId: 'session-o' })
+  })
+
+  it("on macOS, gives each session a loopback port, written where the sandbox script reads it, and takes the file away with the proxy", async () => {
+    const { network: net, dir } = network({ transport: 'loopback' })
+    // What an earlier supervisor left: a port file, a socket, and a file that is neither (left alone).
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'old-session'), '50000\n')
+    writeFileSync(join(dir, 'notes.txt'), 'not a port file, longer than one: kept\n')
+    const gw = fakeGateway([{ sessionId: 'session-a', running: true }])
+    await net.attach(gw.gateway)
+    await until(() => existsSync(join(dir, 'session-a')))
+    expect(existsSync(join(dir, 'old-session'))).toBe(false)
+    expect(existsSync(join(dir, 'notes.txt'))).toBe(true)
+    const file = join(dir, 'session-a')
+    expect(lstatSync(file).isFile()).toBe(true)
+    expect(lstatSync(file).mode & 0o777).toBe(0o600)
+    const port = Number(readFileSync(file, 'utf8'))
+    expect(readFileSync(file, 'utf8')).toBe(`${String(port)}\n`)
+    // The session's proxy answers there, on 127.0.0.1: a CONNECT the policy asks about.
+    const asked = new Promise<string>((resolve, reject) => {
+      const socket = connect(port, '127.0.0.1')
+      socket.setEncoding('utf8')
+      socket.on('connect', () => socket.write('CONNECT registry.example:443 HTTP/1.1\r\n\r\n'))
+      socket.on('error', reject)
+      void until(() => net.policy.questions().length === 1).then(() => {
+        resolve(net.policy.questions()[0]?.sessionId ?? '')
+        socket.destroy()
+      }, reject)
+    })
+    expect(await asked).toBe('session-a')
+    // Closed with the session: the file goes first, then the port.
+    gw.notice({ kind: 'removed', sessionId: 'session-a' })
+    await until(() => !existsSync(file))
+    await expect(new Promise((resolve, reject) => connect(port, '127.0.0.1').on('connect', resolve).on('error', reject))).rejects.toThrow(/ECONNREFUSED/)
+    // A file written there since, for another port, is not removed when an older proxy of the session closes.
+    gw.notice({ kind: 'status', sessionId: 'session-a', running: true })
+    await until(() => existsSync(file))
+    const second = readFileSync(file, 'utf8')
+    await net.closeSession('session-a', { forget: false })
+    expect(existsSync(file)).toBe(false)
+    writeFileSync(file, second)
+    await net.closeSession('session-a', { forget: false })
+    expect(readFileSync(file, 'utf8')).toBe(second)
   })
 
   it('closes every socket when dsh goes and keeps the answers; opens them again when it is ready; drops all when it stops', async () => {

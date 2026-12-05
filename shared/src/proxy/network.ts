@@ -22,11 +22,12 @@
 // The Outcrop server's name is looked up at each attach and every minute after, on the supervisor's own path (not
 // counted with the commands' lookups); the last addresses found are kept, and while none is known the proxy reaches
 // nothing on another port than the server's.
-import { readdir, lstat, rm } from 'node:fs/promises'
+import { readdir, readFile, lstat, rm } from 'node:fs/promises'
 import { lookup } from 'node:dns/promises'
 import { join } from 'node:path'
 import { isIP } from 'node:net'
 import type { Socket } from 'node:net'
+import { writeFileAtomic } from '../atomic.ts'
 import type { AddressVerdict } from './addresses.ts'
 import type { ControlAnswer, ControlHandler } from '../agent/control.ts'
 import { ControlRefusal } from '../agent/control.ts'
@@ -54,6 +55,12 @@ const MAX_WAIT_MS = 60_000
 export interface AgentNetworkOptions {
   readonly paths: Pick<FieldbookPaths, 'dataDir'>
   readonly mode: ProxyMode
+  /**
+   * How a session's commands reach its proxy: `socket` (Linux, the default), a unix socket in the proxy folder that the
+   * sandbox script mounts into each command; `loopback` (macOS), a port of 127.0.0.1 for each session, written into a
+   * file named by the session in the proxy folder, which the Seatbelt script reads and allows that command alone.
+   */
+  readonly transport?: 'socket' | 'loopback'
   /** The Outcrop server: no other port of it is reached through the proxy. */
   readonly server?: { readonly host: string; readonly port: number } | undefined
   /**
@@ -163,7 +170,10 @@ export class AgentNetwork {
     for (const name of await readdir(this.#dir).catch(() => [])) {
       if (this.#proxies.has(name)) continue
       const path = join(this.#dir, name)
-      if ((await lstat(path).catch(() => undefined))?.isSocket() === true) await rm(path, { force: true }).catch(() => undefined)
+      const found = await lstat(path).catch(() => undefined)
+      // A port file of an earlier supervisor's, whose proxy is gone: a session's name, holding nothing but a number.
+      const stalePort = this.#options.transport === 'loopback' && found?.isFile() === true && SESSION_SOCKET_NAME.test(name) && found.size <= 8
+      if (found?.isSocket() === true || stalePort) await rm(path, { force: true }).catch(() => undefined)
     }
   }
 
@@ -228,17 +238,9 @@ export class AgentNetwork {
     }
     // After the last close of the same session's socket, which removes its file: never over a new one.
     const closing = this.#closing.get(sessionId) ?? Promise.resolve()
+    const listening = { sessionId, policy: this.policy, connect: this.#options.connect, limits: this.#options.limits, log: this.#options.log }
     const opening: Promise<SessionProxy | undefined> = closing
-      .then(() =>
-        SessionProxy.listen({
-          socketPath: path,
-          sessionId,
-          policy: this.policy,
-          connect: this.#options.connect,
-          limits: this.#options.limits,
-          log: this.#options.log,
-        }),
-      )
+      .then(() => (this.#options.transport === 'loopback' ? this.#listenLoopback(path, listening) : SessionProxy.listen({ socketPath: path, ...listening })))
       .then(
         async (proxy) => {
           // Closed meanwhile (dsh went, or the session was closed): not kept open.
@@ -263,6 +265,29 @@ export class AgentNetwork {
     return opening
   }
 
+  /**
+   * A session's proxy on a loopback port, and the file the Seatbelt script reads the port from (mode 0600, written in
+   * one step). Closed again when the file cannot be written: its commands then have no network.
+   */
+  async #listenLoopback(file: string, listening: Parameters<typeof SessionProxy.listenLoopback>[0]): Promise<SessionProxy> {
+    const proxy = await SessionProxy.listenLoopback(listening)
+    try {
+      await writeFileAtomic(file, `${String(proxy.port)}\n`, { mode: 0o600, dirMode: 0o700 })
+    } catch (error) {
+      await proxy.close()
+      throw error
+    }
+    return proxy
+  }
+
+  /** Remove a loopback proxy's port file, where it still names that proxy's port (not one written since). */
+  async #removePortFile(sessionId: string, proxy: SessionProxy | undefined): Promise<void> {
+    if (proxy?.port === undefined) return
+    const file = this.socketOf(sessionId)
+    const text = await readFile(file, 'utf8').catch(() => undefined)
+    if (text === `${String(proxy.port)}\n`) await rm(file, { force: true }).catch(() => undefined)
+  }
+
   /** Close a session's socket and its connections; with `forget`, its answers and questions go too. */
   async closeSession(sessionId: string, { forget }: { forget: boolean }): Promise<void> {
     const proxy = this.#proxies.get(sessionId)
@@ -270,7 +295,14 @@ export class AgentNetwork {
     this.#open.delete(sessionId)
     if (forget) this.policy.forget(sessionId)
     const before = this.#closing.get(sessionId) ?? Promise.resolve()
-    const closing = before.then(async () => (await proxy)?.close()).catch(() => undefined)
+    const closing = before
+      .then(async () => {
+        const open = await proxy
+        // The port file first, so that no command is given a port nobody listens on, or another program will.
+        await this.#removePortFile(sessionId, open)
+        await open?.close()
+      })
+      .catch(() => undefined)
     this.#closing.set(sessionId, closing)
     await closing
     if (this.#closing.get(sessionId) === closing) this.#closing.delete(sessionId)

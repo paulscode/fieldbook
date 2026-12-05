@@ -60,7 +60,10 @@ export interface SessionProxyOptions {
 
 export class SessionProxy {
   readonly sessionId: string
+  /** The unix socket it listens on; empty for one on the loopback (listenLoopback). */
   readonly socketPath: string
+  /** The loopback port it listens on (listenLoopback, macOS); `undefined` for one on a unix socket. */
+  #port: number | undefined
   readonly #options: SessionProxyOptions
   readonly #server: Server
   readonly #clients = new Set<Socket>()
@@ -133,6 +136,34 @@ export class SessionProxy {
     return proxy
   }
 
+  /**
+   * Listen on a port of 127.0.0.1 that the system picks, for macOS, where commands share the computer's loopback and
+   * the sandbox's profile allows each command only its session's port (seatbelt-runner.ts): the supervisor writes the
+   * port where the script reads it (proxy/network.ts).
+   */
+  static async listenLoopback(options: Omit<SessionProxyOptions, 'socketPath'>): Promise<SessionProxy> {
+    const proxy = new SessionProxy({ ...options, socketPath: '' })
+    await new Promise<void>((resolve, reject) => {
+      proxy.#server.once('error', reject)
+      proxy.#server.listen(0, '127.0.0.1', () => {
+        proxy.#server.off('error', reject)
+        resolve()
+      })
+    })
+    const address = proxy.#server.address()
+    if (address === null || typeof address === 'string') {
+      await new Promise<void>((resolve) => proxy.#server.close(() => resolve()))
+      throw new Error('the proxy could not tell which port it listens on.')
+    }
+    proxy.#port = address.port
+    return proxy
+  }
+
+  /** The loopback port it listens on, for one made by listenLoopback. */
+  get port(): number | undefined {
+    return this.#port
+  }
+
   #releaseFolder(): void {
     if (this.#folder !== undefined) closeSync(this.#folder)
     this.#folder = undefined
@@ -150,6 +181,7 @@ export class SessionProxy {
     for (const socket of [...this.#clients, ...this.#upstreams]) socket.destroy()
     await closed
     this.#releaseFolder()
+    if (this.#port !== undefined) return
     // Node removed the file as the server closed; whatever is at the path now is removed only if it is still this
     // proxy's own socket (the same file), never one made there since.
     const there = await lstat(this.socketPath).catch(() => undefined)
