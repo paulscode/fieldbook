@@ -11,13 +11,14 @@ import { ARM_MS } from '../../src/webview/items.tsx'
 import { answer, approval, base, conversation, edit, finishedTurn, fixture, FOLDER, question, read } from './fixtures.ts'
 import { openPanel, settle, SHOTS } from './harness.ts'
 import type { Panel } from './harness.ts'
-import { DARK } from './themes.ts'
+import { DARK, DEJAVU } from './themes.ts'
+import type { Theme } from './themes.ts'
 
 test.use({ viewport: { width: 320, height: 900 } })
 mkdirSync(SHOTS, { recursive: true })
 
-async function panelWith(page: Page, state: PanelState): Promise<Panel> {
-  const panel = await openPanel(page, DARK)
+async function panelWith(page: Page, state: PanelState, theme: Theme = DARK): Promise<Panel> {
+  const panel = await openPanel(page, theme)
   await panel.state(state)
   await page.locator('main').waitFor()
   return panel
@@ -186,19 +187,20 @@ function busy(todos: number, queued: number, chips: number, notices: number): Pa
   }
 }
 
-for (const [width, height] of [
+for (const theme of [DARK, DEJAVU]) {
+ for (const [width, height] of [
   [300, 420],
   [320, 760],
-] as const) {
+ ] as const) {
   for (const [name, state] of [
     ['a running command', () => fixture('running-tool')],
     ['a dock as full as a real one gets', () => busy(12, 3, 5, 2)],
     ['thirty to-dos', () => busy(30, 0, 0, 0)],
     ['everything long', () => busy(30, 12, 15, 12)],
   ] as const) {
-    test(`at ${width}×${height}, with ${name}: Stop and Queue are there to be clicked, and the page itself does not scroll`, async ({ page }) => {
+    test(`at ${width}×${height}${theme === DEJAVU ? ', in DejaVu Sans' : ''}, with ${name}: Stop and Queue are there to be clicked, and the page itself does not scroll`, async ({ page }) => {
       await page.setViewportSize({ width, height })
-      await panelWith(page, state())
+      await panelWith(page, state(), theme)
       await settle(page)
       const seen = await layout(page)
       expect(seen.stopHit).toBe(true)
@@ -207,6 +209,7 @@ for (const [width, height] of [
       expect(seen.conversation).toBeGreaterThanOrEqual(seen.height * 0.25 - 1)
     })
   }
+ }
 }
 
 test('chips beyond a few lines scroll on their own', async ({ page }) => {
