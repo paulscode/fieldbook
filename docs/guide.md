@@ -46,19 +46,25 @@ Contents:
 ## What you need
 
 - **Linux** on x86-64 or arm64, with glibc 2.28 or newer (Ubuntu 20.04, Debian 10, Fedora 29 or later). It is tested on
-  Ubuntu 24.04, Debian 12 and Fedora 45, and earlier on Ubuntu 22.04 and Debian 13. macOS and Windows come later.
+  Ubuntu 24.04, Debian 12 and Fedora 45, and earlier on Ubuntu 22.04 and Debian 13.
+- **Or macOS 13.5 (Ventura) or newer**, on Apple silicon or Intel. It is tested on GitHub's macOS runners (Apple
+  silicon). Windows comes later.
 - **VS Code 1.106 or newer.** The folder you work on must be on this computer: remote folders (SSH, WSL, containers)
   are not supported yet.
 - **An Outcrop server** on your network, and a way to approve this computer there: you are signed in to its console,
   or you can make a token in it.
 - **1.5 GB of free disk space**, and the programs `curl` (or `wget`), `tar`, `xz` and `sha256sum`. Most systems have
-  them.
-- **`bubblewrap`, for the sandbox.** Without it Fieldbook still works, but the agent's commands can use the network
-  without asking, reach your desktop session (your screen, keyboard and clipboard) and read Fieldbook's token. See
-  [When the sandbox cannot start](#when-the-sandbox-cannot-start).
-- **`git` 2.25 or newer, for Undo.** Without it, turns cannot be undone.
+  them; a Mac has what it needs (`curl`, `tar` and `shasum`).
+- **On Linux, `bubblewrap`, for the sandbox.** Without it Fieldbook still works, but the agent's commands can use the
+  network without asking, reach your desktop session (your screen, keyboard and clipboard) and read Fieldbook's token.
+  See [When the sandbox cannot start](#when-the-sandbox-cannot-start). A Mac needs nothing for it: Fieldbook uses
+  macOS's own sandbox.
+- **`git` 2.25 or newer, for Undo.** Without it, turns cannot be undone. (Undo is not available on macOS yet: see
+  [Changes: Review and Undo](#changes-review-and-undo).)
 
-On Ubuntu or Debian: `sudo apt install bubblewrap git`.
+On Ubuntu or Debian: `sudo apt install bubblewrap git`. On a Mac, git comes with Apple's command line tools
+(`xcode-select --install`) or Homebrew (`brew install git`); setup checks for them without opening Apple's install
+dialog.
 
 The install downloads Node from nodejs.org (about 30 MB) and DeepSeek Harness from registry.npmjs.org (about 300 MB),
 so this computer needs the internet to install. After that, Fieldbook itself talks only to your server, except when
@@ -127,6 +133,17 @@ Then install the extension and open the panel: it finds what setup installed and
 You can run setup again at any time (`fieldbook setup`). It changes only what is not as it should be, and says "Nothing
 changed" when everything is. Every option is in [`setup/README.md`](../setup/README.md), and `fieldbook setup --help`
 lists them.
+
+**On a Mac** the same bundle and the same `./setup.sh` work (the bundle's name still says `linux`; its contents are only
+text, so Gatekeeper has nothing to check). Setup takes the Node for your Mac's processor, Apple silicon or Intel, also
+from a terminal running under Rosetta, and checks macOS's own sandbox (below). Its folders are the same as on Linux:
+`~/.local/share/fieldbook`, `~/.config/fieldbook`, `~/.local/state/fieldbook`, `~/.cache/fieldbook`, and the
+`fieldbook` command in `~/.local/bin`. macOS does not put `~/.local/bin` on your PATH; setup says so, and how to add it
+in `~/.zprofile` (zsh, the Mac's shell, reads it when a terminal opens):
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile
+```
 
 ### From Outcrop's Connect page
 
@@ -504,6 +521,14 @@ folder, but can use the network, reach your desktop session and read Fieldbook's
 
 Where the sandbox works but cannot run Fieldbook's proxy, "Ask per site" becomes "Off", and setup says so.
 
+**On a Mac** the sandbox is macOS's own (Seatbelt, run by `/usr/bin/sandbox-exec`), with a profile of Fieldbook's
+that denies by default. Setup and `fieldbook doctor` try it in each network setting, and count it as working only
+when a write outside the project, a read of Fieldbook's files and a connection the setting does not allow are each
+refused. There is nothing to install or fix with `sudo`. Two differences from Linux: commands share the Mac's own
+addresses, so in "Off", "Ask per site" and "Every site" they cannot reach servers on this Mac (one a command started
+earlier included); "Allowed" can. And Apple marks `sandbox-exec` as deprecated, so each run of setup or doctor checks
+that it still works.
+
 #### The AppArmor fix (Ubuntu 24.04 and later)
 
 The fix is one AppArmor profile, added once with `sudo`. Run `./setup.sh --fix-sandbox` from the setup bundle: it
@@ -531,6 +556,10 @@ whether a file tool, `sed` or a formatter changed it.
   new session from the end of any turn, without undoing anything.
 
 Undo puts back files, not the conversation. The next message tells the agent what was undone.
+
+**On a Mac, Undo is not available yet:** it refuses, and says so. Writing files back safely there, where a command may
+have swapped a folder for a link, needs a way to reach each file through its folder that Fieldbook does not have on
+macOS yet.
 
 ### What the checkpoints cover, and what they do not
 

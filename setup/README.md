@@ -1,20 +1,24 @@
 # Setup
 
 Fieldbook's setup installs DeepSeek Harness (`dsh`, an open-source coding agent) on your computer, connects it to
-your Outcrop server, and checks that it is configured to talk to that server and nothing else. Linux first; macOS
-and Windows later.
+your Outcrop server, and checks that it is configured to talk to that server and nothing else. Linux and macOS; Windows
+later.
 
 ## What it needs
 
 - Linux on x86-64 or arm64, with glibc 2.28 or newer: Ubuntu 20.04, Debian 10, Fedora 29 or later. It is tested on
   Ubuntu 24.04, Debian 12 and Fedora 45 with the current bundle, and Ubuntu 22.04 and Debian 13 with an earlier one
   (`test/vm/RESULTS.md`).
-- 1.5 GB free where Fieldbook's files go, and `curl` or `wget`, `tar`, `xz` and `sha256sum`.
+- Or macOS 13.5 or newer (the oldest the pinned Node runs on), on Apple silicon or Intel. It is tested end to end on
+  GitHub's macOS runners (Apple silicon, CI's `macos` job), and its bootstrap on macOS 15.5 on Intel.
+- 1.5 GB free where Fieldbook's files go, and `curl` or `wget`, `tar`, `xz` and `sha256sum`; on macOS, `curl`, `tar`
+  and `shasum`, which every Mac has.
 - Your Outcrop server's name (the one in its console's address), and a way to approve this computer there: pairing
   (Connect → Pair a device in the console, or `outcrop pair` on the server), or a token made in the console under
   Tokens.
-- Worth having: `git` (Fieldbook's undo uses it) and `bwrap`, from the package `bubblewrap` (the sandbox for the
-  agent's commands).
+- Worth having: `git` (Fieldbook's undo uses it) and, on Linux, `bwrap`, from the package `bubblewrap` (the sandbox for
+  the agent's commands). On macOS the sandbox is macOS's own, and git comes with Apple's command line tools
+  (`xcode-select --install`) or Homebrew.
 
 ## Install
 
@@ -37,7 +41,8 @@ yourself from this repository at the same commit (`npm run build:setup` makes th
 bundle was built, and the files it unpacks against the list of them written in too; then `fieldbook setup` does the
 rest, in seven steps, saying what it finds in each:
 
-1. **This computer:** the system, glibc, free space, git, a proxy, and the sandbox, by trying it.
+1. **This computer:** the system, glibc (or the macOS version), free space, git, a proxy, and the sandbox, by trying
+   it.
 2. **DeepSeek Harness**, installed with npm from Fieldbook's lockfile (about 300 MB to download, 1.3 GB on disk; no
    package's install script runs), and Fieldbook's own core beside it.
 3. **The server:** it must answer as Outcrop. Over HTTPS where the server offers it (see "HTTPS" below), otherwise
@@ -167,6 +172,38 @@ HTTPS. `--server NAME --http` keeps plain HTTP on purpose (with a token for it: 
 plain HTTP). When the kept authority no longer works (its file was changed, or the server's authority changed), setup
 fetches it again from the server's plain HTTP address and compares it with the fingerprint it kept, asking you when
 they differ; doctor says what happened.
+
+## macOS
+
+The same bundle and the same `setup.sh` (POSIX `sh`, which macOS's `/bin/sh` runs) take a branch of their own on a Mac:
+
+- **macOS 13.5 or newer**, from `sw_vers -productVersion`; older stops with exit code 22.
+- **The processor's own Node:** `sysctl -n hw.optional.arm64` is 1 on Apple silicon, also in a terminal running under
+  Rosetta (where `uname -m` says `x86_64`), so the arm64 Node is installed there; otherwise `x86_64` means the Intel one.
+  The archive is `node-v24.22.3-darwin-arm64.tar.xz` or `-darwin-x64.tar.xz`, checked against its pinned SHA-256 with
+  `shasum -a 256`, unpacked by macOS's own `tar` (which reads `.xz` itself), and its files listed and checked against
+  the pin's list for that platform (`filesSha256`, made on macOS: below).
+- **The lock** names the process ID alone (no start time: there is no `/proc`), and a holder counts as there while
+  `ps -p` sees it, whoever's process it is, as the core judges it.
+- **Quarantine:** `curl` marks nothing it downloads, and Node's own programs are signed by the Node project, so nothing
+  is expected; were Node marked anyway (`com.apple.quarantine`, from an archive put in the cache from a browser),
+  setup.sh says how to take the mark off. The bundle itself is text only.
+- **git:** `/usr/bin/git` is a stand-in that opens a dialog to install Apple's command line tools when they are not
+  there. Setup and doctor run it only where `xcode-select -p` says they are, and otherwise say how to get git; a git
+  elsewhere on `PATH` (Homebrew's) is used as it is.
+- **The sandbox:** macOS's own (Seatbelt, `/usr/bin/sandbox-exec`), with Fieldbook's deny-by-default profile, tried
+  in each setting of "Commands and the network" and counted as working only where a write outside the project, a read
+  of Fieldbook's files and a connection the setting does not allow are each refused. `install.json` records it as
+  `"sandbox": {"seatbelt": "/usr/bin/sandbox-exec"}` (with the settings it failed with, if any), and the patch carries
+  the profile. Nothing to fix with `sudo`, so `--fix-sandbox` does nothing there. Commands share the Mac's own
+  addresses: in "Off", "Ask per site" and "Every site" they cannot reach servers on this Mac; "Allowed" can.
+- **node-pty's `spawn-helper`**, through which DeepSeek Harness's terminal starts commands, gets its executable bit
+  after npm has checked the package against the lockfile (what dsh's own install script, which `--ignore-scripts`
+  skips, would do); doctor and `fieldbook update` find one without it.
+- **The command** is the same `#!/bin/sh` launcher in `~/.local/bin`. macOS puts nothing there on `PATH`: setup says
+  how to add it in `~/.zprofile`.
+- **Undo** is not available on macOS yet (it refuses, and says so); uninstall finds Fieldbook's leftover processes with
+  `ps`.
 
 ## Where it puts things
 
@@ -337,6 +374,10 @@ instead, such as `~/projects/app`.
 
 `setup/cli/` is the core, the `fieldbook` command; `setup/linux/setup.sh` is the bootstrap (POSIX `sh`, checked by
 `npm run lint:sh`, which needs `shellcheck` on `PATH`, or named by `SHELLCHECK`). `scripts/pin-node-files.mjs` writes
-into the pin the SHA-256 of the list of files of each Linux Node archive, when the pin moves to another Node. `npm run build:setup` builds the bundle (its folder made by `scripts/setup-folder.mjs`, which the extension's build uses
+into the pin the SHA-256 of the list of files of each Node archive of the system it runs on, when the pin moves to
+another Node: the Linux archives' on Linux, the macOS archives' on macOS, each unpacked by that system's own `tar` as
+setup.sh unpacks it. With `--check` it writes nothing and fails where the pin's list differs or is missing, printing
+the one it found: CI's `macos` job runs it so for both macOS archives (downloading the one the runner does not use),
+so that a move of the pin shows there the two values to commit. `npm run build:setup` builds the bundle (its folder made by `scripts/setup-folder.mjs`, which the extension's build uses
 too, for the copy of setup its first run runs), `npm test` runs the unit tests,
 and `test/vm/` holds the clean-machine tests.
