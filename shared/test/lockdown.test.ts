@@ -290,6 +290,12 @@ describe('checkDump: each failure, made by a small edit of the good dump', () =>
       ['mcp-server', 'preset-differs'],
     ],
     [
+      // It would connect before the guard has given dsh the server's own certificate authority.
+      "with web search: the web row of a preset that does not wait for the guard",
+      { dump: inPreset('fieldbook-x', '          - credentials\n          - fieldbookServerTrust\n', '          - credentials\n'), config: WEB_CONFIG },
+      ['mcp-server', 'preset-differs'],
+    ],
+    [
       'with web search: the web row of a preset given a token of its own',
       { dump: inPreset('fieldbook-x', 'Authorization: Bearer ${credential:OUTCROP_API_KEY}', 'Authorization: Bearer ocp_another'), config: WEB_CONFIG },
       ['mcp-server', 'preset-differs'],

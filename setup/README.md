@@ -145,12 +145,12 @@ for any site. Setup uses it by default, without putting anything in the system's
   certificates the computer trusts, for the server's address alone. The agent, dsh, gets it from Fieldbook's guard:
   the patch names the file and its fingerprint in the guard's row, and the guard, inside dsh's process, reads the
   file, holds it to that fingerprint, and adds it to what that process trusts (Node's `tls.setDefaultCACertificates`)
-  before dsh connects to the server; dsh's web tools wait for it. Node applies it to every connection of that
+  before dsh is used; dsh's web tools, which connect as dsh starts, wait for it. Node applies it to every connection of that
   process: dsh trusts it for whatever it may sign. For Outcrop's own authority that is the server alone; for a StartOS
   root it is any site. Nothing of it is in dsh's environment (no `NODE_EXTRA_CA_CERTS`), so the commands the agent
   runs do not trust it, in the sandbox or outside it, even with Full access; the sandbox still leaves the variable out,
   should it ever be set, and the file is out of their sight there. A file that is not the one `config.json` names
-  stops the guard: dsh reports it as not loaded, and Fieldbook stops dsh before it is used.
+  stops the guard: dsh reports it as not activated, and Fieldbook stops dsh before it is used.
 - A server whose certificate this computer already trusts (a public one, or an authority you added to the system)
   is used over HTTPS as it is, with no file of Fieldbook's.
 

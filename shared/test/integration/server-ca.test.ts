@@ -59,9 +59,10 @@ describe.skipIf(SKIPPED !== undefined)(`the server's own certificate authority, 
     expect(events.flatMap((event) => turnEndOf(event)?.kind ?? [])).toEqual(['completed'])
   }, 180_000)
 
-  it("connects the web tools at dsh's start without a refused handshake: their row waits for the guard", async () => {
-    // dsh connects to the MCP endpoint while its rows start, all at once; before the guard had added the authority
-    // the handshake would fail. Since dsh started, no handshake has failed at all.
+  it("connects the web tools at dsh's start, with no refused handshake at start", async () => {
+    // dsh connects to the MCP endpoint while its rows start, all at once. Since dsh started, no handshake has failed
+    // at all. This shows the order held in this run; that it always holds is the row's wait for the guard (presets.ts),
+    // which this test cannot tell from luck.
     await eventually(() => rig.mcp.some((request) => request.method === 'initialize'), 30_000, "the web tools' first request")
     expect(rig.mcp.find((request) => request.method === 'initialize')).toMatchObject({ status: 200, tokenIsOurs: true })
     expect(rig.tlsErrors).toEqual([])
