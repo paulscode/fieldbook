@@ -3,8 +3,8 @@
 // default shell for a step that names none is `bash -e {0}`, without it; `shell: bash` is `bash -eo pipefail {0}`);
 // every action is pinned by its commit; every input an expression names is declared; no script has an expression in it.
 // And the release workflow: it starts only on a tag or by hand, a dry run by default; each job has only the permissions
-// it needs; nothing is published but by the jobs that wait for the environment "release", and the GitHub release it
-// makes is a draft.
+// it needs; the jobs that build hold no credential, and those that hold one build nothing and check what they fetch;
+// nothing is published but by the jobs that wait for the environment "release", and the GitHub release is a draft.
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -13,6 +13,7 @@ import { parse } from 'yaml'
 const ROOT = fileURLToPath(new URL('../../.github/', import.meta.url))
 
 interface Step {
+  readonly id?: string
   readonly name?: string
   readonly run?: string
   readonly shell?: string
@@ -28,6 +29,7 @@ interface Input {
 
 interface Job {
   readonly if?: string
+  readonly 'runs-on'?: string
   readonly needs?: string[]
   readonly uses?: string
   readonly with?: Record<string, unknown>
@@ -127,8 +129,10 @@ describe('the release workflow', () => {
   const all = Object.fromEntries(workflows().map(([name, workflow, text]) => [name, { workflow, text }]))
   const release = all['release.yml']?.workflow as Workflow
   const ci = all['ci.yml']?.workflow as Workflow
-  const PUBLISHING = ['draft', 'marketplace', 'open-vsx']
+  const CREDENTIALED = ['draft', 'marketplace', 'open-vsx']
   const ON_A_TAG_NOT_DRY = "github.ref_type == 'tag' && (github.event_name == 'push' || inputs.dry_run == false)"
+  const steps = (name: string): Step[] => release.jobs[name]?.steps ?? []
+  const scripts = (name: string): string => steps(name).map((step) => step.run ?? '').join('\n')
 
   it('starts on a v* tag, or by hand as a dry run unless unticked, and on nothing else', () => {
     expect(Object.keys(release.on).sort()).toEqual(['push', 'workflow_dispatch'])
@@ -136,44 +140,87 @@ describe('the release workflow', () => {
     expect(release.on.workflow_dispatch?.inputs).toEqual({ dry_run: expect.objectContaining({ type: 'boolean', default: true }) as unknown })
   })
 
-  it('runs the whole of ci.yml as its gate, which a tag no longer starts by itself', () => {
-    const gate = release.jobs['ci']
-    expect(gate?.uses).toBe('./.github/workflows/ci.yml')
-    expect(gate?.with).toEqual({ light: true, integration: true, privacy: true, dsh_pin_gate: false, vscode: true, setup_matrix: true, arm64: false })
-    expect(Object.keys(gate?.with ?? {}).filter((input) => !(input in (ci.on.workflow_call?.inputs ?? {})))).toEqual([])
-    expect(ci.on.workflow_call?.inputs).toEqual(ci.on.workflow_dispatch?.inputs)
-    expect(ci.on.push?.tags).toBeUndefined()
-    expect(release.jobs['draft']?.needs).toEqual(['artifacts', 'ci'])
+  it('first checks that the environment "release" has required reviewers and lets only v* tags deploy', () => {
+    const script = scripts('settings')
+    expect(script).toContain('repos/$GH_REPO/environments/release')
+    expect(script).toContain('"required_reviewers"')
+    expect(script).toContain('custom_branch_policies == true')
+    expect(script).toContain('"$policies" != "tag v*"')
+    for (const name of CREDENTIALED) expect(release.jobs[name]?.needs, name).toContain('settings')
   })
 
-  it('gives each job only the permissions it needs: write to contents for the draft, an OIDC token for the Marketplace', () => {
+  it('runs the whole of ci.yml as its gate, after the artifacts, and ci.yml has a job that fails when one it needs did not run', () => {
+    const gate = release.jobs['ci']
+    expect(gate?.uses).toBe('./.github/workflows/ci.yml')
+    expect(gate?.needs).toEqual(['artifacts'])
+    expect(gate?.with).toEqual({ light: true, integration: true, privacy: true, dsh_pin_gate: false, vscode: true, setup_matrix: true, arm64: false, required: 'checks panel integration privacy setup-matrix' })
+    const callInputs = ci.on.workflow_call?.inputs ?? {}
+    expect(Object.keys(gate?.with ?? {}).filter((input) => !(input in callInputs))).toEqual([])
+    const { required, ...same } = callInputs
+    expect(required).toEqual(expect.objectContaining({ type: 'string', default: '' }))
+    expect(same).toEqual(ci.on.workflow_dispatch?.inputs)
+    expect(String(gate?.with?.['required']).split(' ').filter((job) => !(job in ci.jobs))).toEqual([])
+    expect(ci.on.push?.tags).toBeUndefined()
+    const ciGate = ci.jobs['gate']
+    expect(ciGate?.if).toBe('always()')
+    expect([...(ciGate?.needs ?? [])].sort()).toEqual(Object.keys(ci.jobs).filter((job) => job !== 'gate').sort())
+    expect(all['ci.yml']?.text).toMatch(/^ {2}group: \$\{\{ github\.workflow \}\}-ci-/m)
+    expect(release.jobs['draft']?.needs).toEqual(['settings', 'artifacts', 'rebuild', 'ci'])
+  })
+
+  it('gives each job only the permissions it needs', () => {
     expect(release.permissions).toEqual({})
-    const expected: Record<string, Record<string, string>> = {
+    expect(Object.fromEntries(Object.entries(release.jobs).map(([name, job]) => [name, job.permissions]))).toEqual({
+      settings: { actions: 'read' },
       artifacts: { contents: 'read' },
+      rebuild: { contents: 'read' },
       ci: { contents: 'read' },
-      draft: { contents: 'write' },
-      marketplace: { contents: 'read', 'id-token': 'write' },
-      'open-vsx': { contents: 'read' },
-    }
-    expect(Object.fromEntries(Object.entries(release.jobs).map(([name, job]) => [name, job.permissions]))).toEqual(expected)
+      draft: { actions: 'read', contents: 'write' },
+      marketplace: { actions: 'read', 'id-token': 'write' },
+      'open-vsx': { actions: 'read' },
+    })
     expect(ci.permissions).toEqual({ contents: 'read' })
     for (const job of Object.values(ci.jobs)) expect(job.permissions).toBeUndefined()
   })
 
+  it('builds only in jobs without a credential, and twice on two runners', () => {
+    for (const name of ['settings', 'artifacts', 'rebuild']) {
+      expect(release.jobs[name]?.environment, name).toBeUndefined()
+      expect(Object.values(release.jobs[name]?.permissions ?? {}).filter((level) => level !== 'read'), name).toEqual([])
+      expect(steps(name).flatMap((step) => Object.values(step.env ?? {})).filter((value) => /secrets\.|github\.token/.test(value) && name !== 'settings'), name).toEqual([])
+    }
+    expect(scripts('artifacts')).toMatch(/^npm run release:artifacts$/m)
+    expect(scripts('rebuild')).toContain('npm run release:artifacts -- --once')
+    expect(scripts('rebuild')).toContain('cmp "$RUNNER_TEMP/SHA256SUMS" dist/release/SHA256SUMS')
+  })
+
+  it('builds nothing where it holds a credential: it fetches the files, checks them first, and installs only vsce or ovsx', () => {
+    for (const name of CREDENTIALED) {
+      const first = steps(name)[0]
+      expect(first?.run, name).toContain('actions/artifacts/$id/zip')
+      expect(first?.run, name).toContain('sha256sum -c SHA256SUMS')
+      expect(first?.env?.['SUMS'], name).toBe('${{ needs.artifacts.outputs.sums }}')
+      const script = scripts(name)
+      expect(script, name).not.toMatch(/release:artifacts|npm run|npm install|npx|build|GITHUB_ENV|GITHUB_PATH|NODE_OPTIONS/)
+      for (const line of script.split('\n').filter((text) => /\bnpm ci\b/.test(text))) expect(line, name).toMatch(/^\s*PATH="\$RUNNER_TEMP\/node\/current\/bin:\$PATH" npm ci --ignore-scripts$/)
+      for (const step of steps(name).filter((each) => each.run?.includes('npm ci'))) expect(step.run, name).toMatch(/cd "\$RUNNER_TEMP\/(vsce|ovsx)"/)
+      expect(steps(name).map((step) => step.uses).filter((uses): uses is string => uses !== undefined && !uses.startsWith('actions/checkout@')), name).toEqual([])
+    }
+  })
+
   it('makes a draft, publishes only on a tag and not in a dry run, and only after the environment "release" is approved', () => {
-    for (const name of PUBLISHING) expect(release.jobs[name]?.if, name).toBe(ON_A_TAG_NOT_DRY)
-    for (const name of ['artifacts', 'ci']) expect(release.jobs[name]?.if, name).toBeUndefined()
+    for (const name of CREDENTIALED) expect(release.jobs[name]?.if, name).toBe(ON_A_TAG_NOT_DRY)
+    for (const name of ['settings', 'artifacts', 'rebuild', 'ci']) expect(release.jobs[name]?.if, name).toBeUndefined()
     for (const name of ['marketplace', 'open-vsx']) {
       expect(release.jobs[name]?.environment, name).toBe('release')
-      expect(release.jobs[name]?.needs, name).toEqual(['artifacts', 'draft'])
+      expect(release.jobs[name]?.needs, name).toEqual(['settings', 'artifacts', 'draft'])
     }
-    for (const name of ['artifacts', 'ci', 'draft']) expect(release.jobs[name]?.environment, name).toBeUndefined()
-    const scripts = (name: string): string => (release.jobs[name]?.steps ?? []).map((step) => step.run ?? '').join('\n')
+    for (const name of ['settings', 'artifacts', 'rebuild', 'ci', 'draft']) expect(release.jobs[name]?.environment, name).toBeUndefined()
     expect(scripts('draft')).toMatch(/gh release create "\$TAG" --draft /)
     const everything = Object.keys(release.jobs).map(scripts).join('\n')
     expect(everything).not.toMatch(/gh release (edit|publish)|--draft=false|--latest/)
-    expect(everything.match(/vsce publish/g)).toHaveLength(1)
-    expect(scripts('marketplace')).toContain('vsce publish --oidc --packagePath')
+    expect(everything.match(/vsce" publish/g)).toHaveLength(1)
+    expect(scripts('marketplace')).toContain('vsce" publish --oidc')
     expect(everything.match(/ovsx" publish/g)).toHaveLength(1)
     expect(scripts('open-vsx')).toContain('ovsx" publish')
   })
@@ -186,32 +233,31 @@ describe('the release workflow', () => {
     expect(all['ci.yml']?.text).not.toMatch(/secrets\./)
   })
 
-  it('checks what it publishes against the first build, and the tag against the version', () => {
-    for (const name of PUBLISHING) {
-      const steps = release.jobs[name]?.steps ?? []
-      const check = steps.find((step) => step.run?.includes('release:artifacts -- --once'))
-      expect(check?.run, name).toContain('sha256sum -c SHA256SUMS')
-      expect(check?.env?.['SUMS'], name).toBe('${{ needs.artifacts.outputs.sums }}')
-      const publishing = steps.findIndex((step) => /gh release create|vsce publish|ovsx" publish/.test(step.run ?? ''))
-      expect(steps.indexOf(check as Step), name).toBeLessThan(publishing)
-    }
-    const version = release.jobs['artifacts']?.steps?.find((step) => step.run?.includes('scripts/version.mjs'))
+  it('checks the tag against the version, with the changelog dated, on a tag', () => {
+    const version = steps('artifacts').find((step) => step.id === 'version')
+    expect(version?.run).toContain('node scripts/version.mjs --release')
     expect(version?.run).toContain('"$REF_NAME" != "v$version"')
   })
 
-  it('pins ovsx exactly, each package with its integrity, once scripts/ovsx/ has its lockfile', () => {
-    const folder = fileURLToPath(new URL('../../scripts/ovsx/', import.meta.url))
+  it.each(['vsce', 'ovsx'])('installs %s at an exact version, each package with its integrity', (tool) => {
+    const folder = fileURLToPath(new URL(`../../scripts/${tool}/`, import.meta.url))
     const manifest = JSON.parse(readFileSync(`${folder}package.json`, 'utf8')) as { private?: boolean; dependencies?: Record<string, string> }
     expect(manifest.private).toBe(true)
+    const name = tool === 'vsce' ? '@vscode/vsce' : 'ovsx'
     if (!existsSync(`${folder}package-lock.json`)) {
-      // Not made yet (it needs the registry): the Open VSX job refuses to publish until it is (RELEASING.md).
+      // ovsx's is not made yet (it needs the registry): the Open VSX job refuses to publish until it is (RELEASING.md).
+      expect(tool).toBe('ovsx')
       expect(manifest.dependencies ?? {}).toEqual({})
       return
     }
-    expect(manifest.dependencies?.['ovsx']).toMatch(/^\d+\.\d+\.\d+$/)
-    const lock = JSON.parse(readFileSync(`${folder}package-lock.json`, 'utf8')) as { packages: Record<string, { integrity?: string; resolved?: string; link?: boolean }> }
+    expect(manifest.dependencies?.[name]).toMatch(/^\d+\.\d+\.\d+$/)
+    if (tool === 'vsce') {
+      const extension = JSON.parse(readFileSync(fileURLToPath(new URL('../../extension/package.json', import.meta.url)), 'utf8')) as { devDependencies: Record<string, string> }
+      expect(manifest.dependencies?.[name]).toBe(extension.devDependencies['@vscode/vsce'])
+    }
+    const lock = JSON.parse(readFileSync(`${folder}package-lock.json`, 'utf8')) as { packages: Record<string, { version?: string; integrity?: string; resolved?: string }> }
+    expect(lock.packages[`node_modules/${name}`]?.version).toBe(manifest.dependencies?.[name])
     const loose = Object.entries(lock.packages).filter(([path, entry]) => path !== '' && !(entry.integrity?.startsWith('sha512-') && entry.resolved?.startsWith('https://registry.npmjs.org/')))
     expect(loose.map(([path]) => path)).toEqual([])
   })
 })
-

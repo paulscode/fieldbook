@@ -12,6 +12,8 @@
 #   extension's tests in VS Code; setup-matrix runs the clean-machine test (test/vm/run.sh) on each distribution, in
 #   a KVM virtual machine on the runner; arm64 runs the checks on an arm64 runner.
 # - dsh_pin_gate runs the gate for moving the dsh pin: the contract tests (in integration) and privacy.
+# - gate runs last, always: it fails if a job failed or was cancelled, or if one the run needs was skipped (release.yml
+#   names those it needs; a push needs checks and panel; Run workflow, those ticked).
 #
 # scripts/ci-local.sh runs the same jobs locally (test/README.md, "CI"). No job uses a secret: the dev stack's token
 # is made in the job.
@@ -91,6 +93,11 @@ on:
         description: The commit of paulscode/outcrop whose dev stack the integration tests use
         type: string
         default: aa84c386a792e814de96de2048558281a7b874fa
+      # For the caller alone: the jobs that must succeed for the gate job to pass (a skipped one fails it).
+      required:
+        description: The jobs that must succeed, by name, separated by spaces
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -103,8 +110,9 @@ defaults:
 
 # A new run of a branch or pull request cancels the one before it. A pull request's label other than heavy-ci starts
 # a run with no job in it, which must not cancel a heavy run going on: it has a group of its own.
+# Called by release.yml, github.workflow is "release": its runs of this workflow have a group of their own.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'heavy-ci') && format('-{0}', github.run_id) || '' }}
+  group: ${{ github.workflow }}-ci-${{ github.event_name }}-${{ github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'heavy-ci') && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -484,3 +492,54 @@ jobs:
         run: npm test
       - name: The setup bundle
         run: npm run build:setup && cat dist/fieldbook-setup-*-linux.tar.gz.sha256
+
+  gate:
+    # Last, whatever happened: fails if a job failed or was cancelled, or if one this run needs was skipped. Which
+    # jobs are needed: those release.yml names (required); on a push, checks and panel; by Run workflow, those ticked.
+    # A pull request needs none by name, since which of its jobs run depends on its label and fork.
+    if: always()
+    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job that ran succeeded, and every one needed ran
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          REQUIRED: ${{ inputs.required }}
+          LIGHT: ${{ inputs.light }}
+          INTEGRATION: ${{ inputs.integration }}
+          PRIVACY: ${{ inputs.privacy }}
+          PIN_GATE: ${{ inputs.dsh_pin_gate }}
+          VSCODE: ${{ inputs.vscode }}
+          SETUP_MATRIX: ${{ inputs.setup_matrix }}
+          ARM64: ${{ inputs.arm64 }}
+        run: |
+          required=${REQUIRED:-}
+          if [ -z "$required" ]; then
+            case $EVENT in
+              push) required='checks panel' ;;
+              workflow_dispatch)
+                if [ "$LIGHT" = true ]; then required="$required checks panel"; fi
+                if [ "$INTEGRATION" = true ] || [ "$PIN_GATE" = true ]; then
+                  required="$required integration"
+                elif [ "$VSCODE" = true ]; then
+                  required="$required vscode"
+                fi
+                if [ "$PRIVACY" = true ] || [ "$PIN_GATE" = true ]; then required="$required privacy"; fi
+                if [ "$SETUP_MATRIX" = true ]; then required="$required setup-matrix"; fi
+                if [ "$ARM64" = true ]; then required="$required arm64"; fi
+                ;;
+            esac
+          fi
+          failed=0
+          for job in $(jq -r 'keys[]' <<< "$RESULTS"); do
+            result=$(jq -r --arg j "$job" '.[$j].result' <<< "$RESULTS")
+            echo "$job: $result"
+            case $result in failure | cancelled) failed=1 ;; esac
+          done
+          for job in $required; do
+            result=$(jq -r --arg j "$job" '.[$j].result // "unknown"' <<< "$RESULTS")
+            if [ "$result" != success ]; then echo "$job is needed, and it is $result."; failed=1; fi
+          done
+          exit "$failed"

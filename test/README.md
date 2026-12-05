@@ -140,6 +140,7 @@ release's gate (`RELEASING.md`): a tag `v*` runs it there, not by itself.
 | `vscode` | `xvfb-run -a npm run test:vscode --workspace extension`: the suite with stand-ins (the gateway suite needs the dev stack, so it runs in `integration` when both are asked for) | on request | the same |
 | `setup-matrix` | For each of Ubuntu 24.04 (as it comes, and with `--fix-sandbox`), Ubuntu 22.04, Debian 12 and 13, Fedora 45: KVM opened to the runner's user, QEMU, the release bundle built, the image fetched and checked against its pinned checksum (`test/vm/image.sh`; cached by it), the dev stack, then `test/vm/run.sh` against it at `10.0.2.2` with 4 GB and 2 processors; its logs kept as an artifact | on request, and a release | by hand (`test/vm/README.md`) |
 | `arm64` | On `ubuntu-24.04-arm`: the pinned Node for linux-arm64, `npm ci`, type check, unit tests, the setup bundle | on request | — |
+| `gate` | Last, whatever happened: fails if a job failed or was cancelled, or if one the run needs was skipped (a release's: checks, panel, integration, privacy, setup-matrix; a push's: checks and panel; Run workflow's: those ticked) | always | — |
 
 ### Running the heavy jobs on GitHub
 

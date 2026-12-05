@@ -1,22 +1,26 @@
 # Fieldbook's release (RELEASING.md). It starts on a tag v<version> pushed by the owner, or by "Run workflow", where
-# dry_run is ticked unless the owner unticks it:
+# dry_run is ticked unless the owner unticks it.
 #
-#   artifacts    builds the setup bundle and the .vsix twice, the same bytes, and their SHA256SUMS
-#                (scripts/release-artifacts.mjs); checks that every copy of the version agrees, that the changelog has
-#                it and, on a tag, that the tag is v<version>; keeps them as the run's artifact
-#   ci           the gate: ci.yml, called with every job (checks, panel, integration with VS Code's tests, privacy, the
-#                clean-machine test on each distribution); arm64 stays on request in ci.yml
-#   draft        a draft GitHub release for the tag, with both and SHA256SUMS, never a published one: publishing it is
-#                the owner's click
+# Jobs that build hold no credential, and jobs that hold one build nothing:
+#
+#   settings     fails the release unless the environment "release" exists, with required reviewers and only v* tags
+#                allowed to deploy to it (the gate below rests on it)
+#   artifacts    the setup bundle and the .vsix, each built twice, the same bytes, and SHA256SUMS
+#                (scripts/release-artifacts.mjs); every copy of the version agrees and, on a tag, the tag is
+#                v<version>, the changelog's heading is dated and the README no longer says "not released yet"
+#                (scripts/version.mjs --release); the files kept as the run's artifact release-files
+#   rebuild      the same build on another runner, which must give the same SHA256SUMS
+#   ci           the gate: ci.yml, called with every job but arm64, whose own job "gate" fails if one it needs did
+#                not succeed
+#   draft        a draft GitHub release for the tag with the three files, never a published one
 #   marketplace  vsce publish by Trusted Publishing (OIDC: no stored secret)
 #   open-vsx     ovsx publish, with the repository's one secret, OVSX_TOKEN
 #
-# The last three run only on a tag, and not in a dry run; the two that publish wait besides for the owner's approval
-# in the environment "release" (its required reviewers), which the owner makes in the repository's settings. A dry
-# run builds, compares and runs the gate, and changes nothing outside the run.
-#
-# Each job that needs the artifacts builds them again from the same commit and checks them against the SHA256SUMS of
-# the first (sha256sum -c): what is published is what the gate tested, with no action beyond those ci.yml uses.
+# The last three run only on a tag, and not in a dry run. Each fetches the artifacts job's files with the GitHub API
+# and checks them with sha256sum -c against that job's SHA256SUMS before anything else; it runs no npm ci of the
+# repository and no build, and writes nothing to GITHUB_ENV or GITHUB_PATH. vsce and ovsx come from lockfiles of their
+# own (scripts/vsce/, scripts/ovsx/), installed with --ignore-scripts. The two that publish wait for the owner's
+# approval in the environment "release": one approval lets both publish.
 name: release
 on:
   push:
@@ -47,6 +51,32 @@ env:
   npm_config_audit: "false"
 
 jobs:
+  settings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Reading an environment and its deployment policies takes the Actions permission's read.
+    permissions:
+      actions: read
+    steps:
+      - name: The environment release, with required reviewers, deployed to by v* tags only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! environment=$(gh api "repos/$GH_REPO/environments/release"); then
+            echo "The environment release could not be read: make it as RELEASING.md says."
+            exit 1
+          fi
+          reviewers=$(jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length' <<< "$environment")
+          if [ "$reviewers" -lt 1 ]; then echo "The environment release has no required reviewers."; exit 1; fi
+          if ! jq -e '.deployment_branch_policy.custom_branch_policies == true' <<< "$environment" > /dev/null; then
+            echo "The environment release must allow selected branches and tags only (the tag rule v*)."
+            exit 1
+          fi
+          policies=$(gh api "repos/$GH_REPO/environments/release/deployment-branch-policies" --jq '[.branch_policies[] | "\(.type // "branch") \(.name)"] | sort | join(", ")')
+          if [ "$policies" != "tag v*" ]; then echo "The environment release allows: $policies; it must allow the tag rule v* alone."; exit 1; fi
+          echo "release: $reviewers required reviewer(s), tags v* only"
+
   artifacts:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -64,21 +94,23 @@ jobs:
       - name: Install
         run: npm ci --ignore-scripts
       - id: version
-        name: The version, the same in every copy and in the changelog; on a tag, the tag's
+        name: The version, the same in every copy; on a tag, the tag's, with the changelog dated
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          version=$(node scripts/version.mjs)
+          if [ "$REF_TYPE" = tag ]; then version=$(node scripts/version.mjs --release); else version=$(node scripts/version.mjs); fi
           if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
             echo "The tag is $REF_NAME and the version $version: a release's tag is v<version>."
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - id: build
-        name: The setup bundle and the .vsix, each built twice, the same bytes, and SHA256SUMS
+        name: The setup bundle and the .vsix, each built twice, the same bytes, SHA256SUMS, and the release's notes
         run: |
           npm run release:artifacts
+          node scripts/version.mjs --notes > dist/release/NOTES.md
+          printf '\n## Checking the downloads\n\nIn the folder you downloaded them to: `sha256sum -c SHA256SUMS`.\n' >> dist/release/NOTES.md
           cat dist/release/SHA256SUMS
           {
             echo 'sums<<SHA256SUMS_END'
@@ -87,12 +119,34 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ steps.version.outputs.version }}
+          name: release-files
           path: dist/release/
           if-no-files-found: error
           retention-days: 30
 
+  rebuild:
+    needs: [artifacts]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pinned-node
+      - name: Install
+        run: npm ci --ignore-scripts
+      - name: The same build on another runner, checked against the artifacts job's SHA256SUMS
+        env:
+          SUMS: ${{ needs.artifacts.outputs.sums }}
+        run: |
+          npm run release:artifacts -- --once
+          printf '%s\n' "$SUMS" > "$RUNNER_TEMP/SHA256SUMS"
+          cmp "$RUNNER_TEMP/SHA256SUMS" dist/release/SHA256SUMS
+
   ci:
+    needs: [artifacts]
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
@@ -104,30 +158,33 @@ jobs:
       vscode: true
       setup_matrix: true
       arm64: false
+      required: checks panel integration privacy setup-matrix
 
   draft:
-    needs: [artifacts, ci]
+    needs: [settings, artifacts, rebuild, ci]
     if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.dry_run == false)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/pinned-node
-      - name: Install
-        run: npm ci --ignore-scripts
-      - name: The artifacts again, checked against the first build's SHA256SUMS
+      - name: The artifacts job's files, checked against its SHA256SUMS before anything else runs
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
           SUMS: ${{ needs.artifacts.outputs.sums }}
         run: |
-          npm run release:artifacts -- --once
+          id=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?name=release-files" --jq '.artifacts[0].id // empty')
+          if [ -z "$id" ]; then echo "This run has no artifact release-files."; exit 1; fi
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$RUNNER_TEMP/release-files.zip"
+          mkdir "$RUNNER_TEMP/release"
+          unzip -q "$RUNNER_TEMP/release-files.zip" -d "$RUNNER_TEMP/release"
           printf '%s\n' "$SUMS" > "$RUNNER_TEMP/SHA256SUMS"
-          cmp "$RUNNER_TEMP/SHA256SUMS" dist/release/SHA256SUMS
-          (cd dist/release && sha256sum -c SHA256SUMS)
-      - name: A draft release for the tag, with the artifacts and SHA256SUMS
+          cmp "$RUNNER_TEMP/SHA256SUMS" "$RUNNER_TEMP/release/SHA256SUMS"
+          (cd "$RUNNER_TEMP/release" && sha256sum -c SHA256SUMS)
+      - name: A draft release for the tag, with the three files and the changelog's entry
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -138,15 +195,12 @@ jobs:
             echo "A release for $TAG exists already: delete its draft, or tag a new version (RELEASING.md)."
             exit 1
           fi
-          {
-            node scripts/version.mjs --notes
-            printf '\n## Checking the downloads\n\nIn the folder you downloaded them to: `sha256sum -c SHA256SUMS`.\n'
-          } > "$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" --draft --verify-tag --title "Fieldbook $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
-            "dist/release/fieldbook-setup-$VERSION-linux.tar.gz" "dist/release/fieldbook-$VERSION.vsix" dist/release/SHA256SUMS
+          cd "$RUNNER_TEMP/release"
+          gh release create "$TAG" --draft --verify-tag --title "Fieldbook $VERSION" --notes-file NOTES.md \
+            "fieldbook-setup-$VERSION-linux.tar.gz" "fieldbook-$VERSION.vsix" SHA256SUMS
 
   marketplace:
-    needs: [artifacts, draft]
+    needs: [settings, artifacts, draft]
     if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.dry_run == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -154,67 +208,116 @@ jobs:
     # repository, this workflow and this environment.
     environment: release
     permissions:
-      contents: read
+      actions: read
       id-token: write
     steps:
+      - name: The artifacts job's files, checked against its SHA256SUMS before anything else runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SUMS: ${{ needs.artifacts.outputs.sums }}
+        run: |
+          id=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?name=release-files" --jq '.artifacts[0].id // empty')
+          if [ -z "$id" ]; then echo "This run has no artifact release-files."; exit 1; fi
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$RUNNER_TEMP/release-files.zip"
+          mkdir "$RUNNER_TEMP/release"
+          unzip -q "$RUNNER_TEMP/release-files.zip" -d "$RUNNER_TEMP/release"
+          printf '%s\n' "$SUMS" > "$RUNNER_TEMP/SHA256SUMS"
+          cmp "$RUNNER_TEMP/SHA256SUMS" "$RUNNER_TEMP/release/SHA256SUMS"
+          (cd "$RUNNER_TEMP/release" && sha256sum -c SHA256SUMS)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pinned-node
-      - name: Install (vsce at the lockfile's version)
-        run: npm ci --ignore-scripts
-      - name: The .vsix again, checked against the first build's SHA256SUMS
-        env:
-          SUMS: ${{ needs.artifacts.outputs.sums }}
+      # The pinned Node, as .github/actions/pinned-node fetches it, but left in RUNNER_TEMP: this job writes nothing to
+      # GITHUB_ENV or GITHUB_PATH, and each step that runs it names it.
+      - name: The pinned Node, checked against its SHA-256
         run: |
-          npm run release:artifacts -- --once
-          printf '%s\n' "$SUMS" > "$RUNNER_TEMP/SHA256SUMS"
-          cmp "$RUNNER_TEMP/SHA256SUMS" dist/release/SHA256SUMS
-          (cd dist/release && sha256sum -c SHA256SUMS)
+          file=$(jq -r '.node.files["linux-x64"].file' pin/pin.json)
+          sha=$(jq -r '.node.files["linux-x64"].sha256' pin/pin.json)
+          base=$(jq -r '.node.baseUrl' pin/pin.json)
+          case $base in https://nodejs.org/dist/v*/) ;; *) echo "pin/pin.json's Node address is not nodejs.org's: $base"; exit 1 ;; esac
+          mkdir "$RUNNER_TEMP/node"
+          curl -fsSL --retry 3 --proto '=https' -o "$RUNNER_TEMP/node/$file" "$base$file"
+          printf '%s  %s\n' "$sha" "$RUNNER_TEMP/node/$file" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/node/$file" -C "$RUNNER_TEMP/node"
+          mv "$RUNNER_TEMP/node/${file%.tar.xz}" "$RUNNER_TEMP/node/current"
+          "$RUNNER_TEMP/node/current/bin/node" --version
+      - name: vsce, at the version and integrity scripts/vsce/package-lock.json pins, its scripts not run
+        run: |
+          mkdir "$RUNNER_TEMP/vsce"
+          cp scripts/vsce/package.json scripts/vsce/package-lock.json "$RUNNER_TEMP/vsce/"
+          cd "$RUNNER_TEMP/vsce"
+          PATH="$RUNNER_TEMP/node/current/bin:$PATH" npm ci --ignore-scripts
+          PATH="$RUNNER_TEMP/node/current/bin:$PATH" node_modules/.bin/vsce --version
       - name: Publish to the Visual Studio Marketplace, by Trusted Publishing
         env:
           VERSION: ${{ needs.artifacts.outputs.version }}
-        run: npx --no-install vsce publish --oidc --packagePath "dist/release/fieldbook-$VERSION.vsix"
+        run: |
+          PATH="$RUNNER_TEMP/node/current/bin:$PATH" "$RUNNER_TEMP/vsce/node_modules/.bin/vsce" publish --oidc \
+            --packagePath "$RUNNER_TEMP/release/fieldbook-$VERSION.vsix"
 
   open-vsx:
-    needs: [artifacts, draft]
+    needs: [settings, artifacts, draft]
     if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.dry_run == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # Waits for the approval of the environment's required reviewers, who alone let a job of it read OVSX_TOKEN when
-    # it is an environment secret.
+    # Waits for the approval of the environment's required reviewers, who alone let a job of it read OVSX_TOKEN, an
+    # environment secret.
     environment: release
     permissions:
-      contents: read
+      actions: read
     steps:
+      - name: The artifacts job's files, checked against its SHA256SUMS before anything else runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SUMS: ${{ needs.artifacts.outputs.sums }}
+        run: |
+          id=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?name=release-files" --jq '.artifacts[0].id // empty')
+          if [ -z "$id" ]; then echo "This run has no artifact release-files."; exit 1; fi
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$RUNNER_TEMP/release-files.zip"
+          mkdir "$RUNNER_TEMP/release"
+          unzip -q "$RUNNER_TEMP/release-files.zip" -d "$RUNNER_TEMP/release"
+          printf '%s\n' "$SUMS" > "$RUNNER_TEMP/SHA256SUMS"
+          cmp "$RUNNER_TEMP/SHA256SUMS" "$RUNNER_TEMP/release/SHA256SUMS"
+          (cd "$RUNNER_TEMP/release" && sha256sum -c SHA256SUMS)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pinned-node
-      - name: Install
-        run: npm ci --ignore-scripts
-      - name: ovsx, at the version and integrity scripts/ovsx/package-lock.json pins
+      - name: scripts/ovsx/ pins an exact ovsx, with its lockfile
         run: |
           if [ ! -f scripts/ovsx/package-lock.json ] || ! jq -e '.dependencies.ovsx | test("^[0-9]+[.][0-9]+[.][0-9]+$")' scripts/ovsx/package.json > /dev/null; then
             echo "scripts/ovsx/ pins no ovsx yet: make its package.json and lockfile once, online, as RELEASING.md says."
             exit 1
           fi
-          # In a folder of its own, outside the repository's workspaces, as the pinned dsh is installed.
+      # The pinned Node, as .github/actions/pinned-node fetches it, but left in RUNNER_TEMP: this job writes nothing to
+      # GITHUB_ENV or GITHUB_PATH, and each step that runs it names it.
+      - name: The pinned Node, checked against its SHA-256
+        run: |
+          file=$(jq -r '.node.files["linux-x64"].file' pin/pin.json)
+          sha=$(jq -r '.node.files["linux-x64"].sha256' pin/pin.json)
+          base=$(jq -r '.node.baseUrl' pin/pin.json)
+          case $base in https://nodejs.org/dist/v*/) ;; *) echo "pin/pin.json's Node address is not nodejs.org's: $base"; exit 1 ;; esac
+          mkdir "$RUNNER_TEMP/node"
+          curl -fsSL --retry 3 --proto '=https' -o "$RUNNER_TEMP/node/$file" "$base$file"
+          printf '%s  %s\n' "$sha" "$RUNNER_TEMP/node/$file" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/node/$file" -C "$RUNNER_TEMP/node"
+          mv "$RUNNER_TEMP/node/${file%.tar.xz}" "$RUNNER_TEMP/node/current"
+          "$RUNNER_TEMP/node/current/bin/node" --version
+      - name: ovsx, at the version and integrity scripts/ovsx/package-lock.json pins, its scripts not run
+        run: |
           mkdir "$RUNNER_TEMP/ovsx"
           cp scripts/ovsx/package.json scripts/ovsx/package-lock.json "$RUNNER_TEMP/ovsx/"
-          (cd "$RUNNER_TEMP/ovsx" && npm ci --ignore-scripts)
-          "$RUNNER_TEMP/ovsx/node_modules/.bin/ovsx" --version
-      - name: The .vsix again, checked against the first build's SHA256SUMS
-        env:
-          SUMS: ${{ needs.artifacts.outputs.sums }}
-        run: |
-          npm run release:artifacts -- --once
-          printf '%s\n' "$SUMS" > "$RUNNER_TEMP/SHA256SUMS"
-          cmp "$RUNNER_TEMP/SHA256SUMS" dist/release/SHA256SUMS
-          (cd dist/release && sha256sum -c SHA256SUMS)
+          cd "$RUNNER_TEMP/ovsx"
+          PATH="$RUNNER_TEMP/node/current/bin:$PATH" npm ci --ignore-scripts
+          PATH="$RUNNER_TEMP/node/current/bin:$PATH" node_modules/.bin/ovsx --version
       - name: Publish to Open VSX
         env:
           # ovsx reads its token from OVSX_PAT: never on a command line.
           OVSX_PAT: ${{ secrets.OVSX_TOKEN }}
           VERSION: ${{ needs.artifacts.outputs.version }}
-        run: '"$RUNNER_TEMP/ovsx/node_modules/.bin/ovsx" publish "dist/release/fieldbook-$VERSION.vsix"'
+        run: |
+          PATH="$RUNNER_TEMP/node/current/bin:$PATH" "$RUNNER_TEMP/ovsx/node_modules/.bin/ovsx" publish \
+            "$RUNNER_TEMP/release/fieldbook-$VERSION.vsix"

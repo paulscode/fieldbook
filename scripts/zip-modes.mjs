@@ -1,5 +1,6 @@
 // The modes of a zip's entries made 644, or 755 where any execute bit is set (scripts/release-artifacts.mjs).
 import { Buffer } from 'node:buffer'
+
 /**
  * The modes in the .vsix as 644, or 755 where any execute bit is set: vsce takes each file's mode as the checkout and
  * the umask left it (and 664 for the files it makes itself), and the checkout is not this script's to change. A zip

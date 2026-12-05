@@ -1,0 +1,9 @@
+{
+  "name": "fieldbook-release-vsce",
+  "private": true,
+  "description": "The vsce that .github/workflows/release.yml publishes to the Marketplace with, at the version and integrity package-lock.json pins: the extension's own devDependency, installed in a folder of its own with --ignore-scripts, apart from the build.",
+  "license": "MIT",
+  "dependencies": {
+    "@vscode/vsce": "4.1.1"
+  }
+}
