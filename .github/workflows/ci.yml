@@ -535,6 +535,11 @@ jobs:
           sw_vers
           uname -m
           test -x /usr/bin/sandbox-exec
+      # The lists of Node's files for macOS (pin/pin.json's filesSha256), made here with macOS's own tar as setup.sh
+      # unpacks the archives: the runner's archive from pinned-node, the other downloaded from nodejs.org, each checked
+      # against its pinned SHA-256 first.
+      - name: The lists of Node's files for macOS, against pin/pin.json
+        run: node scripts/pin-node-files.mjs --check "$RUNNER_TEMP/node"
       - name: The sandbox script and the setup check, with macOS's sandbox where they try it; the proxy's loopback ports
         run: |
           npx vitest run shared/test/seatbelt-runner.test.ts setup/cli/test/seatbelt.test.ts
