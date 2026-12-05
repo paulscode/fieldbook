@@ -73,7 +73,7 @@ import { jsonLines, NO_EVENTS } from '../events.ts'
 import type { EventSink } from '../events.ts'
 import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, commandsNetworkWords, describeSandbox, fixApparmor, LONG_SOCKET_SEARCH_MS, realBwrap, sandboxRecordOf, searchSockets, socketsToKeep } from '../sandbox.ts'
 import type { SandboxFinding } from '../sandbox.ts'
-import { changedCaFix, describeFound, findServer, outcropHealth, ServerProblem, trustNote, UNLIMITED_NOTE } from '../server.ts'
+import { changedCaFix, describeFound, FINGERPRINT_FROM, findServer, outcropHealth, ServerProblem, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import type { SchemeChoice, ServerFound } from '../server.ts'
 import { processSignals } from '../signals.ts'
 import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
@@ -693,13 +693,13 @@ class Setup {
     } else if (expected !== undefined && expected.from !== 'kept') {
       const named = expected.from === 'pairing' ? 'the fingerprint pairing gave' : 'the fingerprint given with --ca-sha256'
       throw new StepFailed(code, `The certificate authority ${host} sent is not the one ${named} names: its fingerprint is ${ca.sha256}, and ${expected.sha256} was expected. Something on the network may be between this computer and the server. ${nothing}`, [
-        `Compare the fingerprint on the console's Connect page (HTTPS for apps), or what \`outcrop console ca\` prints on the server, then run fieldbook setup again${expected.from === 'pairing' ? ' with --pair (to pair again)' : ''}; or keep plain HTTP: --server ${host} --http.`,
+        `Compare the fingerprint with the one from ${FINGERPRINT_FROM}, then run fieldbook setup again${expected.from === 'pairing' ? ' with --pair (to pair again)' : ''}; or keep plain HTTP: --server ${host} --http.`,
       ])
     } else if (expected !== undefined) {
       report.warn(`The server's certificate authority has changed: Fieldbook kept one with the fingerprint ${expected.sha256}, and ${host} now gives ${ca.sha256}.`)
     }
     if (!confirmed) {
-      const where = "the one the Outcrop console shows (Connect → HTTPS for apps), or that `outcrop console ca` prints on the server"
+      const where = `the one from ${FINGERPRINT_FROM}`
       if (!this.#io.interactive) {
         if (this.#existingHttp && expected === undefined && this.#options.scheme === 'auto') {
           return {

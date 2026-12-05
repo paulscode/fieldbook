@@ -298,7 +298,7 @@ describe.skipIf(!made)(`fieldbook setup, with a server that offers HTTPS with it
     const moved = io([true])
     expect(await main(['setup', '--dry-run'], moved)).toBe(EXIT.ok)
     expect(moved.asked).toEqual(['Is it the same fingerprint?'])
-    expect(moved.stdout).toMatch(/127\.0\.0\.1 offers HTTPS with a certificate authority of its own\. Before Fieldbook trusts it, compare its fingerprint with the one the Outcrop console shows \(Connect → HTTPS for apps\), or that `outcrop console ca` prints on the server:\n\n {5}SHA-256 {2}[0-9A-F:]{95}\n/)
+    expect(moved.stdout).toMatch(/127\.0\.0\.1 offers HTTPS with a certificate authority of its own\. Before Fieldbook trusts it, compare its fingerprint with the one from the console's Connect page \(HTTPS for apps\), or `outcrop console ca` on the server \(with an older Outcrop on StartOS: StartOS's root certificate authority, from StartOS's own settings\):\n\n {5}SHA-256 {2}[0-9A-F:]{95}\n/)
     expect(moved.stdout).toContain("✓ The server accepts this computer's token over HTTPS")
     const refused = io([false])
     expect(await main(['setup', '--dry-run'], refused)).toBe(EXIT.server)

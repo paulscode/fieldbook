@@ -46,11 +46,17 @@ export class ServerProblem extends Error {
 export const HTTPS_FIX = "If the server signs its HTTPS with a certificate authority of its own, give its plain HTTP address (fieldbook setup --server http://NAME:PORT): setup fetches the authority there and has you compare its fingerprint with the console's. Or keep plain HTTP: --server NAME --http."
 
 /**
+ * Where a person finds the fingerprint of the server's certificate authority, on Ubuntu and on StartOS alike. An Outcrop
+ * before `outcrop console ca` printed StartOS's root refused it on StartOS, hence StartOS's own settings for that case.
+ */
+export const FINGERPRINT_FROM = "the console's Connect page (HTTPS for apps), or `outcrop console ca` on the server (with an older Outcrop on StartOS: StartOS's root certificate authority, from StartOS's own settings)"
+
+/**
  * What to do when the server's certificate is not signed by the authority Fieldbook keeps for it.
  * @param httpUrl - the server's plain HTTP address, where config.json remembers it: setup fetches the authority there.
  */
 export function changedCaFix(host: string, httpUrl?: string): string {
-  const compare = "Compare the fingerprint the console's Connect page (HTTPS for apps) shows, or that `outcrop console ca` prints on the server"
+  const compare = `Compare the fingerprint with the one from ${FINGERPRINT_FROM}`
   const fetch =
     httpUrl === undefined
       ? `Run fieldbook setup --server http://${host}:PORT (its plain HTTP address, 8080 unless it says otherwise): it fetches the authority there`

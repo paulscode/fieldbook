@@ -239,7 +239,7 @@ export function compareDialog(host: string, sha256: string, limited: boolean): {
     detail: [
       `SHA-256  ${sha256}`,
       '',
-      "Compare it with the one in the Outcrop console (Connect → HTTPS for apps), or with what `outcrop console ca` prints on the server. Only if they are the same does Fieldbook trust the server's certificate authority, and only for its own requests to this server; the agent trusts it for whatever it may sign, and the commands it runs do not.",
+      "Compare it with the one in the Outcrop console (Connect → HTTPS for apps), or with what `outcrop console ca` prints on the server (with an older Outcrop on StartOS: StartOS's root certificate authority, from StartOS's own settings). Only if they are the same does Fieldbook trust the server's certificate authority, and only for its own requests to this server; the agent trusts it for whatever it may sign, and the commands it runs do not.",
       ...(limited ? [] : ['', 'This authority is not limited to the server\'s names: it can sign for any site (a StartOS root is so). Fieldbook takes it only on your word.']),
       '',
       'If they differ, something on the network may be between this computer and the server: choose Cancel.',

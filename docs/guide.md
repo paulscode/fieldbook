@@ -202,8 +202,9 @@ does not know that authority yet, so Fieldbook checks it once, like this:
      address rather than its name, you are asked to compare: an authority that names the server by name, as the
      console's does, cannot vouch for a bare address.
    - **From you.** Otherwise VS Code shows the fingerprint: "Is this the fingerprint your Outcrop console shows for
-     YOUR-SERVER.local?" Open the console's **Connect → HTTPS for apps** (or run `outcrop console ca` on the server)
-     and compare. Only if they match, choose **They are the same**. A StartOS root can sign for any site, so
+     YOUR-SERVER.local?" Open the console's **Connect → HTTPS for apps** (or run `outcrop console ca` on the server;
+     with an older Outcrop on StartOS, take StartOS's root certificate authority from StartOS's own settings) and
+     compare. Only if they match, choose **They are the same**. A StartOS root can sign for any site, so
      Fieldbook takes it only on your word, and says so.
 4. Fieldbook checks that the server answers over HTTPS with that authority, and keeps it in its own folder.
 
