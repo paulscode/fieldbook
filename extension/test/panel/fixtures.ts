@@ -12,7 +12,8 @@ import { chipKey, MODES, NO_SESSIONS } from '../../src/shared/model.ts'
 import type { TurnCheckpoint } from '@fieldbook/shared'
 import { checkpointsView, offText } from '../../src/host/checkpoints/view.ts'
 import { budgetNotice, HANDOFF_WAITING } from '../../src/host/meter.ts'
-import { decide, rateLine, rateNotice, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
+import { decide, rateLine, rateNotice, sessionSize, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
+import { contextGapNotice, modelChangedNotice, modelChoice, switchNotice } from '../../src/host/outcrop/models.ts'
 import { FULL_ACCESS_PAUSED } from '../../src/host/goals.ts'
 import { NO_SCOPE_TEXT, RESTART_TEXT } from '../../src/host/web-search.ts'
 import type { ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, PanelNotice, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionSitesView, SessionsView, SiteQuestionView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
@@ -903,6 +904,84 @@ export const CONVERSATIONS: readonly Fixture[] = [
   },
 ]
 
+/** A session of about 100,000 tokens on speed with a 4096 MiB cache, which gives a conversation's cost (feature B). */
+const SPEED_4096 = parseStatus({
+  server: { version: '0.1.0', features: ['status'] },
+  engine: { state: 'ready', preset: 'speed', context: 262144 },
+  conversations: { at_once: 1, kept_ready: 3, cache: { slots: 2, parked: 1, budget_mib: 4096, per_conversation: { base_mib: 450, kib_per_token: 20 }, outside_budget: 1 } },
+  queue: { running: 0 },
+  speed: { reads_tok_s: 300 },
+  you: { token: { concurrency: null }, requests: [] },
+})
+const LONG = sessionSize(100_000, 300)
+const LONG_DECISION = decide(2, SPEED_4096, 1, LONG)
+
+/** The model choice (DESIGN-model-choice §2.2): a two-card server running speed, with dense beside it. */
+const PRESETS = [
+  { name: 'speed', model: 'qwen3.8-flash-next:speed', model_id: 'qwen3.8-flash-next', label: 'Flash-Next', context: 262144, running: true, default: true, at_once: 1, can_run: true, kept_ready: 3, speed: { reads_tok_s: 196, writes_tok_s: 48 } },
+  { name: 'balanced', model: 'qwen3.8-flash-next:balanced', model_id: 'qwen3.8-flash-next', label: 'Flash-Next', context: 262144, running: false, default: false, at_once: 1, can_run: true, kept_ready: 3, speed: { reads_tok_s: null, writes_tok_s: null } },
+  { name: 'dense', model: 'qwen3.8-flash-next:dense', model_id: 'qwen3.8-27b', label: 'Dense', context: 262144, running: false, default: false, at_once: 1, can_run: true, kept_ready: 3, speed: { reads_tok_s: 110, writes_tok_s: 27 } },
+]
+function twoModels(change: { engine?: Record<string, unknown>; you?: Record<string, unknown>; presets?: unknown[] } = {}) {
+  return parseStatus({
+    server: { version: '0.1.0', features: ['status', 'switch'] },
+    engine: { state: 'ready', preset: 'speed', model: 'qwen3.8-flash-next', running_model: 'qwen3.8-flash-next', context: 262144, switch: null, last_switch: null, ...change.engine },
+    speed: { reads_tok_s: 196, writes_tok_s: 48 },
+    conversations: { at_once: 1, kept_ready: 3 },
+    queue: { running: 0 },
+    presets: change.presets ?? PRESETS,
+    you: { token: { concurrency: null, scopes: ['inference', 'switch'] }, requests: [], may_switch: true, switch_request: null, ...change.you },
+  })
+}
+const MAY_SWITCH = twoModels()
+const NO_SCOPE = twoModels({ you: { may_switch: 'scope', token: { concurrency: null, scopes: ['inference'] } } })
+const SWITCHING = twoModels({
+  engine: { state: 'switching', switch: { to: 'dense', from: 'speed', started_at: NOW / 1000 - 12, estimate_s: 27.5, phase: 'load', by: 'you' } },
+  you: { may_switch: 'switching', switch_request: { id: 12, to: 'dense', at: NOW / 1000 - 13, state: 'started', reason: null } },
+})
+const DENSE_FOUR = twoModels({
+  engine: { preset: 'dense', running_model: 'qwen3.8-27b', context: 32768, last_switch: { to: 'dense', at: NOW / 1000 - 300, by: 'another app', ok: true, error: null } },
+  presets: [{ ...PRESETS[0], running: false }, PRESETS[1], { ...PRESETS[2], running: true, at_once: 4, context: 32768, kept_ready: 6 }],
+  you: { may_switch: 'others_recent' },
+})
+const serverOf = (status: ReturnType<typeof twoModels>, extra: { runningHere?: boolean; progress?: string; consoleKnown?: boolean } = {}) => ({
+  host: HOST,
+  state: 'ok' as const,
+  preset: status.engine.preset ?? undefined,
+  readsPerSecond: 196,
+  checkedAt: secondsAgo(1),
+  models: modelChoice({ status, runningHere: extra.runningHere ?? false, consoleKnown: extra.consoleKnown ?? true, progress: extra.progress, now: NOW }),
+})
+const SWITCH_NOTICE = switchNotice({ status: SWITCHING, asked: { preset: 'dense', at: NOW / 1000 - 13, requestId: 12 }, tokens: 26_000 }) as PanelNotice
+
+export const MODEL_CHOICE: readonly Fixture[] = [
+  {
+    name: 'long-session-speed',
+    about: 'a session of 100,000 tokens on speed with 4 GiB of cache: the server says how many conversations that long it keeps ready',
+    state: base({
+      conversation: conversation(finishedTurn(), { context: { window: 262_144, used: 100_000 } }),
+      server: { host: HOST, state: 'ok', preset: 'speed', readsPerSecond: 300, checkedAt: secondsAgo(1), subagents: subagentsLine(2, LONG_DECISION, SPEED_4096) },
+    }),
+  },
+  { name: 'model-choice', about: "the server's two models in its menu: speed runs, dense with what it trades and the switch", state: base({ conversation: conversation(finishedTurn()), server: serverOf(MAY_SWITCH) }) },
+  { name: 'model-choice-scope', about: "a token that may not switch the server's model: why, and how to allow it", state: base({ conversation: conversation(finishedTurn()), server: serverOf(NO_SCOPE) }) },
+  { name: 'model-choice-running', about: 'a turn runs here: the switch waits for it', state: base({ conversation: conversation(finishedTurn()), server: serverOf(MAY_SWITCH, { runningHere: true }) }) },
+  {
+    name: 'model-switching',
+    about: 'the server switches to dense, as asked from here: where it is, in the notice and the menu',
+    state: base({ conversation: conversation(finishedTurn()), notices: [SWITCH_NOTICE], server: { ...serverOf(SWITCHING, { progress: SWITCH_NOTICE.text }), state: 'switching' } }),
+  },
+  {
+    name: 'model-changed',
+    about: 'someone else switched to dense four at once: this session continues on it, and holds less than the agent counts on',
+    state: base({
+      conversation: conversation(finishedTurn(), { context: { window: 262_144, used: 26_000 } }),
+      notices: [modelChangedNotice(DENSE_FOUR, 'speed', 26_000) as PanelNotice, contextGapNotice(DENSE_FOUR, 262_144) as PanelNotice],
+      server: serverOf(DENSE_FOUR),
+    }),
+  },
+]
+
 /** Workspaces of several folders: the folder a new session starts in, chosen before its first message. */
 const ROOTS = [
   { path: FOLDER, name: 'project' },
@@ -1211,7 +1290,7 @@ export const PRIVACY: readonly Fixture[] = [
   { name: 'privacy-checking', about: 'the privacy panel while it checks again: the lines from the last check, and "checking now"', state: base({ privacyPanel: privacy({ install: { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g' }, sandbox: null, sandboxProblem: { kind: 'apparmor', message: 'AppArmor stops bwrap from making its namespace (Ubuntu 24.04 and later)' } } }, true) }) },
 ]
 
-export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS, ...CHECKPOINTS, ...MODES_AND_RULES, ...CONTEXT, ...GOALS, ...CONVERSATIONS, ...FOLDERS, ...FIRST_RUN, ...PRIVACY]
+export const FIXTURES: readonly Fixture[] = [...TURN, ...SAFETY, ...ERRORS, ...SESSIONS, ...CHECKPOINTS, ...MODES_AND_RULES, ...CONTEXT, ...GOALS, ...CONVERSATIONS, ...MODEL_CHOICE, ...FOLDERS, ...FIRST_RUN, ...PRIVACY]
 
 export function fixture(name: string): PanelState {
   const found = FIXTURES.find((each) => each.name === name)

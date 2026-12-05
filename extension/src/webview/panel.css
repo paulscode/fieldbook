@@ -1299,6 +1299,7 @@ button.tool-line:hover:not(:disabled) {
   z-index: 1;
   width: max-content;
   max-width: min(320px, calc(100vw - 24px));
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1307,6 +1308,23 @@ button.tool-line:hover:not(:disabled) {
   background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
   border: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border, var(--vscode-contrastBorder)));
   box-shadow: 0 0 8px 2px var(--vscode-widget-shadow, transparent);
+}
+
+/* The server's models: what runs, and the other with what it trades. */
+.server-models ul {
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.server-models li {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
 }
 
 .context {

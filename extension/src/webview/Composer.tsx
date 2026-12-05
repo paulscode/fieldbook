@@ -1,11 +1,11 @@
 // The message box and the row under it (PLAN §4.2): the chips it sends with the message, what is queued, and the three
 // things that matter: the mode (§4.5), the server and whether this session thinks (§4.9), how full the context is
 // (§4.8). Everything here is an intent: the host accepts only the modes and chips it offered.
-import { useEffect, useId, useRef, useState } from 'react'
-import type { KeyboardEvent, RefObject } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { CSSProperties, KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
 import { chipKey, isChat, MODES } from '../shared/model.ts'
-import type { ChipCost, ContextChip, GoalView, Mode, PanelState, QueuedMessage, ServerView, WebSearchView } from '../shared/model.ts'
+import type { ChipCost, ContextChip, GoalView, Mode, ModelChoice, PanelState, QueuedMessage, ServerView, WebSearchView } from '../shared/model.ts'
 import { chipDescription, chipLabel } from './items.tsx'
 import { aboutDuration, contextMeter, messageCost, serverWords, speedLine } from './view.ts'
 
@@ -625,6 +625,8 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
     setOpen(false)
     button.current?.focus()
   }
+  // Placed over the page, above the chip, not inside the message box's area, which scrolls and would cut it.
+  const place = usePlaceAbove(open, button)
   return (
     <span className="server-chip">
       {server !== undefined ? (
@@ -634,7 +636,11 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
           className="chip-button"
           aria-expanded={open}
           aria-controls={open ? details : undefined}
-          onClick={() => setOpen(!open)}
+          onClick={() => {
+            // Opened: the server's status asked once, for what the Model section says now.
+            if (!open && server.models !== undefined) send({ type: 'action', action: 'serverMenu' })
+            setOpen(!open)
+          }}
         >
           <span className={`dot ${DOT_WORDS[server.state]}`} aria-hidden="true" />
           <span className="visually-hidden">
@@ -646,6 +652,7 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
       {open && server !== undefined ? (
         <div
           className="server-details"
+          style={place}
           id={details}
           role="group"
           aria-label="The server"
@@ -662,6 +669,7 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
           </div>
           {server.preset !== undefined ? <div>Running the preset {server.preset}</div> : null}
           {speedLine(server) !== undefined ? <div className="muted">{speedLine(server)}</div> : null}
+          {server.models !== undefined ? <ModelSection choice={server.models} send={send} /> : null}
           {server.subagents !== undefined ? <div className="server-subagents">{server.subagents}</div> : null}
           {server.workflows !== undefined ? <div className="muted">{server.workflows}</div> : null}
           {server.rate !== undefined ? <div className="muted">{server.rate}</div> : null}
@@ -690,6 +698,84 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
         </div>
       ) : null}
     </span>
+  )
+}
+
+/**
+ * Where a menu opened from a chip goes: fixed over the page, its bottom just above the chip, as tall as the page lets
+ * it be (it scrolls beyond that). Measured again when the page changes size.
+ */
+function usePlaceAbove(open: boolean, anchor: { readonly current: HTMLElement | null }): CSSProperties | undefined {
+  const [place, setPlace] = useState<CSSProperties | undefined>(undefined)
+  useLayoutEffect(() => {
+    if (!open) return
+    const measure = (): void => {
+      const rect = anchor.current?.getBoundingClientRect()
+      if (rect === undefined) return
+      const bottom = Math.max(0, window.innerHeight - rect.top + 4)
+      const left = Math.max(4, rect.left)
+      setPlace({ position: 'fixed', bottom, left, maxHeight: Math.max(80, rect.top - 12), maxWidth: `min(320px, calc(100vw - ${left + 8}px))` })
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [open, anchor])
+  return open ? place : undefined
+}
+
+/**
+ * The server's model (DESIGN-model-choice §2.2): what runs, what the other trades, and "Switch the server to …" where
+ * this computer may. It is the server's model, for everyone: VS Code's own dialog says so before anything switches.
+ */
+function ModelSection({ choice, send }: { choice: ModelChoice; send: Send }) {
+  const id = useId()
+  return (
+    <div className="server-models" role="group" aria-labelledby={`${id}-title`}>
+      <strong id={`${id}-title`}>Model</strong>
+      <ul>
+        {choice.models.map((option, index) => (
+          <li key={`${option.label}-${option.detail}`} className={option.running ? 'running' : undefined}>
+            <div>
+              <span aria-hidden="true">{option.running ? '● ' : '○ '}</span>
+              <strong>{option.label}</strong> ({option.detail}) — {option.running ? 'running' : 'not running'}. <span className="muted">{option.about}</span>
+            </div>
+            {option.note !== undefined ? <div className="muted">{option.note}</div> : null}
+            {option.switchTo !== undefined ? (
+              <button
+                type="button"
+                className="secondary"
+                disabled={!option.switchTo.enabled}
+                aria-describedby={option.why === undefined ? undefined : `${id}-why-${index}`}
+                onClick={() => {
+                  if (option.switchTo !== undefined) send({ type: 'action', action: 'switchModel', target: option.switchTo.preset })
+                }}
+              >
+                Switch the server to {option.label}…
+              </button>
+            ) : null}
+            {option.why !== undefined ? (
+              <div className="muted" id={`${id}-why-${index}`}>
+                {option.why}
+              </div>
+            ) : null}
+            {option.actions !== undefined && option.actions.length > 0 ? (
+              <div className="actions">
+                {option.actions.map((action) => (
+                  <button key={action.id} type="button" className="link" onClick={() => send({ type: 'action', action: action.id, ...(action.target === undefined ? {} : { target: action.target }) })}>
+                    {action.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {choice.progress !== undefined ? (
+        <div className="muted" role="status">
+          {choice.progress}
+        </div>
+      ) : null}
+    </div>
   )
 }
 
