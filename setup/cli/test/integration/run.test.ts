@@ -224,8 +224,16 @@ describe.skipIf(settings === undefined)('the fieldbook command, built, with the 
     writeFileSync(join(bin, 'xdg-open'), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(browser)} ${JSON.stringify(report)} "$@"\n`, { mode: 0o755 })
     const result = await runIn(home, { ...home.env, PATH: `${bin}:${home.env['PATH'] ?? ''}` }, ['web'])
     expect(result).toMatchObject({ code: 0, stdout: "DeepSeek Harness's own web UI is open in your browser. The agent keeps running for it for up to eight hours, or until fieldbook agent stop.\n" })
-    await eventually(() => existsSync(report), 10_000, 'the stand-in browser to report')
-    const facts = JSON.parse(readFileSync(report, 'utf8')) as Record<string, unknown>
+    // Whole, not only there: the stand-in writes it in one call, which another process can see half done.
+    const parsed = (): Record<string, unknown> | undefined => {
+      try {
+        return JSON.parse(readFileSync(report, 'utf8')) as Record<string, unknown>
+      } catch {
+        return undefined
+      }
+    }
+    await eventually(() => parsed() !== undefined, 10_000, 'the stand-in browser to report')
+    const facts = parsed() as Record<string, unknown>
     expect(facts['args']).toEqual([expect.stringMatching(new RegExp(`^${home.paths.runDir}/web-[A-Za-z0-9_-]+\\.html$`))])
     // The page could be read only by the person; it led to the one-time address only, which led to dsh's sign-in.
     expect(facts).toMatchObject({ pageMode: 0o600, holdsToken: false, first: 303, toSignIn: true, signin: 303, pageGone: true })
