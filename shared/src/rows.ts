@@ -32,6 +32,12 @@ export interface PatchOptions {
    * has it: without it, dsh's file tools would be free to change the files other programs run.
    */
   readonly guardPlugin: string
+  /**
+   * The file of the server's own certificate authority (paths.serverCa of config.json's `server.caSha256`), as an
+   * absolute path: the guard's row names it, with that fingerprint, and the guard adds it to what dsh's process
+   * trusts. Required when config.json names an authority; left out otherwise.
+   */
+  readonly serverCaFile?: string | undefined
 }
 
 /** One of dsh's own rows as Fieldbook wants it: switched off, or with exactly this configuration. */
@@ -42,12 +48,19 @@ export type RowRule =
 /** A row Fieldbook adds to dsh's configuration. */
 export type InsertedRow = { readonly id: string; readonly name: string; readonly config: PatchValue }
 
-/** A plugin of Fieldbook's own that the patch adds: a row naming the module by absolute path, with no configuration. */
+/** A plugin of Fieldbook's own that the patch adds: a row naming the module by absolute path, with its configuration. */
 export interface InsertedPlugin {
   readonly id: string
   /** The module, as an absolute path. dsh shows it as a file: URL. */
   readonly path: string
   readonly why: string
+  /** Its configuration, exactly as written; none when it has none. */
+  readonly config?: GuardConfig | undefined
+}
+
+/** The guard's configuration: the server's own certificate authority, its file and the fingerprint it must have. */
+export interface GuardConfig {
+  readonly serverCa: { readonly file: string; readonly sha256: string }
 }
 
 export interface PatchSection {
@@ -270,6 +283,7 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
   if (typeof options.guardPlugin !== 'string' || !posix.isAbsolute(options.guardPlugin) || /\p{Cc}/u.test(options.guardPlugin)) {
     throw new Error("guardPlugin must be the absolute path of Fieldbook's guard plugin, on one line.")
   }
+  const guardConfig = guardConfigFor(config, options)
   const runner = options.sandboxRunner
   // The agent is told to ask for the network only when something takes the network away, and for changes to the
   // repository only when the sandbox script makes it read-only.
@@ -293,7 +307,11 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
       {
         id: GUARD_ROW_ID,
         path: options.guardPlugin,
-        why: "Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)",
+        why:
+          guardConfig === undefined
+            ? "Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)"
+            : "Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like); and dsh's process alone trusts the server's own certificate authority, held to its fingerprint",
+        ...(guardConfig === undefined ? {} : { config: guardConfig }),
       },
     ],
     inserted: ALL_PRESET_IDS.map((id) => ({
@@ -303,6 +321,20 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
     })),
     webServer,
   }
+}
+
+/**
+ * The guard's configuration for config.json's certificate authority: none without one.
+ * @throws an Error when config.json names one and `options.serverCaFile` is not an absolute path on one line.
+ */
+function guardConfigFor(config: FieldbookConfig, options: PatchOptions): GuardConfig | undefined {
+  const sha256 = config.server.caSha256
+  if (sha256 === undefined) return undefined
+  const file = options.serverCaFile
+  if (typeof file !== 'string' || !posix.isAbsolute(file) || /\p{Cc}/u.test(file)) {
+    throw new Error("serverCaFile must be the absolute path of the server's certificate authority, on one line, where config.json names one.")
+  }
+  return { serverCa: { file, sha256 } }
 }
 
 /** Every rule of a model, in the order the patch states them. */

@@ -23,6 +23,29 @@ const OPTIONS: PatchOptions = { appVersion: '0.1.0', sandboxRunner: RUNNER, guar
 const PROXY = { socketsDir: '/home/you/.local/share/fieldbook/proxy', nodePath: '/home/you/.local/share/fieldbook/node/24.22.3/bin/node' }
 const PROXY_OPTIONS: PatchOptions = { ...OPTIONS, sandboxRunner: { ...RUNNER, proxy: PROXY } }
 
+// A server's own certificate authority, as setup keeps it for that person.
+const CA_SHA256 = '3F:A2:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:9C'
+const CA_FILE = '/home/you/.config/fieldbook/server-ca-3fa2001122334455.pem'
+
+describe("the server's own certificate authority, given to the guard alone", () => {
+  const config = { ...CONFIG, server: { url: 'https://YOUR-SERVER.local', caSha256: CA_SHA256 } }
+
+  it("names the file and the fingerprint in the guard's row, and nowhere else", () => {
+    const patch = generatePatch(config, { ...OPTIONS, serverCaFile: CA_FILE })
+    const guard = entries(patch).flatMap((candidate) => candidate.insert ?? []).find((row) => row.id === 'fieldbook-guard')
+    expect(guard).toEqual({ id: 'fieldbook-guard', name: GUARD, config: { serverCa: { file: CA_FILE, sha256: CA_SHA256 } } })
+    expect(patch.split(CA_FILE)).toHaveLength(2)
+  })
+
+  it('gives the guard no configuration without one, and cannot write the patch without its file where config.json names one', () => {
+    const plain = entries(generatePatch(CONFIG, OPTIONS)).flatMap((candidate) => candidate.insert ?? []).find((row) => row.id === 'fieldbook-guard')
+    expect(plain).toEqual({ id: 'fieldbook-guard', name: GUARD })
+    expect(() => generatePatch(config, OPTIONS)).toThrow(/serverCaFile must be the absolute path/)
+    expect(() => generatePatch(config, { ...OPTIONS, serverCaFile: 'server-ca.pem' })).toThrow(/serverCaFile must be the absolute path/)
+    expect(() => generatePatch(config, { ...OPTIONS, serverCaFile: '/a\nb.pem' })).toThrow(/serverCaFile must be the absolute path/)
+  })
+})
+
 function withOptions(options: Partial<FieldbookConfig['options']>): FieldbookConfig {
   return { ...CONFIG, options: { ...CONFIG.options, ...options } }
 }
@@ -63,6 +86,8 @@ describe('the generated patch, byte for byte', () => {
     ['patch-every-site.yml', withOptions({ commandsNetwork: 'every-site' }), PROXY_OPTIONS],
     ['patch-no-images.yml', { ...CONFIG, model: { ...CONFIG.model, images: false } }, OPTIONS],
     ['patch-https.yml', { ...CONFIG, server: { url: 'https://YOUR-SERVER.local' } }, OPTIONS],
+    // With the server's own certificate authority: the guard's row names its file and fingerprint.
+    ['patch-https-ca.yml', { ...CONFIG, server: { url: 'https://YOUR-SERVER.local', caSha256: CA_SHA256 } }, { ...OPTIONS, serverCaFile: CA_FILE }],
     // With web search: Outcrop's web tools in each preset that has them.
     ['patch-web.yml', withOptions({ webSearch: true }), OPTIONS],
     // Without a sandbox script (no usable bwrap), but with the guard, as on such a computer.

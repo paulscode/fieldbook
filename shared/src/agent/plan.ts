@@ -77,8 +77,9 @@ export interface StartPlan {
   /** The agents' home dsh is given (DSH_AGENTS_HOME): Fieldbook's own, or the person's ~/.agents (useAgentsHome). */
   readonly agentsHome: AgentsHome
   /**
-   * The server's own certificate authority dsh is given (NODE_EXTRA_CA_CERTS), where config.json names one: its file,
-   * and the fingerprint config.json names, which the checks hold the file to (checkPlanCopy).
+   * The server's own certificate authority dsh is given, where config.json names one: its file, and the fingerprint
+   * config.json names, which the checks hold the file to (checkPlanCopy), and the guard again inside dsh, which the
+   * patch gives both (rows.ts, serverCaFile).
    */
   readonly serverCa: { readonly file: string; readonly sha256: string } | undefined
   readonly dshVersion: string
@@ -138,14 +139,15 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
   const sandbox = sandboxRunnerFor(paths, install?.sandbox ?? null, config.options.commandsNetwork, home, nodePath)
   // dsh loads the guard from a copy of its own in the data folder, never from where it is installed.
   const guardPlugin = guardCopyIn(paths.dataDir)
-  const patchOptions = { appVersion, sandboxRunner: sandbox, guardPlugin }
+  const serverCa = config.server.caSha256 === undefined ? undefined : { file: paths.serverCa(config.server.caSha256), sha256: config.server.caSha256 }
+  // The guard's row names the authority, and the guard gives it to dsh's process alone: nothing in its environment.
+  const patchOptions = { appVersion, sandboxRunner: sandbox, guardPlugin, serverCaFile: serverCa?.file }
   const patch = generatePatch(config, patchOptions)
   const homes = { dshHome: paths.dshHome, agentsHome: paths.agentsHome, useAgentsHome: config.options.useAgentsHome }
-  const serverCa = config.server.caSha256 === undefined ? undefined : { file: paths.serverCa(config.server.caSha256), sha256: config.server.caSha256 }
   // The fingerprint the file has now, for the plan's own: a file that is not the one config.json names fails the checks.
   const caNow = serverCa === undefined ? undefined : await readServerCa(serverCa.file, serverCa.sha256)
   const serverCaSha256 = caNow === undefined ? undefined : caNow.ok ? caNow.ca.sha256 : `not-as-named:${caNow.problem.code}`
-  const { env: dshEnv, removed, proxies } = dshEnvironment(env, { ...homes, serverUrl: config.server.url, serverCaFile: serverCa?.file })
+  const { env: dshEnv, removed, proxies } = dshEnvironment(env, { ...homes, serverUrl: config.server.url })
   return {
     appVersion,
     config,
@@ -280,6 +282,7 @@ export async function checkPlanDump(plan: StartPlan, patchFile: string, { signal
         appVersion: plan.appVersion,
         sandboxRunner: plan.sandbox,
         guardPlugin: plan.guardPlugin,
+        serverCaFile: plan.serverCa?.file,
       }),
       dumpFailed: false,
     }

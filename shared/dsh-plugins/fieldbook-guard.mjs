@@ -33,19 +33,109 @@
 // a goal there runs round after round without the sandbox, so only the person makes one, in the panel, after VS
 // Code's own dialog. The model is told why, plainly.
 //
+// It also gives dsh the server's own certificate authority, where Fieldbook has one (its row's configuration names the
+// file and the fingerprint config.json keeps): it reads the file, holds it to that fingerprint, and adds it to what
+// this process trusts (tls.setDefaultCACertificates, on top of what Node trusts already). That reaches dsh's requests
+// to the server, fetch's and node:https's, in this process alone: nothing is put in the environment, so no command
+// dsh runs, in the sandbox or out of it, trusts the authority. A file that is not the one named stops the guard with
+// an error before anything else: dsh then reports the row as not activated, and Fieldbook stops dsh. Once the
+// authority is trusted (or there is none), the guard provides SERVER_TRUST_SERVICE, which the row of Outcrop's web
+// tools waits for: dsh starts its rows all at once, and that row connects to the server as it starts.
+//
 // What stays open: dsh writes after this decision, and its sandboxing backend looks the path up again just before
 // the write. A link that a command running at the same time swaps in between would send the write elsewhere. dsh
 // documents that race for its own check of the sandbox ("an ancestor symlink swapped between the containment
 // re-check and the syscall", dsh-fs-sandbox) and accepts it; the same holds here, for the same time between check
 // and write.
-import { realpathSync } from 'node:fs'
+import { createHash, X509Certificate } from 'node:crypto'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
 import { isAbsolute, relative, sep } from 'node:path'
+import process from 'node:process'
+import tls from 'node:tls'
 
 /** The plugin's name, which dsh's loader knows it by. */
 export const name = 'fieldbook-guard'
 
 /** The services it needs: dsh's file service, for the path a target is at. The approval service it takes as found. */
 export const inject = ['fs']
+
+/**
+ * The service the guard provides once the server's certificate authority is trusted (or there is none to trust): the
+ * row of Outcrop's web tools waits for it (presets.ts). Its value says which authority, by fingerprint.
+ */
+export const SERVER_TRUST_SERVICE = 'fieldbookServerTrust'
+
+/** The most a certificate authority's file may be: Outcrop's is under 1 KiB (server-ca.ts has the same). */
+const MAX_CA_BYTES = 64 * 1024
+
+/** A fingerprint as config.json keeps it: `3F:A2:…:9C`. */
+const FINGERPRINT = /^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/
+
+/** The SHA-256 fingerprint of a certificate's DER bytes, as config.json keeps it. */
+function fingerprintOf(der) {
+  return createHash('sha256').update(der).digest('hex').toUpperCase().replace(/(..)(?!$)/g, '$1:')
+}
+
+/**
+ * Read the server's certificate authority and check it as Fieldbook's start does (server-ca.ts, readServerCa): a
+ * plain file, not a link, of this process's user, that no one else may read or change, holding one PEM certificate
+ * and nothing else, a CA, valid now, whose SHA-256 fingerprint is `sha256`.
+ * @param {{ file: unknown, sha256: unknown }} named - the file and fingerprint the row's configuration names.
+ * @param {{ uid?: number, now?: Date }} [facts] - the user and the time to check against; this process's and now.
+ * @returns {string} the certificate, PEM.
+ * @throws an Error saying what is wrong.
+ */
+export function readServerCa(named, { uid = process.getuid?.(), now = new Date() } = {}) {
+  const { file, sha256 } = named ?? {}
+  const fail = (what) => new Error(`Fieldbook's guard does not trust the server's certificate authority: ${what} Fieldbook stops dsh; run fieldbook setup again.`)
+  if (typeof file !== 'string' || !isAbsolute(file)) throw fail('its configuration names no file by an absolute path.')
+  if (typeof sha256 !== 'string' || !FINGERPRINT.test(sha256)) throw fail('its configuration names no fingerprint.')
+  let fd
+  try {
+    const seen = lstatSync(file)
+    if (!seen.isFile()) throw fail(`${file} is not a plain file${seen.isSymbolicLink() ? ' (it is a link)' : ''}.`)
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const opened = fstatSync(fd)
+    if (!opened.isFile() || opened.ino !== seen.ino || opened.dev !== seen.dev) throw fail(`${file} changed while the guard read it.`)
+    if (uid !== undefined && opened.uid !== uid) throw fail(`${file} belongs to another user.`)
+    if ((opened.mode & 0o077) !== 0) throw fail(`${file} may be read or changed by others (mode ${(opened.mode & 0o777).toString(8)}).`)
+    if (opened.size > MAX_CA_BYTES) throw fail(`${file} is larger than a certificate authority is.`)
+    const text = readFileSync(fd, 'utf8')
+    const blocks = text.match(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g) ?? []
+    const rest = blocks.reduce((left, block) => left.replace(block, ''), text).trim()
+    if (blocks.length !== 1 || rest !== '' || !blocks[0].startsWith('-----BEGIN CERTIFICATE-----')) throw fail(`${file} is not one certificate in PEM.`)
+    let certificate
+    try {
+      certificate = new X509Certificate(blocks[0])
+    } catch {
+      throw fail(`${file} is not a certificate the guard can read.`)
+    }
+    if (!certificate.ca) throw fail(`${file} is not a certificate authority's.`)
+    if (certificate.validToDate.getTime() <= now.getTime() || certificate.validFromDate.getTime() > now.getTime()) throw fail(`${file} is not valid now.`)
+    const found = fingerprintOf(certificate.raw)
+    if (found !== sha256) throw fail(`${file} is not the one config.json names: its fingerprint is ${found}, and config.json's is ${sha256}.`)
+    return certificate.toString()
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Fieldbook's guard")) throw error
+    throw fail(`${file} cannot be read (${error?.code ?? error?.message ?? String(error)}).`)
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
+/**
+ * Add a certificate authority to what this process trusts, on top of what it trusts already (Node's own, and the
+ * system's with --use-system-ca), for every TLS connection made from now on. Nothing goes in the environment.
+ * @param {string} pem - the certificate, PEM.
+ * @throws an Error when this Node cannot (it has no tls.setDefaultCACertificates).
+ */
+export function trustCa(pem) {
+  if (typeof tls.setDefaultCACertificates !== 'function' || typeof tls.getCACertificates !== 'function') {
+    throw new Error("Fieldbook's guard does not trust the server's certificate authority: this Node cannot add one to what it trusts (it has no tls.setDefaultCACertificates). Fieldbook stops dsh; run fieldbook setup again.")
+  }
+  const current = tls.getCACertificates('default')
+  if (!current.includes(pem)) tls.setDefaultCACertificates([...current, pem])
+}
 
 /** The most rounds a goal may run: Fieldbook's GOAL_ROUND_LIMIT (shared/src/gateway/goals.ts; a test keeps them equal). */
 export const GOAL_ROUND_LIMIT = 12
@@ -217,10 +307,17 @@ async function ask(ctx, actor, path, verb) {
 }
 
 /**
- * Listen first on dsh's three decisions before a change, and ask before each change to a protected path.
+ * Trust the server's certificate authority, where the row's configuration names one; then provide
+ * SERVER_TRUST_SERVICE; then listen first on dsh's three decisions before a change, and ask before each change to a
+ * protected path.
  * @param {object} ctx - the plugin's context (cordis).
+ * @param {{ serverCa?: { file: string, sha256: string } } | undefined} config - the row's configuration.
+ * @throws an Error, before anything else, when the authority named cannot be trusted (readServerCa, trustCa).
  */
-export function apply(ctx) {
+export function apply(ctx, config) {
+  const serverCa = config?.serverCa
+  if (serverCa !== undefined) trustCa(readServerCa(serverCa))
+  ctx.provide(SERVER_TRUST_SERVICE, Object.freeze({ serverCa: serverCa === undefined ? null : serverCa.sha256 }))
   const guard = (verb) => async (target, actor, next) => {
     const folder = sessionFolder(actor)
     const given = target.displayPath

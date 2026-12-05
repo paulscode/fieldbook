@@ -1127,7 +1127,8 @@ class Setup {
 
     const home = env['HOME']
     // dsh loads the guard from a copy of its own in the data folder (guard.ts), as planStart has it.
-    const patch = generatePatch(config, { appVersion: VERSION, guardPlugin: guardCopyIn(this.#paths.dataDir), sandboxRunner: sandboxRunnerFor(this.#paths, record.sandbox, config.options.commandsNetwork, home !== undefined && home.startsWith('/') ? home : undefined, computer.nodePath) })
+    const serverCaFile = config.server.caSha256 === undefined ? undefined : this.#paths.serverCa(config.server.caSha256)
+    const patch = generatePatch(config, { appVersion: VERSION, guardPlugin: guardCopyIn(this.#paths.dataDir), serverCaFile, sandboxRunner: sandboxRunnerFor(this.#paths, record.sandbox, config.options.commandsNetwork, home !== undefined && home.startsWith('/') ? home : undefined, computer.nodePath) })
     const currentPatch = await readFile(this.#paths.patchFile, 'utf8').catch(() => undefined)
     await this.#write(
       "DeepSeek Harness's patch",

@@ -30,7 +30,10 @@ export function generatePatch(config: FieldbookConfig, options: PatchOptions): s
     for (const rule of section.rules) lines.push('', `# ${rule.why}`, ...yamlLines([patchEntry(rule)]))
   })
   // Fieldbook's own plugins, each a row naming its module by path, then Fieldbook's agent presets.
-  for (const plugin of model.plugins) lines.push('', `# ${plugin.why}`, ...yamlLines([{ insert: [{ id: plugin.id, name: plugin.path }] }]))
+  for (const plugin of model.plugins) {
+    const row: PatchValue = plugin.config === undefined ? { id: plugin.id, name: plugin.path } : { id: plugin.id, name: plugin.path, config: { serverCa: { ...plugin.config.serverCa } } }
+    lines.push('', `# ${plugin.why}`, ...yamlLines([{ insert: [row] }]))
+  }
   lines.push('', ...yamlLines([{ insert: model.inserted }]))
   return `${lines.join('\n')}\n`
 }

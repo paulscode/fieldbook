@@ -186,7 +186,8 @@ describe('the rows of the agent presets', () => {
     expect(webToolsRow(SERVER)).toEqual({
       id: 'mcp-web',
       name: '@deepseek-ai/dsh-mcp-client',
-      inject: ['credentials'],
+      // After dsh's credentials, and after the guard has given dsh's process the server's own authority.
+      inject: ['credentials', 'fieldbookServerTrust'],
       config: {
         serverName: 'web',
         transport: 'streamable-http',

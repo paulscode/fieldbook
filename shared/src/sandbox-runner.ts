@@ -183,9 +183,9 @@ function isInside(path: string, folder: string): boolean {
 
 /**
  * Variables that lead a command to a service outside the sandbox: the session bus, the desktop, the key agents; and
- * NODE_EXTRA_CA_CERTS, which Fieldbook gives dsh for the server's own certificate authority (launch.ts): the file is
- * in a folder the sandbox shows empty, so a sandboxed Node command would only warn that it cannot load it, and the
- * trust is dsh's own, not the commands'.
+ * NODE_EXTRA_CA_CERTS. Fieldbook no longer gives dsh the server's own certificate authority through it (the guard
+ * adds it inside dsh's process, rows.ts), and dsh's environment leaves the person's out (launch.ts); it stays here in
+ * case either ever changes: the trust is dsh's own, not the commands'.
  */
 const UNSET_VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO', 'NODE_EXTRA_CA_CERTS']
 

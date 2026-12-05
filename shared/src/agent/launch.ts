@@ -17,9 +17,10 @@ import { TOKEN_REF } from '../credentials.ts'
  *   DeepSeek account provider reads none of its own.
  * - `NODE_` is Node's own: `NODE_OPTIONS` can load any code into dsh, and `NODE_TLS_REJECT_UNAUTHORIZED`,
  *   `NODE_EXTRA_CA_CERTS` and `NODE_PATH` change what it trusts and loads. What Fieldbook decides for Node goes on
- *   the command line instead (`--use-system-ca`), and the server's own certificate authority in a
- *   NODE_EXTRA_CA_CERTS of Fieldbook's (serverCaFile). The agent's commands lose the person's too, `NODE_ENV` among
- *   them.
+ *   the command line instead (`--use-system-ca`), and the server's own certificate authority goes to Fieldbook's
+ *   guard, through its row in the patch, never through the environment (rows.ts, serverCaFile): the commands dsh
+ *   runs inherit its environment, and would trust the authority too. The agent's commands lose the person's too,
+ *   `NODE_ENV` among them.
  * - `CORDIS_` is dsh's plugin framework's: its loader takes `CORDIS_SHARED` as JSON state handed down by whatever
  *   started it.
  * - `NARB_` is the loader of dsh's native helper (NATIVE_HELPER_FROM_INSTALL): `NARB_NATIVE_CACHE_DIR`,
@@ -116,12 +117,6 @@ export interface DshEnvironmentOptions {
   readonly useAgentsHome?: boolean
   /** The server's address; its host name is added to `no_proxy` and `NO_PROXY`. */
   readonly serverUrl: string
-  /**
-   * The server's own certificate authority (server-ca.ts), where config.json names one: dsh trusts it besides the
-   * system's (NODE_EXTRA_CA_CERTS, set after the person's NODE_ variables are left out). The commands dsh runs inherit
-   * the variable, and so trust it too.
-   */
-  readonly serverCaFile?: string | undefined
 }
 
 /** The agents' home dsh is given (DSH_AGENTS_HOME), where it reads instructions and skills for every session. */
@@ -158,7 +153,8 @@ export interface DshEnvironment {
  * dsh's environment: the person's own, because the agent's commands need it (PATH, language, their tools), less the
  * variables REMOVED_PREFIXES and REMOVED_NAMES name, in any letter case: every `DSH_`, `DEEPSEEK_`, `NODE_`,
  * `CORDIS_`, `NARB_`, `OPENAI_` and `FIELDBOOK_` variable, `LOG_TOKENS`, `LOG_STREAM` and the token's name; then
- * Fieldbook's own settings (NODE_EXTRA_CA_CERTS among them, for the server's certificate authority). Proxy variables are kept, for the agent's commands; the server's host is added to
+ * Fieldbook's own settings (never the server's certificate authority, which the guard gives dsh's process alone).
+ * Proxy variables are kept, for the agent's commands; the server's host is added to
  * `no_proxy` and `NO_PROXY` last, so that nothing inherited can take it out and the server is never reached through a
  * proxy. What was left out includes what the client that started the supervisor had already left out of the
  * supervisor's environment (LEFT_OUT_VARIABLE).
@@ -193,8 +189,6 @@ export function dshEnvironment(base: Readonly<Record<string, string | undefined>
   env['DSH_TELEMETRY_MODE'] = 'DISABLED'
   env['DSH_TELEMETRY_DISABLED'] = '1'
   Object.assign(env, WS_WITHOUT_NATIVE_HELPERS, NATIVE_HELPER_FROM_INSTALL)
-  // Fieldbook's own, after the person's NODE_ variables were left out: the server's certificate authority alone.
-  if (options.serverCaFile !== undefined) env['NODE_EXTRA_CA_CERTS'] = options.serverCaFile
   // dsh reads the lower-case one first; each keeps what it had, starting from the other when it had nothing.
   const host = serverHostName(options.serverUrl)
   const lower = base['no_proxy']

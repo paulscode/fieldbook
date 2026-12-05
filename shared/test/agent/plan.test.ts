@@ -157,12 +157,14 @@ describe.skipIf(spawnSync('openssl', ['version']).status !== 0)("the server's ce
     return { sha256: ca.sha256, file: paths.serverCa(ca.sha256) }
   }
 
-  it('gives dsh the file config.json names as NODE_EXTRA_CA_CERTS, over the one in the environment, and counts it in the plan', async () => {
+  it("names the file config.json names to the guard's row, never in dsh's environment, and counts it in the plan", async () => {
     const { sha256, file } = await withAuthority()
     const plan = await planStart({ paths, appVersion: '0.1.0', env: { ...ENV, NODE_EXTRA_CA_CERTS: '/tmp/theirs.pem' } })
     expect(plan.serverCa).toEqual({ file, sha256 })
-    expect(plan.dshEnv['NODE_EXTRA_CA_CERTS']).toBe(file)
+    expect(Object.keys(plan.dshEnv).filter((name) => name.toUpperCase() === 'NODE_EXTRA_CA_CERTS')).toEqual([])
+    expect(Object.values(plan.dshEnv).filter((value) => value.includes(file) || value.includes('server-ca'))).toEqual([])
     expect(plan.environment.removed).toContain('NODE_EXTRA_CA_CERTS')
+    expect(plan.patch).toContain(['    - id: fieldbook-guard', `      name: "${plan.guardPlugin}"`, '      config:', '        serverCa:', `          file: "${file}"`, `          sha256: "${sha256}"`].join('\n'))
     // Another certificate in its place changes the plan's fingerprint, so a running agent is restarted.
     const before = plan.configHash
     writeFileSync(file, readFileSync(GUARD).subarray(0, 10))

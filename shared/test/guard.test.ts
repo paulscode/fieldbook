@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
+import tls from 'node:tls'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { apply, GOAL_FULL_ACCESS_REFUSAL, GOAL_LIMIT_REFUSAL, GOAL_ROUND_LIMIT as GUARD_GOAL_ROUND_LIMIT, goalRefusal, inject, isMcpTool, isProtectedChange, isProtectedPath, mcpReason, name, PROTECTED_AT_TOP, REFUSAL } from '../dsh-plugins/fieldbook-guard.mjs'
+import { apply, GOAL_FULL_ACCESS_REFUSAL, GOAL_LIMIT_REFUSAL, GOAL_ROUND_LIMIT as GUARD_GOAL_ROUND_LIMIT, goalRefusal, inject, isMcpTool, isProtectedChange, isProtectedPath, mcpReason, name, PROTECTED_AT_TOP, readServerCa, REFUSAL, SERVER_TRUST_SERVICE } from '../dsh-plugins/fieldbook-guard.mjs'
 import { GOAL_ROUND_LIMIT } from '../src/gateway/goals.ts'
 import { checkGuardCopy, checkGuardPlugin, GUARD_PLUGIN_SHA256, GUARD_PLUGIN_SOURCE, guardCopyIn, guardPluginDigest, writeGuardCopy } from '../src/guard.ts'
 import { GUARD_ROW_ID } from '../src/rows.ts'
@@ -113,6 +114,7 @@ describe("the guard plugin: its decisions, in dsh's place", () => {
     apply({
       fs: { processPath: (target: Target) => target.real ?? target.displayPath },
       get: (service: string) => (service === 'approval' ? approval : undefined),
+      provide: () => undefined,
       on: (event: string, listener: Listener, options: unknown) => {
         // First on each decision, before dsh's own policy, which takes it without passing it on.
         expect(options).toEqual({ prepend: true })
@@ -285,7 +287,7 @@ describe('the guard plugin: every call that reaches an MCP server asks first', (
   type PreExecute = (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>
   function preExecute(): PreExecute {
     let found: PreExecute | undefined
-    apply({ fs: { processPath: () => '' }, get: () => undefined, on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) })
+    apply({ fs: { processPath: () => '' }, get: () => undefined, provide: () => undefined, on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) })
     if (found === undefined) throw new Error('no tools/pre-execute listener')
     return found
   }
@@ -326,7 +328,7 @@ describe('the guard plugin: goals keep their round limit, and none is made where
   function preExecute(policy: 'ask' | 'never', mode: string): PreExecute {
     let found: PreExecute | undefined
     const services: Record<string, unknown> = { approval: { effectivePolicy: () => policy }, sandboxPolicy: { resolve: () => ({ mode }) } }
-    apply({ fs: { processPath: () => '' }, get: (name: string) => services[name], on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) })
+    apply({ fs: { processPath: () => '' }, get: (name: string) => services[name], provide: () => undefined, on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) })
     if (found === undefined) throw new Error('no tools/pre-execute listener')
     return found
   }
@@ -355,5 +357,115 @@ describe('the guard plugin: goals keep their round limit, and none is made where
     expect(await preExecute('ask', 'danger-full-access')({ name: 'create_goal', arguments: { objective: 'x' }, agent }, next)).toEqual({ kind: 'deny', reason: GOAL_FULL_ACCESS_REFUSAL })
     expect(await preExecute('never', 'danger-full-access')({ name: 'update_goal', arguments: { goal_id: 'g', revision: 1, action: 'complete' }, agent }, next)).toEqual({ kind: 'allow' })
     expect(goalRefusal('bash', { max_goal_rounds: 500 }, true)).toBeUndefined()
+  })
+})
+
+describe("the guard plugin: the server's own certificate authority, trusted inside dsh's process alone", () => {
+  const folder = mkdtempSync(join(tmpdir(), 'fieldbook-guard-ca-'))
+  const at = (file: string): string => join(folder, file)
+  const openssl = (...args: string[]): boolean => spawnSync('openssl', args, { encoding: 'utf8' }).status === 0
+  /** An authority, a certificate for 127.0.0.1 it signed, and a certificate that is no authority's. */
+  const made =
+    openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('ca.key'), '-out', at('ca.pem'), '-days', '2', '-subj', '/CN=guard test authority, throwaway', '-addext', 'basicConstraints=critical,CA:TRUE') &&
+    openssl('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', at('server.key'), '-out', at('server.csr'), '-subj', '/CN=localhost') &&
+    (writeFileSync(at('san.cnf'), 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n'), true) &&
+    openssl('x509', '-req', '-in', at('server.csr'), '-CA', at('ca.pem'), '-CAkey', at('ca.key'), '-CAcreateserial', '-out', at('server.pem'), '-days', '1', '-extfile', at('san.cnf'))
+  const sha256 = (file: string): string =>
+    createHash('sha256')
+      .update(Buffer.from(readFileSync(file, 'utf8').replace(/-----[A-Z ]+-----|\s/g, ''), 'base64'))
+      .digest('hex')
+      .toUpperCase()
+      .replace(/(..)(?!$)/g, '$1:')
+  /** A copy of a file, mode 0600, as setup keeps the authority. */
+  const kept = (from: string, name: string, mode = 0o600): string => {
+    copyFileSync(at(from), at(name))
+    chmodSync(at(name), mode)
+    return at(name)
+  }
+  afterAll(() => rmSync(folder, { recursive: true, force: true }))
+
+  it('provides the service the web tools wait for, with the same name as the shared core', async () => {
+    const { SERVER_TRUST_SERVICE: shared } = await import('../src/presets.ts')
+    expect(SERVER_TRUST_SERVICE).toBe(shared)
+    const provided: [string, unknown][] = []
+    apply({ fs: { processPath: () => '' }, get: () => undefined, provide: (service: string, value: unknown) => provided.push([service, value]), on: () => undefined })
+    expect(provided).toEqual([[SERVER_TRUST_SERVICE, { serverCa: null }]])
+  })
+
+  describe.skipIf(!made)(`with an authority of the test's own${made ? '' : ' (skipped: openssl is not installed)'}`, () => {
+    it('reads the file the row names and holds it to the fingerprint', () => {
+      const file = kept('ca.pem', 'good.pem')
+      expect(readServerCa({ file, sha256: sha256(at('ca.pem')) })).toBe(readFileSync(at('ca.pem'), 'utf8').replace(/\r\n/g, '\n'))
+    })
+
+    it('refuses a wrong fingerprint, a link, a file others may read, more than one certificate, one that is no authority, and nothing at all', () => {
+      const fingerprint = sha256(at('ca.pem'))
+      const other = fingerprint.replace(/^../, fingerprint.startsWith('00') ? '11' : '00')
+      const refused = (named: { file: unknown; sha256: unknown }, what: RegExp): void => expect(() => readServerCa(named)).toThrow(what)
+      refused({ file: kept('ca.pem', 'wrong.pem'), sha256: other }, /is not the one config\.json names: its fingerprint is .*, and config\.json's is /)
+      symlinkSync(at('good.pem'), at('link.pem'))
+      refused({ file: at('link.pem'), sha256: fingerprint }, /is not a plain file \(it is a link\)/)
+      refused({ file: kept('ca.pem', 'open.pem', 0o644), sha256: fingerprint }, /may be read or changed by others \(mode 644\)/)
+      writeFileSync(at('two.pem'), `${readFileSync(at('ca.pem'), 'utf8')}${readFileSync(at('server.pem'), 'utf8')}`, { mode: 0o600 })
+      refused({ file: at('two.pem'), sha256: fingerprint }, /is not one certificate in PEM/)
+      refused({ file: kept('server.pem', 'leaf.pem'), sha256: sha256(at('server.pem')) }, /is not a certificate authority's/)
+      refused({ file: at('missing.pem'), sha256: fingerprint }, /cannot be read \(ENOENT\)/)
+      refused({ file: 'ca.pem', sha256: fingerprint }, /names no file by an absolute path/)
+      refused({ file: at('good.pem'), sha256: fingerprint.toLowerCase() }, /names no fingerprint/)
+      // Each says what happens and what to do.
+      expect(() => readServerCa({ file: at('wrong.pem'), sha256: other })).toThrow(/^Fieldbook's guard does not trust the server's certificate authority: .* Fieldbook stops dsh; run fieldbook setup again\.$/)
+    })
+
+    it('stops before it listens on anything or provides the service, when the authority is not the one named', () => {
+      const provided: unknown[] = []
+      const listened: unknown[] = []
+      const ctx = { fs: { processPath: () => '' }, get: () => undefined, provide: (...args: unknown[]) => provided.push(args), on: (...args: unknown[]) => listened.push(args) }
+      const fingerprint = sha256(at('ca.pem'))
+      const other = fingerprint.replace(/^../, fingerprint.startsWith('00') ? '11' : '00')
+      expect(() => apply(ctx, { serverCa: { file: kept('ca.pem', 'stop.pem'), sha256: other } })).toThrow(/does not trust/)
+      expect(provided).toEqual([])
+      expect(listened).toEqual([])
+    })
+
+    it.skipIf(!('setDefaultCACertificates' in tls))(
+      "trusts it in the process the guard runs in, after what it trusted already, and puts nothing in the environment: a Node program that process runs does not trust it",
+      () => {
+        // In a process of its own: what a process trusts by default cannot be taken back.
+        const script = at('trust.mjs')
+        writeFileSync(
+          script,
+          `
+import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { createServer } from 'node:https'
+import tls from 'node:tls'
+const [plugin, file, sha256, key, cert] = process.argv.slice(2)
+const { apply, SERVER_TRUST_SERVICE } = await import(plugin)
+const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, (request, response) => response.end('answered'))
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+const url = 'https://127.0.0.1:' + server.address().port + '/'
+const attempt = () => fetch(url).then((response) => response.text(), (error) => 'refused: ' + (error.cause?.code ?? error.message))
+const out = { before: await attempt(), defaultsBefore: tls.getCACertificates('default').length }
+const envBefore = JSON.stringify(process.env)
+const provided = []
+apply({ fs: { processPath: () => '' }, get: () => undefined, provide: (name, value) => provided.push([name, value]), on: () => undefined }, { serverCa: { file, sha256 } })
+out.after = await attempt()
+out.defaultsAfter = tls.getCACertificates('default').length
+out.envUnchanged = JSON.stringify(process.env) === envBefore
+out.provided = provided
+out.child = await new Promise((resolve) => execFile(process.execPath, ['-e', 'fetch(process.argv[1]).then((r) => r.text(), (e) => "refused: " + (e.cause?.code ?? e.message)).then((t) => console.log(JSON.stringify({ said: t, extra: process.env.NODE_EXTRA_CA_CERTS ?? null })))', url], (error, stdout) => resolve(error === null ? JSON.parse(stdout) : String(error))))
+server.close()
+console.log(JSON.stringify(out))
+`,
+        )
+        const fingerprint = sha256(at('ca.pem'))
+        const run = spawnSync(process.execPath, [script, PLUGIN, at('good.pem'), fingerprint, at('server.key'), at('server.pem')], { encoding: 'utf8', timeout: 30_000, env: { PATH: process.env['PATH'] ?? '' } })
+        expect(run.stderr).toBe('')
+        const out = JSON.parse(run.stdout) as Record<string, unknown>
+        expect(out).toMatchObject({ before: 'refused: UNABLE_TO_VERIFY_LEAF_SIGNATURE', after: 'answered', envUnchanged: true, provided: [[SERVER_TRUST_SERVICE, { serverCa: fingerprint }]] })
+        expect(out['defaultsAfter']).toBe((out['defaultsBefore'] as number) + 1)
+        expect(out['child']).toEqual({ said: 'refused: UNABLE_TO_VERIFY_LEAF_SIGNATURE', extra: null })
+      },
+    )
   })
 })

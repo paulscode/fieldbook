@@ -447,6 +447,25 @@ describe('checkDump: what it compares against', () => {
     expect(() => checkDump({ ...INPUT, guardPlugin: undefined as unknown as string })).toThrow(/guardPlugin must be the absolute path/)
   })
 
+  it("requires the server's own certificate authority in the guard's row, exactly as Fieldbook names it, where config.json has one", () => {
+    const sha256 = '3F:A2:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:9C'
+    const serverCaFile = '/home/YOU/.config/fieldbook/server-ca-3fa2001122334455.pem'
+    const https = { ...INPUT, config: { ...CONFIG, server: { url: 'https://YOUR-SERVER.local', caSha256: sha256 } }, serverCaFile }
+    // As dsh prints it (test/integration/lockdown.dump.test.ts): the fingerprint folded.
+    const withCa = (file: string, fingerprint: string): string =>
+      edit('baseURL: http://YOUR-SERVER.local:8080/v1\n', 'baseURL: https://YOUR-SERVER.local/v1\n', edit(GUARD_ROW, `${GUARD_ROW}  config:\n    serverCa:\n      file: ${file}\n      sha256: >-\n        ${fingerprint}\n`))
+    const found = (dump: string): string[] => checkDump({ ...https, dump }).findings.map((finding) => finding.code)
+    expect(found(withCa(serverCaFile, sha256))).toEqual([])
+    expect(found(withCa('/tmp/other.pem', sha256))).toEqual(['guard-differs'])
+    expect(found(withCa(serverCaFile, sha256.replace('3F', '00')))).toEqual(['guard-differs'])
+    const missing = checkDump({ ...https, dump: edit('baseURL: http://YOUR-SERVER.local:8080/v1\n', 'baseURL: https://YOUR-SERVER.local/v1\n') }).findings
+    expect(missing.map((finding) => finding.code)).toEqual(['guard-differs'])
+    expect(missing[0]?.message).toContain(`it has no config, where Fieldbook wrote {"serverCa":{"file":"${serverCaFile}","sha256":"${sha256}"}}`)
+    expect(checkDump({ ...https, dump: withCa('/tmp/other.pem', sha256) }).findings[0]?.message).toContain(`its config differs: serverCa.file is "/tmp/other.pem", not "${serverCaFile}"`)
+    // Without the file's path, Fieldbook cannot say what the row must be.
+    expect(() => checkDump({ ...https, serverCaFile: undefined })).toThrow(/serverCaFile must be the absolute path/)
+  })
+
   it('accepts the subagent limits Fieldbook sets while dsh runs, as dsh writes them, and nothing more', () => {
     // As dsh's settings write them into the profile folder, then compose them (seen in a real run).
     const live = edit("- id: subagent\n  name: '@deepseek-ai/dsh-subagent'\n", "- id: subagent\n  name: '@deepseek-ai/dsh-subagent'\n  config:\n    maxDepth: 0\n    maxActiveSubagents: 1\n")

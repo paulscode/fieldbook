@@ -259,6 +259,26 @@ describe.skipIf(SKIPPED !== undefined)(`the lockdown check against the pinned ds
     expect(managed.stdout).toContain("- id: mcp-manager\n  name: '@deepseek-ai/dsh-mcp-manager'\n  inject:\n    - credentials\n  config:\n    servers: {}\n")
   })
 
+  it("gives the guard the server's own certificate authority by its row, as written, and refuses a row that names another", () => {
+    const sha256 = '3F:A2:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:9C'
+    const serverCaFile = '/home/YOU/.config/fieldbook/server-ca-3fa2001122334455.pem'
+    const config = { ...base, server: { url: 'https://YOUR-SERVER.local', caSha256: sha256 } }
+    const options = { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD, serverCaFile }
+    const input = { stderr: '', config, pinnedRows: PINNED, pinnedDefaults: PINNED_DEFAULTS, ...options }
+    const good = dump(generatePatch(config, options))
+    expect(good.status).toBe(0)
+    // As dsh prints it: the fingerprint, being long, folded.
+    const row = `- id: fieldbook-guard\n  name: file://${GUARD}\n  config:\n    serverCa:\n      file: ${serverCaFile}\n      sha256: >-\n        ${sha256}\n`
+    expect(good.stdout).toContain(row)
+    expect(checkDump({ ...input, dump: good.stdout, stderr: good.stderr })).toEqual({ ok: true, findings: [] })
+    const codes = (printed: string): string[] => checkDump({ ...input, dump: printed }).findings.map((finding) => finding.code)
+    expect(codes(good.stdout.replace(row, row.replace(serverCaFile, '/tmp/other.pem')))).toEqual(['guard-differs'])
+    expect(codes(good.stdout.replace(row, row.replace(`        ${sha256}`, `        ${sha256.replace('3F', '00')}`)))).toEqual(['guard-differs'])
+    expect(codes(good.stdout.replace(row, `- id: fieldbook-guard\n  name: file://${GUARD}\n`))).toEqual(['guard-differs'])
+    // A dump without the authority, for a config.json that names one.
+    expect(codes(dump(generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD })).stdout)).toContain('guard-differs')
+  })
+
   it('says so when a patch names a row dsh does not have, in the words the check looks for', () => {
     // The one failure that needs dsh itself: its warning, which goes to stderr while dsh carries on.
     const result = dump(`${generatePatch(base, { appVersion: APP_VERSION, sandboxRunner: RUNNER, guardPlugin: GUARD })}- id: no-such-row\n  disabled: true\n`)

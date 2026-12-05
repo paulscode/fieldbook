@@ -249,13 +249,12 @@ describe('config.json and the agent', () => {
     expect(validateConfig({ ...base, server: { url: 'http://YOUR-SERVER.local:8080', caSha256: sha } })).toMatchObject({ ok: false, problems: [{ field: 'server.caSha256', message: expect.stringMatching(/for a server reached over HTTPS/) }] })
   })
 
-  it("gives dsh the authority as NODE_EXTRA_CA_CERTS, after the person's NODE_ variables are left out", () => {
+  it("never gives dsh the authority through its environment, and leaves the person's NODE_EXTRA_CA_CERTS out", () => {
     const options = { dshHome: '/h/dsh', agentsHome: '/h/agents', serverUrl: 'https://YOUR-SERVER.local:8443' }
-    const { env, removed } = dshEnvironment({ NODE_EXTRA_CA_CERTS: '/tmp/theirs.pem', node_extra_ca_certs: '/tmp/x', PATH: '/usr/bin' }, { ...options, serverCaFile: '/h/config/server-ca.pem' })
-    expect(env['NODE_EXTRA_CA_CERTS']).toBe('/h/config/server-ca.pem')
+    const { env, removed } = dshEnvironment({ NODE_EXTRA_CA_CERTS: '/tmp/theirs.pem', node_extra_ca_certs: '/tmp/x', PATH: '/usr/bin' }, options)
+    expect(env['NODE_EXTRA_CA_CERTS']).toBeUndefined()
     expect(env['node_extra_ca_certs']).toBeUndefined()
     expect(removed).toEqual(['NODE_EXTRA_CA_CERTS', 'node_extra_ca_certs'])
-    expect(dshEnvironment({ NODE_EXTRA_CA_CERTS: '/tmp/theirs.pem' }, options).env['NODE_EXTRA_CA_CERTS']).toBeUndefined()
   })
 
   it("counts the authority's file in the agent's configuration hash, and leaves the hash of a setup without one as it was", () => {

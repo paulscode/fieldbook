@@ -1,7 +1,8 @@
 // The server's own certificate authority (PLAN §10 Q9 (d); Outcrop's SECURITY.md, "HTTPS through pairing"): the one
 // certificate that signs the server's HTTPS port, kept in `config/server-ca.pem` (mode 0600), its SHA-256 fingerprint
 // in config.json's `server.caSha256`. Fieldbook trusts it for that server's origin only: its own requests to the server
-// add it to what Node trusts (RequestOptions.trust), and dsh gets it as NODE_EXTRA_CA_CERTS (launch.ts). It is never
+// add it to what Node trusts (RequestOptions.trust), and dsh's process alone through Fieldbook's guard, which the patch
+// names it to (rows.ts, serverCaFile): never through the environment, which the commands dsh runs inherit. It is never
 // put in the computer's store.
 //
 // A certificate fetched over plain HTTP proves nothing by itself: it is kept only once its fingerprint matches one

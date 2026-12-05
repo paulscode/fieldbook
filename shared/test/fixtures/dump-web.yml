@@ -2788,6 +2788,7 @@
         name: '@deepseek-ai/dsh-mcp-client'
         inject:
           - credentials
+          - fieldbookServerTrust
         config:
           serverName: web
           transport: streamable-http
@@ -2946,6 +2947,7 @@
         name: '@deepseek-ai/dsh-mcp-client'
         inject:
           - credentials
+          - fieldbookServerTrust
         config:
           serverName: web
           transport: streamable-http
@@ -3126,6 +3128,7 @@
         name: '@deepseek-ai/dsh-mcp-client'
         inject:
           - credentials
+          - fieldbookServerTrust
         config:
           serverName: web
           transport: streamable-http
@@ -3310,6 +3313,7 @@
         name: '@deepseek-ai/dsh-mcp-client'
         inject:
           - credentials
+          - fieldbookServerTrust
         config:
           serverName: web
           transport: streamable-http
@@ -3498,6 +3502,7 @@
         name: '@deepseek-ai/dsh-mcp-client'
         inject:
           - credentials
+          - fieldbookServerTrust
         config:
           serverName: web
           transport: streamable-http
@@ -3690,6 +3695,7 @@
         name: '@deepseek-ai/dsh-mcp-client'
         inject:
           - credentials
+          - fieldbookServerTrust
         config:
           serverName: web
           transport: streamable-http

@@ -232,6 +232,12 @@ export interface PresetSettings {
 /** The name the web tools' MCP server has in dsh: the model sees its tools as `mcp__web__web_search`, `mcp__web__open_page`. */
 export const WEB_SERVER_NAME = 'web'
 
+/**
+ * The service Fieldbook's guard provides once dsh's process trusts the server's own certificate authority, or at once
+ * where there is none: the guard's SERVER_TRUST_SERVICE (shared/dsh-plugins/fieldbook-guard.mjs; a test keeps them equal).
+ */
+export const SERVER_TRUST_SERVICE = 'fieldbookServerTrust'
+
 /** The id of the row, inside each `x` preset, that connects to Outcrop's MCP endpoint. */
 export const WEB_ROW_ID = 'mcp-web'
 
@@ -248,7 +254,9 @@ export function webToolsUrl(serverUrl: string): string {
  * server's `/tools/mcp` and nowhere else, with this computer's own token, which the server accepts there only when it
  * has the `web` scope. The token is not in the row: `${credential:…}` names it, and dsh's client reads it from its
  * credentials file when it connects (`expandTemplates`), and shows `[redacted]` for it in its messages. It starts after
- * dsh's credentials provider (`inject`), as Outcrop's own recipe for dsh says. dsh connects when it loads the preset,
+ * dsh's credentials provider (`inject`), as Outcrop's own recipe for dsh says, and after Fieldbook's guard has given dsh
+ * the server's own certificate authority, where there is one (SERVER_TRUST_SERVICE): dsh starts its rows all at once,
+ * and over HTTPS a connection made before would not trust the server. dsh connects when it loads the preset,
  * at its own start, and waits for the server's tools then: at most 5 s (`startupTimeoutMs`; with an endpoint that does
  * not answer, each start of the agent takes that much longer). A server that refuses the token, or cannot be reached,
  * leaves the presets without web tools, and the rest works; dsh tries again twice (`reconnect.maxAttempts`), not ten
@@ -259,7 +267,7 @@ export function webToolsRow(serverUrl: string): PluginRow {
   return {
     id: WEB_ROW_ID,
     name: MCP_CLIENT_PACKAGE,
-    inject: ['credentials'],
+    inject: ['credentials', SERVER_TRUST_SERVICE],
     config: {
       serverName: WEB_SERVER_NAME,
       transport: 'streamable-http',

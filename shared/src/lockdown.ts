@@ -253,7 +253,7 @@ export interface DumpCheckInput extends PatchOptions {
  * pinned lists do not agree: all Fieldbook's own mistakes, not findings about dsh.
  */
 export function checkDump(input: DumpCheckInput): LockdownResult {
-  const model = patchModel(parseConfig(input.config), { appVersion: input.appVersion, sandboxRunner: input.sandboxRunner, guardPlugin: input.guardPlugin })
+  const model = patchModel(parseConfig(input.config), { appVersion: input.appVersion, sandboxRunner: input.sandboxRunner, guardPlugin: input.guardPlugin, serverCaFile: input.serverCaFile })
   const defaults = pinnedDefaultsById(input.pinnedDefaults, input.pinnedRows)
   const findings: Finding[] = stderrFindings(input.stderr)
 
@@ -616,7 +616,8 @@ function isStatedMapping(value: unknown): value is { readonly [key: string]: unk
 
 /**
  * Fieldbook's own plugin: the row that names its module, at exactly that path (dsh shows it as a file: URL), on, and
- * with nothing Fieldbook did not write: no configuration, no group, no other key.
+ * with nothing Fieldbook did not write: exactly its configuration (the server's certificate authority, for the guard)
+ * or none, no group, no other key.
  */
 function pluginFindings(plugin: InsertedPlugin, entries: readonly Placed[] | undefined): Finding[] {
   const expected = pathToFileURL(plugin.path).href
@@ -637,11 +638,19 @@ function pluginFindings(plugin: InsertedPlugin, entries: readonly Placed[] | und
     ...(certainlyOn(row) ? [] : [`it ${notOnText(row.disabled)}`]),
     ...(row.disabled === undefined || !certainlyOn(row) ? [] : [`it has disabled: ${shown(row.disabled)}, which Fieldbook did not write`]),
     ...(row.group === undefined ? [] : [`it has group: ${shown(row.group)}, which Fieldbook did not write`]),
-    ...(row.config === undefined ? [] : [`it has config: ${shown(row.config)}, which Fieldbook did not write`]),
+    ...configProblems(plugin.config, row.config),
     ...Object.entries(row.extra).map(([key, value]) => `it has ${clip(key)}: ${shown(value)}, which Fieldbook did not write`),
   ]
   if (problems.length === 0) return []
   return [{ code: 'guard-differs', row: plugin.id, message: `Fieldbook's guard (row "${plugin.id}") is not as Fieldbook wrote it: ${problems.join('; ')}.` }]
+}
+
+/** How a plugin's configuration in the dump differs from the one Fieldbook wrote: nothing when it is exactly that. */
+function configProblems(written: InsertedPlugin['config'], found: DumpValue | undefined): string[] {
+  if (written === undefined) return found === undefined ? [] : [`it has config: ${shown(found)}, which Fieldbook did not write`]
+  if (found === undefined) return [`it has no config, where Fieldbook wrote ${shown(written)}`]
+  const difference = differenceAt(written, found)
+  return difference === undefined ? [] : [`its config differs: ${difference}`]
 }
 
 /**
@@ -672,7 +681,7 @@ function mcpFindings(placed: readonly Placed[], serverUrl: string | undefined): 
         findings.push({
           code: 'mcp-server',
           ...rowField(row),
-          message: `${where} has its web row as ${shown(client)}, not ${shown(allowed)}. Fieldbook allows Outcrop's web tools only at the configured server's ${shown(webToolsUrl(serverUrl ?? ''))}, with this computer's token by its name.`,
+          message: `${where} has its web row not as Fieldbook writes it: ${differenceAt(allowed, client, '', STATED_WORDS) ?? `${shown(client)}, not ${shown(allowed)}`}. Fieldbook allows Outcrop's web tools only at the configured server's ${shown(webToolsUrl(serverUrl ?? ''))}, with this computer's token by its name.`,
         })
       }
     }
