@@ -69,7 +69,11 @@ whose port is a new one each time the agent starts, and it signs in only until D
 has it sign its cookies with a new secret at each start.
 `fieldbook web --print` prints the address instead, for a browser of your choosing.
 A session made there in a folder the panel refuses (your home folder, one that holds Fieldbook's own folders, and the
-like) runs no tool: Fieldbook's guard asks the agent's supervisor about the session's folder before every tool call.
+like) runs no tool, and no session's working directory moves into such a folder: Fieldbook's guard asks the agent's
+supervisor about the session's folder, and the folder it works in now, before every tool call, and about the target
+before every change of working directory. Where the sandbox runs commands, it also refuses any command that could write
+in your home folder, in one that holds it, or in Fieldbook's own folders or one that holds them, however that folder is
+reached.
 
 The address never goes on a command line, where other users of this computer could read it. The browser is given a
 page in Fieldbook's runtime folder, which only you can enter; the page sends it on, and is deleted once the browser

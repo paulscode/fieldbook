@@ -282,8 +282,10 @@ Some folders are refused: your home folder (or one that holds it), the system's 
 Fieldbook's own folders. Open the project's own folder, such as `~/projects/app`. A folder is also refused when your
 home folder is itself a git repository (of dotfiles, say) and the project has no `.git` of its own: the agent would
 take the whole home folder as the project. Run `git init` in the project's folder, and open that. A session made in
-DeepSeek Harness's own web page (`fieldbook web`) is held to the same rule: in a refused folder no tool runs, and the
-agent says why.
+DeepSeek Harness's own web page (`fieldbook web`) is held to the same rule: in a refused folder no tool runs, the agent
+cannot move its working directory into one, and it says why. Where the sandbox runs commands, a command that could
+write in your home folder or Fieldbook's own folders (or a folder holding them) does not run, however that folder is
+reached.
 
 ### Sessions
 
