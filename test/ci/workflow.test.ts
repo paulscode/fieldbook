@@ -14,6 +14,7 @@ const ROOT = fileURLToPath(new URL('../../.github/', import.meta.url))
 
 interface Step {
   readonly id?: string
+  readonly 'working-directory'?: string
   readonly name?: string
   readonly run?: string
   readonly shell?: string
@@ -29,6 +30,7 @@ interface Input {
 
 interface Job {
   readonly if?: string
+  readonly 'continue-on-error'?: string | boolean
   readonly 'runs-on'?: string
   readonly needs?: string[]
   readonly uses?: string
@@ -147,6 +149,9 @@ describe('the release workflow', () => {
     expect(script).toContain('custom_branch_policies == true')
     expect(script).toContain('"$policies" != "tag v*"')
     for (const name of CREDENTIALED) expect(release.jobs[name]?.needs, name).toContain('settings')
+    // Only reported in a dry run by hand; enforced on a tag, and in a run by hand that may publish.
+    expect(release.jobs['settings']?.['continue-on-error']).toBe("${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}")
+    for (const [name, job] of Object.entries(release.jobs)) if (name !== 'settings') expect(job['continue-on-error'], name).toBeUndefined()
   })
 
   it('runs the whole of ci.yml as its gate, after the artifacts, and ci.yml has a job that fails when one it needs did not run', () => {
@@ -162,7 +167,7 @@ describe('the release workflow', () => {
     expect(String(gate?.with?.['required']).split(' ').filter((job) => !(job in ci.jobs))).toEqual([])
     expect(ci.on.push?.tags).toBeUndefined()
     const ciGate = ci.jobs['gate']
-    expect(ciGate?.if).toBe('always()')
+    expect(ciGate?.if).toBe("${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}")
     expect([...(ciGate?.needs ?? [])].sort()).toEqual(Object.keys(ci.jobs).filter((job) => job !== 'gate').sort())
     expect(all['ci.yml']?.text).toMatch(/^ {2}group: \$\{\{ github\.workflow \}\}-ci-/m)
     expect(release.jobs['draft']?.needs).toEqual(['settings', 'artifacts', 'rebuild', 'ci'])
@@ -223,6 +228,10 @@ describe('the release workflow', () => {
     expect(scripts('marketplace')).toContain('vsce" publish --oidc')
     expect(everything.match(/ovsx" publish/g)).toHaveLength(1)
     expect(scripts('open-vsx')).toContain('ovsx" publish')
+    for (const name of ['marketplace', 'open-vsx']) {
+      const publishing = steps(name).find((step) => /(vsce|ovsx)" publish/.test(step.run ?? ''))
+      expect(publishing?.['working-directory'], name).toBe('${{ runner.temp }}/release')
+    }
   })
 
   it('reads one secret, OVSX_TOKEN, in the Open VSX job only, through its environment', () => {

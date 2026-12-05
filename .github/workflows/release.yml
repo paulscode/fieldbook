@@ -54,6 +54,9 @@ jobs:
   settings:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # Enforced on a tag and in a run that may publish; a dry run by hand only reports it, so that it can be tried
+    # before the environment exists.
+    continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
     # Reading an environment and its deployment policies takes the Actions permission's read.
     permissions:
       actions: read
@@ -251,11 +254,13 @@ jobs:
           PATH="$RUNNER_TEMP/node/current/bin:$PATH" npm ci --ignore-scripts
           PATH="$RUNNER_TEMP/node/current/bin:$PATH" node_modules/.bin/vsce --version
       - name: Publish to the Visual Studio Marketplace, by Trusted Publishing
+        # In the folder of the checked files, not the checkout: nothing of the repository is read by the publishing.
+        working-directory: ${{ runner.temp }}/release
         env:
           VERSION: ${{ needs.artifacts.outputs.version }}
         run: |
           PATH="$RUNNER_TEMP/node/current/bin:$PATH" "$RUNNER_TEMP/vsce/node_modules/.bin/vsce" publish --oidc \
-            --packagePath "$RUNNER_TEMP/release/fieldbook-$VERSION.vsix"
+            --packagePath "fieldbook-$VERSION.vsix"
 
   open-vsx:
     needs: [settings, artifacts, draft]
@@ -314,10 +319,11 @@ jobs:
           PATH="$RUNNER_TEMP/node/current/bin:$PATH" npm ci --ignore-scripts
           PATH="$RUNNER_TEMP/node/current/bin:$PATH" node_modules/.bin/ovsx --version
       - name: Publish to Open VSX
+        # In the folder of the checked files, not the checkout: nothing of the repository is read by the publishing.
+        working-directory: ${{ runner.temp }}/release
         env:
           # ovsx reads its token from OVSX_PAT: never on a command line.
           OVSX_PAT: ${{ secrets.OVSX_TOKEN }}
           VERSION: ${{ needs.artifacts.outputs.version }}
         run: |
-          PATH="$RUNNER_TEMP/node/current/bin:$PATH" "$RUNNER_TEMP/ovsx/node_modules/.bin/ovsx" publish \
-            "$RUNNER_TEMP/release/fieldbook-$VERSION.vsix"
+          PATH="$RUNNER_TEMP/node/current/bin:$PATH" "$RUNNER_TEMP/ovsx/node_modules/.bin/ovsx" publish "fieldbook-$VERSION.vsix"

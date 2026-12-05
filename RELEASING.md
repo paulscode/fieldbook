@@ -163,8 +163,9 @@ out the tag, `npm ci --ignore-scripts`, `npm run release:artifacts` with the pin
 
 - **Half published** (one store took it, the other's job failed): fix what failed (the token, the namespace, the
   trusted publisher), then **Re-run failed jobs** in the run, not all of them. Only the failed store's job runs again,
-  and it waits for your approval again. Re-run all jobs instead, and the store that has the version already refuses
-  it and that job fails: neither store takes the same version twice. (vsce and ovsx both have `--skip-duplicate` for
+  and it waits for your approval again. Re-run all jobs instead, and the draft job fails first ("A release for v0.2.0
+  exists already"), so neither store's job runs; and were it past that, the store that has the version would refuse
+  it: neither store takes the same version twice. (vsce and ovsx both have `--skip-duplicate` for
   that, which this workflow does not pass, so that a version published twice is always seen.) If the job cannot be
   made to work, publish that store by hand as above.
 - **After publishing:** neither the Marketplace nor Open VSX takes the same version twice. Release the fix as the next

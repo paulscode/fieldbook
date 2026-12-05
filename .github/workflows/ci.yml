@@ -496,8 +496,9 @@ jobs:
   gate:
     # Last, whatever happened: fails if a job failed or was cancelled, or if one this run needs was skipped. Which
     # jobs are needed: those release.yml names (required); on a push, checks and panel; by Run workflow, those ticked.
-    # A pull request needs none by name, since which of its jobs run depends on its label and fork.
-    if: always()
+    # A pull request needs none by name, since which of its jobs run depends on its label and fork; where none of its
+    # jobs ran (a label other than heavy-ci, a branch of this repository), the gate does not run either.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}
     needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
