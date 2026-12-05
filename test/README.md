@@ -145,12 +145,13 @@ release's gate (`RELEASING.md`): a tag `v*` runs it there, not by itself.
 | `vscode` | `xvfb-run -a npm run test:vscode --workspace extension`: the suite with stand-ins (the gateway suite needs the dev stack, so it runs in `integration` when both are asked for) | on request | the same |
 | `setup-matrix` | For each of Ubuntu 24.04 (as it comes, and with `--fix-sandbox`), Ubuntu 22.04, Debian 12 and 13, Fedora 45: KVM opened to the runner's user, QEMU, the release bundle built, the image fetched and checked against its pinned checksum (`test/vm/image.sh`; cached by it), the dev stack, then `test/vm/run.sh` against it at `10.0.2.2` with 4 GB and 2 processors; its logs kept as an artifact | on request, and a release | by hand (`test/vm/README.md`) |
 | `arm64` | On `ubuntu-24.04-arm`: the pinned Node for linux-arm64, `npm ci`, type check, unit tests, the setup bundle | on request | — |
-| `gate` | Last, whatever happened: fails if a job failed or was cancelled, or if one the run needs was skipped (a release's: checks, panel, integration, privacy, setup-matrix; a push's: checks and panel; Run workflow's: those ticked) | always | — |
+| `macos` | On `macos-latest`: the pinned Node for macOS, `npm ci`, type check, the macOS sandbox script's tests and the setup check of it, then `shared/test/integration/seatbelt.test.ts`: Fieldbook's profile enforced by the real `sandbox-exec` (writes outside the project, Fieldbook's folders, the protected project files, the network in each setting, Unix sockets, launchd, Apple Events). `FIELDBOOK_REQUIRE_SEATBELT=1` makes those tests fail rather than skip without `sandbox-exec` | every push, pull requests from forks, and on request | — (needs macOS) |
+| `gate` | Last, whatever happened: fails if a job failed or was cancelled, or if one the run needs was skipped (a release's: checks, panel, integration, privacy, setup-matrix; a push's: checks, panel and macos; Run workflow's: those ticked) | always | — |
 
 ### Running the heavy jobs on GitHub
 
 - **Actions → ci → Run workflow**, on a branch: tick the jobs (`light`, `integration`, `privacy`, `vscode`,
-  `setup_matrix`, `arm64`, or `dsh_pin_gate` for the pin's gate) and, if need be, give another Outcrop commit
+  `setup_matrix`, `arm64`, `macos`, or `dsh_pin_gate` for the pin's gate) and, if need be, give another Outcrop commit
   (`outcrop_ref`). Or `gh workflow run ci --ref BRANCH -f dsh_pin_gate=true`.
 - **The label `heavy-ci` on a pull request**: `integration`, with VS Code's tests in it, and `privacy` run when the
   label is added and again on each new commit while it stays. Remove the label to stop.

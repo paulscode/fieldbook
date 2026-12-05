@@ -1,8 +1,8 @@
 # The Node Fieldbook pins (pin/pin.json), as setup.sh installs it: the official archive from nodejs.org, checked
 # against the SHA-256 in pin/pin.json before it is unpacked. actions/setup-node would take the version but check no
 # hash of ours. Puts its bin/ first on PATH and names the archive in FIELDBOOK_TEST_NODE_ARCHIVE (setup.test.ts
-# installs from it rather than download it again). For this runner's processor: linux-x64, or linux-arm64 on an arm64
-# runner.
+# installs from it rather than download it again). For this runner's system and processor: linux-x64, or linux-arm64
+# on an arm64 runner; darwin-arm64 or darwin-x64 on a macOS runner (which has shasum, not sha256sum).
 name: Pinned Node
 description: The Node of pin/pin.json, its archive checked against the pinned SHA-256
 runs:
@@ -12,10 +12,12 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        case $(uname -m) in
-          x86_64) platform=linux-x64 ;;
-          aarch64) platform=linux-arm64 ;;
-          *) echo "No pinned Node for $(uname -m)"; exit 1 ;;
+        case $(uname -s)-$(uname -m) in
+          Linux-x86_64) platform=linux-x64 ;;
+          Linux-aarch64) platform=linux-arm64 ;;
+          Darwin-arm64) platform=darwin-arm64 ;;
+          Darwin-x86_64) platform=darwin-x64 ;;
+          *) echo "No pinned Node for $(uname -s) $(uname -m)"; exit 1 ;;
         esac
         base=$(jq -r '.node.baseUrl' pin/pin.json)
         file=$(jq -r --arg p "$platform" '.node.files[$p].file' pin/pin.json)
@@ -24,7 +26,11 @@ runs:
         dir="$RUNNER_TEMP/node"
         mkdir -p "$dir"
         curl -fsSL --retry 3 --proto '=https' -o "$dir/$file" "$base$file"
-        printf '%s  %s\n' "$sha" "$dir/$file" | sha256sum -c -
+        if [ "$(uname -s)" = Darwin ]; then
+          printf '%s  %s\n' "$sha" "$dir/$file" | shasum -a 256 -c -
+        else
+          printf '%s  %s\n' "$sha" "$dir/$file" | sha256sum -c -
+        fi
         tar -xJf "$dir/$file" -C "$dir"
         echo "$dir/${file%.tar.xz}/bin" >> "$GITHUB_PATH"
         echo "FIELDBOOK_TEST_NODE_ARCHIVE=$dir/$file" >> "$GITHUB_ENV"

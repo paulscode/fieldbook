@@ -7,6 +7,10 @@ import { fieldbookPaths, SANDBOX_EXEC } from '@fieldbook/shared'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { checkSeatbelt, describeSeatbelt, dshRunnerArguments, seatbeltRecordOf } from '../src/seatbelt.ts'
 
+const REAL = process.platform === 'darwin' && existsSync(SANDBOX_EXEC)
+// The macOS CI job sets FIELDBOOK_REQUIRE_SEATBELT: there, a skip would hide that nothing was tried.
+if (process.env['FIELDBOOK_REQUIRE_SEATBELT'] === '1' && !REAL) throw new Error(`FIELDBOOK_REQUIRE_SEATBELT is set, and there is no ${SANDBOX_EXEC} on macOS here to try`)
+
 let root = ''
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), 'fieldbook-seatbelt-check-'))
@@ -49,7 +53,7 @@ describe('the sandbox check on macOS', () => {
     expect(words.lines.join('\n')).toMatch(/cannot give commands Fieldbook's proxy \(no\)[\s\S]*deprecated/)
   })
 
-  it.skipIf(process.platform !== 'darwin' || !existsSync(SANDBOX_EXEC))("finds macOS's sandbox enforced with Fieldbook's profile, in every setting", async () => {
+  it.skipIf(!REAL)("finds macOS's sandbox enforced with Fieldbook's profile, in every setting", async () => {
     const found = await checkSeatbelt({ paths: fieldbookPaths({ FIELDBOOK_HOME: join(root, 'real') }) })
     expect(found).toEqual({ kind: 'works', sandboxExec: SANDBOX_EXEC, unusable: {} })
     expect(describeSeatbelt(found).ok).toBe(true)

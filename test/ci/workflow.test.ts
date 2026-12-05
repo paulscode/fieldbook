@@ -127,6 +127,30 @@ describe('the CI workflow', () => {
   })
 })
 
+describe("the macOS job", () => {
+  const ci = workflows().find(([name]) => name === 'ci.yml')?.[1] as Workflow
+  const macos = ci.jobs['macos']
+
+  it("runs with the light jobs on macOS, and the profile's enforcement tests may not skip themselves there", () => {
+    expect(macos?.['runs-on']).toBe('macos-latest')
+    expect(macos?.if).toBe(ci.jobs['checks']?.if?.replace('inputs.light', 'inputs.macos'))
+    expect((macos as Job & { env?: Record<string, string> }).env).toEqual({ FIELDBOOK_REQUIRE_SEATBELT: '1' })
+    const scripts = (macos?.steps ?? []).map((step) => step.run ?? '').join('\n')
+    expect(scripts).toContain('test -x /usr/bin/sandbox-exec')
+    expect(scripts).toMatch(/npx vitest run [^\n]*shared\/test\/seatbelt-runner\.test\.ts[^\n]*setup\/cli\/test\/seatbelt\.test\.ts/)
+    expect(scripts).toContain('npx vitest run --config test/vitest.integration.config.ts shared/test/integration/seatbelt.test.ts')
+    expect((macos?.steps ?? []).map((step) => step.uses)).toContain('./.github/actions/pinned-node')
+  })
+
+  it('is needed by the gate on a push, and when ticked', () => {
+    const gate = (ci.jobs['gate']?.steps ?? [])[0]
+    expect(gate?.run).toContain("push) required='checks panel macos' ;;")
+    expect(gate?.run).toContain('if [ "$MACOS" = true ]; then required="$required macos"; fi')
+    expect(gate?.env?.['MACOS']).toBe('${{ inputs.macos }}')
+    expect(ci.on.workflow_dispatch?.inputs?.['macos']).toEqual(expect.objectContaining({ type: 'boolean', default: true }))
+  })
+})
+
 describe('the release workflow', () => {
   const all = Object.fromEntries(workflows().map(([name, workflow, text]) => [name, { workflow, text }]))
   const release = all['release.yml']?.workflow as Workflow
