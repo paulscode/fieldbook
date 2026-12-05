@@ -5,8 +5,8 @@ server: the model runs on your own hardware, and your code and prompts go to tha
 is [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), an open-source coding agent, which Fieldbook
 installs, configures and checks for you.
 
-<!-- TODO: link the user guide (docs/guide.md) here by its absolute GitHub address once the repository is public. It
-is private for now, and the link would be broken on the Marketplace. -->
+The [user guide](https://github.com/paulscode/fieldbook/blob/main/docs/guide.md) explains setting up, connecting to
+your server, and everything below in more detail.
 
 You ask in the panel; the agent reads your code, changes files and runs commands, much as Claude Code or Copilot's
 agent do. Three things work differently:
