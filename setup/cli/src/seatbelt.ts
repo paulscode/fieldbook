@@ -87,7 +87,8 @@ export async function checkSeatbelt(options: SeatbeltCheckOptions): Promise<Seat
   const proxy = await listen(PROXY_WORD)
   const other = await listen(OTHER_WORD)
   const sessionId = 'fieldbook-check'
-  writeFileSync(join(ports, sessionId), `${String((proxy.address() as AddressInfo).port)}\n`)
+  // The port and a secret of the try's own, as the supervisor writes them for a session (proxy/network.ts).
+  writeFileSync(join(ports, sessionId), `${String((proxy.address() as AddressInfo).port)} ${randomBytes(32).toString('hex')}\n`)
   const unusable: Partial<Record<CommandsNetwork, string>> = {}
   try {
     for (const network of options.settings ?? SETTINGS) {

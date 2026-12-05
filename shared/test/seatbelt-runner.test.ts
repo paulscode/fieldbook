@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, sym
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../src/paths.ts'
-import { anyCase, isSeatbeltRunner, protectedRule, sandboxTempFolder, seatbeltFolders, seatbeltProfileRules, seatbeltRunnerCommand, seatbeltRunnerScript } from '../src/seatbelt-runner.ts'
+import { anyCase, isSeatbeltRunner, MKTEMP_SHIM, protectedRule, sandboxTempFolder, seatbeltFolders, seatbeltPaths, seatbeltProfileRules, seatbeltRunnerCommand, seatbeltRunnerScript } from '../src/seatbelt-runner.ts'
 import type { SeatbeltRunnerOptions } from '../src/seatbelt-runner.ts'
 import { testFolder } from './test-folder.ts'
 
@@ -56,13 +56,28 @@ describe('the profile', () => {
   it('denies everything it does not allow, reads all but the hidden folders, and gives the network only with "allow"', () => {
     const rules = seatbeltProfileRules(OPTIONS)
     expect(rules.head.slice(0, 2)).toEqual(['(version 1)', '(deny default)'])
-    expect(rules.head.at(-1)).toBe('(allow file-read*)')
-    expect(rules.head.join('\n')).not.toMatch(/network|lsopen|appleevent|SecurityServer|launchservices|pasteboard/)
+    // Every read, then no terminal but its own: never another of the person's, nor a new pseudo-terminal.
+    expect(rules.head.slice(-3)).toEqual(['(allow file-read*)', '(deny file-read* (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/pty") (literal "/dev/ptmx"))', '(allow file-read* file-write* file-ioctl (literal "/dev/tty"))'])
+    expect(rules.head.join('\n')).not.toMatch(/network|lsopen|appleevent|SecurityServer|launchservices|pasteboard|pseudo-tty|ttys\[0-9\]\+\$"\)\)\s*$/)
+    // Nothing of other processes: their information (proc_pidpath), their arguments and environment (KERN_PROCARGS2).
+    expect(rules.head).toEqual(expect.arrayContaining(['(deny process-info*)', '(allow process-info* (target same-sandbox))', '(allow signal (target same-sandbox))', '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))']))
+    expect(rules.head.indexOf('(deny process-info*)')).toBeLessThan(rules.head.indexOf('(allow process-info* (target same-sandbox))'))
+    expect(rules.head.indexOf('(allow sysctl-read)')).toBeLessThan(rules.head.indexOf('(deny sysctl-read (sysctl-name-prefix "kern.procargs"))'))
     expect(rules.folders).toEqual([
       '(deny file-read* file-write* (subpath (param "H0")) (subpath (param "H1")) (subpath (param "H2")) (subpath (param "H3")))',
+      // /Users, /Users/YOU, ~/.local, ~/.local/share, ~/.local/state, ~/.config, ~/.cache: none may be moved or removed.
+      '(deny file-write* (literal (param "A0")) (literal (param "A1")) (literal (param "A2")) (literal (param "A3")) (literal (param "A4")) (literal (param "A5")) (literal (param "A6")))',
+      '(allow file-read-metadata (literal (param "M0")) (literal (param "M1")))',
       '(allow file-read* (subpath (param "N0")) (subpath (param "N1")))',
       '(allow file-read* file-write* (subpath (param "TMP")))',
+      '(allow file-read* (subpath (param "BIN")))',
     ])
+    expect(seatbeltPaths(OPTIONS)).toEqual({
+      hidden: ['/Users/YOU/.local/share/fieldbook', '/Users/YOU/.config/fieldbook', '/Users/YOU/.local/state/fieldbook', '/Users/YOU/.cache/fieldbook'],
+      readable: ['/Users/YOU/.local/share/fieldbook/node', '/Users/YOU/.local/share/fieldbook/dsh'],
+      above: ['/Users/YOU/.local/share', '/Users/YOU/.local', '/Users/YOU', '/Users', '/Users/YOU/.config', '/Users/YOU/.local/state', '/Users/YOU/.cache'],
+      onTheWay: ['/Users/YOU/.local/share/fieldbook', '/Users/YOU/.local/share/fieldbook/tmp'],
+    })
     expect(rules.network).toEqual([])
     expect(seatbeltProfileRules({ ...OPTIONS, network: 'per-site' }).network).toEqual([])
     expect(seatbeltProfileRules({ ...OPTIONS, network: 'allow' }).network.join('\n')).toMatch(/\(allow network-outbound \(remote ip "\*:\*"\)\)[\s\S]*mDNSResponder[\s\S]*trustd/)
@@ -137,6 +152,7 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
         "printf 'SSH_AUTH_SOCK=%s\\0' \"${SSH_AUTH_SOCK-unset}\"",
         "printf 'HTTP_PROXY=%s\\0' \"${HTTP_PROXY-unset}\"",
         "printf 'NO_PROXY=%s\\0' \"${NO_PROXY-unset}\"",
+        "printf 'PATH=%s\\0' \"${PATH-unset}\"",
         "fds=''",
         'for f in /dev/fd/*; do n=${f##*/}; if [ -e "$f" ]; then fds="$fds $n"; fi; done',
         "printf 'FDS=%s\\0' \"$fds\"",
@@ -236,7 +252,46 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
     expect(readOnly.parameters['TMP']).toBeDefined()
   })
 
+  it('gives the profile the folders on the way to its hidden ones, and the hidden ones on the way to its readable ones', () => {
+    const result = run([...dshWrite('/p'), '--', 'true'])
+    const paths = seatbeltPaths(options())
+    for (const [letter, list] of [['H', paths.hidden], ['N', paths.readable], ['A', paths.above], ['M', paths.onTheWay]] as const) {
+      list.forEach((path, index) => expect(result.parameters[`${letter}${String(index)}`], `${letter}${String(index)}`).toBe(path))
+    }
+    expect(paths.above).toContain(awkward())
+    expect(paths.onTheWay).toEqual([join(awkward(), 'data'), join(awkward(), 'data', 'tmp')])
+  })
+
+  it('takes a slash off the end of a folder dsh names, so that its top-of-folder rules hold', () => {
+    const result = run([...DSH_RO, '--bind', '/p/q//', '/p/q//', '--', 'true'])
+    expect(result.status).toBe(0)
+    expect(result.parameters).toMatchObject({ W0: '/p/q', E0: '/p/q' })
+  })
+
+  it("gives the command its own mktemp, read-only, first on its PATH, which makes files in the command's temp folder", () => {
+    const result = run([...dshWrite('/p'), '--', 'true'], {}, { PATH: '/usr/bin:/bin' })
+    expect(result.parameters['BIN']).toBe(`${result.parameters['TMP'] ?? ''}-bin`)
+    expect(result.env['PATH']).toBe(`${result.parameters['BIN'] ?? ''}:/usr/bin:/bin`)
+    expect(readdirSync(join(awkward(), 'data', 'tmp'))).toEqual([])
+    // The shim itself, run here with this system's mktemp: in TMPDIR when given no template or folder.
+    const bin = mkdtempSync(join(root, 'shim-'))
+    writeFileSync(join(bin, 'mktemp'), `${MKTEMP_SHIM.join('\n')}\n`, { mode: 0o755 })
+    const temp = mkdtempSync(join(root, 'tmpdir-'))
+    // (-t takes a prefix on macOS; GNU's mktemp, here on Linux, reads it otherwise.)
+    for (const args of [[], ['-d'], ['-q'], ...(process.platform === 'darwin' ? [['-t', 'x']] : [])]) {
+      const made = spawnSync(join(bin, 'mktemp'), args, { encoding: 'utf8', env: { TMPDIR: temp, PATH: '/usr/bin:/bin' } })
+      expect(made.status, args.join(' ')).toBe(0)
+      expect(made.stdout.startsWith(`${temp}/`), `${args.join(' ')}: ${made.stdout}`).toBe(true)
+    }
+    const explicit = spawnSync(join(bin, 'mktemp'), [join(root, 'own.XXXX')], { encoding: 'utf8', env: { TMPDIR: temp } })
+    expect(explicit.stdout.startsWith(join(root, 'own.'))).toBe(true)
+  })
+
   it.each([
+    ['/ as a writable folder', [...DSH_RO, '--bind', '/', '/', '--', 'true']],
+    ['a folder with // in it', [...DSH_RO, '--bind', '/p//q', '/p//q', '--', 'true']],
+    ['a folder with .. in it', [...DSH_RO, '--bind', '/p/../q', '/p/../q', '--', 'true']],
+    ['a folder ending in /.', [...DSH_RO, '--bind', '/p/.', '/p/.', '--', 'true']],
     ['no "--"', [...dshWrite('/p'), 'true']],
     ['an option it does not know', [...DSH_RO, '--unshare-net', '--', 'true']],
     ['options in another order', ['--dev', '/dev', '--ro-bind', '/', '/', '--unshare-pid', '--proc', '/proc', '--die-with-parent', '--', 'true']],
@@ -249,6 +304,7 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
     const result = run(args)
     expect(result.status).toBe(1)
     expect(result.stderr).toMatch(/^fieldbook-sandbox: .*, so the command was not run\n$/)
+    expect(result.stderr).not.toMatch(/\n./)
     expect(result.command).toEqual([])
   })
 
@@ -288,12 +344,16 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
 
   describe('with the proxy ("Ask per site" and "Every site")', () => {
     const proxied = (network: 'per-site' | 'every-site' = 'per-site'): Partial<SeatbeltRunnerOptions> => ({ network, proxy: { portsDir: ports() } })
+    const SECRET = '0123456789abcdef'.repeat(4)
     beforeAll(() => {
-      writeFileSync(join(ports(), 'session-1'), '41234\n')
-      writeFileSync(join(ports(), 'zero'), '0\n')
-      writeFileSync(join(ports(), 'big'), '65536\n')
-      writeFileSync(join(ports(), 'words'), '12a\n')
-      writeFileSync(join(ports(), 'no-line-end'), '4321')
+      writeFileSync(join(ports(), 'session-1'), `41234 ${SECRET}\n`)
+      writeFileSync(join(ports(), 'zero'), `0 ${SECRET}\n`)
+      writeFileSync(join(ports(), 'big'), `65536 ${SECRET}\n`)
+      writeFileSync(join(ports(), 'words'), `12a ${SECRET}\n`)
+      writeFileSync(join(ports(), 'no-line-end'), `4321 ${SECRET}`)
+      writeFileSync(join(ports(), 'no-secret'), '41234\n')
+      writeFileSync(join(ports(), 'short-secret'), '41234 abcdef\n')
+      writeFileSync(join(ports(), 'upper-secret'), `41234 ${SECRET.toUpperCase()}\n`)
       symlinkSync('session-1', join(ports(), 'linked'))
     })
 
@@ -303,13 +363,14 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
         expect(result.status).toBe(0)
         expect(result.parameters['PORT']).toBe('41234')
         expect(result.profile).toContain('(allow network-outbound (remote ip (string-append "localhost:" (param "PORT"))))')
-        expect(result.env).toMatchObject({ HTTP_PROXY: 'http://127.0.0.1:41234', NO_PROXY: 'localhost,127.0.0.1,::1' })
+        // With the session's secret, which the proxy asks each request for.
+        expect(result.env).toMatchObject({ HTTP_PROXY: `http://fieldbook:${SECRET}@127.0.0.1:41234`, NO_PROXY: 'localhost,127.0.0.1,::1' })
         expect(result.stderr).toBe('')
       }
       expect(run([...dshWrite('/p'), '--', 'true'], proxied(), { DSH_SESSION_ID: 'no-line-end' }).parameters['PORT']).toBe('4321')
     })
 
-    it.each([['session-2'], ['zero'], ['big'], ['words'], ['linked'], ['../proxy/session-1'], [''], ['a'.repeat(65)]])('gives a command of session %j no network, and says so', (sessionId) => {
+    it.each([['session-2'], ['zero'], ['big'], ['words'], ['linked'], ['no-secret'], ['short-secret'], ['upper-secret'], ['../proxy/session-1'], [''], ['a'.repeat(65)]])('gives a command of session %j no network, and says so', (sessionId) => {
       const result = run([...dshWrite('/p'), '--', 'true'], proxied(), { DSH_SESSION_ID: sessionId })
       expect(result.status).toBe(0)
       expect(result.parameters['PORT']).toBeUndefined()

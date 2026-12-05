@@ -14,6 +14,7 @@
 // connection closed after IDLE_MS with nothing sent either way. When the session ends, or dsh or the supervisor
 // stops, every connection is closed at once; when the person forgets their answer for a site, every connection let
 // through to it (closeSite).
+import { timingSafeEqual } from 'node:crypto'
 import { closeSync, constants, openSync } from 'node:fs'
 import { chmod, lstat, rm } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
@@ -22,6 +23,7 @@ import type { IncomingMessage, OutgoingHttpHeaders, Server, ServerResponse } fro
 import { connect as netConnect } from 'node:net'
 import type { Socket } from 'node:net'
 import type { Duplex } from 'node:stream'
+import { PROXY_USER } from '../seatbelt-runner.ts'
 import type { NetworkPolicy, Verdict } from './policy.ts'
 import { connectSite, httpTarget, siteKey } from './sites.ts'
 import type { Site } from './sites.ts'
@@ -56,6 +58,13 @@ export interface SessionProxyOptions {
   readonly connect?: (address: string, port: number) => Socket
   readonly limits?: { readonly maxConnections?: number; readonly maxBytes?: number; readonly idleMs?: number }
   readonly log?: (line: string) => void
+  /**
+   * For a proxy on the loopback (macOS), which any program on this computer can connect to: the session's secret, which
+   * every request must carry as its Proxy-Authorization (Basic, user `fieldbook`). The sandbox script puts it in the
+   * command's proxy variables (`http://fieldbook:<secret>@127.0.0.1:<port>`); nothing else knows it. Without it, a
+   * request is refused with 407, and asks the person nothing.
+   */
+  readonly secret?: string | undefined
 }
 
 export class SessionProxy {
@@ -295,7 +304,20 @@ export class SessionProxy {
     return undefined
   }
 
+  /** Whether a request carries the session's secret, where the proxy has one. */
+  #authorised(req: IncomingMessage): boolean {
+    const secret = this.#options.secret
+    if (secret === undefined) return true
+    const given = Buffer.from(req.headers['proxy-authorization'] ?? '')
+    const wanted = Buffer.from(`Basic ${Buffer.from(`${PROXY_USER}:${secret}`).toString('base64')}`)
+    return given.length === wanted.length && timingSafeEqual(given, wanted)
+  }
+
   async #tunnel(req: IncomingMessage, client: Socket, head: Buffer): Promise<void> {
+    if (!this.#authorised(req)) {
+      client.end(refusalText(407, 'not-this-session', NOT_THIS_SESSION, ['Proxy-Authenticate: Basic realm="fieldbook"']))
+      return
+    }
     const site = connectSite(req.url ?? '')
     if (site === undefined) {
       client.end(refusalText(400, 'bad-request', 'Fieldbook\'s proxy takes CONNECT host:port, with a host name or an IP address and a port.'))
@@ -326,6 +348,10 @@ export class SessionProxy {
 
   async #forward(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const client = req.socket
+    if (!this.#authorised(req)) {
+      respond(res, 407, 'not-this-session', NOT_THIS_SESSION, { 'Proxy-Authenticate': 'Basic realm="fieldbook"' })
+      return
+    }
     const target = httpTarget(req.url ?? '')
     if (target === undefined) {
       respond(res, 400, 'bad-request', "This is Fieldbook's proxy for the agent's commands: it takes CONNECT host:port, or a request for an http:// address in full.")
@@ -395,13 +421,16 @@ function connectionHeaders(value: string | string[] | undefined): Set<string> {
   return new Set(text.split(',').map((name) => name.trim().toLowerCase()).filter((name) => name !== ''))
 }
 
-const STATUS_TEXT: Readonly<Record<number, string>> = { 400: 'Bad Request', 403: 'Forbidden', 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout' }
+const NOT_THIS_SESSION = "This is Fieldbook's proxy for one session's commands, and the request does not carry that session's secret."
+
+const STATUS_TEXT: Readonly<Record<number, string>> = { 400: 'Bad Request', 403: 'Forbidden', 407: 'Proxy Authentication Required', 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout' }
 
 /** A refusal as a whole HTTP response, for a socket the HTTP server no longer manages (CONNECT, and connections refused). */
-export function refusalText(status: number, code: string, reason: string): string {
+export function refusalText(status: number, code: string, reason: string, extra: readonly string[] = []): string {
   const body = `${reason}\n`
   return [
     `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? 'Error'}`,
+    ...extra,
     'Content-Type: text/plain; charset=utf-8',
     `X-Fieldbook-Proxy: ${code}`,
     `Content-Length: ${Buffer.byteLength(body)}`,
@@ -411,12 +440,12 @@ export function refusalText(status: number, code: string, reason: string): strin
   ].join('\r\n')
 }
 
-function respond(res: ServerResponse, status: number, code: string, reason: string): void {
+function respond(res: ServerResponse, status: number, code: string, reason: string, extra: Record<string, string> = {}): void {
   if (res.headersSent) {
     res.destroy()
     return
   }
   const body = `${reason}\n`
-  res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Fieldbook-Proxy': code, 'Content-Length': Buffer.byteLength(body), Connection: 'close' })
+  res.writeHead(status, { ...extra, 'Content-Type': 'text/plain; charset=utf-8', 'X-Fieldbook-Proxy': code, 'Content-Length': Buffer.byteLength(body), Connection: 'close' })
   res.end(body)
 }

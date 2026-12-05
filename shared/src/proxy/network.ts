@@ -22,6 +22,7 @@
 // The Outcrop server's name is looked up at each attach and every minute after, on the supervisor's own path (not
 // counted with the commands' lookups); the last addresses found are kept, and while none is known the proxy reaches
 // nothing on another port than the server's.
+import { randomBytes } from 'node:crypto'
 import { readdir, readFile, lstat, rm } from 'node:fs/promises'
 import { lookup } from 'node:dns/promises'
 import { join } from 'node:path'
@@ -58,7 +59,8 @@ export interface AgentNetworkOptions {
   /**
    * How a session's commands reach its proxy: `socket` (Linux, the default), a unix socket in the proxy folder that the
    * sandbox script mounts into each command; `loopback` (macOS), a port of 127.0.0.1 for each session, written into a
-   * file named by the session in the proxy folder, which the Seatbelt script reads and allows that command alone.
+   * file named by the session in the proxy folder with a secret of the session's that each request must carry, which the
+   * Seatbelt script reads and allows that command alone.
    */
   readonly transport?: 'socket' | 'loopback'
   /** The Outcrop server: no other port of it is reached through the proxy. */
@@ -172,7 +174,7 @@ export class AgentNetwork {
       const path = join(this.#dir, name)
       const found = await lstat(path).catch(() => undefined)
       // A port file of an earlier supervisor's, whose proxy is gone: a session's name, holding nothing but a number.
-      const stalePort = this.#options.transport === 'loopback' && found?.isFile() === true && SESSION_SOCKET_NAME.test(name) && found.size <= 8
+      const stalePort = this.#options.transport === 'loopback' && found?.isFile() === true && SESSION_SOCKET_NAME.test(name) && found.size <= 80
       if (found?.isSocket() === true || stalePort) await rm(path, { force: true }).catch(() => undefined)
     }
   }
@@ -270,9 +272,11 @@ export class AgentNetwork {
    * one step). Closed again when the file cannot be written: its commands then have no network.
    */
   async #listenLoopback(file: string, listening: Parameters<typeof SessionProxy.listenLoopback>[0]): Promise<SessionProxy> {
-    const proxy = await SessionProxy.listenLoopback(listening)
+    // The session's secret, which its commands' proxy variables carry: no other program on this computer can use the port.
+    const secret = randomBytes(32).toString('hex')
+    const proxy = await SessionProxy.listenLoopback({ ...listening, secret })
     try {
-      await writeFileAtomic(file, `${String(proxy.port)}\n`, { mode: 0o600, dirMode: 0o700 })
+      await writeFileAtomic(file, `${String(proxy.port)} ${secret}\n`, { mode: 0o600, dirMode: 0o700 })
     } catch (error) {
       await proxy.close()
       throw error
@@ -285,7 +289,7 @@ export class AgentNetwork {
     if (proxy?.port === undefined) return
     const file = this.socketOf(sessionId)
     const text = await readFile(file, 'utf8').catch(() => undefined)
-    if (text === `${String(proxy.port)}\n`) await rm(file, { force: true }).catch(() => undefined)
+    if (text?.startsWith(`${String(proxy.port)} `) === true) await rm(file, { force: true }).catch(() => undefined)
   }
 
   /** Close a session's socket and its connections; with `forget`, its answers and questions go too. */

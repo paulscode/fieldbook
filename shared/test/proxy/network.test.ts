@@ -257,13 +257,23 @@ describe('AgentNetwork, while dsh runs, is ready again, and stops', () => {
     const file = join(dir, 'session-a')
     expect(lstatSync(file).isFile()).toBe(true)
     expect(lstatSync(file).mode & 0o777).toBe(0o600)
-    const port = Number(readFileSync(file, 'utf8'))
-    expect(readFileSync(file, 'utf8')).toBe(`${String(port)}\n`)
-    // The session's proxy answers there, on 127.0.0.1: a CONNECT the policy asks about.
+    const [portText = '', secret = ''] = readFileSync(file, 'utf8').trimEnd().split(' ')
+    const port = Number(portText)
+    expect(readFileSync(file, 'utf8')).toMatch(/^[1-9][0-9]* [0-9a-f]{64}\n$/)
+    // Without the session's secret: refused, and nobody is asked.
+    const refused = await new Promise<string>((resolve, reject) => {
+      const socket = connect(port, '127.0.0.1')
+      let got = ''
+      socket.setEncoding('utf8').on('data', (chunk: string) => (got += chunk)).on('end', () => resolve(got)).on('error', reject)
+      socket.on('connect', () => socket.write('CONNECT registry.example:443 HTTP/1.1\r\nProxy-Authorization: Basic ' + Buffer.from('fieldbook:wrong').toString('base64') + '\r\n\r\n'))
+    })
+    expect(refused).toMatch(/^HTTP\/1\.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="fieldbook"\r\n/)
+    expect(net.policy.questions()).toEqual([])
+    // The session's proxy answers there, on 127.0.0.1, with the secret: a CONNECT the policy asks about.
     const asked = new Promise<string>((resolve, reject) => {
       const socket = connect(port, '127.0.0.1')
       socket.setEncoding('utf8')
-      socket.on('connect', () => socket.write('CONNECT registry.example:443 HTTP/1.1\r\n\r\n'))
+      socket.on('connect', () => socket.write(`CONNECT registry.example:443 HTTP/1.1\r\nProxy-Authorization: Basic ${Buffer.from(`fieldbook:${secret}`).toString('base64')}\r\n\r\n`))
       socket.on('error', reject)
       void until(() => net.policy.questions().length === 1).then(() => {
         resolve(net.policy.questions()[0]?.sessionId ?? '')

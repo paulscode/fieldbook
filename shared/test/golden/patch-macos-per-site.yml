@@ -276,7 +276,22 @@
               exit 1
               ;;
           esac
-          eval "w$w=\$2"
+          # The folder without a slash at its end (the top-of-folder rules would not match otherwise); /, and a path that is
+          # not plain (// . ..), are refused.
+          r=$2
+          while :; do
+            case $r in
+              / | *[!/]) break ;;
+              *) r=${r%/} ;;
+            esac
+          done
+          case $r in
+            / | *//* | */./* | */../* | */. | */..)
+              echo 'fieldbook-sandbox: a folder dsh lets commands write in is / or not a plain path, so the command was not run' >&2
+              exit 1
+              ;;
+          esac
+          eval "w$w=\$r"
           w=$((w + 1))
           shift 3
         done
@@ -296,16 +311,62 @@
           echo 'fieldbook-sandbox: the command'\''s temp folder cannot be made, so it was not run' >&2
           exit 1
         fi
-        trap '/bin/rm -rf "$t"' EXIT
+        # Its mktemp (MKTEMP_SHIM), in a folder of its own beside it, read-only to the command.
+        b=$t-bin
+        if ! /bin/mkdir -m 700 "$b" || ! printf '%s\n' '#!/bin/sh' '# Fieldbook'\''s mktemp for commands in macOS'\''s sandbox: in TMPDIR, the command'\''s own temp folder, when no template or' '# folder is given.' 's=0' 'for a do' '  if [ $s = 1 ]; then s=0; continue; fi' '  case $a in' '    -t) s=1 ;;' '    -p | -p?* | --tmpdir*) exec /usr/bin/mktemp "$@" ;;' '    -*) ;;' '    *) exec /usr/bin/mktemp "$@" ;;' '  esac' 'done' 'exec /usr/bin/mktemp -p "${TMPDIR:-/tmp}" "$@"' > "$b/mktemp" || ! /bin/chmod 500 "$b/mktemp"; then
+          /bin/rm -rf "$t" "$b"
+          echo 'fieldbook-sandbox: the command'\''s temp folder cannot be made, so it was not run' >&2
+          exit 1
+        fi
+        # The command, and whatever it starts, carry this mark in their environment: when it ends, what is left of it, in
+        # this script's process group (dsh starts each command in a group of its own) or carrying the mark, is stopped, as
+        # on Linux, where the sandbox goes with its command. A process that left the group and dropped the mark outlives it
+        # (still in the sandbox: macOS has no process namespace to end).
+        id=${t##*/}
+        reap() {
+          g=$(/bin/ps -o pgid= -p $$ 2>/dev/null) || g=""
+          g=${g##* }
+          r=0
+          while [ $r -lt 5 ]; do
+            l=$(/bin/ps -axE -o pid= -o pgid= -o command= 2>/dev/null) || l=""
+            pids=$(printf '%s\n' "$l" | /usr/bin/awk -v me=$$ -v g="$g" -v id="$id" '$1 != me && (($2 == me && g == me) || index($0 " ", " FIELDBOOK_COMMAN" "D=" id " ") > 0) { printf "%s ", $1 }')
+            alive=''
+            for p in $pids; do
+              if kill -0 "$p" 2>/dev/null; then alive="$alive $p"; fi
+            done
+            if [ -z "$alive" ]; then break; fi
+            kill -KILL $alive 2>/dev/null
+            r=$((r + 1))
+          done
+        }
+        trap 'reap; /bin/rm -rf "$t" "$b"' EXIT
         trap 'exit 129' HUP
         trap 'exit 130' INT
         trap 'exit 143' TERM
         unset DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK DISPLAY WAYLAND_DISPLAY XAUTHORITY GPG_AGENT_INFO NODE_EXTRA_CA_CERTS VSCODE_IPC_HOOK_CLI VSCODE_GIT_IPC_HANDLE
         TMPDIR=$t
-        export TMPDIR
+        PATH=$b${PATH:+:$PATH}
+        export TMPDIR PATH
         # The profile: each folder dsh lets commands write in, Fieldbook's folders, the temp folder, the protected names in
         # each folder commands write in, the network. Paths are parameters (-D), never part of the text.
         set -- -- "$@"
+        # The command's own terminals: those its 0, 1 and 2 are (through 3 and 4 for 1 and 2: tty reads its 0).
+        terminals=''; n=0
+        exec 3>&1 4>&2
+        for d in 0 3 4; do
+          if s=$(/usr/bin/tty <&"$d" 2>/dev/null); then
+            case $s in
+              /dev/ttys*[!0-9]*) ;;
+              /dev/ttys[0-9]*)
+                set -- -D "T$n=$s" "$@"
+                terminals="$terminals"'(allow file-read* file-write* file-ioctl (literal (param "T'"$n"'")))
+        '
+                n=$((n + 1))
+                ;;
+            esac
+          fi
+        done
+        exec 3>&- 4>&-
         writes=''; protect=''
         k=0
         while [ $k -lt $w ]; do
@@ -325,29 +386,36 @@
         p='(version 1)
         (deny default)
         (allow process-exec process-fork)
-        (allow process-info* signal (target same-sandbox))
+        (deny process-info*)
+        (allow process-info* (target same-sandbox))
+        (allow signal (target same-sandbox))
         (allow sysctl-read)
+        (deny sysctl-read (sysctl-name-prefix "kern.procargs"))
         (allow user-preference-read)
         (allow ipc-posix-shm ipc-posix-sem)
         (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo" "com.apple.system.opendirectoryd.membership" "com.apple.system.logger" "com.apple.logd" "com.apple.system.notification_center" "com.apple.bsd.dirhelper"))
-        (allow pseudo-tty)
-        (allow file-ioctl file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx") (literal "/dev/dtracehelper") (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/[0-9]+$"))
+        (allow file-ioctl file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/fd/[0-9]+$"))
         (allow system-socket (socket-domain AF_UNIX) (socket-domain AF_INET) (socket-domain AF_INET6))
         (allow file-read*)
-        '"$writes"'(deny file-read* file-write* (subpath (param "H0")) (subpath (param "H1")) (subpath (param "H2")) (subpath (param "H3")))
+        (deny file-read* (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/pty") (literal "/dev/ptmx"))
+        (allow file-read* file-write* file-ioctl (literal "/dev/tty"))
+        '"$terminals$writes"'(deny file-read* file-write* (subpath (param "H0")) (subpath (param "H1")) (subpath (param "H2")) (subpath (param "H3")))
+        (deny file-write* (literal (param "A0")) (literal (param "A1")) (literal (param "A2")) (literal (param "A3")) (literal (param "A4")) (literal (param "A5")) (literal (param "A6")))
+        (allow file-read-metadata (literal (param "M0")) (literal (param "M1")))
         (allow file-read* (subpath (param "N0")) (subpath (param "N1")))
         (allow file-read* file-write* (subpath (param "TMP")))
+        (allow file-read* (subpath (param "BIN")))
         '"$protect"
         # The session's proxy port, by the session ID dsh gave this command (a name of letters, digits, - and _ only),
         # from its file in the proxy folder, where that is a plain file and not a link; and the variables that make it the
         # command's proxy. Without it, the command has no network, and says so.
-        port=''
+        port=''; secret=''
         case ${DSH_SESSION_ID-} in
           '' | *[!A-Za-z0-9_-]*) ;;
           *)
             f='/Users/YOU/.local/share/fieldbook/proxy'/$DSH_SESSION_ID
             if [ ${#DSH_SESSION_ID} -le 64 ] && [ -f "$f" ] && [ ! -L "$f" ]; then
-              IFS= read -r port < "$f" || :
+              IFS=' ' read -r port secret rest < "$f" || :
             fi
             ;;
         esac
@@ -355,30 +423,35 @@
           [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9] | [1-9][0-9][0-9][0-9][0-9]) if [ "$port" -gt 65535 ]; then port=''; fi ;;
           *) port='' ;;
         esac
+        # The session's secret, which the proxy asks each request for: 64 hex digits.
+        case $secret in
+          '' | *[!0-9a-f]*) port='' ;;
+          *) if [ ${#secret} -ne 64 ]; then port=''; fi ;;
+        esac
         if [ -n "$port" ]; then
           set -- -D "PORT=$port" "$@"
           p="$p"'(allow network-outbound (remote ip (string-append "localhost:" (param "PORT"))))
         '
-          HTTP_PROXY=http://127.0.0.1:$port; export HTTP_PROXY
-          HTTPS_PROXY=http://127.0.0.1:$port; export HTTPS_PROXY
-          ALL_PROXY=http://127.0.0.1:$port; export ALL_PROXY
-          http_proxy=http://127.0.0.1:$port; export http_proxy
-          https_proxy=http://127.0.0.1:$port; export https_proxy
-          all_proxy=http://127.0.0.1:$port; export all_proxy
-          npm_config_proxy=http://127.0.0.1:$port; export npm_config_proxy
-          npm_config_https_proxy=http://127.0.0.1:$port; export npm_config_https_proxy
+          HTTP_PROXY=http://fieldbook:$secret@127.0.0.1:$port; export HTTP_PROXY
+          HTTPS_PROXY=http://fieldbook:$secret@127.0.0.1:$port; export HTTPS_PROXY
+          ALL_PROXY=http://fieldbook:$secret@127.0.0.1:$port; export ALL_PROXY
+          http_proxy=http://fieldbook:$secret@127.0.0.1:$port; export http_proxy
+          https_proxy=http://fieldbook:$secret@127.0.0.1:$port; export https_proxy
+          all_proxy=http://fieldbook:$secret@127.0.0.1:$port; export all_proxy
+          npm_config_proxy=http://fieldbook:$secret@127.0.0.1:$port; export npm_config_proxy
+          npm_config_https_proxy=http://fieldbook:$secret@127.0.0.1:$port; export npm_config_https_proxy
           NO_PROXY='localhost,127.0.0.1,::1'; export NO_PROXY
           no_proxy='localhost,127.0.0.1,::1'; export no_proxy
           NODE_USE_ENV_PROXY='1'; export NODE_USE_ENV_PROXY
         else
           echo "fieldbook-sandbox: Fieldbook's network proxy is not open for this session yet, so this command has no network" >&2
         fi
-        set -- -p "$p" -D "TMP=$t" -D H0='/Users/YOU/.local/share/fieldbook' -D H1='/Users/YOU/.config/fieldbook' -D H2='/Users/YOU/.local/state/fieldbook' -D H3='/Users/YOU/.cache/fieldbook' -D N0='/Users/YOU/.local/share/fieldbook/node' -D N1='/Users/YOU/.local/share/fieldbook/dsh' "$@"
-        # Run, and wait: the temp folder goes when the command ends. (dsh stops a command's whole process group.)
+        set -- -p "$p" -D "TMP=$t" -D "BIN=$b" -D H0='/Users/YOU/.local/share/fieldbook' -D H1='/Users/YOU/.config/fieldbook' -D H2='/Users/YOU/.local/state/fieldbook' -D H3='/Users/YOU/.cache/fieldbook' -D N0='/Users/YOU/.local/share/fieldbook/node' -D N1='/Users/YOU/.local/share/fieldbook/dsh' -D A0='/Users/YOU/.local/share' -D A1='/Users/YOU/.local' -D A2='/Users/YOU' -D A3='/Users' -D A4='/Users/YOU/.config' -D A5='/Users/YOU/.local/state' -D A6='/Users/YOU/.cache' -D M0='/Users/YOU/.local/share/fieldbook' -D M1='/Users/YOU/.local/share/fieldbook/tmp' "$@"
+        # Run, and wait: when it ends, what is left of it is stopped, and its temp folder goes.
         if [ -n "$above" ]; then
-          /bin/bash -p -c 'for n in $1; do eval "exec $n>&-"; done; shift; exec "$@"' fieldbook-sandbox "$above" '/usr/bin/sandbox-exec' "$@"
+          FIELDBOOK_COMMAND=$id /bin/bash -p -c 'for n in $1; do eval "exec $n>&-"; done; shift; exec "$@"' fieldbook-sandbox "$above" '/usr/bin/sandbox-exec' "$@"
         else
-          '/usr/bin/sandbox-exec' "$@"
+          FIELDBOOK_COMMAND=$id '/usr/bin/sandbox-exec' "$@"
         fi
         exit $?
       - fieldbook-sandbox
