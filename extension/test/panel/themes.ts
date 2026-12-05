@@ -191,3 +191,9 @@ export const HIGH_CONTRAST: Theme = {
 }
 
 export const THEMES: readonly Theme[] = [LIGHT, DARK, HIGH_CONTRAST]
+
+/**
+ * Dark, in a font wider than Ubuntu's, by name: DejaVu Sans, as Debian or Fedora without the Ubuntu font draw it, and
+ * as CI's runners do. The tests of the dock's room run in both.
+ */
+export const DEJAVU: Theme = { ...DARK, variables: { ...DARK.variables, '--vscode-font-family': '"DejaVu Sans"' } }

@@ -9,10 +9,8 @@ import type { Page } from '@playwright/test'
 import type { PanelState } from '../../src/shared/model.ts'
 import { fixture, site } from './fixtures.ts'
 import { openPanel, settle } from './harness.ts'
-import { DARK } from './themes.ts'
-import type { Theme } from './themes.ts'
+import { DARK, DEJAVU } from './themes.ts'
 
-const DEJAVU: Theme = { ...DARK, variables: { ...DARK.variables, '--vscode-font-family': '"DejaVu Sans"' } }
 const SIZES = [
   { width: 320, height: 700 },
   { width: 300, height: 500 },

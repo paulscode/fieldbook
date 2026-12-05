@@ -14,6 +14,16 @@ agent starts. It has two parts:
 
 **Status:** early, and not released yet. Setup and the extension work on Linux; macOS and Windows come later.
 
+It is for people who run an Outcrop server at home (often on StartOS) and use VS Code: when a cloud allowance has run
+out, when a task does not need a frontier model, or when the project should not leave your network. It sits beside
+Claude Code, not in place of it.
+
+**Three ways in**, all to the same result: install the extension and let its panel set everything up; run setup in a
+terminal, then install the extension; or start from your Outcrop console's Connect page, which gives the setup
+command with your server filled in. The [user guide](docs/guide.md) walks through each, and everything after.
+[Working with a local model](docs/local-model.md) says what the model is good at, how to ask, and what to expect
+from its speed.
+
 ## What it needs
 
 - Linux on x86-64 or arm64, with glibc 2.28 or newer. Tested on Ubuntu 22.04 and 24.04, Debian 12 and 13, and Fedora
