@@ -507,14 +507,16 @@ jobs:
     # With the light jobs: the macOS sandbox script (shared/src/seatbelt-runner.ts) and the setup check of it, then its
     # profile enforced by macOS's own sandbox-exec: writes outside the project, reads of Fieldbook's folders, the
     # protected project files, the network in each setting, Unix sockets and other programs, each refused or allowed as
-    # it should be. FIELDBOOK_REQUIRE_SEATBELT makes a test that would skip itself (no sandbox-exec) fail instead.
+    # it should be. FIELDBOOK_REQUIRE_SEATBELT makes a test that would skip itself (no sandbox-exec) fail instead. Then
+    # setup on this Mac end to end against Outcrop's dev stack (test/macos/run.sh): setup.sh downloads the pinned Node
+    # and npm DeepSeek Harness, as on a person's Mac; doctor; the sandbox through the installed agent; uninstall.
     if: >-
       (github.event_name == 'push') ||
       (github.event_name == 'workflow_dispatch' && inputs.macos) ||
       (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
        github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       FIELDBOOK_REQUIRE_SEATBELT: "1"
     steps:
@@ -546,6 +548,30 @@ jobs:
           npx vitest run shared/test/proxy/network.test.ts -t 'on macOS'
       - name: The profile enforced by macOS's sandbox
         run: npx vitest run --config test/vitest.integration.config.ts shared/test/integration/seatbelt.test.ts
+      - name: The bootstrap's tests, with macOS's own tar, shasum and ps
+        run: npx vitest run setup/cli/test/bootstrap.test.ts
+      - uses: ./.github/actions/outcrop-dev-stack
+        with:
+          ref: ${{ env.OUTCROP_REF }}
+      - name: The setup folder, as the release bundle and the extension carry it
+        run: node --input-type=module -e "const { makeSetupFolder } = await import('./scripts/setup-folder.mjs'); makeSetupFolder('dist/setup-macos')"
+      - name: "Setup end to end on this Mac: setup, doctor, the sandbox through the installed agent, setup again, uninstall"
+        timeout-minutes: 15
+        run: |
+          test/macos/run.sh --setup dist/setup-macos --server "$FIELDBOOK_TEST_SERVER" --token "$FIELDBOOK_TEST_TOKEN_FILE" \
+            --dir "$RUNNER_TEMP/macos-setup"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-setup
+          path: ${{ runner.temp }}/macos-setup/logs
+          if-no-files-found: ignore
+          retention-days: 10
+      - if: failure()
+        run: tail -n 100 "$RUNNER_TEMP/dev-stack.log" || true
+      - name: Stop the dev stack
+        if: always()
+        run: pkill -TERM -f 'dev.py --no-traffic --fast' || true
       # An experiment, for the owner's decision on trustd in "Ask per site": HTTPS from Apple's curl and git through a
       # proxy in the profile, with trustd out of reach and allowed. It prints a table (also in the job's summary) and
       # does not fail the job; it runs whether the tests above passed or not.
