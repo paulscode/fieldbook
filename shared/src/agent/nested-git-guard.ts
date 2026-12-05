@@ -74,7 +74,7 @@ export interface NestedGitGuardOptions {
   readonly warnings?: (warnings: readonly CheckFinding[]) => void
   readonly graceMs?: number
   readonly jobsPollMs?: number
-  /** The most folders of one project watched (nested-git.ts, MAX_WATCHED_FOLDERS). */
+  /** The most folders of one project watched (nested-git.ts, watchBudget). */
   readonly maxFolders?: number
   /** Whether a name can be moved without following a link on the way: this system's when left out. */
   readonly method?: NoFollowMethod

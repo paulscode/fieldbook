@@ -19,7 +19,7 @@
 // Names are compared in any case: on a case-insensitive file system (an ext4 folder with casefold, vfat, NTFS, APFS),
 // git finds `.GIT` as `.git`.
 import { createHash, randomBytes } from 'node:crypto'
-import { constants, watch } from 'node:fs'
+import { constants, readFileSync, watch } from 'node:fs'
 import type { Dirent, FSWatcher, Stats } from 'node:fs'
 import { lstat, open, readdir, readlink, rename } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
@@ -200,8 +200,37 @@ export async function quarantineEntry(folder: string, relative: string, keep: (i
 
 // --- Watching a project ---
 
-/** The most folders one watch watches, when its options do not say. */
-export const MAX_WATCHED_FOLDERS = 50_000
+/**
+ * The `.git` a changed path (relative, with `/` or the system's separator) is, or is in: `docs/.git` for
+ * `docs/.git/config`; `undefined` when it is in none.
+ */
+export function gitEntryOf(path: string): string | undefined {
+  const parts = path.split(/[\\/]/)
+  const at = parts.findIndex(isGitName)
+  if (at < 0 || parts.slice(0, at).some(isQuarantineName)) return undefined
+  return parts.slice(0, at + 1).join('/')
+}
+
+/**
+ * The most folders one watch watches. Measured on Linux with Node 24: each costs the supervisor about 2.5 KB, and the
+ * start reads 50,000 folders in about 2 s; and each is one of the person's inotify watches, which VS Code's own file
+ * watcher needs too.
+ */
+export const MAX_WATCHED_FOLDERS = 30_000
+
+/**
+ * How many folders a watch may watch here: MAX_WATCHED_FOLDERS, and at most a quarter of the person's inotify
+ * watches (fs.inotify.max_user_watches: 8,192 on older kernels), so that VS Code's own watcher and others keep theirs.
+ */
+export function watchBudget(limitFile = '/proc/sys/fs/inotify/max_user_watches'): number {
+  if (process.platform !== 'linux') return MAX_WATCHED_FOLDERS
+  try {
+    const limit = Number.parseInt(readFileSync(limitFile, 'utf8').trim(), 10)
+    return Number.isSafeInteger(limit) && limit > 0 ? Math.min(MAX_WATCHED_FOLDERS, Math.floor(limit / 4)) : MAX_WATCHED_FOLDERS
+  } catch {
+    return MAX_WATCHED_FOLDERS
+  }
+}
 
 export interface NestedGitWatchHandlers {
   /**
@@ -227,15 +256,23 @@ export class NestedGitWatch {
   readonly #folder: string
   readonly #handlers: NestedGitWatchHandlers
   readonly #maxFolders: number
+  readonly #recursive: boolean
+  /** The system's watch of the whole tree, where it has one that costs no watch per folder (macOS). */
+  #tree: FSWatcher | undefined
   /** By path relative to the project, `''` for the top. */
   readonly #watched = new Map<string, Watched>()
   #degraded = false
   #closed = false
 
-  constructor(folder: string, handlers: NestedGitWatchHandlers, { maxFolders = MAX_WATCHED_FOLDERS }: { readonly maxFolders?: number } = {}) {
+  /**
+   * @param recursive - the system's own watch of the whole tree, rather than one watch per folder: macOS's (FSEvents),
+   * by default there. Linux has none (Node's watches every folder itself, and every link's target with it).
+   */
+  constructor(folder: string, handlers: NestedGitWatchHandlers, { maxFolders = watchBudget(), recursive = process.platform === 'darwin' }: { readonly maxFolders?: number; readonly recursive?: boolean } = {}) {
     this.#folder = folder
     this.#handlers = handlers
     this.#maxFolders = maxFolders
+    this.#recursive = recursive
   }
 
   /** How many folders are watched now. */
@@ -254,6 +291,7 @@ export class NestedGitWatch {
    * with. One that comes into a folder already watched is reported to `found` instead.
    */
   async start(): Promise<Map<string, string>> {
+    if (this.#recursive) return this.#startRecursive()
     const found = new Map<string, string>()
     await this.#add('', found)
     return found
@@ -263,6 +301,27 @@ export class NestedGitWatch {
     this.#closed = true
     for (const { watcher } of this.#watched.values()) watcher.close()
     this.#watched.clear()
+    this.#tree?.close()
+    this.#tree = undefined
+  }
+
+  /**
+   * The system's own watch of the whole tree (macOS's FSEvents: one stream, however many folders), then a read of it:
+   * every change is reported with its path, and one inside a `.git` (or that is one) is reported as that `.git`.
+   */
+  async #startRecursive(): Promise<Map<string, string>> {
+    try {
+      this.#tree = watch(this.#folder, { persistent: false, recursive: true }, (_event, name) => {
+        if (this.#closed) return
+        const path = name ?? ''
+        const entry = path === '' ? undefined : gitEntryOf(path)
+        if (entry !== undefined) this.#handlers.found(entry)
+      })
+      this.#tree.on('error', (error: Error) => this.#degrade(`The system stopped watching the folder: ${error.message}`))
+    } catch (error) {
+      this.#degrade(`The system would not watch the folder: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return (await findGitEntries(this.#folder)).entries
   }
 
   #path(relative: string): string {
@@ -271,11 +330,13 @@ export class NestedGitWatch {
 
   /**
    * Watch a folder and every folder in it, and read each once watched. A `.git` in them goes into `initial` when
-   * given (the start), and is reported otherwise.
+   * given (the start), and is reported otherwise. The shallowest first: past the limit, the folders left unwatched are
+   * the deepest, and VS Code's git extension looks for repositories near the top by itself.
    */
   async #add(top: string, initial?: Map<string, string>): Promise<void> {
     const queue = [top]
-    for (let relative = queue.pop(); relative !== undefined; relative = queue.pop()) {
+    for (let next = 0; next < queue.length; next += 1) {
+      const relative = queue[next] as string
       if (this.#closed) return
       // Watched already (a change reported it while the start read the folders): read when it was watched.
       if (this.#watched.has(relative)) continue
