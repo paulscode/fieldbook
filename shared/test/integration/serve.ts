@@ -15,6 +15,7 @@ const options = JSON.parse(process.argv[2] ?? '{}') as {
   restartPolicy?: { firstDelayMs: number; maxDelayMs: number; maxFailures: number; windowMs: number }
   networkFileSystem?: string
   network?: { dnsFile: string; connectTo: Record<string, string>; noClientMs?: number }
+  nestedGit?: { off?: boolean; graceMs?: number; maxFolders?: number }
 }
 
 // The network proxy's sites, for the tests (network.test.ts): a stand-in DNS, read from a file at each lookup so that
@@ -55,6 +56,7 @@ const outcome = await serveAgent({
   ...(options.networkFileSystem === undefined ? {} : { fileSystemOf: async () => options.networkFileSystem }),
   handleSignals: true,
   ...networkOptions,
+  ...(options.nestedGit === undefined ? {} : { nestedGit: options.nestedGit }),
 })
 if (outcome === 'running-elsewhere') process.stderr.write(`running elsewhere: ${(await runningElsewhere(paths))?.runDir ?? 'unknown'}\n`)
 process.exitCode = outcome === 'already-running' || outcome === 'running-elsewhere' ? 5 : 0

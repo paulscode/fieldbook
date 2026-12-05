@@ -47,6 +47,15 @@ export interface TrackerHost {
   readonly now?: () => number
   /** A folder's real path (links resolved), so that one folder named two ways is one; the path itself by default. */
   readonly realFolder?: (folder: string) => Promise<string | undefined>
+  /**
+   * Told when a session (with its subagents, by its root) begins to run in a folder (its real path) and stops, and
+   * when one of its turns ends: the watch for a planted `.git` (agent/nested-git-guard.ts) follows these.
+   */
+  readonly running?: {
+    started(folder: string, root: string): void
+    stopped(folder: string, root: string): void
+    turnEnded(folder: string): void
+  }
 }
 
 /** What the tracker needs of the checkpoints. */
@@ -189,6 +198,7 @@ export class TurnTracker {
       const before = fresh ? pending.snapshot : this.#snapshot(family.folder)
       run = { root: family.root, folder: family.folder, startedAt: at, late, nextBefore: before, nextBeforeLate: late, open: undefined, seen: new Set(), members: new Set() }
       this.#runs.set(family.root, run)
+      this.#host.running?.started(family.folder, family.root)
     }
     run.members.add(sessionId)
     await this.#follow(sessionId, family.root)
@@ -209,6 +219,7 @@ export class TurnTracker {
       return
     }
     this.#runs.delete(member.root)
+    this.#host.running?.stopped(run.folder, run.root)
     // A turn whose end the log did not show (the follow came too late, or was lost), or that waited for its subagents.
     if (run.open !== undefined) this.#endOpen(run, this.#now())
     this.#dropRun(run)
@@ -334,6 +345,7 @@ export class TurnTracker {
     const open = run.open
     if (open === undefined) return
     run.open = undefined
+    this.#host.running?.turnEnded(run.folder)
     const after = this.#snapshot(run.folder)
     // Held twice: once until this turn's record has it, once as the next turn's start.
     this.#hold(after)
@@ -436,6 +448,7 @@ export class TurnTracker {
     for (const run of this.#runs.values()) {
       if (run.open !== undefined) this.#endOpen(run, this.#now())
       this.#dropRun(run)
+      this.#host.running?.stopped(run.folder, run.root)
     }
     this.#runs.clear()
     this.#running.clear()

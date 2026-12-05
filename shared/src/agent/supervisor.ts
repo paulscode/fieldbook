@@ -38,6 +38,8 @@
 // 8. With "Ask per site" or "Every site", while dsh is ready: the network proxy for the agent's commands
 //    (proxy/network.ts): a socket for each session, the policy that decides what each may reach, and the questions it
 //    asks the person, through this control socket. Its answers outlive a restart of dsh, not of the supervisor.
+// 8a. While a session runs in a folder, and while a background command may still run there: watch the folder for a
+//    `.git` a command plants at any depth, and move it aside at once (nested-git-guard.ts); the panel says so.
 // 9. Stop when asked, on a signal, or after a while with no lease, no running session and no background job. dsh is
 //    always stopped with it; agent.json and the timed leases are removed.
 import type { ChildProcess } from 'node:child_process'
@@ -133,6 +135,11 @@ export interface ServeAgentOptions {
    * loopback test servers count as sites, a shorter wait for a client. Never from a file.
    */
   readonly network?: Pick<AgentNetworkOptions, 'resolve' | 'classify' | 'connect' | 'noClientMs' | 'answerWaitMs' | 'limits'>
+  /**
+   * The watch for a `.git` a command plants in a session's folder (nested-git-guard.ts), for tests: off (to show what
+   * it closes), a shorter grace period, fewer folders. Off on Windows, whose sandbox's design decides (W1).
+   */
+  readonly nestedGit?: { readonly off?: boolean; readonly graceMs?: number; readonly maxFolders?: number }
 }
 
 /** Why serveAgent returned. */
@@ -301,7 +308,7 @@ class Supervisor {
     )
   })
   /** The warnings of the last checks that passed: of dsh's home and its dump, and of the running dsh. */
-  #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[] } = { home: [], running: [] }
+  #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[]; readonly nestedGit: readonly CheckFinding[] } = { home: [], running: [], nestedGit: [] }
   /** Undo's snapshots of each session's folder, taken as its turns begin and end (PLAN §4.6). */
   readonly #checkpoints: AgentCheckpoints
   /** The network proxy for the commands, with "Ask per site" and "Every site"; kept from one start of dsh to the next. */
@@ -311,7 +318,16 @@ class Supervisor {
     this.#options = options
     this.#files = agentFiles(options.paths)
     this.#log = new AgentLog(this.#files.log, { echo: options.echo })
-    this.#checkpoints = new AgentCheckpoints({ paths: options.paths, env: options.env ?? process.env, log: (line) => this.#log.note(line) })
+    this.#checkpoints = new AgentCheckpoints({
+      paths: options.paths,
+      env: options.env ?? process.env,
+      log: (line) => this.#log.note(line),
+      nestedGit: {
+        ...options.nestedGit,
+        off: options.nestedGit?.off === true || process.platform === 'win32',
+        warnings: (warnings) => this.#takeWarnings('nestedGit', warnings),
+      },
+    })
     this.#idleMs = options.idleMs ?? 10 * 60_000
     this.#policy = options.restartPolicy ?? DEFAULT_RESTART_POLICY
   }
@@ -714,14 +730,14 @@ class Supervisor {
 
   /** Every warning the last checks that passed found. */
   get #allWarnings(): readonly CheckFinding[] {
-    return [...this.#warnings.home, ...this.#warnings.running]
+    return [...this.#warnings.home, ...this.#warnings.running, ...this.#warnings.nestedGit]
   }
 
   /**
    * The warnings of a check that passed, of dsh's home and dump or of the running dsh: kept for the status answer and
    * agent.json, and logged when new.
    */
-  #takeWarnings(source: 'home' | 'running', findings: readonly CheckFinding[]): void {
+  #takeWarnings(source: 'home' | 'running' | 'nestedGit', findings: readonly CheckFinding[]): void {
     const key = (finding: CheckFinding): string => `${finding.code}\0${finding.message}`
     const warnings = [...new Map(findings.filter((finding) => finding.warning === true).map((finding) => [key(finding), finding])).values()]
     const known = new Set(this.#allWarnings.map(key))
@@ -978,7 +994,7 @@ class Supervisor {
 
   async #fail(message: string, findings: readonly CheckFinding[]): Promise<void> {
     // The failure's findings say all there is, warnings included.
-    this.#warnings = { home: [], running: [] }
+    this.#warnings = { home: [], running: [], nestedGit: [] }
     this.#lastError = { message, findings, at: new Date().toISOString() }
     this.#log.note(`not running: ${message}`)
     for (const finding of findings) this.#log.note(`  ${finding.code}: ${finding.message}`)
@@ -1085,6 +1101,7 @@ class Supervisor {
         return (await this.#checkpoints.handlers()['checkpoint-forget']?.(request)) ?? {}
       },
       ...this.#networkHandlers(),
+      ...this.#checkpoints.nestedGit.handlers(),
     }
   }
 

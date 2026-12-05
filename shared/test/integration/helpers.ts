@@ -170,6 +170,8 @@ export interface TestSupervisorOptions {
   readonly networkFileSystem?: string
   /** The network proxy's stand-in DNS and where its addresses really connect (serve.ts). */
   readonly network?: { readonly dnsFile: string; readonly connectTo: Readonly<Record<string, string>>; readonly noClientMs?: number }
+  /** The watch for a planted `.git`: off, a shorter grace period, fewer folders (nested-git-guard.ts). */
+  readonly nestedGit?: { readonly off?: boolean; readonly graceMs?: number; readonly maxFolders?: number }
 }
 
 const SERVE = fileURLToPath(new URL('./serve.ts', import.meta.url))

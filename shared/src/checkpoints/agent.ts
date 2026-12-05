@@ -22,6 +22,8 @@ import { CheckpointRefusal, CheckpointService, checkpointSettingsOf, DEFAULT_CHE
 import { realBirthTimes } from './birth-times.ts'
 import { SnapshotError } from './store.ts'
 import { related, TurnTracker } from './tracker.ts'
+import { NestedGitGuard } from '../agent/nested-git-guard.ts'
+import type { NestedGitGuardOptions } from '../agent/nested-git-guard.ts'
 
 /** How often old checkpoints are pruned while the agent runs. */
 const PRUNE_EVERY_MS = 24 * 60 * 60_000
@@ -36,10 +38,14 @@ export interface AgentCheckpointsOptions {
   /** The environment the agent was started with: its PATH is where git is looked for; its HOME, the home folder. */
   readonly env: Readonly<Record<string, string | undefined>>
   readonly log: (line: string) => void
+  /** The watch for a `.git` a command plants in a session's folder: its options besides those given here. */
+  readonly nestedGit?: Omit<NestedGitGuardOptions, 'log' | 'jobsIn'>
 }
 
 export class AgentCheckpoints {
   readonly service: CheckpointService
+  /** The watch for a `.git` a command plants in a session's folder (N1): it follows the same sessions. */
+  readonly nestedGit: NestedGitGuard
   readonly #options: AgentCheckpointsOptions
   #tracker: TurnTracker | undefined
   #events: EventChannel | undefined
@@ -69,6 +75,7 @@ export class AgentCheckpoints {
       realBirthTimes: (device) => realBirthTimes(device, [options.paths.cacheDir, options.paths.stateDir]),
       log: options.log,
     })
+    this.nestedGit = new NestedGitGuard({ ...options.nestedGit, log: options.log, jobsIn: (folder) => this.#jobsAnywhereIn(folder) })
   }
 
   /** Prune now, and every day from now on, until disposed. */
@@ -110,6 +117,11 @@ export class AgentCheckpoints {
         backgroundCommandsElsewhere: (folder, root) => this.#backgroundElsewhere(gateway, folder, root),
         realFolder: (folder) => realFolder(folder),
         log: this.#options.log,
+        running: {
+          started: (folder, root) => this.nestedGit.sessionStarted(folder, root),
+          stopped: (folder, root) => this.nestedGit.sessionStopped(folder, root),
+          turnEnded: (folder) => this.nestedGit.turnEnded(folder),
+        },
       },
       this.service,
     )
@@ -171,12 +183,15 @@ export class AgentCheckpoints {
     this.#tracker = undefined
     this.#sessions.clear()
     await tracker?.close()
+    // dsh's commands went with it: each folder watched is read through once more, and let go.
+    await this.nestedGit.detached()
   }
 
   async dispose(): Promise<void> {
     if (this.#pruneTimer !== undefined) clearInterval(this.#pruneTimer)
     this.#pruneTimer = undefined
     await this.detach()
+    await this.nestedGit.close()
   }
 
   /** Every turn noticed so far recorded: for tests. */
@@ -244,6 +259,14 @@ export class AgentCheckpoints {
     )
     if (answers.some((jobs) => jobs.some((job) => job.status === 'running' || job.status === 'stopping'))) return true
     return unknown ? 'unknown' : false
+  }
+
+  /** Whether a background command of any session runs in a folder, or one inside or above it; none once dsh is gone. */
+  async #jobsAnywhereIn(folder: string): Promise<boolean | 'unknown'> {
+    const gateway = this.#gateway
+    if (gateway === undefined) return false
+    await this.#refreshSessions(true)
+    return this.#jobsIn(gateway, folder, undefined, 50)
   }
 
   async #backgroundElsewhere(gateway: GatewayClient, folder: string, root: string): Promise<boolean> {
