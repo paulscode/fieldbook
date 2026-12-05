@@ -9,7 +9,8 @@
 //   O_NOFOLLOW), then renamed over the name, so a link that was there is replaced, not written through; a file to
 //   remove is unlinked by its name (a link is removed, never what it leads to); a folder there is refused.
 // - A folder emptied by a removal is removed too only when the turn proved it made it: it was not a folder of the
-//   snapshot before the turn, and the file system says it was born after the turn began.
+//   snapshot before the turn, and the file system says it was born after the turn began (a birth time equal to the
+//   change time counts only on a file system seen to keep real ones: birth-times.ts).
 // - The supervisor refuses an undo while any session or background command runs in the folder, above it or inside it,
 //   and asks again just before these writes (service.ts).
 // Linux only: it needs /proc/self/fd. Elsewhere it refuses every step (no-follow.ts says why, and what it waits for).
@@ -40,6 +41,11 @@ export interface RestoreOptions {
   readonly turnStartedAt: number
   /** Whether names can be reached without following a link: this system's when left out (no-follow.ts). */
   readonly method?: NoFollowMethod
+  /**
+   * Whether the file system of a device was seen to keep real birth times (birth-times.ts, realBirthTimes); none
+   * proved when left out.
+   */
+  readonly realBirthTimes?: (device: number) => Promise<boolean>
 }
 
 /** Why undo writes nothing on a system without /proc/self/fd. */
@@ -211,7 +217,10 @@ async function removeOne(folder: string, path: string, options: RestoreOptions):
       const self = held[depth] as FileHandle
       const above = held[depth - 1] as FileHandle
       if (options.foldersBefore.has(relative)) break
-      if (!bornAfter(await self.stat(), options.turnStartedAt)) break
+      const status = await self.stat()
+      // The file system is asked about only where its answer decides.
+      const real = status.birthtimeMs >= options.turnStartedAt && status.birthtimeMs > 0 && status.birthtimeMs === status.ctimeMs && (await options.realBirthTimes?.(status.dev)) === true
+      if (!bornAfter(status, options.turnStartedAt, real)) break
       try {
         await rmdir(inside(above, parts[depth - 1] ?? ''))
       } catch {
@@ -233,11 +242,12 @@ function errorText(error: unknown): string {
 
 /**
  * Whether the file system says a folder was born after a time. Only a real birth time proves it: where there is none
- * (0, or the change time put in its place where statx is not available), it was not.
+ * (0, or the change time put in its place where statx is not available), it was not. A birth time equal to the change
+ * time is taken as real only where `realBirthTimes` says the file system keeps real ones (birth-times.ts).
  */
-export function bornAfter(status: { readonly birthtimeMs: number; readonly ctimeMs: number }, time: number): boolean {
+export function bornAfter(status: { readonly birthtimeMs: number; readonly ctimeMs: number }, time: number, realBirthTimes = false): boolean {
   const born = status.birthtimeMs
-  return born > 0 && born !== status.ctimeMs && born >= time
+  return born > 0 && (realBirthTimes || born !== status.ctimeMs) && born >= time
 }
 
 /** The folders (relative) that hold the paths of a tree: every parent of every path. */

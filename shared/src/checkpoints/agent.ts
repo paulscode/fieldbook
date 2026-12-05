@@ -19,6 +19,7 @@ import { checkSessionFolder } from '../session-folder.ts'
 import { ControlRefusal, MAX_UNDO_PATHS } from '../agent/control.ts'
 import type { ControlAnswer, ControlHandler } from '../agent/control.ts'
 import { CheckpointRefusal, CheckpointService, checkpointSettingsOf, DEFAULT_CHECKPOINT_SETTINGS, realFolder } from './service.ts'
+import { realBirthTimes } from './birth-times.ts'
 import { SnapshotError } from './store.ts'
 import { related, TurnTracker } from './tracker.ts'
 
@@ -64,6 +65,8 @@ export class AgentCheckpoints {
         return check.ok ? undefined : check.message
       },
       busyIn: (folder) => this.#busyIn(folder),
+      // Probed in Fieldbook's own cache and state folders, never in a project.
+      realBirthTimes: (device) => realBirthTimes(device, [options.paths.cacheDir, options.paths.stateDir]),
       log: options.log,
     })
   }

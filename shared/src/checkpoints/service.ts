@@ -118,6 +118,11 @@ export interface CheckpointServiceOptions {
   readonly maxFiles?: number
   /** How git is found (findGit, by default). */
   readonly findGit?: () => Promise<GitTool | undefined>
+  /**
+   * Whether the file system of a device keeps real birth times (birth-times.ts, realBirthTimes, probed in Fieldbook's
+   * own folders): what undo trusts before it removes a folder the turn made. None proved when left out.
+   */
+  readonly realBirthTimes?: (device: number) => Promise<boolean>
 }
 
 /** A request the service declines, with a code for the control socket. */
@@ -521,7 +526,7 @@ export class CheckpointService {
       const foldersBefore = foldersOf(await this.#treePaths(opened, before.tree))
       // Asked again just before the writes: the snapshot and the plan may have taken minutes.
       await this.#refuseWhileBusy(opened)
-      const done = await restoreFiles(opened.state.folder, steps, { foldersBefore, turnStartedAt: before.startedAt })
+      const done = await restoreFiles(opened.state.folder, steps, { foldersBefore, turnStartedAt: before.startedAt, realBirthTimes: this.#options.realBirthTimes })
       record.undoneAt = Date.now()
       await opened.save()
       this.#options.log(`checkpoints: undid turn ${record.turn} of ${record.sessionId} in ${opened.state.folder}: ${done.restored.length} restored, ${done.deleted.length} removed, ${done.failed.length + failed.length} failed`)
