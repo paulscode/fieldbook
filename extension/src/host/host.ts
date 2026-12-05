@@ -53,7 +53,7 @@ import { directHealth, FirstRun, readSaved, setupEnvironment, whatExists } from 
 import type { Existing, SpawnSetup } from './install/firstrun.ts'
 import { addressReach, privacyView, readPrivacyFiles, runPrivacyCheck } from './privacy.ts'
 import type { AddressReach, PrivacyCheck, PrivacyFacts } from './privacy.ts'
-import type { OutcropHealth } from '@fieldbook/shared'
+import type { OutcropHealth, OutcropPreset, OutcropStatus } from '@fieldbook/shared'
 import { ServerMonitor } from './outcrop/monitor.ts'
 import { contextGapNotice, modelChangedNotice, modelChoice, refusalWords, switchDialog, switchEnded, switchNotice } from './outcrop/models.ts'
 import type { AskedSwitch } from './outcrop/models.ts'
@@ -454,6 +454,10 @@ export class FieldbookHost {
   readonly #budgetDismissed = new Set<string>()
   /** A switch of the server's model asked from here, while its outcome is still worth saying (DESIGN-model-choice §2.5). */
   #askedSwitch: AskedSwitch | undefined
+  /** When it was asked, by this computer's clock (ms): its outcome is said for 10 minutes at most. */
+  #askedSwitchAt = 0
+  /** A switch is being asked for here now: from the click to the server's answer. */
+  #askingSwitch = false
   /** The server refused the last switch asked from here at once: why, and when it may (others_recent). */
   #switchRefusal: { readonly preset: string; readonly reason: string | null; readonly message: string | null; readonly retryAt: number | null } | undefined
   /** By session: the preset the server ran when the session's last turn ended, for "the model changed under it" (§2.6). */
@@ -2241,8 +2245,9 @@ export class FieldbookHost {
         await this.checkPrivacy()
         return
       case 'serverMenu':
-        // The server menu opened: its status asked once, for the Model section (it is otherwise asked only while a request runs).
-        void this.#monitor?.refreshStatus()
+        // The server menu opened: its status asked once, for the Model section (it is otherwise asked only while a
+        // request runs), where the server offers a status.
+        if (this.#monitor?.facts.health?.features?.includes('status') === true) void this.#monitor.refreshStatus()
         return
       case 'switchModel':
         if (target !== undefined) await this.switchModel(target)
@@ -2256,7 +2261,7 @@ export class FieldbookHost {
           await this.#beginFirstRun({ allowSwitch: true })
           return
         }
-        this.#env.terminal('Fieldbook setup', paths !== undefined && (await this.#commandExists(paths)) ? `${shellQuote(paths.binLink)} setup --pair --allow-switch` : 'fieldbook setup --pair --allow-switch', false, env)
+        this.#env.terminal('Fieldbook setup', paths !== undefined && (await this.#commandExists(paths)) ? `${shellQuote(paths.binLink)} setup --pair --allow-switch on` : 'fieldbook setup --pair --allow-switch on', false, env)
         return
       case 'pairAgain':
         // "How to grant it": the first run's server step, with web search on, only while the host says the token lacks it.
@@ -3443,6 +3448,7 @@ export class FieldbookHost {
     const models = modelChoice({
       status,
       runningHere: this.#rootsRunning() > 0 || this.#controller?.projection.conversation.running === true,
+      switchingHere: this.#switchUnderWay(),
       consoleKnown: monitor !== undefined && this.#links.known(monitor.serverUrl).console !== undefined,
       refusal: this.#switchRefusal,
       progress: this.#switchProgress()?.text,
@@ -3476,6 +3482,24 @@ export class FieldbookHost {
       this.#notice(words.failedAction('switch', 'The server is switched between turns: wait for the running turn to finish, or stop it.'))
       return
     }
+    // One at a time from here: a second would only be refused, and hide what became of the first.
+    if (this.#switchUnderWay()) return
+    this.#askingSwitch = true
+    try {
+      await this.#askSwitch(monitor, status, target, preset)
+    } finally {
+      this.#askingSwitch = false
+      this.#refresh()
+    }
+  }
+
+  /** A switch asked from here is being asked for, or has not ended yet as the status says. */
+  #switchUnderWay(): boolean {
+    const asked = this.#askedSwitch
+    return this.#askingSwitch || (asked !== undefined && !switchEnded(this.#monitor?.facts.status, asked))
+  }
+
+  async #askSwitch(monitor: ServerMonitor, status: OutcropStatus, target: OutcropPreset, preset: string): Promise<void> {
     const running = status.presets?.find((candidate) => candidate.running === true)
     const dialog = switchDialog({
       host: monitor.host,
@@ -3487,16 +3511,18 @@ export class FieldbookHost {
       readsPerSecond: target.speed.readsTokS ?? undefined,
     })
     if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) return
-    this.#switchRefusal = undefined
-    this.#askedSwitch = undefined
     this.#notices.delete('failed:switch')
     try {
       const answer = await monitor.requestSwitch(preset)
+      // What became of an earlier switch makes way for this one's answer, once it has come.
       if (answer.kind === 'started') {
         if (answer.estimateS !== null) this.#switchEstimates.set(preset, answer.estimateS)
-        this.#askedSwitch = { preset, at: this.#now() / 1000, requestId: answer.requestId }
+        this.#switchRefusal = undefined
+        this.#askedSwitch = { preset, at: answer.startedAt, requestId: answer.requestId }
+        this.#askedSwitchAt = this.#now()
         this.#env.log.info(`Asked the server to switch to ${preset}.`)
       } else if (answer.kind === 'refused') {
+        this.#askedSwitch = undefined
         this.#switchRefusal = { preset, reason: answer.reason, message: answer.message, retryAt: answer.retryAt }
         this.#env.log.info(`The server refused to switch to ${preset}: ${answer.reason ?? answer.message ?? `HTTP ${answer.status}`}.`)
       } else {
@@ -3505,7 +3531,6 @@ export class FieldbookHost {
     } catch (error) {
       this.#notice(words.failedAction('switch', `The server was not asked to switch: ${showControls(message(error))}`))
     }
-    this.#refresh()
   }
 
   /** What the status says of switches, kept: each preset's estimate, and the preset each session's last turn ended on. */
@@ -3528,7 +3553,7 @@ export class FieldbookHost {
     }
     // An outcome said: it stays until the person sends again, or 10 minutes have passed (the server keeps it as long).
     const asked = this.#askedSwitch
-    if (asked !== undefined && this.#now() / 1000 - asked.at > 600) this.#askedSwitch = undefined
+    if (asked !== undefined && this.#now() - this.#askedSwitchAt > 600_000) this.#askedSwitch = undefined
   }
 
   /** Sessions seen with a turn running while the status was known: their preset is noted when the turn ends. */

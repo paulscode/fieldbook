@@ -51,11 +51,18 @@ const refusal = (status: number, reason: string, message: string, more: Record<s
 describe('requestSwitch', () => {
   it('posts the preset with the token in the Authorization header only, and reads the 202', async () => {
     answer = () => ({ status: 202, body: JSON.stringify({ switch: { to: 'dense', from: 'speed', started_at: 1794019006.2, estimate_s: 27.5 }, request: { id: 12, state: 'waiting' } }) })
-    await expect(requestSwitch(url, TOKEN, 'dense')).resolves.toEqual({ kind: 'started', to: 'dense', from: 'speed', estimateS: 27.5, requestId: 12 })
+    await expect(requestSwitch(url, TOKEN, 'dense')).resolves.toEqual({ kind: 'started', to: 'dense', from: 'speed', startedAt: 1794019006.2, estimateS: 27.5, requestId: 12 })
     expect(seen).toHaveLength(1)
     expect(seen[0]).toMatchObject({ method: 'POST', path: '/v1/outcrop/switch', body: '{"preset":"dense"}' })
     expect(seen[0]?.headers.authorization).toBe(`Bearer ${TOKEN}`)
     expect(seen[0]?.headers['content-type']).toBe('application/json')
+  })
+
+  it('takes a 202 as started whatever its body: the status says the rest', async () => {
+    for (const body of ['"started"', '{}', '']) {
+      answer = () => ({ status: 202, body })
+      await expect(requestSwitch(url, TOKEN, 'dense')).resolves.toEqual({ kind: 'started', to: null, from: null, startedAt: null, estimateS: null, requestId: null })
+    }
   })
 
   it('reads a 202 without an estimate (the first switch to that preset)', async () => {
@@ -99,7 +106,6 @@ describe('requestSwitch', () => {
     for (const [status, body, code] of [
       [401, JSON.stringify({ error: `bad ${TOKEN}` }), 'unauthorized'],
       [500, 'oops', 'http'],
-      [202, '"started"', 'invalid-answer'],
       [200, '{}', 'http'],
     ] as const) {
       answer = () => ({ status, body })

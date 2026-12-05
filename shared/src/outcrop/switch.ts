@@ -17,6 +17,8 @@ export type SwitchAnswer =
       readonly kind: 'started'
       readonly to: string | null
       readonly from: string | null
+      /** When the server took it, by its own clock (seconds since 1970): compare the status's times with this. */
+      readonly startedAt: number | null
       /** About how long the switch takes, in seconds; null before the server has switched to that preset once. */
       readonly estimateS: number | null
       /** The request's ID, as the status's `you.switch_request` has it. */
@@ -48,7 +50,7 @@ export function canSwitch(health: OutcropHealth | undefined): boolean {
 /**
  * Ask the server to switch to one of its presets.
  * @throws OutcropError `unauthorized` (401), `bad-token`, `http` for an answer that is neither a switch nor a refusal,
- * `invalid-answer`, or `unreachable`/`timeout`.
+ * or `unreachable`/`timeout`.
  */
 export async function requestSwitch(serverUrl: string, token: string, preset: string, options: RequestOptions = {}): Promise<SwitchAnswer> {
   const origin = serverOrigin(serverUrl)
@@ -57,11 +59,11 @@ export async function requestSwitch(serverUrl: string, token: string, preset: st
   if (status === 404) return { kind: 'not-offered' }
   if (status === 401) throw new OutcropError('unauthorized', "The server no longer accepts this computer's token. It may have been revoked.", status)
   const answer = record(body)
+  // A 202 is a switch the server took, whatever else it says: what it leaves out, the status says.
   if (status === 202) {
     const started = record(answer['switch'])
     const request = record(answer['request'])
-    if (!isObject(answer['switch'])) throw new OutcropError('invalid-answer', `${origin.host} did not answer the switch with what an Outcrop server sends.`)
-    return { kind: 'started', to: text(started['to']), from: text(started['from']), estimateS: amount(started['estimate_s']), requestId: wholeOrNull(request['id']) }
+    return { kind: 'started', to: text(started['to']), from: text(started['from']), startedAt: amount(started['started_at']), estimateS: amount(started['estimate_s']), requestId: wholeOrNull(request['id']) }
   }
   const outcrop = record(answer['outcrop'])
   if (status >= 400 && status < 600 && (isObject(answer['outcrop']) || isObject(answer['error']))) {

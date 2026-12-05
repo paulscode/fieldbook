@@ -60,6 +60,8 @@ export interface ModelChoiceInput {
   readonly status: OutcropStatus | null | undefined
   /** A session of this computer has a turn running. */
   readonly runningHere: boolean
+  /** A switch this window asked for is still under way: no second one is offered. */
+  readonly switchingHere?: boolean | undefined
   /** Where the server's Outcrop console is, it said: "Open the console" is offered. */
   readonly consoleKnown: boolean
   /** The last refusal of a switch asked from here, for when the server may switch. */
@@ -144,6 +146,7 @@ function offer(group: ModelGroup, preset: string, canRun: true | string | null, 
     }
   }
   if (may === 'disabled') return { why: "This server's owner does not let apps switch its model (Apps may switch the model is off). It can be switched in the Outcrop console.", actions: consoleAction }
+  if (input.switchingHere === true) return button(false, 'The switch asked from here is still under way.')
   if (input.runningHere) return button(false, 'Wait for the running turn to finish, or stop it.')
   if (may === true) return button(true)
   if (may === 'others_recent') {
@@ -151,7 +154,7 @@ function offer(group: ModelGroup, preset: string, canRun: true | string | null, 
     const when = retryAt === null || retryAt * 1000 <= input.now ? '' : ` It may switch from about ${clock(retryAt * 1000)}, unless they use it again.`
     return { ...button(false, `Someone else has used this server in the last 5 minutes, so Fieldbook does not switch it from under them. Switch it in the Outcrop console if they agree.${when}`), actions: consoleAction }
   }
-  if (may === 'busy') return button(false, 'An answer is running or waiting on the server: the switch waits until nothing runs. It can be asked once that has finished.')
+  if (may === 'busy') return button(false, 'An answer is running or waiting on the server, and it switches only while nothing runs. It can be asked once that has finished.')
   if (may === 'switching') return button(false, 'The server is switching already.')
   if (may === 'not_ready') return button(false, 'The server is not ready: it is starting, or stopped.')
   return button(false, `The server does not let this computer switch its model now (${may}).`)
@@ -191,7 +194,7 @@ export function switchDialog(input: SwitchDialogInput): { readonly message: stri
         : `The server goes back to ${input.runningPreset} only when someone switches it back; when it restarts, it starts ${input.bootPreset}.`
   return {
     message: `Switch ${input.host} to ${input.label}?`,
-    detail: `This changes the model for everyone using this server, not just this session. It takes about ${seconds} s. Nothing that is running is stopped: the switch waits for it. ${reread} ${back}`,
+    detail: `This changes the model for everyone using this server, not just this session. It takes about ${seconds} s. The server switches only while no answer is running or waiting and nobody else has used it in the last 5 minutes: it stops no one's answer, and gives up if someone starts one meanwhile. ${reread} ${back}`,
     action: 'Switch',
   }
 }
@@ -201,8 +204,11 @@ export function switchDialog(input: SwitchDialogInput): { readonly message: stri
 /** A switch asked from here: what for, and when. */
 export interface AskedSwitch {
   readonly preset: string
-  /** seconds since 1970, by the server's clock where it said, else this computer's. */
-  readonly at: number
+  /**
+   * When the server took it, by the server's own clock (the 202's `started_at`, seconds since 1970): compared only
+   * with the server's own times. Null when it did not say: then only the request's ID ties the outcome to it.
+   */
+  readonly at: number | null
   readonly requestId: number | null
 }
 
@@ -325,8 +331,12 @@ function requestOf(status: OutcropStatus | null | undefined, asked: AskedSwitch)
 /** The last switch, when it is the one asked from here (to that preset, by this token, since it was asked). */
 function lastOf(status: OutcropStatus | null | undefined, asked: AskedSwitch): OutcropLastSwitch | undefined {
   const last = status?.engine.lastSwitch ?? null
-  if (last === null || last.to !== asked.preset || last.by !== 'you' || (last.at !== null && last.at < asked.at - 5)) return undefined
-  return last
+  if (last === null || last.to !== asked.preset || last.by !== 'you') return undefined
+  // Both by the server's clock: this computer's may be minutes off.
+  if (asked.at !== null && last.at !== null) return last.at >= asked.at - 1 ? last : undefined
+  // No time to compare: only when the server says this request went ahead.
+  const state = requestOf(status, asked)?.state
+  return state === 'started' || state === 'failed' ? last : undefined
 }
 
 function notice(tone: PanelNotice['tone'], text: string): PanelNotice {

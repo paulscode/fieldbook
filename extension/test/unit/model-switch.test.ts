@@ -2,9 +2,9 @@
 // menu, VS Code's own dialog before a switch, the request, and what the panel says of it; the model changed under a
 // session; "How to allow it" for a token without the switch.
 import { describe, expect, it } from 'vitest'
-import { parseStatus } from '@fieldbook/shared'
+import { parseHealth, parseStatus } from '@fieldbook/shared'
 import type { SwitchAnswer } from '@fieldbook/shared'
-import { harness } from './host-harness.ts'
+import { harness, until } from './host-harness.ts'
 
 const PRESETS = [
   { name: 'speed', model: 'qwen3.8-flash-next:speed', model_id: 'qwen3.8-flash-next', label: 'Flash-Next', context: 262144, running: true, default: true, at_once: 1, can_run: true, kept_ready: 3, speed: { reads_tok_s: 200, writes_tok_s: 48 } },
@@ -41,7 +41,7 @@ describe("the server's model, from the server menu", () => {
 
   it('asks in VS Code\'s own dialog first, and asks the server nothing when the person says no', async () => {
     const asked: string[] = []
-    const h = harness({ status: status(), switchAnswer: async (preset) => (asked.push(preset), { kind: 'started', to: preset, from: 'speed', estimateS: 27.5, requestId: 12 }) })
+    const h = harness({ status: status(), switchAnswer: async (preset) => (asked.push(preset), { kind: 'started', to: preset, from: 'speed', startedAt: 1794019000, estimateS: 27.5, requestId: 12 }) })
     await h.host.start()
     h.answer = false
     await h.host.act('switchModel', 'dense')
@@ -54,7 +54,7 @@ describe("the server's model, from the server menu", () => {
 
   it('asks the server once confirmed, says it is asking, then where the switch is, then that it is done', async () => {
     const asked: string[] = []
-    const h = harness({ status: status(), switchAnswer: async (preset) => (asked.push(preset), { kind: 'started', to: preset, from: 'speed', estimateS: 27.5, requestId: 12 }) })
+    const h = harness({ status: status(), switchAnswer: async (preset) => (asked.push(preset), { kind: 'started', to: preset, from: 'speed', startedAt: 1794019000, estimateS: 27.5, requestId: 12 }) })
     await h.host.start()
     h.answer = true
     await h.host.act('switchModel', 'dense')
@@ -124,13 +124,78 @@ describe("the server's model, from the server menu", () => {
     await h.host.dispose()
   })
 
+  it('asks the status when the menu opens, on a server that offers one, also before any turn ran', async () => {
+    let asked = 0
+    const getStatus = async () => (asked++, status())
+    const h = harness({ status: null, health: parseHealth({ status: 'ok', service: 'strata', features: ['status', 'switch'] }), getStatus })
+    await h.host.start()
+    await h.host.act('serverMenu')
+    await until(() => asked === 1, 'the status asked')
+    await h.host.dispose()
+    const older = harness({ status: null, health: parseHealth({ status: 'ok', service: 'strata', features: ['self-revoke'] }), getStatus })
+    await older.host.start()
+    await older.host.act('serverMenu')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(asked).toBe(1)
+    await older.host.dispose()
+  })
+
   it('"How to allow it" opens setup in a terminal to pair again asking for the switch', async () => {
     const terminals: string[] = []
     const h = harness({ status: status({ you: { may_switch: 'scope' } }), terminals })
     await h.host.start()
     expect(h.host.state.server?.models?.models[1]?.actions?.map((action) => action.id)).toEqual(['pairForSwitch'])
     await h.host.act('pairForSwitch')
-    expect(terminals.at(-1)).toMatch(/setup --pair --allow-switch$/)
+    expect(terminals.at(-1)).toMatch(/setup --pair --allow-switch on$/)
+    await h.host.dispose()
+  })
+})
+
+describe('one switch at a time, by the server\'s clock', () => {
+  it('offers no second switch while the first is under way, and keeps saying where the first is', async () => {
+    const asked: string[] = []
+    const h = harness({ status: status(), switchAnswer: async (preset) => (asked.push(preset), { kind: 'started', to: preset, from: 'speed', startedAt: 1794019000, estimateS: 27.5, requestId: 12 }) })
+    await h.host.start()
+    h.answer = true
+    await h.host.act('switchModel', 'dense')
+    h.status = status({ engine: { state: 'switching', switch: { to: 'dense', from: 'speed', started_at: 1794019000, estimate_s: 27.5, phase: 'drain', by: 'you' } }, you: { may_switch: 'switching', switch_request: { id: 12, to: 'dense', at: 1794019000, state: 'taken', reason: null } } })
+    h.host.environmentChanged()
+    expect(h.host.state.server?.models?.models[1]).toMatchObject({ switchTo: { enabled: false }, why: 'The switch asked from here is still under way.' })
+    const dialogs = h.dialogs.length
+    await h.host.act('switchModel', 'dense')
+    expect(h.dialogs).toHaveLength(dialogs)
+    expect(asked).toEqual(['dense'])
+    expect(h.host.state.notices.find((each) => each.id === 'model-switch')?.text).toMatch(/^Switching the server to dense: letting a running answer finish/)
+    await h.host.dispose()
+  })
+
+  it('takes a 202 without details as started, and the 202 lost no track of an earlier refusal until it came', async () => {
+    let answer: SwitchAnswer = { kind: 'refused', status: 409, reason: 'busy', message: null, othersLastAt: null, retryAt: null, retryAfterS: null }
+    const h = harness({ status: status(), switchAnswer: async () => answer })
+    await h.host.start()
+    h.answer = true
+    await h.host.act('switchModel', 'dense')
+    expect(h.host.state.notices.find((each) => each.id === 'model-switch')?.text).toBe('The server did not switch to dense: an answer was running or waiting on the server. Ask again once it has finished.')
+    answer = { kind: 'started', to: null, from: null, startedAt: null, estimateS: null, requestId: null }
+    await h.host.act('switchModel', 'dense')
+    expect(h.host.state.notices.find((each) => each.id === 'model-switch')?.text).toBe('Asking the server to switch to dense…')
+    expect(h.host.state.notices.find((each) => each.id === 'failed:switch')).toBeUndefined()
+    await h.host.dispose()
+  })
+
+  it("sees the switch done by the server's clock, however far this computer's is off", async () => {
+    // The server took it at 1794019000 by its own clock, which is far behind this computer's.
+    const h = harness({ status: status(), switchAnswer: async (preset) => ({ kind: 'started', to: preset, from: 'speed', startedAt: 1794019000, estimateS: null, requestId: 12 }) })
+    await h.host.start()
+    h.answer = true
+    await h.host.act('switchModel', 'dense')
+    h.status = status({ engine: { preset: 'dense', last_switch: { to: 'dense', at: 1794019031, by: 'you', ok: true, error: null } }, presets: DENSE_RUNNING, you: { switch_request: { id: 12, to: 'dense', at: 1794019000, state: 'started', reason: null } } })
+    h.host.environmentChanged()
+    expect(h.host.state.notices.find((each) => each.id === 'model-switch')?.text).toBe("The server now runs dense. This session's next step reads its prompt again on the new model.")
+    // An earlier switch to dense, by the server's clock, is not this one.
+    h.status = status({ engine: { preset: 'dense', last_switch: { to: 'dense', at: 1794018000, by: 'you', ok: true, error: null } }, presets: DENSE_RUNNING })
+    h.host.environmentChanged()
+    expect(h.host.state.notices.find((each) => each.id === 'model-switch')?.text).toBe('Asking the server to switch to dense…')
     await h.host.dispose()
   })
 })

@@ -110,7 +110,7 @@ describe('the Model section', () => {
 
   it.each([
     ['others_recent', 'Someone else has used this server in the last 5 minutes, so Fieldbook does not switch it from under them. Switch it in the Outcrop console if they agree.'],
-    ['busy', 'An answer is running or waiting on the server: the switch waits until nothing runs. It can be asked once that has finished.'],
+    ['busy', 'An answer is running or waiting on the server, and it switches only while nothing runs. It can be asked once that has finished.'],
     ['switching', 'The server is switching already.'],
     ['not_ready', 'The server is not ready: it is starting, or stopped.'],
     ['something_new', 'The server does not let this computer switch its model now (something_new).'],
@@ -150,7 +150,7 @@ describe('the dialog before a switch', () => {
     expect(switchDialog({ host: 'ai-server.local', label: 'Dense', runningPreset: 'speed', bootPreset: 'speed', estimateS: undefined, tokens: 26_000, readsPerSecond: 110 })).toEqual({
       message: 'Switch ai-server.local to Dense?',
       detail:
-        "This changes the model for everyone using this server, not just this session. It takes about 30 s. Nothing that is running is stopped: the switch waits for it. Every conversation's prompt is then read again on the new model (this session: about 4 min). The server goes back to speed only when someone switches it back, or when it restarts.",
+        "This changes the model for everyone using this server, not just this session. It takes about 30 s. The server switches only while no answer is running or waiting and nobody else has used it in the last 5 minutes: it stops no one's answer, and gives up if someone starts one meanwhile. Every conversation's prompt is then read again on the new model (this session: about 4 min). The server goes back to speed only when someone switches it back, or when it restarts.",
       action: 'Switch',
     })
   })
