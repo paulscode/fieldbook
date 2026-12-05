@@ -59,6 +59,11 @@ export class ServerMonitor {
     this.host = hostOf(options.serverUrl)
   }
 
+  /** The server's address, as config.json has it. */
+  get serverUrl(): string {
+    return this.#options.serverUrl
+  }
+
   get #fetch(): OutcropFetcher {
     return this.#options.fetch ?? directFetch
   }

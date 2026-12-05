@@ -270,6 +270,13 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     // "How Fieldbook Works": the walkthrough of what differs from Claude Code (the sandbox, the status line, undo).
     vscode.commands.registerCommand('fieldbook.showWalkthrough', () => openWalkthrough()),
     vscode.commands.registerCommand('fieldbook.showLog', () => log.show()),
+    // "Connect to a Server": the first run at its Connect step, in the panel; its server dialog asks before it connects.
+    vscode.commands.registerCommand('fieldbook.connectServer', async () => {
+      await reveal()
+      await state.host.connectToServer()
+    }),
+    // "Open Outcrop Console": where the server's /health says it is, or the server's own page, said to be a guess.
+    vscode.commands.registerCommand('fieldbook.openConsole', () => state.host.openConsole()),
     vscode.commands.registerCommand('fieldbook.updateAgent', () => state.host.handle({ type: 'action', action: 'update' })),
     vscode.commands.registerCommand('fieldbook.statusMenu', async () => {
       const choices = [
@@ -283,6 +290,14 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
           },
         },
         { label: 'Manage Always-Allow Rules', run: () => state.host.manageRules() },
+        {
+          label: 'Connect to a Server',
+          run: async () => {
+            await reveal()
+            await state.host.connectToServer()
+          },
+        },
+        { label: 'Open Outcrop Console', run: () => state.host.openConsole() },
         { label: 'Show Log', run: async () => log.show() },
       ]
       const picked = await vscode.window.showQuickPick(choices, { title: `Fieldbook: ${state.host.state.status?.text ?? state.host.state.blocker?.title ?? 'idle'}` })

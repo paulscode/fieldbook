@@ -200,6 +200,16 @@
         "category": "Fieldbook"
       },
       {
+        "command": "fieldbook.connectServer",
+        "title": "Connect to a Server",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.openConsole",
+        "title": "Open Outcrop Console",
+        "category": "Fieldbook"
+      },
+      {
         "command": "fieldbook.updateAgent",
         "title": "Check and Repair Fieldbook's Agent (fieldbook update)",
         "category": "Fieldbook"

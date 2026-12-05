@@ -63,6 +63,18 @@ test("sends the server and the choices as the person made them, by keyboard, wit
   expect(await panel.intents()).toEqual([{ type: 'setupConnect', server: 'YOUR-SERVER.local', network: 'every-site', webSearch: true }])
 })
 
+test('opened to connect to another server, starts from the server in use, and offers keeping it', async ({ page }) => {
+  const panel = await panelWith(page, fixture('first-run-change-server'))
+  await expect(page.getByRole('textbox', { name: 'Its name or address' })).toHaveValue('your-server.local:8080')
+  const keep = page.getByRole('button', { name: 'Keep using your-server.local' })
+  await keep.focus()
+  await page.keyboard.press('Enter')
+  expect(await panel.intents()).toEqual([{ type: 'setupLeave' }])
+  // Not offered once every step is done (Start leaves it), nor where the host does not say so.
+  await panel.state(fixture('first-run-connect'))
+  await expect(page.getByRole('button', { name: /^Keep using/ })).toHaveCount(0)
+})
+
 test("shows the code and the name the host gives, the time left by the clock, and the ways out", async ({ page }) => {
   const panel = await panelWith(page, fixture('first-run-pairing'), { clock: 'running' })
   const step = page.locator('.step').nth(1)

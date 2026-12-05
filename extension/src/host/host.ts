@@ -55,6 +55,7 @@ import { addressReach, privacyView, readPrivacyFiles, runPrivacyCheck } from './
 import type { AddressReach, PrivacyCheck, PrivacyFacts } from './privacy.ts'
 import type { OutcropHealth } from '@fieldbook/shared'
 import { ServerMonitor } from './outcrop/monitor.ts'
+import { ServerLinkStore, serverPageGuess } from './outcrop/links.ts'
 import { isInside, realPathOf, underFolder } from './paths.ts'
 import { isProtectedPath } from './approvals/protected.ts'
 import { folderHolds, shortSession, siteConfirmation, siteNotices, siteViews } from './approvals/sites.ts'
@@ -471,6 +472,10 @@ export class FieldbookHost {
   readonly #ruleAnswered = new Set<string>()
   /** The first run (PLAN §4.3), while it is shown: until the person chooses Start once everything is done. */
   #firstRun: FirstRun | undefined
+  /** Where the server's console and StartOS's dashboard are, as its /health said, kept per server. */
+  readonly #links: ServerLinkStore
+  /** The /health answer whose addresses were last kept: each answer is looked at once. */
+  #linksFrom: OutcropHealth | undefined
   /** The privacy panel: whether it is open, and what it last read and checked. */
   readonly #privacy: { shown: boolean; facts: PrivacyFacts | undefined; checkedAt: number | undefined; checking: boolean } = { shown: false, facts: undefined, checkedAt: undefined, checking: false }
 
@@ -479,6 +484,7 @@ export class FieldbookHost {
     this.#env = setup.environment
     this.#seen = new SeenSessions(this.#env.recall(SEEN_KEY), (value) => this.#env.remember(SEEN_KEY, value), () => this.#env.recall(SEEN_KEY))
     this.#deleted = new Set(parseIds(this.#env.recall(DELETED_KEY)))
+    this.#links = new ServerLinkStore({ recall: (key) => this.#env.recall(key), remember: (key, value) => this.#env.remember(key, value) }, (line) => this.#env.log.warn(line))
     this.#costs = new CostBook(() => this.#refresh())
     this.#goals = new GoalKeeper({
       log: this.#env.log,
@@ -766,6 +772,9 @@ export class FieldbookHost {
           return
         case 'setupChange':
           await this.#firstRun?.change()
+          return
+        case 'setupLeave':
+          await this.#leaveFirstRun()
           return
         case 'setupFinish':
           await this.#finishFirstRun()
@@ -2181,9 +2190,25 @@ export class FieldbookHost {
         else this.#env.showLog()
         return
       case 'openConsole': {
-        // The host's own address, made from the server the person named: the console's usual place, the server's name.
-        const address = this.#firstRun?.consoleAddress()
+        // The host's own address, for the server the first run is about: the console's, where that server's /health
+        // gave it; otherwise a guess at it, made from the server the person named (its name, on its usual place).
+        const server = this.#firstRun?.server()
+        const address = (server === undefined ? undefined : this.#links.known(server).console) ?? this.#firstRun?.consoleAddress()
         if (address !== undefined) await this.#env.openLink(address)
+        return
+      }
+      case 'changeServer':
+        // Only where the host offers it: the server cannot be reached (or the first run is offered anyway). The first
+        // run's own server dialog still asks before anything connects.
+        if (this.#monitor?.facts.unreachable === true || (await this.#mayOpenFirstRun('token-refused'))) await this.connectToServer()
+        else this.#env.log.warn('The panel asked to change the server while the server answers: nothing was done.')
+        return
+      case 'openStartos': {
+        // Only while Outcrop isn't answering, and only the address the server's /health gave, checked again.
+        const monitor = this.#monitor
+        const address = monitor?.facts.notOutcrop === true ? this.#links.known(monitor.serverUrl).startos : undefined
+        if (address !== undefined) await this.#env.openLink(address)
+        else this.#env.log.warn('The panel asked to open StartOS where Fieldbook offers no such button: nothing was done.')
         return
       }
       case 'pasteToken':
@@ -2459,6 +2484,70 @@ export class FieldbookHost {
     return cwd !== undefined && folder.kind === 'ok' && (cwd === folder.path || cwd === this.#folderReal)
   }
 
+  /**
+   * "Fieldbook: Connect to a Server", and "Change server": the first run at its Connect step, as "Connect again" opens
+   * it; its server dialog asks before anything connects. Where the first run cannot be shown (this copy carries no
+   * setup, or no folder is open), `fieldbook setup` typed in a terminal.
+   */
+  async connectToServer(): Promise<void> {
+    if (await this.#beginFirstRun()) return
+    const { paths } = this.#setup.paths(this.#env.settings().home)
+    const home = this.#env.settings().home.trim()
+    const command = (await this.#commandExists(paths)) ? `${shellQuote(paths.binLink)} setup` : "# Fieldbook's agent is not installed: unpack Fieldbook's setup bundle and run ./setup.sh in it (its README says how)."
+    this.#env.terminal('Fieldbook setup', command, false, home === '' ? {} : { FIELDBOOK_HOME: home })
+  }
+
+  /**
+   * "Fieldbook: Open Outcrop Console": the console's address as the server's /health gave it (kept from its last
+   * answer), in VS Code's own way of opening links. Where the server has not said, the server's own page, which may be
+   * its console, once VS Code's dialog has said it is a guess.
+   */
+  async openConsole(): Promise<void> {
+    const server = await this.#serverInUse()
+    if (server === undefined) {
+      if (await this.#env.confirm('Fieldbook is not connected to a server yet.', 'Connect it to your Outcrop server first: the panel shows the steps.', 'Connect to a Server')) await this.connectToServer()
+      return
+    }
+    // Not seen yet (the panel has not been shown): asked once now, where the host asks it anyway.
+    if (this.#links.known(server).console === undefined && this.#monitor !== undefined && this.#monitor.serverUrl === server && this.#monitor.checkedAt === undefined) {
+      await this.#monitor.checkHealth()
+      this.#keepLinks(this.#monitor)
+      await this.#linksKept
+    }
+    const known = this.#links.known(server).console
+    if (known !== undefined) {
+      await this.#env.openLink(known)
+      return
+    }
+    const guess = serverPageGuess(server)
+    if (guess === undefined) return
+    const name = showControls(new URL(server).hostname)
+    const open = await this.#env.confirm(
+      `${name} hasn't said where its Outcrop console is.`,
+      `Fieldbook can open the server's own page instead, which may be its console. It is a guess:\n\n${showControls(guess)}\n\nA newer Outcrop says where its console is, and Fieldbook then opens that.`,
+      "Open the server's page",
+    )
+    if (open) await this.#env.openLink(guess)
+  }
+
+  /** The server Fieldbook uses: the monitor's, or the one config.json names. */
+  async #serverInUse(): Promise<string | undefined> {
+    if (this.#monitor !== undefined) return this.#monitor.serverUrl
+    const { paths } = this.#setup.paths(this.#env.settings().home)
+    return (await readSaved(paths)).server
+  }
+
+  /** The last write of the kept addresses, for whoever needs it done. */
+  #linksKept: Promise<void> = Promise.resolve()
+
+  /** Keep what the monitor's last /health answer says of the console and StartOS, once per answer. */
+  #keepLinks(monitor: ServerMonitor): void {
+    const health = monitor.facts.health
+    if (health === undefined || health === this.#linksFrom) return
+    this.#linksFrom = health
+    this.#linksKept = this.#links.seen(monitor.serverUrl, health).catch((error: unknown) => this.#env.log.warn(`Could not keep the server's addresses: ${message(error)}`))
+  }
+
   /** "Fieldbook: Run Doctor": `fieldbook doctor` in a terminal. */
   runDoctor(): void {
     const home = this.#env.settings().home.trim()
@@ -2554,7 +2643,13 @@ export class FieldbookHost {
         return undefined
       })
       if (this.#monitor !== undefined) {
-        this.#unsubscribe.push(this.#monitor.onChange(() => this.#refresh()))
+        const monitor = this.#monitor
+        this.#unsubscribe.push(
+          monitor.onChange(() => {
+            this.#keepLinks(monitor)
+            this.#refresh()
+          }),
+        )
         this.#monitor.setVisible(this.#visible)
         // With web search on here, whether the server lets this computer's token use it: asked once.
         if (this.#webOn()) void this.#monitor.refreshStatus()
@@ -3201,6 +3296,20 @@ export class FieldbookHost {
     return !(await this.#exists(paths)).connected
   }
 
+  /**
+   * "Keep using NAME": a first run begun while Fieldbook was connected, from which nothing has run or been written, is
+   * left as it began, and the panel starts as before.
+   */
+  async #leaveFirstRun(): Promise<void> {
+    const firstRun = this.#firstRun
+    if (firstRun === undefined || !firstRun.mayLeave) return
+    firstRun.dispose()
+    this.#firstRun = undefined
+    this.#starting = undefined
+    this.#refresh()
+    await this.start()
+  }
+
   /** Start: the first run is left once every step is done (or nothing runs, and the person chose to leave it). */
   async #finishFirstRun(): Promise<void> {
     const firstRun = this.#firstRun
@@ -3377,7 +3486,7 @@ export class FieldbookHost {
     const lastError = conversation?.items.findLast((item) => item.kind === 'summary')
     if (statusError !== undefined) notices.push(words.tokenRefused(statusError.code === 'forbidden'))
     else if (lastError?.kind === 'summary' && lastError.error?.startsWith("The server no longer accepts this computer's token") === true) notices.push(words.tokenRefused(false))
-    if (this.#monitor?.facts.notOutcrop === true) notices.push(words.notOutcrop(this.#monitor.host))
+    if (this.#monitor?.facts.notOutcrop === true) notices.push(words.notOutcrop(this.#monitor.host, this.#links.known(this.#monitor.serverUrl).startos !== undefined))
     // From dsh's structured error, never from what a tool printed: a command can print anything.
     if (conversation?.items.some((item) => item.kind === 'tool' && item.errorCode === SANDBOX_UNAVAILABLE) === true) notices.push(words.noSandbox())
     // Undo is off for this folder (no git, say): said once, where the panel's notices are (PLAN §4.12).

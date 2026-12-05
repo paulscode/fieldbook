@@ -156,6 +156,8 @@ const ACTION_IDS = oneOf<ActionId>(
   'usePlainHttp',
   'checkPrivacy',
   'pairAgain',
+  'changeServer',
+  'openStartos',
 )
 const TONES = oneOf('info', 'warning', 'error')
 
@@ -477,6 +479,7 @@ const isFirstRun = record<FirstRunView>({
   ready: isBoolean,
   works: optional(record<NonNullable<FirstRunView['works']>>({ network: oneOf('per-site', 'every-site', 'ask', 'allow'), sandbox: isBoolean })),
   running: isBoolean,
+  leave: optional(isString),
 })
 const isPrivacyLine = record<PrivacyLine>({
   id: oneOf('model', 'web', 'commands', 'tools', 'reports', 'upload', 'providers', 'extension'),

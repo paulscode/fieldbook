@@ -47,6 +47,16 @@ export function FirstRun({ view, send }: { view: FirstRunView; send: (intent: In
         <h1>Welcome to Fieldbook</h1>
         <p className="muted">A coding agent in this side bar, answered by your own Outcrop server.</p>
       </header>
+      {view.leave !== undefined && !view.ready ? (
+        <div className="first-run-leave">
+          <p className="muted">Nothing changes until another server is connected below.</p>
+          <div className="actions">
+            <button type="button" className="secondary" onClick={() => send({ type: 'setupLeave' })}>
+              {view.leave === '' ? 'Keep the server Fieldbook uses' : <>Keep using <bdi>{view.leave}</bdi></>}
+            </button>
+          </div>
+        </div>
+      ) : null}
       <ol className="steps">
         <Step number={1} title="Install the agent" state={view.install.state}>
           <InstallStep view={view} send={send} />

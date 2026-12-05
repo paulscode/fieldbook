@@ -1936,6 +1936,18 @@ input[type='password']:focus {
   margin: 0;
 }
 
+/* "Keep using NAME": a first run opened to connect elsewhere, left as it began. */
+.first-run-leave {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.first-run-leave p {
+  margin: 0;
+}
+
 /* --- The privacy panel (PLAN §4.10) --- */
 
 .privacy-head {

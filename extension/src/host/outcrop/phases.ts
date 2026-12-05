@@ -43,6 +43,7 @@ export interface PhaseInput {
 }
 
 const TRY_NOW: Action = { id: 'tryNow', label: 'Try now' }
+const CHANGE_SERVER: Action = { id: 'changeServer', label: 'Change server' }
 const SEND_AGAIN: Action = { id: 'sendAgain', label: 'Send again' }
 const KEEP_WORKING = "You can keep working. You'll be told when it's done."
 
@@ -155,7 +156,7 @@ function serverTrouble(server: ServerFacts, now: number): StatusLine | undefined
     const seconds = server.nextCheckAt === undefined ? undefined : Math.max(1, Math.round((server.nextCheckAt - now) / 1000))
     const again = seconds === undefined ? '' : `. Trying again in ${seconds} s`
     if (server.notOutcrop) return line('server-off', `The server is on, but Outcrop isn't answering yet${again}`, { tone: 'warning', actions: [TRY_NOW] })
-    return line('server-off', `Can't reach ${server.host}${again}`, { tone: 'warning', note: 'Is the server on, and is this computer on the same network?', actions: [TRY_NOW] })
+    return line('server-off', `Can't reach ${server.host}${again}`, { tone: 'warning', note: 'Is the server on, and is this computer on the same network?', actions: [TRY_NOW, CHANGE_SERVER] })
   }
   if (server.health?.status === 'switching') return line('switching', "The server is switching presets. Requests wait until it's done")
   if (server.health?.status === 'loading') return line('model-loading', 'The server is loading its model…')

@@ -26,6 +26,7 @@ import pin from '../../../../pin/pin.json' with { type: 'json' }
 import type { Action, CheckLine, FirstRunStepState, FirstRunView, NetworkChoice, SetupProblem } from '../../shared/model.ts'
 import { showControls } from '../../shared/text.ts'
 import { directFetch } from '../outcrop/direct.ts'
+import { serverPageGuess } from '../outcrop/links.ts'
 import { agentEnvironment } from './find.ts'
 
 /** What exists of Fieldbook on this computer, by its files: what the first run shows ticked. */
@@ -303,6 +304,8 @@ export class FirstRun {
   #compare: { host: string; sha256: string; limited: boolean } | undefined
   /** The token the stored one is, from pairing that ended in a stop for HTTPS: a run again keeps it (no new pairing). */
   #tokenStored = false
+  /** A run of this first run may have written a token or the configuration: it can no longer be left as it began. */
+  #touched = false
   #disposed = false
 
   /** Fieldbook was connected when the first run began (to connect again, or for web search). */
@@ -343,7 +346,16 @@ export class FirstRun {
       ready: this.#check.state === 'done',
       works: this.#works,
       running: this.#child !== undefined,
+      leave: this.mayLeave ? hostnameOf(this.#saved.server) : undefined,
     }
+  }
+
+  /**
+   * Whether the first run can be left with Fieldbook as it was: it was connected when the first run began (opened to
+   * connect to another server, say), and nothing runs or has written anything since.
+   */
+  get mayLeave(): boolean {
+    return this.#beganConnected && this.#child === undefined && !this.#touched && !this.#tokenStored && this.#connect.state !== 'done'
   }
 
   /** What "How it works here" says of commands, from the last connection's own findings. */
@@ -514,15 +526,19 @@ export class FirstRun {
     this.#child?.stop()
   }
 
+  /** The server the first run is about: the one asked for, or the one in its form, or the one config.json names. */
+  server(): string | undefined {
+    return this.#asked?.server ?? this.#connect.server ?? this.#saved.server
+  }
+
   /**
    * The server's own page, for "Open the server's page" (which may be its console): the server's name on its usual
-   * port, in the scheme it was named or saved with. /health does not say where the console is.
+   * port, in the scheme it was named or saved with. A guess: the host opens the console's address instead where the
+   * server's /health has given it.
    */
   consoleAddress(): string | undefined {
-    const server = this.#asked?.server ?? this.#connect.server ?? this.#saved.server
-    if (server === undefined) return undefined
-    const url = new URL(server)
-    return `${url.protocol}//${url.hostname}/`
+    const server = this.server()
+    return server === undefined ? undefined : serverPageGuess(server)
   }
 
   /**
@@ -574,6 +590,8 @@ export class FirstRun {
     }
     // A token stored by this run (pairing, or the pasted one) is kept for a run again: no new pairing, nothing pasted again.
     if (facts.paired !== undefined || (facts.token !== undefined && how === 'token')) this.#tokenStored = true
+    // Whatever this run may have written (a token, the configuration): the first run can no longer be left as it began.
+    if (code === 0 || this.#tokenStored || facts.token !== undefined || facts.paired !== undefined || (facts.step !== undefined && facts.step >= 5)) this.#touched = true
     if (code === 0) {
       // The server setup saved must be the one the person named: setup takes an HTTPS address only on that host.
       const saved = await loadConfig(this.#env.paths.configJson).catch(() => undefined)
@@ -658,6 +676,16 @@ export class FirstRun {
     this.#child = undefined
     this.#env.details.line(`--- ended with exit code ${code}`)
     return code
+  }
+}
+
+/** A server's name, as the page shows it: its host name, or nothing where there is none. */
+function hostnameOf(server: string | undefined): string {
+  if (server === undefined) return ''
+  try {
+    return new URL(server).hostname
+  } catch {
+    return ''
   }
 }
 

@@ -42,6 +42,13 @@ export interface OutcropHealth {
    * HTTP, where it could be changed.
    */
   readonly https: { readonly port: number; readonly ca: boolean } | null
+  /**
+   * Where the server's Outcrop console is, as the server says: an absolute address, as sent (`null` when it does not
+   * say). Not checked here: /health travels over plain HTTP, and a client opens it only on the server's own host.
+   */
+  readonly console: string | null
+  /** On StartOS only: where the StartOS dashboard of the box is, as sent; `null` elsewhere. Not checked here either. */
+  readonly startos: string | null
 }
 
 /**
@@ -73,6 +80,8 @@ export function parseHealth(value: unknown): OutcropHealth {
     features: strings(health['features']),
     pairing: text(health['pairing']),
     https: httpsOf(health['https']),
+    console: text(health['console']),
+    startos: text(health['startos']),
   }
 }
 
