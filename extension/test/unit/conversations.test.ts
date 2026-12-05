@@ -91,6 +91,31 @@ describe('conversations taking turns', () => {
   })
 })
 
+// What llama.cpp's presets report once their kept_ready counts the engine's prompt cache (slots + 2): one at a time
+// keeping 3 ready, and four at once keeping 6. Nothing is then said to be read again until more take turns than that.
+describe('a server that answers fewer conversations at once than it keeps ready', () => {
+  it('one at a time, 3 kept ready', () => {
+    const dense = status(1, 3)
+    expect(subagentsLine(2, decide(2, dense, 1), dense)).toBe('Subagents: up to 2 at a time, taking turns. You allow 2 subagents at a time. This server keeps 3 conversations ready: 2 subagents fit.')
+    expect(takingTurns(dense, 1, 1, 20000, 120)?.text).toBe(
+      "This session and its subagent are taking turns. This server answers one conversation at a time; it keeps 3 conversations ready, so nothing is read again, but each waits for the others' steps.",
+    )
+    expect(takingTurns(dense, 1, 2, 20000, 120)?.text).toContain('nothing is read again')
+    expect(takingTurns(dense, 1, 3, 20000, 120)?.text).toBe(
+      'This session and its 3 subagents are taking turns. This server answers one conversation at a time and keeps 3 conversations ready, so each step reads its prompt again (about 3 min here). Finishing one first is faster.',
+    )
+  })
+
+  it('four at once, 6 kept ready', () => {
+    const dense = status(4, 6)
+    expect(takingTurns(dense, 1, 3, 20000, 120)).toBeUndefined()
+    expect(takingTurns(dense, 1, 5, 20000, 120)?.text).toBe(
+      "This session and its 5 subagents are taking turns. This server answers 4 conversations at a time; it keeps 6 conversations ready, so nothing is read again, but each waits for the others' steps.",
+    )
+    expect(takingTurns(dense, 1, 6, 20000, 120)?.text).toContain('so each step reads its prompt again (about 3 min here)')
+  })
+})
+
 describe('subagents, through the host', () => {
   it('gives new sessions the subagent tools only when the limit allows one, with workflows when the setting says', async () => {
     const off = harness({ settings: { subagents: 'auto' }, status: status(1, 2) })
