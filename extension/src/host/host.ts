@@ -4,7 +4,7 @@
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, isSafeRelative, loadConfig, MAX_UNDO_PATHS, presetIdFor, readToken, saveConfig, serverTrustOf, shellQuote, stopAgent } from '@fieldbook/shared'
+import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, presetIdFor, readToken, saveConfig, serverTrustOf, shellQuote, stopAgent } from '@fieldbook/shared'
 import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { chipKey, hasWebTools, isChat, MODES } from '../shared/model.ts'
@@ -55,6 +55,7 @@ import { addressReach, privacyView, readPrivacyFiles, runPrivacyCheck } from './
 import type { AddressReach, PrivacyCheck, PrivacyFacts } from './privacy.ts'
 import type { OutcropHealth } from '@fieldbook/shared'
 import { ServerMonitor } from './outcrop/monitor.ts'
+import { directFetch } from './outcrop/direct.ts'
 import { ServerLinkStore, serverPageGuess } from './outcrop/links.ts'
 import { isInside, realPathOf, underFolder } from './paths.ts'
 import { isProtectedPath } from './approvals/protected.ts'
@@ -2508,11 +2509,22 @@ export class FieldbookHost {
       if (await this.#env.confirm('Fieldbook is not connected to a server yet.', 'Connect it to your Outcrop server first: the panel shows the steps.', 'Connect to a Server')) await this.connectToServer()
       return
     }
-    // Not seen yet (the panel has not been shown): asked once now, where the host asks it anyway.
-    if (this.#links.known(server).console === undefined && this.#monitor !== undefined && this.#monitor.serverUrl === server && this.#monitor.checkedAt === undefined) {
-      await this.#monitor.checkHealth()
-      this.#keepLinks(this.#monitor)
-      await this.#linksKept
+    // Not seen yet: the server's /health asked once now, by the monitor where there is one (the panel has not been
+    // shown), or straight, as the monitor asks it, where the agent has not been started here.
+    if (this.#links.known(server).console === undefined) {
+      if (this.#monitor !== undefined && this.#monitor.serverUrl === server) {
+        if (this.#monitor.checkedAt === undefined) {
+          await this.#monitor.checkHealth()
+          this.#keepLinks(this.#monitor)
+          await this.#linksKept
+        }
+      } else if (this.#monitor === undefined) {
+        const health = await this.#healthOnce(server).catch((error: unknown) => {
+          this.#env.log.info(`The server did not answer /health for the console's address: ${message(error)}`)
+          return undefined
+        })
+        if (health !== undefined) await this.#links.seen(server, health)
+      }
     }
     const known = this.#links.known(server).console
     if (known !== undefined) {
@@ -2528,6 +2540,15 @@ export class FieldbookHost {
       "Open the server's page",
     )
     if (open) await this.#env.openLink(guess)
+  }
+
+  /** The server's /health, asked once, straight and with its own certificate authority, as the monitor asks it. */
+  async #healthOnce(server: string): Promise<OutcropHealth> {
+    if (this.#setup.setupHealth !== undefined) return this.#setup.setupHealth(server)
+    const { paths } = this.#setup.paths(this.#env.settings().home)
+    const config = await loadConfig(paths.configJson)
+    const trust = config === undefined ? undefined : await serverTrustOf(paths, config)
+    return getHealth(server, { timeoutMs: 5000, fetch: directFetch, trust })
   }
 
   /** The server Fieldbook uses: the monitor's, or the one config.json names. */

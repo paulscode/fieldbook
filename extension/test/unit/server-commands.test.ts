@@ -1,14 +1,17 @@
 // "Fieldbook: Connect to a Server" and "Change server", "Fieldbook: Open Outcrop Console" and "Open StartOS": the
 // first run at its Connect step (and left as it began), and the addresses the server's /health gives, checked against
 // the server, kept per server, and opened only by the host.
-import { OutcropError, parseHealth } from '@fieldbook/shared'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { defaultConfig, fieldbookPaths, OutcropError, parseHealth, saveConfig } from '@fieldbook/shared'
 import type { OutcropHealth } from '@fieldbook/shared'
 import { describe, expect, it } from 'vitest'
 import type { SpawnSetup } from '../../src/host/install/firstrun.ts'
 import { checkLink, LINKS_KEY, ServerLinkStore, serverPageGuess } from '../../src/host/outcrop/links.ts'
 import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
 import { parsePanelMessage } from '../../src/shared/bridge.ts'
-import { harness } from './host-harness.ts'
+import { harness, until } from './host-harness.ts'
 
 const SERVER = 'https://ai-server.local:8443'
 
@@ -150,6 +153,73 @@ describe('Connect to a Server, and Change server', () => {
     await h.host.dispose()
   })
 
+  it("cannot be left while VS Code's fingerprint dialog is open, and runs nothing once gone, whatever the dialog says after", async () => {
+    const runs: (readonly string[])[] = []
+    // setup stops where the server's certificate authority is to be compared: the host asks at once, in VS Code's dialog.
+    const spawnSetup: SpawnSetup = (args) => {
+      runs.push(args)
+      let listener: ((stream: 'out' | 'err', line: string) => void) | undefined
+      return {
+        onLine: (each) => {
+          listener = each
+        },
+        stop: () => undefined,
+        exited: new Promise((resolve) =>
+          setTimeout(() => {
+            listener?.('out', JSON.stringify({ type: 'compare', host: 'other-server.local', sha256: 'AB:CD', limited: false }))
+            listener?.('out', JSON.stringify({ type: 'failed', code: 12, message: 'Compare the fingerprint.' }))
+            resolve(12)
+          }, 5),
+        ),
+      }
+    }
+    const opened = async (h: ReturnType<typeof harness>): Promise<(yes: boolean) => void> => {
+      let answer: ((yes: boolean) => void) | undefined
+      h.answerWith = async (message) => (message.startsWith('Is this the fingerprint') ? new Promise<boolean>((resolve) => (answer = resolve)) : true)
+      await h.host.start()
+      await h.host.connectToServer()
+      await page(h, { type: 'setupConnect', server: 'other-server.local', network: 'per-site', webSearch: false })
+      // Not waited for: it waits for the fingerprint's dialog.
+      void page(h, { type: 'setupToken', token: 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv' })
+      await until(() => answer !== undefined, "the fingerprint's dialog")
+      return (yes) => answer?.(yes)
+    }
+    const setup = { spawnSetup, exists: async () => ({ installed: true, connected: true, recorded: true }), setupHealth: async () => parseHealth({ status: 'ok', service: 'strata' }) }
+    // "Keep using" while the dialog is open: not offered, and refused.
+    const kept = harness({ setup })
+    const answerKept = await opened(kept)
+    expect(kept.host.state.firstRun?.leave).toBeUndefined()
+    await page(kept, { type: 'setupLeave' })
+    expect(kept.host.state.firstRun).toBeDefined()
+    answerKept(false)
+    await until(() => kept.host.state.firstRun?.leave !== undefined, 'Keep using offered again once the dialog is answered')
+    await kept.host.dispose()
+    // The window closing while the dialog is open: a yes afterwards runs nothing.
+    runs.length = 0
+    const gone = harness({ setup })
+    const answerGone = await opened(gone)
+    expect(runs).toHaveLength(1)
+    await gone.host.dispose()
+    answerGone(true)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(runs).toHaveLength(1)
+  })
+
+  it('stops a running setup when the host goes, and cannot be left while it runs', async () => {
+    const stopped: string[] = []
+    const spawnSetup: SpawnSetup = () => ({ onLine: () => undefined, stop: () => void stopped.push('stopped'), exited: new Promise(() => undefined) })
+    const h = harness({ setup: { spawnSetup, exists: async () => ({ installed: true, connected: true, recorded: true }), setupHealth: async () => parseHealth({ status: 'ok', service: 'strata', features: ['pairing'], pairing: 'open' }) } })
+    await h.host.start()
+    await h.host.connectToServer()
+    h.answer = true
+    void page(h, { type: 'setupConnect', server: 'other-server.local', network: 'per-site', webSearch: false })
+    await until(() => h.host.state.firstRun?.running === true, 'setup running')
+    await page(h, { type: 'setupLeave' })
+    expect(h.host.state.firstRun?.running).toBe(true)
+    await h.host.dispose()
+    expect(stopped).toEqual(['stopped'])
+  })
+
   it('offers Change server where the server cannot be reached, and the page cannot use it while the server answers', async () => {
     const health = { now: parseHealth({ status: 'ok', service: 'strata' }) as OutcropHealth | Error }
     const monitor = monitorWith(health)
@@ -207,6 +277,37 @@ describe('Open Outcrop Console, and Open StartOS', () => {
     await h.host.openConsole()
     expect(links).toEqual(['https://ai-server.local/'])
     await h.host.dispose()
+  })
+
+  it("asks the server's /health once, straight, where the agent has not been started here, and opens only what it may", async () => {
+    const home = mkdtempSync(join(tmpdir(), 'fieldbook-console-'))
+    try {
+      const paths = fieldbookPaths({ FIELDBOOK_HOME: home })
+      await saveConfig(paths.configJson, defaultConfig('http://your-server.local:8080'))
+      const asked: string[] = []
+      let answer = parseHealth({ status: 'ok', service: 'strata', console: 'http://your-server.local:9000/' })
+      const links: string[] = []
+      const h = harness({ links, setup: { paths: () => ({ paths, env: { FIELDBOOK_HOME: home } }), monitor: async () => undefined, setupHealth: async (server) => (asked.push(server), answer) } })
+      // Not started: no monitor; config.json names the server.
+      await h.host.openConsole()
+      expect(asked).toEqual(['http://your-server.local:8080'])
+      expect(links).toEqual(['http://your-server.local:9000/'])
+      // Kept: not asked again.
+      await h.host.openConsole()
+      expect(asked).toHaveLength(1)
+      expect(links).toHaveLength(2)
+      // Another server's answer, checked the same way: a console on another host is not opened; the guess is asked.
+      const other = harness({ links, setup: { paths: () => ({ paths, env: { FIELDBOOK_HOME: home } }), monitor: async () => undefined, setupHealth: async () => answer } })
+      answer = parseHealth({ status: 'ok', service: 'strata', console: 'https://attacker.example/' })
+      await other.host.openConsole()
+      expect(links).toHaveLength(2)
+      expect(other.dialogs[0]?.action).toBe("Open the server's page")
+      expect(other.warnings.join('\n')).toContain('attacker.example')
+      await h.host.dispose()
+      await other.host.dispose()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 
   it('offers Open StartOS while Outcrop is not answering, from what /health said before, and opens only that', async () => {
