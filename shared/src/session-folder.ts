@@ -16,9 +16,11 @@
 // nearest .git is the home folder's, or that of a folder above it, is refused as well. A folder with a .git of its
 // own is its own project, and is not.
 //
-// Each such folder is refused before a session is created in it: `fieldbook run` asks here first, and the extension
-// is to. (A session made in dsh's own web UI, which `fieldbook web` opens, is not checked: dsh makes it there without
-// asking Fieldbook.)
+// Each such folder is refused before a session is created in it: `fieldbook run` asks here first, and so does the
+// extension. A session made another way (in dsh's own web UI, which `fieldbook web` opens, or through dsh's API) is
+// not asked about when it is made: dsh makes it without asking Fieldbook. So Fieldbook's guard plugin asks before each
+// tool call, in every session, with SESSION_FOLDER_REQUEST on the supervisor's control socket, and refuses the call
+// where this refuses the folder (sessionFolderAnswer; fieldbook-guard.mjs).
 //
 // A folder can be reached by more than one path. Each folder is compared as written and as the kernel finds it, with
 // the links in it followed, so that a link to the home folder or to one of Fieldbook's is refused like the folder.
@@ -30,6 +32,24 @@
 import { realpathSync, statSync } from 'node:fs'
 import { posix } from 'node:path'
 import type { FieldbookPaths, PathEnvironment } from './paths.ts'
+
+/** The control socket's request the guard plugin sends before each tool call: `{type, folder}` (fieldbook-guard.mjs). */
+export const SESSION_FOLDER_REQUEST = 'session-folder'
+
+/** The longest folder SESSION_FOLDER_REQUEST takes, in characters: more than any path the system takes. */
+const MAX_FOLDER_LENGTH = 16 * 1024
+
+/**
+ * The supervisor's answer to SESSION_FOLDER_REQUEST: `{allowed: true}`, or `{allowed: false, problem, message}` with
+ * checkSessionFolder's verdict on the folder; `undefined` when the request names no folder, as a string of at most
+ * MAX_FOLDER_LENGTH characters (the guard then refuses the call too).
+ */
+export function sessionFolderAnswer(request: Readonly<Record<string, unknown>>, paths: FieldbookPaths, env: PathEnvironment): { readonly allowed: boolean; readonly problem?: SessionFolderProblem; readonly message?: string } | undefined {
+  const folder = request['folder']
+  if (typeof folder !== 'string' || folder === '' || folder.length > MAX_FOLDER_LENGTH) return undefined
+  const check = checkSessionFolder(folder, paths, env)
+  return check.ok ? { allowed: true } : { allowed: false, problem: check.problem, message: check.message }
+}
 
 /** Why a folder is refused. */
 export type SessionFolderProblem =

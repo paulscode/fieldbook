@@ -26,6 +26,16 @@
 // one, or lets the panel answer for them in a folder where they chose so. Where nobody can be asked (a subagent, a
 // session in Full access, whose approval policy is "never"), dsh refuses the call.
 //
+// Before any of that, each tool call is held to the rule of which folders a session may be opened in (Fieldbook's
+// checkSessionFolder: not the home folder, nor one that holds Fieldbook's own folders, and the rest). The panel and
+// `fieldbook run` ask before they make a session; a session made any other way (in dsh's own web page, which
+// `fieldbook web` opens, or through dsh's API) is not asked about when it is made, so the guard asks for every tool
+// call: it sends the session's folder to the supervisor that started this dsh, on its control socket (agent.sock in
+// the runtime folder, the folder dsh is started in: process.cwd() when the guard is loaded), and the supervisor
+// answers with the rule's verdict. A refused folder, a session whose folder is not known, and a supervisor that cannot
+// be asked or answers anything else all refuse the call, and the model is told why. So no tool runs there, whichever
+// way the session was made.
+//
 // And it holds goals ("keep going until done") to Fieldbook's rule, through the same decision, where nothing the model
 // says can change it: dsh lets the model make a goal, or change one, in any turn the person started, with any round
 // limit. The guard refuses `create_goal` and `update_goal` naming a limit above GOAL_ROUND_LIMIT, and `create_goal` in
@@ -53,8 +63,10 @@
 import { createHash, X509Certificate } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
-import { isAbsolute, relative, sep } from 'node:path'
+import net from 'node:net'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import process from 'node:process'
+import { clearTimeout, setTimeout } from 'node:timers'
 import tls from 'node:tls'
 
 /** The plugin's name, which dsh's loader knows it by. */
@@ -208,6 +220,99 @@ function unattended(ctx, agent) {
   return false
 }
 
+/** The control socket's request that asks the session-folder rule about a folder: Fieldbook's (a test keeps them equal). */
+export const SESSION_FOLDER_REQUEST = 'session-folder'
+
+/** How long the guard waits for the supervisor's verdict on a folder. */
+const FOLDER_CHECK_MS = 10_000
+
+/** The longest answer read from the supervisor. */
+const MAX_ANSWER_BYTES = 64 * 1024
+
+/**
+ * What the model is told when its session's folder is one Fieldbook does not let the agent work in. `{why}` is the
+ * rule's own message. Model-facing text.
+ */
+export const FOLDER_REFUSAL =
+  "No tool runs in this session: {why} Do not try again, with this tool or another, here or through another path. Tell the person this, and that Fieldbook works in a session opened in the project's own folder."
+
+/** What the model is told when the folder could not be checked. `{why}` says what went wrong. Model-facing text. */
+export const FOLDER_UNCHECKED =
+  "No tool runs in this session for now: Fieldbook could not check this session's folder ({why}), and a tool runs only where it could. Tell the person this; it may work again once Fieldbook's agent runs."
+
+/**
+ * Send one request to the supervisor's control socket (shared/src/agent/control.ts: one JSON object per line each
+ * way) and wait for its answer.
+ * @param {string} socketPath - the control socket.
+ * @param {Record<string, unknown>} request - the request, with its `type`.
+ * @param {number} [timeoutMs]
+ * @returns {Promise<Record<string, unknown>>} the answer, `ok` true or false.
+ * @throws an Error saying why there is none: nothing listens, no answer in time, or not an answer.
+ */
+export function askSupervisor(socketPath, request, timeoutMs = FOLDER_CHECK_MS) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(socketPath)
+    socket.setEncoding('utf8')
+    let buffer = ''
+    let settled = false
+    const finish = (error, answer) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      if (error === undefined) resolve(answer)
+      else reject(error)
+    }
+    const timer = setTimeout(() => finish(new Error(`the agent did not answer within ${Math.round(timeoutMs / 1000)} s`)), timeoutMs)
+    socket.on('connect', () => socket.write(`${JSON.stringify({ ...request, id: 1 })}\n`))
+    socket.on('data', (chunk) => {
+      buffer += chunk
+      const lineBreak = buffer.indexOf('\n')
+      if (lineBreak === -1) {
+        if (buffer.length > MAX_ANSWER_BYTES) finish(new Error('the agent answered something that is not an answer'))
+        return
+      }
+      let answer
+      try {
+        answer = JSON.parse(buffer.slice(0, lineBreak))
+      } catch {
+        answer = undefined
+      }
+      if (answer === null || typeof answer !== 'object' || Array.isArray(answer)) finish(new Error('the agent answered something that is not an answer'))
+      else finish(undefined, answer)
+    })
+    socket.on('error', (error) => finish(new Error(error.code === 'ENOENT' || error.code === 'ECONNREFUSED' ? 'the agent is not running' : `the agent could not be asked: ${error.code ?? error.message}`)))
+    socket.on('close', () => finish(new Error('the agent closed the connection without an answer')))
+  })
+}
+
+/** The rule's message, on one line, at most 2000 characters: it goes into what the model is told. */
+function ruleMessage(value) {
+  const text = String(value).replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim()
+  return text.length <= 2000 ? text : `${text.slice(0, 1997)}...`
+}
+
+/**
+ * Why no tool runs in a session's folder, from the supervisor's verdict: the rule refuses it, or it could not be
+ * checked.
+ * @param {string | undefined} folder - the session's folder, as an absolute path; none when it is not known.
+ * @param {(folder: string) => Promise<Record<string, unknown>>} ask - asks the supervisor (askSupervisor).
+ * @returns {Promise<string | undefined>} what the model is told, or `undefined` when tools may run there.
+ */
+export async function folderRefusal(folder, ask) {
+  if (folder === undefined) return FOLDER_UNCHECKED.replace('{why}', 'which folder it is in is not known')
+  let answer
+  try {
+    answer = await ask(folder)
+  } catch (error) {
+    return FOLDER_UNCHECKED.replace('{why}', ruleMessage(error instanceof Error ? error.message : String(error)))
+  }
+  if (answer?.ok === true && answer.allowed === true) return undefined
+  if (answer?.ok === true && answer.allowed === false && typeof answer.message === 'string') return FOLDER_REFUSAL.replace('{why}', ruleMessage(answer.message))
+  const said = answer?.ok === false && typeof answer.error?.message === 'string' ? `the agent said: ${ruleMessage(answer.error.message)}` : 'the agent gave no verdict'
+  return FOLDER_UNCHECKED.replace('{why}', said)
+}
+
 /** Names at the top of a session's folder whose files other programs run what is in. */
 export const PROTECTED_AT_TOP = ['.vscode', '.envrc', '.devcontainer', '.devcontainer.json', '.husky']
 
@@ -340,10 +445,15 @@ async function ask(ctx, actor, path, verb) {
  * SERVER_TRUST_SERVICE; then listen first on dsh's three decisions before a change, and ask before each change to a
  * protected path.
  * @param {object} ctx - the plugin's context (cordis).
- * @param {{ serverCa?: { file: string, sha256: string } } | undefined} config - the row's configuration.
+ * @param {{ serverCa?: { file: string, sha256: string }, askFolder?: (folder: string) => Promise<Record<string, unknown>> } | undefined} config -
+ *   the row's configuration; `askFolder` stands in for the supervisor in tests (a patch, which is YAML, cannot give a
+ *   function).
  * @throws an Error, before anything else, when the authority named cannot be trusted (readServerCa, trustCa).
  */
 export function apply(ctx, config) {
+  // The supervisor that started this dsh listens in the runtime folder, the folder it started dsh in.
+  const socketPath = join(process.cwd(), 'agent.sock')
+  const askFolder = typeof config?.askFolder === 'function' ? config.askFolder : (folder) => askSupervisor(socketPath, { type: SESSION_FOLDER_REQUEST, folder })
   const serverCa = config?.serverCa
   if (serverCa !== undefined) trustCa(readServerCa(serverCa))
   ctx.provide(SERVER_TRUST_SERVICE, Object.freeze({ serverCa: serverCa === undefined ? null : serverCa.sha256 }))
@@ -362,10 +472,13 @@ export function apply(ctx, config) {
   ctx.on('fs/write-intent', guard('change'), { prepend: true })
   ctx.on('fs/edit-intent', guard('change'), { prepend: true })
   ctx.on('fs/delete-intent', guard('delete'), { prepend: true })
-  // Every call that reaches an MCP server asks first, whatever the mode.
+  // Every call is held to the session-folder rule; and every call that reaches an MCP server asks first, whatever the mode.
   ctx.on(
     'tools/pre-execute',
     async (exec, next) => {
+      // No tool runs in a session whose folder the session-folder rule refuses, however the session was made.
+      const refused = await folderRefusal(sessionFolder(exec), askFolder)
+      if (refused !== undefined) return { kind: 'deny', reason: refused }
       const goal = goalRefusal(exec?.name, exec?.arguments, exec?.name === 'create_goal' && unattended(ctx, exec.agent))
       if (goal !== undefined) return { kind: 'deny', reason: goal }
       // A session of a preset without MCP tools (a chat, say) has none to call: dsh answers "unknown tool".

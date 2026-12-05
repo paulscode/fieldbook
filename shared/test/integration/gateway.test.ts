@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { agentStatus, findOrStartAgent } from '../../src/agent/client.ts'
 import { agentFiles } from '../../src/agent/files.ts'
@@ -125,6 +125,23 @@ describe.skipIf(settings === undefined)("the gateway's calls, against the pinned
     expect((result?.data as { message?: { isError?: boolean } }).message?.isError).toBe(true)
     expect(eventsIn(session.frames).filter((event) => event.type === 'approval/decided').map((event) => (event.data as { outcome: string }).outcome)).toEqual(['rejected'])
     session.close()
+  })
+
+  it("runs no tool in a session made through dsh's own API in a folder Fieldbook refuses: one that holds Fieldbook's folders", async () => {
+    // As dsh's own web page makes one, without asking Fieldbook: the guard asks the supervisor before each tool call.
+    const { sessionId } = await createSession(gw, { cwd: home.root })
+    const frames: FollowFrame[] = []
+    const stream = await followSession(gw, sessionId, { onFrame: (frame) => frames.push(frame) })
+    await eventually(() => frames.length > 0, 10_000, 'the snapshot')
+    const marker = join(home.root, 'must-not-exist')
+    await promptSession(gw, { sessionId, content: `Run it. ${scripted('bash', { description: 'Touch', command: `touch ${marker}` })}` })
+    await eventually(() => turnEnds(frames).length === 1, 60_000, 'the turn to end')
+    const result = eventsIn(frames).find((event) => event.type === 'tool/result')
+    expect((result?.data as { message?: { isError?: boolean } }).message?.isError).toBe(true)
+    expect(JSON.stringify(result)).toContain('No tool runs in this session')
+    expect(JSON.stringify(result)).toContain("holds Fieldbook's own")
+    expect(existsSync(marker)).toBe(false)
+    stream.close()
   })
 
   it('cancels a running turn', async () => {

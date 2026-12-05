@@ -50,7 +50,8 @@ import { readCookieSecret, removeCookieSecret } from '../credentials.ts'
 import { listJobs, listSessions, setSubagentLimit } from '../gateway/api.ts'
 import { GatewayClient } from '../gateway/client.ts'
 import { isOwnRunDir } from '../paths.ts'
-import type { FieldbookPaths } from '../paths.ts'
+import type { FieldbookPaths, PathEnvironment } from '../paths.ts'
+import { SESSION_FOLDER_REQUEST, sessionFolderAnswer } from '../session-folder.ts'
 import { redactSecrets } from '../redact.ts'
 import { ActivityCache, countActivity } from './activity.ts'
 import type { Activity } from './activity.ts'
@@ -1071,6 +1072,12 @@ class Supervisor {
       signin: () => this.#signIn(),
       stop: async (request) => this.#stopRequest(request),
       'subagent-limit': async (request) => this.#subagentLimitRequest(request),
+      // The guard plugin asks before each tool call, in every session, however it was made (session-folder.ts).
+      [SESSION_FOLDER_REQUEST]: (request) => {
+        const answer = sessionFolderAnswer(request, this.#options.paths, (this.#options.env ?? process.env) as PathEnvironment)
+        if (answer === undefined) throw new ControlRefusal('bad-request', 'The request names no folder.')
+        return answer
+      },
       ...this.#checkpoints.handlers(),
       // A window deletes sessions with this request: their network answers go with their checkpoints.
       'checkpoint-forget': async (request) => {

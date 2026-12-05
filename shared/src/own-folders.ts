@@ -2,10 +2,10 @@
 //
 // A command the agent runs may write in its session's folder. Where that folder holds a folder on the way to one of
 // Fieldbook's that is not there yet (~/.local/state with no ~/.local/state/fieldbook; a session in the home folder,
-// which checkSessionFolder refuses but dsh's own web UI does not ask about), the command can put a link there, or make
-// the folder itself with links in it. When Fieldbook then makes its folder or writes its file, the link is followed,
-// and Fieldbook's files (the token, the agent's log, its copies of Node and dsh, which run outside the sandbox) land
-// in a place the command can read and change.
+// which checkSessionFolder refuses, and where dsh's own web UI made one the guard plugin lets no tool run), the
+// command can put a link there, or make the folder itself with links in it. When Fieldbook then makes its folder or
+// writes its file, the link is followed, and Fieldbook's files (the token, the agent's log, its copies of Node and
+// dsh, which run outside the sandbox) land in a place the command can read and change.
 //
 // So the first time a process names Fieldbook's folders (fieldbookPaths), each is noted as the system names it then,
 // links followed, with the time. Links that are there then are the person's, at any depth: a FIELDBOOK_HOME, a

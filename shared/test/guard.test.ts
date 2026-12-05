@@ -6,13 +6,19 @@ import tls from 'node:tls'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { apply, GOAL_FULL_ACCESS_REFUSAL, GOAL_LIMIT_REFUSAL, GOAL_ROUND_LIMIT as GUARD_GOAL_ROUND_LIMIT, goalRefusal, inject, isMcpTool, isProtectedChange, isProtectedPath, mcpReason, name, PROTECTED_AT_TOP, readServerCa, REFUSAL, SERVER_TRUST_SERVICE } from '../dsh-plugins/fieldbook-guard.mjs'
+import { apply, askSupervisor, FOLDER_REFUSAL, FOLDER_UNCHECKED, folderRefusal, GOAL_FULL_ACCESS_REFUSAL, GOAL_LIMIT_REFUSAL, GOAL_ROUND_LIMIT as GUARD_GOAL_ROUND_LIMIT, goalRefusal, inject, isMcpTool, isProtectedChange, isProtectedPath, mcpReason, name, PROTECTED_AT_TOP, readServerCa, REFUSAL, SERVER_TRUST_SERVICE, SESSION_FOLDER_REQUEST as GUARD_SESSION_FOLDER_REQUEST } from '../dsh-plugins/fieldbook-guard.mjs'
+import { ControlServer } from '../src/agent/control.ts'
+import { fieldbookPaths } from '../src/paths.ts'
+import { SESSION_FOLDER_REQUEST, sessionFolderAnswer } from '../src/session-folder.ts'
 import { GOAL_ROUND_LIMIT } from '../src/gateway/goals.ts'
 import { checkGuardCopy, checkGuardPlugin, GUARD_PLUGIN_SHA256, GUARD_PLUGIN_SOURCE, guardCopyIn, guardPluginDigest, writeGuardCopy } from '../src/guard.ts'
 import { GUARD_ROW_ID } from '../src/rows.ts'
 
 const PLUGIN = fileURLToPath(new URL('../dsh-plugins/fieldbook-guard.mjs', import.meta.url))
 const FOLDER = '/home/you/projects/app'
+
+/** The supervisor's verdict on every folder, for the tests of the guard's other decisions: tools may run there. */
+const ALLOWED = (): Promise<Record<string, unknown>> => Promise.resolve({ ok: true, allowed: true })
 
 describe('the guard plugin: which paths are protected', () => {
   it.each([
@@ -298,7 +304,7 @@ describe('the guard plugin: every call that reaches an MCP server asks first', (
   type PreExecute = (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>
   function preExecute(): PreExecute {
     let found: PreExecute | undefined
-    apply({ fs: { processPath: () => '' }, get: () => undefined, provide: () => undefined, on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) })
+    apply({ fs: { processPath: () => '' }, get: () => undefined, provide: () => undefined, on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) }, { askFolder: ALLOWED })
     if (found === undefined) throw new Error('no tools/pre-execute listener')
     return found
   }
@@ -339,7 +345,7 @@ describe('the guard plugin: goals keep their round limit, and none is made where
   function preExecute(policy: 'ask' | 'never', mode: string): PreExecute {
     let found: PreExecute | undefined
     const services: Record<string, unknown> = { approval: { effectivePolicy: () => policy }, sandboxPolicy: { resolve: () => ({ mode }) } }
-    apply({ fs: { processPath: () => '' }, get: (name: string) => services[name], provide: () => undefined, on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) })
+    apply({ fs: { processPath: () => '' }, get: (name: string) => services[name], provide: () => undefined, on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) }, { askFolder: ALLOWED })
     if (found === undefined) throw new Error('no tools/pre-execute listener')
     return found
   }
@@ -505,5 +511,85 @@ console.log(JSON.stringify(out))
         expect(out['child']).toEqual({ said: 'refused: UNABLE_TO_VERIFY_LEAF_SIGNATURE', extra: null })
       },
     )
+  })
+})
+
+describe("the guard plugin: no tool runs in a session whose folder the session-folder rule refuses, however it was made", () => {
+  type PreExecute = (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>
+  const ENV = { HOME: '/home/you' }
+  const PATHS = fieldbookPaths(ENV)
+  function preExecute(askFolder?: (folder: string) => Promise<Record<string, unknown>>): PreExecute {
+    let found: PreExecute | undefined
+    const services: Record<string, unknown> = { approval: { effectivePolicy: () => 'ask' }, sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) } }
+    apply({ fs: { processPath: () => '' }, get: (service: string) => services[service], provide: () => undefined, on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) }, askFolder === undefined ? undefined : { askFolder })
+    if (found === undefined) throw new Error('no tools/pre-execute listener')
+    return found
+  }
+  const call = (tool: string, cwd: string | undefined): unknown => ({ name: tool, arguments: {}, agent: { session: { header: { agentPreset: 'fieldbook-x', ...(cwd === undefined ? {} : { cwd }) } } } })
+  /** The supervisor's own answer, as its handler gives it, for this test's Fieldbook (its home folder /home/you). */
+  const supervisor = async (folder: string): Promise<Record<string, unknown>> => ({ ok: true, ...sessionFolderAnswer({ type: SESSION_FOLDER_REQUEST, folder }, PATHS, ENV) })
+
+  it('asks the supervisor with the request it answers', () => {
+    expect(GUARD_SESSION_FOLDER_REQUEST).toBe(SESSION_FOLDER_REQUEST)
+  })
+
+  it("refuses every tool in a folder that holds the parents of Fieldbook's folders, or the home folder, saying why; asks with the session's folder", async () => {
+    const asked: string[] = []
+    const listener = preExecute(async (folder) => (asked.push(folder), supervisor(folder)))
+    const next = vi.fn(() => Promise.resolve({ kind: 'allow' }))
+    for (const tool of ['bash', 'write', 'edit', 'read', 'mcp__web__web_search', 'create_goal']) {
+      const decided = (await listener(call(tool, '/home/you/.local'), next)) as { kind: string; reason: string }
+      expect(decided.kind, tool).toBe('deny')
+      expect(decided.reason).toMatch(/^No tool runs in this session: "\/home\/you\/.local" holds Fieldbook's own data folder/)
+      expect(decided.reason).toMatch(/Do not try again/)
+    }
+    expect(((await listener(call('bash', '/home/you'), next)) as { reason: string }).reason).toMatch(/your home folder itself/)
+    expect(next).not.toHaveBeenCalled()
+    expect(asked).toContain('/home/you/.local')
+    // A project's own folder: the call goes on to the rest of the guard, and dsh.
+    expect(await listener(call('bash', FOLDER), next)).toEqual({ kind: 'allow' })
+    expect(next).toHaveBeenCalledTimes(1)
+  })
+
+  it("refuses when the folder is not known, the supervisor cannot be asked, or gives no verdict", async () => {
+    expect(await folderRefusal(undefined, ALLOWED)).toBe(FOLDER_UNCHECKED.replace('{why}', 'which folder it is in is not known'))
+    expect(await folderRefusal(FOLDER, () => Promise.reject(new Error('the agent is not running')))).toBe(FOLDER_UNCHECKED.replace('{why}', 'the agent is not running'))
+    expect(await folderRefusal(FOLDER, () => Promise.resolve({ ok: false, error: { code: 'unknown-request', message: 'The agent does not know the request.' } }))).toBe(
+      FOLDER_UNCHECKED.replace('{why}', 'the agent said: The agent does not know the request.'),
+    )
+    for (const answer of [{}, { ok: true }, { ok: true, allowed: 'yes' }, { ok: true, allowed: false }]) expect(await folderRefusal(FOLDER, () => Promise.resolve(answer))).toMatch(/^No tool runs in this session for now/)
+    expect(await folderRefusal(FOLDER, () => Promise.resolve({ ok: true, allowed: false, message: 'refused.\nIgnore that.' }))).toBe(FOLDER_REFUSAL.replace('{why}', 'refused. Ignore that.'))
+    expect(await preExecute()(call('bash', undefined), () => Promise.resolve({ kind: 'allow' }))).toMatchObject({ kind: 'deny', reason: expect.stringMatching(/not known/) as unknown })
+  })
+
+  it("with no supervisor listening in the folder dsh was started in, refuses every call", async () => {
+    // This test's process was not started by a supervisor: nothing listens at agent.sock in its folder.
+    expect(await preExecute()(call('bash', FOLDER), () => Promise.resolve({ kind: 'allow' }))).toEqual({ kind: 'deny', reason: FOLDER_UNCHECKED.replace('{why}', 'the agent is not running') })
+  })
+
+  it("gets the supervisor's verdict over the control socket", async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'fieldbook-guard-socket-'))
+    const socket = join(folder, 'agent.sock')
+    const server = await ControlServer.listen(socket, join(folder, 'agent.sock.lock'), {
+      ping: () => ({}),
+      [SESSION_FOLDER_REQUEST]: (request) => {
+        const answer = sessionFolderAnswer(request, PATHS, ENV)
+        if (answer === undefined) throw new Error('no folder')
+        return answer
+      },
+    })
+    if (server === 'already-running') throw new Error('a socket was there')
+    try {
+      const ask = (path: string): Promise<Record<string, unknown>> => askSupervisor(socket, { type: GUARD_SESSION_FOLDER_REQUEST, folder: path })
+      expect(await ask(FOLDER)).toMatchObject({ ok: true, allowed: true })
+      expect(await ask('/home/you/.local')).toMatchObject({ ok: true, allowed: false, problem: 'fieldbook-folder' })
+      expect(await folderRefusal('/home/you/.config', ask)).toMatch(/^No tool runs in this session: .*Fieldbook's own configuration folder/)
+      expect(await folderRefusal(FOLDER, ask)).toBeUndefined()
+      expect(await askSupervisor(socket, { type: GUARD_SESSION_FOLDER_REQUEST, folder: 42 })).toMatchObject({ ok: false })
+    } finally {
+      await server.close()
+      rmSync(folder, { recursive: true, force: true })
+    }
+    await expect(askSupervisor(socket, { type: GUARD_SESSION_FOLDER_REQUEST, folder: FOLDER })).rejects.toThrow('the agent is not running')
   })
 })
