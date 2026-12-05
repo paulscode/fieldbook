@@ -516,7 +516,7 @@ jobs:
       (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
        github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     env:
       FIELDBOOK_REQUIRE_SEATBELT: "1"
     steps:
@@ -556,7 +556,7 @@ jobs:
       - name: The setup folder, as the release bundle and the extension carry it
         run: node --input-type=module -e "const { makeSetupFolder } = await import('./scripts/setup-folder.mjs'); makeSetupFolder('dist/setup-macos')"
       - name: "Setup end to end on this Mac: setup, doctor, the sandbox through the installed agent, setup again, uninstall"
-        timeout-minutes: 15
+        timeout-minutes: 10
         run: |
           test/macos/run.sh --setup dist/setup-macos --server "$FIELDBOOK_TEST_SERVER" --token "$FIELDBOOK_TEST_TOKEN_FILE" \
             --dir "$RUNNER_TEMP/macos-setup"
