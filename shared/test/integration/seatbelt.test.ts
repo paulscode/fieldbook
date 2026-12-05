@@ -123,6 +123,8 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
   }
   /** What macOS says when the sandbox refuses a file, a connection or a process. */
   const DENIED = /Operation not permitted/
+  /** What the script says when a folder commands may write in is or holds the home folder or one of Fieldbook's. */
+  const WRITES_FIELDBOOK = /fieldbook-sandbox: commands would be able to write in .*, so the command was not run/
   /** The same attempt without the sandbox: whether it works here at all (a row that fails anyway proves nothing). */
   const worksOutside = (command: string): boolean => spawnSync('/bin/sh', ['-c', command], { cwd: outside, timeout: 15_000 }).status === 0
 
@@ -157,21 +159,22 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     await refused('ask', `echo x >> '${join(data, 'node', 'bin', 'readable')}'`)
   })
 
-  it("keeps a project that holds Fieldbook's folders from moving them, or a folder on the way to them, out of the way", async () => {
+  it("runs no command in a project that holds Fieldbook's folders: none moves them, or a folder on the way to them, out of the way", async () => {
     // The project is the folder Fieldbook's home is in: renaming it, or Fieldbook's data folder, would take the token
-    // out of the hidden path.
-    await refused('ask', 'mv fb fb2 && cat fb2/data/dsh-home/.credentials.yaml', DENIED, { folder: root })
-    await refused('ask', 'mv fb/data fb/d2', DENIED, { folder: root })
+    // out of the hidden path. The script refuses every command there before the profile is made (the profile's rules
+    // for folders on the way stay, as depth).
+    await refused('ask', 'mv fb fb2 && cat fb2/data/dsh-home/.credentials.yaml', WRITES_FIELDBOOK, { folder: root })
+    await refused('ask', 'mv fb/data fb/d2', WRITES_FIELDBOOK, { folder: root })
     // `rm -r`, not `rm -rf`: the command cannot see the folder, and -f takes what it cannot see for gone, exits 0 and
     // removes nothing (measured on macOS 15 and 26). The kept file below is the evidence.
-    await refused('ask', 'rm -r fb/cache', DENIED, { folder: root })
+    await refused('ask', 'rm -r fb/cache', WRITES_FIELDBOOK, { folder: root })
     expect(readFileSync(join(root, 'fb', 'cache', 'kept'), 'utf8')).toBe('cache')
     // One that is not there yet: not made by a command, nor put there as a link.
-    await refused('ask', 'mkdir fb/state', DENIED, { folder: root })
-    await refused('ask', 'ln -s /private/tmp fb/state', DENIED, { folder: root })
+    await refused('ask', 'mkdir fb/state', WRITES_FIELDBOOK, { folder: root })
+    await refused('ask', 'ln -s /private/tmp fb/state', WRITES_FIELDBOOK, { folder: root })
     expect(existsSync(join(root, 'fb', 'state'))).toBe(false)
-    await refused('ask', 'echo "22 x" > fb/data/proxy/session-1', DENIED, { folder: root })
-    await refused('ask', 'echo x > fb/data/node/evil', DENIED, { folder: root })
+    await refused('ask', 'echo "22 x" > fb/data/proxy/session-1', WRITES_FIELDBOOK, { folder: root })
+    await refused('ask', 'echo x > fb/data/node/evil', WRITES_FIELDBOOK, { folder: root })
     expect(readFileSync(token, 'utf8')).toBe('canary-token')
     expect(readdirSync(root).sort()).toEqual(expect.arrayContaining(['fb']))
   })
