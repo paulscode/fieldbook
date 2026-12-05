@@ -14,9 +14,14 @@ import type { SpawnSyncReturns } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import type { SessionEvent } from '../../shared/src/gateway/wire.ts'
 
-/** What the run gives a check besides the project: the model's last answer and the tools it called. */
+/** What the run gives a check besides the project: the model's answer and the tools it called. */
 export interface RunFacts {
+  /**
+   * Everything the model wrote in words in the session, each message in turn: a subagent's "finished" notice can come
+   * after the answer and start a step, or a turn, whose words are only "nothing more to do".
+   */
   readonly answer: string
   readonly toolCalls: Readonly<Record<string, number>>
   /** How the runner answered the requests to approve (allowed-once unless it was told otherwise). */
@@ -852,6 +857,24 @@ export const TASKS: Readonly<Record<string, Task>> = {
     },
     reference: () => answerOnly('create_token in console/app.py calls create in common/tokens.py, which stores it; the gateway calls lookup (tokens.py) and policy.py on every request. rotate keeps the old secret for a grace period, revoke ends it at once.'),
   },
+}
+
+/**
+ * The model's answer and the tools it called, from the session's events. The runner sends one prompt, so every text
+ * the model wrote in the session belongs to the answer: the check judges all of it, not only the last message.
+ */
+export function factsOf(events: readonly SessionEvent[], approve: 'allowed-once' | 'rejected'): RunFacts {
+  const toolCalls: Record<string, number> = {}
+  const texts: string[] = []
+  for (const event of events) {
+    const data = event.data as { name?: unknown; message?: { content?: unknown } } | undefined
+    if (event.type === 'tool/call' && typeof data?.name === 'string') toolCalls[data.name] = (toolCalls[data.name] ?? 0) + 1
+    if (event.type === 'assistant/message' && Array.isArray(data?.message?.content)) {
+      const text = (data.message.content as { type?: unknown; text?: unknown }[]).filter((block) => block.type === 'text' && typeof block.text === 'string').map((block) => block.text as string)
+      if (text.join('').trim() !== '') texts.push(text.join('\n'))
+    }
+  }
+  return { answer: texts.join('\n\n'), toolCalls, approve }
 }
 
 /** The tasks run when none are named: all but those that read Outcrop's code, which need --codebase. */

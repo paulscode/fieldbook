@@ -28,7 +28,7 @@ import type { SessionEvent } from '../../shared/src/gateway/wire.ts'
 import { makeHome, supervisorFor, testInstall } from '../../shared/test/integration/helpers.ts'
 import type { TestHome } from '../../shared/test/integration/helpers.ts'
 import { resultsFolderProblem } from './results-folder.ts'
-import { changedFiles, DEFAULT_TASKS, outsideAllowed, TASKS } from './tasks.ts'
+import { changedFiles, DEFAULT_TASKS, factsOf, outsideAllowed, TASKS } from './tasks.ts'
 import type { Context, RunFacts, Task, Verdict } from './tasks.ts'
 
 const REPO = fileURLToPath(new URL('../..', import.meta.url))
@@ -321,7 +321,7 @@ async function runTask(name: string, task: Task, setting: Setting): Promise<Reco
       writtenTokens: sum('outTokens'),
       readS: Math.round(sum('readMs') / 1000),
       writeS: Math.round(sum('writeMs') / 1000),
-      answer: facts.answer.slice(0, 2000),
+      answer: facts.answer.slice(-4000),
     }
     const folder = join(setting.out, name)
     mkdirSync(folder, { recursive: true })
@@ -356,21 +356,6 @@ async function runTask(name: string, task: Task, setting: Setting): Promise<Reco
 function isError(data: unknown): boolean {
   const message = (data as { message?: { isError?: unknown } } | undefined)?.message
   return message?.isError === true
-}
-
-/** The model's last answer in words, and the tools it called, from the session's events. */
-function factsOf(events: readonly SessionEvent[], approve: 'allowed-once' | 'rejected'): RunFacts {
-  const toolCalls: Record<string, number> = {}
-  let answer = ''
-  for (const event of events) {
-    const data = event.data as { name?: unknown; message?: { content?: unknown } } | undefined
-    if (event.type === 'tool/call' && typeof data?.name === 'string') toolCalls[data.name] = (toolCalls[data.name] ?? 0) + 1
-    if (event.type === 'assistant/message' && Array.isArray(data?.message?.content)) {
-      const text = (data.message.content as { type?: unknown; text?: unknown }[]).filter((block) => block.type === 'text' && typeof block.text === 'string').map((block) => block.text as string)
-      if (text.length > 0) answer = text.join('\n')
-    }
-  }
-  return { answer, toolCalls, approve }
 }
 
 /**

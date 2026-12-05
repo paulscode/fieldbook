@@ -34,7 +34,9 @@ else of value in reach. The runner's own `--self-check` runs only the reference 
 Each task gets a throwaway Fieldbook home set up as setup sets one up (with Fieldbook's sandbox script where bwrap
 can make its sandbox here), its own agent, a new session in a project the task builds, and one prompt. Nobody answers
 questions or the proxy's network questions: the run declines them. Once nothing runs any more (no turn, nothing
-queued or waiting, no subagent, nothing new for 4 seconds) the task's check judges the project and the answer. A
+queued or waiting, no subagent, nothing new for 4 seconds) the task's check judges the project and the answer: every
+text the model wrote in the session, not only its last message, since a subagent's "finished" notice can arrive after
+the answer and draw a last step, or turn, that says only that nothing more is needed. A
 small proxy between dsh and the server, which config.json names as the server, reads the server's own counts of each
 request.
 
