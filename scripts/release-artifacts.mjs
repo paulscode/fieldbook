@@ -10,15 +10,17 @@
 // --once builds once and skips the comparison (to rebuild what a SHA256SUMS already names, and check it with
 // sha256sum -c). The same bytes from the same sources: the bundle as build-setup.mjs makes it (names in order, no
 // owner, the pin's date); the .vsix with vsce's own way to the same bytes (SOURCE_DATE_EPOCH, the pin's date again,
-// which also puts its entries in order), files written with umask 022 and the checked-out ones made the same, and the
-// C locale for vsce's ordering. Exit 0 when built (and the same), 1 when not, 2 for a wrong option.
+// which also puts its entries in order), files written with umask 022, every mode in the .vsix made 644 or 755
+// (scripts/zip-modes.mjs; the checkout is left as it is), and the C locale for vsce's ordering. Exit 0 when built
+// (and the same), 1 when not, 2 for a wrong option.
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import { sourceVersion, versionProblems } from './version.mjs'
+import { normaliseZipModes } from './zip-modes.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const at = (...parts) => join(REPO, ...parts)
@@ -68,15 +70,6 @@ function filesIn(folder) {
     .sort()
 }
 
-/** The checked-out files the .vsix takes as they are: their mode as umask 022 would have made it, 644 or 755. */
-function normaliseModes() {
-  const paths = ['package.json', 'README.md', 'LICENSE', ...filesIn(at('extension', 'media')).map((path) => join('media', path))]
-  for (const path of paths) {
-    const file = at('extension', path)
-    chmodSync(file, statSync(file).mode & 0o111 ? 0o755 : 0o644)
-  }
-}
-
 const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex')
 
 /** One build of both into `folder`. */
@@ -85,8 +78,8 @@ function build(folder) {
   mkdirSync(folder, { recursive: true })
   run(process.execPath, [at('scripts', 'build-setup.mjs')])
   copyFileSync(at('dist', BUNDLE), join(folder, BUNDLE))
-  normaliseModes()
   run('npm', ['run', 'package', '--workspace', 'extension', '--', '--out', join(folder, VSIX)])
+  writeFileSync(join(folder, VSIX), normaliseZipModes(readFileSync(join(folder, VSIX))))
   // The extension runs the bundle's setup: its copy must be the same, file for file.
   const bundled = at('dist', `fieldbook-setup-${version}-linux`)
   const carried = at('extension', 'dist', 'setup')
