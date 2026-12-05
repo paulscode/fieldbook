@@ -7,6 +7,9 @@
 //
 //   node scripts/version.mjs           checks, and says what disagrees (exit 1)
 //   node scripts/version.mjs --set X   writes X into every copy (the changelog's heading is yours to write)
+//   node scripts/version.mjs --release checks besides what a release needs (the release workflow runs it on a tag):
+//                                      the changelog's heading dated, "## 0.1.0 (2026-12-20)", and no "not released
+//                                      yet" left in extension/README.md, the Marketplace's page
 //   node scripts/version.mjs --notes   prints the changelog's entry for the version, for the release's notes
 //
 // npm test runs the check (test/ci/version.test.ts).
@@ -49,6 +52,12 @@ export function changelogHas(text, version) {
   return new RegExp(`^## \\[?${escaped}\\]?(\\s|$)`, 'm').test(text)
 }
 
+/** Whether the changelog's heading for the version has its date: "## 1.2.3 (2027-01-02)". */
+export function changelogDated(text, version) {
+  const escaped = version.replace(/[.+-]/g, '\\$&')
+  return new RegExp(`^## \\[?${escaped}\\]? \\(\\d{4}-\\d{2}-\\d{2}\\)\\s*$`, 'm').test(text)
+}
+
 /** The changelog's entry for the version: what is under its heading, up to the next. */
 export function changelogSection(text, version) {
   const lines = text.split('\n')
@@ -62,7 +71,7 @@ export function changelogSection(text, version) {
 }
 
 /** What disagrees with the root package.json's version, one line each; empty when everything agrees. */
-export function versionProblems(repo = REPO) {
+export function versionProblems(repo = REPO, { release = false } = {}) {
   const version = sourceVersion(repo)
   const problems = []
   const expect = (where, found) => {
@@ -92,6 +101,8 @@ export function versionProblems(repo = REPO) {
   const changelog = tryRead(repo, 'CHANGELOG.md')
   if (changelog === undefined) problems.push('CHANGELOG.md is missing.')
   else if (!changelogHas(changelog, version)) problems.push(`CHANGELOG.md has no heading "## ${version}".`)
+  else if (release && !changelogDated(changelog, version)) problems.push(`CHANGELOG.md's heading for ${version} has no date: "## ${version} (YYYY-MM-DD)".`)
+  if (release && /not released yet/i.test(tryRead(repo, 'extension/README.md') ?? '')) problems.push('extension/README.md still says "not released yet".')
   return problems
 }
 
@@ -147,11 +158,11 @@ if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.
     }
     process.stdout.write(`${section}\n`)
     process.exit(0)
-  } else if (args.length > 0) {
-    process.stderr.write('usage: node scripts/version.mjs [--set VERSION | --notes]\n')
+  } else if (args.length > 0 && !(args[0] === '--release' && args.length === 1)) {
+    process.stderr.write('usage: node scripts/version.mjs [--set VERSION | --release | --notes]\n')
     process.exit(2)
   }
-  const problems = versionProblems()
+  const problems = versionProblems(REPO, { release: args[0] === '--release' })
   for (const problem of problems) process.stderr.write(`version: ${problem}\n`)
   if (problems.length > 0) process.exit(1)
   process.stdout.write(`${sourceVersion()}\n`)

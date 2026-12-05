@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, describe, expect, it } from 'vitest'
-import { changelogHas, changelogSection, setVersion, sourceVersion, versionProblems } from '../../scripts/version.mjs'
+import { changelogDated, changelogHas, changelogSection, setVersion, sourceVersion, versionProblems } from '../../scripts/version.mjs'
 
 const REPO = fileURLToPath(new URL('../../', import.meta.url))
 const FILES = ['package.json', 'package-lock.json', 'extension/package.json', 'shared/package.json', 'setup/cli/package.json', 'setup/cli/src/context.ts', 'README.md', 'setup/README.md', 'extension/README.md', 'test/vm/README.md', 'CHANGELOG.md']
@@ -25,6 +25,17 @@ describe('the version', () => {
     expect(changelogHas('## 1.2.30\n', '1.2.3')).toBe(false)
     expect(changelogHas('## 1x2y3\n', '1.2.3')).toBe(false)
     expect(changelogHas('Fixed in 1.2.3\n', '1.2.3')).toBe(false)
+  })
+
+  it('asks a release for a dated heading, and a README that no longer says it is not released', () => {
+    expect(changelogDated('## 1.2.3 (2027-01-02)\n', '1.2.3')).toBe(true)
+    expect(changelogDated('## 1.2.3 (not released yet)\n', '1.2.3')).toBe(false)
+    expect(changelogDated('## 1.2.3\n', '1.2.3')).toBe(false)
+    // As the repository is now, between releases: fine for npm test, refused for a release.
+    expect(versionProblems(REPO, { release: true })).toEqual([
+      `CHANGELOG.md's heading for ${sourceVersion()} has no date: "## ${sourceVersion()} (YYYY-MM-DD)".`,
+      'extension/README.md still says "not released yet".',
+    ])
   })
 
   it("gives the changelog's entry for a version, for the release's notes", () => {

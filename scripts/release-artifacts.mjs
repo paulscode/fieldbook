@@ -3,7 +3,8 @@
 //   fieldbook-<version>.vsix                 the extension (npm run package in extension/)
 //   SHA256SUMS                               both, in sha256sum's format: sha256sum -c SHA256SUMS checks them
 // into dist/release/ (or --out DIR). Every copy of the version must agree first (scripts/version.mjs), and with --tag
-// the tag must be v<version>. The .vsix's dist/setup/ must be the bundle's folder, file for file.
+// the tag must be v<version>, with what a release needs besides (scripts/version.mjs --release). The .vsix's
+// dist/setup/ must be the bundle's folder, file for file.
 //
 //   npm run release:artifacts [-- --out DIR] [-- --tag v0.1.0] [-- --once]
 //
@@ -42,7 +43,7 @@ for (let i = 0; i < args.length; i++) {
   else fail(`unknown option ${arg} (usage: node scripts/release-artifacts.mjs [--out DIR] [--tag vX.Y.Z] [--once])`, 2)
 }
 
-const problems = versionProblems()
+const problems = versionProblems(REPO, { release: tag !== undefined })
 if (problems.length > 0) fail(`the version disagrees:\n  ${problems.join('\n  ')}`)
 const version = sourceVersion()
 if (tag !== undefined && tag !== `v${version}`) fail(`the tag is ${tag}, and the version ${version}: a release's tag is v<version>.`)
