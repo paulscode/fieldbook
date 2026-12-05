@@ -499,9 +499,11 @@ test('a sessions list closed by Esc, by Close or by opening a session gives the 
   await expect(title).toBeFocused()
   // And a session opened from the keyboard.
   await panel.state(fixture('sessions'))
+  // The list takes the focus once drawn: wait for it, or the keys go to the title (a slow runner showed it).
+  await expect(search).toBeFocused()
   await page.keyboard.press('ArrowDown')
   await page.keyboard.press('Enter')
-  expect((await panel.intents()).at(-1)).toMatchObject({ type: 'openSession' })
+  await expect.poll(async () => (await panel.intents()).at(-1)).toMatchObject({ type: 'openSession' })
   await panel.state(closed)
   await expect(title).toBeFocused()
   // Where the person put the focus meanwhile, it stays.
