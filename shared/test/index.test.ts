@@ -227,6 +227,8 @@ const PUBLIC_API: string[] = [
   'canRevokeItself',
   'checkToken',
   'revokeToken',
+  'canSwitch',
+  'requestSwitch',
   'capacityFromStatus',
   'subagentLimit',
   'keptReadyAt',

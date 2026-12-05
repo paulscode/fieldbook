@@ -168,9 +168,10 @@ export async function postJson(
   options: RequestOptions,
   maxBytes: number,
   secret?: string,
+  headers: Readonly<Record<string, string>> = {},
 ): Promise<{ status: number; body: unknown; retryAfterS: number | undefined }> {
   const body = JSON.stringify(value)
-  const answer = await request('POST', url, { accept: 'application/json', 'content-type': 'application/json' }, options, maxBytes, { secret, body })
+  const answer = await request('POST', url, { ...headers, accept: 'application/json', 'content-type': 'application/json' }, options, maxBytes, { secret, body })
   return { status: answer.status, body: parsed(answer.text), retryAfterS: answer.retryAfterS }
 }
 
