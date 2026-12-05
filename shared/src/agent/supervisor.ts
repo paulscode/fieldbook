@@ -67,7 +67,7 @@ import type { AgentsHome } from './launch.ts'
 import { liveLeases, removeTimedLeases } from './leases.ts'
 import { withLock } from './lock.ts'
 import { AgentLog } from './log.ts'
-import { checkPlanCopy, checkPlanDump, checkPlanFiles, planStart, stepFinding, STEPS, timeoutFinding, webProgram, writePlanCopies } from './plan.ts'
+import { checkPlanCopy, checkPlanDump, checkPlanFiles, onlyWarnings, planStart, stepFinding, STEPS, timeoutFinding, webProgram, writePlanCopies } from './plan.ts'
 import type { StartPlan } from './plan.ts'
 import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
 import { prepareFailure } from './prepare-failure.ts'
@@ -697,16 +697,16 @@ class Supervisor {
     const files = await checkPlanFiles(this.#options.paths, prepared, { fileSystemOf: this.#options.fileSystemOf })
     if (!files.ok) return failed(files.findings)
     const copy = await this.#checkCopy(prepared)
-    if (copy.length > 0) return failed(copy)
+    if (!onlyWarnings(copy)) return failed(copy)
     const dump = await checkPlanDump(prepared, prepared.startPatch, { signal: this.#stopping.signal })
     if (dump.dumpFailed) return failed(dump.result.findings, DUMP_FAILED)
     const verdict = dump.result
     if (!verdict.ok) return failed([...verdict.findings, ...files.findings])
     const last = await checkPlanFiles(this.#options.paths, prepared, { fileSystemOf: this.#options.fileSystemOf })
     const copyAgain = await this.#checkCopy(prepared)
-    if (!last.ok || copyAgain.length > 0) return failed([...last.findings, ...copyAgain])
-    // Passed: what is left are warnings, the dump's and the files' (the last ones found).
-    return { result: { ok: true, findings: [...verdict.findings, ...last.findings] }, headline: PRIVACY_CHECK_FAILED }
+    if (!last.ok || !onlyWarnings(copyAgain)) return failed([...last.findings, ...copyAgain])
+    // Passed: what is left are warnings, the dump's, the files' and the copies' (the last ones found).
+    return { result: { ok: true, findings: [...verdict.findings, ...last.findings, ...copyAgain] }, headline: PRIVACY_CHECK_FAILED }
   }
 
   /** Every warning the last checks that passed found. */

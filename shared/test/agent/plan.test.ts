@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { writeInstall } from '../../src/agent/install.ts'
 import type { InstallRecord } from '../../src/agent/install.ts'
-import { checkPlan, checkPlanCopy, checkPlanDump, checkPlanFiles, dumpProgram, NotSetUpError, planStart, webProgram, writePlanCopies } from '../../src/agent/plan.ts'
+import { checkPlan, checkPlanCopy, checkPlanDump, checkPlanFiles, dumpProgram, NotSetUpError, onlyWarnings, planStart, webProgram, writePlanCopies } from '../../src/agent/plan.ts'
 import { defaultConfig, saveConfig } from '../../src/config.ts'
 import type { FieldbookConfig } from '../../src/config.ts'
 import { generatePatch } from '../../src/patch.ts'
@@ -185,5 +185,29 @@ describe.skipIf(spawnSync('openssl', ['version']).status !== 0)("the server's ce
     writeFileSync(file, readFileSync(join(root, 'ca.pem'), 'utf8').replace('MII', 'MIJ'), { mode: 0o600 })
     expect((await checkPlanCopy(plan, join(paths.runDir, 'copy.yml'))).map((finding) => finding.code)).toEqual([expect.stringMatching(/^server-ca-(changed|unreadable)$/)])
     expect(() => readFileSync(join(root, 'ran'))).toThrow()
+  })
+
+  it("on Windows, warns that who may reach the copies, their folders and the authority was not checked, and does not stop the start for it", async () => {
+    const { file } = await withAuthority()
+    const plan = await planStart({ paths, appVersion: '0.1.0', env: ENV })
+    const copy = join(paths.runDir, 'copy.yml')
+    await writePlanCopies(plan, copy)
+    // As Windows reports any file another account may reach, or not: the mode means nothing there.
+    for (const opened of [file, copy, plan.guardPlugin]) chmodSync(opened, 0o666)
+    expect((await checkPlanCopy(plan, copy)).map((finding) => finding.code)).toContain('patch-copy')
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    try {
+      const findings = await checkPlanCopy(plan, copy)
+      expect(findings.map((finding) => [finding.code, finding.warning])).toEqual(Array.from({ length: 5 }, () => ['access-not-checked', true]))
+      expect(findings.map((finding) => finding.message).join('\n')).toContain(`${file}, the server's certificate authority, was not checked`)
+      expect(onlyWarnings(findings)).toBe(true)
+      // What is in them is still checked: a changed copy stops the start.
+      writeFileSync(copy, `${plan.patch}# more\n`)
+      expect(onlyWarnings(await checkPlanCopy(plan, copy))).toBe(false)
+    } finally {
+      if (platform !== undefined) Object.defineProperty(process, 'platform', platform)
+    }
+    expect(process.platform).toBe('linux')
   })
 })

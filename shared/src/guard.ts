@@ -11,6 +11,8 @@ import { createHash } from 'node:crypto'
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from './atomic.ts'
+import { ACCESS_NOT_CHECKED, checkOwnerOnly } from './file-access.ts'
+import type { AccessFacts } from './file-access.ts'
 import { GUARD_PLUGIN_SHA256, GUARD_PLUGIN_SOURCE } from './guard-digest.ts'
 import { NotPlainFileError, readPlainFile } from './plain-file.ts'
 
@@ -49,8 +51,10 @@ export async function guardPluginDigest(path: string): Promise<string> {
 
 /** What the check of the installed guard plugin found, as the supervisor's checks give it. */
 export interface GuardFinding {
-  readonly code: 'guard-plugin'
+  readonly code: 'guard-plugin' | typeof ACCESS_NOT_CHECKED
   readonly message: string
+  /** Something to look at that does not stop the start: a check not made on this system yet. */
+  readonly warning?: true
 }
 
 /**
@@ -79,11 +83,12 @@ export async function checkGuardPlugin(path: string, expected: string = GUARD_PL
 
 /**
  * Check dsh's copy of the guard for this start (guardCopyIn): a plain file of the person's, mode 0600, holding exactly
- * the module built in.
- * @param uid - the person's user ID; this process's when left out.
+ * the module built in. On Windows, who may reach it is not checked yet (file-access.ts): that is a warning, and the
+ * module is still checked.
+ * @param facts - the person's user ID and the system; this process's when left out.
  * @returns the findings; none when it is as written.
  */
-export async function checkGuardCopy(file: string, uid: number = process.getuid?.() ?? -1): Promise<GuardFinding[]> {
+export async function checkGuardCopy(file: string, facts: AccessFacts = {}): Promise<GuardFinding[]> {
   const found = (what: string): GuardFinding[] => [
     { code: 'guard-plugin', message: `dsh's copy of Fieldbook's guard for this start, ${file}, ${what}. dsh runs it inside its own process, so Fieldbook does not start dsh with it.` },
   ]
@@ -95,8 +100,9 @@ export async function checkGuardCopy(file: string, uid: number = process.getuid?
     throw error
   }
   if (!stats.isFile()) return found('is not a plain file')
-  if (stats.uid !== uid) return found('belongs to another user')
-  if ((stats.mode & 0o777) !== 0o600) return found(`has mode ${(stats.mode & 0o777).toString(8).padStart(4, '0')}, not 0600`)
+  const access = checkOwnerOnly(file, stats, 'exact', facts)
+  if (access.kind === 'refused') return found(access.what)
   const findings = await checkGuardPlugin(file)
-  return findings.length === 0 ? [] : found('is not the module built into this Fieldbook: it was changed')
+  if (findings.length > 0) return found('is not the module built into this Fieldbook: it was changed')
+  return access.kind === 'not-checked' ? [{ code: ACCESS_NOT_CHECKED, message: `dsh's copy of Fieldbook's guard for this start, ${file}, ${access.what}.`, warning: true }] : []
 }

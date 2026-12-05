@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process'
 import { dirname, isAbsolute } from 'node:path'
 import { loadConfig } from '../config.ts'
 import type { FieldbookConfig } from '../config.ts'
+import { ACCESS_NOT_CHECKED } from '../file-access.ts'
 import { checkGuardCopy, checkGuardPlugin, guardCopyIn, writeGuardCopy } from '../guard.ts'
 import { checkDump, checkHomeFiles, checkProfileBundles, PROFILE_FILE_LIMIT } from '../lockdown.ts'
 import { checkModuleFolders } from '../modules.ts'
@@ -30,7 +31,7 @@ import { agentConfigHash, agentsHomeFor, dshDumpCommand, dshEnvironment, dshWebC
 import type { AgentsHome } from './launch.ts'
 import { networkFileSystemFindings } from './network-fs.ts'
 import { NotSetUp } from './prepare-failure.ts'
-import { makeRunFolder } from './run-folder.ts'
+import { makeRunFolder, runFolderFindings } from './run-folder.ts'
 import { checkStartPatch, writeStartPatch } from './start-patch.ts'
 
 /** Fieldbook is not set up: install.json or config.json is missing. Setup is the remedy (prepare-failure.ts). */
@@ -230,11 +231,15 @@ export async function writePlanCopies(plan: StartPlan, patchFile: string): Promi
  * dsh's copy of Fieldbook's guard plugin, which the patch names, the same way, and exactly as built; the guard as
  * installed with the core, exactly as built (its digest is the one built in); and the server's certificate authority
  * dsh is given, where there is one: a plain file of the person's that only they can read or change, the certificate
- * config.json names by its fingerprint (readServerCa). Within a deadline.
- * @returns the findings; none when all are as they should be.
+ * config.json names by its fingerprint (readServerCa); and, on Windows, the folders of both copies (runFolderFindings).
+ * Within a deadline.
+ * @returns the findings; none when all are as they should be, and only warnings (onlyWarnings) when what could not
+ * be checked on this system yet is all there is: who may reach the files and folders, on Windows (file-access.ts).
  */
 export async function checkPlanCopy(plan: StartPlan, patchFile: string): Promise<CheckFinding[]> {
   return withDeadline(STEPS.copy.step, STEPS.copy.ms, async () => [
+    ...(await runFolderFindings(dirname(patchFile))),
+    ...(await runFolderFindings(dirname(plan.guardPlugin))),
     ...(await checkStartPatch(patchFile, plan.patch)),
     ...(await checkGuardCopy(plan.guardPlugin)),
     ...(await checkGuardPlugin(plan.guardSource)),
@@ -247,7 +252,8 @@ export async function checkPlanCopy(plan: StartPlan, patchFile: string): Promise
 async function serverCaFindings(plan: StartPlan): Promise<CheckFinding[]> {
   if (plan.serverCa === undefined) return []
   const read = await readServerCa(plan.serverCa.file, plan.serverCa.sha256)
-  return read.ok ? [] : [{ code: read.problem.code, message: read.problem.message }]
+  if (!read.ok) return [{ code: read.problem.code, message: read.problem.message }]
+  return read.accessNotChecked === undefined ? [] : [{ code: ACCESS_NOT_CHECKED, message: read.accessNotChecked, warning: true }]
 }
 
 /** The outcome of the dump and its check. */
@@ -301,13 +307,18 @@ export async function checkPlan(paths: FieldbookPaths, plan: StartPlan, patchFil
   const files = await checkPlanFiles(paths, plan, options)
   if (!files.ok) return { result: files, dumpFailed: false }
   const copy = await checkPlanCopy(plan, patchFile)
-  if (copy.length > 0) return { result: { ok: false, findings: copy }, dumpFailed: false }
+  if (!onlyWarnings(copy)) return { result: { ok: false, findings: copy }, dumpFailed: false }
   const dump = await checkPlanDump(plan, patchFile, options.signal === undefined ? {} : { signal: options.signal })
   if (!dump.result.ok) return { result: { ok: false, findings: [...dump.result.findings, ...files.findings] }, dumpFailed: dump.dumpFailed }
   const last = await checkPlanFiles(paths, plan, options)
   const copyAgain = await checkPlanCopy(plan, patchFile)
-  if (!last.ok || copyAgain.length > 0) return { result: { ok: false, findings: [...last.findings, ...copyAgain] }, dumpFailed: false }
-  return { result: { ok: true, findings: [...dump.result.findings, ...last.findings] }, dumpFailed: false }
+  if (!last.ok || !onlyWarnings(copyAgain)) return { result: { ok: false, findings: [...last.findings, ...copyAgain] }, dumpFailed: false }
+  return { result: { ok: true, findings: [...dump.result.findings, ...last.findings, ...copyAgain] }, dumpFailed: false }
+}
+
+/** Whether every finding is a warning (none at all included): what the copy check found does not stop a start. */
+export function onlyWarnings(findings: readonly CheckFinding[]): boolean {
+  return findings.every((finding) => finding.warning === true)
 }
 
 /** The finding for a step of the checks that ran out of time. */

@@ -43,6 +43,19 @@ describe("dsh's copy of the patch for a start", () => {
     expect(await codes()).toEqual([expect.stringContaining('is not a plain file')])
     await rm(file)
     await writeStartPatch(file, TEXT)
-    expect(await checkStartPatch(file, TEXT, (process.getuid?.() ?? 0) + 1)).toEqual([expect.objectContaining({ code: 'patch-copy', message: expect.stringContaining('belongs to another user') })])
+    expect(await checkStartPatch(file, TEXT, { uid: (process.getuid?.() ?? 0) + 1 })).toEqual([expect.objectContaining({ code: 'patch-copy', message: expect.stringContaining('belongs to another user') })])
+  })
+
+  it('on Windows, where mode bits mean nothing, says who may reach it was not checked, as a warning, and still checks the text', async () => {
+    const file = startPatchIn(runDir)
+    await writeStartPatch(file, TEXT)
+    await chmod(file, 0o644)
+    const windows = { platform: 'win32', uid: undefined } as const
+    expect(await checkStartPatch(file, TEXT, windows)).toEqual([
+      { code: 'access-not-checked', message: `dsh's copy of the patch for this start, ${file}, was not checked for who else may read or change it: Fieldbook does not check that on Windows yet.`, warning: true },
+    ])
+    expect(await checkStartPatch(file, `${TEXT}# more\n`, windows)).toEqual([expect.objectContaining({ code: 'patch-copy', message: expect.stringContaining('it was changed') })])
+    // macOS is held to the owner and the mode, as Linux is.
+    expect(await checkStartPatch(file, TEXT, { platform: 'darwin' })).toEqual([expect.objectContaining({ code: 'patch-copy', message: expect.stringContaining('has mode 0644, not 0600') })])
   })
 })

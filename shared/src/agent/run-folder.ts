@@ -4,6 +4,9 @@
 import { lstat, mkdir, readFile, readlink } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
+import { ACCESS_NOT_CHECKED, checkOwnerOnly } from '../file-access.ts'
+import type { AccessCheck, AccessFacts } from '../file-access.ts'
+import type { CheckFinding } from './files.ts'
 
 /** The runtime folder is not one Fieldbook uses. The message says what to do. */
 export class RunFolderError extends Error {
@@ -12,24 +15,26 @@ export class RunFolderError extends Error {
 
 /**
  * Make the runtime folder when it is missing (its parent too, mode 0700), then check it (checkRunFolder).
+ * @returns what checkRunFolder found: `ok`, or, on Windows, `not-checked`.
  * @throws RunFolderError when it is not a folder Fieldbook uses; what the file system said, when it cannot be made.
  */
-export async function makeRunFolder(folder: string, uid: number | undefined = process.getuid?.()): Promise<void> {
+export async function makeRunFolder(folder: string, facts: AccessFacts = {}): Promise<Exclude<AccessCheck, { kind: 'refused' }>> {
   await mkdir(dirname(folder), { recursive: true, mode: 0o700 })
   try {
     await mkdir(folder, { mode: 0o700 })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   }
-  await checkRunFolder(folder, uid)
+  return checkRunFolder(folder, facts)
 }
 
 /**
  * Check the runtime folder, without following a link: it must be a folder, owned by the person (`uid`, this
- * process's user when left out), of mode 0700.
+ * process's user when left out), of mode 0700. On Windows, who may enter it is not checked yet (file-access.ts).
+ * @returns `ok`; or `not-checked` on Windows, for the caller to show as a warning.
  * @throws RunFolderError when it is not, with a plain message; what the file system said, when it cannot be looked at.
  */
-export async function checkRunFolder(folder: string, uid: number | undefined = process.getuid?.()): Promise<void> {
+export async function checkRunFolder(folder: string, facts: AccessFacts = {}): Promise<Exclude<AccessCheck, { kind: 'refused' }>> {
   const status = await lstat(folder)
   const refuse = (what: string, todo: string): never => {
     throw new RunFolderError(
@@ -41,9 +46,32 @@ export async function checkRunFolder(folder: string, uid: number | undefined = p
     refuse(`is a link (to ${target}), not a folder`, `Remove the link (Fieldbook makes the folder again), then try again.`)
   }
   if (!status.isDirectory()) refuse('is not a folder', 'Move it out of the way (Fieldbook makes the folder again), then try again.')
-  if (uid !== undefined && status.uid !== uid) refuse(`belongs to another user (user ID ${status.uid})`, 'Remove it, or have it removed (Fieldbook makes the folder again), then try again.')
-  const mode = status.mode & 0o777
-  if (mode !== 0o700) refuse(`has mode ${mode.toString(8).padStart(4, '0')}, not 0700`, `Run chmod 700 ${folder}, then try again.`)
+  const { platform = process.platform, uid = process.getuid?.() } = facts
+  // The owner is compared only where there is a user ID to compare with (checkOwnerOnly would refuse without one).
+  const owner = uid ?? status.uid
+  const access = checkOwnerOnly(folder, status, 'exact', { platform, uid: owner })
+  if (access.kind === 'refused') {
+    if (status.uid !== owner) refuse(`belongs to another user (user ID ${status.uid})`, 'Remove it, or have it removed (Fieldbook makes the folder again), then try again.')
+    refuse(access.what, `Run chmod 700 ${folder}, then try again.`)
+  }
+  return access.kind === 'not-checked' ? access : { kind: 'ok' }
+}
+
+/**
+ * What the privacy check says of a folder made by makeRunFolder, which checked it then: on Windows, where who may enter
+ * it is not checked yet, a warning that says so (and a finding that stops the start, should checkRunFolder refuse it);
+ * nothing elsewhere, where makeRunFolder refused it unless it was the person's alone (its mode is not checked again
+ * here, as it was not before).
+ */
+export async function runFolderFindings(folder: string, facts: AccessFacts = {}): Promise<CheckFinding[]> {
+  if ((facts.platform ?? process.platform) !== 'win32') return []
+  try {
+    const access = await checkRunFolder(folder, facts)
+    return access.kind === 'not-checked' ? [{ code: ACCESS_NOT_CHECKED, message: `${folder}, where the agent's files for this start are, ${access.what}.`, warning: true }] : []
+  } catch (error) {
+    if (error instanceof RunFolderError) return [{ code: 'run-folder', message: error.message }]
+    throw error
+  }
 }
 
 /**

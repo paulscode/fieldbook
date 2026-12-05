@@ -81,15 +81,31 @@ function fingerprintOf(der) {
 }
 
 /**
+ * The seam for Windows, as in Fieldbook's core (shared/src/file-access.ts, checkWindowsAccess): whether only the
+ * person may reach `path`, from its access control list. TO DO in the Windows phase: read the list, and refuse a file
+ * another account may read or change. Until then it refuses nothing and says the check was not made; the guard has
+ * nobody to show that to, and Fieldbook's own check of the file before the start shows it.
+ * @param {string} path
+ * @returns {{ kind: 'ok' } | { kind: 'refused', what: string } | { kind: 'not-checked', what: string }}
+ */
+export function checkWindowsAccess(path) {
+  void path
+  return { kind: 'not-checked', what: 'was not checked for who else may read or change it: Fieldbook does not check that on Windows yet' }
+}
+
+/**
  * Read the server's certificate authority and check it as Fieldbook's start does (server-ca.ts, readServerCa): a
  * plain file, not a link, of this process's user, that no one else may read or change, holding one PEM certificate
- * and nothing else, a CA, valid now, whose SHA-256 fingerprint is `sha256`.
+ * and nothing else, a CA, valid now, whose SHA-256 fingerprint is `sha256`. On Windows, which has no user ID and whose
+ * mode bits say nothing of who may reach a file, the owner and the mode are not checked here (checkWindowsAccess):
+ * Fieldbook's own check of the same file, just before it starts dsh, shows that as a warning.
  * @param {{ file: unknown, sha256: unknown }} named - the file and fingerprint the row's configuration names.
- * @param {{ uid?: number, now?: Date }} [facts] - the user and the time to check against; this process's and now.
+ * @param {{ uid?: number, now?: Date, platform?: string }} [facts] - the user, the time and the system to check
+ *   against; this process's, now, and this one.
  * @returns {string} the certificate, PEM.
  * @throws an Error saying what is wrong.
  */
-export function readServerCa(named, { uid = process.getuid?.(), now = new Date() } = {}) {
+export function readServerCa(named, { uid = process.getuid?.(), now = new Date(), platform = process.platform } = {}) {
   const { file, sha256 } = named ?? {}
   const fail = (what) => new Error(`Fieldbook's guard does not trust the server's certificate authority: ${what} Fieldbook stops dsh; run fieldbook setup again.`)
   if (typeof file !== 'string' || !isAbsolute(file)) throw fail('its configuration names no file by an absolute path.')
@@ -101,8 +117,13 @@ export function readServerCa(named, { uid = process.getuid?.(), now = new Date()
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const opened = fstatSync(fd)
     if (!opened.isFile() || opened.ino !== seen.ino || opened.dev !== seen.dev) throw fail(`${file} changed while the guard read it.`)
-    if (uid !== undefined && opened.uid !== uid) throw fail(`${file} belongs to another user.`)
-    if ((opened.mode & 0o077) !== 0) throw fail(`${file} may be read or changed by others (mode ${(opened.mode & 0o777).toString(8)}).`)
+    if (platform === 'win32') {
+      const access = checkWindowsAccess(file)
+      if (access.kind === 'refused') throw fail(`${file} ${access.what}.`)
+    } else {
+      if (uid !== undefined && opened.uid !== uid) throw fail(`${file} belongs to another user.`)
+      if ((opened.mode & 0o077) !== 0) throw fail(`${file} may be read or changed by others (mode ${(opened.mode & 0o777).toString(8)}).`)
+    }
     if (opened.size > MAX_CA_BYTES) throw fail(`${file} is larger than a certificate authority is.`)
     // At most one byte more than the limit, whatever the file grew to since its size was read.
     const buffer = Buffer.alloc(MAX_CA_BYTES + 1)

@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { checkRunFolder, makeRunFolder, RunFolderError, SOCKET_PATH_LIMIT, socketPathProblem } from '../../src/agent/run-folder.ts'
+import { checkRunFolder, makeRunFolder, runFolderFindings, RunFolderError, SOCKET_PATH_LIMIT, socketPathProblem } from '../../src/agent/run-folder.ts'
 
 let root = ''
 beforeEach(async () => {
@@ -48,8 +48,26 @@ describe('the runtime folder on disk', () => {
     const theirs = join(root, 'theirs')
     await mkdir(theirs, { mode: 0o700 })
     const uid = (await stat(theirs)).uid
-    await expect(checkRunFolder(theirs, uid + 1)).rejects.toThrow(`${theirs} belongs to another user (user ID ${uid}).`)
-    await checkRunFolder(theirs, uid)
+    await expect(checkRunFolder(theirs, { uid: uid + 1 })).rejects.toThrow(`${theirs} belongs to another user (user ID ${uid}).`)
+    await checkRunFolder(theirs, { uid })
+  })
+
+  it("on Windows, where mode bits and user IDs say nothing, says who may enter it was not checked; a link or a file is still refused", async () => {
+    const windows = { platform: 'win32', uid: undefined } as const
+    const open = join(root, 'open')
+    await mkdir(open, { mode: 0o755 })
+    const notChecked = { kind: 'not-checked', what: 'was not checked for who else may read or change it: Fieldbook does not check that on Windows yet' }
+    expect(await checkRunFolder(open, windows)).toEqual(notChecked)
+    expect(await makeRunFolder(join(root, 'new'), windows)).toEqual(notChecked)
+    expect(await runFolderFindings(open, windows)).toEqual([{ code: 'access-not-checked', message: `${open}, where the agent's files for this start are, ${notChecked.what}.`, warning: true }])
+    const file = join(root, 'file')
+    await writeFile(file, '')
+    await expect(checkRunFolder(file, windows)).rejects.toThrow(/is not a folder/)
+    expect(await runFolderFindings(file, windows)).toEqual([{ code: 'run-folder', message: expect.stringContaining('is not a folder') }])
+    // Elsewhere the folder is checked when it is made (makeRunFolder), and the privacy check adds nothing.
+    expect(await checkRunFolder(open, { platform: 'darwin' }).catch((error: Error) => error.message)).toMatch(/has mode 0755, not 0700/)
+    expect(await runFolderFindings(open, { platform: 'linux' })).toEqual([])
+    expect(await makeRunFolder(join(root, 'private'))).toEqual({ kind: 'ok' })
   })
 })
 

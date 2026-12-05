@@ -8,7 +8,8 @@ export declare function isProtectedPath(path: string, folder: string | undefined
 export declare function isProtectedChange(change: { given: string; real: string; folder: string | undefined }): boolean
 export declare function apply(ctx: unknown, config?: { serverCa?: { file: string; sha256: string } }): void
 export declare const SERVER_TRUST_SERVICE: string
-export declare function readServerCa(named: { file: unknown; sha256: unknown } | undefined, facts?: { uid?: number; now?: Date }): string
+export declare function readServerCa(named: { file: unknown; sha256: unknown } | undefined, facts?: { uid?: number; now?: Date; platform?: string }): string
+export declare function checkWindowsAccess(path: string): { kind: 'ok' } | { kind: 'refused'; what: string } | { kind: 'not-checked'; what: string }
 export declare function trustCa(pem: string): void
 export declare function isMcpTool(tool: string): boolean
 export declare function mcpReason(tool: string, args: unknown): string

@@ -5,6 +5,8 @@
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
+import { ACCESS_NOT_CHECKED, checkOwnerOnly } from '../file-access.ts'
+import type { AccessFacts } from '../file-access.ts'
 import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import type { CheckFinding } from './files.ts'
 
@@ -22,11 +24,12 @@ export async function writeStartPatch(file: string, text: string): Promise<void>
 }
 
 /**
- * Check the copy: a plain file of the person's, mode 0600, holding exactly the text written for this start.
- * @param uid - the person's user ID; this process's when left out.
+ * Check the copy: a plain file of the person's, mode 0600, holding exactly the text written for this start. On
+ * Windows, who may reach it is not checked yet (file-access.ts): that is a warning, and the text is still checked.
+ * @param facts - the person's user ID and the system; this process's when left out.
  * @returns the findings; none when it is as written.
  */
-export async function checkStartPatch(file: string, text: string, uid: number = process.getuid?.() ?? -1): Promise<CheckFinding[]> {
+export async function checkStartPatch(file: string, text: string, facts: AccessFacts = {}): Promise<CheckFinding[]> {
   const found = (what: string): CheckFinding[] => [
     { code: 'patch-copy', message: `dsh's copy of the patch for this start, ${file}, ${what}. dsh composes its configuration from it, so Fieldbook does not let it run with this copy.` },
   ]
@@ -38,8 +41,9 @@ export async function checkStartPatch(file: string, text: string, uid: number = 
     throw error
   }
   if (!stats.isFile()) return found('is not a plain file')
-  if (stats.uid !== uid) return found('belongs to another user')
-  if ((stats.mode & 0o777) !== 0o600) return found(`has mode ${(stats.mode & 0o777).toString(8).padStart(4, '0')}, not 0600`)
+  const access = checkOwnerOnly(file, stats, 'exact', facts)
+  if (access.kind === 'refused') return found(access.what)
+  const notChecked: CheckFinding[] = access.kind === 'not-checked' ? [{ code: ACCESS_NOT_CHECKED, message: `dsh's copy of the patch for this start, ${file}, ${access.what}.`, warning: true }] : []
   const changed = found('is not what Fieldbook wrote for this start: it was changed')
   let written: Buffer | undefined
   try {
@@ -51,5 +55,5 @@ export async function checkStartPatch(file: string, text: string, uid: number = 
     return error.tooLarge ? changed : found(`is not a plain file: it is ${error.found}`)
   }
   if (written === undefined) return found('is missing')
-  return written.toString('utf8') === text ? [] : changed
+  return written.toString('utf8') === text ? notChecked : changed
 }

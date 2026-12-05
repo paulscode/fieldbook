@@ -234,6 +234,17 @@ describe("the guard plugin's digest", () => {
       rmSync(copy)
       symlinkSync(PLUGIN, copy)
       expect(await checkGuardCopy(copy)).toEqual([{ code: 'guard-plugin', message: expect.stringContaining('is not a plain file') }])
+      // On Windows, who may reach it is not checked yet: a warning that says so; the module is still checked.
+      rmSync(copy)
+      await writeGuardCopy(copy)
+      chmodSync(copy, 0o644)
+      const windows = { platform: 'win32', uid: undefined } as const
+      expect(await checkGuardCopy(copy, windows)).toEqual([
+        { code: 'access-not-checked', message: `dsh's copy of Fieldbook's guard for this start, ${copy}, was not checked for who else may read or change it: Fieldbook does not check that on Windows yet.`, warning: true },
+      ])
+      expect(await checkGuardCopy(copy, { platform: 'darwin' })).toEqual([{ code: 'guard-plugin', message: expect.stringContaining('has mode 0644, not 0600') }])
+      writeFileSync(copy, `${GUARD_PLUGIN_SOURCE} `)
+      expect(await checkGuardCopy(copy, windows)).toEqual([{ code: 'guard-plugin', message: expect.stringContaining('is not the module built into this Fieldbook') }])
     } finally {
       rmSync(runDir, { recursive: true, force: true })
     }
@@ -412,6 +423,11 @@ describe("the guard plugin: the server's own certificate authority, trusted insi
       refused({ file: at('missing.pem'), sha256: fingerprint }, /cannot be read \(ENOENT\)/)
       refused({ file: 'ca.pem', sha256: fingerprint }, /names no file by an absolute path/)
       refused({ file: at('good.pem'), sha256: fingerprint.toLowerCase() }, /names no fingerprint/)
+      // On Windows the owner and the mode say nothing, and are not held against it (Fieldbook's own check warns); the
+      // rest is checked as everywhere.
+      expect(readServerCa({ file: at('open.pem'), sha256: fingerprint }, { platform: 'win32', uid: undefined })).toBe(readFileSync(at('ca.pem'), 'utf8').replace(/\r\n/g, '\n'))
+      expect(() => readServerCa({ file: at('wrong.pem'), sha256: other }, { platform: 'win32' })).toThrow(/is not the one config\.json names/)
+      expect(() => readServerCa({ file: at('open.pem'), sha256: fingerprint }, { platform: 'darwin' })).toThrow(/may be read or changed by others \(mode 644\)/)
       // Each says what happens and what to do.
       expect(() => readServerCa({ file: at('wrong.pem'), sha256: other })).toThrow(/^Fieldbook's guard does not trust the server's certificate authority: .* Fieldbook stops dsh; run fieldbook setup again\.$/)
     })

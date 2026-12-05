@@ -14,6 +14,7 @@ import { isIPv4, isIPv6 } from 'node:net'
 import type { FileHandle } from 'node:fs/promises'
 import { writeFileAtomic } from './atomic.ts'
 import type { FieldbookConfig } from './config.ts'
+import { checkWindowsAccess } from './file-access.ts'
 import type { FieldbookPaths } from './paths.ts'
 import { TLDS } from './tlds.ts'
 import { getText, OutcropError, serverOrigin } from './outcrop/http.ts'
@@ -119,15 +120,21 @@ export interface ServerCaProblem {
   readonly message: string
 }
 
-export type ServerCaRead = { readonly ok: true; readonly ca: ServerCa } | { readonly ok: false; readonly problem: ServerCaProblem }
+/**
+ * The kept authority, read and checked; or what is wrong with it. `accessNotChecked`, where it is there, says that who
+ * may read or change the file could not be checked on this system yet (Windows: file-access.ts), after the file's
+ * name: a warning to show, not a failure.
+ */
+export type ServerCaRead = { readonly ok: true; readonly ca: ServerCa; readonly accessNotChecked?: string } | { readonly ok: false; readonly problem: ServerCaProblem }
 
 /**
  * Read the kept certificate authority and check that it is the one config.json names: a plain file (not a link), the
  * person's own, that only they can read or change (no permission bits beyond the owner's), one CA certificate, valid
- * now, whose fingerprint is `expected`.
+ * now, whose fingerprint is `expected`. On Windows, who may read or change it is not checked yet (`accessNotChecked`).
  * @param uid - the person's user id; the process's when left out.
+ * @param platform - the system; this process's when left out.
  */
-export async function readServerCa(file: string, expected: string, { uid = process.getuid?.() }: { uid?: number | undefined } = {}): Promise<ServerCaRead> {
+export async function readServerCa(file: string, expected: string, { uid = process.getuid?.(), platform = process.platform }: { uid?: number | undefined; platform?: NodeJS.Platform } = {}): Promise<ServerCaRead> {
   const again = 'Run fieldbook setup again: it fetches the server\'s certificate authority anew and asks you to compare its fingerprint.'
   const fail = (code: ServerCaProblem['code'], message: string): ServerCaRead => ({ ok: false, problem: { code, message: `${message} ${again}` } })
   let handle: FileHandle | undefined
@@ -141,8 +148,13 @@ export async function readServerCa(file: string, expected: string, { uid = proce
     handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const opened = await handle.stat()
     if (!opened.isFile() || opened.ino !== seen.ino || opened.dev !== seen.dev) return fail('server-ca-not-plain', `${file}, the server's certificate authority, changed while Fieldbook read it.`)
-    if (uid !== undefined && opened.uid !== uid) return fail('server-ca-owner', `${file}, the server's certificate authority, belongs to another user.`)
-    if ((opened.mode & 0o077) !== 0) return fail('server-ca-mode', `${file}, the server's certificate authority, may be read or changed by others (mode ${(opened.mode & 0o777).toString(8)}; Fieldbook writes it 600).`)
+    // Windows has no user ID, and its mode bits say nothing of who may reach a file: the seam, which does not check yet.
+    const windows = platform === 'win32' ? checkWindowsAccess(file) : undefined
+    if (windows?.kind === 'refused') return fail('server-ca-owner', `${file}, the server's certificate authority, ${windows.what}.`)
+    if (windows === undefined) {
+      if (uid !== undefined && opened.uid !== uid) return fail('server-ca-owner', `${file}, the server's certificate authority, belongs to another user.`)
+      if ((opened.mode & 0o077) !== 0) return fail('server-ca-mode', `${file}, the server's certificate authority, may be read or changed by others (mode ${(opened.mode & 0o777).toString(8)}; Fieldbook writes it 600).`)
+    }
     if (opened.size > MAX_CA_BYTES) return fail('server-ca-unreadable', `${file} is larger than a certificate authority is.`)
     const text = (await handle.readFile()).toString('utf8')
     let ca: ServerCa
@@ -152,7 +164,7 @@ export async function readServerCa(file: string, expected: string, { uid = proce
       return fail('server-ca-unreadable', `${file} is not the server's certificate authority: ${(error as Error).message}`)
     }
     if (ca.sha256 !== expected) return fail('server-ca-changed', `${file} is not the certificate authority config.json names: its fingerprint is ${ca.sha256}, and config.json's is ${expected}.`)
-    return { ok: true, ca }
+    return windows?.kind === 'not-checked' ? { ok: true, ca, accessNotChecked: `${file}, the server's certificate authority, ${windows.what}.` } : { ok: true, ca }
   } catch (error) {
     return fail('server-ca-unreadable', `${file}, the server's certificate authority, cannot be read: ${(error as NodeJS.ErrnoException).code ?? (error as Error).message}.`)
   } finally {

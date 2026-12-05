@@ -114,6 +114,24 @@ describe.skipIf(!made)('the authority Fieldbook keeps', () => {
     expect(await readServerCa(at('junk.pem'), sha256)).toMatchObject({ ok: false, problem: { code: 'server-ca-unreadable' } })
   })
 
+  it("on Windows, where the owner and the mode say nothing, reads it with a warning that who may reach it was not checked", async () => {
+    chmodSync(file, 0o644)
+    try {
+      const windows = { platform: 'win32', uid: undefined } as const
+      expect(await readServerCa(file, sha256, windows)).toEqual({
+        ok: true,
+        ca: expect.objectContaining({ sha256 }),
+        accessNotChecked: `${file}, the server's certificate authority, was not checked for who else may read or change it: Fieldbook does not check that on Windows yet.`,
+      })
+      expect(await readServerCa(file, parseServerCa(read('other.pem')).sha256, windows)).toMatchObject({ ok: false, problem: { code: 'server-ca-changed' } })
+      expect(await readServerCa(file, sha256, { platform: 'darwin' })).toMatchObject({ ok: false, problem: { code: 'server-ca-mode' } })
+      chmodSync(file, 0o600)
+      expect(await readServerCa(file, sha256)).not.toHaveProperty('accessNotChecked')
+    } finally {
+      chmodSync(file, 0o600)
+    }
+  })
+
   it("is what Fieldbook's requests trust, for the server's origin alone, where config.json names it", async () => {
     const config: FieldbookConfig = { ...defaultConfig('https://127.0.0.1:8443'), server: { url: 'https://127.0.0.1:8443', caSha256: sha256 } }
     expect(await serverTrustOf({ serverCa: () => file }, config)).toEqual({ origin: 'https://127.0.0.1:8443', ca: parseServerCa(read('ca.pem')).pem })
