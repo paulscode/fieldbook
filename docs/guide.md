@@ -183,7 +183,7 @@ the server restarts meanwhile, Fieldbook says so and you can start again. **Past
 nothing is stored.
 
 Pairing asks for the model (and the web tools, with **Web search** on). Tick **Allow this computer to switch the
-server's model** (or run `fieldbook setup --pair --allow-switch`) to ask that this computer may also switch the
+server's model** (or run `fieldbook setup --pair --allow-switch on`) to ask that this computer may also switch the
 server's model for everyone (see [The server's model](#the-servers-model)). It is off unless you tick it, and the
 person approving sees it on its own line and may leave it out.
 
@@ -651,8 +651,9 @@ Sessions don't choose a model: they always ask for "the server's model", so a sw
 makes a turn fail. The next request waits for the switch and is answered by the new model.
 
 **Switch the server to Dense…** asks first, in VS Code's own dialog: the switch changes the model for everyone using
-the server, takes about 30 seconds, stops nothing that runs (it waits), and every conversation's prompt is then read
-again on the new model ("this session: about 4 min"). The server stays on it until someone switches it back, or until
+the server and takes about 30 seconds; the server switches only while no answer is running or waiting and nobody else
+has used it in the last 5 minutes, stops no one's answer, and gives up if someone starts one meanwhile; and every
+conversation's prompt is then read again on the new model ("this session: about 4 min"). The server stays on it until someone switches it back, or until
 it restarts. While it switches, the panel says where it is; then that it is done, or why the server refused or the
 switch failed (the server then runs what it ran).
 
@@ -660,14 +661,14 @@ The button is there only when the server lets this computer switch it:
 
 - **This computer may not switch the server's model.** Its token needs the "Switch the model" permission. **How to
   allow it** connects again with "Allow this computer to switch the server's model" ticked (or run `fieldbook setup
-  --pair --allow-switch`): pairing asks for it, and the person approving in the console sees it on its own line and
+  --pair --allow-switch on`): pairing asks for it, and the person approving in the console sees it on its own line and
   may leave it out. Or give the token "Switch the model" in the console (Tokens). Fieldbook never asks for it unless
   you tick the box.
 - **The server's owner does not let apps switch its model.** "Apps may switch the model" is off on the server (it is
   off unless the owner turns it on). The console can still switch it.
 - **Someone else has used this server in the last 5 minutes.** An app switches the model only when nobody else has
   used the server for 5 minutes, so that it does not change under them. Switch it in the Outcrop console if they agree.
-- **Wait for the running turn to finish, or stop it.** The switch waits until nothing runs.
+- **Wait for the running turn to finish, or stop it.** The server switches only while nothing runs.
 - **Dense is not downloaded on this server.** The server keeps only its boot preset's model.
 
 When someone else switches the server, your open session says so at its next turn: "This session continues on dense

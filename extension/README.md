@@ -439,16 +439,23 @@ blocker says when that fails), and what the server does with what it is sent.
   the one that runs with its measured speeds, the other with what it trades in Fieldbook's own words, keyed by
   `model_id` (the status's `summary` is the preset's description, not a comparison; a model Fieldbook does not know
   gets neutral words), its context and how many conversations it keeps ready. Dense run four at once is described,
-  never offered. Opening the details asks the status once (it is otherwise asked only while a request runs).
+  never offered. Opening the details asks the status once, where `/health` lists it (it is otherwise asked only while a
+  request runs), with the server's own certificate authority as every request to it.
 - **Switching**: the button is there only where the status's `you.may_switch` allows; otherwise the section says why
   (the token lacks the `switch` scope, with **How to allow it**, which pairs again asking for it; the owner's "Apps may
   switch the model" is off; someone else used the server in the last 5 minutes; not downloaded), and it is disabled
   while a turn of this computer runs, or the server is busy or switching. The page only asks: the host asks again in
   VS Code's own dialog (everyone's model, about how long from the server's last estimate, the open session's re-read on
   the new model), then sends `POST /v1/outcrop/switch` with the preset, straight to the server like the status. Once
-  the server has taken it, the status is followed once a second until the switch has ended: the notice and the section
-  say where it is (`engine.switch`), then the outcome (`you.switch_request`, `engine.last_switch`): done, refused with
-  the reason, failed (the server runs what it ran), or not taken. A 404 means the server has no such call.
+  the server has taken it (any 202), the status is followed once a second until the switch has ended, as it is in any
+  window whose status shows a switch going on (at most 15 minutes; a token the server refuses stops it, and the panel
+  says so). One switch at a time from a window: the button is disabled while its own is under way. Outcomes are tied
+  to the request by its ID and the server's own times (the 202's `started_at`), never this computer's clock. The notice
+  and the section say where it is (`engine.switch`), then the outcome (`you.switch_request`, `engine.last_switch`):
+  done, refused with the reason, failed (the server runs what it ran), or not taken. A 404 means the server has no such
+  call. Pairing asks for the `switch` scope only when chosen (`fieldbook setup --allow-switch on`, or the first run's
+  box), and config.json keeps the choice (`options.allowSwitch`, out of the configuration's hash) for later pairings;
+  a token that came without it is said.
 - **Sessions never name a model.** dsh's provider row keeps the server's own name (`/health`'s `model`), so a switch by
   anyone never fails a turn. Each session notes the preset its last turn ran on; when the server runs another, the
   panel says the session continues on it, who switched it and when, and what the next prompt's re-read costs. When the
