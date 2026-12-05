@@ -141,6 +141,82 @@ describe('asking the server how it is', () => {
     expect(monitor.statusError?.code).toBe('unauthorized')
   })
 
+  it("asks the status once with the server's own certificate authority too, as every other request", async () => {
+    const trust = { origin: 'https://YOUR-SERVER.local:8443', ca: '-----BEGIN CERTIFICATE-----' }
+    const trusts: unknown[] = []
+    const secure = new ServerMonitor({
+      serverUrl: 'https://YOUR-SERVER.local:8443',
+      token: async () => 'lls_TESTTEST_token',
+      trust: async () => trust,
+      getHealth: async () => parseHealth({ status: 'ok', service: 'strata', features: ['status'] }),
+      getStatus: async (_url, _token, options) => {
+        trusts.push(options?.trust)
+        return parseStatus({})
+      },
+      now: () => Date.now(),
+    })
+    try {
+      await secure.refreshStatus()
+      expect(trusts).toEqual([trust])
+    } finally {
+      secure.dispose()
+    }
+  })
+
+  const SWITCHING = parseStatus({ engine: { state: 'switching', preset: 'speed', switch: { to: 'dense', from: 'speed', started_at: 1, estimate_s: 30, phase: 'load', by: 'another app' } } })
+
+  it('follows a switch the status shows, whoever asked for it, once a second until it has ended, with nothing in flight', async () => {
+    status = SWITCHING
+    await monitor.refreshStatus()
+    expect(statusAsked).toBe(1)
+    expect(monitor.watchingSwitch).toBe(true)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(statusAsked).toBe(4)
+    status = parseStatus({ engine: { state: 'ready', preset: 'dense' } })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(monitor.watchingSwitch).toBe(false)
+    const asked = statusAsked
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(statusAsked).toBe(asked)
+  })
+
+  it('stops following a switch once the server refuses the token, and keeps the refusal', async () => {
+    status = SWITCHING
+    await monitor.refreshStatus()
+    await vi.advanceTimersByTimeAsync(1000)
+    status = new OutcropError('unauthorized', "The server no longer accepts this computer's token. It may have been revoked.", 401)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(monitor.statusError?.code).toBe('unauthorized')
+    expect(monitor.watchingSwitch).toBe(false)
+    const asked = statusAsked
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(statusAsked).toBe(asked)
+  })
+
+  it('follows a switch it asked for, and stops on a token refused when asking', async () => {
+    let answer: () => Promise<never> | Promise<{ kind: 'started'; to: null; from: null; startedAt: null; estimateS: null; requestId: null }> = async () => ({ kind: 'started', to: null, from: null, startedAt: null, estimateS: null, requestId: null })
+    const asking = new ServerMonitor({
+      serverUrl: 'http://YOUR-SERVER.local:8080',
+      token: async () => 'lls_TESTTEST_token',
+      getStatus: async () => {
+        statusAsked += 1
+        return SWITCHING
+      },
+      requestSwitch: async () => answer(),
+      now: () => Date.now(),
+    })
+    try {
+      await asking.requestSwitch('dense')
+      expect(asking.watchingSwitch).toBe(true)
+      answer = async () => Promise.reject(new OutcropError('unauthorized', 'refused', 401))
+      await expect(asking.requestSwitch('dense')).rejects.toMatchObject({ code: 'unauthorized' })
+      expect(asking.statusError?.code).toBe('unauthorized')
+      expect(asking.watchingSwitch).toBe(false)
+    } finally {
+      asking.dispose()
+    }
+  })
+
   it("names the server as the person knows it", () => {
     expect(hostOf('http://YOUR-SERVER.local:8080')).toBe('YOUR-SERVER.local')
     expect(hostOf('https://[fd00::1]:8443')).toBe('fd00::1')

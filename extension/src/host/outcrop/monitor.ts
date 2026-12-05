@@ -141,11 +141,23 @@ export class ServerMonitor {
     try {
       const token = await this.#options.token()
       if (token === undefined) return
-      this.#status = await (this.#options.getStatus ?? getStatus)(this.#options.serverUrl, token, { health: this.#health, timeoutMs: 3000, fetch: this.#fetch })
+      // With the server's own certificate authority, as every other request to it.
+      const trust = await this.#options.trust?.()
+      this.#status = await (this.#options.getStatus ?? getStatus)(this.#options.serverUrl, token, { health: this.#health, timeoutMs: 3000, fetch: this.#fetch, trust })
       this.#statusError = undefined
     } catch (error) {
-      if (error instanceof OutcropError && (error.code === 'unauthorized' || error.code === 'forbidden')) this.#statusError = error
+      if (error instanceof OutcropError && (error.code === 'unauthorized' || error.code === 'forbidden')) {
+        this.#statusError = error
+        this.#watch = undefined
+        this.#changed()
+      }
       return
+    }
+    this.#followSwitch()
+    // A switch seen going on is followed from now, once a second.
+    if (this.#watch !== undefined && this.#statusTimer === undefined) {
+      this.#statusTimer = setTimeout(() => void this.#pollStatus(), this.#options.statusEveryMs ?? STATUS_EVERY_MS)
+      this.#statusTimer.unref?.()
     }
     this.#changed()
   }
@@ -159,7 +171,18 @@ export class ServerMonitor {
     const token = await this.#options.token()
     if (token === undefined) throw new OutcropError('bad-token', 'This computer has no token for the server: run fieldbook setup.')
     const trust = await this.#options.trust?.()
-    const answer = await (this.#options.requestSwitch ?? requestSwitch)(this.#options.serverUrl, token, preset, { timeoutMs: 10_000, fetch: this.#fetch, trust })
+    let answer: SwitchAnswer
+    try {
+      answer = await (this.#options.requestSwitch ?? requestSwitch)(this.#options.serverUrl, token, preset, { timeoutMs: 10_000, fetch: this.#fetch, trust })
+    } catch (error) {
+      // A token the server no longer accepts: said as the status's refusal is.
+      if (error instanceof OutcropError && error.code === 'unauthorized') {
+        this.#statusError = error
+        this.#watch = undefined
+        this.#changed()
+      }
+      throw error
+    }
     if (answer.kind === 'started') this.watchSwitch()
     else if (answer.kind === 'refused') void this.refreshStatus()
     return answer
@@ -235,7 +258,11 @@ export class ServerMonitor {
           this.#statusError = undefined
         }
       } catch (error) {
-        if (error instanceof OutcropError && (error.code === 'unauthorized' || error.code === 'forbidden')) this.#statusError = error
+        if (error instanceof OutcropError && (error.code === 'unauthorized' || error.code === 'forbidden')) {
+          this.#statusError = error
+          // A token the server refuses: a switch is no longer followed (the panel says the token was refused).
+          this.#watch = undefined
+        }
         // Anything else (a slow answer, a 429) is tried again at the next poll; /health says whether the server is there.
       }
     }
@@ -248,14 +275,22 @@ export class ServerMonitor {
     }
   }
 
-  /** A switch followed: no longer once the status shows none going on (after the grace), or past its time. */
+  /**
+   * A switch followed until the status shows none going on (after the grace), or past its time; and one the status
+   * shows going on, whoever asked for it, followed from then (a window opened, or reloaded, during it).
+   */
   #followSwitch(): void {
-    const watch = this.#watch
-    if (watch === undefined) return
     const now = this.#now()
     const status = this.#status
     const request = status?.you.switchRequest?.state
     const going = status !== null && status !== undefined && (status.engine.switch !== null || status.engine.state === 'switching' || request === 'waiting' || request === 'taken')
+    const watch = this.#watch
+    if (watch === undefined) {
+      if (going && this.#statusError === undefined && !this.#disposed) {
+        this.#watch = { until: now + SWITCH_WATCH_MS, graceUntil: now }
+      }
+      return
+    }
     if (now >= watch.until || status === null || (!going && now >= watch.graceUntil)) this.#watch = undefined
   }
 
