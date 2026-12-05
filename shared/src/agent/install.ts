@@ -17,6 +17,7 @@ import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import { sandboxFolders } from '../sandbox-runner.ts'
 import type { SandboxRunnerOptions } from '../sandbox-runner.ts'
 import { PIN_DIGEST } from './pin-digest.ts'
+import { realPath } from '../own-folders.ts'
 
 /**
  * The most install.json, or dsh's package.json, may hold for Fieldbook to read it. Each is a few kilobytes; either
@@ -164,7 +165,10 @@ export function socketsFileOf(paths: Pick<FieldbookPaths, 'dataDir'>): string {
 
 /** The file's text for a list of sockets. */
 export function socketsFileText(sockets: readonly string[]): string {
-  return sockets.filter(listableSocket).map((socket) => `${socket}\n`).join('')
+  // Each with where it leads now, links followed, when that is elsewhere: the list is written when the agent starts,
+  // and a command that removes a link of the person's on the way would otherwise leave the socket in reach there.
+  const lines = sockets.filter(listableSocket).flatMap((socket) => [socket, realPath(socket)])
+  return [...new Set(lines.filter(listableSocket))].map((socket) => `${socket}\n`).join('')
 }
 
 /** Whether a socket can be a line of the file: an absolute path on one line. */

@@ -12,6 +12,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
+import { socketsFileOf, writeSocketsFile } from '../../src/agent/install.ts'
 import { sandboxFolders, sandboxRunnerCommand } from '../../src/sandbox-runner.ts'
 
 /**
@@ -920,6 +921,56 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       expect(moved.stdout).not.toContain(': done')
       expect(moved.stdout).not.toContain('No such file')
       for (const socket of all) expect(isSocket(socket), socket).toBe(true)
+    })
+
+    it('hides each socket where a link of the home leads too, as it was when the agent started, so removing the link shows none', async () => {
+      // The sockets' folders are links of the person's to folders outside the home: ~/.docker, ~/.ssh, ~/.gnupg, a
+      // listed socket's and an extra one's; and in a second home, links in ~/.ssh (to a folder, to a socket) and a link
+      // further down (~/.docker/run). Short names: a socket's path must fit in 108 bytes.
+      const real = join(root, 'rl')
+      const realDeeper = join(root, 'rm')
+      const links = join(root, 'hl')
+      const deeper = join(root, 'hm')
+      const realSockets = [
+        ...['docker/run/docker.sock', 'ssh/direct', 'ssh/cm/abc', 'gnupg/S.gpg-agent', 'svc/s.sock', 'x/e.sock'].map((name) => join(real, name)),
+        ...['cm2/c', 'one/s', 'run2/docker.sock'].map((name) => join(realDeeper, name)),
+      ]
+      for (const socket of realSockets) mkdirSync(dirname(socket), { recursive: true, mode: 0o700 })
+      for (const folder of [join(links, '.local', 'share'), join(links, '.cache'), join(deeper, '.ssh'), join(deeper, '.docker')]) mkdirSync(folder, { recursive: true })
+      const linked: [string, string][] = [
+        [join(links, '.docker'), join(real, 'docker')],
+        [join(links, '.ssh'), join(real, 'ssh')],
+        [join(links, '.gnupg'), join(real, 'gnupg')],
+        [join(links, '.local', 'share', 'svc'), join(real, 'svc')],
+        [join(links, '.cache', 'x'), join(real, 'x')],
+        [join(deeper, '.ssh', 'cm'), join(realDeeper, 'cm2')],
+        [join(deeper, '.ssh', 'one'), join(realDeeper, 'one', 's')],
+        [join(deeper, '.docker', 'run'), join(realDeeper, 'run2')],
+      ]
+      // Relative links, which bwrap follows where it mounts (it does not follow one to an absolute path).
+      for (const [link, target] of linked) symlinkSync(relative(dirname(link), target), link)
+      for (const socket of realSockets) {
+        const listening = createServer((connection) => connection.end())
+        sockets.push(listening)
+        await new Promise<void>((resolve) => listening.listen(socket, resolve))
+      }
+      // The list as Fieldbook writes it when the agent starts.
+      const linksPaths = fieldbookPaths({ HOME: links }, { isPrivateFolder: () => false })
+      const listed = join(links, '.local', 'share', 'svc', 's.sock')
+      mkdirSync(linksPaths.dataDir, { recursive: true })
+      await writeSocketsFile(linksPaths, [listed])
+      const first = makeHome('hl', { more: { socketsFile: socketsFileOf(linksPaths), extraSockets: [join(links, '.cache', 'x', 'e.sock')] } })
+      const second = makeHome('hm')
+      // Every socket a command finds in the folders the links lead to, and whether it connects to it.
+      const reachAll = (folder: string): string[] => ['sh', '-c', `find "$1" -type s | while read -r s; do "$2" -e "require('net').connect(process.argv[1]).on('connect', () => { console.log(process.argv[1] + ': connected'); process.exit(0) }).on('error', () => {})" "$s"; done`, 'sh', folder, process.execPath]
+      const homes = [[first, real], [second, realDeeper]] as const
+      for (const [home, folder] of homes) expect(await home.script(reachAll(folder))).toEqual({ status: 0, stdout: '', stderr: '' })
+      // A command removes the links (each in a home it may write in), and the next looks again.
+      for (const [link] of linked) {
+        const home = link.startsWith(`${links}/`) ? first : second
+        expect((await home.script(['rm', link])).status, link).toBe(0)
+      }
+      for (const [home, folder] of homes) expect(await home.script(reachAll(folder))).toEqual({ status: 0, stdout: '', stderr: '' })
     })
 
     it("hides Fieldbook's folders, and keeps those on the way in place, where dsh mounts the session at another path too", async () => {

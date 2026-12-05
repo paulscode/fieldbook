@@ -380,7 +380,7 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     expect(run('ask', ['--', 'true'], own)).toEqual({
       status: 1,
       args: [],
-      stderr: `fieldbook-sandbox: ${join(home, '.config', 'fieldbook')} is reached through a link that was not there when the agent started, so the command was not run: if you did not make that link, a command may have, to show Fieldbook's own files to commands\n`,
+      stderr: `fieldbook-sandbox: ${join(home, '.config', 'fieldbook')} is reached through a link that was not there when the agent started, so the command was not run. A command the agent ran may have made it, to show Fieldbook's own files to commands, or you may have: if it was you, start the agent again; if not, remove the link\n`,
     })
     // A link to nothing at all, the same.
     rmSync(join(home, '.config'))

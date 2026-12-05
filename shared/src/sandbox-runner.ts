@@ -63,7 +63,8 @@
 // of those sockets every command fails: setup is to try the script in both settings before it uses it.
 import { posix } from 'node:path'
 import type { CommandsNetwork } from './config.ts'
-import { realFolder } from './own-folders.ts'
+import { lstatSync, readdirSync, statSync } from 'node:fs'
+import { realFolder, realPath } from './own-folders.ts'
 import type { FieldbookPaths } from './paths.ts'
 import { shellQuote } from './shell.ts'
 
@@ -221,6 +222,49 @@ const SERVICE_SOCKETS_IN_HOME = ['.docker/desktop/docker.sock', '.docker/run/doc
  */
 const SOCKET_FOLDERS_IN_HOME = ['.ssh', '.gnupg'] as const
 
+/** A path the script can write as one word: absolute, on one line. */
+function oneLine(path: string): boolean {
+  return posix.isAbsolute(path) && !/[\n\r\0]/.test(path)
+}
+
+/**
+ * Where the home's ssh and gpg folders, and the links in ~/.ssh, lead when the script is made: ~/.ssh's real folder
+ * where it is a link (its sockets and folders hidden as ~/.ssh's are); the real folders of ~/.gnupg and of each link in
+ * ~/.ssh to a folder (each hidden whole where it holds a socket); and the real path of each link in ~/.ssh to a socket.
+ * Only those that differ from the path as written, and that are there.
+ */
+function homeSocketLinks(home: string | undefined): { ssh: string[]; folders: string[]; sockets: string[] } {
+  const ssh: string[] = []
+  const folders: string[] = []
+  const sockets: string[] = []
+  if (home !== undefined) {
+    const written = posix.join(home, '.ssh')
+    const sshReal = realFolder(written)
+    if (sshReal !== written) ssh.push(sshReal)
+    const gnupg = posix.join(home, '.gnupg')
+    if (realFolder(gnupg) !== gnupg) folders.push(realFolder(gnupg))
+    let names: string[] = []
+    try {
+      names = readdirSync(sshReal)
+    } catch {
+      // No ~/.ssh: nothing in it.
+    }
+    for (const name of names) {
+      const entry = posix.join(sshReal, name)
+      try {
+        if (!lstatSync(entry).isSymbolicLink()) continue
+        const target = realPath(entry)
+        const kind = statSync(target)
+        if (kind.isDirectory()) folders.push(target)
+        else if (kind.isSocket()) sockets.push(target)
+      } catch {
+        // A link to nothing: nothing to hide.
+      }
+    }
+  }
+  return { ssh: ssh.filter(oneLine), folders: folders.filter(oneLine), sockets: sockets.filter(oneLine) }
+}
+
 /** Whether the script hides a socket by the rule for the home's ssh and gpg folders, without its being listed. */
 export function hiddenByRule(socket: string, home: string | undefined): boolean {
   if (home === undefined) return false
@@ -307,8 +351,14 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
   if (home !== undefined) word('home', home)
   const listFile = socketsFile === undefined ? undefined : word('socketsFile', socketsFile)
   const found = extraSockets.map((socket) => word('extraSockets', socket))
-  const builtIn = [...SERVICE_SOCKETS, ...(home === undefined ? [] : SERVICE_SOCKETS_IN_HOME.map((socket) => posix.join(home, socket)))].map(shellQuote)
-  const sockets = [...new Set([...builtIn, ...found])]
+  const inHome = home === undefined ? [] : SERVICE_SOCKETS_IN_HOME.map((socket) => posix.join(home, socket))
+  // Where the links of the home lead now, as the script is made (when the agent starts): a command can remove a link
+  // it may write in, and the script would then find no socket at the path through it, while the socket is still
+  // where the link led. So each is hidden there too, as it was then.
+  const linked = homeSocketLinks(home)
+  const recorded = [...[...inHome, ...extraSockets].map(realPath), ...linked.sockets].filter(oneLine)
+  const builtIn = [...SERVICE_SOCKETS, ...inHome].map(shellQuote)
+  const sockets = [...new Set([...builtIn, ...found, ...recorded.map(shellQuote)])]
   // The home's ssh and gpg folders, as patterns the shell expands when the command starts (a pattern that matches
   // nothing stays as it is, and is no socket).
   const [sshFolder, gpgFolder] = home === undefined ? [] : SOCKET_FOLDERS_IN_HOME.map((folder) => `${shellQuote(home)}/${folder}`)
@@ -324,7 +374,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
   const proxyKept = proxySockets !== undefined && !hiddenFolders.some((folder) => isInside(folderPath(proxySockets), folderPath(folder)))
   const kept = [...ownFolders, 'read', ...readable, ...(proxyKept && proxyFolder !== undefined ? ['keep', proxyFolder] : [])]
   // The folders of the sockets the script hides, as they are written in it: kept in place too, where they are.
-  const socketFolders = [...new Set([...SERVICE_SOCKETS, ...(home === undefined ? [] : SERVICE_SOCKETS_IN_HOME.map((socket) => posix.join(home, socket))), ...extraSockets].map((socket) => posix.dirname(socket)))]
+  const socketFolders = [...new Set([...[...SERVICE_SOCKETS, ...inHome, ...extraSockets, ...recorded].map((socket) => posix.dirname(socket)), ...linked.ssh, ...linked.folders])]
   const near = [...socketFolders.map(shellQuote), ...(sshFolder === undefined || gpgFolder === undefined ? [] : [sshFolder, gpgFolder])]
   // What keeps a folder t in place, by its kind: the folders on the way to it, and with keep and near the folder too.
   const pin = [
@@ -336,7 +386,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '    if [ ! -d "$e" ] || ! e=$(cd -P -- "$e" 2>/dev/null && pwd -P); then continue; fi',
     '    t=$e',
     '  elif [ -L "$e" ] || { [ -d "$e" ] && [ "$(cd -P -- "$e" 2>/dev/null && pwd -P)" != "$e" ]; }; then',
-    `    printf 'fieldbook-sandbox: %s is reached through a link that was not there when the agent started, so the command was not run: if you did not make that link, a command may have, to show Fieldbook'"'"'s own files to commands\\n' "$e" >&2`,
+    `    printf 'fieldbook-sandbox: %s is reached through a link that was not there when the agent started, so the command was not run. A command the agent ran may have made it, to show Fieldbook'"'"'s own files to commands, or you may have: if it was you, start the agent again; if not, remove the link\\n' "$e" >&2`,
     '    exit 1',
     '  fi',
     "  # A readable folder is in a hidden one, which is kept where it is with the folders on the way to it.",
@@ -490,6 +540,13 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     `for r in ${READLINK_PATHS.join(' ')}; do`,
     '  if [ -x "$r" ]; then readlink=$r; break; fi',
     'done',
+    "# Where a path leads, links followed, into r: with readlink -f where there is one, else its folder's by cd -P. The",
+    '# sockets are hidden there: bwrap does not follow a link to an absolute path in a place it mounts on.',
+    'real() {',
+    '  if [ -n "$readlink" ] && r=$("$readlink" -f -- "$1") && [ -n "$r" ]; then return 0; fi',
+    '  r=$(cd -P -- "${1%/*}/" 2>/dev/null && pwd -P) || return 1',
+    '  r=${r%/}/${1##*/}',
+    '}',
     `set -- "$@" ${ours.join(' ')}`,
     ...(network === 'allow'
       ? [
@@ -527,7 +584,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
           'set -f',
           'IFS=$nl',
           'for s in $listed; do',
-          '  if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi',
+          '  if [ -S "$s" ] && real "$s"; then set -- "$@" --ro-bind /dev/null "$r"; fi',
           'done',
           "IFS=' '",
           'set +f',
@@ -569,22 +626,25 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     'done',
     '# /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp.',
     `for s in ${sockets.join(' ')}; do`,
-    '  if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi',
+    '  if [ -S "$s" ] && real "$s"; then set -- "$@" --ro-bind /dev/null "$r"; fi',
     'done',
     ...(sshFolder === undefined || gpgFolder === undefined
       ? []
       : [
           "# The home's ssh and gpg sockets: each socket in ~/.ssh as it is now, and each folder in ~/.ssh, and ~/.gnupg,",
-          '# that holds one, whole, so that one made there while the command runs is hidden too.',
-          `for d in ${all(sshFolder)}; do`,
-          '  if [ -d "$d" ] && [ ! -L "$d" ]; then',
+          '# that holds one, whole, so that one made there while the command runs is hidden too; each where it leads, links',
+          "# followed (and those of ~/.ssh's links, and of ~/.ssh and ~/.gnupg, as they were when the agent started).",
+          `for d in ${[sshFolder, ...linked.ssh.map(shellQuote)].map(all).join(' ')}; do`,
+          '  if [ -d "$d" ]; then',
           `    for s in "$d"/* "$d"/.[!.]* "$d"/..?*; do`,
-          '      if [ -S "$s" ]; then set -- "$@" --tmpfs "$d"; break; fi',
+          '      if [ -S "$s" ] && real "$d"; then set -- "$@" --tmpfs "$r"; break; fi',
           '    done',
-          '  elif [ -S "$d" ]; then set -- "$@" --ro-bind /dev/null "$d"; fi',
+          '  elif [ -S "$d" ] && real "$d"; then set -- "$@" --ro-bind /dev/null "$r"; fi',
           'done',
-          `for s in ${all(gpgFolder)}; do`,
-          `  if [ -S "$s" ] && [ ! -L ${gpgFolder} ]; then set -- "$@" --tmpfs ${gpgFolder}; break; fi`,
+          `for d in ${[gpgFolder, ...linked.folders.map(shellQuote)].join(' ')}; do`,
+          `  for s in "$d"/* "$d"/.[!.]* "$d"/..?*; do`,
+          '    if [ -S "$s" ] && real "$d"; then set -- "$@" --tmpfs "$r"; break; fi',
+          '  done',
           'done',
         ]),
     "# Fieldbook's own folders, each an empty folder (one that is not there has nothing to hide), and in them the",

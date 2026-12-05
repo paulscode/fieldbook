@@ -299,6 +299,13 @@
         for r in /usr/bin/readlink /bin/readlink /run/current-system/sw/bin/readlink /run/current-system/profile/bin/readlink; do
           if [ -x "$r" ]; then readlink=$r; break; fi
         done
+        # Where a path leads, links followed, into r: with readlink -f where there is one, else its folder's by cd -P. The
+        # sockets are hidden there: bwrap does not follow a link to an absolute path in a place it mounts on.
+        real() {
+          if [ -n "$readlink" ] && r=$("$readlink" -f -- "$1") && [ -n "$r" ]; then return 0; fi
+          r=$(cd -P -- "${1%/*}/" 2>/dev/null && pwd -P) || return 1
+          r=${r%/}/${1##*/}
+        }
         set -- "$@" --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY --unsetenv GPG_AGENT_INFO --unsetenv NODE_EXTRA_CA_CERTS --new-session --unshare-ipc --tmpfs /tmp --tmpfs /run --ro-bind-try /run/current-system /run/current-system --ro-bind-try /run/wrappers /run/wrappers --ro-bind-try /run/setuid-programs /run/setuid-programs --ro-bind-try /run/opengl-driver /run/opengl-driver --ro-bind-try /run/systemd/resolve /run/systemd/resolve --ro-bind-try /run/avahi-daemon/socket /run/avahi-daemon/socket
         # And the file /etc/resolv.conf leads to, where that is in /run.
         if [ -n "$readlink" ] && conf=$("$readlink" -f /etc/resolv.conf); then
@@ -331,7 +338,7 @@
             if [ ! -d "$e" ] || ! e=$(cd -P -- "$e" 2>/dev/null && pwd -P); then continue; fi
             t=$e
           elif [ -L "$e" ] || { [ -d "$e" ] && [ "$(cd -P -- "$e" 2>/dev/null && pwd -P)" != "$e" ]; }; then
-            printf 'fieldbook-sandbox: %s is reached through a link that was not there when the agent started, so the command was not run: if you did not make that link, a command may have, to show Fieldbook'"'"'s own files to commands\n' "$e" >&2
+            printf 'fieldbook-sandbox: %s is reached through a link that was not there when the agent started, so the command was not run. A command the agent ran may have made it, to show Fieldbook'"'"'s own files to commands, or you may have: if it was you, start the agent again; if not, remove the link\n' "$e" >&2
             exit 1
           fi
           # A readable folder is in a hidden one, which is kept where it is with the folders on the way to it.
@@ -391,19 +398,22 @@
         done
         # /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp.
         for s in '/var/snap/lxd/common/lxd/unix.socket' '/var/lib/incus/unix.socket' '/var/guix/daemon-socket/socket' '/nix/var/nix/daemon-socket/socket' '/home/you/.docker/desktop/docker.sock' '/home/you/.docker/run/docker.sock'; do
-          if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi
+          if [ -S "$s" ] && real "$s"; then set -- "$@" --ro-bind /dev/null "$r"; fi
         done
         # The home's ssh and gpg sockets: each socket in ~/.ssh as it is now, and each folder in ~/.ssh, and ~/.gnupg,
-        # that holds one, whole, so that one made there while the command runs is hidden too.
+        # that holds one, whole, so that one made there while the command runs is hidden too; each where it leads, links
+        # followed (and those of ~/.ssh's links, and of ~/.ssh and ~/.gnupg, as they were when the agent started).
         for d in '/home/you'/.ssh/* '/home/you'/.ssh/.[!.]* '/home/you'/.ssh/..?*; do
-          if [ -d "$d" ] && [ ! -L "$d" ]; then
+          if [ -d "$d" ]; then
             for s in "$d"/* "$d"/.[!.]* "$d"/..?*; do
-              if [ -S "$s" ]; then set -- "$@" --tmpfs "$d"; break; fi
+              if [ -S "$s" ] && real "$d"; then set -- "$@" --tmpfs "$r"; break; fi
             done
-          elif [ -S "$d" ]; then set -- "$@" --ro-bind /dev/null "$d"; fi
+          elif [ -S "$d" ] && real "$d"; then set -- "$@" --ro-bind /dev/null "$r"; fi
         done
-        for s in '/home/you'/.gnupg/* '/home/you'/.gnupg/.[!.]* '/home/you'/.gnupg/..?*; do
-          if [ -S "$s" ] && [ ! -L '/home/you'/.gnupg ]; then set -- "$@" --tmpfs '/home/you'/.gnupg; break; fi
+        for d in '/home/you'/.gnupg; do
+          for s in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+            if [ -S "$s" ] && real "$d"; then set -- "$@" --tmpfs "$r"; break; fi
+          done
         done
         # Fieldbook's own folders, each an empty folder (one that is not there has nothing to hide), and in them the
         # copies of Node and dsh that dsh runs its workflow worker with, read-only.

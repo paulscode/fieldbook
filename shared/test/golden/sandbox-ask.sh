@@ -70,6 +70,13 @@ readlink=''
 for r in /usr/bin/readlink /bin/readlink /run/current-system/sw/bin/readlink /run/current-system/profile/bin/readlink; do
   if [ -x "$r" ]; then readlink=$r; break; fi
 done
+# Where a path leads, links followed, into r: with readlink -f where there is one, else its folder's by cd -P. The
+# sockets are hidden there: bwrap does not follow a link to an absolute path in a place it mounts on.
+real() {
+  if [ -n "$readlink" ] && r=$("$readlink" -f -- "$1") && [ -n "$r" ]; then return 0; fi
+  r=$(cd -P -- "${1%/*}/" 2>/dev/null && pwd -P) || return 1
+  r=${r%/}/${1##*/}
+}
 set -- "$@" --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY --unsetenv GPG_AGENT_INFO --unsetenv NODE_EXTRA_CA_CERTS --new-session --unshare-ipc --tmpfs /tmp --tmpfs /run --ro-bind-try /run/current-system /run/current-system --ro-bind-try /run/wrappers /run/wrappers --ro-bind-try /run/setuid-programs /run/setuid-programs --ro-bind-try /run/opengl-driver /run/opengl-driver --unshare-net
 # eval reads only "$@" and ${<number>}, never a path itself, so no path can become part of a command.
 for p in $again; do
@@ -98,7 +105,7 @@ for t in '/home/YOU/.local/share/fieldbook' '/home/YOU/.config/fieldbook' '/home
     if [ ! -d "$e" ] || ! e=$(cd -P -- "$e" 2>/dev/null && pwd -P); then continue; fi
     t=$e
   elif [ -L "$e" ] || { [ -d "$e" ] && [ "$(cd -P -- "$e" 2>/dev/null && pwd -P)" != "$e" ]; }; then
-    printf 'fieldbook-sandbox: %s is reached through a link that was not there when the agent started, so the command was not run: if you did not make that link, a command may have, to show Fieldbook'"'"'s own files to commands\n' "$e" >&2
+    printf 'fieldbook-sandbox: %s is reached through a link that was not there when the agent started, so the command was not run. A command the agent ran may have made it, to show Fieldbook'"'"'s own files to commands, or you may have: if it was you, start the agent again; if not, remove the link\n' "$e" >&2
     exit 1
   fi
   # A readable folder is in a hidden one, which is kept where it is with the folders on the way to it.
@@ -158,7 +165,7 @@ for p in $writable; do
 done
 # /dev/null in place of the sockets of services that run what they are asked to, outside /run and /tmp.
 for s in '/var/snap/lxd/common/lxd/unix.socket' '/var/lib/incus/unix.socket' '/var/guix/daemon-socket/socket' '/nix/var/nix/daemon-socket/socket'; do
-  if [ -S "$s" ]; then set -- "$@" --ro-bind /dev/null "$s"; fi
+  if [ -S "$s" ] && real "$s"; then set -- "$@" --ro-bind /dev/null "$r"; fi
 done
 # Fieldbook's own folders, each an empty folder (one that is not there has nothing to hide), and in them the
 # copies of Node and dsh that dsh runs its workflow worker with, read-only.
