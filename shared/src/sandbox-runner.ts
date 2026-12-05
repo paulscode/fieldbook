@@ -46,6 +46,11 @@
 //   folder the script reads at each start (so that one they add needs no new patch). Each where it is a socket when the
 //   command starts; any other socket outside /run and /tmp stays in reach, one made after the last search until
 //   doctor searches again;
+// - before those, each folder on the way to one of Fieldbook's own that is in a folder commands may write in (a
+//   session in the home folder: ~/.config, ~/.local/share), mounted on itself, so that no command can rename or remove
+//   it: one that moved ~/.config aside would have the next command find no ~/.config/fieldbook to hide, and read it
+//   where it went. And where one of Fieldbook's folders, or the way to it, is now reached through a link that was not
+//   there when the agent started, the command is not run: the script would hide what the link leads to;
 // - last, each of Fieldbook's own folders as an empty folder: data (the token, the secret of dsh's web UI, every
 //   session's transcript and checkpoints), configuration, state, cache and run (the agent's sign-in URL), with only
 //   Fieldbook's copies of Node and dsh readable in them, which dsh runs its workflow worker in the sandbox with.
@@ -176,6 +181,12 @@ function realFolder(folder: string): string {
   }
 }
 
+/** A folder's path with `.`, `..`, doubled slashes and a slash at the end taken out, as the script compares paths. */
+function folderPath(folder: string): string {
+  const normal = posix.normalize(folder)
+  return normal.length > 1 && normal.endsWith('/') ? normal.slice(0, -1) : normal
+}
+
 /** Whether `path` is in `folder`, comparing whole names. */
 function isInside(path: string, folder: string): boolean {
   return path.startsWith(folder.endsWith('/') ? folder : `${folder}/`)
@@ -296,13 +307,13 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
   if (!(['ask', 'allow', 'per-site', 'every-site'] as const).includes(network)) throw new Error('sandboxRunnerScript: network must be "per-site", "every-site", "ask" or "allow".')
   const proxied = network === 'per-site' || network === 'every-site'
   if (proxied && options.proxy === undefined) throw new Error('sandboxRunnerScript: per-site and every-site need the proxy folder and the Node to run the forwarder with.')
-  const proxyFolder = proxied && options.proxy !== undefined ? word('proxy', posix.normalize(options.proxy.socketsDir)) : undefined
+  const proxyFolder = proxied && options.proxy !== undefined ? word('proxy', folderPath(options.proxy.socketsDir)) : undefined
   const forwarderNode = proxied && options.proxy !== undefined ? word('proxy', options.proxy.nodePath) : undefined
   const bwrap = word('bwrapPath', bwrapPath)
-  const ownFolders = hiddenFolders.map((folder) => word('hiddenFolders', posix.normalize(folder)))
+  const ownFolders = hiddenFolders.map((folder) => word('hiddenFolders', folderPath(folder)))
   const readable = readableFolders.map((folder) => {
-    const quoted = word('readableFolders', posix.normalize(folder))
-    if (!hiddenFolders.some((hiddenFolder) => isInside(posix.normalize(folder), posix.normalize(hiddenFolder)))) {
+    const quoted = word('readableFolders', folderPath(folder))
+    if (!hiddenFolders.some((hiddenFolder) => isInside(folderPath(folder), folderPath(hiddenFolder)))) {
       throw new Error('sandboxRunnerScript: each of readableFolders must be in one of hiddenFolders.')
     }
     return quoted
@@ -321,6 +332,51 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
   // The system's folders the script mounts empty, and so the destinations of dsh's mounts to make again after.
   const emptied = ['/tmp', '/run']
   const again = (folders: readonly string[]): string[] => folders.flatMap((folder) => ['--ro-bind-try', folder, folder])
+  // Each of Fieldbook's folders with what it is to the script: hidden (an empty folder in its place), readable (mounted
+  // read-only in a hidden one), or only kept where it is (the proxy's folder, where it is in no hidden one).
+  const proxySockets = proxied ? options.proxy?.socketsDir : undefined
+  const proxyKept = proxySockets !== undefined && !hiddenFolders.some((folder) => isInside(folderPath(proxySockets), folderPath(folder)))
+  const kept = [...ownFolders, 'read', ...readable, ...(proxyKept && proxyFolder !== undefined ? ['keep', proxyFolder] : [])]
+  const pinned = [
+    "# A command may rename or remove what is in a folder it may write in. Were one of Fieldbook's folders, or a folder",
+    '# on the way to one, in such a folder (a session in the home folder: ~/.config, ~/.local/share), a command could',
+    '# move it aside, and the next command would find nothing to hide where it was, and read it, or change Fieldbook\'s',
+    '# Node, where it went. So each folder on the way to one of them that is in a folder commands may write in is mounted',
+    '# on itself, before anything else is mounted in it: a mount point cannot be renamed or removed. The folders',
+    '# commands may write in are compared by what they are (-ef), so that one reached by another path counts too. dsh',
+    '# mounts nothing read-only in them, so mounting a folder of one again, writable, gives no more than they did.',
+    "# Each of Fieldbook's folders, or the part of the way to it that is there, must be a folder reached without a link:",
+    '# sandboxFolders follows links when the agent starts, so a link there now was made since, most likely by a command,',
+    '# to have the script hide something else, and the command does not run. One that is not there has nothing in it.',
+    'kind=hide',
+    `for t in ${kept.join(' ')}; do`,
+    '  case $t in read | keep) kind=$t; continue ;; esac',
+    '  e=$t',
+    '  while [ -n "$e" ] && [ ! -e "$e" ] && [ ! -L "$e" ]; do e=${e%/*}; done',
+    '  e=${e:-/}',
+    '  if [ -L "$e" ] || { [ -d "$e" ] && [ "$(cd -P -- "$e" 2>/dev/null && pwd -P)" != "$e" ]; }; then',
+    `    printf 'fieldbook-sandbox: %s is reached through a link that was not there when the agent started, so the command was not run: if you did not make that link, a command may have, to show Fieldbook'"'"'s own files to commands\\n' "$e" >&2`,
+    '    exit 1',
+    '  fi',
+    "  # A readable folder is in a hidden one, which is kept where it is with the folders on the way to it.",
+    '  if [ ! -d "$e" ] || [ $kind = read ]; then continue; fi',
+    '  # Each folder u, from the deepest that is there up, is in a folder commands may write in when a folder v above it is one.',
+    "  u=${e%/}",
+    '  while [ -n "$u" ]; do',
+    '    v=$u',
+    '    while [ -n "$v" ]; do',
+    '      v=${v%/*}',
+    '      for p in $writable; do',
+    '        eval "from=\\${$((m + p + 1))}; to=\\${$((m + p + 2))}"',
+    '        if [ "${v:-/}" -ef "$from" ]; then',
+    '          if [ "$u" != "$t" ] || [ $kind = keep ]; then set -- "$@" --bind "$u" "${to%/}${u#"$v"}"; fi',
+    '        fi',
+    '      done',
+    '    done',
+    '    u=${u%/*}',
+    '  done',
+    'done',
+  ]
   const ours = [
     ...UNSET_VARIABLES.flatMap((name) => ['--unsetenv', name]),
     '--new-session',
@@ -424,6 +480,11 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
           'fi',
         ]
       : []),
+    '# eval reads only "$@" and ${<number>}, never a path itself, so no path can become part of a command.',
+    'for p in $again; do',
+    '  eval "set -- \\"\\$@\\" \\"\\${$((m + p))}\\" \\"\\${$((m + p + 1))}\\" \\"\\${$((m + p + 2))}\\""',
+    'done',
+    ...pinned,
     ...(listFile === undefined
       ? []
       : [
@@ -440,10 +501,6 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
           'done',
           'exec 3<&-',
         ]),
-    '# eval reads only "$@" and ${<number>}, never a path itself, so no path can become part of a command.',
-    'for p in $again; do',
-    '  eval "set -- \\"\\$@\\" \\"\\${$((m + p))}\\" \\"\\${$((m + p + 1))}\\" \\"\\${$((m + p + 2))}\\""',
-    'done',
     "# The protected files and folders of each folder commands may write in. Each is opened on a descriptor, and mounted",
     "# from it only if the descriptor is open on that very path, not on what a link there leads to.",
     "# The descriptors still free, each followed by a space; and the ones used, as the redirections that close them.",
@@ -501,8 +558,18 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
         ]),
     "# Fieldbook's own folders, each an empty folder (one that is not there has nothing to hide), and in them the",
     '# copies of Node and dsh that dsh runs its workflow worker with, read-only.',
+    '# Each also where a folder commands may write in, reached by another path, shows it.',
     `for f in ${ownFolders.join(' ')}; do`,
-    '  if [ -d "$f" ]; then set -- "$@" --tmpfs "$f"; fi',
+    '  if [ ! -d "$f" ]; then continue; fi',
+    '  set -- "$@" --tmpfs "$f"',
+    '  v=$f',
+    '  while [ -n "$v" ]; do',
+    '    v=${v%/*}',
+    '    for p in $writable; do',
+    '      eval "from=\\${$((m + p + 1))}; to=\\${$((m + p + 2))}"',
+    '      if [ "${v:-/}" -ef "$from" ] && [ "${to%/}${f#"$v"}" != "$f" ]; then set -- "$@" --tmpfs "${to%/}${f#"$v"}"; fi',
+    '    done',
+    '  done',
     'done',
     `set -- "$@"${readable.map((folder) => ` --ro-bind-try ${folder} ${folder}`).join('')}${proxied ? '' : ' --'}`,
     ...(proxyFolder === undefined || forwarderNode === undefined

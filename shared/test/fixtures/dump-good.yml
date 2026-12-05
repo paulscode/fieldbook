@@ -322,6 +322,70 @@
           eval "set -- \"\$@\" \"\${$((m + p))}\" \"\${$((m + p + 1))}\" \"\${$((m + p + 2))}\""
         done
 
+        # A command may rename or remove what is in a folder it may write in.
+        Were one of Fieldbook's folders, or a folder
+
+        # on the way to one, in such a folder (a session in the home folder:
+        ~/.config, ~/.local/share), a command could
+
+        # move it aside, and the next command would find nothing to hide where
+        it was, and read it, or change Fieldbook's
+
+        # Node, where it went. So each folder on the way to one of them that is
+        in a folder commands may write in is mounted
+
+        # on itself, before anything else is mounted in it: a mount point cannot
+        be renamed or removed. The folders
+
+        # commands may write in are compared by what they are (-ef), so that one
+        reached by another path counts too. dsh
+
+        # mounts nothing read-only in them, so mounting a folder of one again,
+        writable, gives no more than they did.
+
+        # Each of Fieldbook's folders, or the part of the way to it that is
+        there, must be a folder reached without a link:
+
+        # sandboxFolders follows links when the agent starts, so a link there
+        now was made since, most likely by a command,
+
+        # to have the script hide something else, and the command does not run.
+        One that is not there has nothing in it.
+
+        kind=hide
+
+        for t in '/home/YOU/.local/share/fieldbook'
+        '/home/YOU/.config/fieldbook' '/home/YOU/.local/state/fieldbook'
+        '/home/YOU/.cache/fieldbook' read
+        '/home/YOU/.local/share/fieldbook/node'
+        '/home/YOU/.local/share/fieldbook/dsh'; do
+          case $t in read | keep) kind=$t; continue ;; esac
+          e=$t
+          while [ -n "$e" ] && [ ! -e "$e" ] && [ ! -L "$e" ]; do e=${e%/*}; done
+          e=${e:-/}
+          if [ -L "$e" ] || { [ -d "$e" ] && [ "$(cd -P -- "$e" 2>/dev/null && pwd -P)" != "$e" ]; }; then
+            printf 'fieldbook-sandbox: %s is reached through a link that was not there when the agent started, so the command was not run: if you did not make that link, a command may have, to show Fieldbook'"'"'s own files to commands\n' "$e" >&2
+            exit 1
+          fi
+          # A readable folder is in a hidden one, which is kept where it is with the folders on the way to it.
+          if [ ! -d "$e" ] || [ $kind = read ]; then continue; fi
+          # Each folder u, from the deepest that is there up, is in a folder commands may write in when a folder v above it is one.
+          u=${e%/}
+          while [ -n "$u" ]; do
+            v=$u
+            while [ -n "$v" ]; do
+              v=${v%/*}
+              for p in $writable; do
+                eval "from=\${$((m + p + 1))}; to=\${$((m + p + 2))}"
+                if [ "${v:-/}" -ef "$from" ]; then
+                  if [ "$u" != "$t" ] || [ $kind = keep ]; then set -- "$@" --bind "$u" "${to%/}${u#"$v"}"; fi
+                fi
+              done
+            done
+            u=${u%/*}
+          done
+        done
+
         # The protected files and folders of each folder commands may write in.
         Each is opened on a descriptor, and mounted
 
@@ -402,10 +466,22 @@
         # copies of Node and dsh that dsh runs its workflow worker with,
         read-only.
 
+        # Each also where a folder commands may write in, reached by another
+        path, shows it.
+
         for f in '/home/YOU/.local/share/fieldbook'
         '/home/YOU/.config/fieldbook' '/home/YOU/.local/state/fieldbook'
         '/home/YOU/.cache/fieldbook'; do
-          if [ -d "$f" ]; then set -- "$@" --tmpfs "$f"; fi
+          if [ ! -d "$f" ]; then continue; fi
+          set -- "$@" --tmpfs "$f"
+          v=$f
+          while [ -n "$v" ]; do
+            v=${v%/*}
+            for p in $writable; do
+              eval "from=\${$((m + p + 1))}; to=\${$((m + p + 2))}"
+              if [ "${v:-/}" -ef "$from" ] && [ "${to%/}${f#"$v"}" != "$f" ]; then set -- "$@" --tmpfs "${to%/}${f#"$v"}"; fi
+            done
+          done
         done
 
         set -- "$@" --ro-bind-try '/home/YOU/.local/share/fieldbook/node'
