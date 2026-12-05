@@ -1,0 +1,313 @@
+// The Windows sandbox runner (shared/windows/fieldbook-sandbox.mjs) and dsh's command for it (src/windows/runner.ts):
+// everything it decides before Windows is asked anything, on any system. What Windows then does with it (the account,
+// the private desktop, the restricted token) needs Windows itself: test/windows/runner/, run on the Windows VM.
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+import {
+  choosePowerShell, commandEnvironment, commandLine, decodeOptions, desktopSid, environmentBlock, FAILURE_STATUS, isPlainWindowsPath, isSid,
+  NAME, PAYLOAD_VARIABLE, parseDshArguments, profileVariables, projectWriteSid as runnerProjectSid, quoteArgument, readPayload, readProxy,
+  runner, RunnerError, stage2, stage2Environment, windowsPowerShell,
+} from '../windows/fieldbook-sandbox.mjs'
+import {
+  isWindowsRunner, projectWriteSid, WINDOWS_FAILURE_SIGNATURES, WINDOWS_RUNNER_NAME, windowsKoffiFolder, windowsRunnerArgument, windowsRunnerCommand,
+  windowsRunnerPath, windowsSandboxAccounts,
+} from '../src/windows/runner.ts'
+import type { WindowsRunnerOptions } from '../src/windows/runner.ts'
+import { WINDOWS_RUNNER_SHA256, WINDOWS_RUNNER_SOURCE } from '../src/windows/runner-digest.ts'
+
+const RUNNER = new URL('../windows/fieldbook-sandbox.mjs', import.meta.url)
+const DATA = 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data'
+const OPTIONS: WindowsRunnerOptions = {
+  kind: 'windows',
+  nodePath: `${DATA}\\node\\node.exe`,
+  scriptPath: windowsRunnerPath(DATA),
+  koffiFolder: windowsKoffiFolder(`${DATA}\\dsh\\0.2.2-rc.5`),
+  accounts: windowsSandboxAccounts('C:\\Users\\you\\AppData\\Local\\Fieldbook\\config'),
+  network: 'ask',
+}
+/** dsh 0.2.2-rc.5's arguments (sandbox-local's bwrapProfileArgs) for workspace-write, then a command. */
+const FIXED = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent']
+const PROJECT = 'C:\\Users\\you\\src\\project'
+const PWSH = ['C:\\Program Files\\PowerShell\\7\\pwsh.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', 'echo "hi"']
+const WRITE = [...FIXED, '--tmpfs', '/tmp', '--bind', PROJECT, PROJECT, '--', ...PWSH]
+
+/** The message of the RunnerError a call throws. */
+function refusal(call: () => unknown): string {
+  try {
+    call()
+  } catch (error) {
+    expect(error).toBeInstanceOf(RunnerError)
+    return (error as Error).message
+  }
+  throw new Error('it did not refuse')
+}
+
+describe("dsh's command for the runner", () => {
+  it('is Fieldbook\'s Node, the installed runner, and its options as one base64url argument', () => {
+    const command = windowsRunnerCommand(OPTIONS)
+    expect(command.slice(0, 2)).toEqual([`${DATA}\\node\\node.exe`, `${DATA}\\windows\\${WINDOWS_RUNNER_NAME}`])
+    expect(command[2]).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(decodeOptions(command[2])).toEqual({
+      account: 'fieldbook-sandbox',
+      passwordFile: 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\config\\fieldbook-sandbox.dpapi',
+      node: `${DATA}\\node\\node.exe`,
+      koffi: `${DATA}\\dsh\\0.2.2-rc.5\\node_modules\\koffi`,
+      network: 'ask',
+    })
+    expect(isWindowsRunner(OPTIONS)).toBe(true)
+    expect(isWindowsRunner({ bwrapPath: '/usr/bin/bwrap' })).toBe(false)
+    expect(WINDOWS_FAILURE_SIGNATURES).toEqual([`${NAME}: `])
+  })
+
+  it('runs commands as the account with the network only for "allow", and gives the proxy folder for the proxied settings', () => {
+    expect(decodeOptions(windowsRunnerArgument({ ...OPTIONS, network: 'allow' })).account).toBe('fieldbook-sandboxnet')
+    // Windows' own limit on a local account's name.
+    for (const name of [OPTIONS.accounts.offline.name, OPTIONS.accounts.online.name]) expect(name.length).toBeLessThanOrEqual(20)
+    for (const network of ['per-site', 'every-site'] as const) {
+      const options = decodeOptions(windowsRunnerArgument({ ...OPTIONS, network, proxy: { portsDir: `${DATA}\\proxy` } }))
+      expect(options).toMatchObject({ account: 'fieldbook-sandbox', network, proxy: { portsDir: `${DATA}\\proxy` } })
+      expect(() => windowsRunnerArgument({ ...OPTIONS, network })).toThrow(/proxy ports/)
+    }
+  })
+
+  it('refuses a path that is not a plain absolute one, and an account name that is not plain', () => {
+    for (const bad of ['node.exe', '\\\\server\\share\\node.exe', '\\\\?\\C:\\node.exe', 'C:/x/node.exe', 'C:\\x\\..\\node.exe', 'C:\\x\\.\\y', 'C:\\a"b', 'C:\\a\nb', 'C:\\x:stream']) {
+      expect(() => windowsRunnerCommand({ ...OPTIONS, nodePath: bad })).toThrow(/plain absolute path/)
+    }
+    expect(() => windowsRunnerCommand({ ...OPTIONS, accounts: { ...OPTIONS.accounts, offline: { name: 'a b', passwordFile: 'C:\\p' } } })).toThrow(/plain name/)
+    expect(() => windowsRunnerCommand({ ...OPTIONS, network: 'open' as never })).toThrow(/network must be/)
+  })
+
+  it("is the runner's options as the runner reads them, and nothing else", () => {
+    for (const bad of [undefined, '', 'not base64!', Buffer.from('{"v":2}').toString('base64url'), Buffer.from('[]').toString('base64url')]) {
+      expect(refusal(() => decodeOptions(bad))).toMatch(/options/)
+    }
+    const good = JSON.parse(Buffer.from(windowsRunnerArgument(OPTIONS), 'base64url').toString('utf8')) as Record<string, unknown>
+    const encode = (value: object): string => Buffer.from(JSON.stringify(value)).toString('base64url')
+    expect(refusal(() => decodeOptions(encode({ ...good, account: '..\\x' })))).toMatch(/account/)
+    expect(refusal(() => decodeOptions(encode({ ...good, node: 'node' })))).toMatch(/node in its options/)
+    expect(refusal(() => decodeOptions(encode({ ...good, network: 'per-site' })))).toMatch(/proxy ports/)
+    expect(refusal(() => decodeOptions(encode({ ...good, network: 'everything' })))).toMatch(/network/)
+  })
+})
+
+describe('the installed runner', () => {
+  it('is the file this Fieldbook was built with (scripts/windows-runner-digest.mjs keeps the two together)', () => {
+    const bytes = readFileSync(RUNNER)
+    expect(WINDOWS_RUNNER_SOURCE).toBe(bytes.toString('utf8'))
+    expect(WINDOWS_RUNNER_SHA256).toBe(createHash('sha256').update(bytes).digest('hex'))
+  })
+})
+
+describe("dsh's arguments", () => {
+  it('takes exactly what dsh 0.2.2-rc.5 gives: the folders commands may write in, and the command', () => {
+    expect(parseDshArguments(WRITE)).toEqual({ writable: [PROJECT], command: PWSH })
+    // read-only: no --tmpfs, no --bind.
+    expect(parseDshArguments([...FIXED, '--', ...PWSH])).toEqual({ writable: [], command: PWSH })
+    // More than one folder, a backslash at the end dropped, the same folder in another case once.
+    const other = 'D:\\extra\\'
+    expect(parseDshArguments([...FIXED, '--tmpfs', '/tmp', '--bind', PROJECT, PROJECT, '--bind', other, other, '--bind', PROJECT.toUpperCase(), PROJECT.toUpperCase(), '--', 'cmd.exe']).writable).toEqual([PROJECT, 'D:\\extra'])
+  })
+
+  it('refuses anything else, so that no command runs with less than it was meant to', () => {
+    const cases: string[][] = [
+      [],
+      ['--', ...PWSH],
+      [...FIXED.slice(0, -1), '--', ...PWSH],
+      [...FIXED, '--share-net', '--', ...PWSH],
+      [...FIXED, '--tmpfs', '/var/tmp', '--bind', PROJECT, PROJECT, '--', ...PWSH],
+      [...FIXED, '--tmpfs', '/tmp', '--', ...PWSH],
+      [...FIXED, '--tmpfs', '/tmp', '--bind', PROJECT, 'C:\\other', '--', ...PWSH],
+      [...FIXED, '--tmpfs', '/tmp', '--bind', PROJECT, PROJECT, '--ro-bind', 'C:\\x', 'C:\\x', '--', ...PWSH],
+      [...FIXED, '--tmpfs', '/tmp', '--bind', PROJECT, PROJECT],
+      [...FIXED, '--tmpfs', '/tmp', '--bind', PROJECT, PROJECT, '--'],
+      [...FIXED, '--bind', PROJECT, PROJECT, '--', ...PWSH],
+    ]
+    for (const args of cases) expect(refusal(() => parseDshArguments(args))).toBe("dsh's arguments are not the ones it knows, so the command was not run")
+    for (const folder of ['/home/you/project', 'project', 'C:\\x\\..\\y', '\\\\server\\share', 'C:/x']) {
+      expect(refusal(() => parseDshArguments([...FIXED, '--tmpfs', '/tmp', '--bind', folder, folder, '--', 'cmd.exe']))).toMatch(/not a plain absolute path/)
+    }
+    for (const folder of ['C:\\', 'd:\\']) expect(refusal(() => parseDshArguments([...FIXED, '--tmpfs', '/tmp', '--bind', folder, folder, '--', 'cmd.exe']))).toMatch(/top of a drive/)
+  })
+
+  it('accepts plain drive paths only', () => {
+    expect(isPlainWindowsPath('C:\\')).toBe(true)
+    expect(isPlainWindowsPath('C:\\Users\\you\\My Project (2)\\x.txt')).toBe(true)
+    expect(isPlainWindowsPath('C:\\a\\')).toBe(true)
+    for (const bad of ['C:', 'C:x', 'C:\\a\\\\b', 'C:\\a|b', 'C:\\a*', 'C:\\a?', 'C:\\<a>', 'C:\\a\u0001', 'CC:\\a', 42]) expect(isPlainWindowsPath(bad)).toBe(false)
+  })
+})
+
+describe('the SIDs', () => {
+  it("gives each folder one SID of its own, whatever its case and closing backslash, the same in the runner and Fieldbook's core", () => {
+    const sid = projectWriteSid(PROJECT)
+    expect(sid).toMatch(/^S-1-4-\d+-\d+-2$/)
+    expect(isSid(sid)).toBe(true)
+    for (const same of [PROJECT.toUpperCase(), `${PROJECT}\\`, PROJECT]) {
+      expect(projectWriteSid(same)).toBe(sid)
+      expect(runnerProjectSid(same)).toBe(sid)
+    }
+    expect(projectWriteSid('C:\\Users\\you\\src\\other')).not.toBe(sid)
+    expect(runnerProjectSid('C:\\')).toBe(projectWriteSid('C:\\'))
+  })
+
+  it("gives each command's desktop a SID at random, apart from the projects'", () => {
+    expect(desktopSid()).toMatch(/^S-1-4-\d+-\d+-3$/)
+    expect(desktopSid(Buffer.alloc(8))).toBe('S-1-4-1-1-3')
+    expect(desktopSid()).not.toBe(desktopSid())
+    for (const bad of ['S-1', 'S-1-4', 'S-1-4-x', 'S-1-1-0; D:', '']) expect(isSid(bad)).toBe(false)
+  })
+})
+
+describe('command lines', () => {
+  it('quotes each argument as the C runtime, Node and PowerShell split them back', () => {
+    expect(quoteArgument('plain')).toBe('plain')
+    expect(quoteArgument('')).toBe('""')
+    expect(quoteArgument('two words')).toBe('"two words"')
+    expect(quoteArgument('say "hi"')).toBe('"say \\"hi\\""')
+    expect(quoteArgument('C:\\path with space\\')).toBe('"C:\\path with space\\\\"')
+    expect(quoteArgument('a\\\\"b')).toBe('"a\\\\\\\\\\"b"')
+    expect(quoteArgument('back\\slash')).toBe('back\\slash')
+  })
+
+  it("names the program by its own rules, and refuses one with a quote, or a line longer than Windows' limit", () => {
+    expect(commandLine(PWSH)).toBe('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoLogo -NoProfile -NonInteractive -Command "echo \\"hi\\""')
+    expect(commandLine(['C:\\x\\node.exe', 'a b'])).toBe('C:\\x\\node.exe "a b"')
+    expect(refusal(() => commandLine(['C:\\a"b.exe']))).toMatch(/double quote/)
+    expect(refusal(() => commandLine([]))).toMatch(/no program/)
+    expect(refusal(() => commandLine(['cmd.exe', 'x'.repeat(32767)]))).toMatch(/longer than Windows allows/)
+    expect(refusal(() => commandLine(['C:\\n\\node.exe', 'x'.repeat(1100)], 1024))).toMatch(/longer/)
+  })
+
+  it('writes an environment block: sorted without regard to case, UTF-16, each ended by a NUL, then one more', () => {
+    const block = environmentBlock({ b: '2', A: '1', 'C=D': 'x', '=C:': 'C:\\', E: 'a\0b', Path: 'C:\\x;C:\\é' })
+    expect(block.toString('utf16le')).toBe('A=1\0b=2\0Path=C:\\x;C:\\é\0\0')
+    expect(environmentBlock({}).toString('utf16le')).toBe('\0')
+  })
+})
+
+describe("the session's proxy", () => {
+  const files: Record<string, string> = {
+    'C:\\fb\\proxy\\s-1': `8123 ${'a'.repeat(64)}\n`,
+    'C:\\fb\\proxy\\s-2': `70000 ${'a'.repeat(64)}`,
+    'C:\\fb\\proxy\\s-3': `8123 ${'A'.repeat(64)}`,
+    'C:\\fb\\proxy\\s-4': `8123 ${'a'.repeat(63)}`,
+  }
+  const read = (file: string): string => {
+    const text = files[file]
+    if (text === undefined) throw new Error('ENOENT')
+    return text
+  }
+  it("reads its port and secret by the session's ID, from a plain file in the proxy folder", () => {
+    expect(readProxy('C:\\fb\\proxy', 's-1', read)).toEqual({ port: 8123, secret: 'a'.repeat(64) })
+  })
+  it('has none for a missing or odd file, or an ID that is not a plain name', () => {
+    for (const id of ['s-2', 's-3', 's-4', 's-5', undefined, '', '..\\x', 'a/b', 'x'.repeat(65)]) expect(readProxy('C:\\fb\\proxy', id, read)).toBeUndefined()
+    expect(readProxy('C:\\fb\\proxy', 's-1', () => undefined)).toBeUndefined()
+  })
+})
+
+describe("the command's environment", () => {
+  const person = {
+    Path: 'C:\\Windows\\system32;C:\\Users\\you\\AppData\\Local\\Programs\\x',
+    USERPROFILE: 'C:\\Users\\you',
+    APPDATA: 'C:\\Users\\you\\AppData\\Roaming',
+    LocalAppData: 'C:\\Users\\you\\AppData\\Local',
+    TEMP: 'C:\\Users\\you\\AppData\\Local\\Temp',
+    TMP: 'C:\\Users\\you\\AppData\\Local\\Temp',
+    USERNAME: 'you',
+    HOME: 'C:\\Users\\you',
+    SSH_AUTH_SOCK: '\\\\.\\pipe\\openssh-ssh-agent',
+    VSCODE_IPC_HOOK_CLI: '\\\\.\\pipe\\vscode-ipc',
+    GIT_ASKPASS: 'C:\\code\\askpass.sh',
+    HTTPS_PROXY: 'http://corp:3128',
+    DSH_SESSION_ID: 's-1',
+    [`${PAYLOAD_VARIABLE}0`]: 'smuggled',
+  }
+
+  it("leaves out the person's profile and services, and gives git the folders commands write in as safe", () => {
+    const environment = commandEnvironment(person, { writable: [PROJECT], network: 'ask', proxy: undefined })
+    expect(environment).toEqual({
+      Path: person.Path,
+      DSH_SESSION_ID: 's-1',
+      GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_KEY_0: 'safe.directory',
+      GIT_CONFIG_VALUE_0: 'C:/Users/you/src/project',
+      GIT_CONFIG_KEY_1: 'safe.directory',
+      GIT_CONFIG_VALUE_1: 'C:/Users/you/src/project/*',
+    })
+  })
+
+  it("adds to git's configuration from the environment rather than replace it", () => {
+    const environment = commandEnvironment({ ...person, git_config_count: '1', GIT_CONFIG_KEY_0: 'core.autocrlf', GIT_CONFIG_VALUE_0: 'false' }, { writable: [PROJECT], network: 'allow', proxy: undefined })
+    expect(environment).toMatchObject({ GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: 'core.autocrlf', GIT_CONFIG_KEY_1: 'safe.directory', GIT_CONFIG_VALUE_2: 'C:/Users/you/src/project/*' })
+    expect(Object.keys(environment).filter((name) => name.toUpperCase() === 'GIT_CONFIG_COUNT')).toEqual(['GIT_CONFIG_COUNT'])
+  })
+
+  it("keeps the person's proxy with the network allowed, and gives the session's own where commands have Fieldbook's", () => {
+    expect(commandEnvironment(person, { writable: [], network: 'allow', proxy: undefined }).HTTPS_PROXY).toBe('http://corp:3128')
+    expect(commandEnvironment(person, { writable: [], network: 'ask', proxy: undefined }).HTTPS_PROXY).toBeUndefined()
+    const proxied = commandEnvironment(person, { writable: [], network: 'per-site', proxy: { port: 8123, secret: 'f'.repeat(64) } })
+    expect(proxied.HTTPS_PROXY).toBe(`http://fieldbook:${'f'.repeat(64)}@127.0.0.1:8123`)
+    expect(proxied).toMatchObject({ npm_config_https_proxy: proxied.HTTPS_PROXY, NO_PROXY: 'localhost,127.0.0.1,::1', NODE_USE_ENV_PROXY: '1' })
+    // A read-only command: no folder to call safe.
+    expect(proxied.GIT_CONFIG_COUNT).toBeUndefined()
+  })
+
+  it("sets the account's own profile and the command's temp folder", () => {
+    expect(profileVariables({ home: 'C:\\Users\\fieldbook-sandbox', temp: 'C:\\Users\\fieldbook-sandbox\\AppData\\Local\\Temp\\fieldbook-1', user: 'fieldbook-sandbox', domain: 'PC' })).toEqual({
+      USERPROFILE: 'C:\\Users\\fieldbook-sandbox',
+      HOMEDRIVE: 'C:',
+      HOMEPATH: '\\Users\\fieldbook-sandbox',
+      APPDATA: 'C:\\Users\\fieldbook-sandbox\\AppData\\Roaming',
+      LOCALAPPDATA: 'C:\\Users\\fieldbook-sandbox\\AppData\\Local',
+      TEMP: 'C:\\Users\\fieldbook-sandbox\\AppData\\Local\\Temp\\fieldbook-1',
+      TMP: 'C:\\Users\\fieldbook-sandbox\\AppData\\Local\\Temp\\fieldbook-1',
+      USERNAME: 'fieldbook-sandbox',
+      USERDOMAIN: 'PC',
+    })
+  })
+})
+
+describe('the second stage', () => {
+  const payload = { v: 1, koffi: 'C:\\fb\\dsh\\node_modules\\koffi', cwd: PROJECT, command: PWSH, environment: { Path: 'C:\\Windows' }, sids: [projectWriteSid(PROJECT), desktopSid()] }
+
+  it('is given a few system variables and its instructions in pieces, which it reads back and takes out of its environment', () => {
+    const big = { ...payload, command: ['cmd.exe', '/c', 'echo', 'x'.repeat(70000)] }
+    const environment: Record<string, string | undefined> = stage2Environment({ SystemRoot: 'C:\\Windows', systemdrive: 'C:', USERPROFILE: 'C:\\Users\\you', SECRET: 'x' }, big)
+    expect(Object.keys(environment).filter((name) => !name.startsWith(PAYLOAD_VARIABLE))).toEqual(['SystemRoot', 'SystemDrive'])
+    expect(Object.keys(environment).filter((name) => name.startsWith(PAYLOAD_VARIABLE)).length).toBeGreaterThan(2)
+    expect(Object.values(environment).every((value) => value !== undefined && value.length <= 32767)).toBe(true)
+    expect(readPayload(environment)).toEqual({ koffi: big.koffi, cwd: big.cwd, command: big.command, environment: big.environment, sids: big.sids })
+    expect(Object.keys(environment)).toEqual(['SystemRoot', 'SystemDrive'])
+  })
+
+  it('refuses instructions it cannot read or does not know', () => {
+    expect(refusal(() => readPayload({}))).toMatch(/no instructions/)
+    const encoded = (value: object): Record<string, string> => ({ [`${PAYLOAD_VARIABLE}0`]: Buffer.from(JSON.stringify(value)).toString('base64url') })
+    for (const bad of [{ ...payload, v: 2 }, { ...payload, sids: ['S-1-1-0', 'D:(A;;GA;;;WD)'] }, { ...payload, command: [] }, { ...payload, cwd: 'project' }, { ...payload, environment: { A: 1 } }]) {
+      expect(refusal(() => readPayload(encoded(bad)))).toMatch(/does not know/)
+    }
+  })
+
+  it('swaps a pwsh.exe the account cannot read for Windows PowerShell 5.1, keeping its arguments', () => {
+    const store = ['C:\\Users\\you\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe', ...PWSH.slice(1)]
+    expect(choosePowerShell(store, { systemRoot: 'C:\\Windows', readable: () => false })).toEqual([windowsPowerShell('C:\\Windows'), ...PWSH.slice(1)])
+    expect(windowsPowerShell('C:\\Windows')).toBe('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+    expect(choosePowerShell(PWSH, { systemRoot: 'C:\\Windows', readable: () => true })).toEqual(PWSH)
+    // Not PowerShell 7: left as it is, readable or not.
+    expect(choosePowerShell(['C:\\x\\cmd.exe', '/c'], { systemRoot: 'C:\\Windows', readable: () => false })).toEqual(['C:\\x\\cmd.exe', '/c'])
+  })
+})
+
+describe('the runner, before it asks Windows anything', () => {
+  it('refuses odd options or arguments, and says that koffi cannot be loaded where there is no Windows', () => {
+    expect(refusal(() => runner(['x', ...WRITE], { environment: {}, cwd: PROJECT, script: 'C:\\fb\\r.mjs' }))).toMatch(/options/)
+    expect(refusal(() => runner([windowsRunnerArgument(OPTIONS), '--', 'cmd.exe'], { environment: {}, cwd: PROJECT, script: 'C:\\fb\\r.mjs' }))).toMatch(/dsh's arguments/)
+    expect(refusal(() => runner([windowsRunnerArgument(OPTIONS), ...WRITE], { environment: {}, cwd: '/home/you', script: 'C:\\fb\\r.mjs' }))).toMatch(/command's folder/)
+    expect(refusal(() => runner([windowsRunnerArgument(OPTIONS), ...WRITE], { environment: {}, cwd: PROJECT, script: 'C:\\fb\\r.mjs' }))).toMatch(/koffi cannot be loaded/)
+    expect(refusal(() => stage2({ environment: {} }))).toMatch(/no instructions/)
+    expect(FAILURE_STATUS).toBe(127)
+  })
+})

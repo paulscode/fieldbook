@@ -1,0 +1,135 @@
+// dsh's `runnerCommand` on Windows: Fieldbook's own Node running Fieldbook's sandbox runner
+// (shared/windows/fieldbook-sandbox.mjs, which says what it does), given what this configuration says as one argument.
+// dsh adds its bwrap-style arguments and the command after it, as on every system.
+//
+// The runner is a file, not a script in the patch as on Linux and macOS: CreateProcessWithLogonW takes at most 1024
+// characters of command line, and a Node program in an argument would be most of a 32767-character one. Its text and
+// SHA-256 are built into the core (runner-digest.ts, written by scripts/windows-runner-digest.mjs), which installs it
+// and checks the installed one, as it does the guard plugin.
+//
+// Seams for the chunks after this one: setup's elevated helper makes the two accounts, keeps each one's password with
+// DPAPI in the configuration folder (windowsSandboxAccounts names the files) and grants the accounts read access to
+// Fieldbook's Node, dsh and this runner (W2); the session's ACLs grant each project to projectWriteSid (W3); the patch's
+// `sandbox` row and the supervisor take this command when setup chose it (W5).
+import { createHash } from 'node:crypto'
+import { win32 } from 'node:path'
+import type { CommandsNetwork } from '../config.ts'
+
+/** The account commands run as when they have no network of their own (`ask`, `per-site`, `every-site`). */
+export const WINDOWS_SANDBOX_ACCOUNT = 'fieldbook-sandbox'
+
+/**
+ * The account commands run as when they have the network (`allow`): Windows' filters leave it alone. Not
+ * `fieldbook-sandbox-net` (WINDOWS-W1 D9): a local account's name has at most 20 characters, and that one has 21.
+ */
+export const WINDOWS_SANDBOX_NET_ACCOUNT = 'fieldbook-sandboxnet'
+
+/** What dsh looks for in a command's error output to tell that the runner, not the command, failed. */
+export const WINDOWS_FAILURE_SIGNATURES: readonly string[] = ['fieldbook-sandbox: ']
+
+/** The runner's file name, where the core installs it (windowsRunnerPath). */
+export const WINDOWS_RUNNER_NAME = 'fieldbook-sandbox.mjs'
+
+/** A sandbox account, and the file its password is kept in with DPAPI (the person's own; only they can read it back). */
+export interface WindowsSandboxAccount {
+  readonly name: string
+  readonly passwordFile: string
+}
+
+/** What the runner needs to know. Every path is absolute (C:\…). */
+export interface WindowsRunnerOptions {
+  /** Which sandbox the options are for. */
+  readonly kind: 'windows'
+  /** Fieldbook's node.exe: the runner runs with it, and so does its second stage, as the account. */
+  readonly nodePath: string
+  /** The installed runner (windowsRunnerPath). */
+  readonly scriptPath: string
+  /** koffi's folder in Fieldbook's copy of dsh (windowsKoffiFolder). */
+  readonly koffiFolder: string
+  /** The account without network of its own, and the one with it. */
+  readonly accounts: { readonly offline: WindowsSandboxAccount; readonly online: WindowsSandboxAccount }
+  /** The setting: `allow` runs commands as the online account, every other one as the offline account. */
+  readonly network: CommandsNetwork
+  /** For `per-site` and `every-site`: the folder where the supervisor writes each session's proxy port and secret. */
+  readonly proxy?: { readonly portsDir: string } | undefined
+}
+
+/** Whether a sandbox script's options are the Windows runner's. */
+export function isWindowsRunner<T extends object>(options: T | Omit<WindowsRunnerOptions, 'network'>): options is Omit<WindowsRunnerOptions, 'network'> {
+  return 'kind' in options && options.kind === 'windows'
+}
+
+/** The two accounts, with their password files in Fieldbook's configuration folder. */
+export function windowsSandboxAccounts(configDir: string): WindowsRunnerOptions['accounts'] {
+  const account = (name: string): WindowsSandboxAccount => ({ name, passwordFile: win32.join(configDir, `${name}.dpapi`) })
+  return { offline: account(WINDOWS_SANDBOX_ACCOUNT), online: account(WINDOWS_SANDBOX_NET_ACCOUNT) }
+}
+
+/** Where the core installs the runner: in the data folder, beside Node and dsh, readable by the accounts. */
+export function windowsRunnerPath(dataDir: string): string {
+  return win32.join(dataDir, 'windows', WINDOWS_RUNNER_NAME)
+}
+
+/** koffi in Fieldbook's copy of dsh, which dsh itself loads its Windows bindings from. */
+export function windowsKoffiFolder(dshFolder: string): string {
+  return win32.join(dshFolder, 'node_modules', 'koffi')
+}
+
+/** A plain absolute path of a drive, as the runner accepts them (its isPlainWindowsPath). */
+function isPlainWindowsPath(path: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  if (!/^[A-Za-z]:\\/.test(path) || /[\0-\x1f"*?<>|/]/.test(path.slice(2)) || path.slice(2).includes(':')) return false
+  const parts = path.slice(3).split('\\')
+  return (parts.length === 1 && parts[0] === '') || parts.every((part, index) => (part !== '' || index === parts.length - 1) && part !== '.' && part !== '..')
+}
+
+/**
+ * The runner's options, as its one argument: base64url JSON (no character Windows' command-line rules treat specially).
+ * @throws when a path is not a plain absolute path, an account name is not plain, or a proxy setting has no folder.
+ */
+export function windowsRunnerArgument(options: WindowsRunnerOptions): string {
+  const { network } = options
+  if (!(['ask', 'allow', 'per-site', 'every-site'] as const).includes(network)) throw new Error('windowsRunnerCommand: network must be "per-site", "every-site", "ask" or "allow".')
+  const proxied = network === 'per-site' || network === 'every-site'
+  if (proxied && options.proxy === undefined) throw new Error('windowsRunnerCommand: per-site and every-site need the folder of the proxy ports.')
+  const account = network === 'allow' ? options.accounts.online : options.accounts.offline
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$/.test(account.name)) throw new Error('windowsRunnerCommand: an account name must be a plain name of at most 20 characters.')
+  const paths: [string, string][] = [
+    ['nodePath', options.nodePath],
+    ['scriptPath', options.scriptPath],
+    ['koffiFolder', options.koffiFolder],
+    ['passwordFile', account.passwordFile],
+    ...(proxied && options.proxy !== undefined ? [['proxy', options.proxy.portsDir] as [string, string]] : []),
+  ]
+  for (const [name, path] of paths) if (!isPlainWindowsPath(path)) throw new Error(`windowsRunnerCommand: ${name} must be a plain absolute path (C:\\…).`)
+  const value = {
+    v: 1,
+    account: account.name,
+    passwordFile: account.passwordFile,
+    node: options.nodePath,
+    koffi: options.koffiFolder,
+    network,
+    ...(proxied && options.proxy !== undefined ? { proxy: { portsDir: options.proxy.portsDir } } : {}),
+  }
+  return Buffer.from(JSON.stringify(value), 'utf8').toString('base64url')
+}
+
+/**
+ * dsh's `runnerCommand` for the runner: Fieldbook's Node, the runner, its options.
+ * @throws as windowsRunnerArgument does.
+ */
+export function windowsRunnerCommand(options: WindowsRunnerOptions): string[] {
+  return [options.nodePath, options.scriptPath, windowsRunnerArgument(options)]
+}
+
+/**
+ * The SID a folder commands may write in is granted to, which the account's restricted token carries when dsh lets
+ * commands write there; the same as the runner's projectWriteSid (a test holds them together). Case does not count.
+ */
+export function projectWriteSid(folder: string): string {
+  const key = win32.normalize(folder).replace(/(?<=.{3})\\+$/, '').toLowerCase()
+  const digest = createHash('sha256').update('fieldbook-project\0', 'utf8').update(key, 'utf8').digest()
+  const first = (digest.readUInt32LE(0) % (2 ** 30 - 1)) + 1
+  const second = (digest.readUInt32LE(4) % (2 ** 30 - 1)) + 1
+  return `S-1-4-${first}-${second}-2`
+}

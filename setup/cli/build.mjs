@@ -9,6 +9,7 @@ import { fileURLToPath, URL } from 'node:url'
 import { build } from 'esbuild'
 import { writeGuardDigest } from '../../scripts/guard-digest.mjs'
 import { writePinDigest } from '../../scripts/pin-digest.mjs'
+import { writeWindowsRunnerDigest } from '../../scripts/windows-runner-digest.mjs'
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url))
 
@@ -16,6 +17,8 @@ const here = (path) => fileURLToPath(new URL(path, import.meta.url))
 await writePinDigest()
 // The guard plugin this build ships, and its digest, built into it: the installed module is checked against it.
 await writeGuardDigest()
+// The Windows sandbox runner this build ships, and its digest, built into it, likewise.
+writeWindowsRunnerDigest()
 
 await build({
   // From the repository's root whatever folder the build is run from: the comments esbuild writes name files relative
