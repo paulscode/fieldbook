@@ -424,6 +424,36 @@ blocker says when that fails), and what the server does with what it is sent.
   session that started it; while one works the status line says "Waiting for a subagent".
 - **When this computer's sessions and subagents take turns** (more run than the server answers at once), the panel
   says so, and what each step costs when the server keeps fewer conversations ready than are taking turns.
+- **At the open session's size** (DESIGN-model-choice §3): where the status gives what a conversation costs the cache
+  (`conversations.cache.per_conversation`, `outside_budget`), `keptReadyAt` counts every conversation that takes turns
+  at the open session's size (`context.used`): as many as fit in `budget_mib` (at most `slots`), plus those outside it,
+  never more than `kept_ready`. The details and the taking-turns notice say "conversations the size of this session",
+  and what a re-read costs when fewer fit than are allowed. The number set is not changed by it. An older Outcrop
+  gives no cost: today's words, with "long ones may not all fit" from 40,000 tokens. `auto` also needs 65,536 tokens a
+  conversation (dense four at once has 32,768).
+
+## The server's model
+
+- **The Model section** of the server's details (DESIGN-model-choice §2), where the status's `presets[]` name two
+  models (`model_id`; an Outcrop older than the model choice names none, and the section is not shown): each model,
+  the one that runs with its measured speeds, the other with what it trades in Fieldbook's own words, keyed by
+  `model_id` (the status's `summary` is the preset's description, not a comparison; a model Fieldbook does not know
+  gets neutral words), its context and how many conversations it keeps ready. Dense run four at once is described,
+  never offered. Opening the details asks the status once (it is otherwise asked only while a request runs).
+- **Switching**: the button is there only where the status's `you.may_switch` allows; otherwise the section says why
+  (the token lacks the `switch` scope, with **How to allow it**, which pairs again asking for it; the owner's "Apps may
+  switch the model" is off; someone else used the server in the last 5 minutes; not downloaded), and it is disabled
+  while a turn of this computer runs, or the server is busy or switching. The page only asks: the host asks again in
+  VS Code's own dialog (everyone's model, about how long from the server's last estimate, the open session's re-read on
+  the new model), then sends `POST /v1/outcrop/switch` with the preset, straight to the server like the status. Once
+  the server has taken it, the status is followed once a second until the switch has ended: the notice and the section
+  say where it is (`engine.switch`), then the outcome (`you.switch_request`, `engine.last_switch`): done, refused with
+  the reason, failed (the server runs what it ran), or not taken. A 404 means the server has no such call.
+- **Sessions never name a model.** dsh's provider row keeps the server's own name (`/health`'s `model`), so a switch by
+  anyone never fails a turn. Each session notes the preset its last turn ran on; when the server runs another, the
+  panel says the session continues on it, who switched it and when, and what the next prompt's re-read costs. When the
+  server holds fewer tokens a conversation than the agent's configured window, the panel warns before a session gets
+  there (run setup again, which takes the smallest context of the server's presets).
 
 ## The context meter
 

@@ -99,7 +99,10 @@ Where the server can pair (Outcrop with pairing, its `/health` says so) and this
 offers pairing first; answer no to paste a token instead. With web search on (`--web-search on`, or as config.json has
 it), pairing asks the server for the web tools too (`["inference", "web"]`), which the console's approver can take away;
 and `--pair --web-search on` pairs again a computer whose token the server says may not use them (doctor says so, and
-that this fixes it). Pairing must be open on the server first: Connect → Pair a
+that this fixes it). `--allow-switch` asks for the switch too (`"switch"` in `wants`): this computer may then switch the
+server's model, for everyone using it, from the server menu in VS Code. It is never asked for without the option (or
+the first run's box), only on a server whose `/health` lists `switch`, and `--pair --allow-switch` pairs again a
+computer whose token lacks it. The approver sees it on its own line and may leave it out. Pairing must be open on the server first: Connect → Pair a
 device in the console, or `outcrop pair open` on the server (it stays open ten minutes). Setup asks under this
 computer's name (its host name, which you can change), for the model (and for the web tools too, with web search on),
 and shows a code:

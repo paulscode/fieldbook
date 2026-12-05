@@ -32,15 +32,16 @@ Contents:
 8. [Giving context](#giving-context)
 9. [Long sessions](#long-sessions)
 10. [Goals and subagents](#goals-and-subagents)
-11. [Web search](#web-search)
-12. [Notifications, the badge and the status bar](#notifications-the-badge-and-the-status-bar)
-13. [Several folders in one window](#several-folders-in-one-window)
-14. [The Privacy panel](#the-privacy-panel)
-15. [Settings](#settings)
-16. [Commands and keys](#commands-and-keys)
-17. [Troubleshooting](#troubleshooting)
-18. [Updating](#updating)
-19. [Uninstalling](#uninstalling)
+11. [The server's model](#the-servers-model)
+12. [Web search](#web-search)
+13. [Notifications, the badge and the status bar](#notifications-the-badge-and-the-status-bar)
+14. [Several folders in one window](#several-folders-in-one-window)
+15. [The Privacy panel](#the-privacy-panel)
+16. [Settings](#settings)
+17. [Commands and keys](#commands-and-keys)
+18. [Troubleshooting](#troubleshooting)
+19. [Updating](#updating)
+20. [Uninstalling](#uninstalling)
 
 ## What you need
 
@@ -180,6 +181,11 @@ Pairing brings the token to this computer without copying it.
 The token arrives by itself. If the request is rejected, setup stops and says so. If nobody approves it in time, or
 the server restarts meanwhile, Fieldbook says so and you can start again. **Paste a token instead** stops the pairing;
 nothing is stored.
+
+Pairing asks for the model (and the web tools, with **Web search** on). Tick **Allow this computer to switch the
+server's model** (or run `fieldbook setup --pair --allow-switch`) to ask that this computer may also switch the
+server's model for everyone (see [The server's model](#the-servers-model)). It is off unless you tick it, and the
+person approving sees it on its own line and may leave it out.
 
 ### Pasting a token
 
@@ -327,7 +333,8 @@ The **status line** above the message box always says what is happening, with a 
 - "Reading the prompt: about 3,300 of 12,200 tokens · about 45 s left" (with a bar)
 - "Thinking · 0:18", "Writing · 38 tokens a second", "Running `npm test` · 0:12"
 - "Waiting for your OK", "Waiting for a subagent"
-- "The server is switching presets. Requests wait until it's done", "The server is loading its model…"
+- "Switching the server to dense (another app): loading the model · about 30 s. Requests wait until it's done" (on an
+  older Outcrop: "The server is switching presets. Requests wait until it's done"), "The server is loading its model…"
 - "The server is reading this conversation again: …" means the server had forgotten this conversation (another
   session pushed it out), so it reads it again from the start.
 
@@ -616,7 +623,60 @@ under the one that started it; while one works, the status line says "Waiting fo
 short script that runs a series of subagents, up to 16, one at a time whatever the server, for work that splits into
 many similar pieces. It has an effect only where subagents are allowed.
 
+How many conversations the server keeps ready depends on how long they are. Where your server says what a
+conversation costs it (a newer Outcrop), the server's details count every conversation at the size of the open session:
+"This server keeps 3 short conversations ready, but only 2 the size of this session (about 100,000 tokens): one
+subagent fits. With 2, each time the work passes between them a prompt is read again (about 6 min here)." An older
+Outcrop does not say; from 40,000 tokens on, the details then add that long sessions may not all fit. This changes only
+the words, never the number you set.
+
+With `auto`, a server that answers several conversations at once but holds fewer than 65,536 tokens in each (the dense
+model run four at once holds 32,768) does not start subagents: sessions that small are mostly summaries.
+
 These three settings are read from your own settings only: a project cannot change them.
+
+## The server's model
+
+A server with two graphics cards can run two models: **Flash-Next** (its presets `speed`, `balanced`, `quality`) and
+**Dense** (Qwen3.8-27B). It runs one at a time, for everyone using it. Where your server offers both, click the server's
+preset at the bottom of the panel: the **Model** section shows which one runs, how fast it reads and writes here, and
+what the other trades:
+
+- **Dense** is steadier on open-ended work (in Fieldbook's test it took far fewer steps there, and passed the same
+  tasks), and slower at every step: it reads prompts about 40% slower and writes about half as fast, so a small edit
+  takes 2–3 times as long. It holds the same context, and keeps about as many conversations ready.
+- **Flash-Next** is the other way round.
+
+Sessions don't choose a model: they always ask for "the server's model", so a switch, yours or anyone else's, never
+makes a turn fail. The next request waits for the switch and is answered by the new model.
+
+**Switch the server to Dense…** asks first, in VS Code's own dialog: the switch changes the model for everyone using
+the server, takes about 30 seconds, stops nothing that runs (it waits), and every conversation's prompt is then read
+again on the new model ("this session: about 4 min"). The server stays on it until someone switches it back, or until
+it restarts. While it switches, the panel says where it is; then that it is done, or why the server refused or the
+switch failed (the server then runs what it ran).
+
+The button is there only when the server lets this computer switch it:
+
+- **This computer may not switch the server's model.** Its token needs the "Switch the model" permission. **How to
+  allow it** connects again with "Allow this computer to switch the server's model" ticked (or run `fieldbook setup
+  --pair --allow-switch`): pairing asks for it, and the person approving in the console sees it on its own line and
+  may leave it out. Or give the token "Switch the model" in the console (Tokens). Fieldbook never asks for it unless
+  you tick the box.
+- **The server's owner does not let apps switch its model.** "Apps may switch the model" is off on the server (it is
+  off unless the owner turns it on). The console can still switch it.
+- **Someone else has used this server in the last 5 minutes.** An app switches the model only when nobody else has
+  used the server for 5 minutes, so that it does not change under them. Switch it in the Outcrop console if they agree.
+- **Wait for the running turn to finish, or stop it.** The switch waits until nothing runs.
+- **Dense is not downloaded on this server.** The server keeps only its boot preset's model.
+
+When someone else switches the server, your open session says so at its next turn: "This session continues on dense
+(Qwen3.8-27B): the server switched at 14:02 (another app). Its prompt is read again: about 4 min."
+
+The dense model can also be run four conversations at once (the server's owner sets it). Subagents then run together
+with the agent, but each conversation holds only 32,768 tokens and writes at 9–13 tokens a second. Fieldbook never
+offers it as a choice; it says so under Dense when it runs, and warns when the server holds fewer tokens a
+conversation than the agent counts on: run `fieldbook setup` again so that the agent summarises in time.
 
 ## Web search
 
@@ -796,7 +856,9 @@ the same.
 | Can't reach YOUR-SERVER.local. Trying again in 10 s. | The server does not answer. | Is the server on, and is this computer on the same network? **Try now**. If the server has moved, **Change server** connects to another. |
 | The server is on, but Outcrop isn't answering yet. | The server answers, but Outcrop is stopped or starting (on StartOS, check the service). | Wait, or **Try again**. On StartOS, **Open StartOS** (shown once Outcrop has said where StartOS is) opens its dashboard. |
 | The server is loading its model… | The model is still loading. | Nothing: the turn waits and goes on. |
-| The server is switching presets. | Someone changed the preset in the console. | Nothing: requests wait until it is done (about a minute). |
+| The server is switching presets. / Switching the server to dense … | Someone changed the preset or the model (in the console, or from an app). | Nothing: requests wait until it is done (about a minute). |
+| The server did not switch to dense: … | The server refused the switch: the reason follows. | As it says; the console can always switch it. |
+| This server now holds 32,768 tokens a conversation, and Fieldbook's agent counts on 262,144 … | The server's owner set the dense model to four conversations at once. | Run `fieldbook setup` again, or ask the owner to set it back to one. |
 | The server was switching presets for longer than Fieldbook waits. Your message is kept: send it again. | The switch took too long. | **Send again**. |
 | The server no longer accepts this computer's token. It may have been revoked. | The token was revoked, or the server was reset. | **Connect again**: pair again, or paste a new token. |
 | The server refused this computer's token from this address. | The token is limited to one network, and this computer has moved. | **Connect again**. |
