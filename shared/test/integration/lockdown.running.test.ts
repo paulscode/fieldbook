@@ -28,7 +28,7 @@ import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { PatchOptions } from '../../src/rows.ts'
 import { sandboxFolders } from '../../src/sandbox-runner.ts'
-import { SESSION_FOLDER_REQUEST, sessionFolderAnswer } from '../../src/session-folder.ts'
+import { SESSION_FOLDER_REQUEST, sessionFolderHandler } from '../../src/session-folder.ts'
 
 const ROOT = process.env['FIELDBOOK_DSH_ROOT'] ?? ''
 const DSH = join(ROOT, 'node_modules', '.bin', 'dsh')
@@ -182,11 +182,7 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     // this answers it, as the supervisor does, in the runtime folder dsh is started in.
     const listening = await ControlServer.listen(join(paths().runDir, 'agent.sock'), join(paths().runDir, 'agent.sock.lock'), {
       ping: () => ({}),
-      [SESSION_FOLDER_REQUEST]: (request) => {
-        const verdict = sessionFolderAnswer(request, paths(), env())
-        if (verdict === undefined) throw new Error('The request names no folder.')
-        return verdict
-      },
+      [SESSION_FOLDER_REQUEST]: sessionFolderHandler(paths(), env()),
     })
     if (listening === 'already-running') throw new Error('something listens at the control socket already')
     control = listening

@@ -30,11 +30,15 @@
 // checkSessionFolder: not the home folder, nor one that holds Fieldbook's own folders, and the rest). The panel and
 // `fieldbook run` ask before they make a session; a session made any other way (in dsh's own web page, which
 // `fieldbook web` opens, or through dsh's API) is not asked about when it is made, so the guard asks for every tool
-// call: it sends the session's folder to the supervisor that started this dsh, on its control socket (agent.sock in
-// the runtime folder, the folder dsh is started in: process.cwd() when the guard is loaded), and the supervisor
-// answers with the rule's verdict. A refused folder, a session whose folder is not known, and a supervisor that cannot
-// be asked or answers anything else all refuse the call, and the model is told why. So no tool runs there, whichever
-// way the session was made.
+// call: it sends the session's folder, and the working directory it is in now where `working_directory` moved it, to
+// the supervisor that started this dsh, on its control socket (agent.sock in the runtime folder, the folder dsh is
+// started in: process.cwd() when the guard is loaded), and the supervisor answers with the rule's verdict. A refused
+// folder, a session whose folder is not known, and a supervisor that cannot be asked or answers anything else all
+// refuse the call, and the model is told why; a call cancelled meanwhile stops waiting at once. A change of the working
+// directory to a refused folder is refused before it is made (dsh's `working-directory/access`), the target taken as
+// dsh takes it. These look at paths as they are when asked: a link renamed on the way to the folder afterwards is the
+// sandbox script's to catch (sandbox-runner.ts), which looks at what each folder commands may write in is when each
+// command starts.
 //
 // And it holds goals ("keep going until done") to Fieldbook's rule, through the same decision, where nothing the model
 // says can change it: dsh lets the model make a goal, or change one, in any turn the person started, with any round
@@ -236,6 +240,13 @@ const MAX_ANSWER_BYTES = 64 * 1024
 export const FOLDER_REFUSAL =
   "No tool runs in this session: {why} Do not try again, with this tool or another, here or through another path. Tell the person this, and that Fieldbook works in a session opened in the project's own folder."
 
+/**
+ * What the model is told when it asks to change the working directory to a folder the rule refuses, or one that could
+ * not be checked. `{why}` is the rule's message, or what went wrong. Model-facing text.
+ */
+export const CD_REFUSAL =
+  "The working directory was not changed: {why} Work in this session's own folder, and do not try to reach that folder another way."
+
 /** What the model is told when the folder could not be checked. `{why}` says what went wrong. Model-facing text. */
 export const FOLDER_UNCHECKED =
   "No tool runs in this session for now: Fieldbook could not check this session's folder ({why}), and a tool runs only where it could. Tell the person this; it may work again once Fieldbook's agent runs."
@@ -246,11 +257,17 @@ export const FOLDER_UNCHECKED =
  * @param {string} socketPath - the control socket.
  * @param {Record<string, unknown>} request - the request, with its `type`.
  * @param {number} [timeoutMs]
+ * @param {AbortSignal} [signal] - the tool call's: once it is cancelled, the guard stops waiting at once.
  * @returns {Promise<Record<string, unknown>>} the answer, `ok` true or false.
- * @throws an Error saying why there is none: nothing listens, no answer in time, or not an answer.
+ * @throws an Error saying why there is none: nothing listens, no answer in time, not an answer, or the call was
+ *   cancelled (the signal's reason).
  */
-export function askSupervisor(socketPath, request, timeoutMs = FOLDER_CHECK_MS) {
+export function askSupervisor(socketPath, request, timeoutMs = FOLDER_CHECK_MS, signal = undefined) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(signal.reason ?? new Error('the call was cancelled'))
+      return
+    }
     const socket = net.createConnection(socketPath)
     socket.setEncoding('utf8')
     let buffer = ''
@@ -259,10 +276,13 @@ export function askSupervisor(socketPath, request, timeoutMs = FOLDER_CHECK_MS) 
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
       socket.destroy()
       if (error === undefined) resolve(answer)
       else reject(error)
     }
+    const onAbort = () => finish(signal?.reason ?? new Error('the call was cancelled'))
+    signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => finish(new Error(`the agent did not answer within ${Math.round(timeoutMs / 1000)} s`)), timeoutMs)
     socket.on('connect', () => socket.write(`${JSON.stringify({ ...request, id: 1 })}\n`))
     socket.on('data', (chunk) => {
@@ -293,6 +313,26 @@ function ruleMessage(value) {
 }
 
 /**
+ * The supervisor's verdict on a folder, when it is not "tools may run there": refused by the rule (its message), or
+ * not checked (what went wrong).
+ * @param {string | undefined} folder - an absolute path; none when it is not known.
+ * @param {(folder: string) => Promise<Record<string, unknown>>} ask - asks the supervisor (askSupervisor).
+ * @returns {Promise<{ refused: boolean, why: string } | undefined>} `undefined` when tools may run there.
+ */
+async function folderVerdict(folder, ask) {
+  if (folder === undefined) return { refused: false, why: 'which folder it is in is not known' }
+  let answer
+  try {
+    answer = await ask(folder)
+  } catch (error) {
+    return { refused: false, why: ruleMessage(error instanceof Error ? error.message : String(error)) }
+  }
+  if (answer?.ok === true && answer.allowed === true) return undefined
+  if (answer?.ok === true && answer.allowed === false && typeof answer.message === 'string') return { refused: true, why: ruleMessage(answer.message) }
+  return { refused: false, why: answer?.ok === false && typeof answer.error?.message === 'string' ? `the agent said: ${ruleMessage(answer.error.message)}` : 'the agent gave no verdict' }
+}
+
+/**
  * Why no tool runs in a session's folder, from the supervisor's verdict: the rule refuses it, or it could not be
  * checked.
  * @param {string | undefined} folder - the session's folder, as an absolute path; none when it is not known.
@@ -300,17 +340,21 @@ function ruleMessage(value) {
  * @returns {Promise<string | undefined>} what the model is told, or `undefined` when tools may run there.
  */
 export async function folderRefusal(folder, ask) {
-  if (folder === undefined) return FOLDER_UNCHECKED.replace('{why}', 'which folder it is in is not known')
-  let answer
-  try {
-    answer = await ask(folder)
-  } catch (error) {
-    return FOLDER_UNCHECKED.replace('{why}', ruleMessage(error instanceof Error ? error.message : String(error)))
-  }
-  if (answer?.ok === true && answer.allowed === true) return undefined
-  if (answer?.ok === true && answer.allowed === false && typeof answer.message === 'string') return FOLDER_REFUSAL.replace('{why}', ruleMessage(answer.message))
-  const said = answer?.ok === false && typeof answer.error?.message === 'string' ? `the agent said: ${ruleMessage(answer.error.message)}` : 'the agent gave no verdict'
-  return FOLDER_UNCHECKED.replace('{why}', said)
+  const verdict = await folderVerdict(folder, ask)
+  if (verdict === undefined) return undefined
+  return (verdict.refused ? FOLDER_REFUSAL : FOLDER_UNCHECKED).replace('{why}', verdict.why)
+}
+
+/**
+ * Why the working directory may not move to a folder: the rule refuses it, or it could not be checked.
+ * @param {string | undefined} folder - the target, as an absolute path; none when it is not known.
+ * @param {(folder: string) => Promise<Record<string, unknown>>} ask - asks the supervisor (askSupervisor).
+ * @returns {Promise<string | undefined>} what the model is told, or `undefined` when it may.
+ */
+export async function cdRefusal(folder, ask) {
+  const verdict = await folderVerdict(folder, ask)
+  if (verdict === undefined) return undefined
+  return CD_REFUSAL.replace('{why}', verdict.refused ? verdict.why : `Fieldbook could not check that folder (${verdict.why}).`)
 }
 
 /** Names at the top of a session's folder whose files other programs run what is in. */
@@ -445,7 +489,7 @@ async function ask(ctx, actor, path, verb) {
  * SERVER_TRUST_SERVICE; then listen first on dsh's three decisions before a change, and ask before each change to a
  * protected path.
  * @param {object} ctx - the plugin's context (cordis).
- * @param {{ serverCa?: { file: string, sha256: string }, askFolder?: (folder: string) => Promise<Record<string, unknown>> } | undefined} config -
+ * @param {{ serverCa?: { file: string, sha256: string }, askFolder?: (folder: string, signal?: AbortSignal) => Promise<Record<string, unknown>> } | undefined} config -
  *   the row's configuration; `askFolder` stands in for the supervisor in tests (a patch, which is YAML, cannot give a
  *   function).
  * @throws an Error, before anything else, when the authority named cannot be trusted (readServerCa, trustCa).
@@ -453,7 +497,17 @@ async function ask(ctx, actor, path, verb) {
 export function apply(ctx, config) {
   // The supervisor that started this dsh listens in the runtime folder, the folder it started dsh in.
   const socketPath = join(process.cwd(), 'agent.sock')
-  const askFolder = typeof config?.askFolder === 'function' ? config.askFolder : (folder) => askSupervisor(socketPath, { type: SESSION_FOLDER_REQUEST, folder })
+  const askFolder =
+    typeof config?.askFolder === 'function' ? config.askFolder : (folder, signal) => askSupervisor(socketPath, { type: SESSION_FOLDER_REQUEST, folder }, FOLDER_CHECK_MS, signal)
+  /** The session's working directory now (dsh's working-directory service: the folder `working_directory` moved it to). */
+  const workingDirectory = (agent) => {
+    try {
+      const folder = ctx.get('workingDirectory')?.get(agent.session)
+      return typeof folder === 'string' && isAbsolute(folder) ? folder : undefined
+    } catch {
+      return undefined
+    }
+  }
   const serverCa = config?.serverCa
   if (serverCa !== undefined) trustCa(readServerCa(serverCa))
   ctx.provide(SERVER_TRUST_SERVICE, Object.freeze({ serverCa: serverCa === undefined ? null : serverCa.sha256 }))
@@ -472,13 +526,42 @@ export function apply(ctx, config) {
   ctx.on('fs/write-intent', guard('change'), { prepend: true })
   ctx.on('fs/edit-intent', guard('change'), { prepend: true })
   ctx.on('fs/delete-intent', guard('delete'), { prepend: true })
+  // No change of the working directory, by the working_directory tool or anything else, to a folder the session-folder
+  // rule refuses: the target as dsh will take it (resolved from the current one, links followed), asked about first.
+  ctx.on(
+    'working-directory/access',
+    async (request, next) => {
+      const session = request?.agent?.session
+      if (typeof request?.path !== 'string' || session === undefined) return next()
+      let target
+      try {
+        const base = ctx.get('workingDirectory')?.get(session) ?? sessionFolder({ agent: request.agent })
+        target = ctx.fs.processPath(await ctx.fs.resolve(request.path, { cwd: base, signal: request.signal }))
+      } catch {
+        // Not a path dsh can take either: dsh says so itself.
+        return next()
+      }
+      const refused = await cdRefusal(typeof target === 'string' && isAbsolute(target) ? target : undefined, (path) => askFolder(path, request.signal))
+      request.signal?.throwIfAborted()
+      if (refused !== undefined) throw new Error(refused)
+      return next()
+    },
+    { prepend: true },
+  )
   // Every call is held to the session-folder rule; and every call that reaches an MCP server asks first, whatever the mode.
   ctx.on(
     'tools/pre-execute',
     async (exec, next) => {
-      // No tool runs in a session whose folder the session-folder rule refuses, however the session was made.
-      const refused = await folderRefusal(sessionFolder(exec), askFolder)
-      if (refused !== undefined) return { kind: 'deny', reason: refused }
+      // No tool runs in a session whose folder the session-folder rule refuses, however the session was made: its
+      // folder as made, and the working directory it is in now, each.
+      const signal = exec?.signal
+      const made = sessionFolder(exec)
+      const now = exec?.agent === undefined ? undefined : workingDirectory(exec.agent)
+      for (const folder of now === undefined || now === made ? [made] : [made, now]) {
+        const refused = await folderRefusal(folder, (path) => askFolder(path, signal))
+        signal?.throwIfAborted()
+        if (refused !== undefined) return { kind: 'deny', reason: refused }
+      }
       const goal = goalRefusal(exec?.name, exec?.arguments, exec?.name === 'create_goal' && unattended(ctx, exec.agent))
       if (goal !== undefined) return { kind: 'deny', reason: goal }
       // A session of a preset without MCP tools (a chat, say) has none to call: dsh answers "unknown tool".

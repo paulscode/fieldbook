@@ -31,6 +31,8 @@
 // folder inside one of Fieldbook's or the protected ones is not seen: only the mount table would tell.
 import { realpathSync, statSync } from 'node:fs'
 import { posix } from 'node:path'
+import { ControlRefusal } from './agent/control.ts'
+import type { ControlHandler } from './agent/control.ts'
 import type { FieldbookPaths, PathEnvironment } from './paths.ts'
 
 /** The control socket's request the guard plugin sends before each tool call: `{type, folder}` (fieldbook-guard.mjs). */
@@ -49,6 +51,18 @@ export function sessionFolderAnswer(request: Readonly<Record<string, unknown>>, 
   if (typeof folder !== 'string' || folder === '' || folder.length > MAX_FOLDER_LENGTH) return undefined
   const check = checkSessionFolder(folder, paths, env)
   return check.ok ? { allowed: true } : { allowed: false, problem: check.problem, message: check.message }
+}
+
+/**
+ * The supervisor's handler of SESSION_FOLDER_REQUEST on its control socket: sessionFolderAnswer for its Fieldbook.
+ * @throws ControlRefusal `bad-request` when the request names no folder, or one too long.
+ */
+export function sessionFolderHandler(paths: FieldbookPaths, env: PathEnvironment): ControlHandler {
+  return (request) => {
+    const answer = sessionFolderAnswer(request, paths, env)
+    if (answer === undefined) throw new ControlRefusal('bad-request', 'The request names no folder, or one too long.')
+    return answer
+  }
 }
 
 /** Why a folder is refused. */

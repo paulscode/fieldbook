@@ -1,15 +1,17 @@
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { createServer } from 'node:net'
+import type { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import tls from 'node:tls'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { apply, askSupervisor, FOLDER_REFUSAL, FOLDER_UNCHECKED, folderRefusal, GOAL_FULL_ACCESS_REFUSAL, GOAL_LIMIT_REFUSAL, GOAL_ROUND_LIMIT as GUARD_GOAL_ROUND_LIMIT, goalRefusal, inject, isMcpTool, isProtectedChange, isProtectedPath, mcpReason, name, PROTECTED_AT_TOP, readServerCa, REFUSAL, SERVER_TRUST_SERVICE, SESSION_FOLDER_REQUEST as GUARD_SESSION_FOLDER_REQUEST } from '../dsh-plugins/fieldbook-guard.mjs'
+import { apply, askSupervisor, CD_REFUSAL, cdRefusal, FOLDER_REFUSAL, FOLDER_UNCHECKED, folderRefusal, GOAL_FULL_ACCESS_REFUSAL, GOAL_LIMIT_REFUSAL, GOAL_ROUND_LIMIT as GUARD_GOAL_ROUND_LIMIT, goalRefusal, inject, isMcpTool, isProtectedChange, isProtectedPath, mcpReason, name, PROTECTED_AT_TOP, readServerCa, REFUSAL, SERVER_TRUST_SERVICE, SESSION_FOLDER_REQUEST as GUARD_SESSION_FOLDER_REQUEST } from '../dsh-plugins/fieldbook-guard.mjs'
 import { ControlServer } from '../src/agent/control.ts'
 import { fieldbookPaths } from '../src/paths.ts'
-import { SESSION_FOLDER_REQUEST, sessionFolderAnswer } from '../src/session-folder.ts'
+import { SESSION_FOLDER_REQUEST, sessionFolderAnswer, sessionFolderHandler } from '../src/session-folder.ts'
 import { GOAL_ROUND_LIMIT } from '../src/gateway/goals.ts'
 import { checkGuardCopy, checkGuardPlugin, GUARD_PLUGIN_SHA256, GUARD_PLUGIN_SOURCE, guardCopyIn, guardPluginDigest, writeGuardCopy } from '../src/guard.ts'
 import { GUARD_ROW_ID } from '../src/rows.ts'
@@ -141,7 +143,7 @@ describe("the guard plugin: its decisions, in dsh's place", () => {
   const refusal = (path: string): string => REFUSAL.replace('{path}', path)
 
   it("listens on dsh's three decisions before a change, with dsh's file service", () => {
-    expect(Object.keys(guard(() => Promise.resolve('allowed-once')).listeners).sort()).toEqual(['fs/delete-intent', 'fs/edit-intent', 'fs/write-intent', 'tools/pre-execute'])
+    expect(Object.keys(guard(() => Promise.resolve('allowed-once')).listeners).sort()).toEqual(['fs/delete-intent', 'fs/edit-intent', 'fs/write-intent', 'tools/pre-execute', 'working-directory/access'])
     expect(inject).toEqual(['fs'])
   })
 
@@ -572,11 +574,7 @@ describe("the guard plugin: no tool runs in a session whose folder the session-f
     const socket = join(folder, 'agent.sock')
     const server = await ControlServer.listen(socket, join(folder, 'agent.sock.lock'), {
       ping: () => ({}),
-      [SESSION_FOLDER_REQUEST]: (request) => {
-        const answer = sessionFolderAnswer(request, PATHS, ENV)
-        if (answer === undefined) throw new Error('no folder')
-        return answer
-      },
+      [SESSION_FOLDER_REQUEST]: sessionFolderHandler(PATHS, ENV),
     })
     if (server === 'already-running') throw new Error('a socket was there')
     try {
@@ -591,5 +589,95 @@ describe("the guard plugin: no tool runs in a session whose folder the session-f
       rmSync(folder, { recursive: true, force: true })
     }
     await expect(askSupervisor(socket, { type: GUARD_SESSION_FOLDER_REQUEST, folder: FOLDER })).rejects.toThrow('the agent is not running')
+  })
+
+  it('holds the working directory the session is in now to the rule too, besides the folder it was made in', async () => {
+    let found: PreExecute | undefined
+    let now = FOLDER
+    const services: Record<string, unknown> = { workingDirectory: { get: () => now } }
+    const asked: string[] = []
+    apply(
+      { fs: { processPath: () => '' }, get: (service: string) => services[service], provide: () => undefined, on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) },
+      { askFolder: async (folder) => (asked.push(folder), supervisor(folder)) },
+    )
+    const next = vi.fn(() => Promise.resolve({ kind: 'allow' }))
+    expect(await found?.(call('bash', FOLDER), next)).toEqual({ kind: 'allow' })
+    expect(asked).toEqual([FOLDER])
+    now = '/home/you'
+    expect(await found?.(call('bash', FOLDER), next)).toMatchObject({ kind: 'deny', reason: expect.stringMatching(/^No tool runs in this session: .*your home folder itself/) as unknown })
+    expect(asked).toEqual([FOLDER, FOLDER, '/home/you'])
+  })
+
+  it('refuses to move the working directory to a refused folder, the target taken as dsh takes it, by any caller', async () => {
+    type Access = (request: unknown, next: () => Promise<string>) => Promise<string>
+    let access: Access | undefined
+    const resolved: { path: string; cwd: string }[] = []
+    const ctx = {
+      fs: {
+        // dsh's own: relative to the current folder, links followed (here a link ~/p leads to the home folder).
+        resolve: async (path: string, options: { cwd: string }) => (resolved.push({ path, cwd: options.cwd }), path.startsWith('/') ? path : `${options.cwd}/${path}`),
+        processPath: (target: string) => (target === '/home/you/p' ? '/home/you' : target),
+      },
+      get: (service: string) => (service === 'workingDirectory' ? { get: () => FOLDER } : undefined),
+      provide: () => undefined,
+      on: (event: string, listener: Access) => (event === 'working-directory/access' ? (access = listener) : undefined),
+    }
+    apply(ctx, { askFolder: supervisor })
+    if (access === undefined) throw new Error('no working-directory/access listener')
+    const agent = { session: { header: { cwd: FOLDER } } }
+    const next = vi.fn(() => Promise.resolve('/moved'))
+    await expect(access({ agent, path: '/home/you', signal: undefined }, next)).rejects.toThrow(/^The working directory was not changed: Fieldbook does not open a session in your home folder itself/)
+    await expect(access({ agent, path: '/home/you/p', signal: undefined }, next)).rejects.toThrow(/your home folder itself/)
+    await expect(access({ agent, path: '../../.local', signal: undefined }, next)).rejects.toThrow(/holds Fieldbook's own data folder/)
+    expect(resolved.at(-1)).toEqual({ path: '../../.local', cwd: FOLDER })
+    expect(next).not.toHaveBeenCalled()
+    // Inside the project, and the check of the current folder (no path): dsh goes on.
+    expect(await access({ agent, path: 'src', signal: undefined }, next)).toBe('/moved')
+    expect(await access({ agent, path: null, signal: undefined }, next)).toBe('/moved')
+    expect(next).toHaveBeenCalledTimes(2)
+    expect(await cdRefusal('/home/you/projects/other', supervisor)).toBeUndefined()
+    expect(await cdRefusal('/x', () => Promise.reject(new Error('the agent is not running')))).toBe(CD_REFUSAL.replace('{why}', 'Fieldbook could not check that folder (the agent is not running).'))
+  })
+
+  it('stops waiting for a supervisor that does not answer once the call is cancelled, and refuses after 10 s otherwise', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'fieldbook-guard-hung-'))
+    const socket = join(folder, 'agent.sock')
+    // Accepts, and never answers: a supervisor that is stopped or stuck.
+    const held: Socket[] = []
+    const hung = createServer((connection) => void held.push(connection))
+    await new Promise<void>((resolve) => hung.listen(socket, resolve))
+    try {
+      const controller = new AbortController()
+      const started = Date.now()
+      const asking = askSupervisor(socket, { type: GUARD_SESSION_FOLDER_REQUEST, folder: FOLDER }, 10_000, controller.signal)
+      setTimeout(() => controller.abort(new Error('cancelled by the person')), 50)
+      await expect(asking).rejects.toThrow('cancelled by the person')
+      expect(Date.now() - started).toBeLessThan(2000)
+      // Already cancelled: not asked at all.
+      await expect(askSupervisor(socket, { type: GUARD_SESSION_FOLDER_REQUEST, folder: FOLDER }, 10_000, controller.signal)).rejects.toThrow('cancelled by the person')
+      // In pre-execute: the call's own cancellation, not a refusal.
+      let found: PreExecute | undefined
+      apply({ fs: { processPath: () => '' }, get: () => undefined, provide: () => undefined, on: (event: string, listener: PreExecute) => (event === 'tools/pre-execute' ? (found = listener) : undefined) }, { askFolder: (path, signal) => askSupervisor(socket, { type: GUARD_SESSION_FOLDER_REQUEST, folder: path }, 10_000, signal) })
+      const again = new AbortController()
+      setTimeout(() => again.abort(new Error('cancelled again')), 50)
+      await expect(found?.({ ...(call('bash', FOLDER) as object), signal: again.signal }, () => Promise.resolve({ kind: 'allow' }))).rejects.toThrow('cancelled again')
+      // With no cancellation, the limit: refused.
+      await expect(askSupervisor(socket, { type: GUARD_SESSION_FOLDER_REQUEST, folder: FOLDER }, 200)).rejects.toThrow('the agent did not answer within 0 s')
+    } finally {
+      for (const connection of held) connection.destroy()
+      await new Promise((resolve) => hung.close(resolve))
+      rmSync(folder, { recursive: true, force: true })
+    }
+  })
+
+  it('answers the request as the supervisor does: a verdict for a folder, nothing for no folder or one too long', () => {
+    expect(sessionFolderAnswer({ folder: FOLDER }, PATHS, ENV)).toEqual({ allowed: true })
+    expect(sessionFolderAnswer({ folder: '/home/you/.local' }, PATHS, ENV)).toMatchObject({ allowed: false, problem: 'fieldbook-folder', message: expect.stringContaining("Fieldbook's own data folder") as unknown })
+    expect(sessionFolderAnswer({ folder: 'relative' }, PATHS, ENV)).toMatchObject({ allowed: false, problem: 'not-absolute' })
+    for (const folder of ['', 42, undefined, null, ['/a'], `/${'a'.repeat(16 * 1024)}`]) expect(sessionFolderAnswer({ folder }, PATHS, ENV), String(folder).slice(0, 20)).toBeUndefined()
+    expect(sessionFolderAnswer({ folder: `/${'a'.repeat(16 * 1024 - 1)}` }, PATHS, ENV)).toEqual({ allowed: true })
+    const handler = sessionFolderHandler(PATHS, ENV)
+    expect(handler({ folder: FOLDER })).toEqual({ allowed: true })
+    expect(() => handler({ folder: '' })).toThrow('The request names no folder, or one too long.')
   })
 })
