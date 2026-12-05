@@ -1,0 +1,134 @@
+// Windows sandbox runner tests: run as the test person (unelevated) with Fieldbook's Node, from their folders as
+// layout.ps1 made them. Each case spawns the runner the way dsh does (Node's spawn, piped stdio: dsh's Job runner) with
+// dsh 0.2.2-rc.5's arguments, and prints what came of it. Probes in C:\fb-w1r\probes (inside.ps1, ui.ps1).
+//
+//   <data>\node\node.exe cases.mjs [--sandbox fbsbx-w1r] [--only <case>] [--ui <hwnd>]
+import { Buffer } from 'node:buffer'
+import { spawn, spawnSync } from 'node:child_process'
+import console from 'node:console'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import process from 'node:process'
+import { clearInterval, setInterval, setTimeout } from 'node:timers'
+
+const args = process.argv.slice(2)
+const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback)
+const sandbox = option('--sandbox', 'fbsbx-w1r')
+const only = option('--only', undefined)
+const home = homedir()
+const fb = join(home, 'AppData', 'Local', 'Fieldbook')
+const data = join(fb, 'data')
+const node = join(data, 'node', 'node.exe')
+const script = join(data, 'windows', 'fieldbook-sandbox.mjs')
+const project = join(home, 'proj')
+const other = join(home, 'other')
+const probes = 'C:\\fb-w1r\\probes'
+const ps51 = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+const PREAMBLE = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
+const FIXED = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent']
+const write = (...roots) => [...FIXED, '--tmpfs', '/tmp', ...roots.flatMap((root) => ['--bind', root, root])]
+
+function options(extra = {}) {
+  const value = { v: 1, account: sandbox, passwordFile: join(fb, 'config', `${sandbox}.dpapi`), node, koffi: join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'), network: 'ask', ...extra }
+  return Buffer.from(JSON.stringify(value)).toString('base64url')
+}
+const pwsh = (command, program = ps51) => [program, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${PREAMBLE}${command}`]
+// The probes are files: the default execution policy refuses them to the account (as to anyone who did not change it).
+const probe = (file, ...rest) => [ps51, '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', `${probes}\\${file}`, ...rest]
+
+/** Runs the runner as dsh would; returns status, stdout, stderr, milliseconds. */
+function run(dshArgs, command, { opts = options(), input, env = process.env, cwd = project } = {}) {
+  const started = Date.now()
+  const result = spawnSync(node, [script, opts, ...dshArgs, '--', ...command], { cwd, env, input, encoding: 'utf8', windowsHide: true, timeout: 120000 })
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr, ms: Date.now() - started }
+}
+const show = (name, result) => {
+  console.log(`=== ${name}: exit ${String(result.status)}, ${String(result.ms)} ms`)
+  if (result.stdout.trim() !== '') console.log(result.stdout.trimEnd())
+  if (result.stderr.trim() !== '') console.log(`[stderr] ${result.stderr.trimEnd()}`)
+}
+const cases = {
+  basic() {
+    show('cmd, exit code 3', run(write(project), ['cmd.exe', '/c', 'echo hi from %USERNAME%& exit 3']))
+  },
+  stdio() {
+    const code = "let s='';process.stdin.on('data',(d)=>s+=d).on('end',()=>{process.stdout.write('out:'+s);process.stderr.write('err: \"q\" \\\\ back');process.exit(42)})"
+    const input = 'line one\nquotes " and \\ and spaces\n'
+    const direct = spawnSync(node, ['-e', code], { input, encoding: 'utf8' })
+    const through = run(write(project), [node, '-e', code], { input })
+    show('stdin, stdout, stderr and exit code through the sandbox', through)
+    console.log(`same as a direct run: stdout ${String(direct.stdout === through.stdout)}, stderr ${String(direct.stderr === through.stderr)}, exit ${String(direct.status === through.status)}`)
+  },
+  inside() {
+    show('the probes, workspace-write, network ask', run(write(project), probe('inside.ps1', '-Project', project, '-Other', other, '-PersonHome', home), { env: { ...process.env, SSH_AUTH_SOCK: '\\\\.\\pipe\\openssh-ssh-agent', VSCODE_IPC_HOOK_CLI: '\\\\.\\pipe\\x', HTTPS_PROXY: 'http://person-proxy:1' } }))
+  },
+  readonly() {
+    show('read-only: the project is not writable, the temp folder is', run(FIXED, pwsh(`try { Set-Content '${project}\\src\\ro.txt' x -ErrorAction Stop; 'project: WRITTEN' } catch { 'project: DENIED' }; Set-Content "$env:TEMP\\t.txt" x; 'temp: written'; "GIT_CONFIG_COUNT=[$env:GIT_CONFIG_COUNT]"`)))
+  },
+  pwshmap() {
+    show("a pwsh.exe in the person's profile becomes Windows PowerShell 5.1", run(write(project), pwsh('"PSVersion $($PSVersionTable.PSVersion.Major) $([Diagnostics.Process]::GetCurrentProcess().Path)"', join(home, 'AppData', 'Local', 'Microsoft', 'WindowsApps', 'pwsh.exe'))))
+  },
+  refusals() {
+    show('odd arguments', run([...FIXED, '--share-net'], ['cmd.exe', '/c', 'echo ran']))
+    show('a folder dsh lets commands write in that is not plain', run(write('C:\\Users\\..\\x'), ['cmd.exe', '/c', 'echo ran']))
+    show('no password file', run(write(project), ['cmd.exe', '/c', 'echo ran'], { opts: options({ passwordFile: join(fb, 'config', 'missing.dpapi') }) }))
+    show('an account that is not there', run(write(project), ['cmd.exe', '/c', 'echo ran'], { opts: options({ account: 'fbw1r-none' }) }))
+    show('options it cannot read', run(write(project), ['cmd.exe', '/c', 'echo ran'], { opts: 'not-options' }))
+  },
+  proxy() {
+    const portsDir = join(data, 'proxy')
+    mkdirSync(portsDir, { recursive: true })
+    writeFileSync(join(portsDir, 'w1r-session'), `47181 ${'ab'.repeat(32)}\n`)
+    const opts = options({ network: 'per-site', proxy: { portsDir } })
+    show('per-site with the session\'s port file', run(write(project), ['cmd.exe', '/c', 'echo HTTPS_PROXY=%HTTPS_PROXY% NO_PROXY=%NO_PROXY%'], { opts, env: { ...process.env, DSH_SESSION_ID: 'w1r-session' } }))
+    show('per-site, no port file for the session', run(write(project), ['cmd.exe', '/c', 'echo HTTPS_PROXY=%HTTPS_PROXY%'], { opts, env: { ...process.env, DSH_SESSION_ID: 'other-session' } }))
+    rmSync(join(portsDir, 'w1r-session'))
+  },
+  async kill() {
+    // A command that starts a child and sleeps; the runner is killed (as dsh's Job runner would on a timeout): the
+    // account's processes must go with it.
+    const child = spawn(node, [script, options(), ...write(project), '--', ...pwsh("$c = Start-Process ping.exe -ArgumentList '-n','300','127.0.0.1' -PassThru -WindowStyle Hidden; \"pids $PID $($c.Id)\"; Start-Sleep 300")], { cwd: project, windowsHide: true })
+    let out = ''
+    child.stdout.on('data', (d) => (out += d))
+    const pids = await new Promise((resolve) => {
+      const timer = setInterval(() => {
+        const match = /pids (\d+) (\d+)/.exec(out)
+        if (match) {
+          clearInterval(timer)
+          resolve([Number(match[1]), Number(match[2])])
+        }
+      }, 100)
+    })
+    const alive = (pid) => spawnSync('tasklist', ['/FI', `PID eq ${String(pid)}`, '/NH'], { encoding: 'utf8' }).stdout.includes(String(pid))
+    console.log(`=== kill: before, powershell ${String(alive(pids[0]))}, ping ${String(alive(pids[1]))}`)
+    child.kill()
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    console.log(`=== kill: 2 s after the runner was killed, powershell ${String(alive(pids[0]))}, ping ${String(alive(pids[1]))}`)
+  },
+  timing() {
+    const times = []
+    for (let index = 0; index < 5; index += 1) times.push(run(write(project), ['cmd.exe', '/c', 'exit 0']).ms)
+    const direct = []
+    for (let index = 0; index < 5; index += 1) {
+      const started = Date.now()
+      spawnSync('cmd.exe', ['/c', 'exit 0'])
+      direct.push(Date.now() - started)
+    }
+    const ps = run(write(project), pwsh('exit 0')).ms
+    console.log(`=== timing: cmd through the sandbox ${times.join(', ')} ms; direct ${direct.join(', ')} ms; PowerShell through the sandbox ${String(ps)} ms`)
+  },
+  file() {
+    show(`the probe ${String(option('--file', ''))}`, run(write(project), probe(option('--file', 'inside.ps1'))))
+  },
+  ui() {
+    const hwnd = option('--ui', '0')
+    show('desktop probes through the sandbox', run(write(project), probe('ui.ps1', '-Target', hwnd)))
+  },
+}
+
+for (const [name, test] of Object.entries(cases)) {
+  if (only !== undefined ? !only.split(',').includes(name) : name === 'ui' || name === 'file') continue
+  await test()
+}
+if (existsSync(join(project, 'src', 'new.txt'))) rmSync(join(project, 'src', 'new.txt'))
