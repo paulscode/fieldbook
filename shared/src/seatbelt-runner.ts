@@ -1,0 +1,392 @@
+// The script dsh runs every sandboxed command through on macOS, in place of its own Seatbelt profile (DESIGN-platforms
+// §3). As on Linux (sandbox-runner.ts), the patch's `sandbox` row carries it whole, as `/bin/sh -c <script>
+// fieldbook-sandbox`, so what dsh runs is what dsh's dump shows, and the lockdown check compares that with what this
+// file writes.
+//
+// dsh's own Seatbelt profile allows everything but writes outside the project: a command could read Fieldbook's token,
+// reach any address, and hand work to programs outside the sandbox (Launch Services' `open`, Apple Events through
+// `osascript`, `launchctl`, the ssh agent's socket, Docker Desktop's, VS Code's CLI socket). This script gives
+// /usr/bin/sandbox-exec a profile of Fieldbook's own instead, which denies everything it does not allow (as Chromium's
+// and Claude Code's do):
+//
+// - reads: everything, but Fieldbook's own folders (data, configuration, state, cache, run: the token, the secret of
+//   dsh's web UI, every session's transcript), with only its copies of Node and dsh readable in them, which dsh runs
+//   its workflow worker in the sandbox with;
+// - writes: the folders dsh lets commands write in (its `--bind` arguments, none in its read-only modes), a temp folder
+//   of the command's own, made for it in Fieldbook's data folder and removed when it ends (TMPDIR names it), and a
+//   few devices (/dev/null, terminals);
+// - in each folder commands may write in, never the files that make a program outside the sandbox run code, whether
+//   they exist yet or not: any `.git` at any depth (a repository in a subfolder included), and at the top of the folder
+//   `.vscode`, `.envrc`, `.devcontainer`, `.devcontainer.json`, `.husky` and `*.code-workspace`, whatever their case
+//   (APFS is case-insensitive). Seatbelt checks each access against the path the kernel resolved, so a link that leads
+//   into one of them gains nothing, and a hard link to one cannot be made (it is checked as a write to the file);
+// - no Unix socket at all (but socketpair, which needs no path), no Apple Events, no Launch Services, no launchd jobs,
+//   no pasteboard, no keychain: only the few system services that ordinary command-line programs need to start (the
+//   user and group directory, the system log, notifications, the per-user temp folder's helper);
+// - the network by the setting: with `ask`, none (no name lookups either); with `per-site` and `every-site`, only the
+//   port of the session's own proxy on this computer's loopback (proxy/network.ts), which the supervisor writes into a
+//   file named by the session in the proxy folder (hidden with the rest of the data folder) and which the script reads
+//   by the session ID dsh gives each command (DSH_SESSION_ID, which the model cannot set), with the command's proxy
+//   variables naming it; with `allow`, any address, the system's name lookups and its certificate checks, but still no
+//   Unix socket.
+//
+// dsh's arguments are bubblewrap's (dsh hands `runnerCommand` the same ones on every system). The script accepts exactly
+// the ones dsh 0.2.2-rc.5 gives and nothing else: anything it does not know makes the command not run, rather than run
+// with less than the profile was meant to hold it to.
+//
+// The paths go to sandbox-exec as parameters (-D NAME=path), which the profile names with (param "NAME"): no path
+// ever becomes part of the profile's own text. The one place a path must be part of a regular expression (the top of
+// a folder) gets every character a regular expression treats specially escaped by sed first.
+import { posix } from 'node:path'
+import type { CommandsNetwork } from './config.ts'
+import type { FieldbookPaths } from './paths.ts'
+import { realFolder } from './own-folders.ts'
+import { isInside } from './sandbox-runner.ts'
+import { shellQuote } from './shell.ts'
+
+/** What the script needs to know. Every path is absolute and is written into the script as it is. */
+export interface SeatbeltRunnerOptions {
+  /** Which sandbox the options are for: macOS's Seatbelt (the Linux script's options have no `kind`). */
+  readonly kind: 'seatbelt'
+  /** The sandbox-exec program: /usr/bin/sandbox-exec. */
+  readonly sandboxExecPath: string
+  /** Fieldbook's own folders, which commands can neither read nor write (`seatbeltFolders`). */
+  readonly hiddenFolders: readonly string[]
+  /** Folders in those that commands may still read (Fieldbook's copies of Node and dsh). Each in one of `hiddenFolders`. */
+  readonly readableFolders: readonly string[]
+  /**
+   * The folder each command's own temp folder is made in, and removed from when it ends: in one of `hiddenFolders`, so
+   * that no other command sees it.
+   */
+  readonly tempFolder: string
+  /**
+   * `ask`: commands have no network, and leaving the sandbox for it takes an approval. `allow`: they have it.
+   * `per-site` and `every-site`: they have none of their own, only the session's port of the supervisor's proxy.
+   */
+  readonly network: CommandsNetwork
+  /** For `per-site` and `every-site`: the folder where the supervisor writes each session's proxy port. */
+  readonly proxy?: { readonly portsDir: string } | undefined
+}
+
+/** Whether a sandbox script's options are the Seatbelt script's (the Linux script's have no `kind`). */
+export function isSeatbeltRunner<T extends object>(options: T | Omit<SeatbeltRunnerOptions, 'network'>): options is Omit<SeatbeltRunnerOptions, 'network'> {
+  return 'kind' in options && options.kind === 'seatbelt'
+}
+
+/** Where sandbox-exec is on every macOS: never looked for on PATH. */
+export const SANDBOX_EXEC = '/usr/bin/sandbox-exec'
+
+/** What dsh looks for in a command's error output to tell that the sandbox, not the command, failed. */
+export const SEATBELT_FAILURE_SIGNATURES: readonly string[] = ['sandbox-exec: ']
+
+/** The temp folders' folder, in the data folder. */
+export function sandboxTempFolder(paths: Pick<FieldbookPaths, 'dataDir'>): string {
+  return posix.join(paths.dataDir, 'tmp')
+}
+
+/**
+ * Fieldbook's folders as the Seatbelt profile treats them: all hidden, as on Linux (data, configuration, state, cache
+ * and run; one inside another goes with it), named as the system names them (links followed: Seatbelt compares the
+ * paths the kernel resolved), with Fieldbook's copies of Node and dsh readable, and the commands' temp folders in the
+ * data folder. The run folder is hidden wherever it is: macOS has no /run to empty.
+ */
+export function seatbeltFolders(paths: FieldbookPaths): Pick<SeatbeltRunnerOptions, 'hiddenFolders' | 'readableFolders' | 'tempFolder'> {
+  const all = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir, paths.runDir].map(realFolder)
+  return {
+    hiddenFolders: all.filter((folder, index) => all.indexOf(folder) === index && !all.some((other) => isInside(folder, other))),
+    readableFolders: [paths.nodeFolder, paths.dshFolder].map(realFolder),
+    tempFolder: sandboxTempFolder({ dataDir: realFolder(paths.dataDir) }),
+  }
+}
+
+/**
+ * Variables that lead a command to a service outside the sandbox, unset for it (the sockets themselves are out of its
+ * reach whatever they say): the session bus, the desktop, the key agents, VS Code's CLI and git sockets; and
+ * NODE_EXTRA_CA_CERTS, as on Linux.
+ */
+const UNSET_VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'GPG_AGENT_INFO', 'NODE_EXTRA_CA_CERTS', 'VSCODE_IPC_HOOK_CLI', 'VSCODE_GIT_IPC_HANDLE']
+
+/** The proxy variables a command gets with its session's port (the same names as on Linux: PROXY_VARIABLES). */
+const PROXY_URL_VARIABLES = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'npm_config_proxy', 'npm_config_https_proxy']
+const PROXY_OTHER_VARIABLES: readonly (readonly [string, string])[] = [
+  ['NO_PROXY', 'localhost,127.0.0.1,::1'],
+  ['no_proxy', 'localhost,127.0.0.1,::1'],
+  ['NODE_USE_ENV_PROXY', '1'],
+]
+
+/**
+ * The system services a command may look up: the user and group directory (getpwuid, id), the system log and logd
+ * (os_log), notifications (notify_*), and the helper that makes the per-user temp folder. Nothing that runs anything
+ * it is asked to, opens an application, or holds a secret.
+ */
+const MACH_SERVICES = [
+  'com.apple.system.opendirectoryd.libinfo',
+  'com.apple.system.opendirectoryd.membership',
+  'com.apple.system.logger',
+  'com.apple.logd',
+  'com.apple.system.notification_center',
+  'com.apple.bsd.dirhelper',
+]
+
+/**
+ * A name as a regular expression that matches it in any case: `.git` is `\.[Gg][Ii][Tt]`. Seatbelt's regular
+ * expressions have no flag for case, and APFS, as macOS formats it, finds `.GIT/config` at `.git/config`.
+ */
+export function anyCase(name: string): string {
+  return [...name].map((character) => (/[a-z]/i.test(character) ? `[${character.toUpperCase()}${character.toLowerCase()}]` : /[.+*?()[\]{}|^$\\-]/.test(character) ? `\\${character}` : character)).join('')
+}
+
+/** Names protected at the top of each folder commands may write in, as the guard plugin has them (PROTECTED_AT_TOP). */
+const PROTECTED_AT_TOP = ['.vscode', '.envrc', '.devcontainer', '.devcontainer.json', '.husky']
+
+/**
+ * The profile's fixed beginning: everything denied, then what commands need, then every read. Ordered as Seatbelt
+ * decides, the last rule that matches an access winning (measured on macOS 15.5).
+ */
+function profileHead(): string[] {
+  return [
+    '(version 1)',
+    '(deny default)',
+    '(allow process-exec process-fork)',
+    '(allow process-info* signal (target same-sandbox))',
+    '(allow sysctl-read)',
+    '(allow user-preference-read)',
+    '(allow ipc-posix-shm ipc-posix-sem)',
+    `(allow mach-lookup (global-name ${MACH_SERVICES.map((name) => `"${name}"`).join(' ')}))`,
+    '(allow pseudo-tty)',
+    '(allow file-ioctl file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx") (literal "/dev/dtracehelper") (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/[0-9]+$"))',
+    // Sockets may be made (Node's and Python's child processes talk through socketpairs); what they may reach is the
+    // network rules' to say, and no rule here lets one reach a path.
+    '(allow system-socket (socket-domain AF_UNIX) (socket-domain AF_INET) (socket-domain AF_INET6))',
+    '(allow file-read*)',
+  ]
+}
+
+/** The network rules for a setting, but the proxy's port, which the script adds. */
+function networkRules(network: CommandsNetwork): string[] {
+  if (network !== 'allow') return []
+  return [
+    '(allow network-outbound (remote ip "*:*"))',
+    '(allow network-bind network-inbound (local ip "*:*"))',
+    // Name lookups go through mDNSResponder's socket, and certificate checks through trustd: with the network open
+    // anyway, they let a command do what it could do without them.
+    '(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))',
+    '(allow mach-lookup (global-name "com.apple.trustd.agent"))',
+  ]
+}
+
+/** The profile's rules, in order, as one line each: what the script and the tests build on. */
+export function seatbeltProfileRules(options: Pick<SeatbeltRunnerOptions, 'hiddenFolders' | 'readableFolders' | 'network'>): { head: string[]; folders: string[]; network: string[] } {
+  return {
+    head: profileHead(),
+    folders: [
+      // After the writes dsh allows (the script puts those first): a project that holds one of Fieldbook's folders
+      // must not let commands write there either.
+      `(deny file-read* file-write* ${options.hiddenFolders.map((_folder, index) => `(subpath (param "H${index}"))`).join(' ')})`,
+      ...(options.readableFolders.length === 0 ? [] : [`(allow file-read* ${options.readableFolders.map((_folder, index) => `(subpath (param "N${index}"))`).join(' ')})`]),
+      '(allow file-read* file-write* (subpath (param "TMP")))',
+    ],
+    network: networkRules(options.network),
+  }
+}
+
+/** The protected names' rule for the writable folder number `k` (its parameters W<k> and E<k>), on one line. */
+export function protectedRule(k: number | string): string {
+  const top = PROTECTED_AT_TOP.map(anyCase).join('|')
+  return (
+    `(deny file-write* (require-all (subpath (param "W${k}")) (regex #"/${anyCase('.git')}(/|$)"))` +
+    ` (regex (string-append "^" (param "E${k}") #"/(${top})(/|$)"))` +
+    ` (regex (string-append "^" (param "E${k}") #"/[^/]*${anyCase('.code-workspace')}$")))`
+  )
+}
+
+/**
+ * A rule with `<k>` in it, as sh words that make it with the loop's $k there: the rule's own text in single quotes, so
+ * the shell changes nothing in it.
+ */
+function withK(rule: string): string {
+  if (rule.includes("'")) throw new Error('seatbeltRunnerScript: a rule has a single quote in it.')
+  return rule
+    .split('<k>')
+    .map((piece) => `'${piece}'`)
+    .join('"$k"')
+}
+
+/** The name the script runs under, its $0: in its messages and in the list of processes. */
+const SCRIPT_NAME = 'fieldbook-sandbox'
+
+/**
+ * dsh's `runnerCommand` for the script: the system's sh, given the script's text and its name.
+ * @throws as `seatbeltRunnerScript` does.
+ */
+export function seatbeltRunnerCommand(options: SeatbeltRunnerOptions): string[] {
+  return ['/bin/sh', '-c', seatbeltRunnerScript(options), SCRIPT_NAME]
+}
+
+/**
+ * The text of the sandbox script, a POSIX `sh` script, for `/bin/sh -c`.
+ * @throws when a path is not absolute or has a line break or a NUL in it, a readable folder or the temp folder is in
+ * none of the hidden ones, `network` is not a setting, or a proxy setting has no proxy folder.
+ */
+export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
+  const { sandboxExecPath, hiddenFolders, readableFolders, tempFolder, network } = options
+  const word = (name: keyof SeatbeltRunnerOptions, path: string): string => {
+    if (typeof path !== 'string' || !posix.isAbsolute(path) || /[\n\r\0]/.test(path)) throw new Error(`seatbeltRunnerScript: ${name} must be an absolute path on one line.`)
+    return shellQuote(posix.normalize(path))
+  }
+  if (!(['ask', 'allow', 'per-site', 'every-site'] as const).includes(network)) throw new Error('seatbeltRunnerScript: network must be "per-site", "every-site", "ask" or "allow".')
+  const proxied = network === 'per-site' || network === 'every-site'
+  if (proxied && options.proxy === undefined) throw new Error('seatbeltRunnerScript: per-site and every-site need the folder of the proxy ports.')
+  if (hiddenFolders.length === 0) throw new Error("seatbeltRunnerScript: hiddenFolders must name Fieldbook's folders.")
+  const inHidden = (path: string): boolean => hiddenFolders.some((folder) => posix.normalize(path).startsWith(`${posix.normalize(folder).replace(/\/$/, '')}/`))
+  const sandboxExec = word('sandboxExecPath', sandboxExecPath)
+  const hidden = hiddenFolders.map((folder) => word('hiddenFolders', folder))
+  const readable = readableFolders.map((folder) => {
+    const quoted = word('readableFolders', folder)
+    if (!inHidden(folder)) throw new Error('seatbeltRunnerScript: each of readableFolders must be in one of hiddenFolders.')
+    return quoted
+  })
+  const temps = word('tempFolder', tempFolder)
+  if (!inHidden(tempFolder)) throw new Error('seatbeltRunnerScript: tempFolder must be in one of hiddenFolders.')
+  const ports = proxied && options.proxy !== undefined ? word('proxy', options.proxy.portsDir) : undefined
+  const rules = seatbeltProfileRules(options)
+  const quoteRules = (lines: readonly string[]): string => {
+    const text = lines.join('\n')
+    // The profile goes into the script in single quotes.
+    if (text.includes("'")) throw new Error('seatbeltRunnerScript: a rule has a single quote in it.')
+    return `'${text}\n'`
+  }
+  const parameters = [...hidden.map((folder, index) => `-D H${index}=${folder}`), ...readable.map((folder, index) => `-D N${index}=${folder}`)].join(' ')
+  const fail = (message: string, status = 1): string[] => [`  echo ${shellQuote(`${SCRIPT_NAME}: ${message}`)} >&2`, `  exit ${status}`]
+  return [
+    "# Fieldbook's sandbox script for macOS, generated from its config.json and given to dsh in its patch. dsh runs every",
+    `# sandboxed command through it, as: /bin/sh -c <this> ${SCRIPT_NAME} <dsh's bwrap arguments> -- <command>. It runs the`,
+    "# command under /usr/bin/sandbox-exec with Fieldbook's own profile, which denies what it does not allow: commands read",
+    "# everything but Fieldbook's own folders (Node and dsh excepted), write only in the folders dsh names and a temp folder",
+    "# of their own, never the project files other programs run code from, reach no Unix socket, no application and no",
+    ...(network === 'allow'
+      ? ['# keychain, and keep the network.']
+      : proxied
+        ? ["# keychain, and reach the network only through their session's port of Fieldbook's proxy."]
+        : ['# keychain, and have no network.']),
+    "IFS=' '",
+    "# Every descriptor the script was given but 0, 1, 2 and dsh's 7 is closed before the command starts: one that",
+    '# whatever started dsh left open would reach the command, and a descriptor open on a file is out of the profile\'s',
+    '# reach. Those from 3 to 9 the shell closes; those above 9, which a POSIX sh cannot name, bash closes as it starts',
+    '# sandbox-exec (as bash -p, which reads no file and no function from the environment).',
+    "above=''",
+    'for f in /dev/fd/*; do',
+    '  n=${f##*/}',
+    '  case $n in',
+    "    0 | 1 | 2 | 7 | '' | *[!0-9]*) ;;",
+    '    [3-9]) eval "exec $n>&-" ;;',
+    '    # Not the folder the pattern was read from, closed since.',
+    '    *) if [ -e "$f" ]; then above="$above $n"; fi ;;',
+    '  esac',
+    'done',
+    "# dsh's arguments, exactly as dsh 0.2.2-rc.5 gives them: the whole disk read-only, its own devices, processes and",
+    '# /proc, then, where commands may write, an empty /tmp and each folder they may write in (the same path twice).',
+    '# Anything else, and the command does not run: it would run with less than the profile was meant to hold it to.',
+    'if [ $# -lt 10 ] || [ "$1" != --ro-bind ] || [ "$2" != / ] || [ "$3" != / ] || [ "$4" != --dev ] || [ "$5" != /dev ] || [ "$6" != --unshare-pid ] || [ "$7" != --proc ] || [ "$8" != /proc ] || [ "$9" != --die-with-parent ]; then',
+    ...fail("dsh's arguments are not the ones this script knows, so the command was not run"),
+    'fi',
+    'shift 9',
+    'if [ "$1" = --tmpfs ] && [ "${2-}" = /tmp ]; then shift 2; fi',
+    'w=0',
+    'while [ "$1" = --bind ]; do',
+    '  if [ $# -lt 4 ] || [ "$2" != "$3" ]; then',
+    ...fail("dsh's arguments are not the ones this script knows, so the command was not run").map((line) => `  ${line}`),
+    '  fi',
+    '  case $2 in',
+    '    /*) ;;',
+    '    *)',
+    ...fail('a folder dsh lets commands write in is not an absolute path, so the command was not run').map((line) => `    ${line}`),
+    '      ;;',
+    '  esac',
+    '  # A folder with a line break in its name cannot be escaped line by line below.',
+    '  case $2 in *"',
+    '"*)',
+    ...fail('a folder dsh lets commands write in has a line break in its name, so the command was not run').map((line) => `    ${line}`),
+    '      ;;',
+    '  esac',
+    '  eval "w$w=\\$2"',
+    '  w=$((w + 1))',
+    '  shift 3',
+    'done',
+    'if [ "$1" != -- ] || [ $# -lt 2 ]; then',
+    ...fail("dsh's arguments are not the ones this script knows, so the command was not run"),
+    'fi',
+    'shift',
+    '# The command\'s own temp folder, private to it, in Fieldbook\'s data folder: removed when it ends.',
+    'umask 077',
+    `t=${temps}`,
+    'if [ -L "$t" ] || { [ ! -d "$t" ] && ! /bin/mkdir -m 700 "$t" 2>/dev/null && [ ! -d "$t" ]; }; then',
+    ...fail("the folder of the commands' temp folders cannot be made, so the command was not run"),
+    'fi',
+    'if ! t=$(/usr/bin/mktemp -d "$t/XXXXXXXX") || ! t=$(cd -P -- "$t" && pwd -P); then',
+    ...fail("the command's temp folder cannot be made, so it was not run"),
+    'fi',
+    "trap '/bin/rm -rf \"$t\"' EXIT",
+    "trap 'exit 129' HUP",
+    "trap 'exit 130' INT",
+    "trap 'exit 143' TERM",
+    `unset ${UNSET_VARIABLES.join(' ')}`,
+    'TMPDIR=$t',
+    'export TMPDIR',
+    "# The profile: each folder dsh lets commands write in, Fieldbook's folders, the temp folder, the protected names in",
+    '# each folder commands write in, the network. Paths are parameters (-D), never part of the text.',
+    "set -- -- \"$@\"",
+    "writes=''; protect=''",
+    'k=0',
+    'while [ $k -lt $w ]; do',
+    '  eval "r=\\$w$k"',
+    "  # The folder as a regular expression: every character one treats specially, escaped.",
+    "  if ! e=$(printf '%s\\n' \"$r\" | LC_ALL=C /usr/bin/sed -e 's/[].[()*+?{}|$^\\\\]/\\\\&/g'); then",
+    ...fail('sed failed, so the command was not run').map((line) => `  ${line}`),
+    '  fi',
+    '  set -- -D "W$k=$r" -D "E$k=$e" "$@"',
+    `  writes="$writes"${withK('(allow file-write* (subpath (param "W<k>")))\n')}`,
+    `  protect="$protect"${withK(`${protectedRule('<k>')}\n`)}`,
+    '  k=$((k + 1))',
+    'done',
+    `p=${quoteRules(rules.head)}"$writes"${quoteRules(rules.folders)}"$protect"${rules.network.length === 0 ? '' : quoteRules(rules.network)}`,
+    ...(ports === undefined
+      ? []
+      : [
+          "# The session's proxy port, by the session ID dsh gave this command (a name of letters, digits, - and _ only),",
+          '# from its file in the proxy folder, where that is a plain file and not a link; and the variables that make it the',
+          "# command's proxy. Without it, the command has no network, and says so.",
+          "port=''",
+          'case ${DSH_SESSION_ID-} in',
+          "  '' | *[!A-Za-z0-9_-]*) ;;",
+          '  *)',
+          `    f=${ports}/$DSH_SESSION_ID`,
+          '    if [ ${#DSH_SESSION_ID} -le 64 ] && [ -f "$f" ] && [ ! -L "$f" ]; then',
+          '      IFS= read -r port < "$f" || :',
+          '    fi',
+          '    ;;',
+          'esac',
+          'case $port in',
+          '  [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9] | [1-9][0-9][0-9][0-9][0-9]) if [ "$port" -gt 65535 ]; then port=\'\'; fi ;;',
+          "  *) port='' ;;",
+          'esac',
+          'if [ -n "$port" ]; then',
+          '  set -- -D "PORT=$port" "$@"',
+          `  p="$p"${quoteRules(['(allow network-outbound (remote ip (string-append "localhost:" (param "PORT"))))'])}`,
+          ...PROXY_URL_VARIABLES.map((name) => `  ${name}=http://127.0.0.1:$port; export ${name}`),
+          ...PROXY_OTHER_VARIABLES.map(([name, value]) => `  ${name}=${shellQuote(value)}; export ${name}`),
+          'else',
+          `  echo "${SCRIPT_NAME}: Fieldbook's network proxy is not open for this session yet, so this command has no network" >&2`,
+          'fi',
+        ]),
+    `set -- -p "$p" -D "TMP=$t" ${parameters} "$@"`,
+    "# Run, and wait: the temp folder goes when the command ends. (dsh stops a command's whole process group.)",
+    'if [ -n "$above" ]; then',
+    `  /bin/bash -p -c 'for n in $1; do eval "exec $n>&-"; done; shift; exec "$@"' ${SCRIPT_NAME} "$above" ${sandboxExec} "$@"`,
+    'else',
+    `  ${sandboxExec} "$@"`,
+    'fi',
+    'exit $?',
+    '',
+  ].join('\n')
+}

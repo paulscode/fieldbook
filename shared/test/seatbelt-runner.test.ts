@@ -1,0 +1,333 @@
+// The macOS sandbox script (seatbelt-runner.ts): its text, and what it hands sandbox-exec, run by this system's sh with
+// a stand-in for sandbox-exec that prints what it was given. The profile's enforcement needs macOS itself:
+// test/integration/seatbelt.test.ts, which CI runs on a macOS runner.
+import { spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { fieldbookPaths } from '../src/paths.ts'
+import { anyCase, isSeatbeltRunner, protectedRule, sandboxTempFolder, seatbeltFolders, seatbeltProfileRules, seatbeltRunnerCommand, seatbeltRunnerScript } from '../src/seatbelt-runner.ts'
+import type { SeatbeltRunnerOptions } from '../src/seatbelt-runner.ts'
+import { testFolder } from './test-folder.ts'
+
+const HOME_PATHS = fieldbookPaths({ HOME: '/Users/YOU' }, { isPrivateFolder: () => false })
+const OPTIONS: SeatbeltRunnerOptions = { kind: 'seatbelt', sandboxExecPath: '/usr/bin/sandbox-exec', ...seatbeltFolders(HOME_PATHS), network: 'ask' }
+
+describe("seatbeltFolders: Fieldbook's folders, as the profile treats them", () => {
+  it('hides the five folders (the run folder wherever it is), keeps Node and dsh readable, and puts the temp folders in the data folder', () => {
+    expect(seatbeltFolders(HOME_PATHS)).toEqual({
+      hiddenFolders: ['/Users/YOU/.local/share/fieldbook', '/Users/YOU/.config/fieldbook', '/Users/YOU/.local/state/fieldbook', '/Users/YOU/.cache/fieldbook'],
+      readableFolders: ['/Users/YOU/.local/share/fieldbook/node', '/Users/YOU/.local/share/fieldbook/dsh'],
+      tempFolder: '/Users/YOU/.local/share/fieldbook/tmp',
+    })
+    // A runtime folder in /tmp, which Linux's script empties whole, is hidden on its own here.
+    const inTmp = fieldbookPaths({ HOME: '/Users/YOU', XDG_RUNTIME_DIR: '/tmp/rt' }, { isPrivateFolder: () => true })
+    expect(inTmp.runDir.startsWith('/tmp/rt/fieldbook-')).toBe(true)
+    expect(seatbeltFolders(inTmp).hiddenFolders).toContain(inTmp.runDir)
+    expect(seatbeltFolders(fieldbookPaths({ FIELDBOOK_HOME: '/srv/fb' }))).toEqual({
+      hiddenFolders: ['/srv/fb/data', '/srv/fb/config', '/srv/fb/state', '/srv/fb/cache'],
+      readableFolders: ['/srv/fb/data/node', '/srv/fb/data/dsh'],
+      tempFolder: '/srv/fb/data/tmp',
+    })
+    expect(sandboxTempFolder({ dataDir: '/x' })).toBe('/x/tmp')
+  })
+
+  it('names the folders as the system does, links followed: Seatbelt compares resolved paths', () => {
+    const real = mkdtempSync(join(testFolder(), 'fieldbook-real-'))
+    const link = `${real}-link`
+    symlinkSync(real, link)
+    try {
+      const folders = seatbeltFolders(fieldbookPaths({ FIELDBOOK_HOME: link }))
+      expect(folders.hiddenFolders).toEqual(['data', 'config', 'state', 'cache'].map((name) => join(real, name)))
+      expect(folders.tempFolder).toBe(join(real, 'data', 'tmp'))
+    } finally {
+      rmSync(link)
+      rmSync(real, { recursive: true })
+    }
+  })
+})
+
+describe('the profile', () => {
+  it('names a name in any case, with what a regular expression treats specially escaped', () => {
+    expect(anyCase('.git')).toBe('\\.[Gg][Ii][Tt]')
+    expect(anyCase('.code-workspace')).toBe('\\.[Cc][Oo][Dd][Ee]\\-[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee]')
+  })
+
+  it('denies everything it does not allow, reads all but the hidden folders, and gives the network only with "allow"', () => {
+    const rules = seatbeltProfileRules(OPTIONS)
+    expect(rules.head.slice(0, 2)).toEqual(['(version 1)', '(deny default)'])
+    expect(rules.head.at(-1)).toBe('(allow file-read*)')
+    expect(rules.head.join('\n')).not.toMatch(/network|lsopen|appleevent|SecurityServer|launchservices|pasteboard/)
+    expect(rules.folders).toEqual([
+      '(deny file-read* file-write* (subpath (param "H0")) (subpath (param "H1")) (subpath (param "H2")) (subpath (param "H3")))',
+      '(allow file-read* (subpath (param "N0")) (subpath (param "N1")))',
+      '(allow file-read* file-write* (subpath (param "TMP")))',
+    ])
+    expect(rules.network).toEqual([])
+    expect(seatbeltProfileRules({ ...OPTIONS, network: 'per-site' }).network).toEqual([])
+    expect(seatbeltProfileRules({ ...OPTIONS, network: 'allow' }).network.join('\n')).toMatch(/\(allow network-outbound \(remote ip "\*:\*"\)\)[\s\S]*mDNSResponder[\s\S]*trustd/)
+    expect(seatbeltProfileRules({ ...OPTIONS, network: 'allow' }).network.join('\n')).not.toMatch(/unix-socket \(path-regex|subpath/)
+  })
+
+  it('protects .git at any depth and the editor and tool files at the top, in any case', () => {
+    expect(protectedRule(0)).toBe(
+      '(deny file-write* (require-all (subpath (param "W0")) (regex #"/\\.[Gg][Ii][Tt](/|$)"))' +
+        ' (regex (string-append "^" (param "E0") #"/(\\.[Vv][Ss][Cc][Oo][Dd][Ee]|\\.[Ee][Nn][Vv][Rr][Cc]|\\.[Dd][Ee][Vv][Cc][Oo][Nn][Tt][Aa][Ii][Nn][Ee][Rr]|\\.[Dd][Ee][Vv][Cc][Oo][Nn][Tt][Aa][Ii][Nn][Ee][Rr]\\.[Jj][Ss][Oo][Nn]|\\.[Hh][Uu][Ss][Kk][Yy])(/|$)"))' +
+        ' (regex (string-append "^" (param "E0") #"/[^/]*\\.[Cc][Oo][Dd][Ee]\\-[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee]$")))',
+    )
+  })
+})
+
+describe('seatbeltRunnerScript: the text', () => {
+  it('is run as /bin/sh -c <script> fieldbook-sandbox, and the same for the same options', () => {
+    for (const network of ['ask', 'allow', 'per-site', 'every-site'] as const) {
+      const options = { ...OPTIONS, network, proxy: { portsDir: '/Users/YOU/.local/share/fieldbook/proxy' } }
+      const script = seatbeltRunnerScript(options)
+      expect(seatbeltRunnerCommand(options)).toEqual(['/bin/sh', '-c', script, 'fieldbook-sandbox'])
+      expect(seatbeltRunnerScript({ ...options })).toBe(script)
+      const run = spawnSync('/bin/sh', ['-n', '-c', script])
+      expect(run.status, network).toBe(0)
+    }
+    expect(isSeatbeltRunner(OPTIONS)).toBe(true)
+    expect(isSeatbeltRunner({ bwrapPath: '/usr/bin/bwrap' })).toBe(false)
+  })
+
+  it.each([
+    ['sandboxExecPath', 'sandbox-exec'],
+    ['tempFolder', 'tmp'],
+    ['tempFolder', '/Users/YOU/a\nb'],
+  ] as const)('refuses %s %j', (name, path) => {
+    expect(() => seatbeltRunnerScript({ ...OPTIONS, [name]: path })).toThrow(`${name} must be an absolute path on one line`)
+  })
+
+  it('refuses folders outside the hidden ones, no hidden folders, an unknown setting, and a proxy setting without its folder', () => {
+    expect(() => seatbeltRunnerScript({ ...OPTIONS, readableFolders: ['/opt/node'] })).toThrow('each of readableFolders must be in one of hiddenFolders')
+    expect(() => seatbeltRunnerScript({ ...OPTIONS, tempFolder: '/tmp/fb' })).toThrow('tempFolder must be in one of hiddenFolders')
+    expect(() => seatbeltRunnerScript({ ...OPTIONS, hiddenFolders: [], readableFolders: [], tempFolder: '/x' })).toThrow('hiddenFolders must name')
+    expect(() => seatbeltRunnerScript({ ...OPTIONS, network: 'never' as 'ask' })).toThrow('network must be')
+    expect(() => seatbeltRunnerScript({ ...OPTIONS, network: 'per-site' })).toThrow('need the folder of the proxy ports')
+  })
+})
+
+describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', () => {
+  let root = ''
+  const awkward = (): string => join(root, `it's a "dir" with $HOME and \\ and *`)
+  const fake = (): string => join(awkward(), "sandbox 'exec")
+  const options = (more: Partial<SeatbeltRunnerOptions> = {}): SeatbeltRunnerOptions => ({
+    kind: 'seatbelt',
+    sandboxExecPath: fake(),
+    hiddenFolders: [join(awkward(), 'data'), join(awkward(), 'state $x')],
+    readableFolders: [join(awkward(), 'data', 'node')],
+    tempFolder: join(awkward(), 'data', 'tmp'),
+    network: 'ask',
+    ...more,
+  })
+  const ports = (): string => join(awkward(), 'data', 'proxy')
+  beforeAll(() => {
+    root = mkdtempSync(join(testFolder(), 'fieldbook-seatbelt-'))
+    mkdirSync(join(awkward(), 'data', 'proxy'), { recursive: true })
+    mkdirSync(join(awkward(), 'state $x'))
+    writeFileSync(
+      fake(),
+      [
+        '#!/bin/sh',
+        "for a do printf '%s\\0' \"$a\"; done",
+        "printf 'TMPDIR=%s\\0' \"${TMPDIR-}\"",
+        'if [ -d "${TMPDIR-}" ]; then printf \'TMPDIR-there\\0\'; fi',
+        "printf 'SSH_AUTH_SOCK=%s\\0' \"${SSH_AUTH_SOCK-unset}\"",
+        "printf 'HTTP_PROXY=%s\\0' \"${HTTP_PROXY-unset}\"",
+        "printf 'NO_PROXY=%s\\0' \"${NO_PROXY-unset}\"",
+        "fds=''",
+        'for f in /dev/fd/*; do n=${f##*/}; if [ -e "$f" ]; then fds="$fds $n"; fi; done',
+        "printf 'FDS=%s\\0' \"$fds\"",
+        'exit ${FAKE_EXIT:-0}',
+        '',
+      ].join('\n'),
+    )
+    chmodSync(fake(), 0o755)
+  })
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  interface Ran {
+    readonly status: number | null
+    readonly stderr: string
+    /** sandbox-exec's arguments before the command: the profile, and the parameters by name. */
+    readonly profile: string
+    readonly parameters: Record<string, string>
+    readonly command: string[]
+    readonly env: Record<string, string>
+    readonly flags: string[]
+  }
+
+  function run(args: readonly string[], more: Partial<SeatbeltRunnerOptions> = {}, env: Record<string, string | undefined> = {}): Ran {
+    const [shell = '', ...rest] = seatbeltRunnerCommand(options(more))
+    const result = spawnSync(shell, [...rest, ...args], { encoding: 'utf8', timeout: 10_000, env: { PATH: '/usr/bin:/bin', SSH_AUTH_SOCK: '/agent.sock', ...env } })
+    const printed = result.stdout === '' ? [] : result.stdout.split('\0').slice(0, -1)
+    const parameters: Record<string, string> = {}
+    let profile = ''
+    let at = 0
+    for (; at < printed.length && printed[at] !== '--'; at += 1) {
+      if (printed[at] === '-p') profile = printed[(at += 1)] ?? ''
+      else if (printed[at] === '-D') {
+        const value = printed[(at += 1)] ?? ''
+        parameters[value.slice(0, value.indexOf('='))] = value.slice(value.indexOf('=') + 1)
+      }
+    }
+    const rest2 = printed.slice(at + 1)
+    const tail = rest2.findIndex((word) => word.startsWith('TMPDIR='))
+    const command = tail < 0 ? rest2 : rest2.slice(0, tail)
+    const after = tail < 0 ? [] : rest2.slice(tail)
+    const envOut: Record<string, string> = {}
+    const flags: string[] = []
+    for (const line of after) {
+      if (line.includes('=')) envOut[line.slice(0, line.indexOf('='))] = line.slice(line.indexOf('=') + 1)
+      else flags.push(line)
+    }
+    return { status: result.status, stderr: result.stderr, profile, parameters, command, env: envOut, flags }
+  }
+
+  const DSH_RO = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent']
+  const dshWrite = (...roots: string[]): string[] => [...DSH_RO, '--tmpfs', '/tmp', ...roots.flatMap((folder) => ['--bind', folder, folder])]
+  const COMMAND = ['sh', '-c', 'echo "$@"', 'x', '--', '', "it's", 'two\nlines', '$HOME', '*', '"quoted"', '--bind', '/tmp', '/tmp']
+
+  it("hands sandbox-exec the profile, each path as a parameter, and the command as it was, in a temp folder of the command's own", () => {
+    const project = '/Users/YOU/my project (1)'
+    const result = run([...dshWrite(project), '--', ...COMMAND])
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.command).toEqual(COMMAND)
+    expect(result.parameters).toMatchObject({
+      H0: join(awkward(), 'data'),
+      H1: join(awkward(), 'state $x'),
+      N0: join(awkward(), 'data', 'node'),
+      W0: project,
+      E0: '/Users/YOU/my project \\(1\\)',
+    })
+    expect(result.parameters['TMP']?.startsWith(`${join(awkward(), 'data', 'tmp')}/`)).toBe(true)
+    expect(result.env['TMPDIR']).toBe(result.parameters['TMP'])
+    expect(result.flags).toContain('TMPDIR-there')
+    // Removed when the command ended.
+    expect(readdirSync(join(awkward(), 'data', 'tmp'))).toEqual([])
+    expect(result.profile).toContain('(allow file-write* (subpath (param "W0")))')
+    expect(result.profile).toContain(protectedRule(0))
+    expect(result.profile.indexOf('(param "W0")))')).toBeLessThan(result.profile.indexOf('(param "H0")'))
+    expect(result.profile.indexOf(protectedRule(0))).toBeGreaterThan(result.profile.indexOf('(param "TMP")'))
+    expect(result.profile).not.toMatch(/network/)
+    expect(result.profile).not.toContain(project)
+    expect(result.env['SSH_AUTH_SOCK']).toBe('unset')
+    expect(result.env['HTTP_PROXY']).toBe('unset')
+  })
+
+  it('escapes every character a regular expression treats specially in a folder, for its top', () => {
+    const project = '/a.b/c(d)[e]{f}+g*h?i|j^k$l\\m'
+    expect(run([...dshWrite(project), '--', 'true']).parameters['E0']).toBe('/a\\.b/c\\(d\\)\\[e\\]\\{f\\}\\+g\\*h\\?i\\|j\\^k\\$l\\\\m')
+  })
+
+  it('makes a rule for each folder dsh lets commands write in, and none in its read-only modes', () => {
+    const two = run([...dshWrite('/p/one', '/p/two'), '--', 'true'])
+    expect(two.parameters).toMatchObject({ W0: '/p/one', W1: '/p/two', E0: '/p/one', E1: '/p/two' })
+    expect(two.profile).toContain(protectedRule(1))
+    const readOnly = run([...DSH_RO, '--', 'true'])
+    expect(readOnly.status).toBe(0)
+    expect(readOnly.parameters['W0']).toBeUndefined()
+    expect(readOnly.profile).not.toMatch(/param "W/)
+    expect(readOnly.parameters['TMP']).toBeDefined()
+  })
+
+  it.each([
+    ['no "--"', [...dshWrite('/p'), 'true']],
+    ['an option it does not know', [...DSH_RO, '--unshare-net', '--', 'true']],
+    ['options in another order', ['--dev', '/dev', '--ro-bind', '/', '/', '--unshare-pid', '--proc', '/proc', '--die-with-parent', '--', 'true']],
+    ['a folder bound elsewhere', [...DSH_RO, '--bind', '/p', '/q', '--', 'true']],
+    ['a relative folder', [...DSH_RO, '--bind', 'p', 'p', '--', 'true']],
+    ['a folder with a line break', [...DSH_RO, '--bind', '/p\nq', '/p\nq', '--', 'true']],
+    ['no command', [...dshWrite('/p'), '--']],
+    ["dsh's own options left out", [...DSH_RO.slice(0, 3), '--bind', '/p', '/p', '--', 'true']],
+  ])('runs nothing with %s', (_what, args) => {
+    const result = run(args)
+    expect(result.status).toBe(1)
+    expect(result.stderr).toMatch(/^fieldbook-sandbox: .*, so the command was not run\n$/)
+    expect(result.command).toEqual([])
+  })
+
+  it("passes the command's exit code on, and removes its temp folder", () => {
+    const result = run([...dshWrite('/p'), '--', 'false'], {}, { FAKE_EXIT: '3' })
+    expect(result.status).toBe(3)
+    expect(readdirSync(join(awkward(), 'data', 'tmp'))).toEqual([])
+  })
+
+  it('makes no temp folder where its folder is a link, and runs nothing', () => {
+    const elsewhere = join(root, 'elsewhere')
+    mkdirSync(elsewhere)
+    const link = join(awkward(), 'state $x', 'tmp')
+    symlinkSync(elsewhere, link)
+    try {
+      const result = run([...dshWrite('/p'), '--', 'true'], { tempFolder: link })
+      expect(result.status).toBe(1)
+      expect(result.stderr).toMatch(/temp folders cannot be made/)
+      expect(readdirSync(elsewhere)).toEqual([])
+    } finally {
+      rmSync(link)
+    }
+  })
+
+  it('closes every descriptor it was given but 0, 1, 2 and 7, those above 9 too', () => {
+    const file = join(root, 'secret')
+    writeFileSync(file, 'x')
+    const [shell = '', ...rest] = seatbeltRunnerCommand(options())
+    // Given at 5 and 12, and dsh's 7, to the script.
+    const result = spawnSync('/bin/bash', ['-c', 'exec 5<"$1" 12<"$1" 7</dev/null; shift; exec "$@"', 'x', file, shell, ...rest, ...dshWrite('/p'), '--', 'true'], { encoding: 'utf8', timeout: 10_000, env: { PATH: '/usr/bin:/bin' } })
+    expect(result.status).toBe(0)
+    const fds = /FDS=([^\0]*)/.exec(result.stdout)?.[1]?.trim().split(' ') ?? []
+    expect(fds).toContain('7')
+    expect(fds).not.toContain('5')
+    expect(fds).not.toContain('12')
+  })
+
+  describe('with the proxy ("Ask per site" and "Every site")', () => {
+    const proxied = (network: 'per-site' | 'every-site' = 'per-site'): Partial<SeatbeltRunnerOptions> => ({ network, proxy: { portsDir: ports() } })
+    beforeAll(() => {
+      writeFileSync(join(ports(), 'session-1'), '41234\n')
+      writeFileSync(join(ports(), 'zero'), '0\n')
+      writeFileSync(join(ports(), 'big'), '65536\n')
+      writeFileSync(join(ports(), 'words'), '12a\n')
+      writeFileSync(join(ports(), 'no-line-end'), '4321')
+      symlinkSync('session-1', join(ports(), 'linked'))
+    })
+
+    it("allows the session's port alone, and names it in the command's proxy variables", () => {
+      for (const network of ['per-site', 'every-site'] as const) {
+        const result = run([...dshWrite('/p'), '--', 'true'], proxied(network), { DSH_SESSION_ID: 'session-1', HTTP_PROXY: 'http://person:8080' })
+        expect(result.status).toBe(0)
+        expect(result.parameters['PORT']).toBe('41234')
+        expect(result.profile).toContain('(allow network-outbound (remote ip (string-append "localhost:" (param "PORT"))))')
+        expect(result.env).toMatchObject({ HTTP_PROXY: 'http://127.0.0.1:41234', NO_PROXY: 'localhost,127.0.0.1,::1' })
+        expect(result.stderr).toBe('')
+      }
+      expect(run([...dshWrite('/p'), '--', 'true'], proxied(), { DSH_SESSION_ID: 'no-line-end' }).parameters['PORT']).toBe('4321')
+    })
+
+    it.each([['session-2'], ['zero'], ['big'], ['words'], ['linked'], ['../proxy/session-1'], [''], ['a'.repeat(65)]])('gives a command of session %j no network, and says so', (sessionId) => {
+      const result = run([...dshWrite('/p'), '--', 'true'], proxied(), { DSH_SESSION_ID: sessionId })
+      expect(result.status).toBe(0)
+      expect(result.parameters['PORT']).toBeUndefined()
+      expect(result.profile).not.toMatch(/network/)
+      expect(result.env['HTTP_PROXY']).toBe('unset')
+      expect(result.stderr).toBe("fieldbook-sandbox: Fieldbook's network proxy is not open for this session yet, so this command has no network\n")
+    })
+  })
+
+  it('with "allow", the network rules, and no proxy', () => {
+    const result = run([...dshWrite('/p'), '--', 'true'], { network: 'allow' }, { DSH_SESSION_ID: 'session-1' })
+    expect(result.profile).toContain('(allow network-outbound (remote ip "*:*"))')
+    expect(result.parameters['PORT']).toBeUndefined()
+  })
+
+  it.skipIf(!existsSync('/usr/bin/sed'))('needs nothing from PATH', () => {
+    const result = run([...dshWrite('/p'), '--', 'true'], {}, { PATH: '/nowhere' })
+    expect(result.status).toBe(0)
+    expect(result.parameters['E0']).toBe('/p')
+  })
+})

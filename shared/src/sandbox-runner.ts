@@ -175,7 +175,7 @@ function folderPath(folder: string): string {
 }
 
 /** Whether `path` is in `folder`, comparing whole names. */
-function isInside(path: string, folder: string): boolean {
+export function isInside(path: string, folder: string): boolean {
   return path.startsWith(folder.endsWith('/') ? folder : `${folder}/`)
 }
 
