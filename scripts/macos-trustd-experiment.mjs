@@ -5,11 +5,12 @@
 // trustd (it can fetch addresses named in a certificate, outside the proxy). Needs macOS and the internet.
 //
 //   node scripts/macos-trustd-experiment.mjs
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import process from 'node:process'
+import { clearTimeout, setTimeout } from 'node:timers'
 import { join } from 'node:path'
 import { fieldbookPaths } from '../shared/src/paths.ts'
 import { seatbeltFolders, seatbeltRunnerCommand } from '../shared/src/seatbelt-runner.ts'
@@ -62,12 +63,41 @@ const ways = [
   ['Per site as built (trustd out of reach)', (argv) => [shell, [script[0], script[1], script[2], ...dsh, ...argv], {}]],
   ['Per site with trustd allowed', (argv) => [shell, [script[0], withTrustd, script[2], ...dsh, ...argv], {}]],
 ]
+/**
+ * Run a program while this process goes on: the proxy is in it, and spawnSync would leave it unable to answer. Its
+ * whole process group is killed after a minute (git's helpers would otherwise keep its output open).
+ */
+function runAsync(command, args, env) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { cwd: project, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8').on('data', (chunk) => (stdout += chunk))
+    child.stderr.setEncoding('utf8').on('data', (chunk) => (stderr += chunk))
+    const timer = setTimeout(() => {
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+      } catch {
+        // gone already
+      }
+    }, 60_000)
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      resolve({ status: null, stdout, stderr: error.message })
+    })
+    child.on('close', (status) => {
+      clearTimeout(timer)
+      resolve({ status, stdout, stderr })
+    })
+  })
+}
+
 const rows = ['| what | how | result |', '| --- | --- | --- |']
 for (const [name, argv] of commands) {
   for (const [how, make] of ways) {
     const [command, args, env] = make(argv)
-    const run = spawnSync(command, args, { cwd: project, encoding: 'utf8', timeout: 60_000, env: { ...process.env, DSH_SESSION_ID: 'session', ...env } })
-    const said = `${run.stdout ?? ''} ${run.stderr ?? ''}`.replace(/\s+/g, ' ').trim().slice(0, 160)
+    const run = await runAsync(command, args, { ...process.env, DSH_SESSION_ID: 'session', ...env })
+    const said = `${run.stdout} ${run.stderr}`.replace(/\s+/g, ' ').trim().slice(0, 160)
     rows.push(`| ${name} | ${how} | ${run.status === 0 ? 'works' : `fails (exit ${String(run.status)})`}: ${said.replaceAll('|', '/')} |`)
   }
 }

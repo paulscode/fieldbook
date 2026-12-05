@@ -162,7 +162,8 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     // out of the hidden path.
     await refused('ask', 'mv fb fb2 && cat fb2/data/dsh-home/.credentials.yaml', DENIED, { folder: root })
     await refused('ask', 'mv fb/data fb/d2', DENIED, { folder: root })
-    await refused('ask', 'rm -rf fb/cache; test ! -e fb/cache', DENIED, { folder: root })
+    // (Not `test ! -e` after it: the command cannot see the folder, so that would pass whether it is there or not.)
+    await refused('ask', 'rm -rf fb/cache', DENIED, { folder: root })
     expect(readFileSync(join(root, 'fb', 'cache', 'kept'), 'utf8')).toBe('cache')
     // One that is not there yet: not made by a command, nor put there as a link.
     await refused('ask', 'mkdir fb/state', DENIED, { folder: root })

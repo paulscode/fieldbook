@@ -547,6 +547,7 @@ jobs:
       - name: "Experiment: HTTPS through the proxy, with and without trustd"
         if: ${{ !cancelled() }}
         continue-on-error: true
+        timeout-minutes: 10
         run: node scripts/macos-trustd-experiment.mjs
 
   gate:
