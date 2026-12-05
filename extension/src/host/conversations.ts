@@ -6,10 +6,10 @@
 // Nothing here lets the model change the limit: it is worked out by the host from the server's status and the
 // settings, and set through the supervisor's control socket, which the agent's commands cannot reach. The model's
 // tools name no setting.
-import { capacityFromStatus, subagentLimit, UNREPORTED_CAPACITY } from '@fieldbook/shared'
-import type { OutcropStatus, SubagentLimitDecision, SubagentSetting } from '@fieldbook/shared'
+import { capacityFromStatus, keptReadyAt, subagentLimit, UNREPORTED_CAPACITY } from '@fieldbook/shared'
+import type { OutcropStatus, SessionSize, SubagentLimitDecision, SubagentSetting } from '@fieldbook/shared'
 import type { PanelNotice } from '../shared/model.ts'
-import { readTime } from './context/estimate.ts'
+import { readTime, roundTokens } from './context/estimate.ts'
 
 /** How long the limit must stay the same before it is set in the agent: the count of running sessions moves. */
 export const SETTLE_MS = 1500
@@ -20,12 +20,21 @@ export const SETTLE_MS = 1500
  */
 export type KnownStatus = OutcropStatus | null | undefined
 
-/** The limit for each session, from the setting, the server and the sessions running here (0 counts as 1). */
-export function decide(setting: SubagentSetting, status: KnownStatus, sessionsRunning: number): SubagentLimitDecision {
+/**
+ * The limit for each session, from the setting, the server and the sessions running here (0 counts as 1). `size`, the
+ * open session's, changes only the reason's words (how many conversations that long the server keeps ready).
+ */
+export function decide(setting: SubagentSetting, status: KnownStatus, sessionsRunning: number, size?: SessionSize): SubagentLimitDecision {
   // Not asked yet: counted as a server that does not say, with this computer's token allowing one request at a time
   // (the cautious case: a number set does not plan past a limit nobody has read yet).
-  if (status === undefined) return subagentLimit({ setting, server: { ...UNREPORTED_CAPACITY, tokenConcurrency: 1 }, sessionsRunning })
-  return subagentLimit({ setting, server: capacityFromStatus(status), sessionsRunning })
+  if (status === undefined) return subagentLimit({ setting, server: { ...UNREPORTED_CAPACITY, tokenConcurrency: 1 }, sessionsRunning, size })
+  return subagentLimit({ setting, server: capacityFromStatus(status), sessionsRunning, size })
+}
+
+/** The open session's size as the reasons say it; `undefined` before it has one. */
+export function sessionSize(tokens: number | undefined, readsPerSecond: number | undefined): SessionSize | undefined {
+  if (tokens === undefined || !(tokens > 0)) return undefined
+  return { tokens, words: roundTokens(tokens), reread: readTime(tokens, readsPerSecond) }
 }
 
 /** The server menu's line about the token's limit on requests a minute (PLAN §3.4); none without one. */
@@ -141,7 +150,10 @@ export class SubagentGovernor {
 export function takingTurns(status: KnownStatus, sessions: number, subagents: number, tokens: number | undefined, readsPerSecond: number | undefined): PanelNotice | undefined {
   const capacity = capacityFromStatus(status ?? null)
   const atOnce = capacity?.atOnce ?? 1
-  const keptReady = capacity?.keptReady ?? 1
+  // Every conversation taking turns counted at the open session's size, where the server gives what one costs.
+  const at = capacity === null ? { kept: 1, sized: false } : keptReadyAt(capacity, tokens)
+  const keptReady = at.kept
+  const ofSize = at.sized ? ' of this size' : ''
   const count = sessions + subagents
   if (count <= atOnce || count < 2) return undefined
   const who =
@@ -154,10 +166,10 @@ export function takingTurns(status: KnownStatus, sessions: number, subagents: nu
   let cost: string
   if (keptReady < count) {
     const time = tokens === undefined ? undefined : readTime(tokens, readsPerSecond)
-    const kept = keptReady === 1 ? 'keeps one conversation ready' : `keeps ${keptReady} conversations ready`
+    const kept = keptReady === 1 ? `keeps one conversation${ofSize} ready` : `keeps ${keptReady} conversations${ofSize} ready`
     cost = `This server answers ${answers} and ${kept}, so each step reads its prompt again${time === undefined ? '' : ` (about ${time} here)`}. Finishing one first is faster.`
   } else {
-    cost = `This server answers ${answers}; it keeps ${keptReady} conversations ready, so nothing is read again, but each waits for the others' steps.`
+    cost = `This server answers ${answers}; it keeps ${keptReady} conversations${ofSize} ready, so nothing is read again, but each waits for the others' steps.`
   }
   return { id: 'taking-turns', tone: 'info', text: `${who} ${cost}`, actions: [] }
 }

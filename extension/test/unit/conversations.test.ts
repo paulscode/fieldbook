@@ -2,7 +2,7 @@
 // when it changes; the subagent and workflow tools only when allowed; what the panel says when conversations take turns.
 import { describe, expect, it, vi } from 'vitest'
 import { parseStatus } from '@fieldbook/shared'
-import { decide, rateLine, rateNotice, SETTLE_MS, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
+import { decide, rateLine, rateNotice, sessionSize, SETTLE_MS, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from '../../src/host/conversations.ts'
 import { harness, until } from './host-harness.ts'
 
 /** A server's status: answering `atOnce` conversations at once, keeping `keptReady`, with `running` requests now. */
@@ -113,6 +113,78 @@ describe('a server that answers fewer conversations at once than it keeps ready'
       "This session and its 5 subagents are taking turns. This server answers 4 conversations at a time; it keeps 6 conversations ready, so nothing is read again, but each waits for the others' steps.",
     )
     expect(takingTurns(dense, 1, 6, 20000, 120)?.text).toContain('so each step reads its prompt again (about 3 min here)')
+  })
+})
+
+// Feature B (DESIGN-model-choice §3.4): the menu line and the taking-turns notice at the open session's size, on the
+// three servers of the design's table ("Subagents: 2", one session).
+describe("at the open session's size", () => {
+  /** A server's status with its cache's figures: speed with 4096 or 8192 MiB, dense with one slot (8192 MiB). */
+  const sized = (budget: number, slots: number | null, base: number, kib: number, reads: number) =>
+    parseStatus({
+      server: { version: '0.1.0', features: ['status'] },
+      engine: { context: 262144 },
+      conversations: { at_once: 1, kept_ready: 3, cache: { slots, parked: 0, budget_mib: budget, per_conversation: { base_mib: base, kib_per_token: kib }, outside_budget: 1 } },
+      queue: { running: 0 },
+      speed: { reads_tok_s: reads },
+      you: { token: { concurrency: null }, requests: [] },
+    })
+  const SPEED_4096 = sized(4096, 2, 450, 20, 300)
+  const SPEED_8192 = sized(8192, 2, 450, 20, 300)
+  const DENSE_1 = sized(8192, null, 600, 110, 110)
+  const line = (status: ReturnType<typeof sized>, tokens: number): string => subagentsLine(2, decide(2, status, 1, sessionSize(tokens, status.speed.readsTokS ?? undefined)), status)
+  const LEAD = 'Subagents: up to 2 at a time, taking turns. You allow 2 subagents at a time.'
+
+  it.each([
+    [SPEED_4096, 10_000, 'This server keeps 3 conversations the size of this session (about 10,000 tokens) ready: 2 subagents fit.'],
+    [SPEED_4096, 40_000, 'This server keeps 3 conversations the size of this session (about 40,000 tokens) ready: 2 subagents fit.'],
+    [
+      SPEED_4096,
+      100_000,
+      'This server keeps 3 short conversations ready, but only 2 the size of this session (about 100,000 tokens): one subagent fits. With 2, each time the work passes between them a prompt is read again (about 6 min here).',
+    ],
+    [SPEED_8192, 100_000, 'This server keeps 3 conversations the size of this session (about 100,000 tokens) ready: 2 subagents fit.'],
+    [DENSE_1, 10_000, 'This server keeps 3 conversations the size of this session (about 10,000 tokens) ready: 2 subagents fit.'],
+    [
+      DENSE_1,
+      40_000,
+      'This server keeps 3 short conversations ready, but only 2 the size of this session (about 40,000 tokens): one subagent fits. With 2, each time the work passes between them a prompt is read again (about 6 min here).',
+    ],
+    [
+      DENSE_1,
+      100_000,
+      'At the size of this session (about 100,000 tokens) this server keeps only the conversation in use ready: each time the work passes between the agent and a subagent, the prompt is read again (about 15 min here).',
+    ],
+  ])('the menu line: %#', (status, tokens, words) => {
+    expect(line(status, tokens)).toBe(`${LEAD} ${words}`)
+  })
+
+  it('rounds the size as an estimate (10,400 tokens is about 10,000), and says today\'s sentence before the session has one', () => {
+    expect(line(SPEED_4096, 10_400)).toBe(`${LEAD} This server keeps 3 conversations the size of this session (about 10,000 tokens) ready: 2 subagents fit.`)
+    expect(subagentsLine(2, decide(2, SPEED_4096, 1, sessionSize(undefined, 300)), SPEED_4096)).toBe(`${LEAD} This server keeps 3 conversations ready: 2 subagents fit.`)
+  })
+
+  it('on an older Outcrop, which gives no cost: today\'s sentence, with a qualifier from 40,000 tokens', () => {
+    const older = status(1, 3)
+    expect(subagentsLine(2, decide(2, older, 1, sessionSize(10_000, 200)), older)).toBe(`${LEAD} This server keeps 3 conversations ready: 2 subagents fit.`)
+    expect(subagentsLine(2, decide(2, older, 1, sessionSize(40_000, 200)), older)).toBe(
+      `${LEAD} This server keeps 3 conversations ready when they are short; long ones like this session (about 40,000 tokens) may not all fit.`,
+    )
+  })
+
+  it.each([
+    // [server, tokens, subagents running, the notice's cost]
+    [SPEED_4096, 10_000, 2, "This server answers one conversation at a time; it keeps 3 conversations of this size ready, so nothing is read again, but each waits for the others' steps."],
+    [SPEED_4096, 40_000, 2, "This server answers one conversation at a time; it keeps 3 conversations of this size ready, so nothing is read again, but each waits for the others' steps."],
+    [SPEED_4096, 100_000, 2, 'This server answers one conversation at a time and keeps 2 conversations of this size ready, so each step reads its prompt again (about 6 min here). Finishing one first is faster.'],
+    [SPEED_8192, 100_000, 2, "This server answers one conversation at a time; it keeps 3 conversations of this size ready, so nothing is read again, but each waits for the others' steps."],
+    [DENSE_1, 10_000, 2, "This server answers one conversation at a time; it keeps 3 conversations of this size ready, so nothing is read again, but each waits for the others' steps."],
+    [DENSE_1, 40_000, 2, 'This server answers one conversation at a time and keeps 2 conversations of this size ready, so each step reads its prompt again (about 6 min here). Finishing one first is faster.'],
+    [DENSE_1, 40_000, 1, "This server answers one conversation at a time; it keeps 2 conversations of this size ready, so nothing is read again, but each waits for the others' steps."],
+    [DENSE_1, 100_000, 1, 'This server answers one conversation at a time and keeps one conversation of this size ready, so each step reads its prompt again (about 15 min here). Finishing one first is faster.'],
+  ])('the taking-turns notice: %#', (status, tokens, subagents, cost) => {
+    const who = subagents === 1 ? 'This session and its subagent are taking turns.' : `This session and its ${subagents} subagents are taking turns.`
+    expect(takingTurns(status, 1, subagents, tokens, status.speed.readsTokS ?? undefined)?.text).toBe(`${who} ${cost}`)
   })
 })
 

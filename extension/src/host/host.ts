@@ -32,7 +32,7 @@ import type {
 import { FolderRefusedError } from './backend/AgentBackend.ts'
 import { GoalKeeper } from './goals.ts'
 import { budgetNotice, compactDialog, HANDOFF_REQUEST, HANDOFF_WAITING, handoffPrompt } from './meter.ts'
-import { decide, rateLine, rateNotice, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from './conversations.ts'
+import { decide, rateLine, rateNotice, sessionSize, SubagentGovernor, subagentsLine, takingTurns, workflowsLine } from './conversations.ts'
 import { badgeTooltip, Notifier } from './notify.ts'
 import type { SessionStand } from './notify.ts'
 import { Attachments, CostBook, fileCost, pictureCost, textCost } from './context/attach.ts'
@@ -3401,7 +3401,9 @@ export class FieldbookHost {
     const view = serverView(this.#monitor)
     if (view === undefined) return undefined
     const settings = this.#env.settings()
-    const decision = decide(settings.subagents, this.#monitor?.facts.status, this.#rootsRunning())
+    const status = this.#monitor?.facts.status
+    const size = sessionSize(this.#controller?.projection.conversation.context.used, status?.speed.readsTokS ?? undefined)
+    const decision = decide(settings.subagents, status, this.#rootsRunning(), size)
     return { ...view, subagents: subagentsLine(settings.subagents, decision, this.#monitor?.facts.status), workflows: workflowsLine(settings.workflows, decision), rate: rateLine(this.#monitor?.facts.status) }
   }
 

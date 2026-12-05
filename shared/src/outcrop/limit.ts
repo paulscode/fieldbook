@@ -15,6 +15,11 @@
 //   limit means that it has none.
 // - dsh's limit applies to each session's own tree, so with several sessions running each gets the total divided by
 //   the number running, rounded down.
+// - `auto` also needs a context large enough for an agent's work (AUTO_MIN_CONTEXT): a dense preset run four at once
+//   holds 32,768 tokens a conversation, and sessions that small mostly summarise.
+// - How many conversations are kept ready depends on their size, where the server gives a conversation's cost in its
+//   cache (keptReadyAt): every conversation that takes turns is counted at the open session's size. That too shapes
+//   the reason, never the number.
 import type { OutcropStatus, TokenLimit } from './status.ts'
 
 /** The person's setting. */
@@ -36,7 +41,38 @@ export interface ServerCapacity {
    * say clearly, which counts as one.
    */
   readonly tokenConcurrency: TokenLimit
+  /** The cache's figures, for how many conversations of a size it keeps ready; left out on older servers. */
+  readonly cache?: CacheFigures | undefined
+  /** The tokens one conversation can hold; null or left out when not said. */
+  readonly context?: number | null | undefined
 }
+
+/** What one conversation kept ready takes of the cache, and how much there is; each null when the server did not say. */
+export interface CacheFigures {
+  readonly budgetMib: number | null
+  /** The most conversations kept in the budget; null for no count limit (a dense preset's prompt cache). */
+  readonly slots: number | null
+  readonly baseMib: number | null
+  readonly kibPerToken: number | null
+  /** Conversations kept ready that take none of the budget. */
+  readonly outsideBudget: number | null
+}
+
+/** The open session's size, for what the reason says of conversations that long. */
+export interface SessionSize {
+  /** Its tokens (`context.used`). */
+  readonly tokens: number
+  /** The same, as the person reads it: `10,000`. */
+  readonly words: string
+  /** About how long the server takes to read a prompt this long: `6 min`; undefined without its speed. */
+  readonly reread?: string | undefined
+}
+
+/** The smallest context `auto` starts subagents with (D9): below it, sessions mostly summarise. */
+export const AUTO_MIN_CONTEXT = 65_536
+
+/** From this size on, a server that does not give a conversation's cost is said to keep fewer such ones, maybe. */
+export const LONG_SESSION_TOKENS = 40_000
 
 export interface SubagentLimitInput {
   readonly setting: SubagentSetting
@@ -47,6 +83,8 @@ export interface SubagentLimitInput {
    * about to start) counts as 1.
    */
   readonly sessionsRunning: number
+  /** The open session's size, for the reason's words; the limit does not depend on it. */
+  readonly size?: SessionSize | undefined
 }
 
 /** The limit for each session, as `setSubagentLimit` takes it, and the reason in the person's words. */
@@ -82,6 +120,12 @@ export function subagentLimit(input: SubagentLimitInput): SubagentLimitDecision 
 
   const reported = input.server !== null
   const server = input.server ?? UNREPORTED_CAPACITY
+  const context = server.context ?? null
+  if (setting === 'auto' && server.atOnce > 1 && context !== null && context < AUTO_MIN_CONTEXT) {
+    return none(
+      `This server answers ${count(server.atOnce, 'conversation')} at once, but each holds only ${context.toLocaleString('en-US')} tokens, too few for an agent's work with subagents, so new sessions do not start them.`,
+    )
+  }
   const sessions = Math.max(1, input.sessionsRunning)
   // What the server did not say clearly counts as the cautious case: all of its conversations busy, and the token
   // allowing one request at a time (the parent's).
@@ -130,7 +174,7 @@ export function subagentLimit(input: SubagentLimitInput): SubagentLimitDecision 
   if (tokenLimits) allowed += `, and ${tokenNote}`
   if (sessions > 1) allowed += `, shared by the ${sessions} sessions running here`
   if (tokenLimits || sessions > 1) allowed += `, so ${sessions === 1 ? 'this session' : 'each'} may run ${subagents}`
-  return { depth: 1, atOnce: each, reason: `${allowed}. ${readiness(reported, server.keptReady, sessions)}` }
+  return { depth: 1, atOnce: each, reason: `${allowed}. ${readiness(reported ? server : undefined, sessions, input.size, each)}` }
 }
 
 /**
@@ -149,24 +193,74 @@ export function capacityFromStatus(status: OutcropStatus | null): ServerCapacity
     if (request.rid !== null && RUNNING_PHASES.has(request.phase)) yours.add(request.rid)
   }
   const running = status.queue.running
+  const cache = status.conversations.cache
   return {
     atOnce: status.conversations.atOnce ?? UNREPORTED_CAPACITY.atOnce,
     keptReady: status.conversations.keptReady ?? UNREPORTED_CAPACITY.keptReady,
     othersRunning: running === null ? 'unclear' : Math.max(0, running - yours.size),
     tokenConcurrency: status.you.token.concurrency,
+    cache: {
+      budgetMib: cache.budgetMib,
+      slots: cache.slots,
+      baseMib: cache.perConversation?.baseMib ?? null,
+      kibPerToken: cache.perConversation?.kibPerToken ?? null,
+      outsideBudget: cache.outsideBudget,
+    },
+    context: status.engine.context,
   }
 }
 
-/** What taking turns costs on this server. */
-function readiness(reported: boolean, keptReady: number, sessions: number): string {
-  const reread = 'each time the work passes between the agent and a subagent, the prompt is read again.'
-  if (!reported) return `This server does not say how many conversations it keeps ready, so Fieldbook counts one: ${reread}`
+/**
+ * How many conversations of `tokens` tokens each this server keeps ready: `keptReady`, lowered for long ones.
+ *
+ * A conversation costs about baseMib + kibPerToken × tokens ÷ 1024 MiB of the cache's budget; as many as fit in the
+ * budget (at most `slots`, when it says), plus those kept outside it, never more than `keptReady` (which also carries
+ * the rule for small servers and what the cache did lately), and never fewer than the one in use.
+ * @returns `sized: false`, and `keptReady` as it is, when the size or any figure is not known.
+ */
+export function keptReadyAt(capacity: ServerCapacity, tokens: number | undefined): { readonly kept: number; readonly sized: boolean } {
+  const cache = capacity.cache
+  const unsized = { kept: capacity.keptReady, sized: false }
+  if (tokens === undefined || !Number.isFinite(tokens) || tokens <= 0 || cache === undefined) return unsized
+  const { budgetMib, slots, baseMib, kibPerToken, outsideBudget } = cache
+  if (budgetMib === null || baseMib === null || kibPerToken === null || outsideBudget === null) return unsized
+  const cost = baseMib + (kibPerToken * tokens) / 1024
+  const fit = cost > 0 ? Math.floor(budgetMib / cost) : Number.POSITIVE_INFINITY
+  const inBudget = slots === null ? fit : Math.min(fit, slots)
+  return { kept: Math.max(1, Math.min(capacity.keptReady, outsideBudget + inBudget)), sized: true }
+}
+
+/**
+ * What taking turns costs on this server: at the open session's size where the server gives a conversation's cost
+ * (`size`), else as it says for short conversations. `each` is how many subagents each session may run.
+ */
+function readiness(server: ServerCapacity | undefined, sessions: number, size: SessionSize | undefined, each: number): string {
+  const time = size?.reread === undefined ? '' : ` (about ${size.reread} here)`
+  const reread = (timed: boolean): string => `each time the work passes between the agent and a subagent, the prompt is read again${timed ? time : ''}.`
+  if (server === undefined) return `This server does not say how many conversations it keeps ready, so Fieldbook counts one: ${reread(false)}`
+  const keptReady = server.keptReady
+  const at = keptReadyAt(server, size?.tokens)
+  const about = size === undefined ? '' : `about ${size.words} tokens`
+  if (at.sized && at.kept < keptReady) {
+    if (at.kept <= sessions) {
+      if (sessions === 1) return `At the size of this session (${about}) this server keeps only the conversation in use ready: ${reread(true)}`
+      return `This server keeps ${count(keptReady, 'short conversation')} ready, but only ${at.kept} the size of this session (${about}), and ${running(sessions)} here: ${reread(true)}`
+    }
+    const fit = at.kept - sessions
+    const fits = `This server keeps ${count(keptReady, 'short conversation')} ready, but only ${at.kept} the size of this session (${about}): ${count(fit, 'subagent')} ${fit === 1 ? 'fits' : 'fit'}.`
+    return each > fit ? `${fits} With ${each}, each time the work passes between them a prompt is read again${time}.` : fits
+  }
   if (keptReady <= sessions) {
     const kept = `This server keeps ${count(keptReady, 'conversation')} ready`
-    return sessions === 1 ? `${kept}: ${reread}` : `${kept}, and ${running(sessions)} here: ${reread}`
+    return sessions === 1 ? `${kept}: ${reread(false)}` : `${kept}, and ${running(sessions)} here: ${reread(false)}`
   }
   const fit = keptReady - sessions
-  return `This server keeps ${count(keptReady, 'conversation')} ready: ${count(fit, 'subagent')} ${fit === 1 ? 'fits' : 'fit'}.`
+  const fits = `${count(fit, 'subagent')} ${fit === 1 ? 'fits' : 'fit'}.`
+  if (at.sized) return `This server keeps ${count(keptReady, 'conversation')} the size of this session (${about}) ready: ${fits}`
+  if (size !== undefined && size.tokens >= LONG_SESSION_TOKENS) {
+    return `This server keeps ${count(keptReady, 'conversation')} ready when they are short; long ones like this session (${about}) may not all fit.`
+  }
+  return `This server keeps ${count(keptReady, 'conversation')} ready: ${fits}`
 }
 
 function none(reason: string): SubagentLimitDecision {

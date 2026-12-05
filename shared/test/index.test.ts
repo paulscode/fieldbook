@@ -229,6 +229,9 @@ const PUBLIC_API: string[] = [
   'revokeToken',
   'capacityFromStatus',
   'subagentLimit',
+  'keptReadyAt',
+  'AUTO_MIN_CONTEXT',
+  'LONG_SESSION_TOKENS',
   'UNREPORTED_CAPACITY',
   // agent
   'agentFiles',
