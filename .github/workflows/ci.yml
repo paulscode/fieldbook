@@ -543,8 +543,9 @@ jobs:
         run: npx vitest run --config test/vitest.integration.config.ts shared/test/integration/seatbelt.test.ts
       # An experiment, for the owner's decision on trustd in "Ask per site": HTTPS from Apple's curl and git through a
       # proxy in the profile, with trustd out of reach and allowed. It prints a table (also in the job's summary) and
-      # does not fail the job.
+      # does not fail the job; it runs whether the tests above passed or not.
       - name: "Experiment: HTTPS through the proxy, with and without trustd"
+        if: ${{ !cancelled() }}
         continue-on-error: true
         run: node scripts/macos-trustd-experiment.mjs
 

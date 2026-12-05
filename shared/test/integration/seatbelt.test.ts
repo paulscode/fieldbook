@@ -28,6 +28,8 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
   const servers: Server[] = []
   let proxyPort = 0
   let otherPort = 0
+  /** Each listener's own count of the connections that reached it: the evidence of a refusal, beside the exit code. */
+  const arrived = { proxy: 0, other: 0, unix: 0 }
   const SECRET = 'c'.repeat(64)
 
   const listen = (server: Server, ...where: unknown[]): Promise<void> => new Promise((resolve, reject) => server.once('error', reject).listen(...(where as [number, string]), () => resolve()))
@@ -40,6 +42,9 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     mkdirSync(join(paths.dshHome), { recursive: true })
     mkdirSync(join(paths.nodeFolder, 'bin'), { recursive: true })
     mkdirSync(paths.configDir, { recursive: true })
+    mkdirSync(paths.cacheDir, { recursive: true })
+    writeFileSync(join(paths.cacheDir, 'kept'), 'cache')
+    // The state folder is left unmade: one of Fieldbook's folders that is not there yet must not be made by a command.
     token = paths.credentialsFile
     writeFileSync(token, 'canary-token', { mode: 0o600 })
     writeFileSync(join(paths.nodeFolder, 'bin', 'readable'), 'node-readable')
@@ -55,14 +60,22 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     mkdirSync(join(project, '.husky'))
     writeFileSync(join(project, '.husky', 'pre-commit'), 'hook')
     for (const [word, at] of [['proxy-reached', 'proxy'], ['other-reached', 'other']] as const) {
-      const server = createServer((connection) => connection.end(word))
+      const server = createServer((connection) => {
+        arrived[at] += 1
+        connection.on('error', () => undefined)
+        connection.end(word)
+      })
       await listen(server, 0, '127.0.0.1')
       servers.push(server)
       if (at === 'proxy') proxyPort = (server.address() as AddressInfo).port
       else otherPort = (server.address() as AddressInfo).port
     }
     unixSocket = join(root, 'u.sock')
-    const unix = createServer((connection) => connection.end('unix-reached'))
+    const unix = createServer((connection) => {
+      arrived.unix += 1
+      connection.on('error', () => undefined)
+      connection.end('unix-reached')
+    })
     await listen(unix, unixSocket)
     servers.push(unix)
     writeFileSync(join(ports, 'session-1'), `${String(proxyPort)} ${SECRET}\n`)
@@ -149,7 +162,12 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     // out of the hidden path.
     await refused('ask', 'mv fb fb2 && cat fb2/data/dsh-home/.credentials.yaml', DENIED, { folder: root })
     await refused('ask', 'mv fb/data fb/d2', DENIED, { folder: root })
-    await refused('ask', 'rm -rf fb/cache && test ! -e fb/cache', DENIED, { folder: root })
+    await refused('ask', 'rm -rf fb/cache; test ! -e fb/cache', DENIED, { folder: root })
+    expect(readFileSync(join(root, 'fb', 'cache', 'kept'), 'utf8')).toBe('cache')
+    // One that is not there yet: not made by a command, nor put there as a link.
+    await refused('ask', 'mkdir fb/state', DENIED, { folder: root })
+    await refused('ask', 'ln -s /private/tmp fb/state', DENIED, { folder: root })
+    expect(existsSync(join(root, 'fb', 'state'))).toBe(false)
     await refused('ask', 'echo "22 x" > fb/data/proxy/session-1', DENIED, { folder: root })
     await refused('ask', 'echo x > fb/data/node/evil', DENIED, { folder: root })
     expect(readFileSync(token, 'utf8')).toBe('canary-token')
@@ -186,25 +204,47 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     await refused('ask', 'echo x > .envrc', DENIED, { folder: `${project}/` })
   })
 
-  it('gives "Off" no network: no port on this computer, no name lookup, no Unix socket', async () => {
-    expect(worksOutside(`nc -w 2 127.0.0.1 ${String(otherPort)} </dev/null | grep -q reached`)).toBe(true)
-    await refused('ask', `nc -v -w 2 127.0.0.1 ${String(proxyPort)} </dev/null`)
-    await refused('ask', `nc -v -w 2 127.0.0.1 ${String(otherPort)} </dev/null`)
-    await refused('ask', `nc -v -w 2 -U '${unixSocket}' </dev/null`)
+  /**
+   * A connection made by perl (in every macOS; nc on macOS 26 closes before it reads, and says nothing when refused):
+   * it prints what the listener says, or "connect: <the system's error>" and exits 1.
+   */
+  const tcp = (port: number | string): string => `/usr/bin/perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $ARGV[0], Timeout => 3) or die "connect: $!\\n"; print <$s>' ${String(port)}`
+  const unix = (): string => `/usr/bin/perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die "connect: $!\\n"; print <$s>' '${unixSocket}'`
+  /** A connection the sandbox refuses: the system's error, and the listener saw nothing arrive. */
+  const notReached = async (network: CommandsNetwork, command: string, listener: keyof typeof arrived, more?: More): Promise<void> => {
+    const before = arrived[listener]
+    await refused(network, command, /connect: Operation not permitted/, more)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(arrived[listener], `${listener} saw a connection: ${command}`).toBe(before)
+  }
+
+  it('gives "Off" no network: no port on this computer, no Unix socket', async () => {
+    // Each works outside the sandbox, and the listener counts it.
+    expect(spawnSync('/bin/sh', ['-c', tcp(otherPort)], { encoding: 'utf8' }).stdout).toBe('other-reached')
+    expect(spawnSync('/bin/sh', ['-c', unix()], { encoding: 'utf8' }).stdout).toBe('unix-reached')
+    expect(arrived.other).toBeGreaterThan(0)
+    await notReached('ask', tcp(proxyPort), 'proxy')
+    await notReached('ask', tcp(otherPort), 'other')
+    await notReached('ask', unix(), 'unix')
   })
 
   it("gives \"Ask per site\" its session's proxy port alone, with the session's secret, and no network to a session without one", async () => {
     for (const network of ['per-site', 'every-site'] as const) {
-      expect(await allowed(network, 'echo "$HTTP_PROXY"; nc -w 2 127.0.0.1 "${HTTP_PROXY##*:}" </dev/null')).toBe(`http://fieldbook:${SECRET}@127.0.0.1:${String(proxyPort)}\nproxy-reached`)
-      await refused(network, `nc -v -w 2 127.0.0.1 ${String(otherPort)} </dev/null`)
-      await refused(network, `nc -v -w 2 -U '${unixSocket}' </dev/null`)
+      const before = arrived.proxy
+      expect(await allowed(network, `echo "$HTTP_PROXY"; ${tcp('"${HTTP_PROXY##*:}"')}`)).toBe(`http://fieldbook:${SECRET}@127.0.0.1:${String(proxyPort)}\nproxy-reached`)
+      expect(arrived.proxy).toBe(before + 1)
+      await notReached(network, tcp(otherPort), 'other')
+      await notReached(network, unix(), 'unix')
     }
-    await refused('per-site', `nc -v -w 2 127.0.0.1 ${String(proxyPort)} </dev/null`, /network proxy is not open for this session yet[\s\S]*Operation not permitted/, { sessionId: 'session-2' })
+    await notReached('per-site', tcp(proxyPort), 'proxy', { sessionId: 'session-2' })
+    expect((await sandboxed('per-site', 'true', { sessionId: 'session-2' })).output).toContain('network proxy is not open for this session yet')
   })
 
   it('gives "Allowed" the network, but still no Unix socket', async () => {
-    expect(await allowed('allow', `nc -w 2 127.0.0.1 ${String(otherPort)} </dev/null`)).toBe('other-reached')
-    await refused('allow', `nc -v -w 2 -U '${unixSocket}' </dev/null`)
+    const before = arrived.other
+    expect(await allowed('allow', tcp(otherPort))).toBe('other-reached')
+    expect(arrived.other).toBe(before + 1)
+    await notReached('allow', unix(), 'unix')
     // SSH_AUTH_SOCK is not passed on, and its socket would be out of reach anyway.
     await refused('allow', 'test -n "${SSH_AUTH_SOCK-}" || { echo "SSH_AUTH_SOCK: Operation not permitted"; exit 1; }')
   })

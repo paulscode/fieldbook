@@ -141,8 +141,9 @@ describe("the macOS job", () => {
     expect(scripts).toContain('npx vitest run --config test/vitest.integration.config.ts shared/test/integration/seatbelt.test.ts')
     expect((macos?.steps ?? []).map((step) => step.uses)).toContain('./.github/actions/pinned-node')
     // The trustd experiment informs a decision and fails nothing.
-    const experiment = (macos?.steps ?? []).find((step) => step.run === 'node scripts/macos-trustd-experiment.mjs') as (Step & { 'continue-on-error'?: boolean }) | undefined
+    const experiment = (macos?.steps ?? []).find((step) => step.run === 'node scripts/macos-trustd-experiment.mjs') as (Step & { 'continue-on-error'?: boolean; if?: string }) | undefined
     expect(experiment?.['continue-on-error']).toBe(true)
+    expect(experiment?.if).toBe('${{ !cancelled() }}')
   })
 
   it('is needed by the gate on a push, and when ticked', () => {
