@@ -209,7 +209,19 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
    * it prints what the listener says, or "connect: <the system's error>" and exits 1.
    */
   const tcp = (port: number | string): string => `/usr/bin/perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $ARGV[0], Timeout => 3) or die "connect: $!\\n"; print <$s>' ${String(port)}`
-  const unix = (): string => `/usr/bin/perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die "connect: $!\\n"; print <$s>' '${unixSocket}'`
+  const unix = (): string => `/usr/bin/perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Peer => $ARGV[0], Timeout => 3) or die "connect: $!\\n"; print <$s>' '${unixSocket}'`
+  /** A command without the sandbox, while this process (and its listeners) goes on: its output. */
+  const unsandboxed = (command: string): Promise<string> =>
+    new Promise((resolve) => {
+      const child = spawn('/bin/sh', ['-c', command], { stdio: ['ignore', 'pipe', 'pipe'] })
+      let output = ''
+      child.stdout.setEncoding('utf8').on('data', (chunk: string) => (output += chunk))
+      const timer = setTimeout(() => child.kill('SIGKILL'), 15_000)
+      child.on('close', () => {
+        clearTimeout(timer)
+        resolve(output)
+      })
+    })
   /** A connection the sandbox refuses: the system's error, and the listener saw nothing arrive. */
   const notReached = async (network: CommandsNetwork, command: string, listener: keyof typeof arrived, more?: More): Promise<void> => {
     const before = arrived[listener]
@@ -220,8 +232,9 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
 
   it('gives "Off" no network: no port on this computer, no Unix socket', async () => {
     // Each works outside the sandbox, and the listener counts it.
-    expect(spawnSync('/bin/sh', ['-c', tcp(otherPort)], { encoding: 'utf8' }).stdout).toBe('other-reached')
-    expect(spawnSync('/bin/sh', ['-c', unix()], { encoding: 'utf8' }).stdout).toBe('unix-reached')
+    // (Run while this process goes on: the listeners are in it, and a spawnSync would leave them unable to answer.)
+    expect(await unsandboxed(tcp(otherPort))).toBe('other-reached')
+    expect(await unsandboxed(unix())).toBe('unix-reached')
     expect(arrived.other).toBeGreaterThan(0)
     await notReached('ask', tcp(proxyPort), 'proxy')
     await notReached('ask', tcp(otherPort), 'other')
