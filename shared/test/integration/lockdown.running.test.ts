@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import WebSocket from 'ws'
 import { REFUSAL } from '../../dsh-plugins/fieldbook-guard.mjs'
+import { ControlServer } from '../../src/agent/control.ts'
 import { defaultConfig } from '../../src/config.ts'
 import type { FieldbookConfig } from '../../src/config.ts'
 import { writeToken } from '../../src/credentials.ts'
@@ -27,6 +28,7 @@ import { generatePatch } from '../../src/patch.ts'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { PatchOptions } from '../../src/rows.ts'
 import { sandboxFolders } from '../../src/sandbox-runner.ts'
+import { SESSION_FOLDER_REQUEST, sessionFolderAnswer } from '../../src/session-folder.ts'
 
 const ROOT = process.env['FIELDBOOK_DSH_ROOT'] ?? ''
 const DSH = join(ROOT, 'node_modules', '.bin', 'dsh')
@@ -124,6 +126,8 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
   let child: ChildProcess | undefined
   let output = ''
   let gateway: Gateway | undefined
+  /** The supervisor's part the guard asks for (the session-folder rule), on its socket in the folder dsh starts in. */
+  let control: ControlServer | undefined
   let config: FieldbookConfig
   let sandboxRunner: PatchOptions['sandboxRunner']
   const approvals: string[] = []
@@ -174,10 +178,23 @@ describe.skipIf(SKIPPED !== undefined)(`the pinned dsh running with Fieldbook's 
     // proxy of "Ask per site" (network.test.ts tries that): so "Off".
     if (bwrap !== undefined) sandboxRunner = { bwrapPath: bwrap, ...sandboxFolders(paths()), home: scratch }
     writeFileSync(patchFile(), generatePatch(config, { appVersion: APP_VERSION, sandboxRunner, guardPlugin: GUARD }))
+    // dsh runs here without Fieldbook's supervisor; the guard asks the session-folder rule before each tool call, so
+    // this answers it, as the supervisor does, in the runtime folder dsh is started in.
+    const listening = await ControlServer.listen(join(paths().runDir, 'agent.sock'), join(paths().runDir, 'agent.sock.lock'), {
+      ping: () => ({}),
+      [SESSION_FOLDER_REQUEST]: (request) => {
+        const verdict = sessionFolderAnswer(request, paths(), env())
+        if (verdict === undefined) throw new Error('The request names no folder.')
+        return verdict
+      },
+    })
+    if (listening === 'already-running') throw new Error('something listens at the control socket already')
+    control = listening
   }, 60_000)
 
   afterAll(async () => {
     await stop()
+    await control?.close()
     if (scratch !== '') rmSync(scratch, { recursive: true, force: true })
   })
 
