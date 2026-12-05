@@ -1,11 +1,18 @@
-// Writes into pin/pin.json, for each Linux platform, the SHA-256 of the list of Node's files that setup.sh writes
-// when it unpacks Node (node.files["linux-x64"].filesSha256; setup/cli/src/node-files.ts makes the same list), so
-// that setup.sh and the core can tell a whole copy of Node from a changed one by what they were built with, not by a
-// list in the folder it lists. It reads each archive from a folder (the first argument, or FIELDBOOK_NODE_ARCHIVES),
+// Writes into pin/pin.json, for each Linux and macOS platform, the SHA-256 of the list of Node's files that setup.sh
+// writes when it unpacks Node (node.files["linux-x64"].filesSha256; setup/cli/src/node-files.ts makes the same list),
+// so that setup.sh and the core can tell a whole copy of Node from a changed one by what they were built with, not by
+// a list in the folder it lists. It reads each archive from a folder (the last argument, or FIELDBOOK_NODE_ARCHIVES),
 // downloading it from the pin's address where it is not there, and checks it against the pin's SHA-256 first.
 // Run it when the pin moves to another Node.
 //
-//   node scripts/pin-node-files.mjs [ARCHIVES-FOLDER]
+// Each system's lists are made on that system, with its own tar, as setup.sh unpacks them there: the Linux archives
+// on Linux, the macOS archives on macOS (CI's macos job; bsdtar and GNU tar need not unpack an archive into the same
+// files). So it does the platforms of the system it runs on, or those named with --platform (of that system only).
+//
+// With --check it writes nothing: it fails if a list's SHA-256 is not the one pin/pin.json has, or pin/pin.json has
+// none, printing the one it found (CI's macos job runs it so for macOS, where it may download the other archive).
+//
+//   node scripts/pin-node-files.mjs [--check] [--platform PLATFORM]... [ARCHIVES-FOLDER]
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -17,17 +24,37 @@ import { fileURLToPath, URL } from 'node:url'
 import { nodeFilesList } from '../setup/cli/src/node-files.ts'
 
 const PIN = fileURLToPath(new URL('../pin/pin.json', import.meta.url))
-const PLATFORMS = ['linux-x64', 'linux-arm64']
+/** The platforms whose lists are made on each system. */
+const SYSTEMS = { linux: ['linux-x64', 'linux-arm64'], darwin: ['darwin-x64', 'darwin-arm64'] }
 
 function fail(message) {
   process.stderr.write(`pin-node-files: ${message}\n`)
   process.exit(1)
 }
 
-const archives = process.argv[2] ?? process.env['FIELDBOOK_NODE_ARCHIVES'] ?? fileURLToPath(new URL('../dist/node-archives/', import.meta.url))
+const args = process.argv.slice(2)
+let check = false
+const named = []
+const rest = []
+for (let index = 0; index < args.length; index += 1) {
+  const arg = args[index]
+  if (arg === '--check') check = true
+  else if (arg === '--platform') named.push(args[(index += 1)] ?? fail('--platform needs a platform, such as darwin-arm64.'))
+  else if (arg.startsWith('-')) fail(`${arg} is not an option of this script.`)
+  else rest.push(arg)
+}
+const own = SYSTEMS[process.platform]
+if (own === undefined) fail(`it makes the lists of Linux's and macOS's archives, on those systems; this is ${process.platform}.`)
+for (const platform of named) {
+  if (!own.includes(platform)) fail(`${platform}'s list is made on its own system, as setup.sh unpacks it there; this is ${process.platform}, for ${own.join(' and ')}.`)
+}
+const platforms = named.length > 0 ? named : own
+
+const archives = rest[0] ?? process.env['FIELDBOOK_NODE_ARCHIVES'] ?? fileURLToPath(new URL('../dist/node-archives/', import.meta.url))
 mkdirSync(archives, { recursive: true })
 const pin = JSON.parse(readFileSync(PIN, 'utf8'))
-for (const platform of PLATFORMS) {
+const wrong = []
+for (const platform of platforms) {
   const entry = pin.node.files[platform]
   if (entry === undefined) fail(`pin/pin.json has no Node archive for ${platform}.`)
   const file = join(archives, entry.file)
@@ -42,10 +69,18 @@ for (const platform of PLATFORMS) {
   try {
     const unpacked = spawnSync('tar', ['-xJf', file, '-C', folder, '--strip-components=1'])
     if (unpacked.status !== 0) fail(`${file} could not be unpacked: ${unpacked.stderr.toString()}`)
-    entry.filesSha256 = createHash('sha256').update(await nodeFilesList(folder)).digest('hex')
-    process.stdout.write(`${platform}: ${entry.filesSha256}\n`)
+    const found = createHash('sha256').update(await nodeFilesList(folder)).digest('hex')
+    if (check) {
+      const said = entry.filesSha256 === undefined ? 'pin/pin.json has none' : entry.filesSha256 === found ? 'as pinned' : `pin/pin.json has ${entry.filesSha256}`
+      process.stdout.write(`${platform}: ${found} (${said})\n`)
+      if (entry.filesSha256 !== found) wrong.push(platform)
+    } else {
+      entry.filesSha256 = found
+      process.stdout.write(`${platform}: ${found}\n`)
+    }
   } finally {
     rmSync(folder, { recursive: true, force: true })
   }
 }
-writeFileSync(PIN, `${JSON.stringify(pin, null, 2)}\n`)
+if (check && wrong.length > 0) fail(`the list of Node's files for ${wrong.join(' and ')} is not the one pin/pin.json has: run this script without --check on ${process.platform}, and commit pin/pin.json.`)
+if (!check) writeFileSync(PIN, `${JSON.stringify(pin, null, 2)}\n`)
