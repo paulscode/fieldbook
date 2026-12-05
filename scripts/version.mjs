@@ -7,6 +7,7 @@
 //
 //   node scripts/version.mjs           checks, and says what disagrees (exit 1)
 //   node scripts/version.mjs --set X   writes X into every copy (the changelog's heading is yours to write)
+//   node scripts/version.mjs --notes   prints the changelog's entry for the version, for the release's notes
 //
 // npm test runs the check (test/ci/version.test.ts).
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -46,6 +47,18 @@ export function sourceVersion(repo = REPO) {
 export function changelogHas(text, version) {
   const escaped = version.replace(/[.+-]/g, '\\$&')
   return new RegExp(`^## \\[?${escaped}\\]?(\\s|$)`, 'm').test(text)
+}
+
+/** The changelog's entry for the version: what is under its heading, up to the next. */
+export function changelogSection(text, version) {
+  const lines = text.split('\n')
+  const start = lines.findIndex((line) => changelogHas(`${line}\n`, version))
+  if (start < 0) return undefined
+  const end = lines.findIndex((line, index) => index > start && /^## /.test(line))
+  return lines
+    .slice(start + 1, end < 0 ? undefined : end)
+    .join('\n')
+    .trim()
 }
 
 /** What disagrees with the root package.json's version, one line each; empty when everything agrees. */
@@ -126,8 +139,16 @@ if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.
       process.stderr.write(`version: ${error instanceof Error ? error.message : String(error)}\n`)
       process.exit(1)
     }
+  } else if (args[0] === '--notes' && args.length === 1) {
+    const section = changelogSection(read(REPO, 'CHANGELOG.md'), sourceVersion())
+    if (section === undefined) {
+      process.stderr.write(`version: CHANGELOG.md has no heading "## ${sourceVersion()}".\n`)
+      process.exit(1)
+    }
+    process.stdout.write(`${section}\n`)
+    process.exit(0)
   } else if (args.length > 0) {
-    process.stderr.write('usage: node scripts/version.mjs [--set VERSION]\n')
+    process.stderr.write('usage: node scripts/version.mjs [--set VERSION | --notes]\n')
     process.exit(2)
   }
   const problems = versionProblems()

@@ -1,8 +1,11 @@
 // The CI workflow and its actions, read as GitHub reads them: every step that pipes one command into another runs
 // with bash's pipefail, so that a failure on the left of the pipe (`vitest | tee log`) fails the step (GitHub's
 // default shell for a step that names none is `bash -e {0}`, without it; `shell: bash` is `bash -eo pipefail {0}`);
-// every action is pinned by its commit; every input an expression names is declared.
-import { readdirSync, readFileSync } from 'node:fs'
+// every action is pinned by its commit; every input an expression names is declared; no script has an expression in it.
+// And the release workflow: it starts only on a tag or by hand, a dry run by default; each job has only the permissions
+// it needs; nothing is published but by the jobs that wait for the environment "release", and the GitHub release it
+// makes is a draft.
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
@@ -14,12 +17,35 @@ interface Step {
   readonly run?: string
   readonly shell?: string
   readonly uses?: string
+  readonly env?: Record<string, string>
+  readonly with?: Record<string, unknown>
+}
+
+interface Input {
+  readonly type?: string
+  readonly default?: unknown
+}
+
+interface Job {
+  readonly if?: string
+  readonly needs?: string[]
+  readonly uses?: string
+  readonly with?: Record<string, unknown>
+  readonly environment?: string
+  readonly permissions?: Record<string, string>
+  readonly defaults?: { readonly run?: { readonly shell?: string } }
+  readonly steps?: Step[]
 }
 
 interface Workflow {
-  readonly on: { readonly workflow_dispatch?: { readonly inputs?: Record<string, unknown> } }
+  readonly on: {
+    readonly push?: { readonly branches?: string[]; readonly tags?: string[] }
+    readonly workflow_dispatch?: { readonly inputs?: Record<string, Input> }
+    readonly workflow_call?: { readonly inputs?: Record<string, Input> }
+  } & Record<string, unknown>
+  readonly permissions?: Record<string, string>
   readonly defaults?: { readonly run?: { readonly shell?: string } }
-  readonly jobs: Record<string, { readonly if?: string; readonly defaults?: { readonly run?: { readonly shell?: string } }; readonly steps?: Step[] }>
+  readonly jobs: Record<string, Job>
 }
 
 const workflows = (): [string, Workflow, string][] =>
@@ -78,8 +104,10 @@ describe('the CI workflow', () => {
     const steps = [...workflows().flatMap(([, workflow]) => Object.values(workflow.jobs).flatMap((job) => job.steps ?? [])), ...actions().flatMap(([, action]) => action.runs.steps ?? [])]
     const unpinned = steps.map((step) => step.uses).filter((uses): uses is string => uses !== undefined && !uses.startsWith('./') && !/^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/.test(uses))
     expect(unpinned).toEqual([])
+    const reusable = workflows().flatMap(([, workflow]) => Object.values(workflow.jobs).flatMap((job) => (job.uses === undefined ? [] : [job.uses])))
+    expect(reusable.filter((uses) => !uses.startsWith('./.github/workflows/'))).toEqual([])
     for (const [file, workflow, text] of workflows()) {
-      const declared = Object.keys(workflow.on.workflow_dispatch?.inputs ?? {})
+      const declared = [...Object.keys(workflow.on.workflow_dispatch?.inputs ?? {}), ...Object.keys(workflow.on.workflow_call?.inputs ?? {})]
       const named = [...new Set([...text.matchAll(/inputs\.([A-Za-z0-9_]+)/g)].map((found) => found[1] ?? ''))]
       expect(named.filter((input) => !declared.includes(input)), file).toEqual([])
     }
@@ -88,4 +116,102 @@ describe('the CI workflow', () => {
       expect(named.filter((input) => !Object.keys(action.inputs ?? {}).includes(input)), name).toEqual([])
     }
   })
+
+  it('puts no expression into a script, where its value would be read as shell (each comes in through env)', () => {
+    const steps = [...workflows().flatMap(([file, workflow]) => Object.entries(workflow.jobs).flatMap(([name, job]) => (job.steps ?? []).map((step) => [`${file} ${name}`, step] as const))), ...actions().flatMap(([name, action]) => (action.runs.steps ?? []).map((step) => [`action ${name}`, step] as const))]
+    expect(steps.filter(([, step]) => step.run?.includes('${{')).map(([where, step]) => `${where}: ${step.name ?? step.run ?? ''}`)).toEqual([])
+  })
 })
+
+describe('the release workflow', () => {
+  const all = Object.fromEntries(workflows().map(([name, workflow, text]) => [name, { workflow, text }]))
+  const release = all['release.yml']?.workflow as Workflow
+  const ci = all['ci.yml']?.workflow as Workflow
+  const PUBLISHING = ['draft', 'marketplace', 'open-vsx']
+  const ON_A_TAG_NOT_DRY = "github.ref_type == 'tag' && (github.event_name == 'push' || inputs.dry_run == false)"
+
+  it('starts on a v* tag, or by hand as a dry run unless unticked, and on nothing else', () => {
+    expect(Object.keys(release.on).sort()).toEqual(['push', 'workflow_dispatch'])
+    expect(release.on.push).toEqual({ tags: ['v*'] })
+    expect(release.on.workflow_dispatch?.inputs).toEqual({ dry_run: expect.objectContaining({ type: 'boolean', default: true }) as unknown })
+  })
+
+  it('runs the whole of ci.yml as its gate, which a tag no longer starts by itself', () => {
+    const gate = release.jobs['ci']
+    expect(gate?.uses).toBe('./.github/workflows/ci.yml')
+    expect(gate?.with).toEqual({ light: true, integration: true, privacy: true, dsh_pin_gate: false, vscode: true, setup_matrix: true, arm64: false })
+    expect(Object.keys(gate?.with ?? {}).filter((input) => !(input in (ci.on.workflow_call?.inputs ?? {})))).toEqual([])
+    expect(ci.on.workflow_call?.inputs).toEqual(ci.on.workflow_dispatch?.inputs)
+    expect(ci.on.push?.tags).toBeUndefined()
+    expect(release.jobs['draft']?.needs).toEqual(['artifacts', 'ci'])
+  })
+
+  it('gives each job only the permissions it needs: write to contents for the draft, an OIDC token for the Marketplace', () => {
+    expect(release.permissions).toEqual({})
+    const expected: Record<string, Record<string, string>> = {
+      artifacts: { contents: 'read' },
+      ci: { contents: 'read' },
+      draft: { contents: 'write' },
+      marketplace: { contents: 'read', 'id-token': 'write' },
+      'open-vsx': { contents: 'read' },
+    }
+    expect(Object.fromEntries(Object.entries(release.jobs).map(([name, job]) => [name, job.permissions]))).toEqual(expected)
+    expect(ci.permissions).toEqual({ contents: 'read' })
+    for (const job of Object.values(ci.jobs)) expect(job.permissions).toBeUndefined()
+  })
+
+  it('makes a draft, publishes only on a tag and not in a dry run, and only after the environment "release" is approved', () => {
+    for (const name of PUBLISHING) expect(release.jobs[name]?.if, name).toBe(ON_A_TAG_NOT_DRY)
+    for (const name of ['artifacts', 'ci']) expect(release.jobs[name]?.if, name).toBeUndefined()
+    for (const name of ['marketplace', 'open-vsx']) {
+      expect(release.jobs[name]?.environment, name).toBe('release')
+      expect(release.jobs[name]?.needs, name).toEqual(['artifacts', 'draft'])
+    }
+    for (const name of ['artifacts', 'ci', 'draft']) expect(release.jobs[name]?.environment, name).toBeUndefined()
+    const scripts = (name: string): string => (release.jobs[name]?.steps ?? []).map((step) => step.run ?? '').join('\n')
+    expect(scripts('draft')).toMatch(/gh release create "\$TAG" --draft /)
+    const everything = Object.keys(release.jobs).map(scripts).join('\n')
+    expect(everything).not.toMatch(/gh release (edit|publish)|--draft=false|--latest/)
+    expect(everything.match(/vsce publish/g)).toHaveLength(1)
+    expect(scripts('marketplace')).toContain('vsce publish --oidc --packagePath')
+    expect(everything.match(/ovsx" publish/g)).toHaveLength(1)
+    expect(scripts('open-vsx')).toContain('ovsx" publish')
+  })
+
+  it('reads one secret, OVSX_TOKEN, in the Open VSX job only, through its environment', () => {
+    const text = all['release.yml']?.text ?? ''
+    expect([...text.matchAll(/secrets\.([A-Za-z0-9_]+)/g)].map((found) => found[1])).toEqual(['OVSX_TOKEN'])
+    const where = Object.entries(release.jobs).flatMap(([name, job]) => (job.steps ?? []).flatMap((step) => Object.entries(step.env ?? {}).filter(([, value]) => value.includes('secrets.')).map(([key]) => `${name} ${key}`)))
+    expect(where).toEqual(['open-vsx OVSX_PAT'])
+    expect(all['ci.yml']?.text).not.toMatch(/secrets\./)
+  })
+
+  it('checks what it publishes against the first build, and the tag against the version', () => {
+    for (const name of PUBLISHING) {
+      const steps = release.jobs[name]?.steps ?? []
+      const check = steps.find((step) => step.run?.includes('release:artifacts -- --once'))
+      expect(check?.run, name).toContain('sha256sum -c SHA256SUMS')
+      expect(check?.env?.['SUMS'], name).toBe('${{ needs.artifacts.outputs.sums }}')
+      const publishing = steps.findIndex((step) => /gh release create|vsce publish|ovsx" publish/.test(step.run ?? ''))
+      expect(steps.indexOf(check as Step), name).toBeLessThan(publishing)
+    }
+    const version = release.jobs['artifacts']?.steps?.find((step) => step.run?.includes('scripts/version.mjs'))
+    expect(version?.run).toContain('"$REF_NAME" != "v$version"')
+  })
+
+  it('pins ovsx exactly, each package with its integrity, once scripts/ovsx/ has its lockfile', () => {
+    const folder = fileURLToPath(new URL('../../scripts/ovsx/', import.meta.url))
+    const manifest = JSON.parse(readFileSync(`${folder}package.json`, 'utf8')) as { private?: boolean; dependencies?: Record<string, string> }
+    expect(manifest.private).toBe(true)
+    if (!existsSync(`${folder}package-lock.json`)) {
+      // Not made yet (it needs the registry): the Open VSX job refuses to publish until it is (RELEASING.md).
+      expect(manifest.dependencies ?? {}).toEqual({})
+      return
+    }
+    expect(manifest.dependencies?.['ovsx']).toMatch(/^\d+\.\d+\.\d+$/)
+    const lock = JSON.parse(readFileSync(`${folder}package-lock.json`, 'utf8')) as { packages: Record<string, { integrity?: string; resolved?: string; link?: boolean }> }
+    const loose = Object.entries(lock.packages).filter(([path, entry]) => path !== '' && !(entry.integrity?.startsWith('sha512-') && entry.resolved?.startsWith('https://registry.npmjs.org/')))
+    expect(loose.map(([path]) => path)).toEqual([])
+  })
+})
+

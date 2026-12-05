@@ -6,7 +6,8 @@
 #   Playwright tests);
 # - the heavy jobs run on request: "Run workflow" (workflow_dispatch, choosing which), the label heavy-ci on a pull
 #   request (integration, with VS Code's tests, and privacy; again on each new commit while it is there), and a
-#   release's tag (v*: all of them). integration installs the pinned dsh and starts Outcrop's dev stack on its fake
+#   release (v* tags: all of them, through release.yml, which calls this workflow as the release's gate; a tag
+#   starts no run of its own here). integration installs the pinned dsh and starts Outcrop's dev stack on its fake
 #   engine, from a pinned commit; privacy traces the agent's connections through a session (strace); vscode runs the
 #   extension's tests in VS Code; setup-matrix runs the clean-machine test (test/vm/run.sh) on each distribution, in
 #   a KVM virtual machine on the runner; arm64 runs the checks on an arm64 runner.
@@ -18,10 +19,45 @@ name: ci
 on:
   push:
     branches: ['**']
-    tags: ['v*']
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
+    inputs:
+      light:
+        description: The light jobs (checks, panel)
+        type: boolean
+        default: true
+      integration:
+        description: The integration tests against the pinned dsh and Outcrop's dev stack (and VS Code's gateway suite, with vscode)
+        type: boolean
+        default: true
+      privacy:
+        description: The privacy test, the agent's connections traced through a session
+        type: boolean
+        default: true
+      dsh_pin_gate:
+        description: The gate for moving the dsh pin, whatever is ticked above - the contract tests (integration) and privacy
+        type: boolean
+        default: false
+      vscode:
+        description: The extension's tests in VS Code
+        type: boolean
+        default: true
+      setup_matrix:
+        description: The clean-machine test on each distribution, in KVM virtual machines (long)
+        type: boolean
+        default: false
+      arm64:
+        description: The checks on an arm64 runner (ubuntu-24.04-arm)
+        type: boolean
+        default: false
+      outcrop_ref:
+        description: The commit of paulscode/outcrop whose dev stack the integration tests use
+        type: string
+        default: aa84c386a792e814de96de2048558281a7b874fa
+
+  # release.yml's gate: the same inputs as Run workflow, with the same names, so that every job's condition reads both.
+  workflow_call:
     inputs:
       light:
         description: The light jobs (checks, panel)

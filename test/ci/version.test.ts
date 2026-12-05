@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, describe, expect, it } from 'vitest'
-import { changelogHas, setVersion, sourceVersion, versionProblems } from '../../scripts/version.mjs'
+import { changelogHas, changelogSection, setVersion, sourceVersion, versionProblems } from '../../scripts/version.mjs'
 
 const REPO = fileURLToPath(new URL('../../', import.meta.url))
 const FILES = ['package.json', 'package-lock.json', 'extension/package.json', 'shared/package.json', 'setup/cli/package.json', 'setup/cli/src/context.ts', 'README.md', 'setup/README.md', 'extension/README.md', 'test/vm/README.md', 'CHANGELOG.md']
@@ -25,6 +25,13 @@ describe('the version', () => {
     expect(changelogHas('## 1.2.30\n', '1.2.3')).toBe(false)
     expect(changelogHas('## 1x2y3\n', '1.2.3')).toBe(false)
     expect(changelogHas('Fixed in 1.2.3\n', '1.2.3')).toBe(false)
+  })
+
+  it("gives the changelog's entry for a version, for the release's notes", () => {
+    const text = '# Changelog\n\n## 1.1.0 (2027-02-01)\n\n- Newer.\n\n## 1.0.0\n\nThe first.\n\n- One.\n'
+    expect(changelogSection(text, '1.1.0')).toBe('- Newer.')
+    expect(changelogSection(text, '1.0.0')).toBe('The first.\n\n- One.')
+    expect(changelogSection(text, '0.9.0')).toBeUndefined()
   })
 
   it('is written into every copy by --set, and a copy left behind is named', () => {
