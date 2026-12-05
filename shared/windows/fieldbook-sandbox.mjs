@@ -10,12 +10,13 @@
 //
 // 1. Here, as the person: dsh's arguments are checked against exactly what dsh 0.2.2-rc.5 gives (anything else, and
 //    the command does not run); the account's password is read from the file the person's own process kept it in with
-//    DPAPI (CryptUnprotectData: only the person's account can read it back); a window station and desktop of the
-//    command's own are made, so that nothing of the person's desktop (windows, keystrokes, the clipboard, the screen)
-//    is in its reach, with a SID made for this command alone that the account's restricted token carries; a job that
-//    kills everything in it when this program ends, with the user-interface limits Chromium's sandbox uses; and the
-//    second stage is started as the account (CreateProcessWithLogonW: Secondary Logon, one interactive logon of the
-//    account per command), suspended, put in the job, then let run, with this program's own standard handles.
+//    DPAPI (CryptUnprotectData: only the person's account can read it back); a desktop of the command's own is made,
+//    in a window station apart from the person's, so that nothing of the person's desktop (windows, keystrokes, the
+//    clipboard, the screen) is in its reach, with a SID made for this command alone that the account's restricted token
+//    carries; a job that kills everything in it when this program ends, with the user-interface limits Chromium's
+//    sandbox uses; and the second stage is started as the account (CreateProcessWithLogonW: Secondary Logon, one
+//    interactive logon of the account per command), suspended, put in the job, then let run, with this program's own
+//    standard handles.
 // 2. In the second stage, as the account (this same file, `--stage2`): a WRITE_RESTRICTED copy of its own token, whose
 //    restricting SIDs are the account's own, its logon SID (this command's alone), Everyone, the SID of each folder dsh
 //    lets commands write in (projectWriteSid) and the desktop's SID. A write then needs an entry for one of those as
@@ -420,6 +421,7 @@ const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 // signing out: JOB_OBJECT_UILIMIT_* all (0xff).
 const JOB_OBJECT_UILIMIT_ALL = 0xff
 const WINSTA_ALL_ACCESS = 0x37f
+const UOI_NAME = 2
 const GENERIC_ALL = 0x10000000
 const TOKEN_ASSIGN_PRIMARY = 0x1
 const TOKEN_DUPLICATE = 0x2
@@ -479,6 +481,7 @@ export function bindings(koffiFolder) {
     CreateDesktopW: fn(user32, 'CreateDesktopW', P, [S, P, P, U, U, P]),
     CloseDesktop: fn(user32, 'CloseDesktop', I, [P]),
     CloseWindowStation: fn(user32, 'CloseWindowStation', I, [P]),
+    GetUserObjectInformationW: fn(user32, 'GetUserObjectInformationW', I, [P, I, P, U, P]),
     CreateProcessWithLogonW: fn(advapi32, 'CreateProcessWithLogonW', I, [S, S, P, U, S, P, U, P, S, P, P]),
     CreateProcessAsUserW: fn(advapi32, 'CreateProcessAsUserW', I, [P, S, P, P, P, I, U, P, S, P, P]),
     OpenProcessToken: fn(advapi32, 'OpenProcessToken', I, [P, U, P]),
@@ -626,30 +629,48 @@ function standardHandles(native) {
   })
 }
 
+/** The name of a window station or desktop. */
+function objectName(native, handle) {
+  const buffer = Buffer.alloc(512)
+  const needed = Buffer.alloc(4)
+  check(native, 'GetUserObjectInformationW', native.GetUserObjectInformationW(handle, UOI_NAME, buffer, buffer.length, needed))
+  const text = buffer.toString('utf16le')
+  return text.slice(0, text.indexOf('\0') === -1 ? text.length : text.indexOf('\0'))
+}
+
 /**
- * A window station and desktop of the command's own, which the person, the account (through the command's desktop
- * SID, the restricted token's check) and SYSTEM may use: no window, keystroke, clipboard or screen of the person's
- * desktop is in them. @returns the name for STARTUPINFO, and the handles to close when the command has ended.
+ * A window station and desktop apart from the person's, which the person, the account and SYSTEM may use: no window,
+ * keystroke, clipboard or screen of the person's desktop is in them. A person who is not an administrator may not name
+ * a new window station (measured: error 5, in a signed-in session as over SSH), but may make the one Windows names
+ * after their logon session (no name given, as Chromium's sandbox does); every command of theirs shares that one, each
+ * with a desktop of its own in it, named at random, which the command's desktop SID may use too. The job's limits keep
+ * commands from each other's clipboard and windows there.
+ * @returns the name for STARTUPINFO, and the handles to close when the command has ended.
  */
 function privateDesktop(native, { person, account, sid }) {
   const descriptor = securityDescriptor(native, `D:P(A;;GA;;;${person})(A;;GA;;;${account})(A;;GA;;;${sid})(A;;GA;;;SY)`)
   try {
     const attributes = securityAttributes(descriptor)
-    const name = `fieldbook-${randomBytes(6).toString('hex')}`
-    const station = native.CreateWindowStationW(name, 0, WINSTA_ALL_ACCESS, attributes)
+    const station = native.CreateWindowStationW(null, 0, WINSTA_ALL_ACCESS, attributes)
     if (station === null) {
-      fail(`a private desktop cannot be made for the command (Windows error ${String(native.GetLastError())}); commands need a Windows sign-in on this computer's screen, so the command was not run`)
+      fail(`a desktop apart from yours cannot be made for the command (Windows error ${String(native.GetLastError())}), so the command was not run`)
     }
+    const name = `fieldbook-${randomBytes(6).toString('hex')}`
     const previous = native.GetProcessWindowStation()
-    check(native, 'SetProcessWindowStation', native.SetProcessWindowStation(station))
-    const desktop = native.CreateDesktopW('default', null, null, 0, GENERIC_ALL, attributes)
-    const error = native.GetLastError()
-    native.SetProcessWindowStation(previous)
+    let desktop = null
+    let error = 0
+    if (native.SetProcessWindowStation(station) !== 0) {
+      desktop = native.CreateDesktopW(name, null, null, 0, GENERIC_ALL, attributes)
+      error = native.GetLastError()
+      native.SetProcessWindowStation(previous)
+    } else {
+      error = native.GetLastError()
+    }
     if (desktop === null) {
       native.CloseWindowStation(station)
-      fail(`a private desktop cannot be made for the command (CreateDesktopW, Windows error ${String(error)}), so the command was not run`)
+      fail(`a desktop apart from yours cannot be made for the command (CreateDesktopW, Windows error ${String(error)}), so the command was not run`)
     }
-    return { name: `${name}\\default`, close: () => (native.CloseDesktop(desktop), native.CloseWindowStation(station)) }
+    return { name: `${objectName(native, station)}\\${name}`, close: () => (native.CloseDesktop(desktop), native.CloseWindowStation(station)) }
   } finally {
     native.LocalFree(descriptor)
   }

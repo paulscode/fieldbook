@@ -7,10 +7,13 @@
 // SHA-256 are built into the core (runner-digest.ts, written by scripts/windows-runner-digest.mjs), which installs it
 // and checks the installed one, as it does the guard plugin.
 //
-// Seams for the chunks after this one: setup's elevated helper makes the two accounts, keeps each one's password with
-// DPAPI in the configuration folder (windowsSandboxAccounts names the files) and grants the accounts read access to
-// Fieldbook's Node, dsh and this runner (W2); the session's ACLs grant each project to projectWriteSid (W3); the patch's
-// `sandbox` row and the supervisor take this command when setup chose it (W5).
+// Seams for the chunks after this one: setup's elevated helper makes the two accounts and WINDOWS_SANDBOX_GROUP with both
+// in it, keeps each account's password with DPAPI in the configuration folder (windowsSandboxAccounts names the files),
+// and grants the accounts read access to Fieldbook's Node, dsh and this runner, and FILE_READ_ATTRIBUTES alone on each
+// folder on the way to them in the profile, which Node's realpath looks at (W2); the session's ACLs grant each project
+// to WINDOWS_SANDBOX_GROUP (never to an account: the account's SID is one of the restricted token's, so a grant to it
+// would let every project's commands write there) and to projectWriteSid (W3); the patch's `sandbox` row and the
+// supervisor take this command when setup chose it (W5).
 import { createHash } from 'node:crypto'
 import { win32 } from 'node:path'
 import type { CommandsNetwork } from '../config.ts'
@@ -23,6 +26,9 @@ export const WINDOWS_SANDBOX_ACCOUNT = 'fieldbook-sandbox'
  * `fieldbook-sandbox-net` (WINDOWS-W1 D9): a local account's name has at most 20 characters, and that one has 21.
  */
 export const WINDOWS_SANDBOX_NET_ACCOUNT = 'fieldbook-sandboxnet'
+
+/** The local group both accounts are in, which projects are granted to (W3), for the account's own access check. */
+export const WINDOWS_SANDBOX_GROUP = 'fieldbook-sandboxes'
 
 /** What dsh looks for in a command's error output to tell that the runner, not the command, failed. */
 export const WINDOWS_FAILURE_SIGNATURES: readonly string[] = ['fieldbook-sandbox: ']

@@ -91,15 +91,23 @@ const cases = {
     const child = spawn(node, [script, options(), ...write(project), '--', ...pwsh("$c = Start-Process ping.exe -ArgumentList '-n','300','127.0.0.1' -PassThru -WindowStyle Hidden; \"pids $PID $($c.Id)\"; Start-Sleep 300")], { cwd: project, windowsHide: true })
     let out = ''
     child.stdout.on('data', (d) => (out += d))
+    let ended = false
+    child.on('exit', () => (ended = true))
     const pids = await new Promise((resolve) => {
+      const started = Date.now()
       const timer = setInterval(() => {
         const match = /pids (\d+) (\d+)/.exec(out)
-        if (match) {
+        if (match || ended || Date.now() - started > 30000) {
           clearInterval(timer)
-          resolve([Number(match[1]), Number(match[2])])
+          resolve(match ? [Number(match[1]), Number(match[2])] : undefined)
         }
       }, 100)
     })
+    if (pids === undefined) {
+      child.kill()
+      console.log('=== kill: the command never said its process IDs (the runner failed?)')
+      return
+    }
     const alive = (pid) => spawnSync('tasklist', ['/FI', `PID eq ${String(pid)}`, '/NH'], { encoding: 'utf8' }).stdout.includes(String(pid))
     console.log(`=== kill: before, powershell ${String(alive(pids[0]))}, ping ${String(alive(pids[1]))}`)
     child.kill()
