@@ -83,6 +83,16 @@ const TABLE: Row[] = [
     'You allow 2 subagents at a time. This server keeps one conversation ready: each time the work passes between the agent and a subagent, the prompt is read again.',
   ],
   ['a number, on a server that keeps five ready', 2, server(1, 5), 1, 1, 2, 'You allow 2 subagents at a time. This server keeps 5 conversations ready: 4 subagents fit.'],
+  ['a number, on a server that keeps two ready', 2, server(1, 2), 1, 1, 2, 'You allow 2 subagents at a time. This server keeps 2 conversations ready: one subagent fits.'],
+  [
+    'a number, shared, on a server that keeps three ready',
+    2,
+    server(1, 3),
+    2,
+    1,
+    1,
+    'You allow 2 subagents at a time, shared by the 2 sessions running here, so each may run one subagent at a time. This server keeps 3 conversations ready: one subagent fits.',
+  ],
   [
     'a number, on a server without the status endpoint',
     2,

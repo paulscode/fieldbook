@@ -164,7 +164,8 @@ function readiness(reported: boolean, keptReady: number, sessions: number): stri
     const kept = `This server keeps ${count(keptReady, 'conversation')} ready`
     return sessions === 1 ? `${kept}: ${reread}` : `${kept}, and ${running(sessions)} here: ${reread}`
   }
-  return `This server keeps ${count(keptReady, 'conversation')} ready: ${count(keptReady - sessions, 'subagent')} fit.`
+  const fit = keptReady - sessions
+  return `This server keeps ${count(keptReady, 'conversation')} ready: ${count(fit, 'subagent')} ${fit === 1 ? 'fits' : 'fit'}.`
 }
 
 function none(reason: string): SubagentLimitDecision {
