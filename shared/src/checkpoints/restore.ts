@@ -10,13 +10,15 @@
 //   remove is unlinked by its name (a link is removed, never what it leads to); a folder there is refused.
 // - A folder emptied by a removal is removed too only when the turn proved it made it: it was not a folder of the
 //   snapshot before the turn, and the file system says it was born after the turn began (a birth time equal to the
-//   change time counts only on a file system seen to keep real ones: birth-times.ts).
+//   change time counts only on a file system seen to keep real ones: birth-times.ts). Never on an overlay file system
+//   (a container's, a live system's): a folder of its lower layer is copied up, as new, the first time anything in it
+//   changes, and so looks born in the turn though it was there before.
 // - The supervisor refuses an undo while any session or background command runs in the folder, above it or inside it,
 //   and asks again just before these writes (service.ts).
 // Linux only: it needs /proc/self/fd. Elsewhere it refuses every step (no-follow.ts says why, and what it waits for).
 import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
-import { lstat, mkdir, open, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises'
+import { lstat, mkdir, open, rename, rm, rmdir, statfs, symlink, unlink } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { noFollowMethod } from '../no-follow.ts'
 import type { NoFollowMethod } from '../no-follow.ts'
@@ -46,6 +48,20 @@ export interface RestoreOptions {
    * proved when left out.
    */
   readonly realBirthTimes?: (device: number) => Promise<boolean>
+  /** Whether a folder (a path to it) is on an overlay file system: statfs's type, when left out (isOverlay). */
+  readonly isOverlay?: (folder: string) => Promise<boolean>
+}
+
+/** statfs's type of an overlay file system (OVERLAYFS_SUPER_MAGIC). */
+const OVERLAY_MAGIC = 0x794c7630
+
+/** Whether a folder is on an overlay file system, by statfs; where that cannot be told, it is taken to be. */
+export async function isOverlay(folder: string): Promise<boolean> {
+  try {
+    return Number((await statfs(folder)).type) === OVERLAY_MAGIC
+  } catch {
+    return true
+  }
 }
 
 /** Why undo writes nothing on a system without /proc/self/fd. */
@@ -221,6 +237,8 @@ async function removeOne(folder: string, path: string, options: RestoreOptions):
       // The file system is asked about only where its answer decides.
       const real = status.birthtimeMs >= options.turnStartedAt && status.birthtimeMs > 0 && status.birthtimeMs === status.ctimeMs && (await options.realBirthTimes?.(status.dev)) === true
       if (!bornAfter(status, options.turnStartedAt, real)) break
+      // An overlay's copy-up makes a folder from before the turn look born in it.
+      if (await (options.isOverlay ?? isOverlay)(inside(self, '.'))) break
       try {
         await rmdir(inside(above, parts[depth - 1] ?? ''))
       } catch {

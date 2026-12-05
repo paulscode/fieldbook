@@ -7,10 +7,18 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { forgetBirthTimes, probeIn, provesRealBirthTimes, realBirthTimes } from '../../src/checkpoints/birth-times.ts'
-import { bornAfter, MAX_DEPTH, restoreFiles, UNDO_UNAVAILABLE } from '../../src/checkpoints/restore.ts'
+import { bornAfter, isOverlay, MAX_DEPTH, restoreFiles, UNDO_UNAVAILABLE } from '../../src/checkpoints/restore.ts'
 
 /** Whether the temporary folder's file system keeps birth times at all. */
 const keepsBirthTimes = async (): Promise<boolean> => (await stat(tmpdir())).birthtimeMs > 0
+
+const OVERLAY_UNDO = fileURLToPath(new URL('../fixtures/overlay-undo.ts', import.meta.url))
+
+/** Whether an overlay can be mounted here by an unprivileged user, in a user and mount namespace of its own. */
+const OVERLAY = ((): boolean => {
+  const probe = spawnSync('unshare', ['-rm', '/bin/sh', '-c', 'd=$(mktemp -d) && mkdir "$d/l" "$d/u" "$d/w" "$d/m" && mount -t overlay overlay -o "lowerdir=$d/l,upperdir=$d/u,workdir=$d/w" "$d/m"; s=$?; umount "$d/m" 2>/dev/null; rm -rf "$d"; exit $s'], { timeout: 10_000 })
+  return probe.status === 0
+})()
 
 const EXCHANGE = fileURLToPath(new URL('../fixtures/exchange.py', import.meta.url))
 let base = ''
@@ -148,6 +156,37 @@ describe('restoreFiles', () => {
     if ((await stat(tmpdir())).birthtimeMs > 0) expect((await readdir(project)).sort()).toEqual(['d'])
     // Undo's own removal changed each folder after its birth: the file system was not asked.
     expect(asked).toBe(0)
+  })
+
+  it('removes no folder by its birth time on an overlay file system, whatever the probe proved', async () => {
+    const turnStartedAt = Date.now() - 50
+    expect(spawnSync('/bin/sh', ['-c', 'mkdir -p fresh/deep && echo x > fresh/deep/f'], { cwd: project }).status).toBe(0)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const asked: string[] = []
+    const result = await restoreFiles(project, [{ path: 'fresh/deep/f', action: 'delete' }], {
+      foldersBefore: new Set(),
+      turnStartedAt,
+      realBirthTimes: async () => true,
+      isOverlay: async (folder) => (asked.push(folder), true),
+    })
+    expect(result.deleted).toEqual(['fresh/deep/f'])
+    if ((await stat(tmpdir())).birthtimeMs > 0) expect(asked).toHaveLength(1)
+    expect(await readdir(join(project, 'fresh'))).toEqual(['deep'])
+    // This file system is not one.
+    expect(await isOverlay(project)).toBe(false)
+  })
+
+  it.skipIf(!OVERLAY)('leaves a folder of an overlay\'s lower layer that the turn copied up, as a real overlay mounts it', async () => {
+    for (const folder of ['lower/project/keep', 'upper', 'work', 'mount']) await mkdir(join(base, folder), { recursive: true })
+    const script = [
+      'mount -t overlay overlay -o "lowerdir=$1/lower,upperdir=$1/upper,workdir=$1/work" "$1/mount" || exit 77',
+      'exec "$2" "$3" "$1/mount"',
+    ].join('\n')
+    const ran = spawnSync('unshare', ['-rm', '/bin/sh', '-c', script, 'sh', base, process.execPath, OVERLAY_UNDO], { encoding: 'utf8', timeout: 30_000 })
+    expect(ran.status, ran.stderr).toBe(0)
+    const seen = JSON.parse(ran.stdout) as { bornInTheTurn: boolean; deleted: string[]; kept: boolean }
+    // Copied up, it looks born in the turn: the old rule would have removed it.
+    expect(seen).toEqual({ bornInTheTurn: true, deleted: ['keep/made.txt'], kept: true })
   })
 
   it('writes and removes nothing, and says so, on a system without /proc (until a handle-relative way exists)', async () => {
