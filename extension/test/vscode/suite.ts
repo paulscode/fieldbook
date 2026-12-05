@@ -639,10 +639,11 @@ const tests: [string, () => Promise<void>][] = [
       const home = join(process.env['FIELDBOOK_TEST_SCRATCH'] ?? tmpdir(), 'connect-home')
       testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined, spawnSetup, paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }) })
       await vscode.commands.executeCommand('fieldbook.connectServer')
-      await until(() => panelState(testing.messages.sent)?.firstRun?.connect.state === 'todo', 'the first run at its Connect step')
+      // Drawn as this host has it: offered to be left, which a first run begun unconnected (an earlier test's) is not.
+      await until(() => panelState(testing.messages.sent)?.firstRun?.leave !== undefined, 'the first run at its Connect step')
       const drawn = panelState(testing.messages.sent)?.firstRun
       assert.equal(drawn?.install.state, 'done')
-      assert.notEqual(drawn?.leave, undefined)
+      assert.equal(drawn?.connect.state, 'todo')
       assert.deepEqual(runs, [])
       await testing.host().handle({ type: 'setupLeave' })
       await until(() => panelState(testing.messages.sent)?.firstRun === undefined, 'the first run left')
