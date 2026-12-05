@@ -199,7 +199,8 @@ does not know that authority yet, so Fieldbook checks it once, like this:
 3. It compares that fingerprint with one that came another way:
    - **From pairing.** Where you paired, and the authority can sign only for your server's own names and addresses
      (as the Outcrop console's can), pairing's word is enough and you are not asked. If you named the server by its
-     address rather than its name, Fieldbook cannot match the authority's names to it, and asks you to compare.
+     address rather than its name, you are asked to compare: an authority that names the server by name, as the
+     console's does, cannot vouch for a bare address.
    - **From you.** Otherwise VS Code shows the fingerprint: "Is this the fingerprint your Outcrop console shows for
      YOUR-SERVER.local?" Open the console's **Connect → HTTPS for apps** (or run `outcrop console ca` on the server)
      and compare. Only if they match, choose **They are the same**. A StartOS root can sign for any site, so
@@ -435,8 +436,9 @@ again next time.
 "Ask per site", the site is asked about again the next time a command reaches it. That is how you allow a site you
 denied: forget it, have the command run again, and allow it.
 
-With "Every site", forgetting works differently: a site on the internet that you forget then goes through without
-asking, even one you had denied. To keep a site out, leave its "Denied" in the list.
+With "Every site", only hosts on your own network are asked about; forgetting one has it asked about again. A site on
+the internet goes through without asking either way. (Answers are cleared when the setting changes, so none from "Ask
+per site" carries over.)
 
 ### Leaving the sandbox, and why it asks
 
@@ -472,10 +474,9 @@ folder, but can use the network, reach your desktop session and read Fieldbook's
 - **Ubuntu 24.04 and later**, where AppArmor stops bubblewrap until a profile allows it (below).
 - **User namespaces are turned off** for ordinary users (the system settings `kernel.unprivileged_userns_clone` and
   `user.max_user_namespaces`), or Fieldbook runs inside a container that does not allow them.
-- **An old bubblewrap** (before 0.5) cannot run all of Fieldbook's sandbox. Where Fieldbook's proxy cannot run, "Ask
-  per site" becomes "Off", and setup says so.
-
 `fieldbook doctor` says which case this computer is in, and what to do.
+
+Where the sandbox works but cannot run Fieldbook's proxy, "Ask per site" becomes "Off", and setup says so.
 
 #### The AppArmor fix (Ubuntu 24.04 and later)
 
@@ -754,7 +755,7 @@ the same.
 | Fieldbook does not work in this folder. | Your home folder, a system folder, `/tmp`, or one of Fieldbook's own. | Open the project's own folder. |
 | Choose the folder Fieldbook works on. | The workspace has several folders. | **Choose a folder**. |
 | Welcome to Fieldbook | Fieldbook is not set up here. | Follow the steps in the panel ([Install](#install)). |
-| The agent isn't installed yet. | Fieldbook is not set up, and this copy of the extension cannot set it up itself. | **Install** opens a terminal with what to run; then **Check again**. |
+| The agent isn't installed yet. | Fieldbook is not set up, and the panel could not start its own setup here (this copy of the extension carries none to run). | **Install** opens a terminal with what to run; then **Check again**. |
 | Fieldbook's install is not complete. | Part of the install is missing or damaged. | **Install**, or run `fieldbook update`. |
 | This version of the extension needs DeepSeek Harness X; Fieldbook's agent has Y. | The extension and the install come from different releases. | Run `./setup.sh` from the release that matches the extension, then **Check again**. |
 | This combination has not been tested. | As above, the other way round. | Install the extension that came with your Fieldbook, or the matching setup. |
@@ -837,7 +838,8 @@ It asks before it removes anything (`--yes` skips the question), and `--dry-run`
 - removes the `fieldbook` command, Node, DeepSeek Harness, Fieldbook's core, the configuration and the server's
   certificate authority, the logs and doctor's reports, the downloads, and **the undo history** (every folder's
   checkpoints: no turn can be undone after this, even in sessions you keep);
-- **keeps your sessions**, unless you add `--purge`. They stay in `~/.local/share/fieldbook/dsh-home/sessions`, and
+- **keeps your sessions**, unless you add `--purge`. They stay in `~/.local/share/fieldbook/dsh-home/sessions` (with the usual folders; under `FIELDBOOK_HOME`, in its
+  `data/dsh-home/sessions`), and
   hold your whole conversations, with the code the agent read. Delete that folder, or use `--purge`, if you do not
   want them kept.
 
