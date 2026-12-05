@@ -162,6 +162,8 @@ describe('fieldbook uninstall', () => {
     // The network proxy's folder, as a supervisor that was killed leaves it.
     mkdirSync(join(paths.dataDir, 'proxy'), { recursive: true })
     writeFileSync(join(paths.dataDir, 'proxy', 'session-1'), '')
+    // The folder of the commands' own temp folders, as macOS's sandbox script leaves it.
+    mkdirSync(join(paths.dataDir, 'tmp'), { recursive: true })
     const out = io()
     expect(await main(['uninstall', '--keep-token', '--yes'], out)).toBe(EXIT.ok)
     expect(readdirSync(join(root, 'fb'))).toEqual(['data'])
