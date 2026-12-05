@@ -7,6 +7,8 @@ import { writeFileAtomic } from '../atomic.ts'
 import { COMMANDS_NETWORK_SETTINGS, throughProxy } from '../config.ts'
 import type { CommandsNetwork } from '../config.ts'
 import type { DumpRow } from '../dump.ts'
+import { ACCESS_NOT_CHECKED, checkOwnerOnly } from '../file-access.ts'
+import type { AccessFacts } from '../file-access.ts'
 import { parsePinnedDefaults, parsePinnedRows } from '../lockdown.ts'
 import type { PinnedRow } from '../lockdown.ts'
 import type { FieldbookPaths } from '../paths.ts'
@@ -369,10 +371,12 @@ export async function resolveDshLauncher(dshRoot: string): Promise<DshLauncher> 
 /**
  * Check the file of sockets to hide just before dsh starts: a plain file of the person's, mode 0600, holding exactly
  * the list install.json has. The sandbox script reads it at each command's start; what it holds only adds to what is
- * hidden, but a list cut short would hide less.
+ * hidden, but a list cut short would hide less. The file belongs to the Linux sandbox (bwrap); who may reach it is
+ * checked through file-access.ts, so that on another system it is a warning that it was not checked, never a pass.
+ * @param facts - the person's user ID and the system; this process's when left out.
  * @returns the findings; none when it is as written.
  */
-export async function checkSocketsFile(paths: Pick<FieldbookPaths, 'dataDir'>, sockets: readonly string[], uid: number = process.getuid?.() ?? -1): Promise<{ readonly code: string; readonly message: string }[]> {
+export async function checkSocketsFile(paths: Pick<FieldbookPaths, 'dataDir'>, sockets: readonly string[], facts: AccessFacts = {}): Promise<{ readonly code: string; readonly message: string; readonly warning?: true }[]> {
   const file = socketsFileOf(paths)
   const found = (what: string): { code: string; message: string }[] => [
     { code: 'sockets-file', message: `The list of sockets the sandbox hides, ${file}, ${what}. The sandbox script reads it at each command's start, so Fieldbook does not start dsh with it.` },
@@ -385,8 +389,9 @@ export async function checkSocketsFile(paths: Pick<FieldbookPaths, 'dataDir'>, s
     throw error
   }
   if (!stats.isFile()) return found('is not a plain file')
-  if (stats.uid !== uid) return found('belongs to another user')
-  if ((stats.mode & 0o777) !== 0o600) return found(`has mode ${(stats.mode & 0o777).toString(8).padStart(4, '0')}, not 0600`)
+  const access = checkOwnerOnly(file, stats, 'exact', facts)
+  if (access.kind === 'refused') return found(access.what)
+  const notChecked = access.kind === 'not-checked' ? [{ code: ACCESS_NOT_CHECKED, message: `The list of sockets the sandbox hides, ${file}, ${access.what}.`, warning: true as const }] : []
   const text = socketsFileText(sockets)
   let written: Buffer | undefined
   try {
@@ -395,5 +400,5 @@ export async function checkSocketsFile(paths: Pick<FieldbookPaths, 'dataDir'>, s
     if (!(error instanceof NotPlainFileError)) throw error
     return found(error.tooLarge ? 'is not the list install.json has' : `is not a plain file: it is ${error.found}`)
   }
-  return (written?.toString('utf8') ?? '') === text ? [] : found('is not the list install.json has')
+  return (written?.toString('utf8') ?? '') === text ? notChecked : found('is not the list install.json has')
 }

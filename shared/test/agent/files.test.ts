@@ -236,6 +236,17 @@ describe('install.json', () => {
     expect(await readFile(join(home.dataDir, 'hidden-sockets'), 'utf8')).toBe('/srv/a.sock\n')
   })
 
+  it('checks who may reach the list of sockets through the seam: the owner and mode where they mean something, a warning on Windows', async () => {
+    const home = { dataDir: join(folder, 'sockets-seam') }
+    await writeSocketsFile(home, ['/srv/a.sock'])
+    const file = join(home.dataDir, 'hidden-sockets')
+    expect(await checkSocketsFile(home, ['/srv/a.sock'], { uid: (process.getuid?.() ?? 0) + 1 })).toEqual([{ code: 'sockets-file', message: expect.stringContaining('belongs to another user') }])
+    await chmod(file, 0o644)
+    expect(await checkSocketsFile(home, ['/srv/a.sock'])).toEqual([{ code: 'sockets-file', message: expect.stringContaining('has mode 0644, not 0600') }])
+    expect(await checkSocketsFile(home, ['/srv/a.sock'], { platform: 'win32' })).toEqual([{ code: 'access-not-checked', message: expect.stringContaining('was not checked for who else may read or change it'), warning: true }])
+    expect(await checkSocketsFile(home, ['/srv/b.sock'], { platform: 'win32' })).toEqual([{ code: 'sockets-file', message: expect.stringContaining('is not the list install.json has') }])
+  })
+
   it("finds dsh's launcher from its package's bin, and only inside its package", async () => {
     const packageDir = join(folder, 'node_modules', '@deepseek-ai', 'dsh')
     await mkdir(packageDir, { recursive: true })

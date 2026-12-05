@@ -146,6 +146,7 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
   const patch = generatePatch(config, patchOptions)
   const homes = { dshHome: paths.dshHome, agentsHome: paths.agentsHome, useAgentsHome: config.options.useAgentsHome }
   // The fingerprint the file has now, for the plan's own: a file that is not the one config.json names fails the checks.
+  // (A file whose access could not be checked, on Windows, is warned of by the checks too: serverCaFindings.)
   const caNow = serverCa === undefined ? undefined : await readServerCa(serverCa.file, serverCa.sha256)
   const serverCaSha256 = caNow === undefined ? undefined : caNow.ok ? caNow.ca.sha256 : `not-as-named:${caNow.problem.code}`
   const { env: dshEnv, removed, proxies } = dshEnvironment(env, { ...homes, serverUrl: config.server.url })

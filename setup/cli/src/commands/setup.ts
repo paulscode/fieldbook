@@ -644,6 +644,7 @@ class Setup {
       this.#report.warn(read.problem.message.replace(/ Run fieldbook setup again:.*$/, ''))
       return undefined
     }
+    if (read.accessNotChecked !== undefined) this.#report.warn(read.accessNotChecked)
     return { ca: read.ca, trust: { origin: new URL(current.server.url).origin, ca: read.ca.pem } }
   }
 
@@ -1064,6 +1065,7 @@ class Setup {
     if (ca !== undefined) {
       const file = this.#paths.serverCa(ca.sha256)
       const kept = await readServerCa(file, ca.sha256)
+      if (kept.ok && kept.accessNotChecked !== undefined) report.warn(kept.accessNotChecked)
       const scope = isLimitedTo(ca, new URL(server.url).hostname) ? `which its name constraints keep to ${new URL(server.url).hostname}` : 'not limited to the server\'s names'
       await this.#write("the server's certificate authority", kept.ok, `SHA-256 ${ca.sha256}, ${scope}`, () => writeServerCa(file, ca), file)
     }

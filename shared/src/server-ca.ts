@@ -174,7 +174,9 @@ export async function readServerCa(file: string, expected: string, { uid = proce
 
 /**
  * What Fieldbook's own requests to the server trust: the kept certificate authority, for the server's origin, where
- * config.json names one; nothing more where it does not.
+ * config.json names one; nothing more where it does not. Who may read or change the file, where that cannot be
+ * checked yet (Windows: `accessNotChecked`), is not this function's to say: doctor, setup and the privacy check before
+ * each start of the agent warn of it.
  * @throws ServerCaError when config.json names one and the file is not it (readServerCa's message).
  */
 export async function serverTrustOf(paths: Pick<FieldbookPaths, 'serverCa'>, config: FieldbookConfig): Promise<ServerTrust | undefined> {

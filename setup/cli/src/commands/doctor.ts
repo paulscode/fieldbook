@@ -186,11 +186,14 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
   let trust: ServerTrust | undefined
   let keptCa: ServerCa | undefined
   let caCheck: DoctorCheck | undefined
+  // Who may read or change the authority's file, where it could not be checked on this system yet (Windows): a warning.
+  let caAccess: DoctorCheck | undefined
   if (config?.server.caSha256 !== undefined) {
     const read = await readServerCa(paths.serverCa(config.server.caSha256), config.server.caSha256)
     if (read.ok) {
       trust = { origin: new URL(config.server.url).origin, ca: read.ca.pem }
       keptCa = read.ca
+      if (read.accessNotChecked !== undefined) caAccess = check('server-ca-access', 'warn', read.accessNotChecked)
     }
     else caCheck = check('https', 'fail', read.problem.message.replace(/ Run fieldbook setup again:.*$/, ''), "Run fieldbook setup again: it fetches the server's certificate authority anew and asks you to compare its fingerprint with the console's.")
   }
@@ -202,6 +205,7 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
     status = server.status
     checks.push(...server.checks)
     checks.push(caCheck ?? httpsCheck(config, health, trust, keptCa))
+    if (caAccess !== undefined) checks.push(caAccess)
     const web = webScopeCheck(config, status)
     if (web !== undefined) checks.push(web)
   } else if (tokenProblem !== undefined) {
