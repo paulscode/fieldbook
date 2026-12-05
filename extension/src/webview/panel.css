@@ -1071,7 +1071,9 @@ button.tool-line:hover:not(:disabled) {
 
 /*
  * It gives way first through its own parts (the chips, the messages waiting, the cost line); squeezed further, on a
- * tiny or zoomed side bar, it scrolls rather than draw its rows over the message box.
+ * tiny or zoomed side bar, it scrolls rather than draw its rows over the message box. Drawn from its top, that scroll
+ * takes away the row of facts (the server, thinking, the context) first: the row of buttons with Stop comes before it,
+ * and stays in view.
  */
 .dock > .composer {
   flex: 0 1 auto;
@@ -1196,15 +1198,22 @@ button.tool-line:hover:not(:disabled) {
   white-space: pre-wrap;
 }
 
-/* The message box keeps its height: its chips scroll on their own, and the composer gives way elsewhere first. */
+/*
+ * The message box gives way through its chips (which scroll on their own, down to a line), never below the box's own
+ * least height: its text and, where there are chips, a line of them.
+ */
 .box {
-  flex: 0 0 auto;
-  min-height: 0;
+  flex: 0 1 auto;
+  min-height: calc(2.4em + 2px);
   display: flex;
   flex-direction: column;
   border: 1px solid var(--vscode-input-border, var(--vscode-contrastBorder, var(--vscode-widget-border, transparent)));
   background: var(--vscode-input-background, transparent);
   border-radius: 2px;
+}
+
+.box:has(> .chips) {
+  min-height: calc(4.3em + 6px);
 }
 
 .box:focus-within {
