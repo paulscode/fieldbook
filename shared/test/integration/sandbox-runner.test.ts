@@ -791,7 +791,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       readonly before: (command: readonly string[]) => Promise<Run>
     }
 
-    function makeHome(name: string, { state = true }: { state?: boolean } = {}): Home {
+    function makeHome(name: string, { state = true, more = {} }: { state?: boolean; more?: { socketsFile?: string; extraSockets?: string[] } } = {}): Home {
       const home = join(root, name)
       const homePaths = fieldbookPaths({ HOME: home }, { isPrivateFolder: () => false })
       const files: [string, string][] = [
@@ -806,7 +806,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
         writeFileSync(file, text, { mode: 0o600 })
       }
       const folders = sandboxFolders(homePaths)
-      const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...folders, home, network: 'ask' })
+      const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...folders, home, network: 'ask', ...more })
       return {
         home,
         paths: homePaths,
@@ -887,6 +887,39 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       expect(refused.status).toBe(1)
       expect(refused.stdout).toBe('')
       expect(refused.stderr).toContain(`fieldbook-sandbox: ${homePaths.stateDir} is reached through a link`)
+    })
+
+    it("keeps the folders of the sockets it hides in place, so no command can move one aside to reach a socket in the next", async () => {
+      // Short names: a socket's path must fit in 108 bytes.
+      const home = join(root, 'hs')
+      const listed = join(home, '.local', 'share', 'svc', 'svc.sock')
+      const extra = join(home, '.cache', 'x', 'extra.sock')
+      const all = [join(home, '.docker', 'run', 'docker.sock'), join(home, '.ssh', 'cm', 'abc'), join(home, '.ssh', 'direct'), join(home, '.gnupg', 'S.gpg-agent'), listed, extra]
+      for (const socket of all) mkdirSync(dirname(socket), { recursive: true, mode: 0o700 })
+      const list = join(root, 'hs-list')
+      writeFileSync(list, `${listed}\n`, { mode: 0o600 })
+      const { script } = makeHome('hs', { more: { socketsFile: list, extraSockets: [extra] } })
+      for (const socket of all) {
+        const listening = createServer((connection) => connection.end())
+        sockets.push(listening)
+        await new Promise<void>((resolve) => listening.listen(socket, resolve))
+      }
+      // Every socket a command finds in the home, and whether it connects to it.
+      const reachAll = [
+        'sh',
+        '-c',
+        `find "$1" -type s | while read -r s; do "$2" -e "require('net').connect(process.argv[1]).on('connect', () => { console.log(process.argv[1] + ': connected'); process.exit(0) }).on('error', () => {})" "$s"; done`,
+        'sh',
+        home,
+        process.execPath,
+      ]
+      expect(await script(reachAll)).toEqual({ status: 0, stdout: '', stderr: '' })
+      const tries = ['mv .docker .d2', 'mv .docker/run .docker/r2', 'mv .ssh .s2', 'mv .gnupg .g2', 'mv .local/share/svc .local/share/v2', 'mv .local .l2', 'mv .cache/x .cache/x2', 'mv .cache .c2']
+      const moved = await script(['sh', '-c', 'cd "$1" || exit 9; shift; for t do $t 2>&1 && echo "$t: done"; done; true', 'sh', home, ...tries])
+      expect(await script(reachAll)).toEqual({ status: 0, stdout: '', stderr: '' })
+      expect(moved.stdout).not.toContain(': done')
+      expect(moved.stdout).not.toContain('No such file')
+      for (const socket of all) expect(isSocket(socket), socket).toBe(true)
     })
 
     it("hides Fieldbook's folders, and keeps those on the way in place, where dsh mounts the session at another path too", async () => {

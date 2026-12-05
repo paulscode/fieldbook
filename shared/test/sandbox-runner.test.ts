@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../src/paths.ts'
@@ -341,6 +341,33 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     mkdirSync(sockets, { recursive: true })
     const proxied = run('per-site', ['--bind', home, home, '--', 'true'], { ...own, proxy: { socketsDir: `${sockets}/`, nodePath: '/usr/bin/node' } })
     expect(proxied.args.slice(0, 3 + ASK.length + pins(home).length + 6)).toEqual(['--bind', home, home, ...ASK, ...pins(home), '--bind', sockets, sockets, '--bind', join(home, 'proxy'), join(home, 'proxy')])
+  })
+
+  it('keeps in place the folders of the sockets it hides that are in a folder commands may write in, before it hides them, links followed', async () => {
+    // A session in a home folder with Docker Desktop's socket, ~/.ssh, and a socket of the list in a folder whose name
+    // the shell would split or expand; ~/.gnupg is a link of the person's, kept in place where it leads. Short names:
+    // a socket's path must fit in 108 bytes.
+    const home = join(root, 'sh')
+    const listed = join(home, 'a b', '*', 's')
+    const docker = join(home, '.docker', 'run', 'docker.sock')
+    for (const folder of [dirname(listed), dirname(docker), join(home, '.ssh'), join(home, 'gnupg')]) mkdirSync(folder, { recursive: true })
+    symlinkSync('gnupg', join(home, '.gnupg'))
+    const list = join(root, 'socket-list')
+    writeFileSync(list, `${listed}\n`)
+    const servers = [createServer(), createServer()]
+    await Promise.all(servers.map((server, index) => new Promise<void>((resolve) => server.listen([docker, listed][index], resolve))))
+    try {
+      const result = run('ask', ['--bind', home, home, '--', 'true'], { home, socketsFile: list, hiddenFolders: [], readableFolders: [] })
+      expect(result.status).toBe(0)
+      const pins = ['.docker', '.docker/run', '.ssh', 'gnupg', 'a b/*', 'a b'].map((folder) => ['--bind', join(home, folder), join(home, folder)])
+      const at = (words: readonly string[]): number => result.args.findIndex((_, index) => words.every((word, offset) => result.args[index + offset] === word))
+      for (const pin of pins) expect(at(pin), pin.join(' ')).toBeGreaterThan(2)
+      const hidden = [at(['--ro-bind', '/dev/null', docker]), at(['--ro-bind', '/dev/null', listed])]
+      for (const index of hidden) expect(index).toBeGreaterThan(Math.max(...pins.map(at)))
+      expect(result.args.filter((word) => word === '--bind')).toHaveLength(pins.length + 1)
+    } finally {
+      await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))))
+    }
   })
 
   it("runs no command where one of Fieldbook's folders, or the way to it, is a link that was not there when the script was made", () => {
