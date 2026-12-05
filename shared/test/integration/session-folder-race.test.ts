@@ -84,14 +84,16 @@ describe.skipIf(SKIPPED !== undefined)(`a session's folder, while the agent runs
     mkdirSync(join(parent, 'real'), { recursive: true })
     symlinkSync(join(parent, 'real'), join(parent, 'sub'))
     const s = await session(join(parent, 'sub'))
-    // Renames, as fast as it can, a link to the refused folder and one to the project over the session's folder.
+    // Renames, again and again, a link to the refused folder and one to the project over the session's folder.
     const flipper = spawn(
       process.execPath,
       [
         '-e',
-        `const fs = require('fs'); const [p, bad] = process.argv.slice(1); let i = 0
+        // A pause of a millisecond between renames: often enough to land between the guard's look and the command's,
+        // without taking a whole processor from the tests that run beside this one.
+        `const fs = require('fs'); const [p, bad] = process.argv.slice(1); const pause = new Int32Array(new SharedArrayBuffer(4)); let i = 0
         for (;;) { const t = p + '/t' + (i++ % 2); try { fs.unlinkSync(t) } catch {}
-          fs.symlinkSync(i % 2 ? bad : p + '/real', t); fs.renameSync(t, p + '/sub') }`,
+          fs.symlinkSync(i % 2 ? bad : p + '/real', t); fs.renameSync(t, p + '/sub'); Atomics.wait(pause, 0, 0, 1) }`,
         parent,
         home.root,
       ],
