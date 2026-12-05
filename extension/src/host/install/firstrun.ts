@@ -614,6 +614,8 @@ export class FirstRun {
         actions.push({ id: 'compareAgain', label: 'Compare the fingerprint' }, { id: 'usePlainHttp', label: 'Use plain HTTP' })
       }
       if (facts.failure?.reason === 'pairing-closed' || facts.failure?.reason === 'pairing-ended') actions.push({ id: 'openConsole', label: "Open the server's page" })
+      // As setup offers in a terminal: where pairing cannot go on, a token made in the console, pasted.
+      if (facts.failure?.reason === 'pairing-closed' || facts.failure?.reason === 'pairing-ended' || facts.failure?.reason === 'pairing-rejected') actions.push({ id: 'pasteToken', label: 'Paste a token instead' })
       actions.push(SHOW_DETAILS)
       this.#connect = { ...this.#connect, state: 'failed', doing: undefined, pairing: undefined, problem: problemOf(facts, code, actions) }
       this.#check = { state: 'todo', lines: [] }

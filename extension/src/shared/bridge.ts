@@ -506,6 +506,7 @@ const ACTION_SET = {
   newChat: true,
   showSetupDetails: true,
   openConsole: true,
+  pasteToken: true,
   compareAgain: true,
   usePlainHttp: true,
   checkPrivacy: true,

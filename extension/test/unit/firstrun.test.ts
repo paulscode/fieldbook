@@ -235,6 +235,29 @@ describe('the first run: connecting', () => {
     expect(firstRun.view().connect).toMatchObject({ state: 'todo', how: 'paste', pairing: undefined })
   })
 
+  it('offers a pasted token where pairing cannot go on (not open, refused, ended), as setup does in a terminal, and gives it to setup on stdin', async () => {
+    for (const reason of ['pairing-closed', 'pairing-rejected', 'pairing-ended']) {
+      const { firstRun, runs } = setup({ installed: true })
+      const connecting = firstRun.connect('your-server.local', 'per-site', false)
+      await settle()
+      await settle()
+      expect(runs[0]?.args).toContain('--pair')
+      runs[0]?.out({ type: 'failed', code: 13, message: 'Pairing is not open on your-server.local.', fix: [], reason })
+      runs[0]?.exit(13)
+      await connecting
+      expect(firstRun.view().connect, reason).toMatchObject({ state: 'failed', how: 'pair' })
+      expect(firstRun.view().connect.problem?.actions.map((action) => action.id), reason).toContain('pasteToken')
+      await firstRun.paste()
+      expect(firstRun.view().connect, reason).toMatchObject({ state: 'todo', how: 'paste', problem: undefined })
+      const pasting = firstRun.token(TOKEN)
+      await settle()
+      expect(runs[1]?.args, reason).toEqual(['--server', 'http://your-server.local:8080', '--network', 'per-site', '--web-search', 'off', '--yes', '--events', '--token-stdin'])
+      expect(runs[1]?.stdinLine).toBe(TOKEN)
+      runs[1]?.exit(0)
+      await pasting
+    }
+  })
+
   it("has the person compare the fingerprint setup gives in VS Code's own dialog, then connects with it and the same token", async () => {
     const { firstRun, runs, dialogs } = setup({ installed: true, health: OLD_HEALTH, answers: [true] })
     await saveConfig(paths.configJson, defaultConfig('https://your-server.local:8443'))

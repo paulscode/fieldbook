@@ -111,6 +111,14 @@ test("offers comparing the fingerprint and plain HTTP as the host's buttons, and
   expect(await panel.intents()).toEqual([{ type: 'action', action: 'compareAgain' }, { type: 'action', action: 'usePlainHttp' }, { type: 'setupRetry', step: 'connect' }])
 })
 
+test("offers opening the server's page and a pasted token where pairing is not open", async ({ page }) => {
+  const panel = await panelWith(page, fixture('first-run-pairing-closed'))
+  const problem = page.locator('.setup-problem')
+  await expect(problem.getByRole('button')).toHaveText(['Try again', "Open the server's page", 'Paste a token instead', 'Show details'])
+  await problem.getByRole('button', { name: 'Paste a token instead' }).click()
+  expect(await panel.intents()).toEqual([{ type: 'action', action: 'pasteToken' }])
+})
+
 test('says the check in plain words, then how it works here, and starts with Start', async ({ page }) => {
   const panel = await panelWith(page, fixture('first-run-ready'))
   await expect(page.locator('.check-line')).toHaveText([

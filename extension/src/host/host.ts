@@ -2186,6 +2186,9 @@ export class FieldbookHost {
         if (address !== undefined) await this.#env.openLink(address)
         return
       }
+      case 'pasteToken':
+        await this.#firstRun?.paste()
+        return
       case 'compareAgain':
         await this.#firstRun?.compareAgain()
         return

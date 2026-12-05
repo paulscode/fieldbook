@@ -151,6 +151,7 @@ const ACTION_IDS = oneOf<ActionId>(
   'dismissBudget',
   'showSetupDetails',
   'openConsole',
+  'pasteToken',
   'compareAgain',
   'usePlainHttp',
   'checkPrivacy',

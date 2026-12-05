@@ -176,6 +176,21 @@ describe('the first run in the host', () => {
     expect(terminals).toEqual([])
     await h.host.dispose()
   })
+
+  it('asks for a pasted token, with "Paste a token instead", where pairing is not open on the server', async () => {
+    const runs: { args: readonly string[]; stdinLine: string | undefined }[] = []
+    const closed = [{ type: 'failed', code: 13, message: 'Pairing is not open on your-server.local.', fix: [], reason: 'pairing-closed' }]
+    const h = harness({ setup: { findInstall: async () => OK, spawnSetup: fakeSetup(runs, closed, 13), exists: async () => ({ installed: true, connected: false, recorded: true }), setupHealth: async () => parseHealth({ status: 'ok', service: 'strata', features: ['pairing'], pairing: 'closed' }) } })
+    await h.host.start()
+    h.answer = true
+    await h.host.handle({ type: 'setupConnect', server: 'http://your-server.local:8080', network: 'ask', webSearch: false })
+    expect(runs.map((run) => run.args.includes('--pair'))).toEqual([true])
+    expect(h.host.state.firstRun?.connect).toMatchObject({ state: 'failed', how: 'pair', problem: { actions: expect.arrayContaining([{ id: 'pasteToken', label: 'Paste a token instead' }]) } })
+    await h.host.act('pasteToken')
+    expect(h.host.state.firstRun?.connect).toMatchObject({ state: 'todo', how: 'paste' })
+    expect(runs).toHaveLength(1)
+    await h.host.dispose()
+  })
 })
 
 describe('what the page may send for the first run', () => {

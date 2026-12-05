@@ -162,6 +162,8 @@ export type ActionId =
   | 'showSetupDetails'
   /** The first run: open the server's Outcrop console (its name, on its usual address), once VS Code's dialog has shown it. */
   | 'openConsole'
+  /** The first run: a pairing that cannot go on (not open, refused, ended): the page asks for a token made in the console. */
+  | 'pasteToken'
   /** The first run: compare the server's certificate authority's fingerprint again, in VS Code's own dialog. */
   | 'compareAgain'
   /** The first run: keep plain HTTP, once VS Code's own dialog has said what it means. */
