@@ -204,7 +204,8 @@ const tests: [string, () => Promise<void>][] = [
         await http.update('proxy', `http://127.0.0.1:${proxyPort}`, vscode.ConfigurationTarget.Global)
         const health = await getHealth(`http://127.0.0.1:${serverPort}`, { fetch: directFetch, timeoutMs: 5000 })
         assert.equal(health.service, 'strata')
-        assert.deepEqual(proxied, [])
+        // VS Code itself may use the proxy meanwhile (its CDN, its marketplace): only a request for the server counts.
+        assert.deepEqual(proxied.filter((line) => line.includes(`:${String(serverPort)}`)), [])
         const testing = api.testing
         assert.ok(testing)
         await until(() => testing.host().state.privacy.some((note) => note.startsWith(`VS Code is set to use a proxy (http://127.0.0.1:${proxyPort}).`)), 'the privacy note')
