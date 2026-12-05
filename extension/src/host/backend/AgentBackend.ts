@@ -25,6 +25,7 @@ import type {
   NetworkMode,
   NetworkQuestion,
   SiteAnswer,
+  NestedGitNotice,
 } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import type { ConnectionState } from './connection.ts'
@@ -230,6 +231,13 @@ export interface AgentBackend {
   sessionSites(sessionId: string): Promise<readonly SiteAnswer[]>
   /** Forget a session's answer for a site: asked again next time. `gone` when there was none. */
   forgetSite(sessionId: string, site: { readonly host: string; readonly port: number }): Promise<'forgotten' | 'gone'>
+  /**
+   * The notices of a `.git` the agent's commands planted in a session's folder, which the agent moved aside (or could
+   * not): all of them, each time they change.
+   */
+  onNestedGit(listener: (notices: readonly NestedGitNotice[]) => void): Disposable
+  /** The person has read a notice: it goes, in every window. */
+  dismissNestedGit(id: string): Promise<void>
   /** Close this window's connection; the agent keeps running. */
   dispose(): Promise<void>
 }

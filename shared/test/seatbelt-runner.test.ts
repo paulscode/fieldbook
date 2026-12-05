@@ -94,6 +94,21 @@ describe('the profile', () => {
   })
 })
 
+describe("the profile's rule for .git at any depth (N1)", () => {
+  // The rule's own regular expression, as Seatbelt has it: the same in JavaScript's syntax.
+  const source = /\(regex #"([^"]+)"\)\)/.exec(protectedRule(0))?.[1] ?? ''
+  const rule = new RegExp(source)
+
+  it('refuses a .git made, or moved into the name, at any depth and in any case, and what is in one', () => {
+    expect(source).toBe('/\\.[Gg][Ii][Tt](/|$)')
+    for (const path of ['/p/.git', '/p/docs/.git', '/p/a/b/c/.GIT', '/p/web/.Git', '/p/docs/.git/config', '/p/x/.git/hooks/pre-commit']) expect(rule.test(path), path).toBe(true)
+  })
+
+  it('leaves names that only begin with .git, and the folder a .git is moved aside to', () => {
+    for (const path of ['/p/.gitignore', '/p/docs/.gitattributes', '/p/.github/workflows/ci.yml', '/p/docs/.git.fieldbook-quarantine-20261205T171850Z-0a1b2c3d/config', '/p/git/x']) expect(rule.test(path), path).toBe(false)
+  })
+})
+
 describe('seatbeltRunnerScript: the text', () => {
   it('is run as /bin/sh -c <script> fieldbook-sandbox, and the same for the same options', () => {
     for (const network of ['ask', 'allow', 'per-site', 'every-site'] as const) {

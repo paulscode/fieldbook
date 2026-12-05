@@ -542,9 +542,9 @@ jobs:
       # against its pinned SHA-256 first.
       - name: The lists of Node's files for macOS, against pin/pin.json
         run: node scripts/pin-node-files.mjs --check "$RUNNER_TEMP/node"
-      - name: The sandbox script and the setup check, with macOS's sandbox where they try it; the proxy's loopback ports
+      - name: The sandbox script and the setup check, with macOS's sandbox where they try it; the watch for a planted .git; the proxy's loopback ports
         run: |
-          npx vitest run shared/test/seatbelt-runner.test.ts setup/cli/test/seatbelt.test.ts
+          npx vitest run shared/test/seatbelt-runner.test.ts setup/cli/test/seatbelt.test.ts shared/test/nested-git.test.ts
           npx vitest run shared/test/proxy/network.test.ts -t 'on macOS'
       - name: The profile enforced by macOS's sandbox
         run: npx vitest run --config test/vitest.integration.config.ts shared/test/integration/seatbelt.test.ts

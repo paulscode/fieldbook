@@ -1,7 +1,7 @@
 // A stand-in for the agent, for tests of the host and of the extension in VS Code: it answers every message with
 // "You said: …", streamed, with the events dsh would record; and can ask for an approval as dsh does.
 import { CheckpointRequestError } from '@fieldbook/shared'
-import type { CheckpointAvailability, GoalState, NetworkMode, NetworkQuestion, SiteAnswer, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, GoalState, NestedGitNotice, NetworkMode, NetworkQuestion, SiteAnswer, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { ApprovalDecision, ApprovalInteraction, AssistantStreamFrame, OtherInteraction, PromptPart, QuestionAnswer, QueueAction, QuestionsInteraction, SessionEvent, SessionMatch, SessionNotice, SessionSummary } from '@fieldbook/shared'
 import type { AgentBackend, ApprovalRequest, BackendCapabilities, Disposable, GoalAction, GoalKeep, NewSession, QuestionRequest, SessionHandle, SessionHandlers } from '../src/host/backend/AgentBackend.ts'
 import type { ConnectionState } from '../src/host/backend/connection.ts'
@@ -710,6 +710,28 @@ export class FakeBackend implements AgentBackend {
     this.#siteListeners.add(listener)
     if (this.siteQuestions.length > 0) listener(this.siteQuestions, this.siteMode)
     return { dispose: () => this.#siteListeners.delete(listener) }
+  }
+
+  readonly #nestedGitListeners = new Set<(notices: readonly NestedGitNotice[]) => void>()
+  nestedGit: readonly NestedGitNotice[] = []
+  /** Every notice dismissed, in order. */
+  readonly nestedGitDismissed: string[] = []
+
+  onNestedGit(listener: (notices: readonly NestedGitNotice[]) => void): Disposable {
+    this.#nestedGitListeners.add(listener)
+    if (this.nestedGit.length > 0) listener(this.nestedGit)
+    return { dispose: () => this.#nestedGitListeners.delete(listener) }
+  }
+
+  /** The agent moved a `.git` aside (or could not): every window hears it. */
+  setNestedGit(notices: readonly NestedGitNotice[]): void {
+    this.nestedGit = notices
+    for (const listener of [...this.#nestedGitListeners]) listener(notices)
+  }
+
+  async dismissNestedGit(id: string): Promise<void> {
+    this.nestedGitDismissed.push(id)
+    this.setNestedGit(this.nestedGit.filter((notice) => notice.id !== id))
   }
 
   /** The agent's proxy asks these now (none answered meanwhile): every window hears it. */

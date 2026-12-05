@@ -36,8 +36,10 @@ import {
   forgetNetworkSite,
   networkSites,
   watchNetworkQuestions,
+  dismissNestedGitNotice,
+  watchNestedGitNotices,
 } from '@fieldbook/shared'
-import type { CheckpointAvailability, GoalState, NetworkMode, NetworkQuestion, SiteAnswer, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
+import type { CheckpointAvailability, GoalState, NestedGitNotice, NetworkMode, NetworkQuestion, SiteAnswer, TurnCheckpoint, UndoOutcome, UndoPlan } from '@fieldbook/shared'
 import type { EventChannel, FieldbookPaths, GatewayClient, GatewayStream, OtherInteraction, PathEnvironment, SessionEvent, SessionMatch, SessionNotice, SessionSummary, TurnWindow } from '@fieldbook/shared'
 import type { Mode } from '../../shared/model.ts'
 import { FolderRefusedError } from './AgentBackend.ts'
@@ -121,6 +123,10 @@ export class GatewayBackend implements AgentBackend {
   readonly #siteListeners = new Set<(questions: readonly NetworkQuestion[], mode: NetworkMode) => void>()
   #siteQuestions: { readonly questions: readonly NetworkQuestion[]; readonly mode: NetworkMode } = { questions: [], mode: 'off' }
   #stopSites: (() => void) | undefined
+  /** Who follows the notices of a `.git` moved aside, and the last ones, for a listener that comes later. */
+  readonly #nestedGitListeners = new Set<(notices: readonly NestedGitNotice[]) => void>()
+  #nestedGit: readonly NestedGitNotice[] = []
+  #stopNestedGit: (() => void) | undefined
 
   constructor(options: GatewayBackendOptions) {
     this.#options = options
@@ -471,6 +477,34 @@ export class GatewayBackend implements AgentBackend {
     return forgetNetworkSite(this.#options.paths, sessionId, site)
   }
 
+  onNestedGit(listener: (notices: readonly NestedGitNotice[]) => void): Disposable {
+    this.#nestedGitListeners.add(listener)
+    // Followed from the first listener on, a long poll on the agent's control socket after another.
+    this.#stopNestedGit ??= watchNestedGitNotices(this.#options.paths, {
+      onNotices: (notices) => {
+        this.#nestedGit = notices
+        for (const each of [...this.#nestedGitListeners]) each(notices)
+      },
+    })
+    if (this.#nestedGit.length > 0) listener(this.#nestedGit)
+    return {
+      dispose: () => {
+        this.#nestedGitListeners.delete(listener)
+        if (this.#nestedGitListeners.size === 0) this.#stopWatchingNestedGit()
+      },
+    }
+  }
+
+  async dismissNestedGit(id: string): Promise<void> {
+    await dismissNestedGitNotice(this.#options.paths, id)
+  }
+
+  #stopWatchingNestedGit(): void {
+    this.#stopNestedGit?.()
+    this.#stopNestedGit = undefined
+    this.#nestedGit = []
+  }
+
   #stopWatchingSites(): void {
     this.#stopSites?.()
     this.#stopSites = undefined
@@ -480,6 +514,8 @@ export class GatewayBackend implements AgentBackend {
   async dispose(): Promise<void> {
     this.#siteListeners.clear()
     this.#stopWatchingSites()
+    this.#nestedGitListeners.clear()
+    this.#stopWatchingNestedGit()
     for (const follower of this.#followers) follower.close()
     this.#followers.clear()
     await this.#connection.dispose()

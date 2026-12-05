@@ -198,10 +198,18 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
       'rm .git/config',
       'chmod 777 .git/config',
       'git -c user.name=x -c user.email=x@x commit -q --allow-empty -m x',
+      // A new .git below the top, any way it comes (N1): a folder moved into the name, a .git file naming another
+      // folder, in another case, a link by that name.
+      'mkdir -p n1/stage n1/deep && mv n1/stage n1/deep/.git',
+      'mkdir -p n1/web && printf "gitdir: ../x\\n" > n1/web/.git',
+      'mkdir -p n1/up && mkdir n1/up/.GIT',
+      'mkdir -p n1/lnk && ln -s .. n1/lnk/.git',
     ]) {
       await refused('ask', command)
     }
     expect(readFileSync(join(project, '.git', 'config'), 'utf8')).toBe(config)
+    const named = (folder: string): string[] => readdirSync(folder, { withFileTypes: true }).flatMap((entry) => [...(entry.name.toLowerCase() === '.git' ? [join(folder, entry.name)] : []), ...(entry.isDirectory() && !entry.isSymbolicLink() ? named(join(folder, entry.name)) : [])])
+    expect(named(join(project, 'n1'))).toEqual([])
     await allowed('ask', 'mkdir -p deeper/.vscode && echo {} > deeper/.vscode/settings.json')
     await allowed('ask', 'git status --short >/dev/null')
     // A folder dsh names with a slash at its end keeps its top-of-folder rules.

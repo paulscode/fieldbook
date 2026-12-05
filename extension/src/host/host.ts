@@ -5,7 +5,7 @@
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, presetIdFor, readToken, saveConfig, serverTrustOf, shellQuote, stopAgent } from '@fieldbook/shared'
-import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
+import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, NestedGitNotice, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { chipKey, hasWebTools, isChat, MODES } from '../shared/model.ts'
 import { noIcons, showControls } from '../shared/text.ts'
@@ -392,6 +392,8 @@ export class FieldbookHost {
   #pendingQuestions = new Map<string, QuestionRequest>()
   /** The questions of the agent's network proxy waiting now, every session's (PLAN §4.5). */
   #siteQuestions: readonly NetworkQuestion[] = []
+  /** The agent's notices of a `.git` its commands planted in a session's folder, every folder's (nested-git-guard.ts). */
+  #nestedGit: readonly NestedGitNotice[] = []
   /** Sites whose "Allow for this session" dialog is open: one dialog per question, however often the page asks. */
   readonly #siteConfirming = new Set<string>()
   /** "Sites this session": what the open session's commands were allowed or denied, to forget an answer. */
@@ -1023,6 +1025,17 @@ export class FieldbookHost {
   #sessionName(sessionId: string): string {
     const title = this.#listed(sessionId)?.title
     return title === undefined || title.trim() === '' ? shortSession(sessionId) : title.length > 60 ? `${title.slice(0, 59)}…` : title
+  }
+
+  /**
+   * A `.git` moved aside concerns this window when it was in this window's folder, or above it (git looks for a
+   * repository in every folder above the one it runs in).
+   */
+  #nestedGitHere(notice: NestedGitNotice): boolean {
+    const gitFolder = dirname(join(notice.folder, notice.path))
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok') return false
+    return [folder.path, this.#folderReal].some((here) => here !== undefined && (folderHolds(here, gitFolder) || folderHolds(gitFolder, here)))
   }
 
   /** A session's folder is this window's folder, or inside it (dsh names sessions' folders by their real paths). */
@@ -2255,6 +2268,13 @@ export class FieldbookHost {
       case 'openServerConsole':
         await this.openConsole()
         return
+      case 'dismissNestedGit':
+        if (target === undefined) return
+        // Gone here at once; the agent drops it for every window.
+        this.#nestedGit = this.#nestedGit.filter((notice) => notice.id !== target)
+        this.#refresh()
+        await this.#backend?.dismissNestedGit(target).catch((error: unknown) => this.#env.log.warn(`Could not dismiss the notice in the agent: ${message(error)}`))
+        return
       case 'pairForSwitch':
         // "How to allow it": the first run's server step with the switch asked for, only while the server says the token lacks it.
         if (this.#setup.spawnSetup !== undefined && (await this.#mayOpenFirstRun('switch-scope'))) {
@@ -2804,6 +2824,10 @@ export class FieldbookHost {
       backend.onSiteQuestions((questions, mode) => {
         this.#siteQuestions = questions
         this.#sessionSites.questionsChanged(mode)
+        this.#refresh()
+      }),
+      backend.onNestedGit((notices) => {
+        this.#nestedGit = notices
         this.#refresh()
       }),
       backend.onOtherRequest((request) => {
@@ -3645,6 +3669,7 @@ export class FieldbookHost {
       notices.push(words.approvalElsewhere(sessionId, cwd, this.#inFolder(cwd), request.interaction.kind === 'questions' ? 'answer' : 'OK'))
     }
     notices.push(...siteNotices(this.#siteQuestions, (cwd) => this.#siteHere(cwd)))
+    for (const notice of this.#nestedGit) if (this.#nestedGitHere(notice)) notices.unshift(words.nestedGitNotice(notice))
     const statusError = this.#monitor?.statusError
     const conversation = this.#controller?.projection.conversation
     // Only when the open session's own last turn was cut off: a restart of the agent alone cuts nothing off.

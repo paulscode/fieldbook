@@ -184,6 +184,8 @@ export type ActionId =
   | 'pairForSwitch'
   /** The server's Outcrop console, where its /health said it is ("Fieldbook: Open Outcrop Console"). */
   | 'openServerConsole'
+  /** The person has read the notice of a `.git` moved aside (its `target`): it goes, in every window. */
+  | 'dismissNestedGit'
 
 // --- The conversation ---
 

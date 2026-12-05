@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { fieldbookPaths, parseHealth, parseStatus } from '@fieldbook/shared'
-import type { NetworkQuestion, SiteAnswer, TurnCheckpoint } from '@fieldbook/shared'
+import type { NestedGitNotice, NetworkQuestion, SiteAnswer, TurnCheckpoint } from '@fieldbook/shared'
 import { parseHostMessage } from '../../src/shared/bridge.ts'
 import type { ApprovalItem, ContextChip, PanelState } from '../../src/shared/model.ts'
 import { parseRules as parseRulesForTest } from '../../src/host/approvals/rules.ts'
@@ -2743,6 +2743,52 @@ describe('web search, per folder (PLAN §3.4)', () => {
       actions: [{ id: 'pairAgain', label: 'How to grant it' }, { id: 'restartAgent', label: 'Restart the agent' }],
     })
     monitor.dispose()
+    await h.dispose()
+  })
+})
+
+describe("a .git the agent's commands planted in a session's folder, through the host (N1)", () => {
+  const notice = (extra: Partial<NestedGitNotice> = {}): NestedGitNotice => ({
+    id: 'n1',
+    folder: '/home/you/project',
+    path: 'docs/.git',
+    kind: 'folder',
+    outcome: 'moved',
+    movedTo: 'docs/.git.fieldbook-quarantine-20261205T171850Z-0a1b2c3d',
+    at: '2026-12-05T17:18:50.000Z',
+    ...extra,
+  })
+
+  it('says what was moved and how to put it back, in windows of that folder, above or inside it, and not in others', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    backend.setNestedGit([
+      notice(),
+      notice({ id: 'n2', folder: '/home/you/project-two', path: 'x/.git' }),
+      notice({ id: 'n3', folder: '/home/you', path: 'project/.git', kind: 'file', movedTo: 'project/.git.fieldbook-quarantine-x' }),
+      notice({ id: 'n4', folder: '/home/you/project', path: 'web/.git', outcome: 'left', movedTo: undefined, why: 'Fieldbook has no safe way on this system yet.' }),
+    ])
+    const shown = h.state.notices.filter((each) => each.id.startsWith('nested-git:'))
+    expect(shown.map((each) => each.id).sort()).toEqual(['nested-git:n1', 'nested-git:n3', 'nested-git:n4'])
+    const moved = shown.find((each) => each.id === 'nested-git:n1')
+    expect(moved?.tone).toBe('warning')
+    expect(moved?.text).toBe(
+      "While the agent worked, a git repository appeared at docs/.git in /home/you/project. A repository's settings can make your git, and VS Code's git extension, run a program outside the sandbox, so Fieldbook moved it aside to docs/.git.fieldbook-quarantine-20261205T171850Z-0a1b2c3d. If you or the agent meant to make it (a git init or git clone you asked for), read its config file and hooks folder, then rename it back to .git.",
+    )
+    expect(shown.find((each) => each.id === 'nested-git:n3')?.text).toContain('a .git file, which points git at a repository in another folder, appeared at project/.git in /home/you')
+    expect(shown.find((each) => each.id === 'nested-git:n4')?.text).toContain('Fieldbook could not move it aside here (Fieldbook has no safe way on this system yet.)')
+    expect(moved?.actions).toEqual([{ id: 'dismissNestedGit', label: 'Got it', target: 'n1' }])
+    expect(parseHostMessage(JSON.parse(JSON.stringify({ type: 'state', seq: 1, state: h.state })))).toBeDefined()
+    await h.dispose()
+  })
+
+  it('dismisses a notice for every window when the person says they have read it', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    backend.setNestedGit([notice()])
+    await h.handle({ type: 'action', action: 'dismissNestedGit', target: 'n1' })
+    expect(backend.nestedGitDismissed).toEqual(['n1'])
+    expect(h.state.notices.some((each) => each.id === 'nested-git:n1')).toBe(false)
     await h.dispose()
   })
 })

@@ -1,7 +1,8 @@
 // What the panel says when something keeps it from working, in the words of PLAN §4.12: what happened, in the
 // person's terms, and the next step as a button.
-import type { CheckFinding } from '@fieldbook/shared'
+import type { CheckFinding, NestedGitNotice } from '@fieldbook/shared'
 import type { Action, Blocker, PanelNotice } from '../../shared/model.ts'
+import { showControls } from '../../shared/text.ts'
 
 const INSTALL: Action = { id: 'install', label: 'Install' }
 const CHECK_AGAIN: Action = { id: 'checkAgain', label: 'Check again' }
@@ -180,6 +181,29 @@ export function approvalElsewhere(sessionId: string, cwd: string | undefined, he
   }
   const where = cwd === undefined ? 'another folder' : cwd
   return { id: `elsewhere:${sessionId}`, tone: 'info', text: `A session in ${where} is waiting for your ${what}.`, actions: [] }
+}
+
+/**
+ * A `.git` came into a session's folder while the agent worked there (the supervisor's watch: nested-git-guard.ts),
+ * which the person's git and VS Code's git extension would open, and run what its settings name, outside the
+ * sandbox. Said in every window of that folder (or one inside or around it), until the person says they have read it.
+ */
+export function nestedGitNotice(notice: NestedGitNotice): PanelNotice {
+  const path = showControls(notice.path)
+  const folder = showControls(notice.folder)
+  const what =
+    notice.kind === 'file'
+      ? `a .git file, which points git at a repository in another folder, appeared at ${path} in ${folder}`
+      : notice.kind === 'link'
+        ? `a link named .git appeared at ${path} in ${folder}`
+        : `a git repository appeared at ${path} in ${folder}`
+  const risk = "A repository's settings can make your git, and VS Code's git extension, run a program outside the sandbox"
+  const check = notice.kind === 'file' ? 'read it, and the config file and hooks folder of the repository it names' : 'read its config file and hooks folder'
+  const text =
+    notice.outcome === 'moved'
+      ? `While the agent worked, ${what}. ${risk}, so Fieldbook moved it aside to ${showControls(notice.movedTo ?? '')}. If you or the agent meant to make it (a git init or git clone you asked for), ${check}, then rename it back to ${path.slice(path.lastIndexOf('/') + 1)}.`
+      : `While the agent worked, ${what}. ${risk}. Fieldbook could not move it aside here (${showControls(notice.why ?? 'no safe way to')}): before you use git in that folder, ${check}, or delete it.`
+  return { id: `nested-git:${notice.id}`, tone: 'warning', text, actions: [{ id: 'dismissNestedGit', label: 'Got it', target: notice.id }] }
 }
 
 /**

@@ -6,6 +6,9 @@ import { NestedGitGuard } from '../src/agent/nested-git-guard.ts'
 import type { NestedGitNotice } from '../src/agent/nested-git-guard.ts'
 import { testFolder } from './test-folder.ts'
 
+/** Moving a `.git` aside needs /proc/self/fd (no-follow.ts): elsewhere the guard only says what it found. */
+const MOVES = process.platform === 'linux'
+
 let root = ''
 let project = ''
 beforeEach(async () => {
@@ -117,7 +120,7 @@ describe('findGitEntries', () => {
 })
 
 describe('quarantineEntry', () => {
-  it('moves a .git aside in its own folder, whole, and says where', async () => {
+  it.skipIf(!MOVES)('moves a .git aside in its own folder, whole, and says where', async () => {
     await plant(join(project, 'docs', '.git'))
     const outcome = await quarantineEntry(project, 'docs/.git', () => false)
     expect(outcome.outcome).toBe('moved')
@@ -127,7 +130,7 @@ describe('quarantineEntry', () => {
     expect(await readFile(join(project, 'docs', names[0] ?? '', 'config'), 'utf8')).toContain('fsmonitor')
   })
 
-  it('moves a link itself, never what it leads to', async () => {
+  it.skipIf(!MOVES)('moves a link itself, never what it leads to', async () => {
     await plant(join(root, 'elsewhere', '.git'))
     await mkdir(join(project, 'docs'))
     await symlink(join(root, 'elsewhere', '.git'), join(project, 'docs', '.git'))
@@ -135,7 +138,7 @@ describe('quarantineEntry', () => {
     expect(await gits(join(root, 'elsewhere'))).toEqual(['.git'])
   })
 
-  it('leaves one it is told to keep, and says when there is none', async () => {
+  it.skipIf(!MOVES)('leaves one it is told to keep, and says when there is none', async () => {
     await plant(join(project, '.git'))
     expect((await quarantineEntry(project, '.git', () => true)).outcome).toBe('kept')
     expect(await gits(project)).toEqual(['.git'])
@@ -144,7 +147,7 @@ describe('quarantineEntry', () => {
     expect((await quarantineEntry(project, '../x/.git', () => false)).outcome).toBe('gone')
   })
 
-  it('moves nothing outside the project through a folder on the way that is a link', async () => {
+  it.skipIf(!MOVES)('moves nothing outside the project through a folder on the way that is a link', async () => {
     await plant(join(root, 'mine', 'repo', '.git'))
     await symlink(join(root, 'mine', 'repo'), join(project, 'docs'))
     expect((await quarantineEntry(project, 'docs/.git', () => false)).outcome).toBe('gone')
@@ -166,7 +169,8 @@ describe('NestedGitWatch', () => {
   function start(options: { maxFolders?: number } = {}): { found: string[]; degraded: string[]; begin: () => Promise<Map<string, string>> } {
     const found: string[] = []
     const degraded: string[] = []
-    watch = new NestedGitWatch(project, { found: (path) => found.push(path), degraded: (why) => degraded.push(why) }, options)
+    // One watch per folder, as on Linux, on every system the tests run on.
+    watch = new NestedGitWatch(project, { found: (path) => found.push(path), degraded: (why) => degraded.push(why) }, { recursive: false, ...options })
     const current = watch
     return { found, degraded, begin: () => current.start() }
   }
@@ -246,7 +250,7 @@ describe('NestedGitGuard', () => {
     return guard
   }
 
-  it('moves aside a .git that comes while a session runs, leaves those there before, and says so in a notice', async () => {
+  it.skipIf(!MOVES)('moves aside a .git that comes while a session runs, leaves those there before, and says so in a notice', async () => {
     await plant(join(project, '.git'))
     await plant(join(project, 'vendor', 'lib', '.git'))
     const guard = make()
@@ -262,7 +266,7 @@ describe('NestedGitGuard', () => {
     expect(await gits(join(project, 'vendor', 'lib'))).toEqual(['.git'])
   })
 
-  it('leaves a .git that was there moved elsewhere in the project, but not a second name of a .git file', async () => {
+  it.skipIf(!MOVES)('leaves a .git that was there moved elsewhere in the project, but not a second name of a .git file', async () => {
     await plant(join(project, 'vendor', 'lib', '.git'))
     await mkdir(join(project, 'sub'))
     await writeFile(join(project, 'sub', '.git'), 'gitdir: ../.git/modules/sub\n')
@@ -279,7 +283,7 @@ describe('NestedGitGuard', () => {
     expect(guard.notices.map((notice) => notice.path)).toEqual(['other/.git'])
   })
 
-  it('moves a .git file that was there once it names another folder', async () => {
+  it.skipIf(!MOVES)('moves a .git file that was there once it names another folder', async () => {
     await mkdir(join(project, 'sub'))
     await writeFile(join(project, 'sub', '.git'), 'gitdir: ../.git/modules/sub\n')
     const guard = make()
@@ -289,7 +293,7 @@ describe('NestedGitGuard', () => {
     await until(async () => (await gits(join(project, 'sub')))[0]?.startsWith('.git.fieldbook-quarantine-') === true, 'sub/.git moved')
   })
 
-  it('finds at the end of a turn what the watch did not see', async () => {
+  it.skipIf(!MOVES)('finds at the end of a turn what the watch did not see', async () => {
     const guard = make({ maxFolders: 1 })
     await mkdir(join(project, 'a', 'b'), { recursive: true })
     guard.sessionStarted(project, 's1')
@@ -302,7 +306,7 @@ describe('NestedGitGuard', () => {
     expect((await gits(join(project, 'a', 'b')))[0]).toMatch(/^\.git\.fieldbook-quarantine-/)
   })
 
-  it('keeps watching after the session stops while a background command runs there, and lets go once none does', async () => {
+  it.skipIf(!MOVES)('keeps watching after the session stops while a background command runs there, and lets go once none does', async () => {
     let jobs: boolean | 'unknown' = true
     const guard = make({ jobsIn: async () => jobs })
     guard.sessionStarted(project, 's1')
@@ -322,7 +326,7 @@ describe('NestedGitGuard', () => {
     expect(guard.watching).toEqual([project])
   })
 
-  it('reads the folder through once more when dsh goes away, and stops', async () => {
+  it.skipIf(!MOVES)('reads the folder through once more when dsh goes away, and stops', async () => {
     const guard = make({ maxFolders: 1 })
     await mkdir(join(project, 'a'))
     guard.sessionStarted(project, 's1')
@@ -352,7 +356,7 @@ describe('NestedGitGuard', () => {
     expect(guard.watching).toEqual([])
   })
 
-  it('gives the notices on the control socket, a long poll that ends with a change, and dismisses one', async () => {
+  it.skipIf(!MOVES)('gives the notices on the control socket, a long poll that ends with a change, and dismisses one', async () => {
     const guard = make()
     const handlers = guard.handlers()
     const first = (await handlers['nested-git-notices']?.({ waitMs: 0 })) as { version: number; notices: NestedGitNotice[] }
