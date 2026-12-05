@@ -777,4 +777,126 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     expect(result).toEqual({ status: 0, stdout: '', stderr: '' })
     expect(readFileSync(join(root, 'written'), 'utf8')).toBe('ok\n')
   })
+
+  describe("a session in a home folder that holds Fieldbook's folders", () => {
+    // Fieldbook in its usual places in a home folder, and a session in the home folder itself: checkSessionFolder
+    // refuses one, but a session made in dsh's own web UI is not checked, and the script must hold on its own. Commands
+    // can then write in ~/.config and ~/.local/share, which hold Fieldbook's configuration and data folders.
+    interface Home {
+      readonly home: string
+      readonly paths: FieldbookPaths
+      /** A command through the script, made when the home was (as when the agent starts), the session in the home. */
+      readonly script: (command: readonly string[], dsh?: readonly string[]) => Promise<Run>
+      /** The same with only what the script mounted on Fieldbook's folders before: an empty folder on each that is there. */
+      readonly before: (command: readonly string[]) => Promise<Run>
+    }
+
+    function makeHome(name: string, { state = true }: { state?: boolean } = {}): Home {
+      const home = join(root, name)
+      const homePaths = fieldbookPaths({ HOME: home }, { isPrivateFolder: () => false })
+      const files: [string, string][] = [
+        [homePaths.credentialsFile, `version: 1\nrefs:\n  OUTCROP_API_KEY: ${TOKEN}\n`],
+        [homePaths.configJson, `{"token":"${TOKEN}"}\n`],
+        [join(homePaths.nodeDir('24.0.0'), 'bin', 'node'), 'Node as nodejs.org publishes it\n'],
+        [join(home, '.cache', 'other', 'file'), "not Fieldbook's\n"],
+      ]
+      if (state) files.push([join(homePaths.stateDir, 'state.json'), `{"token":"${TOKEN}"}\n`])
+      for (const [file, text] of files) {
+        mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+        writeFileSync(file, text, { mode: 0o600 })
+      }
+      const folders = sandboxFolders(homePaths)
+      const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...folders, home, network: 'ask' })
+      return {
+        home,
+        paths: homePaths,
+        script: (command, dsh = dshArguments(home)) => run(shell, [...rest, ...dsh, '--', ...command]),
+        before: (command) => run(String(BWRAP), [...dshArguments(home), '--unshare-net', ...folders.hiddenFolders.filter((folder) => existsSync(folder)).flatMap((folder) => ['--tmpfs', folder]), '--', ...command]),
+      }
+    }
+
+    /** Print each file in a folder that holds the token, as a command looking for it after moving a folder would. */
+    const findToken = (folder: string): string[] => ['sh', '-c', 'grep -rl "$1" "$2" 2>/dev/null; true', 'sh', TOKEN, folder]
+
+    it('without the folders on the way kept in place, a command moves ~/.config aside, and the next one reads the token in it', async () => {
+      const { home, paths: homePaths, before } = makeHome('home-before')
+      expect((await before(findToken(home))).stdout).toBe('')
+      expect((await before(['mv', join(home, '.config'), join(home, '.cfg2')])).status).toBe(0)
+      expect((await before(findToken(home))).stdout).toBe(`${join(home, '.cfg2', 'fieldbook', 'config.json')}\n`)
+      renameSync(join(home, '.cfg2'), join(home, '.config'))
+      expect(existsSync(homePaths.configJson)).toBe(true)
+    })
+
+    it("no command can move or remove Fieldbook's folders or those on the way, so the next finds the token nowhere; writes beside them work", async () => {
+      const { home, paths: homePaths, script } = makeHome('home-kept')
+      const tries = ['mv .config .cfg2', 'mv .local .loc2', 'mv .local/share .local/sh2', 'mv .local/state .local/st2', 'mv .config/fieldbook .config/fb2', 'mv .local/share/fieldbook .local/share/fb2', 'rm -rf .config', 'rm -rf .local']
+      const result = await script(['sh', '-c', 'cd "$1" || exit 9; shift; for t do $t 2>&1 && echo "$t: done"; done; true', 'sh', home, ...tries])
+      expect(result.status).toBe(0)
+      expect(result.stdout).not.toContain(': done')
+      for (const one of tries.filter((t) => t.startsWith('mv'))) expect(result.stdout).toContain(`cannot move '${one.split(' ')[1] ?? ''}'`)
+      expect(result.stdout).toMatch(/Device or resource busy/)
+      expect(result.stdout).not.toContain('No such file')
+      for (const file of [homePaths.credentialsFile, homePaths.configJson, join(homePaths.stateDir, 'state.json')]) expect(readFileSync(file, 'utf8')).toContain(TOKEN)
+      expect(await script(findToken(home))).toEqual({ status: 0, stdout: '', stderr: '' })
+      // What is beside them is the session's as before: new folders and files, removals.
+      const beside = await script(['sh', '-c', 'cd "$1" && mkdir .config/other && echo x > .local/share/note && rm -r .cache/other && cat .local/share/note', 'sh', home])
+      expect(beside).toEqual({ status: 0, stdout: 'x\n', stderr: '' })
+      // Fieldbook's Node, which the supervisor runs outside the sandbox, stays as it is.
+      const node = join(homePaths.nodeDir('24.0.0'), 'bin', 'node')
+      expect((await script(['sh', '-c', 'echo changed >> "$1"', 'sh', node])).status).not.toBe(0)
+      expect(readFileSync(node, 'utf8')).toBe('Node as nodejs.org publishes it\n')
+    })
+
+    it("runs no command where a folder on the way to one of Fieldbook's, or the folder itself, is a link that was not there when the agent started", async () => {
+      const { home, paths: homePaths, script, before } = makeHome('home-swapped')
+      // As a command could before, or anything outside the sandbox: ~/.config moved aside, and in its place a link to
+      // a decoy with a fieldbook folder of its own, so that the empty folder would go on the decoy. A relative link:
+      // bwrap cannot mount through an absolute one, and so would not have run the command.
+      const decoy = join(home, 'decoy')
+      mkdirSync(join(decoy, 'fieldbook'), { recursive: true })
+      renameSync(join(home, '.config'), join(home, '.cfg-real'))
+      symlinkSync('decoy', join(home, '.config'))
+      const read = [...READ_ALL, join(home, '.cfg-real', 'fieldbook', 'config.json')]
+      expect((await before(read)).stdout).toContain(TOKEN)
+      const refused = await script(read)
+      expect(refused.status).toBe(1)
+      expect(refused.stdout).toBe('')
+      expect(refused.stderr).toContain(`fieldbook-sandbox: ${homePaths.configDir} is reached through a link`)
+      // A link at the folder's own name, to a folder elsewhere: the same.
+      rmSync(join(home, '.config'))
+      mkdirSync(join(home, '.config'))
+      symlinkSync('../decoy/fieldbook', homePaths.configDir)
+      const atTheName = await script(read)
+      expect(atTheName.status).toBe(1)
+      expect(atTheName.stdout).toBe('')
+      expect(atTheName.stderr).toContain(`fieldbook-sandbox: ${homePaths.configDir} is reached through a link`)
+    })
+
+    it("keeps in place the folders on the way to one of Fieldbook's that is not there yet, and runs nothing past a link a command made on the way", async () => {
+      const { home, paths: homePaths, script } = makeHome('home-later', { state: false })
+      expect(existsSync(join(home, '.local', 'state'))).toBe(false)
+      // ~/.local is there, and on the way to the state folder: kept in place, though the state folder is not there.
+      expect((await script(['mv', join(home, '.local'), join(home, '.loc2')])).stderr).toContain('Device or resource busy')
+      // A command can make the missing ~/.local/state, here a link to a folder of its own, and Fieldbook making its
+      // state folder then puts it there, where commands could read it. The next command does not run.
+      mkdirSync(join(home, 'mine'))
+      expect((await script(['ln', '-s', join(home, 'mine'), join(home, '.local', 'state')])).status).toBe(0)
+      mkdirSync(homePaths.stateDir, { recursive: true })
+      writeFileSync(join(homePaths.stateDir, 'state.json'), `{"token":"${TOKEN}"}\n`)
+      const refused = await script(findToken(home))
+      expect(refused.status).toBe(1)
+      expect(refused.stdout).toBe('')
+      expect(refused.stderr).toContain(`fieldbook-sandbox: ${homePaths.stateDir} is reached through a link`)
+    })
+
+    it("hides Fieldbook's folders, and keeps those on the way in place, where dsh mounts the session at another path too", async () => {
+      const { home, script } = makeHome('home-elsewhere')
+      const elsewhere = join(root, 'home-elsewhere-mount')
+      mkdirSync(elsewhere)
+      const dsh = dshArguments(home, elsewhere)
+      expect(await script(findToken(elsewhere), dsh)).toEqual({ status: 0, stdout: '', stderr: '' })
+      expect((await script(['mv', join(elsewhere, '.config'), join(elsewhere, '.cfg2')], dsh)).stderr).toContain('Device or resource busy')
+      expect(existsSync(join(home, '.config', 'fieldbook', 'config.json'))).toBe(true)
+    })
+  })
 })

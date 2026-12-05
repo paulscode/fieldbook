@@ -311,6 +311,56 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     expect(run('ask', ['--bind', project, project, '--', 'true']).args).toEqual(['--bind', project, project, ...ASK, ...kept(project, project, ['.git']), ...hides(), ...closing(3), 'true'])
   })
 
+  it("mounts each folder on the way to one of Fieldbook's that is in a folder commands may write in on itself, first, and hides it where dsh mounts that folder too", () => {
+    // A session in a home folder, which holds ~/.config and ~/.local/share; given with a slash at the end, the same.
+    const home = join(awkward(), 'home')
+    for (const path of ['.config/fieldbook', '.local/share/fieldbook/node', '.local/state']) mkdirSync(join(home, path), { recursive: true })
+    const own = { hiddenFolders: [join(home, '.config', 'fieldbook/'), join(home, '.local', 'share', 'fieldbook'), join(home, '.cache', 'fieldbook')], readableFolders: [join(home, '.local', 'share', 'fieldbook', 'node')] }
+    const pins = (to: string): string[] => ['.config', '.local/share', '.local', '.cache'].filter((path) => existsSync(join(home, path))).flatMap((path) => ['--bind', join(home, path), join(to, path)])
+    const hidden = ['--tmpfs', join(home, '.config', 'fieldbook'), '--tmpfs', join(home, '.local', 'share', 'fieldbook')]
+    const readable = ['--ro-bind-try', ...own.readableFolders, ...own.readableFolders, '--', 'true']
+    expect(run('ask', ['--bind', home, home, '--', 'true'], own)).toEqual({ status: 0, args: ['--bind', home, home, ...ASK, ...pins(home), ...serviceSockets(), ...hidden, ...readable], stderr: '' })
+    // Where dsh mounts it elsewhere, by a path through a link: there too, and Fieldbook's folders hidden there as well.
+    const link = join(root, 'home-link')
+    symlinkSync(home, link)
+    const elsewhere = '/elsewhere/home'
+    expect(run('ask', ['--bind', `${link}/`, elsewhere, '--', 'true'], own)).toEqual({
+      status: 0,
+      args: [
+        ...['--bind', `${link}/`, elsewhere, ...ASK, ...pins(elsewhere), ...serviceSockets()],
+        ...[...hidden.slice(0, 2), '--tmpfs', join(elsewhere, '.config', 'fieldbook'), ...hidden.slice(2), '--tmpfs', join(elsewhere, '.local', 'share', 'fieldbook')],
+        ...readable,
+      ],
+      stderr: '',
+    })
+    // ~/.cache, made since, is on the way to a folder of Fieldbook's that is not there: kept in place too.
+    mkdirSync(join(home, '.cache'))
+    expect(run('ask', ['--bind', home, home, '--', 'true'], own).args).toEqual(['--bind', home, home, ...ASK, ...pins(home), ...serviceSockets(), ...hidden, ...readable])
+    // With the proxy's folder outside the hidden ones, that folder too, and those on the way to it.
+    const sockets = join(home, 'proxy', 'sockets')
+    mkdirSync(sockets, { recursive: true })
+    const proxied = run('per-site', ['--bind', home, home, '--', 'true'], { ...own, proxy: { socketsDir: `${sockets}/`, nodePath: '/usr/bin/node' } })
+    expect(proxied.args.slice(0, 3 + ASK.length + pins(home).length + 6)).toEqual(['--bind', home, home, ...ASK, ...pins(home), '--bind', sockets, sockets, '--bind', join(home, 'proxy'), join(home, 'proxy')])
+  })
+
+  it("runs no command where one of Fieldbook's folders, or the way to it, is a link that was not there when the script was made", () => {
+    const home = join(awkward(), 'linked home')
+    mkdirSync(join(home, 'decoy', 'fieldbook'), { recursive: true })
+    const own = { hiddenFolders: [join(home, '.config', 'fieldbook')], readableFolders: [] }
+    // Not there at all: nothing to hide, and the command runs.
+    expect(run('ask', ['--', 'true'], own).status).toBe(0)
+    symlinkSync('decoy', join(home, '.config'))
+    expect(run('ask', ['--', 'true'], own)).toEqual({
+      status: 1,
+      args: [],
+      stderr: `fieldbook-sandbox: ${join(home, '.config', 'fieldbook')} is reached through a link that was not there when the agent started, so the command was not run: if you did not make that link, a command may have, to show Fieldbook's own files to commands\n`,
+    })
+    // A link to nothing at all, the same.
+    rmSync(join(home, '.config'))
+    symlinkSync('nowhere', join(home, '.config'))
+    expect(run('ask', ['--', 'true'], own).stderr).toContain(`${join(home, '.config')} is reached through a link`)
+  })
+
   it('adds its arguments once, before the first "--" only', () => {
     expect(run('ask', ['--', '--', '--']).args).toEqual([...ASK, ...hides(), '--', '--'])
   })
