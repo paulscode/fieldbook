@@ -4,13 +4,15 @@
 // the request does not offer). With the home, the agent and a gateway client it starts: the rig the chat and web search
 // tests share.
 import { createServer, request as httpRequest } from 'node:http'
-import type { IncomingMessage, Server, ServerResponse } from 'node:http'
+import type { IncomingMessage, RequestListener, Server, ServerResponse } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { readFileSync } from 'node:fs'
 import { expect } from 'vitest'
 import { findOrStartAgent } from '../../src/agent/client.ts'
 import type { AgentConnection } from '../../src/agent/client.ts'
 import { saveConfig } from '../../src/config.ts'
+import { parseServerCa, writeServerCa } from '../../src/server-ca.ts'
 import { createSession, followSession, promptSession } from '../../src/gateway/api.ts'
 import { GatewayClient } from '../../src/gateway/client.ts'
 import type { EventChannel } from '../../src/gateway/client.ts'
@@ -53,14 +55,24 @@ export class Rig {
   agent!: AgentConnection
   gw!: GatewayClient
 
+  /**
+   * Over HTTPS: every handshake that failed, by the error's code. A Node client that does not trust the certificate
+   * closes the connection, which the proxy sees as ECONNRESET, as it sees a client that went away mid-handshake.
+   */
+  readonly tlsErrors: string[] = []
+
   /** `stand-in`: the proxy answers /tools/mcp itself; `server`: it passes it on to the test server. */
   constructor(readonly mcpMode: 'stand-in' | 'server') {}
 
-  /** With `webSearch`, config.json's options.webSearch is on: the presets with web search get Outcrop's web tools. */
-  async start(settings: IntegrationSettings, { webSearch = false }: { webSearch?: boolean } = {}): Promise<void> {
+  /**
+   * With `webSearch`, config.json's options.webSearch is on: the presets with web search get Outcrop's web tools. With
+   * `https`, the proxy serves HTTPS with this key and certificate, and config.json names the authority that signed
+   * it as the server's own (kept as setup keeps it), so that only Fieldbook's guard, inside dsh, can make dsh trust it.
+   */
+  async start(settings: IntegrationSettings, { webSearch = false, https }: { webSearch?: boolean; https?: { key: Buffer; cert: Buffer; ca: string } } = {}): Promise<void> {
     const token = readFileSync(settings.tokenFile, 'utf8').trim()
     const target = new URL(settings.server)
-    this.#proxy = createServer((req, res) => {
+    const handler: RequestListener = (req, res) => {
       void readBody(req).then((body) => {
         const isOurs = req.headers.authorization === `Bearer ${token}`
         if (req.url?.startsWith('/tools/mcp') === true && this.mcpMode === 'stand-in') {
@@ -89,13 +101,25 @@ export class Rig {
         onward.on('error', () => res.destroy())
         onward.end(body)
       })
-    })
+    }
+    if (https === undefined) this.#proxy = createServer(handler)
+    else {
+      const secure = createHttpsServer({ key: https.key, cert: https.cert }, handler)
+      secure.on('tlsClientError', (error: NodeJS.ErrnoException) => this.tlsErrors.push(error.code ?? error.message))
+      this.#proxy = secure
+    }
     await new Promise<void>((resolve) => this.#proxy?.listen(0, '127.0.0.1', () => resolve()))
-    this.home = await makeHome({ ...settings, server: `http://127.0.0.1:${(this.#proxy.address() as AddressInfo).port}` })
-    if (webSearch) {
+    this.home = await makeHome({ ...settings, server: `${https === undefined ? 'http' : 'https'}://127.0.0.1:${(this.#proxy.address() as AddressInfo).port}` })
+    if (webSearch || https !== undefined) {
       // The supervisor writes the patch from config.json at each start.
       const config = JSON.parse(readFileSync(this.home.paths.configJson, 'utf8')) as Parameters<typeof saveConfig>[1]
-      await saveConfig(this.home.paths.configJson, { ...config, options: { ...config.options, webSearch: true } })
+      const ca = https === undefined ? undefined : parseServerCa(https.ca)
+      if (ca !== undefined) await writeServerCa(this.home.paths.serverCa(ca.sha256), ca)
+      await saveConfig(this.home.paths.configJson, {
+        ...config,
+        ...(ca === undefined ? {} : { server: { ...config.server, caSha256: ca.sha256 } }),
+        options: { ...config.options, ...(webSearch ? { webSearch: true } : {}) },
+      })
     }
     this.agent = await findOrStartAgent(this.home.paths, { supervisor: supervisorFor(this.home), client: 'cli' })
     this.gw = await GatewayClient.signIn(this.agent.launchUrl)

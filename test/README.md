@@ -49,7 +49,7 @@ lifts Ubuntu 24.04's AppArmor restriction for it. Not in an ordinary container, 
 | The token and the run folder | none of Fieldbook's files there, `agent.json` of the run folder among them; a runtime folder's run folder under `/run`, which is empty | — |
 | Inherited descriptors | the command gets none of the script's, keeps dsh's on 7; the forwarder neither | — |
 | The hidden sockets' list | the list is read as each command starts, and nothing runs without it | — |
-| `NODE_EXTRA_CA_CERTS` | removed in the sandbox (above), and the golden scripts (`shared/test/sandbox-runner.test.ts`) | — |
+| `NODE_EXTRA_CA_CERTS` | removed in the sandbox (above), and the golden scripts (`shared/test/sandbox-runner.test.ts`); never in dsh's environment, nor seen by a command outside the sandbox (`server-ca.test.ts`) | — |
 
 Only on a virtual machine: the stock Ubuntu 24.04 restriction, detected and explained by setup, and the sandbox as a
 real install of the bundle makes it (`test/vm/run.sh --expect-sandbox apparmor`, and `--fix-sandbox --expect-sandbox
@@ -85,6 +85,11 @@ between dsh and the test server (`model-proxy.ts`), which config.json names as t
 requests, answers Outcrop's MCP endpoint itself as a stand-in for its web tools (the dev stack's token has no `web`
 scope, so its own endpoint refuses it, which one test also shows), and, for the chat, answers the model's request
 itself with a call to a tool, which the dev stack's fake engine never makes for a tool it is not offered.
+`server-ca.test.ts` has the same proxy serve HTTPS, with a certificate signed by an authority the test makes with
+openssl, which config.json names as the server's own: dsh trusts it only through Fieldbook's guard. A turn, the web
+tools at dsh's start (with no refused handshake) and a subagent's requests work over it; a Node program the agent runs
+outside the sandbox has no `NODE_EXTRA_CA_CERTS` and does not trust it; and a guard that finds another certificate
+than the one named stops dsh's start.
 
 The extension's own tests in VS Code (`extension/test/vscode`) need neither dsh nor a server: `xvfb-run -a npm run
 test:vscode --workspace extension` downloads VS Code into `extension/.vscode-test/` and runs it with a throwaway
