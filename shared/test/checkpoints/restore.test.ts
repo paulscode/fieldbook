@@ -54,7 +54,11 @@ describe('restoreFiles', () => {
     const turnStartedAt = Date.now()
     await pause()
     await writeFile(join(project, 'old', 'f'), 'x')
-    await mkdir(join(project, 'new', 'deep'), { recursive: true })
+    await mkdir(join(project, 'new'))
+    // A folder whose birth and last change fall in one tick of the file system's clock is not taken as born in the
+    // turn (bornAfter: some file systems report the change as the birth): let the clock move before filling it.
+    await pause()
+    await mkdir(join(project, 'new', 'deep'))
     await writeFile(join(project, 'new', 'deep', 'f'), 'x')
     expect((await lstat(join(project, 'new'))).birthtimeMs).toBeGreaterThan(0)
     const result = await restoreFiles(project, [{ path: 'old/f', action: 'delete' }, { path: 'new/deep/f', action: 'delete' }], { foldersBefore: new Set(), turnStartedAt })
