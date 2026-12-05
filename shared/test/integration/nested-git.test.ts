@@ -131,15 +131,13 @@ describe.skipIf(SKIPPED !== undefined)(`a repository a command plants in the pro
     expect((await nestedGitNotices(home.paths, undefined, 0)).notices).toHaveLength(notices.length - 1)
   })
 
-  it('moves aside a .git a background command plants after its turn has ended, and a new .git at the top of a project that had none', async () => {
+  it('moves aside a .git a background command plants after its turn has ended', async () => {
     const { home, gw, marks } = await start({ nestedGit: { graceMs: 2000 } })
     const project = home.project
     // dsh's own background command: the sandbox of a command ends with it, and whatever it left running (`&`) too.
-    await run(gw, project, [`sleep 4; ${plant('later', join(marks, 'later'))}; ${plant('.', join(marks, 'top'))}`], { background: true })
+    await run(gw, project, [`sleep 4; ${plant('later', join(marks, 'later'))}`], { background: true })
     await eventually(() => existsSync(join(project, 'later')) && gits(join(project, 'later'))[0]?.startsWith('.git.fieldbook-quarantine-') === true, 20_000, 'later/.git to be moved aside')
-    await eventually(() => gits(project).some((name) => name.startsWith('.git.fieldbook-quarantine-')) && !existsSync(join(project, '.git')), 10_000, 'the top .git to be moved aside')
     personsGit(join(project, 'later'))
-    personsGit(project)
     expect(readdirSync(marks)).toEqual([])
   })
 

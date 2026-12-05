@@ -265,6 +265,12 @@ describe('NestedGitGuard', () => {
     expect(notice.movedTo).toMatch(/^docs\/\.git\.fieldbook-quarantine-/)
     expect(await gits(project)).toEqual(['.git'])
     expect(await gits(join(project, 'vendor', 'lib'))).toEqual(['.git'])
+    // The top's own is left, whatever happens to it.
+    await rm(join(project, '.git'), { recursive: true })
+    await place(join(project, '.git'))
+    guard.turnEnded(project)
+    await guard.settled()
+    expect(await gits(project)).toEqual(['.git'])
   })
 
   it.skipIf(!MOVES)('leaves a .git that was there moved elsewhere in the project, but not a second name of a .git file', async () => {
@@ -376,7 +382,7 @@ describe('NestedGitGuard', () => {
     expect(guard.notices).toEqual([])
   })
 
-  it('warns, for the status answer, when a folder cannot be watched whole', async () => {
+  it.skipIf(!MOVES)('warns, for the status answer, when a folder cannot be watched whole', async () => {
     const warnings: string[] = []
     const guard = make({ maxFolders: 1, warnings: (list) => warnings.push(...list.map((warning) => warning.code)) })
     await mkdir(join(project, 'a'))

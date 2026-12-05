@@ -5,13 +5,16 @@
 // inside or above it) runs, and a grace period beyond (GRACE_MS). Every sandboxed command runs in one of those.
 //
 // What: the folder is watched, every folder of it (NestedGitWatch); the `.git` entries there when the watch began are
-// the project's own and the person's. An entry named `.git` that comes, at any depth, the top included (a project that
-// had no repository), or one of those replaced or rewritten (a `.git` file that names another folder now), is moved
+// the project's own and the person's. An entry named `.git` that comes below the top, at any depth, or one of those replaced or rewritten (a `.git` file that names another folder now), is moved
 // aside at once to `.git.fieldbook-quarantine-<time>-<random>` beside it, and the person is told, in the panel
 // (`nested-git-notices`, a long poll, as the network questions are), with how to put it back. One of those moved
 // elsewhere in the project (the same folder, by its device and inode, no longer where it was) is left. When each turn
 // ends, and when the watch stops, the whole folder is read for `.git` entries as well: that finds what the watch
 // missed (a folder past its limit, a change the system dropped).
+//
+// The top's own `.git` is left whatever happens to it: where it exists the sandbox mounts it read-only, and where it
+// does not, a new one is as likely the person's own `git init` (while the watch lasts after a turn) as a command's;
+// PLAN §3.4 lists that case among the limits.
 //
 // The agent's own `git init` or `git clone` in the project makes a `.git` too, and it is moved aside the same way:
 // commands are not refused for it (a command line cannot be read reliably for what it does), the notice says what to
@@ -275,6 +278,8 @@ export class NestedGitGuard {
 
   /** What is at a `.git` path now: left when it is one of the folder's own, moved aside otherwise. */
   async #look(watched: Folder, relative: string): Promise<void> {
+    // The top's own: see above.
+    if (!relative.includes('/')) return
     let outcome: QuarantineOutcome
     try {
       outcome = await quarantineEntry(watched.folder, relative, (identity) => this.#keep(watched, relative, identity), { method: this.#method })

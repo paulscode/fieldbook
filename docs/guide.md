@@ -507,7 +507,7 @@ opens repositories in subfolders by itself, would then run that program outside 
 
 So while the agent works in a folder, and for as long as a background command it started still runs there, Fieldbook
 watches the folder. A `.git` that appears anywhere in it (a folder, a `.git` file that points at another folder, a
-link, in any case, at the top of a folder that had no repository too) is moved aside at once, to a name beside it such
+link, in any case) is moved aside at once, to a name beside it such
 as `docs/.git.fieldbook-quarantine-20261205T171850Z-0a1b2c3d`, where git does not look. The panel says what was moved,
 and where. When each turn ends, Fieldbook also looks through the whole folder for a `.git` the watch missed. The
 repositories that were there before are left as they are.
@@ -522,7 +522,8 @@ Click **Got it** to clear the notice, in every window.
 
 Limits: Fieldbook watches at most 30,000 folders of a project, and at most a quarter of the inotify watches your system
 allows (`fs.inotify.max_user_watches`). In a larger project it watches the shallowest folders, and finds a `.git`
-deeper down only when the turn ends; `fieldbook doctor` says so. A repository that was already in a subfolder before
+deeper down only when the turn ends; `fieldbook doctor` says so. A new `.git` at the very top of a folder that had
+none is left (it looks the same as your own `git init`). A repository that was already in a subfolder before
 the agent began is not watched inside: a command can still change its settings. On a Mac, macOS's sandbox refuses the
 name `.git` at any depth, and the panel says if one appears anyway (Fieldbook cannot move it safely there yet).
 
