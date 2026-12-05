@@ -5,9 +5,9 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
-  choosePowerShell, commandEnvironment, commandLine, decodeOptions, desktopSid, environmentBlock, FAILURE_STATUS, isPlainWindowsPath, isSid,
-  NAME, PAYLOAD_VARIABLE, parseDshArguments, profileVariables, projectWriteSid as runnerProjectSid, quoteArgument, readPayload, readProxy,
-  runner, RunnerError, stage2, stage2Environment, windowsPowerShell,
+  choosePowerShell, commandEnvironment, commandLine, decodeOptions, environmentBlock, FAILURE_STATUS, isPlainWindowsPath, isSid,
+  encodePayload, NAME, PAYLOAD_VARIABLE, parseDshArguments, profileVariables, projectWriteSid as runnerProjectSid, quoteArgument, readPayload, readProxy,
+  runner, RunnerError, stage2Environment, windowsPowerShell,
 } from '../windows/fieldbook-sandbox.mjs'
 import {
   isWindowsRunner, projectWriteSid, WINDOWS_FAILURE_SIGNATURES, WINDOWS_RUNNER_NAME, windowsKoffiFolder, windowsRunnerArgument, windowsRunnerCommand,
@@ -50,6 +50,7 @@ describe("dsh's command for the runner", () => {
     expect(command[2]).toMatch(/^[A-Za-z0-9_-]+$/)
     expect(decodeOptions(command[2])).toEqual({
       account: 'fieldbook-sandbox',
+      group: 'fieldbook-sandboxes',
       passwordFile: 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\config\\fieldbook-sandbox.dpapi',
       node: `${DATA}\\node\\node.exe`,
       koffi: `${DATA}\\dsh\\0.2.2-rc.5\\node_modules\\koffi`,
@@ -86,6 +87,7 @@ describe("dsh's command for the runner", () => {
     const good = JSON.parse(Buffer.from(windowsRunnerArgument(OPTIONS), 'base64url').toString('utf8')) as Record<string, unknown>
     const encode = (value: object): string => Buffer.from(JSON.stringify(value)).toString('base64url')
     expect(refusal(() => decodeOptions(encode({ ...good, account: '..\\x' })))).toMatch(/account/)
+    expect(refusal(() => decodeOptions(encode({ ...good, group: 'a\\b' })))).toMatch(/group/)
     expect(refusal(() => decodeOptions(encode({ ...good, node: 'node' })))).toMatch(/node in its options/)
     expect(refusal(() => decodeOptions(encode({ ...good, network: 'per-site' })))).toMatch(/proxy ports/)
     expect(refusal(() => decodeOptions(encode({ ...good, network: 'everything' })))).toMatch(/network/)
@@ -152,11 +154,9 @@ describe('the SIDs', () => {
     expect(runnerProjectSid('C:\\')).toBe(projectWriteSid('C:\\'))
   })
 
-  it("gives each command's desktop a SID at random, apart from the projects'", () => {
-    expect(desktopSid()).toMatch(/^S-1-4-\d+-\d+-3$/)
-    expect(desktopSid(Buffer.alloc(8))).toBe('S-1-4-1-1-3')
-    expect(desktopSid()).not.toBe(desktopSid())
+  it('knows a SID in its usual form', () => {
     for (const bad of ['S-1', 'S-1-4', 'S-1-4-x', 'S-1-1-0; D:', '']) expect(isSid(bad)).toBe(false)
+    expect(isSid('S-1-5-21-1-2-3-1001')).toBe(true)
   })
 })
 
@@ -181,7 +181,7 @@ describe('command lines', () => {
   })
 
   it('writes an environment block: sorted without regard to case, UTF-16, each ended by a NUL, then one more', () => {
-    const block = environmentBlock({ b: '2', A: '1', 'C=D': 'x', '=C:': 'C:\\', E: 'a\0b', Path: 'C:\\x;C:\\é' })
+    const block = environmentBlock({ b: '2', A: '1', 'C=D': 'x', '=C:': 'C:\\', E: 'a\0b', Path: 'C:\\x;C:\\é', PATH: 'C:\\other', a: 'lower' })
     expect(block.toString('utf16le')).toBe('A=1\0b=2\0Path=C:\\x;C:\\é\0\0')
     expect(environmentBlock({}).toString('utf16le')).toBe('\0')
   })
@@ -271,23 +271,19 @@ describe("the command's environment", () => {
 })
 
 describe('the second stage', () => {
-  const payload = { v: 1, koffi: 'C:\\fb\\dsh\\node_modules\\koffi', cwd: PROJECT, command: PWSH, environment: { Path: 'C:\\Windows' }, sids: [projectWriteSid(PROJECT), desktopSid()] }
+  const payload = { v: 1, koffi: 'C:\\fb\\dsh\\node_modules\\koffi', cwd: PROJECT, command: PWSH, environment: { Path: 'C:\\Windows' }, sids: [projectWriteSid(PROJECT), projectWriteSid('D:\\x')], stdin: null }
 
-  it('is given a few system variables and its instructions in pieces, which it reads back and takes out of its environment', () => {
-    const big = { ...payload, command: ['cmd.exe', '/c', 'echo', 'x'.repeat(70000)] }
-    const environment: Record<string, string | undefined> = stage2Environment({ SystemRoot: 'C:\\Windows', systemdrive: 'C:', USERPROFILE: 'C:\\Users\\you', SECRET: 'x' }, big)
-    expect(Object.keys(environment).filter((name) => !name.startsWith(PAYLOAD_VARIABLE))).toEqual(['SystemRoot', 'SystemDrive'])
-    expect(Object.keys(environment).filter((name) => name.startsWith(PAYLOAD_VARIABLE)).length).toBeGreaterThan(2)
-    expect(Object.values(environment).every((value) => value !== undefined && value.length <= 32767)).toBe(true)
-    expect(readPayload(environment)).toEqual({ koffi: big.koffi, cwd: big.cwd, command: big.command, environment: big.environment, sids: big.sids })
-    expect(Object.keys(environment)).toEqual(['SystemRoot', 'SystemDrive'])
+  it('is given a few system variables, and its instructions through its standard input, which it reads back', () => {
+    expect(stage2Environment({ SystemRoot: 'C:\\Windows', systemdrive: 'C:', USERPROFILE: 'C:\\Users\\you', SECRET: 'x' })).toEqual({ SystemRoot: 'C:\\Windows', SystemDrive: 'C:' })
+    const big = { ...payload, command: ['cmd.exe', '/c', 'echo', 'x'.repeat(70000)], stdin: '1234' }
+    expect(readPayload(encodePayload(big))).toEqual({ koffi: big.koffi, cwd: big.cwd, command: big.command, environment: big.environment, sids: big.sids, stdin: '1234' })
+    expect(readPayload(encodePayload({ ...payload, stdin: null })).stdin).toBeNull()
   })
 
   it('refuses instructions it cannot read or does not know', () => {
-    expect(refusal(() => readPayload({}))).toMatch(/no instructions/)
-    const encoded = (value: object): Record<string, string> => ({ [`${PAYLOAD_VARIABLE}0`]: Buffer.from(JSON.stringify(value)).toString('base64url') })
-    for (const bad of [{ ...payload, v: 2 }, { ...payload, sids: ['S-1-1-0', 'D:(A;;GA;;;WD)'] }, { ...payload, command: [] }, { ...payload, cwd: 'project' }, { ...payload, environment: { A: 1 } }]) {
-      expect(refusal(() => readPayload(encoded(bad)))).toMatch(/does not know/)
+    expect(refusal(() => readPayload(Buffer.alloc(0)))).toMatch(/no instructions/)
+    for (const bad of [{ ...payload, v: 2 }, { ...payload, sids: ['S-1-1-0', 'D:(A;;GA;;;WD)'] }, { ...payload, command: [] }, { ...payload, cwd: 'project' }, { ...payload, environment: { A: 1 } }, { ...payload, stdin: 'x' }, { ...payload, stdin: 5 }]) {
+      expect(refusal(() => readPayload(encodePayload(bad)))).toMatch(/does not know/)
     }
   })
 
@@ -307,7 +303,6 @@ describe('the runner, before it asks Windows anything', () => {
     expect(refusal(() => runner([windowsRunnerArgument(OPTIONS), '--', 'cmd.exe'], { environment: {}, cwd: PROJECT, script: 'C:\\fb\\r.mjs' }))).toMatch(/dsh's arguments/)
     expect(refusal(() => runner([windowsRunnerArgument(OPTIONS), ...WRITE], { environment: {}, cwd: '/home/you', script: 'C:\\fb\\r.mjs' }))).toMatch(/command's folder/)
     expect(refusal(() => runner([windowsRunnerArgument(OPTIONS), ...WRITE], { environment: {}, cwd: PROJECT, script: 'C:\\fb\\r.mjs' }))).toMatch(/koffi cannot be loaded/)
-    expect(refusal(() => stage2({ environment: {} }))).toMatch(/no instructions/)
     expect(FAILURE_STATUS).toBe(127)
   })
 })

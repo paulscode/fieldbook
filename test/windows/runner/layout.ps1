@@ -60,10 +60,17 @@ if ($Make) {
       $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($grant[0], $grant[1], $inherit, 'None', 'Allow')))
     }
     Set-Acl $p $acl
-    # The protected names: writes, appends, attributes, deleting denied to the account (mask 0x10156: reads still work).
+    # W3: the project at Low integrity, so that the command (Low) may write there, and nowhere else of the account's.
+    # icacls does not carry the label to what exists already: folders and files, each (W3 does it with one inheritable
+    # label set through the API, which Windows carries down as it does a DACL).
+    icacls $p /setintegritylevel '(OI)(CI)low' /Q | Out-Null
+    Get-ChildItem $p -Recurse -Force -Directory | ForEach-Object { icacls $_.FullName /setintegritylevel '(OI)(CI)low' /Q | Out-Null }
+    Get-ChildItem $p -Recurse -Force -File | ForEach-Object { icacls $_.FullName /setintegritylevel low /Q | Out-Null }
+    # The protected names: writes, appends, attributes, deleting denied to the sandbox accounts' group (mask 0x10156:
+    # reads still work).
     foreach ($protected in "$p\.git", "$p\sub\.git", "$p\.vscode") {
       $acl = Get-Acl $protected
-      $rule = New-Object Security.AccessControl.FileSystemAccessRule($Sandbox, [Security.AccessControl.FileSystemRights]0x10156, 'ContainerInherit,ObjectInherit', 'None', 'Deny')
+      $rule = New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.NTAccount($Group)), [Security.AccessControl.FileSystemRights]0x10156, 'ContainerInherit,ObjectInherit', 'None', 'Deny')
       $acl.AddAccessRule($rule); Set-Acl $protected $acl
     }
     "$name : $p, project SID $projectSid"

@@ -30,7 +30,7 @@ const FIXED = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc'
 const write = (...roots) => [...FIXED, '--tmpfs', '/tmp', ...roots.flatMap((root) => ['--bind', root, root])]
 
 function options(extra = {}) {
-  const value = { v: 1, account: sandbox, passwordFile: join(fb, 'config', `${sandbox}.dpapi`), node, koffi: join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'), network: 'ask', ...extra }
+  const value = { v: 1, account: sandbox, group: option('--group', 'fbw1r-sandboxes'), passwordFile: join(fb, 'config', `${sandbox}.dpapi`), node, koffi: join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'), network: 'ask', ...extra }
   return Buffer.from(JSON.stringify(value)).toString('base64url')
 }
 const pwsh = (command, program = ps51) => [program, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${PREAMBLE}${command}`]

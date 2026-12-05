@@ -10,31 +10,41 @@
 //
 // 1. Here, as the person: dsh's arguments are checked against exactly what dsh 0.2.2-rc.5 gives (anything else, and
 //    the command does not run); the account's password is read from the file the person's own process kept it in with
-//    DPAPI (CryptUnprotectData: only the person's account can read it back); a desktop of the command's own is made,
-//    in a window station apart from the person's, so that nothing of the person's desktop (windows, keystrokes, the
-//    clipboard, the screen) is in its reach, with a SID made for this command alone that the account's restricted token
-//    carries; a job that kills everything in it when this program ends, with the user-interface limits Chromium's
-//    sandbox uses; and the second stage is started as the account (CreateProcessWithLogonW: Secondary Logon, one
-//    interactive logon of the account per command), suspended, put in the job, then let run, with this program's own
-//    standard handles.
-// 2. In the second stage, as the account (this same file, `--stage2`): a WRITE_RESTRICTED copy of its own token, whose
-//    restricting SIDs are the account's own, its logon SID (this command's alone), Everyone, the SID of each folder dsh
-//    lets commands write in (projectWriteSid) and the desktop's SID. A write then needs an entry for one of those as
-//    well as the account's own access: folders that "Users" or "Authenticated Users" may write (any folder made under
-//    C:\, C:\Users\Public, C:\ProgramData) are not writable. Projects are granted (W3) to a group the sandbox accounts
-//    are in, for the account's own check, and to the project's SID, for the restricted one, never to the account
-//    itself: so a command can write only in the folders of its own session, not in every project Fieldbook was ever
-//    given. The account's SID must be in the list all the same: what a program makes with no security of its own (the
-//    named pipes Node and Rust programs talk to their child processes through) is writable by its owner, the account,
-//    alone (measured: without it, Node cannot start a child process with pipes). The command's temp folder is made
-//    for it in the account's profile, for its logon SID alone, and removed when it ends; the token's default DACL names
-//    the logon SID, so that what the command makes and nothing names (its processes, events) is its own.
+//    DPAPI (CryptUnprotectData: only the person's account can read it back); a desktop for the second stage is made in
+//    the window station Windows names after the person's logon (not the one on the screen), for the person and the
+//    sandbox accounts' group; a job that kills everything in it when this program ends, with the user-interface limits
+//    Chromium's sandbox uses; and the second stage is started as the account (CreateProcessWithLogonW: Secondary Logon,
+//    one interactive logon of the account per command) in the system folder, suspended, put in the job, then let run,
+//    with this program's own standard handles.
+// 2. In the second stage, as the account (this same file, `--stage2`), which holds the account's unrestricted token
+//    and so must stay out of the command's reach: a window station and desktop of the command's own (named after this
+//    logon, for this logon alone), a temp folder of its own in the account's profile (for this logon alone), then its
+//    own process and threads are left to SYSTEM (OWNER RIGHTS: read only, so that the account's implicit rights as
+//    owner give nothing), and the command's token is made from its own:
+//    - WRITE_RESTRICTED, with restricting SIDs the account's own, this logon's, Everyone and the SID of each folder dsh
+//      lets commands write in (projectWriteSid). A write needs an entry for one of those as well as the account's own
+//      access. Projects are granted (W3) to the sandbox accounts' group, for the account's own check, and to the
+//      project's SID, for the restricted one, never to the account itself: so a command can write only in the folders
+//      of its own session, not in every project Fieldbook was ever given. The account's SID is in the list because what
+//      a program makes with no security of its own (the named pipes Node and Rust programs talk to their child
+//      processes through) is writable by its owner alone (measured: without it, Node cannot start a child with pipes);
+//    - at Low integrity: Windows lets it write nothing that is not labelled Low (the project and its temp folder are;
+//      W3 labels the project), whoever the DACL lets write, so the account's profile and registry, other projects,
+//      folders under C:\ that "Users" may change, and every process of the account but its own (the second stage
+//      included) are out of its reach; and Secondary Logon refuses it (measured: CreateProcessWithLogonW, even
+//      LOGON_NETCREDENTIALS_ONLY with made-up credentials, error 5);
+//    - with no privilege but bypassing traverse checks (DISABLE_MAX_PRIVILEGE), and a default DACL for this logon
+//      alone with OWNER RIGHTS read only, so that nothing it makes without a folder to inherit from (its processes,
+//      pipes, events) can be opened by another command of the account.
 //    Its environment: the person's, as dsh gives it, with the account's profile and temp folder in place of the
 //    person's, without what leads to a service of the person's (key agents, VS Code's sockets, askpass helpers), with
 //    the session's proxy where commands have Fieldbook's, and safe.directory for each folder commands write in (the
 //    project belongs to the person: git refuses another account's repository without it). A pwsh.exe the account
 //    cannot read (one in the person's profile, a Store alias) becomes Windows PowerShell 5.1. Then the command runs
-//    with that token (CreateProcessAsUser), in the job, on the private desktop.
+//    with that token (CreateProcessAsUser, inheriting its standard handles and no other), in a job of the second
+//    stage's own nested in the runner's, on its own desktop. When it ends, whatever it left running is ended, and its
+//    temp folder removed as the command's own token (impersonated), so that no link it left there leads the second
+//    stage anywhere the command could not go.
 //
 // The command's exit code comes back through both stages. When either fails before the command runs, it says so on
 // standard error after "fieldbook-sandbox: ", which is the failure signature dsh is given, and ends with 127.
@@ -44,9 +54,9 @@
 // up once by setup's elevated step (W2).
 import { Buffer } from 'node:buffer'
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs'
+import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { homedir, hostname, userInfo } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { win32 } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -63,9 +73,11 @@ export const DPAPI_ENTROPY = 'fieldbook-sandbox'
 /** The option a second stage is started with. */
 export const STAGE2 = '--stage2'
 
-/** The variables the second stage's instructions come in, numbered from 0: one variable holds at most 32767 characters. */
+/** Variables of the second stage's that the person's environment must not bring to the command. */
 export const PAYLOAD_VARIABLE = 'FIELDBOOK_SANDBOX_STAGE2_'
-const PAYLOAD_CHUNK = 30000
+
+/** The most the second stage reads of its instructions. */
+const PAYLOAD_LIMIT = 16 * 1024 * 1024
 
 /** Windows' limit on a command line, in UTF-16 units, its NUL included. */
 const COMMAND_LINE_LIMIT = 32767
@@ -104,15 +116,16 @@ export function decodeOptions(text) {
     fail("its options cannot be read, so the command was not run")
   }
   if (options === null || typeof options !== 'object' || options.v !== 1) fail('its options are not ones it knows, so the command was not run')
-  const { account, passwordFile, node, koffi, network, proxy } = options
+  const { account, group, passwordFile, node, koffi, network, proxy } = options
   if (typeof account !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$/.test(account)) fail('the sandbox account in its options is not a plain account name, so the command was not run')
+  if (typeof group !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(group)) fail('the group of the sandbox accounts in its options is not a plain group name, so the command was not run')
   for (const [name, value] of [['passwordFile', passwordFile], ['node', node], ['koffi', koffi]]) {
     if (!isPlainWindowsPath(value)) fail(`${name} in its options is not a plain absolute path, so the command was not run`)
   }
   if (!['ask', 'allow', 'per-site', 'every-site'].includes(network)) fail('the network setting in its options is not one it knows, so the command was not run')
   const proxied = network === 'per-site' || network === 'every-site'
   if (proxied && (proxy === null || typeof proxy !== 'object' || !isPlainWindowsPath(proxy.portsDir))) fail('per-site and every-site need the folder of the proxy ports, so the command was not run')
-  return { account, passwordFile, node, koffi, network, ...(proxied ? { proxy: { portsDir: proxy.portsDir } } : {}) }
+  return { account, group, passwordFile, node, koffi, network, ...(proxied ? { proxy: { portsDir: proxy.portsDir } } : {}) }
 }
 
 /** dsh's own arguments before `--`, for read-only and workspace-write (sandbox-local's bwrapProfileArgs at rc.5). */
@@ -182,11 +195,6 @@ export function projectWriteSid(folder) {
   return sidFrom(createHash('sha256').update('fieldbook-project\0', 'utf8').update(folderKey(folder), 'utf8').digest(), 2)
 }
 
-/** A SID for one command's desktop, at random: the last subauthority 3. */
-export function desktopSid(random = randomBytes(8)) {
-  return sidFrom(random, 3)
-}
-
 /** Whether a string is a SID in its usual form. */
 export function isSid(text) {
   return typeof text === 'string' && /^S-1-\d+(-\d+){1,14}$/.test(text)
@@ -223,10 +231,16 @@ export function commandLine(argv, limit = COMMAND_LINE_LIMIT) {
   return line
 }
 
-/** An environment as CreateProcess takes it: `name=value` in UTF-16, each ended by a NUL, sorted by name, then a NUL. */
+/**
+ * An environment as CreateProcess takes it: `name=value` in UTF-16, each ended by a NUL, sorted by name, then a NUL; of
+ * names that differ only in case, the first.
+ */
 export function environmentBlock(environment) {
+  const seen = new Set()
   const names = Object.keys(environment)
     .filter((name) => name !== '' && !name.includes('=') && !name.includes('\0') && typeof environment[name] === 'string' && !environment[name].includes('\0'))
+    // One of each name, whatever its case: Windows' names have none, and a block with two would leave which counts to chance.
+    .filter((name) => !seen.has(name.toUpperCase()) && seen.add(name.toUpperCase()))
     .sort((a, b) => {
       const [x, y] = [a.toUpperCase(), b.toUpperCase()]
       return x < y ? -1 : x > y ? 1 : 0
@@ -328,41 +342,48 @@ export function commandEnvironment(personal, { writable, network, proxy }) {
   return environment
 }
 
-/** The few variables a Windows program needs to start, which the second stage is given beside its instructions. */
+/** The few variables a Windows program needs to start, which the second stage is given. */
 const STAGE2_BASE = ['SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'COMPUTERNAME', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'CommonProgramFiles', 'CommonProgramFiles(x86)', 'CommonProgramW6432', 'PUBLIC', 'ALLUSERSPROFILE']
 
-/** The second stage's environment: STAGE2_BASE from the person's, and the instructions, in pieces. */
-export function stage2Environment(personal, payload) {
+/**
+ * The second stage's environment: STAGE2_BASE from the person's. Its instructions come through its standard input, a
+ * pipe from the runner (Secondary Logon refuses an environment much over 32,000 characters: measured, error 87).
+ */
+export function stage2Environment(personal) {
   const environment = {}
   for (const name of STAGE2_BASE) {
     const value = lookup(personal, name)
     if (value !== undefined) environment[name] = value
   }
-  const text = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
-  for (let index = 0, at = 0; at < text.length || index === 0; index += 1, at += PAYLOAD_CHUNK) environment[`${PAYLOAD_VARIABLE}${index}`] = text.slice(at, at + PAYLOAD_CHUNK)
   return environment
 }
 
-/** The second stage's instructions, from its environment (and taken out of it), checked; or a RunnerError. */
-export function readPayload(environment) {
-  let text = ''
-  for (let index = 0; lookup(environment, `${PAYLOAD_VARIABLE}${index}`) !== undefined; index += 1) text += lookup(environment, `${PAYLOAD_VARIABLE}${index}`)
-  for (const name of Object.keys(environment)) if (name.toUpperCase().startsWith(PAYLOAD_VARIABLE)) delete environment[name]
+/** The second stage's instructions as the runner writes them into its pipe: JSON, in UTF-8. */
+export function encodePayload(payload) {
+  return Buffer.from(JSON.stringify(payload), 'utf8')
+}
+
+/**
+ * The second stage's instructions, read from what came through its pipe, checked; or a RunnerError. `stdin` is the
+ * command's standard input as the runner put it in the second stage (a handle's value, in decimal), or null.
+ */
+export function readPayload(bytes) {
   let payload
   try {
-    payload = JSON.parse(Buffer.from(text, 'base64url').toString('utf8'))
+    payload = JSON.parse(Buffer.from(bytes).toString('utf8'))
   } catch {
     fail('the second stage was given no instructions it can read, so the command was not run')
   }
-  const { v, koffi, cwd, command, environment: commandEnv, sids } = payload ?? {}
+  const { v, koffi, cwd, command, environment: commandEnv, sids, stdin } = payload ?? {}
   const strings = (list) => Array.isArray(list) && list.every((each) => typeof each === 'string')
   if (
     v !== 1 || !isPlainWindowsPath(koffi) || !isPlainWindowsPath(cwd) || !strings(command) || command.length === 0 || !strings(sids) || !sids.every(isSid) ||
-    commandEnv === null || typeof commandEnv !== 'object' || !Object.values(commandEnv).every((value) => typeof value === 'string')
+    commandEnv === null || typeof commandEnv !== 'object' || Array.isArray(commandEnv) || !Object.values(commandEnv).every((value) => typeof value === 'string') ||
+    !(stdin === null || (typeof stdin === 'string' && /^[1-9][0-9]{0,19}$/.test(stdin)))
   ) {
     fail('the second stage was given instructions it does not know, so the command was not run')
   }
-  return { koffi, cwd, command, environment: commandEnv, sids }
+  return { koffi, cwd, command, environment: commandEnv, sids, stdin }
 }
 
 /** Windows PowerShell 5.1, always there, which a pwsh.exe the account cannot read is replaced with. */
@@ -401,18 +422,23 @@ export function profileVariables({ home, temp, user, domain }) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Windows itself, through koffi (x64 and arm64: 8-byte pointers; the structures are laid out by hand).
+// Windows itself, through koffi (x64 and arm64: 8-byte pointers; the structures are laid out by hand). Every buffer a
+// structure points into is held in a variable until the call that reads it has returned.
 // ---------------------------------------------------------------------------------------------------------------------
 
 const INFINITE = 0xffffffff
+const WAIT_OBJECT_0 = 0
 const CREATE_SUSPENDED = 0x4
 const CREATE_UNICODE_ENVIRONMENT = 0x400
+const EXTENDED_STARTUPINFO_PRESENT = 0x80000
 const CREATE_NO_WINDOW = 0x08000000
 const LOGON_WITH_PROFILE = 0x1
 const STARTF_USESHOWWINDOW = 0x1
 const STARTF_USESTDHANDLES = 0x100
 const HANDLE_FLAG_INHERIT = 0x1
+const DUPLICATE_SAME_ACCESS = 0x2
 const STD_HANDLES = [-10, -11, -12]
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x20002
 const JobObjectBasicUIRestrictions = 4
 const JobObjectExtendedLimitInformation = 9
 const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION = 0x400
@@ -420,6 +446,7 @@ const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 // Handles of other jobs' windows, both clipboard directions, global atoms, desktops, display and system settings,
 // signing out: JOB_OBJECT_UILIMIT_* all (0xff).
 const JOB_OBJECT_UILIMIT_ALL = 0xff
+const JOB_OBJECT_UILIMIT_DESKTOP = 0x40
 const WINSTA_ALL_ACCESS = 0x37f
 const UOI_NAME = 2
 const GENERIC_ALL = 0x10000000
@@ -430,11 +457,23 @@ const TOKEN_ADJUST_DEFAULT = 0x80
 const TokenUser = 1
 const TokenGroups = 2
 const TokenDefaultDacl = 6
+const TokenIntegrityLevel = 25
 const SE_GROUP_LOGON_ID = 0xc0000000
+const SE_GROUP_INTEGRITY = 0x20
+const DISABLE_MAX_PRIVILEGE = 0x1
 const WRITE_RESTRICTED = 0x8
 const SDDL_REVISION_1 = 1
 const CRYPTPROTECT_UI_FORBIDDEN = 0x1
 const ERROR_INSUFFICIENT_BUFFER = 122
+const SE_KERNEL_OBJECT = 6
+const DACL_SECURITY_INFORMATION = 0x4
+const PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+const TH32CS_SNAPTHREAD = 0x4
+const THREAD_WRITE_DAC = 0x40000
+const SidTypeUser = 1
+const SidTypeAlias = 4
+const LOW_INTEGRITY = 'S-1-16-4096'
+const EVERYONE = 'S-1-1-0'
 
 /** A UTF-16 string ended by a NUL, in a buffer of its own (for a pointer in a structure, or one to be wiped). */
 function wide(text) {
@@ -459,7 +498,7 @@ export function bindings(koffiFolder) {
   const U = 'uint32'
   const I = 'int'
   const S = 'str16'
-  const native = {
+  return {
     koffi,
     GetLastError: fn(kernel32, 'GetLastError', U, []),
     CloseHandle: fn(kernel32, 'CloseHandle', I, [P]),
@@ -467,14 +506,27 @@ export function bindings(koffiFolder) {
     GetStdHandle: fn(kernel32, 'GetStdHandle', P, [I]),
     SetHandleInformation: fn(kernel32, 'SetHandleInformation', I, [P, U, U]),
     GetCurrentProcess: fn(kernel32, 'GetCurrentProcess', P, []),
+    GetCurrentProcessId: fn(kernel32, 'GetCurrentProcessId', U, []),
+    GetComputerNameW: fn(kernel32, 'GetComputerNameW', I, [P, P]),
     CreateJobObjectW: fn(kernel32, 'CreateJobObjectW', P, [P, P]),
     SetInformationJobObject: fn(kernel32, 'SetInformationJobObject', I, [P, I, P, U]),
     AssignProcessToJobObject: fn(kernel32, 'AssignProcessToJobObject', I, [P, P]),
+    TerminateJobObject: fn(kernel32, 'TerminateJobObject', I, [P, U]),
     ResumeThread: fn(kernel32, 'ResumeThread', U, [P]),
     TerminateProcess: fn(kernel32, 'TerminateProcess', I, [P, U]),
     WaitForSingleObject: fn(kernel32, 'WaitForSingleObject', U, [P, U]),
     GetExitCodeProcess: fn(kernel32, 'GetExitCodeProcess', I, [P, P]),
     CreateDirectoryW: fn(kernel32, 'CreateDirectoryW', I, [S, P]),
+    CreateToolhelp32Snapshot: fn(kernel32, 'CreateToolhelp32Snapshot', P, [U, U]),
+    Thread32First: fn(kernel32, 'Thread32First', I, [P, P]),
+    Thread32Next: fn(kernel32, 'Thread32Next', I, [P, P]),
+    OpenThread: fn(kernel32, 'OpenThread', P, [U, I, U]),
+    CreatePipe: fn(kernel32, 'CreatePipe', I, [P, P, P, U]),
+    DuplicateHandle: fn(kernel32, 'DuplicateHandle', I, [P, P, P, P, U, I, U]),
+    WriteFile: fn(kernel32, 'WriteFile', I, [P, P, U, P, P]),
+    InitializeProcThreadAttributeList: fn(kernel32, 'InitializeProcThreadAttributeList', I, [P, U, U, P]),
+    UpdateProcThreadAttribute: fn(kernel32, 'UpdateProcThreadAttribute', I, [P, U, 'uintptr_t', P, 'uintptr_t', P, P]),
+    DeleteProcThreadAttributeList: fn(kernel32, 'DeleteProcThreadAttributeList', 'void', [P]),
     CreateWindowStationW: fn(user32, 'CreateWindowStationW', P, [S, U, U, P]),
     GetProcessWindowStation: fn(user32, 'GetProcessWindowStation', P, []),
     SetProcessWindowStation: fn(user32, 'SetProcessWindowStation', I, [P]),
@@ -488,14 +540,16 @@ export function bindings(koffiFolder) {
     GetTokenInformation: fn(advapi32, 'GetTokenInformation', I, [P, I, P, U, P]),
     SetTokenInformation: fn(advapi32, 'SetTokenInformation', I, [P, I, P, U]),
     CreateRestrictedToken: fn(advapi32, 'CreateRestrictedToken', I, [P, U, U, P, U, P, U, P, P]),
+    ImpersonateLoggedOnUser: fn(advapi32, 'ImpersonateLoggedOnUser', I, [P]),
+    RevertToSelf: fn(advapi32, 'RevertToSelf', I, []),
     LookupAccountNameW: fn(advapi32, 'LookupAccountNameW', I, [S, S, P, P, P, P, P]),
     ConvertSidToStringSidW: fn(advapi32, 'ConvertSidToStringSidW', I, [P, P]),
     ConvertStringSidToSidW: fn(advapi32, 'ConvertStringSidToSidW', I, [S, P]),
     ConvertStringSecurityDescriptorToSecurityDescriptorW: fn(advapi32, 'ConvertStringSecurityDescriptorToSecurityDescriptorW', I, [S, U, P, P]),
     GetSecurityDescriptorDacl: fn(advapi32, 'GetSecurityDescriptorDacl', I, [P, P, P, P]),
+    SetSecurityInfo: fn(advapi32, 'SetSecurityInfo', U, [P, I, U, P, P, P, P]),
     CryptUnprotectData: fn(crypt32, 'CryptUnprotectData', I, [P, P, P, P, P, U, P]),
   }
-  return native
 }
 
 /** A pointer read from a buffer (BigInt, or null for NULL). */
@@ -504,7 +558,7 @@ function pointerAt(buffer, offset = 0) {
   return value === 0n ? null : value
 }
 
-/** Calls a function that returns a BOOL, or fails with what it was and Windows' error number. */
+/** Checks a call that returns a BOOL or a handle, or fails with what it was and Windows' error number. */
 function check(native, what, result) {
   if (result === 0 || result === null || result === 0n) {
     const error = native.GetLastError()
@@ -539,6 +593,15 @@ function securityDescriptor(native, sddl) {
   return pointerAt(out)
 }
 
+/** The DACL of a security descriptor Windows gave (a pointer into it). */
+function daclOf(native, descriptor) {
+  const present = Buffer.alloc(4)
+  const acl = Buffer.alloc(8)
+  const defaulted = Buffer.alloc(4)
+  check(native, 'GetSecurityDescriptorDacl', native.GetSecurityDescriptorDacl(descriptor, present, acl, defaulted))
+  return pointerAt(acl)
+}
+
 /** SECURITY_ATTRIBUTES for a descriptor, not inherited. */
 function securityAttributes(descriptor) {
   const attributes = Buffer.alloc(24)
@@ -564,8 +627,26 @@ function processToken(native, access) {
   return pointerAt(out)
 }
 
-/** The SID of an account of this computer, as text. */
-function accountSid(native, name) {
+/** A token's user SID, as text. */
+function userOf(native, token) {
+  const information = tokenInformation(native, token, TokenUser)
+  return sidText(native, pointerAt(information))
+}
+
+/** This computer's name, as Windows' own accounts are named under (NetBIOS, not DNS). */
+function computerName(native) {
+  const name = Buffer.alloc(64)
+  const size = Buffer.alloc(4)
+  size.writeUInt32LE(32, 0)
+  check(native, 'GetComputerNameW', native.GetComputerNameW(name, size))
+  return name.toString('utf16le', 0, size.readUInt32LE(0) * 2)
+}
+
+/**
+ * The SID of an account or group of this computer (never a domain's of the same name), as text.
+ * @param kind SidTypeUser for an account, SidTypeAlias for a local group.
+ */
+function localSid(native, name, kind) {
   const sid = Buffer.alloc(68)
   const sidSize = Buffer.alloc(4)
   sidSize.writeUInt32LE(sid.length, 0)
@@ -573,9 +654,11 @@ function accountSid(native, name) {
   const domainSize = Buffer.alloc(4)
   domainSize.writeUInt32LE(256, 0)
   const use = Buffer.alloc(4)
-  if (native.LookupAccountNameW(null, `${hostname()}\\${name}`, sid, sidSize, domain, domainSize, use) === 0) {
-    fail(`the sandbox account ${name} is not on this computer (Windows error ${String(native.GetLastError())}); Fieldbook's setup makes it, so the command was not run`)
+  const what = kind === SidTypeUser ? 'sandbox account' : 'group of the sandbox accounts'
+  if (native.LookupAccountNameW(null, `${computerName(native)}\\${name}`, sid, sidSize, domain, domainSize, use) === 0) {
+    fail(`the ${what} ${name} is not on this computer (Windows error ${String(native.GetLastError())}); Fieldbook's setup makes it, so the command was not run`)
   }
+  if (use.readUInt32LE(0) !== kind) fail(`${name} on this computer is not the ${what} Fieldbook's setup makes, so the command was not run`)
   return sidText(native, sid)
 }
 
@@ -595,9 +678,12 @@ function readPassword(native, file) {
   entropy.writeUInt32LE(entropyBytes.length, 0)
   entropy.writeBigUInt64LE(native.koffi.address(entropyBytes), 8)
   const output = Buffer.alloc(16)
-  if (native.CryptUnprotectData(input, null, entropy, null, null, CRYPTPROTECT_UI_FORBIDDEN, output) === 0) {
-    fail(`the sandbox account's password cannot be read back (DPAPI, Windows error ${String(native.GetLastError())}): this needs a Windows sign-in with a password, so the command was not run`)
-  }
+  const done = native.CryptUnprotectData(input, null, entropy, null, null, CRYPTPROTECT_UI_FORBIDDEN, output)
+  const error = native.GetLastError()
+  // The buffers the input structures point into stay alive until here.
+  void blob.length
+  void entropyBytes.length
+  if (done === 0) fail(`the sandbox account's password cannot be read back (DPAPI, Windows error ${String(error)}): this needs a Windows sign-in with a password, so the command was not run`)
   const length = output.readUInt32LE(0)
   const pointer = pointerAt(output, 8)
   const memory = new Uint8Array(native.koffi.view(pointer, length))
@@ -610,15 +696,25 @@ function readPassword(native, file) {
   return password
 }
 
-/** STARTUPINFOW (104 bytes on 64-bit Windows) with the given desktop and standard handles. */
-function startupInfo(native, desktop, handles) {
-  const info = Buffer.alloc(104)
-  info.writeUInt32LE(104, 0)
-  if (desktop !== undefined) info.writeBigUInt64LE(native.koffi.address(desktop), 16)
+/**
+ * STARTUPINFOW (104 bytes on 64-bit Windows) with the given desktop and standard handles, or STARTUPINFOEXW (112) with
+ * an attribute list. The desktop buffer must stay alive until the call.
+ */
+function startupInfo(desktop, handles, attributeList) {
+  const size = attributeList === undefined ? 104 : 112
+  const info = Buffer.alloc(size)
+  info.writeUInt32LE(size, 0)
+  if (desktop !== undefined) info.writeBigUInt64LE(BigInt(desktop.address), 16)
   info.writeUInt32LE(STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW, 60)
   info.writeUInt16LE(0, 64)
   handles.forEach((handle, index) => info.writeBigUInt64LE(handle === null ? 0n : BigInt(handle), 80 + index * 8))
+  if (attributeList !== undefined) info.writeBigUInt64LE(attributeList.address, 104)
   return info
+}
+
+/** A buffer and its address, which koffi gives for a buffer it is handed. */
+function addressed(native, buffer) {
+  return { buffer, address: native.koffi.address(buffer) }
 }
 
 /** The standard handles of this process: what dsh gave the runner, and what the runner gave the second stage. */
@@ -639,36 +735,31 @@ function objectName(native, handle) {
 }
 
 /**
- * A window station and desktop apart from the person's, which the person, the account and SYSTEM may use: no window,
- * keystroke, clipboard or screen of the person's desktop is in them. A person who is not an administrator may not name
- * a new window station (measured: error 5, in a signed-in session as over SSH), but may make the one Windows names
- * after their logon session (no name given, as Chromium's sandbox does); every command of theirs shares that one, each
- * with a desktop of its own in it, named at random, which the command's desktop SID may use too. The job's limits keep
- * commands from each other's clipboard and windows there.
- * @returns the name for STARTUPINFO, and the handles to close when the command has ended.
+ * A desktop in the window station Windows names after this process's logon session (no name given, as Chromium's
+ * sandbox does: a person who is not an administrator may not name a new one, measured: error 5), made with `sddl`
+ * whether the station is new or not, and a desktop of its own in it, named at random. The station's own security is
+ * set only when this call makes it; it is given `sddl` too.
+ * @returns the name for STARTUPINFO, and a function that closes both handles.
  */
-function privateDesktop(native, { person, account, sid }) {
-  const descriptor = securityDescriptor(native, `D:P(A;;GA;;;${person})(A;;GA;;;${account})(A;;GA;;;${sid})(A;;GA;;;SY)`)
+function desktopApart(native, sddl, what) {
+  const descriptor = securityDescriptor(native, sddl)
   try {
     const attributes = securityAttributes(descriptor)
     const station = native.CreateWindowStationW(null, 0, WINSTA_ALL_ACCESS, attributes)
-    if (station === null) {
-      fail(`a desktop apart from yours cannot be made for the command (Windows error ${String(native.GetLastError())}), so the command was not run`)
-    }
+    if (station === null) fail(`${what} cannot be made (CreateWindowStationW, Windows error ${String(native.GetLastError())}), so the command was not run`)
     const name = `fieldbook-${randomBytes(6).toString('hex')}`
     const previous = native.GetProcessWindowStation()
-    let desktop = null
-    let error = 0
-    if (native.SetProcessWindowStation(station) !== 0) {
-      desktop = native.CreateDesktopW(name, null, null, 0, GENERIC_ALL, attributes)
-      error = native.GetLastError()
-      native.SetProcessWindowStation(previous)
-    } else {
-      error = native.GetLastError()
+    if (native.SetProcessWindowStation(station) === 0) {
+      const error = native.GetLastError()
+      native.CloseWindowStation(station)
+      fail(`${what} cannot be made (SetProcessWindowStation, Windows error ${String(error)}), so the command was not run`)
     }
+    const desktop = native.CreateDesktopW(name, null, null, 0, GENERIC_ALL, attributes)
+    const error = native.GetLastError()
+    native.SetProcessWindowStation(previous)
     if (desktop === null) {
       native.CloseWindowStation(station)
-      fail(`a desktop apart from yours cannot be made for the command (CreateDesktopW, Windows error ${String(error)}), so the command was not run`)
+      fail(`${what} cannot be made (CreateDesktopW, Windows error ${String(error)}), so the command was not run`)
     }
     return { name: `${objectName(native, station)}\\${name}`, close: () => (native.CloseDesktop(desktop), native.CloseWindowStation(station)) }
   } finally {
@@ -676,25 +767,56 @@ function privateDesktop(native, { person, account, sid }) {
   }
 }
 
-/** A job that kills what is in it when its last handle closes, with no user-interface reach outside it. */
-function killingJob(native) {
-  const job = native.CreateJobObjectW(null, null)
-  check(native, 'CreateJobObjectW', job)
+/**
+ * A job that kills what is in it when its last handle closes. The runner's (`ui`) also has the user-interface limits
+ * Chromium's sandbox uses (no other job's windows, no clipboard, no global atoms, no system settings, no signing out)
+ * but making a desktop, which the second stage does for the command; the second stage's own, nested in it for the
+ * command, has none of its own (Windows refuses to nest a job with them, error 50), and the runner's hold for
+ * everything in it. So a command can make a desktop, in its own window station, which is not the one on the screen.
+ */
+function killingJob(native, { ui = false } = {}) {
+  const job = check(native, 'CreateJobObjectW', native.CreateJobObjectW(null, null))
   const limits = Buffer.alloc(144)
   limits.writeUInt32LE(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, 16)
   check(native, 'SetInformationJobObject', native.SetInformationJobObject(job, JobObjectExtendedLimitInformation, limits, limits.length))
-  const ui = Buffer.alloc(4)
-  ui.writeUInt32LE(JOB_OBJECT_UILIMIT_ALL, 0)
-  check(native, 'SetInformationJobObject (UI)', native.SetInformationJobObject(job, JobObjectBasicUIRestrictions, ui, ui.length))
+  if (ui) {
+    const restrictions = Buffer.alloc(4)
+    restrictions.writeUInt32LE(JOB_OBJECT_UILIMIT_ALL & ~JOB_OBJECT_UILIMIT_DESKTOP, 0)
+    check(native, 'SetInformationJobObject (UI)', native.SetInformationJobObject(job, JobObjectBasicUIRestrictions, restrictions, restrictions.length))
+  }
   return job
+}
+
+/** Puts a suspended process in a job and lets it run; ends it on failure. */
+function startInJob(native, job, processHandle, thread, what) {
+  if (native.AssignProcessToJobObject(job, processHandle) === 0) {
+    const error = native.GetLastError()
+    native.TerminateProcess(processHandle, FAILURE_STATUS)
+    fail(`${what} cannot be put in its job (Windows error ${String(error)}), so the command was not run`)
+  }
+  if (native.ResumeThread(thread) === INFINITE) {
+    const error = native.GetLastError()
+    native.TerminateProcess(processHandle, FAILURE_STATUS)
+    fail(`${what} cannot be started (ResumeThread, Windows error ${String(error)}), so the command was not run`)
+  }
 }
 
 /** Waits for a process, and gives its exit code (as a signed 32-bit number, which exit() turns back into the same). */
 function waitFor(native, processHandle) {
-  native.WaitForSingleObject(processHandle, INFINITE)
+  if (native.WaitForSingleObject(processHandle, INFINITE) !== WAIT_OBJECT_0) fail(`waiting for the command failed (Windows error ${String(native.GetLastError())})`)
   const code = Buffer.alloc(4)
   check(native, 'GetExitCodeProcess', native.GetExitCodeProcess(processHandle, code))
   return code.readInt32LE(0)
+}
+
+/** Writes all of a buffer to a pipe. */
+function writeAll(native, handle, bytes) {
+  const written = Buffer.alloc(4)
+  for (let at = 0; at < bytes.length; ) {
+    const chunk = bytes.subarray(at, Math.min(bytes.length, at + 65536))
+    if (native.WriteFile(handle, chunk, chunk.length, written, null) === 0) fail(`the second stage's instructions cannot be given to it (Windows error ${String(native.GetLastError())}), so the command was not run`)
+    at += written.readUInt32LE(0)
+  }
 }
 
 /** The first stage: as the person. @returns the command's exit code. */
@@ -709,103 +831,252 @@ export function runner(argv, { environment = process.env, cwd = process.cwd(), s
     proxy = readProxy(options.proxy.portsDir, lookup(environment, 'DSH_SESSION_ID'))
     if (proxy === undefined) process.stderr.write("Fieldbook: Fieldbook's network proxy is not open for this session yet, so this command has no network\n")
   }
-  const sid = desktopSid()
   const payload = {
     v: 1,
     koffi: options.koffi,
     cwd,
     command,
     environment: commandEnvironment(environment, { writable, network: options.network, proxy }),
-    sids: [...writable.map(projectWriteSid), sid],
+    sids: writable.map(projectWriteSid),
   }
   commandLine(command)
+  const systemRoot = lookup(environment, 'SystemRoot') ?? 'C:\\Windows'
   const native = bindings(options.koffi)
-  const person = (() => {
-    const token = processToken(native, TOKEN_QUERY)
-    try {
-      return sidText(native, pointerAt(tokenInformation(native, token, TokenUser)))
-    } finally {
-      native.CloseHandle(token)
-    }
-  })()
-  const account = accountSid(native, options.account)
+  const token = processToken(native, TOKEN_QUERY)
+  let person
+  try {
+    person = userOf(native, token)
+  } finally {
+    native.CloseHandle(token)
+  }
+  localSid(native, options.account, SidTypeUser)
+  const group = localSid(native, options.group, SidTypeAlias)
   const password = readPassword(native, options.passwordFile)
   let desktop
+  let job
   try {
-    desktop = privateDesktop(native, { person, account, sid })
-    const job = killingJob(native)
+    // The second stage's own desktop, apart from the person's: only the second stage of each command runs on it, as
+    // either account (the group), never a command (whose restricted token does not carry the group).
+    desktop = desktopApart(native, `D:P(A;;GA;;;${person})(A;;GA;;;${group})(A;;GA;;;SY)S:(ML;;NW;;;LW)`, "a desktop apart from yours for the sandbox")
+    job = killingJob(native, { ui: true })
     const stage2Line = wide(commandLine([options.node, script, STAGE2], LOGON_COMMAND_LINE_LIMIT))
-    const block = environmentBlock(stage2Environment(environment, payload))
-    const desktopName = wide(desktop.name)
-    const info = startupInfo(native, desktopName, standardHandles(native))
+    const block = environmentBlock(stage2Environment(environment))
+    const desktopName = addressed(native, wide(desktop.name))
+    // The second stage's standard input is a pipe its instructions come through; its output and errors are the runner's.
+    const ends = Buffer.alloc(16)
+    check(native, 'CreatePipe', native.CreatePipe(ends, ends.subarray(8), null, 0))
+    const pipeRead = pointerAt(ends, 0)
+    let pipeWrite = pointerAt(ends, 8)
+    const [stdin, stdout, stderr] = standardHandles(native)
+    const info = startupInfo(desktopName, [pipeRead, stdout, stderr])
     const processInfo = Buffer.alloc(24)
-    const started = native.CreateProcessWithLogonW(
-      options.account, '.', password, LOGON_WITH_PROFILE, options.node, stage2Line,
-      CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, block, cwd, info, processInfo,
-    )
-    const error = native.GetLastError()
-    password.fill(0)
-    if (started === 0) fail(`the sandbox account cannot start the command (CreateProcessWithLogonW, Windows error ${String(error)}), so the command was not run`)
-    const child = pointerAt(processInfo, 0)
-    const thread = pointerAt(processInfo, 8)
-    if (native.AssignProcessToJobObject(job, child) === 0) {
-      const assignError = native.GetLastError()
-      native.TerminateProcess(child, FAILURE_STATUS)
-      fail(`the command cannot be put in its job (Windows error ${String(assignError)}), so it was not run`)
+    let child
+    try {
+      // Started in the system folder, not the project: nothing of the command's choosing is near it.
+      const started = native.CreateProcessWithLogonW(
+        options.account, '.', password, LOGON_WITH_PROFILE, options.node, stage2Line,
+        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, block, win32.join(systemRoot, 'System32'), info, processInfo,
+      )
+      const error = native.GetLastError()
+      password.fill(0)
+      void desktopName.buffer.length
+      if (started === 0) fail(`the sandbox account cannot start the command (CreateProcessWithLogonW, Windows error ${String(error)}), so the command was not run`)
+      child = pointerAt(processInfo, 0)
+      const thread = pointerAt(processInfo, 8)
+      // The command's standard input, given to the second stage as a handle of its own, by value in its instructions.
+      let remote = null
+      if (stdin !== null) {
+        const out = Buffer.alloc(8)
+        if (native.DuplicateHandle(native.GetCurrentProcess(), stdin, child, out, 0, 0, DUPLICATE_SAME_ACCESS) === 0) {
+          const duplicateError = native.GetLastError()
+          native.TerminateProcess(child, FAILURE_STATUS)
+          native.CloseHandle(thread)
+          fail(`the command's standard input cannot be given to it (Windows error ${String(duplicateError)}), so it was not run`)
+        }
+        remote = String(out.readBigUInt64LE(0))
+      }
+      try {
+        startInJob(native, job, child, thread, 'the second stage')
+      } finally {
+        native.CloseHandle(thread)
+      }
+      writeAll(native, pipeWrite, encodePayload({ ...payload, stdin: remote }))
+    } finally {
+      native.CloseHandle(pipeRead)
+      if (pipeWrite !== null) native.CloseHandle(pipeWrite)
+      pipeWrite = null
     }
-    native.ResumeThread(thread)
-    native.CloseHandle(thread)
     const code = waitFor(native, child)
     native.CloseHandle(child)
-    native.CloseHandle(job)
     return code
   } finally {
     password.fill(0)
+    if (job !== undefined) native.CloseHandle(job)
     desktop?.close()
   }
 }
 
+/**
+ * Leaves this process's own security to SYSTEM, and its owner's implicit rights to reading it (OWNER RIGHTS): the
+ * command runs as the same account, and must not open it to start a process as its child (with its unrestricted
+ * token), read its memory or take its token. Its threads likewise.
+ */
+function hardenSelf(native) {
+  const descriptor = securityDescriptor(native, 'D:P(A;;GA;;;SY)(A;;RC;;;OW)')
+  try {
+    const dacl = daclOf(native, descriptor)
+    const set = (handle, what) => {
+      const error = native.SetSecurityInfo(handle, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, null, null, dacl, null)
+      if (error !== 0) fail(`${what}'s own security cannot be set (Windows error ${String(error)}), so the command was not run`)
+    }
+    set(native.GetCurrentProcess(), 'the second stage')
+    const me = native.GetCurrentProcessId()
+    const snapshot = native.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+    if (snapshot === null || snapshot === -1n || snapshot === 0xffffffffffffffffn) fail("the second stage's threads cannot be listed, so the command was not run")
+    try {
+      const entry = Buffer.alloc(28)
+      entry.writeUInt32LE(28, 0)
+      for (let more = native.Thread32First(snapshot, entry); more !== 0; more = native.Thread32Next(snapshot, entry)) {
+        if (entry.readUInt32LE(12) !== me) continue
+        const thread = check(native, 'OpenThread', native.OpenThread(THREAD_WRITE_DAC, 0, entry.readUInt32LE(8)))
+        try {
+          set(thread, "a second stage's thread")
+        } finally {
+          native.CloseHandle(thread)
+        }
+      }
+    } finally {
+      native.CloseHandle(snapshot)
+    }
+  } finally {
+    native.LocalFree(descriptor)
+  }
+}
+
+/** A Low integrity label for a token (TOKEN_MANDATORY_LABEL), with the SID's memory to free after. */
+function lowLabel(native) {
+  const sid = sidPointer(native, LOW_INTEGRITY)
+  const label = Buffer.alloc(16)
+  label.writeBigUInt64LE(sid, 0)
+  label.writeUInt32LE(SE_GROUP_INTEGRITY, 8)
+  return { label, free: () => native.LocalFree(sid) }
+}
+
+/**
+ * The command's token: a copy of this one with no privilege but bypassing traverse checks (DISABLE_MAX_PRIVILEGE), write
+ * restricted to the account, this logon, Everyone and the SIDs of the folders it may write in, at Low integrity, and
+ * with a default DACL for this logon alone and no implicit rights for the owner (OWNER RIGHTS: read only), so that
+ * nothing it makes without a folder to inherit from can be opened by another command of the account.
+ */
+function commandToken(native, token, { user, logon, sids }) {
+  const restricting = [user, logon, EVERYONE, ...sids].map((text) => sidPointer(native, text))
+  const list = Buffer.alloc(restricting.length * 16)
+  restricting.forEach((pointer, index) => list.writeBigUInt64LE(pointer, index * 16))
+  const out = Buffer.alloc(8)
+  try {
+    check(native, 'CreateRestrictedToken', native.CreateRestrictedToken(token, DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED, 0, null, 0, null, restricting.length, list, out))
+  } finally {
+    restricting.forEach((pointer) => native.LocalFree(pointer))
+  }
+  const restricted = pointerAt(out)
+  const low = lowLabel(native)
+  try {
+    check(native, 'SetTokenInformation (TokenIntegrityLevel)', native.SetTokenInformation(restricted, TokenIntegrityLevel, low.label, 16))
+  } finally {
+    low.free()
+  }
+  const descriptor = securityDescriptor(native, `D:(A;;GA;;;${logon})(A;;GA;;;SY)(A;;RC;;;OW)`)
+  try {
+    const defaultDacl = Buffer.alloc(8)
+    defaultDacl.writeBigUInt64LE(daclOf(native, descriptor) ?? 0n, 0)
+    check(native, 'SetTokenInformation (TokenDefaultDacl)', native.SetTokenInformation(restricted, TokenDefaultDacl, defaultDacl, 8))
+  } finally {
+    native.LocalFree(descriptor)
+  }
+  return restricted
+}
+
+/**
+ * Removes a folder as the command's own token (impersonated on this thread, where Node's synchronous file calls run):
+ * whatever links the command left in it, this removes nothing the command could not have removed itself.
+ */
+function removeAs(native, token, folder) {
+  if (native.ImpersonateLoggedOnUser(token) === 0) return
+  try {
+    rmSync(folder, { recursive: true, force: true, maxRetries: 3 })
+  } catch {
+    // Left in the account's own profile, where only this logon may use it.
+  } finally {
+    if (native.RevertToSelf() === 0) process.exit(FAILURE_STATUS)
+  }
+}
+
+/** The PATH Windows gives every account, for a command whose environment has none. */
+function systemPath(systemRoot) {
+  return [win32.join(systemRoot, 'System32'), systemRoot, win32.join(systemRoot, 'System32', 'Wbem'), win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0')].join(';')
+}
+
+/** All that comes through standard input (the runner's pipe), up to PAYLOAD_LIMIT. */
+function readInstructions() {
+  const pieces = []
+  let total = 0
+  const buffer = Buffer.alloc(65536)
+  for (;;) {
+    let count
+    try {
+      count = readSync(0, buffer, 0, buffer.length, null)
+    } catch (error) {
+      if (error !== null && typeof error === 'object' && 'code' in error && (error.code === 'EOF' || error.code === 'EPIPE')) break
+      throw error
+    }
+    if (count === 0) break
+    total += count
+    if (total > PAYLOAD_LIMIT) fail('the second stage was given more instructions than it reads, so the command was not run')
+    pieces.push(Buffer.from(buffer.subarray(0, count)))
+  }
+  return Buffer.concat(pieces)
+}
+
 /** The second stage: as the account. @returns the command's exit code. */
-export function stage2({ environment = process.env } = {}) {
-  const payload = readPayload(environment)
+export function stage2() {
+  const payload = readPayload(readInstructions())
   const native = bindings(payload.koffi)
   const token = processToken(native, TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT)
-  const groups = tokenInformation(native, token, TokenGroups)
-  let logon
-  for (let index = 0, count = groups.readUInt32LE(0); index < count; index += 1) {
-    if ((groups.readUInt32LE(8 + index * 16 + 8) & SE_GROUP_LOGON_ID) >>> 0 === SE_GROUP_LOGON_ID) logon = pointerAt(groups, 8 + index * 16)
-  }
-  if (logon === undefined) fail("the sandbox account's logon has no logon SID, so the command was not run")
-  const logonSid = sidText(native, logon)
-  // The command's temp folder, in the account's profile, for this logon alone.
-  const home = homedir()
-  const temp = win32.join(home, 'AppData', 'Local', 'Temp', `fieldbook-${randomBytes(8).toString('hex')}`)
-  const folderDescriptor = securityDescriptor(native, `D:P(A;OICI;FA;;;${logonSid})(A;OICI;FA;;;SY)`)
+  let restricted
+  let desktop
+  let job
+  let temp
   try {
-    mkdirSync(win32.dirname(temp), { recursive: true })
-    check(native, "CreateDirectoryW (the command's temp folder)", native.CreateDirectoryW(temp, securityAttributes(folderDescriptor)))
-  } finally {
-    native.LocalFree(folderDescriptor)
-  }
-  try {
-    const user = sidText(native, pointerAt(tokenInformation(native, token, TokenUser)))
-    const restricting = [user, logonSid, 'S-1-1-0', ...payload.sids].map((text) => sidPointer(native, text))
-    const list = Buffer.alloc(restricting.length * 16)
-    restricting.forEach((pointer, index) => list.writeBigUInt64LE(pointer, index * 16))
-    const out = Buffer.alloc(8)
-    check(native, 'CreateRestrictedToken', native.CreateRestrictedToken(token, WRITE_RESTRICTED, 0, null, 0, null, restricting.length, list, out))
-    restricting.forEach((pointer) => native.LocalFree(pointer))
-    const restricted = pointerAt(out)
-    // What the command makes with no folder to inherit from (pipes, events, its processes) is its logon's alone.
-    const dacl = securityDescriptor(native, `D:(A;;GA;;;${logonSid})(A;;GA;;;SY)`)
-    const present = Buffer.alloc(4)
-    const aclOut = Buffer.alloc(8)
-    const defaulted = Buffer.alloc(4)
-    check(native, 'GetSecurityDescriptorDacl', native.GetSecurityDescriptorDacl(dacl, present, aclOut, defaulted))
-    const defaultDacl = Buffer.alloc(8)
-    defaultDacl.writeBigUInt64LE(pointerAt(aclOut) ?? 0n, 0)
-    check(native, 'SetTokenInformation (TokenDefaultDacl)', native.SetTokenInformation(restricted, TokenDefaultDacl, defaultDacl, 8))
-    native.LocalFree(dacl)
+    const groups = tokenInformation(native, token, TokenGroups)
+    let logonPointer
+    for (let index = 0, count = groups.readUInt32LE(0); index < count; index += 1) {
+      if ((groups.readUInt32LE(8 + index * 16 + 8) & SE_GROUP_LOGON_ID) >>> 0 === SE_GROUP_LOGON_ID) logonPointer = pointerAt(groups, 8 + index * 16)
+    }
+    if (logonPointer === undefined) fail("the sandbox account's logon has no logon SID, so the command was not run")
+    const logon = sidText(native, logonPointer)
+    const user = userOf(native, token)
+    // The command's own window station (Windows names it after this logon, which is the command's alone) and desktop,
+    // for this logon only, at Low integrity so that the command can use them.
+    desktop = desktopApart(native, `D:P(A;;GA;;;${logon})(A;;GA;;;SY)(A;;RC;;;OW)S:(ML;;NW;;;LW)`, "the command's own desktop")
+    // The command's temp folder, in the account's profile (whose folders the command cannot change: they are not Low),
+    // for this logon alone, at Low integrity, and with no implicit rights for the owner (the account).
+    const home = homedir()
+    temp = win32.join(home, 'AppData', 'Local', 'Temp', `fieldbook-${randomBytes(8).toString('hex')}`)
+    const folderDescriptor = securityDescriptor(native, `D:P(A;OICI;FA;;;${logon})(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)S:(ML;OICI;NW;;;LW)`)
+    try {
+      mkdirSync(win32.dirname(temp), { recursive: true })
+      const attributes = securityAttributes(folderDescriptor)
+      check(native, "CreateDirectoryW (the command's temp folder)", native.CreateDirectoryW(temp, attributes))
+    } catch (error) {
+      temp = undefined
+      throw error
+    } finally {
+      native.LocalFree(folderDescriptor)
+    }
+    // Before anything of the command's exists.
+    hardenSelf(native)
+    restricted = commandToken(native, token, { user, logon, sids: payload.sids })
+    job = killingJob(native)
     const systemRoot = lookup(process.env, 'SystemRoot') ?? 'C:\\Windows'
     const command = choosePowerShell(payload.command, {
       systemRoot,
@@ -820,30 +1091,62 @@ export function stage2({ environment = process.env } = {}) {
     })
     const environmentOfCommand = {
       ...without(payload.environment, PROFILE_VARIABLES),
-      ...profileVariables({ home, temp, user: userInfo().username, domain: lookup(process.env, 'COMPUTERNAME') ?? hostname() }),
+      ...profileVariables({ home, temp, user: userInfo().username, domain: computerName(native) }),
     }
-    const handles = standardHandles(native)
-    for (const handle of handles) if (handle !== null) native.SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+    if (lookup(environmentOfCommand, 'PATH') === undefined) environmentOfCommand.Path = systemPath(systemRoot)
+    // CreateProcess looks for a program named without a folder on this process's own PATH: the command's.
+    process.env.PATH = lookup(environmentOfCommand, 'PATH')
+    // Only the standard handles are inherited (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), not every inheritable handle.
+    const [, stdout, stderr] = standardHandles(native)
+    const handles = [payload.stdin === null ? null : BigInt(payload.stdin), stdout, stderr]
+    const inherited = [...new Set(handles.filter((handle) => handle !== null))]
+    for (const handle of inherited) native.SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+    let attributeList
+    if (inherited.length > 0) {
+      const size = Buffer.alloc(8)
+      native.InitializeProcThreadAttributeList(null, 1, 0, size)
+      attributeList = addressed(native, Buffer.alloc(Number(size.readBigUInt64LE(0))))
+      check(native, 'InitializeProcThreadAttributeList', native.InitializeProcThreadAttributeList(attributeList.buffer, 1, 0, size))
+      const list = Buffer.alloc(inherited.length * 8)
+      inherited.forEach((handle, index) => list.writeBigUInt64LE(BigInt(handle), index * 8))
+      attributeList.handles = list
+      check(native, 'UpdateProcThreadAttribute', native.UpdateProcThreadAttribute(attributeList.buffer, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, list.length, null, null))
+    }
+    const desktopName = addressed(native, wide(desktop.name))
+    const info = startupInfo(desktopName, handles, attributeList)
     const processInfo = Buffer.alloc(24)
     const line = wide(commandLine(command))
-    check(
-      native,
-      'CreateProcessAsUserW',
-      native.CreateProcessAsUserW(restricted, null, line, null, null, 1, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environmentBlock(environmentOfCommand), payload.cwd, startupInfo(native, undefined, handles), processInfo),
-    )
-    native.CloseHandle(pointerAt(processInfo, 8))
+    const block = environmentBlock(environmentOfCommand)
+    const flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | (attributeList === undefined ? 0 : EXTENDED_STARTUPINFO_PRESENT)
+    const created = native.CreateProcessAsUserW(restricted, null, line, null, null, inherited.length > 0 ? 1 : 0, flags, block, payload.cwd, info, processInfo)
+    const error = native.GetLastError()
+    if (attributeList !== undefined) {
+      native.DeleteProcThreadAttributeList(attributeList.buffer)
+      void attributeList.handles.length
+    }
+    void desktopName.buffer.length
+    if (created === 0) fail(`the command cannot be started (CreateProcessAsUserW, Windows error ${String(error)}), so it was not run`)
     const child = pointerAt(processInfo, 0)
+    const thread = pointerAt(processInfo, 8)
+    try {
+      startInJob(native, job, child, thread, 'the command')
+    } finally {
+      native.CloseHandle(thread)
+    }
     const code = waitFor(native, child)
     native.CloseHandle(child)
-    native.CloseHandle(restricted)
     return code
   } finally {
-    native.CloseHandle(token)
-    try {
-      rmSync(temp, { recursive: true, force: true, maxRetries: 3 })
-    } catch {
-      // Left in the account's own profile; nothing of the person's.
+    // What the command left running goes before its temp folder does.
+    if (job !== undefined) {
+      native.TerminateJobObject(job, FAILURE_STATUS)
+      native.CloseHandle(job)
     }
+    if (temp !== undefined && restricted !== undefined) removeAs(native, restricted, temp)
+    else if (temp !== undefined) rmSync(temp, { recursive: true, force: true })
+    if (restricted !== undefined) native.CloseHandle(restricted)
+    desktop?.close()
+    native.CloseHandle(token)
   }
 }
 

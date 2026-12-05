@@ -12,6 +12,7 @@ export declare const PROXY_USER: string
 export declare class RunnerError extends Error {}
 export interface RunnerOptions {
   account: string
+  group: string
   passwordFile: string
   node: string
   koffi: string
@@ -24,13 +25,13 @@ export interface Stage2Payload {
   command: string[]
   environment: Record<string, string>
   sids: string[]
+  stdin: string | null
 }
 export declare function isPlainWindowsPath(path: unknown): boolean
 export declare function decodeOptions(text: unknown): RunnerOptions
 export declare function parseDshArguments(args: readonly string[]): { writable: string[]; command: string[] }
 export declare function folderKey(path: string): string
 export declare function projectWriteSid(folder: string): string
-export declare function desktopSid(random?: Buffer): string
 export declare function isSid(text: unknown): boolean
 export declare function quoteArgument(word: string): string
 export declare function commandLine(argv: readonly string[], limit?: number): string
@@ -40,10 +41,11 @@ export declare function commandEnvironment(
   personal: Record<string, string | undefined>,
   facts: { writable: readonly string[]; network: RunnerOptions['network']; proxy: { port: number; secret: string } | undefined },
 ): Record<string, string>
-export declare function stage2Environment(personal: Record<string, string | undefined>, payload: object): Record<string, string>
-export declare function readPayload(environment: Record<string, string | undefined>): Stage2Payload
+export declare function stage2Environment(personal: Record<string, string | undefined>): Record<string, string>
+export declare function encodePayload(payload: object): Buffer
+export declare function readPayload(bytes: Uint8Array): Stage2Payload
 export declare function windowsPowerShell(systemRoot: string): string
 export declare function choosePowerShell(command: readonly string[], facts: { systemRoot: string; readable: (file: string) => boolean }): string[]
 export declare function profileVariables(facts: { home: string; temp: string; user: string; domain: string }): Record<string, string>
 export declare function runner(argv: readonly string[], facts?: { environment?: Record<string, string | undefined>; cwd?: string; script?: string }): number
-export declare function stage2(facts?: { environment?: Record<string, string | undefined> }): number
+export declare function stage2(): number

@@ -7,13 +7,20 @@
 // SHA-256 are built into the core (runner-digest.ts, written by scripts/windows-runner-digest.mjs), which installs it
 // and checks the installed one, as it does the guard plugin.
 //
-// Seams for the chunks after this one: setup's elevated helper makes the two accounts and WINDOWS_SANDBOX_GROUP with both
-// in it, keeps each account's password with DPAPI in the configuration folder (windowsSandboxAccounts names the files),
-// and grants the accounts read access to Fieldbook's Node, dsh and this runner, and FILE_READ_ATTRIBUTES alone on each
-// folder on the way to them in the profile, which Node's realpath looks at (W2); the session's ACLs grant each project
-// to WINDOWS_SANDBOX_GROUP (never to an account: the account's SID is one of the restricted token's, so a grant to it
-// would let every project's commands write there) and to projectWriteSid (W3); the patch's `sandbox` row and the
-// supervisor take this command when setup chose it (W5).
+// Seams for the chunks after this one:
+// - W2 (setup's elevated helper): the two accounts and WINDOWS_SANDBOX_GROUP with both in it; each account's password
+//   kept with DPAPI in the configuration folder (windowsSandboxAccounts names the files); read access for the accounts
+//   to Fieldbook's Node, dsh and this runner, and FILE_READ_ATTRIBUTES alone on each folder on the way to them in the
+//   profile, which Node's realpath looks at. Commands run at Low integrity, so the account's profile and HKCU are
+//   theirs to read only, but for the two places Windows keeps for Low programs, AppData\LocalLow and
+//   HKCU\Software\AppDataLow, which outlast a command: setup should take the accounts' write access there away (or
+//   leave nothing that reads them).
+// - W3 (the session's ACLs): each project granted to WINDOWS_SANDBOX_GROUP (never to an account: the account's SID is
+//   one of the restricted token's, so a grant to it would let every project's commands write there) and to
+//   projectWriteSid, and labelled Low integrity, inheritably, through the API (which carries the label down as it does a
+//   DACL; icacls does not); the protected names denied to the group. A folder Windows does not let commands write in
+//   needs both.
+// - W5: the patch's `sandbox` row and the supervisor take this command when setup chose it.
 import { createHash } from 'node:crypto'
 import { win32 } from 'node:path'
 import type { CommandsNetwork } from '../config.ts'
@@ -52,6 +59,8 @@ export interface WindowsRunnerOptions {
   readonly scriptPath: string
   /** koffi's folder in Fieldbook's copy of dsh (windowsKoffiFolder). */
   readonly koffiFolder: string
+  /** The local group both accounts are in (WINDOWS_SANDBOX_GROUP unless given). */
+  readonly group?: string | undefined
   /** The account without network of its own, and the one with it. */
   readonly accounts: { readonly offline: WindowsSandboxAccount; readonly online: WindowsSandboxAccount }
   /** The setting: `allow` runs commands as the online account, every other one as the offline account. */
@@ -100,6 +109,7 @@ export function windowsRunnerArgument(options: WindowsRunnerOptions): string {
   if (proxied && options.proxy === undefined) throw new Error('windowsRunnerCommand: per-site and every-site need the folder of the proxy ports.')
   const account = network === 'allow' ? options.accounts.online : options.accounts.offline
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$/.test(account.name)) throw new Error('windowsRunnerCommand: an account name must be a plain name of at most 20 characters.')
+  if (options.group !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(options.group)) throw new Error('windowsRunnerCommand: the group must be a plain name.')
   const paths: [string, string][] = [
     ['nodePath', options.nodePath],
     ['scriptPath', options.scriptPath],
@@ -111,6 +121,7 @@ export function windowsRunnerArgument(options: WindowsRunnerOptions): string {
   const value = {
     v: 1,
     account: account.name,
+    group: options.group ?? WINDOWS_SANDBOX_GROUP,
     passwordFile: account.passwordFile,
     node: options.nodePath,
     koffi: options.koffiFolder,
