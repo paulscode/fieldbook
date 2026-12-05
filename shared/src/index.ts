@@ -194,7 +194,7 @@ export type { NameConstraints, ServerCa, ServerCaProblem, ServerCaRead } from '.
 export { getHealth, parseHealth } from './outcrop/health.ts'
 export type { OutcropHealth } from './outcrop/health.ts'
 export { getStatus, parseStatus } from './outcrop/status.ts'
-export type { OutcropPreset, OutcropRequest, OutcropStatus, StatusOptions, TokenLimit } from './outcrop/status.ts'
+export type { OutcropLastSwitch, OutcropPreset, OutcropRequest, OutcropStatus, OutcropSwitch, OutcropSwitchRequest, StatusOptions, SwitchBy, TokenLimit } from './outcrop/status.ts'
 export { canRevokeItself, checkToken, revokeToken } from './outcrop/token.ts'
 export type { TokenCheck } from './outcrop/token.ts'
 export { capacityFromStatus, subagentLimit, UNREPORTED_CAPACITY } from './outcrop/limit.ts'

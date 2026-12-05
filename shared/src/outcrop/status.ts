@@ -33,6 +33,15 @@ export interface OutcropStatus {
     readonly context: number | null
     readonly images: boolean | null
     readonly kind: string | null
+    /**
+     * The ID of the model that runs (`qwen3.8-flash-next`, `qwen3.8-27b` for the dense preset); `model` stays the
+     * server's own name, the one to send. Null on servers older than the model choice.
+     */
+    readonly runningModel: string | null
+    /** The switch in progress, as the console tells it; null when none, or on older servers. */
+    readonly switch: OutcropSwitch | null
+    /** The last switch that ended; null when none, or on older servers. */
+    readonly lastSwitch: OutcropLastSwitch | null
   }
   readonly speed: {
     /** Tokens of prompt read each second, measured on requests that read at least 1,000 new tokens. */
@@ -45,7 +54,18 @@ export interface OutcropStatus {
     readonly atOnce: number | null
     /** How many conversations can take turns without their prompts being read again. */
     readonly keptReady: number | null
-    readonly cache: { readonly slots: number | null; readonly parked: number | null; readonly budgetMib: number | null }
+    readonly cache: {
+      readonly slots: number | null
+      readonly parked: number | null
+      readonly budgetMib: number | null
+      /**
+       * What one conversation kept ready takes of `budgetMib`, a few turns in: about baseMib + kibPerToken × tokens ÷
+       * 1024 MiB. Null when the server has no figure, or is older than the figure.
+       */
+      readonly perConversation: { readonly baseMib: number; readonly kibPerToken: number } | null
+      /** Conversations kept ready that take none of the budget (the one in use; a dense preset's slots); null when not said. */
+      readonly outsideBudget: number | null
+    }
     /** Conversations that asked for something recently: this token's, and everyone else's as a count. */
     readonly recent: { readonly yours: number | null; readonly others: number | null; readonly windowS: number | null }
   }
@@ -65,6 +85,14 @@ export interface OutcropStatus {
       readonly concurrency: TokenLimit
     }
     readonly requests: readonly OutcropRequest[] | null
+    /**
+     * Whether this token may switch the server's model now: `true`, or why not in the server's word (`scope`,
+     * `disabled`, `switching`, `not_ready`, `busy`, `others_recent`, or a newer one). Null on servers older than the
+     * switch, which cannot be asked to.
+     */
+    readonly maySwitch: true | string | null
+    /** This token's last request to switch, of the last 10 minutes, and what became of it; null when none. */
+    readonly switchRequest: OutcropSwitchRequest | null
   }
   readonly web: { readonly enabled: boolean | null }
 }
@@ -78,11 +106,64 @@ export type TokenLimit = number | null | 'unclear'
 
 export interface OutcropPreset {
   readonly name: string | null
+  /** The server's own name and the preset's (`qwen3.8-flash-next:dense`), whatever model the preset runs. */
   readonly model: string | null
   readonly context: number | null
   readonly running: boolean | null
   readonly isDefault: boolean | null
   readonly atOnce: number | null
+  /** The ID of the model it runs (`qwen3.8-27b`); null on older servers. */
+  readonly modelId: string | null
+  /** The model's short name: `Flash-Next`, `Dense`. */
+  readonly label: string | null
+  /** The preset's own description, from the server. */
+  readonly summary: string | null
+  /** Whether a switch to it could start: `true`, or why not in words (`not downloaded`); null when not said. */
+  readonly canRun: true | string | null
+  /** How many conversations it would keep ready if it ran. */
+  readonly keptReady: number | null
+  /** Its measured speeds: while it runs, or from when it last ran. */
+  readonly speed: { readonly readsTokS: number | null; readonly writesTokS: number | null }
+}
+
+/** Who started a switch, never a name: `you` (this token), `another app`, `the server` (the console, a schedule). */
+export type SwitchBy = 'you' | 'another app' | 'the server'
+
+/** A switch of the server's preset, while it runs. */
+export interface OutcropSwitch {
+  /** The preset it switches to. */
+  readonly to: string
+  readonly from: string | null
+  /** Seconds since 1970. */
+  readonly startedAt: number | null
+  /** About how long it takes, in seconds. */
+  readonly estimateS: number | null
+  /** `waiting`, `plan`, `hold`, `drain`, `stop`, `start`, `load`, `ready`, `restore`, or newer. */
+  readonly phase: string | null
+  readonly by: SwitchBy | null
+}
+
+/** The last switch that ended. */
+export interface OutcropLastSwitch {
+  readonly to: string
+  /** Seconds since 1970. */
+  readonly at: number | null
+  readonly by: SwitchBy | null
+  /** Whether it finished; null when not said. */
+  readonly ok: boolean | null
+  /** Why it failed, in one line. */
+  readonly error: string | null
+}
+
+/** This token's last request to switch. */
+export interface OutcropSwitchRequest {
+  readonly id: number | null
+  readonly to: string | null
+  readonly at: number | null
+  /** `waiting`, `taken`, `started`, `refused`, `failed`, `expired`, or newer. */
+  readonly state: string | null
+  /** Why it was refused or failed, in the server's word. */
+  readonly reason: string | null
 }
 
 /** One of this token's requests in flight. */
@@ -165,12 +246,21 @@ export function parseStatus(value: unknown): OutcropStatus {
       context: wholeOrNull(engine['context']),
       images: flag(engine['images']),
       kind: text(engine['kind']),
+      runningModel: text(engine['running_model']),
+      switch: switchOf(engine['switch']),
+      lastSwitch: lastSwitchOf(engine['last_switch']),
     },
     speed: { readsTokS: amount(speed['reads_tok_s']), writesTokS: amount(speed['writes_tok_s']) },
     conversations: {
       atOnce: wholeOrNull(conversations['at_once']),
       keptReady: wholeOrNull(conversations['kept_ready']),
-      cache: { slots: wholeOrNull(cache['slots']), parked: wholeOrNull(cache['parked']), budgetMib: amount(cache['budget_mib']) },
+      cache: {
+        slots: wholeOrNull(cache['slots']),
+        parked: wholeOrNull(cache['parked']),
+        budgetMib: amount(cache['budget_mib']),
+        perConversation: perConversationOf(cache['per_conversation']),
+        outsideBudget: wholeOrNull(cache['outside_budget']),
+      },
       recent: { yours: wholeOrNull(recent['yours']), others: wholeOrNull(recent['others']), windowS: amount(recent['window_s']) },
     },
     queue: { running: wholeOrNull(queue['running']), waiting: wholeOrNull(queue['waiting']) },
@@ -181,6 +271,12 @@ export function parseStatus(value: unknown): OutcropStatus {
       running: flag(preset['running']),
       isDefault: flag(preset['default']),
       atOnce: wholeOrNull(preset['at_once']),
+      modelId: text(preset['model_id']),
+      label: text(preset['label']),
+      summary: text(preset['summary']),
+      canRun: preset['can_run'] === true ? true : nonEmpty(preset['can_run']),
+      keptReady: wholeOrNull(preset['kept_ready']),
+      speed: { readsTokS: amount(record(preset['speed'])['reads_tok_s']), writesTokS: amount(record(preset['speed'])['writes_tok_s']) },
     })),
     you: {
       token: {
@@ -204,6 +300,8 @@ export function parseStatus(value: unknown): OutcropStatus {
         promptRead: wholeOrNull(request['prompt_read']),
         written: wholeOrNull(request['written']),
       })),
+      maySwitch: you['may_switch'] === true ? true : nonEmpty(you['may_switch']),
+      switchRequest: switchRequestOf(you['switch_request']),
     },
     web: { enabled: flag(record(status['web'])['enabled']) },
   }
@@ -211,4 +309,41 @@ export function parseStatus(value: unknown): OutcropStatus {
 
 function tokenLimit(value: unknown): TokenLimit {
   return value === null ? null : (wholeOrNull(value) ?? 'unclear')
+}
+
+const BY: ReadonlySet<string> = new Set(['you', 'another app', 'the server'])
+
+function byOf(value: unknown): SwitchBy | null {
+  return typeof value === 'string' && BY.has(value) ? (value as SwitchBy) : null
+}
+
+/** Text that says something: an empty string says nothing. */
+function nonEmpty(value: unknown): string | null {
+  const read = text(value)
+  return read === null || read.trim() === '' ? null : read
+}
+
+function switchOf(value: unknown): OutcropSwitch | null {
+  const to = isObject(value) ? nonEmpty(value['to']) : null
+  if (!isObject(value) || to === null) return null
+  return { to, from: nonEmpty(value['from']), startedAt: amount(value['started_at']), estimateS: amount(value['estimate_s']), phase: nonEmpty(value['phase']), by: byOf(value['by']) }
+}
+
+function lastSwitchOf(value: unknown): OutcropLastSwitch | null {
+  const to = isObject(value) ? nonEmpty(value['to']) : null
+  if (!isObject(value) || to === null) return null
+  return { to, at: amount(value['at']), by: byOf(value['by']), ok: flag(value['ok']), error: nonEmpty(value['error']) }
+}
+
+function switchRequestOf(value: unknown): OutcropSwitchRequest | null {
+  if (!isObject(value)) return null
+  return { id: wholeOrNull(value['id']), to: nonEmpty(value['to']), at: amount(value['at']), state: nonEmpty(value['state']), reason: nonEmpty(value['reason']) }
+}
+
+/** Both figures, or none: one alone says nothing of a conversation's size. */
+function perConversationOf(value: unknown): { readonly baseMib: number; readonly kibPerToken: number } | null {
+  const figures = record(value)
+  const baseMib = amount(figures['base_mib'])
+  const kibPerToken = amount(figures['kib_per_token'])
+  return baseMib === null || kibPerToken === null ? null : { baseMib, kibPerToken }
 }

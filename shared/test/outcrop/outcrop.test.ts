@@ -46,6 +46,36 @@ const FULL_STATUS = {
   web: { enabled: false },
 }
 
+/** What a preset of a server older than the model choice says of the newer fields: nothing. */
+const OLD_PRESET = { modelId: null, label: null, summary: null, canRun: null, keptReady: null, speed: { readsTokS: null, writesTokS: null } }
+
+/** The status of a server with the model choice (Outcrop's docs/CHAT-API.md), dense not running. */
+const CHOICE_STATUS = {
+  ...FULL_STATUS,
+  server: { version: '0.1.0', features: ['status', 'self-revoke', 'pairing', 'ca', 'switch'] },
+  engine: {
+    ...FULL_STATUS.engine,
+    running_model: 'qwen3.8-flash-next',
+    switch: null,
+    last_switch: { to: 'speed', at: 1794018960.4, by: 'the server', ok: true, error: null },
+  },
+  conversations: {
+    ...FULL_STATUS.conversations,
+    cache: { slots: 2, parked: 1, budget_mib: 8192, per_conversation: { base_mib: 450, kib_per_token: 20 }, outside_budget: 1 },
+  },
+  presets: [
+    {
+      name: 'speed', model: 'qwen3.8-flash-next:speed', model_id: 'qwen3.8-flash-next', label: 'Flash-Next', summary: 'Q2_0 pack', context: 262144,
+      running: true, default: true, at_once: 1, can_run: true, kept_ready: 3, speed: { reads_tok_s: 200, writes_tok_s: 44 },
+    },
+    {
+      name: 'dense', model: 'qwen3.8-flash-next:dense', model_id: 'qwen3.8-27b', label: 'Dense', summary: 'Qwen3.8-27B', context: 262144,
+      running: false, default: false, at_once: 1, can_run: 'not downloaded', kept_ready: 3, speed: { reads_tok_s: null, writes_tok_s: null },
+    },
+  ],
+  you: { ...FULL_STATUS.you, may_switch: 'scope', switch_request: { id: 12, to: 'dense', at: 1794019000, state: 'refused', reason: 'others_recent' } },
+}
+
 interface Answer {
   status: number
   body: string | Buffer
@@ -172,13 +202,19 @@ describe('getStatus', () => {
     expect(elsewhere).toEqual([])
     expect(status).toEqual({
       server: { version: '0.1.0', features: ['status', 'self-revoke'] },
-      engine: { state: 'ready', reason: '', since: 1794019006.2, preset: 'speed', model: 'qwen3.8-flash-next', context: 262144, images: true, kind: 'strata' },
+      // An Outcrop older than the model choice (0.1.0:4): what it does not send is null.
+      engine: { state: 'ready', reason: '', since: 1794019006.2, preset: 'speed', model: 'qwen3.8-flash-next', context: 262144, images: true, kind: 'strata', runningModel: null, switch: null, lastSwitch: null },
       speed: { readsTokS: 198, writesTokS: 44 },
-      conversations: { atOnce: 1, keptReady: 1, cache: { slots: 2, parked: 1, budgetMib: 4096 }, recent: { yours: 1, others: 0, windowS: 300 } },
+      conversations: {
+        atOnce: 1,
+        keptReady: 1,
+        cache: { slots: 2, parked: 1, budgetMib: 4096, perConversation: null, outsideBudget: null },
+        recent: { yours: 1, others: 0, windowS: 300 },
+      },
       queue: { running: 1, waiting: 0 },
       presets: [
-        { name: 'speed', model: 'qwen3.8-flash-next:speed', context: 262144, running: true, isDefault: true, atOnce: 1 },
-        { name: 'balanced', model: 'qwen3.8-flash-next:balanced', context: 131072, running: false, isDefault: false, atOnce: 1 },
+        { ...OLD_PRESET, name: 'speed', model: 'qwen3.8-flash-next:speed', context: 262144, running: true, isDefault: true, atOnce: 1 },
+        { ...OLD_PRESET, name: 'balanced', model: 'qwen3.8-flash-next:balanced', context: 131072, running: false, isDefault: false, atOnce: 1 },
       ],
       you: {
         token: { id: 'Ab12Cd34', name: 'your-laptop', scopes: ['inference'], expiresAt: null, networks: ['192.0.2.0/24'], rpm: null, concurrency: null },
@@ -196,6 +232,8 @@ describe('getStatus', () => {
             written: 0,
           },
         ],
+        maySwitch: null,
+        switchRequest: null,
       },
       web: { enabled: false },
     })
@@ -225,14 +263,68 @@ describe('getStatus', () => {
       you: { token: { scopes: ['inference', 3], concurrency: 2 }, requests: 'none' },
       web: [],
     })
-    expect(status.conversations).toEqual({ atOnce: null, keptReady: null, cache: { slots: null, parked: null, budgetMib: null }, recent: { yours: 1, others: null, windowS: null } })
+    expect(status.conversations).toEqual({ atOnce: null, keptReady: null, cache: { slots: null, parked: null, budgetMib: null, perConversation: null, outsideBudget: null }, recent: { yours: 1, others: null, windowS: null } })
     expect(status.queue).toEqual({ running: null, waiting: 0 })
-    expect(status.presets).toEqual([{ name: 'speed', model: null, context: null, running: null, isDefault: null, atOnce: 1 }])
+    expect(status.presets).toEqual([{ ...OLD_PRESET, name: 'speed', model: null, context: null, running: null, isDefault: null, atOnce: 1 }])
     expect(status.you.token).toMatchObject({ scopes: ['inference'], concurrency: 2, id: null })
     expect(status.you.requests).toBeNull()
     expect(status.web.enabled).toBeNull()
     expect(status.engine.state).toBeNull()
     expect(parseStatus('garbage').server).toEqual({ version: null, features: null })
+  })
+
+  it("reads the model choice's fields: the running model, the switch, each preset's model and figures, what this token may do", () => {
+    const status = parseStatus(CHOICE_STATUS)
+    expect(status.engine).toMatchObject({ model: 'qwen3.8-flash-next', runningModel: 'qwen3.8-flash-next', switch: null, lastSwitch: { to: 'speed', at: 1794018960.4, by: 'the server', ok: true, error: null } })
+    expect(status.conversations.cache).toEqual({ slots: 2, parked: 1, budgetMib: 8192, perConversation: { baseMib: 450, kibPerToken: 20 }, outsideBudget: 1 })
+    expect(status.presets?.[1]).toEqual({
+      name: 'dense',
+      model: 'qwen3.8-flash-next:dense',
+      context: 262144,
+      running: false,
+      isDefault: false,
+      atOnce: 1,
+      modelId: 'qwen3.8-27b',
+      label: 'Dense',
+      summary: 'Qwen3.8-27B',
+      canRun: 'not downloaded',
+      keptReady: 3,
+      speed: { readsTokS: null, writesTokS: null },
+    })
+    expect(status.presets?.[0]?.canRun).toBe(true)
+    expect(status.you.maySwitch).toBe('scope')
+    expect(status.you.switchRequest).toEqual({ id: 12, to: 'dense', at: 1794019000, state: 'refused', reason: 'others_recent' })
+    const switching = parseStatus({
+      ...CHOICE_STATUS,
+      engine: { ...CHOICE_STATUS.engine, state: 'switching', switch: { to: 'dense', from: 'speed', started_at: 1794019006.2, estimate_s: 27.5, phase: 'load', by: 'you' } },
+      you: { ...CHOICE_STATUS.you, may_switch: true },
+    })
+    expect(switching.engine.switch).toEqual({ to: 'dense', from: 'speed', startedAt: 1794019006.2, estimateS: 27.5, phase: 'load', by: 'you' })
+    expect(switching.you.maySwitch).toBe(true)
+  })
+
+  it('makes a malformed model-choice field null: a switch without its target, an unknown "by", half a cost figure', () => {
+    const status = parseStatus({
+      engine: { running_model: 7, switch: { from: 'speed', phase: 'load' }, last_switch: { to: '', at: 'then', by: 'Paul', ok: 'yes' } },
+      conversations: { cache: { per_conversation: { base_mib: 450 }, outside_budget: -1 } },
+      presets: [{ name: 'dense', can_run: false, kept_ready: 2.5, speed: 'fast', label: 3 }],
+      you: { may_switch: false, switch_request: 'none' },
+    })
+    expect(status.engine).toMatchObject({ runningModel: null, switch: null, lastSwitch: null })
+    expect(status.conversations.cache).toMatchObject({ perConversation: null, outsideBudget: null })
+    expect(status.presets?.[0]).toMatchObject({ canRun: null, keptReady: null, speed: { readsTokS: null, writesTokS: null }, label: null })
+    expect(status.you).toMatchObject({ maySwitch: null, switchRequest: null })
+    expect(parseStatus({ conversations: { cache: { per_conversation: { base_mib: -1, kib_per_token: 20 } } } }).conversations.cache.perConversation).toBeNull()
+    expect(parseStatus({ conversations: { cache: { per_conversation: { base_mib: '450', kib_per_token: 20 } } } }).conversations.cache.perConversation).toBeNull()
+    expect(parseStatus({ conversations: { cache: { per_conversation: [450, 20] } } }).conversations.cache.perConversation).toBeNull()
+    expect(parseStatus({ conversations: { cache: { outside_budget: 0 } } }).conversations.cache.outsideBudget).toBe(0)
+    expect(parseStatus({ engine: { last_switch: { to: 'dense', by: 'another app', ok: false, error: 'it did not load: speed runs again' } } }).engine.lastSwitch).toEqual({
+      to: 'dense',
+      at: null,
+      by: 'another app',
+      ok: false,
+      error: 'it did not load: speed runs again',
+    })
   })
 
   it.each([
