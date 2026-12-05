@@ -1,10 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fieldbookPaths } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { checkDshInstall, DshInstallError, installDsh, removeLeftovers } from '../src/install-dsh.ts'
+import { checkDshInstall, DshInstallError, installDsh, removeLeftovers, restoreSpawnHelper, spawnHelperOf } from '../src/install-dsh.ts'
 
 // A pin of the test's own: dsh and one dependency, and an optional package for another system.
 const LOCK = {
@@ -139,6 +139,27 @@ describe('whether an install is whole', () => {
     expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual(['node_modules/yaml/package.json is not as npm installed it.'])
     rmSync(join(target, '.fieldbook-files'))
     expect(await checkDshInstall(target, pinDir, '0.2.2-rc.5')).toEqual([`${target} has no list of its files (.fieldbook-files), so whether each is as npm installed it cannot be told.`])
+  })
+
+  it("on macOS, gives node-pty's spawn-helper the executable bit npm's skipped install script would, and finds one without it", async () => {
+    fakeNpm(NPM_THAT_INSTALLS)
+    const target = await install()
+    const helper = spawnHelperOf(target, 'darwin', 'arm64') ?? ''
+    expect(helper).toBe(join(target, 'node_modules', 'node-pty', 'prebuilds', 'darwin-arm64', 'spawn-helper'))
+    expect(spawnHelperOf(target, 'linux')).toBeUndefined()
+    mkdirSync(join(helper, '..'), { recursive: true })
+    writeFileSync(helper, 'helper')
+    chmodSync(helper, 0o644)
+    // Not on Linux: nothing there to restore, and nothing checked.
+    await restoreSpawnHelper(target, 'linux')
+    expect(statSync(helper).mode & 0o777).toBe(0o644)
+    const mac = spawnHelperOf(target, 'darwin') ?? ''
+    mkdirSync(join(mac, '..'), { recursive: true })
+    if (mac !== helper) writeFileSync(mac, 'helper')
+    chmodSync(mac, 0o644)
+    expect((await checkDshInstall(target, pinDir, '0.2.2-rc.5', 'darwin'))[0]).toMatch(/spawn-helper may not be run, so DeepSeek Harness's terminal cannot start commands\.$/)
+    await restoreSpawnHelper(target, 'darwin')
+    expect(statSync(mac).mode & 0o777).toBe(0o755)
   })
 
   it('is not an install of this pin when its lockfile is another, or it has none', async () => {

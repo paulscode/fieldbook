@@ -1,6 +1,7 @@
 // Installing the pinned dsh (PLAN §3.6 step 2, §3.7): `npm ci --ignore-scripts` of the pin's package.json and
 // package-lock.json, with the private Node's own npm and a cache of Fieldbook's own, into dsh/<version>/ in the
-// Fieldbook home. No package's install script runs (SPIKE.md §1: on Linux dsh needs none).
+// Fieldbook home. No package's install script runs (SPIKE.md §1: on Linux dsh needs none; on macOS the one thing
+// they would do, the executable bit of node-pty's spawn-helper, is done here: restoreSpawnHelper).
 //
 // npm installs into a folder beside the final one, which takes the final name only once npm has finished and the
 // install has been checked: so dsh/<version> is always a whole install, and a new pin can be installed beside an older
@@ -11,7 +12,7 @@
 // later check reads every file again against that list, and finds any file that is not on it.
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { copyFile, mkdir, readdir, readFile, rename, rm } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { resolveDshLauncher, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
@@ -39,9 +40,11 @@ interface LockPackage {
  * npm had installed it (DSH_FILES), with no other file beside them.
  * @returns what is wrong; nothing when it is whole.
  */
-export async function checkDshInstall(root: string, pinDir: string, version: string): Promise<string[]> {
+export async function checkDshInstall(root: string, pinDir: string, version: string, platform: NodeJS.Platform = process.platform): Promise<string[]> {
   const versions = await checkDshVersions(root, pinDir, version)
   if (versions.length > 0) return versions
+  const helper = spawnHelperOf(root, platform)
+  if (helper !== undefined && !(await isExecutable(helper))) return [`${helper.slice(root.length + 1)} may not be run, so DeepSeek Harness's terminal cannot start commands.`]
   let listed: string
   try {
     listed = await readFile(join(root, DSH_FILES), 'utf8')
@@ -151,12 +154,42 @@ export async function installDsh(options: InstallDshOptions): Promise<string> {
     await runNpm(options, partial)
     const problems = await checkDshVersions(partial, pinDir, version)
     if (problems.length > 0) throw new DshInstallError(`npm finished, but the install is not whole: ${problems.join(' ')}`)
+    await restoreSpawnHelper(partial)
     // The list of what npm installed, for every later check (checkDshInstall).
     await writeFileAtomic(join(partial, DSH_FILES), await filesList(partial, DSH_FILES), { mode: 0o600 })
     await replace(target, partial)
     return target
   } finally {
     await rm(partial, { recursive: true, force: true })
+  }
+}
+
+/**
+ * node-pty's helper on macOS, through which DeepSeek Harness's terminal starts commands: `prebuilds/darwin-<arch>/
+ * spawn-helper`, as dsh's own install script (dsh-subprocess-local's ensure-spawn-helper, which --ignore-scripts
+ * skips) finds it. `undefined` off macOS, where node-pty has none.
+ */
+export function spawnHelperOf(root: string, platform: NodeJS.Platform = process.platform, arch: string = process.arch): string | undefined {
+  return platform === 'darwin' ? join(root, 'node_modules', 'node-pty', 'prebuilds', `darwin-${arch}`, 'spawn-helper') : undefined
+}
+
+/**
+ * Give node-pty's helper its executable bit, on macOS, as dsh's skipped install script would: after npm has checked
+ * the package against the lockfile's integrity, and before the list of files is made (it holds contents, not modes).
+ */
+export async function restoreSpawnHelper(root: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+  const helper = spawnHelperOf(root, platform)
+  if (helper === undefined || !(await stat(helper).then((found) => found.isFile(), () => false))) return
+  await chmod(helper, 0o755)
+}
+
+async function isExecutable(file: string): Promise<boolean> {
+  try {
+    const found = await stat(file)
+    return found.isFile() && (found.mode & 0o111) === 0o111
+  } catch {
+    // No helper for this processor in the package: nothing to run.
+    return true
   }
 }
 
