@@ -66,6 +66,15 @@ async function sha256Of(files: readonly string[]): Promise<string[]> {
   return files.map((_file, index) => done[index % threads]?.[Math.floor(index / threads)] ?? '')
 }
 
+/**
+ * The pin's key for a platform's Node archive (pin.json, node.files): Node's own name in its archive's file name,
+ * `<os>-<arch>`, which is `win` where Node itself says `win32`, and the same as Node's names elsewhere (`linux-x64`,
+ * `darwin-arm64`).
+ */
+export function nodePinKey(platform: NodeJS.Platform = process.platform, arch: string = process.arch): string {
+  return `${platform === 'win32' ? 'win' : platform}-${arch}`
+}
+
 /** The list of a copy of Node's files as setup.sh writes it (filesList). */
 export function nodeFilesList(folder: string): Promise<string> {
   return filesList(folder, NODE_SUMS)
@@ -86,7 +95,7 @@ export async function checkNodeFiles(nodeDir: string, listSha256: string | undef
     return undefined
   }
   const problems: string[] = []
-  if (listSha256 === undefined) problems.push(`this Fieldbook knows no list of Node's files for ${process.platform}-${process.arch}, so it cannot tell that ${join(nodeDir, NODE_SUMS)} is Node's.`)
+  if (listSha256 === undefined) problems.push(`this Fieldbook knows no list of Node's files for ${nodePinKey()}, so it cannot tell that ${join(nodeDir, NODE_SUMS)} is Node's.`)
   else if (createHash('sha256').update(list).digest('hex') !== listSha256) problems.push(`${join(nodeDir, NODE_SUMS)} is not the list of the files of the Node that Fieldbook pins: it was changed.`)
   const lines = list.split('\n').filter((line) => line.trim() !== '')
   if (lines.length === 0) return [...problems, `${join(nodeDir, NODE_SUMS)} lists no files.`]

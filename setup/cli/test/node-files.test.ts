@@ -1,10 +1,11 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { checkNodeFiles, NODE_SUMS, nodeFilesList } from '../src/node-files.ts'
+import { nodeFilesSha256, type PinJson } from '../src/core.ts'
+import { checkNodeFiles, NODE_SUMS, nodeFilesList, nodePinKey } from '../src/node-files.ts'
 
 let root = ''
 beforeEach(() => {
@@ -67,5 +68,37 @@ describe("checking Fieldbook's copy of Node against the list setup.sh wrote", ()
 
   it('cannot tell without a list', async () => {
     expect(await checkNodeFiles(root, sha256(LIST()))).toBeUndefined()
+  })
+})
+
+describe("the pin's key for this computer's Node", () => {
+  const pin = JSON.parse(readFileSync(new URL('../../../pin/pin.json', import.meta.url), 'utf8')) as PinJson
+  const cases: [NodeJS.Platform, string, string][] = [
+    ['linux', 'x64', 'linux-x64'],
+    ['linux', 'arm64', 'linux-arm64'],
+    ['darwin', 'x64', 'darwin-x64'],
+    ['darwin', 'arm64', 'darwin-arm64'],
+    ['win32', 'x64', 'win-x64'],
+    ['win32', 'arm64', 'win-arm64'],
+  ]
+
+  it.each(cases)('is the name of the pinned archive for %s on %s', (platform, arch, key) => {
+    expect(nodePinKey(platform, arch)).toBe(key)
+    expect(pin.node.files[key]?.file).toMatch(new RegExp(`^node-v${pin.node.version.replaceAll('.', '\\.')}-${key}\\.(tar\\.xz|zip)$`))
+  })
+
+  it("finds the list's SHA-256 under that key, Windows's included, where Node itself says win32", () => {
+    const listed = (sha: string): { file: string; sha256: string; filesSha256: string } => ({ file: 'node.zip', sha256: 'archive', filesSha256: sha })
+    const withLists: PinJson = { ...pin, node: { ...pin.node, files: { 'linux-x64': listed('l'), 'darwin-x64': listed('dx'), 'darwin-arm64': listed('da'), 'win-x64': listed('w') } } }
+    expect(nodeFilesSha256(withLists, 'linux', 'x64')).toBe('l')
+    expect(nodeFilesSha256(withLists, 'darwin', 'x64')).toBe('dx')
+    expect(nodeFilesSha256(withLists, 'darwin', 'arm64')).toBe('da')
+    expect(nodeFilesSha256(withLists, 'win32', 'x64')).toBe('w')
+    expect(nodeFilesSha256(withLists, 'win32', 'arm64')).toBeUndefined()
+  })
+
+  it('is the platform this test runs on by default', () => {
+    expect(nodeFilesSha256(pin)).toBe(pin.node.files[nodePinKey()]?.filesSha256)
+    expect(nodePinKey()).toBe(nodePinKey(process.platform, process.arch))
   })
 })

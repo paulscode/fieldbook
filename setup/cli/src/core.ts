@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path'
 import { GUARD_PLUGIN_SOURCE, PIN_DIGEST, pinDigest, shellQuote, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { NODE_TRUST_VARIABLES } from './context.ts'
+import { nodePinKey } from './node-files.ts'
 
 /**
  * What pin.json says: the dsh and Node versions, and Node's archive for each platform, with, for Linux, the SHA-256 of
@@ -27,8 +28,8 @@ export interface PinJson {
 }
 
 /** The pin's SHA-256 of the list of Node's files on this computer's platform; `undefined` where it has none. */
-export function nodeFilesSha256(pin: PinJson): string | undefined {
-  return pin.node.files[`${process.platform}-${process.arch}`]?.filesSha256
+export function nodeFilesSha256(pin: PinJson, platform: NodeJS.Platform = process.platform, arch: string = process.arch): string | undefined {
+  return pin.node.files[nodePinKey(platform, arch)]?.filesSha256
 }
 
 /** The pin's files the core needs beside it: those its digest covers, and package.json, which npm installs from. */
