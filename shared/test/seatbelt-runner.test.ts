@@ -20,9 +20,10 @@ describe("seatbeltFolders: Fieldbook's folders, as the profile treats them", () 
       readableFolders: ['/Users/YOU/.local/share/fieldbook/node', '/Users/YOU/.local/share/fieldbook/dsh'],
       tempFolder: '/Users/YOU/.local/share/fieldbook/tmp',
     })
-    // A runtime folder in /tmp, which Linux's script empties whole, is hidden on its own here.
-    const inTmp = fieldbookPaths({ HOME: '/Users/YOU', XDG_RUNTIME_DIR: '/tmp/rt' }, { isPrivateFolder: () => true })
-    expect(inTmp.runDir.startsWith('/tmp/rt/fieldbook-')).toBe(true)
+    // A runtime folder outside the data folder (in /tmp, say, which Linux's script empties whole) is hidden on its own
+    // here. A folder that is not there, so that no link on the way is followed: /tmp is a link to /private/tmp on macOS.
+    const inTmp = fieldbookPaths({ HOME: '/Users/YOU', XDG_RUNTIME_DIR: '/no-such-folder/rt' }, { isPrivateFolder: () => true })
+    expect(inTmp.runDir.startsWith('/no-such-folder/rt/fieldbook-')).toBe(true)
     expect(seatbeltFolders(inTmp).hiddenFolders).toContain(inTmp.runDir)
     expect(seatbeltFolders(fieldbookPaths({ FIELDBOOK_HOME: '/srv/fb' }))).toEqual({
       hiddenFolders: ['/srv/fb/data', '/srv/fb/config', '/srv/fb/state', '/srv/fb/cache'],
