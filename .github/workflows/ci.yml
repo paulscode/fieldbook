@@ -1,8 +1,9 @@
 # Fieldbook's CI. While the repository is private its minutes are counted, so:
 #
 # - the light jobs run on every push, and on a pull request from a fork (one from this repository is already
-#   tested by the push of its branch): checks (type check, lint, shellcheck, unit tests, the setup bundle built twice
-#   and compared, the .vsix) and panel (the extension's Playwright tests);
+#   tested by the push of its branch): checks (type check, lint, shellcheck, unit tests, the setup bundle and the .vsix
+#   each built twice and compared, with their SHA256SUMS: scripts/release-artifacts.mjs) and panel (the extension's
+#   Playwright tests);
 # - the heavy jobs run on request: "Run workflow" (workflow_dispatch, choosing which), the label heavy-ci on a pull
 #   request (integration, with VS Code's tests, and privacy; again on each new commit while it is there), and a
 #   release's tag (v*: all of them). integration installs the pinned dsh and starts Outcrop's dev stack on its fake
@@ -111,20 +112,14 @@ jobs:
           SHELLCHECK="$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION/shellcheck" npm run lint:sh
       - name: Unit tests
         run: npm test
-      - name: The setup bundle, built twice, the same bytes
+      - name: The release's artifacts (the setup bundle and the .vsix), each built twice, the same bytes, and SHA256SUMS
         run: |
-          npm run build:setup
-          mkdir "$RUNNER_TEMP/first"
-          cp dist/fieldbook-setup-*-linux.tar.gz dist/fieldbook-setup-*-linux.tar.gz.sha256 "$RUNNER_TEMP/first/"
-          npm run build:setup
-          for first in "$RUNNER_TEMP"/first/*; do cmp "$first" "dist/$(basename "$first")"; done
-          cat dist/fieldbook-setup-*-linux.tar.gz.sha256
-      - name: The extension's .vsix
-        run: npm run package --workspace extension
+          npm run release:artifacts
+          cat dist/release/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vsix
-          path: extension/*.vsix
+          name: release-artifacts
+          path: dist/release/
           if-no-files-found: error
           retention-days: 5
 

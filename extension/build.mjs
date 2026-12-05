@@ -5,7 +5,8 @@
 //
 //   node build.mjs                 a development build, with source maps
 //   node build.mjs --production    what the .vsix carries: minified, no source maps
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import { build } from 'esbuild'
@@ -73,4 +74,11 @@ try {
 } catch (error) {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
   process.exit(1)
+}
+// Every file 644, or 755 where it runs, whatever the umask and the modes of the files copied: the .vsix keeps the
+// modes, and two builds on two computers must give the same bytes (scripts/release-artifacts.mjs).
+for (const entry of readdirSync(here('./dist'), { recursive: true, withFileTypes: true })) {
+  if (!entry.isFile()) continue
+  const file = join(entry.parentPath, entry.name)
+  chmodSync(file, statSync(file).mode & 0o100 ? 0o755 : 0o644)
 }
