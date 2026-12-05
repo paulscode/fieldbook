@@ -291,6 +291,20 @@
               exit 1
               ;;
           esac
+          # Neither the home folder nor one that holds it, nor one of Fieldbook's folders nor one that holds one: the
+          # session-folder rule, which Fieldbook checks by the session's folder as written; here by what each folder is (-ef),
+          # as the command starts, so that a link renamed on the way to the session's folder since gets nowhere.
+          for f in '/Users/YOU/.local/share/fieldbook' '/Users/YOU/.config/fieldbook' '/Users/YOU/.local/state/fieldbook' '/Users/YOU/.cache/fieldbook'; do
+            v=$f
+            while :; do
+              if [ "${v:-/}" -ef "$r" ]; then
+                printf 'fieldbook-sandbox: commands would be able to write in %s, which is or holds %s (the home folder, or a folder of Fieldbook itself), so the command was not run: open a session in the folder of the project itself\n' "$r" "$f" >&2
+                exit 1
+              fi
+              if [ -z "$v" ]; then break; fi
+              v=${v%/*}
+            done
+          done
           eval "w$w=\$r"
           w=$((w + 1))
           shift 3
@@ -434,7 +448,7 @@
   config:
     default: fieldbook
 
-# Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)
+# Fieldbook's guard: no tool runs in a session whose folder Fieldbook refuses, and the working directory moves to none (the supervisor is asked before each call); dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like); every call to an MCP server asks first; and goals keep Fieldbook's round limit
 - insert:
     - id: fieldbook-guard
       name: "/home/you/.local/share/fieldbook/core/dsh-plugins/fieldbook-guard.mjs"

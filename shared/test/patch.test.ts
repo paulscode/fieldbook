@@ -6,7 +6,7 @@ import { ConfigError, defaultConfig } from '../src/config.ts'
 import type { FieldbookConfig } from '../src/config.ts'
 import { generatePatch } from '../src/patch.ts'
 import { ALL_PRESET_IDS, FILE_LINKS_SENTENCE, GIT_READ_ONLY_SENTENCE, NETWORK_SENTENCE, PLAN_MODE_SECTION, presetPlugins, SUBAGENT_WAIT_SENTENCE } from '../src/presets.ts'
-import { allRules, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel } from '../src/rows.ts'
+import { allRules, GUARD_WHY, NOT_FOR_THIS_PANEL, NOTHING_ELSE_IS_CONTACTED, patchModel } from '../src/rows.ts'
 import type { PatchOptions } from '../src/rows.ts'
 import { fieldbookPaths } from '../src/paths.ts'
 import { sandboxFolders, sandboxRunnerCommand } from '../src/sandbox-runner.ts'
@@ -295,7 +295,7 @@ describe('the generated patch, as dsh reads it', () => {
     const inserts = entries(patch).filter((candidate) => candidate.insert !== undefined)
     expect(inserts).toHaveLength(2)
     expect(inserts[0]).toEqual({ insert: [{ id: 'fieldbook-guard', name: GUARD }] })
-    expect(patch).toContain(`# Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)\n- insert:\n    - id: fieldbook-guard\n      name: "${GUARD}"\n`)
+    expect(patch).toContain(`# ${GUARD_WHY}\n- insert:\n    - id: fieldbook-guard\n      name: "${GUARD}"\n`)
     // Every patch has it: none, or a path that is not absolute, is refused.
     expect(() => generatePatch(CONFIG, { ...OPTIONS, guardPlugin: undefined as unknown as string })).toThrow(/guardPlugin must be the absolute path/)
     for (const guardPlugin of ['', 'dsh-plugins/fieldbook-guard.mjs', '/home/you/a\nb.mjs']) {

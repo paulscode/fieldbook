@@ -88,6 +88,10 @@ export interface PatchModel {
   readonly webServer: string | undefined
 }
 
+/** What the guard plugin's row says it does (fieldbook-guard.mjs), above it in the patch. */
+export const GUARD_WHY =
+  "Fieldbook's guard: no tool runs in a session whose folder Fieldbook refuses, and the working directory moves to none (the supervisor is asked before each call); dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like); every call to an MCP server asks first; and goals keep Fieldbook's round limit"
+
 /** The id of the guard plugin's row. */
 export const GUARD_ROW_ID = 'fieldbook-guard'
 
@@ -321,10 +325,7 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
       {
         id: GUARD_ROW_ID,
         path: options.guardPlugin,
-        why:
-          guardConfig === undefined
-            ? "Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)"
-            : "Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like); and dsh's process alone trusts the server's own certificate authority, held to its fingerprint",
+        why: guardConfig === undefined ? GUARD_WHY : `${GUARD_WHY}; and dsh's process alone trusts the server's own certificate authority, held to its fingerprint`,
         ...(guardConfig === undefined ? {} : { config: guardConfig }),
       },
     ],

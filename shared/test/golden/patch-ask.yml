@@ -293,6 +293,25 @@
         done
         shift
         m=$((n - d))
+        # No folder commands may write in may be the home folder or hold it, nor be one of Fieldbook's own folders or hold
+        # one: the session-folder rule, which Fieldbook checks before a session is made and its guard before each tool call,
+        # by the session's folder as written. dsh's sandbox looks that path up again for each command, so a link renamed on
+        # the way to it meanwhile would give commands one of those folders: here each folder is compared, as the command
+        # starts, by what it is (-ef), with each of those folders and every folder above it.
+        for p in $writable; do
+          eval "from=\${$((m + p + 1))}"
+          for f in '/home/you' '/home/you/.local/share/fieldbook' '/home/you/.config/fieldbook' '/home/you/.local/state/fieldbook' '/home/you/.cache/fieldbook'; do
+            v=$f
+            while :; do
+              if [ "${v:-/}" -ef "$from" ]; then
+                printf 'fieldbook-sandbox: commands would be able to write in %s, which is or holds %s (the home folder, or a folder of Fieldbook itself), so the command was not run: open a session in the folder of the project itself\n' "$from" "$f" >&2
+                exit 1
+              fi
+              if [ -z "$v" ]; then break; fi
+              v=${v%/*}
+            done
+          done
+        done
         # readlink says what a link or a descriptor leads to. It is taken from the system's folders, never from PATH.
         readlink=''
         for r in /usr/bin/readlink /bin/readlink /run/current-system/sw/bin/readlink /run/current-system/profile/bin/readlink; do
@@ -454,7 +473,7 @@
   config:
     default: fieldbook
 
-# Fieldbook's guard: dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like)
+# Fieldbook's guard: no tool runs in a session whose folder Fieldbook refuses, and the working directory moves to none (the supervisor is asked before each call); dsh's own file tools ask the person before they change a file other programs run (.git, .vscode, .envrc and the like); every call to an MCP server asks first; and goals keep Fieldbook's round limit
 - insert:
     - id: fieldbook-guard
       name: "/home/you/.local/share/fieldbook/core/dsh-plugins/fieldbook-guard.mjs"
