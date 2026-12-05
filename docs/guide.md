@@ -212,8 +212,8 @@ posing as your server. Check the console again, or ask whoever runs the server.
 
 **Who trusts the authority.** It is not added to your system. Fieldbook's own requests trust it for your server alone.
 The agent trusts it for whatever it may sign: for the console's authority that is your server alone; for a StartOS
-root it is any site, and a command you allow to run outside the sandbox inherits that trust too. "HTTPS" in
-[`setup/README.md`](../setup/README.md) has the details.
+root it is any site. Only the agent's own process trusts it: the commands it runs do not, in the sandbox or outside
+it, even with Full access. "HTTPS" in [`setup/README.md`](../setup/README.md) has the details.
 
 **Plain HTTP** works, but your prompts, your code and the token then cross your network unencrypted, and another
 device on it could pose as the server: it could answer as the model, and the agent would act on what it says. Choose

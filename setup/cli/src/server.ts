@@ -155,14 +155,14 @@ export function describeFound(health: OutcropHealth): string {
 
 /**
  * What trusting the server's authority means, said where setup moves to it: Fieldbook's own requests trust it for the
- * server alone; dsh (one Node process) for whatever the authority may sign; sandboxed commands not at all (the sandbox
- * leaves NODE_EXTRA_CA_CERTS out); a command allowed to run outside the sandbox inherits it, which dsh cannot prevent.
+ * server alone; dsh (one Node process) for whatever the authority may sign, which Fieldbook's guard adds inside that
+ * process; the commands dsh runs not at all, in the sandbox or outside it: nothing of it is in their environment.
  */
 export function trustNote(limited: boolean): string {
   return limited
-    ? "The agent (dsh) trusts it for whatever it may sign, and its name constraints keep that to this server's names and addresses. Commands in the sandbox do not get it; a command you let run outside the sandbox inherits it (NODE_EXTRA_CA_CERTS)."
-    : 'The agent (dsh) trusts it for every site it may sign, and so does a command you let run outside the sandbox (it inherits NODE_EXTRA_CA_CERTS); commands in the sandbox do not get it.'
+    ? "The agent (dsh) trusts it for whatever it may sign, and its name constraints keep that to this server's names and addresses. The commands it runs do not trust it, in the sandbox or outside it."
+    : 'The agent (dsh) trusts it for every site it may sign. The commands it runs do not trust it, in the sandbox or outside it.'
 }
 
 /** The warning for an authority without name constraints that keep it to the server (a StartOS root). */
-export const UNLIMITED_NOTE = "This certificate authority is not limited to the server's names: whatever it signs, for any site, dsh and the commands you let run outside the sandbox will trust."
+export const UNLIMITED_NOTE = "This certificate authority is not limited to the server's names: whatever it signs, for any site, dsh will trust (the commands it runs will not)."

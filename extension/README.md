@@ -133,7 +133,8 @@ there, and only the ones still needed can be done: a computer where setup ran in
   (a refused message's `token` is left out of the log) or a file but dsh's credentials file. With web search on,
   pairing asks for the web tools too. A server whose HTTPS needs its certificate authority's fingerprint compared
   (setup cannot take pairing's word for an authority not limited to the server) has VS Code's own dialog show the
-  fingerprint setup gave; only "They are the same" runs setup again with it; otherwise the panel offers to compare again,
+  fingerprint setup gave, and say who trusts the authority: Fieldbook's requests for the server alone, the agent for
+  whatever it may sign, the commands it runs not at all; only "They are the same" runs setup again with it; otherwise the panel offers to compare again,
   or plain HTTP, after its own dialog. The server setup saved must have the name the person gave, or the check says so.
 - **3. Check**: what setup found, in plain words: the server answers (its preset and context), HTTPS or plain HTTP,
   this computer's token works (its name on the server, and what it may use; a token without the web tools while web

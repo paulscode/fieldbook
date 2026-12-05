@@ -278,7 +278,7 @@ describe('fieldbook doctor and the server\'s own certificate authority', () => {
           .join('\n')
       }
       expect(await line('https')).toBe(
-        `ok HTTPS with the server's own certificate authority (SHA-256 ${ca.sha256}), which Fieldbook's requests trust for 127.0.0.1:${new URL(httpsUrl()).port} alone\nThe agent (dsh) trusts it for whatever it may sign, and its name constraints keep that to this server's names and addresses. Commands in the sandbox do not get it; a command you let run outside the sandbox inherits it (NODE_EXTRA_CA_CERTS).`,
+        `ok HTTPS with the server's own certificate authority (SHA-256 ${ca.sha256}), which Fieldbook's requests trust for 127.0.0.1:${new URL(httpsUrl()).port} alone\nThe agent (dsh) trusts it for whatever it may sign, and its name constraints keep that to this server's names and addresses. The commands it runs do not trust it, in the sandbox or outside it.`,
       )
       expect(await line('server')).toMatch(/^ok The server answers: https:\/\/127\.0\.0\.1:\d+, Outcrop .*over HTTPS/)
       // The server signed by another authority now.

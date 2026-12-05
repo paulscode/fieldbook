@@ -142,12 +142,15 @@ for any site. Setup uses it by default, without putting anything in the system's
   alone), with its fingerprint, and the server's plain HTTP address, in `config.json`. The check before every start of
   the agent refuses an authority file that is not the one `config.json` names, or that others may change.
 - **Who trusts it.** Fieldbook's own requests (setup, doctor, status, uninstall, the extension's) add it to the
-  certificates the computer trusts, for the server's address alone. The agent, dsh, gets it as `NODE_EXTRA_CA_CERTS`,
-  which Node applies to every connection: dsh trusts it for whatever it may sign. For Outcrop's own authority that is
-  the server alone; for a StartOS root it is any site. Commands the agent runs in the sandbox do not get the variable
-  (the sandbox leaves it out, and the file is out of their sight). A command you let run outside the sandbox inherits
-  it, and so trusts the authority as dsh does: dsh gives such commands its own environment less only names that look
-  like secrets, and Fieldbook cannot have it leave this one out.
+  certificates the computer trusts, for the server's address alone. The agent, dsh, gets it from Fieldbook's guard:
+  the patch names the file and its fingerprint in the guard's row, and the guard, inside dsh's process, reads the
+  file, holds it to that fingerprint, and adds it to what that process trusts (Node's `tls.setDefaultCACertificates`)
+  before dsh connects to the server; dsh's web tools wait for it. Node applies it to every connection of that
+  process: dsh trusts it for whatever it may sign. For Outcrop's own authority that is the server alone; for a StartOS
+  root it is any site. Nothing of it is in dsh's environment (no `NODE_EXTRA_CA_CERTS`), so the commands the agent
+  runs do not trust it, in the sandbox or outside it, even with Full access; the sandbox still leaves the variable out,
+  should it ever be set, and the file is out of their sight there. A file that is not the one `config.json` names
+  stops the guard: dsh reports it as not loaded, and Fieldbook stops dsh before it is used.
 - A server whose certificate this computer already trusts (a public one, or an authority you added to the system)
   is used over HTTPS as it is, with no file of Fieldbook's.
 

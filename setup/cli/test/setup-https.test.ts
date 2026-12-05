@@ -176,7 +176,7 @@ describe.skipIf(!made)(`fieldbook setup, with a server that offers HTTPS with it
     expect(await main(['setup', '--dry-run', '--server', http, '--token-file', 'token', '--ca-sha256', fingerprint('limited').toLowerCase().replace(/:/g, '')], out)).toBe(EXIT.ok)
     expect(out.stdout).toContain(`✓ HTTPS: ${https()} answers, signed by the server's own certificate authority (SHA-256 ${fingerprint('limited')}), which Fieldbook's own requests trust for this server alone, never in the system's store`)
     // What it means, said as it is: dsh trusts it for what it may sign; the sandbox's commands not at all.
-    expect(out.stdout).toContain("The agent (dsh) trusts it for whatever it may sign, and its name constraints keep that to this server's names and addresses. Commands in the sandbox do not get it; a command you let run outside the sandbox inherits it (NODE_EXTRA_CA_CERTS).")
+    expect(out.stdout).toContain("The agent (dsh) trusts it for whatever it may sign, and its name constraints keep that to this server's names and addresses. The commands it runs do not trust it, in the sandbox or outside it.")
     expect(out.stdout).toMatch(/✓ The server accepts the token\. Would store it in /)
     expect(out.stdout).toContain(`Would write the server's certificate authority: SHA-256 ${fingerprint('limited')}, which its name constraints keep to 127.0.0.1`)
     expect(out.stdout).toContain(`Would write config.json: server ${https()}`)
@@ -189,7 +189,7 @@ describe.skipIf(!made)(`fieldbook setup, with a server that offers HTTPS with it
     const out = io()
     expect(await main(['setup', '--dry-run', '--server', http, '--token-file', 'token', '--ca-sha256', fingerprint('open')], out)).toBe(EXIT.ok)
     expect(out.stdout).toContain(`! ${UNLIMITED_NOTE}`)
-    expect(out.stdout).toContain('The agent (dsh) trusts it for every site it may sign, and so does a command you let run outside the sandbox')
+    expect(out.stdout).toContain('The agent (dsh) trusts it for every site it may sign. The commands it runs do not trust it, in the sandbox or outside it.')
     expect(out.stdout).toContain("not limited to the server's names (")
   })
 
