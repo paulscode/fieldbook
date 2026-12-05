@@ -212,6 +212,9 @@ describe('fieldbook doctor', () => {
     await main(['doctor'], { ...out, platform: 'darwin' })
     expect(out.stdout).toContain(`✗ The sandbox worked when setup ran, and does not now: The sandbox cannot start: ${SANDBOX_EXEC} is not on this Mac.`)
     expect(out.stdout).not.toMatch(/bubblewrap|bwrap|sockets/)
+    // Setup cannot record macOS's sandbox yet: doctor does not send the person to it.
+    expect(out.stdout).toContain("Fieldbook's setup cannot record macOS's sandbox yet")
+    expect(out.stdout).not.toMatch(/sandbox[^\n]*\n[^\n]*Run fieldbook setup again: it uses what works here/)
     // None recorded: what it found, and that commands are not kept off the network.
     await setUp(null)
     const none = io()

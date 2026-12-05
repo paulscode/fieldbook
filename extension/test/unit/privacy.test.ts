@@ -94,6 +94,9 @@ describe('the privacy panel', () => {
     expect(none).toMatchObject({ value: "can use the network, reach other programs on this Mac and read Fieldbook's token", tone: 'warning' })
     expect(none?.detail).toContain("macOS's sandbox did not hold Fieldbook's profile here (no sandbox-exec)")
     for (const each of [commands({ commandsNetwork: 'allow' }), none]) expect(each?.value).not.toMatch(/desktop session/)
+    // Local servers: only "Allowed" reaches them, and the other settings say so.
+    for (const network of ['ask', 'per-site', 'every-site'] as const) expect(commands({ commandsNetwork: network })?.detail).toContain('They cannot reach servers on this Mac either')
+    expect(commands({ commandsNetwork: 'allow' })?.detail).not.toContain('cannot reach servers')
   })
 
   it('says, in every line the check covers, that a check that failed does not vouch for it, and what it found', () => {

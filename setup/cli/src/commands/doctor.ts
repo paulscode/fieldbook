@@ -494,22 +494,28 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
  * write outside the project, a read of Fieldbook's files and a connection the setting does not allow, each refused:
  * checkSeatbelt), against what install.json says. Nothing to look for: the profile reaches no socket.
  */
+/**
+ * What doctor says to do on macOS, where setup does not yet record its sandbox (setup's macOS part is still to come):
+ * not "run fieldbook setup again", which would change nothing.
+ */
+const MAC_SETUP = "Fieldbook's setup cannot record macOS's sandbox yet (its macOS part is still to come), so running it again changes nothing here."
+
 async function seatbeltChecks(paths: FieldbookPaths, install: InstallRecord & { readonly sandbox: SeatbeltRecord | null }, config: FieldbookConfig | undefined): Promise<DoctorCheck[]> {
   const setting = config?.options.commandsNetwork ?? 'per-site'
   const found = await checkSeatbelt({ paths, nodePath: install.node.path, settings: [...new Set<CommandsNetwork>([setting, 'ask'])] })
   const words = describeSeatbelt(found)
   if (install.sandbox === null) {
-    if (found.kind === 'works') return [check('sandbox', 'warn', "macOS's sandbox works now, and Fieldbook does not use it yet.", "Run fieldbook setup again to use it: commands then reach the network only through Fieldbook's proxy, which asks you for each site.")]
+    if (found.kind === 'works') return [check('sandbox', 'warn', "macOS's sandbox works now, and Fieldbook does not use it yet.", MAC_SETUP)]
     const network = config !== undefined && config.options.commandsNetwork !== 'allow' ? ['config.json says commands reach the network only as "Commands and the network" allows, but without the sandbox nothing keeps them off it.'] : []
     return [check('sandbox', 'warn', words.headline, ...words.lines, ...network)]
   }
   const recordedUsable = install.sandbox.unusable?.[setting] === undefined
   const usableNow = found.kind === 'works' && found.unusable[setting] === undefined
   if (recordedUsable && !usableNow && throughProxy(setting) && found.kind === 'works' && found.unusable.ask === undefined) {
-    return [check('sandbox', 'warn', `Fieldbook's proxy worked in the sandbox when setup ran, and does not now: ${found.unusable[setting] ?? ''}`, 'Commands still run in the sandbox, with no network at all, from the next start of the agent. Run fieldbook setup again: it says what works here.')]
+    return [check('sandbox', 'warn', `Fieldbook's proxy worked in the sandbox when setup ran, and does not now: ${found.unusable[setting] ?? ''}`, 'Commands still run in the sandbox, with no network at all, from the next start of the agent.', MAC_SETUP)]
   }
   if (recordedUsable && !usableNow) {
-    return [check('sandbox', 'fail', `The sandbox worked when setup ran, and does not now: ${found.kind === 'works' ? (found.unusable[setting] ?? '') : words.headline}`, 'Every command the agent runs would fail, or run with less protection than Fieldbook says. Run fieldbook setup again: it uses what works here.')]
+    return [check('sandbox', 'fail', `The sandbox worked when setup ran, and does not now: ${found.kind === 'works' ? (found.unusable[setting] ?? '') : words.headline}`, 'Every command the agent runs would fail, or run with less protection than Fieldbook says.', MAC_SETUP)]
   }
   return [check('sandbox', words.ok ? 'ok' : 'warn', words.headline, ...words.lines)]
 }

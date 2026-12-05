@@ -247,6 +247,12 @@ function commandsLine(config: FieldbookConfig | undefined, install: InstallRecor
   }
 }
 
+/**
+ * On macOS every command shares this computer's own addresses, so no setting but "Allowed" lets one reach a server on
+ * it: not even one another command started (a dev server).
+ */
+const LOCAL_SERVERS = ' They cannot reach servers on this Mac either, one an earlier command started included: "Allowed" can.'
+
 /** "Agent commands" on macOS (DESIGN-platforms §3.5): the same settings, without a desktop session to reach. */
 function macCommandsLine(label: string, setting: FieldbookConfig['options']['commandsNetwork'], install: InstallRecord, runner: SandboxRunner | undefined, found: string): PrivacyLine {
   const hidden = "cannot read Fieldbook's token or reach other programs (macOS sandbox)"
@@ -263,11 +269,11 @@ function macCommandsLine(label: string, setting: FieldbookConfig['options']['com
   const effective = throughProxy(setting) && runner.proxy === undefined ? 'ask' : setting
   switch (effective) {
     case 'per-site':
-      return { id: 'commands', label, value: `ask before each new site · ${hidden}`, detail: `They reach the network only through Fieldbook's proxy, which asks you the first time a session reaches a site ("Ask per site").${found}`, tone: 'plain' }
+      return { id: 'commands', label, value: `ask before each new site · ${hidden}`, detail: `They reach the network only through Fieldbook's proxy, which asks you the first time a session reaches a site ("Ask per site").${LOCAL_SERVERS}${found}`, tone: 'plain' }
     case 'every-site':
-      return { id: 'commands', label, value: `reach every site on the internet without asking · ${hidden}`, detail: `Through Fieldbook's proxy ("Every site"): a command can send what it can read to any site. Hosts on your network are still asked about.${found}`, tone: 'warning' }
+      return { id: 'commands', label, value: `reach every site on the internet without asking · ${hidden}`, detail: `Through Fieldbook's proxy ("Every site"): a command can send what it can read to any site. Hosts on your network are still asked about.${LOCAL_SERVERS}${found}`, tone: 'warning' }
     case 'ask':
-      return { id: 'commands', label, value: `ask before using the network · ${hidden}`, detail: `They have no network: a command that needs it asks to run outside the sandbox ("Off").${found}`, tone: 'plain' }
+      return { id: 'commands', label, value: `ask before using the network · ${hidden}`, detail: `They have no network: a command that needs it asks to run outside the sandbox ("Off").${LOCAL_SERVERS}${found}`, tone: 'plain' }
     case 'allow':
       return { id: 'commands', label, value: `can use the network · ${hidden}`, detail: `"Allowed": against a misled model that is as good as no sandbox for what it can send out. Unix sockets, and so other programs on this Mac, stay out of reach.${found}`, tone: 'warning' }
   }
