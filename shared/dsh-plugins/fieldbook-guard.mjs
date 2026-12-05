@@ -38,7 +38,10 @@
 // this process trusts (tls.setDefaultCACertificates, on top of what Node trusts already). That reaches dsh's requests
 // to the server, fetch's and node:https's, in this process alone: nothing is put in the environment, so no command
 // dsh runs, in the sandbox or out of it, trusts the authority. A file that is not the one named stops the guard with
-// an error before anything else: dsh then reports the row as not activated, and Fieldbook stops dsh. Once the
+// an error before anything else: dsh then reports the row as not activated, and Fieldbook stops dsh. That stop is
+// Fieldbook's check after a start (lockdown.ts, checkRunning, which reads "did not activate" in dsh's output), not dsh's
+// own: dsh refuses to start only for a failed row of its required list, which is built into it and cannot name this
+// one. Until Fieldbook stops it, dsh cannot verify the server (nothing else trusts the authority). Once the
 // authority is trusted (or there is none), the guard provides SERVER_TRUST_SERVICE, which the row of Outcrop's web
 // tools waits for: dsh starts its rows all at once, and that row connects to the server as it starts.
 //
@@ -48,7 +51,8 @@
 // re-check and the syscall", dsh-fs-sandbox) and accepts it; the same holds here, for the same time between check
 // and write.
 import { createHash, X509Certificate } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
+import { Buffer } from 'node:buffer'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
 import { isAbsolute, relative, sep } from 'node:path'
 import process from 'node:process'
 import tls from 'node:tls'
@@ -100,7 +104,11 @@ export function readServerCa(named, { uid = process.getuid?.(), now = new Date()
     if (uid !== undefined && opened.uid !== uid) throw fail(`${file} belongs to another user.`)
     if ((opened.mode & 0o077) !== 0) throw fail(`${file} may be read or changed by others (mode ${(opened.mode & 0o777).toString(8)}).`)
     if (opened.size > MAX_CA_BYTES) throw fail(`${file} is larger than a certificate authority is.`)
-    const text = readFileSync(fd, 'utf8')
+    // At most one byte more than the limit, whatever the file grew to since its size was read.
+    const buffer = Buffer.alloc(MAX_CA_BYTES + 1)
+    const length = readSync(fd, buffer, 0, buffer.length, 0)
+    if (length > MAX_CA_BYTES) throw fail(`${file} is larger than a certificate authority is.`)
+    const text = buffer.subarray(0, length).toString('utf8')
     const blocks = text.match(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g) ?? []
     const rest = blocks.reduce((left, block) => left.replace(block, ''), text).trim()
     if (blocks.length !== 1 || rest !== '' || !blocks[0].startsWith('-----BEGIN CERTIFICATE-----')) throw fail(`${file} is not one certificate in PEM.`)

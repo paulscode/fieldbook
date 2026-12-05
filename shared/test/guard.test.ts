@@ -416,6 +416,28 @@ describe("the guard plugin: the server's own certificate authority, trusted insi
       expect(() => readServerCa({ file: at('wrong.pem'), sha256: other })).toThrow(/^Fieldbook's guard does not trust the server's certificate authority: .* Fieldbook stops dsh; run fieldbook setup again\.$/)
     })
 
+    it('refuses a file of another user, an authority not valid at the time it is read, one it cannot read, and a file larger than an authority is', () => {
+      const fingerprint = sha256(at('ca.pem'))
+      const file = kept('ca.pem', 'checks.pem')
+      const uid = process.getuid?.() ?? 0
+      expect(() => readServerCa({ file, sha256: fingerprint }, { uid: uid + 1 })).toThrow(/belongs to another user/)
+      // The test's authority is valid for two days from now.
+      const day = 24 * 60 * 60 * 1000
+      expect(() => readServerCa({ file, sha256: fingerprint }, { now: new Date(Date.now() + 10 * day) })).toThrow(/is not valid now/)
+      expect(() => readServerCa({ file, sha256: fingerprint }, { now: new Date(Date.now() - day) })).toThrow(/is not valid now/)
+      expect(readServerCa({ file, sha256: fingerprint }, { uid, now: new Date(Date.now() + day) })).toContain('BEGIN CERTIFICATE')
+      writeFileSync(at('garbled.pem'), '-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n', { mode: 0o600 })
+      expect(() => readServerCa({ file: at('garbled.pem'), sha256: fingerprint })).toThrow(/is not a certificate the guard can read/)
+      // One byte over 64 KiB: the PEM followed by spaces, which the reading would otherwise take as nothing.
+      writeFileSync(at('large.pem'), readFileSync(at('ca.pem'), 'utf8').padEnd(64 * 1024 + 1, ' '), { mode: 0o600 })
+      expect(() => readServerCa({ file: at('large.pem'), sha256: fingerprint })).toThrow(/is larger than a certificate authority is/)
+      writeFileSync(at('limit.pem'), readFileSync(at('ca.pem'), 'utf8').padEnd(64 * 1024, ' '), { mode: 0o600 })
+      expect(readServerCa({ file: at('limit.pem'), sha256: fingerprint })).toContain('BEGIN CERTIFICATE')
+      // A folder, or a device, at the path: not a plain file.
+      expect(() => readServerCa({ file: folder, sha256: fingerprint })).toThrow(/is not a plain file\./)
+      expect(() => readServerCa({ file: '/dev/null', sha256: fingerprint })).toThrow(/is not a plain file\./)
+    })
+
     it('stops before it listens on anything or provides the service, when the authority is not the one named', () => {
       const provided: unknown[] = []
       const listened: unknown[] = []
