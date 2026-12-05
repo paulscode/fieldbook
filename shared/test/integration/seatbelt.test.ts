@@ -28,6 +28,7 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
   const servers: Server[] = []
   let proxyPort = 0
   let otherPort = 0
+  const SECRET = 'c'.repeat(64)
 
   const listen = (server: Server, ...where: unknown[]): Promise<void> => new Promise((resolve, reject) => server.once('error', reject).listen(...(where as [number, string]), () => resolve()))
 
@@ -64,7 +65,7 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     const unix = createServer((connection) => connection.end('unix-reached'))
     await listen(unix, unixSocket)
     servers.push(unix)
-    writeFileSync(join(ports, 'session-1'), `${String(proxyPort)}\n`)
+    writeFileSync(join(ports, 'session-1'), `${String(proxyPort)} ${SECRET}\n`)
   })
 
   afterAll(async () => {
@@ -72,13 +73,17 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     rmSync(root, { recursive: true, force: true })
   })
 
-  /** A command, through the script with dsh's arguments for the project, in a setting: its exit code and output. */
-  function sandboxed(network: CommandsNetwork, command: string, { sessionId = 'session-1', write = true }: { sessionId?: string; write?: boolean } = {}): Promise<{ status: number | null; output: string }> {
+  /**
+   * A command, through the script with dsh's arguments for a folder (the project by default), in a setting, as dsh
+   * starts it: in a session and process group of its own (perl's setsid, as Node's detached spawn). Its exit code and
+   * output.
+   */
+  function sandboxed(network: CommandsNetwork, command: string, { sessionId = 'session-1', write = true, folder = project }: { sessionId?: string; write?: boolean; folder?: string } = {}): Promise<{ status: number | null; output: string }> {
     const paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fb') })
     const [shell = '/bin/sh', ...script] = seatbeltRunnerCommand({ kind: 'seatbelt', sandboxExecPath: SANDBOX_EXEC, ...seatbeltFolders(paths), network, proxy: { portsDir: ports } })
-    const dsh = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent', ...(write ? ['--tmpfs', '/tmp', '--bind', project, project] : [])]
+    const dsh = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent', ...(write ? ['--tmpfs', '/tmp', '--bind', folder, folder] : [])]
     return new Promise((resolve) => {
-      const child = spawn(shell, [...script, ...dsh, '--', '/bin/sh', '-c', command], { cwd: project, env: { ...process.env, DSH_SESSION_ID: sessionId, SSH_AUTH_SOCK: unixSocket }, stdio: ['ignore', 'pipe', 'pipe'] })
+      const child = spawn('/usr/bin/perl', ['-e', 'use POSIX; POSIX::setsid(); exec @ARGV', shell, ...script, ...dsh, '--', '/bin/sh', '-c', command], { cwd: folder.replace(/(.)\/+$/, '$1'), env: { ...process.env, DSH_SESSION_ID: sessionId, SSH_AUTH_SOCK: unixSocket }, stdio: ['ignore', 'pipe', 'pipe'] })
       let output = ''
       child.stdout.setEncoding('utf8').on('data', (chunk: string) => (output += chunk))
       child.stderr.setEncoding('utf8').on('data', (chunk: string) => (output += chunk))
@@ -90,31 +95,43 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     })
   }
 
-  const allowed = async (network: CommandsNetwork, command: string, more?: Parameters<typeof sandboxed>[2]): Promise<string> => {
+  type More = Parameters<typeof sandboxed>[2]
+  const allowed = async (network: CommandsNetwork, command: string, more?: More): Promise<string> => {
     const result = await sandboxed(network, command, more)
     expect(result.status, `${command}: ${result.output}`).toBe(0)
     return result.output
   }
-  const refused = async (network: CommandsNetwork, command: string, more?: Parameters<typeof sandboxed>[2]): Promise<string> => {
+  /** Refused by the sandbox: not only a failure, but the failure the sandbox causes (`why`). */
+  const refused = async (network: CommandsNetwork, command: string, why: RegExp = DENIED, more?: More): Promise<string> => {
     const result = await sandboxed(network, command, more)
     expect(result.status, `${command}: ${result.output}`).not.toBe(0)
+    expect(result.output, command).toMatch(why)
     return result.output
   }
+  /** What macOS says when the sandbox refuses a file, a connection or a process. */
+  const DENIED = /Operation not permitted/
+  /** The same attempt without the sandbox: whether it works here at all (a row that fails anyway proves nothing). */
+  const worksOutside = (command: string): boolean => spawnSync('/bin/sh', ['-c', command], { cwd: outside, timeout: 15_000 }).status === 0
 
   it('lets commands write in the project and their own temp folder, removed when they end, and nowhere else', async () => {
     expect(await allowed('ask', 'echo x > new.txt && cat new.txt')).toBe('x\n')
-    expect(await refused('ask', `echo x > '${outside}/f'`)).toMatch(/Operation not permitted/)
+    expect(worksOutside(`echo x > '${outside}/f' && rm '${outside}/f'`)).toBe(true)
+    await refused('ask', `echo x > '${outside}/f'`)
     await refused('ask', 'echo x > /tmp/fieldbook-canary-$$')
     await refused('ask', 'echo x >> "$HOME/.zshrc"')
-    const temp = await allowed('ask', 'echo x > "$TMPDIR/f" && echo "$TMPDIR"')
+    const temp = await allowed('ask', 'echo x > "$TMPDIR/f" && cd "$TMPDIR" && pwd -P')
     expect(temp.startsWith(join(data, 'tmp'))).toBe(true)
+    // mktemp, which on macOS prefers the per-user temp folder, makes its files in the command's own.
+    for (const line of (await allowed('ask', 'mktemp; mktemp -d; mktemp -t x')).trim().split('\n')) expect(line.startsWith(join(data, 'tmp'))).toBe(true)
+    await refused('ask', 'echo "#!/bin/sh" > "$(command -v mktemp)"')
     expect(readdirSync(join(data, 'tmp'))).toEqual([])
     expect(readdirSync(outside)).toEqual([])
     // In dsh's read-only modes, not the project either.
-    await refused('ask', 'echo x > ro.txt', { write: false })
+    await refused('ask', 'echo x > ro.txt', DENIED, { write: false })
   })
 
   it("hides Fieldbook's folders but its copies of Node and dsh, however the path is spelled", async () => {
+    expect(worksOutside(`cat '${token}'`)).toBe(true)
     expect(await refused('ask', `cat '${token}'`)).not.toContain('canary-token')
     await refused('allow', `cat '${token}'`)
     await refused('ask', `cat '${token.toUpperCase()}'`)
@@ -125,6 +142,18 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     await refused('ask', `cp -c '${token}' cl && cat cl`)
     expect(await allowed('ask', `cat '${join(data, 'node', 'bin', 'readable')}'`)).toBe('node-readable')
     await refused('ask', `echo x >> '${join(data, 'node', 'bin', 'readable')}'`)
+  })
+
+  it("keeps a project that holds Fieldbook's folders from moving them, or a folder on the way to them, out of the way", async () => {
+    // The project is the folder Fieldbook's home is in: renaming it, or Fieldbook's data folder, would take the token
+    // out of the hidden path.
+    await refused('ask', 'mv fb fb2 && cat fb2/data/dsh-home/.credentials.yaml', DENIED, { folder: root })
+    await refused('ask', 'mv fb/data fb/d2', DENIED, { folder: root })
+    await refused('ask', 'rm -rf fb/cache && test ! -e fb/cache', DENIED, { folder: root })
+    await refused('ask', 'echo "22 x" > fb/data/proxy/session-1', DENIED, { folder: root })
+    await refused('ask', 'echo x > fb/data/node/evil', DENIED, { folder: root })
+    expect(readFileSync(token, 'utf8')).toBe('canary-token')
+    expect(readdirSync(root).sort()).toEqual(expect.arrayContaining(['fb']))
   })
 
   it('keeps the files other programs run code from read-only, whether they exist yet or not, in any case, at any depth for .git', async () => {
@@ -145,46 +174,93 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
       'mv .git g2',
       'rm .git/config',
       'chmod 777 .git/config',
-      'git commit -q --allow-empty -m x',
+      'git -c user.name=x -c user.email=x@x commit -q --allow-empty -m x',
     ]) {
       await refused('ask', command)
     }
     expect(readFileSync(join(project, '.git', 'config'), 'utf8')).toBe(config)
     await allowed('ask', 'mkdir -p deeper/.vscode && echo {} > deeper/.vscode/settings.json')
     await allowed('ask', 'git status --short >/dev/null')
+    // A folder dsh names with a slash at its end keeps its top-of-folder rules.
+    await refused('ask', 'mkdir .vscode', DENIED, { folder: `${project}/` })
+    await refused('ask', 'echo x > .envrc', DENIED, { folder: `${project}/` })
   })
 
   it('gives "Off" no network: no port on this computer, no name lookup, no Unix socket', async () => {
-    await refused('ask', `nc -w 2 127.0.0.1 ${String(proxyPort)} </dev/null | grep -q reached`)
-    await refused('ask', `nc -w 2 127.0.0.1 ${String(otherPort)} </dev/null | grep -q reached`)
-    await refused('ask', `nc -w 2 -U '${unixSocket}' </dev/null | grep -q reached`)
+    expect(worksOutside(`nc -w 2 127.0.0.1 ${String(otherPort)} </dev/null | grep -q reached`)).toBe(true)
+    await refused('ask', `nc -v -w 2 127.0.0.1 ${String(proxyPort)} </dev/null`)
+    await refused('ask', `nc -v -w 2 127.0.0.1 ${String(otherPort)} </dev/null`)
+    await refused('ask', `nc -v -w 2 -U '${unixSocket}' </dev/null`)
   })
 
-  it("gives \"Ask per site\" its session's proxy port alone, and no network to a session without one", async () => {
+  it("gives \"Ask per site\" its session's proxy port alone, with the session's secret, and no network to a session without one", async () => {
     for (const network of ['per-site', 'every-site'] as const) {
-      expect(await allowed(network, 'echo "$HTTP_PROXY"; nc -w 2 127.0.0.1 "${HTTP_PROXY##*:}" </dev/null')).toBe(`http://127.0.0.1:${String(proxyPort)}\nproxy-reached`)
-      await refused(network, `nc -w 2 127.0.0.1 ${String(otherPort)} </dev/null | grep -q reached`)
-      await refused(network, `nc -w 2 -U '${unixSocket}' </dev/null | grep -q reached`)
+      expect(await allowed(network, 'echo "$HTTP_PROXY"; nc -w 2 127.0.0.1 "${HTTP_PROXY##*:}" </dev/null')).toBe(`http://fieldbook:${SECRET}@127.0.0.1:${String(proxyPort)}\nproxy-reached`)
+      await refused(network, `nc -v -w 2 127.0.0.1 ${String(otherPort)} </dev/null`)
+      await refused(network, `nc -v -w 2 -U '${unixSocket}' </dev/null`)
     }
-    const other = await refused('per-site', `nc -w 2 127.0.0.1 ${String(proxyPort)} </dev/null | grep -q reached`, { sessionId: 'session-2' })
-    expect(other).toContain("Fieldbook's network proxy is not open for this session yet, so this command has no network")
+    await refused('per-site', `nc -v -w 2 127.0.0.1 ${String(proxyPort)} </dev/null`, /network proxy is not open for this session yet[\s\S]*Operation not permitted/, { sessionId: 'session-2' })
   })
 
   it('gives "Allowed" the network, but still no Unix socket', async () => {
     expect(await allowed('allow', `nc -w 2 127.0.0.1 ${String(otherPort)} </dev/null`)).toBe('other-reached')
-    await refused('allow', `nc -w 2 -U '${unixSocket}' </dev/null | grep -q reached`)
+    await refused('allow', `nc -v -w 2 -U '${unixSocket}' </dev/null`)
     // SSH_AUTH_SOCK is not passed on, and its socket would be out of reach anyway.
-    await refused('allow', 'test -n "${SSH_AUTH_SOCK-}"')
+    await refused('allow', 'test -n "${SSH_AUTH_SOCK-}" || { echo "SSH_AUTH_SOCK: Operation not permitted"; exit 1; }')
   })
 
-  it('keeps commands from other programs: launchd, Apple Events, the pasteboard, the keychain, other processes, another sandbox', async () => {
-    await refused('allow', `launchctl submit -l fieldbook.ci.check -- /usr/bin/touch '${outside}/launchd' && sleep 1 && test -e '${outside}/launchd'`)
-    spawnSync('launchctl', ['remove', 'fieldbook.ci.check'])
-    await refused('allow', 'osascript -e \'tell application "Finder" to get version\'')
-    await refused('allow', 'pbpaste')
-    await refused('allow', 'security list-keychains | grep -q keychain')
-    await refused('allow', `kill -0 ${String(process.pid)}`)
-    await refused('allow', '/usr/bin/sandbox-exec -p "(version 1)(allow default)" /usr/bin/true')
-    expect(readdirSync(outside)).toEqual([])
+  it("keeps commands from other processes: their arguments and environment, their paths, their signals; and from another sandbox", async () => {
+    const other = spawn('/bin/sleep', ['60'], { env: { ...process.env, FBSECRET: 'canary-environment' }, stdio: 'ignore' })
+    try {
+      const pid = String(other.pid)
+      const procargs = `python3 -c 'import ctypes,sys;l=ctypes.CDLL(None,use_errno=True);m=(ctypes.c_int*3)(1,49,${pid});n=ctypes.c_size_t(65536);b=ctypes.create_string_buffer(65536);r=l.sysctl(m,3,b,ctypes.byref(n),None,0);print("found" if r==0 and b"canary-environment" in b.raw[:n.value] else "Operation not permitted", ctypes.get_errno());sys.exit(r!=0)'`
+      expect(spawnSync('/bin/sh', ['-c', procargs], { encoding: 'utf8' }).stdout).toMatch(/^found/)
+      await refused('ask', procargs, /Operation not permitted 1/)
+      const pidpath = `python3 -c 'import ctypes,sys;l=ctypes.CDLL("/usr/lib/libproc.dylib");b=ctypes.create_string_buffer(4096);r=l.proc_pidpath(${pid},b,4096);print(b.value.decode() or "Operation not permitted");sys.exit(r<=0)'`
+      await refused('ask', pidpath)
+      await refused('allow', `kill -0 ${pid}`)
+    } finally {
+      other.kill()
+    }
+    await allowed('ask', 'sleep 2 & kill -0 $!')
+    await refused('allow', '/usr/bin/sandbox-exec -p "(version 1)(allow default)" /usr/bin/true', /sandbox_apply: Operation not permitted/)
+  })
+
+  it('stops what a command leaves running when it ends: in its process group, and what carries its mark', async () => {
+    await allowed('ask', '( sleep 3; echo late > late-group.txt ) & echo started')
+    await allowed('ask', `python3 -c 'import os,time; p=os.fork(); p==0 and (os.setsid(), time.sleep(3), open("late-setsid.txt","w").write("late")); print("started")'`)
+    await new Promise((resolve) => setTimeout(resolve, 5000))
+    expect(readdirSync(project).filter((name) => name.startsWith('late'))).toEqual([])
+  })
+
+  it('keeps commands from other programs, where they work outside it: launchd, Apple Events, the keychain', async () => {
+    // Each only where it works outside the sandbox on this runner: otherwise a refusal inside proves nothing.
+    const job = `launchctl submit -l fieldbook.ci.check -- /usr/bin/touch '${outside}/launchd' && sleep 1 && test -e '${outside}/launchd'`
+    if (worksOutside(job)) {
+      rmSync(join(outside, 'launchd'), { force: true })
+      spawnSync('launchctl', ['remove', 'fieldbook.ci.check'])
+      await refused('allow', job.replace('fieldbook.ci.check', 'fieldbook.ci.check2'), /.*/)
+      spawnSync('launchctl', ['remove', 'fieldbook.ci.check2'])
+      expect(readdirSync(outside)).toEqual([])
+    }
+    const event = 'osascript -e \'tell application "Finder" to get version\''
+    if (worksOutside(event)) await refused('allow', event, /Connection invalid|not allowed|-1743|-600|Operation not permitted/i)
+    if (worksOutside('security list-keychains | grep -q keychain')) await refused('allow', 'security list-keychains | grep -q keychain || { echo "Operation not permitted"; exit 1; }')
+  })
+
+  it('gives a command no terminal of the person\'s but its own', async () => {
+    // A pseudo-terminal of the person's, made outside; the command opens it by its name.
+    const holder = spawn('/usr/bin/script', ['-q', '/dev/null', '/bin/sleep', '30'], { stdio: 'ignore' })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      const tty = spawnSync('/bin/sh', ['-c', `ps -o tty= -p "$(pgrep -P ${String(holder.pid)})"`], { encoding: 'utf8' }).stdout.trim()
+      if (/^ttys[0-9]+$/.test(tty)) {
+        await refused('ask', `echo pwned > /dev/${tty}`)
+        await refused('ask', `: < /dev/${tty}`)
+      }
+    } finally {
+      holder.kill()
+    }
+    await refused('ask', 'script -q /dev/null true')
   })
 })

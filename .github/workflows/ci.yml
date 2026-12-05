@@ -541,6 +541,12 @@ jobs:
           npx vitest run shared/test/proxy/network.test.ts -t 'on macOS'
       - name: The profile enforced by macOS's sandbox
         run: npx vitest run --config test/vitest.integration.config.ts shared/test/integration/seatbelt.test.ts
+      # An experiment, for the owner's decision on trustd in "Ask per site": HTTPS from Apple's curl and git through a
+      # proxy in the profile, with trustd out of reach and allowed. It prints a table (also in the job's summary) and
+      # does not fail the job.
+      - name: "Experiment: HTTPS through the proxy, with and without trustd"
+        continue-on-error: true
+        run: node scripts/macos-trustd-experiment.mjs
 
   gate:
     # Last, whatever happened: fails if a job failed or was cancelled, or if one this run needs was skipped. Which
