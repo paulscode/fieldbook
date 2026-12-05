@@ -16,9 +16,9 @@ later.
 - Your Outcrop server's name (the one in its console's address), and a way to approve this computer there: pairing
   (Connect → Pair a device in the console, or `outcrop pair` on the server), or a token made in the console under
   Tokens.
-- Worth having: `git` (Fieldbook's undo uses it) and, on Linux, `bwrap`, from the package `bubblewrap` (the sandbox for
-  the agent's commands). On macOS the sandbox is macOS's own, and git comes with Apple's command line tools
-  (`xcode-select --install`) or Homebrew.
+- Worth having: `git` (Fieldbook's undo uses it; undo is not available on macOS yet) and, on Linux, `bwrap`, from the
+  package `bubblewrap` (the sandbox for the agent's commands). On macOS the sandbox is macOS's own, and git comes with
+  Apple's command line tools (`xcode-select --install`) or Homebrew.
 
 ## Install
 

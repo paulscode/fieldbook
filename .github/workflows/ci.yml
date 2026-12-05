@@ -548,8 +548,8 @@ jobs:
           npx vitest run shared/test/proxy/network.test.ts -t 'on macOS'
       - name: The profile enforced by macOS's sandbox
         run: npx vitest run --config test/vitest.integration.config.ts shared/test/integration/seatbelt.test.ts
-      - name: The bootstrap's tests, with macOS's own tar, shasum and ps
-        run: npx vitest run setup/cli/test/bootstrap.test.ts
+      - name: The bootstrap's tests, with macOS's own tar, shasum and ps; the leftover processes, by ps
+        run: npx vitest run setup/cli/test/bootstrap.test.ts setup/cli/test/processes.test.ts
       - uses: ./.github/actions/outcrop-dev-stack
         with:
           ref: ${{ env.OUTCROP_REF }}

@@ -522,9 +522,9 @@ folder, but can use the network, reach your desktop session and read Fieldbook's
 Where the sandbox works but cannot run Fieldbook's proxy, "Ask per site" becomes "Off", and setup says so.
 
 **On a Mac** the sandbox is macOS's own (Seatbelt, run by `/usr/bin/sandbox-exec`), with a profile of Fieldbook's
-that denies by default. Setup and `fieldbook doctor` try it in each network setting, and count it as working only
-when a write outside the project, a read of Fieldbook's files and a connection the setting does not allow are each
-refused. There is nothing to install or fix with `sudo`. Two differences from Linux: commands share the Mac's own
+that denies by default. Setup tries it in each network setting, and `fieldbook doctor` in the one in use and "Off";
+each counts it as working only when a write outside the project, a read of Fieldbook's files and a connection the
+setting does not allow are each refused. There is nothing to install or fix with `sudo`. Two differences from Linux: commands share the Mac's own
 addresses, so in "Off", "Ask per site" and "Every site" they cannot reach servers on this Mac (one a command started
 earlier included); "Allowed" can. And Apple marks `sandbox-exec` as deprecated, so each run of setup or doctor checks
 that it still works.
