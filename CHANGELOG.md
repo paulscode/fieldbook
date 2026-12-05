@@ -1,0 +1,20 @@
+# Changelog
+
+What changed in each release of Fieldbook. The setup bundle and the VS Code extension are released together, with
+one version.
+
+## 0.1.0 (not released yet)
+
+The first release, for Linux on x86-64 and arm64, with DeepSeek Harness 0.2.2-rc.5 on Node 24.22.3.
+
+- **Setup:** installs a pinned copy of DeepSeek Harness, checked against its lockfile, connects it to your Outcrop
+  server by pairing or with a token, moves to the server's HTTPS once you have confirmed its certificate authority,
+  checks that the agent can reach that server and nothing else, and adds the `fieldbook` command (`run`, `doctor`,
+  `web`, `update`, `uninstall`).
+- **The extension:** a panel in the secondary side bar, with sessions you can reopen; Edit this folder, Ask before
+  edits, Plan and, behind its setting, Full access; a status line that says what the server is doing; Review and Undo
+  for each turn, with git; context from files, selections and problems; goals, subagents and chats; web search per folder.
+- **The first run in the panel:** install, connect and check, with the same setup as the command line.
+- **Privacy:** where the sandbox can start (it needs bubblewrap), commands can change files only in the folder, and
+  reach the network only through Fieldbook's proxy, which asks per site unless you chose "Every site"; a session in
+  Full access has no sandbox. Doctor and the Privacy panel say what was checked.

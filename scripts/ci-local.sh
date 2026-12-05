@@ -5,8 +5,8 @@
 #   scripts/ci-local.sh [--heavy] [--no-install] [--keep]
 #
 # Without options, the light jobs, those GitHub runs on every push:
-#   checks   the pinned Node, npm ci, type check, lint, shellcheck, unit tests, the setup bundle built twice and
-#            compared byte for byte, the extension's .vsix
+#   checks   the pinned Node, npm ci, type check, lint, shellcheck, unit tests, the setup bundle and the extension's
+#            .vsix each built twice and compared byte for byte, with their SHA256SUMS (scripts/release-artifacts.mjs)
 #   panel    the extension's Playwright panel tests (Chromium)
 # With --heavy, also those GitHub runs on request:
 #   integration  npm run test:integration against the pinned dsh and an Outcrop server (the contract tests among them)
@@ -152,24 +152,6 @@ check_shellcheck() {
   npm run lint:sh
 }
 
-# The setup bundle, built twice: the two archives must be the same bytes.
-reproducible_bundle() {
-  npm run build:setup || return 1
-  mkdir -p "$RUN/bundle-1" && cp dist/fieldbook-setup-*-linux.tar.gz dist/fieldbook-setup-*-linux.tar.gz.sha256 "$RUN/bundle-1/" || return 1
-  npm run build:setup || return 1
-  for first in "$RUN"/bundle-1/*; do
-    cmp "$first" "dist/$(basename "$first")" || return 1
-  done
-  cat dist/fieldbook-setup-*-linux.tar.gz.sha256
-  echo 'both builds are the same bytes'
-}
-
-package_vsix() {
-  rm -f extension/*.vsix
-  npm run package --workspace extension || return 1
-  ls -l extension/*.vsix
-}
-
 # The pinned dsh, installed as setup installs it, unless FIELDBOOK_DSH_ROOT names one.
 install_dsh() {
   mkdir -p "$RUN/dsh" && cp pin/package.json pin/package-lock.json "$RUN/dsh/" || return 1
@@ -207,8 +189,7 @@ step typecheck npm run typecheck
 step lint npm run lint
 step lint-sh check_shellcheck
 step unit npm test
-step bundle reproducible_bundle
-step vsix package_vsix
+step artifacts npm run release:artifacts
 
 job panel
 step playwright env CI=1 npm run test:panel --workspace extension

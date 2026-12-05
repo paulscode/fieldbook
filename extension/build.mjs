@@ -5,7 +5,8 @@
 //
 //   node build.mjs                 a development build, with source maps
 //   node build.mjs --production    what the .vsix carries: minified, no source maps
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import { build } from 'esbuild'
@@ -64,10 +65,20 @@ writeFileSync(
 )
 // The notice for text Fieldbook copies from DeepSeek Harness (shared/src/presets.ts), which the host bundle may carry.
 copyFileSync(here('../THIRD_PARTY_NOTICES.md'), here('./dist/THIRD_PARTY_NOTICES.md'))
+// The changelog, one for the setup bundle and the extension, which the .vsix carries for the Marketplace's Changelog
+// tab (npm run package names it).
+copyFileSync(here('../CHANGELOG.md'), here('./dist/CHANGELOG.md'))
 // Setup, which the first run in the panel runs (setup.sh, then the core it hands over to).
 try {
   makeSetupFolder(here('./dist/setup'))
 } catch (error) {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
   process.exit(1)
+}
+// Every file 644, or 755 where it runs, whatever the umask and the modes of the files copied: the .vsix keeps the
+// modes, and two builds on two computers must give the same bytes (scripts/release-artifacts.mjs).
+for (const entry of readdirSync(here('./dist'), { recursive: true, withFileTypes: true })) {
+  if (!entry.isFile()) continue
+  const file = join(entry.parentPath, entry.name)
+  chmodSync(file, statSync(file).mode & 0o100 ? 0o755 : 0o644)
 }

@@ -16,6 +16,7 @@
   "scripts": {
     "build": "npm run build --workspaces --if-present",
     "build:setup": "node scripts/build-setup.mjs",
+    "release:artifacts": "node scripts/release-artifacts.mjs",
     "typecheck": "npm run typecheck --workspaces --if-present && tsc -p test/tsconfig.json",
     "lint": "eslint .",
     "lint:sh": "node scripts/lint-sh.mjs",

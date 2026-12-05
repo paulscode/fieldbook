@@ -1,15 +1,19 @@
 # Fieldbook's CI. While the repository is private its minutes are counted, so:
 #
 # - the light jobs run on every push, and on a pull request from a fork (one from this repository is already
-#   tested by the push of its branch): checks (type check, lint, shellcheck, unit tests, the setup bundle built twice
-#   and compared, the .vsix) and panel (the extension's Playwright tests);
+#   tested by the push of its branch): checks (type check, lint, shellcheck, unit tests, the setup bundle and the .vsix
+#   each built twice and compared, with their SHA256SUMS: scripts/release-artifacts.mjs) and panel (the extension's
+#   Playwright tests);
 # - the heavy jobs run on request: "Run workflow" (workflow_dispatch, choosing which), the label heavy-ci on a pull
 #   request (integration, with VS Code's tests, and privacy; again on each new commit while it is there), and a
-#   release's tag (v*: all of them). integration installs the pinned dsh and starts Outcrop's dev stack on its fake
+#   release (v* tags: all of them, through release.yml, which calls this workflow as the release's gate; a tag
+#   starts no run of its own here). integration installs the pinned dsh and starts Outcrop's dev stack on its fake
 #   engine, from a pinned commit; privacy traces the agent's connections through a session (strace); vscode runs the
 #   extension's tests in VS Code; setup-matrix runs the clean-machine test (test/vm/run.sh) on each distribution, in
 #   a KVM virtual machine on the runner; arm64 runs the checks on an arm64 runner.
 # - dsh_pin_gate runs the gate for moving the dsh pin: the contract tests (in integration) and privacy.
+# - gate runs last, always: it fails if a job failed or was cancelled, or if one the run needs was skipped (release.yml
+#   names those it needs; a push needs checks and panel; Run workflow, those ticked).
 #
 # scripts/ci-local.sh runs the same jobs locally (test/README.md, "CI"). No job uses a secret: the dev stack's token
 # is made in the job.
@@ -17,7 +21,6 @@ name: ci
 on:
   push:
     branches: ['**']
-    tags: ['v*']
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
@@ -55,6 +58,47 @@ on:
         type: string
         default: aa84c386a792e814de96de2048558281a7b874fa
 
+  # release.yml's gate: the same inputs as Run workflow, with the same names, so that every job's condition reads both.
+  workflow_call:
+    inputs:
+      light:
+        description: The light jobs (checks, panel)
+        type: boolean
+        default: true
+      integration:
+        description: The integration tests against the pinned dsh and Outcrop's dev stack (and VS Code's gateway suite, with vscode)
+        type: boolean
+        default: true
+      privacy:
+        description: The privacy test, the agent's connections traced through a session
+        type: boolean
+        default: true
+      dsh_pin_gate:
+        description: The gate for moving the dsh pin, whatever is ticked above - the contract tests (integration) and privacy
+        type: boolean
+        default: false
+      vscode:
+        description: The extension's tests in VS Code
+        type: boolean
+        default: true
+      setup_matrix:
+        description: The clean-machine test on each distribution, in KVM virtual machines (long)
+        type: boolean
+        default: false
+      arm64:
+        description: The checks on an arm64 runner (ubuntu-24.04-arm)
+        type: boolean
+        default: false
+      outcrop_ref:
+        description: The commit of paulscode/outcrop whose dev stack the integration tests use
+        type: string
+        default: aa84c386a792e814de96de2048558281a7b874fa
+      # For the caller alone: the jobs that must succeed for the gate job to pass (a skipped one fails it).
+      required:
+        description: The jobs that must succeed, by name, separated by spaces
+        type: string
+        default: ''
+
 permissions:
   contents: read
 
@@ -66,8 +110,9 @@ defaults:
 
 # A new run of a branch or pull request cancels the one before it. A pull request's label other than heavy-ci starts
 # a run with no job in it, which must not cancel a heavy run going on: it has a group of its own.
+# Called by release.yml, github.workflow is "release": its runs of this workflow have a group of their own.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'heavy-ci') && format('-{0}', github.run_id) || '' }}
+  group: ${{ github.workflow }}-ci-${{ github.event_name }}-${{ github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'heavy-ci') && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -111,20 +156,14 @@ jobs:
           SHELLCHECK="$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION/shellcheck" npm run lint:sh
       - name: Unit tests
         run: npm test
-      - name: The setup bundle, built twice, the same bytes
+      - name: The release's artifacts (the setup bundle and the .vsix), each built twice, the same bytes, and SHA256SUMS
         run: |
-          npm run build:setup
-          mkdir "$RUNNER_TEMP/first"
-          cp dist/fieldbook-setup-*-linux.tar.gz dist/fieldbook-setup-*-linux.tar.gz.sha256 "$RUNNER_TEMP/first/"
-          npm run build:setup
-          for first in "$RUNNER_TEMP"/first/*; do cmp "$first" "dist/$(basename "$first")"; done
-          cat dist/fieldbook-setup-*-linux.tar.gz.sha256
-      - name: The extension's .vsix
-        run: npm run package --workspace extension
+          npm run release:artifacts
+          cat dist/release/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vsix
-          path: extension/*.vsix
+          name: release-artifacts
+          path: dist/release/
           if-no-files-found: error
           retention-days: 5
 
@@ -453,3 +492,55 @@ jobs:
         run: npm test
       - name: The setup bundle
         run: npm run build:setup && cat dist/fieldbook-setup-*-linux.tar.gz.sha256
+
+  gate:
+    # Last, whatever happened: fails if a job failed or was cancelled, or if one this run needs was skipped. Which
+    # jobs are needed: those release.yml names (required); on a push, checks and panel; by Run workflow, those ticked.
+    # A pull request needs none by name, since which of its jobs run depends on its label and fork; where none of its
+    # jobs ran (a label other than heavy-ci, a branch of this repository), the gate does not run either.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}
+    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job that ran succeeded, and every one needed ran
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          REQUIRED: ${{ inputs.required }}
+          LIGHT: ${{ inputs.light }}
+          INTEGRATION: ${{ inputs.integration }}
+          PRIVACY: ${{ inputs.privacy }}
+          PIN_GATE: ${{ inputs.dsh_pin_gate }}
+          VSCODE: ${{ inputs.vscode }}
+          SETUP_MATRIX: ${{ inputs.setup_matrix }}
+          ARM64: ${{ inputs.arm64 }}
+        run: |
+          required=${REQUIRED:-}
+          if [ -z "$required" ]; then
+            case $EVENT in
+              push) required='checks panel' ;;
+              workflow_dispatch)
+                if [ "$LIGHT" = true ]; then required="$required checks panel"; fi
+                if [ "$INTEGRATION" = true ] || [ "$PIN_GATE" = true ]; then
+                  required="$required integration"
+                elif [ "$VSCODE" = true ]; then
+                  required="$required vscode"
+                fi
+                if [ "$PRIVACY" = true ] || [ "$PIN_GATE" = true ]; then required="$required privacy"; fi
+                if [ "$SETUP_MATRIX" = true ]; then required="$required setup-matrix"; fi
+                if [ "$ARM64" = true ]; then required="$required arm64"; fi
+                ;;
+            esac
+          fi
+          failed=0
+          for job in $(jq -r 'keys[]' <<< "$RESULTS"); do
+            result=$(jq -r --arg j "$job" '.[$j].result' <<< "$RESULTS")
+            echo "$job: $result"
+            case $result in failure | cancelled) failed=1 ;; esac
+          done
+          for job in $required; do
+            result=$(jq -r --arg j "$job" '.[$j].result // "unknown"' <<< "$RESULTS")
+            if [ "$result" != success ]; then echo "$job is needed, and it is $result."; failed=1; fi
+          done
+          exit "$failed"

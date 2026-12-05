@@ -10,12 +10,28 @@
     "type": "git",
     "url": "https://github.com/paulscode/fieldbook"
   },
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#24574f",
+    "theme": "dark"
+  },
+  "pricing": "Free",
   "engines": {
     "vscode": "^1.106.0"
   },
   "categories": [
     "AI",
     "Chat"
+  ],
+  "keywords": [
+    "agent",
+    "coding agent",
+    "self-hosted",
+    "local model",
+    "privacy",
+    "sandbox",
+    "DeepSeek Harness",
+    "Outcrop"
   ],
   "main": "./dist/extension.js",
   "extensionKind": [
@@ -487,7 +503,7 @@
     "build": "node build.mjs",
     "typecheck": "tsc -p tsconfig.json && tsc -p src/webview/tsconfig.json && tsc -p test/panel/tsconfig.json",
     "vscode:prepublish": "node build.mjs --production",
-    "package": "vsce package --no-dependencies",
+    "package": "vsce package --no-dependencies --changelog-path dist/CHANGELOG.md",
     "test:vscode": "node test/vscode/run.mjs",
     "test:panel": "playwright test -c test/panel/playwright.config.ts"
   },

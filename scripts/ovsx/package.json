@@ -1,0 +1,7 @@
+{
+  "name": "fieldbook-release-ovsx",
+  "private": true,
+  "description": "The Open VSX command line that .github/workflows/release.yml publishes with, at the version and integrity package-lock.json pins. Make both once, online, as RELEASING.md says; the workflow refuses to publish without the lockfile.",
+  "license": "MIT",
+  "dependencies": {}
+}

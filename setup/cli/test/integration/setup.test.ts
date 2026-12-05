@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { agentStatus, checkGuardPlugin, fieldbookPaths, readInstall, readStoppedOnPurpose, stopAgent } from '@fieldbook/shared'
 import { integrationSettings } from '../../../../shared/test/integration/helpers.ts'
+import { VERSION } from '../../src/context.ts'
 import { processesIn, stopProcesses } from '../../src/processes.ts'
 
 // npm's install, the sandbox's tries and the search for sockets take a while; the agent's first start too.
@@ -117,7 +118,7 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
     if (settings === undefined) return
     const built = spawnSync(process.execPath, [join(REPO, 'scripts', 'build-setup.mjs')], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`the build of the bundle failed: ${built.stderr}`)
-    bundle = join(REPO, 'dist', 'fieldbook-setup-0.1.0-linux')
+    bundle = join(REPO, 'dist', `fieldbook-setup-${VERSION}-linux`)
     root = mkdtempSync(join(tmpdir(), 'fieldbook-setup-it-'))
     mkdirSync(join(home(), '.ssh'), { recursive: true, mode: 0o700 })
     writeFileSync(join(home(), '.profile'), '# the person\'s own\n')
@@ -203,14 +204,14 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
   })
 
   it('repairs a damaged guard with fieldbook update, from the module built into the core, and stops the agent on purpose', async () => {
-    const guard = join(paths().dataDir, 'core', '0.1.0', 'dsh-plugins', 'fieldbook-guard.mjs')
+    const guard = join(paths().dataDir, 'core', VERSION, 'dsh-plugins', 'fieldbook-guard.mjs')
     writeFileSync(guard, 'export default { name: "not the guard" }\n')
     const broken = await fieldbook(['doctor'])
     expect(broken.code).toBe(1)
     expect(broken.stdout).toContain("Run fieldbook update: it installs Fieldbook's core, and its guard, again.")
     const update = await fieldbook(['update'])
     expect(update.code).toBe(0)
-    expect(update.stdout).toContain("✓ Repaired Fieldbook's core 0.1.0 and its pin files")
+    expect(update.stdout).toContain(`✓ Repaired Fieldbook's core ${VERSION} and its pin files`)
     expect(await checkGuardPlugin(guard)).toEqual([])
     expect(await readStoppedOnPurpose(paths())).toMatchObject({ by: 'fieldbook update' })
     expect((await fieldbook(['doctor'])).code).toBe(0)
@@ -305,7 +306,7 @@ describe.skipIf(PAIRING_SKIPPED !== undefined)(`fieldbook setup pairs with the t
     if (settings === undefined) return
     const built = spawnSync(process.execPath, [join(REPO, 'scripts', 'build-setup.mjs')], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`the build of the bundle failed: ${built.stderr}`)
-    bundle = join(REPO, 'dist', 'fieldbook-setup-0.1.0-linux')
+    bundle = join(REPO, 'dist', `fieldbook-setup-${VERSION}-linux`)
     root = mkdtempSync(join(tmpdir(), 'fieldbook-pair-it-'))
     for (const which of ['paired', 'pasted']) {
       mkdirSync(join(root, which, 'home'), { recursive: true })
@@ -449,7 +450,7 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup against a hostile pairin
   beforeAll(async () => {
     const built = spawnSync(process.execPath, [join(REPO, 'scripts', 'build-setup.mjs')], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`the build of the bundle failed: ${built.stderr}`)
-    bundle = join(REPO, 'dist', 'fieldbook-setup-0.1.0-linux')
+    bundle = join(REPO, 'dist', `fieldbook-setup-${VERSION}-linux`)
     root = mkdtempSync(join(tmpdir(), 'fieldbook-hostile-it-'))
     mkdirSync(join(root, 'home'))
     mkdirSync(join(fb(), 'data'), { recursive: true, mode: 0o700 })

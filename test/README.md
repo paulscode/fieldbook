@@ -128,17 +128,19 @@ fixtures).
 ## CI
 
 `.github/workflows/ci.yml` runs on GitHub Actions; `scripts/ci-local.sh` runs the same jobs, with the same commands,
-on this computer, for when GitHub's minutes run out. No job uses a secret.
+on this computer, for when GitHub's minutes run out. No job uses a secret. `.github/workflows/release.yml` calls it as a
+release's gate (`RELEASING.md`): a tag `v*` runs it there, not by itself.
 
 | Job | What it runs | On GitHub | Locally |
 | --- | --- | --- | --- |
-| `checks` | The pinned Node (its archive checked against `pin/pin.json`), `npm ci --ignore-scripts`, `npm run typecheck`, `npm run lint`, `npm run lint:sh` (shellcheck 0.11.0, checked against its SHA-256), `npm test`, `npm run build:setup` twice with the two bundles compared byte for byte, `npm run package --workspace extension` (the `.vsix`, kept 5 days as an artifact) | every push, and pull requests from forks | `scripts/ci-local.sh` |
+| `checks` | The pinned Node (its archive checked against `pin/pin.json`), `npm ci --ignore-scripts`, `npm run typecheck`, `npm run lint`, `npm run lint:sh` (shellcheck 0.11.0, checked against its SHA-256), `npm test`, `npm run release:artifacts` (the setup bundle and the `.vsix`, each built twice and compared byte for byte, and their `SHA256SUMS`, kept 5 days as an artifact) | every push, and pull requests from forks | `scripts/ci-local.sh` |
 | `panel` | `npm run test:panel --workspace extension`: Playwright, Chromium only | the same | the same |
 | `integration` | The pinned dsh installed as setup installs it (`npm ci --ignore-scripts` of `pin/` into a folder), Outcrop's dev stack (`console/dev.py --no-traffic --fast --profile m6000-32g`, from a pinned commit of `paulscode/outcrop`; `.github/actions/outcrop-dev-stack`) with its `laptop` token, bwrap with user namespaces allowed, the user's own systemd (`loginctl enable-linger`), then `npm run test:integration`; with `vscode`, VS Code's tests too, the gateway suite among them | on request | `scripts/ci-local.sh --heavy` |
 | `privacy` | strace and bwrap, the pinned dsh and the dev stack as above, then `privacy.test.ts` alone, which must not skip itself; the trace kept as an artifact when it fails | on request | the same |
 | `vscode` | `xvfb-run -a npm run test:vscode --workspace extension`: the suite with stand-ins (the gateway suite needs the dev stack, so it runs in `integration` when both are asked for) | on request | the same |
-| `setup-matrix` | For each of Ubuntu 24.04 (as it comes, and with `--fix-sandbox`), Ubuntu 22.04, Debian 12 and 13, Fedora 45: KVM opened to the runner's user, QEMU, the release bundle built, the image fetched and checked against its pinned checksum (`test/vm/image.sh`; cached by it), the dev stack, then `test/vm/run.sh` against it at `10.0.2.2` with 4 GB and 2 processors; its logs kept as an artifact | on request, and a release's tag | by hand (`test/vm/README.md`) |
+| `setup-matrix` | For each of Ubuntu 24.04 (as it comes, and with `--fix-sandbox`), Ubuntu 22.04, Debian 12 and 13, Fedora 45: KVM opened to the runner's user, QEMU, the release bundle built, the image fetched and checked against its pinned checksum (`test/vm/image.sh`; cached by it), the dev stack, then `test/vm/run.sh` against it at `10.0.2.2` with 4 GB and 2 processors; its logs kept as an artifact | on request, and a release | by hand (`test/vm/README.md`) |
 | `arm64` | On `ubuntu-24.04-arm`: the pinned Node for linux-arm64, `npm ci`, type check, unit tests, the setup bundle | on request | — |
+| `gate` | Last, whatever happened: fails if a job failed or was cancelled, or if one the run needs was skipped (a release's: checks, panel, integration, privacy, setup-matrix; a push's: checks and panel; Run workflow's: those ticked) | always | — |
 
 ### Running the heavy jobs on GitHub
 
@@ -147,7 +149,8 @@ on this computer, for when GitHub's minutes run out. No job uses a secret.
   (`outcrop_ref`). Or `gh workflow run ci --ref BRANCH -f dsh_pin_gate=true`.
 - **The label `heavy-ci` on a pull request**: `integration`, with VS Code's tests in it, and `privacy` run when the
   label is added and again on each new commit while it stays. Remove the label to stop.
-- **A release's tag** (`v*`): every job but `arm64`.
+- **A release** (a tag `v*`, or Actions → release → Run workflow): `release.yml` calls `ci.yml` with every job but
+  `arm64`.
 
 GitHub's ubuntu runners offer KVM to a job that opens `/dev/kvm` to its user, which `setup-matrix` does; it fails at
 once, saying so, on a runner without it. The arm64 runners (`ubuntu-24.04-arm`) are free for public repositories;
@@ -158,7 +161,9 @@ the fetch then fails, saying so, until the pin is moved to a newer build (after 
 
 Every step runs under bash with `-e` and `-o pipefail` (the workflow's `defaults`), so a failure on the left of a
 pipe fails the step. `test/ci/workflow.test.ts`, in `npm test`, holds every step that pipes to it, every action to a
-commit, and every input an expression names to one declared.
+commit, every input an expression names to one declared, and every script to no expression in it (a value comes in
+through `env`); and the release workflow to its triggers, its permissions job by job, its draft, and its two publishing
+jobs behind the environment `release` and outside a dry run.
 
 ### Running them locally
 
