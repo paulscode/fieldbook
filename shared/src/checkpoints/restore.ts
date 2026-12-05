@@ -12,20 +12,12 @@
 //   snapshot before the turn, and the file system says it was born after the turn began.
 // - The supervisor refuses an undo while any session or background command runs in the folder, above it or inside it,
 //   and asks again just before these writes (service.ts).
-// That is Linux, which has /proc/self/fd (no-follow.ts, `proc`). Elsewhere (no-follow.ts, `realpath` and
-// `nofollow-any`) a folder cannot be held and reached through: each is looked at instead, by its path, without
-// following a link, and its real path must be that path, before and after each write and removal; the new file is
-// made exclusively, as here, and must be the file at its path; on macOS, where Node has O_NOFOLLOW_ANY, every open
-// refuses a link anywhere on its path too. A write is still safe against a swap (the new file is renamed over the name
-// in the folder it was made in, or not at all), but a removal, or a folder made, can be sent out of the folder by a
-// swap between the check and the act: no-follow.ts says so in full.
+// Linux only: it needs /proc/self/fd. Elsewhere it refuses every step (no-follow.ts says why, and what it waits for).
 import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
-import type { Stats } from 'node:fs'
 import { lstat, mkdir, open, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
-import { join } from 'node:path'
-import { noFollowAnyFlag, noFollowMethod, realPathNow, sameFile, samePlace } from '../no-follow.ts'
+import { noFollowMethod } from '../no-follow.ts'
 import type { NoFollowMethod } from '../no-follow.ts'
 import { isSafeRelative } from './changes.ts'
 import type { TreeEntry } from './changes.ts'
@@ -46,11 +38,12 @@ export interface RestoreOptions {
   readonly foldersBefore: ReadonlySet<string>
   /** When the turn began (its snapshot before it began): a folder born after it, emptied, is removed. */
   readonly turnStartedAt: number
-  /** How links on the way are kept out: this system's when left out (no-follow.ts). */
+  /** Whether names can be reached without following a link: this system's when left out (no-follow.ts). */
   readonly method?: NoFollowMethod
-  /** The system, for comparing real paths: this one when left out. */
-  readonly platform?: NodeJS.Platform
 }
+
+/** Why undo writes nothing on a system without /proc/self/fd. */
+export const UNDO_UNAVAILABLE = 'Undo cannot write files on this system yet: Fieldbook has no safe way here to keep a link swapped in meanwhile from sending a write out of the folder.'
 
 /**
  * The deepest a path undo writes may be, in folders: each folder on the way is held open while it writes, and the
@@ -63,73 +56,9 @@ class Refused extends Error {}
 
 const DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
 
-/** A folder on the way to a file undo writes or removes. */
-interface Folder {
-  /** The path the system is given for a name in it. */
-  at(name: string): string
-  /** What the file system says of the folder itself. */
-  stat(): Promise<Stats>
-  /** @throws Refused when it is no longer where it was; nothing where it is held open. */
-  check(): Promise<void>
-  /** A file made in it (open) is the file at `name` in it. @throws Refused when it is not. */
-  checkMade(handle: FileHandle, name: string): Promise<void>
-  close(): Promise<void>
-}
-
-/**
- * A folder held open (Linux): a name inside it is reached through its descriptor, never from a path looked up again,
- * so there is nothing to check after.
- */
-class HeldFolder implements Folder {
-  constructor(readonly handle: FileHandle) {}
-  at(name: string): string {
-    return `/proc/self/fd/${this.handle.fd}/${name}`
-  }
-  stat(): Promise<Stats> {
-    return this.handle.stat()
-  }
-  async check(): Promise<void> {}
-  async checkMade(): Promise<void> {}
-  async close(): Promise<void> {
-    await this.handle.close().catch(() => undefined)
-  }
-}
-
-/**
- * A folder by its path (no /proc): looked at again, without following a link, before and after each write; its real
- * path must be its path (no-follow.ts, `realpath`; with `nofollow-any`, opened with O_NOFOLLOW_ANY too).
- */
-class PathFolder implements Folder {
-  constructor(
-    readonly path: string,
-    readonly method: NoFollowMethod,
-    readonly platform: NodeJS.Platform,
-  ) {}
-  at(name: string): string {
-    return join(this.path, name)
-  }
-  stat(): Promise<Stats> {
-    return lstat(this.path)
-  }
-  async check(): Promise<void> {
-    const moved = (): Refused => new Refused('A folder on its way moved, or became a link, while undo wrote it: Fieldbook does not write through links.')
-    const status = await lstat(this.path).catch(() => undefined)
-    if (status === undefined || status.isSymbolicLink() || !status.isDirectory()) throw moved()
-    const real = await realPathNow(this.path)
-    if (real === undefined || !samePlace(real, this.path, this.platform)) throw moved()
-    if (this.method.kind === 'nofollow-any') {
-      // The kernel's own look at the whole path: a link anywhere on it fails the open (ELOOP).
-      const handle = await open(this.path, DIRECTORY | this.method.flag).catch(() => undefined)
-      if (handle === undefined) throw moved()
-      await handle.close()
-    }
-  }
-  async checkMade(handle: FileHandle, name: string): Promise<void> {
-    const [made, there] = await Promise.all([handle.stat({ bigint: true }), lstat(this.at(name), { bigint: true }).catch(() => undefined)])
-    if (there === undefined || !sameFile(made, there)) throw new Refused('A folder on its way moved, or became a link, while undo wrote it: Fieldbook does not write through links.')
-    await this.check()
-  }
-  async close(): Promise<void> {}
+/** A name inside a folder held open: the kernel goes from the descriptor, never from a path looked up again. */
+function inside(handle: FileHandle, name: string): string {
+  return `/proc/self/fd/${handle.fd}/${name}`
 }
 
 /**
@@ -138,15 +67,18 @@ class PathFolder implements Folder {
  */
 export async function restoreFiles(folder: string, steps: readonly RestoreStep[], options: RestoreOptions): Promise<RestoreResult> {
   const result: RestoreResult = { restored: [], deleted: [], failed: [] }
-  const way: Way = { method: options.method ?? noFollowMethod(), platform: options.platform ?? process.platform }
+  if ((options.method ?? noFollowMethod()).kind !== 'proc') {
+    result.failed.push(...steps.map((step) => ({ path: step.path, why: UNDO_UNAVAILABLE })))
+    return result
+  }
   for (const step of steps) {
     try {
       if (!isSafeRelative(step.path)) throw new Refused('Its name is not one Fieldbook writes.')
       if (step.path.split('/').length - 1 > MAX_DEPTH) throw new Refused(`It is more than ${MAX_DEPTH} folders deep, deeper than undo goes.`)
       if (step.action === 'delete') {
-        if (await removeOne(folder, step.path, options, way)) result.deleted.push(step.path)
+        if (await removeOne(folder, step.path, options)) result.deleted.push(step.path)
       } else {
-        await writeOne(folder, step.path, step.entry, step.content, way)
+        await writeOne(folder, step.path, step.entry, step.content)
         result.restored.push(step.path)
       }
     } catch (error) {
@@ -156,89 +88,45 @@ export async function restoreFiles(folder: string, steps: readonly RestoreStep[]
   return result
 }
 
-/** The method of keeping links out, and the system. */
-interface Way {
-  readonly method: NoFollowMethod
-  readonly platform: NodeJS.Platform
-}
-
-/** The refusal for a name on the way that is not a folder: a link (or, on Windows, a junction), or something else. */
-function notAFolder(name: string, link: boolean): Refused {
-  return new Refused(link ? `${name} on its way is a link: Fieldbook does not write through links.` : `${name} on its way is not a folder.`)
-}
-
 /** Open a folder inside one held open, not through a link; make it first when it is missing and `make`. */
-async function openFolder(parent: Folder, name: string, make: boolean, way: Way): Promise<Folder | undefined> {
-  if (way.method.kind !== 'proc') return pathFolder(parent, name, make, way)
+async function openFolder(parent: FileHandle, name: string, make: boolean): Promise<FileHandle | undefined> {
   try {
-    return new HeldFolder(await open(parent.at(name), DIRECTORY))
+    return await open(inside(parent, name), DIRECTORY)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code === 'ELOOP' || code === 'ENOTDIR') {
-      const link = await lstat(parent.at(name)).then(
+      const link = await lstat(inside(parent, name)).then(
         (status) => status.isSymbolicLink(),
         () => false,
       )
-      throw notAFolder(name, link)
+      throw new Refused(link ? `${name} on its way is a link: Fieldbook does not write through links.` : `${name} on its way is not a folder.`)
     }
     if (code !== 'ENOENT') throw error
     if (!make) return undefined
   }
-  await mkdir(parent.at(name), { mode: 0o755 }).catch((error: unknown) => {
+  await mkdir(inside(parent, name), { mode: 0o755 }).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   })
-  return openFolder(parent, name, false, way)
+  return openFolder(parent, name, false)
 }
 
-/** openFolder without /proc: the folder looked at by its path, not through a link, and checked (PathFolder). */
-async function pathFolder(parent: Folder, name: string, make: boolean, way: Way): Promise<Folder | undefined> {
-  const path = parent.at(name)
-  let status = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return undefined
-    throw error
-  })
-  if (status === undefined) {
-    if (!make) return undefined
-    // The folder above, checked just before: a race remains here (no-follow.ts).
-    await parent.check()
-    await mkdir(path, { mode: 0o755 }).catch((error: unknown) => {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-    })
-    status = await lstat(path)
-  }
-  if (status.isSymbolicLink() || !status.isDirectory()) throw notAFolder(name, status.isSymbolicLink())
-  const folder = new PathFolder(path, way.method, way.platform)
-  await folder.check()
-  return folder
-}
-
-/** The top folder, held open (Linux) or checked by its path. */
-async function topFolder(folder: string, way: Way): Promise<Folder> {
-  if (way.method.kind !== 'proc') {
-    const top = new PathFolder(folder, way.method, way.platform)
-    await top.check().catch(() => {
-      throw new Refused('The folder is no longer a folder.')
-    })
-    return top
-  }
+/**
+ * Every folder from the top to the file's own, each held open; missing ones made when `make`.
+ * @returns the handles, the top first; `undefined` when a folder is missing and not to be made.
+ */
+async function walk(folder: string, parts: readonly string[], make: boolean): Promise<FileHandle[] | undefined> {
+  let top: FileHandle
   try {
-    return new HeldFolder(await open(folder, DIRECTORY))
+    top = await open(folder, DIRECTORY)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code === 'ELOOP' || code === 'ENOTDIR') throw new Refused('The folder is no longer a folder.')
     throw error
   }
-}
-
-/**
- * Every folder from the top to the file's own, each held open (or checked by its path); missing ones made when `make`.
- * @returns the folders, the top first; `undefined` when a folder is missing and not to be made.
- */
-async function walk(folder: string, parts: readonly string[], make: boolean, way: Way): Promise<Folder[] | undefined> {
-  const held = [await topFolder(folder, way)]
+  const held = [top]
   try {
     for (const part of parts) {
-      const next = await openFolder(held.at(-1) as Folder, part, make, way)
+      const next = await openFolder(held.at(-1) as FileHandle, part, make)
       if (next === undefined) {
         await closeAll(held)
         return undefined
@@ -252,19 +140,19 @@ async function walk(folder: string, parts: readonly string[], make: boolean, way
   }
 }
 
-async function closeAll(folders: readonly Folder[]): Promise<void> {
-  for (const folder of folders) await folder.close()
+async function closeAll(handles: readonly FileHandle[]): Promise<void> {
+  for (const handle of handles) await handle.close().catch(() => undefined)
 }
 
-async function writeOne(folder: string, path: string, entry: TreeEntry, content: Buffer, way: Way): Promise<void> {
+async function writeOne(folder: string, path: string, entry: TreeEntry, content: Buffer): Promise<void> {
   const parts = path.split('/')
   const name = parts.pop() ?? ''
   if (entry.mode !== '120000' && entry.mode !== '100644' && entry.mode !== '100755') throw new Refused('It is not a file or a link.')
-  const held = await walk(folder, parts, true, way)
+  const held = await walk(folder, parts, true)
   if (held === undefined) throw new Refused('Its folder could not be made.')
-  const parent = held.at(-1) as Folder
+  const parent = held.at(-1) as FileHandle
   try {
-    const target = parent.at(name)
+    const target = inside(parent, name)
     let existing
     try {
       existing = await lstat(target)
@@ -272,18 +160,14 @@ async function writeOne(folder: string, path: string, entry: TreeEntry, content:
       existing = undefined
     }
     if (existing?.isDirectory() === true) throw new Refused('A folder is there now.')
-    const tempName = `.${name.slice(0, 40)}.fieldbook-undo-${randomBytes(6).toString('hex')}`
-    const temp = parent.at(tempName)
+    const temp = inside(parent, `.${name.slice(0, 40)}.fieldbook-undo-${randomBytes(6).toString('hex')}`)
     try {
       if (entry.mode === '120000') {
-        await parent.check()
         await symlink(content.toString('utf8'), temp)
       } else {
         // Created new, never opened through what is there: O_EXCL with O_CREAT fails on a link as on a file.
-        const handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | noFollowAnyFlag(way.method), 0o600)
+        const handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
         try {
-          // Without /proc: the file made is the one at its name in the folder, and the folder is where it was.
-          await parent.checkMade(handle, tempName)
           await handle.writeFile(content)
           // The file's own permissions when it is still a plain file, with the executable bits as they were before
           // the turn; otherwise those a new file gets.
@@ -294,49 +178,42 @@ async function writeOne(folder: string, path: string, entry: TreeEntry, content:
           await handle.close()
         }
       }
-      // Renamed within the folder the new file was made in, or not at all: a swap meanwhile makes it fail.
-      await parent.check()
       await rename(temp, target)
     } catch (error) {
       await rm(temp, { force: true }).catch(() => undefined)
       throw error
     }
-    await parent.check()
   } finally {
     await closeAll(held)
   }
 }
 
 /** @returns whether there was something to remove. */
-async function removeOne(folder: string, path: string, options: RestoreOptions, way: Way): Promise<boolean> {
+async function removeOne(folder: string, path: string, options: RestoreOptions): Promise<boolean> {
   const parts = path.split('/')
   const name = parts.pop() ?? ''
-  const held = await walk(folder, parts, false, way)
+  const held = await walk(folder, parts, false)
   // Its folder is gone: so is the file.
   if (held === undefined) return false
   try {
-    const parent = held.at(-1) as Folder
+    const parent = held.at(-1) as FileHandle
     let status
     try {
-      status = await lstat(parent.at(name))
+      status = await lstat(inside(parent, name))
     } catch {
       return false
     }
     if (status.isDirectory()) throw new Refused('A folder is there now.')
-    // Without /proc, a race remains between this check and the removal (no-follow.ts).
-    await parent.check()
-    await unlink(parent.at(name))
-    await parent.check()
+    await unlink(inside(parent, name))
     // The folders the turn made for it, emptied now: each removed by its name in the folder held above it.
     for (let depth = parts.length; depth > 0; depth -= 1) {
       const relative = parts.slice(0, depth).join('/')
-      const self = held[depth] as Folder
-      const above = held[depth - 1] as Folder
+      const self = held[depth] as FileHandle
+      const above = held[depth - 1] as FileHandle
       if (options.foldersBefore.has(relative)) break
       if (!bornAfter(await self.stat(), options.turnStartedAt)) break
       try {
-        await above.check()
-        await rmdir(above.at(parts[depth - 1] ?? ''))
+        await rmdir(inside(above, parts[depth - 1] ?? ''))
       } catch {
         break
       }

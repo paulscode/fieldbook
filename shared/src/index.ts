@@ -2,8 +2,8 @@
 export { writeFileAtomic } from './atomic.ts'
 export type { AtomicWriteOptions } from './atomic.ts'
 export { NotPlainFileError, readPlainFile } from './plain-file.ts'
-export { noFollowAnyFlag, noFollowMethod, realPathNow, sameFile, samePlace } from './no-follow.ts'
-export type { NoFollowFacts, NoFollowMethod } from './no-follow.ts'
+export { noFollowMethod } from './no-follow.ts'
+export type { NoFollowMethod } from './no-follow.ts'
 export {
   canonicalJson,
   COMMANDS_NETWORK_SETTINGS,

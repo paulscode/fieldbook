@@ -10,11 +10,7 @@ const PUBLIC_API: string[] = [
   'NotPlainFileError',
   'readPlainFile',
   // no-follow
-  'noFollowAnyFlag',
   'noFollowMethod',
-  'realPathNow',
-  'sameFile',
-  'samePlace',
   // config
   'canonicalJson',
   'COMMANDS_NETWORK_SETTINGS',

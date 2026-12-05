@@ -1,18 +1,16 @@
 // Giving context (PLAN §4.7): what each chip costs, what goes in the message and what is named, pictures, the problems
 // VS Code reports, the uncommitted changes, the editor's menus and the quick fix; what is never sent.
-import { constants } from 'node:fs'
-import { link, mkdir, mkdtemp, open, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { noFollowMethod, parseStatus } from '@fieldbook/shared'
-import type { NoFollowMethod } from '@fieldbook/shared'
+import { parseStatus } from '@fieldbook/shared'
 import { parsePanelMessage } from '../../src/shared/bridge.ts'
 import { chipKey } from '../../src/shared/model.ts'
 import type { ContextChip } from '../../src/shared/model.ts'
 import { changesText, CHANGES_HEADER, MAX_CHANGES } from '../../src/host/context/changes.ts'
 import { inlineCost, INLINE_BYTES, readTime, roundTokens, tokensOf } from '../../src/host/context/estimate.ts'
-import { openedInside, readForMessage } from '../../src/host/context/files.ts'
+import { ATTACH_UNAVAILABLE, readForMessage } from '../../src/host/context/files.ts'
 import { imageType, MAX_IMAGE_BYTES, pictureName, takePicture } from '../../src/host/context/images.ts'
 import { linesAround, MAX_LINE, problemsText, problemText } from '../../src/host/context/problems.ts'
 import type { Problem } from '../../src/host/context/problems.ts'
@@ -72,55 +70,10 @@ describe('a file, for the message', () => {
     expect(await readForMessage(folder, '../outside.txt')).toMatchObject({ kind: 'refused' })
     expect(await readForMessage(folder, '.')).toMatchObject({ kind: 'refused' })
   })
-})
 
-describe('a file, for the message, on systems without /proc', () => {
-  // macOS's method with O_NOFOLLOW_ANY given as 0 (Linux has no such flag), and Windows's real-path checks, run here.
-  const methods: [string, NoFollowMethod][] = [
-    ['realpath', { kind: 'realpath' }],
-    ['nofollow-any', { kind: 'nofollow-any', flag: 0 }],
-  ]
-
-  it('is read the Linux way on Linux, and otherwise by O_NOFOLLOW_ANY where Node has it, or by real paths', () => {
-    expect(noFollowMethod({ platform: 'linux', constants: {} })).toEqual({ kind: 'proc' })
-    expect(noFollowMethod({ platform: 'darwin', constants: { O_NOFOLLOW_ANY: 0x20000000 } })).toEqual({ kind: 'nofollow-any', flag: 0x20000000 })
-    expect(noFollowMethod({ platform: 'darwin', constants: {} })).toEqual({ kind: 'realpath' })
-    expect(noFollowMethod({ platform: 'win32', constants: { O_NOFOLLOW_ANY: 0x20000000 } })).toEqual({ kind: 'realpath' })
-    expect(noFollowMethod()).toEqual({ kind: 'proc' })
-  })
-
-  it.each(methods)('with %s, puts the same in, and never reads a file outside the folder', async (_name, method) => {
-    expect(await readForMessage(folder, 'src/small.ts', INLINE_BYTES, method)).toEqual({ kind: 'text', text: 'export const a = 1\n', bytes: 19 })
-    expect(await readForMessage(folder, 'src/large.ts', INLINE_BYTES, method)).toMatchObject({ kind: 'large' })
-    expect(await readForMessage(folder, 'logo.png', INLINE_BYTES, method)).toMatchObject({ kind: 'binary' })
-    expect(await readForMessage(folder, 'src', INLINE_BYTES, method)).toEqual({ kind: 'other', why: 'it is a folder' })
-    expect(await readForMessage(folder, 'link.txt', INLINE_BYTES, method)).toMatchObject({ kind: 'refused' })
-    expect(await readForMessage(folder, '../outside.txt', INLINE_BYTES, method)).toMatchObject({ kind: 'refused' })
-  })
-
-  it('with real paths, takes a file opened as inside only when it is the very file at its real path, and that path is still real', async () => {
-    const outside = await open(join(root, 'outside.txt'), 'r')
-    const inside = await open(join(folder, 'src', 'small.ts'), 'r')
-    try {
-      const method: NoFollowMethod = { kind: 'realpath' }
-      expect(await openedInside(inside, join(folder, 'src', 'small.ts'), folder, method)).toBe(true)
-      // Another file than the one at the path: opened through a link swapped in, and the path put back since.
-      expect(await openedInside(outside, join(folder, 'src', 'small.ts'), folder, method)).toBe(false)
-      // The same file, but the path is not its real path any more (a link on the way now).
-      expect(await openedInside(outside, join(folder, 'link.txt'), folder, method)).toBe(false)
-      expect(await openedInside(inside, join(folder, 'src', 'gone.ts'), folder, method)).toBe(false)
-      // A real path spelt in another case is the same place on macOS and Windows, not on Linux.
-      const upper = join(folder, 'SRC', 'small.ts')
-      expect(await openedInside(inside, upper, folder, method, 'linux')).toBe(false)
-    } finally {
-      await outside.close()
-      await inside.close()
-    }
-  })
-
-  it('gives O_NOFOLLOW_ANY to the open', async () => {
-    // O_DIRECTORY in its place, which a file cannot be opened with: the open fails, so the flag reached it.
-    expect(await readForMessage(folder, 'src/small.ts', INLINE_BYTES, { kind: 'nofollow-any', flag: constants.O_DIRECTORY })).toEqual({ kind: 'other', why: 'it cannot be read here' })
+  it('reads nothing, and says so, on a system without /proc (until a handle-relative way exists)', async () => {
+    expect(await readForMessage(folder, 'src/small.ts', INLINE_BYTES, { kind: 'unavailable' })).toEqual({ kind: 'refused', why: ATTACH_UNAVAILABLE })
+    expect(ATTACH_UNAVAILABLE).toMatch(/not available on this system yet/)
   })
 })
 

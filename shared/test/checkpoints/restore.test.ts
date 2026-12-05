@@ -1,14 +1,12 @@
 // Undo's writes, against a folder that changes under them: nothing is ever written or removed outside the folder.
 import { spawn } from 'node:child_process'
-import { constants, existsSync } from 'node:fs'
-import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { bornAfter, MAX_DEPTH, restoreFiles } from '../../src/checkpoints/restore.ts'
-import type { RestoreStep } from '../../src/checkpoints/restore.ts'
-import type { NoFollowMethod } from '../../src/no-follow.ts'
+import { bornAfter, MAX_DEPTH, restoreFiles, UNDO_UNAVAILABLE } from '../../src/checkpoints/restore.ts'
 
 const EXCHANGE = fileURLToPath(new URL('../fixtures/exchange.py', import.meta.url))
 let base = ''
@@ -80,81 +78,17 @@ describe('restoreFiles', () => {
     expect(bornAfter({ birthtimeMs: 3000, ctimeMs: 3000 }, 1000)).toBe(false)
     expect(bornAfter({ birthtimeMs: 500, ctimeMs: 3000 }, 1000)).toBe(false)
   })
-})
 
-/**
- * The methods of systems without /proc (no-follow.ts), run here on Linux: macOS's with O_NOFOLLOW_ANY given as 0 (Linux
- * has no such flag; that the flag reaches every open is shown below), and the real-path checks of Windows (and of macOS
- * where Node has no O_NOFOLLOW_ANY).
- */
-const WITHOUT_PROC: [string, NoFollowMethod][] = [
-  ['realpath', { kind: 'realpath' }],
-  ['nofollow-any', { kind: 'nofollow-any', flag: 0 }],
-]
-
-describe.each(WITHOUT_PROC)('restoreFiles without /proc (%s)', (_name, method) => {
-  const restore = (path: string, content = 'written by undo\n', mode: '100644' | '100755' | '120000' = '100644'): RestoreStep => ({ path, action: 'restore', entry: { mode, oid: 'x' }, content: Buffer.from(content) })
-  const options = { foldersBefore: new Set(['d']), turnStartedAt: 0, method, platform: 'linux' } as const
-
-  it('writes a file over what is there, makes its folders, and restores a link and an executable file', async () => {
-    await writeFile(join(project, 'd', 'f'), 'changed by the turn\n')
-    const result = await restoreFiles(project, [restore('d/f'), restore('d/new/deep/g', 'g\n'), restore('d/l', 'f', '120000'), restore('d/x', '#!/bin/sh\n', '100755')], options)
-    expect(result).toEqual({ restored: ['d/f', 'd/new/deep/g', 'd/l', 'd/x'], deleted: [], failed: [] })
-    expect(await readFile(join(project, 'd', 'f'), 'utf8')).toBe('written by undo\n')
-    expect(await readFile(join(project, 'd', 'new', 'deep', 'g'), 'utf8')).toBe('g\n')
-    expect(await readlink(join(project, 'd', 'l'))).toBe('f')
-    expect((await lstat(join(project, 'd', 'x'))).mode & 0o111).not.toBe(0)
-    // No new file is left beside them.
-    expect((await readdir(join(project, 'd'))).sort()).toEqual(['f', 'l', 'new', 'x'])
-  })
-
-  it('writes over a link at the name, not through it', async () => {
-    await writeFile(join(outside, 'keep'), 'outside\n')
-    await symlink(join(outside, 'keep'), join(project, 'd', 'f'))
-    expect((await restoreFiles(project, [restore('d/f')], options)).restored).toEqual(['d/f'])
-    expect(await readFile(join(outside, 'keep'), 'utf8')).toBe('outside\n')
-    expect((await lstat(join(project, 'd', 'f'))).isFile()).toBe(true)
-  })
-
-  it('refuses a link on the way, a folder at the name, and a folder that is a link, and touches nothing outside', async () => {
-    await writeFile(join(outside, 'keep'), 'outside\n')
-    await symlink(outside, join(project, 'L'))
-    const result = await restoreFiles(project, [restore('L/keep'), { path: 'L/keep', action: 'delete' }, restore('d')], { ...options, foldersBefore: new Set() })
-    expect(result.restored).toEqual([])
-    expect(result.deleted).toEqual([])
-    expect(result.failed).toEqual([
-      { path: 'L/keep', why: 'L on its way is a link: Fieldbook does not write through links.' },
-      { path: 'L/keep', why: 'L on its way is a link: Fieldbook does not write through links.' },
-      { path: 'd', why: 'A folder is there now.' },
-    ])
-    const linked = join(base, 'linked')
-    await symlink(project, linked)
-    expect((await restoreFiles(linked, [restore('d/f')], options)).failed).toEqual([{ path: 'd/f', why: 'The folder is no longer a folder.' }])
-    expect(await readdir(outside)).toEqual(['keep'])
-    expect(await readFile(join(outside, 'keep'), 'utf8')).toBe('outside\n')
-  })
-
-  it('removes a file, and a folder emptied by it only when the turn made it', async () => {
-    const pause = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 30))
-    await mkdir(join(project, 'old'))
-    await pause()
-    const turnStartedAt = Date.now()
-    await pause()
-    await writeFile(join(project, 'old', 'f'), 'x')
-    await mkdir(join(project, 'new', 'deep'), { recursive: true })
-    await writeFile(join(project, 'new', 'deep', 'f'), 'x')
-    const result = await restoreFiles(project, [{ path: 'old/f', action: 'delete' }, { path: 'new/deep/f', action: 'delete' }, { path: 'gone/f', action: 'delete' }], { foldersBefore: new Set(), turnStartedAt, method, platform: 'linux' })
-    expect(result).toEqual({ restored: [], deleted: ['old/f', 'new/deep/f'], failed: [] })
-    expect((await readdir(project)).sort()).toEqual(['d', 'old'])
-  })
-})
-
-describe('restoreFiles with O_NOFOLLOW_ANY', () => {
-  it('gives the flag to the open of the file it makes', async () => {
-    // O_DIRECTORY in its place, which no new file can be opened with: the write fails, so the flag reached the open.
-    const result = await restoreFiles(project, [{ path: 'd/f', action: 'restore', entry: { mode: '100644', oid: 'x' }, content: Buffer.from('x') }], { foldersBefore: new Set(['d']), turnStartedAt: 0, method: { kind: 'nofollow-any', flag: constants.O_DIRECTORY }, platform: 'linux' })
-    expect(result.restored).toEqual([])
-    expect(result.failed).toEqual([{ path: 'd/f', why: expect.stringMatching(/^It could not be written: /) }])
-    expect(await readdir(join(project, 'd'))).toEqual([])
+  it('writes and removes nothing, and says so, on a system without /proc (until a handle-relative way exists)', async () => {
+    await writeFile(join(project, 'd', 'keep'), 'before\n')
+    const result = await restoreFiles(
+      project,
+      [{ path: 'd/keep', action: 'restore', entry: { mode: '100644', oid: 'x' }, content: Buffer.from('written by undo\n') }, { path: 'd/keep', action: 'delete' }, { path: 'd/new', action: 'restore', entry: { mode: '100644', oid: 'x' }, content: Buffer.from('x') }],
+      { foldersBefore: new Set(['d']), turnStartedAt: 0, method: { kind: 'unavailable' } },
+    )
+    expect(result).toEqual({ restored: [], deleted: [], failed: ['d/keep', 'd/keep', 'd/new'].map((path) => ({ path, why: UNDO_UNAVAILABLE })) })
+    expect(UNDO_UNAVAILABLE).toMatch(/^Undo cannot write files on this system yet/)
+    expect(await readdir(join(project, 'd'))).toEqual(['keep'])
+    expect(await readFile(join(project, 'd', 'keep'), 'utf8')).toBe('before\n')
   })
 })
