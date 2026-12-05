@@ -13,7 +13,8 @@ The first release, for Linux on x86-64 and arm64, with DeepSeek Harness 0.2.2-rc
   `web`, `update`, `uninstall`).
 - **The extension:** a panel in the secondary side bar, with sessions you can reopen; Edit this folder, Ask before
   edits, Plan and, behind its setting, Full access; a status line that says what the server is doing; Review and Undo
-  for each turn; context from files, selections and problems; goals, subagents and chats; web search per folder.
+  for each turn, with git; context from files, selections and problems; goals, subagents and chats; web search per folder.
 - **The first run in the panel:** install, connect and check, with the same setup as the command line.
-- **Privacy:** commands run in a sandbox kept to the folder, and reach the network only through Fieldbook's proxy,
-  which asks per site; the Privacy panel shows what was checked.
+- **Privacy:** where the sandbox can start (it needs bubblewrap), commands can change files only in the folder, and
+  reach the network only through Fieldbook's proxy, which asks per site unless you chose "Every site"; a session in
+  Full access has no sandbox. Doctor and the Privacy panel say what was checked.

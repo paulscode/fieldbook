@@ -11,12 +11,14 @@ is private for now, and the link would be broken on the Marketplace. -->
 You ask in the panel; the agent reads your code, changes files and runs commands, much as Claude Code or Copilot's
 agent do. Three things work differently:
 
-- **Your server is slower than a cloud model.** The line above the message box says what it is doing, with numbers:
-  "Reading the prompt: about 3,300 of 12,200 tokens · about 45 s left".
-- **The agent works in a sandbox.** It changes files only in the folder you have open, and its commands reach the
-  network only through Fieldbook, which asks you the first time a session reaches each site.
-- **Every turn can be undone.** Fieldbook takes a snapshot of the folder when each turn starts and ends: Review shows
-  what the turn changed, and Undo puts it back.
+- **Your server is usually slower than a cloud model, and may answer one request at a time.** The line above the
+  message box says what it is doing, with numbers: "Reading the prompt: about 3,300 of 12,200 tokens · about 45 s
+  left".
+- **The agent works in a sandbox, where the sandbox can start.** There, its commands can change files only in the
+  folder you have open, and cannot use the network until you allow it (unless you chose "Every site"). Doctor and the
+  Privacy panel say whether the sandbox works on this computer. A session in Full access has no sandbox at all.
+- **Turns can be undone.** With git installed, Fieldbook keeps a snapshot of the folder before and after each turn:
+  Review shows what the turn changed, and Undo puts it back. Changes outside the folder are not covered.
 
 ## What you need
 
@@ -24,7 +26,9 @@ agent do. Three things work differently:
 - VS Code 1.106 or newer, with the folder on this computer: remote folders (SSH, WSL, containers) are not supported
   yet.
 - An Outcrop server on your network, and a way to approve this computer there: its console, or a token made in it.
-- 1.5 GB free. `git` for Undo and `bubblewrap` for the sandbox are worth having (`sudo apt install git bubblewrap`).
+- 1.5 GB free, `bubblewrap` for the sandbox and `git` 2.25 or newer for Undo (`sudo apt install bubblewrap git`).
+  Without bubblewrap Fieldbook still works, but the agent's commands can use the network without asking, reach your
+  desktop session (your screen, keyboard and clipboard) and read Fieldbook's token. Without git, turns cannot be undone.
 
 ## Getting started
 
@@ -34,7 +38,7 @@ agent do. Three things work differently:
      nodejs.org and checked against the versions Fieldbook pins (about two minutes).
    - **Connect your server:** its name, then pair this computer or paste a token. VS Code asks you to confirm before
      anything is sent to it.
-   - **Check:** the server answers, nothing is configured to leave your network, the sandbox works.
+   - **Check:** the server answers, nothing is configured to leave your network, and whether the sandbox works here.
 3. Ask something about your code.
 
 The command **Fieldbook: How Fieldbook Works** opens a short walkthrough of the sandbox, the status line and undo.
