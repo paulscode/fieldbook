@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_MODEL, defaultConfig, fieldbookPaths, parseHealth, parseStatus, saveConfig, writeToken } from '@fieldbook/shared'
+import { DEFAULT_MODEL, defaultConfig, fieldbookPaths, parseHealth, parseStatus, SANDBOX_EXEC, saveConfig, writeToken } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { commandsNetwork, modelOf, networkChangeNote, optionsFor, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
 import { EXIT } from '../src/context.ts'
@@ -301,6 +301,17 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     expect(out.stdout).not.toContain(TOKEN)
     expect(existsSync(join(root, 'fb'))).toBe(false)
     expect(readdirSync(join(root, 'home'))).toEqual([])
+  })
+
+  it.skipIf(existsSync(SANDBOX_EXEC))("on macOS, says the Mac's system, tries macOS's sandbox rather than bwrap, and offers Apple's git", async () => {
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--fix-sandbox', '--server', url, '--token-file', 'token'], { ...out, platform: 'darwin' })).toBe(EXIT.ok)
+    expect(out.stdout).toMatch(/✓ macOS .* on (x86-64|arm64)\n/)
+    expect(out.stdout).not.toMatch(/glibc|bwrap|bubblewrap|AppArmor stops/)
+    expect(out.stdout).toContain("--fix-sandbox is for Linux's AppArmor; macOS's sandbox needs nothing added.")
+    expect(out.stdout).toContain(`! The sandbox cannot start: ${SANDBOX_EXEC} is not on this Mac.`)
+    expect(out.stdout).toContain('xcode-select --install')
+    expect(existsSync(join(root, 'fb'))).toBe(false)
   })
 
   it.each([

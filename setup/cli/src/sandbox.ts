@@ -265,8 +265,11 @@ export function sandboxRecordOf(finding: SandboxFinding, message: string): { san
   return { sandbox: { bwrap: finding.bwrap, extraSockets: [...finding.extraSockets], ...unusable }, sandboxProblem: undefined }
 }
 
-/** Which setting of "Commands and the network" the sandbox can give: `ask` only where the script works with it. */
-export function canAsk(finding: SandboxFinding): boolean {
+/**
+ * Which setting of "Commands and the network" the sandbox can give: `ask` only where the script works with it. For
+ * bwrap's finding and for macOS's (seatbelt.ts) alike.
+ */
+export function canAsk(finding: { readonly kind: string; readonly unusable: Readonly<Partial<Record<CommandsNetwork, string>>> }): boolean {
   return finding.kind === 'works' && finding.unusable.ask === undefined
 }
 

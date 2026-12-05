@@ -1,6 +1,6 @@
 // The sandbox check on macOS (seatbelt.ts): what it records and says, and that a sandbox-exec that runs commands but
 // holds nothing back does not pass. Where macOS's sandbox-exec is there (the macOS CI job), the real one is tried too.
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fieldbookPaths, SANDBOX_EXEC } from '@fieldbook/shared'
@@ -43,6 +43,17 @@ describe('the sandbox check on macOS', () => {
     for (const network of ['ask', 'allow', 'per-site', 'every-site'] as const) expect(found.unusable[network], network).toMatch(/could write outside its project folder: the profile is not enforced/)
     expect(describeSeatbelt(found)).toMatchObject({ ok: false, headline: expect.stringMatching(/^The sandbox cannot be used: macOS's sandbox did not hold Fieldbook's profile here/) })
     expect(seatbeltRecordOf(found, 'why')).toEqual({ sandbox: null, sandboxProblem: { kind: 'script', message: 'why' } })
+    // The data folder it made for its canary, and the folders on the way, are gone again (a dry run writes nothing).
+    expect(existsSync(join(root, 'open'))).toBe(false)
+  })
+
+  it('leaves a data folder that was there before, and what is in it, but its canary', async () => {
+    const fake = join(root, 'sandbox-exec')
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, 'there') })
+    mkdirSync(paths.dataDir, { recursive: true })
+    writeFileSync(join(paths.dataDir, 'install.json'), '{}')
+    await checkSeatbelt({ paths, sandboxExec: fake })
+    expect(readdirSync(paths.dataDir)).toEqual(['install.json'])
   })
 
   it('records the script where it works, with the settings it failed with', () => {

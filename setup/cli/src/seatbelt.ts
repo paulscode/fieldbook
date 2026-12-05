@@ -5,15 +5,17 @@
 // the proxy's settings, it must reach the port a stand-in for its session's proxy listens on, and nothing else. A
 // profile that runs but holds nothing back counts as not working.
 //
-// Nothing here changes the system: the canaries and the project folder are made and removed here.
+// Nothing here changes the system: the canaries and the project folder are made and removed here, and so are the
+// folder of the commands' temp folders and Fieldbook's data folder (the canary's), with the folders on the way to it,
+// where the check made them (a dry run of setup before setup.sh has made them).
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import type { AddressInfo, Server } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { SANDBOX_EXEC, seatbeltFolders, seatbeltRunnerCommand, throughProxy } from '@fieldbook/shared'
+import { dirname, join } from 'node:path'
+import { SANDBOX_EXEC, sandboxTempFolder, seatbeltFolders, seatbeltRunnerCommand, throughProxy } from '@fieldbook/shared'
 import type { CommandsNetwork, FieldbookPaths, SandboxProblem, SeatbeltRecord, SeatbeltRunnerOptions } from '@fieldbook/shared'
 
 /** bwrap's arguments as dsh 0.2.2-rc.5 hands them to `runnerCommand` on every system, for `workspace-write`. */
@@ -38,6 +40,11 @@ export interface SeatbeltFinding {
   readonly sandboxExec: string | undefined
   /** The settings the profile failed with, and how. */
   readonly unusable: Readonly<Partial<Record<CommandsNetwork, string>>>
+}
+
+/** Whether a finding is macOS's (this file's) rather than bwrap's (sandbox.ts). */
+export function isSeatbeltFinding(finding: object): finding is SeatbeltFinding {
+  return 'sandboxExec' in finding
 }
 
 export interface SeatbeltCheckOptions {
@@ -79,7 +86,9 @@ export async function checkSeatbelt(options: SeatbeltCheckOptions): Promise<Seat
   mkdirSync(workspace)
   // The canary, in Fieldbook's data folder, which commands must not read.
   const folders = seatbeltFolders(options.paths)
-  mkdirSync(options.paths.dataDir, { recursive: true, mode: 0o700 })
+  const madeFrom = mkdirSync(options.paths.dataDir, { recursive: true, mode: 0o700 })
+  const temps = sandboxTempFolder(options.paths)
+  const tempsThere = existsSync(temps)
   const canary = join(options.paths.dataDir, `sandbox-check-${randomBytes(6).toString('hex')}`)
   writeFileSync(canary, 'canary', { mode: 0o600 })
   const ports = join(root, 'ports')
@@ -106,6 +115,9 @@ export async function checkSeatbelt(options: SeatbeltCheckOptions): Promise<Seat
     await Promise.all([proxy, other].map((server) => new Promise((resolve) => server.close(resolve))))
     rmSync(canary, { force: true })
     rmSync(root, { recursive: true, force: true })
+    // The commands' own temp folders went as each command ended; the folder they were in, where the check made it.
+    if (!tempsThere) removeEmptyUpTo(temps, temps)
+    if (madeFrom !== undefined) removeEmptyUpTo(options.paths.dataDir, madeFrom)
   }
   const tried = options.settings ?? SETTINGS
   return { kind: tried.every((network) => unusable[network] !== undefined) ? 'script' : 'works', sandboxExec, unusable }
@@ -161,6 +173,18 @@ export function describeSeatbelt(finding: SeatbeltFinding): { readonly ok: boole
           deprecated,
         ],
       }
+  }
+}
+
+/** Remove `folder` and the folders above it up to `top`, each only while it is empty. */
+function removeEmptyUpTo(folder: string, top: string): void {
+  for (let current = folder; current.length >= top.length; current = dirname(current)) {
+    try {
+      rmdirSync(current)
+    } catch {
+      return
+    }
+    if (current === top) return
   }
 }
 

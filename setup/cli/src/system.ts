@@ -1,11 +1,15 @@
-// What setup and doctor find out about this computer: the system and its architecture, glibc, free space, git, a
-// proxy in the environment, and whether a folder is on PATH. Each reads; none changes anything.
+// What setup and doctor find out about this computer: the system and its architecture, glibc or the macOS version,
+// free space, git, a proxy in the environment, and whether a folder is on PATH. Each reads; none changes anything (on
+// macOS, nothing here runs Apple's stand-in git, which opens a dialog to install the command line tools).
 import { spawnSync } from 'node:child_process'
-import { readFileSync, realpathSync, statSync, statfsSync } from 'node:fs'
-import { dirname, isAbsolute } from 'node:path'
+import { accessSync, constants, readFileSync, realpathSync, statSync, statfsSync } from 'node:fs'
+import { dirname, isAbsolute, join } from 'node:path'
 
 /** Node 24 needs glibc 2.28 or newer (its official Linux builds are made against it). */
 export const GLIBC_NEEDED = '2.28'
+
+/** Node 24 needs macOS 13.5 or newer (its MACOSX_DEPLOYMENT_TARGET); setup.sh checks it before Node runs. */
+export const MACOS_NEEDED = '13.5'
 
 /** Free space DeepSeek Harness needs where the Fieldbook home is: 1.3 GB installed, and room to unpack. */
 export const SPACE_NEEDED = 1_500_000_000
@@ -47,6 +51,22 @@ export function osRelease(): OsRelease {
     }
   }
   return { name: undefined, id: undefined, like: [], versionId: undefined }
+}
+
+/** macOS's version, such as "15.5", from sw_vers; `undefined` where it cannot be told (or this is not macOS). */
+export function macosVersion(): string | undefined {
+  const result = spawnSync('/usr/bin/sw_vers', ['-productVersion'], { encoding: 'utf8', timeout: 10_000 })
+  const version = result.status === 0 ? result.stdout.trim() : ''
+  return /^\d+(\.\d+)*$/.test(version) ? version : undefined
+}
+
+/** The system in the person's words: "macOS 15.5", or Linux's own name ("Ubuntu 24.04.1 LTS"). */
+export function systemName(platform: NodeJS.Platform = process.platform, os: OsRelease = osRelease()): string {
+  if (platform === 'darwin') {
+    const version = macosVersion()
+    return version === undefined ? 'macOS' : `macOS ${version}`
+  }
+  return os.name ?? 'Linux'
 }
 
 /** The architecture in the person's words. */
@@ -96,11 +116,57 @@ export function sizeText(bytes: number): string {
   return `${Math.round(bytes / 1e6)} MB`
 }
 
-/** git's version, from `git --version`; `undefined` when git cannot be run. */
-export function gitVersion(env: NodeJS.ProcessEnv): string | undefined {
-  const result = spawnSync('git', ['--version'], { encoding: 'utf8', env, timeout: 10_000 })
+/**
+ * git's version, from `git --version`; `undefined` when git cannot be run. On macOS, `/usr/bin/git` is a stand-in
+ * that opens a dialog to install Apple's command line tools when they are not there, so it is run only where
+ * `xcode-select -p` says they are (appleToolsInstalled); a git elsewhere on PATH (Homebrew's) is run as it is.
+ */
+export function gitVersion(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string | undefined {
+  let git = 'git'
+  if (platform === 'darwin') {
+    const found = onPath('git', env)
+    if (found === undefined || (isAppleStandIn(found) && !appleToolsInstalled())) return undefined
+    git = found
+  }
+  const result = spawnSync(git, ['--version'], { encoding: 'utf8', env, timeout: 10_000 })
   if (result.status !== 0) return undefined
   return /git version (\S+)/.exec(result.stdout)?.[1] ?? result.stdout.trim()
+}
+
+/** Whether Apple's command line tools (or Xcode) are installed, by `xcode-select -p`, which opens no dialog. */
+export function appleToolsInstalled(): boolean {
+  return spawnSync('/usr/bin/xcode-select', ['-p'], { stdio: 'ignore', timeout: 10_000 }).status === 0
+}
+
+/** The programs in /usr/bin that macOS makes stand-ins for the command line tools: git is one. */
+function isAppleStandIn(path: string): boolean {
+  let real = path
+  try {
+    real = realpathSync(path)
+  } catch {
+    // as named
+  }
+  return dirname(real) === '/usr/bin'
+}
+
+/** The first file named `program` that may be run, in the folders of this environment's PATH. */
+function onPath(program: string, env: NodeJS.ProcessEnv): string | undefined {
+  for (const folder of (env['PATH'] ?? '').split(':')) {
+    if (folder === '' || !isAbsolute(folder)) continue
+    try {
+      accessSync(join(folder, program), constants.X_OK)
+      return join(folder, program)
+    } catch {
+      // not in this folder
+    }
+  }
+  return undefined
+}
+
+/** How to get git, as a sentence: the system's package (installCommand), or on macOS Apple's command line tools. */
+export function gitInstallHint(platform: NodeJS.Platform = process.platform, os: OsRelease = osRelease()): string {
+  if (platform === 'darwin') return "Install Apple's command line tools, which have it: xcode-select --install (or git from Homebrew: brew install git)."
+  return `Install it: ${installCommand(os, 'git') ?? "install the package git with your system's package manager"}.`
 }
 
 /** The proxy variables set in the environment, by name: dsh would send its requests through them. */

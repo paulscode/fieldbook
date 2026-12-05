@@ -75,13 +75,16 @@ import { jsonLines, NO_EVENTS } from '../events.ts'
 import type { EventSink } from '../events.ts'
 import { apparmorCommands, apparmorProfile, APPARMOR_COST, canAsk, checkSandbox, commandsNetworkWords, describeSandbox, fixApparmor, LONG_SOCKET_SEARCH_MS, realBwrap, sandboxRecordOf, searchSockets, socketsToKeep } from '../sandbox.ts'
 import type { SandboxFinding } from '../sandbox.ts'
+import { checkSeatbelt, describeSeatbelt, isSeatbeltFinding, seatbeltRecordOf } from '../seatbelt.ts'
+import type { SeatbeltFinding } from '../seatbelt.ts'
 import { changedCaFix, describeFound, FINGERPRINT_FROM, findServer, outcropHealth, ServerProblem, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import type { SchemeChoice, ServerFound } from '../server.ts'
 import { processSignals } from '../signals.ts'
 import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
 import type { SetupLock } from '../setup-lock.ts'
 import type { Signals } from '../signals.ts'
-import { architectureName, freeSpace, gitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
+import { architectureName, freeSpace, gitInstallHint, gitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, MACOS_NEEDED, macosVersion, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
+import { isSeatbeltRecord } from '@fieldbook/shared'
 import { makeOwnFolder } from '@fieldbook/shared'
 
 export const SETUP_HELP = `fieldbook setup: install Fieldbook on this computer and connect it to your Outcrop server
@@ -122,7 +125,7 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
   --install-only     steps 1, 2 and 7 alone: this computer, DeepSeek Harness and Fieldbook's core, and the fieldbook
                      command. No server, no token, no configuration: run setup again for those.
   --fix-sandbox      on Ubuntu 24.04 and later, add the AppArmor profile that lets the sandbox start, with sudo,
-                     after showing it and what it costs.
+                     after showing it and what it costs. Not on macOS, whose sandbox needs nothing added.
   --yes              answer yes to every question (needed when there is no terminal to ask on).
   --dry-run          say what setup would do; write nothing and start nothing.
   --events           for a program that runs setup (Fieldbook's VS Code extension): what setup says goes to stderr,
@@ -131,8 +134,8 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
                      setup as Ctrl-C would, while it waits for a pairing's approval or installs DeepSeek Harness.
 
 Steps, each with its exit code when it fails:
-  10  1. this computer: Linux on x86-64 or arm64, glibc ${GLIBC_NEEDED} or newer, 1.5 GB free, the sandbox;
-         and a FIELDBOOK_HOME of Fieldbook's own, where one is given
+  10  1. this computer: Linux on x86-64 or arm64 with glibc ${GLIBC_NEEDED} or newer, or macOS ${MACOS_NEEDED} or newer,
+         1.5 GB free, the sandbox; and a FIELDBOOK_HOME of Fieldbook's own, where one is given
   11  2. DeepSeek Harness, installed with npm from Fieldbook's lockfile, and Fieldbook's core
   12  3. the server: it answers as Outcrop, over HTTPS where it offers it
   13  4. the token: pairing, or the token given; the server accepts it
@@ -259,7 +262,8 @@ type PairingEnd = 'pairing-closed' | 'pairing-rejected' | 'pairing-ended' | 'set
 /** What step 1 found, for the steps after it. */
 interface Computer {
   readonly nodePath: string
-  readonly sandbox: SandboxFinding
+  /** bwrap's, on Linux; macOS's own (Seatbelt) on a Mac. */
+  readonly sandbox: SandboxFinding | SeatbeltFinding
   /** dsh/<version> is a whole install of the pin. */
   readonly dshIntact: boolean
 }
@@ -424,18 +428,26 @@ class Setup {
     }
   }
 
-  /** Step 1: the system, glibc, free space, git, a proxy, and the sandbox, by trying it. */
+  /** Step 1: the system, glibc or the macOS version, free space, git, a proxy, and the sandbox, by trying it. */
   async #checkComputer(pin: PinJson, source: CoreSource): Promise<Computer> {
     const report = this.#report
     const env = this.#io.env
+    const platform = this.#io.platform ?? process.platform
     report.step(1, 'This computer')
-    if (process.platform !== 'linux') throw new StepFailed(EXIT.system, `Fieldbook's setup is for Linux; this computer runs ${process.platform}.`)
+    if (platform !== 'linux' && platform !== 'darwin') throw new StepFailed(EXIT.system, `Fieldbook's setup is for Linux and macOS; this computer runs ${platform}.`)
     if (process.arch !== 'x64' && process.arch !== 'arm64') throw new StepFailed(EXIT.system, `Fieldbook runs on x86-64 and arm64; this computer is ${process.arch}.`)
     const os = osRelease()
-    const glibc = glibcVersion()
-    if (glibc === undefined) throw new StepFailed(EXIT.system, `This system's C library is not glibc (Alpine and other musl systems): the Node that Fieldbook runs on needs glibc ${GLIBC_NEEDED} or newer.`)
-    if (!versionAtLeast(glibc, GLIBC_NEEDED)) throw new StepFailed(EXIT.system, `This system has glibc ${glibc}; the Node that Fieldbook runs on needs ${GLIBC_NEEDED} or newer.`, ['Fieldbook needs a newer system: Ubuntu 20.04, Debian 10, Fedora 29 or later.'])
-    report.ok(`${os.name ?? 'Linux'} on ${architectureName(process.arch)}, glibc ${glibc}`)
+    if (platform === 'darwin') {
+      // setup.sh checked it before Node ran (Node does not run on an older macOS); said here as the system's line.
+      const macos = macosVersion()
+      if (macos !== undefined && !versionAtLeast(macos, MACOS_NEEDED)) throw new StepFailed(EXIT.system, `This Mac has macOS ${macos}; the Node that Fieldbook runs on needs macOS ${MACOS_NEEDED} or newer.`)
+      report.ok(`macOS ${macos ?? '(its version could not be told)'} on ${architectureName(process.arch)}`)
+    } else {
+      const glibc = glibcVersion()
+      if (glibc === undefined) throw new StepFailed(EXIT.system, `This system's C library is not glibc (Alpine and other musl systems): the Node that Fieldbook runs on needs glibc ${GLIBC_NEEDED} or newer.`)
+      if (!versionAtLeast(glibc, GLIBC_NEEDED)) throw new StepFailed(EXIT.system, `This system has glibc ${glibc}; the Node that Fieldbook runs on needs ${GLIBC_NEEDED} or newer.`, ['Fieldbook needs a newer system: Ubuntu 20.04, Debian 10, Fedora 29 or later.'])
+      report.ok(`${os.name ?? 'Linux'} on ${architectureName(process.arch)}, glibc ${glibc}`)
+    }
 
     const nodePath = join(this.#paths.nodeDir(pin.node.version), 'bin', 'node')
     if (existsSync(nodePath)) {
@@ -458,8 +470,8 @@ class Setup {
     }
     if (space !== undefined) report.ok(`${sizeText(space.bytes)} free in ${tilde(space.measured, env)}${dshIntact ? '' : ` (${sizeText(SPACE_NEEDED)} needed)`}`)
 
-    const git = gitVersion(env)
-    if (git === undefined) report.warn("git is not installed: Fieldbook's undo needs it.", `Install it: ${installCommand(os, 'git') ?? "install the package git with your system's package manager"}.`)
+    const git = gitVersion(env, platform)
+    if (git === undefined) report.warn("git is not installed: Fieldbook's undo needs it.", gitInstallHint(platform, os))
     else report.ok(`git ${git} (Fieldbook's undo uses it)`)
 
     const proxies = proxyVariables(env)
@@ -467,6 +479,16 @@ class Setup {
       report.warn(`A proxy is set in your environment (${proxies.join(', ')}).`, "The agent reaches the server directly, not through it: setup puts the server in no_proxy for the agent. The commands the agent runs use the proxy.")
     }
 
+    // macOS: its own sandbox, Fieldbook's profile tried in each setting and checked to be enforced (seatbelt.ts), with
+    // Fieldbook's own Node (or, in a dry run before setup.sh has put it there, this one: the same release).
+    if (platform === 'darwin') {
+      if (this.#options.fixSandbox) report.note("--fix-sandbox is for Linux's AppArmor; macOS's sandbox needs nothing added.")
+      const found = await checkSeatbelt({ paths: this.#paths, nodePath: existsSync(nodePath) ? nodePath : process.execPath })
+      const words = describeSeatbelt(found)
+      report.mark(words.ok ? 'ok' : 'warn', words.headline, ...words.lines)
+      this.#events({ type: 'sandbox', ok: words.ok, headline: words.headline })
+      return { nodePath, sandbox: found, dshIntact }
+    }
     // The proxy's forwarder is tried with Fieldbook's own Node, or, before setup.sh has put it there (a dry run), with
     // the Node this runs on, which is the same release.
     let sandbox = await checkSandbox({ paths: this.#paths, env, socketRoots: overrides(env).socketRoots, nodePath: existsSync(nodePath) ? nodePath : process.execPath })
@@ -1124,15 +1146,17 @@ class Setup {
     if (chosen !== undefined && chosen !== network) report.note(`This computer's sandbox cannot give the setting you chose (${chosen === 'ask' ? 'off' : chosen}), which is kept for when it can; until then ${commandsNetworkWords(network)}.`)
     else if (current !== undefined && current.options.commandsNetwork !== network) report.note(networkChangeNote(current.options.commandsNetwork, network))
 
-    const recorded = sandboxRecordOf(computer.sandbox, describeSandbox(computer.sandbox, undefined).headline)
+    const found = computer.sandbox
+    const recorded = isSeatbeltFinding(found) ? seatbeltRecordOf(found, describeSeatbelt(found).headline) : sandboxRecordOf(found, describeSandbox(found, undefined).headline)
     const { sandboxProblem } = recorded
     // The sockets kept before stay, with those found now (socketsToKeep). They are not in the patch but in a file the
     // sandbox script reads at each command's start (install.ts, socketsFileOf), so one added changes nothing in the
-    // agent's configuration: the agent hides it from its next command, without a restart.
+    // agent's configuration: the agent hides it from its next command, without a restart. macOS's profile reaches no
+    // socket: nothing to keep there.
     const sandbox =
-      recorded.sandbox === null
-        ? null
-        : { ...recorded.sandbox, extraSockets: socketsToKeep(extraSocketsOf(previous?.sandbox ?? null), { sockets: recorded.sandbox.extraSockets, complete: computer.sandbox.socketsComplete }, { keep: true }) }
+      recorded.sandbox === null || isSeatbeltRecord(recorded.sandbox) || isSeatbeltFinding(found)
+        ? recorded.sandbox
+        : { ...recorded.sandbox, extraSockets: socketsToKeep(extraSocketsOf(previous?.sandbox ?? null), { sockets: recorded.sandbox.extraSockets, complete: found.socketsComplete }, { keep: true }) }
     // The note of the folders setup made (folders.ts), with install.json's copy of it before: outer folders only.
     const made = onlyOuter(this.#paths, env, [...(previous?.madeFolders ?? []), ...(await readMadeFolders(this.#paths, env)), ...(this.#options.dryRun ? this.#missingAtStart : [])])
     const record: InstallRecord = {
@@ -1337,13 +1361,17 @@ class Setup {
     }
     const folder = dirname(file)
     if (!isOnPath(folder, env)) {
-      // Ubuntu's and Debian's ~/.profile, and Fedora's ~/.bashrc, put ~/.local/bin on PATH; nothing puts FIELDBOOK_HOME's there.
+      // Ubuntu's and Debian's ~/.profile, and Fedora's ~/.bashrc, put ~/.local/bin on PATH; nothing puts FIELDBOOK_HOME's there,
+      // and nothing of macOS's puts either there: its shell, zsh, reads ~/.zprofile when a terminal opens.
       const usual = folder === join(env['HOME'] ?? '/nonexistent', '.local', 'bin')
-      const later = usual
-        ? this.#options.dryRun && !existsSync(folder)
-          ? 'Many systems add it when you log in once it exists, which setup makes it. '
-          : 'Many systems add it when you next log in, now that it exists. '
-        : `To type just fieldbook, add ${tilde(folder, env)} to PATH. `
+      const mac = (this.#io.platform ?? process.platform) === 'darwin'
+      const later = mac
+        ? `macOS does not add it by itself. To type just fieldbook, add it to PATH in ~/.zprofile, then open a new terminal: echo 'export PATH="${usual ? '$HOME/.local/bin' : folder}:$PATH"' >> ~/.zprofile. `
+        : usual
+          ? this.#options.dryRun && !existsSync(folder)
+            ? 'Many systems add it when you log in once it exists, which setup makes it. '
+            : 'Many systems add it when you next log in, now that it exists. '
+          : `To type just fieldbook, add ${tilde(folder, env)} to PATH. `
       report.warn(`${tilde(folder, env)} is not on your PATH in this terminal.`, `${later}Until then, run it as ${tilde(file, env)}.`)
     }
   }
@@ -1536,7 +1564,7 @@ export async function readTokenLine(io: Io): Promise<string> {
  * @param chosen - the person's choice (--network now, or config.json's commandsNetworkChosen).
  * @param current - config.json's setting as the last run left it.
  */
-export function commandsNetwork(chosen: ChosenNetwork | undefined, current: CommandsNetwork | undefined, sandbox: SandboxFinding): CommandsNetwork {
+export function commandsNetwork(chosen: ChosenNetwork | undefined, current: CommandsNetwork | undefined, sandbox: Pick<SandboxFinding | SeatbeltFinding, 'kind' | 'unusable'>): CommandsNetwork {
   if (!canAsk(sandbox)) return 'allow'
   const proxy = sandbox.unusable['per-site'] === undefined && sandbox.unusable['every-site'] === undefined
   const wanted: ChosenNetwork = chosen ?? (current === 'allow' || current === 'every-site' ? 'every-site' : 'per-site')
