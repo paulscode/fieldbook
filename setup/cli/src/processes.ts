@@ -1,6 +1,8 @@
 // The person's processes that run Fieldbook's own programs from one Fieldbook home: its Node, running its core or
 // dsh. uninstall stops what is left of them after it has stopped the agent (a dsh whose supervisor was killed keeps
-// running), so that nothing of Fieldbook's runs from files it removes. Linux only: it reads /proc.
+// running), so that nothing of Fieldbook's runs from files it removes. On Linux it reads /proc; on macOS, which has
+// none, it asks ps, whose command lines are the arguments joined by spaces (isFieldbookCommandLine).
+import { execFile } from 'node:child_process'
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -27,8 +29,22 @@ function escape(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+/**
+ * isFieldbookCommand for a command line as ps shows it, its arguments joined by spaces (so a folder of Fieldbook's
+ * with a space in it is matched whole, from the start): the home's Node, Node's own options if any, then the core or
+ * a file of the home's dsh.
+ */
+export function isFieldbookCommandLine(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeFolder' | 'dshFolder'>, line: string): boolean {
+  const version = '[0-9A-Za-z][0-9A-Za-z.+-]*'
+  const node = `${escape(paths.nodeFolder)}/${version}/bin/node`
+  const core = `${escape(join(paths.dataDir, 'core'))}/${version}/fieldbook\\.js(?: |$)`
+  const dsh = `${escape(paths.dshFolder)}/${version}/node_modules/(?:(?!/\\.\\./)[^ ])+(?: |$)`
+  return new RegExp(`^${node}(?: -[^ ]+)* (?:${core}|${dsh})`).test(line)
+}
+
 /** Processes of this user that run Fieldbook's own code from this home (isFieldbookCommand), but this one. */
-export async function processesIn(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeFolder' | 'dshFolder'>): Promise<{ readonly pid: number; readonly command: string }[]> {
+export async function processesIn(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeFolder' | 'dshFolder'>, platform: NodeJS.Platform = process.platform): Promise<{ readonly pid: number; readonly command: string }[]> {
+  if (platform === 'darwin') return processesByPs(paths)
   const uid = process.getuid?.()
   let entries: string[]
   try {
@@ -48,6 +64,24 @@ export async function processesIn(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeF
     } catch {
       // gone, or not ours to read
     }
+  }
+  return found
+}
+
+/** processesIn on macOS: this user's processes as ps lists them, each whole line (ww: not cut at the terminal's width). */
+async function processesByPs(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeFolder' | 'dshFolder'>): Promise<{ readonly pid: number; readonly command: string }[]> {
+  const uid = process.getuid?.()
+  const listed = await new Promise<string>((resolve) => {
+    execFile('/bin/ps', ['-axww', '-o', 'pid=,uid=,command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30_000 }, (error, stdout) => resolve(error === null ? stdout : ''))
+  })
+  const found: { pid: number; command: string }[] = []
+  for (const line of listed.split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(line)
+    if (match === null) continue
+    const pid = Number(match[1])
+    const command = (match[3] ?? '').trimStart()
+    if (pid === process.pid || (uid !== undefined && match[2] !== String(uid))) continue
+    if (isFieldbookCommandLine(paths, command)) found.push({ pid, command: command.slice(0, 300) })
   }
   return found
 }

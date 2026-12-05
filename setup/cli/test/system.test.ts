@@ -6,7 +6,7 @@ import { checkGuardPlugin, fieldbookPaths, PIN_DIGEST } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { coreSource, installCore, isOurLauncher, launcherText, PIN_COPY, readOwnPin } from '../src/core.ts'
 import { BOOTSTRAP_MADE_VARIABLE, bootstrapMade, missingFolders, outerFolders, readMadeFolders, recordMadeFolders, removeEmptyFolders } from '../src/folders.ts'
-import { isFieldbookCommand } from '../src/processes.ts'
+import { isFieldbookCommand, isFieldbookCommandLine } from '../src/processes.ts'
 import { architectureName, freeSpace, installCommand, isOnPath, parseOsRelease, proxyVariables, sizeText, versionAtLeast } from '../src/system.ts'
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
@@ -121,6 +121,17 @@ describe("Fieldbook's processes", () => {
     expect(isFieldbookCommand(paths, [node, '/home/you/script.js'])).toBe(false)
     expect(isFieldbookCommand(paths, [node, '/f/data/dsh/0.2.2-rc.5/node_modules/../../../../../home/you/x.js'])).toBe(false)
     expect(isFieldbookCommand(paths, ['/usr/bin/node', '/f/data/core/0.1.0/fieldbook.js'])).toBe(false)
+  })
+
+  it('are the same as ps shows them on macOS, their arguments joined by spaces, folders with spaces in them too', () => {
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: '/Users/you/My Fieldbook' })
+    const node = '/Users/you/My Fieldbook/data/node/24.22.3/bin/node'
+    expect(isFieldbookCommandLine(paths, `${node} /Users/you/My Fieldbook/data/core/0.1.0/fieldbook.js agent serve`)).toBe(true)
+    expect(isFieldbookCommandLine(paths, `${node} --use-system-ca /Users/you/My Fieldbook/data/dsh/0.2.2-rc.5/node_modules/@deepseek-ai/dsh/dist/cli.js web`)).toBe(true)
+    expect(isFieldbookCommandLine(paths, `vim /Users/you/My Fieldbook/data/core/0.1.0/fieldbook.js`)).toBe(false)
+    expect(isFieldbookCommandLine(paths, `${node} /Users/you/script.js /Users/you/My Fieldbook/data/core/0.1.0/fieldbook.js`)).toBe(false)
+    expect(isFieldbookCommandLine(paths, `${node} /Users/you/My Fieldbook/data/dsh/0.2.2-rc.5/node_modules/../../../../x.js`)).toBe(false)
+    expect(isFieldbookCommandLine(paths, `${node} /Users/you/My Fieldbook/data/core/0.1.0/fieldbook.jsx`)).toBe(false)
   })
 })
 
