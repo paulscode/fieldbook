@@ -68,7 +68,7 @@ export const SERVER_TRUST_SERVICE = 'fieldbookServerTrust'
 /** The most a certificate authority's file may be: Outcrop's is under 1 KiB (server-ca.ts has the same). */
 const MAX_CA_BYTES = 64 * 1024
 
-/** A fingerprint as config.json keeps it: `3F:A2:…:9C`. */
+/** A fingerprint as config.json keeps it: `3F:A2:...:9C`. */
 const FINGERPRINT = /^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/
 
 /** The SHA-256 fingerprint of a certificate's DER bytes, as config.json keeps it. */
