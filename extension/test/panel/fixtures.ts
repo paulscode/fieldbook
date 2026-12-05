@@ -898,7 +898,7 @@ export const CONVERSATIONS: readonly Fixture[] = [
     about: 'two sessions take turns on a server that keeps one conversation ready, and the server says what subagents mean here',
     state: running([], phase(asking(9), { server: { status: outcrop({ phase: 'queued', ahead: 1 }) } }), {}, {
       notices: [takingTurns(ONE_SLOT, 2, 0, 8000, 196) as PanelNotice],
-      server: { host: HOST, state: 'ok', preset: 'speed', readsPerSecond: 196, checkedAt: secondsAgo(1), subagents: subagentsLine(1, ONE_SLOT_DECISION), workflows: workflowsLine(true, ONE_SLOT_DECISION), rate: rateLine(parseStatus({ server: { version: '0.1.0', features: ['status'] }, you: { token: { rpm: 20, concurrency: null } } })) },
+      server: { host: HOST, state: 'ok', preset: 'speed', readsPerSecond: 196, checkedAt: secondsAgo(1), subagents: subagentsLine(1, ONE_SLOT_DECISION, ONE_SLOT), workflows: workflowsLine(true, ONE_SLOT_DECISION), rate: rateLine(parseStatus({ server: { version: '0.1.0', features: ['status'] }, you: { token: { rpm: 20, concurrency: null } } })) },
     }),
   },
 ]

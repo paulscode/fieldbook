@@ -405,7 +405,8 @@ blocker says when that fails), and what the server does with what it is sent.
 
 - **The limit follows the server** (PLAN §3.4): `fieldbook.subagents` is `auto` (only as far as the server answers
   more conversations at once than are running: none on a server that answers one at a time, or that does not say),
-  `off`, or a number (that many at one time, taking turns; above 8, dsh's own most, 8). It, `fieldbook.goals` and
+  `off`, or a number (that many at one time, running together with the agent as far as the server answers
+  conversations at once and taking turns beyond that; above 8, dsh's own most, 8). It, `fieldbook.goals` and
   `fieldbook.workflows` are read from the person's own settings only: a workspace's or folder's value, which a
   repository could carry, is not. The token's own limit counts too, and with several of
   this computer's sessions running each gets its share. Fieldbook sets it in the running agent through its

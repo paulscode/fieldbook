@@ -3402,7 +3402,7 @@ export class FieldbookHost {
     if (view === undefined) return undefined
     const settings = this.#env.settings()
     const decision = decide(settings.subagents, this.#monitor?.facts.status, this.#rootsRunning())
-    return { ...view, subagents: subagentsLine(settings.subagents, decision), workflows: workflowsLine(settings.workflows, decision), rate: rateLine(this.#monitor?.facts.status) }
+    return { ...view, subagents: subagentsLine(settings.subagents, decision, this.#monitor?.facts.status), workflows: workflowsLine(settings.workflows, decision), rate: rateLine(this.#monitor?.facts.status) }
   }
 
   /** The open session's conversation, with its goal as the keeper knows it (whether dsh starts its rounds by itself). */

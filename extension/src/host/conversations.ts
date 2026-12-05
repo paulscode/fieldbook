@@ -50,9 +50,14 @@ export function rateNotice(status: KnownStatus, recent: number): PanelNotice | u
   }
 }
 
-/** The server menu's line about subagents (PLAN §4.9): what the setting means here, and why. */
-export function subagentsLine(setting: SubagentSetting, decision: SubagentLimitDecision): string {
-  const allowed = decision.atOnce === 0 ? 'none' : `up to ${decision.atOnce} at a time${setting === 'auto' ? '' : ', taking turns'}`
+/**
+ * The server menu's line about subagents (PLAN §4.9): what the setting means here, and why. With a number set, whether
+ * the subagents take turns with the agent follows how many conversations the server answers at once.
+ */
+export function subagentsLine(setting: SubagentSetting, decision: SubagentLimitDecision, status: KnownStatus): string {
+  const atOnce = status === undefined ? 1 : (capacityFromStatus(status)?.atOnce ?? 1)
+  const together = atOnce <= 1 ? ', taking turns' : `, running together with the agent: this server answers ${atOnce} conversations at once, and beyond that they take turns`
+  const allowed = decision.atOnce === 0 ? 'none' : `up to ${decision.atOnce} at a time${setting === 'auto' ? '' : together}`
   const anyway = setting === 'auto' && decision.atOnce === 0 ? ' Set "Fieldbook: Subagents" in your settings to a number to allow them anyway: they then take turns with the agent.' : ''
   return `Subagents: ${allowed}. ${decision.reason}${anyway}`
 }

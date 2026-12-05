@@ -12,7 +12,7 @@ const status = (atOnce: number, keptReady: number, running = 0, concurrency: num
 describe('the subagent limit', () => {
   it('follows the server with Auto: none on a server that answers one conversation at a time, or does not say', () => {
     expect(decide('auto', status(1, 2), 1)).toMatchObject({ depth: 0, atOnce: 0 })
-    expect(subagentsLine('auto', decide('auto', status(1, 2), 1))).toBe(
+    expect(subagentsLine('auto', decide('auto', status(1, 2), 1), status(1, 2))).toBe(
       'Subagents: none. This server answers one conversation at a time, so new sessions do not start subagents. Set "Fieldbook: Subagents" in your settings to a number to allow them anyway: they then take turns with the agent.',
     )
     expect(decide('auto', null, 1)).toMatchObject({ depth: 0, atOnce: 0 })
@@ -24,13 +24,26 @@ describe('the subagent limit', () => {
   })
 
   it('takes a number as the person letting subagents take turns, and says what that costs here', () => {
-    expect(subagentsLine(2, decide(2, status(1, 5), 1))).toBe('Subagents: up to 2 at a time, taking turns. You allow 2 subagents at a time. This server keeps 5 conversations ready: 4 subagents fit.')
-    expect(subagentsLine(1, decide(1, status(1, 1), 1))).toBe(
+    expect(subagentsLine(2, decide(2, status(1, 5), 1), status(1, 5))).toBe('Subagents: up to 2 at a time, taking turns. You allow 2 subagents at a time. This server keeps 5 conversations ready: 4 subagents fit.')
+    expect(subagentsLine(1, decide(1, status(1, 1), 1), status(1, 1))).toBe(
       'Subagents: up to 1 at a time, taking turns. You allow one subagent at a time. This server keeps one conversation ready: each time the work passes between the agent and a subagent, the prompt is read again.',
     )
+    // Before the status is read, or without one, the server counts as answering one conversation at a time.
+    expect(subagentsLine(2, decide(2, null, 1), null)).toMatch(/^Subagents: up to 2 at a time, taking turns\. /)
     // The token's own limit counts too.
     expect(decide(2, status(1, 5, 0, 1), 1)).toMatchObject({ depth: 0, atOnce: 0 })
     expect(decide('off', status(4, 4), 1)).toMatchObject({ depth: 0, atOnce: 0, reason: 'Subagents are off in your settings.' })
+  })
+
+  it('says the subagents run together with the agent as far as the server answers conversations at once', () => {
+    expect(subagentsLine(2, decide(2, status(4, 4), 1), status(4, 4))).toBe(
+      'Subagents: up to 2 at a time, running together with the agent: this server answers 4 conversations at once, and beyond that they take turns. You allow 2 subagents at a time. This server keeps 4 conversations ready: 3 subagents fit.',
+    )
+    expect(subagentsLine(3, decide(3, status(4, 4), 2), status(4, 4))).toBe(
+      'Subagents: up to 1 at a time, running together with the agent: this server answers 4 conversations at once, and beyond that they take turns. You allow 3 subagents at a time, shared by the 2 sessions running here, so each may run one subagent at a time. This server keeps 4 conversations ready: 2 subagents fit.',
+    )
+    // Auto allows only what runs together, and says so in its reason.
+    expect(subagentsLine('auto', decide('auto', status(4, 4), 1), status(4, 4))).toBe('Subagents: up to 3 at a time. This server answers 4 conversations at once and 1 is running, so this session may run 3 subagents at a time.')
   })
 
   it('says what the workflows setting means: nothing without subagents', () => {

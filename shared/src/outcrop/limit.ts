@@ -3,8 +3,9 @@
 // - `auto` (the default) allows subagents only as far as the server can answer more conversations at once than are
 //   already running: at_once − 1 (the parent) − this computer's other running sessions − other people's requests
 //   running now, never below 0. On every preset Outcrop ships today at_once is 1, so `auto` means none.
-// - A number is the person letting subagents take turns with the parent anyway, up to that many at one time.
-//   kept_ready decides what that costs, so it shapes the reason, not the number.
+// - A number is the person allowing subagents anyway, up to that many at one time: they run together with the parent
+//   as far as at_once goes and take turns with it beyond that. kept_ready decides what taking turns costs, so it
+//   shapes the reason, not the number.
 // - `off`: none.
 // - The token's own limit counts too: nothing plans for more requests at once than the token may make, because the
 //   server refuses the extra one at once.
