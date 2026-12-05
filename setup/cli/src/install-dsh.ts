@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path'
 import { resolveDshLauncher, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { filesList } from './node-files.ts'
+import { makeOwnFolder } from '@fieldbook/shared'
 
 /** The list of the install's files and their SHA-256, in the install's folder, as made right after npm ci. */
 export const DSH_FILES = '.fieldbook-files'
@@ -141,7 +142,7 @@ export class DshInstallError extends Error {
 export async function installDsh(options: InstallDshOptions): Promise<string> {
   const { paths, pinDir, version } = options
   const target = paths.dshDir(version)
-  await mkdir(paths.dshFolder, { recursive: true, mode: 0o700 })
+  await makeOwnFolder(paths.dshFolder)
   const partial = join(paths.dshFolder, `.${version}.partial-${randomBytes(6).toString('hex')}`)
   await mkdir(partial, { mode: 0o700 })
   try {

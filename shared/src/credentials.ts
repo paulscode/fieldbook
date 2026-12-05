@@ -10,7 +10,7 @@
 // A token never appears in an error message here. That is why YAML errors are reported by code and position only:
 // the parser's own message quotes the line, and the line is the secret.
 import { createHash } from 'node:crypto'
-import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises'
+import { open, readFile, rm, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -18,6 +18,7 @@ import { Document, isMap, isScalar, parseDocument } from 'yaml'
 import type { YAMLError } from 'yaml'
 import { writeFileAtomic } from './atomic.ts'
 import { shellQuote } from './shell.ts'
+import { makeOwnFolder } from './own-folders.ts'
 
 /** The name the token is stored under. The generated patch names the same one as the provider's `apiKeyEnv`. */
 export const TOKEN_REF = 'OUTCROP_API_KEY'
@@ -101,7 +102,7 @@ export async function writeToken(file: string, token: string, options: Credentia
   if (!/^[\x21-\x7E]{1,4096}$/.test(token)) {
     throw new CredentialsError('bad-token', 'That cannot be a token: it has a space, a line break or another character no token contains.')
   }
-  await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+  await makeOwnFolder(dirname(file))
   await withWriterLock(file, options, async () => {
     const text = await readIfPresent(file)
     // Refuse to edit what is not understood, rather than write into it.

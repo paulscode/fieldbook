@@ -7,12 +7,13 @@
 // start (readPinFiles, checkGuardPlugin). A new version goes into a folder of its own beside the older one, which
 // install.json then names.
 import { readFileSync, realpathSync } from 'node:fs'
-import { mkdir, readFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { GUARD_PLUGIN_SOURCE, PIN_DIGEST, pinDigest, shellQuote, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { NODE_TRUST_VARIABLES } from './context.ts'
 import { nodePinKey } from './node-files.ts'
+import { makeOwnFolder } from '@fieldbook/shared'
 
 /**
  * What pin.json says: the dsh and Node versions, and Node's archive for each platform, with, for Linux, the SHA-256 of
@@ -93,7 +94,7 @@ export async function installCore(paths: FieldbookPaths, source: CoreSource, ver
     if (current !== undefined && current.equals(content)) continue
     changed = true
     if (dryRun) continue
-    await mkdir(dirname(to), { recursive: true, mode: 0o700 })
+    await makeOwnFolder(dirname(to))
     await writeFileAtomic(to, content.toString('utf8'), { mode: 0o600, dirMode: 0o700 })
   }
   return { ...target, changed }

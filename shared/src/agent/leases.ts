@@ -5,10 +5,11 @@
 //                     using the agent after the command has ended); it counts until then, or until the agent is
 //                     stopped
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, rm } from 'node:fs/promises'
+import { readdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import { isAlive } from './processes.ts'
+import { makeOwnFolder } from '../own-folders.ts'
 
 const PROCESS_LEASE = /^([1-9][0-9]{0,9})\.json$/
 const TIMED_LEASE = /^until-[0-9a-f-]{36}\.json$/
@@ -25,7 +26,7 @@ export async function takeLease(clientsDir: string, kind: string): Promise<() =>
   const file = join(clientsDir, `${process.pid}.json`)
   holders.set(file, (holders.get(file) ?? 0) + 1)
   try {
-    await mkdir(clientsDir, { recursive: true, mode: 0o700 })
+    await makeOwnFolder(clientsDir)
     await writeFileAtomic(file, `${JSON.stringify({ pid: process.pid, kind, since: new Date().toISOString() })}\n`, { mode: 0o600, dirMode: 0o700 })
   } catch (error) {
     release(file)
@@ -53,7 +54,7 @@ function release(file: string): boolean {
 /** Take a lease that lasts until a time, whatever becomes of this process. */
 export async function takeTimedLease(clientsDir: string, kind: string, durationMs: number): Promise<void> {
   const expiresAt = Date.now() + durationMs
-  await mkdir(clientsDir, { recursive: true, mode: 0o700 })
+  await makeOwnFolder(clientsDir)
   const lease = { kind, expiresAt: new Date(expiresAt).toISOString(), expiresAtMs: expiresAt }
   await writeFileAtomic(join(clientsDir, `until-${randomUUID()}.json`), `${JSON.stringify(lease)}\n`, { mode: 0o600, dirMode: 0o700 })
 }

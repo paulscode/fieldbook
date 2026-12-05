@@ -1,9 +1,11 @@
 // Where Fieldbook keeps its files. Every path is a function of an environment object, so nothing here reads the
-// real environment. The one thing read from the disk is whether the runtime folder is the person's own (see
-// PathOptions); tests pass a stand-in for that.
+// real environment. Read from the disk: whether the runtime folder is the person's own (see PathOptions; tests pass a
+// stand-in for that), and, the first time a process names each of Fieldbook's folders, where it is with links followed,
+// which Fieldbook then makes its folders by (own-folders.ts).
 import { createHash } from 'node:crypto'
 import { lstatSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
+import { noteOwnFolders } from './own-folders.ts'
 
 /** The environment variables that decide where Fieldbook's files live. `process.env` fits. */
 export interface PathEnvironment {
@@ -168,6 +170,8 @@ function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: 
   const runDir = runtimeDir ?? join(dataDir, 'run')
   const nodeFolder = join(dataDir, 'node')
   const dshFolder = join(dataDir, 'dsh')
+  // Where each is now, links followed, the first time this process names it: what Fieldbook makes its folders by.
+  noteOwnFolders([dataDir, configDir, stateDir, cacheDir, runDir, binDir])
   return {
     dataDir,
     configDir,

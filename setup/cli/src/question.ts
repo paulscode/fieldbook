@@ -2,10 +2,10 @@
 // session has (Fieldbook's default preset, thinking off), so that the server reads a session's beginning once now and
 // the first real session finds it ready. It is asked in a folder of Fieldbook's own cache, and anything the model asks
 // a person for is declined: nobody is there to answer.
-import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { assistantTextOf, cancelTurn, createSession, DEFAULT_PRESET_ID, followSession, GatewayClient, promptSession, turnEndOf } from '@fieldbook/shared'
 import type { AgentConnection, EventChannel, FieldbookPaths, GatewayStream, TurnEnd } from '@fieldbook/shared'
+import { makeOwnFolder } from '@fieldbook/shared'
 
 /** What the question asks. Short, so that the answer is short; the server's time goes into reading the beginning. */
 export const FIRST_QUESTION = "This is Fieldbook's setup, checking that the server answers. Reply with one short sentence, and do not use any tools."
@@ -56,7 +56,7 @@ export class QuestionFailed extends Error {
  */
 export async function askFirstQuestion(agent: AgentConnection, paths: FieldbookPaths, { timeoutMs = 15 * 60_000 }: { timeoutMs?: number } = {}): Promise<Answered> {
   const folder = questionFolder(paths)
-  await mkdir(folder, { recursive: true, mode: 0o700 })
+  await makeOwnFolder(folder)
   const gw = await GatewayClient.signIn(agent.launchUrl)
   let events: EventChannel | undefined
   let follow: GatewayStream | undefined

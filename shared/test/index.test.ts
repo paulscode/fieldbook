@@ -109,6 +109,11 @@ const PUBLIC_API: string[] = [
   'sandboxFolders',
   'sandboxRunnerCommand',
   'sandboxRunnerScript',
+  // own-folders
+  'forgetOwnFolders',
+  'makeOwnFolder',
+  'makeOwnFolderSync',
+  'OwnFolderError',
   // session-folder
   'checkSessionFolder',
   // modules

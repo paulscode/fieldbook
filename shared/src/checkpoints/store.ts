@@ -12,7 +12,7 @@
 //   state.json   the snapshots and the turns that use them
 import { createHash, randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
-import { lstat, mkdir, open, readdir, readFile, readlink, rm, writeFile } from 'node:fs/promises'
+import { lstat, open, readdir, readFile, readlink, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import { GitError, nulFields, runGit } from './git.ts'
@@ -20,6 +20,7 @@ import type { GitTool, ShadowLayout } from './git.ts'
 import type { RawChange, TreeEntry } from './changes.ts'
 import { parseNumstat, parseRawDiff } from './changes.ts'
 import type { CheckpointProblem } from './types.ts'
+import { makeOwnFolder } from '../own-folders.ts'
 
 /** The most files (left in by .gitignore) a folder may have for snapshots to be taken of it. */
 export const MAX_FILES = 200_000
@@ -123,18 +124,18 @@ export class ShadowRepo {
    */
   static async open(tool: GitTool, root: string, folder: string): Promise<ShadowRepo> {
     const layout = shadowLayout(root, folder)
-    await mkdir(root, { recursive: true, mode: 0o700 })
-    await mkdir(layout.dir, { recursive: true, mode: 0o700 })
-    await mkdir(layout.hooks, { recursive: true, mode: 0o700 })
-    await mkdir(layout.home, { recursive: true, mode: 0o700 })
+    await makeOwnFolder(root)
+    await makeOwnFolder(layout.dir)
+    await makeOwnFolder(layout.hooks)
+    await makeOwnFolder(layout.home)
     const empty = join(layout.dir, 'template')
-    await mkdir(empty, { recursive: true, mode: 0o700 })
+    await makeOwnFolder(empty)
     const repo = new ShadowRepo(tool, layout)
     if (!(await exists(join(layout.repo, 'HEAD')))) {
       await runGit(tool, layout, ['init', '--bare', '--quiet', `--template=${empty}`, layout.repo], { timeoutMs: 30_000, noRepository: true })
     }
     await writeFile(join(layout.repo, 'config'), REPO_CONFIG, { mode: 0o600 })
-    await mkdir(join(layout.repo, 'info'), { recursive: true, mode: 0o700 })
+    await makeOwnFolder(join(layout.repo, 'info'))
     await writeFile(join(layout.repo, 'info', 'attributes'), INFO_ATTRIBUTES, { mode: 0o600 })
     await writeFile(join(layout.repo, 'info', 'exclude'), '', { mode: 0o600 })
     await writeFile(join(layout.dir, 'folder'), `${folder}\n`, { mode: 0o600 })

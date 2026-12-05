@@ -1,8 +1,9 @@
 // Replacing a file in one step, so a reader sees the old content or the new content and never half of either.
 import { randomBytes } from 'node:crypto'
-import { mkdir, open, rename, rm } from 'node:fs/promises'
+import { open, rename, rm } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { makeOwnFolder } from './own-folders.ts'
 
 export interface AtomicWriteOptions {
   /** Permission bits of the file, for example `0o600`. */
@@ -19,7 +20,8 @@ export interface AtomicWriteOptions {
  * removed and `file` is left as it was.
  */
 export async function writeFileAtomic(file: string, content: string, options: AtomicWriteOptions): Promise<void> {
-  await mkdir(dirname(file), { recursive: true, ...(options.dirMode === undefined ? {} : { mode: options.dirMode }) })
+  // In one of Fieldbook's folders, only where it is where it was when Fieldbook started (own-folders.ts).
+  await makeOwnFolder(dirname(file), options.dirMode ?? 0o777)
   const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`
   let handle: FileHandle | undefined
   try {

@@ -7,6 +7,7 @@ import { writeFileAtomic } from '../atomic.ts'
 import { ACCESS_NOT_CHECKED, checkOwnerOnly } from '../file-access.ts'
 import type { AccessCheck, AccessFacts } from '../file-access.ts'
 import type { CheckFinding } from './files.ts'
+import { makeOwnFolder } from '../own-folders.ts'
 
 /** The runtime folder is not one Fieldbook uses. The message says what to do. */
 export class RunFolderError extends Error {
@@ -19,7 +20,7 @@ export class RunFolderError extends Error {
  * @throws RunFolderError when it is not a folder Fieldbook uses; what the file system said, when it cannot be made.
  */
 export async function makeRunFolder(folder: string, facts: AccessFacts = {}): Promise<Exclude<AccessCheck, { kind: 'refused' }>> {
-  await mkdir(dirname(folder), { recursive: true, mode: 0o700 })
+  await makeOwnFolder(dirname(folder))
   try {
     await mkdir(folder, { mode: 0o700 })
   } catch (error) {

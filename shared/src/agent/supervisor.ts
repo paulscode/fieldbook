@@ -41,7 +41,7 @@
 // 9. Stop when asked, on a signal, or after a while with no lease, no running session and no background job. dsh is
 //    always stopped with it; agent.json and the timed leases are removed.
 import type { ChildProcess } from 'node:child_process'
-import { mkdir, rm } from 'node:fs/promises'
+import { rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -82,6 +82,7 @@ import { AgentCheckpoints } from '../checkpoints/agent.ts'
 import { throughProxy } from '../config.ts'
 import { AgentNetwork, networkHandlers } from '../proxy/network.ts'
 import type { AgentNetworkOptions } from '../proxy/network.ts'
+import { makeOwnFolder } from '../own-folders.ts'
 
 export interface ServeAgentOptions {
   readonly paths: FieldbookPaths
@@ -326,8 +327,8 @@ class Supervisor {
     await makeRunFolder(this.#files.runDir)
     // For uninstall, which removes it whatever runtime folder its own terminal has.
     await noteRunFolder(this.#options.paths.dataDir, this.#files.runDir).catch(() => undefined)
-    await mkdir(this.#files.clientsDir, { recursive: true, mode: 0o700 })
-    await mkdir(dirname(this.#files.log), { recursive: true, mode: 0o700 })
+    await makeOwnFolder(this.#files.clientsDir)
+    await makeOwnFolder(dirname(this.#files.log))
     // agent.where first: while the supervisor recorded there is alive, in this runtime folder or another, this one
     // leaves it be, however slowly it answers (busy, or paused); and a socket is replaced only by the supervisor that
     // holds the claim, so never while a live one is known.
@@ -402,7 +403,7 @@ class Supervisor {
    */
   async #claimWhere(): Promise<{ refused?: WhereRecord; stale?: WhereRecord }> {
     const files = this.#files
-    await mkdir(dirname(files.where), { recursive: true, mode: 0o700 })
+    await makeOwnFolder(dirname(files.where))
     return withLock(files.whereLock, async () => {
       const recorded = await readWhere(files.where)
       const mine = recorded !== undefined && recorded.supervisor.pid === this.#self.pid && recorded.supervisor.startTime === this.#self.startTime
@@ -868,8 +869,8 @@ class Supervisor {
     const startPatch = startPatchIn(this.#files.runDir)
     // The patch, and the guard it names, each a copy of dsh's own in the runtime folder.
     await writePlanCopies(plan, startPatch)
-    await mkdir(paths.dshHome, { recursive: true, mode: 0o700 })
-    await mkdir(paths.agentsHome, { recursive: true, mode: 0o700 })
+    await makeOwnFolder(paths.dshHome)
+    await makeOwnFolder(paths.agentsHome)
     return { ...plan, web: webProgram(plan, startPatch), startPatch }
   }
 

@@ -22,7 +22,7 @@
 // The Outcrop server's name is looked up at each attach and every minute after, on the supervisor's own path (not
 // counted with the commands' lookups); the last addresses found are kept, and while none is known the proxy reaches
 // nothing on another port than the server's.
-import { mkdir, readdir, lstat, rm } from 'node:fs/promises'
+import { readdir, lstat, rm } from 'node:fs/promises'
 import { lookup } from 'node:dns/promises'
 import { join } from 'node:path'
 import { isIP } from 'node:net'
@@ -40,6 +40,7 @@ import type { ProxyMode, SessionInfo } from './policy.ts'
 import { SessionProxy } from './server.ts'
 import { normalHost, siteKey } from './sites.ts'
 import type { Site } from './sites.ts'
+import { makeOwnFolder } from '../own-folders.ts'
 
 /** A session ID the sandbox script takes as the name of a socket: letters, digits, `-` and `_`, at most 64. */
 export const SESSION_SOCKET_NAME = /^[A-Za-z0-9_-]{1,64}$/
@@ -157,7 +158,7 @@ export class AgentNetwork {
   }
 
   async #prepareFolder(): Promise<void> {
-    await mkdir(this.#dir, { recursive: true, mode: 0o700 })
+    await makeOwnFolder(this.#dir)
     // What an earlier supervisor left: its sockets, and nothing else of anyone's.
     for (const name of await readdir(this.#dir).catch(() => [])) {
       if (this.#proxies.has(name)) continue

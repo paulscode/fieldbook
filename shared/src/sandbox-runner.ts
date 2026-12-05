@@ -61,9 +61,9 @@
 //
 // bwrap 0.4 (Debian 11, Ubuntu 20.04, RHEL 8 and 9) cannot mount a file over a socket, so on such a system with one
 // of those sockets every command fails: setup is to try the script in both settings before it uses it.
-import { realpathSync } from 'node:fs'
 import { posix } from 'node:path'
 import type { CommandsNetwork } from './config.ts'
+import { realFolder } from './own-folders.ts'
 import type { FieldbookPaths } from './paths.ts'
 import { shellQuote } from './shell.ts'
 
@@ -164,20 +164,6 @@ export function sandboxFolders(paths: FieldbookPaths): Pick<SandboxRunnerOptions
   return {
     hiddenFolders: all.filter((folder, index) => all.indexOf(folder) === index && !all.some((other) => isInside(folder, other))),
     readableFolders: [paths.nodeFolder, paths.dshFolder].map(realFolder),
-  }
-}
-
-/** A folder as the system names it, the part of it that exists with its links followed; as it is when none does. */
-function realFolder(folder: string): string {
-  let rest = ''
-  for (let at = folder; ; at = posix.dirname(at)) {
-    try {
-      const real = realpathSync(at)
-      return rest === '' ? real : posix.join(real, rest)
-    } catch {
-      if (at === posix.dirname(at)) return folder
-      rest = rest === '' ? posix.basename(at) : posix.join(posix.basename(at), rest)
-    }
   }
 }
 

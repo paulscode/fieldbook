@@ -5,7 +5,7 @@
 // is there before it writes, and dsh's patch is generated from config.json, never edited. With --dry-run it says what
 // it would do, and writes and starts nothing. Every step that fails ends the run with its own exit code.
 import { existsSync } from 'node:fs'
-import { lstat, mkdir, readdir, readFile, rm } from 'node:fs/promises'
+import { lstat, readdir, readFile, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -80,6 +80,7 @@ import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock
 import type { SetupLock } from '../setup-lock.ts'
 import type { Signals } from '../signals.ts'
 import { architectureName, freeSpace, gitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
+import { makeOwnFolder } from '@fieldbook/shared'
 
 export const SETUP_HELP = `fieldbook setup: install Fieldbook on this computer and connect it to your Outcrop server
 
@@ -1138,8 +1139,8 @@ class Setup {
       'generated from config.json',
       async () => {
         await writeFileAtomic(this.#paths.patchFile, patch, { mode: 0o600, dirMode: 0o700 })
-        await mkdir(this.#paths.dshHome, { recursive: true, mode: 0o700 })
-        await mkdir(this.#paths.agentsHome, { recursive: true, mode: 0o700 })
+        await makeOwnFolder(this.#paths.dshHome)
+        await makeOwnFolder(this.#paths.agentsHome)
       },
       this.#paths.patchFile,
     )
