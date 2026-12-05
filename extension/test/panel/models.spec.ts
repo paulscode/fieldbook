@@ -26,6 +26,35 @@ test("the server menu shows the server's models, what runs and what dense trades
   expect(await axe(page)).toEqual([])
 })
 
+test('opening the server menu asks for the status, also before the Model section is known', async ({ page }) => {
+  const panel = await openPanel(page, DARK)
+  await panel.state(fixture('taking-turns'))
+  await page.getByRole('button', { name: SERVER }).click()
+  expect(await panel.intents()).toContainEqual({ type: 'action', action: 'serverMenu' })
+})
+
+test('the open menu stays just above the chip when what is around the chip moves it', async ({ page }) => {
+  const panel = await openPanel(page, DARK)
+  await panel.state(fixture('model-choice'))
+  const chip = page.getByRole('button', { name: SERVER })
+  await chip.click()
+  const menu = page.getByRole('group', { name: 'The server' })
+  const gap = async (): Promise<number> => {
+    const [chipBox, menuBox] = [await chip.boundingBox(), await menu.boundingBox()]
+    if (chipBox === null || menuBox === null) throw new Error('not drawn')
+    return chipBox.y - (menuBox.y + menuBox.height)
+  }
+  expect(Math.round(await gap())).toBe(4)
+  // Something under the chip grows: the chip moves up, and the menu with it.
+  await page.evaluate(() => {
+    const facts = document.querySelector('.composer-row.facts')
+    const spacer = document.createElement('div')
+    spacer.style.height = '120px'
+    facts?.after(spacer)
+  })
+  await expect.poll(async () => Math.round(await gap())).toBe(4)
+})
+
 test('a token that may not switch: no button, why, and how to allow it', async ({ page }) => {
   const panel = await openPanel(page, DARK)
   await panel.state(fixture('model-choice-scope'))

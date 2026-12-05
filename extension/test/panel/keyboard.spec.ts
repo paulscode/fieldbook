@@ -398,7 +398,8 @@ test("the server chip opens to the server's details with Enter, and Esc closes i
   await expect(chip).toBeFocused()
   // That Esc closed the details; it did not start stopping the turn.
   await expect(page.locator('.status')).not.toContainText('Press Esc again')
-  expect(await panel.intents()).toEqual([])
+  // Only the opening's ask for the server's status: nothing stopped.
+  expect(await panel.intents()).toEqual([{ type: 'action', action: 'serverMenu' }])
 })
 
 test('the context meter says its full words to the keyboard too', async ({ page }) => {

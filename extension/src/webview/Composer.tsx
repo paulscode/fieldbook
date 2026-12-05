@@ -637,8 +637,9 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
           aria-expanded={open}
           aria-controls={open ? details : undefined}
           onClick={() => {
-            // Opened: the server's status asked once, for what the Model section says now.
-            if (!open && server.models !== undefined) send({ type: 'action', action: 'serverMenu' })
+            // Opened: the server's status asked once, for what the Model section says now (the host asks only a
+            // server that offers a status).
+            if (!open) send({ type: 'action', action: 'serverMenu' })
             setOpen(!open)
           }}
         >
@@ -703,7 +704,8 @@ function ServerChip({ server, state, send }: { server: ServerView | undefined; s
 
 /**
  * Where a menu opened from a chip goes: fixed over the page, its bottom just above the chip, as tall as the page lets
- * it be (it scrolls beyond that). Measured again when the page changes size.
+ * it be (it scrolls beyond that). Measured again when the page changes size, and when what is around the chip does
+ * (the dock grows with a notice, a waiting message, a line under the chip), so that it stays above the chip.
  */
 function usePlaceAbove(open: boolean, anchor: { readonly current: HTMLElement | null }): CSSProperties | undefined {
   const [place, setPlace] = useState<CSSProperties | undefined>(undefined)
@@ -718,7 +720,13 @@ function usePlaceAbove(open: boolean, anchor: { readonly current: HTMLElement | 
     }
     measure()
     window.addEventListener('resize', measure)
-    return () => window.removeEventListener('resize', measure)
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(measure)
+    const dock = anchor.current?.closest('.dock')
+    for (const element of [document.body, dock, anchor.current?.closest('.composer')]) if (element instanceof Element) observer?.observe(element)
+    return () => {
+      window.removeEventListener('resize', measure)
+      observer?.disconnect()
+    }
   }, [open, anchor])
   return open ? place : undefined
 }
