@@ -236,7 +236,7 @@ describe('install.json', () => {
     expect(extraSocketsOf(null)).toEqual([])
     expect(extraSocketsOf({ bwrap: '/usr/bin/bwrap', extraSockets: ['/a'] })).toEqual(['/a'])
     const paths = fieldbookPaths({ FIELDBOOK_HOME: '/Users/you/fb' })
-    const base = { kind: 'seatbelt', sandboxExecPath: '/usr/bin/sandbox-exec', ...seatbeltFolders(paths) }
+    const base = { kind: 'seatbelt', sandboxExecPath: '/usr/bin/sandbox-exec', ...seatbeltFolders(paths), home: '/Users/you' }
     expect(sandboxRunnerFor(paths, record, 'ask', '/Users/you', '/n')).toEqual(base)
     expect(sandboxRunnerFor(paths, record, 'allow', '/Users/you', '/n')).toBeUndefined()
     for (const network of ['per-site', 'every-site'] as const) {

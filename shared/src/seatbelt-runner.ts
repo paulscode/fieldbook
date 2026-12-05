@@ -81,6 +81,8 @@ export interface SeatbeltRunnerOptions {
   readonly network: CommandsNetwork
   /** For `per-site` and `every-site`: the folder where the supervisor writes each session's proxy port. */
   readonly proxy?: { readonly portsDir: string } | undefined
+  /** The person's home folder: no folder commands may write in may be it or hold it. Without it, only Fieldbook's folders are looked at. */
+  readonly home?: string | undefined
 }
 
 /** Whether a sandbox script's options are the Seatbelt script's (the Linux script's have no `kind`). */
@@ -332,6 +334,8 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
     if (!inHidden(folder)) throw new Error('seatbeltRunnerScript: each of readableFolders must be in one of hiddenFolders.')
   }
   const temps = word('tempFolder', tempFolder)
+  // The folders no folder commands may write in may be, or hold: the home folder and Fieldbook's own.
+  const guarded = [...(options.home === undefined ? [] : [options.home]), ...hiddenFolders].map((folder) => word('home', folder.length > 1 ? folder.replace(/\/+$/, '') : folder))
   if (!inHidden(tempFolder)) throw new Error('seatbeltRunnerScript: tempFolder must be in one of hiddenFolders.')
   const ports = proxied && options.proxy !== undefined ? word('proxy', options.proxy.portsDir) : undefined
   const rules = seatbeltProfileRules(options)
@@ -415,6 +419,20 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
     ...fail('a folder dsh lets commands write in is / or not a plain path, so the command was not run').map((line) => `    ${line}`),
     '      ;;',
     '  esac',
+    "  # Neither the home folder nor one that holds it, nor one of Fieldbook's folders nor one that holds one: the",
+    "  # session-folder rule, which Fieldbook checks by the session's folder as written; here by what each folder is (-ef),",
+    '  # as the command starts, so that a link renamed on the way to the session\'s folder since gets nowhere.',
+    `  for f in ${guarded.join(' ')}; do`,
+    '    v=$f',
+    '    while :; do',
+    '      if [ "${v:-/}" -ef "$r" ]; then',
+    `        printf '${SCRIPT_NAME}: commands would be able to write in %s, which is or holds %s (the home folder, or a folder of Fieldbook itself), so the command was not run: open a session in the folder of the project itself\\n' "$r" "$f" >&2`,
+    '        exit 1',
+    '      fi',
+    '      if [ -z "$v" ]; then break; fi',
+    '      v=${v%/*}',
+    '    done',
+    '  done',
     '  eval "w$w=\\$r"',
     '  w=$((w + 1))',
     '  shift 3',

@@ -311,58 +311,65 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
     expect(run('ask', ['--bind', project, project, '--', 'true']).args).toEqual(['--bind', project, project, ...ASK, ...kept(project, project, ['.git']), ...hides(), ...closing(3), 'true'])
   })
 
-  it("mounts each folder on the way to one of Fieldbook's that is in a folder commands may write in on itself, first, and hides it where dsh mounts that folder too", () => {
-    // A session in a home folder, which holds ~/.config and ~/.local/share; given with a slash at the end, the same.
+  it("runs no command that could write in the home folder, one that holds it, or one of Fieldbook's folders or one that holds it, however dsh names it", () => {
+    // Fieldbook's folders in a home folder, as on a person's computer: ~/.cache is not there yet.
     const home = join(awkward(), 'home')
-    for (const path of ['.config/fieldbook', '.local/share/fieldbook/node', '.local/state']) mkdirSync(join(home, path), { recursive: true })
-    const own = { hiddenFolders: [join(home, '.config', 'fieldbook/'), join(home, '.local', 'share', 'fieldbook'), join(home, '.cache', 'fieldbook')], readableFolders: [join(home, '.local', 'share', 'fieldbook', 'node')] }
-    const pins = (to: string): string[] => ['.config', '.local/share', '.local', '.cache'].filter((path) => existsSync(join(home, path))).flatMap((path) => ['--bind', join(home, path), join(to, path)])
-    const hidden = ['--tmpfs', join(home, '.config', 'fieldbook'), '--tmpfs', join(home, '.local', 'share', 'fieldbook')]
-    const readable = ['--ro-bind-try', ...own.readableFolders, ...own.readableFolders, '--', 'true']
-    expect(run('ask', ['--bind', home, home, '--', 'true'], own)).toEqual({ status: 0, args: ['--bind', home, home, ...ASK, ...pins(home), ...serviceSockets(), ...hidden, ...readable], stderr: '' })
-    // Where dsh mounts it elsewhere, by a path through a link: there too, and Fieldbook's folders hidden there as well.
+    for (const path of ['.config/fieldbook', '.local/share/fieldbook/node', '.local/state', 'projects/app']) mkdirSync(join(home, path), { recursive: true })
+    const own = { home, hiddenFolders: [join(home, '.config', 'fieldbook/'), join(home, '.local', 'share', 'fieldbook'), join(home, '.cache', 'fieldbook')], readableFolders: [join(home, '.local', 'share', 'fieldbook', 'node')] }
+    const refused = (from: string, holds: string): { status: number; args: string[]; stderr: string } => ({
+      status: 1,
+      args: [],
+      stderr: `fieldbook-sandbox: commands would be able to write in ${from}, which is or holds ${holds} (the home folder, or a folder of Fieldbook itself), so the command was not run: open a session in the folder of the project itself\n`,
+    })
     const link = join(root, 'home-link')
     symlinkSync(home, link)
-    const elsewhere = '/elsewhere/home'
-    expect(run('ask', ['--bind', `${link}/`, elsewhere, '--', 'true'], own)).toEqual({
-      status: 0,
-      args: [
-        ...['--bind', `${link}/`, elsewhere, ...ASK, ...pins(elsewhere), ...serviceSockets()],
-        ...[...hidden.slice(0, 2), '--tmpfs', join(elsewhere, '.config', 'fieldbook'), ...hidden.slice(2), '--tmpfs', join(elsewhere, '.local', 'share', 'fieldbook')],
-        ...readable,
-      ],
-      stderr: '',
-    })
-    // ~/.cache, made since, is on the way to a folder of Fieldbook's that is not there: kept in place too.
+    // The home folder itself, as written, with a slash at the end, through a link, mounted elsewhere; and one above it.
+    expect(run('ask', ['--bind', home, home, '--', 'true'], own)).toEqual(refused(home, home))
+    expect(run('ask', ['--bind', `${link}/`, '/elsewhere/home', '--', 'true'], own)).toEqual(refused(`${link}/`, home))
+    expect(run('ask', ['--ro-bind', '/', '/', '--bind', dirname(home), dirname(home), '--', 'true'], own)).toEqual(refused(dirname(home), home))
+    // A folder that holds one of Fieldbook's, or is one, or holds the way to one that is not there yet (~/.cache).
+    expect(run('ask', ['--bind', join(home, '.config'), join(home, '.config'), '--', 'true'], own)).toEqual(refused(join(home, '.config'), join(home, '.config', 'fieldbook')))
+    expect(run('ask', ['--bind', join(home, '.local'), join(home, '.local'), '--', 'true'], own)).toEqual(refused(join(home, '.local'), join(home, '.local', 'share', 'fieldbook')))
+    expect(run('ask', ['--bind', join(home, '.config', 'fieldbook'), '/x', '--', 'true'], own)).toEqual(refused(join(home, '.config', 'fieldbook'), join(home, '.config', 'fieldbook')))
     mkdirSync(join(home, '.cache'))
-    expect(run('ask', ['--bind', home, home, '--', 'true'], own).args).toEqual(['--bind', home, home, ...ASK, ...pins(home), ...serviceSockets(), ...hidden, ...readable])
-    // With the proxy's folder outside the hidden ones, that folder too, and those on the way to it.
-    const sockets = join(home, 'proxy', 'sockets')
+    expect(run('ask', ['--dev-bind', join(home, '.cache'), join(home, '.cache'), '--', 'true'], own)).toEqual(refused(join(home, '.cache'), join(home, '.cache', 'fieldbook')))
+    // Read-only, the same folders are no matter; and a project in the home folder, by any path, runs.
+    expect(run('ask', ['--ro-bind', home, home, '--', 'true'], own).status).toBe(0)
+    expect(run('ask', ['--bind', join(home, 'projects', 'app'), join(home, 'projects', 'app'), '--', 'true'], own).status).toBe(0)
+    expect(run('ask', ['--bind', join(link, 'projects', 'app'), '/p', '--', 'true'], own).status).toBe(0)
+  })
+
+  it("mounts each folder on the way to the proxy's folder that is in a folder commands may write in on itself, first", () => {
+    // The proxy's folder outside Fieldbook's hidden ones, in the project: it and the folders on the way to it are kept in place.
+    const project = join(awkward(), 'proxy-pins')
+    const sockets = join(project, 'proxy', 'sockets')
     mkdirSync(sockets, { recursive: true })
-    const proxied = run('per-site', ['--bind', home, home, '--', 'true'], { ...own, proxy: { socketsDir: `${sockets}/`, nodePath: '/usr/bin/node' } })
-    expect(proxied.args.slice(0, 3 + ASK.length + pins(home).length + 6)).toEqual(['--bind', home, home, ...ASK, ...pins(home), '--bind', sockets, sockets, '--bind', join(home, 'proxy'), join(home, 'proxy')])
+    const proxied = run('per-site', ['--bind', project, project, '--', 'true'], { proxy: { socketsDir: `${sockets}/`, nodePath: '/usr/bin/node' } })
+    expect(proxied.status).toBe(0)
+    expect(proxied.args.slice(0, 3 + ASK.length + 6)).toEqual(['--bind', project, project, ...ASK, '--bind', sockets, sockets, '--bind', join(project, 'proxy'), join(project, 'proxy')])
   })
 
   it('keeps in place the folders of the sockets it hides that are in a folder commands may write in, before it hides them, links followed', async () => {
-    // A session in a home folder with Docker Desktop's socket, ~/.ssh, and a socket of the list in a folder whose name
-    // the shell would split or expand; ~/.gnupg is a link of the person's, kept in place where it leads. Short names:
-    // a socket's path must fit in 108 bytes.
-    const home = join(root, 'sh')
-    const listed = join(home, 'a b', '*', 's')
-    const docker = join(home, '.docker', 'run', 'docker.sock')
-    for (const folder of [dirname(listed), dirname(docker), join(home, '.ssh'), join(home, 'gnupg')]) mkdirSync(folder, { recursive: true })
-    symlinkSync('gnupg', join(home, '.gnupg'))
+    // A project with a socket of the list in a folder whose name the shell would split or expand, and a socket named
+    // by Fieldbook (an extra one) in ./.docker/run and another through a link of the person's, kept in place where it
+    // leads. Short names: a socket's path must fit in 108 bytes.
+    const project = join(root, 'sh')
+    const listed = join(project, 'a b', '*', 's')
+    const docker = join(project, '.docker', 'run', 'docker.sock')
+    const linked = join(project, 'lnk', 'e.sock')
+    for (const folder of [dirname(listed), dirname(docker), join(project, 'real-s')]) mkdirSync(folder, { recursive: true })
+    symlinkSync('real-s', join(project, 'lnk'))
     const list = join(root, 'socket-list')
     writeFileSync(list, `${listed}\n`)
-    const servers = [createServer(), createServer()]
-    await Promise.all(servers.map((server, index) => new Promise<void>((resolve) => server.listen([docker, listed][index], resolve))))
+    const servers = [createServer(), createServer(), createServer()]
+    await Promise.all(servers.map((server, index) => new Promise<void>((resolve) => server.listen([docker, listed, linked][index], resolve))))
     try {
-      const result = run('ask', ['--bind', home, home, '--', 'true'], { home, socketsFile: list, hiddenFolders: [], readableFolders: [] })
+      const result = run('ask', ['--bind', project, project, '--', 'true'], { socketsFile: list, extraSockets: [docker, linked], hiddenFolders: [], readableFolders: [] })
       expect(result.status).toBe(0)
-      const pins = ['.docker', '.docker/run', '.ssh', 'gnupg', 'a b/*', 'a b'].map((folder) => ['--bind', join(home, folder), join(home, folder)])
+      const pins = ['.docker', '.docker/run', 'real-s', 'a b/*', 'a b'].map((folder) => ['--bind', join(project, folder), join(project, folder)])
       const at = (words: readonly string[]): number => result.args.findIndex((_, index) => words.every((word, offset) => result.args[index + offset] === word))
       for (const pin of pins) expect(at(pin), pin.join(' ')).toBeGreaterThan(2)
-      const hidden = [at(['--ro-bind', '/dev/null', docker]), at(['--ro-bind', '/dev/null', listed])]
+      const hidden = [at(['--ro-bind', '/dev/null', docker]), at(['--ro-bind', '/dev/null', listed]), at(['--ro-bind', '/dev/null', join(project, 'real-s', 'e.sock')])]
       for (const index of hidden) expect(index).toBeGreaterThan(Math.max(...pins.map(at)))
       expect(result.args.filter((word) => word === '--bind')).toHaveLength(pins.length + 1)
     } finally {

@@ -237,6 +237,31 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
     expect(result.env['HTTP_PROXY']).toBe('unset')
   })
 
+  it("runs no command that could write in the home folder, one that holds it, or one of Fieldbook's folders or one that holds it, by what each folder is", () => {
+    const home = join(awkward(), 'home')
+    mkdirSync(join(home, 'projects', 'app'), { recursive: true })
+    const link = join(root, 'to-home')
+    symlinkSync(home, link)
+    const refused = (from: string, holds: string): string =>
+      `fieldbook-sandbox: commands would be able to write in ${from}, which is or holds ${holds} (the home folder, or a folder of Fieldbook itself), so the command was not run: open a session in the folder of the project itself\n`
+    for (const [folder, holds] of [
+      [home, home],
+      [link, home],
+      [awkward(), home],
+      [join(awkward(), 'data'), join(awkward(), 'data')],
+    ] as const) {
+      const result = run([...dshWrite(folder), '--', 'true'], { home })
+      expect(result.status, folder).toBe(1)
+      expect(result.stderr).toBe(refused(folder, holds))
+      expect(result.command).toEqual([])
+    }
+    // Without the home folder given, Fieldbook's folders still: the folder that holds them.
+    expect(run([...dshWrite(awkward()), '--', 'true']).stderr).toBe(refused(awkward(), join(awkward(), 'data')))
+    // A project in the home folder, by any path, runs.
+    expect(run([...dshWrite(join(home, 'projects', 'app')), '--', 'true'], { home }).status).toBe(0)
+    expect(run([...dshWrite(join(link, 'projects', 'app')), '--', 'true'], { home }).status).toBe(0)
+  })
+
   it('escapes every character a regular expression treats specially in a folder, for its top', () => {
     const project = '/a.b/c(d)[e]{f}+g*h?i|j^k$l\\m'
     expect(run([...dshWrite(project), '--', 'true']).parameters['E0']).toBe('/a\\.b/c\\(d\\)\\[e\\]\\{f\\}\\+g\\*h\\?i\\|j\\^k\\$l\\\\m')

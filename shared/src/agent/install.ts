@@ -149,7 +149,7 @@ export function sandboxRunnerFor(
   nodePath: string,
 ): SandboxRunner | undefined {
   if (sandbox === null) return undefined
-  if (isSeatbeltRecord(sandbox)) return seatbeltRunnerFor(paths, sandbox, network)
+  if (isSeatbeltRecord(sandbox)) return seatbeltRunnerFor(paths, sandbox, network, home)
   // "Ask per site" or "Every site" where the proxy could not be made to work in the sandbox: the script without it,
   // which takes the network away ("Off"), rather than none, which would leave commands the network.
   if (throughProxy(network) && sandbox.unusable?.[network] !== undefined && sandbox.unusable.ask === undefined) {
@@ -169,8 +169,8 @@ export function sandboxRunnerFor(
  * The Seatbelt script's options (seatbelt-runner.ts), as sandboxRunnerFor's for bwrap: with a proxy setting the
  * script failed with, the script that takes the network away, where that one works.
  */
-function seatbeltRunnerFor(paths: FieldbookPaths, sandbox: SeatbeltRecord, network: CommandsNetwork): Omit<SeatbeltRunnerOptions, 'network'> | undefined {
-  const base = { kind: 'seatbelt' as const, sandboxExecPath: sandbox.seatbelt, ...seatbeltFolders(paths) }
+function seatbeltRunnerFor(paths: FieldbookPaths, sandbox: SeatbeltRecord, network: CommandsNetwork, home: string | undefined): Omit<SeatbeltRunnerOptions, 'network'> | undefined {
+  const base = { kind: 'seatbelt' as const, sandboxExecPath: sandbox.seatbelt, ...seatbeltFolders(paths), home }
   if (throughProxy(network) && sandbox.unusable?.[network] !== undefined && sandbox.unusable.ask === undefined) return base
   if (sandbox.unusable?.[network] !== undefined) return undefined
   return { ...base, ...(throughProxy(network) ? { proxy: { portsDir: proxySocketsDir(paths) } } : {}) }

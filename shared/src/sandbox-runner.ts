@@ -349,6 +349,8 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     return quoted
   })
   if (home !== undefined) word('home', home)
+  // The folders no folder commands may write in may be, or hold: the home folder and Fieldbook's own.
+  const guarded = [...(home === undefined ? [] : [shellQuote(folderPath(home))]), ...ownFolders]
   const listFile = socketsFile === undefined ? undefined : word('socketsFile', socketsFile)
   const found = extraSockets.map((socket) => word('extraSockets', socket))
   const inHome = home === undefined ? [] : SERVICE_SOCKETS_IN_HOME.map((socket) => posix.join(home, socket))
@@ -535,6 +537,25 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     'done',
     'shift',
     'm=$((n - d))',
+    "# No folder commands may write in may be the home folder or hold it, nor be one of Fieldbook's own folders or hold",
+    '# one: the session-folder rule, which Fieldbook checks before a session is made and its guard before each tool call,',
+    "# by the session's folder as written. dsh's sandbox looks that path up again for each command, so a link renamed on",
+    '# the way to it meanwhile would give commands one of those folders: here each folder is compared, as the command',
+    '# starts, by what it is (-ef), with each of those folders and every folder above it.',
+    'for p in $writable; do',
+    '  eval "from=\\${$((m + p + 1))}"',
+    `  for f in ${guarded.join(' ')}; do`,
+    '    v=$f',
+    '    while :; do',
+    '      if [ "${v:-/}" -ef "$from" ]; then',
+    `        printf 'fieldbook-sandbox: commands would be able to write in %s, which is or holds %s (the home folder, or a folder of Fieldbook itself), so the command was not run: open a session in the folder of the project itself\\n' "$from" "$f" >&2`,
+    '        exit 1',
+    '      fi',
+    '      if [ -z "$v" ]; then break; fi',
+    '      v=${v%/*}',
+    '    done',
+    '  done',
+    'done',
     '# readlink says what a link or a descriptor leads to. It is taken from the system\'s folders, never from PATH.',
     "readlink=''",
     `for r in ${READLINK_PATHS.join(' ')}; do`,
