@@ -1,5 +1,5 @@
 // Every recorded session there is, when FIELDBOOK_RECORDINGS names where they are (folders, separated by ":"): Phase
-// 0's evaluation (/mnt/Black/fieldbook-test/spike/eval on the development workstation) and dsh's own snapshot
+// 0's evaluation (the recordings it saved, kept outside the repository) and dsh's own snapshot
 // fixtures (its source at the pinned tag: snapshots/). Each must project without an error and leave nothing half
 // done. The repository's own fixtures are always tested (projector.test.ts).
 import { readdirSync, readFileSync } from 'node:fs'
