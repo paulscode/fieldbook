@@ -68,6 +68,8 @@ the agent runs, either lets whoever uses that browser use the agent as you. The 
 whose port is a new one each time the agent starts, and it signs in only until DeepSeek Harness starts again: Fieldbook
 has it sign its cookies with a new secret at each start.
 `fieldbook web --print` prints the address instead, for a browser of your choosing.
+A session made there in a folder the panel refuses (your home folder, one that holds Fieldbook's own folders, and the
+like) runs no tool: Fieldbook's guard asks the agent's supervisor about the session's folder before every tool call.
 
 The address never goes on a command line, where other users of this computer could read it. The browser is given a
 page in Fieldbook's runtime folder, which only you can enter; the page sends it on, and is deleted once the browser
