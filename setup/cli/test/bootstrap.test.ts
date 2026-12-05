@@ -4,7 +4,7 @@
 // job), each with its own tools: sha256sum and GNU tar, or shasum and bsdtar.
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -53,7 +53,8 @@ function script(sha: string, filesSha: string): string {
 let filesSha = ''
 
 beforeEach(async () => {
-  root = mkdtempSync(join(tmpdir(), 'fieldbook-bootstrap-'))
+  // As the system names it (setup.sh says its own folder with links followed: on macOS /var is /private/var).
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-bootstrap-')))
   archive = makeArchive(root)
   filesSha = createHash('sha256').update(await nodeFilesList(join(root, 'src', 'node-v24.22.3-linux-x64'))).digest('hex')
   bundle = join(root, 'bundle')
