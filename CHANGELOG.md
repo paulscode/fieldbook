@@ -7,6 +7,10 @@ one version.
 
 The first release, for Linux on x86-64 and arm64, with DeepSeek Harness 0.2.2-rc.5 on Node 24.22.3.
 
+- **macOS:** setup installs on macOS 13.5 or newer, on Apple silicon (also from a terminal under Rosetta) and Intel,
+  from the same bundle, and records macOS's own sandbox (Seatbelt, with Fieldbook's profile) once it has checked that
+  it holds; doctor, update and uninstall work there too. Undo is not available on macOS yet.
+
 - **Setup:** installs a pinned copy of DeepSeek Harness, checked against its lockfile, connects it to your Outcrop
   server by pairing or with a token, moves to the server's HTTPS once you have confirmed its certificate authority,
   checks that the agent can reach that server and nothing else, and adds the `fieldbook` command (`run`, `doctor`,
