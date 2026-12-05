@@ -220,6 +220,24 @@ device on it could pose as the server: it could answer as the model, and the age
 it only on a network you trust. The Privacy panel says when you are on plain HTTP. To move to HTTPS later, run
 `fieldbook setup` in a terminal.
 
+### Connecting to another server
+
+**Fieldbook: Connect to a Server** (in the palette and the status bar's menu) opens the panel's setup guide at its
+**Connect your server** step, starting from the server Fieldbook uses now. Connecting asks first, in VS Code's own
+dialog, as above, and says which server it replaces. Until you connect, nothing changes: **Keep using
+YOUR-SERVER.local** at the top goes back to the panel as it was. The same step opens from **Change server** when the
+server cannot be reached, and from **Connect again** when the server refuses this computer's token. In a terminal,
+`fieldbook setup --server NAME` does the same.
+
+### The Outcrop console
+
+**Fieldbook: Open Outcrop Console** (in the palette and the status bar's menu) opens your server's Outcrop console in
+your browser, through VS Code, which asks before it opens a site you have not trusted. Fieldbook opens the address your
+server's Outcrop gives (a newer Outcrop says where its console is), and only one on the server's own name. Where the
+server has not said, VS Code asks first whether to open the server's own page instead, which may be its console: a
+guess. On StartOS, Outcrop also says where the StartOS dashboard is: when Outcrop isn't answering, the panel offers
+**Open StartOS**, so that you can check the service there.
+
 ## The panel
 
 The top of the panel shows the session's title and the folder it works on. Click the title to open the list of
@@ -624,7 +642,8 @@ on too.
 - **The badge** on the Fieldbook icon counts the sessions that need you and those finished that you have not looked at.
 - **The status bar** item on the right says what is happening at a glance: `Fieldbook: idle`, `reading 62%`, `needs
   your OK`, `server offline`, or `off` when something keeps the panel from working. Click it for a menu: **Show
-  Fieldbook**, **Run Doctor**, **Privacy**, **Manage Always-Allow Rules** and **Show Log**.
+  Fieldbook**, **Run Doctor**, **Privacy**, **Manage Always-Allow Rules**, **Connect to a Server**, **Open Outcrop
+  Console** and **Show Log**.
 
 ## Several folders in one window
 
@@ -722,9 +741,18 @@ All commands are under "Fieldbook:" in the Command Palette (Ctrl+Shift+P).
 | Run Doctor | Runs `fieldbook doctor` in a terminal. |
 | Show Log | Opens the Fieldbook output channel. |
 | Check and Repair Fieldbook's Agent (fieldbook update) | Runs `fieldbook update` in a terminal. |
+| Connect to a Server | Opens the panel's setup guide at its Connect step ([Connecting to another server](#connecting-to-another-server)). |
+| Open Outcrop Console | Opens your server's Outcrop console in the browser ([The Outcrop console](#the-outcrop-console)). |
 
-Fieldbook adds no keyboard shortcuts of its own to VS Code. You can bind any command in VS Code's Keyboard Shortcuts.
-In the panel:
+Fieldbook adds two keyboard shortcuts to VS Code, each a chord: press Ctrl+K, let go, then the letter.
+
+| Key | What it does |
+| --- | --- |
+| Ctrl+K B | **Focus Message Box**: opens the panel with the focus in the message box. Anywhere but a quick pick. |
+| Ctrl+K N | **New Session**, while the Fieldbook panel is shown. |
+
+Neither is one of VS Code's own. You can change them, or bind any other command, in VS Code's Keyboard Shortcuts
+(search for "Fieldbook"). In the panel:
 
 | Key | What it does |
 | --- | --- |
@@ -763,8 +791,8 @@ the same.
 | Fieldbook's agent could not start. | The agent failed for another reason. | **Show log**, **Run doctor**, then **Try again**. |
 | The agent is stopped. | Someone ran `fieldbook agent stop`, an update or an uninstall. | **Start the agent**. |
 | Fieldbook lost its connection to the agent (…). Trying again in N s. | The panel's connection to the agent on this computer dropped. | Wait, or **Try now**; **Show log** says why. |
-| Can't reach YOUR-SERVER.local. Trying again in 10 s. | The server does not answer. | Is the server on, and is this computer on the same network? **Try now**. |
-| The server is on, but Outcrop isn't answering yet. | The server answers, but Outcrop is stopped or starting (on StartOS, check the service). | Wait, or **Try again**. |
+| Can't reach YOUR-SERVER.local. Trying again in 10 s. | The server does not answer. | Is the server on, and is this computer on the same network? **Try now**. If the server has moved, **Change server** connects to another. |
+| The server is on, but Outcrop isn't answering yet. | The server answers, but Outcrop is stopped or starting (on StartOS, check the service). | Wait, or **Try again**. On StartOS, **Open StartOS** (shown once Outcrop has said where StartOS is) opens its dashboard. |
 | The server is loading its model… | The model is still loading. | Nothing: the turn waits and goes on. |
 | The server is switching presets. | Someone changed the preset in the console. | Nothing: requests wait until it is done (about a minute). |
 | The server was switching presets for longer than Fieldbook waits. Your message is kept: send it again. | The switch took too long. | **Send again**. |
