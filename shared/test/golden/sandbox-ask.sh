@@ -6,6 +6,9 @@
 # read-only where they exist (and are not links), and Fieldbook's own folders empty but for its copies of
 # Node and dsh.
 IFS=' '
+# A line break, to split the list of sockets at.
+nl='
+'; listed=''; pins=$nl
 # Every descriptor the script was given but 0, 1, 2 and dsh's 7 is closed before anything else: one that whatever
 # started dsh left open without close-on-exec would reach the command, as bwrap passes on all it has. Those from 3
 # to 9 the shell closes; those above 9, which a POSIX sh cannot name, bash closes as it starts bwrap (as bash -p,
@@ -75,20 +78,26 @@ done
 # A command may rename or remove what is in a folder it may write in. Were one of Fieldbook's folders, or a folder
 # on the way to one, in such a folder (a session in the home folder: ~/.config, ~/.local/share), a command could
 # move it aside, and the next command would find nothing to hide where it was, and read it, or change Fieldbook's
-# Node, where it went. So each folder on the way to one of them that is in a folder commands may write in is mounted
-# on itself, before anything else is mounted in it: a mount point cannot be renamed or removed. The folders
-# commands may write in are compared by what they are (-ef), so that one reached by another path counts too. dsh
-# mounts nothing read-only in them, so mounting a folder of one again, writable, gives no more than they did.
+# Node, where it went. The same with the folder of a socket hidden below (~/.docker, ~/.ssh): the next command would
+# reach the socket where it went. So each folder on the way to one of them that is in a folder commands may write in
+# is mounted on itself, before anything else is mounted in it: a mount point cannot be renamed or removed. The
+# folders commands may write in are compared by what they are (-ef), so that one reached by another path counts
+# too. dsh mounts nothing read-only in them, so mounting a folder of one again, writable, gives no more than they did.
 # Each of Fieldbook's folders, or the part of the way to it that is there, must be a folder reached without a link:
 # sandboxFolders follows links when the agent starts, so a link there now was made since, most likely by a command,
 # to have the script hide something else, and the command does not run. One that is not there has nothing in it.
+# The sockets' folders are the person's, and may be links: each is kept in place where it leads.
 kind=hide
-for t in '/home/YOU/.local/share/fieldbook' '/home/YOU/.config/fieldbook' '/home/YOU/.local/state/fieldbook' '/home/YOU/.cache/fieldbook' read '/home/YOU/.local/share/fieldbook/node' '/home/YOU/.local/share/fieldbook/dsh'; do
-  case $t in read | keep) kind=$t; continue ;; esac
+for t in '/home/YOU/.local/share/fieldbook' '/home/YOU/.config/fieldbook' '/home/YOU/.local/state/fieldbook' '/home/YOU/.cache/fieldbook' read '/home/YOU/.local/share/fieldbook/node' '/home/YOU/.local/share/fieldbook/dsh' near '/var/snap/lxd/common/lxd' '/var/lib/incus' '/var/guix/daemon-socket' '/nix/var/nix/daemon-socket'; do
+  case $t in read | keep | near) kind=$t; continue ;; esac
   e=$t
   while [ -n "$e" ] && [ ! -e "$e" ] && [ ! -L "$e" ]; do e=${e%/*}; done
   e=${e:-/}
-  if [ -L "$e" ] || { [ -d "$e" ] && [ "$(cd -P -- "$e" 2>/dev/null && pwd -P)" != "$e" ]; }; then
+  if [ $kind = near ]; then
+    # A socket's folder, wherever links lead to it: it is not Fieldbook's, and may be a link of the person's.
+    if [ ! -d "$e" ] || ! e=$(cd -P -- "$e" 2>/dev/null && pwd -P); then continue; fi
+    t=$e
+  elif [ -L "$e" ] || { [ -d "$e" ] && [ "$(cd -P -- "$e" 2>/dev/null && pwd -P)" != "$e" ]; }; then
     printf 'fieldbook-sandbox: %s is reached through a link that was not there when the agent started, so the command was not run: if you did not make that link, a command may have, to show Fieldbook'"'"'s own files to commands\n' "$e" >&2
     exit 1
   fi
@@ -103,7 +112,9 @@ for t in '/home/YOU/.local/share/fieldbook' '/home/YOU/.config/fieldbook' '/home
       for p in $writable; do
         eval "from=\${$((m + p + 1))}; to=\${$((m + p + 2))}"
         if [ "${v:-/}" -ef "$from" ]; then
-          if [ "$u" != "$t" ] || [ $kind = keep ]; then set -- "$@" --bind "$u" "${to%/}${u#"$v"}"; fi
+          dest=${to%/}${u#"$v"}
+          # Once each: the folders of several sockets have some on the way in common.
+          case $pins in *"$nl$dest$nl"*) ;; *) if [ "$u" != "$t" ] || [ $kind != hide ]; then pins=$pins$dest$nl; set -- "$@" --bind "$u" "$dest"; fi ;; esac
         fi
       done
     done
