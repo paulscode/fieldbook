@@ -91,7 +91,7 @@ for arg in "$@"; do
       say "       ./setup.sh --install-only [--fix-sandbox] [--yes] [--dry-run] [--events]"
       say "It installs Node $NODE_VERSION for Fieldbook, then runs fieldbook setup with these options."
       say "Its own exit codes: 20 not Linux or macOS, 21 not x86-64 or arm64, 22 no glibc 2.28 or newer (Linux) or a"
-      say "macOS older than $MACOS_NEEDED, 23 a tool missing (curl or wget, tar, xz, sha256sum; on macOS tar and shasum),"
+      say "macOS older than $MACOS_NEEDED, 23 a tool missing (curl or wget, tar, xz, sha256sum; on macOS curl, tar, shasum),"
       say "24 the download failed, 25 the archive is not the pinned one, 26 it could not be unpacked, 27 the bundle is"
       say "not whole, 28 HOME or FIELDBOOK_HOME is not usable, 29 Fieldbook's folders cannot be written (no permission, a"
       say "read-only file system, a full disk); and 17, another setup is running in this Fieldbook home."
@@ -141,7 +141,7 @@ case $system in
     case $minor in
       '' | *[!0-9]*) minor=0 ;;
     esac
-    if [ "$major" -lt 13 ] || { [ "$major" -eq 13 ] && [ "$minor" -lt 5 ]; }; then
+    if [ "$major" -lt "${MACOS_NEEDED%%.*}" ] || { [ "$major" -eq "${MACOS_NEEDED%%.*}" ] && [ "$minor" -lt "${MACOS_NEEDED#*.}" ]; }; then
       fail 22 "this Mac has macOS $macos, and Node $NODE_VERSION needs macOS $MACOS_NEEDED or newer."
     fi
     # The processor, not the terminal: a terminal under Rosetta says x86_64 on an Apple silicon Mac, where the arm64
@@ -222,7 +222,8 @@ url=$NODE_BASE_URL$file
 # When a process started, as setup.sh and the core (setup-lock.ts) both say it, so that a process ID given since to
 # another process is not taken for the one a file names. With /proc: clock ticks since the boot, field 22 of
 # /proc/PID/stat (the name in field 2 may hold spaces and parentheses, so the fields are counted from after the last
-# ")"). Without (macOS): the start ps gives (lstart, in the C locale: "Sat Dec  5 21:27:18 2026"), as YYYYMMDDHHMMSS.
+# ")"). Without (macOS): the start ps gives (lstart, in the C locale and UTC, so that the person's TZ does not change
+# it: "Sat Dec  5 21:27:18 2026"), as YYYYMMDDHHMMSS.
 start_of() {
   if [ -d /proc ]; then
     stat=$(cat "/proc/$1/stat" 2> /dev/null) || return 1
@@ -234,7 +235,7 @@ start_of() {
     printf '%s' "$1"
     return 0
   fi
-  lstart=$(LC_ALL=C ps -o lstart= -p "$1" 2> /dev/null) || return 1
+  lstart=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2> /dev/null) || return 1
   # shellcheck disable=SC2086 # the fields, split on their spaces
   set -- $lstart
   [ "$#" -eq 5 ] || return 1
@@ -258,6 +259,8 @@ self_start=$(start_of "$$" || true)
 # Whether process $1 is there, whoever's it is (as the core judges it), and, where $2 says when it started, started
 # then. Without /proc, ps, which sees another user's process too, or else a signal 0, which sees one's own.
 alive() {
+  # Process 0 is no process: a file that names it names no holder (as the core judges it).
+  [ "$1" -gt 0 ] 2> /dev/null || return 1
   if [ -d /proc ]; then
     [ -d "/proc/$1" ] || return 1
   else
@@ -305,6 +308,7 @@ download() {
   elif command -v wget > /dev/null 2>&1; then
     fetch=wget
   else
+    if [ "$os" = darwin ]; then fail 23 'it needs curl to download Node, which macOS comes with: it is not in /usr/bin.'; fi
     fail 23 'it needs curl or wget to download Node: install one (sudo apt install curl, or sudo dnf install curl), then run it again.'
   fi
   say "Downloading Node $NODE_VERSION for $arch from nodejs.org..."
