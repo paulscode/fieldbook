@@ -200,6 +200,16 @@
         "category": "Fieldbook"
       },
       {
+        "command": "fieldbook.connectServer",
+        "title": "Connect to a Server",
+        "category": "Fieldbook"
+      },
+      {
+        "command": "fieldbook.openConsole",
+        "title": "Open Outcrop Console",
+        "category": "Fieldbook"
+      },
+      {
         "command": "fieldbook.updateAgent",
         "title": "Check and Repair Fieldbook's Agent (fieldbook update)",
         "category": "Fieldbook"
@@ -208,6 +218,20 @@
         "command": "fieldbook.statusMenu",
         "title": "Show Status",
         "category": "Fieldbook"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "fieldbook.focus",
+        "key": "ctrl+k b",
+        "mac": "cmd+k b",
+        "when": "!inQuickOpen && !terminalFocus"
+      },
+      {
+        "command": "fieldbook.newSession",
+        "key": "ctrl+k n",
+        "mac": "cmd+k n",
+        "when": "view.fieldbook.panel.visible && !inQuickOpen && !terminalFocus"
       }
     ],
     "menus": {

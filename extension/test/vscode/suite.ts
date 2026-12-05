@@ -71,7 +71,7 @@ const tests: [string, () => Promise<void>][] = [
     'its commands are registered',
     async () => {
       const commands = await vscode.commands.getCommands(true)
-      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.showSessions', 'fieldbook.sessionsList', 'fieldbook.reopenLastSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus', 'fieldbook.newChat', 'fieldbook.explain', 'fieldbook.manageRules', 'fieldbook.toggleWebSearch', 'fieldbook.showPrivacy']) {
+      for (const id of ['fieldbook.focus', 'fieldbook.newSession', 'fieldbook.showSessions', 'fieldbook.sessionsList', 'fieldbook.reopenLastSession', 'fieldbook.stop', 'fieldbook.steer', 'fieldbook.switchMode', 'fieldbook.runDoctor', 'fieldbook.showLog', 'fieldbook.updateAgent', 'fieldbook.statusMenu', 'fieldbook.panel.focus', 'fieldbook.newChat', 'fieldbook.explain', 'fieldbook.manageRules', 'fieldbook.toggleWebSearch', 'fieldbook.showPrivacy', 'fieldbook.connectServer', 'fieldbook.openConsole']) {
         assert.ok(commands.includes(id), `${id} is registered`)
       }
     },
@@ -608,6 +608,48 @@ const tests: [string, () => Promise<void>][] = [
       await testing.host().handle({ type: 'setupConnect', server: 'your-server.local', network: 'every-site', webSearch: false })
       assert.equal(runs.length, 1)
       assert.ok(testing.dialogs.some((dialog) => dialog === 'Send your prompts and code to your-server.local?'), 'the dialog was asked for')
+    },
+  ],
+  [
+    'its two keys are contributed (Cmd on macOS), each limited by a when clause and never in a terminal: the panel, and a new session while the panel is shown',
+    async () => {
+      const extension = vscode.extensions.getExtension('paulscode.fieldbook')
+      const manifest = extension?.packageJSON as { contributes: { keybindings: { command: string; key: string; when?: string; mac?: string }[]; menus: Record<string, { command: string; when?: string }[]> } }
+      assert.deepEqual(manifest.contributes.keybindings, [
+        { command: 'fieldbook.focus', key: 'ctrl+k b', mac: 'cmd+k b', when: '!inQuickOpen && !terminalFocus' },
+        { command: 'fieldbook.newSession', key: 'ctrl+k n', mac: 'cmd+k n', when: 'view.fieldbook.panel.visible && !inQuickOpen && !terminalFocus' },
+      ])
+      const commands = await vscode.commands.getCommands(true)
+      for (const binding of manifest.contributes.keybindings) assert.ok(commands.includes(binding.command), `${binding.command} is registered`)
+      // The two new commands are in the palette (nothing hides them there).
+      const hidden = (manifest.contributes.menus['commandPalette'] ?? []).filter((item) => item.when === 'false').map((item) => item.command)
+      for (const id of ['fieldbook.connectServer', 'fieldbook.openConsole']) assert.ok(!hidden.includes(id), `${id} is in the palette`)
+    },
+  ],
+  [
+    '"Connect to a Server" opens the first run at its Connect step, where Fieldbook is connected, and runs nothing; "Keep using" leaves it',
+    async () => {
+      const testing = api.testing
+      assert.ok(testing)
+      const runs: (readonly string[])[] = []
+      const spawnSetup = (args: readonly string[]): SetupChild => {
+        runs.push(args)
+        return { onLine: () => undefined, stop: () => undefined, exited: Promise.resolve(0) }
+      }
+      const home = join(process.env['FIELDBOOK_TEST_SCRATCH'] ?? tmpdir(), 'connect-home')
+      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined, spawnSetup, paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }) })
+      await vscode.commands.executeCommand('fieldbook.connectServer')
+      // Drawn as this host has it: offered to be left, which a first run begun unconnected (an earlier test's) is not.
+      await until(() => panelState(testing.messages.sent)?.firstRun?.leave !== undefined, 'the first run at its Connect step')
+      const drawn = panelState(testing.messages.sent)?.firstRun
+      assert.equal(drawn?.install.state, 'done')
+      assert.equal(drawn?.connect.state, 'todo')
+      assert.deepEqual(runs, [])
+      await testing.host().handle({ type: 'setupLeave' })
+      await until(() => panelState(testing.messages.sent)?.firstRun === undefined, 'the first run left')
+      // "Open Outcrop Console" with no server configured here: VS Code's own dialog (refused in tests), nothing opened.
+      await vscode.commands.executeCommand('fieldbook.openConsole')
+      assert.ok(testing.dialogs.includes('Fieldbook is not connected to a server yet.'), 'the dialog was asked for')
     },
   ],
   [

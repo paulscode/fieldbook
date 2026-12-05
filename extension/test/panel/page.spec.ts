@@ -5,7 +5,7 @@ import { expect, test } from '@playwright/test'
 import type { PanelState } from '../../src/shared/model.ts'
 import { answer, approval, base, conversation, finishedTurn, fixture, FIXTURES, question, user } from './fixtures.ts'
 import { openPanel } from './harness.ts'
-import { DARK } from './themes.ts'
+import { DARK, DEJAVU } from './themes.ts'
 
 test.use({ viewport: { width: 320, height: 900 } })
 
@@ -278,3 +278,36 @@ test('until the host speaks, the page says it is starting, and asks for the stat
   await expect(page.getByRole('status')).toHaveText('Fieldbook is starting…')
   expect(await panel.posted()).toEqual([{ type: 'ready' }])
 })
+
+test("the server's troubles offer the host's own next steps: Change server where it can't be reached, Open StartOS where Outcrop isn't answering", async ({ page }) => {
+  const panel = await openPanel(page, DARK)
+  await panel.state(fixture('server-off'))
+  await page.locator('.status').getByRole('button', { name: 'Change server' }).click()
+  await panel.state(fixture('not-outcrop'))
+  await page.locator('.panel-notices').getByRole('button', { name: 'Open StartOS' }).click()
+  // Only the action is sent: the address is the host's, never the page's.
+  expect(await panel.intents()).toEqual([
+    { type: 'action', action: 'changeServer' },
+    { type: 'action', action: 'openStartos' },
+  ])
+})
+
+for (const theme of [DARK, DEJAVU]) {
+  for (const [name, button] of [
+    ['server-off', 'Change server'],
+    ['not-outcrop', 'Open StartOS'],
+    ['first-run-change-server', 'Keep using your-server.local'],
+  ] as const) {
+    test(`${name}, 300 px wide${theme === DEJAVU ? ', in DejaVu Sans' : ''}: ${button} is whole and can be clicked, and nothing scrolls sideways`, async ({ page }) => {
+      await page.setViewportSize({ width: 300, height: 700 })
+      const panel = await openPanel(page, theme)
+      await panel.state(fixture(name))
+      const found = page.getByRole('button', { name: button })
+      await found.scrollIntoViewIfNeeded()
+      const box = await found.boundingBox()
+      expect(box !== null && box.x >= 0 && box.x + box.width <= 300).toBe(true)
+      await found.click({ trial: true })
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
+    })
+  }
+}

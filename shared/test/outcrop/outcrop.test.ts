@@ -98,6 +98,8 @@ describe('getHealth', () => {
       features: null,
       pairing: null,
       https: null,
+      console: null,
+      startos: null,
     })
     expect(seen[0]?.path).toBe('/health')
     expect(seen[0]?.headers.authorization).toBeUndefined()
@@ -109,6 +111,9 @@ describe('getHealth', () => {
     expect(parseHealth({ https: { port: 8443, ca: '/v1/outcrop/ca.crt' } }).https).toEqual({ port: 8443, ca: true })
     expect(parseHealth({ https: { port: 8443 } }).https).toEqual({ port: 8443, ca: false })
     for (const https of [null, { port: 0 }, { port: 70000 }, { port: '8443' }, 'yes']) expect(parseHealth({ https }).https).toBeNull()
+    // The console's and StartOS's addresses, as sent: a client checks them against its server before it opens one.
+    expect(parseHealth({ console: 'https://server.example/', startos: 'https://box.example/' })).toMatchObject({ console: 'https://server.example/', startos: 'https://box.example/' })
+    expect(parseHealth({ console: 7, startos: { url: 'x' } })).toMatchObject({ console: null, startos: null })
     expect(parseHealth({ status: 3, loaded: 'yes', max_context: -1, features: 'status' })).toEqual({
       status: null,
       service: null,
@@ -122,6 +127,8 @@ describe('getHealth', () => {
       features: null,
       pairing: null,
       https: null,
+      console: null,
+      startos: null,
     })
   })
 

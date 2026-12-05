@@ -626,7 +626,7 @@ export const ERRORS: readonly Fixture[] = [
   {
     name: 'not-outcrop',
     about: 'something answers that is not Outcrop',
-    state: base({ server: { host: HOST, state: 'not-outcrop', preset: undefined, readsPerSecond: undefined, checkedAt: secondsAgo(3) }, status: phase({}, { server: { notOutcrop: true, health: undefined, nextCheckAt: NOW + 7000 } }), notices: [words.notOutcrop(HOST)] }),
+    state: base({ server: { host: HOST, state: 'not-outcrop', preset: undefined, readsPerSecond: undefined, checkedAt: secondsAgo(3) }, status: phase({}, { server: { notOutcrop: true, health: undefined, nextCheckAt: NOW + 7000 } }), notices: [words.notOutcrop(HOST, true)] }),
   },
   {
     name: 'turn-error-429',
@@ -1046,7 +1046,7 @@ export const MODES_AND_RULES: readonly Fixture[] = [
 // --- The first run (PLAN §4.3) and the privacy panel (§4.10) ---
 
 /** The first run, as the host makes it: nothing done yet, but what is given. */
-export function firstRun(extra: { install?: Partial<FirstRunView['install']>; connect?: Partial<FirstRunView['connect']>; check?: Partial<FirstRunView['check']>; ready?: boolean; running?: boolean; works?: FirstRunView['works'] } = {}): FirstRunView {
+export function firstRun(extra: { install?: Partial<FirstRunView['install']>; connect?: Partial<FirstRunView['connect']>; check?: Partial<FirstRunView['check']>; ready?: boolean; running?: boolean; works?: FirstRunView['works']; leave?: string } = {}): FirstRunView {
   return {
     install: { state: 'todo', already: false, progress: undefined, doing: undefined, since: undefined, problem: undefined, where: { data: '~/.local/share/fieldbook', config: '~/.config/fieldbook', command: '~/.local/bin/fieldbook', size: DSH_DOWNLOAD }, ...extra.install },
     connect: { state: 'todo', how: undefined, server: undefined, network: 'per-site', webSearch: false, pairing: undefined, doing: undefined, problem: undefined, ...extra.connect },
@@ -1054,6 +1054,7 @@ export function firstRun(extra: { install?: Partial<FirstRunView['install']>; co
     ready: extra.ready ?? false,
     works: extra.works,
     running: extra.running ?? false,
+    ...(extra.leave === undefined ? {} : { leave: extra.leave }),
   }
 }
 
@@ -1103,6 +1104,11 @@ export const FIRST_RUN: readonly Fixture[] = [
     }),
   },
   { name: 'first-run-connect', about: 'installed already (setup was run in a terminal): the server, the network setting and web search, with their defaults', state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: INSTALLED }) }) },
+  {
+    name: 'first-run-change-server',
+    about: '"Connect to a Server" while connected: the Connect step with the server in use, and Keep using it',
+    state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: INSTALLED, connect: { server: SERVER }, leave: 'your-server.local' }) }),
+  },
   {
     name: 'first-run-pairing',
     about: 'pairing: the code and name to approve in the console, the time left, Open the console, Paste a token instead',

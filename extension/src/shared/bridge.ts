@@ -218,6 +218,8 @@ export type Intent =
   | { readonly type: 'setupChange' }
   /** The first run is done: the panel starts. */
   | { readonly type: 'setupFinish' }
+  /** The first run, begun while Fieldbook was connected, is left as it began ("Keep using NAME"): the panel starts. */
+  | { readonly type: 'setupLeave' }
   /** Open or close the privacy panel. */
   | { readonly type: 'showPrivacy'; readonly show: boolean }
 
@@ -511,6 +513,8 @@ const ACTION_SET = {
   usePlainHttp: true,
   checkPrivacy: true,
   pairAgain: true,
+  changeServer: true,
+  openStartos: true,
 } as const satisfies Record<ActionId, true>
 const ACTIONS = Object.keys(ACTION_SET) as readonly ActionId[]
 
@@ -743,6 +747,7 @@ function parseIntent(value: unknown): Intent | undefined {
     case 'setupCancel':
     case 'setupChange':
     case 'setupFinish':
+    case 'setupLeave':
       return { type: value['type'] }
     case 'setupConnect': {
       const server = value['server']

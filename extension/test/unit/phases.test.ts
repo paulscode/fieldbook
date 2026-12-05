@@ -55,7 +55,7 @@ describe('the status line, phase by phase (PLAN §4.4)', () => {
       phase: 'server-off',
       text: "Can't reach YOUR-SERVER.local. Trying again in 10 s",
       note: 'Is the server on, and is this computer on the same network?',
-      actions: [{ id: 'tryNow', label: 'Try now' }],
+      actions: [{ id: 'tryNow', label: 'Try now' }, { id: 'changeServer', label: 'Change server' }],
     })
     expect(statusLine(input({ activity: IDLE, server: server({ notOutcrop: true, nextCheckAt: NOW + 10_000 }) }))?.text).toBe("The server is on, but Outcrop isn't answering yet. Trying again in 10 s")
   })

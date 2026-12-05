@@ -153,8 +153,14 @@ export function tokenRefused(forbidden: boolean): PanelNotice {
   }
 }
 
-export function notOutcrop(host: string): PanelNotice {
-  return { id: 'not-outcrop', tone: 'warning', text: `The server at ${host} is on, but Outcrop isn't answering yet.`, actions: [{ id: 'tryNow', label: 'Try again' }] }
+/** `startos`: the server's /health said where its StartOS dashboard is (kept from when it last answered). */
+export function notOutcrop(host: string, startos = false): PanelNotice {
+  return {
+    id: 'not-outcrop',
+    tone: 'warning',
+    text: `The server at ${host} is on, but Outcrop isn't answering yet.`,
+    actions: [{ id: 'tryNow', label: 'Try again' }, ...(startos ? [{ id: 'openStartos', label: 'Open StartOS' } as const] : [])],
+  }
 }
 
 export function noSandbox(): PanelNotice {

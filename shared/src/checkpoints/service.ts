@@ -264,7 +264,11 @@ export class CheckpointService {
    * @throws SnapshotError
    */
   async snapshot(folder: string, { pin = false }: { readonly pin?: boolean } = {}): Promise<SnapshotRecord> {
-    const opened = await this.#folder(folder)
+    return this.#snapshotIn(await this.#folder(folder), pin)
+  }
+
+  /** A snapshot of an opened folder, put in its queue now (before this returns to the event loop). */
+  #snapshotIn(opened: Folder, pin: boolean): Promise<SnapshotRecord> {
     return opened.serial(async () => {
       // Each time: the setting may have been turned off since the folder was opened.
       const settings = await this.#options.settings()
@@ -300,7 +304,9 @@ export class CheckpointService {
     // Its index appears while the first snapshot is taken: ready only once that has finished.
     if (opened.firstSnapshot === undefined && opened.state.snapshots.length > 0) return { state: 'ready' }
     if (opened.firstSnapshot === undefined) {
-      const first = this.snapshot(folder)
+      // Put in the folder's queue before prepare returns, so that a snapshot asked for after it waits for this one. (By
+      // snapshot(), it would first wait for the folder's path to be resolved, and one asked for meanwhile could go first.)
+      const first = this.#snapshotIn(opened, false)
         .then(() => undefined)
         .catch((error: unknown) => this.#options.log(`checkpoints: the first snapshot of ${opened.state.folder} failed: ${messageOf(error)}`))
         .finally(() => {

@@ -142,5 +142,5 @@ describe('the HTTPS address beside an HTTP one', () => {
 })
 
 function nulls(): Parameters<typeof describeFound>[0] {
-  return { status: null, service: 'strata', model: null, maxContext: null, images: null, loaded: null, apiKey: null, auth: null, gateway: null, features: null, pairing: null, https: null }
+  return { status: null, service: 'strata', model: null, maxContext: null, images: null, loaded: null, apiKey: null, auth: null, gateway: null, features: null, pairing: null, https: null, console: null, startos: null }
 }

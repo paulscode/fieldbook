@@ -172,6 +172,10 @@ export type ActionId =
   | 'checkPrivacy'
   /** "Pair this computer again with web search on" (a token without the web scope): Fieldbook's setup in a terminal. */
   | 'pairAgain'
+  /** "Can't reach the server": the first run's Connect step, to connect to another server ("Fieldbook: Connect to a Server"). */
+  | 'changeServer'
+  /** "Outcrop isn't answering": the StartOS dashboard, where the server's /health said it is, in the browser. */
+  | 'openStartos'
 
 // --- The conversation ---
 
@@ -1023,6 +1027,11 @@ export interface FirstRunView {
   readonly works: { readonly network: 'per-site' | 'every-site' | 'ask' | 'allow'; readonly sandbox: boolean } | undefined
   /** A run of setup is going: Cancel stops it, and leaves nothing half-written. */
   readonly running: boolean
+  /**
+   * Fieldbook was connected when the first run began, and nothing of it has run or been written since: the name of the
+   * server it keeps using, for "Keep using NAME" (empty where config.json names none). `undefined` once it cannot be left.
+   */
+  readonly leave?: string | undefined
 }
 
 // --- Privacy made visible (PLAN §4.10) ---
