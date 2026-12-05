@@ -1,6 +1,6 @@
 #!/bin/sh
-# Fieldbook's setup for Linux. It installs the Node that Fieldbook runs on, then hands over to `fieldbook setup`
-# with the options it was given:
+# Fieldbook's setup for Linux and macOS. It installs the Node that Fieldbook runs on, then hands over to
+# `fieldbook setup` with the options it was given:
 #
 #   ./setup.sh [--server NAME] [--pair | --token-file FILE] [--ca-sha256 FINGERPRINT] [--https | --http]
 #              [--network SETTING] [--web-search on|off] [--fix-sandbox] [--yes] [--dry-run] [--events [--token-stdin]]
@@ -9,16 +9,18 @@
 # With --events (Fieldbook's VS Code extension runs it so), what it says goes to stderr, and stdout has one JSON
 # object a line saying where it is, as fieldbook setup --events does after it.
 #
-# It checks the system, the architecture, glibc and the tools it needs; downloads the pinned Node for this
-# architecture from nodejs.org; checks the archive's SHA-256 against the one written below when this bundle was
-# built (never fetched); unpacks it into the Fieldbook home, with the SHA-256 of each file it unpacked beside them;
-# and runs Fieldbook's core with it. A Node already there and whole is not downloaded again. With --dry-run it
-# writes nothing of Fieldbook's: a Node it needs for the dry run goes in a temporary folder, removed afterwards.
+# It checks the system, the architecture, glibc (on Linux) or the macOS version, and the tools it needs; downloads
+# the pinned Node for this system and architecture from nodejs.org; checks the archive's SHA-256 against the one
+# written below when this bundle was built (never fetched); unpacks it into the Fieldbook home, with the SHA-256 of
+# each file it unpacked beside them; and runs Fieldbook's core with it. A Node already there and whole is not
+# downloaded again. With --dry-run it writes nothing of Fieldbook's: a Node it needs for the dry run goes in a
+# temporary folder, removed afterwards.
 #
 # Exit codes before the hand-over (fieldbook setup's own after it, listed by ./setup.sh --help):
-#   20  not Linux                          25  the archive's SHA-256 is not the pinned one
+#   20  not Linux or macOS                 25  the archive's SHA-256 is not the pinned one
 #   21  not x86-64 or arm64                26  the archive could not be unpacked
-#   22  no glibc, or one older than 2.28   27  this folder is not a whole release bundle
+#   22  no glibc, or one older than 2.28;  27  this folder is not a whole release bundle
+#       macOS older than 13.5
 #   23  a tool it needs is missing         28  HOME or FIELDBOOK_HOME does not say where Fieldbook goes, or
 #                                              FIELDBOOK_HOME is not a folder Fieldbook may use
 #   17  another setup is running in this Fieldbook home (fieldbook setup's own code for it too)
@@ -27,9 +29,9 @@
 set -eu
 unset CDPATH
 
-# The tools it runs (sha256sum, tar, curl, mktemp, ...) are the system's: a folder the person's PATH names first could
-# hold others of the same names. The person's PATH comes back for fieldbook setup, which says whether the fieldbook
-# command's folder is on it.
+# The tools it runs (sha256sum or shasum, tar, curl, mktemp, ...) are the system's: a folder the person's PATH names
+# first could hold others of the same names. The person's PATH comes back for fieldbook setup, which says whether the
+# fieldbook command's folder is on it.
 person_path=${PATH:-}
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin
 export PATH
@@ -37,11 +39,17 @@ export PATH
 # Written in by the build from pin/pin.json.
 NODE_VERSION='@NODE_VERSION@'
 NODE_BASE_URL='@NODE_BASE_URL@'
-NODE_SHA256_X64='@NODE_SHA256_LINUX_X64@'
-NODE_SHA256_ARM64='@NODE_SHA256_LINUX_ARM64@'
+NODE_SHA256_LINUX_X64='@NODE_SHA256_LINUX_X64@'
+NODE_SHA256_LINUX_ARM64='@NODE_SHA256_LINUX_ARM64@'
+NODE_SHA256_DARWIN_X64='@NODE_SHA256_DARWIN_X64@'
+NODE_SHA256_DARWIN_ARM64='@NODE_SHA256_DARWIN_ARM64@'
 # The SHA-256 of the list of the files each archive unpacks into, as written below (scripts/pin-node-files.mjs).
-NODE_FILES_SHA256_X64='@NODE_FILES_SHA256_LINUX_X64@'
-NODE_FILES_SHA256_ARM64='@NODE_FILES_SHA256_LINUX_ARM64@'
+NODE_FILES_SHA256_LINUX_X64='@NODE_FILES_SHA256_LINUX_X64@'
+NODE_FILES_SHA256_LINUX_ARM64='@NODE_FILES_SHA256_LINUX_ARM64@'
+NODE_FILES_SHA256_DARWIN_X64='@NODE_FILES_SHA256_DARWIN_X64@'
+NODE_FILES_SHA256_DARWIN_ARM64='@NODE_FILES_SHA256_DARWIN_ARM64@'
+# The oldest macOS that Node runs on (its MACOSX_DEPLOYMENT_TARGET).
+MACOS_NEEDED=13.5
 
 # The list of Node's files and their SHA-256, beside them, sorted by path (fieldbook doctor and update check it, and
 # its SHA-256 is the pinned one above).
@@ -82,8 +90,9 @@ for arg in "$@"; do
       say "                  [--network SETTING] [--web-search on|off] [--fix-sandbox] [--yes] [--dry-run] [--events [--token-stdin]]"
       say "       ./setup.sh --install-only [--fix-sandbox] [--yes] [--dry-run] [--events]"
       say "It installs Node $NODE_VERSION for Fieldbook, then runs fieldbook setup with these options."
-      say "Its own exit codes: 20 not Linux, 21 not x86-64 or arm64, 22 no glibc 2.28 or newer, 23 a tool missing"
-      say "(curl or wget, tar, xz, sha256sum), 24 the download failed, 25 the archive is not the pinned one, 26 it"
+      say "Its own exit codes: 20 not Linux or macOS, 21 not x86-64 or arm64, 22 no glibc 2.28 or newer (Linux) or a"
+      say "macOS older than $MACOS_NEEDED, 23 a tool missing (curl or wget, tar, xz, sha256sum; on macOS tar and shasum),"
+      say "24 the download failed, 25 the archive is not the pinned one, 26 it"
       say "could not be unpacked, 27 the bundle is not whole, 28 HOME or FIELDBOOK_HOME is not usable, 29 Fieldbook's"
       say "folders cannot be written (no permission, a read-only file system, a full disk); and 17, another setup is running"
       say "in this Fieldbook home."
@@ -95,29 +104,70 @@ for arg in "$@"; do
 done
 
 # This computer.
-case $(uname -s) in
-  Linux) ;;
-  *) fail 20 "this is Fieldbook's setup for Linux, and this system is $(uname -s)." ;;
+system=$(uname -s)
+case $system in
+  Linux)
+    os=linux
+    case $(uname -m) in
+      x86_64 | amd64) arch=x64 sha=$NODE_SHA256_LINUX_X64 files_sha=$NODE_FILES_SHA256_LINUX_X64 ;;
+      aarch64 | arm64) arch=arm64 sha=$NODE_SHA256_LINUX_ARM64 files_sha=$NODE_FILES_SHA256_LINUX_ARM64 ;;
+      *) fail 21 "Fieldbook runs on x86-64 and arm64, and this computer is $(uname -m)." ;;
+    esac
+    glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+    case $glibc in
+      'glibc '*) glibc=${glibc#glibc } ;;
+      *) fail 22 "this system's C library is not glibc (Alpine and other musl systems are not supported): Node $NODE_VERSION needs glibc 2.28 or newer." ;;
+    esac
+    major=${glibc%%.*}
+    minor=${glibc#*.}
+    minor=${minor%%.*}
+    if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 28 ]; }; then
+      fail 22 "this system has glibc $glibc, and Node $NODE_VERSION needs 2.28 or newer (Ubuntu 20.04, Debian 10, Fedora 29 or later)."
+    fi
+    for tool in tar xz sha256sum; do
+      command -v "$tool" > /dev/null 2>&1 || fail 23 "it needs $tool: install it (the package is xz-utils for xz on Debian and Ubuntu, xz on Fedora), then run it again."
+    done
+    sums='sha256sum'
+    ;;
+  Darwin)
+    os=darwin
+    macos=$(sw_vers -productVersion 2> /dev/null || true)
+    major=${macos%%.*}
+    minor=${macos#"$major"}
+    minor=${minor#.}
+    minor=${minor%%.*}
+    case $major in
+      '' | *[!0-9]*) fail 22 "this Mac's version of macOS cannot be told (sw_vers says \"$macos\"): Node $NODE_VERSION needs macOS $MACOS_NEEDED or newer." ;;
+    esac
+    case $minor in
+      '' | *[!0-9]*) minor=0 ;;
+    esac
+    if [ "$major" -lt 13 ] || { [ "$major" -eq 13 ] && [ "$minor" -lt 5 ]; }; then
+      fail 22 "this Mac has macOS $macos, and Node $NODE_VERSION needs macOS $MACOS_NEEDED or newer."
+    fi
+    # The processor, not the terminal: a terminal under Rosetta says x86_64 on an Apple silicon Mac, where the arm64
+    # Node is the one to run.
+    if [ "$(sysctl -n hw.optional.arm64 2> /dev/null || true)" = 1 ]; then
+      arch=arm64 sha=$NODE_SHA256_DARWIN_ARM64 files_sha=$NODE_FILES_SHA256_DARWIN_ARM64
+    else
+      case $(uname -m) in
+        x86_64) arch=x64 sha=$NODE_SHA256_DARWIN_X64 files_sha=$NODE_FILES_SHA256_DARWIN_X64 ;;
+        *) fail 21 "Fieldbook runs on x86-64 and arm64, and this Mac is $(uname -m)." ;;
+      esac
+    fi
+    # macOS's own tar (bsdtar) unpacks .xz itself; shasum is macOS's SHA-256 (sha256sum is not on every macOS).
+    for tool in tar shasum; do
+      command -v "$tool" > /dev/null 2>&1 || fail 23 "it needs $tool, which macOS comes with: it is not in /usr/bin."
+    done
+    sums='shasum -a 256'
+    ;;
+  *) fail 20 "this is Fieldbook's setup for Linux and macOS, and this system is $system." ;;
 esac
-case $(uname -m) in
-  x86_64 | amd64) arch=x64 sha=$NODE_SHA256_X64 files_sha=$NODE_FILES_SHA256_X64 ;;
-  aarch64 | arm64) arch=arm64 sha=$NODE_SHA256_ARM64 files_sha=$NODE_FILES_SHA256_ARM64 ;;
-  *) fail 21 "Fieldbook runs on x86-64 and arm64, and this computer is $(uname -m)." ;;
-esac
-glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
-case $glibc in
-  'glibc '*) glibc=${glibc#glibc } ;;
-  *) fail 22 "this system's C library is not glibc (Alpine and other musl systems are not supported): Node $NODE_VERSION needs glibc 2.28 or newer." ;;
-esac
-major=${glibc%%.*}
-minor=${glibc#*.}
-minor=${minor%%.*}
-if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 28 ]; }; then
-  fail 22 "this system has glibc $glibc, and Node $NODE_VERSION needs 2.28 or newer (Ubuntu 20.04, Debian 10, Fedora 29 or later)."
-fi
-for tool in tar xz sha256sum; do
-  command -v "$tool" > /dev/null 2>&1 || fail 23 "it needs $tool: install it (the package is xz-utils for xz on Debian and Ubuntu, xz on Fedora), then run it again."
-done
+# The SHA-256 of what it is given, or of the files named, in sha256sum's format; with -c, a check of such a list.
+sha256() {
+  # shellcheck disable=SC2086 # the tool and its options
+  $sums "$@"
+}
 
 # Where Fieldbook's files go: as fieldbook works it out (FIELDBOOK_HOME, or the XDG folders).
 if [ -n "${FIELDBOOK_HOME:-}" ]; then
@@ -167,15 +217,15 @@ else
   esac
 fi
 node_dir=$data/node/$NODE_VERSION
-file=node-v$NODE_VERSION-linux-$arch.tar.xz
+file=node-v$NODE_VERSION-$os-$arch.tar.xz
 url=$NODE_BASE_URL$file
 
 # Whether a copy of Node is there and whole: its list of files is the pinned one, every file in it still has its
 # SHA-256, and bin/ holds nothing but those files and links to them.
 whole() {
   [ -x "$1/bin/node" ] && [ -f "$1/$SUMS" ] || return 1
-  [ "$(sha256sum < "$1/$SUMS" | cut -d ' ' -f 1)" = "$files_sha" ] || return 1
-  (cd "$1" && sha256sum -c "$SUMS" > /dev/null 2>&1) || return 1
+  [ "$(sha256 < "$1/$SUMS" | cut -d ' ' -f 1)" = "$files_sha" ] || return 1
+  (cd "$1" && sha256 -c "$SUMS" > /dev/null 2>&1) || return 1
   real=$(cd "$1" && pwd -P) || return 1
   for f in "$1"/bin/* "$1"/bin/.[!.]*; do
     if [ -L "$f" ]; then
@@ -197,7 +247,7 @@ whole() {
 
 # The archive's SHA-256 is the pinned one.
 pinned() {
-  printf '%s  %s\n' "$sha" "$1" | sha256sum -c - > /dev/null 2>&1
+  printf '%s  %s\n' "$sha" "$1" | sha256 -c - > /dev/null 2>&1
 }
 
 # Download the archive to $1, and check it. curl or wget is needed only here: a Node already whole is not downloaded.
@@ -246,7 +296,7 @@ unpack() {
     case $owner in
       '' | *[!0-9]*) continue ;;
     esac
-    if [ "$owner" != "$$" ] && { [ -d "/proc/$owner" ] || kill -0 "$owner" 2> /dev/null; }; then continue; fi
+    if [ "$owner" != "$$" ] && { [ -d "/proc/$owner" ] || ps -p "$owner" > /dev/null 2>&1; }; then continue; fi
     rm -rf "$left"
   done
   part=$2.part-$$
@@ -258,7 +308,8 @@ unpack() {
   fi
   # The list is written beside the folder, so that it does not list itself, then moved in; sorted by path, byte by
   # byte, so that it is the same list wherever it is made, and its SHA-256 the pinned one.
-  if ! (cd "$part" && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k 2) > "$part.sums"; then
+  # shellcheck disable=SC2086 # the tool and its options
+  if ! (cd "$part" && find . -type f -exec $sums {} + | LC_ALL=C sort -k 2) > "$part.sums"; then
     rm -rf "$part" "$part.sums"
     fail 26 "the list of Node's files could not be written in $(dirname -- "$2")."
   fi
@@ -285,7 +336,8 @@ fi
 lock=$data/setup.lock
 locked=no
 # When a process started, in clock ticks since the boot: field 22 of /proc/PID/stat (the name in field 2 may hold
-# spaces and parentheses, so the fields are counted from after the last ")").
+# spaces and parentheses, so the fields are counted from after the last ")"). Where there is no /proc (macOS), not
+# known: the lock then names the process ID alone, as the core does there.
 start_of() {
   stat=$(cat "/proc/$1/stat" 2> /dev/null) || return 1
   rest=${stat##*) }
@@ -296,7 +348,8 @@ start_of() {
   printf '%s' "$1"
 }
 # This process, as the lock names it: its ID, and when it started (the core it becomes keeps both).
-me="$$ $(start_of "$$" || true)"
+me=$$
+if started=$(start_of "$$"); then me="$$ $started"; fi
 # Whether the holder a lock (or claim) file names is there: its process exists, whoever's it is (as the core judges
 # it), and started when the file says.
 running() {
@@ -305,7 +358,8 @@ running() {
   case $holder in
     '' | *[!0-9]*) return 1 ;;
   esac
-  if [ -d /proc ]; then [ -d "/proc/$holder" ] || return 1; else kill -0 "$holder" 2> /dev/null || return 1; fi
+  # Without /proc, ps: it sees another user's process too, which a signal 0 would be refused for.
+  if [ -d /proc ]; then [ -d "/proc/$holder" ] || return 1; else ps -p "$holder" > /dev/null 2>&1 || return 1; fi
   case $line in
     *' '*) said=${line#* } ;;
     *) said='' ;;
@@ -381,6 +435,12 @@ else
   unpack "$archive" "$node_dir"
   say "Installed Node $NODE_VERSION in $node_dir."
   event ready
+fi
+
+# On macOS: curl marks nothing it downloads as quarantined, and Node's own programs are signed by the Node project, so
+# nothing is expected here; were Node marked anyway (by an archive put in the cache from a browser), say what to do.
+if [ "$os" = darwin ] && xattr -p com.apple.quarantine "$node_dir/bin/node" > /dev/null 2>&1; then
+  say "macOS marks Fieldbook's Node as downloaded from the internet (com.apple.quarantine). It was checked against Fieldbook's pin; if macOS refuses to run it, take the mark off with: xattr -dr com.apple.quarantine '$node_dir'"
 fi
 
 FIELDBOOK_BOOTSTRAP_MADE=$made

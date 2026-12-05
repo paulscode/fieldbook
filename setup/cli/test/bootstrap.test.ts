@@ -1,6 +1,7 @@
 // The bootstrap, setup/linux/setup.sh, run for real with the values the build writes in replaced by a stand-in
 // Node: an archive of the test's own, put where a download would have left it, so nothing is downloaded. Its address
-// is a closed port of this computer, so that a download it does try fails at once.
+// is a closed port of this computer, so that a download it does try fails at once. On Linux and on macOS (CI's macos
+// job), each with its own tools: sha256sum and GNU tar, or shasum and bsdtar.
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -11,9 +12,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { nodeFilesList } from '../src/node-files.ts'
 
 const TEMPLATE = readFileSync(fileURLToPath(new URL('../../linux/setup.sh', import.meta.url)), 'utf8')
-const ARCH = process.arch === 'arm64' ? 'arm64' : 'x64'
-const ARCHIVE = `node-v24.22.3-linux-${ARCH}.tar.xz`
-const WORKS = process.platform === 'linux' && spawnSync('xz', ['--version']).status === 0 && spawnSync('getconf', ['GNU_LIBC_VERSION']).status === 0
+const MAC = process.platform === 'darwin'
+// setup.sh takes the processor's own word on macOS (hw.optional.arm64), whatever this Node runs as.
+const ARCH = (MAC ? spawnSync('sysctl', ['-n', 'hw.optional.arm64'], { encoding: 'utf8' }).stdout.trim() === '1' : process.arch === 'arm64') ? 'arm64' : 'x64'
+const ARCHIVE = `node-v24.22.3-${MAC ? 'darwin' : 'linux'}-${ARCH}.tar.xz`
+const WORKS = MAC || (process.platform === 'linux' && spawnSync('xz', ['--version']).status === 0 && spawnSync('getconf', ['GNU_LIBC_VERSION']).status === 0)
+/** The system's SHA-256 tool, as setup.sh runs it. */
+const SUMS = MAC ? ['shasum', '-a', '256'] : ['sha256sum']
+/** What a lock names after the process ID: its start time, where /proc says it (not on macOS). */
+const START = MAC ? '' : ' \\d+'
 
 let root = ''
 let bundle = ''
@@ -28,18 +35,18 @@ function makeArchive(folder: string): string {
   chmodSync(join(top, 'bin', 'node'), 0o755)
   writeFileSync(join(top, 'lib', 'some.js'), '// part of Node\n')
   const file = join(folder, ARCHIVE)
-  const made = spawnSync('tar', ['-cJf', file, '-C', join(folder, 'src'), 'node-v24.22.3-linux-x64'])
+  // No AppleDouble files for extended attributes in the archive, on macOS.
+  const made = spawnSync('tar', ['-cJf', file, '-C', join(folder, 'src'), 'node-v24.22.3-linux-x64'], { env: { ...process.env, COPYFILE_DISABLE: '1' } })
   if (made.status !== 0) throw new Error('could not make the stand-in archive')
   return file
 }
 
 function script(sha: string, filesSha: string): string {
-  return TEMPLATE.replaceAll('@NODE_VERSION@', '24.22.3')
-    .replaceAll('@NODE_BASE_URL@', 'https://127.0.0.1:9/')
-    .replaceAll('@NODE_SHA256_LINUX_X64@', sha)
-    .replaceAll('@NODE_SHA256_LINUX_ARM64@', sha)
-    .replaceAll('@NODE_FILES_SHA256_LINUX_X64@', filesSha)
-    .replaceAll('@NODE_FILES_SHA256_LINUX_ARM64@', filesSha)
+  let text = TEMPLATE.replaceAll('@NODE_VERSION@', '24.22.3').replaceAll('@NODE_BASE_URL@', 'https://127.0.0.1:9/')
+  for (const platform of ['LINUX_X64', 'LINUX_ARM64', 'DARWIN_X64', 'DARWIN_ARM64']) {
+    text = text.replaceAll(`@NODE_SHA256_${platform}@`, sha).replaceAll(`@NODE_FILES_SHA256_${platform}@`, filesSha)
+  }
+  return text
 }
 
 /** The SHA-256 the pin would have of the list of the stand-in's files (scripts/pin-node-files.mjs). */
@@ -88,7 +95,7 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
     // The list names each file Node came with, and not itself.
     const list = readFileSync(join(nodeDir(), '.fieldbook-sha256sums'), 'utf8')
     expect(list.split('\n').filter((line) => line !== '').map((line) => line.slice(66)).sort()).toEqual(['./bin/node', './lib/some.js'])
-    expect(spawnSync('sha256sum', ['-c', '.fieldbook-sha256sums'], { cwd: nodeDir() }).status).toBe(0)
+    expect(spawnSync(SUMS[0] ?? '', [...SUMS.slice(1), '-c', '.fieldbook-sha256sums'], { cwd: nodeDir() }).status).toBe(0)
     // Fieldbook's folders are the person's alone.
     expect(statSync(join(root, 'fb', 'data')).mode & 0o777).toBe(0o700)
     // The second time, Node is there and whole: nothing is unpacked.
@@ -144,7 +151,7 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
   it("uses the system's tools, not those of a folder PATH names first, and gives the core the person's PATH back, without NODE_OPTIONS", () => {
     const fake = join(root, 'fake-bin')
     mkdirSync(fake)
-    for (const tool of ['sha256sum', 'tar', 'xz', 'curl', 'mktemp']) {
+    for (const tool of ['sha256sum', 'shasum', 'tar', 'xz', 'curl', 'mktemp', 'ps', 'sysctl', 'sw_vers']) {
       writeFileSync(join(fake, tool), `#!/bin/sh\necho "fake ${tool} ran" >> ${join(root, 'fake-ran')}\nexit 1\n`)
       chmodSync(join(fake, tool), 0o755)
     }
@@ -172,7 +179,7 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
   it('says the download failed, with what to do, when the archive is not there yet', () => {
     const result = bootstrap(['--yes'], { cached: false })
     expect(result.status).toBe(24)
-    expect(result.stderr).toMatch(/^setup\.sh: the download of https:\/\/127\.0\.0\.1:9\/node-v24\.22\.3-linux-.*\.tar\.xz failed\. Check the network connection/m)
+    expect(result.stderr).toMatch(/^setup\.sh: the download of https:\/\/127\.0\.0\.1:9\/node-v24\.22\.3-(linux|darwin)-.*\.tar\.xz failed\. Check the network connection/m)
     expect(existsSync(nodeDir())).toBe(false)
   })
 
@@ -188,7 +195,7 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
     bootstrap(['--yes'])
     // A script in place of node, and the list made again to match it: the list is not the pinned one.
     writeFileSync(join(nodeDir(), 'bin', 'node'), '#!/bin/sh\necho evil\n')
-    const list = spawnSync('sh', ['-c', 'cd "$1" && rm .fieldbook-sha256sums && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k 2 > ../list && mv ../list .fieldbook-sha256sums', 'sh', nodeDir()])
+    const list = spawnSync('sh', ['-c', `cd "$1" && rm .fieldbook-sha256sums && find . -type f -exec ${SUMS.join(' ')} {} + | LC_ALL=C sort -k 2 > ../list && mv ../list .fieldbook-sha256sums`, 'sh', nodeDir()])
     expect(list.status).toBe(0)
     expect(bootstrap(['--yes']).stdout).toContain('Installed Node 24.22.3')
     expect(readFileSync(join(nodeDir(), 'bin', 'node'), 'utf8')).not.toContain('evil')
@@ -260,8 +267,8 @@ describe.skipIf(!WORKS)('one setup at a time in a home', () => {
     expect(existsSync(join(root, 'fb', 'data', 'node', '24.22.3.part-4194999'))).toBe(false)
     // The stand-in core ran as the process that took it (exec), and left it as it ended: its process is gone now.
     const held = readFileSync(join(root, 'fb', 'data', 'setup.lock'), 'utf8').trim()
-    // Its process ID and start time, as /proc said them.
-    expect(held).toMatch(/^\d+ \d+$/)
+    // Its process ID and start time, as /proc said them (the ID alone on macOS).
+    expect(held).toMatch(new RegExp(`^\\d+${START}$`))
     expect(result.stdout).toContain(`lock: [${held.split(' ')[0] ?? ''}]`)
   })
 })
@@ -294,19 +301,21 @@ describe.skipIf(!WORKS)("setup.sh's lock, more closely", () => {
     mkdirSync(data)
     const child = lockOnly(data)
     await started(child)
-    expect(readFileSync(join(data, 'setup.lock'), 'utf8')).toMatch(new RegExp(`^${child.pid ?? 0} \\d+\\n$`))
+    expect(readFileSync(join(data, 'setup.lock'), 'utf8')).toMatch(new RegExp(`^${child.pid ?? 0}${START}\\n$`))
     const ended = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)))
     child.kill(signal)
     expect(await ended).toBe(130)
     expect(existsSync(join(data, 'setup.lock'))).toBe(false)
   })
 
-  it('takes over a lock whose process ID another process has now, by its start time; and refuses a link as the lock', () => {
+  it('takes over a lock whose process ID another process has now, by its start time (where /proc says it); and refuses a link as the lock', () => {
     mkdirSync(join(root, 'fb', 'data'), { recursive: true, mode: 0o700 })
-    // This test's own process, with a start time that is not its own: another process had the ID.
-    writeFileSync(join(root, 'fb', 'data', 'setup.lock'), `${process.pid} 1\n`)
-    expect(bootstrap(['--yes']).status).toBe(0)
-    rmSync(join(root, 'fb', 'data', 'setup.lock'))
+    if (!MAC) {
+      // This test's own process, with a start time that is not its own: another process had the ID.
+      writeFileSync(join(root, 'fb', 'data', 'setup.lock'), `${process.pid} 1\n`)
+      expect(bootstrap(['--yes']).status).toBe(0)
+      rmSync(join(root, 'fb', 'data', 'setup.lock'))
+    }
     symlinkSync(join(root, 'elsewhere'), join(root, 'fb', 'data', 'setup.lock'))
     const refused = bootstrap(['--yes'])
     expect(refused.status).toBe(29)
@@ -316,7 +325,7 @@ describe.skipIf(!WORKS)("setup.sh's lock, more closely", () => {
 
   it("counts a holder that is another user's process as there, as the core does", () => {
     mkdirSync(join(root, 'fb', 'data'), { recursive: true, mode: 0o700 })
-    // Process 1 is root's: signal 0 to it is refused, and /proc shows it.
+    // Process 1 is root's (launchd on macOS): signal 0 to it is refused, and /proc (or ps) shows it.
     writeFileSync(join(root, 'fb', 'data', 'setup.lock'), '1\n')
     const refused = bootstrap(['--yes'])
     expect(refused.status).toBe(17)

@@ -1,4 +1,4 @@
-// Makes the folder of Fieldbook's setup for Linux, as the release bundle and the VS Code extension carry it:
+// Makes the folder of Fieldbook's setup for Linux and macOS, as the release bundle and the VS Code extension carry it:
 //   setup.sh          setup/linux/setup.sh, with the pinned Node's version, address and SHA-256 written in, and
 //                     the SHA-256 of the list of its files
 //   fieldbook.js      the core, built into one file (setup/cli/build.mjs), with the pin's digest and Fieldbook's
@@ -48,9 +48,13 @@ export function makeSetupFolder(folder) {
     NODE_BASE_URL: pin.node.baseUrl,
     NODE_SHA256_LINUX_X64: pin.node.files['linux-x64']?.sha256,
     NODE_SHA256_LINUX_ARM64: pin.node.files['linux-arm64']?.sha256,
+    NODE_SHA256_DARWIN_X64: pin.node.files['darwin-x64']?.sha256,
+    NODE_SHA256_DARWIN_ARM64: pin.node.files['darwin-arm64']?.sha256,
     // The SHA-256 of the list of Node's files setup.sh writes when it unpacks it (scripts/pin-node-files.mjs).
     NODE_FILES_SHA256_LINUX_X64: pin.node.files['linux-x64']?.filesSha256,
     NODE_FILES_SHA256_LINUX_ARM64: pin.node.files['linux-arm64']?.filesSha256,
+    NODE_FILES_SHA256_DARWIN_X64: pin.node.files['darwin-x64']?.filesSha256,
+    NODE_FILES_SHA256_DARWIN_ARM64: pin.node.files['darwin-arm64']?.filesSha256,
   }
   for (const [name, value] of Object.entries(values)) {
     if (typeof value !== 'string' || !/^[0-9A-Za-z.:/_-]+$/.test(value)) fail(`pin/pin.json gives no usable ${name}.`)
