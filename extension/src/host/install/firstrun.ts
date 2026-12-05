@@ -306,6 +306,8 @@ export class FirstRun {
   #tokenStored = false
   /** A run of this first run may have written a token or the configuration: it can no longer be left as it began. */
   #touched = false
+  /** How many of VS Code's dialogs, or asks of the server, a first-run action waits for now: none may be left meanwhile. */
+  #pending = 0
   #disposed = false
 
   /** Fieldbook was connected when the first run began (to connect again, or for web search). */
@@ -355,7 +357,25 @@ export class FirstRun {
    * connect to another server, say), and nothing runs or has written anything since.
    */
   get mayLeave(): boolean {
-    return this.#beganConnected && this.#child === undefined && !this.#touched && !this.#tokenStored && this.#connect.state !== 'done'
+    return this.#beganConnected && this.#child === undefined && this.#pending === 0 && !this.#touched && !this.#tokenStored && this.#connect.state !== 'done'
+  }
+
+  /** Wait for a dialog or the server's answer, as part of an action: the first run cannot be left meanwhile. */
+  async #waitFor<T>(what: Promise<T>): Promise<T> {
+    this.#pending += 1
+    if (this.#pending === 1) this.#env.changed()
+    try {
+      return await what
+    } finally {
+      this.#pending -= 1
+      if (this.#pending === 0 && !this.#disposed) this.#env.changed()
+    }
+  }
+
+  /** VS Code's own dialog, waited for as part of an action; `false` once the first run is gone meanwhile. */
+  async #confirm(message: string, detail: string, action: string): Promise<boolean> {
+    const yes = await this.#waitFor(this.#env.confirm(message, detail, action))
+    return yes && !this.#disposed
   }
 
   /** What "How it works here" says of commands, from the last connection's own findings. */
@@ -376,7 +396,7 @@ export class FirstRun {
 
   /** Step 1: setup's steps 1, 2 and 7 (this computer, DeepSeek Harness and the core, the command). */
   async install(): Promise<void> {
-    if (this.#child !== undefined) return
+    if (this.#disposed || this.#child !== undefined) return
     this.#install = { state: 'running', progress: { done: 0, total: 4 }, doing: 'Checking Node, which Fieldbook runs on', since: this.#env.now(), problem: undefined }
     this.#env.changed()
     const facts = newFacts()
@@ -422,14 +442,14 @@ export class FirstRun {
     // Where the prompts and code go from now on: asked in VS Code's own dialog, with the host's copy of the address,
     // before every connection (a page could otherwise move a working install to another server).
     const where = serverDialog(normalized, this.#saved.server)
-    if (!(await this.#env.confirm(where.message, where.detail, where.action))) return
+    if (!(await this.#confirm(where.message, where.detail, where.action))) return
     // What widens what the agent may do, compared with what config.json holds now.
     // "Off" < "Ask per site" < "Every site": each step up from what config.json holds is asked (a first install has
     // nothing to widen, and "Ask per site" is setup's default).
     const was = this.#saved.network === undefined ? undefined : WIDENESS[this.#saved.network]
-    if (network === 'every-site' && (was === undefined || was < WIDENESS['every-site']) && !(await this.#env.confirm(EVERY_SITE_DIALOG.message, EVERY_SITE_DIALOG.detail, EVERY_SITE_DIALOG.action))) return
-    if (network === 'per-site' && was !== undefined && was < WIDENESS['per-site'] && !(await this.#env.confirm(PER_SITE_DIALOG.message, PER_SITE_DIALOG.detail, PER_SITE_DIALOG.action))) return
-    if (webSearch && !this.#saved.webSearch && !(await this.#env.confirm(WEB_SEARCH_DIALOG.message, WEB_SEARCH_DIALOG.detail, WEB_SEARCH_DIALOG.action))) return
+    if (network === 'every-site' && (was === undefined || was < WIDENESS['every-site']) && !(await this.#confirm(EVERY_SITE_DIALOG.message, EVERY_SITE_DIALOG.detail, EVERY_SITE_DIALOG.action))) return
+    if (network === 'per-site' && was !== undefined && was < WIDENESS['per-site'] && !(await this.#confirm(PER_SITE_DIALOG.message, PER_SITE_DIALOG.detail, PER_SITE_DIALOG.action))) return
+    if (webSearch && !this.#saved.webSearch && !(await this.#confirm(WEB_SEARCH_DIALOG.message, WEB_SEARCH_DIALOG.detail, WEB_SEARCH_DIALOG.action))) return
     if (this.#child !== undefined || this.#disposed) return
     this.#asked = { server: normalized, network, webSearch }
     this.#pasted = undefined
@@ -440,8 +460,9 @@ export class FirstRun {
     this.#env.changed()
     let health: OutcropHealth
     try {
-      health = await this.#env.health(normalized)
+      health = await this.#waitFor(this.#env.health(normalized))
     } catch (error) {
+      if (this.#disposed) return
       this.#connect = { ...this.#connect, state: 'failed', doing: undefined, problem: { text: `${showControls(new URL(normalized).host)} does not answer as an Outcrop server: ${showControls(error instanceof Error ? error.message : String(error))}`, fix: ['Is the server on, and is this computer on the same network? Check the name: the one in the address of its console.'], actions: [] } }
       this.#env.changed()
       return
@@ -508,14 +529,16 @@ export class FirstRun {
     const compare = this.#compare
     if (compare === undefined || this.#child !== undefined || this.#asked === undefined) return
     const dialog = compareDialog(compare.host, compare.sha256, compare.limited)
-    if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) return
+    if (!(await this.#confirm(dialog.message, dialog.detail, dialog.action))) return
+    if (this.#disposed) return
     await this.#connectRun(this.#pasted !== undefined ? 'token' : 'keep', ['--ca-sha256', compare.sha256])
   }
 
   /** Keep plain HTTP with a server that offers HTTPS, once VS Code's own dialog has said what it means. */
   async plainHttp(): Promise<void> {
     if (this.#child !== undefined || this.#asked === undefined) return
-    if (!(await this.#env.confirm(PLAIN_HTTP_DIALOG.message, PLAIN_HTTP_DIALOG.detail, PLAIN_HTTP_DIALOG.action))) return
+    if (!(await this.#confirm(PLAIN_HTTP_DIALOG.message, PLAIN_HTTP_DIALOG.detail, PLAIN_HTTP_DIALOG.action))) return
+    if (this.#disposed) return
     await this.#connectRun(this.#pasted !== undefined ? 'token' : this.#tokenStored ? 'keep' : 'pair', ['--http'])
   }
 
@@ -547,7 +570,8 @@ export class FirstRun {
    */
   async #connectRun(how: 'pair' | 'token' | 'keep' | 'paste', extra: readonly string[] = []): Promise<void> {
     const asked = this.#asked
-    if (asked === undefined || this.#child !== undefined) return
+    // A first run left or gone (the window closing) runs nothing more.
+    if (this.#disposed || asked === undefined || this.#child !== undefined) return
     if (how === 'paste') {
       this.#connect = { ...this.#connect, state: 'todo', how: 'paste', doing: undefined, problem: undefined }
       this.#env.changed()
@@ -649,6 +673,8 @@ export class FirstRun {
 
   /** One run of setup: its events followed, its words to "Show details", its exit code. */
   async #run(args: readonly string[], stdinLine: string | undefined, facts: RunFacts, onEvent: (event: Record<string, unknown> | undefined) => void): Promise<number> {
+    // Never a run for a first run that is gone (left, or the window closing): nothing could show or stop it.
+    if (this.#disposed) return 130
     this.#env.details.line(`--- Fieldbook setup ${args.filter((arg) => arg !== '--events').join(' ')}`)
     let child: SetupChild
     try {

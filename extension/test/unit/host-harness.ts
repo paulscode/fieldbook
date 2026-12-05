@@ -43,6 +43,8 @@ export interface Harness {
   readonly commands: string[]
   /** What the next dialog answers. */
   answer: boolean
+  /** Where set, how each dialog answers instead, by its message: one can be left open until the test answers it. */
+  answerWith: ((message: string) => Promise<boolean>) | undefined
   /** Whether the next notification's "Show" is chosen. */
   show: boolean
   settings: Partial<HostSettings>
@@ -70,6 +72,7 @@ export function harness(options: { folder?: string; settings?: Partial<HostSetti
     contexts: new Map<string, boolean>(),
     commands: [] as string[],
     answer: false,
+    answerWith: undefined as Harness['answerWith'],
     show: false,
     settings: options.settings ?? {},
     folder: { kind: 'ok', path: options.folder ?? '/home/you/project' } as ReturnType<HostEnvironment['folder']>,
@@ -106,6 +109,7 @@ export function harness(options: { folder?: string; settings?: Partial<HostSetti
     openFolderWindow: async () => undefined,
     confirm: async (message, detail, action) => {
       state.dialogs.push({ message, detail, action })
+      if (state.answerWith !== undefined) return state.answerWith(message)
       return state.answer
     },
     notify: async (text) => {
