@@ -220,6 +220,18 @@
         "category": "Fieldbook"
       }
     ],
+    "keybindings": [
+      {
+        "command": "fieldbook.focus",
+        "key": "ctrl+k b",
+        "when": "!inQuickOpen"
+      },
+      {
+        "command": "fieldbook.newSession",
+        "key": "ctrl+k n",
+        "when": "view.fieldbook.panel.visible && !inQuickOpen"
+      }
+    ],
     "menus": {
       "view/title": [
         {

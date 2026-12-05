@@ -611,6 +611,22 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
+    'its two keys are contributed, each limited by a when clause: the panel, and a new session while the panel is shown',
+    async () => {
+      const extension = vscode.extensions.getExtension('paulscode.fieldbook')
+      const manifest = extension?.packageJSON as { contributes: { keybindings: { command: string; key: string; when?: string; mac?: string }[]; menus: Record<string, { command: string; when?: string }[]> } }
+      assert.deepEqual(manifest.contributes.keybindings, [
+        { command: 'fieldbook.focus', key: 'ctrl+k b', when: '!inQuickOpen' },
+        { command: 'fieldbook.newSession', key: 'ctrl+k n', when: 'view.fieldbook.panel.visible && !inQuickOpen' },
+      ])
+      const commands = await vscode.commands.getCommands(true)
+      for (const binding of manifest.contributes.keybindings) assert.ok(commands.includes(binding.command), `${binding.command} is registered`)
+      // The two new commands are in the palette (nothing hides them there).
+      const hidden = (manifest.contributes.menus['commandPalette'] ?? []).filter((item) => item.when === 'false').map((item) => item.command)
+      for (const id of ['fieldbook.connectServer', 'fieldbook.openConsole']) assert.ok(!hidden.includes(id), `${id} is in the palette`)
+    },
+  ],
+  [
     '"Connect to a Server" opens the first run at its Connect step, where Fieldbook is connected, and runs nothing; "Keep using" leaves it',
     async () => {
       const testing = api.testing
