@@ -66,6 +66,14 @@ describe('the status line, phase by phase (PLAN §4.4)', () => {
     expect(statusLine(input({ server: server({ status: status({ phase: 'held' }) }) }))?.phase).toBe('switching')
   })
 
+  it("says where a switch is, from the server's status where it says (the model choice)", () => {
+    const engine = { state: 'switching', preset: 'speed', switch: { to: 'dense', from: 'speed', started_at: 1, estimate_s: 30, phase: 'load', by: 'another app' } }
+    const held = status({ phase: 'held' }, { engine })
+    expect(statusLine(input({ server: server({ status: held }) }))).toMatchObject({ phase: 'switching', text: "Switching the server to dense (another app): loading the model · about 30 s. Requests wait until it's done" })
+    expect(statusLine(input({ server: server({ health: parseHealth({ status: 'switching' }), status: held }) }))?.text).toBe("Switching the server to dense (another app): loading the model · about 30 s. Requests wait until it's done")
+    expect(statusLine(input({ activity: IDLE, server: server({ health: parseHealth({ status: 'switching' }), status: held }) }))?.text).toBe("Switching the server to dense (another app): loading the model · about 30 s. Requests wait until it's done")
+  })
+
   it('says how far back in the queue the request is', () => {
     expect(statusLine(input({ server: server({ status: status({ phase: 'queued', ahead: 1 }) }) }))).toMatchObject({
       phase: 'queued',

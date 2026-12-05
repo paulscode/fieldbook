@@ -55,6 +55,8 @@ import { addressReach, privacyView, readPrivacyFiles, runPrivacyCheck } from './
 import type { AddressReach, PrivacyCheck, PrivacyFacts } from './privacy.ts'
 import type { OutcropHealth } from '@fieldbook/shared'
 import { ServerMonitor } from './outcrop/monitor.ts'
+import { contextGapNotice, modelChangedNotice, modelChoice, refusalWords, switchDialog, switchEnded, switchNotice } from './outcrop/models.ts'
+import type { AskedSwitch } from './outcrop/models.ts'
 import { directFetch } from './outcrop/direct.ts'
 import { ServerLinkStore, serverPageGuess } from './outcrop/links.ts'
 import { isInside, realPathOf, underFolder } from './paths.ts'
@@ -450,6 +452,14 @@ export class FieldbookHost {
   readonly #goals: GoalKeeper
   /** Sessions whose length the person said to say no more about. */
   readonly #budgetDismissed = new Set<string>()
+  /** A switch of the server's model asked from here, while its outcome is still worth saying (DESIGN-model-choice §2.5). */
+  #askedSwitch: AskedSwitch | undefined
+  /** The server refused the last switch asked from here at once: why, and when it may (others_recent). */
+  #switchRefusal: { readonly preset: string; readonly reason: string | null; readonly message: string | null; readonly retryAt: number | null } | undefined
+  /** By session: the preset the server ran when the session's last turn ended, for "the model changed under it" (§2.6). */
+  readonly #lastPreset = new Map<string, string>()
+  /** By preset: how long the server said a switch to it takes, from the switches seen. */
+  readonly #switchEstimates = new Map<string, number>()
   /** What changed in this folder's sessions, for notifications; and the badge last set. */
   readonly #notifier = new Notifier()
   /** Whether a session's goal goes on by itself, as dsh last said at one of its turn ends. */
@@ -859,6 +869,12 @@ export class FieldbookHost {
     if (settings.saveBeforeTurn && !chat) await this.#env.saveAll()
     const resolved = await this.#resolve(attached, true)
     this.#notices.delete('failed:send')
+    // A switch's outcome, once said, makes way for the turn: the model under this session is the one that runs now.
+    const asked = this.#askedSwitch
+    if (asked !== undefined && switchEnded(this.#monitor?.facts.status, asked)) this.#askedSwitch = undefined
+    this.#switchRefusal = undefined
+    const preset = this.#monitor?.facts.status?.engine.preset
+    if (preset !== null && preset !== undefined) this.#lastPreset.set(controller.sessionId, preset)
     // The snapshot this turn begins from, taken before the message goes (the agent waits a few seconds at most for it;
     // a turn is never held up longer): not while a turn runs, whose end the next turn begins from.
     const backend = this.#backend
@@ -2224,6 +2240,24 @@ export class FieldbookHost {
       case 'checkPrivacy':
         await this.checkPrivacy()
         return
+      case 'serverMenu':
+        // The server menu opened: its status asked once, for the Model section (it is otherwise asked only while a request runs).
+        void this.#monitor?.refreshStatus()
+        return
+      case 'switchModel':
+        if (target !== undefined) await this.switchModel(target)
+        return
+      case 'openServerConsole':
+        await this.openConsole()
+        return
+      case 'pairForSwitch':
+        // "How to allow it": the first run's server step with the switch asked for, only while the server says the token lacks it.
+        if (this.#setup.spawnSetup !== undefined && (await this.#mayOpenFirstRun('switch-scope'))) {
+          await this.#beginFirstRun({ allowSwitch: true })
+          return
+        }
+        this.#env.terminal('Fieldbook setup', paths !== undefined && (await this.#commandExists(paths)) ? `${shellQuote(paths.binLink)} setup --pair --allow-switch` : 'fieldbook setup --pair --allow-switch', false, env)
+        return
       case 'pairAgain':
         // "How to grant it": the first run's server step, with web search on, only while the host says the token lacks it.
         if (this.#setup.spawnSetup !== undefined && (await this.#mayOpenFirstRun('web-scope'))) {
@@ -3104,6 +3138,7 @@ export class FieldbookHost {
     const open = this.#controller
     if (open !== undefined && this.#backend?.capabilities.goals === true) this.#goals.observe(open, (mode) => offeredModes(this.#env.settings()).some((option) => option.mode === mode))
     if (this.#handoff !== undefined) void this.#handOff()
+    this.#noteSwitches()
     // The limit follows the server and the sessions running: set in the agent when it changes.
     const settings = this.#env.settings()
     if (this.#backend?.state.kind === 'ready' && this.#backend.capabilities.subagents) this.#governor?.want(decide(settings.subagents, this.#monitor?.facts.status, this.#rootsRunning()))
@@ -3309,10 +3344,10 @@ export class FieldbookHost {
    * Whether the host offers the first run now: it shows it already, or Fieldbook is not installed or not connected,
    * or the panel's own notice (`notice`) is up: a token the server refused, or one without web search.
    */
-  async #mayOpenFirstRun(notice: 'token-refused' | 'web-scope'): Promise<boolean> {
+  async #mayOpenFirstRun(notice: 'token-refused' | 'web-scope' | 'switch-scope'): Promise<boolean> {
     if (this.#firstRun !== undefined) return true
     if (this.#blocker !== undefined && ['not-installed', 'install-broken'].includes(this.#blocker.kind)) return true
-    if (this.#state.notices.some((each) => each.id === notice)) return true
+    if (notice === 'switch-scope' ? this.#monitor?.facts.status?.you.maySwitch === 'scope' : this.#state.notices.some((each) => each.id === notice)) return true
     const { paths } = this.#setup.paths(this.#env.settings().home)
     return !(await this.#exists(paths)).connected
   }
@@ -3404,8 +3439,100 @@ export class FieldbookHost {
     const status = this.#monitor?.facts.status
     const size = sessionSize(this.#controller?.projection.conversation.context.used, status?.speed.readsTokS ?? undefined)
     const decision = decide(settings.subagents, status, this.#rootsRunning(), size)
-    return { ...view, subagents: subagentsLine(settings.subagents, decision, this.#monitor?.facts.status), workflows: workflowsLine(settings.workflows, decision), rate: rateLine(this.#monitor?.facts.status) }
+    const monitor = this.#monitor
+    const models = modelChoice({
+      status,
+      runningHere: this.#rootsRunning() > 0 || this.#controller?.projection.conversation.running === true,
+      consoleKnown: monitor !== undefined && this.#links.known(monitor.serverUrl).console !== undefined,
+      refusal: this.#switchRefusal,
+      progress: this.#switchProgress()?.text,
+      now: this.#now(),
+    })
+    return { ...view, subagents: subagentsLine(settings.subagents, decision, status), workflows: workflowsLine(settings.workflows, decision), rate: rateLine(status), ...(models === undefined ? {} : { models }) }
   }
+
+  /** The switch's progress or outcome, as the notice and the Model section say it. */
+  #switchProgress(): PanelNotice | undefined {
+    const refusal = this.#switchRefusal
+    if (refusal !== undefined && this.#askedSwitch === undefined) {
+      return { id: 'model-switch', tone: 'warning', text: `The server did not switch to ${refusal.preset}: ${refusalWords(refusal.reason, refusal.message, refusal.retryAt)}`, actions: [] }
+    }
+    return switchNotice({ status: this.#monitor?.facts.status, asked: this.#askedSwitch, tokens: this.#controller?.projection.conversation.context.used })
+  }
+
+  /**
+   * "Switch the server to Dense…" (DESIGN-model-choice §2.2): VS Code's own dialog says it changes the model for everyone
+   * and what that costs, then the server is asked. It refuses, and says why, unless this computer may switch it now.
+   */
+  async switchModel(preset: string): Promise<void> {
+    const monitor = this.#monitor
+    const status = monitor?.facts.status
+    const target = status?.presets?.find((candidate) => candidate.name === preset)
+    if (monitor === undefined || status === null || status === undefined || target === undefined) {
+      this.#notice(words.failedAction('switch', 'Fieldbook does not know that model of the server: open the server menu again.'))
+      return
+    }
+    if (this.#rootsRunning() > 0 || this.#controller?.projection.conversation.running === true) {
+      this.#notice(words.failedAction('switch', 'The server is switched between turns: wait for the running turn to finish, or stop it.'))
+      return
+    }
+    const running = status.presets?.find((candidate) => candidate.running === true)
+    const dialog = switchDialog({
+      host: monitor.host,
+      label: target.label ?? preset,
+      runningPreset: status.engine.preset ?? running?.name ?? null,
+      bootPreset: status.presets?.find((candidate) => candidate.isDefault === true)?.name ?? null,
+      estimateS: this.#switchEstimates.get(preset),
+      tokens: this.#controller?.projection.conversation.context.used,
+      readsPerSecond: target.speed.readsTokS ?? undefined,
+    })
+    if (!(await this.#env.confirm(dialog.message, dialog.detail, dialog.action))) return
+    this.#switchRefusal = undefined
+    this.#askedSwitch = undefined
+    this.#notices.delete('failed:switch')
+    try {
+      const answer = await monitor.requestSwitch(preset)
+      if (answer.kind === 'started') {
+        if (answer.estimateS !== null) this.#switchEstimates.set(preset, answer.estimateS)
+        this.#askedSwitch = { preset, at: this.#now() / 1000, requestId: answer.requestId }
+        this.#env.log.info(`Asked the server to switch to ${preset}.`)
+      } else if (answer.kind === 'refused') {
+        this.#switchRefusal = { preset, reason: answer.reason, message: answer.message, retryAt: answer.retryAt }
+        this.#env.log.info(`The server refused to switch to ${preset}: ${answer.reason ?? answer.message ?? `HTTP ${answer.status}`}.`)
+      } else {
+        this.#notice(words.failedAction('switch', "This server cannot be switched from Fieldbook (its Outcrop is older than that). Its owner can switch it in the Outcrop console."))
+      }
+    } catch (error) {
+      this.#notice(words.failedAction('switch', `The server was not asked to switch: ${showControls(message(error))}`))
+    }
+    this.#refresh()
+  }
+
+  /** What the status says of switches, kept: each preset's estimate, and the preset each session's last turn ended on. */
+  #noteSwitches(): void {
+    const status = this.#monitor?.facts.status
+    if (status === null || status === undefined) return
+    const running = status.engine.switch
+    if (running !== null && running.estimateS !== null) this.#switchEstimates.set(running.to, running.estimateS)
+    const preset = status.engine.preset
+    if (preset !== null && status.engine.state === 'ready') {
+      // A turn seen running has ended: the session ran on what runs now.
+      for (const id of this.#seenRunning) {
+        const session = this.#sessions.get(id)
+        if (session !== undefined && !session.running) {
+          this.#lastPreset.set(id, preset)
+          this.#seenRunning.delete(id)
+        }
+      }
+      for (const session of this.#sessions.values()) if (session.running && session.parentSessionId === undefined) this.#seenRunning.add(session.sessionId)
+    }
+    // An outcome said: it stays until the person sends again, or 10 minutes have passed (the server keeps it as long).
+    const asked = this.#askedSwitch
+    if (asked !== undefined && this.#now() / 1000 - asked.at > 600) this.#askedSwitch = undefined
+  }
+
+  /** Sessions seen with a turn running while the status was known: their preset is noted when the turn ends. */
+  readonly #seenRunning = new Set<string>()
 
   /** The open session's conversation, with its goal as the keeper knows it (whether dsh starts its rounds by itself). */
   #conversationView(): PanelState['conversation'] {
@@ -3516,6 +3643,14 @@ export class FieldbookHost {
     const checkpoints = this.#checkpoints
     const off = checkpoints !== undefined && checkpoints.sessionId === openSession ? offText(checkpoints.availability) : undefined
     if (off !== undefined) notices.push({ id: 'checkpoints-off', tone: 'info', text: off, actions: [] })
+    // The server's model: a switch under way or just ended, the model changed under this session, a context too small.
+    const switching = this.#switchProgress()
+    if (switching !== undefined) notices.push(switching)
+    const status = this.#monitor?.facts.status
+    const changed = switching === undefined && openSession !== undefined ? modelChangedNotice(status, this.#lastPreset.get(openSession), conversation?.context.used) : undefined
+    if (changed !== undefined) notices.push(changed)
+    const gap = contextGapNotice(status, conversation?.context.window)
+    if (gap !== undefined) notices.push(gap)
     // This computer's conversations taking turns on the server (PLAN §4.9).
     const turns = takingTurns(this.#monitor?.facts.status, this.#rootsRunning(), this.#subagentsRunning(), conversation?.context.used, this.#monitor?.facts.status?.speed.readsTokS ?? undefined)
     if (turns !== undefined) notices.push(turns)

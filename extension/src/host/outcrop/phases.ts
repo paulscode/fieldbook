@@ -5,6 +5,7 @@ import type { OutcropHealth, OutcropRequest, OutcropStatus } from '@fieldbook/sh
 import type { Action, StatusLine } from '../../shared/model.ts'
 import { duration, turnFigures } from '../../shared/summary.ts'
 import type { Activity } from '../sessions/projector.ts'
+import { switchingText } from './models.ts'
 
 /** How long a request may be missing from the server's status, while dsh waits for it, before it counts as lost. */
 export const LOST_AFTER_MS = 30_000
@@ -121,7 +122,7 @@ function phaseOf(input: PhaseInput): StatusLine | undefined {
     const since = act.requestSince ?? act.turnStartedAt ?? now
     const trouble = serverTrouble(server, now)
     if (trouble !== undefined) return trouble
-    if (server.health?.status === 'switching') return line('switching', "The server is switching presets. Requests wait until it's done", { since })
+    if (server.health?.status === 'switching') return line('switching', switchingWords(server), { since })
     if (server.health?.status === 'loading' || server.health?.loaded === false) return line('model-loading', 'The server is loading its model…', { since })
     if (server.status === null || server.status === undefined) {
       // Without the status endpoint, queued and reading are one line; how long it usually takes here is an estimate.
@@ -132,7 +133,7 @@ function phaseOf(input: PhaseInput): StatusLine | undefined {
     if (request === undefined) return line('waiting-server', 'Waiting for the server', { since })
     switch (request.phase) {
       case 'held':
-        return line('switching', "The server is switching presets. Requests wait until it's done", { since })
+        return line('switching', switchingWords(server), { since })
       case 'queued': {
         const ahead = request.ahead ?? 0
         const who = ahead === 1 ? '1 ahead of you' : `${ahead} ahead of you`
@@ -158,9 +159,18 @@ function serverTrouble(server: ServerFacts, now: number): StatusLine | undefined
     if (server.notOutcrop) return line('server-off', `The server is on, but Outcrop isn't answering yet${again}`, { tone: 'warning', actions: [TRY_NOW] })
     return line('server-off', `Can't reach ${server.host}${again}`, { tone: 'warning', note: 'Is the server on, and is this computer on the same network?', actions: [TRY_NOW, CHANGE_SERVER] })
   }
-  if (server.health?.status === 'switching') return line('switching', "The server is switching presets. Requests wait until it's done")
+  if (server.health?.status === 'switching') return line('switching', switchingWords(server))
   if (server.health?.status === 'loading') return line('model-loading', 'The server is loading its model…')
   return undefined
+}
+
+/**
+ * While the server switches: where the switch is, from the status where the server says (DESIGN-model-choice §2.5),
+ * else the words for a server older than that.
+ */
+function switchingWords(server: ServerFacts): string {
+  const said = switchingText(server.status)
+  return said === undefined ? "The server is switching presets. Requests wait until it's done" : `${said}. Requests wait until it's done`
 }
 
 /** This session's request in the server's status: by the conversation key dsh sends (its session ID), or a child's. */

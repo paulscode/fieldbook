@@ -176,6 +176,14 @@ export type ActionId =
   | 'changeServer'
   /** "Outcrop isn't answering": the StartOS dashboard, where the server's /health said it is, in the browser. */
   | 'openStartos'
+  /** The server menu opened: the server's status asked once, for its Model section. */
+  | 'serverMenu'
+  /** "Switch the server to Dense…": the preset is the `target`; VS Code's own dialog says what it costs first. */
+  | 'switchModel'
+  /** A token that may not switch the server's model: the first run's server step with the switch asked for. */
+  | 'pairForSwitch'
+  /** The server's Outcrop console, where its /health said it is ("Fieldbook: Open Outcrop Console"). */
+  | 'openServerConsole'
 
 // --- The conversation ---
 
@@ -658,6 +666,33 @@ export interface ServerView {
   readonly workflows?: string | undefined
   /** The token's limit of requests a minute, in words, when it has one. */
   readonly rate?: string | undefined
+  /** The server's models, where it has more than one and says so (the Model section). */
+  readonly models?: ModelChoice | undefined
+}
+
+/** The server menu's Model section (DESIGN-model-choice §2.2): the server's model, for everyone, not a session's. */
+export interface ModelChoice {
+  readonly models: readonly ModelOption[]
+  /** A switch under way, or how the last one asked from here ended, in words. */
+  readonly progress?: string | undefined
+}
+
+export interface ModelOption {
+  /** Its short name: `Flash-Next`, `Dense`. */
+  readonly label: string
+  /** In brackets: the preset that runs, or the model's full name. */
+  readonly detail: string
+  readonly running: boolean
+  /** What it trades, and its figures. */
+  readonly about: string
+  /** Under it: what running several conversations at once gives and costs. */
+  readonly note?: string | undefined
+  /** "Switch the server to …", for this preset; disabled (with `why`) while it cannot be asked. */
+  readonly switchTo?: { readonly preset: string; readonly enabled: boolean } | undefined
+  /** Why there is no button, or why it is disabled. */
+  readonly why?: string | undefined
+  /** Beside `why`: How to allow it, Open the console. */
+  readonly actions?: readonly Action[] | undefined
 }
 
 /** The phases of a turn, PLAN §4.4. */

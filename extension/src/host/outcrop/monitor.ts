@@ -2,14 +2,21 @@
 // all while it is hidden; the status endpoint, where `/health` lists it among the server's features, once a second
 // and only while one of this window's requests is in flight. The token goes only into the status request's header:
 // never into a message, a log line or the panel. Both go straight to the server, never through VS Code's proxy
-// (direct.ts says why).
-import { getHealth, getStatus, OutcropError } from '@fieldbook/shared'
-import type { OutcropFetcher, OutcropHealth, OutcropStatus, ServerTrust } from '@fieldbook/shared'
+// (direct.ts says why). While a switch of the server's model asked from here goes on, the status is asked once a
+// second too, whatever is in flight, until the switch has ended.
+import { getHealth, getStatus, OutcropError, requestSwitch } from '@fieldbook/shared'
+import type { OutcropFetcher, OutcropHealth, OutcropStatus, ServerTrust, SwitchAnswer } from '@fieldbook/shared'
 import { directFetch } from './direct.ts'
 import type { ServerFacts } from './phases.ts'
 
 export const HEALTH_EVERY_MS = 10_000
 export const STATUS_EVERY_MS = 1000
+
+/** The longest the status is followed for a switch: the server lets a switch's drain run 10 minutes. */
+export const SWITCH_WATCH_MS = 15 * 60_000
+
+/** How long after asking the status is followed even when it shows no switch yet: the console takes it within a second. */
+const SWITCH_GRACE_MS = 10_000
 
 export interface MonitorOptions {
   /** The server's address (config.json's `server.url`). */
@@ -28,6 +35,7 @@ export interface MonitorOptions {
   /** Stand-ins for tests. */
   readonly getHealth?: typeof getHealth
   readonly getStatus?: typeof getStatus
+  readonly requestSwitch?: typeof requestSwitch
   readonly now?: () => number
   readonly healthEveryMs?: number
   readonly statusEveryMs?: number
@@ -53,6 +61,8 @@ export class ServerMonitor {
   readonly #missingSince = new Map<string, number>()
   readonly #listeners = new Set<() => void>()
   #disposed = false
+  /** While a switch asked from here goes on: until when the status is followed, and until when even without a sign of it. */
+  #watch: { until: number; graceUntil: number } | undefined
 
   constructor(options: MonitorOptions) {
     this.#options = options
@@ -114,8 +124,8 @@ export class ServerMonitor {
     const before = this.#inFlight
     this.#inFlight = sessionIds
     for (const id of [...this.#missingSince.keys()]) if (!sessionIds.includes(id)) this.#missingSince.delete(id)
-    if (sessionIds.length > 0 && before.length === 0) void this.#pollStatus()
-    if (sessionIds.length === 0) {
+    if (sessionIds.length > 0 && before.length === 0 && this.#statusTimer === undefined) void this.#pollStatus()
+    if (sessionIds.length === 0 && this.#watch === undefined) {
       clearTimeout(this.#statusTimer)
       this.#statusTimer = undefined
     }
@@ -138,6 +148,34 @@ export class ServerMonitor {
       return
     }
     this.#changed()
+  }
+
+  /**
+   * Ask the server to switch its model to `preset`, for everyone; once it has taken the request, the status is followed
+   * once a second until the switch has ended.
+   * @throws OutcropError when there is no token, the server cannot be reached, or refuses the token.
+   */
+  async requestSwitch(preset: string): Promise<SwitchAnswer> {
+    const token = await this.#options.token()
+    if (token === undefined) throw new OutcropError('bad-token', 'This computer has no token for the server: run fieldbook setup.')
+    const trust = await this.#options.trust?.()
+    const answer = await (this.#options.requestSwitch ?? requestSwitch)(this.#options.serverUrl, token, preset, { timeoutMs: 10_000, fetch: this.#fetch, trust })
+    if (answer.kind === 'started') this.watchSwitch()
+    else if (answer.kind === 'refused') void this.refreshStatus()
+    return answer
+  }
+
+  /** Follow the status once a second while a switch goes on (and for a few seconds before it shows), at most SWITCH_WATCH_MS. */
+  watchSwitch(): void {
+    if (this.#disposed) return
+    const now = this.#now()
+    this.#watch = { until: now + SWITCH_WATCH_MS, graceUntil: now + SWITCH_GRACE_MS }
+    if (this.#statusTimer === undefined) void this.#pollStatus()
+  }
+
+  /** Whether the status is followed for a switch now. */
+  get watchingSwitch(): boolean {
+    return this.#watch !== undefined
   }
 
   /** Ask `/health` now ("Try now"), and again in ten seconds while the panel is shown. */
@@ -181,7 +219,7 @@ export class ServerMonitor {
   async #pollStatus(): Promise<void> {
     clearTimeout(this.#statusTimer)
     this.#statusTimer = undefined
-    if (this.#disposed || this.#inFlight.length === 0) return
+    if (this.#disposed || (this.#inFlight.length === 0 && this.#watch === undefined)) return
     // Only a server whose /health lists the endpoint is asked (an older one that lists no features is asked once).
     if (this.#status !== null && this.#health !== undefined && Array.isArray(this.#health.features) && !this.#health.features.includes('status')) {
       this.#status = null
@@ -202,11 +240,23 @@ export class ServerMonitor {
       }
     }
     this.#track()
+    this.#followSwitch()
     this.#changed()
-    if (this.#status !== null && this.#inFlight.length > 0 && !this.#disposed) {
+    if (this.#status !== null && (this.#inFlight.length > 0 || this.#watch !== undefined) && !this.#disposed) {
       this.#statusTimer = setTimeout(() => void this.#pollStatus(), this.#options.statusEveryMs ?? STATUS_EVERY_MS)
       this.#statusTimer.unref?.()
     }
+  }
+
+  /** A switch followed: no longer once the status shows none going on (after the grace), or past its time. */
+  #followSwitch(): void {
+    const watch = this.#watch
+    if (watch === undefined) return
+    const now = this.#now()
+    const status = this.#status
+    const request = status?.you.switchRequest?.state
+    const going = status !== null && status !== undefined && (status.engine.switch !== null || status.engine.state === 'switching' || request === 'waiting' || request === 'taken')
+    if (now >= watch.until || status === null || (!going && now >= watch.graceUntil)) this.#watch = undefined
   }
 
   /** Note, for each session in flight, whether the status shows a request of its own. */

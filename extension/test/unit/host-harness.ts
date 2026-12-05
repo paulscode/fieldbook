@@ -1,7 +1,7 @@
 // A host with stand-ins for VS Code and the agent, for the tests of the daily-driver features added to it: context,
 // goals, the context meter, subagents, notifications, several folders. What each test sets, and what the host did.
 import { fieldbookPaths } from '@fieldbook/shared'
-import type { OutcropStatus } from '@fieldbook/shared'
+import type { OutcropStatus, SwitchAnswer } from '@fieldbook/shared'
 import type { ContextChip } from '../../src/shared/model.ts'
 import type { Problem } from '../../src/host/context/problems.ts'
 import { FieldbookHost } from '../../src/host/host.ts'
@@ -60,7 +60,9 @@ export interface Harness {
 }
 
 /** A host over a FakeBackend, for a folder (a real one when the test reads files). */
-export function harness(options: { folder?: string; settings?: Partial<HostSettings>; backend?: FakeBackend; status?: OutcropStatus | null; monitor?: boolean; setup?: Partial<HostSetup>; links?: string[]; terminals?: string[] } = {}): Harness {
+export function harness(
+  options: { folder?: string; settings?: Partial<HostSettings>; backend?: FakeBackend; status?: OutcropStatus | null; monitor?: boolean; setup?: Partial<HostSetup>; links?: string[]; terminals?: string[]; switchAnswer?: (preset: string) => Promise<SwitchAnswer> } = {},
+): Harness {
   const backend = options.backend ?? new FakeBackend()
   const memory = new Map<string, string | undefined>()
   const state = {
@@ -138,7 +140,14 @@ export function harness(options: { folder?: string; settings?: Partial<HostSetti
         ? undefined
         : async () => {
             const never = async (): Promise<never> => new Promise(() => undefined)
-            const monitor = new ServerMonitor({ serverUrl: 'http://ai-server.local:8000', token: async () => 'TESTTEST', getHealth: never, getStatus: never })
+            const switchAnswer = options.switchAnswer
+            const monitor = new ServerMonitor({
+              serverUrl: 'http://ai-server.local:8000',
+              token: async () => 'TESTTEST',
+              getHealth: never,
+              getStatus: never,
+              ...(switchAnswer === undefined ? {} : { requestSwitch: async (_url: string, _token: string, preset: string) => switchAnswer(preset) }),
+            })
             Object.defineProperty(monitor, 'facts', { get: () => ({ host: 'ai-server.local', health: undefined, unreachable: false, notOutcrop: false, nextCheckAt: undefined, status: state.status }) })
             return monitor
           },

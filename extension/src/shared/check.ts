@@ -31,6 +31,8 @@ import type {
   Item,
   LineRange,
   Mode,
+  ModelChoice,
+  ModelOption,
   NoticeItem,
   NoticeKind,
   PanelNotice,
@@ -158,6 +160,10 @@ const ACTION_IDS = oneOf<ActionId>(
   'pairAgain',
   'changeServer',
   'openStartos',
+  'serverMenu',
+  'switchModel',
+  'pairForSwitch',
+  'openServerConsole',
 )
 const TONES = oneOf('info', 'warning', 'error')
 
@@ -353,6 +359,23 @@ const isServer = record<ServerView>({
   subagents: optional(isString),
   workflows: optional(isString),
   rate: optional(isString),
+  models: optional(
+    record<ModelChoice>({
+      models: arrayOf(
+        record<ModelOption>({
+          label: isString,
+          detail: isString,
+          running: isBoolean,
+          about: isString,
+          note: optional(isString),
+          switchTo: optional(record<NonNullable<ModelOption['switchTo']>>({ preset: isString, enabled: isBoolean })),
+          why: optional(isString),
+          actions: optional(arrayOf(isAction)),
+        }),
+      ),
+      progress: optional(isString),
+    }),
+  ),
 })
 const isStatus = record<StatusLine>({
   phase: oneOf<Phase>('server-off', 'model-loading', 'switching', 'queued', 'waiting-server', 'reading', 'thinking', 'writing', 'preparing-tool', 'running-tool', 'waiting-you', 'waiting-subagent', 'retrying', 'compacting', 'lost-request', 'done'),
