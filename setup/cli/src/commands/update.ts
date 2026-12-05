@@ -61,7 +61,7 @@ export async function updateCommand(argv: readonly string[], io: Io): Promise<nu
     return EXIT.failed
   }
   if (lock !== undefined && !lock.held) {
-    new Report(io).fail(setupRunningMessage(lock.holder))
+    new Report(io).fail(setupRunningMessage(lock.holder, paths))
     return EXIT.setupRunning
   }
   // A stop signal lets go of the lock at once.

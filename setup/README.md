@@ -83,7 +83,8 @@ One setup at a time in a Fieldbook home: `setup.sh`, `fieldbook setup` and `fiel
 data folder for their whole run (setup.sh takes it before it touches Node, and the core keeps it), and a second run
 stops at once with exit code 17, saying another runs. The lock names its holder's process ID and start time; a lock
 whose process is gone, or whose ID another process has now, is taken over; a lock path that is a link or not a plain
-file is refused; and the holder lets go of it on Ctrl-C, SIGTERM and SIGHUP too.
+file is refused; and the holder lets go of it on Ctrl-C, SIGTERM and SIGHUP too. Exit code 17 names the lock's
+file, to remove where no setup is running.
 
 Setup changes nothing under a running session: before the first thing it writes (a token pairing is about to bring,
 the token, the configuration) it asks the agent's supervisor to stop if no session runs, which the supervisor decides
@@ -183,8 +184,10 @@ The same bundle and the same `setup.sh` (POSIX `sh`, which macOS's `/bin/sh` run
   The archive is `node-v24.22.3-darwin-arm64.tar.xz` or `-darwin-x64.tar.xz`, checked against its pinned SHA-256 with
   `shasum -a 256`, unpacked by macOS's own `tar` (which reads `.xz` itself), and its files listed and checked against
   the pin's list for that platform (`filesSha256`, made on macOS: below).
-- **The lock** names the process ID alone (no start time: there is no `/proc`), and a holder counts as there while
-  `ps -p` sees it, whoever's process it is, as the core judges it.
+- **The lock** names the process ID and its start time as `ps -o lstart=` gives it (there is no `/proc`), written as
+  YYYYMMDDHHMMSS the same way by setup.sh and the core, so that a process that has the ID since a setup was stopped by
+  force does not hold it; a holder counts as there while `ps -p` sees it, whoever's process it is. The folder an unpack
+  works in is named by the same two.
 - **Quarantine:** `curl` marks nothing it downloads, and Node's own programs are signed by the Node project, so nothing
   is expected; were Node marked anyway (`com.apple.quarantine`, from an archive put in the cache from a browser),
   setup.sh says how to take the mark off. The bundle itself is text only.

@@ -5,12 +5,13 @@
 // Node (and hands it to the core it runs, which keeps its process ID and start time).
 //
 // The lock is a plain file created exclusively, never through a link (O_NOFOLLOW; a lock path that is a link, or not a
-// plain file, is refused), holding the holder's process ID and its start time (field 22 of /proc/PID/stat) on its first
-// line, so that a process ID given since to another process is not taken for the holder. A holder counts as there when
+// plain file, is refused), holding the holder's process ID and its start time (field 22 of /proc/PID/stat; without
+// /proc, as on macOS, the start ps gives, as YYYYMMDDHHMMSS: startFromPs, as setup.sh writes it too) on its first line, so that a process ID given since to another process is not taken for the holder. A holder counts as there when
 // its process exists, whoever's it is (setup.sh judges so too, by /proc), and started when the lock says. A lock whose
 // holder is gone is taken over under a claim file of its own (`setup.lock.claim`, created the same way), so that two
 // runs that both find a dead lock do not both take it. The holder lets go of it at its end, and on a stop signal.
-import { closeSync, constants, lstatSync, openSync, readFileSync, rmSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { closeSync, constants, existsSync, lstatSync, openSync, readFileSync, rmSync } from 'node:fs'
 import { lstat, open, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { FieldbookPaths } from '@fieldbook/shared'
@@ -20,7 +21,7 @@ export function setupLockFile(paths: Pick<FieldbookPaths, 'dataDir'>): string {
   return join(paths.dataDir, 'setup.lock')
 }
 
-/** A process as a lock names it: its ID, and when it started (`undefined` where /proc does not say). */
+/** A process as a lock names it: its ID, and when it started (`undefined` where that cannot be told). */
 export interface LockHolder {
   readonly pid: number
   readonly start: string | undefined
@@ -48,6 +49,7 @@ export const PROC: ProcessProbe = {
     }
   },
   startOf(pid) {
+    if (!existsSync('/proc')) return startFromPsOf(pid)
     try {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
       const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[22 - 3]
@@ -56,6 +58,27 @@ export const PROC: ProcessProbe = {
       return undefined
     }
   },
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+/**
+ * When a process started, from what `ps -o lstart=` says in the C locale ("Sat Dec  5 21:27:18 2026"), as
+ * YYYYMMDDHHMMSS: what setup.sh's start_of writes where there is no /proc, the same way. `undefined` for anything else.
+ */
+export function startFromPs(said: string | undefined): string | undefined {
+  const fields = (said ?? '').trim().split(/\s+/)
+  if (fields.length !== 5) return undefined
+  const [, name = '', day = '', clock = '', year = ''] = fields
+  const month = MONTHS.indexOf(name) + 1
+  const digits = `${year}${String(month).padStart(2, '0')}${day.padStart(2, '0')}${clock.replace(/:/g, '')}`
+  return month > 0 && /^\d{4}$/.test(year) && /^\d{1,2}$/.test(day) && /^\d{6}$/.test(clock.replace(/:/g, '')) && /^\d{14}$/.test(digits) ? digits : undefined
+}
+
+/** When a process started by `ps -o lstart= -p PID` in the C locale, with the system's ps (startFromPs). */
+export function startFromPsOf(pid: number): string | undefined {
+  const result = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 10_000, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' } })
+  return result.status === 0 ? startFromPs(result.stdout) : undefined
 }
 
 /** The lock path is a link, or something else than a plain file: refused, and said. */
@@ -181,7 +204,7 @@ export async function takeSetupLock(paths: Pick<FieldbookPaths, 'dataDir'>, self
   return { held: false, holder: (await holderOf(lock))?.pid ?? 0 }
 }
 
-/** What a run says when another holds the lock. */
-export function setupRunningMessage(holder: number): string {
-  return `Fieldbook's setup is running already (process ${holder}), in another window or a terminal. Wait for it to end, then run setup again.`
+/** What a run says when another holds the lock: as setup.sh says it, with the lock's file and how to clear it. */
+export function setupRunningMessage(holder: number, paths: Pick<FieldbookPaths, 'dataDir'>): string {
+  return `Fieldbook's setup is running already (process ${holder}), in another window or a terminal. Wait for it to end, then run setup again. If no setup is running (one was stopped by force, and another program has its process ID now), remove ${setupLockFile(paths)}, then run setup again.`
 }

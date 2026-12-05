@@ -336,7 +336,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
       writeFileSync(join(root, 'fb', 'data', 'setup.lock'), `${other.pid}\n`)
       const out = io()
       expect(await main(['setup', '--events', '--server', url, '--token-file', 'token', '--yes'], out)).toBe(EXIT.setupRunning)
-      expect(events(out.stdout)).toContainEqual({ type: 'failed', code: 17, reason: 'setup-running', message: `Fieldbook's setup is running already (process ${other.pid}), in another window or a terminal. Wait for it to end, then run setup again.`, fix: [] })
+      expect(events(out.stdout)).toContainEqual({ type: 'failed', code: 17, reason: 'setup-running', message: `Fieldbook's setup is running already (process ${other.pid}), in another window or a terminal. Wait for it to end, then run setup again. If no setup is running (one was stopped by force, and another program has its process ID now), remove ${join(root, 'fb', 'data', 'setup.lock')}, then run setup again.`, fix: [] })
       expect(readFileSync(join(root, 'fb', 'data', 'setup.lock'), 'utf8')).toBe(`${other.pid}\n`)
     } finally {
       const gone = new Promise((resolve) => other.once('exit', resolve))

@@ -219,6 +219,55 @@ node_dir=$data/node/$NODE_VERSION
 file=node-v$NODE_VERSION-$os-$arch.tar.xz
 url=$NODE_BASE_URL$file
 
+# When a process started, as setup.sh and the core (setup-lock.ts) both say it, so that a process ID given since to
+# another process is not taken for the one a file names. With /proc: clock ticks since the boot, field 22 of
+# /proc/PID/stat (the name in field 2 may hold spaces and parentheses, so the fields are counted from after the last
+# ")"). Without (macOS): the start ps gives (lstart, in the C locale: "Sat Dec  5 21:27:18 2026"), as YYYYMMDDHHMMSS.
+start_of() {
+  if [ -d /proc ]; then
+    stat=$(cat "/proc/$1/stat" 2> /dev/null) || return 1
+    rest=${stat##*) }
+    # shellcheck disable=SC2086 # the fields, split on their spaces
+    set -- $rest
+    [ "$#" -ge 20 ] || return 1
+    shift 19
+    printf '%s' "$1"
+    return 0
+  fi
+  lstart=$(LC_ALL=C ps -o lstart= -p "$1" 2> /dev/null) || return 1
+  # shellcheck disable=SC2086 # the fields, split on their spaces
+  set -- $lstart
+  [ "$#" -eq 5 ] || return 1
+  case $2 in
+    Jan) month=01 ;; Feb) month=02 ;; Mar) month=03 ;; Apr) month=04 ;; May) month=05 ;; Jun) month=06 ;;
+    Jul) month=07 ;; Aug) month=08 ;; Sep) month=09 ;; Oct) month=10 ;; Nov) month=11 ;; Dec) month=12 ;;
+    *) return 1 ;;
+  esac
+  day=$3
+  [ "${#day}" -ne 1 ] || day=0$day
+  clock=$(printf '%s' "$4" | tr -d :)
+  case $5$day$clock in
+    *[!0-9]*) return 1 ;;
+  esac
+  [ "${#5}" -eq 4 ] && [ "${#day}" -eq 2 ] && [ "${#clock}" -eq 6 ] || return 1
+  printf '%s%s%s%s' "$5" "$month" "$day" "$clock"
+}
+# This process, as the lock and its unpack folder name it: its ID, and when it started (the core it becomes keeps
+# both), where that can be told.
+self_start=$(start_of "$$" || true)
+# Whether process $1 is there, whoever's it is (as the core judges it), and, where $2 says when it started, started
+# then. Without /proc, ps, which sees another user's process too, or else a signal 0, which sees one's own.
+alive() {
+  if [ -d /proc ]; then
+    [ -d "/proc/$1" ] || return 1
+  else
+    ps -p "$1" > /dev/null 2>&1 || kill -0 "$1" 2> /dev/null || return 1
+  fi
+  [ -n "${2:-}" ] || return 0
+  now=$(start_of "$1" || true)
+  [ -z "$now" ] || [ "$now" = "$2" ]
+}
+
 # Whether a copy of Node is there and whole: its list of files is the pinned one, every file in it still has its
 # SHA-256, and bin/ holds nothing but those files and links to them.
 whole() {
@@ -289,16 +338,25 @@ unpack() {
     case $left in
       *'.part-*' | *'.part-*.sums') continue ;;
     esac
-    # Only what a run that is gone left: the process ID is the name's end (and setup.lock keeps runs apart anyway).
+    # Only what a run that is gone left: the name ends in its process ID, and when it started where that was known
+    # (PID-START), so that a process that has the ID since does not keep it (and setup.lock keeps runs apart anyway).
     owner=${left##*.part-}
     owner=${owner%.sums}
+    pid=${owner%%-*}
     case $owner in
+      *-*) since=${owner#*-} ;;
+      *) since='' ;;
+    esac
+    case $pid in
       '' | *[!0-9]*) continue ;;
     esac
-    if [ "$owner" != "$$" ] && { [ -d "/proc/$owner" ] || ps -p "$owner" > /dev/null 2>&1; }; then continue; fi
+    case $since in
+      *[!0-9]*) continue ;;
+    esac
+    if [ "$pid" != "$$" ] && alive "$pid" "$since"; then continue; fi
     rm -rf "$left"
   done
-  part=$2.part-$$
+  part=$2.part-$$${self_start:+-$self_start}
   rm -rf "$part"
   mkdir -p "$part"
   if ! tar -xJf "$1" -C "$part" --strip-components=1; then
@@ -334,21 +392,7 @@ fi
 # under a claim of its own, so that two runs that find it so do not both take it.
 lock=$data/setup.lock
 locked=no
-# When a process started, in clock ticks since the boot: field 22 of /proc/PID/stat (the name in field 2 may hold
-# spaces and parentheses, so the fields are counted from after the last ")"). Where there is no /proc (macOS), not
-# known: the lock then names the process ID alone, as the core does there.
-start_of() {
-  stat=$(cat "/proc/$1/stat" 2> /dev/null) || return 1
-  rest=${stat##*) }
-  # shellcheck disable=SC2086 # the fields, split on their spaces
-  set -- $rest
-  [ "$#" -ge 20 ] || return 1
-  shift 19
-  printf '%s' "$1"
-}
-# This process, as the lock names it: its ID, and when it started (the core it becomes keeps both).
-me=$$
-if started=$(start_of "$$"); then me="$$ $started"; fi
+me=$$${self_start:+ $self_start}
 # Whether the holder a lock (or claim) file names is there: its process exists, whoever's it is (as the core judges
 # it), and started when the file says.
 running() {
@@ -357,14 +401,11 @@ running() {
   case $holder in
     '' | *[!0-9]*) return 1 ;;
   esac
-  # Without /proc, ps: it sees another user's process too, which a signal 0 would be refused for.
-  if [ -d /proc ]; then [ -d "/proc/$holder" ] || return 1; else ps -p "$holder" > /dev/null 2>&1 || return 1; fi
   case $line in
     *' '*) said=${line#* } ;;
     *) said='' ;;
   esac
-  now=$(start_of "$holder" || true)
-  [ -z "$said" ] || [ -z "$now" ] || [ "$said" = "$now" ]
+  alive "$holder" "$said"
 }
 # A lock path that is a link, or not a plain file, is not used.
 plain_or_none() {
@@ -387,8 +428,14 @@ take_lock() {
       return 0
     fi
     if running "$lock"; then
-      if [ "$events" = yes ]; then printf '{"type":"failed","code":17,"reason":"setup-running","message":"Fieldbook'"'"'s setup is running already (process %s), in another window or a terminal. Wait for it to end, then run setup again.","fix":[]}\n' "$holder"; printf '{"type":"done","code":17}\n'; fi
-      fail 17 "Fieldbook's setup is running already (process $holder), in another window or a terminal. Wait for it to end, then run setup again."
+      said="Fieldbook's setup is running already (process $holder), in another window or a terminal. Wait for it to end, then run setup again. If no setup is running (one was stopped by force, and another program has its process ID now), remove $lock, then run setup again."
+      if [ "$events" = yes ]; then
+        # The message as a JSON string: backslashes and quotes escaped, control characters left out.
+        json=$(printf '%s' "$said" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')
+        printf '{"type":"failed","code":17,"reason":"setup-running","message":"%s","fix":[]}\n' "$json"
+        printf '{"type":"done","code":17}\n'
+      fi
+      fail 17 "$said"
     fi
     if (umask 077 && set -C && printf '%s\n' "$me" > "$lock.claim") 2> /dev/null; then
       plain_or_none "$lock.claim"
@@ -439,7 +486,9 @@ fi
 # On macOS: curl marks nothing it downloads as quarantined, and Node's own programs are signed by the Node project, so
 # nothing is expected here; were Node marked anyway (by an archive put in the cache from a browser), say what to do.
 if [ "$os" = darwin ] && xattr -p com.apple.quarantine "$node_dir/bin/node" > /dev/null 2>&1; then
-  say "macOS marks Fieldbook's Node as downloaded from the internet (com.apple.quarantine). It was checked against Fieldbook's pin; if macOS refuses to run it, take the mark off with: xattr -dr com.apple.quarantine '$node_dir'"
+  # The folder in single quotes, each quote of its own written '\'' : a command to paste, whatever the path holds.
+  quoted=$(printf '%s' "$node_dir" | sed "s/'/'\\\\''/g")
+  say "macOS marks Fieldbook's Node as downloaded from the internet (com.apple.quarantine). It was checked against Fieldbook's pin; if macOS refuses to run it, take the mark off with: xattr -dr com.apple.quarantine '$quoted'"
 fi
 
 FIELDBOOK_BOOTSTRAP_MADE=$made

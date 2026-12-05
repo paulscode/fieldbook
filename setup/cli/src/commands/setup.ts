@@ -359,7 +359,7 @@ class Setup {
           if (!(error instanceof LockPathError)) throw error
           throw new StepFailed(EXIT.system, error.message)
         }
-        if (!lock.held) throw new StepFailed(EXIT.setupRunning, setupRunningMessage(lock.holder), [], 'setup-running')
+        if (!lock.held) throw new StepFailed(EXIT.setupRunning, setupRunningMessage(lock.holder, this.#paths), [], 'setup-running')
         this.#lock = lock
         // A stop signal while no step stops by itself (they do while waiting for a pairing, and while npm installs):
         // the lock is let go of at once, and the run ends.

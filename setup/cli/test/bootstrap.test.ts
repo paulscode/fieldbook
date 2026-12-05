@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { nodeFilesList } from '../src/node-files.ts'
+import { PROC, startFromPsOf } from '../src/setup-lock.ts'
 
 const TEMPLATE = readFileSync(fileURLToPath(new URL('../../linux/setup.sh', import.meta.url)), 'utf8')
 const MAC = process.platform === 'darwin'
@@ -19,8 +20,17 @@ const ARCHIVE = `node-v24.22.3-${MAC ? 'darwin' : 'linux'}-${ARCH}.tar.xz`
 const WORKS = MAC || (process.platform === 'linux' && spawnSync('xz', ['--version']).status === 0 && spawnSync('getconf', ['GNU_LIBC_VERSION']).status === 0)
 /** The system's SHA-256 tool, as setup.sh runs it. */
 const SUMS = MAC ? ['shasum', '-a', '256'] : ['sha256sum']
-/** What a lock names after the process ID: its start time, where /proc says it (not on macOS). */
-const START = MAC ? '' : ' \\d+'
+/** What a lock names after the process ID: its start time, from /proc or (on macOS) ps. */
+const START = ' \\d+'
+
+/** The shell setup.sh runs in: FIELDBOOK_TEST_SH ("dash", "bash", "busybox sh"), or its own #!/bin/sh. */
+const SHELL = (process.env['FIELDBOOK_TEST_SH'] ?? '').split(' ').filter((word) => word !== '')
+
+/** Run a script by SHELL, or as itself. */
+function runScript(file: string, args: readonly string[], options: { encoding: 'utf8'; env: NodeJS.ProcessEnv }): { status: number | null; stdout: string; stderr: string } {
+  const [shell, ...shellArgs] = SHELL
+  return shell === undefined ? spawnSync(file, [...args], options) : spawnSync(shell, [...shellArgs, file, ...args], options)
+}
 
 let root = ''
 let bundle = ''
@@ -79,7 +89,7 @@ function bootstrap(args: readonly string[], { cached = true, env = {} }: { cache
     mkdirSync(join(home, 'data'), { recursive: true, mode: 0o700 })
     if (!existsSync(join(home, 'data', 'made-folders'))) writeFileSync(join(home, 'data', 'made-folders'), '')
   }
-  const result = spawnSync(join(bundle, 'setup.sh'), [...args], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: join(root, 'home'), FIELDBOOK_HOME: home, ...env } })
+  const result = runScript(join(bundle, 'setup.sh'), [...args], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: join(root, 'home'), FIELDBOOK_HOME: home, ...env } })
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
 }
 
@@ -110,14 +120,14 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
     mkdirSync(home)
     mkdirSync(join(root, 'cache-home', 'fieldbook'), { recursive: true })
     writeFileSync(join(root, 'cache-home', 'fieldbook', ARCHIVE), readFileSync(archive))
-    const result = spawnSync(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: home, XDG_CACHE_HOME: join(root, 'cache-home') } })
+    const result = runScript(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: home, XDG_CACHE_HOME: join(root, 'cache-home') } })
     expect(result.stderr).toBe('')
     expect(result.stdout).toContain(`made: [${join(home, '.local', 'share')}\n${join(home, '.local')}]`)
   })
 
   it("notes the folders it made at once, beside install.json, so that uninstall finds them even if it stops after", () => {
     const fb = join(root, 'deep', 'fb')
-    const result = spawnSync(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: join(root, 'home'), FIELDBOOK_HOME: fb } })
+    const result = runScript(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: join(root, 'home'), FIELDBOOK_HOME: fb } })
     // The download fails (a closed port): the note is there all the same.
     expect(result.status).toBe(24)
     expect(new Set(readFileSync(join(fb, 'data', 'made-folders'), 'utf8').split('\n').filter((line) => line !== ''))).toEqual(new Set([fb, join(root, 'deep')]))
@@ -135,7 +145,7 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
     const home = join(root, 'home')
     mkdirSync(home)
     symlinkSync(home, join(root, 'link-home'))
-    const result = spawnSync(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: home, FIELDBOOK_HOME: choose(home) } })
+    const result = runScript(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: home, FIELDBOOK_HOME: choose(home) } })
     expect(result.status).toBe(28)
     expect(result.stderr).toMatch(said)
     expect(existsSync(join(home, 'data'))).toBe(false)
@@ -169,7 +179,7 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
     mkdirSync(locked)
     chmodSync(locked, 0o555)
     try {
-      const result = spawnSync(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: join(root, 'home'), FIELDBOOK_HOME: join(locked, 'fb') } })
+      const result = runScript(join(bundle, 'setup.sh'), ['--yes'], { encoding: 'utf8', env: { PATH: process.env['PATH'], HOME: join(root, 'home'), FIELDBOOK_HOME: join(locked, 'fb') } })
       expect(result.status).toBe(29)
       expect(result.stderr).toMatch(/^setup\.sh: Fieldbook's folders cannot be made in .*locked\/fb: you may not write there, it is on a read-only file system, or the disk is full\. .*FIELDBOOK_HOME=/m)
     } finally {
@@ -243,13 +253,15 @@ describe.skipIf(!WORKS)('one setup at a time in a home', () => {
       const refused = bootstrap(['--yes'])
       expect(refused.status).toBe(17)
       expect(refused.stderr).toContain(`Fieldbook's setup is running already (process ${other.pid}), in another window or a terminal.`)
+      // How to clear a lock no setup holds: its file, named.
+      expect(refused.stderr).toContain(`remove ${join(root, 'fb', 'data', 'setup.lock')}, then run setup again.`)
       expect(readFileSync(join(root, 'fb', 'data', 'setup.lock'), 'utf8')).toBe(`${other.pid}\n`)
       expect(existsSync(join(root, 'fb', 'data', 'node', `24.22.3.part-${other.pid}`))).toBe(true)
       // With --events, the program that runs it is told so too.
       const said = bootstrap(['--yes', '--events'])
       expect(said.status).toBe(17)
       expect(said.stdout.split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as unknown)).toEqual([
-        { type: 'failed', code: 17, reason: 'setup-running', message: `Fieldbook's setup is running already (process ${other.pid}), in another window or a terminal. Wait for it to end, then run setup again.`, fix: [] },
+        { type: 'failed', code: 17, reason: 'setup-running', message: `Fieldbook's setup is running already (process ${other.pid}), in another window or a terminal. Wait for it to end, then run setup again. If no setup is running (one was stopped by force, and another program has its process ID now), remove ${join(root, 'fb', 'data', 'setup.lock')}, then run setup again.`, fix: [] },
         { type: 'done', code: 17 },
       ])
     } finally {
@@ -268,13 +280,66 @@ describe.skipIf(!WORKS)('one setup at a time in a home', () => {
     expect(existsSync(join(root, 'fb', 'data', 'node', '24.22.3.part-4194999'))).toBe(false)
     // The stand-in core ran as the process that took it (exec), and left it as it ended: its process is gone now.
     const held = readFileSync(join(root, 'fb', 'data', 'setup.lock'), 'utf8').trim()
-    // Its process ID and start time, as /proc said them (the ID alone on macOS).
+    // Its process ID and start time, as /proc (or ps, on macOS) said them.
     expect(held).toMatch(new RegExp(`^\\d+${START}$`))
     expect(result.stdout).toContain(`lock: [${held.split(' ')[0] ?? ''}]`)
   })
 })
 
 describe.skipIf(!WORKS)("setup.sh's lock, more closely", () => {
+  /** setup.sh's start_of and alive alone, with /proc as `proc` names it, run with `body`. */
+  function identity(body: string, proc = '/proc', path = '/usr/bin:/bin:/usr/sbin:/sbin'): { status: number | null; stdout: string } {
+    const from = TEMPLATE.indexOf('start_of() {')
+    const to = TEMPLATE.indexOf('# Whether a copy of Node is there and whole')
+    const code = TEMPLATE.slice(from, to).replaceAll('/proc', proc)
+    const [shell = '/bin/sh', ...shellArgs] = SHELL
+    const result = spawnSync(shell, [...shellArgs, '-c', `set -eu\nPATH='${path}'\n${code}\n${body}`], { encoding: 'utf8' })
+    return { status: result.status, stdout: result.stdout }
+  }
+
+  it("says when a process started as the core does: from /proc, and without it from ps, as YYYYMMDDHHMMSS", () => {
+    const child = spawn('sleep', ['30'], { stdio: 'ignore' })
+    try {
+      const pid = child.pid ?? 0
+      if (!MAC) expect(identity(`start_of ${pid}`).stdout).toBe(PROC.startOf(pid))
+      // Without /proc (macOS's way, tried here with a /proc that is not there): ps's lstart, as startFromPsOf reads it.
+      // (busybox's sh runs its own ps, which has no lstart: the start is then not known, and the ID alone counts.)
+      const byPs = identity(`start_of ${pid}`, '/no-proc-here')
+      if (SHELL[0] === 'busybox') expect(byPs.stdout).toBe('')
+      else {
+        expect(byPs.stdout).toMatch(/^\d{14}$/)
+        expect(byPs.stdout).toBe(startFromPsOf(pid))
+      }
+      // A process that has the ID but started at another time is not the one named.
+      expect(identity(`alive ${pid} "$(start_of ${pid})" && echo there`, '/no-proc-here').stdout).toBe('there\n')
+      if (SHELL[0] !== 'busybox') expect(identity(`alive ${pid} 19700101000000 || echo gone`, '/no-proc-here').stdout).toBe('gone\n')
+    } finally {
+      child.kill()
+    }
+  })
+
+  it("counts its own user's process as there without /proc even where ps cannot be run, by a signal 0", () => {
+    expect(identity('alive $$ && echo there', '/no-proc-here', '/no-such-folder').stdout).toBe('there\n')
+    expect(identity('alive 4194999 || echo gone', '/no-proc-here', '/no-such-folder').stdout).toBe('gone\n')
+  })
+
+  it("removes what an unpack left whose process ID another process has now, by its start time, and keeps a live run's", () => {
+    const child = spawn('sleep', ['30'], { stdio: 'ignore' })
+    try {
+      const pid = child.pid ?? 0
+      const start = identity(`start_of ${pid}`).stdout
+      const node = join(root, 'fb', 'data', 'node')
+      mkdirSync(join(node, `24.22.3.part-${pid}-1`), { recursive: true, mode: 0o700 })
+      mkdirSync(join(node, `24.22.3.part-${pid}-${start}`))
+      const result = bootstrap(['--yes'])
+      expect(result.status).toBe(0)
+      expect(existsSync(join(node, `24.22.3.part-${pid}-1`))).toBe(false)
+      expect(existsSync(join(node, `24.22.3.part-${pid}-${start}`))).toBe(true)
+    } finally {
+      child.kill()
+    }
+  })
+
   /** setup.sh's own lock code, run alone: it takes the lock in `data`, then waits to be stopped. */
   function lockOnly(data: string): ReturnType<typeof spawn> {
     const from = TEMPLATE.indexOf('lock=$data/setup.lock')
@@ -284,13 +349,16 @@ describe.skipIf(!WORKS)("setup.sh's lock, more closely", () => {
       'events=no',
       "fail() { code=$1; shift; printf 'setup.sh: %s\\n' \"$*\" >&2; exit \"$code\"; }",
       `data='${data}'`,
+      // With the identity of processes it names them by (start_of, alive).
+      TEMPLATE.slice(TEMPLATE.indexOf('start_of() {'), TEMPLATE.indexOf('# Whether a copy of Node is there and whole')),
       TEMPLATE.slice(from, to),
       'take_lock',
       "printf 'locked\\n'",
       'sleep 30 &',
       'wait $!',
     ].join('\n')
-    return spawn('/bin/sh', ['-c', harness], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const [shell = '/bin/sh', ...shellArgs] = SHELL
+    return spawn(shell, [...shellArgs, '-c', harness], { stdio: ['ignore', 'pipe', 'pipe'] })
   }
 
   async function started(child: ReturnType<typeof spawn>): Promise<void> {
@@ -309,14 +377,12 @@ describe.skipIf(!WORKS)("setup.sh's lock, more closely", () => {
     expect(existsSync(join(data, 'setup.lock'))).toBe(false)
   })
 
-  it('takes over a lock whose process ID another process has now, by its start time (where /proc says it); and refuses a link as the lock', () => {
+  it('takes over a lock whose process ID another process has now, by its start time; and refuses a link as the lock', () => {
     mkdirSync(join(root, 'fb', 'data'), { recursive: true, mode: 0o700 })
-    if (!MAC) {
-      // This test's own process, with a start time that is not its own: another process had the ID.
-      writeFileSync(join(root, 'fb', 'data', 'setup.lock'), `${process.pid} 1\n`)
-      expect(bootstrap(['--yes']).status).toBe(0)
-      rmSync(join(root, 'fb', 'data', 'setup.lock'))
-    }
+    // This test's own process, with a start time that is not its own: another process had the ID.
+    writeFileSync(join(root, 'fb', 'data', 'setup.lock'), `${process.pid} 1\n`)
+    expect(bootstrap(['--yes']).status).toBe(0)
+    rmSync(join(root, 'fb', 'data', 'setup.lock'))
     symlinkSync(join(root, 'elsewhere'), join(root, 'fb', 'data', 'setup.lock'))
     const refused = bootstrap(['--yes'])
     expect(refused.status).toBe(29)

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { LockPathError, PROC, selfHolder, setupLockFile, setupRunningMessage, takeSetupLock } from '../src/setup-lock.ts'
+import { LockPathError, PROC, selfHolder, setupLockFile, setupRunningMessage, startFromPs, takeSetupLock } from '../src/setup-lock.ts'
 import type { LockHolder, ProcessProbe } from '../src/setup-lock.ts'
 
 let root = ''
@@ -58,7 +58,13 @@ describe('the setup lock', () => {
     writeFileSync(`${file()}.claim`, '600 6000\n')
     expect(await takeSetupLock(paths(), at(400), probe({ 400: '4000', 600: '6000' }))).toEqual({ held: false, holder: 600 })
     expect((await takeSetupLock(paths(), at(400), probe({ 400: '4000' }))).held).toBe(true)
-    expect(setupRunningMessage(600)).toBe("Fieldbook's setup is running already (process 600), in another window or a terminal. Wait for it to end, then run setup again.")
+    expect(setupRunningMessage(600, paths())).toBe(`Fieldbook's setup is running already (process 600), in another window or a terminal. Wait for it to end, then run setup again. If no setup is running (one was stopped by force, and another program has its process ID now), remove ${file()}, then run setup again.`)
+  })
+
+  it("reads when a process started from ps where there is no /proc (macOS), as YYYYMMDDHHMMSS, as setup.sh writes it", () => {
+    expect(startFromPs('Sat Dec  5 21:27:18 2026\n')).toBe('20261205212718')
+    expect(startFromPs('Mon Nov 30 09:05:00 2026')).toBe('20261130090500')
+    for (const said of [undefined, '', 'Sat Dec 5 2026', 'Sat Dez  5 21:27:18 2026', 'Sat Dec  5 21:27 2026', 'Sat Dec 123 21:27:18 2026', 'Sat Dec  5 21:27:18 26']) expect(startFromPs(said), String(said)).toBeUndefined()
   })
 
   it('refuses a lock path that is a link or a folder, and writes nothing through it', async () => {
