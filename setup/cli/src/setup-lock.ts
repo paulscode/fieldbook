@@ -5,9 +5,10 @@
 // Node (and hands it to the core it runs, which keeps its process ID and start time).
 //
 // The lock is a plain file created exclusively, never through a link (O_NOFOLLOW; a lock path that is a link, or not a
-// plain file, is refused), holding the holder's process ID and its start time (field 22 of /proc/PID/stat; without
-// /proc, as on macOS, the start ps gives, as YYYYMMDDHHMMSS: startFromPs, as setup.sh writes it too) on its first line, so that a process ID given since to another process is not taken for the holder. A holder counts as there when
-// its process exists, whoever's it is (setup.sh judges so too, by /proc), and started when the lock says. A lock whose
+// plain file, is refused), holding the holder's process ID and its start time on its first line: field 22 of
+// /proc/PID/stat, or without /proc (macOS) the start ps gives in UTC, as YYYYMMDDHHMMSS (startFromPs; setup.sh writes
+// it the same way), so that a process ID given since to another process is not taken for the holder. A holder counts
+// as there when its process exists, whoever's it is (setup.sh judges so too), and started when the lock says. A lock whose
 // holder is gone is taken over under a claim file of its own (`setup.lock.claim`, created the same way), so that two
 // runs that both find a dead lock do not both take it. The holder lets go of it at its end, and on a stop signal.
 import { spawnSync } from 'node:child_process'
@@ -27,13 +28,16 @@ export interface LockHolder {
   readonly start: string | undefined
 }
 
-/** How processes are looked at: whether one exists, and when it started. /proc, or a test's stand-in. */
+/** How processes are looked at: whether one exists, and when it started. /proc or ps, or a test's stand-in. */
 export interface ProcessProbe {
   exists(pid: number): boolean
   startOf(pid: number): string | undefined
 }
 
-/** This computer's processes, by /proc (by a signal 0 where there is none: another user's counts as there). */
+/**
+ * This computer's processes, by /proc; where there is none (macOS), by a signal 0 (another user's counts as there) and
+ * ps for the start time.
+ */
 export const PROC: ProcessProbe = {
   exists(pid) {
     try {
@@ -75,9 +79,12 @@ export function startFromPs(said: string | undefined): string | undefined {
   return month > 0 && /^\d{4}$/.test(year) && /^\d{1,2}$/.test(day) && /^\d{6}$/.test(clock.replace(/:/g, '')) && /^\d{14}$/.test(digits) ? digits : undefined
 }
 
-/** When a process started by `ps -o lstart= -p PID` in the C locale, with the system's ps (startFromPs). */
+/**
+ * When a process started by `ps -o lstart= -p PID` in the C locale and UTC (setup.sh runs with the person's TZ, and
+ * sets it so too), with the system's ps (startFromPs).
+ */
 export function startFromPsOf(pid: number): string | undefined {
-  const result = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 10_000, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' } })
+  const result = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 10_000, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C', TZ: 'UTC0' } })
   return result.status === 0 ? startFromPs(result.stdout) : undefined
 }
 

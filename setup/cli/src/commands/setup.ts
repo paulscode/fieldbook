@@ -83,7 +83,7 @@ import { processSignals } from '../signals.ts'
 import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
 import type { SetupLock } from '../setup-lock.ts'
 import type { Signals } from '../signals.ts'
-import { architectureName, freeSpace, gitInstallHint, gitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, MACOS_NEEDED, macosVersion, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
+import { architectureName, freeSpace, gitVersion, gitWords, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, MACOS_NEEDED, macosVersion, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
 import { isSeatbeltRecord } from '@fieldbook/shared'
 import { makeOwnFolder } from '@fieldbook/shared'
 
@@ -439,7 +439,7 @@ class Setup {
     const os = osRelease()
     if (platform === 'darwin') {
       // setup.sh checked it before Node ran (Node does not run on an older macOS); said here as the system's line.
-      const macos = macosVersion()
+      const macos = this.#io.macosVersion ?? macosVersion()
       if (macos !== undefined && !versionAtLeast(macos, MACOS_NEEDED)) throw new StepFailed(EXIT.system, `This Mac has macOS ${macos}; the Node that Fieldbook runs on needs macOS ${MACOS_NEEDED} or newer.`)
       report.ok(`macOS ${macos ?? '(its version could not be told)'} on ${architectureName(process.arch)}`)
     } else {
@@ -470,9 +470,8 @@ class Setup {
     }
     if (space !== undefined) report.ok(`${sizeText(space.bytes)} free in ${tilde(space.measured, env)}${dshIntact ? '' : ` (${sizeText(SPACE_NEEDED)} needed)`}`)
 
-    const git = gitVersion(env, platform)
-    if (git === undefined) report.warn("git is not installed: Fieldbook's undo needs it.", gitInstallHint(platform, os))
-    else report.ok(`git ${git} (Fieldbook's undo uses it)`)
+    const git = gitWords(gitVersion(env, platform), platform, os)
+    report.mark(git.mark, git.headline, ...git.lines)
 
     const proxies = proxyVariables(env)
     if (proxies.length > 0) {
@@ -1147,16 +1146,19 @@ class Setup {
     else if (current !== undefined && current.options.commandsNetwork !== network) report.note(networkChangeNote(current.options.commandsNetwork, network))
 
     const found = computer.sandbox
-    const recorded = isSeatbeltFinding(found) ? seatbeltRecordOf(found, describeSeatbelt(found).headline) : sandboxRecordOf(found, describeSandbox(found, undefined).headline)
-    const { sandboxProblem } = recorded
     // The sockets kept before stay, with those found now (socketsToKeep). They are not in the patch but in a file the
     // sandbox script reads at each command's start (install.ts, socketsFileOf), so one added changes nothing in the
     // agent's configuration: the agent hides it from its next command, without a restart. macOS's profile reaches no
     // socket: nothing to keep there.
-    const sandbox =
-      recorded.sandbox === null || isSeatbeltRecord(recorded.sandbox) || isSeatbeltFinding(found)
-        ? recorded.sandbox
-        : { ...recorded.sandbox, extraSockets: socketsToKeep(extraSocketsOf(previous?.sandbox ?? null), { sockets: recorded.sandbox.extraSockets, complete: found.socketsComplete }, { keep: true }) }
+    let sandbox: InstallRecord['sandbox']
+    let sandboxProblem: InstallRecord['sandboxProblem']
+    if (isSeatbeltFinding(found)) {
+      ;({ sandbox, sandboxProblem } = seatbeltRecordOf(found, describeSeatbelt(found).headline))
+    } else {
+      const recorded = sandboxRecordOf(found, describeSandbox(found, undefined).headline)
+      sandboxProblem = recorded.sandboxProblem
+      sandbox = recorded.sandbox === null ? null : { ...recorded.sandbox, extraSockets: socketsToKeep(extraSocketsOf(previous?.sandbox ?? null), { sockets: recorded.sandbox.extraSockets, complete: found.socketsComplete }, { keep: true }) }
+    }
     // The note of the folders setup made (folders.ts), with install.json's copy of it before: outer folders only.
     const made = onlyOuter(this.#paths, env, [...(previous?.madeFolders ?? []), ...(await readMadeFolders(this.#paths, env)), ...(this.#options.dryRun ? this.#missingAtStart : [])])
     const record: InstallRecord = {
@@ -1188,8 +1190,9 @@ class Setup {
       await this.#write('install.json', sameRecord, 'what is installed, and where', () => writeInstall(this.#paths.installJson, record), this.#paths.installJson)
     }
     // The list the sandbox script reads at each command's start, which refuses to run a command without it: there
-    // before anything starts the agent (the supervisor writes it again before each start).
-    if (!this.#options.dryRun && record.sandbox !== null) {
+    // before anything starts the agent (the supervisor writes it again before each start). Linux's script alone: macOS's
+    // reads none.
+    if (!this.#options.dryRun && record.sandbox !== null && !isSeatbeltRecord(record.sandbox)) {
       for (const dropped of await writeSocketsFile(this.#paths, extraSocketsOf(record.sandbox))) this.#log?.line(`   | left out of the list of sockets, not being a path on one line: ${JSON.stringify(dropped)}`)
     }
 
@@ -1366,7 +1369,7 @@ class Setup {
       const usual = folder === join(env['HOME'] ?? '/nonexistent', '.local', 'bin')
       const mac = (this.#io.platform ?? process.platform) === 'darwin'
       const later = mac
-        ? `macOS does not add it by itself. To type just fieldbook, add it to PATH in ~/.zprofile, then open a new terminal: echo 'export PATH="${usual ? '$HOME/.local/bin' : folder}:$PATH"' >> ~/.zprofile. `
+        ? `macOS does not add it by itself. To type just fieldbook, add it to PATH in ~/.zprofile, then open a new terminal: ${zprofileCommand(usual ? undefined : folder)} `
         : usual
           ? this.#options.dryRun && !existsSync(folder)
             ? 'Many systems add it when you log in once it exists, which setup makes it. '
@@ -1569,6 +1572,20 @@ export function commandsNetwork(chosen: ChosenNetwork | undefined, current: Comm
   const proxy = sandbox.unusable['per-site'] === undefined && sandbox.unusable['every-site'] === undefined
   const wanted: ChosenNetwork = chosen ?? (current === 'allow' || current === 'every-site' ? 'every-site' : 'per-site')
   return wanted === 'ask' || !proxy ? 'ask' : wanted
+}
+
+/** A string in single quotes for sh and zsh, whatever it holds: each ' in it written '\''. */
+function shellQuoted(text: string): string {
+  return `'${text.replace(/'/g, "'\\''")}'`
+}
+
+/**
+ * The command that adds the fieldbook command's folder to PATH in ~/.zprofile, safe to paste whatever the folder's name
+ * holds: ~/.local/bin as $HOME/.local/bin (`undefined`), or another folder as it is, quoted.
+ */
+export function zprofileCommand(folder: string | undefined): string {
+  const line = folder === undefined ? 'export PATH="$HOME/.local/bin:$PATH"' : `export PATH=${shellQuoted(folder)}:"$PATH"`
+  return `printf '%s\\n' ${shellQuoted(line)} >> ~/.zprofile`
 }
 
 /** What setup says when it changed the setting, from what it was to what it is now. */

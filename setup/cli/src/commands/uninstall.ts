@@ -306,9 +306,9 @@ async function stopEverything(report: Report, paths: FieldbookPaths, options: Un
 /**
  * What Fieldbook names in each of its folders: the only entries uninstall removes. A name ending in "*" stands for
  * those that begin with it. Files Fieldbook writes are written beside themselves first (writeFileAtomic): what a
- * write that was stopped left (`<name>.<hex>.tmp`) goes too.
+ * write that was stopped left (`<name>.<hex>.tmp`) goes too. `tmp` in the data folder is the folder of the commands'
+ * own temp folders on macOS (seatbelt-runner.ts, sandboxTempFolder).
  */
-// `tmp` in the data folder: the folder of the commands' own temp folders on macOS (seatbelt-runner.ts, sandboxTempFolder).
 const OWN_ENTRIES = {
   data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'proxy', 'tmp', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, TOKEN_CA_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, 'agent.where', 'agent.where.lock'],
   config: ['config.json', 'dsh.patch.yml', 'server-ca-*'],

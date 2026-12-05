@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_MODEL, defaultConfig, fieldbookPaths, parseHealth, parseStatus, SANDBOX_EXEC, saveConfig, writeToken } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { commandsNetwork, modelOf, networkChangeNote, optionsFor, readTokenFile, SETUP_HELP } from '../src/commands/setup.ts'
+import { commandsNetwork, modelOf, networkChangeNote, optionsFor, readTokenFile, SETUP_HELP, zprofileCommand } from '../src/commands/setup.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
@@ -304,14 +304,25 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
   })
 
   it.skipIf(existsSync(SANDBOX_EXEC))("on macOS, says the Mac's system, tries macOS's sandbox rather than bwrap, and offers Apple's git", async () => {
-    const out = io()
-    expect(await main(['setup', '--dry-run', '--fix-sandbox', '--server', url, '--token-file', 'token'], { ...out, platform: 'darwin' })).toBe(EXIT.ok)
-    expect(out.stdout).toMatch(/✓ macOS .* on (x86-64|arm64)\n/)
+    // A PATH of the test's own, with no git on it: what this computer has does not count.
+    mkdirSync(join(root, 'empty-bin'))
+    const out = io({ PATH: join(root, 'empty-bin') })
+    expect(await main(['setup', '--dry-run', '--fix-sandbox', '--server', url, '--token-file', 'token'], { ...out, platform: 'darwin', macosVersion: '15.5' })).toBe(EXIT.ok)
+    expect(out.stdout).toMatch(/✓ macOS 15\.5 on (x86-64|arm64)\n/)
+    expect(out.stdout).toContain("git is not installed. Fieldbook's undo is not available on macOS yet")
+    // The fieldbook command's folder, FIELDBOOK_HOME's here: how to add it in ~/.zprofile, quoted.
+    expect(out.stdout).toContain(zprofileCommand(join(root, 'fb', 'bin')))
     expect(out.stdout).not.toMatch(/glibc|bwrap|bubblewrap|AppArmor stops/)
     expect(out.stdout).toContain("--fix-sandbox is for Linux's AppArmor; macOS's sandbox needs nothing added.")
     expect(out.stdout).toContain(`! The sandbox cannot start: ${SANDBOX_EXEC} is not on this Mac.`)
     expect(out.stdout).toContain('xcode-select --install')
     expect(existsSync(join(root, 'fb'))).toBe(false)
+  })
+
+  it('refuses a macOS older than 13.5 at step 1, as setup.sh does before Node runs', async () => {
+    const out = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token'], { ...out, platform: 'darwin', macosVersion: '13.4' })).toBe(EXIT.system)
+    expect(out.stdout).toContain('This Mac has macOS 13.4; the Node that Fieldbook runs on needs macOS 13.5 or newer.')
   })
 
   it.each([

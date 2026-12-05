@@ -210,6 +210,10 @@ describe('fieldbook doctor', () => {
     await setUp({ seatbelt: SANDBOX_EXEC })
     const out = io()
     await main(['doctor'], { ...out, platform: 'darwin' })
+    // The report says the Mac's system, and no glibc.
+    await main(['doctor', '--report'], { ...io(), platform: 'darwin', macosVersion: '15.5' })
+    const [report] = readdirSync(paths.stateDir).filter((name) => name.startsWith('doctor-'))
+    expect(readFileSync(join(paths.stateDir, report ?? ''), 'utf8')).toMatch(/^System: macOS 15\.5 on (x86-64|arm64); Node /m)
     expect(out.stdout).toContain(`✗ The sandbox worked when setup ran, and does not now: The sandbox cannot start: ${SANDBOX_EXEC} is not on this Mac.`)
     expect(out.stdout).not.toMatch(/bubblewrap|bwrap|sockets/)
     // Setup records macOS's sandbox: doctor sends the person to it, as on Linux.

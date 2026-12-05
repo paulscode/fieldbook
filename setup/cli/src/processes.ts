@@ -72,7 +72,8 @@ export async function processesIn(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeF
 async function processesByPs(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeFolder' | 'dshFolder'>): Promise<{ readonly pid: number; readonly command: string }[]> {
   const uid = process.getuid?.()
   const listed = await new Promise<string>((resolve) => {
-    execFile('/bin/ps', ['-axww', '-o', 'pid=,uid=,command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30_000 }, (error, stdout) => resolve(error === null ? stdout : ''))
+    // One -o a column: ps takes all that follows the first = as that column's header (POSIX, macOS's ps).
+    execFile('/bin/ps', ['-axww', '-o', 'pid=', '-o', 'uid=', '-o', 'command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30_000 }, (error, stdout) => resolve(error === null ? stdout : ''))
   })
   const found: { pid: number; command: string }[] = []
   for (const line of listed.split('\n')) {

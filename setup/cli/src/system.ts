@@ -61,9 +61,9 @@ export function macosVersion(): string | undefined {
 }
 
 /** The system in the person's words: "macOS 15.5", or Linux's own name ("Ubuntu 24.04.1 LTS"). */
-export function systemName(platform: NodeJS.Platform = process.platform, os: OsRelease = osRelease()): string {
+export function systemName(platform: NodeJS.Platform = process.platform, os: OsRelease = osRelease(), macos?: string): string {
   if (platform === 'darwin') {
-    const version = macosVersion()
+    const version = macos ?? macosVersion()
     return version === undefined ? 'macOS' : `macOS ${version}`
   }
   return os.name ?? 'Linux'
@@ -121,11 +121,11 @@ export function sizeText(bytes: number): string {
  * that opens a dialog to install Apple's command line tools when they are not there, so it is run only where
  * `xcode-select -p` says they are (appleToolsInstalled); a git elsewhere on PATH (Homebrew's) is run as it is.
  */
-export function gitVersion(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string | undefined {
+export function gitVersion(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, { toolsInstalled = appleToolsInstalled, standIn = isAppleStandIn }: { toolsInstalled?: () => boolean; standIn?: (path: string) => boolean } = {}): string | undefined {
   let git = 'git'
   if (platform === 'darwin') {
     const found = onPath('git', env)
-    if (found === undefined || (isAppleStandIn(found) && !appleToolsInstalled())) return undefined
+    if (found === undefined || (standIn(found) && !toolsInstalled())) return undefined
     git = found
   }
   const result = spawnSync(git, ['--version'], { encoding: 'utf8', env, timeout: 10_000 })
@@ -139,7 +139,7 @@ export function appleToolsInstalled(): boolean {
 }
 
 /** The programs in /usr/bin that macOS makes stand-ins for the command line tools: git is one. */
-function isAppleStandIn(path: string): boolean {
+export function isAppleStandIn(path: string): boolean {
   let real = path
   try {
     real = realpathSync(path)
@@ -163,10 +163,24 @@ function onPath(program: string, env: NodeJS.ProcessEnv): string | undefined {
   return undefined
 }
 
+/**
+ * What setup and doctor say of git: its version, or how to get it. On Linux Fieldbook's undo uses it; on macOS, where
+ * undo is not available yet, it is said as what undo will use.
+ */
+export function gitWords(version: string | undefined, platform: NodeJS.Platform = process.platform, os?: OsRelease): { readonly mark: 'ok' | 'warn'; readonly headline: string; readonly lines: readonly string[] } {
+  const mac = platform === 'darwin'
+  if (version !== undefined) return { mark: 'ok', headline: `git ${version} (${mac ? "Fieldbook's undo will use it; undo is not available on macOS yet" : "Fieldbook's undo uses it"})`, lines: [] }
+  return {
+    mark: 'warn',
+    headline: mac ? "git is not installed. Fieldbook's undo is not available on macOS yet; once it is, it will need git." : "git is not installed: Fieldbook's undo needs it.",
+    lines: [gitInstallHint(platform, os)],
+  }
+}
+
 /** How to get git, as a sentence: the system's package (installCommand), or on macOS Apple's command line tools. */
-export function gitInstallHint(platform: NodeJS.Platform = process.platform, os: OsRelease = osRelease()): string {
+export function gitInstallHint(platform: NodeJS.Platform = process.platform, os?: OsRelease): string {
   if (platform === 'darwin') return "Install Apple's command line tools, which have it: xcode-select --install (or git from Homebrew: brew install git)."
-  return `Install it: ${installCommand(os, 'git') ?? "install the package git with your system's package manager"}.`
+  return `Install it: ${installCommand(os ?? osRelease(), 'git') ?? "install the package git with your system's package manager"}.`
 }
 
 /** The proxy variables set in the environment, by name: dsh would send its requests through them. */

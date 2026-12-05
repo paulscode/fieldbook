@@ -47,6 +47,8 @@ export interface Io {
   readonly cwd: string
   /** The system: this process's when left out (tests give another). */
   readonly platform?: NodeJS.Platform
+  /** macOS's version, such as "15.5": sw_vers's when left out (tests give one). */
+  readonly macosVersion?: string
   /** Both stdin and stderr are a terminal: a question can be asked and answered. */
   readonly interactive: boolean
   /** stdout and stderr are the same terminal, so their lines interleave. */

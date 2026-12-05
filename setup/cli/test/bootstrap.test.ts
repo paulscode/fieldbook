@@ -236,6 +236,66 @@ describe.skipIf(!WORKS)('the bootstrap, setup.sh', () => {
   })
 })
 
+// busybox's sh runs its own uname and others before any on PATH, so the stand-ins cannot be tried under it.
+describe.skipIf(!WORKS || SHELL[0] === 'busybox')("setup.sh's macOS branch, with stand-ins for the Mac's tools", () => {
+  /** The system's part of setup.sh alone, run with stand-ins for uname, sw_vers, sysctl, tar and shasum. */
+  function system(fake: { s?: string; m?: string; version?: string; arm64?: string; tools?: readonly string[] }): { status: number | null; stdout: string; stderr: string } {
+    const bin = join(root, `fake-${Math.random().toString(36).slice(2)}`)
+    mkdirSync(bin)
+    const tool = (name: string, body: string): void => {
+      writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`)
+      chmodSync(join(bin, name), 0o755)
+    }
+    tool('uname', `case $1 in -s) echo '${fake.s ?? 'Darwin'}' ;; -m) echo '${fake.m ?? 'x86_64'}' ;; esac`)
+    tool('sw_vers', fake.version === undefined ? 'exit 1' : `echo '${fake.version}'`)
+    tool('sysctl', fake.arm64 === undefined ? 'exit 1' : `echo '${fake.arm64}'`)
+    for (const name of fake.tools ?? ['tar', 'shasum']) tool(name, 'exit 0')
+    const needed = /^MACOS_NEEDED=(.*)$/m.exec(TEMPLATE)?.[1] ?? ''
+    const code = TEMPLATE.slice(TEMPLATE.indexOf('# This computer.\n'), TEMPLATE.indexOf("# The SHA-256 of what it is given"))
+    const values = ['LINUX_X64', 'LINUX_ARM64', 'DARWIN_X64', 'DARWIN_ARM64'].map((key) => `NODE_SHA256_${key}=sha-${key}; NODE_FILES_SHA256_${key}=files-${key}`).join('\n')
+    const harness = ['set -eu', `PATH='${bin}'`, `MACOS_NEEDED=${needed}`, "NODE_VERSION='24.22.3'", values, "fail() { code=$1; shift; printf 'setup.sh: %s\\n' \"$*\" >&2; exit \"$code\"; }", code, 'printf "%s %s %s %s\\n" "$os" "$arch" "$sha" "$files_sha"'].join('\n')
+    const [shell = '/bin/sh', ...shellArgs] = SHELL
+    const result = spawnSync(shell, [...shellArgs, '-c', harness], { encoding: 'utf8' })
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr }
+  }
+
+  it.each([
+    ['13.5', undefined, 'x86_64', 'darwin x64 sha-DARWIN_X64 files-DARWIN_X64'],
+    ['26.0', '1', 'arm64', 'darwin arm64 sha-DARWIN_ARM64 files-DARWIN_ARM64'],
+    // A terminal under Rosetta: uname says x86_64, the processor arm64.
+    ['15.5', '1', 'x86_64', 'darwin arm64 sha-DARWIN_ARM64 files-DARWIN_ARM64'],
+    ['14', '0', 'x86_64', 'darwin x64 sha-DARWIN_X64 files-DARWIN_X64'],
+  ])('takes macOS %s (hw.optional.arm64 %s, uname -m %s): %s', (version, arm64, m, said) => {
+    expect(system({ version, ...(arm64 === undefined ? {} : { arm64 }), m })).toEqual({ status: 0, stdout: `${said}\n`, stderr: '' })
+  })
+
+  it('refuses a macOS older than 13.5, one whose version cannot be told, an unknown processor, a missing shasum, and another system', () => {
+    expect(system({ version: '13.4' })).toMatchObject({ status: 22, stderr: expect.stringContaining('this Mac has macOS 13.4, and Node 24.22.3 needs macOS 13.5 or newer.') })
+    expect(system({ version: '12.7.6' }).status).toBe(22)
+    expect(system({})).toMatchObject({ status: 22, stderr: expect.stringContaining("this Mac's version of macOS cannot be told") })
+    expect(system({ version: 'beta' }).status).toBe(22)
+    expect(system({ version: '15.5', m: 'ppc' })).toMatchObject({ status: 21, stderr: expect.stringContaining('this Mac is ppc') })
+    expect(system({ version: '15.5', tools: ['tar'] })).toMatchObject({ status: 23, stderr: expect.stringContaining('it needs shasum') })
+    expect(system({ s: 'FreeBSD' })).toMatchObject({ status: 20, stderr: expect.stringContaining('this system is FreeBSD') })
+  })
+
+  it('says how to take the quarantine mark off Node, quoted for any folder', () => {
+    const folder = `/Users/you/it's $HOME \`id\` "x"`
+    const bin = join(root, 'xattr-bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'xattr'), '#!/bin/sh\nexit 0\n')
+    chmodSync(join(bin, 'xattr'), 0o755)
+    const code = TEMPLATE.slice(TEMPLATE.indexOf('# On macOS: curl marks nothing'), TEMPLATE.indexOf('FIELDBOOK_BOOTSTRAP_MADE=$made'))
+    const [shell = '/bin/sh', ...shellArgs] = SHELL
+    const said = spawnSync(shell, [...shellArgs, '-c', ['set -eu', `PATH='${bin}:/usr/bin:/bin'`, 'os=darwin', 'node_dir=$1', "say() { printf '%s\\n' \"$*\"; }", code].join('\n'), 'sh', folder], { encoding: 'utf8' }).stdout
+    const command = said.slice(said.indexOf('take the mark off with: ') + 'take the mark off with: '.length).trim()
+    expect(command.startsWith('xattr -dr com.apple.quarantine ')).toBe(true)
+    // The command, as a shell reads it: its last word is the folder, whole.
+    const words = spawnSync('/bin/sh', ['-c', `set -- ${command}; printf '%s' "$4"`], { encoding: 'utf8' }).stdout
+    expect(words).toBe(folder)
+  })
+})
+
 describe.skipIf(!WORKS)('one setup at a time in a home', () => {
   /** A process that runs until the test ends, to hold a lock as a setup that runs would. */
   function holder(): { pid: number; stop(): void } {
@@ -310,6 +370,8 @@ describe.skipIf(!WORKS)("setup.sh's lock, more closely", () => {
         expect(byPs.stdout).toMatch(/^\d{14}$/)
         expect(byPs.stdout).toBe(startFromPsOf(pid))
       }
+      // In UTC whatever the person's TZ (the core reads it so, with no TZ of the person's).
+      if (SHELL[0] !== 'busybox') expect(identity(`TZ=Pacific/Kiritimati; export TZ; start_of ${pid}`, '/no-proc-here').stdout).toBe(startFromPsOf(pid))
       // A process that has the ID but started at another time is not the one named.
       expect(identity(`alive ${pid} "$(start_of ${pid})" && echo there`, '/no-proc-here').stdout).toBe('there\n')
       if (SHELL[0] !== 'busybox') expect(identity(`alive ${pid} 19700101000000 || echo gone`, '/no-proc-here').stdout).toBe('gone\n')

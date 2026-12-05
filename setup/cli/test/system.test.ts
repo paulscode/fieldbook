@@ -1,13 +1,15 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkGuardPlugin, fieldbookPaths, PIN_DIGEST } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { zprofileCommand } from '../src/commands/setup.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, PIN_COPY, readOwnPin } from '../src/core.ts'
 import { BOOTSTRAP_MADE_VARIABLE, bootstrapMade, missingFolders, outerFolders, readMadeFolders, recordMadeFolders, removeEmptyFolders } from '../src/folders.ts'
 import { isFieldbookCommand, isFieldbookCommandLine } from '../src/processes.ts'
-import { architectureName, freeSpace, installCommand, isOnPath, parseOsRelease, proxyVariables, sizeText, versionAtLeast } from '../src/system.ts'
+import { architectureName, freeSpace, gitVersion, gitWords, installCommand, isOnPath, parseOsRelease, proxyVariables, sizeText, systemName, versionAtLeast } from '../src/system.ts'
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
 const REPO_GUARD = fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))
@@ -107,6 +109,38 @@ describe('the note of the folders setup made', () => {
     expect(await recordMadeFolders(paths, env, [join(root, 'x', 'fb'), home, join(home, '.ssh'), '/etc', 'relative'])).toEqual([join(root, 'x'), join(root, 'x', 'fb')])
     writeFileSync(join(paths.dataDir, 'made-folders'), `${home}\n/\n${join(root, 'x')}\n`)
     expect(await readMadeFolders(paths, env)).toEqual([join(root, 'x')])
+  })
+})
+
+describe('macOS, as setup and doctor say it', () => {
+  it("runs git on macOS only where Apple's command line tools are there, if it is Apple's stand-in; any other git as it is", () => {
+    const bin = join(root, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'git'), '#!/bin/sh\necho "git version 9.9.9"\n')
+    chmodSync(join(bin, 'git'), 0o755)
+    const env = { PATH: bin }
+    expect(gitVersion(env, 'darwin', { standIn: () => true, toolsInstalled: () => false })).toBeUndefined()
+    expect(gitVersion(env, 'darwin', { standIn: () => true, toolsInstalled: () => true })).toBe('9.9.9')
+    expect(gitVersion(env, 'darwin', { standIn: () => false, toolsInstalled: () => false })).toBe('9.9.9')
+    expect(gitVersion({ PATH: join(root, 'none') }, 'darwin', { toolsInstalled: () => true })).toBeUndefined()
+  })
+
+  it("names the system, and says of git what Fieldbook's undo does with it on each", () => {
+    expect(systemName('darwin', parseOsRelease(''), '15.5')).toBe('macOS 15.5')
+    expect(systemName('linux', parseOsRelease('PRETTY_NAME="Ubuntu 24.04.1 LTS"\n'))).toBe('Ubuntu 24.04.1 LTS')
+    expect(gitWords('2.50.1', 'darwin').headline).toBe("git 2.50.1 (Fieldbook's undo will use it; undo is not available on macOS yet)")
+    expect(gitWords('2.43.0', 'linux').headline).toBe("git 2.43.0 (Fieldbook's undo uses it)")
+    expect(gitWords(undefined, 'darwin')).toMatchObject({ mark: 'warn', lines: [expect.stringContaining('xcode-select --install')] })
+    expect(gitWords(undefined, 'linux', parseOsRelease('ID=ubuntu\n'))).toEqual({ mark: 'warn', headline: "git is not installed: Fieldbook's undo needs it.", lines: ['Install it: sudo apt install git.'] })
+  })
+
+  it.each([undefined, "/Users/you/it's $HOME `id` \"x\""])('gives a ~/.zprofile line that puts %s first on PATH, safe to paste', (folder) => {
+    const home = join(root, 'home')
+    mkdirSync(home)
+    const added = spawnSync('/bin/sh', ['-c', zprofileCommand(folder)], { encoding: 'utf8', env: { HOME: home, PATH: '/usr/bin:/bin' } })
+    expect(added.status).toBe(0)
+    const path = spawnSync('/bin/sh', ['-c', '. "$HOME/.zprofile" && printf %s "$PATH"'], { encoding: 'utf8', env: { HOME: home, PATH: '/usr/bin:/bin' } })
+    expect(path.stdout).toBe(`${folder ?? join(home, '.local', 'bin')}:/usr/bin:/bin`)
   })
 })
 
