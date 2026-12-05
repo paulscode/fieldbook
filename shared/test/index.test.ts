@@ -314,6 +314,12 @@ const PUBLIC_API: string[] = [
   'networkSites',
   'parseSiteAnswer',
   'forgetNetworkSite',
+  // the notices of a .git the agent's commands planted, moved aside
+  'dismissNestedGitNotice',
+  'nestedGitNotices',
+  'NESTED_GIT_WAIT_MS',
+  'parseNestedGitNotice',
+  'watchNestedGitNotices',
 ]
 
 describe('the package entry point', () => {

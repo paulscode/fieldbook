@@ -25,3 +25,5 @@ Node 24.22.3.
 - **Privacy:** where the sandbox can start (it needs bubblewrap), commands can change files only in the folder, and
   reach the network only through Fieldbook's proxy, which asks per site unless you chose "Every site"; a session in
   Full access has no sandbox. Doctor and the Privacy panel say what was checked.
+  A git repository a command leaves in a subfolder of the project, which your git or VS Code's git extension would
+  open and run programs from, is moved aside at once and the panel says so (macOS's sandbox refuses it outright).

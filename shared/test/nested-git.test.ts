@@ -212,7 +212,8 @@ describe('NestedGitWatch', () => {
     await mkdir(join(project, 'later'))
     await writeFile(join(project, 'later', '.git'), 'gitdir: x\n')
     await until(() => found.includes('later/.git'), 'later/.git')
-    expect(found).toEqual(['later/.git'])
+    // Once or more (made, then written): never another.
+    expect([...new Set(found)]).toEqual(['later/.git'])
   })
 
   it("with the system's own watch of the whole tree (macOS's), reports each .git that comes, or changes inside one", async () => {
