@@ -191,10 +191,12 @@ describe("the review's cases", () => {
     expect(backend.state.get(PROJECT)).toBe(BEFORE)
     // Cut short before the folder itself was written (Windows writes what is inside first): it is written again all the
     // same at removal, so that what is inside takes its entries from it afresh.
-    const writes: string[] = []
-    const watching: typeof backend = { ...backend, write: async (path, change) => (writes.push(path), backend.write(path, change)) }
+    const writes: { path: string; dacl?: string | undefined; label?: string | undefined }[] = []
+    const watching: typeof backend = { ...backend, write: async (path, change) => (writes.push({ path, ...change }), backend.write(path, change)) }
     expect(await removeAllAccess(watching, record)).toMatchObject({ failed: [] })
-    expect(writes).toEqual([PROJECT])
+    // Its DACL and its label both, marked as inherited the automatic way (seen on the VM: without AI, Windows did not
+    // carry them down again).
+    expect(writes).toEqual([{ path: PROJECT, dacl: `D:AI${BEFORE.slice(4)}`, label: 'S:AI' }])
   })
 
   it("grants and marks the folder as Windows names it, with that folder's SID, and keeps an earlier real folder's grant to take back with the folder", async () => {

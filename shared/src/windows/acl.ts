@@ -514,11 +514,15 @@ export async function removeFromPath(backend: AclBackend, path: string, named: r
     const explicitLabel = now.label?.aces.find((entry) => entry.type === 'ML' && isExplicit(entry))
     // Only Fieldbook's own label goes: one the person set since is theirs.
     if (explicitLabel !== undefined && sameAce(explicitLabel, set)) labelText = `S:${label.before ?? ''}`
+    // A grant cut short may have carried its label into what is inside before the folder had it: written again too.
+    else if (explicitLabel === undefined && rewrite) labelText = `S:AI${label.before ?? ''}`
   }
   if (removed.length === 0 && labelText === undefined && !(rewrite && acl !== null)) return 0
   // rewrite: written again even with nothing to take off, so that Windows carries the folder's entries down afresh
   // (a grant cut short in its propagation leaves some of what is inside with entries the folder no longer has).
-  await backend.write(path, { dacl: (removed.length > 0 || rewrite) && acl !== null ? aclText('D', acl) : undefined, label: labelText })
+  // Written again, it says its entries are inherited the automatic way (AI), so that Windows carries them down anew.
+  const written = acl !== null && rewrite && !acl.flags.includes('AI') && !acl.flags.includes('P') ? { ...acl, flags: `${acl.flags}AI` } : acl
+  await backend.write(path, { dacl: (removed.length > 0 || rewrite) && written !== null ? aclText('D', written) : undefined, label: labelText })
   return removed.length
 }
 
