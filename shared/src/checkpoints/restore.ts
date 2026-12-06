@@ -15,7 +15,8 @@
 //   changes, and so looks born in the turn though it was there before.
 // - The supervisor refuses an undo while any session or background command runs in the folder, above it or inside it,
 //   and asks again just before these writes (service.ts).
-// Linux only: it needs /proc/self/fd. Elsewhere it refuses every step (no-follow.ts says why, and what it waits for).
+// On Linux through /proc/self/fd, as above; on macOS and Windows the same rules through the system's handle-relative
+// calls (restore-held.ts); where neither is there it refuses every step (no-follow.ts says why).
 import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, rename, rm, rmdir, statfs, symlink, unlink } from 'node:fs/promises'
@@ -23,6 +24,7 @@ import type { FileHandle } from 'node:fs/promises'
 import { insideHeld, NOFOLLOW_DIRECTORY, noFollowMethod } from '../no-follow.ts'
 import type { NoFollowMethod } from '../no-follow.ts'
 import { isSafeRelative } from './changes.ts'
+import { restoreThrough } from './restore-held.ts'
 import type { TreeEntry } from './changes.ts'
 
 /** One file to put back. */
@@ -64,7 +66,7 @@ export async function isOverlay(folder: string): Promise<boolean> {
   }
 }
 
-/** Why undo writes nothing on a system without /proc/self/fd. */
+/** Why undo writes nothing on a system without a safe way (no-follow.ts). */
 export const UNDO_UNAVAILABLE = 'Undo cannot write files on this system yet: Fieldbook has no safe way here to keep a link swapped in meanwhile from sending a write out of the folder.'
 
 /**
@@ -84,8 +86,10 @@ const inside = insideHeld
  * @param folder - the folder's real path.
  */
 export async function restoreFiles(folder: string, steps: readonly RestoreStep[], options: RestoreOptions): Promise<RestoreResult> {
+  const method = options.method ?? noFollowMethod()
+  if (method.kind === 'at' || method.kind === 'nt') return restoreThrough(method.files, folder, steps, options, MAX_DEPTH, errorText, bornAfter)
   const result: RestoreResult = { restored: [], deleted: [], failed: [] }
-  if ((options.method ?? noFollowMethod()).kind !== 'proc') {
+  if (method.kind !== 'proc') {
     result.failed.push(...steps.map((step) => ({ path: step.path, why: UNDO_UNAVAILABLE })))
     return result
   }

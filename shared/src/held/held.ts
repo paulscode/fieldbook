@@ -1,0 +1,107 @@
+// Handle-relative file operations for macOS and Windows (DESIGN-platforms §7.4): what Linux does through
+// /proc/self/fd/<fd>/<name> (no-follow.ts), done by the system's own calls relative to a folder held open, so that a
+// folder on the way swapped for a link at any moment can never send an open, a write, a rename or a removal out of the
+// folder. Each system's calls are reached through koffi, from Fieldbook's copy of dsh (load.ts):
+//
+// - macOS (`at`, posix.ts): openat, mkdirat, renameat, unlinkat, symlinkat and fstatat relative to held descriptors,
+//   every open with O_NOFOLLOW (and O_NOFOLLOW_ANY), and fcntl(F_GETPATH) to name an opened file back.
+// - Windows (`nt`, windows.ts): NtCreateFile relative to a held folder's handle (OBJECT_ATTRIBUTES.RootDirectory), with
+//   OBJ_DONT_REPARSE and FILE_OPEN_REPARSE_POINT (a reparse point found is refused, never followed), renames and
+//   removals through NtSetInformationFile on handles opened that way, GetFinalPathNameByHandleW to name one back; each
+//   folder held without sharing delete, so that nobody can rename it while it is held.
+//
+// Every name handed to these is one part of a path (no separator), checked by `refusal` first.
+
+/** A folder or file held open by a method: only the method that opened it can use it. */
+export interface HeldHandle {
+  /** Close it; closing twice does nothing. */
+  close(): void
+}
+
+/** What is at a name in a held folder, the name itself looked at (a link is a link, never what it leads to). */
+export type Look =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'link' }
+  | { readonly kind: 'folder' }
+  /** `mode`: its permission bits, where the system has them. */
+  | { readonly kind: 'file'; readonly mode: number | undefined }
+  /** Something else, or what it is cannot be told (no permission). */
+  | { readonly kind: 'other' }
+
+/** What an opened file is, from its handle. */
+export interface OpenedInfo {
+  readonly kind: 'file' | 'folder' | 'other'
+  readonly size: number
+}
+
+/** A folder's times and device, from its handle, as Node's Stats has them. */
+export interface FolderTimes {
+  readonly birthtimeMs: number
+  readonly ctimeMs: number
+  readonly dev: number
+}
+
+/**
+ * One system's handle-relative operations. Each throws an Error with a Node-like `code` (ENOENT, ELOOP, ENOTDIR,
+ * EEXIST, EISDIR, ENOTEMPTY, EACCES, EBUSY, ENOSPC, ENOTSUP, EINVAL...) when the system refuses.
+ */
+export interface HeldFiles {
+  /** The system it is for. */
+  readonly system: 'darwin' | 'linux' | 'win32'
+  /** Why a name cannot be used as it is on this system (one that could reach something other than itself), or none. */
+  refusal(name: string): string | undefined
+  /** Open a folder by its absolute real path, no link at its end (macOS: nowhere on it). */
+  openTop(path: string): HeldHandle
+  /** Open the folder `name` in a held folder, never through a link. ELOOP or ENOTDIR when it is not a folder. */
+  openFolder(parent: HeldHandle, name: string): HeldHandle
+  /** Make the folder `name` in a held folder (EEXIST when something is there). */
+  makeFolder(parent: HeldHandle, name: string): void
+  /** What is at `name` in a held folder. */
+  look(parent: HeldHandle, name: string): Look
+  /**
+   * Make `temp` in a held folder, new (it fails on anything there, a link too), write `content` in it, with `mode`
+   * where the system has modes, to the disk, then rename it over `name` in the same folder: a link at `name` is
+   * replaced, never written through. `temp` is removed when anything fails.
+   */
+  writeReplacing(parent: HeldHandle, name: string, temp: string, content: Buffer, mode: number): void
+  /** The same with a link to `target` (ENOTSUP where links are not made). */
+  linkReplacing(parent: HeldHandle, name: string, temp: string, target: string): void
+  /** Remove the file or link `name` in a held folder; never a folder. */
+  remove(parent: HeldHandle, name: string): void
+  /** Remove the empty folder `name` of `above`, which is `self` (held), when it still is. */
+  removeFolder(above: HeldHandle, name: string, self: HeldHandle): void
+  /** A held folder's times and device. */
+  folderTimes(folder: HeldHandle): FolderTimes
+  /** Whether a held folder is on an overlay file system (only Linux has them). */
+  isOverlay(folder: HeldHandle): Promise<boolean>
+  /** Open the file `name` in a held folder to read it, never through a link (ELOOP), without waiting on a pipe. */
+  openToRead(parent: HeldHandle, name: string): HeldHandle
+  /** What an opened file is. */
+  info(file: HeldHandle): OpenedInfo
+  /** Read into `buffer` at `offset`, at most `length` bytes, from `position`: the bytes read, 0 at the end. */
+  read(file: HeldHandle, buffer: Buffer, offset: number, length: number, position: number): number
+  /** Where the system has an open file or folder now, as an absolute path; `undefined` when it cannot be told. */
+  pathOf(handle: HeldHandle): string | undefined
+}
+
+/** An Error with a Node-like code. */
+export function heldError(code: string, message: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(`${code}: ${message}`), { code })
+}
+
+/** The code of an error, as Node's are. */
+export function codeOf(error: unknown): string | undefined {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return typeof code === 'string' ? code : undefined
+}
+
+/** Close every handle, ignoring failures. */
+export function closeEvery(handles: readonly HeldHandle[]): void {
+  for (const handle of handles) {
+    try {
+      handle.close()
+    } catch {
+      // closed or gone: nothing to do
+    }
+  }
+}

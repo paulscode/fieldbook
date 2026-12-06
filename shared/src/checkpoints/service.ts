@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import type { CheckpointOptions } from '../config.ts'
+import type { NoFollowMethod } from '../no-follow.ts'
 import { changedFiles, changedGitFiles, isSafeRelative, newRepositories, undoPlan, unavailableTurn } from './changes.ts'
 import type { Attribution, RawChange, TreeEntry } from './changes.ts'
 import { findGit } from './git.ts'
@@ -123,6 +124,12 @@ export interface CheckpointServiceOptions {
    * own folders): what undo trusts before it removes a folder the turn made. None proved when left out.
    */
   readonly realBirthTimes?: (device: number) => Promise<boolean>
+  /**
+   * How undo reaches a name without a link on the way (no-follow.ts): on macOS and Windows the system's calls through
+   * koffi from Fieldbook's copy of dsh (held/load.ts, noFollowMethodFor). This system's without loading anything when
+   * left out: Linux's, or none.
+   */
+  readonly noFollow?: () => Promise<NoFollowMethod>
 }
 
 /** A request the service declines, with a code for the control socket. */
@@ -526,7 +533,8 @@ export class CheckpointService {
       const foldersBefore = foldersOf(await this.#treePaths(opened, before.tree))
       // Asked again just before the writes: the snapshot and the plan may have taken minutes.
       await this.#refuseWhileBusy(opened)
-      const done = await restoreFiles(opened.state.folder, steps, { foldersBefore, turnStartedAt: before.startedAt, realBirthTimes: this.#options.realBirthTimes })
+      const method = await this.#options.noFollow?.()
+      const done = await restoreFiles(opened.state.folder, steps, { foldersBefore, turnStartedAt: before.startedAt, realBirthTimes: this.#options.realBirthTimes, ...(method === undefined ? {} : { method }) })
       record.undoneAt = Date.now()
       await opened.save()
       this.#options.log(`checkpoints: undid turn ${record.turn} of ${record.sessionId} in ${opened.state.folder}: ${done.restored.length} restored, ${done.deleted.length} removed, ${done.failed.length + failed.length} failed`)

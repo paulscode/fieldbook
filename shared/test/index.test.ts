@@ -11,6 +11,11 @@ const PUBLIC_API: string[] = [
   'readPlainFile',
   // no-follow
   'noFollowMethod',
+  // held
+  'koffiFolderOf',
+  'koffiProblem',
+  'noFollowMethodFor',
+  'readThrough',
   // config
   'canonicalJson',
   'COMMANDS_NETWORK_SETTINGS',

@@ -4,6 +4,10 @@ export type { AtomicWriteOptions } from './atomic.ts'
 export { NotPlainFileError, readPlainFile } from './plain-file.ts'
 export { noFollowMethod } from './no-follow.ts'
 export type { NoFollowMethod } from './no-follow.ts'
+export { koffiProblem, noFollowMethodFor } from './held/load.ts'
+export { koffiFolderOf } from './held/koffi.ts'
+export { readThrough } from './held/read.ts'
+export type { HeldRead } from './held/read.ts'
 export {
   canonicalJson,
   COMMANDS_NETWORK_SETTINGS,
