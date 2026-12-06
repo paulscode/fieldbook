@@ -45,7 +45,7 @@ import { Cancelled, terminalAsker } from '../ask.ts'
 import { EXIT, pathsOf } from '../context.ts'
 import type { Io } from '../context.ts'
 import { isOurLauncher, readLauncher } from '../core.ts'
-import { MADE_FOLDERS_FILE, onlyOuter, readMadeFolders, removeEmptyFolders } from '../folders.ts'
+import { MADE_FOLDERS_FILE, onlyOuter, readMadeFolders, readUserPathNote, removeEmptyFolders } from '../folders.ts'
 import { processesIn, stopProcesses } from '../processes.ts'
 import { dshProjectKey, questionFolder } from '../question.ts'
 import { Report, tilde } from '../report.ts'
@@ -255,8 +255,10 @@ async function removeWindows(io: Io, report: Report, paths: FieldbookPaths, inst
   }
   // Only what setup put there (install.json says), the value itself only where setup made it; without install.json,
   // the folder (the value stays).
-  if (install !== undefined && install.userPath === undefined) return true
-  const path = await changeUserPath(run, systemRoot, dirname(paths.binLink), install?.userPath === 'created' ? 'remove-value' : 'remove')
+  // install.json's note, or the one an install without install.json left (the extension's first install).
+  const userPath = install?.userPath ?? (await readUserPathNote(paths))
+  if (install !== undefined && userPath === undefined) return true
+  const path = await changeUserPath(run, systemRoot, dirname(paths.binLink), userPath === 'created' ? 'remove-value' : 'remove')
   if (path === 'changed') report.ok(`Took ${tilde(dirname(paths.binLink), env)} off your PATH`)
   else if (path === 'failed') report.warn(`${tilde(dirname(paths.binLink), env)} could not be taken off your PATH: remove it in Settings (environment variables, your user's Path).`)
   return true

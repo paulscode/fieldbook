@@ -65,7 +65,7 @@ import { describeAgentError, EXIT, exitCodeFor, overrides, pathsOf, VERSION } fr
 import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, readLauncher, readOwnPin } from '../core.ts'
 import type { CoreSource, InstalledCore, PinJson } from '../core.ts'
-import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders, recordMadeFolders } from '../folders.ts'
+import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders, readUserPathNote, recordMadeFolders, writeUserPathNote } from '../folders.ts'
 import { checkDshInstall, DSH_DOWNLOAD, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
@@ -1242,6 +1242,8 @@ class Setup {
     }
     // The note of the folders setup made (folders.ts), with install.json's copy of it before: outer folders only.
     const made = onlyOuter(this.#paths, env, [...(previous?.madeFolders ?? []), ...(await readMadeFolders(this.#paths, env)), ...(this.#options.dryRun ? this.#missingAtStart : [])])
+    // Windows: what setup did to the person's Path, from install.json, or the note an install before it left.
+    const userPath = previous?.userPath ?? (await readUserPathNote(this.#paths))
     const record: InstallRecord = {
       version: 1,
       node: { path: computer.nodePath, version: pin.node.version },
@@ -1253,7 +1255,7 @@ class Setup {
       // Once setup wrote the profile, install.json keeps saying so.
       ...(this.#wroteApparmor || previous?.apparmorProfile === true ? { apparmorProfile: true } : {}),
       // Windows: what setup did to the person's Path, kept (step 7 notes it the first time).
-      ...(previous?.userPath === undefined ? {} : { userPath: previous.userPath }),
+      ...(userPath === undefined ? {} : { userPath }),
     }
     const sameRecord = previous !== undefined && canonicalJson(previous) === canonicalJson(record)
     // Only sockets added to the list: written, and said, but no change to how Fieldbook is set up.
@@ -1489,7 +1491,10 @@ class Setup {
       this.#changes.push('added the fieldbook command to your PATH')
       // Noted in install.json, so that uninstall takes off only what setup put there.
       const record = await readInstall(this.#paths.installJson).catch(() => undefined)
-      if (record !== undefined) await writeInstall(this.#paths.installJson, { ...record, userPath: changed === 'created' ? 'created' : 'added' }).catch(() => undefined)
+      const userPath = changed === 'created' ? 'created' : 'added'
+      // No install.json yet (--install-only, the extension's first install): a note, which install.json takes later.
+      if (record !== undefined) await writeInstall(this.#paths.installJson, { ...record, userPath }).catch(() => undefined)
+      else await writeUserPathNote(this.#paths, userPath).catch(() => undefined)
     } else report.ok(`${where} is on your PATH`)
     if (!isOnPath(folder, this.#io.env, 'win32')) report.note('This terminal started before that, so it does not find fieldbook by name: open a new one.')
   }

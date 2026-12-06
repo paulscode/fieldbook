@@ -255,7 +255,8 @@ await check('reads a file of the folder; names a folder, a large file and a junc
 /** A folder's 8.3 short name, as Windows gives it (itself where the volume makes none). */
 function shortName(path) {
   const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  const said = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', '(New-Object -ComObject Scripting.FileSystemObject).GetFolder($args[0]).ShortPath', path], { encoding: 'utf8' })
+  const quoted = `'${path.replace(/'/g, "''")}'`
+  const said = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', `(New-Object -ComObject Scripting.FileSystemObject).GetFolder(${quoted}).ShortPath`], { encoding: 'utf8' })
   return said.status === 0 && said.stdout.trim() !== '' ? said.stdout.trim() : path
 }
 

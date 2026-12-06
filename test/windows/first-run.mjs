@@ -24,6 +24,7 @@ import { findInstall, pathsFor } from '../../extension/src/host/install/find.ts'
 import { directHealth, FirstRun, readSaved, setupEnvironment, spawnSetup, whatExists } from '../../extension/src/host/install/firstrun.ts'
 import { openAgent } from '../../extension/src/host/backend/connection.ts'
 import { koffiFolderOf, loadKoffi } from '../../shared/src/held/koffi.ts'
+import { agentStatus, stopAgent } from '../../shared/src/agent/client.ts'
 
 const args = process.argv.slice(2)
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
@@ -39,14 +40,18 @@ if (args[0] === '--host') {
   const kernel32 = loadKoffi(koffiFolderOf(found.record.dsh.root)).load('kernel32.dll')
   const getStdHandle = kernel32.func('__stdcall', 'GetStdHandle', 'uintptr_t', ['int32'])
   const getHandleInformation = kernel32.func('__stdcall', 'GetHandleInformation', 'int', ['uintptr_t', '_Out_ uint32 *'])
+  const setHandleInformation = kernel32.func('__stdcall', 'SetHandleInformation', 'int', ['uintptr_t', 'uint32', 'uint32'])
+  // Inheritable, as a handle a VS Code extension host holds may be: what a sweep in this process would clear.
+  setHandleInformation(getStdHandle(-11), 1, 1)
   const inherit = () => {
     const flags = [0]
     return getHandleInformation(getStdHandle(-11), flags) !== 0 ? (flags[0] & 1) === 1 : undefined
   }
   const before = inherit()
+  const running = (await agentStatus(paths).catch(() => undefined)) !== undefined
   const started = Date.now()
   const agent = await openAgent(paths, found.supervisor)
-  const report = { launcher: found.supervisor.launcher === true, command: found.supervisor.command, args: found.supervisor.args, before, after: inherit(), seconds: Math.round((Date.now() - started) / 1000), dsh: agent.status.versions.dsh }
+  const report = { started: !running, launcher: found.supervisor.launcher === true, command: found.supervisor.command, args: found.supervisor.args, before, after: inherit(), seconds: Math.round((Date.now() - started) / 1000), dsh: agent.status.versions.dsh }
   agent.client.close()
   await agent.release()
   console.log(JSON.stringify(report))
@@ -121,8 +126,10 @@ check(events.some((line) => line.startsWith('{"type":"token"')), 'Connect: setup
 check(!events.some((line) => line.includes(token)), 'the token is in no event')
 check(!readFileSync(join(paths.configDir, 'config.json'), 'utf8').includes(token), 'the token is not in config.json')
 
-// 3. The agent, as a window starts it: in a stand-in host whose output is a pipe read here.
-const host = spawn(process.execPath, [import.meta.filename, '--host'], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
+// 3. The agent, as a window starts it: in a stand-in host whose output is a pipe read here. The agent setup's check
+// started is stopped first, so that the host starts one.
+console.error(`  the agent setup started: ${await stopAgent(paths, { force: true })}`)
+const host = spawn(process.execPath, ['--no-warnings', import.meta.filename, '--host'], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
 let said = ''
 host.stdout.on('data', (chunk) => (said += chunk))
 const exited = new Promise((resolve) => host.once('exit', () => resolve(Date.now())))
@@ -140,7 +147,8 @@ try {
 }
 check(report.failed === undefined, `the window's agent: ${JSON.stringify(report)}`)
 check(report.launcher === true && /node\.exe$/i.test(report.command ?? '') && report.args?.at(-1) === 'launch', "started by Fieldbook's node.exe through agent launch, never fieldbook.cmd")
-check(report.before === report.after, `the host's own handles kept their inherit flag (${String(report.before)} → ${String(report.after)})`)
+check(report.before === true && report.after === true, `the host's own handles kept their inherit flag (${String(report.before)} → ${String(report.after)})`)
+check(report.started === true, 'the host started the agent (it was not running)')
 
 console.error(failures === 0 ? 'first run: PASSED' : `first run: ${failures} FAILED`)
 process.exit(failures === 0 ? 0 : 1)

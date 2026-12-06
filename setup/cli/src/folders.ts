@@ -180,3 +180,30 @@ export async function removeEmptyFolders(folders: readonly string[]): Promise<st
   }
   return removed
 }
+
+/**
+ * Windows: the note of what setup did to the person's Path (`added` or `created`), where install.json was not there yet
+ * to hold it (the extension's first run installs, `--install-only`, before it connects and writes install.json). Setup
+ * moves it into install.json's `userPath` when it writes that; uninstall reads either.
+ */
+export const USER_PATH_FILE = 'user-path'
+
+/** The note's file. */
+export function userPathFile(paths: FieldbookPaths): string {
+  return join(paths.dataDir, USER_PATH_FILE)
+}
+
+/** What the note says; `undefined` where there is none, or it says something else. */
+export async function readUserPathNote(paths: FieldbookPaths): Promise<'added' | 'created' | undefined> {
+  try {
+    const text = (await readPlainFile(userPathFile(paths), { maxBytes: 64 }))?.toString('utf8').trim()
+    return text === 'added' || text === 'created' ? text : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Write the note. */
+export async function writeUserPathNote(paths: FieldbookPaths, change: 'added' | 'created'): Promise<void> {
+  await writeFileAtomic(userPathFile(paths), `${change}\n`, { mode: 0o600, dirMode: 0o700 })
+}
