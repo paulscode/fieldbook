@@ -346,9 +346,12 @@ function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEn
     // likely still the process of that ID.
     if (found.startTime === undefined) {
       const pairing = named
-      void processStartTime(found.pid).then((startTime) => {
-        pairing.startTime ??= startTime
-      })
+      void processStartTime(found.pid).then(
+        (startTime) => {
+          pairing.startTime ??= startTime
+        },
+        () => undefined,
+      )
     }
   })
   child.stderr.setEncoding('utf8')
@@ -376,7 +379,7 @@ function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEn
       if (!ended) return false
       if (named === undefined || !isAlive(named.pid)) return true
       if (named.startTime === undefined) return false
-      const now = await processStartTime(named.pid)
+      const now = await processStartTime(named.pid).catch(() => undefined)
       return now !== undefined && now !== named.startTime
     },
     get said(): string {
