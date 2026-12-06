@@ -151,8 +151,11 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
     readableFolders: [join(awkward(), 'data', 'node')],
     tempFolder: join(awkward(), 'data', 'tmp'),
     network: 'ask',
+    getconfPath: getconf(),
     ...more,
   })
+  /** A stand-in for getconf: the per-user temp folder FAKE_USER_TEMP names, with a slash at its end, as macOS's. */
+  const getconf = (): string => join(awkward(), 'get conf')
   const ports = (): string => join(awkward(), 'data', 'proxy')
   beforeAll(() => {
     root = mkdtempSync(join(testFolder(), 'fieldbook-seatbelt-'))
@@ -170,6 +173,7 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
         "printf 'NO_PROXY=%s\\0' \"${NO_PROXY-unset}\"",
         "printf 'PATH=%s\\0' \"${PATH-unset}\"",
         "printf 'xcrun_db=%s\\0' \"${xcrun_db-unset}\"",
+        'if [ -L "${xcrun_db-}" ]; then printf \'XCRUN_COPY=link\\0\'; elif [ -f "${xcrun_db-}" ]; then printf \'XCRUN_COPY=%s\\0\' "$(cat "$xcrun_db")"; fi',
         "fds=''",
         'for f in /dev/fd/*; do n=${f##*/}; if [ -e "$f" ]; then fds="$fds $n"; fi; done',
         "printf 'FDS=%s\\0' \"$fds\"",
@@ -178,6 +182,8 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
       ].join('\n'),
     )
     chmodSync(fake(), 0o755)
+    writeFileSync(getconf(), ['#!/bin/sh', '[ "$1" = DARWIN_USER_TEMP_DIR ] && [ -n "${FAKE_USER_TEMP-}" ] || exit 1', 'printf \'%s/\\n\' "$FAKE_USER_TEMP"', ''].join('\n'))
+    chmodSync(getconf(), 0o755)
   })
   afterAll(() => {
     rmSync(root, { recursive: true, force: true })
@@ -278,6 +284,43 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
     // A project in the home folder, by any path, runs.
     expect(run([...dshWrite(join(home, 'projects', 'app')), '--', 'true'], { home }).status).toBe(0)
     expect(run([...dshWrite(join(link, 'projects', 'app')), '--', 'true'], { home }).status).toBe(0)
+  })
+
+  it('runs no command that could write in the per-user temp folder or one that holds it, whose xcrun cache programs outside the sandbox trust', () => {
+    const temp = join(root, 'var', 'folders', 'xy', 'T')
+    mkdirSync(join(temp, 'project'), { recursive: true })
+    writeFileSync(join(temp, 'xcrun_db'), 'cache')
+    const link = join(root, 'to-T')
+    symlinkSync(temp, link)
+    const env = { FAKE_USER_TEMP: temp }
+    for (const folder of [temp, link, join(root, 'var', 'folders'), join(root, 'var')]) {
+      const result = run([...dshWrite(folder), '--', 'true'], {}, env)
+      expect(result.status, folder).toBe(1)
+      expect(result.stderr).toBe(`fieldbook-sandbox: commands would be able to write in ${folder}, which is or holds ${temp} (the per-user temp folder, whose xcrun cache programs outside the sandbox trust), so the command was not run: open a session in the folder of the project itself\n`)
+      expect(result.command).toEqual([])
+      expect(result.env['XCRUN_COPY']).toBeUndefined()
+    }
+    // A folder in it runs, and so does one elsewhere; each gets a copy of the cache.
+    for (const folder of [join(temp, 'project'), '/p/one']) {
+      const result = run([...dshWrite(folder), '--', 'true'], {}, env)
+      expect(result.status, folder).toBe(0)
+      expect(result.env['xcrun_db']).toBe(`${result.parameters['TMP']}/xcrun_db`)
+      expect(result.env['XCRUN_COPY']).toBe('cache')
+    }
+    // Its cache a link (to a hidden file, say): no copy, and nothing read through it.
+    rmSync(join(temp, 'xcrun_db'))
+    writeFileSync(join(awkward(), 'data', 'secret'), 'secret')
+    symlinkSync(join(awkward(), 'data', 'secret'), join(temp, 'xcrun_db'))
+    const linked = run([...dshWrite('/p/one'), '--', 'true'], {}, env)
+    expect(linked.status).toBe(0)
+    expect(linked.env['XCRUN_COPY']).toBeUndefined()
+    rmSync(join(temp, 'xcrun_db'))
+    rmSync(join(awkward(), 'data', 'secret'))
+    // No per-user temp folder (not a Mac, or getconf says nothing): no copy, xcrun_db still the command's own.
+    const none = run([...dshWrite('/p/one'), '--', 'true'])
+    expect(none.status).toBe(0)
+    expect(none.env['XCRUN_COPY']).toBeUndefined()
+    expect(none.env['xcrun_db']).toBe(`${none.parameters['TMP']}/xcrun_db`)
   })
 
   it('escapes every character a regular expression treats specially in a folder, for its top', () => {

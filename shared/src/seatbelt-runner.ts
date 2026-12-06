@@ -83,6 +83,8 @@ export interface SeatbeltRunnerOptions {
   readonly proxy?: { readonly portsDir: string } | undefined
   /** The person's home folder: no folder commands may write in may be it or hold it. Without it, only Fieldbook's folders are looked at. */
   readonly home?: string | undefined
+  /** getconf, which names the per-user temp folder (DARWIN_USER_TEMP_DIR): /usr/bin/getconf; another for the tests. */
+  readonly getconfPath?: string | undefined
 }
 
 /** Whether a sandbox script's options are the Seatbelt script's (the Linux script's have no `kind`). */
@@ -334,6 +336,7 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
     if (!inHidden(folder)) throw new Error('seatbeltRunnerScript: each of readableFolders must be in one of hiddenFolders.')
   }
   const temps = word('tempFolder', tempFolder)
+  const getconf = word('getconfPath', options.getconfPath ?? '/usr/bin/getconf')
   // The folders no folder commands may write in may be, or hold: the home folder and Fieldbook's own.
   const guarded = [...(options.home === undefined ? [] : [options.home]), ...hiddenFolders].map((folder) => word('home', folder.length > 1 ? folder.replace(/\/+$/, '') : folder))
   if (!inHidden(tempFolder)) throw new Error('seatbeltRunnerScript: tempFolder must be in one of hiddenFolders.')
@@ -388,6 +391,15 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
     'fi',
     'shift 9',
     'if [ "$1" = --tmpfs ] && [ "${2-}" = /tmp ]; then shift 2; fi',
+    "# The per-user temp folder (getconf's DARWIN_USER_TEMP_DIR), where xcrun keeps its cache: without a slash at its end.",
+    `ut=$(${getconf} DARWIN_USER_TEMP_DIR 2>/dev/null) || ut=''`,
+    'while :; do',
+    '  case $ut in',
+    '    /?*/) ut=${ut%/} ;;',
+    '    /?*) break ;;',
+    "    *) ut=''; break ;;",
+    '  esac',
+    'done',
     'w=0',
     'while [ "$1" = --bind ]; do',
     '  if [ $# -lt 4 ] || [ "$2" != "$3" ]; then',
@@ -432,6 +444,17 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
     '      if [ -z "$v" ]; then break; fi',
     '      v=${v%/*}',
     '    done',
+    '  done',
+    "  # Nor the per-user temp folder nor one that holds it, by what each folder is: xcrun's cache there names the programs",
+    '  # /usr/bin/git and the other stand-ins for Xcode\'s tools run, outside the sandbox too.',
+    '  v=$ut',
+    '  while [ -n "$ut" ]; do',
+    '    if [ "${v:-/}" -ef "$r" ]; then',
+    `      printf '${SCRIPT_NAME}: commands would be able to write in %s, which is or holds %s (the per-user temp folder, whose xcrun cache programs outside the sandbox trust), so the command was not run: open a session in the folder of the project itself\\n' "$r" "$ut" >&2`,
+    '      exit 1',
+    '    fi',
+    '    if [ -z "$v" ]; then break; fi',
+    '    v=${v%/*}',
     '  done',
     '  eval "w$w=\\$r"',
     '  w=$((w + 1))',
@@ -487,10 +510,22 @@ export function seatbeltRunnerScript(options: SeatbeltRunnerOptions): string {
     'export TMPDIR PATH',
     "# xcrun, which /usr/bin/git, make, clang and the other stand-ins for Xcode's tools run, keeps a cache in the per-user",
     "# temp folder, where commands may not write: each command is given a copy of it in its own temp folder (xcrun_db",
-    "# names it), copied before the sandbox starts and never through a link; without it each of those tools says it could",
-    '# not write it.',
-    'x=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null) || x=\'\'',
-    'if [ -n "$x" ] && [ -f "${x%/}/xcrun_db" ] && [ ! -L "${x%/}/xcrun_db" ]; then /bin/cp "${x%/}/xcrun_db" "$t/xcrun_db" 2>/dev/null || :; fi',
+    "# names it), copied before the sandbox starts, never through a link (cp -P), and only where no folder commands may",
+    '# write in holds it (refused above already: this again, in case); without it each of those tools says it could not',
+    '# write it.',
+    'cx=1',
+    'if [ -z "$ut" ] || [ ! -f "$ut/xcrun_db" ] || [ -L "$ut/xcrun_db" ]; then cx=0; fi',
+    'k=0',
+    'while [ $cx = 1 ] && [ $k -lt $w ]; do',
+    '  eval "r=\\$w$k"',
+    '  v=$ut',
+    '  while [ -n "$v" ]; do',
+    '    if [ "$v" -ef "$r" ]; then cx=0; fi',
+    '    v=${v%/*}',
+    '  done',
+    '  k=$((k + 1))',
+    'done',
+    'if [ $cx = 1 ]; then /bin/cp -P "$ut/xcrun_db" "$t/xcrun_db" 2>/dev/null || :; fi',
     'xcrun_db=$t/xcrun_db',
     'export xcrun_db',
     "# The profile: each folder dsh lets commands write in, Fieldbook's folders, the temp folder, the protected names in",
