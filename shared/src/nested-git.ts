@@ -15,8 +15,17 @@
 //   names that make a folder a git directory, comes, changes or goes; within a number of folders shared by every watch;
 // - moveAside: move an entry aside to `<name>.fieldbook-quarantine-<time>-<random>`, in the same folder, by its name in
 //   that folder held open, so that no link swapped in on the way sends the rename elsewhere (Linux, through
-//   /proc/self/fd, as undo writes: checkpoints/restore.ts). Elsewhere there is no such way yet (no-follow.ts): nothing
+//   /proc/self/fd, as undo writes: checkpoints/restore.ts; Windows, through NtCreateFile relative to each folder held,
+//   never through a junction or a link, held/windows.ts). Elsewhere there is no such way yet (no-follow.ts): nothing
 //   is moved, and the person is told.
+//
+// Windows (W5c): one watch of the whole tree (ReadDirectoryChangesW, through Node's recursive fs.watch, which goes
+// through no junction), as on macOS; a folder that comes (made, or moved in whole) is read through as it comes; when
+// Windows lost events (its buffer ran over), the whole folder is read through. Folders are read by their paths there
+// (a junction swapped in on the way could make a reading look elsewhere; what it finds is only moved after it is
+// opened again folder by folder, held, never through a junction). The sandbox's accounts are denied writing `.git`
+// entries that are there at each turn's start (windows/acl.ts), but no name can be denied before it exists: this is
+// what moves a new one at once, and a folder shaped like a git directory under another name.
 //
 // A folder the person may not read or search (a command can `chmod 311` one) is given back its owner's read and search
 // to be looked into; the folder a `.git` is in, which its owner may not write in (`chmod 555`), is given back write for
@@ -30,6 +39,9 @@ import type { Dirent, FSWatcher, Stats } from 'node:fs'
 import { chmod, lstat, open, readdir, readlink, rename, stat, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { closeEvery, codeOf } from './held/held.ts'
+import type { HeldFiles, HeldHandle } from './held/held.ts'
 import { insideHeld, NOFOLLOW_DIRECTORY, noFollowMethod } from './no-follow.ts'
 import type { NoFollowMethod } from './no-follow.ts'
 
@@ -64,6 +76,9 @@ export function looksLikeGitDir(names: Iterable<string>): boolean {
   return lower.has('head') && ((lower.has('objects') && lower.has('refs')) || lower.has('commondir'))
 }
 
+/** The files of a repository nested in the project that git runs or reads as its settings (and `hooks/`). */
+export const REPO_FILES = ['config', 'config.worktree', 'commondir']
+
 /** The most bytes of a file read for its identity: a `gitdir:` line, a config, a hook are short. */
 const FILE_BYTES = 256 * 1024
 
@@ -72,7 +87,7 @@ const FILE_BYTES = 256 * 1024
  * inode; a file's content; a link's target. A folder's content is not part of it.
  */
 export async function identityOf(path: string, stats: Stats): Promise<string> {
-  const base = `${stats.dev}:${stats.ino}`
+  const base = process.platform === 'win32' ? await exactBase(path, stats) : `${stats.dev}:${stats.ino}`
   if (stats.isDirectory()) return `folder ${base}`
   if (stats.isSymbolicLink()) return `link ${base} ${await readlink(path).catch(() => '?')}`
   if (!stats.isFile()) return `other ${base}`
@@ -91,6 +106,16 @@ export async function identityOf(path: string, stats: Stats): Promise<string> {
   } finally {
     await handle?.close().catch(() => undefined)
   }
+}
+
+/**
+ * Windows: the device and file ID of an entry as exact integers. NTFS's 64-bit file IDs carry a sequence number in
+ * their top bits, past what a JavaScript number holds exactly, so that two entries could share a rounded one.
+ */
+async function exactBase(path: string, stats: Stats): Promise<string> {
+  const exact = await lstat(path, { bigint: true }).catch(() => undefined)
+  if (exact === undefined || Number(exact.ino) !== stats.ino || Number(exact.dev) !== stats.dev) return `changed ${stats.dev}:${stats.ino}`
+  return `${exact.dev}:${exact.ino}`
 }
 
 /** The kind of a `.git` entry, as the person is told. */
@@ -350,6 +375,7 @@ export async function moveAside(folder: string, relative: string, keep: (identit
   const parts = relative.split('/')
   const name = parts.pop() ?? ''
   if (name === '' || parts.some((part) => part === '' || part === '.' || part === '..')) return { outcome: 'gone' }
+  if (method.kind === 'nt' || method.kind === 'at') return moveAsideHeld(method.files, folder, parts, name, keep, now, inert)
   if (method.kind !== 'proc') {
     const path = join(folder, relative)
     const stats = await lstat(path).catch(() => undefined)
@@ -384,6 +410,88 @@ export async function moveAside(folder: string, relative: string, keep: (identit
     return { outcome: 'moved', movedTo: [...parts, aside].join('/'), identity, key: folderKey(stats), stats }
   } finally {
     for (const handle of held.reverse()) await handle.close().catch(() => undefined)
+  }
+}
+
+/** How many times a rename refused because something is open in what is moved is tried (Windows), 100 ms apart. */
+const HELD_RENAME_TRIES = 20
+
+/**
+ * moveAside through a system's handle-relative calls (held/): every folder on the way opened in the one before it,
+ * never through a link or a junction, and held while the entry is looked at and renamed in the last of them. On
+ * Windows a held folder cannot be renamed or removed by anyone meanwhile (it is held without sharing delete), so the
+ * entry's path names the very entry in the folder held, and it is looked at by that path.
+ */
+async function moveAsideHeld(files: HeldFiles, folder: string, parts: readonly string[], name: string, keep: (identity: string, stats: Stats) => KeepVerdict | Promise<KeepVerdict>, now: Date, inert: boolean): Promise<QuarantineOutcome> {
+  const held: HeldHandle[] = []
+  try {
+    try {
+      held.push(files.openTop(folder))
+      for (const part of parts) held.push(files.openFolder(held.at(-1) as HeldHandle, part))
+    } catch {
+      // Gone, or a folder on the way is a link or a junction now: nothing of the project's to move there.
+      return { outcome: 'gone' }
+    }
+    const parent = held.at(-1) as HeldHandle
+    const path = join(folder, ...parts, name)
+    const stats = await lstat(path).catch(() => undefined)
+    if (stats === undefined) return { outcome: 'gone' }
+    const identity = await identityOf(path, stats)
+    const verdict = await keep(identity, stats)
+    if (verdict === true) return { outcome: 'kept', identity, stats }
+    if (verdict !== false) return { outcome: 'left', identity, why: verdict.leave }
+    const aside = quarantineName(now, name)
+    const moved = await renameHeld(files, parent, name, aside)
+    if (moved !== true) return moved === 'gone' ? { outcome: 'gone' } : { outcome: 'left', identity, why: moved }
+    if (inert && stats.isDirectory()) await makeInertHeld(files, parent, aside, join(folder, ...parts, aside), now)
+    return { outcome: 'moved', movedTo: [...parts, aside].join('/'), identity, key: folderKey(stats), stats }
+  } finally {
+    closeEvery(held.reverse())
+  }
+}
+
+/**
+ * Rename `from` to `to` in a held folder. Windows refuses to rename a folder while a file in it is open (a command's
+ * git still writing there): tried again for two seconds.
+ * @returns true, `gone`, or why it failed.
+ */
+async function renameHeld(files: HeldFiles, parent: HeldHandle, from: string, to: string): Promise<true | 'gone' | string> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      files.rename(parent, from, to)
+      return true
+    } catch (error) {
+      const code = codeOf(error)
+      if (code === 'ENOENT') return 'gone'
+      if ((code === 'EACCES' || code === 'EBUSY') && attempt < HELD_RENAME_TRIES) {
+        await sleep(100)
+        continue
+      }
+      return code === 'EACCES' || code === 'EBUSY'
+        ? `It could not be moved: another program may have a file in it open (${code}). Fieldbook tries again while it watches the folder.`
+        : `It could not be moved: ${error instanceof Error ? error.message : String(error)}.`
+    }
+  }
+}
+
+/** makeInert through held folders: the moved folder opened in the held one, its HEAD renamed, the note written. */
+async function makeInertHeld(files: HeldFiles, parent: HeldHandle, aside: string, path: string, now: Date): Promise<void> {
+  let folder: HeldHandle
+  try {
+    folder = files.openFolder(parent, aside)
+  } catch {
+    return
+  }
+  try {
+    const names = await readdir(path).catch(() => [] as string[])
+    for (const name of names) if (name.toLowerCase() === 'head') await renameHeld(files, folder, name, quarantineName(now, name))
+    try {
+      files.writeReplacing(folder, QUARANTINE_README, `${QUARANTINE_README}${QUARANTINE_MARK}${randomBytes(4).toString('hex')}`, Buffer.from(README), 0o644)
+    } catch {
+      // The note is a courtesy: the folder is inert without it.
+    }
+  } finally {
+    folder.close()
   }
 }
 
@@ -533,6 +641,8 @@ export interface NestedGitWatchHandlers {
   readonly degraded: (why: Degraded | undefined) => void
   /** A folder that was not readable, given back u+rx (`opened`), or still not readable. */
   readonly unreadable?: (relative: string, opened: boolean) => void
+  /** The system's watch of the whole tree lost changes (Windows' buffer ran over): the folder is to be read through. */
+  readonly lost?: () => void
 }
 
 interface Watched {
@@ -571,6 +681,11 @@ export class NestedGitWatch {
   readonly #watched = new Map<string, Watched>()
   /** Repositories' folders watched for their files (watchRepo): the folder, and its hooks folder. */
   readonly #repos = new Map<string, Watched[]>()
+  /** With the system's watch of the whole tree: the repositories whose files are watched, by relative path. */
+  readonly #treeRepos = new Set<string>()
+  /** With the system's watch of the whole tree: the folders that came, to read through, one after the other. */
+  readonly #treeDue = new Set<string>()
+  #treeWork: Promise<void> = Promise.resolve()
   /** Why some folders went unwatched, since the last sweep began. */
   #degraded: Degraded | undefined
   /** What the handler was last told. */
@@ -581,7 +696,7 @@ export class NestedGitWatch {
     this.#folder = folder
     this.#handlers = handlers
     this.#budget = options.budget ?? new WatchBudget()
-    this.#recursive = options.recursive ?? process.platform === 'darwin'
+    this.#recursive = options.recursive ?? (process.platform === 'darwin' || process.platform === 'win32')
     this.#method = options.method ?? noFollowMethod()
     this.#skip = options.skip
   }
@@ -634,6 +749,8 @@ export class NestedGitWatch {
     this.#watched.clear()
     for (const list of this.#repos.values()) for (const { watcher } of list) watcher.close()
     this.#repos.clear()
+    this.#treeRepos.clear()
+    this.#treeDue.clear()
     this.#release(size)
     this.#tree?.close()
     this.#tree = undefined
@@ -648,7 +765,12 @@ export class NestedGitWatch {
    * runs or reads as settings: the folder itself, and its hooks folder. Changes go to `repo`.
    */
   async watchRepo(relative: string): Promise<void> {
-    if (this.#closed || this.#recursive || this.#repos.has(relative)) return
+    if (this.#closed) return
+    if (this.#recursive) {
+      this.#treeRepos.add(relative)
+      return
+    }
+    if (this.#repos.has(relative)) return
     const list: Watched[] = []
     this.#repos.set(relative, list)
     for (const path of [relative, relative === '' ? 'hooks' : `${relative}/hooks`]) {
@@ -666,6 +788,7 @@ export class NestedGitWatch {
 
   /** Stop watching a repository's files. */
   unwatchRepo(relative: string): void {
+    this.#treeRepos.delete(relative)
     const list = this.#repos.get(relative)
     if (list === undefined) return
     for (const { watcher } of list) watcher.close()
@@ -676,18 +799,59 @@ export class NestedGitWatch {
   /** The system's own watch of the whole tree (macOS's FSEvents: one stream, however many folders). */
   #startTree(): void {
     try {
-      this.#tree = watch(this.#folder, { persistent: false, recursive: true }, (_event, name) => {
-        if (this.#closed || name === null) return
-        const change = changeOf(name)
-        if (change === undefined) return
-        if ('git' in change) this.#handlers.found(change.git)
-        else this.#handlers.gitdir(change.gitdir)
+      this.#tree = watch(this.#folder, { persistent: false, recursive: true }, (event, name) => {
+        if (this.#closed) return
+        if (name === null || name === '') {
+          // Windows says no name when its buffer of changes ran over: what changed is not known.
+          this.#handlers.lost?.()
+          return
+        }
+        const path = name.split(/[\\/]/).join('/')
+        const change = changeOf(path)
+        if (change !== undefined) {
+          if ('git' in change) this.#handlers.found(change.git)
+          else this.#handlers.gitdir(change.gitdir)
+          return
+        }
+        const repo = this.#treeRepoOf(path)
+        if (repo !== undefined) this.#handlers.repo?.(repo)
+        // Something came, went or was renamed: a folder that came is read through (it may have come whole, with a
+        // repository in it, of which the watch says nothing more).
+        if (event === 'rename') this.#treeLook(path)
       })
       this.#tree.on('error', () => undefined)
     } catch (error) {
       this.#degrade({ reason: 'system', code: (error as NodeJS.ErrnoException).code ?? 'error' })
       this.#tell()
     }
+  }
+
+  /** The repository (watchRepo) a changed path is one of the files of, if any. */
+  #treeRepoOf(path: string): string | undefined {
+    for (const repo of this.#treeRepos) {
+      if (repo !== '' && !path.startsWith(`${repo}/`)) continue
+      const first = (repo === '' ? path : path.slice(repo.length + 1)).split('/', 1)[0]?.toLowerCase() ?? ''
+      if (first === 'hooks' || REPO_FILES.includes(first)) return repo
+    }
+    return undefined
+  }
+
+  /** With the system's watch of the whole tree: a path that came, read through if it is a folder, in turn. */
+  #treeLook(path: string): void {
+    if (this.#treeDue.has(path)) return
+    this.#treeDue.add(path)
+    this.#treeWork = this.#treeWork.then(async () => {
+      this.#treeDue.delete(path)
+      if (this.#closed) return
+      const stats = await lstat(join(this.#folder, path)).catch(() => undefined)
+      if (stats === undefined || !stats.isDirectory() || this.#skip?.(folderKey(stats)) === true) return
+      await this.#addTree(path).catch(() => undefined)
+    })
+  }
+
+  /** The folders that came are read through: for tests. */
+  async settled(): Promise<void> {
+    await this.#treeWork
   }
 
   /** Watch a folder just read, unless the budget is spent or the system refuses. */
@@ -762,7 +926,7 @@ export class NestedGitWatch {
       method: this.#method,
       skip: (key) => this.#skip?.(key) === true,
       visit: (relative, folder) => {
-        if (!this.#watched.has(prefix(relative))) this.#watch(prefix(relative), folder)
+        if (!this.#recursive && !this.#watched.has(prefix(relative))) this.#watch(prefix(relative), folder)
       },
     })
     for (const relative of reading.gits.keys()) this.#handlers.found(prefix(relative))

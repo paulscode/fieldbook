@@ -331,10 +331,6 @@ class Supervisor {
       log: (line) => this.#log.note(line),
       nestedGit: {
         ...options.nestedGit,
-        // Off on Windows (W5/N1 to do): a `sub/.git` a command plants is denied to commands from the next turn
-        // (windows/project-access.ts), not moved aside, so the person's own git may meet it before then. To turn on once
-        // the guard can rename by handle there (W4's no-follow method).
-        off: options.nestedGit?.off === true || process.platform === 'win32',
         warnings: (warnings) => this.#takeWarnings('nestedGit', warnings),
       },
       // Windows: each folder a session runs in is granted to the sandbox, and looked through before each turn.

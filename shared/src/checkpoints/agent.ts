@@ -110,6 +110,10 @@ export class AgentCheckpoints {
   async attach(gateway: GatewayClient): Promise<void> {
     await this.detach()
     const attached = ++this.#attached
+    // Windows: the guard moves through Windows' handle-relative calls, with koffi from Fieldbook's copy of dsh (loaded
+    // once; tried again at the next attach when it could not be). Linux has its own; macOS stays as it was (its sandbox
+    // refuses the name `.git`, and the guard reports what else it finds).
+    if (process.platform === 'win32') this.nestedGit.useMethod(await noFollowMethodFor(this.#options.paths.installJson))
     this.#gateway = gateway
     const tracker = new TurnTracker(
       {

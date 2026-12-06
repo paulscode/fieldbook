@@ -518,8 +518,8 @@ describe('NestedGitGuard', () => {
       await sleep(200)
       expect(guard.watching).toEqual([project])
       jobs = false
-      await until(() => guard.watching.length === 0, 'the watch to stop')
-      expect(guard.watchedFolders).toBe(0)
+      // Let go of first, then read through once more, then closed.
+      await until(() => guard.watching.length === 0 && guard.watchedFolders === 0, 'the watch to stop')
     })
 
     it('keeps watching while either of two sessions in the folder runs', async () => {
