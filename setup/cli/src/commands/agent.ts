@@ -1,5 +1,5 @@
 // fieldbook agent start | stop | status | serve: the shared agent itself.
-import { agentStatus, clearStoppedOnPurpose, findOrStartAgent, markStoppedOnPurpose, runningElsewhere, serveAgent, STARTED_BY_VARIABLE, stopAgent } from '@fieldbook/shared'
+import { agentStatus, clearStoppedOnPurpose, findOrStartAgent, launchSupervisor, markStoppedOnPurpose, runningElsewhere, serveAgent, STARTED_BY_VARIABLE, stopAgent } from '@fieldbook/shared'
 import type { AgentStatus, FieldbookPaths } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { describeAgentError, EXIT, exitCodeFor, overrides, pathsOf, supervisorCommand, VERSION } from '../context.ts'
@@ -22,6 +22,10 @@ export async function agentCommand(argv: readonly string[], io: Io): Promise<num
     case 'serve':
       parseArgs(rest)
       return serve(io)
+    // Not for people: how a VS Code window starts the supervisor (SupervisorCommand.launcher in the shared core).
+    case 'launch':
+      parseArgs(rest)
+      return launch(io)
     default:
       throw new UsageError(sub === undefined ? 'Say what to do with the agent: start, stop, status or serve.' : `"${sub.slice(0, 40)}" is not something the agent does: start, stop, status or serve.`)
   }
@@ -38,6 +42,26 @@ async function start(io: Io): Promise<number> {
   } catch (error) {
     io.err(`${describeAgentError(error)}\n`)
     return exitCodeFor(error)
+  }
+}
+
+/**
+ * Start the supervisor, detached, with this process's environment as it is (the window that runs this made it), say
+ * its process ID (`supervisor PID`), and end. On Windows the handles cleared of their inherit flag are this process's
+ * own, not the window's (keepStdioFromChildren).
+ */
+async function launch(io: Io): Promise<number> {
+  try {
+    const pid = await launchSupervisor(pathsOf(io), { command: process.execPath, args: [io.script, 'agent', 'serve'] })
+    if (pid === undefined) {
+      io.err('The agent could not be started.\n')
+      return EXIT.failed
+    }
+    io.out(`supervisor ${String(pid)}\n`)
+    return EXIT.ok
+  } catch (error) {
+    io.err(`The agent could not be started: ${error instanceof Error ? error.message : String(error)}\n`)
+    return EXIT.failed
   }
 }
 

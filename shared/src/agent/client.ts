@@ -76,6 +76,14 @@ export interface SupervisorCommand {
    * gets it, whichever client asks for the command. This process's when left out.
    */
   readonly env?: NodeJS.ProcessEnv
+  /**
+   * `command` is a launcher (`fieldbook agent launch`), not the supervisor: it starts the supervisor itself, detached,
+   * writes the supervisor's process ID on its standard output, and ends. For a process whose handles must be left as
+   * they are (on Windows, a VS Code window's extension host: keepStdioFromChildren would clear the inherit flag of
+   * every handle in it, other extensions' too): the launcher, started with pipes of its own, clears its own, so that
+   * the supervisor gets none of this process's.
+   */
+  readonly launcher?: boolean
 }
 
 export interface FindOrStartOptions {
@@ -137,7 +145,7 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
     if (status.state === 'failed') await askControl(files.socket, { type: 'stop', force: true }).catch(() => undefined)
     await waitForExit(status.supervisorPid, 30_000)
   }
-  let started: { exited: boolean } | undefined
+  let started: { readonly exited: boolean } | undefined
   let starts = 0
   let goneSince: number | undefined
   /** A supervisor is alive that does not answer the status in time: busy, or paused. */
@@ -224,8 +232,8 @@ async function signIn(files: AgentFiles, status: AgentStatus, options: Pick<Find
   return { launchUrl, status, dispose: release }
 }
 
-/** Start the supervisor in a session of its own, its output going to the agent's log. */
-async function startSupervisor(files: AgentFiles, options: FindOrStartOptions, paths: Pick<FieldbookPaths, 'installJson'>): Promise<{ exited: boolean }> {
+/** Start the supervisor in a session of its own, its output going to the agent's log; or have its launcher start it. */
+async function startSupervisor(files: AgentFiles, options: FindOrStartOptions, paths: Pick<FieldbookPaths, 'installJson'>): Promise<{ readonly exited: boolean }> {
   // What the supervisor would refuse, refused here first, so that the message is the reason and not "it stopped".
   const tooLong = socketPathProblem(files.socket)
   if (tooLong !== undefined) throw new AgentError('start-failed', tooLong)
@@ -235,31 +243,101 @@ async function startSupervisor(files: AgentFiles, options: FindOrStartOptions, p
     if (error instanceof RunFolderError) throw new AgentError('start-failed', error.message)
     throw error
   }
+  const env = supervisorEnvironment(options.supervisor.env ?? process.env, options.client)
+  if (options.supervisor.launcher === true) return startThroughLauncher(options.supervisor, env)
+  const state = { exited: false }
+  await spawnSupervisor(files, paths, options.supervisor, env, () => {
+    state.exited = true
+  })
+  return state
+}
+
+/**
+ * Start the supervisor detached, its output going to the agent's log, with `env` as it is. On Windows none of this
+ * process's handles go to it (keepStdioFromChildren, on this process: not for a process whose handles are others'
+ * too, which starts it through `fieldbook agent launch` instead).
+ * @returns its process ID, where it started.
+ */
+async function spawnSupervisor(files: AgentFiles, paths: Pick<FieldbookPaths, 'installJson'>, supervisor: Pick<SupervisorCommand, 'command' | 'args'>, env: NodeJS.ProcessEnv, onExit: () => void): Promise<number | undefined> {
   // Windows: none of this process's handles are to go to the supervisor too (keepStdioFromChildren).
   if (process.platform === 'win32') await keepOwnStdio(paths)
   // Not through a link at its name, nor into a file that is not a plain one of this user's (own-folders.ts).
   const log = await openOwnFile(files.log, 'append')
-  const state = { exited: false }
   try {
-    const child = spawn(options.supervisor.command, [...options.supervisor.args], {
+    const child = spawn(supervisor.command, [...supervisor.args], {
       cwd: files.runDir,
       detached: true,
       // Windows: no console window of its own (detached gives it one otherwise).
       windowsHide: true,
       stdio: ['ignore', log.fd, log.fd],
-      env: supervisorEnvironment(options.supervisor.env ?? process.env, options.client),
+      env,
     })
-    child.once('exit', () => {
-      state.exited = true
-    })
-    child.once('error', () => {
-      state.exited = true
-    })
+    child.once('exit', onExit)
+    child.once('error', onExit)
     child.unref()
+    return child.pid
   } finally {
     await log.close()
   }
-  return state
+}
+
+/**
+ * `fieldbook agent launch`: start the supervisor for this Fieldbook home, detached, with this process's environment as
+ * it is (the client that runs the launcher made it, supervisorEnvironment), and say its process ID.
+ * @returns its process ID; `undefined` where it could not be started (the agent's log may say why).
+ */
+export async function launchSupervisor(paths: FieldbookPaths, supervisor: Pick<SupervisorCommand, 'command' | 'args'>): Promise<number | undefined> {
+  const files = agentFiles(paths)
+  await makeRunFolder(files.runDir)
+  return spawnSupervisor(files, paths, supervisor, process.env, () => undefined)
+}
+
+/** The longest a launcher may take to start the supervisor and end. */
+const LAUNCHER_TIMEOUT_MS = 30_000
+
+/**
+ * Start the supervisor through its launcher (SupervisorCommand.launcher), which has pipes of its own and nothing else
+ * of this process's to give it. Gone, as findOrStartAgent counts it, once the launcher ended without naming the
+ * supervisor, or the supervisor it named has ended.
+ */
+function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEnv): { readonly exited: boolean } {
+  let ended = false
+  let pid: number | undefined
+  let said = ''
+  const child = spawn(launcher.command, [...launcher.args], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env })
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', (chunk: string) => {
+    if (said.length < 1000) said += chunk
+    const found = /^supervisor (\d+)\r?$/m.exec(said)
+    if (found !== null && isPid(Number(found[1]))) pid = Number(found[1])
+  })
+  const timer = setTimeout(() => child.kill(), LAUNCHER_TIMEOUT_MS)
+  timer.unref?.()
+  const finish = (): void => {
+    clearTimeout(timer)
+    ended = true
+  }
+  child.once('close', finish)
+  // Its output's end, not only its own: a supervisor that has the launcher's pipe after all (no koffi to clear it)
+  // would hold 'close' back for as long as it runs.
+  child.once('exit', () => setTimeout(finish, 2000).unref?.())
+  child.once('error', finish)
+  return {
+    get exited(): boolean {
+      if (!ended) return false
+      return pid === undefined || !isAlive(pid)
+    },
+  }
+}
+
+/** Whether a process of this ID is there (whoever's it is: another user's answers EPERM). */
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
 }
 
 /**
