@@ -257,6 +257,9 @@ public static class FieldbookSandboxSetup {
     pending.Push(top);
     while (pending.Count > 0) {
       string path = pending.Pop();
+      // Windows' own guard of the account's root certificates: only SYSTEM may change it (and no administrator may
+      // even open it, so its label cannot be read); the account cannot write it at any integrity level.
+      if (path.EndsWith("\\SOFTWARE\\Microsoft\\SystemCertificates\\Root\\ProtectedRoots", StringComparison.OrdinalIgnoreCase)) continue;
       string label = Label("USERS\\" + path, SE_REGISTRY_KEY);
       if (label == null) problems.Add("HKU\\" + path + " (its label cannot be read)"); else if (IsBelowMedium(label)) found.Add("USERS\\" + path);
       try {

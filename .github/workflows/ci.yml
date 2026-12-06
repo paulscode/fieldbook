@@ -617,7 +617,7 @@ jobs:
       (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
        github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       FIELDBOOK_REQUIRE_KOFFI: "1"
     steps:
@@ -660,35 +660,31 @@ jobs:
             shared/test/windows-runner.test.ts setup/cli/test/windows-sandbox.test.ts setup/cli/test/windows-setup.test.ts
       # Undo's writes and the attach guard through Windows' handle-relative calls (NtCreateFile and the others, with
       # koffi at the pinned dsh's version, checked against pin/package-lock.json), and the swap race: nothing written,
-      # removed or read outside.
+      # removed or read outside (test/windows/held/held.mjs, W4's port of Linux's race tests).
       # These run whatever the tests before them found: each says something of its own.
       - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         name: Undo and attaching through Windows' handle-relative calls, and the swap race
         shell: bash
         run: |
-          FIELDBOOK_TEST_KOFFI=$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi")
-          export FIELDBOOK_TEST_KOFFI
-          npx vitest run shared/test/held/held.test.ts
+          node test/windows/held/held.mjs "$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi")"
       - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         name: The setup folder, as the release bundle and the extension carry it
         shell: bash
         run: node --input-type=module -e "const { makeSetupFolder } = await import('./scripts/setup-folder.mjs'); makeSetupFolder('dist/setup-windows')"
+      # The stand-in for Outcrop runs in the same step: Windows ends what a step started when the step ends.
       - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        name: A stand-in for Outcrop, with a token for it
+        name: "Setup end to end on this Windows: setup, doctor, the sandbox through the installed agent, setup again, uninstall"
+        timeout-minutes: 40
         shell: pwsh
         run: |
           $token = Join-Path $env:RUNNER_TEMP 'outcrop-token'
-          Start-Process -FilePath node -ArgumentList @('test/windows/fake-outcrop.mjs', '--port', '18088', '--token-file', $token) -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'fake-outcrop.log') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'fake-outcrop.err') -WindowStyle Hidden
+          $fake = Start-Process -FilePath node -ArgumentList @('test/windows/fake-outcrop.mjs', '--port', '18088', '--token-file', $token) -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'fake-outcrop.log') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'fake-outcrop.err') -WindowStyle Hidden -PassThru
           foreach ($i in 1..30) { try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18088/health | Out-Null; break } catch { Start-Sleep 1 } }
-          "FIELDBOOK_TEST_SERVER=http://127.0.0.1:18088" >> $env:GITHUB_ENV
-          "FIELDBOOK_TEST_TOKEN_FILE=$token" >> $env:GITHUB_ENV
-      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        name: "Setup end to end on this Windows: setup, doctor, the sandbox through the installed agent, setup again, uninstall"
-        timeout-minutes: 30
-        shell: pwsh
-        run: |
-          ./test/windows/run.ps1 -Setup dist/setup-windows -Server $env:FIELDBOOK_TEST_SERVER -Token $env:FIELDBOOK_TEST_TOKEN_FILE -Dir (Join-Path $env:RUNNER_TEMP 'windows-setup')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            ./test/windows/run.ps1 -Setup dist/setup-windows -Server http://127.0.0.1:18088 -Token $token -Dir (Join-Path $env:RUNNER_TEMP 'windows-setup')
+            $code = $LASTEXITCODE
+          } finally { Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue }
+          exit $code
       - if: always()
         name: The job's summary, from the end-to-end run
         shell: pwsh
