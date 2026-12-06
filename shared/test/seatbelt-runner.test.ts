@@ -169,6 +169,7 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
         "printf 'HTTP_PROXY=%s\\0' \"${HTTP_PROXY-unset}\"",
         "printf 'NO_PROXY=%s\\0' \"${NO_PROXY-unset}\"",
         "printf 'PATH=%s\\0' \"${PATH-unset}\"",
+        "printf 'xcrun_db=%s\\0' \"${xcrun_db-unset}\"",
         "fds=''",
         'for f in /dev/fd/*; do n=${f##*/}; if [ -e "$f" ]; then fds="$fds $n"; fi; done',
         "printf 'FDS=%s\\0' \"$fds\"",
@@ -240,6 +241,8 @@ describe('seatbeltRunnerScript: run by sh, with a stand-in for sandbox-exec', ()
     expect(result.parameters['TMP']?.startsWith(`${join(awkward(), 'data', 'tmp')}/`)).toBe(true)
     expect(result.env['TMPDIR']).toBe(result.parameters['TMP'])
     expect(result.flags).toContain('TMPDIR-there')
+    // xcrun's cache, in it (there is none to copy here, unless this is a Mac).
+    expect(result.env['xcrun_db']).toBe(`${result.parameters['TMP']}/xcrun_db`)
     // Removed when the command ended.
     expect(readdirSync(join(awkward(), 'data', 'tmp'))).toEqual([])
     expect(result.profile).toContain('(allow file-write* (subpath (param "W0")))')

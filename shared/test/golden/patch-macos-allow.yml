@@ -361,6 +361,14 @@
         TMPDIR=$t
         PATH=$b${PATH:+:$PATH}
         export TMPDIR PATH
+        # xcrun, which /usr/bin/git, make, clang and the other stand-ins for Xcode's tools run, keeps a cache in the per-user
+        # temp folder, where commands may not write: each command is given a copy of it in its own temp folder (xcrun_db
+        # names it), copied before the sandbox starts and never through a link; without it each of those tools says it could
+        # not write it.
+        x=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null) || x=''
+        if [ -n "$x" ] && [ -f "${x%/}/xcrun_db" ] && [ ! -L "${x%/}/xcrun_db" ]; then /bin/cp "${x%/}/xcrun_db" "$t/xcrun_db" 2>/dev/null || :; fi
+        xcrun_db=$t/xcrun_db
+        export xcrun_db
         # The profile: each folder dsh lets commands write in, Fieldbook's folders, the temp folder, the protected names in
         # each folder commands write in, the network. Paths are parameters (-D), never part of the text.
         set -- -- "$@"

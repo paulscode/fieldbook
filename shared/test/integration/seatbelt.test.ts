@@ -139,6 +139,10 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     // mktemp, which on macOS prefers the per-user temp folder, makes its files in the command's own.
     for (const line of (await allowed('ask', 'mktemp; mktemp -d; mktemp -t x')).trim().split('\n')) expect(line.startsWith(join(data, 'tmp'))).toBe(true)
     await refused('ask', 'echo "#!/bin/sh" > "$(command -v mktemp)"')
+    // xcrun's stand-ins (/usr/bin/git) keep their cache in the command's own temp folder: none says it cannot write it.
+    const git = await allowed('ask', '/usr/bin/git --version 2>&1; /usr/bin/git --version 2>&1')
+    expect(git).toMatch(/^git version/m)
+    expect(git).not.toMatch(/cache file/)
     expect(readdirSync(join(data, 'tmp'))).toEqual([])
     expect(readdirSync(outside)).toEqual([])
     // In dsh's read-only modes, not the project either.
