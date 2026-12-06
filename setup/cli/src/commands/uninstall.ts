@@ -45,7 +45,7 @@ import { Cancelled, terminalAsker } from '../ask.ts'
 import { EXIT, pathsOf } from '../context.ts'
 import type { Io } from '../context.ts'
 import { isOurLauncher, readLauncher } from '../core.ts'
-import { MADE_FOLDERS_FILE, onlyOuter, readMadeFolders, readUserPathNote, removeEmptyFolders } from '../folders.ts'
+import { MADE_FOLDERS_FILE, onlyOuter, readMadeFolders, readUserPathNote, removeEmptyFolders, USER_PATH_FILE } from '../folders.ts'
 import { processesIn, stopProcesses } from '../processes.ts'
 import { dshProjectKey, questionFolder } from '../question.ts'
 import { Report, tilde } from '../report.ts'
@@ -375,7 +375,7 @@ async function stopEverything(report: Report, paths: FieldbookPaths, options: Un
  * own temp folders on macOS (seatbelt-runner.ts, sandboxTempFolder).
  */
 const OWN_ENTRIES = {
-  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'proxy', 'tmp', 'windows', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, TOKEN_CA_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, 'agent.where', 'agent.where.lock'],
+  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'proxy', 'tmp', 'windows', 'install.json', MADE_FOLDERS_FILE, USER_PATH_FILE, TOKEN_FOR_FILE, TOKEN_CA_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, 'agent.where', 'agent.where.lock'],
   config: ['config.json', 'dsh.patch.yml', 'server-ca-*', 'fieldbook-sandbox.dpapi', 'fieldbook-sandboxnet.dpapi'],
   state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*', 'checkpoints', 'windows-access.json', 'windows-access'],
   cache: ['npm', 'first-question', 'node-v*'],
