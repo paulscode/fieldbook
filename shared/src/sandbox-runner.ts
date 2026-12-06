@@ -288,7 +288,7 @@ const READ_ONLY_MOUNT_OPTIONS = ['--ro-bind', '--ro-bind-try']
  * file inside it. VS Code's workspace files (`*.code-workspace`) at the top of the folder are added when the script
  * runs.
  */
-const PROTECTED_IN_PROJECTS = ['.git', '.vscode', '.envrc', '.devcontainer', '.devcontainer.json', '.husky']
+export const PROTECTED_IN_PROJECTS = ['.git', '.vscode', '.envrc', '.devcontainer', '.devcontainer.json', '.husky']
 
 /**
  * The file descriptors the script opens those files on: every one a POSIX sh can name (3 to 9) but 7, on which dsh
