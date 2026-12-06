@@ -49,7 +49,7 @@
 # 0 done, 2 arguments not understood, 3 not run as an administrator, 4 Secondary Logon is not available here (the
 # strong sandbox cannot run), 5 something failed (the lines say what; the rest was not done), 6 uninstall left a
 # profile Windows still has in use (restart, then run it again), 7 an account of these names is there that Fieldbook
-# did not make, 8 the sandbox is set up for another person's account.
+# did not make, 8 the sandbox is set up for another person's account (-Install, and -Uninstall given -PersonSid).
 [CmdletBinding()]
 param([switch]$Install, [switch]$Uninstall, [string]$PersonSid, [string]$Handoff)
 $ErrorActionPreference = 'Stop'
@@ -836,6 +836,9 @@ function DoInstall {
 # --- Uninstall -------------------------------------------------------------------------------------------------------
 function DoUninstall {
   $code = 0
+  # One person per computer: the accounts set up for someone else are theirs to remove (exit 8), as -Install leaves them.
+  $owner = RecordValue 'PersonSid'
+  if ($PersonSid -and $owner -and $owner -ne $PersonSid) { Say 'failed' "Fieldbook's sandbox on this computer is set up for another account ($owner): nothing was removed"; return 8 }
   $sids = @()
   $recorded = RecordValue 'AccountSids'
   if ($recorded) { $sids += @($recorded | Where-Object { $_ -cmatch '^S-1-5-21(-[0-9]{1,10}){4}\z' }) }

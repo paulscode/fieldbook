@@ -95,6 +95,14 @@ if (Test-Path -LiteralPath $root) { Fail "$root is there before setup" }
 $pathBefore = UserPath
 $projectBefore = ProjectSecurity
 
+# 1b. As the extension runs it: --events, both outputs read (Windows PowerShell 5.1 turns the core's error output into
+# error records there), a dry run of the install alone. It must come to its end, and say so in its last event.
+$code = Step 'events-dry-run' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--install-only', '--dry-run', '--events')
+$events = @(Get-Content -LiteralPath (Join-Path $logs 'events-dry-run.txt') | Where-Object { $_ -like '{*' })
+if ($code -ne 0) { Fail "setup.ps1 --events --dry-run ended with exit code $code" }
+if ($events.Count -eq 0 -or $events[-1] -ne '{"type":"done","code":0}') { Fail "setup.ps1 --events --dry-run did not end with its done event (last: $(if ($events.Count -gt 0) { $events[-1] } else { 'none' }))" }
+if (Test-Path -LiteralPath $root) { Fail "the dry run wrote $root" }
+
 # 2. Setup, with Windows PowerShell 5.1, as a person runs it.
 $code = Step 'setup' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--server', $Server, '--token-file', $Token, '--yes')
 if ($code -ne 0) { Fail "setup ended with exit code $code" }

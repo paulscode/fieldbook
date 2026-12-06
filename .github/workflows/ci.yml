@@ -13,8 +13,8 @@
 #   a KVM virtual machine on the runner; arm64 runs the checks on an arm64 runner.
 # - macos runs with the light jobs: on a macOS runner, the macOS sandbox script's tests and its profile enforced by
 #   macOS's own sandbox (shared/test/integration/seatbelt.test.ts: canary writes and reads, connections, other programs).
-# - windows runs with the light jobs, and a push needs it (since it was green twice: DECISIONS-AUTONOMOUS, W5a): on a Windows runner, the
-#   unit tests that matter there, the lists of Node's files for Windows, undo's and attaching's handle-relative calls
+# - windows runs with the light jobs, and a push needs it (green twice: DECISIONS-AUTONOMOUS, W5a): on a Windows
+#   runner, the unit tests that matter there, the lists of Node's files for Windows, undo's and attaching's handle-relative calls
 #   with koffi, then setup end to end (test/windows/run.ps1) against a stand-in for Outcrop (test/windows/fake-outcrop.mjs:
 #   Outcrop's dev stack does not run on Windows): setup.ps1 with Windows PowerShell 5.1, the sandbox's accounts and
 #   network filters made (the runner is an administrator, so Windows shows no prompt), doctor, a command through the
@@ -678,7 +678,13 @@ jobs:
         shell: pwsh
         run: |
           $token = Join-Path $env:RUNNER_TEMP 'outcrop-token'
-          $fake = Start-Process -FilePath node -ArgumentList @('test/windows/fake-outcrop.mjs', '--port', '18088', '--token-file', $token) -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'fake-outcrop.log') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'fake-outcrop.err') -WindowStyle Hidden -PassThru
+          $fakeArgs = @{
+            FilePath = 'node'
+            ArgumentList = @('test/windows/fake-outcrop.mjs', '--port', '18088', '--token-file', $token)
+            RedirectStandardOutput = Join-Path $env:RUNNER_TEMP 'fake-outcrop.log'
+            RedirectStandardError = Join-Path $env:RUNNER_TEMP 'fake-outcrop.err'
+          }
+          $fake = Start-Process @fakeArgs -WindowStyle Hidden -PassThru
           foreach ($i in 1..30) { try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18088/health | Out-Null; break } catch { Start-Sleep 1 } }
           try {
             ./test/windows/run.ps1 -Setup dist/setup-windows -Server http://127.0.0.1:18088 -Token $token -Dir (Join-Path $env:RUNNER_TEMP 'windows-setup')

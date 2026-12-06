@@ -34,7 +34,13 @@ describe("Fieldbook's folders on Windows", () => {
   })
 
   it('takes FIELDBOOK_HOME on a drive instead, and refuses one that is not a full path on a drive', () => {
-    expect(fieldbookPaths({ FIELDBOOK_HOME: 'D:\\fb\\' }, { platform: 'win32' }).dataDir).toBe('D:\\fb\\data')
+    expect(fieldbookPaths({ FIELDBOOK_HOME: 'C:\\Users\\you\\fb\\', USERPROFILE: 'C:\\Users\\you' }, { platform: 'win32' }).dataDir).toBe('C:\\Users\\you\\fb\\data')
+    // Outside the profile, it would take a folder's permissions that may let every account in.
+    expect(() => fieldbookPaths({ FIELDBOOK_HOME: 'D:\\fb', USERPROFILE: 'C:\\Users\\you' }, { platform: 'win32' })).toThrow(/in your profile folder/)
+    expect(() => fieldbookPaths({ FIELDBOOK_HOME: 'C:\\Users\\you', USERPROFILE: 'C:\\Users\\you' }, { platform: 'win32' })).toThrow(/in your profile folder/)
+    // LOCALAPPDATA, too, only on a drive: not a rooted or UNC path.
+    expect(() => fieldbookPaths({ LOCALAPPDATA: '\\\\server\\share' }, { platform: 'win32' })).toThrow(/LOCALAPPDATA/)
+    expect(() => fieldbookPaths({ LOCALAPPDATA: '\\Users\\you' }, { platform: 'win32' })).toThrow(/LOCALAPPDATA/)
     expect(() => fieldbookPaths({ FIELDBOOK_HOME: 'fb' }, { platform: 'win32' })).toThrow(/absolute path on a drive/)
     expect(() => fieldbookPaths({ FIELDBOOK_HOME: '\\\\server\\share\\fb' }, { platform: 'win32' })).toThrow(/absolute path on a drive/)
     expect(() => fieldbookPaths({}, { platform: 'win32' })).toThrow(/LOCALAPPDATA/)
@@ -120,7 +126,9 @@ describe("who may reach Fieldbook's files, by their security", () => {
     // A deny entry, and an entry that reads attributes alone (the sandbox's group, on the folders on the way).
     expect(judgeWindowsSecurity(`O:${PERSON}D:(D;;FA;;;WD)(A;;FA;;;${PERSON})(A;;0x80;;;${OTHER})`, PERSON)).toEqual({ kind: 'ok' })
     // The computer's built-in Administrator account, as GitHub's runners list it on the profile's folders.
-    expect(judgeWindowsSecurity(`O:${PERSON}D:AI(A;OICIID;FA;;;LA)(A;OICIID;FA;;;S-1-5-21-1-2-3-500)(A;OICIID;FA;;;${PERSON})`, PERSON)).toEqual({ kind: 'ok' })
+    expect(judgeWindowsSecurity(`O:${PERSON}D:AI(A;OICIID;FA;;;LA)(A;OICIID;FA;;;S-1-5-21-1-2-3-500)(A;OICIID;FA;;;${PERSON})`, PERSON, 'S-1-5-21-1-2-3')).toEqual({ kind: 'ok' })
+    // Another computer's or a domain's -500 is not this computer's Administrator.
+    expect(judgeWindowsSecurity(`O:${PERSON}D:(A;;FA;;;S-1-5-21-9-9-9-500)(A;;FA;;;${PERSON})`, PERSON, 'S-1-5-21-1-2-3').kind).toBe('refused')
   })
 
   it('refuses one another account owns, may read or change, or that has no list at all', () => {
@@ -129,6 +137,10 @@ describe("who may reach Fieldbook's files, by their security", () => {
     expect(judgeWindowsSecurity(`O:${PERSON}D:(A;;0x1301bf;;;${OTHER})`, PERSON).kind).toBe('refused')
     expect(judgeWindowsSecurity(`O:${PERSON}D:NO_ACCESS_CONTROL`, PERSON).kind).toBe('refused')
     expect(judgeWindowsSecurity('not sddl', PERSON).kind).toBe('not-checked')
+    // No owner, or an allow entry of another kind (an object or a callback one), fails closed.
+    expect(judgeWindowsSecurity(`D:(A;;FA;;;${PERSON})`, PERSON).kind).toBe('refused')
+    expect(judgeWindowsSecurity(`O:${PERSON}D:(A;;FA;;;${PERSON})(XA;;FA;;;WD;(Member_of {SID(BA)}))`, PERSON).kind).toBe('refused')
+    expect(judgeWindowsSecurity(`O:${PERSON}D:(OD;;FA;;;WD)(A;;FA;;;${PERSON})`, PERSON)).toEqual({ kind: 'ok' })
   })
 })
 
@@ -147,6 +159,8 @@ describe('the git undo takes on Windows', () => {
     // Users may write: not trusted; nor another owner.
     expect(windowsSecurityTrusted(`O:BAD:(A;;0x1301bf;;;BU)`, PERSON, 0x2)).toBe(false)
     expect(windowsSecurityTrusted(`O:${OTHER}D:(A;;FA;;;SY)`, PERSON, 0x2)).toBe(false)
+    expect(windowsSecurityTrusted(`O:BAD:(A;;FA;;;SY)(OA;;FA;;;WD)`, PERSON, 0x2)).toBe(false)
+    expect(windowsSecurityTrusted(`D:(A;;FA;;;SY)`, PERSON, 0x2)).toBe(false)
   })
 })
 

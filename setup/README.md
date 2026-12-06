@@ -265,7 +265,9 @@ the same options as `setup.sh`, and the same exit codes before the hand-over (`s
 | `~/.cache/fieldbook` | downloads, and npm's cache |
 | `~/.local/bin/fieldbook` | the command |
 
-On Windows, all of it is in `%LOCALAPPDATA%\Fieldbook`: `data`, `config`, `state`, `cache`, and `bin\fieldbook.cmd`.
+On Windows, all of it is in `%LOCALAPPDATA%\Fieldbook`: `data`, `config`, `state`, `cache`, and `bin\fieldbook.cmd`. A `FIELDBOOK_HOME` must
+be a folder in your profile folder there (a folder elsewhere, such as `C:\fieldbook`, takes the permissions of the
+folder it is made in, which commonly let every account of the computer read it).
 
 With `FIELDBOOK_HOME=/some/folder`, all of it goes in that one folder instead, in folders named `data`, `config`,
 `state`, `cache` and `bin`. It must be a folder of Fieldbook's own: setup refuses your home folder, a folder that holds

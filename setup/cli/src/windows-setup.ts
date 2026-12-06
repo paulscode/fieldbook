@@ -257,14 +257,10 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
   const none = { windowsSandbox: true as const, unusable: {} }
   if (before.kind === 'refused') return { finding: before, changes }
   const koffi = windowsKoffiFolder(setup.dshDir)
-  const runner = await installRunner(paths, { dryRun: setup.dryRun })
   if (setup.dryRun) {
+    const runner = await installRunner(paths, { dryRun: true })
     say.note(runner.changed ? `Would install Fieldbook's sandbox runner (${runner.path}), and set up the sandbox where it is not yet (one administrator prompt).` : 'Would check the sandbox, and set it up where it is not yet (one administrator prompt).')
     return { finding: { ...none, kind: 'needs-setup' }, changes }
-  }
-  if (runner.changed) {
-    say.ok(`Installed Fieldbook's sandbox runner (${runner.path})`)
-    changes.push("installed Fieldbook's sandbox runner")
   }
   let native: NonNullable<WindowsSandboxSetup['native']>
   let personSid: string
@@ -275,14 +271,23 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
     const why = `Windows' calls (koffi, in Fieldbook's copy of DeepSeek Harness) could not be made: ${messageOf(error)}`
     return { finding: { ...none, kind: 'failed', why }, changes }
   }
+  // Set up for another person: nothing of the sandbox is written, the runner included.
   const registry = await readSandboxRegistry(setup.run, setup.systemRoot)
   if (registry?.personSid !== undefined && registry.personSid !== personSid && registry.accountSids.length > 0) {
     return { finding: { ...none, kind: 'refused', why: elevatedExitMessage(ELEVATED_EXIT.otherPerson) }, changes }
   }
+  const runner = await installRunner(paths, { dryRun: false })
+  if (runner.changed) {
+    say.ok(`Installed Fieldbook's sandbox runner (${runner.path})`)
+    changes.push("installed Fieldbook's sandbox runner")
+  }
   const accounts = windowsSandboxAccounts(paths.configDir)
   let groupSid = native.groupSid()
   const kept = existsSync(accounts.offline.passwordFile) && existsSync(accounts.online.passwordFile)
-  const setUp = registry?.personSid === personSid && groupSid !== undefined && kept && (setup.previous === undefined || setup.previous.groupSid === groupSid)
+  // Both accounts there, as the record has them (one removed by hand, or made anew, has another SID or none).
+  const accountSids = native.accountSids()
+  const accountsThere = accountSids.length === 2 && (registry === undefined || registry.accountSids.length === 0 || accountSids.every((sid) => registry.accountSids.includes(sid)))
+  const setUp = registry?.personSid === personSid && groupSid !== undefined && kept && accountsThere && (setup.previous === undefined || setup.previous.groupSid === groupSid)
   if (!setUp) {
     const scripts = await writeSetupScripts(paths, setup.systemRoot)
     say.note(
@@ -330,16 +335,49 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
   return { finding: { ...none, kind: 'works', record: { windowsRunner: runner.path, koffi, groupSid: group } }, changes }
 }
 
+/**
+ * update, after it installed DeepSeek Harness again: the sandbox's permissions given again as setup gives them each run
+ * (reapplyAccess: the reads of Node, DeepSeek Harness and the runner, and every recorded folder), through koffi in the
+ * DeepSeek Harness just installed.
+ * @returns undefined when done; what went wrong otherwise.
+ */
+export async function grantWindowsReadsAgain(paths: FieldbookPaths, env: NodeJS.ProcessEnv, { nodeDir, dshDir }: { nodeDir: string; dshDir: string }): Promise<string | undefined> {
+  const home = env['USERPROFILE']
+  if (home === undefined || !win32.isAbsolute(home)) return 'USERPROFILE does not say where your profile folder is'
+  try {
+    const native = nativeOf(windowsKoffiFolder(dshDir))
+    const groupSid = native.groupSid()
+    if (groupSid === undefined) return `the group ${WINDOWS_SANDBOX_GROUP} is not there`
+    const recordFile = accessRecordFile(paths.stateDir)
+    const applied = await reapplyAccess(native.backend(), await readAccessRecord(recordFile), { groupSid, personSid: native.personSid(), home, readFolders: [nodeDir, dshDir, dirname(windowsRunnerPath(paths.dataDir))] })
+    await writeAccessRecord(recordFile, applied.record)
+    return applied.failed.length === 0 ? undefined : applied.failed.slice(0, 3).join('; ')
+  } catch (error) {
+    return messageOf(error)
+  }
+}
+
 /** What uninstall did of the sandbox: lines for its report, and whether everything went. */
 export interface WindowsSandboxRemoval {
   readonly done: readonly string[]
   readonly problems: readonly string[]
 }
 
+/** The person's SID, from Windows PowerShell (no koffi needed: uninstall may run without DeepSeek Harness). */
+export async function personSidOf(run: RunProgram, systemRoot: string): Promise<string | undefined> {
+  const script = '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value'
+  const result = await run(windowsPowerShellPath(systemRoot), ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')])
+  const sid = result.stdout.trim().split(/\r?\n/).at(-1)?.trim() ?? ''
+  return result.code === 0 && /^S-1-(5-21|12-1)(-[0-9]{1,10}){4}$/.test(sid) ? sid : undefined
+}
+
 /**
  * Uninstall: what Fieldbook gave the sandbox taken back, as the person (with what the accounts made in each folder
  * given to the person), then the elevated step's undo (one UAC prompt), its report, and the passwords kept with DPAPI
- * removed. Without koffi (DeepSeek Harness gone already), the grants are left, and said.
+ * removed. The accounts and the group are removed only once every grant is taken back: a grant left to a group that is
+ * then gone (its SID unresolvable) could never be found and taken back by name again. So where a grant could not be
+ * taken back, or could not even be tried (no koffi: DeepSeek Harness gone), the accounts stay, and that is a problem
+ * the caller stops on; and the elevated step is always told whose they are, and leaves another person's (exit 8).
  */
 export async function removeWindowsSandbox(context: WindowsSandboxContext & { readonly dshDir: string | undefined; readonly say: WindowsSay; readonly native?: WindowsSandboxSetup['native'] }): Promise<WindowsSandboxRemoval> {
   const done: string[] = []
@@ -347,46 +385,51 @@ export async function removeWindowsSandbox(context: WindowsSandboxContext & { re
   const { paths } = context
   const recordFile = accessRecordFile(paths.stateDir)
   const record = await readAccessRecord(recordFile)
-  let personSid: string | undefined
+  const granted = record.projects.length > 0 || record.reads.length > 0
   let native: NonNullable<WindowsSandboxSetup['native']> | undefined
-  if (context.dshDir !== undefined) {
-    try {
-      native = context.native ?? nativeOf(windowsKoffiFolder(context.dshDir))
-      personSid = native.personSid()
-    } catch (error) {
-      problems.push(`Windows' calls (koffi) could not be made, so the sandbox's permissions on your folders were not taken back: ${messageOf(error)}`)
-      native = undefined
+  if (granted) {
+    if (context.dshDir === undefined) problems.push("the sandbox's permissions on your folders could not be taken back: DeepSeek Harness, whose koffi takes them back, is not installed (run setup.cmd again, then uninstall)")
+    else {
+      try {
+        native = context.native ?? nativeOf(windowsKoffiFolder(context.dshDir))
+        const removed = await removeAllAccess(native.backend(), record, { owners: native.accountSids() })
+        await writeAccessRecord(recordFile, removed.record)
+        if (removed.failed.length === 0) done.push(`Took back the sandbox's permissions on ${record.projects.length === 1 ? 'one folder' : `${record.projects.length} folders`} and on Fieldbook's own`)
+        else problems.push(`some of the sandbox's permissions could not be taken back (${removed.failed.slice(0, 3).join('; ')})`)
+      } catch (error) {
+        problems.push(`Windows' calls (koffi) could not be made, so the sandbox's permissions on your folders were not taken back: ${messageOf(error)}`)
+      }
     }
   }
-  if (native !== undefined && (record.projects.length > 0 || record.reads.length > 0)) {
-    const removed = await removeAllAccess(native.backend(), record, { owners: native.accountSids() })
-    await writeAccessRecord(recordFile, removed.record)
-    if (removed.failed.length === 0) done.push(`Took back the sandbox's permissions on ${record.projects.length === 1 ? 'one folder' : `${record.projects.length} folders`} and on Fieldbook's own`)
-    else problems.push(`Some of the sandbox's permissions could not be taken back (${removed.failed.slice(0, 3).join('; ')})`)
-  }
   const registry = await readSandboxRegistry(context.run, context.systemRoot)
-  if (registry !== undefined) {
-    if (registry.personSid !== undefined && personSid !== undefined && registry.personSid !== personSid) {
+  if (registry !== undefined && problems.length > 0) {
+    problems.push("so the sandbox's accounts were left, until those permissions are taken back")
+  } else if (registry !== undefined) {
+    const personSid = await personSidOf(context.run, context.systemRoot)
+    if (personSid === undefined) problems.push("your account's SID could not be told, so the sandbox's accounts were left")
+    else if (registry.personSid !== undefined && registry.personSid !== personSid) {
       done.push("Left the sandbox's accounts as they are: they are set up for another person on this computer")
     } else {
       const scripts = await writeSetupScripts(paths, context.systemRoot)
       context.say.asking?.()
-      const handoff = personSid === undefined ? undefined : newHandoff()
-      const code = await elevatedStep(context.run, scripts.elevated, handoff === undefined ? { mode: 'uninstall' } : { mode: 'uninstall', personSid, handoff })
-      if (handoff !== undefined) {
-        const report = await personStep(context.run, scripts.person, { mode: 'report', handoff })
-        for (const line of report.lines) context.say.detail(`${line.what}: ${line.text}`)
-      }
+      const handoff = newHandoff()
+      const code = await elevatedStep(context.run, scripts.elevated, { mode: 'uninstall', personSid, handoff })
+      const report = await personStep(context.run, scripts.person, { mode: 'report', handoff })
+      for (const line of report.lines) context.say.detail(`${line.what}: ${line.text}`)
       if (code === ELEVATED_EXIT.ok) done.push("Removed the sandbox's accounts, their group and Windows' network filters for them")
-      else problems.push(`The sandbox's accounts were not removed: ${elevatedExitMessage(code)}`)
+      else if (code === ELEVATED_EXIT.otherPerson) done.push("Left the sandbox's accounts as they are: they are set up for another person on this computer")
+      else problems.push(`the sandbox's accounts were not removed: ${elevatedExitMessage(code)}`)
     }
   }
-  try {
-    const scripts = await writeSetupScripts(paths, context.systemRoot)
-    const forgot = await personStep(context.run, scripts.person, { mode: 'forget', configDir: paths.configDir })
-    if (forgot.lines.some((line) => line.what === 'removed')) done.push("Removed the sandbox accounts' passwords kept for you")
-  } catch (error) {
-    problems.push(`The sandbox accounts' passwords kept for you could not be removed: ${messageOf(error)}`)
+  // The passwords kept for the person go once nothing of the sandbox is left to them (they let setup run again).
+  if (problems.length === 0) {
+    try {
+      const scripts = await writeSetupScripts(paths, context.systemRoot)
+      const forgot = await personStep(context.run, scripts.person, { mode: 'forget', configDir: paths.configDir })
+      if (forgot.lines.some((line) => line.what === 'removed')) done.push("Removed the sandbox accounts' passwords kept for you")
+    } catch (error) {
+      problems.push(`the sandbox accounts' passwords kept for you could not be removed: ${messageOf(error)}`)
+    }
   }
   return { done, problems }
 }

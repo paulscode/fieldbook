@@ -1252,6 +1252,8 @@ class Setup {
       ...(made.length === 0 ? {} : { madeFolders: made }),
       // Once setup wrote the profile, install.json keeps saying so.
       ...(this.#wroteApparmor || previous?.apparmorProfile === true ? { apparmorProfile: true } : {}),
+      // Windows: what setup did to the person's Path, kept (step 7 notes it the first time).
+      ...(previous?.userPath === undefined ? {} : { userPath: previous.userPath }),
     }
     const sameRecord = previous !== undefined && canonicalJson(previous) === canonicalJson(record)
     // Only sockets added to the list: written, and said, but no change to how Fieldbook is set up.
@@ -1482,9 +1484,12 @@ class Setup {
       report.warn(`${where} could not be added to your PATH.`, `To type just fieldbook, add it in Settings (search for "environment variables", then Path under your user's variables). Until then, run it as ${tilde(this.#paths.binLink, this.#io.env)}.`)
       return
     }
-    if (changed === 'changed') {
+    if (changed === 'changed' || changed === 'created') {
       report.ok(`Added ${where} to your PATH: terminals opened from now on find fieldbook`)
       this.#changes.push('added the fieldbook command to your PATH')
+      // Noted in install.json, so that uninstall takes off only what setup put there.
+      const record = await readInstall(this.#paths.installJson).catch(() => undefined)
+      if (record !== undefined) await writeInstall(this.#paths.installJson, { ...record, userPath: changed === 'created' ? 'created' : 'added' }).catch(() => undefined)
     } else report.ok(`${where} is on your PATH`)
     if (!isOnPath(folder, this.#io.env, 'win32')) report.note('This terminal started before that, so it does not find fieldbook by name: open a new one.')
   }

@@ -33,6 +33,7 @@ import {
   accessMarkersDir,
   accessRecordFile,
   currentUserSid,
+  localAccountSid,
   localGroupSid,
   profileToolFolders,
   readAccessRecord,
@@ -71,6 +72,10 @@ import { changedCaFix, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import { tokenIsFor } from '../token-host.ts'
 import { readSandboxRegistry, runProgram } from '../windows-setup.ts'
 import { architectureName, freeSpace, gitWords, undoGitVersion, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW, systemName } from '../system.ts'
+
+
+/** The bootstrap a person runs from the release bundle: setup.cmd on Windows, setup.sh elsewhere. */
+const BOOTSTRAP = process.platform === 'win32' ? 'setup.cmd' : 'setup.sh'
 
 export const DOCTOR_HELP = `fieldbook doctor: check everything Fieldbook needs, one line each, with what to do about what is not right
 
@@ -161,14 +166,14 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
     configError = error instanceof ConfigError ? error.message : messageOf(error)
   }
   if (install === undefined && config === undefined && configError === undefined && checks.length === 0) {
-    checks.push(check('not-set-up', 'fail', 'Fieldbook is not set up on this computer.', "Run setup.sh from Fieldbook's release bundle, or fieldbook setup."))
+    checks.push(check('not-set-up', 'fail', 'Fieldbook is not set up on this computer.', `Run ${BOOTSTRAP} from Fieldbook's release bundle, or fieldbook setup.`))
     return { checks, secrets }
   }
 
   const pin = await readOwnPin(coreSource(io.script).pinDir).catch(() => undefined)
   if (install !== undefined) checks.push(await installCheck(install, pin))
   else if (checks.length === 0) {
-    checks.push(check('install', 'fail', `Fieldbook is not installed here: ${tilde(paths.installJson, env)} is missing, so the privacy check and the sandbox cannot be checked.`, "Run setup.sh from Fieldbook's release bundle, or fieldbook setup."))
+    checks.push(check('install', 'fail', `Fieldbook is not installed here: ${tilde(paths.installJson, env)} is missing, so the privacy check and the sandbox cannot be checked.`, `Run ${BOOTSTRAP} from Fieldbook's release bundle, or fieldbook setup.`))
   }
 
   if (configError !== undefined) checks.push(check('config', 'fail', configError, 'Correct it, or run fieldbook setup again to write it anew.'))
@@ -313,18 +318,18 @@ async function installCheck(install: InstallRecord, pin: PinJson | undefined): P
   const fixes = new Set<string>()
   if (pin === undefined) {
     problems.push("The pin files beside this fieldbook command cannot be read, or are not the ones it was built with, so what is installed cannot be checked against them.")
-    fixes.add("Run setup.sh from Fieldbook's release bundle again: it installs Fieldbook's core and its pin files anew.")
+    fixes.add(`Run ${BOOTSTRAP} from Fieldbook's release bundle again: it installs Fieldbook's core and its pin files anew.`)
   }
   if (pin !== undefined && install.node.version !== pin.node.version) {
     problems.push(`Node is ${install.node.version}, and this Fieldbook is pinned to ${pin.node.version}.`)
-    fixes.add("Run setup.sh from this Fieldbook's release bundle again: it installs the Node it is pinned to.")
+    fixes.add(`Run ${BOOTSTRAP} from this Fieldbook's release bundle again: it installs the Node it is pinned to.`)
   }
   const nodeDir = nodeDirOf(install.node.path)
   // Against the pin's SHA-256 of the list of Node's files: where the pin cannot be read, said above.
   const nodeProblems = pin === undefined ? [] : await checkNodeFiles(nodeDir, nodeFilesSha256(pin))
   if (nodeProblems !== undefined && nodeProblems.length > 0) {
     problems.push(`Fieldbook's copy of Node is not whole: ${nodeProblems.join(' ')}`)
-    fixes.add("Run setup.sh from Fieldbook's release bundle again: it installs Node anew.")
+    fixes.add(`Run ${BOOTSTRAP} from Fieldbook's release bundle again: it installs Node anew.`)
   }
   if (pin !== undefined && install.dsh.version !== pin.dsh.version) {
     problems.push(`DeepSeek Harness is ${install.dsh.version}, and this Fieldbook is pinned to ${pin.dsh.version}.`)
@@ -343,7 +348,7 @@ async function installCheck(install: InstallRecord, pin: PinJson | undefined): P
   if (problems.length > 0) return check('install', 'fail', 'The install is not as Fieldbook put it.', ...problems, ...fixes)
   const installed = `Fieldbook ${install.core.version ?? VERSION}, Node ${install.node.version}, DeepSeek Harness ${install.dsh.version}`
   if (nodeProblems === undefined) {
-    return check('install', 'warn', `Installed as pinned: ${installed}. Whether Node is whole cannot be told: ${nodeDir} has no list of its files, which setup.sh writes when it unpacks Node.`, "Run setup.sh from Fieldbook's release bundle again: it unpacks Node anew, with the list.")
+    return check('install', 'warn', `Installed as pinned: ${installed}. Whether Node is whole cannot be told: ${nodeDir} has no list of its files, which ${BOOTSTRAP} writes when it unpacks Node.`, `Run ${BOOTSTRAP} from Fieldbook's release bundle again: it unpacks Node anew, with the list.`)
   }
   return check('install', 'ok', `Installed as pinned, and whole: ${installed}`)
 }
@@ -583,6 +588,12 @@ async function windowsSandboxChecks(io: Io, paths: FieldbookPaths, install: Inst
   try {
     personSid = currentUserSid(sandbox.koffi)
     groupSid = localGroupSid(sandbox.koffi, WINDOWS_SANDBOX_GROUP)
+    // Both accounts, as setup's record has them: one removed by hand, or made anew, is gone or has another SID.
+    for (const name of [WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_NET_ACCOUNT]) {
+      const sid = localAccountSid(sandbox.koffi, name)
+      if (sid === undefined) problems.push(`the account ${name} is gone`)
+      else if (registry !== undefined && registry.accountSids.length > 0 && !registry.accountSids.includes(sid)) problems.push(`the account ${name} was made anew since setup`)
+    }
   } catch (error) {
     problems.push(`Windows' calls (koffi) could not be made, or the group ${WINDOWS_SANDBOX_GROUP} is gone: ${messageOf(error)}`)
   }

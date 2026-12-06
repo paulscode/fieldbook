@@ -21,6 +21,8 @@ export interface PathEnvironment {
   readonly XDG_RUNTIME_DIR?: string | undefined
   /** On Windows: the person's local application data (`C:\Users\<name>\AppData\Local`), where Fieldbook lives. */
   readonly LOCALAPPDATA?: string | undefined
+  /** On Windows: the person's profile folder, which a FIELDBOOK_HOME must be in. */
+  readonly USERPROFILE?: string | undefined
 }
 
 export interface PathOptions {
@@ -142,12 +144,20 @@ export function fieldbookPaths(env: PathEnvironment, options: PathOptions = {}):
  * `bin\fieldbook.cmd`, which setup puts on the person's own PATH.
  */
 function windowsPaths(env: PathEnvironment, home: string | undefined): FieldbookPaths {
+  const onDrive = (path: string): boolean => /^[A-Za-z]:\\/.test(path) && win32.isAbsolute(path)
   let root = home
   if (root !== undefined) {
-    if (!win32.isAbsolute(root) || !/^[A-Za-z]:\\/.test(win32.normalize(root))) throw new Error(`FIELDBOOK_HOME must be an absolute path on a drive, such as C:\\fieldbook (found "${root}").`)
+    if (!onDrive(root)) throw new Error(`FIELDBOOK_HOME must be an absolute path on a drive, such as C:\\Users\\you\\fieldbook (found "${root}").`)
+    // Inside the person's profile only, for now: a folder elsewhere (C:\fieldbook, D:\...) takes the permissions of
+    // the folder it is made in, which commonly let every account of the computer read it, and change what is in it.
+    const profile = env.USERPROFILE
+    const inside = (path: string, folder: string): boolean => path.toLowerCase().startsWith(`${win32.normalize(folder).replace(/\\+$/, '').toLowerCase()}\\`)
+    if (profile === undefined || !onDrive(profile) || !inside(win32.normalize(root), profile)) {
+      throw new Error(`FIELDBOOK_HOME must be a folder in your profile folder (${profile ?? '%USERPROFILE%'}), such as ${profile === undefined ? 'C:\\Users\\you' : profile}\\fieldbook, on Windows: a folder elsewhere would let other accounts of this computer read Fieldbook's files (found "${root}").`)
+    }
   } else {
     const local = nonEmpty(env.LOCALAPPDATA)
-    if (local === undefined || !win32.isAbsolute(local)) throw new Error('Fieldbook cannot tell where your local application data is: the LOCALAPPDATA variable is not set to a folder.')
+    if (local === undefined || !onDrive(local)) throw new Error('Fieldbook cannot tell where your local application data is: the LOCALAPPDATA variable is not set to a folder on a drive.')
     root = win32.join(local, 'Fieldbook')
   }
   root = win32.normalize(root).replace(/(?<=.{3})\\+$/, '')

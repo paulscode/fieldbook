@@ -134,9 +134,12 @@ export async function stopChild(child: ChildProcess, timeoutMs: number): Promise
   if (child.exitCode !== null || child.signalCode !== null) return 'stopped'
   const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()))
   if (process.platform === 'win32' && child.pid !== undefined) {
-    // No signal to ask it to stop with: its whole tree ended at once.
+    // No signal to ask it to stop with: its whole tree ended at once (taskkill /F is TerminateProcess, immediate). Should
+    // taskkill not end it (it could not open the process), the child itself is ended, and waited for a few seconds more.
     await killTree(child.pid)
-    await exited
+    if (await settlesWithin(exited, 5000)) return 'killed'
+    child.kill()
+    await settlesWithin(exited, 5000)
     return 'killed'
   }
   child.kill('SIGTERM')
@@ -150,6 +153,17 @@ export async function stopChild(child: ChildProcess, timeoutMs: number): Promise
   child.kill('SIGKILL')
   await exited
   return 'killed'
+}
+
+/** Whether a promise settles within the time. */
+async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms)
+  })
+  const settled = await Promise.race([promise.then(() => true), late])
+  clearTimeout(timer)
+  return settled
 }
 
 /**

@@ -14,7 +14,7 @@ import { parseWindowsProcesses } from '../src/processes.ts'
 import { bootstrapHolder, LOCK_HOLDER_VARIABLE } from '../src/setup-lock.ts'
 import { windowsBuild, windowsVersionLine, isOnPath } from '../src/system.ts'
 import { userPathScript } from '../src/windows-path.ts'
-import { parseSandboxRegistry, setUpWindowsSandbox } from '../src/windows-setup.ts'
+import { parseSandboxRegistry, removeWindowsSandbox, setUpWindowsSandbox } from '../src/windows-setup.ts'
 import type { ProgramResult, WindowsSandboxFinding, WindowsSandboxSetup } from '../src/windows-setup.ts'
 
 const PERSON = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
@@ -68,7 +68,12 @@ describe('the fieldbook command on Windows', () => {
     expect(script).toContain("$key.GetValueKind('Path')")
     expect(script).toContain("[Environment]::SetEnvironmentVariable('FIELDBOOK_PATH_CHANGED', $null, 'User')")
     expect(() => userPathScript('C:\\a;b', 'add')).toThrow()
-    expect(userPathScript('C:\\x', 'remove')).toContain('DeleteValue')
+    // Taking it off keeps every other part, empty ones too, and removes the value only where setup made it.
+    const remove = userPathScript('C:\\x', 'remove')
+    expect(remove).toContain("$left = @($raw -split ';' | Where-Object { $_ -eq '' -or -not (& $same $_) })")
+    expect(remove).toContain('-and $false) { $key.DeleteValue')
+    expect(userPathScript('C:\\x', 'remove-value')).toContain('-and $true) { $key.DeleteValue')
+    expect(userPathScript('C:\\x', 'add')).toContain("if ($made) { 'created' } else { 'changed' }")
   })
 
   it('is on PATH in any case, with or without a backslash at its end', () => {
@@ -126,6 +131,7 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
     const ran: string[] = []
     const backend: AclBackend = { read: () => Promise.resolve('D:(A;;FA;;;SY)'), write: () => Promise.resolve() }
     let groupNow = group
+    let accountsNow = group === undefined ? [] : ['S-1-5-21-1-2-3-1005', 'S-1-5-21-1-2-3-1006']
     const run = (file: string, args: readonly string[]): Promise<ProgramResult> => {
       const encoded = args[args.indexOf('-EncodedCommand') + 1]
       const decoded = encoded === undefined || args.indexOf('-EncodedCommand') === -1 ? '' : Buffer.from(encoded, 'base64').toString('utf16le')
@@ -137,7 +143,8 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
         ran.push('elevated -Install')
         if (elevatedCode === 0) {
           groupNow = GROUP
-          record = `    PersonSid    REG_SZ    ${PERSON}\r\n    AccountSids    REG_MULTI_SZ    S-1-5-21-1-2-3-1005\r\n`
+          accountsNow = ['S-1-5-21-1-2-3-1005', 'S-1-5-21-1-2-3-1006']
+          record = `    PersonSid    REG_SZ    ${PERSON}\r\n    AccountSids    REG_MULTI_SZ    S-1-5-21-1-2-3-1005\\0S-1-5-21-1-2-3-1006\r\n`
         }
         return Promise.resolve({ code: elevatedCode, stdout: '' })
       }
@@ -166,7 +173,7 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
       dryRun: false,
       confirm: () => Promise.resolve(true),
       say: { ok: (text) => said.push(`ok ${text}`), warn: (text) => said.push(`warn ${text}`), note: (text) => said.push(`note ${text}`), detail: (text) => said.push(`detail ${text}`) },
-      native: { personSid: () => PERSON, groupSid: () => groupNow, accountSids: () => ['S-1-5-21-1-2-3-1005'], backend: () => backend },
+      native: { personSid: () => PERSON, groupSid: () => groupNow, accountSids: () => accountsNow, backend: () => backend },
     }
     return { paths, ran, said, setup }
   }
@@ -197,6 +204,15 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
   })
 
   // The scripts are written and run by Windows paths: on Windows only (CI's windows job).
+  it.runIf(process.platform === 'win32')('sets it up again where an account was removed by hand', async () => {
+    const first = computer({ group: undefined })
+    await setUpWindowsSandbox(first.setup, before)
+    const again = computer({ record: `    PersonSid    REG_SZ    ${PERSON}\r\n    AccountSids    REG_MULTI_SZ    S-1-5-21-1-2-3-1005\\0S-1-5-21-1-2-3-1006\r\n` })
+    await setUpWindowsSandbox({ ...again.setup, previous: { windowsRunner: '', koffi: '', groupSid: GROUP }, native: { ...again.setup.native!, accountSids: () => ['S-1-5-21-1-2-3-1005'] } }, before)
+    expect(again.ran).toContain('elevated -Install')
+  })
+
+  // The scripts are written and run by Windows paths: on Windows only (CI's windows job).
   it.runIf(process.platform === 'win32')('sets it up again where the group was made anew since install.json', async () => {
     const first = computer({ group: undefined })
     await setUpWindowsSandbox(first.setup, before)
@@ -205,7 +221,7 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
     expect(again.ran).toContain('elevated -Install')
   })
 
-  it.runIf(process.platform === 'win32')("refuses, without a prompt, where it is set up for another person on this computer", async () => {
+  it("refuses, without a prompt and without writing anything, where it is set up for another person on this computer", async () => {
     const { ran, setup } = computer({ record: '    PersonSid    REG_SZ    S-1-5-21-1111111111-2222222222-3333333333-1077\r\n    AccountSids    REG_MULTI_SZ    S-1-5-21-1-2-3-1005\r\n' })
     const { finding } = await setUpWindowsSandbox(setup, before)
     expect(finding.kind).toBe('refused')
@@ -225,5 +241,83 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
     const refused: WindowsSandboxFinding = { windowsSandbox: true, kind: 'refused', why: 'no Secondary Logon', unusable: {} }
     expect((await setUpWindowsSandbox(setup, refused)).finding).toBe(refused)
     expect(ran).toEqual([])
+  })
+})
+
+describe("uninstall's taking away of the sandbox, with Windows' programs and calls stood in for", () => {
+  let root = ''
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'fieldbook-windows-remove-'))
+  })
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  /** A home with a folder granted to the sandbox, setup's record naming `owner`, and what each program was asked. */
+  async function home({ owner = PERSON, readFails = false }: { owner?: string; readFails?: boolean } = {}) {
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: root }, { platform: process.platform })
+    const ids = { groupSid: GROUP, personSid: PERSON, projectSid: 'S-1-4-1-2-2' }
+    const project = { folder: 'C:\\p', real: 'C:\\p', ids, root: [`(A;OICI;0x1301bf;;;${GROUP})`], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }
+    mkdirSync(paths.stateDir, { recursive: true })
+    writeFileSync(accessRecordFile(paths.stateDir), JSON.stringify({ v: 1, projects: [project], reads: [] }))
+    const ran: string[] = []
+    const run = (file: string, args: readonly string[]): Promise<ProgramResult> => {
+      const encoded = args[args.indexOf('-EncodedCommand') + 1]
+      const decoded = encoded === undefined || args.indexOf('-EncodedCommand') === -1 ? '' : Buffer.from(encoded, 'base64').toString('utf16le')
+      if (file.endsWith('reg.exe')) {
+        ran.push('reg query')
+        return Promise.resolve({ code: 0, stdout: `    PersonSid    REG_SZ    ${owner}\r\n    AccountSids    REG_MULTI_SZ    S-1-5-21-1-2-3-1005\r\n` })
+      }
+      if (decoded.includes('WindowsIdentity]::GetCurrent()')) {
+        ran.push('whoami')
+        return Promise.resolve({ code: 0, stdout: `${PERSON}\r\n` })
+      }
+      if (decoded.includes('-Verb RunAs')) {
+        // The elevated PowerShell's own command, encoded again inside this one.
+        const inner = /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(decoded)?.[1]
+        const innerText = inner === undefined ? '' : Buffer.from(inner, 'base64').toString('utf16le')
+        ran.push(`elevated ${innerText.includes(`-PersonSid '${PERSON}'`) ? 'with' : 'without'} -PersonSid`)
+        return Promise.resolve({ code: 0, stdout: '' })
+      }
+      ran.push('person')
+      return Promise.resolve({ code: 0, stdout: '' })
+    }
+    const backend: AclBackend = {
+      read: () => (readFails ? Promise.reject(new Error('access denied')) : Promise.resolve(`D:(A;OICI;0x1301bf;;;${GROUP})(A;;FA;;;SY)`)),
+      write: () => Promise.resolve(),
+    }
+    const native = { personSid: () => PERSON, groupSid: () => GROUP, accountSids: () => [], backend: () => backend }
+    const say = { ok: () => undefined, warn: () => undefined, note: () => undefined, detail: () => undefined }
+    return { paths, ran, context: { paths, env: {}, run, systemRoot: 'C:\\Windows', dshDir: 'C:\\fb\\dsh' as string | undefined, say, native } }
+  }
+
+  it('leaves the accounts where the grants could not even be tried (no DeepSeek Harness, so no koffi): a problem', async () => {
+    const { ran, context } = await home()
+    const removed = await removeWindowsSandbox({ ...context, dshDir: undefined })
+    expect(removed.problems.join(' ')).toMatch(/could not be taken back.*not installed/)
+    expect(removed.problems.join(' ')).toMatch(/accounts were left/)
+    expect(ran).toEqual(['reg query'])
+  })
+
+  it('leaves the accounts where a grant could not be taken back, and keeps the passwords', async () => {
+    const { ran, context } = await home({ readFails: true })
+    const removed = await removeWindowsSandbox(context)
+    expect(removed.problems.join(' ')).toMatch(/could not be taken back \(C:\\p: access denied\)/)
+    expect(ran).toEqual(['reg query'])
+  })
+
+  // The scripts are written and run by Windows paths: on Windows only (CI's windows job).
+  it.runIf(process.platform === 'win32')("takes the grants back, then runs the elevated undo told whose the accounts are", async () => {
+    const { ran, context } = await home()
+    const removed = await removeWindowsSandbox(context)
+    expect(removed.problems).toEqual([])
+    expect(ran).toEqual(['reg query', 'whoami', 'elevated with -PersonSid', 'person', 'person'])
+  })
+
+  it.runIf(process.platform === 'win32')("leaves another person's accounts, and runs no elevated step", async () => {
+    const { ran, context } = await home({ owner: 'S-1-5-21-1111111111-2222222222-3333333333-1077' })
+    const removed = await removeWindowsSandbox(context)
+    expect(removed.done.join(' ')).toMatch(/another person/)
+    expect(ran).not.toContain('elevated with -PersonSid')
   })
 })

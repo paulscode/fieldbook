@@ -21,10 +21,14 @@ import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, nodeFilesSha256, readLauncher, readOwnPin } from '../core.ts'
 import { checkDshInstall, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { checkNodeFiles, nodeDirOf } from '../node-files.ts'
-import { installRunner } from '../windows-setup.ts'
+import { grantWindowsReadsAgain, installRunner } from '../windows-setup.ts'
 import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
 import { processSignals } from '../signals.ts'
 import { Report, tilde } from '../report.ts'
+
+
+/** The bootstrap a person runs from the release bundle: setup.cmd on Windows, setup.sh elsewhere. */
+const BOOTSTRAP = process.platform === 'win32' ? 'setup.cmd' : 'setup.sh'
 
 export const UPDATE_HELP = `fieldbook update: check that what is installed is what this Fieldbook's pin says, and repair it
 
@@ -39,8 +43,8 @@ The lists find damage, not a change made by a program running as you, which coul
   --dry-run   say what would be repaired; change nothing
 
 Exit code 0 when everything is as the pin says (now); 3 when Fieldbook is not set up; 11 when Node is damaged
-(run setup.sh from the release bundle again) or DeepSeek Harness could not be installed; 16 when the fieldbook
-command could not be written; 1 for anything else.
+(run setup.sh, or setup.cmd on Windows, from the release bundle again) or DeepSeek Harness could not be
+installed; 16 when the fieldbook command could not be written; 1 for anything else.
 `
 
 export async function updateCommand(argv: readonly string[], io: Io): Promise<number> {
@@ -90,7 +94,7 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
   })
   if (install === null) return EXIT.failed
   if (install === undefined) {
-    report.fail('Fieldbook is not set up on this computer.', "Run setup.sh from Fieldbook's release bundle.")
+    report.fail('Fieldbook is not set up on this computer.', `Run ${BOOTSTRAP} from Fieldbook's release bundle.`)
     return EXIT.notSetUp
   }
   const source = coreSource(io.script)
@@ -102,7 +106,7 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
     return EXIT.install
   }
   if (install.core.version !== undefined && install.core.version !== VERSION) {
-    report.fail(`Fieldbook ${install.core.version} is installed, and this is Fieldbook ${VERSION}.`, `To use ${VERSION}, run setup.sh from its release bundle: it installs it beside the other.`)
+    report.fail(`Fieldbook ${install.core.version} is installed, and this is Fieldbook ${VERSION}.`, `To use ${VERSION}, run ${BOOTSTRAP} from its release bundle: it installs it beside the other.`)
     return EXIT.failed
   }
   const repaired: string[] = []
@@ -115,17 +119,17 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
     // A version that is no folder's name: no copy of Fieldbook's.
   }
   if (!ownNode) {
-    report.fail(`install.json names a Node that is not Fieldbook's own copy (${install.node.path}), so update runs nothing with it.`, "Run setup.sh from Fieldbook's release bundle again: it writes install.json anew.")
+    report.fail(`install.json names a Node that is not Fieldbook's own copy (${install.node.path}), so update runs nothing with it.`, `Run ${BOOTSTRAP} from Fieldbook's release bundle again: it writes install.json anew.`)
     return EXIT.install
   }
   // Node: it runs this, so it cannot be put right from here.
   const nodeProblems = install.node.version === pin.node.version ? await checkNodeFiles(nodeDirOf(install.node.path), nodeFilesSha256(pin)) : [`it is ${install.node.version}, and the pin says ${pin.node.version}`]
   if (nodeProblems !== undefined && nodeProblems.length > 0) {
-    report.fail(`Fieldbook's copy of Node is not as the pin says: ${nodeProblems.join(' ')}`, "Run setup.sh from Fieldbook's release bundle again: it installs Node anew, then everything else.")
+    report.fail(`Fieldbook's copy of Node is not as the pin says: ${nodeProblems.join(' ')}`, `Run ${BOOTSTRAP} from Fieldbook's release bundle again: it installs Node anew, then everything else.`)
     return EXIT.install
   }
   if (nodeProblems === undefined) {
-    report.warn(`Whether Node ${install.node.version} is whole cannot be told: it has no list of its files.`, "Run setup.sh from Fieldbook's release bundle again: it unpacks Node anew, with the list.")
+    report.warn(`Whether Node ${install.node.version} is whole cannot be told: it has no list of its files.`, `Run ${BOOTSTRAP} from Fieldbook's release bundle again: it unpacks Node anew, with the list.`)
   } else report.ok(`Node ${install.node.version}, whole`)
 
   // The core and its pin files, exactly as built.
@@ -133,7 +137,7 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
   try {
     core = await installCore(paths, source, VERSION, { dryRun })
   } catch (error) {
-    report.fail(`Fieldbook's core could not be installed: ${error instanceof Error ? error.message : String(error)}`, "Run setup.sh from Fieldbook's release bundle again.")
+    report.fail(`Fieldbook's core could not be installed: ${error instanceof Error ? error.message : String(error)}`, `Run ${BOOTSTRAP} from Fieldbook's release bundle again.`)
     return EXIT.install
   }
   if (core.changed) say(report, dryRun, `Fieldbook's core ${VERSION} and its pin files`, repaired)
@@ -161,6 +165,13 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
       return EXIT.install
     }
     say(report, false, `DeepSeek Harness ${pin.dsh.version}`, repaired)
+    // Windows: the sandbox's group read DeepSeek Harness through an entry on its folder, which went with the old
+    // install: given again (with the rest of the sandbox's permissions, as setup gives them each run).
+    if (install.sandbox !== null && isWindowsSandboxRecord(install.sandbox)) {
+      const regranted = await grantWindowsReadsAgain(paths, env, { nodeDir: paths.nodeDir(install.node.version), dshDir: root })
+      if (regranted === undefined) report.ok("The sandbox may read DeepSeek Harness again")
+      else report.warn(`The sandbox may not read the DeepSeek Harness just installed: ${regranted}`, 'Run fieldbook setup again: it gives the sandbox its permissions anew.')
+    }
   }
 
   // install.json, where it names other files than these.

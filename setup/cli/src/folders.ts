@@ -30,15 +30,18 @@ export const BOOTSTRAP_MADE_VARIABLE = 'FIELDBOOK_BOOTSTRAP_MADE'
 export function outerFolders(paths: FieldbookPaths, env: NodeJS.ProcessEnv): string[] {
   const own = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir]
   // The home folder: HOME, or on Windows the profile folder.
-  const homeVariable = env['HOME'] ?? (process.platform === 'win32' ? env['USERPROFILE'] : undefined)
-  const home = homeVariable !== undefined && isAbsolute(homeVariable) ? normalize(homeVariable) : undefined
+  const windows = process.platform === 'win32'
+  const homeVariable = windows ? (env['USERPROFILE'] ?? env['HOME']) : env['HOME']
+  const home = homeVariable !== undefined && isAbsolute(homeVariable) ? normalize(homeVariable).replace(/(.)[\\/]$/, '$1') : undefined
   const found = new Set<string>()
   const climb = (from: string): void => {
     for (let folder = from; folder !== dirname(folder); folder = dirname(folder)) found.add(folder)
   }
   for (const folder of own) climb(dirname(folder))
   climb(dirname(paths.binLink))
-  const inside = (folder: string, outer: string): boolean => folder === outer || folder.startsWith(outer.endsWith(sep) ? outer : `${outer}${sep}`)
+  // Windows compares names in any case.
+  const key = (path: string): string => (windows ? path.toLowerCase() : path)
+  const inside = (folder: string, outer: string): boolean => key(folder) === key(outer) || key(folder).startsWith(key(outer.endsWith(sep) ? outer : `${outer}${sep}`))
   return [...found]
     .filter((folder) => !own.some((ours) => inside(folder, ours)))
     .filter((folder) => home === undefined || !inside(home, folder))

@@ -152,6 +152,9 @@ export function bootstrapCommand(scriptPath: string, sha256: string, args: reado
   return [
     "$ErrorActionPreference = 'Stop'",
     "$ProgressPreference = 'SilentlyContinue'",
+    // Its output, read by the fieldbook command, in UTF-8 (Windows PowerShell 5.1 writes the console's code page, which
+    // spoils a name or a path outside it). Only ever run with its output piped, so no console's code page changes.
+    '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
     // Modules from PowerShell's own folder only: the person's Documents\WindowsPowerShell\Modules comes first otherwise,
     // and a cmdlet the script calls would load from there.
     "$env:PSModulePath = Join-Path $PSHOME 'Modules'",
@@ -198,6 +201,7 @@ export function elevatedLaunch(run: ScriptRun, request: ElevatedRequest): string
   const inner = [...POWERSHELL_OPTIONS, '-WindowStyle', 'Hidden', '-EncodedCommand', encodePowerShell(bootstrapCommand(run.scriptPath, run.sha256, elevatedArguments(request)))].join(' ')
   const outer = [
     "$ProgressPreference = 'SilentlyContinue'",
+    '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
     'try {',
     `  $p = Start-Process -FilePath ${quoted(run.powershell)} -ArgumentList ${quoted(inner)} -Verb RunAs -WindowStyle Hidden -Wait -PassThru`,
     '  exit $p.ExitCode',

@@ -94,7 +94,7 @@ export function appleToolsInstalled(): boolean {
  * may write to them), and Apple's /usr/bin/git only where the command line tools are installed.
  */
 export function gitSearch(platform: NodeJS.Platform = process.platform, toolsInstalled: () => boolean = appleToolsInstalled, env: NodeJS.ProcessEnv = process.env): { folders: readonly string[]; trusted: (path: string) => Promise<boolean>; program?: string } {
-  if (platform === 'win32') return { folders: windowsGitFolders(env), trusted: (path) => isTrustedWindowsPath(path), program: 'git.exe' }
+  if (platform === 'win32') return { folders: windowsGitFolders(env), trusted: (path) => isTrustedGitForWindows(path), program: 'git.exe' }
   if (platform !== 'darwin') return { folders: GIT_FOLDERS, trusted: (path) => isTrustedPath(path) }
   return { folders: MACOS_GIT_FOLDERS.filter((folder) => folder !== '/usr/bin' || toolsInstalled()), trusted: (path) => isTrustedPath(path, { writableGroup: MACOS_ADMIN_GID }) }
 }
@@ -186,7 +186,8 @@ export function windowsSecurityTrusted(sddl: string, personSid: string | undefin
     if (!ok(ownerSid)) return false
     const { dacl } = parseSddl(sddl)
     if (dacl === null) return false
-    return dacl.aces.every((ace) => ace.type !== 'A' || ace.flags.includes('IO') || ok(ace.sid) || ace.sid === 'S-1-3-4' || (ace.mask !== undefined && (ace.mask & rights) === 0))
+    // Deny entries and those for what is in a folder alone do not count; an allow of another kind than `A` fails.
+    return dacl.aces.every((ace) => ['D', 'OD', 'XD'].includes(ace.type) || ace.flags.includes('IO') || (ace.type === 'A' && (ok(ace.sid) || ace.sid === 'S-1-3-4' || (ace.mask !== undefined && (ace.mask & rights) === 0))))
   } catch {
     return false
   }
@@ -209,6 +210,21 @@ export async function isTrustedWindowsPath(path: string, reader = windowsSecurit
     if (at === win32.dirname(at)) return true
     rights = rights === FILE_CHANGING ? NEAREST_FOLDER_CHANGING : FOLDER_CHANGING
   }
+}
+
+/**
+ * Git for Windows' cmd\\git.exe starts its mingw64\\bin\\git.exe (or the arm64 one), which is what runs: both chains
+ * must be trusted, where the second is there.
+ */
+async function isTrustedGitForWindows(path: string): Promise<boolean> {
+  if (!(await isTrustedWindowsPath(path))) return false
+  const root = win32.dirname(win32.dirname(path))
+  for (const bin of ['mingw64', 'clangarm64', 'mingw32']) {
+    const inner = win32.join(root, bin, 'bin', 'git.exe')
+    const there = await access(inner).then(() => true, () => false)
+    if (there && !(await isTrustedWindowsPath(inner))) return false
+  }
+  return true
 }
 
 /** Whether `2.43.0` (or `2.43.0.windows.1`) is OLDEST_GIT or newer. */

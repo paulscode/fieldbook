@@ -56,15 +56,20 @@ export function checkOwnerOnly(path: string, stats: Stats, rule: ModeRule, { pla
 
 /**
  * Who, besides the person, may reach Fieldbook's files on Windows: SYSTEM and the Administrators (and the owner's own
- * rights), and the computer's built-in Administrator account (SDDL's LA, a SID ending in -500: GitHub's runners give it
- * the profile's folders), who is an administrator anyway.
+ * rights), and this computer's built-in Administrator account (RID 500: GitHub's runners give it the profile's folders),
+ * who is an administrator anyway. That one is known by this computer's own SID (the reader gives it), or by SDDL's
+ * alias LA where the reader left that (which names this computer's, by definition); a -500 of another computer's or a
+ * domain's SID is not trusted.
  */
 const WINDOWS_TRUSTED = new Set(['S-1-5-18', 'S-1-5-32-544', 'S-1-3-4', 'LA'])
 
-/** Whether a SID is one of WINDOWS_TRUSTED's, the built-in Administrator account by its number too. */
-function trustedOnWindows(sid: string): boolean {
-  return WINDOWS_TRUSTED.has(sid) || /^S-1-5-21(-\d+){3}-500$/.test(sid)
+/** Whether a SID is one of WINDOWS_TRUSTED's, or this computer's built-in Administrator by its number. */
+function trustedOnWindows(sid: string, machineSid: string | undefined): boolean {
+  return WINDOWS_TRUSTED.has(sid) || (machineSid !== undefined && sid === `${machineSid.toUpperCase()}-500`)
 }
+
+/** The ACE types that deny (an allow of any other kind than `A`, an object or callback one, is not trusted). */
+const DENY_TYPES = new Set(['D', 'OD', 'XD'])
 
 /**
  * The rights that reach a file's content or its security: reading or listing it, any write, appending, its extended
@@ -78,9 +83,9 @@ const REACHING_RIGHTS = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x40 | 0x100 | 0x10000 | 
  * Whether a file's security, as SDDL with its owner and DACL (`O:…D:…`), lets nobody but the person, SYSTEM and the
  * Administrators read or change it: its owner is one of them, its DACL is there (no DACL lets everyone in), and no entry
  * that applies to it allows another account a right that reaches it (REACHING_RIGHTS). Deny entries and entries for
- * what is in a folder alone (inherit-only) do not count.
+ * what is in a folder alone (inherit-only) do not count; an allow entry of another kind than `A`, or no owner, fails.
  */
-export function judgeWindowsSecurity(sddl: string, personSid: string): AccessCheck {
+export function judgeWindowsSecurity(sddl: string, personSid: string, machineSid?: string): AccessCheck {
   let owner: string | undefined
   try {
     owner = /(?:^|\))O:(S-[0-9-]+|[A-Z]{2})/i.exec(sddl)?.[1]
@@ -88,10 +93,12 @@ export function judgeWindowsSecurity(sddl: string, personSid: string): AccessChe
     if (security.dacl === null) return { kind: 'refused', what: 'has no access control list, so every account may read and change it' }
     const person = personSid.toUpperCase()
     const ownerSid = owner === undefined ? undefined : normalSid(owner)
-    if (ownerSid !== undefined && ownerSid !== person && !trustedOnWindows(ownerSid)) return { kind: 'refused', what: `belongs to another account (${ownerSid})` }
+    if (ownerSid === undefined) return { kind: 'refused', what: 'has no owner that can be told' }
+    if (ownerSid !== person && !trustedOnWindows(ownerSid, machineSid)) return { kind: 'refused', what: `belongs to another account (${ownerSid})` }
     for (const ace of security.dacl.aces) {
-      if (ace.type !== 'A' || ace.flags.includes('IO')) continue
-      if (ace.sid === person || trustedOnWindows(ace.sid)) continue
+      if (DENY_TYPES.has(ace.type) || ace.flags.includes('IO')) continue
+      if (ace.type !== 'A') return { kind: 'refused', what: `has an entry of a kind Fieldbook does not judge (${ace.type}), so who may reach it cannot be told` }
+      if (ace.sid === person || trustedOnWindows(ace.sid, machineSid)) continue
       if (ace.mask === undefined || (ace.mask & REACHING_RIGHTS) !== 0) return { kind: 'refused', what: `may be read or changed by another account (${ace.sid}), as its permissions say` }
     }
     return { kind: 'ok' }
@@ -101,18 +108,25 @@ export function judgeWindowsSecurity(sddl: string, personSid: string): AccessChe
 }
 
 /** How a process reads a path's owner and DACL as SDDL on Windows, and the person's SID: set by useWindowsSecurity. */
-let windowsSecurity: { readonly read: (path: string) => string; readonly personSid: string } | undefined
+let windowsSecurity: WindowsSecurity | undefined
+
+/** How a process reads a path's owner and DACL, the person's SID, and this computer's own SID where known. */
+export interface WindowsSecurity {
+  readonly read: (path: string) => string
+  readonly personSid: string
+  readonly machineSid?: string | undefined
+}
 
 /**
  * Say how this process reads a file's security on Windows (acl-native.ts's readOwnerAndDacl, with koffi from
  * Fieldbook's copy of dsh) and who the person is: checkWindowsAccess checks from then on. `undefined` stops it.
  */
-export function useWindowsSecurity(security: { readonly read: (path: string) => string; readonly personSid: string } | undefined): void {
+export function useWindowsSecurity(security: WindowsSecurity | undefined): void {
   windowsSecurity = security
 }
 
 /** How this process reads security on Windows, where it has said (useWindowsSecurity); undefined otherwise. */
-export function windowsSecurityReader(): { readonly read: (path: string) => string; readonly personSid: string } | undefined {
+export function windowsSecurityReader(): WindowsSecurity | undefined {
   return windowsSecurity
 }
 
@@ -129,5 +143,5 @@ export function checkWindowsAccess(path: string): AccessCheck {
   } catch (error) {
     return { kind: 'not-checked', what: `could not be checked for who else may read or change it (${error instanceof Error ? error.message : String(error)})` }
   }
-  return judgeWindowsSecurity(sddl, windowsSecurity.personSid)
+  return judgeWindowsSecurity(sddl, windowsSecurity.personSid, windowsSecurity.machineSid)
 }

@@ -345,9 +345,9 @@ export function readOwnerAndDacl(koffiFolder: string, path: string): string {
  * How a process reads who may reach a file (file-access.ts's useWindowsSecurity takes it), with koffi from Fieldbook's
  * copy of dsh, and the person's SID. @throws when koffi cannot be loaded from there.
  */
-export function windowsSecurityFrom(koffiFolder: string): { readonly read: (path: string) => string; readonly personSid: string } {
+export function windowsSecurityFrom(koffiFolder: string): { readonly read: (path: string) => string; readonly personSid: string; readonly machineSid: string | undefined } {
   const personSid = currentUserSid(koffiFolder)
-  return { read: (path) => readOwnerAndDacl(koffiFolder, path), personSid }
+  return { read: (path) => readOwnerAndDacl(koffiFolder, path), personSid, machineSid: machineSid(bindings(koffiFolder)) }
 }
 
 /**

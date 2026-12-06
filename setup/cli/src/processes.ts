@@ -94,6 +94,8 @@ async function processesByPs(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeFolder
  */
 export const WINDOWS_PROCESS_LIST = [
   "$ErrorActionPreference = 'SilentlyContinue'",
+  // UTF-8 out: a program's path or a command line may hold a name outside the console's code page.
+  '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
   '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
   "foreach ($p in @(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\")) {",
   "  $owner = (Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid).Sid",

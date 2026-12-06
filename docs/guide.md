@@ -161,8 +161,9 @@ What is different on Windows:
   `fieldbook-sandboxes`, never as you: they can write only in the session's folder, cannot read your profile
   (Fieldbook's token included), and reach the network only through Fieldbook's proxy. Making those accounts and
   Windows' network filters for them needs an administrator, once: Windows asks for that permission (UAC) during step
-  2. If you are not an administrator, someone who is types their password there. Setup asks again only if the
-  accounts were removed or made anew. The accounts are hidden from the sign-in screen; you see them in Settings →
+  2. If you are not an administrator, someone who is types their password there. Setup asks again only when
+  something of the sandbox is missing or not as it made it: an account or their group removed or made anew, or the
+  passwords Windows keeps for you gone. The accounts are hidden from the sign-in screen; you see them in Settings →
   Accounts → Other users.
 - **One person per computer, for now.** If the sandbox is already set up for another Windows account on this
   computer, setup says so and leaves it as it is; Fieldbook then runs without its sandbox for you (below).

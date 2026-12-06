@@ -80,6 +80,11 @@ export interface InstallRecord {
    * says how to remove it only then, since another program may have put one there.
    */
   readonly apparmorProfile?: boolean
+  /**
+   * Windows: whether setup put the fieldbook command's folder on the person's own Path (`added`), making that value
+   * (`created`, there was none): uninstall takes it off only then, and removes the value only where setup made it.
+   */
+  readonly userPath?: 'added' | 'created'
 }
 
 /**
@@ -345,6 +350,8 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
   }
   const apparmorProfile = record['apparmorProfile']
   if (apparmorProfile !== undefined && typeof apparmorProfile !== 'boolean') throw problem('says whether setup wrote the AppArmor profile by something that is not true or false')
+  const userPath = record['userPath']
+  if (userPath !== undefined && userPath !== 'added' && userPath !== 'created') throw problem("says whether setup changed your Path by something that is not \"added\" or \"created\"")
   return {
     version: 1,
     node: { path: nodePath, version: nodeVersion },
@@ -354,6 +361,7 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
     ...(sandboxProblem === undefined ? {} : { sandboxProblem: { kind: sandboxProblem.kind, message: sandboxProblem.message } }),
     ...(madeFolders === undefined ? {} : { madeFolders: [...(madeFolders as string[])] }),
     ...(apparmorProfile === true ? { apparmorProfile } : {}),
+    ...(userPath === undefined ? {} : { userPath }),
   }
 }
 

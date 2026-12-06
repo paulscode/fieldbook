@@ -22,7 +22,7 @@
 #   21  not x86-64 or arm64                26  the archive could not be unpacked
 #   22  Windows older than 10 version 1809 27  this folder is not a whole release bundle
 #   23  .NET cannot unpack zip archives     28  LOCALAPPDATA or FIELDBOOK_HOME does not say where Fieldbook goes, or
-#   24  the download failed                    FIELDBOOK_HOME is not a folder Fieldbook may use
+#   24  the download failed                    FIELDBOOK_HOME is not a folder Fieldbook may use (one in the profile)
 #   17  another setup is running in this   29  Fieldbook's folders cannot be written (no permission, a full disk)
 #       Fieldbook home (fieldbook setup's own code for it too)
 #
@@ -42,6 +42,11 @@ $WindowsBuildNeeded = 17763
 # The list of Node's files and their SHA-256, beside them, sorted by path (fieldbook doctor and update check it, and
 # its SHA-256 is the pinned one above).
 $Sums = '.fieldbook-sha256sums'
+
+# Where both its outputs are read by a program (the extension's first run), they are written in UTF-8: Windows
+# PowerShell 5.1 writes the console's code page otherwise, which spoils a path with a name outside it. (Not where one
+# is a console: that would change the console's own code page.)
+if ([Console]::IsOutputRedirected -and [Console]::IsErrorRedirected) { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) }
 
 $arguments = @($args | ForEach-Object { [string]$_ })
 $events = $arguments -contains '--events'
@@ -99,6 +104,11 @@ if ($env:FIELDBOOK_HOME) {
   $profileFolder = [Environment]::GetFolderPath('UserProfile').TrimEnd('\')
   if ($profileFolder -ieq $root -or $profileFolder.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) {
     Fail 28 "FIELDBOOK_HOME is $root, your profile folder or a folder that holds it. Fieldbook puts folders named data, config, state, cache and bin there, so it needs a folder of its own: give it a new one, such as $root\fieldbook."
+  }
+  # In the profile only, for now (paths.ts says the same): a folder elsewhere takes the permissions of the folder it is
+  # made in, which commonly let every account of the computer read it.
+  if (-not $root.StartsWith("$profileFolder\", [StringComparison]::OrdinalIgnoreCase)) {
+    Fail 28 "FIELDBOOK_HOME must be a folder in your profile folder ($profileFolder), such as $profileFolder\fieldbook: a folder elsewhere would let other accounts of this computer read Fieldbook's files."
   }
   foreach ($name in @('data', 'config', 'state', 'cache')) {
     $own = Join-Path $root $name
@@ -250,8 +260,11 @@ if ($dryRun -and -not (Whole $nodeDir)) {
   try {
     Download (Join-Path $temp $file)
     Unpack (Join-Path $temp $file) (Join-Path $temp 'node')
+    # 'Continue' around the core: see the hand-over below.
+    $ErrorActionPreference = 'Continue'
     & (Join-Path $temp 'node\node.exe') $core setup @arguments
     $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
   } finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
   exit $code
 }
@@ -341,7 +354,7 @@ try {
       New-Item -ItemType Directory -Force -Path (Join-Path $data 'node'), $cache | Out-Null
       if ($made.Count -gt 0) { [IO.File]::AppendAllText((Join-Path $data 'made-folders'), (($made | ForEach-Object { "$_`n" }) -join ''), (New-Object Text.UTF8Encoding($false))) }
     } catch {
-      Fail 29 "Fieldbook's folders cannot be made in $(Split-Path $data) ($($_.Exception.Message -replace '\s+', ' ')): you may not write there, or the disk is full. Run it where you may write, or give Fieldbook a new folder of its own elsewhere: set FIELDBOOK_HOME=D:\a\folder\you\own\fieldbook."
+      Fail 29 "Fieldbook's folders cannot be made in $(Split-Path $data) ($($_.Exception.Message -replace '\s+', ' ')): you may not write there, or the disk is full. Make room, or give Fieldbook a new folder of its own in your profile folder: set FIELDBOOK_HOME=$([Environment]::GetFolderPath('UserProfile'))\fieldbook."
     }
     if (-not $locked) { TakeLock }
     $archive = Join-Path $cache $file
@@ -359,8 +372,13 @@ try {
   # process is the core's parent), and this lets it go when the core ends.
   $env:FIELDBOOK_BOOTSTRAP_MADE = ($made -join "`n")
   $env:FIELDBOOK_SETUP_LOCK_HOLDER = $me
+  # With 'Continue', not 'Stop', while the core runs: where this script's error output is redirected, Windows PowerShell
+  # 5.1 turns each line the core writes there into an error record, which 'Stop' would make end this script at the
+  # first. The core's own output is not taken in here (not in a function, nor assigned): it goes straight out.
+  $ErrorActionPreference = 'Continue'
   & (Join-Path $nodeDir 'node.exe') $core setup @arguments
   $code = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
 } finally {
   ReleaseLock
   $hasher.Dispose()

@@ -10,7 +10,9 @@
 // without it, or with one it cannot read, it removes nothing unless --clean says to remove what it names anyway. It
 // asks first, or takes --yes; with no terminal to ask on, it needs --yes.
 import { spawn } from 'node:child_process'
-import { existsSync, lstatSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, lstatSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { readdir, rm, rmdir } from 'node:fs/promises'
 import { dirname, join, posix } from 'node:path'
 import {
@@ -51,6 +53,7 @@ import { TOKEN_CA_FILE, TOKEN_FOR_FILE, tokenIsFor } from '../token-host.ts'
 import { APPARMOR_FILE } from '../sandbox.ts'
 import { readSandboxRegistry, removeWindowsSandbox, runProgram } from '../windows-setup.ts'
 import { changeUserPath } from '../windows-path.ts'
+import { quoted } from '../windows-sandbox.ts'
 
 export const UNINSTALL_HELP = `fieldbook uninstall: remove Fieldbook from this computer
 
@@ -250,7 +253,10 @@ async function removeWindows(io: Io, report: Report, paths: FieldbookPaths, inst
       return false
     }
   }
-  const path = await changeUserPath(run, systemRoot, dirname(paths.binLink), 'remove')
+  // Only what setup put there (install.json says), the value itself only where setup made it; without install.json,
+  // the folder (the value stays).
+  if (install !== undefined && install.userPath === undefined) return true
+  const path = await changeUserPath(run, systemRoot, dirname(paths.binLink), install?.userPath === 'created' ? 'remove-value' : 'remove')
   if (path === 'changed') report.ok(`Took ${tilde(dirname(paths.binLink), env)} off your PATH`)
   else if (path === 'failed') report.warn(`${tilde(dirname(paths.binLink), env)} could not be taken off your PATH: remove it in Settings (environment variables, your user's Path).`)
   return true
@@ -513,14 +519,19 @@ function isInsideFolder(path: string, folder: string): boolean {
  * then: a Windows PowerShell of its own, detached, which waits for this process and its parent (a minute at most).
  */
 function removeAfterExit(paths: readonly string[], thenIfEmpty: readonly string[]): void {
-  const list = (items: readonly string[]): string => items.map((item) => `'${item.replace(/'/g, "''")}'`).join(', ')
+  // The paths go in a file of their own (JSON, in the person's temp folder), not on the command line: cmd.exe takes
+  // at most 8191 characters, and the command is base64 of UTF-16. The script removes that file first.
+  const listFile = join(tmpdir(), `fieldbook-uninstall-${randomBytes(8).toString('hex')}.json`)
+  writeFileSync(listFile, JSON.stringify({ paths, thenIfEmpty }), { encoding: 'utf8', mode: 0o600 })
   const script = [
+    `$list = Get-Content -LiteralPath ${quoted(listFile)} -Raw -Encoding UTF8 | ConvertFrom-Json`,
+    `Remove-Item -LiteralPath ${quoted(listFile)} -Force -ErrorAction SilentlyContinue`,
     // This process, and the cmd.exe of fieldbook.cmd where that started it (it reads the file after this ends); a minute
     // at most each.
     `foreach ($id in @(${String(process.pid)}, ${String(process.ppid)})) { try { $p = Get-Process -Id $id -ErrorAction Stop; if ($id -eq ${String(process.pid)} -or $p.ProcessName -eq 'cmd') { [void]$p.WaitForExit(60000) } } catch { } }`,
     'Start-Sleep -Milliseconds 500',
-    `Remove-Item -LiteralPath ${list(paths)} -Recurse -Force -ErrorAction SilentlyContinue`,
-    ...(thenIfEmpty.length === 0 ? [] : [`foreach ($f in @(${list(thenIfEmpty)})) { if ((Test-Path -LiteralPath $f) -and -not (Get-ChildItem -LiteralPath $f -Force)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }`]),
+    'foreach ($f in @($list.paths)) { Remove-Item -LiteralPath $f -Recurse -Force -ErrorAction SilentlyContinue }',
+    'foreach ($f in @($list.thenIfEmpty)) { if ((Test-Path -LiteralPath $f) -and -not (Get-ChildItem -LiteralPath $f -Force)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }',
   ].join('\n')
   const powershell = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
   // Through cmd's start: a Windows PowerShell started detached straight from Node does not run at all (seen on the VM).
