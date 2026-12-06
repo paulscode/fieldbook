@@ -560,14 +560,15 @@ export class NestedGitGuard {
         if (watched.repos.has(relative)) await this.#checkRepo(watched, relative)
         return
       case 'moved':
-        if (outcome.stats.isDirectory() && outcome.notInert !== true) {
+        if (outcome.stats.isDirectory() && outcome.notInert !== true && outcome.unconfirmed !== true) {
           this.#own.add(outcome.key)
           // Its new name may have been watched already, as any folder that came.
           watched.watch.forget(outcome.movedTo)
-        } else if (outcome.notInert === true) {
-          // Its HEAD could not be renamed (something open in it): not taken for the guard's own, so that it is looked at
-          // as any folder shaped like a git directory, and its HEAD moved when it can be.
-          this.#options.log(`nested-git: ${outcome.movedTo} in ${watched.folder} still has its HEAD: looking at it again`)
+        } else if (outcome.stats.isDirectory() || outcome.notInert === true) {
+          // Its HEAD could not be renamed (something open in it), or what was moved could not be looked at after: not
+          // taken for the guard's own, so that it is looked at as any folder shaped like a git directory, and its HEAD
+          // moved when it can be.
+          this.#options.log(`nested-git: ${outcome.movedTo} in ${watched.folder} ${outcome.notInert === true ? 'still has its HEAD' : 'could not be looked at once moved'}: looking at it again`)
           this.#due(watched, `gitdir:${outcome.movedTo}`, () => this.#lookGitDir(watched, outcome.movedTo))
         }
         this.#forgetRepo(watched, relative)

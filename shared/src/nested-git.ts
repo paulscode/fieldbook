@@ -242,19 +242,25 @@ async function giveBack(path: string, bits: number): Promise<boolean> {
   }
 }
 
+/** Whether a mode was given back on the way (openGivingBack): set by the call that changed one. */
+interface Given {
+  changed: boolean
+}
+
 /**
  * Give the folder at `relative` (and any on its way that needs it) back its owner's u+rx through held folders (POSIX:
  * each opened in the one before it, never through a link; openGivingBack).
- * @returns whether it was done.
+ * @returns whether a mode was changed (on the way or of the folder itself): false when none needed to be, or none could.
  */
 function giveBackHeld(files: HeldFiles, folder: string, relative: string): boolean {
   const held: HeldHandle[] = []
+  const given: Given = { changed: false }
   try {
-    held.push(openTopGivingBack(files, folder))
-    for (const part of relative === '' ? [] : relative.split('/')) held.push(openGivingBack(files, held.at(-1) as HeldHandle, part))
-    return true
+    held.push(openTopGivingBack(files, folder, given))
+    for (const part of relative === '' ? [] : relative.split('/')) held.push(openGivingBack(files, held.at(-1) as HeldHandle, part, given))
+    return given.changed
   } catch {
-    return false
+    return given.changed
   } finally {
     closeEvery(held.reverse())
   }
@@ -378,8 +384,10 @@ export type QuarantineOutcome =
   /**
    * Moved aside, to `movedTo` (relative to the project, in the same folder as it was). `notInert`: a folder to be made
    * inert whose HEAD could not be renamed (Windows: something open in it): still a git directory under its new name.
+   * `unconfirmed` (POSIX): what is at the new name could not be looked at after the rename, so it is not known to be
+   * what was looked at (`key` is that one's): not to be taken for the guard's own.
    */
-  | { readonly outcome: 'moved'; readonly movedTo: string; readonly identity: string; readonly key: string; readonly stats: EntryStats; readonly notInert?: true }
+  | { readonly outcome: 'moved'; readonly movedTo: string; readonly identity: string; readonly key: string; readonly stats: EntryStats; readonly notInert?: true; readonly unconfirmed?: true }
   /** Not there any more (or a folder on its way is no longer a folder): nothing to move. */
   | { readonly outcome: 'gone' }
   /** There, and as `keep` says it may be: left as it is. */
@@ -600,7 +608,7 @@ export async function identityInHeld(files: HeldFiles, parent: HeldHandle, name:
  * its owner may not search is given back u+rx by its descriptor. The bits given stay: taking them away again would
  * hide what is in it again (as moveAside's Linux way, openHeld).
  */
-function openGivingBack(files: HeldFiles, above: HeldHandle, name: string): HeldHandle {
+function openGivingBack(files: HeldFiles, above: HeldHandle, name: string, given?: Given): HeldHandle {
   const calls = posixCalls(files)
   let handle: HeldHandle
   try {
@@ -609,20 +617,33 @@ function openGivingBack(files: HeldFiles, above: HeldHandle, name: string): Held
     if (codeOf(error) !== 'EACCES') throw error
     const status = calls.status(above, name)
     if (status.kind !== 'folder') throw error
+    // By its name (a folder its owner may not read cannot be opened to fchmod it on macOS), never through a link; then
+    // looked at again. Another entry put at the name between the two calls (a command's swap) may have been given its
+    // owner's u+rx: its mode before cannot be told any more, so it is not undone (bits on the person's own entry, which a
+    // command running as the person could give it itself), but nothing is opened through it.
     calls.setMode(above, name, (status.mode & 0o7777) | 0o500)
+    if (given !== undefined) given.changed = true
+    if (!sameEntry(calls.status(above, name), status)) throw heldError('ENOENT', `${name} is another folder now`)
     handle = files.openFolder(above, name)
-    if (!sameEntry(calls.statusOf(handle), status)) {
+    let same: boolean
+    try {
+      same = sameEntry(calls.statusOf(handle), status)
+    } catch (statusError) {
+      handle.close()
+      throw statusError
+    }
+    if (!same) {
       handle.close()
       throw heldError('ENOENT', `${name} is another folder now`)
     }
     return handle
   }
-  giveSearch(files, handle)
+  giveSearch(files, handle, given)
   return handle
 }
 
 /** The project's folder itself, held (POSIX); one its owner may not read is given back u+rx through the folder above. */
-function openTopGivingBack(files: HeldFiles, folder: string): HeldHandle {
+function openTopGivingBack(files: HeldFiles, folder: string, given?: Given): HeldHandle {
   let top: HeldHandle
   try {
     top = files.openTop(folder)
@@ -630,21 +651,24 @@ function openTopGivingBack(files: HeldFiles, folder: string): HeldHandle {
     if (codeOf(error) !== 'EACCES' || folder === dirname(folder)) throw error
     const above = files.openTop(dirname(folder))
     try {
-      return openGivingBack(files, above, basename(folder))
+      return openGivingBack(files, above, basename(folder), given)
     } finally {
       above.close()
     }
   }
-  giveSearch(files, top)
+  giveSearch(files, top, given)
   return top
 }
 
 /** A held folder its owner may not search given back u+rx (fchmod). */
-function giveSearch(files: HeldFiles, folder: HeldHandle): void {
+function giveSearch(files: HeldFiles, folder: HeldHandle, given?: Given): void {
   try {
     const calls = posixCalls(files)
     const status = calls.statusOf(folder)
-    if ((status.mode & 0o100) === 0) calls.setModeOf(folder, (status.mode & 0o7777) | 0o500)
+    if ((status.mode & 0o500) !== 0o500) {
+      calls.setModeOf(folder, (status.mode & 0o7777) | 0o500)
+      if (given !== undefined) given.changed = true
+    }
   } catch {
     // Opened all the same: what cannot be searched in it fails as it comes.
   }
@@ -670,26 +694,52 @@ async function moveInHeld(files: HeldFiles, parent: HeldHandle, folder: string, 
     const aside = quarantineName(now, name)
     const moved = await renameHeld(files, parent, name, aside)
     if (moved !== true) return moved === 'gone' ? { outcome: 'gone' } : { outcome: 'left', identity, why: moved.why, ...(moved.transient ? { transient: true as const } : {}) }
-    const after = statusIn(files, parent, aside)
-    if (after !== undefined && !sameEntry(after, status)) {
-      // Another entry than the one looked at was at the name as it was renamed: what `keep` said was not about it.
-      let back = false
-      try {
-        files.rename(parent, aside, name)
-        back = true
-      } catch {
-        // Something is at the name again: the one moved stays aside, as what it is.
-      }
-      if (back) {
+    const movedTo = [...parts, aside].join('/')
+    const makeInert = async (kind: EntryStatus['kind']): Promise<boolean> => (inert && kind === 'folder' ? makeInertHeld(files, parent, aside, join(folder, ...parts, aside), now) : true)
+    let after: EntryStatus | undefined
+    try {
+      after = afterRename(files, parent, aside)
+    } catch {
+      // What was moved cannot be looked at (a command took search away from the folder, and it could not be given
+      // back): moved all the same, as what was looked at, but not confirmed so: not taken for the guard's own.
+      const madeInert = await makeInert(status.kind)
+      return { outcome: 'moved', movedTo, identity, key: keyOfStatus(status), stats: statsOf(status), unconfirmed: true, ...(madeInert ? {} : { notInert: true }) }
+    }
+    if (after === undefined) {
+      // Nothing at the new name: a command moved what was renamed away again at once. Whatever is at the name now is
+      // looked at anew (nothing there: gone, and the watch sees where it went).
+      if (attempt < SWAPPED_TRIES) continue
+      return { outcome: 'left', identity, why: 'It changed each time it was about to be moved. Fieldbook tries again while it watches the folder.', transient: true }
+    }
+    if (!sameEntry(after, status)) {
+      // Another entry than the one looked at was at the name as it was renamed: what `keep` said was not about it. Put
+      // back (never replacing: only something at the name again keeps it aside) and looked at in turn.
+      const back = renameGivingBack(files, parent, aside, name)
+      if (back === true || back === 'gone') {
         if (attempt < SWAPPED_TRIES) continue
         return { outcome: 'left', identity, why: 'It changed each time it was about to be moved. Fieldbook tries again while it watches the folder.', transient: true }
       }
+      if (back.code !== 'EEXIST') return { outcome: 'left', identity, why: `It changed as it was moved, and could not be put back to be looked at: ${back.why}`, transient: true }
+      // Something is at the name again: the one moved stays aside, as what it is.
       status = after
       identity = await identityInHeld(files, parent, aside, after)
     }
-    const stats = statsOf(status)
-    const madeInert = inert && status.kind === 'folder' ? await makeInertHeld(files, parent, aside, join(folder, ...parts, aside), now) : true
-    return { outcome: 'moved', movedTo: [...parts, aside].join('/'), identity, key: keyOfStatus(status), stats, ...(madeInert ? {} : { notInert: true }) }
+    const madeInert = await makeInert(status.kind)
+    return { outcome: 'moved', movedTo, identity, key: keyOfStatus(status), stats: statsOf(status), ...(madeInert ? {} : { notInert: true }) }
+  }
+}
+
+/**
+ * What is at the new name after a rename (POSIX); a held folder a command took search away from meanwhile is given it
+ * back once (fchmod) to look.
+ */
+function afterRename(files: HeldFiles, parent: HeldHandle, aside: string): EntryStatus | undefined {
+  try {
+    return statusIn(files, parent, aside)
+  } catch (error) {
+    if (codeOf(error) !== 'EACCES') throw error
+    giveSearch(files, parent)
+    return statusIn(files, parent, aside)
   }
 }
 
@@ -722,7 +772,7 @@ async function renameHeld(files: HeldFiles, parent: HeldHandle, from: string, to
 }
 
 /** renameHeld on POSIX: u+wx given to the held folder where the rename is refused, its mode put back after. */
-function renameGivingBack(files: HeldFiles, parent: HeldHandle, from: string, to: string): true | 'gone' | { readonly why: string; readonly transient: boolean } {
+function renameGivingBack(files: HeldFiles, parent: HeldHandle, from: string, to: string): true | 'gone' | { readonly why: string; readonly transient: boolean; readonly code?: string } {
   const calls = posixCalls(files)
   const attempt = (): true | 'gone' | Error => {
     try {
@@ -732,7 +782,7 @@ function renameGivingBack(files: HeldFiles, parent: HeldHandle, from: string, to
       return codeOf(error) === 'ENOENT' ? 'gone' : error instanceof Error ? error : new Error(String(error))
     }
   }
-  const failed = (error: Error): { readonly why: string; readonly transient: boolean } => ({ why: `It could not be moved: ${error.message}.`, transient: false })
+  const failed = (error: Error): { readonly why: string; readonly transient: boolean; readonly code?: string } => ({ why: `It could not be moved: ${error.message}.`, transient: false, ...(codeOf(error) === undefined ? {} : { code: codeOf(error) }) })
   const first = attempt()
   if (first === true || first === 'gone') return first
   if (codeOf(first) !== 'EACCES' && codeOf(first) !== 'EPERM') return failed(first)

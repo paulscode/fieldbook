@@ -6,11 +6,11 @@
 import { realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { NestedGitGuard } from '../src/agent/nested-git-guard.ts'
 import type { NestedGitGuardOptions, NestedGitNotice } from '../src/agent/nested-git-guard.ts'
 import { heldError } from '../src/held/held.ts'
-import type { HeldFiles } from '../src/held/held.ts'
+import type { EntryStatus, HeldFiles } from '../src/held/held.ts'
 import { loadKoffi } from '../src/held/koffi.ts'
 import { posixFiles } from '../src/held/posix.ts'
 import { windowsFiles } from '../src/held/windows.ts'
@@ -249,6 +249,143 @@ describe.skipIf(method === undefined || WINDOWS)('moveAside on macOS (and Linux,
     expect(outcome.outcome === 'moved' && outcome.key).toBe(`${moved.dev}:${moved.ino}`)
   })
 
+  /** `files` with its rename (and fstatat) wrapped: `around` runs each rename, given the real one to call. */
+  function wrapped(around: (from: string, to: string, rename: () => void) => void, status?: (name: string, real: () => EntryStatus) => EntryStatus): NoFollowMethod {
+    return {
+      kind: 'at',
+      files: {
+        ...files,
+        rename: (parent, from, to) => around(from, to, () => files.rename(parent, from, to)),
+        status: (parent, name) => (status === undefined ? (files.status as NonNullable<HeldFiles['status']>)(parent, name) : status(name, () => (files.status as NonNullable<HeldFiles['status']>)(parent, name))),
+      },
+    }
+  }
+  const isAside = (name: string): boolean => name.startsWith('.git.fieldbook-quarantine-')
+
+  it.skipIf(ROOT)('puts a swapped-in entry back through a folder its owner may not write in, and asks about it', async () => {
+    await mkdir(join(project, 'a'))
+    await writeFile(join(project, 'a', '.git'), 'gitdir: ../first\n')
+    const seen: string[] = []
+    const outcome = await moveAside(
+      project,
+      'a/.git',
+      async (identity) => {
+        seen.push(identity)
+        if (seen.length === 1) {
+          await rename(join(project, 'a', '.git'), join(project, 'a', 'first'))
+          await writeFile(join(project, 'a', '.git'), 'gitdir: ../second\n')
+          await chmod(join(project, 'a'), 0o555)
+        }
+        return false
+      },
+      { method: how },
+    )
+    expect(seen).toHaveLength(2)
+    expect(outcome).toMatchObject({ outcome: 'moved', identity: seen[1] })
+    expect(statSync(join(project, 'a')).mode & 0o7777).toBe(0o555)
+  })
+
+  it('keeps aside a swapped-in entry it cannot put back because something is at the name again, as what it is', async () => {
+    await plant(join(project, 'a', '.git'))
+    let swapped = false
+    const method = wrapped((from, _to, real) => {
+      if (from === '.git' && !swapped) {
+        // Between the look and the rename: another entry at the name; and right after, yet another.
+        swapped = true
+        renameSync(join(project, 'a', '.git'), join(project, 'a', 'first'))
+        writeFileSync(join(project, 'a', '.git'), 'gitdir: ../second\n')
+        real()
+        writeFileSync(join(project, 'a', '.git'), 'gitdir: ../third\n')
+        return
+      }
+      real()
+    })
+    const keep = vi.fn(() => false)
+    const outcome = await moveAside(project, 'a/.git', keep, { method })
+    expect(keep).toHaveBeenCalledTimes(1)
+    expect(outcome).toMatchObject({ outcome: 'moved', identity: expect.stringMatching(/^file /) })
+    const aside = (await gits(join(project, 'a'))).find(isAside) ?? ''
+    expect(await readFile(join(project, 'a', aside), 'utf8')).toBe('gitdir: ../second\n')
+    expect(outcome.outcome === 'moved' && outcome.stats.isDirectory()).toBe(false)
+  })
+
+  it('says it left a swapped-in entry it could not put back for another reason, and tries again later', async () => {
+    await mkdir(join(project, 'a'))
+    await writeFile(join(project, 'a', '.git'), 'gitdir: ../first\n')
+    const method = wrapped((from, _to, real) => {
+      if (from === '.git') {
+        renameSync(join(project, 'a', '.git'), join(project, 'a', 'first'))
+        writeFileSync(join(project, 'a', '.git'), 'gitdir: ../second\n')
+        real()
+        return
+      }
+      if (isAside(from)) throw heldError('EIO', 'refused')
+      real()
+    })
+    expect(await moveAside(project, 'a/.git', () => false, { method })).toMatchObject({ outcome: 'left', transient: true, why: expect.stringMatching(/could not be put back/) })
+  })
+
+  it('takes nothing for moved when nothing is at the new name after the rename: it looks again', async () => {
+    await mkdir(join(project, 'a'))
+    await writeFile(join(project, 'a', '.git'), 'gitdir: ../first\n')
+    const method = wrapped((from, to, real) => {
+      real()
+      // A command moves what was renamed away again at once.
+      if (from === '.git') renameSync(join(project, 'a', to), join(project, 'a', 'elsewhere'))
+    })
+    const keep = vi.fn(() => false)
+    expect(await moveAside(project, 'a/.git', keep, { method })).toEqual({ outcome: 'gone' })
+    expect(keep).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops after a few swaps, and says it tries again later', async () => {
+    await mkdir(join(project, 'a'))
+    await writeFile(join(project, 'a', '.git'), 'gitdir: ../0\n')
+    let swaps = 0
+    const outcome = await moveAside(
+      project,
+      'a/.git',
+      async () => {
+        swaps += 1
+        await rename(join(project, 'a', '.git'), join(project, 'a', `old-${swaps}`))
+        await writeFile(join(project, 'a', '.git'), `gitdir: ../${swaps}\n`)
+        return false
+      },
+      { method: how },
+    )
+    expect(outcome).toMatchObject({ outcome: 'left', transient: true, why: expect.stringMatching(/changed each time/) })
+    expect(swaps).toBe(3)
+    expect(await gits(join(project, 'a'))).toEqual(['.git'])
+  })
+
+  it.skipIf(ROOT)("gives the folder its mode back when the rename is refused even with write given", async () => {
+    await plant(join(project, 'a', '.git'))
+    await chmod(join(project, 'a'), 0o555)
+    const method = wrapped((from, _to, real) => {
+      if (from === '.git') throw heldError('EACCES', 'refused')
+      real()
+    })
+    expect(await moveAside(project, 'a/.git', () => false, { method })).toMatchObject({ outcome: 'left', why: expect.stringMatching(/EACCES/) })
+    expect(statSync(join(project, 'a')).mode & 0o7777).toBe(0o555)
+  })
+
+  it('says it moved what it looked at when the new name cannot be looked at, makes it inert, and does not take it for its own', async () => {
+    await plant(join(project, 'a', '.git'))
+    const looked = await heldIdentity('a', '.git')
+    const method = wrapped(
+      (_from, _to, real) => real(),
+      (name, real) => {
+        if (isAside(name)) throw heldError('EACCES', 'refused')
+        return real()
+      },
+    )
+    const outcome = await moveAside(project, 'a/.git', () => false, { method, inert: true })
+    expect(outcome).toMatchObject({ outcome: 'moved', identity: looked, unconfirmed: true })
+    expect(outcome.outcome === 'moved' && outcome.notInert).toBeUndefined()
+    const aside = (await gits(join(project, 'a'))).find(isAside) ?? ''
+    expect(await readdir(join(project, 'a', aside))).not.toContain('HEAD')
+  })
+
   it.skipIf(ROOT)('moves a .git out of a folder its owner may not write in, and gives that folder its mode back', async () => {
     await plant(join(project, 'a', '.git'))
     await chmod(join(project, 'a'), 0o555)
@@ -414,7 +551,9 @@ describe.skipIf(method === undefined)('NestedGitGuard, as on macOS and Windows: 
     expect(notices().map((notice) => `${notice.path} ${notice.outcome}`).sort()).toEqual(['mine-bare/config moved', 'mine-bare/hooks/post-checkout moved'])
   })
 
-  it.skipIf(WINDOWS || process.getuid?.() === 0)('looks into a folder that comes unreadable, says so, and moves the HEAD of a git directory in it', async () => {
+  // Not on Linux: Node's recursive watch there is JavaScript that watches each folder itself, and throws (uncaught) on
+  // one it may not read; the guard does not use it on Linux (one inotify watch per folder, nested-git.test.ts).
+  it.skipIf(process.platform !== 'darwin' || process.getuid?.() === 0)('looks into a folder that comes unreadable, says so, and moves the HEAD of a git directory in it', async () => {
     const guard = make()
     await begin(guard)
     await guard.settled()
