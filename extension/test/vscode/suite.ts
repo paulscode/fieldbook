@@ -30,6 +30,12 @@ const OK: InstallVerdict = {
 /** Fieldbook as a person's computer has it once set up: the first run is not shown (the suites use a home of their own). */
 const SET_UP = async (): Promise<{ installed: boolean; connected: boolean; recorded: boolean }> => ({ installed: true, connected: true, recorded: true })
 
+/** A Fieldbook home of a test's own (on Windows it must be in the profile, which USERPROFILE names: the runner's TEMP is). */
+function homeOf(home: string): { paths: ReturnType<typeof fieldbookPaths>; env: NodeJS.ProcessEnv } {
+  const env = { FIELDBOOK_HOME: home, ...(process.platform === 'win32' ? { USERPROFILE: process.env['USERPROFILE'], LOCALAPPDATA: process.env['LOCALAPPDATA'] } : {}) }
+  return { paths: fieldbookPaths(env), env }
+}
+
 async function until(check: () => boolean, what: string, timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (!check()) {
@@ -566,7 +572,7 @@ const tests: [string, () => Promise<void>][] = [
       else writeFileSync(join(home, 'bin', 'fieldbook'), `#!/bin/sh\nprintf '%s\\n' "$*" > ${shellQuote(ran)}\n`, { mode: 0o755 })
       const testing = api.testing
       assert.ok(testing)
-      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined, paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }) })
+      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined, paths: () => homeOf(home) })
       const before = vscode.window.terminals.length
       await vscode.commands.executeCommand('fieldbook.runDoctor')
       await until(() => vscode.window.terminals.some((terminal) => terminal.name === 'Fieldbook doctor'), 'the terminal')
@@ -602,7 +608,7 @@ const tests: [string, () => Promise<void>][] = [
         backend: () => fake,
         findInstall: async () => ({ kind: 'not-installed' }),
         monitor: async () => undefined,
-        paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }),
+        paths: () => homeOf(home),
         spawnSetup,
       })
       await vscode.commands.executeCommand('fieldbook.panel.focus')
@@ -647,7 +653,7 @@ const tests: [string, () => Promise<void>][] = [
         return { onLine: () => undefined, stop: () => undefined, exited: Promise.resolve(0) }
       }
       const home = join(process.env['FIELDBOOK_TEST_SCRATCH'] ?? tmpdir(), 'connect-home')
-      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined, spawnSetup, paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }) })
+      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined, spawnSetup, paths: () => homeOf(home) })
       await vscode.commands.executeCommand('fieldbook.connectServer')
       // Drawn as this host has it: offered to be left, which a first run begun unconnected (an earlier test's) is not.
       await until(() => panelState(testing.messages.sent)?.firstRun?.leave !== undefined, 'the first run at its Connect step')
@@ -676,7 +682,7 @@ const tests: [string, () => Promise<void>][] = [
       assert.ok(testing)
       // A Fieldbook home of the test's own, not set up: never the tester's own configuration.
       const home = join(process.env['FIELDBOOK_TEST_SCRATCH'] ?? tmpdir(), 'privacy-home')
-      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined, paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }) })
+      testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined, paths: () => homeOf(home) })
       await vscode.commands.executeCommand('fieldbook.showPrivacy')
       await until(() => panelState(testing.messages.sent)?.privacyPanel?.checkedAt !== undefined, 'the privacy panel drawn')
       const drawn = panelState(testing.messages.sent)?.privacyPanel

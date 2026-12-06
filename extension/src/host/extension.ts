@@ -6,6 +6,7 @@ import type { HostMessage } from '../shared/bridge.ts'
 import type { Mode } from '../shared/model.ts'
 import { noIcons } from '../shared/text.ts'
 import { GatewayBackend } from './backend/gateway-backend.ts'
+import { methodWithKoffi } from '@fieldbook/shared'
 import { openAgent } from './backend/connection.ts'
 import { FieldbookHost } from './host.ts'
 import type { HostSetup } from './host.ts'
@@ -62,6 +63,8 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     backend: (install, paths, env) => new GatewayBackend({ paths, env, open: (signal) => openAgent(paths, install.supervisor, signal), log: (line) => log.info(line) }),
     // Fieldbook's setup as the extension carries it (dist/setup/, the release bundle's), for the first run in the panel.
     spawnSetup: spawnSetup(vscode.Uri.joinPath(context.extensionUri, 'dist', 'setup', 'setup.sh').fsPath),
+    // VS Code's tests on macOS and Windows have no install to take koffi from: the folder CI unpacked it into.
+    ...(context.extensionMode === vscode.ExtensionMode.Test && (process.env['FIELDBOOK_TEST_KOFFI'] ?? '') !== '' ? { noFollow: async () => methodWithKoffi(process.env['FIELDBOOK_TEST_KOFFI'] ?? '') } : {}),
   }
   const testing = context.extensionMode === vscode.ExtensionMode.Test
   const messages = { sent: [] as HostMessage[], received: [] as unknown[] }

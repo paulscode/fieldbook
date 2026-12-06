@@ -255,6 +255,8 @@ export interface HostSetup {
   readonly privacyCheck?: (paths: FieldbookPaths, env: NodeJS.ProcessEnv) => Promise<PrivacyCheck>
   /** Where the server's name leads, for the privacy panel (the default looks it up). */
   readonly addressReach?: (host: string) => Promise<AddressReach>
+  /** How a name is reached without a link on the way (attach): the install's (noFollowMethodFor) unless given. */
+  readonly noFollow?: () => Promise<NoFollowMethod>
   /** Windows' "Forget this folder", asked of the agent: forgetWindowsFolder unless given. */
   readonly forgetFolder?: (paths: FieldbookPaths, folder: string) => Promise<ForgetOutcome>
 }
@@ -1539,7 +1541,10 @@ export class FieldbookHost {
     } catch {
       return { path: live, label: shownPath(path), exists: false, before }
     }
-    const throughLink = status.isSymbolicLink() || (await realPathOf(dirname(live))) !== join(folder, ...path.split('/').slice(0, -1))
+    // Both sides real paths: on Windows the folder VS Code names may be spelt otherwise (an 8.3 short name, a drive
+    // letter in lower case) than Windows names it.
+    const realFolder = (await realPathOf(folder)) ?? folder
+    const throughLink = status.isSymbolicLink() || (await realPathOf(dirname(live))) !== join(realFolder, ...path.split('/').slice(0, -1))
     if (throughLink) {
       const where = status.isSymbolicLink() ? await readlink(live).catch(() => undefined) : undefined
       const note = where === undefined ? 'This file is reached through a link now: Fieldbook does not open where it leads.' : `This is a link now, to ${showControls(where)}: Fieldbook does not open where it leads.`
@@ -3872,6 +3877,7 @@ export class FieldbookHost {
    * and Windows the system's calls through koffi from Fieldbook's copy of dsh (none before setup put it there).
    */
   async #noFollow(): Promise<NoFollowMethod> {
+    if (this.#setup.noFollow !== undefined) return this.#setup.noFollow()
     return this.#paths === undefined ? noFollowMethod() : noFollowMethodFor(this.#paths.installJson)
   }
 
