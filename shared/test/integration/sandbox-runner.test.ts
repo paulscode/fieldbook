@@ -12,7 +12,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
-import { sandboxFolders, sandboxRunnerCommand } from '../../src/sandbox-runner.ts'
+import { socketsFileText } from '../../src/agent/install.ts'
+import { FOLDER_LINE, LISTED_ONE_BY_ONE, sandboxFolders, sandboxRunnerCommand } from '../../src/sandbox-runner.ts'
 
 /**
  * bwrap's own arguments as dsh 0.2.2-rc.5 builds them (dsh-sandbox-local, bwrapProfileArgs): with a project folder
@@ -633,6 +634,50 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     if (process.getuid?.() !== 0) expect(await tryIt()).toEqual(refused)
     rmSync(list)
   })
+
+  it("hides a long list of sockets, folder by folder where it can: bwrap takes 9000 arguments at most, three a socket", async () => {
+    /** Listen on `count` sockets, each in a folder of its own in `folder`; they close with the others after the tests. */
+    const make = async (folder: string, count: number): Promise<string[]> => {
+      const made: string[] = []
+      for (let i = 0; i < count; i += 1) {
+        const socket = join(folder, String(i), 's')
+        mkdirSync(dirname(socket), { recursive: true })
+        const listening = createServer((connection) => connection.end())
+        sockets.push(listening)
+        await new Promise<void>((resolve) => listening.listen(socket, resolve))
+        made.push(socket)
+      }
+      return made
+    }
+    const many = join(root, 'many')
+    const few = join(root, 'few')
+    const lots = await make(many, 3100)
+    const some = await make(few, LISTED_ONE_BY_ONE)
+    const other = join(root, 'other project')
+    const inOther = await make(join(other, 'sockets'), 20)
+    writeFileSync(join(many, 'note'), 'a file beside the sockets\n')
+    const list = join(root, 'long-list')
+    writeFileSync(list, socketsFileText([...lots, ...some, ...inOther, foundSocket()]), { mode: 0o600 })
+    expect(readFileSync(list, 'utf8').split('\n').filter((line) => line.startsWith(FOLDER_LINE))).toEqual([few, many, join(other, 'sockets')].map((folder) => `${FOLDER_LINE}${folder}`))
+    const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home: homeFolder(), socketsFile: list, network: 'ask' })
+    const reach = [process.execPath, '-e', "for (const p of process.argv.slice(1)) { const s = require('net').connect(p); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => console.log(e.code)) }"]
+    const tryIt = (projectFolder: string, ...targets: string[]): Promise<Run> => run(shell, [...rest, ...dshArguments(projectFolder), '--', ...reach, ...targets])
+    // One by one, the 3,100 would be 9,300 arguments: bwrap refuses that many. Folder by folder, the command runs, and
+    // nothing in those folders is there, the other files neither; the socket on its own is /dev/null as before.
+    const started = Date.now()
+    const whole = await tryIt(project(), lots[0] ?? '', lots[3099] ?? '', some[0] ?? '', foundSocket())
+    expect(whole).toEqual({ status: 0, stdout: 'ENOENT\nENOENT\nENOENT\nECONNREFUSED\n', stderr: '' })
+    expect(Date.now() - started).toBeLessThan(30_000)
+    expect(await run(shell, [...rest, ...dshArguments(project()), '--', 'sh', '-c', 'ls -A "$1"; test -e "$2" || echo gone', 'sh', many, join(many, 'note')])).toEqual({ status: 0, stdout: 'gone\n', stderr: '' })
+    // A folder that holds the project is not hidden whole: its sockets are hidden one by one, and the project stays.
+    const inside = join(few, 'project')
+    mkdirSync(inside)
+    expect(await tryIt(inside, some[0] ?? '', some[LISTED_ONE_BY_ONE - 1] ?? '')).toEqual({ status: 0, stdout: 'ECONNREFUSED\nECONNREFUSED\n', stderr: '' })
+    expect(await run(shell, [...rest, ...dshArguments(inside), '--', 'sh', '-c', 'echo written > "$1/f" && cat "$1/f"', 'sh', inside])).toEqual({ status: 0, stdout: 'written\n', stderr: '' })
+    // Nor one in a folder commands may write in: commands keep the project's files.
+    expect(await tryIt(other, inOther[0] ?? '')).toEqual({ status: 0, stdout: 'ECONNREFUSED\n', stderr: '' })
+    expect(await tryIt(project(), inOther[0] ?? '')).toEqual({ status: 0, stdout: 'ENOENT\n', stderr: '' })
+  }, 240_000)
 
   it('ask: a connection to a port on this computer fails', async () => {
     const result = await sandboxed('ask', dshArguments(project()), [...CONNECT, String(port)])

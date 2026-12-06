@@ -45,7 +45,9 @@
 //   `fieldbook doctor` fill with what `findReachableSockets` finds on this computer, and write into a file of the data
 //   folder the script reads at each start (so that one they add needs no new patch). Each where it is a socket when the
 //   command starts; any other socket outside /run and /tmp stays in reach, one made after the last search until
-//   doctor searches again;
+//   doctor searches again. A long list (LISTED_ONE_BY_ONE) also names the folders that hold many of its sockets, and
+//   the script hides each such folder whole where that hides none of dsh's mounts nor Fieldbook's folders: bwrap takes
+//   9000 arguments at most, and some thousands of sockets one by one would have every command fail;
 // - before those, each folder on the way to one of Fieldbook's own that is in a folder commands may write in (a
 //   session in the home folder: ~/.config, ~/.local/share), mounted on itself, so that no command can rename or remove
 //   it: one that moved ~/.config aside would have the next command find no ~/.config/fieldbook to hide, and read it
@@ -309,6 +311,43 @@ const READLINK_PATHS = ['/usr/bin/readlink', '/bin/readlink', '/run/current-syst
  */
 const BASH_PATHS = ['/usr/bin/bash', '/bin/bash', '/run/current-system/sw/bin/bash', '/run/current-system/profile/bin/bash']
 
+/**
+ * A long list of sockets is not all mounted over one by one: bwrap takes 9000 arguments at most, and each socket takes
+ * three, so a computer with some thousands of them (a shared TMPDIR full of programs' leftover sockets) would have every
+ * command fail. From LISTED_ONE_BY_ONE sockets on, each folder holding SOCKETS_TO_HIDE_FOLDER or more of them (the
+ * deepest such, and none below one already chosen) is listed too, on a line of its own starting with FOLDER_LINE; the
+ * script then hides that folder whole (an empty folder in its place, where sockets made later are hidden too) instead
+ * of each socket in it, unless that would hide one of dsh's mounts, the home folder or one of Fieldbook's, or it is in a
+ * folder commands may write in: then each socket in it is hidden as before. Its other files are hidden with it.
+ */
+export const LISTED_ONE_BY_ONE = 256
+export const SOCKETS_TO_HIDE_FOLDER = 16
+export const FOLDER_LINE = 'folder '
+
+/**
+ * The folders to hide whole for a list of sockets (absolute paths), as LISTED_ONE_BY_ONE says: none for a short list;
+ * never / nor a folder at the top of it.
+ */
+export function socketFoldersToHide(sockets: readonly string[]): string[] {
+  const unique = [...new Set(sockets)]
+  if (unique.length < LISTED_ONE_BY_ONE) return []
+  const under = new Map<string, string[]>()
+  for (const socket of unique) {
+    for (let folder = posix.dirname(socket); folder.split('/').length > 2; folder = posix.dirname(folder)) under.set(folder, [...(under.get(folder) ?? []), socket])
+  }
+  const depth = (folder: string): number => folder.split('/').length
+  const chosen: string[] = []
+  const covered = new Set<string>()
+  for (const [folder, held] of [...under].sort(([a], [b]) => depth(b) - depth(a) || (a < b ? -1 : a > b ? 1 : 0))) {
+    if (chosen.some((done) => isInside(folder, done))) continue
+    const left = held.filter((socket) => !covered.has(socket))
+    if (left.length < SOCKETS_TO_HIDE_FOLDER) continue
+    chosen.push(folder)
+    for (const socket of held) covered.add(socket)
+  }
+  return chosen.sort()
+}
+
 /** The name the script runs under, its $0: in its messages and in the list of processes. */
 const SCRIPT_NAME = 'fieldbook-sandbox'
 
@@ -480,7 +519,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     "IFS=' '",
     '# A line break, to split the list of sockets at.',
     "nl='",
-    "'; listed=''; pins=$nl",
+    "'; listed=''; folders=''; pins=$nl",
     "# Every descriptor the script was given but 0, 1, 2 and dsh's 7 is closed before anything else: one that whatever",
     '# started dsh left open without close-on-exec would reach the command, as bwrap passes on all it has. Those from 3',
     '# to 9 the shell closes; those above 9, which a POSIX sh cannot name, bash closes as it starts bwrap (as bash -p,',
@@ -507,13 +546,14 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     'fi',
     "# Where dsh's arguments end; which of its mounts are into a folder made empty below, to be made again; and which",
     '# let commands write, to keep some files in them read-only. Each by the place of its option among the arguments.',
-    "n=$#; d=0; j=0; at=0; writes=0; again=''; writable=''",
+    "n=$#; d=0; j=0; at=0; writes=0; again=''; writable=''; mounts=''",
     'for a do',
     '  j=$((j + 1))',
     '  if [ $at -gt 0 ]; then',
     '    if [ $j = $((at + 2)) ]; then',
     `      case $a in ${emptied.flatMap((folder) => [folder, `${folder}/*`]).join(' | ')}) again="$again $at" ;; esac`,
     '      if [ $writes = 1 ]; then writable="$writable $at"; fi',
+    '      mounts="$mounts $at"',
     '      at=0',
     '    fi',
     '    continue',
@@ -593,7 +633,7 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
           '  exit 126',
           'fi',
           "while IFS= read -r s <&3 || [ -n \"$s\" ]; do",
-          '  case $s in /*) listed="$listed$s$nl" ;; esac',
+          `  case $s in /*) listed="$listed$s$nl" ;; '${FOLDER_LINE}'/*) folders="$folders\${s#'${FOLDER_LINE}'}$nl" ;; esac`,
           'done',
           'exec 3<&-',
         ]),
@@ -601,11 +641,49 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     ...(listFile === undefined
       ? []
       : [
-          "# Then /dev/null in place of each socket of the list that is a socket now.",
+          '# Then each folder the list names to hide whole, where it is now, as an empty folder: not where that would hide',
+          "# one of dsh's mounts (one that is that folder or in it), the home folder or one of Fieldbook's (a folder that is",
+          '# that folder or holds it), nor in a folder commands may write in. bwrap takes 9000 arguments at most: a long list',
+          '# of sockets, one by one, would pass that.',
+          "whole=''",
           'set -f',
           'IFS=$nl',
+          'for g in $folders; do',
+          "  IFS=' '",
+          '  if ! real "$g" || [ ! -d "$r" ] || [ "$r" = / ]; then continue; fi',
+          "  ok=1",
+          '  for p in $mounts; do',
+          '    eval "v=\\${$((m + p + 2))}"',
+          '    while [ -n "$v" ] && [ $ok = 1 ]; do',
+          '      if [ "$v" -ef "$r" ]; then ok=0; fi',
+          '      v=${v%/*}',
+          '    done',
+          '  done',
+          `  for v in ${guarded.join(' ')}; do`,
+          '    while [ -n "$v" ] && [ $ok = 1 ]; do',
+          '      if [ "$v" -ef "$r" ]; then ok=0; fi',
+          '      v=${v%/*}',
+          '    done',
+          '  done',
+          '  for p in $writable; do',
+          '    eval "from=\\${$((m + p + 1))}"',
+          '    v=$r',
+          '    while [ -n "$v" ] && [ $ok = 1 ]; do',
+          '      if [ "$v" -ef "$from" ]; then ok=0; fi',
+          '      v=${v%/*}',
+          '    done',
+          '  done',
+          '  if [ $ok = 1 ]; then set -- "$@" --tmpfs "$r"; whole=$whole$r$nl; fi',
+          '  IFS=$nl',
+          'done',
+          "# Then /dev/null in place of each socket of the list that is a socket now, but for those in a folder hidden whole.",
           'for s in $listed; do',
-          '  if [ -S "$s" ] && real "$s"; then set -- "$@" --ro-bind /dev/null "$r"; fi',
+          '  if [ -S "$s" ] && real "$s"; then',
+          '    for w in $whole; do',
+          '      case $r in "$w"/*) continue 2 ;; esac',
+          '    done',
+          '    set -- "$@" --ro-bind /dev/null "$r"',
+          '  fi',
           'done',
           "IFS=' '",
           'set +f',

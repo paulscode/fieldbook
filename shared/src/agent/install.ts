@@ -15,7 +15,7 @@ import type { FieldbookPaths } from '../paths.ts'
 import { PIN_FILES, pinDigestOf, readPinBytes } from '../pin.ts'
 import { NotPlainFileError, readPlainFile } from '../plain-file.ts'
 import type { SandboxRunner } from '../rows.ts'
-import { sandboxFolders } from '../sandbox-runner.ts'
+import { FOLDER_LINE, sandboxFolders, socketFoldersToHide } from '../sandbox-runner.ts'
 import { seatbeltFolders } from '../seatbelt-runner.ts'
 import type { SeatbeltRunnerOptions } from '../seatbelt-runner.ts'
 import { PIN_DIGEST } from './pin-digest.ts'
@@ -200,8 +200,9 @@ export function socketsFileOf(paths: Pick<FieldbookPaths, 'dataDir'>): string {
 export function socketsFileText(sockets: readonly string[]): string {
   // Each with where it leads now, links followed, when that is elsewhere: the list is written when the agent starts,
   // and a command that removes a link of the person's on the way would otherwise leave the socket in reach there.
-  const lines = sockets.filter(listableSocket).flatMap((socket) => [socket, realPath(socket)])
-  return [...new Set(lines.filter(listableSocket))].map((socket) => `${socket}\n`).join('')
+  const lines = [...new Set(sockets.filter(listableSocket).flatMap((socket) => [socket, realPath(socket)]).filter(listableSocket))]
+  // And, for a long list, the folders that hold many of them, which the script hides whole where it can.
+  return [...lines, ...socketFoldersToHide(lines).map((folder) => `${FOLDER_LINE}${folder}`)].map((line) => `${line}\n`).join('')
 }
 
 /** Whether a socket can be a line of the file: an absolute path on one line. */

@@ -9,7 +9,7 @@
 IFS=' '
 # A line break, to split the list of sockets at.
 nl='
-'; listed=''; pins=$nl
+'; listed=''; folders=''; pins=$nl
 # Every descriptor the script was given but 0, 1, 2 and dsh's 7 is closed before anything else: one that whatever
 # started dsh left open without close-on-exec would reach the command, as bwrap passes on all it has. Those from 3
 # to 9 the shell closes; those above 9, which a POSIX sh cannot name, bash closes as it starts bwrap (as bash -p,
@@ -36,13 +36,14 @@ if [ -n "$above" ]; then
 fi
 # Where dsh's arguments end; which of its mounts are into a folder made empty below, to be made again; and which
 # let commands write, to keep some files in them read-only. Each by the place of its option among the arguments.
-n=$#; d=0; j=0; at=0; writes=0; again=''; writable=''
+n=$#; d=0; j=0; at=0; writes=0; again=''; writable=''; mounts=''
 for a do
   j=$((j + 1))
   if [ $at -gt 0 ]; then
     if [ $j = $((at + 2)) ]; then
       case $a in /tmp | /tmp/* | /run | /run/*) again="$again $at" ;; esac
       if [ $writes = 1 ]; then writable="$writable $at"; fi
+      mounts="$mounts $at"
       at=0
     fi
     continue

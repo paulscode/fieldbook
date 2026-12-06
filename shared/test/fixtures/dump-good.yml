@@ -217,7 +217,7 @@
 
         nl='
 
-        '; listed=''; pins=$nl
+        '; listed=''; folders=''; pins=$nl
 
         # Every descriptor the script was given but 0, 1, 2 and dsh's 7 is
         closed before anything else: one that whatever
@@ -261,7 +261,7 @@
         # let commands write, to keep some files in them read-only. Each by the
         place of its option among the arguments.
 
-        n=$#; d=0; j=0; at=0; writes=0; again=''; writable=''
+        n=$#; d=0; j=0; at=0; writes=0; again=''; writable=''; mounts=''
 
         for a do
           j=$((j + 1))
@@ -269,6 +269,7 @@
             if [ $j = $((at + 2)) ]; then
               case $a in /tmp | /tmp/* | /run | /run/*) again="$again $at" ;; esac
               if [ $writes = 1 ]; then writable="$writable $at"; fi
+              mounts="$mounts $at"
               at=0
             fi
             continue
