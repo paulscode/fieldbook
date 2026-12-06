@@ -16,6 +16,8 @@
 // stopped on that ground.
 import type { Koffi, NativeFunction } from '../held/koffi.ts'
 import { koffiFolderOf, loadKoffi } from '../held/koffi.ts'
+import { fieldbookPaths } from '../paths.ts'
+import { readInstall } from './install.ts'
 
 /** What processes.ts asks of Windows. */
 export interface WindowsProcessCalls {
@@ -215,8 +217,6 @@ export async function windowsProcesses(): Promise<WindowsProcessCalls | undefine
   if (calls !== undefined || process.platform !== 'win32') return calls
   if (Date.now() - failedAt < RETRY_MS) return undefined
   try {
-    // Loaded here, not at the top: install.ts and paths.ts would otherwise be loaded by everything processes.ts serves.
-    const [{ readInstall }, { fieldbookPaths }] = await Promise.all([import('./install.ts'), import('../paths.ts')])
     const install = await readInstall(fieldbookPaths(process.env).installJson)
     if (install !== undefined) useWindowsProcessesOf(install.dsh.root)
   } catch {
