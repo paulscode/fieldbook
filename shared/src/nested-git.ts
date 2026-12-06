@@ -825,6 +825,8 @@ function renameFolderGivingBack(files: HeldFiles, parent: HeldHandle, from: stri
   try {
     looked = statusIn(files, parent, from)
     if (looked === undefined || looked.kind !== 'folder' || (looked.mode & 0o200) !== 0) return undefined
+    // Looked at, then given u+w by its name: the same window openGivingBack accepts (another entry put at the name
+    // between the two gains at most u+w, its owner's own bit, on an entry of the project).
     calls.setMode(parent, from, (looked.mode & 0o7777) | 0o200)
   } catch {
     return undefined

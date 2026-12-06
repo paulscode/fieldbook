@@ -3,7 +3,7 @@
 // own calls (`nt`), and on macOS (and Linux, for the tests) with the *at calls (`at`) through the same code, with koffi
 // from a pinned dsh install (FIELDBOOK_TEST_KOFFI, its node_modules/koffi folder; FIELDBOOK_REQUIRE_KOFFI makes a
 // missing one a failure). The rest of the guard is nested-git.test.ts's.
-import { realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -307,6 +307,55 @@ describe.skipIf(method === undefined || WINDOWS)('moveAside on macOS (and Linux,
     const aside = (await gits(join(project, 'a'))).find(isAside) ?? ''
     expect(await readFile(join(project, 'a', aside), 'utf8')).toBe('gitdir: ../second\n')
     expect(outcome.outcome === 'moved' && outcome.stats.isDirectory()).toBe(false)
+  })
+
+  /** As macOS 15 renames: never a folder its owner may not write in (in the project's folder `a`). */
+  const asMacos15 = (from: string): void => {
+    const stats = statSync(join(project, 'a', from), { throwIfNoEntry: false })
+    if (stats?.isDirectory() === true && (stats.mode & 0o200) === 0) throw heldError('EACCES', `rename ${from}`)
+  }
+
+  it.skipIf(ROOT)('gives a folder it gave u+w its mode back when the rename still fails', async () => {
+    await plant(join(project, 'a', '.git'))
+    await chmod(join(project, 'a', '.git'), 0o555)
+    const before = statSync(join(project, 'a')).mode & 0o7777
+    const modes: number[] = []
+    const method = wrapped((from) => {
+      modes.push(statSync(join(project, 'a', from)).mode & 0o7777)
+      throw heldError('EACCES', `rename ${from}`)
+    })
+    expect(await moveAside(project, 'a/.git', () => false, { method, inert: true })).toMatchObject({ outcome: 'left', why: expect.stringMatching(/EACCES/) })
+    // Tried as it was, with its folder given u+wx, then with u+w of its own: and given its mode back.
+    expect(modes).toEqual([0o555, 0o555, 0o755])
+    expect(statSync(join(project, 'a', '.git')).mode & 0o7777).toBe(0o555)
+    expect(statSync(join(project, 'a')).mode & 0o7777).toBe(before)
+  })
+
+  it.skipIf(ROOT)('puts back a swapped-in folder its owner may not write in where the system will not rename one (macOS 15), and moves it in turn', async () => {
+    await mkdir(join(project, 'a'))
+    await writeFile(join(project, 'a', '.git'), 'gitdir: ../first\n')
+    let swapped = false
+    const method = wrapped((from, _to, real) => {
+      if (from === '.git' && !swapped) {
+        // Between the look and the rename: a repository's folder, made read-only, at the name.
+        swapped = true
+        renameSync(join(project, 'a', '.git'), join(project, 'a', 'first'))
+        mkdirSync(join(project, 'a', '.git', 'objects'), { recursive: true })
+        mkdirSync(join(project, 'a', '.git', 'refs'))
+        writeFileSync(join(project, 'a', '.git', 'HEAD'), 'ref: refs/heads/main\n')
+        chmodSync(join(project, 'a', '.git'), 0o555)
+      }
+      asMacos15(from)
+      real()
+    })
+    const keep = vi.fn(() => false)
+    const outcome = await moveAside(project, 'a/.git', keep, { method, inert: true })
+    expect(keep).toHaveBeenCalledTimes(2)
+    expect(outcome).toMatchObject({ outcome: 'moved', identity: expect.stringMatching(/^folder /) })
+    const aside = (await gits(join(project, 'a'))).find(isAside) ?? ''
+    expect(statSync(join(project, 'a', aside)).mode & 0o7777).toBe(0o555)
+    expect(await readdir(join(project, 'a', aside))).not.toContain('HEAD')
+    expect(await gits(join(project, 'a'))).toEqual([aside])
   })
 
   it('says it left a swapped-in entry it could not put back for another reason, and tries again later', async () => {
