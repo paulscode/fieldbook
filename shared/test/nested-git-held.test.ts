@@ -1,10 +1,10 @@
-// The watch for a planted repository as it works on Windows (W5c): moves through the system's handle-relative calls
-// (held/), one watch of the whole tree, folders read by their paths. Run on Windows with Windows' own calls (`nt`), and
-// on Linux and macOS with their *at calls (`at`) through the same code, with koffi from a pinned dsh install
-// (FIELDBOOK_TEST_KOFFI, its node_modules/koffi folder; FIELDBOOK_REQUIRE_KOFFI makes a missing one a failure). The rest
-// of the guard is nested-git.test.ts's.
+// The watch for a planted repository as it works on macOS (M2) and Windows (W5c): moves through the system's
+// handle-relative calls (held/), one watch of the whole tree, folders read by their paths. Run on Windows with Windows'
+// own calls (`nt`), and on macOS (and Linux, for the tests) with the *at calls (`at`) through the same code, with koffi
+// from a pinned dsh install (FIELDBOOK_TEST_KOFFI, its node_modules/koffi folder; FIELDBOOK_REQUIRE_KOFFI makes a
+// missing one a failure). The rest of the guard is nested-git.test.ts's.
 import { realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { NestedGitGuard } from '../src/agent/nested-git-guard.ts'
@@ -14,7 +14,7 @@ import type { HeldFiles } from '../src/held/held.ts'
 import { loadKoffi } from '../src/held/koffi.ts'
 import { posixFiles } from '../src/held/posix.ts'
 import { windowsFiles } from '../src/held/windows.ts'
-import { looksLikeGitDir, moveAside, QUARANTINE_README } from '../src/nested-git.ts'
+import { identityInHeld, identityOf, looksLikeGitDir, moveAside, openFolder, QUARANTINE_README } from '../src/nested-git.ts'
 import type { NoFollowMethod } from '../src/no-follow.ts'
 import { testFolder } from './test-folder.ts'
 
@@ -38,8 +38,16 @@ beforeEach(async () => {
   await mkdir(project)
 })
 afterEach(async () => {
+  // A test that took permissions away from folders may have failed before giving them back.
+  if (!WINDOWS) await chmodTree(root)
   await rm(root, { recursive: true, force: true })
 })
+
+/** Every folder under `folder` given back its owner's u+rwx. */
+async function chmodTree(folder: string): Promise<void> {
+  await chmod(folder, 0o755).catch(() => undefined)
+  for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) if (entry.isDirectory()) await chmodTree(join(folder, entry.name))
+}
 
 /** A repository's folder as a command would plant it, with a configuration that names a program. */
 async function plant(folder: string): Promise<void> {
@@ -138,6 +146,143 @@ describe.skipIf(method === undefined)('moveAside, through held folders', () => {
   })
 })
 
+describe.skipIf(method === undefined || WINDOWS)('moveAside on macOS (and Linux, through the same calls): the very entry in the held folder', () => {
+  const how = method as NoFollowMethod
+  const files = (method as { files: HeldFiles } | undefined)?.files as HeldFiles
+  const ROOT = process.getuid?.() === 0
+
+  /** identityInHeld of `name` in `relative`, held. */
+  function heldIdentity(relative: string, name: string): Promise<string> {
+    const top = files.openTop(project)
+    const folder = relative === '' ? top : files.openFolder(top, relative)
+    const status = files.status?.(folder, name)
+    if (status === undefined) throw new Error('no status')
+    return identityInHeld(files, folder, name, status).finally(() => {
+      folder.close()
+      top.close()
+    })
+  }
+
+  it('makes the identity a reading by path makes of the same entry: a file, an empty one, a folder, a link', async () => {
+    await mkdir(join(project, 'd'))
+    await writeFile(join(project, 'd', 'f'), 'gitdir: ../elsewhere\n')
+    await writeFile(join(project, 'd', 'empty'), '')
+    await mkdir(join(project, 'd', 'sub'))
+    await symlink('../elsewhere', join(project, 'd', 'l'))
+    for (const name of ['f', 'empty', 'sub', 'l']) {
+      const path = join(project, 'd', name)
+      expect(await heldIdentity('d', name)).toBe(await identityOf(path, await lstat(path)))
+    }
+  })
+
+  it.skipIf(ROOT)('makes the same identity of a file its owner may not read', async () => {
+    await mkdir(join(project, 'd'))
+    await writeFile(join(project, 'd', 'f'), '[core]\n', { mode: 0o000 })
+    const path = join(project, 'd', 'f')
+    const identity = await heldIdentity('d', 'f')
+    expect(identity).toMatch(/ \? /)
+    expect(identity).toBe(await identityOf(path, await lstat(path)))
+  })
+
+  it('looks at the entry in the folder held, not at what a path leads to once that folder is swapped', async () => {
+    // A command renames the folder away just after it is held, and puts in its place one whose .git is known.
+    await plant(join(project, 'a', '.git'))
+    await plant(join(root, 'decoy', '.git'))
+    const decoyIdentity = async (): Promise<string> => identityOf(join(project, 'a', '.git'), await lstat(join(project, 'a', '.git')))
+    const swapping: HeldFiles = {
+      ...files,
+      openFolder: (parent, name) => {
+        const opened = files.openFolder(parent, name)
+        if (name === 'a') {
+          renameSync(join(project, 'a'), join(project, 'a-away'))
+          renameSync(join(root, 'decoy'), join(project, 'a'))
+        }
+        return opened
+      },
+    }
+    let known = ''
+    const seen: string[] = []
+    const outcome = await moveAside(
+      project,
+      'a/.git',
+      async (identity) => {
+        known = await decoyIdentity()
+        seen.push(identity)
+        return identity === known
+      },
+      { method: { kind: 'at', files: swapping } },
+    )
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).not.toBe(known)
+    expect(outcome.outcome).toBe('moved')
+    // The planted one, in the folder held (renamed away by then), was moved; the decoy was not touched.
+    expect(await movedAside(join(project, 'a-away'))).toBe(true)
+    expect(await gits(join(project, 'a'))).toEqual(['.git'])
+  })
+
+  it('refuses to take for moved another entry put at the name between the look and the rename: it looks again', async () => {
+    await mkdir(join(project, 'a'))
+    await writeFile(join(project, 'a', '.git'), 'gitdir: ../first\n')
+    const seen: string[] = []
+    const outcome = await moveAside(
+      project,
+      'a/.git',
+      async (identity) => {
+        seen.push(identity)
+        if (seen.length === 1) {
+          // What was looked at goes elsewhere; another takes its name before the rename.
+          await rename(join(project, 'a', '.git'), join(project, 'a', 'first'))
+          await writeFile(join(project, 'a', '.git'), 'gitdir: ../second\n')
+        }
+        return false
+      },
+      { method: how },
+    )
+    expect(seen).toHaveLength(2)
+    expect(seen[1]).not.toBe(seen[0])
+    expect(outcome).toMatchObject({ outcome: 'moved', identity: seen[1] })
+    const [aside = ''] = await gits(join(project, 'a'))
+    expect(aside).toMatch(/^\.git\.fieldbook-quarantine-/)
+    expect(await readFile(join(project, 'a', aside), 'utf8')).toBe('gitdir: ../second\n')
+    // The key the guard keeps as its own is the moved entry's.
+    const moved = await lstat(join(project, 'a', aside))
+    expect(outcome.outcome === 'moved' && outcome.key).toBe(`${moved.dev}:${moved.ino}`)
+  })
+
+  it.skipIf(ROOT)('moves a .git out of a folder its owner may not write in, and gives that folder its mode back', async () => {
+    await plant(join(project, 'a', '.git'))
+    await chmod(join(project, 'a'), 0o555)
+    expect((await moveAside(project, 'a/.git', () => false, { method: how, inert: true })).outcome).toBe('moved')
+    expect(statSync(join(project, 'a')).mode & 0o7777).toBe(0o555)
+    expect(await movedAside(join(project, 'a'))).toBe(true)
+  })
+
+  it.skipIf(ROOT)('moves a .git out of folders on the way its owner may not read or search, and makes inert a .git its owner may not write in', async () => {
+    await plant(join(project, 'h', 'i', '.git'))
+    await chmod(join(project, 'h', 'i', '.git'), 0o555)
+    await chmod(join(project, 'h', 'i'), 0o300)
+    await chmod(join(project, 'h'), 0o000)
+    const outcome = await moveAside(project, 'h/i/.git', () => false, { method: how, inert: true })
+    expect(outcome).toMatchObject({ outcome: 'moved' })
+    expect(outcome.outcome === 'moved' && outcome.notInert).toBeUndefined()
+    // Read and search given back on the way (they stay, as on Linux).
+    expect(statSync(join(project, 'h')).mode & 0o500).toBe(0o500)
+    expect(statSync(join(project, 'h', 'i')).mode & 0o500).toBe(0o500)
+    const [aside = ''] = await gits(join(project, 'h', 'i'))
+    const inside = await readdir(join(project, 'h', 'i', aside))
+    expect(inside).not.toContain('HEAD')
+    expect(statSync(join(project, 'h', 'i', aside)).mode & 0o7777).toBe(0o555)
+  })
+
+  it.skipIf(ROOT)('reads a folder its owner may not read or search, giving it back u+rx through the folders held', async () => {
+    await plant(join(project, 'h', 'bare'))
+    await chmod(join(project, 'h'), 0o311)
+    const read = await openFolder(project, 'h', how)
+    expect(read).toMatchObject({ opened: true })
+    expect(typeof read === 'object' && read.entries.map((entry) => entry.name)).toEqual(['bare'])
+  })
+})
+
 describe('moveAside, through held folders, when a rename is refused', () => {
   /** Linux's /proc-free stand-in for a system whose rename fails `failures` times with `code`, then works. */
   function refusing(code: string, failures: number): { method: NoFollowMethod; tries: () => number } {
@@ -196,7 +341,7 @@ describe('moveAside, through held folders, when a rename is refused', () => {
   })
 })
 
-describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves, one watch of the whole tree", { timeout: 30_000 }, () => {
+describe.skipIf(method === undefined)('NestedGitGuard, as on macOS and Windows: held moves, one watch of the whole tree', { timeout: 30_000 }, () => {
   let guard: NestedGitGuard | undefined
   const logged: string[] = []
   afterEach(async () => {
@@ -267,6 +412,19 @@ describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves
     await until(async () => !(await readdir(join(project, 'mine-bare', 'hooks'))).includes('post-checkout'), 'the hook moved')
     await guard.settled()
     expect(notices().map((notice) => `${notice.path} ${notice.outcome}`).sort()).toEqual(['mine-bare/config moved', 'mine-bare/hooks/post-checkout moved'])
+  })
+
+  it.skipIf(WINDOWS || process.getuid?.() === 0)('looks into a folder that comes unreadable, says so, and moves the HEAD of a git directory in it', async () => {
+    const guard = make()
+    await begin(guard)
+    await guard.settled()
+    const stage = join(root, 'stage-hidden')
+    await plant(join(stage, 'bare'))
+    await chmod(stage, 0o311)
+    await rename(stage, join(project, 'hidden'))
+    await until(async () => !(await readdir(join(project, 'hidden', 'bare')).catch(() => ['HEAD'])).includes('HEAD'), 'hidden/bare/HEAD moved')
+    await guard.settled()
+    expect(notices().map((notice) => `${notice.path} ${notice.kind} ${notice.outcome}`).sort()).toEqual(['hidden unreadable opened', 'hidden/bare gitdir moved'])
   })
 
   it('moves a new .git at the top while a session runs; in the grace period after, only says so', async () => {

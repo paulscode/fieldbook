@@ -16,16 +16,19 @@
 // - moveAside: move an entry aside to `<name>.fieldbook-quarantine-<time>-<random>`, in the same folder, by its name in
 //   that folder held open, so that no link swapped in on the way sends the rename elsewhere (Linux, through
 //   /proc/self/fd, as undo writes: checkpoints/restore.ts; Windows, through NtCreateFile relative to each folder held,
-//   never through a junction or a link, held/windows.ts). Elsewhere there is no such way yet (no-follow.ts): nothing
-//   is moved, and the person is told.
+//   never through a junction or a link, held/windows.ts; macOS, through openat and the other *at calls relative to each
+//   folder held, the entry looked at, read and renamed in the last one, held/posix.ts). Without such a way (no koffi:
+//   no-follow.ts) nothing is moved, and the person is told.
 //
-// Windows (W5c): one watch of the whole tree (ReadDirectoryChangesW, through Node's recursive fs.watch, which goes
-// through no junction), as on macOS; a folder that comes (made, or moved in whole) is read through as it comes; when
-// Windows lost events (its buffer ran over), the whole folder is read through. Folders are read by their paths there
-// (a junction swapped in on the way could make a reading look elsewhere; what it finds is only moved after it is
-// opened again folder by folder, held, never through a junction). The sandbox's accounts are denied writing `.git`
-// entries that are there at each turn's start (windows/acl.ts), but no name can be denied before it exists: this is
-// what moves a new one at once, and a folder shaped like a git directory under another name.
+// Windows (W5c) and macOS (M2): one watch of the whole tree (ReadDirectoryChangesW or FSEvents, through Node's
+// recursive fs.watch, which goes through no junction or link); a folder that comes (made, or moved in whole) is read
+// through as it comes; when Windows lost events (its buffer ran over), the whole folder is read through. Folders are
+// read by their paths there (a junction or link swapped in on the way could make a reading look elsewhere; what it
+// finds is only moved after it is opened again folder by folder, held, never through one). Windows' sandbox accounts
+// are denied writing `.git` entries that are there at each turn's start (windows/acl.ts), and macOS's sandbox refuses
+// the name `.git` at any depth (seatbelt-runner.ts), but neither can refuse a folder shaped like a git directory under
+// another name, or a change to a nested repository's settings: this is what moves those at once (and, on Windows, a
+// new `.git`).
 //
 // A folder the person may not read or search (a command can `chmod 311` one) is given back its owner's read and search
 // to be looked into; the folder a `.git` is in, which its owner may not write in (`chmod 555`), is given back write for
@@ -38,10 +41,10 @@ import { constants, readFileSync, watch } from 'node:fs'
 import type { Dirent, FSWatcher, Stats } from 'node:fs'
 import { chmod, lstat, open, readdir, readlink, rename, stat, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { closeEvery, codeOf } from './held/held.ts'
-import type { HeldFiles, HeldHandle } from './held/held.ts'
+import { closeEvery, codeOf, heldError } from './held/held.ts'
+import type { EntryStatus, HeldFiles, HeldHandle } from './held/held.ts'
 import { insideHeld, NOFOLLOW_DIRECTORY, noFollowMethod } from './no-follow.ts'
 import type { NoFollowMethod } from './no-follow.ts'
 
@@ -164,15 +167,23 @@ export type ReadRefusal = 'gone' | 'unreadable'
  * Open and read a folder of the project, `relative` to `folder` (its real path). On Linux it is opened without
  * following a link at its last part, and kept only if the kernel names what was opened by that very path (no folder on
  * the way was a link); one its owner may not read or search is given back u+rx (through an O_PATH descriptor, which
- * needs neither), and read then. Elsewhere it is read by its path, and one that cannot be read is said to be.
+ * needs neither), and read then. Elsewhere it is read by its path, and one that cannot be read is said to be; on macOS
+ * (the `at` method), one its owner may not read or search is first given back u+rx through the folders held on its way
+ * (fchmodat in the one above it, never through a link), as on Linux.
  */
 export async function openFolder(folder: string, relative: string, method: NoFollowMethod = noFollowMethod()): Promise<OpenFolder | ReadRefusal> {
   const path = relative === '' ? folder : join(folder, relative)
   if (method.kind !== 'proc') {
-    const stats = await lstat(path).catch(() => undefined)
+    let stats = await lstat(path).catch(() => undefined)
     if (stats === undefined || !stats.isDirectory()) return 'gone'
+    let opened = false
+    if (method.kind === 'at' && (stats.mode & 0o500) !== 0o500 && giveBackHeld(method.files, folder, relative)) {
+      opened = true
+      stats = await lstat(path).catch(() => undefined)
+      if (stats === undefined || !stats.isDirectory()) return 'gone'
+    }
     try {
-      return { handle: undefined, key: await keyAt(path, stats), entries: await readdir(path, { withFileTypes: true }), opened: false }
+      return { handle: undefined, key: await keyAt(path, stats), entries: await readdir(path, { withFileTypes: true }), opened }
     } catch (error) {
       return (error as NodeJS.ErrnoException).code === 'EACCES' ? 'unreadable' : 'gone'
     }
@@ -228,6 +239,24 @@ async function giveBack(path: string, bits: number): Promise<boolean> {
     return false
   } finally {
     await handle?.close().catch(() => undefined)
+  }
+}
+
+/**
+ * Give the folder at `relative` (and any on its way that needs it) back its owner's u+rx through held folders (POSIX:
+ * each opened in the one before it, never through a link; openGivingBack).
+ * @returns whether it was done.
+ */
+function giveBackHeld(files: HeldFiles, folder: string, relative: string): boolean {
+  const held: HeldHandle[] = []
+  try {
+    held.push(openTopGivingBack(files, folder))
+    for (const part of relative === '' ? [] : relative.split('/')) held.push(openGivingBack(files, held.at(-1) as HeldHandle, part))
+    return true
+  } catch {
+    return false
+  } finally {
+    closeEvery(held.reverse())
   }
 }
 
@@ -350,11 +379,11 @@ export type QuarantineOutcome =
    * Moved aside, to `movedTo` (relative to the project, in the same folder as it was). `notInert`: a folder to be made
    * inert whose HEAD could not be renamed (Windows: something open in it): still a git directory under its new name.
    */
-  | { readonly outcome: 'moved'; readonly movedTo: string; readonly identity: string; readonly key: string; readonly stats: Stats; readonly notInert?: true }
+  | { readonly outcome: 'moved'; readonly movedTo: string; readonly identity: string; readonly key: string; readonly stats: EntryStats; readonly notInert?: true }
   /** Not there any more (or a folder on its way is no longer a folder): nothing to move. */
   | { readonly outcome: 'gone' }
   /** There, and as `keep` says it may be: left as it is. */
-  | { readonly outcome: 'kept'; readonly identity: string; readonly stats: Stats }
+  | { readonly outcome: 'kept'; readonly identity: string; readonly stats: EntryStats }
   /**
    * There, and not moved: this system has no safe way to, the move failed, or `keep` said `left`. `transient`: it failed
    * for something that may pass (Windows: a file open in it, a folder on the way open for removal), worth trying again.
@@ -380,6 +409,12 @@ export interface MoveOptions {
 /** Whether to move what is there: `true` to keep it, `false` to move it, or a reason to leave it (and say so). */
 export type KeepVerdict = boolean | { readonly leave: string }
 
+/** What kind of entry was looked at (Node's Stats, or one made of a held folder's fstatat). */
+export type EntryStats = Pick<Stats, 'isDirectory' | 'isFile' | 'isSymbolicLink'>
+
+/** Decides on what is there, from its identity. */
+export type Keep = (identity: string, stats: EntryStats) => KeepVerdict | Promise<KeepVerdict>
+
 /**
  * Move the entry at `relative` aside, unless `keep` says to keep or leave it. Every folder on the way is opened inside
  * the one before it, never through a link (O_NOFOLLOW): a folder on the way swapped for a link makes it stop, with
@@ -387,7 +422,7 @@ export type KeepVerdict = boolean | { readonly leave: string }
  * owner may not write in, is given u+w for the move, and its mode as it was after.
  * @param folder - the project's real path.
  */
-export async function moveAside(folder: string, relative: string, keep: (identity: string, stats: Stats) => KeepVerdict | Promise<KeepVerdict>, { method = noFollowMethod(), now = new Date(), inert = false }: MoveOptions = {}): Promise<QuarantineOutcome> {
+export async function moveAside(folder: string, relative: string, keep: Keep, { method = noFollowMethod(), now = new Date(), inert = false }: MoveOptions = {}): Promise<QuarantineOutcome> {
   const parts = relative.split('/')
   const name = parts.pop() ?? ''
   if (name === '' || parts.some((part) => part === '' || part === '.' || part === '..')) return { outcome: 'gone' }
@@ -436,29 +471,44 @@ export async function moveAside(folder: string, relative: string, keep: (identit
 const HELD_RENAME_TRIES = 3
 
 /**
- * moveAside through a system's handle-relative calls (held/): every folder on the way opened in the one before it,
- * never through a link or a junction, and held while the entry is looked at and renamed in the last of them. On
- * Windows a held folder cannot be renamed or removed by anyone meanwhile (it is held without sharing delete), so the
- * entry's path names the very entry in the folder held, and it is looked at by that path. Not so on POSIX systems,
- * where a held folder can still be renamed: there the entry is looked at by a path that may lead elsewhere by then, and
- * a folder its owner may not write in is not given write for the move (moveAside's Linux way does both). So only
- * Windows' `nt` method is given to the guard; the `at` method here serves the tests of this code on Linux and macOS.
+ * How many times what is at a name is looked at again when it was another entry by the time it was renamed (POSIX: a
+ * command swapped it between the look and the rename), before the guard is told to look again later.
  */
-async function moveAsideHeld(files: HeldFiles, folder: string, parts: readonly string[], name: string, keep: (identity: string, stats: Stats) => KeepVerdict | Promise<KeepVerdict>, now: Date, inert: boolean): Promise<QuarantineOutcome> {
+const SWAPPED_TRIES = 3
+
+/**
+ * moveAside through a system's handle-relative calls (held/): every folder on the way opened in the one before it,
+ * never through a link or a junction, and held while the entry is looked at and renamed in the last of them.
+ *
+ * Windows (`nt`): a held folder cannot be renamed or removed by anyone meanwhile (it is held without sharing delete),
+ * so the entry's path names the very entry in the folder held, and it is looked at by that path.
+ *
+ * POSIX (`at`, macOS's): a held folder can still be renamed, so a path may lead elsewhere by then. The entry is looked
+ * at in the held folder itself (fstatat, a file read through openat, a link read by readlinkat), and the rename checked
+ * after: what is at the new name must be what was looked at (a command may have put another entry at the name in
+ * between; that one is put back and looked at in turn). A folder on the way its owner may not read or search is given
+ * back u+rx, and the folder the entry is in, which its owner may not write in, u+wx for the move and its mode after,
+ * each by fchmodat/fchmod relative to what is held: as moveAside's Linux way does.
+ */
+async function moveAsideHeld(files: HeldFiles, folder: string, parts: readonly string[], name: string, keep: Keep, now: Date, inert: boolean): Promise<QuarantineOutcome> {
+  const posix = files.system !== 'win32'
   const held: HeldHandle[] = []
   try {
     try {
-      held.push(files.openTop(folder))
-      for (const part of parts) held.push(files.openFolder(held.at(-1) as HeldHandle, part))
+      held.push(posix ? openTopGivingBack(files, folder) : files.openTop(folder))
+      for (const part of parts) held.push(posix ? openGivingBack(files, held.at(-1) as HeldHandle, part) : files.openFolder(held.at(-1) as HeldHandle, part))
     } catch (error) {
       const code = codeOf(error)
       // Gone, or a folder on the way is a link or a junction now: nothing of the project's to move there.
       if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR' || code === 'EINVAL') return { outcome: 'gone' }
+      // POSIX: not even its owner may open it, with u+rx given back (a file system that refuses modes): said once.
+      if (posix) return { outcome: 'left', identity: undefined, why: `It could not be moved: a folder on its way could not be opened (${code ?? 'error'}).` }
       // Held by another program in a way that keeps it from being held (on Windows, open for removal): said, and tried
       // again while the folder is watched, never taken for gone.
       return { outcome: 'left', identity: undefined, why: `It could not be moved: a folder on its way could not be opened (${code ?? 'error'}). Fieldbook tries again while it watches the folder.`, transient: true }
     }
     const parent = held.at(-1) as HeldHandle
+    if (posix) return await moveInHeld(files, parent, folder, parts, name, keep, now, inert)
     const path = join(folder, ...parts, name)
     const stats = await lstat(path).catch(() => undefined)
     if (stats === undefined) return { outcome: 'gone' }
@@ -477,12 +527,181 @@ async function moveAsideHeld(files: HeldFiles, folder: string, parts: readonly s
   }
 }
 
+/** The POSIX calls moving needs (held.ts): an `at` method without them is a mistake, never a path lookup instead. */
+function posixCalls(files: HeldFiles): Required<Pick<HeldFiles, 'status' | 'statusOf' | 'readLink' | 'setMode' | 'setModeOf'>> {
+  const { status, statusOf, readLink, setMode, setModeOf } = files
+  if (status === undefined || statusOf === undefined || readLink === undefined || setMode === undefined || setModeOf === undefined) throw new Error(`the ${files.system} method has no calls to look at an entry in a held folder`)
+  return { status: status.bind(files), statusOf: statusOf.bind(files), readLink: readLink.bind(files), setMode: setMode.bind(files), setModeOf: setModeOf.bind(files) }
+}
+
+/** What is at `name` in a held folder, or `undefined` when nothing is. */
+function statusIn(files: HeldFiles, parent: HeldHandle, name: string): EntryStatus | undefined {
+  try {
+    return posixCalls(files).status(parent, name)
+  } catch (error) {
+    const code = codeOf(error)
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined
+    throw error
+  }
+}
+
+/** An EntryStatus as the kind of entry it is. */
+function statsOf(status: EntryStatus): EntryStats {
+  return { isDirectory: () => status.kind === 'folder', isFile: () => status.kind === 'file', isSymbolicLink: () => status.kind === 'link' }
+}
+
+/** The same entry: device and inode. */
+function sameEntry(a: EntryStatus, b: EntryStatus): boolean {
+  return a.dev === b.dev && a.ino === b.ino
+}
+
+/** `dev:ino`, as folderKey has it from Node's Stats of the same entry. */
+function keyOfStatus(status: EntryStatus): string {
+  return `${Number(status.dev)}:${Number(status.ino)}`
+}
+
+/**
+ * identityOf for `name` in a held folder (POSIX), from what fstatat found there: the same string identityOf makes of
+ * the same entry by its path, so that what a reading by path knows is recognised here. A file is opened in the held
+ * folder (O_NOFOLLOW, O_NONBLOCK) and must be the entry looked at.
+ */
+export async function identityInHeld(files: HeldFiles, parent: HeldHandle, name: string, status: EntryStatus): Promise<string> {
+  const calls = posixCalls(files)
+  const base = keyOfStatus(status)
+  if (status.kind === 'folder') return `folder ${base}`
+  if (status.kind === 'link') {
+    let target = '?'
+    try {
+      target = calls.readLink(parent, name)
+    } catch {
+      // as identityOf: a link that cannot be read
+    }
+    return `link ${base} ${target}`
+  }
+  if (status.kind !== 'file') return `other ${base}`
+  let file: HeldHandle | undefined
+  try {
+    file = files.openToRead(parent, name)
+    const opened = calls.statusOf(file)
+    if (opened.kind !== 'file' || !sameEntry(opened, status)) return `changed ${base}`
+    const bytes = Buffer.alloc(Math.min(FILE_BYTES, opened.size))
+    const bytesRead = bytes.length === 0 ? 0 : await files.read(file, bytes, 0, bytes.length, 0)
+    return `file ${base} ${opened.size} ${createHash('sha256').update(bytes.subarray(0, bytesRead)).digest('hex')}`
+  } catch {
+    return `file ${base} ? ${status.size} ${status.mtimeMs} ${status.mode}`
+  } finally {
+    file?.close()
+  }
+}
+
+/**
+ * Open the folder `name` of a held one (POSIX). One its owner may not read is given back u+rx by its name in the held
+ * folder (fchmodat, never through a link) and opened again, kept only if it is the folder given back; one opened that
+ * its owner may not search is given back u+rx by its descriptor. The bits given stay: taking them away again would
+ * hide what is in it again (as moveAside's Linux way, openHeld).
+ */
+function openGivingBack(files: HeldFiles, above: HeldHandle, name: string): HeldHandle {
+  const calls = posixCalls(files)
+  let handle: HeldHandle
+  try {
+    handle = files.openFolder(above, name)
+  } catch (error) {
+    if (codeOf(error) !== 'EACCES') throw error
+    const status = calls.status(above, name)
+    if (status.kind !== 'folder') throw error
+    calls.setMode(above, name, (status.mode & 0o7777) | 0o500)
+    handle = files.openFolder(above, name)
+    if (!sameEntry(calls.statusOf(handle), status)) {
+      handle.close()
+      throw heldError('ENOENT', `${name} is another folder now`)
+    }
+    return handle
+  }
+  giveSearch(files, handle)
+  return handle
+}
+
+/** The project's folder itself, held (POSIX); one its owner may not read is given back u+rx through the folder above. */
+function openTopGivingBack(files: HeldFiles, folder: string): HeldHandle {
+  let top: HeldHandle
+  try {
+    top = files.openTop(folder)
+  } catch (error) {
+    if (codeOf(error) !== 'EACCES' || folder === dirname(folder)) throw error
+    const above = files.openTop(dirname(folder))
+    try {
+      return openGivingBack(files, above, basename(folder))
+    } finally {
+      above.close()
+    }
+  }
+  giveSearch(files, top)
+  return top
+}
+
+/** A held folder its owner may not search given back u+rx (fchmod). */
+function giveSearch(files: HeldFiles, folder: HeldHandle): void {
+  try {
+    const calls = posixCalls(files)
+    const status = calls.statusOf(folder)
+    if ((status.mode & 0o100) === 0) calls.setModeOf(folder, (status.mode & 0o7777) | 0o500)
+  } catch {
+    // Opened all the same: what cannot be searched in it fails as it comes.
+  }
+}
+
+/**
+ * The POSIX move in a held folder: the entry looked at there, `keep` asked, renamed to a new name that nothing has, and
+ * what is at that name then checked to be what was looked at (else put back and looked at again).
+ */
+async function moveInHeld(files: HeldFiles, parent: HeldHandle, folder: string, parts: readonly string[], name: string, keep: Keep, now: Date, inert: boolean): Promise<QuarantineOutcome> {
+  for (let attempt = 1; ; attempt += 1) {
+    let status: EntryStatus | undefined
+    try {
+      status = statusIn(files, parent, name)
+    } catch (error) {
+      return { outcome: 'left', identity: undefined, why: `It could not be looked at: ${error instanceof Error ? error.message : String(error)}.` }
+    }
+    if (status === undefined) return { outcome: 'gone' }
+    let identity = await identityInHeld(files, parent, name, status)
+    const verdict = await keep(identity, statsOf(status))
+    if (verdict === true) return { outcome: 'kept', identity, stats: statsOf(status) }
+    if (verdict !== false) return { outcome: 'left', identity, why: verdict.leave }
+    const aside = quarantineName(now, name)
+    const moved = await renameHeld(files, parent, name, aside)
+    if (moved !== true) return moved === 'gone' ? { outcome: 'gone' } : { outcome: 'left', identity, why: moved.why, ...(moved.transient ? { transient: true as const } : {}) }
+    const after = statusIn(files, parent, aside)
+    if (after !== undefined && !sameEntry(after, status)) {
+      // Another entry than the one looked at was at the name as it was renamed: what `keep` said was not about it.
+      let back = false
+      try {
+        files.rename(parent, aside, name)
+        back = true
+      } catch {
+        // Something is at the name again: the one moved stays aside, as what it is.
+      }
+      if (back) {
+        if (attempt < SWAPPED_TRIES) continue
+        return { outcome: 'left', identity, why: 'It changed each time it was about to be moved. Fieldbook tries again while it watches the folder.', transient: true }
+      }
+      status = after
+      identity = await identityInHeld(files, parent, aside, after)
+    }
+    const stats = statsOf(status)
+    const madeInert = inert && status.kind === 'folder' ? await makeInertHeld(files, parent, aside, join(folder, ...parts, aside), now) : true
+    return { outcome: 'moved', movedTo: [...parts, aside].join('/'), identity, key: keyOfStatus(status), stats, ...(madeInert ? {} : { notInert: true }) }
+  }
+}
+
 /**
  * Rename `from` to `to` in a held folder. Windows refuses to rename a folder while a file in it is open (a command's
- * git still writing there): tried a few times at once, then said to be worth trying again later.
+ * git still writing there): tried a few times at once, then said to be worth trying again later. POSIX: a folder its
+ * owner may not write in (a command's `chmod 555`) is given u+wx for the rename, and its mode as it was after, through
+ * its descriptor (fchmod), as moveAside's Linux way does.
  * @returns true, `gone`, or why it failed.
  */
 async function renameHeld(files: HeldFiles, parent: HeldHandle, from: string, to: string): Promise<true | 'gone' | { readonly why: string; readonly transient: boolean }> {
+  if (files.system !== 'win32') return renameGivingBack(files, parent, from, to)
   for (let attempt = 1; ; attempt += 1) {
     try {
       files.rename(parent, from, to)
@@ -502,14 +721,51 @@ async function renameHeld(files: HeldFiles, parent: HeldHandle, from: string, to
   }
 }
 
+/** renameHeld on POSIX: u+wx given to the held folder where the rename is refused, its mode put back after. */
+function renameGivingBack(files: HeldFiles, parent: HeldHandle, from: string, to: string): true | 'gone' | { readonly why: string; readonly transient: boolean } {
+  const calls = posixCalls(files)
+  const attempt = (): true | 'gone' | Error => {
+    try {
+      files.rename(parent, from, to)
+      return true
+    } catch (error) {
+      return codeOf(error) === 'ENOENT' ? 'gone' : error instanceof Error ? error : new Error(String(error))
+    }
+  }
+  const failed = (error: Error): { readonly why: string; readonly transient: boolean } => ({ why: `It could not be moved: ${error.message}.`, transient: false })
+  const first = attempt()
+  if (first === true || first === 'gone') return first
+  if (codeOf(first) !== 'EACCES' && codeOf(first) !== 'EPERM') return failed(first)
+  let mode: number
+  try {
+    mode = calls.statusOf(parent).mode & 0o7777
+    calls.setModeOf(parent, mode | 0o300)
+  } catch {
+    return { why: 'It could not be moved: no permission.', transient: false }
+  }
+  try {
+    const second = attempt()
+    return second === true || second === 'gone' ? second : failed(second)
+  } finally {
+    try {
+      calls.setModeOf(parent, mode)
+    } catch {
+      // As moveAside's Linux way: the folder keeps the bits given, which only its owner has.
+    }
+  }
+}
+
 /**
- * makeInert through held folders: the moved folder opened in the held one, its HEAD renamed, the note written.
+ * makeInert through held folders: the moved folder opened in the held one, its HEAD renamed, the note written. Its
+ * names are read by its path; on POSIX (where that path may lead elsewhere) a HEAD still in the held folder after is
+ * renamed too, and none must be left there.
  * @returns whether no HEAD is left in it (false when one could not be renamed, or the folder not opened).
  */
 async function makeInertHeld(files: HeldFiles, parent: HeldHandle, aside: string, path: string, now: Date): Promise<boolean> {
+  const posix = files.system !== 'win32'
   let folder: HeldHandle
   try {
-    folder = files.openFolder(parent, aside)
+    folder = posix ? openGivingBack(files, parent, aside) : files.openFolder(parent, aside)
   } catch {
     return false
   }
@@ -517,6 +773,14 @@ async function makeInertHeld(files: HeldFiles, parent: HeldHandle, aside: string
   try {
     const names = await readdir(path).catch(() => [] as string[])
     for (const name of names) if (name.toLowerCase() === 'head' && (await renameHeld(files, folder, name, quarantineName(now, name))) !== true) inert = false
+    if (posix) {
+      try {
+        if (statusIn(files, folder, 'HEAD') !== undefined && (await renameHeld(files, folder, 'HEAD', quarantineName(now, 'HEAD'))) !== true) inert = false
+        if (statusIn(files, folder, 'HEAD') !== undefined) inert = false
+      } catch {
+        inert = false
+      }
+    }
     try {
       files.writeReplacing(folder, QUARANTINE_README, `${QUARANTINE_README}${QUARANTINE_MARK}${randomBytes(4).toString('hex')}`, Buffer.from(README), 0o644)
     } catch {
