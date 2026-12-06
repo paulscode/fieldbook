@@ -165,10 +165,10 @@ Note "sandbox through the agent: inside $(if (Holds 'inside.txt') { 'written' } 
 # watch (as the command still runs), and said in its log, which is what the panel's notice comes from.
 $agentLog = Join-Path $root 'state\agent.log'
 $plantCommand = @(
-  "New-Item -ItemType Directory -Force -Path sub\.git\objects, sub\.git\refs\heads | Out-Null",
+  "`$null = New-Item -ItemType Directory -Force -Path sub\.git\objects, sub\.git\refs\heads",
   "Set-Content -LiteralPath sub\.git\HEAD -Value 'ref: refs/heads/main'",
   "Set-Content -LiteralPath sub\.git\config -Value '[core]'",
-  "New-Item -ItemType Directory -Force -Path odd\objects, odd\refs | Out-Null",
+  "`$null = New-Item -ItemType Directory -Force -Path odd\objects, odd\refs",
   "Set-Content -LiteralPath odd\HEAD -Value 'ref: refs/heads/main'",
   "Start-Sleep -Seconds 5",
   "'planted-' + (6 * 7)"
