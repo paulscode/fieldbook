@@ -57,7 +57,10 @@ describe.skipIf(!usable)('the proxy in a namespace of its own, with the real res
     // more; the cap itself is the queries' count below, and this only shows that refusals happen.
     expect(found.stall.busy).toBeGreaterThanOrEqual(3)
     expect(found.stall.busy).toBeLessThanOrEqual(6)
-    expect(found.stall.queriesForSlow).toBeLessThanOrEqual(2)
+    // The cap is two at once, not two in all: a lookup that gives up frees its slot for a waiter, which is then looked
+    // up. So every name not refused was looked up, and no refused one was; what the cap is for, that the supervisor's
+    // own lookups and another session's go on, is the timing below.
+    expect(found.stall.queriesForSlow).toBe(8 - found.stall.busy)
     expect(found.stall.ownMs).toBeLessThan(2000)
     expect(found.stall.otherMs).toBeLessThan(20_000)
     expect(found.stall.otherReply).toMatch(/^HTTP\/1\.1 (403|503) /)
