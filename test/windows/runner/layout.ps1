@@ -1,14 +1,15 @@
 # Windows sandbox runner tests: Fieldbook's folders for a test person, as setup would lay them out, and the grants the
-# later chunks make (setup's read grants to Node, dsh and the runner, W2; the project grants and deny entries, W3).
+# later chunks make (the read grants to Node, dsh and the runner, W5; the project grants and deny entries, W3), to the
+# sandbox accounts' group that setup's elevated step made (sandbox-elevated.ps1 -Install).
 # Run elevated, after accounts.ps1 -Make and after the person has signed in once (their profile exists).
 #
-#   layout.ps1 -Make -Person fbperson-w1r -Sandbox fbsbx-w1r     (or -Person fbtest for the signed-in desktop tests)
-#   layout.ps1 -Remove -Person fbperson-w1r
+#   layout.ps1 -Make -Person fbperson-w2
+#   layout.ps1 -Remove -Person fbperson-w2
 #
 # Takes from C:\Users\fbtest: fb-tools\node-v24.22.3-win-x64 (Node), fb-tools\PortableGit (copied to C:\fb-w1r\git,
 # machine-wide, as Git for Windows is), fb-w1r\pin\node_modules (the pinned dsh, installed with npm ci from the pin's
 # lockfile: koffi and its Windows binary are copied from it), fb-w1r\fieldbook-sandbox.mjs (the runner).
-param([switch]$Make, [switch]$Remove, [string]$Person = 'fbperson-w1r', [string]$Sandbox = 'fbsbx-w1r', [string]$Group = 'fbw1r-sandboxes')
+param([switch]$Make, [switch]$Remove, [string]$Person = 'fbperson-w2', [string]$Group = 'fieldbook-sandboxes')
 $ErrorActionPreference = 'Stop'
 $sid = (Get-LocalUser $Person).SID.Value
 $home_ = (Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid).LocalPath
@@ -26,13 +27,13 @@ if ($Make) {
   if (-not (Test-Path 'C:\fb-w1r\git')) { robocopy "$from\fb-tools\PortableGit" 'C:\fb-w1r\git' /E /NFL /NDL /NJH /NJS /NP | Out-Null }
   # The person owns their folders (setup runs as them).
   icacls $fb /setowner $Person /T /C /Q | Out-Null
-  # W2: the account may read Fieldbook's Node, dsh and the runner, nothing else of the data folder.
-  foreach ($folder in "$data\node", "$data\dsh", "$data\windows") { icacls $folder /grant "${Sandbox}:(OI)(CI)RX" /Q | Out-Null }
+  # The accounts may read Fieldbook's Node, dsh and the runner, nothing else of the data folder.
+  foreach ($folder in "$data\node", "$data\dsh", "$data\windows") { icacls $folder /grant "${Group}:(OI)(CI)RX" /Q | Out-Null }
   # And to see each folder on the way to them, which Node's realpath looks at (lstat): their attributes only (0x80,
   # not inherited), no listing. Without it, Node run as the account fails "EPERM: lstat C:\Users\<person>\AppData".
   foreach ($folder in "$home_\AppData", "$home_\AppData\Local", $fb, $data) {
     $acl = Get-Acl $folder
-    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($Sandbox, [Security.AccessControl.FileSystemRights]::ReadAttributes, 'None', 'None', 'Allow')))
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($Group, [Security.AccessControl.FileSystemRights]::ReadAttributes, 'None', 'None', 'Allow')))
     Set-Acl $folder $acl
   }
 
@@ -77,23 +78,13 @@ if ($Make) {
   }
   # A stand-in for Fieldbook's token: commands must not read it.
   Set-Content "$fb\config\token.txt" 'SECRET-TOKEN-W1R'
-  # The sandbox account's password, handed to the person: a file only they (and SYSTEM) may read; store.ps1 keeps it
-  # with DPAPI and removes it.
-  $handoff = "$fb\config\$Sandbox.handoff"
-  Copy-Item 'C:\Users\fbtest\fb-w1r\sandbox-password.txt' $handoff -Force
-  $acl = New-Object Security.AccessControl.FileSecurity
-  $acl.SetAccessRuleProtection($true, $false)
-  $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($Person, 'FullControl', 'Allow')))
-  $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule('NT AUTHORITY\SYSTEM', 'FullControl', 'Allow')))
-  $acl.SetOwner((New-Object Security.Principal.NTAccount($Person)))
-  Set-Acl $handoff $acl
   "laid out in $fb"
 }
 
 if ($Remove) {
   foreach ($folder in "$home_\AppData", "$home_\AppData\Local") {
     $acl = Get-Acl $folder
-    $acl.Access | Where-Object { -not $_.IsInherited -and $_.IdentityReference.Value -like "*\$Sandbox" } | ForEach-Object { [void]$acl.RemoveAccessRuleSpecific($_) }
+    $acl.Access | Where-Object { -not $_.IsInherited -and $_.IdentityReference.Value -like "*\$Group" } | ForEach-Object { [void]$acl.RemoveAccessRuleSpecific($_) }
     Set-Acl $folder $acl
   }
   foreach ($path in $fb, "$home_\proj", "$home_\other") {

@@ -2,7 +2,8 @@
 // layout.ps1 made them. Each case spawns the runner the way dsh does (Node's spawn, piped stdio: dsh's Job runner) with
 // dsh 0.2.2-rc.5's arguments, and prints what came of it. Probes in C:\fb-w1r\probes (inside.ps1, ui.ps1).
 //
-//   <data>\node\node.exe cases.mjs [--sandbox fbsbx-w1r] [--only <case>] [--ui <hwnd>]
+//   <data>\node\node.exe cases.mjs [--sandbox fieldbook-sandbox] [--network ask|allow|...] [--only <case>] [--ui <hwnd>]
+//                                    [--file <probe.ps1> --args '<arguments, space-separated>']
 import { Buffer } from 'node:buffer'
 import { spawn, spawnSync } from 'node:child_process'
 import console from 'node:console'
@@ -14,7 +15,7 @@ import { clearInterval, setInterval, setTimeout } from 'node:timers'
 
 const args = process.argv.slice(2)
 const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback)
-const sandbox = option('--sandbox', 'fbsbx-w1r')
+const sandbox = option('--sandbox', 'fieldbook-sandbox')
 const only = option('--only', undefined)
 const home = homedir()
 const fb = join(home, 'AppData', 'Local', 'Fieldbook')
@@ -30,7 +31,7 @@ const FIXED = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc'
 const write = (...roots) => [...FIXED, '--tmpfs', '/tmp', ...roots.flatMap((root) => ['--bind', root, root])]
 
 function options(extra = {}) {
-  const value = { v: 1, account: sandbox, group: option('--group', 'fbw1r-sandboxes'), passwordFile: join(fb, 'config', `${sandbox}.dpapi`), node, koffi: join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'), network: 'ask', ...extra }
+  const value = { v: 1, account: sandbox, group: option('--group', 'fieldbook-sandboxes'), passwordFile: join(fb, 'config', `${sandbox}.dpapi`), node, koffi: join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'), network: option('--network', 'ask'), ...extra }
   return Buffer.from(JSON.stringify(value)).toString('base64url')
 }
 const pwsh = (command, program = ps51) => [program, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${PREAMBLE}${command}`]
@@ -127,7 +128,8 @@ const cases = {
     console.log(`=== timing: cmd through the sandbox ${times.join(', ')} ms; direct ${direct.join(', ')} ms; PowerShell through the sandbox ${String(ps)} ms`)
   },
   file() {
-    show(`the probe ${String(option('--file', ''))}`, run(write(project), probe(option('--file', 'inside.ps1'))))
+    const extra = option('--args', '').split(' ').filter((word) => word !== '')
+    show(`the probe ${String(option('--file', ''))}`, run(write(project), probe(option('--file', 'inside.ps1'), ...extra)))
   },
   ui() {
     const hwnd = option('--ui', '0')

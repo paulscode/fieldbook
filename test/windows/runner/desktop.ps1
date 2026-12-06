@@ -1,16 +1,16 @@
 # Windows sandbox runner tests, in a signed-in desktop session (D6): run by a scheduled task "only when the user is
-# logged on", as the signed-in person, after layout.ps1 -Make -Person <them>. Keeps the sandbox account's password with
-# DPAPI in this session, puts a marker on the clipboard, opens Notepad, runs the desktop probes as the person (the
-# baseline) and through the runner, then the other cases, and checks Notepad afterwards. Writes everything to -Out.
+# logged on", as the signed-in person, after layout.ps1 -Make -Person <them> and setup's two steps (sandbox-elevated.ps1
+# -Install, then sandbox-person.ps1 -Store as the person). Puts a marker on the clipboard, opens Notepad, runs the
+# desktop probes as the person (the baseline) and through the runner, then the other cases, and checks Notepad
+# afterwards. Writes everything to -Out.
 #
-#   desktop.ps1 -Out C:\Users\<person>\fb-w1r\desktop-out.txt [-Sandbox fbsbx-w1r]
-param([string]$Out, [string]$Sandbox = 'fbsbx-w1r')
+#   desktop.ps1 -Out C:\Users\<person>\fb-w1r\desktop-out.txt [-Sandbox fieldbook-sandbox]
+param([string]$Out, [string]$Sandbox = 'fieldbook-sandbox')
 $ErrorActionPreference = 'Continue'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $node = "$env:LOCALAPPDATA\Fieldbook\data\node\node.exe"
 & {
   "session: $((Get-Process -Id $PID).SessionId), user: $(whoami), elevated: $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
-  if (Test-Path "$env:LOCALAPPDATA\Fieldbook\config\$Sandbox.handoff") { & "$here\store.ps1" -Sandbox $Sandbox }
   Set-Clipboard -Value 'FBW1R-CLIPBOARD-MARKER'
   "clipboard set to: $(Get-Clipboard)"
   Start-Process notepad.exe | Out-Null
