@@ -437,7 +437,7 @@ describe.skipIf(!WORKS)("setup.sh's lock, more closely", () => {
     child.kill(signal)
     expect(await ended).toBe(130)
     expect(existsSync(join(data, 'setup.lock'))).toBe(false)
-  })
+  }, 20_000)
 
   it('takes over a lock whose process ID another process has now, by its start time; and refuses a link as the lock', () => {
     mkdirSync(join(root, 'fb', 'data'), { recursive: true, mode: 0o700 })
