@@ -25,6 +25,7 @@ import { isSeatbeltRunner } from '../seatbelt-runner.ts'
 import { isWindowsRunner } from '../windows/runner.ts'
 import { windowsSecurityFrom } from '../windows/acl-native.ts'
 import { useWindowsSecurity, windowsSecurityReader } from '../file-access.ts'
+import { useWindowsProcessesOf } from './windows-processes.ts'
 import { koffiFolderOf } from '../held/koffi.ts'
 import { DeadlineError, withDeadline } from './deadline.ts'
 import { providerBaseUrl, runDump } from './dsh.ts'
@@ -136,7 +137,10 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
     throw new NotSetUp('DeepSeek Harness is not installed for Fieldbook yet. Run fieldbook setup.')
   }
   // Windows: who may reach Fieldbook's files is read through koffi in this dsh, from now on (file-access.ts).
-  if (process.platform === 'win32') useWindowsSecurityOf(dshRoot)
+  if (process.platform === 'win32') {
+    useWindowsSecurityOf(dshRoot)
+    useWindowsProcessesOf(dshRoot)
+  }
   const { launcher, version } = await resolveDshLauncher(dshRoot)
   const nodeVersion = nodePath === process.execPath ? process.versions.node : (install?.node.version ?? (await nodeVersionOf(nodePath)))
   const config = await loadConfig(paths.configJson)

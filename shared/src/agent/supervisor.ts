@@ -79,6 +79,7 @@ import { makeRunFolder, noteRunFolder, RunFolderError, socketPathProblem } from 
 import type { RestartPolicy } from './restart.ts'
 import { startPatchIn } from './start-patch.ts'
 import { isLive, readWhere, removeWhere, runningElsewhere, writeWhere } from './where.ts'
+import { useWindowsProcessesOf } from './windows-processes.ts'
 import type { WhereRecord } from './where.ts'
 import { clearStoppedOnPurpose } from './stopped.ts'
 import { AgentCheckpoints } from '../checkpoints/agent.ts'
@@ -346,6 +347,11 @@ class Supervisor {
   }
 
   async run(): Promise<ServeOutcome> {
+    // Windows: processes are told apart through Windows' calls, with koffi from the dsh this home installed.
+    if (process.platform === 'win32') {
+      const dshRoot = this.#options.dshRoot ?? (await readInstall(this.#options.paths.installJson).catch(() => undefined))?.dsh.root
+      if (dshRoot !== undefined) useWindowsProcessesOf(dshRoot)
+    }
     this.#machine = { host: hostname(), bootId: (await bootId()) ?? null }
     this.#self = await identityOf(process.pid)
     // Before anything is made or listened on here: the agent may already run with its files in another folder.

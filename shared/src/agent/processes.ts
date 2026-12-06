@@ -1,5 +1,8 @@
 // Processes by ID: is one alive, is it the dsh we started, and stopping it.
 //
+// A process's start time, its command line and this boot come from /proc on Linux, and from Windows' own calls there
+// (windows-processes.ts, with koffi from Fieldbook's copy of dsh); elsewhere (macOS) they cannot be told.
+//
 // Windows has no signals: a "SIGTERM" is TerminateProcess of that one process. What a process started is ended with it
 // where Node started it (libuv puts a child that is not detached in a job that ends with its parent), and otherwise by
 // ending the whole tree (taskkill /T), which is what stopping does there.
@@ -10,6 +13,7 @@ import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isPid } from './files.ts'
 import type { ProcessIdentity } from './files.ts'
+import { parseWindowsCommandLine, windowsProcesses } from './windows-processes.ts'
 
 /** Whether a process with this ID exists. One that belongs to someone else (EPERM) exists too. */
 export function isAlive(pid: number): boolean {
@@ -28,6 +32,10 @@ export function isAlive(pid: number): boolean {
  */
 export async function commandLineOf(pid: number): Promise<string[] | undefined> {
   if (!isPid(pid)) return undefined
+  if (process.platform === 'win32') {
+    const line = (await windowsProcesses())?.commandLine(pid)
+    return line === undefined || line === '' ? undefined : parseWindowsCommandLine(line)
+  }
   try {
     const raw = await readFile(`/proc/${pid}/cmdline`, 'utf8')
     if (raw === '') return undefined
@@ -57,6 +65,8 @@ export function isOurDshCommandLine(argv: readonly string[], launcher: string, p
  */
 export async function processStartTime(pid: number): Promise<string | undefined> {
   if (!isPid(pid)) return undefined
+  // Windows: its creation time, a FILETIME (windows-processes.ts).
+  if (process.platform === 'win32') return (await windowsProcesses())?.startTime(pid)
   try {
     const stat = await readFile(`/proc/${pid}/stat`, 'utf8')
     // Field 2, the program's name, is in parentheses and may itself hold spaces and parentheses: count from the last.
@@ -69,8 +79,9 @@ export async function processStartTime(pid: number): Promise<string | undefined>
   }
 }
 
-/** This boot of this computer, from the kernel; `undefined` where there is no /proc. */
+/** This boot of this computer, from the kernel (Windows: its BootId); `undefined` where there is no /proc. */
 export async function bootId(): Promise<string | undefined> {
+  if (process.platform === 'win32') return (await windowsProcesses())?.bootId()
   try {
     const id = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim()
     return /^[0-9a-f-]{8,64}$/.test(id) ? id : undefined

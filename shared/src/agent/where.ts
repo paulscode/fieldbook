@@ -7,8 +7,9 @@
 // its own on the one dsh home. So the supervisor records here where it is, and every client looks here first; a
 // supervisor will not start while the one recorded here is alive.
 //
-// Alive means: on this computer, in this boot, and the very process (its ID and its start time, from /proc). Where
-// that cannot be told (no /proc), a record never counts as alive, and each client uses its own runtime folder.
+// Alive means: on this computer, in this boot, and the very process (its ID and its start time, from /proc; on Windows
+// from Windows' own calls, processes.ts). Where that cannot be told (no /proc, or no koffi on Windows yet), a record
+// never counts as alive, and each client uses its own runtime folder.
 import { readFile, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { isAbsolute } from 'node:path'
