@@ -27,6 +27,9 @@ import type { AccessIds, AccessRecord, AclBackend, PathRecord, ProjectRecord, Pr
 import { projectWriteSid } from './runner.ts'
 import { WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
 
+/** The control request a window sends for "Forget this folder" (the supervisor answers it; forgetWindowsFolder asks). */
+export const WINDOWS_FORGET_REQUEST = 'windows-forget'
+
 /** The record's file name in the state folder. */
 export const ACCESS_RECORD_NAME = 'windows-access.json'
 
@@ -207,10 +210,29 @@ export class WindowsProjectAccess {
    * @returns what could not be.
    */
   async forget(folder: string): Promise<readonly string[]> {
+    const outcome = await this.#forget(folder, false)
+    return outcome === 'busy' ? [] : outcome
+  }
+
+  /**
+   * The same, from a window's "Forget this folder": not while a session runs there (its commands would find the folder
+   * closed to them), as found in the folder's own queue, after whatever was under way for it.
+   * @returns what could not be taken back, or `busy`.
+   */
+  forgetUnlessRunning(folder: string): Promise<readonly string[] | 'busy'> {
+    return this.#forget(folder, true)
+  }
+
+  async #forget(folder: string, unlessRunning: boolean): Promise<readonly string[] | 'busy'> {
     const real = await this.#real(folder)
     const state = this.#state(real)
     let failed: string[] = []
+    let busy = false
     await this.#queue(state, async () => {
+      if (unlessRunning && state.running.size > 0) {
+        busy = true
+        return
+      }
       const keys = new Set([keyOf(folder), keyOf(real)])
       const projects = this.#record.projects.filter((project) => keys.has(keyOf(project.folder)) || keys.has(keyOf(project.real)))
       if (projects.length === 0) return
@@ -225,7 +247,7 @@ export class WindowsProjectAccess {
       }
       await this.#save({ ...this.#record, projects: [...this.#record.projects.filter((each) => !projects.includes(each)), ...left] })
     })
-    return failed
+    return busy ? 'busy' : failed
   }
 
   /** What doctor should say: folders whose permissions could not all be set, or not all looked through. */
