@@ -103,11 +103,16 @@ export async function installCore(paths: FieldbookPaths, source: CoreSource, ver
 /** The first lines of the launcher: how setup knows a `fieldbook` file is its own. */
 const LAUNCHER_MARK = "# Fieldbook's command, written by fieldbook setup."
 
+/** The same, in a Windows launcher (fieldbook.cmd). */
+const WINDOWS_LAUNCHER_MARK = "rem Fieldbook's command, written by fieldbook setup."
+
 /**
  * The launcher: a short sh script that runs the installed core with the private Node. Where Fieldbook's folders are
- * moved by FIELDBOOK_HOME, the launcher sets it, so the command finds them from any terminal.
+ * moved by FIELDBOOK_HOME, the launcher sets it, so the command finds them from any terminal. On Windows, fieldbook.cmd
+ * (windowsLauncherText).
  */
-export function launcherText(nodePath: string, coreFile: string, fieldbookHome: string | undefined): string {
+export function launcherText(nodePath: string, coreFile: string, fieldbookHome: string | undefined, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') return windowsLauncherText(nodePath, coreFile, fieldbookHome)
   return [
     '#!/bin/sh',
     LAUNCHER_MARK,
@@ -120,9 +125,35 @@ export function launcherText(nodePath: string, coreFile: string, fieldbookHome: 
   ].join('\n')
 }
 
+/** A value for cmd.exe, in double quotes: a % doubled, so that cmd reads it as written (Windows paths hold no "). */
+function cmdQuote(text: string): string {
+  if (/["\r\n\0]/.test(text)) throw new Error(`A path for fieldbook.cmd cannot hold a quote or a line break: ${JSON.stringify(text)}`)
+  return `"${text.replace(/%/g, '%%')}"`
+}
+
+/**
+ * The Windows launcher, fieldbook.cmd (CRLF lines, as cmd.exe reads them): Node's trust variables taken out for this
+ * run alone (setlocal), FIELDBOOK_HOME where Fieldbook's folders are moved, then the core with the private Node, and
+ * its exit code.
+ */
+export function windowsLauncherText(nodePath: string, coreFile: string, fieldbookHome: string | undefined): string {
+  return [
+    '@echo off',
+    WINDOWS_LAUNCHER_MARK,
+    "rem It runs Fieldbook's core with Fieldbook's own copy of Node. fieldbook uninstall removes it.",
+    'setlocal',
+    ...(fieldbookHome === undefined ? [] : [`set ${cmdQuote(`FIELDBOOK_HOME=${fieldbookHome}`)}`]),
+    'rem Node reads these when it starts: none of them is to change what Fieldbook trusts or runs.',
+    ...NODE_TRUST_VARIABLES.map((name) => `set "${name}="`),
+    `${cmdQuote(nodePath)} ${cmdQuote(coreFile)} %*`,
+    'exit /b %ERRORLEVEL%',
+    '',
+  ].join('\r\n')
+}
+
 /** Whether a file is a launcher setup wrote: one that is not, setup does not replace or remove. */
 export function isOurLauncher(text: string): boolean {
-  return text.startsWith(`#!/bin/sh\n${LAUNCHER_MARK}\n`)
+  return text.startsWith(`#!/bin/sh\n${LAUNCHER_MARK}\n`) || text.startsWith(`@echo off\r\n${WINDOWS_LAUNCHER_MARK}\r\n`)
 }
 
 /** The launcher on disk: its text, or `undefined` when there is none. */

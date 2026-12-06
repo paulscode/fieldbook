@@ -30,6 +30,8 @@ export type SetupEvent =
   | { readonly type: 'server'; readonly url: string; readonly model: string; readonly context: number }
   /** The server accepts the token: what it is called there, and what it may use, where the server says. */
   | { readonly type: 'token'; readonly name: string | null; readonly scopes: readonly string[] | null }
+  /** Windows: setup is about to start its one step as an administrator, for which Windows asks (UAC). */
+  | { readonly type: 'administrator'; readonly state: 'asking' }
   /** What the sandbox can do here (step 1). */
   | { readonly type: 'sandbox'; readonly ok: boolean; readonly headline: string }
   /** "Commands and the network" as config.json has it now, and the person's own choice, where they made one. */

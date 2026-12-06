@@ -7,7 +7,8 @@
 //
 // Each system's lists are made on that system, with its own tar, as setup.sh unpacks them there: the Linux archives
 // on Linux, the macOS archives on macOS (CI's macos job; bsdtar and GNU tar need not unpack an archive into the same
-// files). So it does the platforms of the system it runs on, or those named with --platform (of that system only).
+// files), the Windows ones on Windows with .NET's zip, as setup.ps1 unpacks them (CI's windows job). So it does the
+// platforms of the system it runs on, or those named with --platform (of that system only).
 //
 // With --check it writes nothing: it fails if a list's SHA-256 is not the one pin/pin.json has, or pin/pin.json has
 // none, printing the one it found (CI's macos job runs it so for macOS, where it may download the other archive).
@@ -25,7 +26,25 @@ import { nodeFilesList } from '../setup/cli/src/node-files.ts'
 
 const PIN = fileURLToPath(new URL('../pin/pin.json', import.meta.url))
 /** The platforms whose lists are made on each system. */
-const SYSTEMS = { linux: ['linux-x64', 'linux-arm64'], darwin: ['darwin-x64', 'darwin-arm64'] }
+const SYSTEMS = { linux: ['linux-x64', 'linux-arm64'], darwin: ['darwin-x64', 'darwin-arm64'], win32: ['win-x64', 'win-arm64'] }
+
+/**
+ * Unpack an archive into a folder as the bootstrap does there: tar on Linux and macOS (setup.sh); on Windows, .NET's
+ * ZipFile through Windows PowerShell (setup.ps1), its one folder's content moved up.
+ */
+function unpack(file, folder) {
+  if (process.platform !== 'win32') return spawnSync('tar', ['-xJf', file, '-C', folder, '--strip-components=1'])
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+    `$inner = '${folder.replace(/'/g, "''")}-zip'`,
+    `[IO.Compression.ZipFile]::ExtractToDirectory('${file.replace(/'/g, "''")}', $inner)`,
+    '$top = @(Get-ChildItem -LiteralPath $inner -Force)',
+    `Get-ChildItem -LiteralPath $top[0].FullName -Force | Move-Item -Destination '${folder.replace(/'/g, "''")}'`,
+    'Remove-Item -LiteralPath $inner -Recurse -Force',
+  ].join('\n')
+  return spawnSync(join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')])
+}
 
 function fail(message) {
   process.stderr.write(`pin-node-files: ${message}\n`)
@@ -44,7 +63,7 @@ for (let index = 0; index < args.length; index += 1) {
   else rest.push(arg)
 }
 const own = SYSTEMS[process.platform]
-if (own === undefined) fail(`it makes the lists of Linux's and macOS's archives, on those systems; this is ${process.platform}.`)
+if (own === undefined) fail(`it makes the lists of Linux's, macOS's and Windows' archives, on those systems; this is ${process.platform}.`)
 for (const platform of named) {
   if (!own.includes(platform)) fail(`${platform}'s list is made on its own system, as setup.sh unpacks it there; this is ${process.platform}, for ${own.join(' and ')}.`)
 }
@@ -67,7 +86,7 @@ for (const platform of platforms) {
   if (createHash('sha256').update(readFileSync(file)).digest('hex') !== entry.sha256) fail(`${file} is not the archive pin/pin.json pins.`)
   const folder = mkdtempSync(join(tmpdir(), 'fieldbook-node-files-'))
   try {
-    const unpacked = spawnSync('tar', ['-xJf', file, '-C', folder, '--strip-components=1'])
+    const unpacked = unpack(file, folder)
     if (unpacked.status !== 0) fail(`${file} could not be unpacked: ${unpacked.stderr.toString()}`)
     const found = createHash('sha256').update(await nodeFilesList(folder)).digest('hex')
     if (check) {

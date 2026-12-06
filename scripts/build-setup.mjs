@@ -1,6 +1,7 @@
-// Builds the Linux release bundle: dist/fieldbook-setup-<version>-linux.tar.gz, holding the setup folder
-// (scripts/setup-folder.mjs: setup.sh, fieldbook.js, pin/, the licences and the README), and beside it its SHA-256, in
-// sha256sum's format.
+// Builds the release bundles: dist/fieldbook-setup-<version>-linux.tar.gz (for Linux and macOS) and
+// dist/fieldbook-setup-<version>-windows.zip, each holding the setup folder (scripts/setup-folder.mjs: setup.sh,
+// setup.ps1 and setup.cmd, fieldbook.js, pin/, the licences and the README), and beside each its SHA-256, in
+// sha256sum's format. The folder is the same in both; the archive is the one each system unpacks by itself.
 //
 //   npm run build:setup
 import { spawnSync } from 'node:child_process'
@@ -10,6 +11,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import { makeSetupFolder, setupVersion } from './setup-folder.mjs'
+import { zipFolder } from './zip-folder.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const at = (...parts) => join(REPO, ...parts)
@@ -39,3 +41,12 @@ writeFileSync(archive, gzip.stdout)
 const sha256 = createHash('sha256').update(gzip.stdout).digest('hex')
 writeFileSync(`${archive}.sha256`, `${sha256}  ${name()}.tar.gz\n`)
 process.stdout.write(`${archive}\n${sha256}\n`)
+
+// Windows': the same folder, in a zip (Explorer and PowerShell unpack it), its entries named under the Windows name.
+const windowsName = `fieldbook-setup-${version}-windows`
+const zip = zipFolder(at('dist', name()), windowsName, new Date(`${pin.pinned}T00:00:00Z`))
+const zipFile = at('dist', `${windowsName}.zip`)
+writeFileSync(zipFile, zip)
+const zipSha256 = createHash('sha256').update(zip).digest('hex')
+writeFileSync(`${zipFile}.sha256`, `${zipSha256}  ${windowsName}.zip\n`)
+process.stdout.write(`${zipFile}\n${zipSha256}\n`)

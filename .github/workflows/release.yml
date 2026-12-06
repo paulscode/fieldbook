@@ -5,7 +5,7 @@
 #
 #   settings     fails the release unless the environment "release" exists, with required reviewers and only v* tags
 #                allowed to deploy to it (the gate below rests on it)
-#   artifacts    the setup bundle and the .vsix, each built twice, the same bytes, and SHA256SUMS
+#   artifacts    the setup bundles (Linux and macOS, Windows) and the .vsix, each built twice, the same bytes, and SHA256SUMS
 #                (scripts/release-artifacts.mjs); every copy of the version agrees and, on a tag, the tag is
 #                v<version>, the changelog's heading is dated and the README no longer says "not released yet"
 #                (scripts/version.mjs --release); the files kept as the run's artifact release-files
@@ -201,7 +201,7 @@ jobs:
           fi
           cd "$RUNNER_TEMP/release"
           gh release create "$TAG" --draft --verify-tag --title "Fieldbook $VERSION" --notes-file NOTES.md \
-            "fieldbook-setup-$VERSION-linux.tar.gz" "fieldbook-$VERSION.vsix" SHA256SUMS
+            "fieldbook-setup-$VERSION-linux.tar.gz" "fieldbook-setup-$VERSION-windows.zip" "fieldbook-$VERSION.vsix" SHA256SUMS
 
   marketplace:
     needs: [settings, artifacts, draft]

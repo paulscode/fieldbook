@@ -39,6 +39,8 @@ export const ELEVATED_EXIT = {
   failed: 5,
   profileInUse: 6,
   notOurs: 7,
+  /** The sandbox's accounts are set up for another person on this computer (one person per computer, for now). */
+  otherPerson: 8,
   changedScript: 9,
   /** The person said no to the UAC prompt (ERROR_CANCELLED). */
   /** Windows could not start the elevated step at all (no prompt could be shown: no desktop, a policy). */
@@ -283,6 +285,8 @@ export function elevatedExitMessage(code: number | null): string {
       return 'a sandbox account\'s profile is still in use by Windows: restart the computer, then run this again'
     case ELEVATED_EXIT.notOurs:
       return 'an account or group with the sandbox\'s name is on this computer and Fieldbook did not make it, so nothing was changed'
+    case ELEVATED_EXIT.otherPerson:
+      return "Fieldbook's sandbox on this computer is set up for another person's Windows account, and it serves one person per computer for now, so nothing was changed"
     case ELEVATED_EXIT.changedScript:
       return 'the script on disk is not the one this Fieldbook was built with, so it was not run'
     case ELEVATED_EXIT.launchFailed:

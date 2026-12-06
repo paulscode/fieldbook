@@ -87,7 +87,7 @@ export function nodeFilesList(folder: string): Promise<string> {
  * @returns what is wrong, nothing when it is whole; or `undefined` when the copy has no list (it was not unpacked by
  * setup.sh), and whether it is whole cannot be told.
  */
-export async function checkNodeFiles(nodeDir: string, listSha256: string | undefined): Promise<string[] | undefined> {
+export async function checkNodeFiles(nodeDir: string, listSha256: string | undefined, platform: NodeJS.Platform = process.platform): Promise<string[] | undefined> {
   let list: string
   try {
     list = await readFile(join(nodeDir, NODE_SUMS), 'utf8')
@@ -113,7 +113,7 @@ export async function checkNodeFiles(nodeDir: string, listSha256: string | undef
     if (actual === undefined) problems.push(`${path} is missing.`)
     else if (actual !== match[1]) problems.push(`${path} is not as it was unpacked.`)
   }
-  problems.push(...(await unlistedInBin(nodeDir, listed)))
+  problems.push(...(platform === 'win32' ? await unlistedAtTop(nodeDir, listed) : await unlistedInBin(nodeDir, listed)))
   if (problems.length > 5) return [...problems.slice(0, 5), '(and maybe more)']
   return problems
 }
@@ -141,6 +141,31 @@ async function unlistedInBin(nodeDir: string, listed: ReadonlySet<string>): Prom
     }
   }
   return problems
+}
+
+/**
+ * Windows: what is beside node.exe and is not a file of the list (a program run as node, npm or npx comes from there,
+ * and a DLL there is loaded by node.exe), nor one of its folders.
+ */
+async function unlistedAtTop(nodeDir: string, listed: ReadonlySet<string>): Promise<string[]> {
+  const problems: string[] = []
+  let entries
+  try {
+    entries = await readdir(nodeDir, { withFileTypes: true })
+  } catch {
+    return [`${nodeDir} cannot be read.`]
+  }
+  const folders = new Set([...listed].map((path) => path.split(/[\\/]/)[0]).filter((first) => first !== undefined))
+  for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    if (entry.name === NODE_SUMS) continue
+    if (entry.isSymbolicLink() || (entry.isFile() && !listed.has(entry.name)) || (entry.isDirectory() && !folders.has(entry.name)) || (!entry.isFile() && !entry.isDirectory())) problems.push(`${entry.name} is not one of Node's files.`)
+  }
+  return problems
+}
+
+/** The folder of a copy of Node, from its program: node/<version>/ (bin/node there, or node.exe at its top on Windows). */
+export function nodeDirOf(nodePath: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? dirname(nodePath) : dirname(dirname(nodePath))
 }
 
 /** A file's SHA-256: read whole when small, as most are, and streamed otherwise. `undefined` when it cannot be read. */

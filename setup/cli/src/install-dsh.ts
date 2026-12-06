@@ -13,8 +13,8 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmod, copyFile, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { resolveDshLauncher, writeFileAtomic } from '@fieldbook/shared'
+import { dirname, join, win32 } from 'node:path'
+import { killTree, resolveDshLauncher, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { filesList } from './node-files.ts'
 import { makeOwnFolder } from '@fieldbook/shared'
@@ -223,9 +223,16 @@ async function replace(target: string, fresh: string): Promise<void> {
   if (setAside) await rm(aside, { recursive: true, force: true })
 }
 
+/** npm's own program beside a Node as nodejs.org ships it. */
+export function npmCliOf(nodePath: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') return win32.join(win32.dirname(nodePath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  return join(dirname(dirname(nodePath)), 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+}
+
 /** npm ci in a folder, with the private Node's npm, the cache in Fieldbook's cache folder, and no install scripts. */
 function runNpm(options: InstallDshOptions, folder: string): Promise<void> {
-  const npm = join(dirname(dirname(options.nodePath)), 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  // npm beside Node as nodejs.org ships it: lib/node_modules/npm, or on Windows node_modules\npm beside node.exe.
+  const npm = npmCliOf(options.nodePath)
   const args = [npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund', '--no-update-notifier', '--prefer-offline', '--cache', join(options.paths.cacheDir, 'npm'), '--loglevel', 'warn']
   options.onOutput(`npm ci: ${[options.nodePath, ...args].join(' ')}`)
   return new Promise((resolve, reject) => {
@@ -233,8 +240,12 @@ function runNpm(options: InstallDshOptions, folder: string): Promise<void> {
       reject(new DshInstallError('the install was stopped before npm began'))
       return
     }
-    const child = spawn(options.nodePath, args, { cwd: folder, env: { ...options.env, npm_config_update_notifier: 'false' }, stdio: ['ignore', 'pipe', 'pipe'] })
-    const stop = (): void => void child.kill('SIGTERM')
+    const child = spawn(options.nodePath, args, { cwd: folder, env: { ...options.env, npm_config_update_notifier: 'false' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    const stop = (): void => {
+      // Windows: npm and whatever it started, as a tree (no signal there to ask it to stop).
+      if (process.platform === 'win32' && child.pid !== undefined) void killTree(child.pid)
+      else child.kill('SIGTERM')
+    }
     options.signal?.addEventListener('abort', stop, { once: true })
     const started = Date.now()
     const ticker = setInterval(() => options.onProgress?.(Math.round((Date.now() - started) / 1000)), 30_000)

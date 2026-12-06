@@ -36,8 +36,9 @@
 #      -Handoff only; the same folder gets a report of what was done (report.txt) and the proxy's port (proxy-port.txt).
 #      Folders of earlier runs left behind are removed (held open while checked and emptied), at -Install and
 #      -Uninstall.
-#   What it records is in HKLM\SOFTWARE\Fieldbook\Sandbox: the port, the accounts' SIDs, whether it made the
-#   sign-in screen's key.
+#   What it records is in HKLM\SOFTWARE\Fieldbook\Sandbox: the port, the accounts' SIDs, the person they are set up
+#   for, whether it made the sign-in screen's key. Set up for one person, they are not set up again for another
+#   (exit 8): one person per computer, for now.
 #
 # -Uninstall: ends the accounts' processes, removes their logon rights, profiles, the accounts, the group, the sign-in
 # screen values, the filters, the sublayer and the provider, the record, and any handoff folder left in ProgramData.
@@ -48,7 +49,7 @@
 # 0 done, 2 arguments not understood, 3 not run as an administrator, 4 Secondary Logon is not available here (the
 # strong sandbox cannot run), 5 something failed (the lines say what; the rest was not done), 6 uninstall left a
 # profile Windows still has in use (restart, then run it again), 7 an account of these names is there that Fieldbook
-# did not make.
+# did not make, 8 the sandbox is set up for another person's account.
 [CmdletBinding()]
 param([switch]$Install, [switch]$Uninstall, [string]$PersonSid, [string]$Handoff)
 $ErrorActionPreference = 'Stop'
@@ -717,6 +718,10 @@ function DoInstall {
   }
   $existingGroup = Get-LocalGroup -Name $Group -ErrorAction SilentlyContinue
   if ($existingGroup -and $existingGroup.Description -ne $GroupDescription) { Say 'failed' "a group named $Group is on this computer, and Fieldbook did not make it: nothing was changed"; return 7 }
+  # One person per computer (for 1.0): new passwords for another person's accounts would stop that person's sandbox
+  # (their DPAPI copies no longer fit), so the accounts set up for someone else are left as they are.
+  $owner = RecordValue 'PersonSid'
+  if ($owner -and $owner -ne $PersonSid -and @($Accounts | Where-Object { SidOf $_ }).Count -gt 0) { Say 'failed' "Fieldbook's sandbox on this computer is set up for another account ($owner): nothing was changed"; return 8 }
 
   RemoveLeftovers
   if ($Handoff) {
@@ -725,6 +730,7 @@ function DoInstall {
     $script:HandoffMade = $true
   }
   if (-not (Test-Path $Record)) { New-Item -Path $Record -Force | Out-Null; Say 'made' 'the record HKLM\SOFTWARE\Fieldbook\Sandbox' }
+  New-ItemProperty -Path $Record -Name 'PersonSid' -PropertyType String -Value $PersonSid -Force | Out-Null
 
   if (-not $existingGroup) { New-LocalGroup -Name $Group -Description $GroupDescription | Out-Null; Say 'made' "the group $Group" }
   $passwords = @{}

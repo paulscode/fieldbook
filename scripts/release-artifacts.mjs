@@ -1,7 +1,8 @@
 // Builds what a release carries, twice, and checks that both builds are the same bytes:
-//   fieldbook-setup-<version>-linux.tar.gz   the setup bundle (scripts/build-setup.mjs)
+//   fieldbook-setup-<version>-linux.tar.gz   the setup bundle for Linux and macOS (scripts/build-setup.mjs)
+//   fieldbook-setup-<version>-windows.zip    the same setup folder, for Windows
 //   fieldbook-<version>.vsix                 the extension (npm run package in extension/)
-//   SHA256SUMS                               both, in sha256sum's format: sha256sum -c SHA256SUMS checks them
+//   SHA256SUMS                               all three, in sha256sum's format: sha256sum -c SHA256SUMS checks them
 // into dist/release/ (or --out DIR). Every copy of the version must agree first (scripts/version.mjs), and with --tag
 // the tag must be v<version>, with what a release needs besides (scripts/version.mjs --release). The .vsix's
 // dist/setup/ must be the bundle's folder, file for file.
@@ -49,6 +50,7 @@ const version = sourceVersion()
 if (tag !== undefined && tag !== `v${version}`) fail(`the tag is ${tag}, and the version ${version}: a release's tag is v<version>.`)
 
 const BUNDLE = `fieldbook-setup-${version}-linux.tar.gz`
+const WINDOWS_BUNDLE = `fieldbook-setup-${version}-windows.zip`
 const VSIX = `fieldbook-${version}.vsix`
 const pinned = JSON.parse(readFileSync(at('pin', 'pin.json'), 'utf8')).pinned
 const epoch = Date.parse(`${pinned}T00:00:00Z`) / 1000
@@ -79,6 +81,7 @@ function build(folder) {
   mkdirSync(folder, { recursive: true })
   run(process.execPath, [at('scripts', 'build-setup.mjs')])
   copyFileSync(at('dist', BUNDLE), join(folder, BUNDLE))
+  copyFileSync(at('dist', WINDOWS_BUNDLE), join(folder, WINDOWS_BUNDLE))
   run('npm', ['run', 'package', '--workspace', 'extension', '--', '--out', join(folder, VSIX)])
   writeFileSync(join(folder, VSIX), normaliseZipModes(readFileSync(join(folder, VSIX))))
   // The extension runs the bundle's setup: its copy must be the same, file for file.
@@ -101,18 +104,18 @@ if (once) {
   build(scratch)
 } else {
   build(scratch)
-  const first = Object.fromEntries([BUNDLE, VSIX].map((name) => [name, sha256(join(scratch, name))]))
+  const first = Object.fromEntries([BUNDLE, WINDOWS_BUNDLE, VSIX].map((name) => [name, sha256(join(scratch, name))]))
   const second = join(out, '.second')
   build(second)
-  const differ = [BUNDLE, VSIX].filter((name) => sha256(join(second, name)) !== first[name])
+  const differ = [BUNDLE, WINDOWS_BUNDLE, VSIX].filter((name) => sha256(join(second, name)) !== first[name])
   rmSync(second, { recursive: true, force: true })
   if (differ.length > 0) {
     fail(`two builds of the same sources are not the same bytes: ${differ.join(', ')} (the first build is kept in ${scratch})`)
   }
 }
 
-const sums = [BUNDLE, VSIX].sort().map((name) => `${sha256(join(scratch, name))}  ${name}\n`)
-for (const name of [BUNDLE, VSIX]) {
+const sums = [BUNDLE, WINDOWS_BUNDLE, VSIX].sort().map((name) => `${sha256(join(scratch, name))}  ${name}\n`)
+for (const name of [BUNDLE, WINDOWS_BUNDLE, VSIX]) {
   rmSync(join(out, name), { force: true })
   copyFileSync(join(scratch, name), join(out, name))
 }

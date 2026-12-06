@@ -12,15 +12,16 @@
 //      that its next start uses the new versions;
 //   5. removing the old versions once nothing uses them, and a new Node, which today only setup.sh can install.
 import { readFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { agentStatus, canonicalJson, clearStoppedOnPurpose, makeRunFolder, markStoppedOnPurpose, planStart, readInstall, stopAgent, writeFileAtomic, writeInstall } from '@fieldbook/shared'
+import { join } from 'node:path'
+import { agentStatus, canonicalJson, clearStoppedOnPurpose, isWindowsSandboxRecord, makeRunFolder, markStoppedOnPurpose, planStart, readInstall, stopAgent, writeFileAtomic, writeInstall } from '@fieldbook/shared'
 import type { FieldbookPaths, InstallRecord } from '@fieldbook/shared'
 import { parseArgs, UsageError } from '../args.ts'
 import { EXIT, overrides, pathsOf, VERSION } from '../context.ts'
 import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, nodeFilesSha256, readLauncher, readOwnPin } from '../core.ts'
 import { checkDshInstall, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
-import { checkNodeFiles } from '../node-files.ts'
+import { checkNodeFiles, nodeDirOf } from '../node-files.ts'
+import { installRunner } from '../windows-setup.ts'
 import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
 import { processSignals } from '../signals.ts'
 import { Report, tilde } from '../report.ts'
@@ -109,7 +110,7 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
   // Node: it runs npm here, so only Fieldbook's own copy of it, where setup.sh puts it.
   let ownNode = false
   try {
-    ownNode = install.node.path === join(paths.nodeDir(install.node.version), 'bin', 'node')
+    ownNode = install.node.path === (process.platform === 'win32' ? join(paths.nodeDir(install.node.version), 'node.exe') : join(paths.nodeDir(install.node.version), 'bin', 'node'))
   } catch {
     // A version that is no folder's name: no copy of Fieldbook's.
   }
@@ -118,7 +119,7 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
     return EXIT.install
   }
   // Node: it runs this, so it cannot be put right from here.
-  const nodeProblems = install.node.version === pin.node.version ? await checkNodeFiles(dirname(dirname(install.node.path)), nodeFilesSha256(pin)) : [`it is ${install.node.version}, and the pin says ${pin.node.version}`]
+  const nodeProblems = install.node.version === pin.node.version ? await checkNodeFiles(nodeDirOf(install.node.path), nodeFilesSha256(pin)) : [`it is ${install.node.version}, and the pin says ${pin.node.version}`]
   if (nodeProblems !== undefined && nodeProblems.length > 0) {
     report.fail(`Fieldbook's copy of Node is not as the pin says: ${nodeProblems.join(' ')}`, "Run setup.sh from Fieldbook's release bundle again: it installs Node anew, then everything else.")
     return EXIT.install
@@ -171,7 +172,7 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
 
   // The fieldbook command.
   const home = env['FIELDBOOK_HOME']
-  const text = launcherText(install.node.path, core.file, home === undefined || home === '' ? undefined : home)
+  const text = launcherText(install.node.path, core.file, home === undefined || home === '' ? undefined : home, io.platform ?? process.platform)
   const existing = readLauncher(paths.binLink)
   if (existing === text) report.ok(`The fieldbook command (${tilde(paths.binLink, env)})`)
   else if (existing !== undefined && !isOurLauncher(existing)) {
@@ -187,6 +188,13 @@ async function update(io: Io, dryRun: boolean): Promise<number> {
       }
     }
     say(report, dryRun, `the fieldbook command (${tilde(paths.binLink, env)})`, repaired)
+  }
+
+  // Windows: Fieldbook's sandbox runner, exactly as built.
+  if (install.sandbox !== null && isWindowsSandboxRecord(install.sandbox)) {
+    const runner = await installRunner(paths, { dryRun })
+    if (runner.changed) say(report, dryRun, `Fieldbook's sandbox runner (${tilde(runner.path, env)})`, repaired)
+    else report.ok(`Fieldbook's sandbox runner (${tilde(runner.path, env)})`)
   }
 
   // dsh's patch, which carries the sandbox script: generated again from config.json, with the installed pin files,

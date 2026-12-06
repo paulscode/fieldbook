@@ -84,7 +84,11 @@ import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock
 import type { SetupLock } from '../setup-lock.ts'
 import type { Signals } from '../signals.ts'
 import { architectureName, freeSpace, gitWords, undoGitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, MACOS_NEEDED, macosVersion, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
-import { isSeatbeltRecord } from '@fieldbook/shared'
+import { isSeatbeltRecord, isWindowsSandboxRecord } from '@fieldbook/shared'
+import { isWindowsFinding, runProgram, setUpWindowsSandbox, windowsSandboxBefore } from '../windows-setup.ts'
+import type { RunProgram, WindowsSandboxFinding } from '../windows-setup.ts'
+import { changeUserPath } from '../windows-path.ts'
+import { WINDOWS_NEEDED, windowsBuild, windowsVersionLine } from '../system.ts'
 import { makeOwnFolder } from '@fieldbook/shared'
 
 export const SETUP_HELP = `fieldbook setup: install Fieldbook on this computer and connect it to your Outcrop server
@@ -170,6 +174,10 @@ export interface SetupOptions {
   /** --token-stdin: the token is the first line of stdin (with --events). */
   readonly tokenStdin?: boolean
 }
+
+/** What Fieldbook does on Windows without its sandbox, said with why it cannot be had. */
+const WINDOWS_WITHOUT_SANDBOX =
+  "Fieldbook works without it: DeepSeek Harness falls back to its own, weaker sandbox, in which commands the agent runs write only in the project folder, but run as you: they can read your files, Fieldbook's token among them, and use the network."
 
 /** --network's words, and the settings they name. */
 const NETWORK_WORDS: Readonly<Record<string, ChosenNetwork>> = { 'per-site': 'per-site', 'every-site': 'every-site', off: 'ask' }
@@ -262,8 +270,8 @@ type PairingEnd = 'pairing-closed' | 'pairing-rejected' | 'pairing-ended' | 'set
 /** What step 1 found, for the steps after it. */
 interface Computer {
   readonly nodePath: string
-  /** bwrap's, on Linux; macOS's own (Seatbelt) on a Mac. */
-  readonly sandbox: SandboxFinding | SeatbeltFinding
+  /** bwrap's, on Linux; macOS's own (Seatbelt) on a Mac; Fieldbook's accounts and runner on Windows (windows-setup.ts). */
+  readonly sandbox: SandboxFinding | SeatbeltFinding | WindowsSandboxFinding
   /** dsh/<version> is a whole install of the pin. */
   readonly dshIntact: boolean
 }
@@ -375,8 +383,10 @@ class Setup {
       }
       const source = coreSource(this.#io.script)
       const pin = await this.#readPin(source)
-      const computer = await this.#checkComputer(pin, source)
+      let computer = await this.#checkComputer(pin, source)
       const core = await this.#install(computer, source, pin)
+      // Windows: the sandbox, made with koffi in the DeepSeek Harness just installed (windows-setup.ts).
+      if (isWindowsFinding(computer.sandbox)) computer = { ...computer, sandbox: await this.#windowsSandbox(computer.sandbox, pin) }
       if (this.#options.installOnly === true) {
         await this.#installCommand(computer, core)
         this.#finish()
@@ -434,10 +444,15 @@ class Setup {
     const env = this.#io.env
     const platform = this.#io.platform ?? process.platform
     report.step(1, 'This computer')
-    if (platform !== 'linux' && platform !== 'darwin') throw new StepFailed(EXIT.system, `Fieldbook's setup is for Linux and macOS; this computer runs ${platform}.`)
+    if (platform !== 'linux' && platform !== 'darwin' && platform !== 'win32') throw new StepFailed(EXIT.system, `Fieldbook's setup is for Linux, macOS and Windows; this computer runs ${platform}.`)
     if (process.arch !== 'x64' && process.arch !== 'arm64') throw new StepFailed(EXIT.system, `Fieldbook runs on x86-64 and arm64; this computer is ${process.arch}.`)
     const os = osRelease()
-    if (platform === 'darwin') {
+    if (platform === 'win32') {
+      // setup.ps1 checked it before Node ran; said here as the system's line.
+      const build = windowsBuild()
+      if (build !== undefined && build < WINDOWS_NEEDED.build) throw new StepFailed(EXIT.system, `This computer runs ${windowsVersionLine()}; Fieldbook needs ${WINDOWS_NEEDED.name} or newer.`)
+      report.ok(`${windowsVersionLine()} on ${architectureName(process.arch)}`)
+    } else if (platform === 'darwin') {
       // setup.sh checked it before Node ran (Node does not run on an older macOS); said here as the system's line.
       const macos = this.#io.macosVersion ?? macosVersion()
       if (macos !== undefined && !versionAtLeast(macos, MACOS_NEEDED)) throw new StepFailed(EXIT.system, `This Mac has macOS ${macos}; the Node that Fieldbook runs on needs macOS ${MACOS_NEEDED} or newer.`)
@@ -449,14 +464,17 @@ class Setup {
       report.ok(`${os.name ?? 'Linux'} on ${architectureName(process.arch)}, glibc ${glibc}`)
     }
 
-    const nodePath = join(this.#paths.nodeDir(pin.node.version), 'bin', 'node')
+    // Windows' Node has node.exe at the top of its folder; the others, bin/node.
+    const nodeDir = this.#paths.nodeDir(pin.node.version)
+    const nodePath = platform === 'win32' ? join(nodeDir, 'node.exe') : join(nodeDir, 'bin', 'node')
+    const bootstrap = platform === 'win32' ? 'setup.ps1' : 'setup.sh'
     if (existsSync(nodePath)) {
-      report.ok(`Node ${pin.node.version}, Fieldbook's own copy, is in ${tilde(dirname(dirname(nodePath)), env)}`)
+      report.ok(`Node ${pin.node.version}, Fieldbook's own copy, is in ${tilde(nodeDir, env)}`)
     } else if (this.#options.dryRun) {
-      report.note(`Node ${pin.node.version} is not in ${tilde(dirname(dirname(nodePath)), env)} yet: setup.sh puts it there before it runs this.`)
+      report.note(`Node ${pin.node.version} is not in ${tilde(nodeDir, env)} yet: ${bootstrap} puts it there before it runs this.`)
     } else {
-      throw new StepFailed(EXIT.system, `Node ${pin.node.version} is not installed in ${tilde(dirname(dirname(nodePath)), env)}.`, [
-        "Run setup.sh from Fieldbook's release bundle: it installs Node there, then runs this.",
+      throw new StepFailed(EXIT.system, `Node ${pin.node.version} is not installed in ${tilde(nodeDir, env)}.`, [
+        `Run ${bootstrap} from Fieldbook's release bundle: it installs Node there, then runs this.`,
       ])
     }
 
@@ -478,6 +496,16 @@ class Setup {
       report.warn(`A proxy is set in your environment (${proxies.join(', ')}).`, "The agent reaches the server directly, not through it: setup puts the server in no_proxy for the agent. The commands the agent runs use the proxy.")
     }
 
+    // Windows: whether the sandbox can be had in this sign-in, and is not someone else's; it is made in step 2.
+    if (platform === 'win32') {
+      if (this.#options.fixSandbox) report.note("--fix-sandbox is for Linux's AppArmor; Windows' sandbox is set up by setup itself, with one administrator prompt.")
+      const found = await windowsSandboxBefore({ paths: this.#paths, env, run: this.#run(), systemRoot: this.#systemRoot() }, { dryRun: this.#options.dryRun })
+      if (found.kind === 'refused') {
+        report.warn(`Fieldbook's sandbox cannot run here: ${found.why ?? ''}`, WINDOWS_WITHOUT_SANDBOX)
+        this.#events({ type: 'sandbox', ok: false, headline: `Fieldbook's sandbox cannot run here: ${found.why ?? ''}` })
+      } else report.ok("This sign-in can run Fieldbook's sandbox (Secondary Logon, DPAPI, PowerShell)")
+      return { nodePath, sandbox: found, dshIntact }
+    }
     // macOS: its own sandbox, Fieldbook's profile tried in each setting and checked to be enforced (seatbelt.ts), with
     // Fieldbook's own Node (or, in a dry run before setup.sh has put it there, this one: the same release).
     if (platform === 'darwin') {
@@ -507,6 +535,55 @@ class Setup {
       if (sandbox.socketsStopped === 'time') report.more('The search for sockets of services that commands could reach ran out of time; fieldbook doctor looks again, for longer, and adds what it finds.')
     }
     return { nodePath, sandbox, dshIntact }
+  }
+
+  /** How programs are run (Windows' reg.exe and PowerShell): the process's, or a test's. */
+  #run(): RunProgram {
+    return this.#io.runProgram ?? runProgram
+  }
+
+  /** Windows' own folder (its programs are run from System32 there, never from PATH). */
+  #systemRoot(): string {
+    const root = this.#io.env['SystemRoot'] ?? this.#io.env['SYSTEMROOT']
+    return root !== undefined && /^[A-Za-z]:\\/.test(root) ? root : 'C:\\Windows'
+  }
+
+  /**
+   * Step 2 on Windows, once DeepSeek Harness is installed: the runner, the accounts and filters where they are not set
+   * up for this person (the administrator's prompt), and every grant made again (windows-setup.ts).
+   */
+  async #windowsSandbox(before: WindowsSandboxFinding, pin: PinJson): Promise<WindowsSandboxFinding> {
+    const report = this.#report
+    const previous = await readInstall(this.#paths.installJson).catch(() => undefined)
+    const recorded = previous?.sandbox !== null && previous?.sandbox !== undefined && isWindowsSandboxRecord(previous.sandbox) ? previous.sandbox : undefined
+    const { finding, changes } = await setUpWindowsSandbox(
+      {
+        paths: this.#paths,
+        env: this.#io.env,
+        run: this.#run(),
+        systemRoot: this.#systemRoot(),
+        nodeDir: this.#paths.nodeDir(pin.node.version),
+        dshDir: this.#paths.dshDir(pin.dsh.version),
+        previous: recorded,
+        dryRun: this.#options.dryRun,
+        confirm: (question) => this.#confirm(question, true),
+        say: {
+          ok: (text) => report.ok(text),
+          warn: (text, ...lines) => report.warn(text, ...lines),
+          note: (text) => report.note(text),
+          detail: (text) => report.detail(text),
+          asking: () => this.#events({ type: 'administrator', state: 'asking' }),
+        },
+      },
+      before,
+    )
+    this.#changes.push(...changes)
+    if (finding.kind === 'works') this.#events({ type: 'sandbox', ok: true, headline: "Fieldbook's sandbox is set up" })
+    else if (finding.kind !== 'needs-setup' && finding.why !== undefined && before.kind !== 'refused') {
+      report.warn(`Fieldbook's sandbox is not set up: ${finding.why}`, WINDOWS_WITHOUT_SANDBOX)
+      this.#events({ type: 'sandbox', ok: false, headline: `Fieldbook's sandbox is not set up: ${finding.why}` })
+    }
+    return finding
   }
 
   /** --fix-sandbox where AppArmor stops bwrap: show the profile, the commands and the cost, ask, apply, try again. */
@@ -1152,7 +1229,10 @@ class Setup {
     // socket: nothing to keep there.
     let sandbox: InstallRecord['sandbox']
     let sandboxProblem: InstallRecord['sandboxProblem']
-    if (isSeatbeltFinding(found)) {
+    if (isWindowsFinding(found)) {
+      sandbox = found.kind === 'works' && found.record !== undefined ? found.record : null
+      sandboxProblem = sandbox === null ? { kind: 'refused', message: found.why ?? "Fieldbook's sandbox is not set up" } : undefined
+    } else if (isSeatbeltFinding(found)) {
       ;({ sandbox, sandboxProblem } = seatbeltRecordOf(found, describeSeatbelt(found).headline))
     } else {
       const recorded = sandboxRecordOf(found, describeSandbox(found, undefined).headline)
@@ -1192,14 +1272,16 @@ class Setup {
     // The list the sandbox script reads at each command's start, which refuses to run a command without it: there
     // before anything starts the agent (the supervisor writes it again before each start). Linux's script alone: macOS's
     // reads none.
-    if (!this.#options.dryRun && record.sandbox !== null && !isSeatbeltRecord(record.sandbox)) {
+    if (!this.#options.dryRun && record.sandbox !== null && !isSeatbeltRecord(record.sandbox) && !isWindowsSandboxRecord(record.sandbox)) {
       for (const dropped of await writeSocketsFile(this.#paths, extraSocketsOf(record.sandbox))) this.#log?.line(`   | left out of the list of sockets, not being a path on one line: ${JSON.stringify(dropped)}`)
     }
 
-    const home = env['HOME']
+    const windows = (this.#io.platform ?? process.platform) === 'win32'
+    const home = windows ? env['USERPROFILE'] : env['HOME']
+    const homeKnown = home !== undefined && (windows ? /^[A-Za-z]:\\/.test(home) : home.startsWith('/'))
     // dsh loads the guard from a copy of its own in the data folder (guard.ts), as planStart has it.
     const serverCaFile = config.server.caSha256 === undefined ? undefined : this.#paths.serverCa(config.server.caSha256)
-    const patch = generatePatch(config, { appVersion: VERSION, guardPlugin: guardCopyIn(this.#paths.dataDir), serverCaFile, sandboxRunner: sandboxRunnerFor(this.#paths, record.sandbox, config.options.commandsNetwork, home !== undefined && home.startsWith('/') ? home : undefined, computer.nodePath) })
+    const patch = generatePatch(config, { appVersion: VERSION, guardPlugin: guardCopyIn(this.#paths.dataDir), serverCaFile, sandboxRunner: sandboxRunnerFor(this.#paths, record.sandbox, config.options.commandsNetwork, homeKnown ? home : undefined, computer.nodePath) })
     const currentPatch = await readFile(this.#paths.patchFile, 'utf8').catch(() => undefined)
     await this.#write(
       "DeepSeek Harness's patch",
@@ -1345,7 +1427,8 @@ class Setup {
     const env = this.#io.env
     report.step(7, 'The fieldbook command')
     const file = this.#paths.binLink
-    const text = launcherText(computer.nodePath, core.file, env['FIELDBOOK_HOME'] === undefined || env['FIELDBOOK_HOME'] === '' ? undefined : env['FIELDBOOK_HOME'])
+    const platform = this.#io.platform ?? process.platform
+    const text = launcherText(computer.nodePath, core.file, env['FIELDBOOK_HOME'] === undefined || env['FIELDBOOK_HOME'] === '' ? undefined : env['FIELDBOOK_HOME'], platform)
     const existing = readLauncher(file)
     if (existing === text) {
       report.ok(`The fieldbook command is installed: ${tilde(file, env)}`)
@@ -1363,6 +1446,10 @@ class Setup {
       this.#changes.push('installed the fieldbook command')
     }
     const folder = dirname(file)
+    if (platform === 'win32') {
+      await this.#windowsPath(folder)
+      return
+    }
     if (!isOnPath(folder, env)) {
       // Ubuntu's and Debian's ~/.profile, and Fedora's ~/.bashrc, put ~/.local/bin on PATH; nothing puts FIELDBOOK_HOME's there,
       // and nothing of macOS's puts either there: its shell, zsh, reads ~/.zprofile when a terminal opens.
@@ -1377,6 +1464,28 @@ class Setup {
           : `To type just fieldbook, add ${tilde(folder, env)} to PATH. `
       report.warn(`${tilde(folder, env)} is not on your PATH in this terminal.`, `${later}Until then, run it as ${tilde(file, env)}.`)
     }
+  }
+
+  /** Windows: the command's folder on the person's own PATH (HKCU\\Environment), which new terminals read. */
+  async #windowsPath(folder: string): Promise<void> {
+    const report = this.#report
+    const where = tilde(folder, this.#io.env)
+    if (this.#options.dryRun) {
+      const has = await changeUserPath(this.#run(), this.#systemRoot(), folder, 'has')
+      if (has === 'there') report.ok(`${where} is on your PATH`)
+      else report.note(`Would add ${where} to your PATH (yours alone, for new terminals).`)
+      return
+    }
+    const changed = await changeUserPath(this.#run(), this.#systemRoot(), folder, 'add')
+    if (changed === 'failed') {
+      report.warn(`${where} could not be added to your PATH.`, `To type just fieldbook, add it in Settings (search for "environment variables", then Path under your user's variables). Until then, run it as ${tilde(this.#paths.binLink, this.#io.env)}.`)
+      return
+    }
+    if (changed === 'changed') {
+      report.ok(`Added ${where} to your PATH: terminals opened from now on find fieldbook`)
+      this.#changes.push('added the fieldbook command to your PATH')
+    } else report.ok(`${where} is on your PATH`)
+    if (!isOnPath(folder, this.#io.env, 'win32')) report.note('This terminal started before that, so it does not find fieldbook by name: open a new one.')
   }
 
   #finish(): void {
@@ -1567,7 +1676,7 @@ export async function readTokenLine(io: Io): Promise<string> {
  * @param chosen - the person's choice (--network now, or config.json's commandsNetworkChosen).
  * @param current - config.json's setting as the last run left it.
  */
-export function commandsNetwork(chosen: ChosenNetwork | undefined, current: CommandsNetwork | undefined, sandbox: Pick<SandboxFinding | SeatbeltFinding, 'kind' | 'unusable'>): CommandsNetwork {
+export function commandsNetwork(chosen: ChosenNetwork | undefined, current: CommandsNetwork | undefined, sandbox: { readonly kind: string; readonly unusable: Readonly<Partial<Record<CommandsNetwork, string>>> }): CommandsNetwork {
   if (!canAsk(sandbox)) return 'allow'
   const proxy = sandbox.unusable['per-site'] === undefined && sandbox.unusable['every-site'] === undefined
   const wanted: ChosenNetwork = chosen ?? (current === 'allow' || current === 'every-site' ? 'every-site' : 'per-site')

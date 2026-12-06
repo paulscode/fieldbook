@@ -13,7 +13,7 @@
 // someone else's, since uninstall removes what Fieldbook put in those.
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { rmdir } from 'node:fs/promises'
-import { dirname, isAbsolute, join, posix } from 'node:path'
+import { dirname, isAbsolute, join, normalize, posix, sep } from 'node:path'
 import { readPlainFile, writeFileAtomic } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 
@@ -29,14 +29,16 @@ export const BOOTSTRAP_MADE_VARIABLE = 'FIELDBOOK_BOOTSTRAP_MADE'
  */
 export function outerFolders(paths: FieldbookPaths, env: NodeJS.ProcessEnv): string[] {
   const own = [paths.dataDir, paths.configDir, paths.stateDir, paths.cacheDir]
-  const home = env['HOME'] !== undefined && isAbsolute(env['HOME']) ? posix.normalize(env['HOME']) : undefined
+  // The home folder: HOME, or on Windows the profile folder.
+  const homeVariable = env['HOME'] ?? (process.platform === 'win32' ? env['USERPROFILE'] : undefined)
+  const home = homeVariable !== undefined && isAbsolute(homeVariable) ? normalize(homeVariable) : undefined
   const found = new Set<string>()
   const climb = (from: string): void => {
     for (let folder = from; folder !== dirname(folder); folder = dirname(folder)) found.add(folder)
   }
   for (const folder of own) climb(dirname(folder))
   climb(dirname(paths.binLink))
-  const inside = (folder: string, outer: string): boolean => folder === outer || folder.startsWith(`${outer}/`)
+  const inside = (folder: string, outer: string): boolean => folder === outer || folder.startsWith(outer.endsWith(sep) ? outer : `${outer}${sep}`)
   return [...found]
     .filter((folder) => !own.some((ours) => inside(folder, ours)))
     .filter((folder) => home === undefined || !inside(home, folder))
@@ -51,7 +53,7 @@ export function missingFolders(paths: FieldbookPaths, env: NodeJS.ProcessEnv): s
 /** Those of a list of folders that are outer folders of this home (outerFolders), each once, sorted. */
 export function onlyOuter(paths: FieldbookPaths, env: NodeJS.ProcessEnv, folders: readonly string[]): string[] {
   const outer = new Set(outerFolders(paths, env))
-  return [...new Set(folders.filter((folder) => folder !== '' && isAbsolute(folder) && outer.has(posix.normalize(folder))).map((folder) => posix.normalize(folder)))].sort()
+  return [...new Set(folders.filter((folder) => folder !== '' && isAbsolute(folder) && outer.has(normalize(folder))).map((folder) => normalize(folder)))].sort()
 }
 
 /** The folders the bootstrap says it made: only those that are such folders. */

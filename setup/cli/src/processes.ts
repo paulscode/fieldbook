@@ -45,6 +45,7 @@ export function isFieldbookCommandLine(paths: Pick<FieldbookPaths, 'dataDir' | '
 /** Processes of this user that run Fieldbook's own code from this home (isFieldbookCommand), but this one. */
 export async function processesIn(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeFolder' | 'dshFolder'>, platform: NodeJS.Platform = process.platform): Promise<{ readonly pid: number; readonly command: string }[]> {
   if (platform === 'darwin') return processesByPs(paths)
+  if (platform === 'win32') return processesByCim(paths)
   const uid = process.getuid?.()
   let entries: string[]
   try {
@@ -85,6 +86,47 @@ async function processesByPs(paths: Pick<FieldbookPaths, 'dataDir' | 'nodeFolder
     if (isFieldbookCommandLine(paths, command)) found.push({ pid, command: command.slice(0, 300) })
   }
   return found
+}
+
+/**
+ * The PowerShell that lists node.exe processes for processesByCim: the person's SID on the first line, then one line a
+ * process, its ID, its owner's SID, its program and its command line, separated by tabs.
+ */
+export const WINDOWS_PROCESS_LIST = [
+  "$ErrorActionPreference = 'SilentlyContinue'",
+  '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+  "foreach ($p in @(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\")) {",
+  "  $owner = (Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid).Sid",
+  "  ($p.ProcessId, $owner, $p.ExecutablePath, ($p.CommandLine -replace '[\\t\\r\\n]', ' ')) -join \"`t\"",
+  '}',
+].join('\n')
+
+/**
+ * processesIn's lines from WINDOWS_PROCESS_LIST: the person's own processes whose program is a Node of this home's
+ * (any command: on Windows its programs are Node and what Node runs), but this one.
+ */
+export function parseWindowsProcesses(paths: Pick<FieldbookPaths, 'nodeFolder'>, text: string, self: number = process.pid): { readonly pid: number; readonly command: string }[] {
+  const [person, ...lines] = text.split(/\r?\n/)
+  const folder = paths.nodeFolder.toLowerCase().replace(/\\+$/, '')
+  const found: { pid: number; command: string }[] = []
+  for (const line of lines) {
+    const [pid, owner, program, command] = line.split('\t')
+    const id = Number(pid)
+    if (!Number.isSafeInteger(id) || id <= 0 || id === self || owner === undefined || owner !== person?.trim() || program === undefined) continue
+    if (!program.toLowerCase().startsWith(`${folder}\\`)) continue
+    found.push({ pid: id, command: (command === undefined || command === '' ? program : command).slice(0, 300) })
+  }
+  return found
+}
+
+/** processesIn on Windows: by CIM, through Windows PowerShell (WINDOWS_PROCESS_LIST). */
+async function processesByCim(paths: Pick<FieldbookPaths, 'nodeFolder'>): Promise<{ readonly pid: number; readonly command: string }[]> {
+  const systemRoot = process.env['SystemRoot'] ?? 'C:\\Windows'
+  const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const listed = await new Promise<string>((resolve) => {
+    execFile(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(WINDOWS_PROCESS_LIST, 'utf16le').toString('base64')], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 60_000, windowsHide: true }, (error, stdout) => resolve(error === null ? stdout : ''))
+  })
+  return parseWindowsProcesses(paths, listed)
 }
 
 /** Stop processes: SIGTERM, and SIGKILL to those still there after a few seconds. @returns those that would not go. */

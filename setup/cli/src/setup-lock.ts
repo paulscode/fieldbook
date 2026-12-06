@@ -40,6 +40,7 @@ export interface ProcessProbe {
  */
 export const PROC: ProcessProbe = {
   exists(pid) {
+    if (process.platform === 'win32') return windowsProcessExists(pid)
     try {
       lstatSync(`/proc/${pid}`)
       return true
@@ -53,6 +54,7 @@ export const PROC: ProcessProbe = {
     }
   },
   startOf(pid) {
+    if (process.platform === 'win32') return windowsStartOf(pid)
     if (!existsSync('/proc')) return startFromPsOf(pid)
     try {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
@@ -86,6 +88,45 @@ export function startFromPs(said: string | undefined): string | undefined {
 export function startFromPsOf(pid: number): string | undefined {
   const result = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 10_000, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C', TZ: 'UTC0' } })
   return result.status === 0 ? startFromPs(result.stdout) : undefined
+}
+
+/** Windows: whether a process exists (a signal 0 there opens it: another account's counts, as access denied). */
+function windowsProcessExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+/**
+ * Windows: when a process started, in UTC as YYYYMMDDHHMMSS, as setup.ps1 says it (Get-Process's StartTime, through
+ * Windows PowerShell); `undefined` where it cannot be told (another account's process, which only an administrator may
+ * look into).
+ */
+export function windowsStartOf(pid: number): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
+  const systemRoot = process.env['SystemRoot'] ?? 'C:\\Windows'
+  const script = `try { (Get-Process -Id ${String(pid)} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('yyyyMMddHHmmss') } catch { '' }`
+  const result = spawnSync(join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout: 30_000, windowsHide: true })
+  const said = result.status === 0 ? result.stdout.trim() : ''
+  return /^\d{14}$/.test(said) ? said : undefined
+}
+
+/**
+ * The variable setup.ps1 names its lock's holder in (its own process ID and start time) for the core it starts: on
+ * Windows no process can become another (no exec), so the core holds the lock in the bootstrap's name, and only while
+ * the bootstrap is its parent.
+ */
+export const LOCK_HOLDER_VARIABLE = 'FIELDBOOK_SETUP_LOCK_HOLDER'
+
+/** The bootstrap's holder the core may take as its own (LOCK_HOLDER_VARIABLE, from its parent), or undefined. */
+export function bootstrapHolder(env: NodeJS.ProcessEnv, parent: number = process.ppid): LockHolder | undefined {
+  const said = env[LOCK_HOLDER_VARIABLE]
+  if (said === undefined) return undefined
+  const holder = parseHolder(said)
+  return holder.pid !== 0 && holder.pid === parent ? holder : undefined
 }
 
 /** The lock path is a link, or something else than a plain file: refused, and said. */
@@ -151,9 +192,12 @@ function there(holder: LockHolder | undefined, probe: ProcessProbe): boolean {
   return holder.start === undefined || now === undefined || now === holder.start
 }
 
-/** This process, as a lock names it. */
-export function selfHolder(probe: ProcessProbe = PROC): LockHolder {
-  return { pid: process.pid, start: probe.startOf(process.pid) }
+/**
+ * This process, as a lock names it; on Windows, where setup.ps1 started it and named itself, the bootstrap (which holds
+ * the lock already, and lets it go when this ends).
+ */
+export function selfHolder(probe: ProcessProbe = PROC, env: NodeJS.ProcessEnv = process.env): LockHolder {
+  return (process.platform === 'win32' ? bootstrapHolder(env) : undefined) ?? { pid: process.pid, start: probe.startOf(process.pid) }
 }
 
 /**

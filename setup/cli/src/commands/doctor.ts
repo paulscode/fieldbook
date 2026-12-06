@@ -4,7 +4,8 @@
 //
 // It changes nothing but one thing: the sockets the sandbox hides, which it looks for again and keeps in install.json
 // (setup found them first). It starts nothing, unless --question asks it to put a question to the server.
-import { rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { readFile, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
   agentStatus,
@@ -27,6 +28,20 @@ import {
   readInstall,
   isLimitedTo,
   isSeatbeltRecord,
+  isWindowsSandboxRecord,
+  unusableOf,
+  accessMarkersDir,
+  accessRecordFile,
+  currentUserSid,
+  localGroupSid,
+  profileToolFolders,
+  readAccessRecord,
+  toolFoldersMessage,
+  WINDOWS_RUNNER_SOURCE,
+  WINDOWS_SANDBOX_ACCOUNT,
+  WINDOWS_SANDBOX_GROUP,
+  WINDOWS_SANDBOX_NET_ACCOUNT,
+  windowsSandboxAccounts,
   koffiFolderOf,
   koffiProblem,
   readServerCa,
@@ -46,7 +61,7 @@ import type { Io } from '../context.ts'
 import { coreSource, nodeFilesSha256, readOwnPin } from '../core.ts'
 import type { PinJson } from '../core.ts'
 import { checkDshInstall } from '../install-dsh.ts'
-import { checkNodeFiles } from '../node-files.ts'
+import { checkNodeFiles, nodeDirOf } from '../node-files.ts'
 import { askFirstQuestion } from '../question.ts'
 import { redacted, Report, tilde } from '../report.ts'
 import type { Mark } from '../report.ts'
@@ -54,6 +69,7 @@ import { checkSandbox, commandsNetworkWords, describeSandbox, LONG_SOCKET_SEARCH
 import { checkSeatbelt, describeSeatbelt } from '../seatbelt.ts'
 import { changedCaFix, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import { tokenIsFor } from '../token-host.ts'
+import { readSandboxRegistry, runProgram } from '../windows-setup.ts'
 import { architectureName, freeSpace, gitWords, undoGitVersion, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW, systemName } from '../system.ts'
 
 export const DOCTOR_HELP = `fieldbook doctor: check everything Fieldbook needs, one line each, with what to do about what is not right
@@ -160,7 +176,8 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
   else {
     const network = config.options.commandsNetwork
     // A proxy setting this computer's sandbox cannot give: the agent uses the script that takes the network away.
-    const fallsBack = throughProxy(network) && install?.sandbox?.unusable?.[network] !== undefined && install.sandbox.unusable.ask === undefined
+    const unusable = unusableOf(install?.sandbox ?? null)
+    const fallsBack = throughProxy(network) && unusable[network] !== undefined && unusable.ask === undefined
     checks.push(check('config', 'ok', `config.json is valid: server ${config.server.url}, ${fallsBack ? `"Commands and the network" says ${network}, which this computer's sandbox cannot give, so commands have no network ("Off")` : commandsNetworkWords(network)}`))
   }
 
@@ -302,7 +319,7 @@ async function installCheck(install: InstallRecord, pin: PinJson | undefined): P
     problems.push(`Node is ${install.node.version}, and this Fieldbook is pinned to ${pin.node.version}.`)
     fixes.add("Run setup.sh from this Fieldbook's release bundle again: it installs the Node it is pinned to.")
   }
-  const nodeDir = dirname(dirname(install.node.path))
+  const nodeDir = nodeDirOf(install.node.path)
   // Against the pin's SHA-256 of the list of Node's files: where the pin cannot be read, said above.
   const nodeProblems = pin === undefined ? [] : await checkNodeFiles(nodeDir, nodeFilesSha256(pin))
   if (nodeProblems !== undefined && nodeProblems.length > 0) {
@@ -457,6 +474,8 @@ async function sandboxChecks(io: Io, paths: FieldbookPaths, install: InstallReco
   // macOS: its own sandbox, tried with Fieldbook's profile and checked to be enforced.
   if (install.sandbox !== null && isSeatbeltRecord(install.sandbox)) return seatbeltChecks(paths, { ...install, sandbox: install.sandbox }, config)
   if (install.sandbox === null && (io.platform ?? process.platform) === 'darwin') return seatbeltChecks(paths, { ...install, sandbox: null }, config)
+  // Windows: Fieldbook's accounts and runner, and the permissions and port they need.
+  if ((install.sandbox !== null && isWindowsSandboxRecord(install.sandbox)) || (io.platform ?? process.platform) === 'win32') return windowsSandboxChecks(io, paths, install, config)
   // Longer than setup's search: doctor restarts nothing, and its list is what setup keeps when its own runs out of time.
   const found = await checkSandbox({ paths, env: io.env, socketRoots: overrides(io.env).socketRoots, socketTimeMs: LONG_SOCKET_SEARCH_MS })
   const words = describeSandbox(found, installCommand(osRelease(), 'bubblewrap'))
@@ -540,6 +559,66 @@ async function seatbeltChecks(paths: FieldbookPaths, install: InstallRecord & { 
   }
   return [check('sandbox', words.ok ? 'ok' : 'warn', words.headline, ...words.lines)]
 }
+
+/**
+ * Windows: the sandbox as install.json records it, against the computer now: set up for this person (setup's record in
+ * the registry), the accounts' group still the one the folders were granted to, the passwords kept for the person, the
+ * runner as built; the folders' permissions as the supervisor last left them (failed or not looked through), the tool
+ * folders in the person's profile that commands cannot read (D8), and the proxy's port. Without the sandbox, why.
+ */
+async function windowsSandboxChecks(io: Io, paths: FieldbookPaths, install: InstallRecord, config: FieldbookConfig | undefined): Promise<DoctorCheck[]> {
+  const env = io.env
+  const run = io.runProgram ?? runProgram
+  const systemRoot = env['SystemRoot'] !== undefined && /^[A-Za-z]:\\/.test(env['SystemRoot']) ? env['SystemRoot'] : 'C:\\Windows'
+  const sandbox = install.sandbox !== null && isWindowsSandboxRecord(install.sandbox) ? install.sandbox : undefined
+  if (sandbox === undefined) {
+    const network = config !== undefined && config.options.commandsNetwork !== 'allow' ? ['Without it, nothing keeps the commands off the network, nor from reading your files.'] : []
+    return [check('sandbox', 'warn', `Fieldbook's sandbox is not set up: ${install.sandboxProblem?.message ?? 'setup did not set it up'}.`, 'Run fieldbook setup again: it sets it up, with one administrator prompt, where this computer and sign-in allow it.', ...network)]
+  }
+  const checks: DoctorCheck[] = []
+  const problems: string[] = []
+  const registry = await readSandboxRegistry(run, systemRoot)
+  let personSid: string | undefined
+  let groupSid: string | undefined
+  try {
+    personSid = currentUserSid(sandbox.koffi)
+    groupSid = localGroupSid(sandbox.koffi, WINDOWS_SANDBOX_GROUP)
+  } catch (error) {
+    problems.push(`Windows' calls (koffi) could not be made, or the group ${WINDOWS_SANDBOX_GROUP} is gone: ${messageOf(error)}`)
+  }
+  if (registry === undefined) problems.push("setup's record of the sandbox (HKLM\\SOFTWARE\\Fieldbook\\Sandbox) is gone: the accounts were removed")
+  else if (personSid !== undefined && registry.personSid !== undefined && registry.personSid !== personSid) problems.push('the sandbox is set up for another account on this computer now')
+  if (groupSid !== undefined && groupSid !== sandbox.groupSid) problems.push(`the group ${WINDOWS_SANDBOX_GROUP} was made anew since setup gave it your folders`)
+  const accounts = windowsSandboxAccounts(paths.configDir)
+  for (const account of [accounts.offline, accounts.online]) if (!existsSync(account.passwordFile)) problems.push(`the password of ${account.name} kept for you (${tilde(account.passwordFile, env)}) is missing`)
+  const runnerText = await readFile(sandbox.windowsRunner, 'utf8').catch(() => undefined)
+  if (runnerText !== WINDOWS_RUNNER_SOURCE) problems.push(`Fieldbook's sandbox runner (${tilde(sandbox.windowsRunner, env)}) is ${runnerText === undefined ? 'missing' : 'not the one this Fieldbook was built with'}`)
+  if (problems.length > 0) {
+    checks.push(check('sandbox', 'fail', `Fieldbook's sandbox is not as setup left it: ${problems.join('; ')}.`, "The agent's commands fail until it is. Run fieldbook setup again: it sets it up anew (one administrator prompt)."))
+  } else {
+    checks.push(check('sandbox', 'ok', `Fieldbook's sandbox is set up: commands run as ${WINDOWS_SANDBOX_ACCOUNT} (or ${WINDOWS_SANDBOX_NET_ACCOUNT} when they may use the network), write only in their session's folder, and reach the network only through Fieldbook's proxy${registry?.proxyPort === undefined ? '' : ` (127.0.0.1 port ${String(registry.proxyPort)})`}`))
+  }
+  if (registry !== undefined && registry.proxyPort === undefined) checks.push(check('proxy-port', 'warn', PROXY_PORT_UNKNOWN))
+  // The folders' permissions, as the supervisor left them: failed ones refuse commands.
+  const record = await readAccessRecord(accessRecordFile(paths.stateDir))
+  const failed: string[] = []
+  for (const project of record.projects) {
+    const marker = await readFile(join(accessMarkersDir(paths.stateDir), project.ids.projectSid), 'utf8').catch(() => '')
+    if (marker.startsWith('failed')) failed.push(`${project.real}: ${marker.slice('failed'.length).trim()}`)
+  }
+  if (failed.length > 0) checks.push(check('windows-access', 'warn', `The sandbox's permissions on ${failed.length === 1 ? 'a folder' : `${failed.length} folders`} could not be set, so commands do not run there:`, ...failed.slice(0, 5)))
+  else if (record.projects.length > 0) checks.push(check('windows-access', 'ok', `The sandbox's permissions are set on ${record.projects.length === 1 ? 'the folder' : `the ${record.projects.length} folders`} sessions ran in`))
+  // D8: tools in the person's profile, which the accounts cannot read.
+  const home = env['USERPROFILE']
+  if (home !== undefined && /^[A-Za-z]:\\/.test(home)) {
+    const folders = profileToolFolders(env['PATH'] ?? env['Path'] ?? '', home, [paths.dataDir, dirname(paths.binLink)]).map((entry) => entry.entry)
+    if (folders.length > 0) checks.push(check('tool-folders', 'warn', toolFoldersMessage(folders)))
+  }
+  return checks
+}
+
+/** What doctor says where setup's record has no port for the proxy. */
+const PROXY_PORT_UNKNOWN = "Setup's record of the sandbox has no port for Fieldbook's network proxy, so commands have no network through it. Run fieldbook setup again."
 
 /** The agent: not running is fine; running, its own checks; failed, why. */
 async function agentCheck(paths: FieldbookPaths, status: AgentStatus | undefined, plan: StartPlan | undefined): Promise<DoctorCheck> {

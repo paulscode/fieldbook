@@ -3,6 +3,7 @@ import { AgentError, fieldbookPaths, STARTED_BY_VARIABLE } from '@fieldbook/shar
 import type { FieldbookPaths, SupervisorCommand } from '@fieldbook/shared'
 import type { Asker } from './ask.ts'
 import type { Signals } from './signals.ts'
+import type { RunProgram } from './windows-setup.ts'
 
 /** Fieldbook's version, as the patch and the status report it. */
 export const VERSION = '0.1.0'
@@ -72,6 +73,8 @@ export interface Io {
   readonly stdinLine?: () => Promise<string>
   /** End the process at once, with this code (a stop signal while setup holds its lock): process.exit when left out. */
   readonly exit?: (code: number) => void
+  /** On Windows, how setup runs Windows' own programs (reg.exe, PowerShell): windows-setup.ts's when left out. */
+  readonly runProgram?: RunProgram
 }
 
 /**
@@ -90,7 +93,7 @@ export function withoutNodeTrust(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 export function pathsOf(io: Io): FieldbookPaths {
-  return fieldbookPaths(io.env)
+  return fieldbookPaths(io.env, io.platform === undefined ? {} : { platform: io.platform })
 }
 
 /**

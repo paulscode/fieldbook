@@ -11,7 +11,7 @@
 // asks first, or takes --yes; with no terminal to ask on, it needs --yes.
 import { existsSync, lstatSync } from 'node:fs'
 import { readdir, rm, rmdir } from 'node:fs/promises'
-import { join, posix } from 'node:path'
+import { dirname, join, posix } from 'node:path'
 import {
   agentStatus,
   canRevokeItself,
@@ -19,6 +19,7 @@ import {
   CredentialsError,
   getHealth,
   isOwnRunDir,
+  isWindowsSandboxRecord,
   loadConfig,
   makeRunFolder,
   markStoppedOnPurpose,
@@ -45,6 +46,8 @@ import { dshProjectKey, questionFolder } from '../question.ts'
 import { Report, tilde } from '../report.ts'
 import { TOKEN_CA_FILE, TOKEN_FOR_FILE, tokenIsFor } from '../token-host.ts'
 import { APPARMOR_FILE } from '../sandbox.ts'
+import { readSandboxRegistry, removeWindowsSandbox, runProgram } from '../windows-setup.ts'
+import { changeUserPath } from '../windows-path.ts'
 
 export const UNINSTALL_HELP = `fieldbook uninstall: remove Fieldbook from this computer
 
@@ -173,6 +176,10 @@ async function uninstall(io: Io, options: UninstallOptions): Promise<number> {
   const elsewhere = await readWhere(join(paths.dataDir, 'agent.where')).catch(() => undefined)
   if (!(await stopEverything(report, paths, options, status !== undefined))) return EXIT.failed
 
+  // Windows: the sandbox, while DeepSeek Harness (whose koffi takes back the permissions) is still there; and the
+  // command's folder on the person's PATH.
+  if ((io.platform ?? process.platform) === 'win32' && !(await removeWindows(io, report, paths, install, options))) return EXIT.failed
+
   // The files.
   const made = onlyOuter(paths, env, [...(install?.madeFolders ?? []), ...(await readMadeFolders(paths, env))])
   const ownFolders = install !== undefined || env['FIELDBOOK_HOME'] === undefined || env['FIELDBOOK_HOME'] === ''
@@ -197,6 +204,44 @@ async function uninstall(io: Io, options: UninstallOptions): Promise<number> {
   }
   if (revoked === 'kept') report.say("This computer's token still works on the server: revoke it in the Outcrop console (Tokens) if nothing else uses it.")
   return EXIT.ok
+}
+
+/**
+ * Windows: the sandbox taken away (windows-setup.ts: the permissions as the person, then the accounts, group and
+ * filters with the administrator's prompt) where setup set it up, and the command's folder taken off the person's PATH.
+ * @returns false where the sandbox could not be taken away and nothing more is to be removed: its accounts would keep
+ * permissions on the person's folders that nothing could then take back.
+ */
+async function removeWindows(io: Io, report: Report, paths: FieldbookPaths, install: InstallRecord | undefined, options: UninstallOptions): Promise<boolean> {
+  const env = io.env
+  const run = io.runProgram ?? runProgram
+  const systemRoot = env['SystemRoot'] !== undefined && /^[A-Za-z]:\\/.test(env['SystemRoot']) ? env['SystemRoot'] : 'C:\\Windows'
+  const sandbox = install?.sandbox !== null && install?.sandbox !== undefined && isWindowsSandboxRecord(install.sandbox) ? install.sandbox : undefined
+  const registry = await readSandboxRegistry(run, systemRoot)
+  if (options.dryRun) {
+    if (sandbox !== undefined || registry !== undefined) report.note("Would take back the sandbox's permissions on your folders, then remove its accounts, their group and Windows' network filters (one administrator prompt).")
+    report.note(`Would take ${tilde(dirname(paths.binLink), env)} off your PATH.`)
+    return true
+  }
+  if (sandbox !== undefined || registry !== undefined || existsSync(join(paths.stateDir, 'windows-access.json'))) {
+    const removed = await removeWindowsSandbox({
+      paths,
+      env,
+      run,
+      systemRoot,
+      dshDir: install?.dsh.root,
+      say: { ok: (text) => report.ok(text), warn: (text, ...lines) => report.warn(text, ...lines), note: (text) => report.note(text), detail: (text) => report.detail(text) },
+    })
+    for (const line of removed.done) report.ok(line)
+    if (removed.problems.length > 0) {
+      report.fail(`Fieldbook's sandbox was not taken away whole: ${removed.problems.join('; ')}. Nothing else was removed, so that uninstall can take it away when run again.`, 'Run fieldbook uninstall again (it asks an administrator once more); restart Windows first if its report says a profile is in use.')
+      return false
+    }
+  }
+  const path = await changeUserPath(run, systemRoot, dirname(paths.binLink), 'remove')
+  if (path === 'changed') report.ok(`Took ${tilde(dirname(paths.binLink), env)} off your PATH`)
+  else if (path === 'failed') report.warn(`${tilde(dirname(paths.binLink), env)} could not be taken off your PATH: remove it in Settings (environment variables, your user's Path).`)
+  return true
 }
 
 /**
@@ -310,9 +355,9 @@ async function stopEverything(report: Report, paths: FieldbookPaths, options: Un
  * own temp folders on macOS (seatbelt-runner.ts, sandboxTempFolder).
  */
 const OWN_ENTRIES = {
-  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'proxy', 'tmp', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, TOKEN_CA_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, 'agent.where', 'agent.where.lock'],
-  config: ['config.json', 'dsh.patch.yml', 'server-ca-*'],
-  state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*', 'checkpoints'],
+  data: ['node', 'dsh', 'core', 'dsh-home', 'agents-home', 'run', 'guard', 'proxy', 'tmp', 'windows', 'install.json', MADE_FOLDERS_FILE, TOKEN_FOR_FILE, TOKEN_CA_FILE, RUN_FOLDERS_FILE, SOCKETS_FILE, 'agent.where', 'agent.where.lock'],
+  config: ['config.json', 'dsh.patch.yml', 'server-ca-*', 'fieldbook-sandbox.dpapi', 'fieldbook-sandboxnet.dpapi'],
+  state: ['setup.log', 'agent.log', 'agent.log.1', 'doctor-*', 'checkpoints', 'windows-access.json', 'windows-access'],
   cache: ['npm', 'first-question', 'node-v*'],
 } as const
 

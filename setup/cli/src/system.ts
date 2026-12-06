@@ -3,14 +3,35 @@
 // macOS, nothing here runs Apple's stand-in git, which opens a dialog to install the command line tools).
 import { spawnSync } from 'node:child_process'
 import { accessSync, constants, readFileSync, realpathSync, statSync, statfsSync } from 'node:fs'
-import { dirname, isAbsolute, join } from 'node:path'
-import { appleToolsInstalled, findGit, gitSearch } from '@fieldbook/shared'
+import { release, version as osVersion } from 'node:os'
+import { delimiter, dirname, isAbsolute, join, win32 } from 'node:path'
+import { appleToolsInstalled, findGit, gitSearch, windowsGitFolders, windowsSecurityReader } from '@fieldbook/shared'
 
 /** Node 24 needs glibc 2.28 or newer (its official Linux builds are made against it). */
 export const GLIBC_NEEDED = '2.28'
 
 /** Node 24 needs macOS 13.5 or newer (its MACOSX_DEPLOYMENT_TARGET); setup.sh checks it before Node runs. */
 export const MACOS_NEEDED = '13.5'
+
+/**
+ * The oldest Windows Fieldbook takes: Windows 10 version 1809 (build 17763), which Node 24 runs on and whose features
+ * the sandbox uses. Windows 11 is what it is tested on (DESIGN-platforms D4); setup.ps1 checks this before Node runs.
+ */
+export const WINDOWS_NEEDED = { build: 17763, name: 'Windows 10 version 1809' } as const
+
+/** Windows' build number (26100 in 10.0.26100), from Node; `undefined` where it cannot be told. */
+export function windowsBuild(said: string = release()): number | undefined {
+  const match = /^10\.0\.(\d+)/.exec(said)
+  return match === null ? undefined : Number(match[1])
+}
+
+/** Windows in the person's words: "Windows 11 (build 26100)", or the server edition Node names. */
+export function windowsVersionLine(said: string = release(), name: string = osVersion()): string {
+  const build = windowsBuild(said)
+  if (build === undefined) return `Windows ${said}`
+  if (/server/i.test(name)) return `${name} (build ${build})`
+  return `Windows ${build >= 22000 ? '11' : '10'} (build ${build})`
+}
 
 /** Free space DeepSeek Harness needs where the Fieldbook home is: 1.3 GB installed, and room to unpack. */
 export const SPACE_NEEDED = 1_500_000_000
@@ -168,8 +189,30 @@ function onPath(program: string, env: NodeJS.ProcessEnv): string | undefined {
  * @param find - on macOS, how it is found (tests give one).
  */
 export async function undoGitVersion(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, find?: () => Promise<string | undefined>): Promise<string | undefined> {
+  if (platform === 'win32') return (find ?? (() => windowsUndoGit(env)))()
   if (platform !== 'darwin') return gitVersion(env, platform)
   return (find ?? (async () => (await findGit(gitSearch('darwin')))?.version))()
+}
+
+/**
+ * Windows: the git undo will use, by the shared core's findGit (Git for Windows where its installer puts it, trusted by
+ * who may change it, which needs koffi from Fieldbook's copy of dsh). Before DeepSeek Harness is installed (a first
+ * setup's step 1) the trust cannot be read yet: the first git.exe found there is named, as git found there.
+ */
+async function windowsUndoGit(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  if (windowsSecurityReader() !== undefined) return (await findGit(gitSearch('win32', undefined, env)))?.version
+  for (const folder of windowsGitFolders(env)) {
+    const path = win32.join(folder, 'git.exe')
+    try {
+      accessSync(path)
+    } catch {
+      continue
+    }
+    const result = spawnSync(path, ['--version'], { encoding: 'utf8', timeout: 10_000, windowsHide: true })
+    const found = result.status === 0 ? /git version (\S+)/.exec(result.stdout)?.[1] : undefined
+    if (found !== undefined) return found
+  }
+  return undefined
 }
 
 /**
@@ -183,6 +226,7 @@ export function gitWords(version: string | undefined, platform: NodeJS.Platform 
 
 /** How to get git, as a sentence: the system's package (installCommand), or on macOS Apple's command line tools. */
 export function gitInstallHint(platform: NodeJS.Platform = process.platform, os?: OsRelease): string {
+  if (platform === 'win32') return 'Install Git for Windows (https://git-scm.com, or winget install Git.Git), for everyone on this computer or for you alone; undo takes it from where its installer puts it, once nobody but you, SYSTEM and the administrators can change it.'
   if (platform === 'darwin') return "Install Apple's command line tools, which have it: xcode-select --install (or git from Homebrew: brew install git; undo uses Homebrew's when its folders are yours and the admin group's, as Homebrew makes them, and nobody else can write to them)."
   return `Install it: ${installCommand(os ?? osRelease(), 'git') ?? "install the package git with your system's package manager"}.`
 }
@@ -194,8 +238,8 @@ export function proxyVariables(env: NodeJS.ProcessEnv): string[] {
     .sort()
 }
 
-/** Whether a folder is on the PATH of this environment, as written or through a link. */
-export function isOnPath(folder: string, env: NodeJS.ProcessEnv): boolean {
+/** Whether a folder is on the PATH of this environment, as written or through a link (on Windows, in any case). */
+export function isOnPath(folder: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): boolean {
   const real = (path: string): string => {
     try {
       return realpathSync(path)
@@ -203,8 +247,14 @@ export function isOnPath(folder: string, env: NodeJS.ProcessEnv): boolean {
       return path
     }
   }
+  if (platform === 'win32') {
+    const key = (path: string): string => win32.normalize(path).replace(/\\+$/, '').toLowerCase()
+    const target = key(real(folder))
+    const value = env['PATH'] ?? env['Path'] ?? ''
+    return value.split(';').some((entry) => entry !== '' && (key(entry) === key(folder) || key(real(entry)) === target))
+  }
   const target = real(folder)
-  return (env['PATH'] ?? '').split(':').some((entry) => entry !== '' && (entry === folder || real(entry) === target))
+  return (env['PATH'] ?? '').split(delimiter === ';' ? ';' : ':').some((entry) => entry !== '' && (entry === folder || real(entry) === target))
 }
 
 /**
