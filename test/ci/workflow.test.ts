@@ -156,7 +156,7 @@ describe("the macOS job", () => {
 
   it('is needed by the gate on a push, and when ticked', () => {
     const gate = (ci.jobs['gate']?.steps ?? [])[0]
-    expect(gate?.run).toContain("push) required='checks panel macos windows' ;;")
+    expect(gate?.run).toContain("push) required='checks panel macos windows vscode-windows' ;;")
     expect(gate?.run).toContain('if [ "$MACOS" = true ]; then required="$required macos"; fi')
     expect(gate?.env?.['MACOS']).toBe('${{ inputs.macos }}')
     expect(ci.on.workflow_dispatch?.inputs?.['macos']).toEqual(expect.objectContaining({ type: 'boolean', default: true }))
@@ -218,9 +218,9 @@ describe('the release workflow', () => {
     expect(release.jobs['draft']?.needs).toEqual(['settings', 'artifacts', 'rebuild', 'ci'])
   })
 
-  // The gate's own script, run with bash as GitHub runs it: a failed job fails it, but vscode-windows's failure counts
-  // only where the run names it (the release) until it has been green twice on main's pushes.
-  it("counts vscode-windows's failure only where the run needs it by name", () => {
+  // The gate's own script, run with bash as GitHub runs it: a failed or cancelled job fails it, and so does a job the
+  // run needs that did not succeed (a push needs vscode-windows since it was green twice on main's pushes).
+  it('fails on any failed job, and on a needed job that did not succeed', () => {
     const step = (ci.jobs['gate']?.steps ?? [])[0]
     const gate = (results: Record<string, string>, environment: Record<string, string>) =>
       spawnSync('bash', ['-eo', 'pipefail', '-c', String(step?.run)], {
@@ -229,11 +229,15 @@ describe('the release workflow', () => {
       }).status
     const light = { checks: 'success', panel: 'success', macos: 'success', windows: 'success' }
     expect(gate({ ...light, 'vscode-windows': 'success' }, { EVENT: 'push' })).toBe(0)
-    expect(gate({ ...light, 'vscode-windows': 'failure' }, { EVENT: 'push' })).toBe(0)
+    expect(gate({ ...light, 'vscode-windows': 'failure' }, { EVENT: 'push' })).toBe(1)
+    expect(gate({ ...light, 'vscode-windows': 'skipped' }, { EVENT: 'push' })).toBe(1)
     expect(gate({ ...light, windows: 'failure', 'vscode-windows': 'success' }, { EVENT: 'push' })).toBe(1)
     expect(gate({ ...light, 'vscode-windows': 'failure' }, { EVENT: 'push', REQUIRED: 'checks windows vscode-windows' })).toBe(1)
-    expect(gate({ ...light, 'vscode-windows': 'skipped' }, { EVENT: 'push', REQUIRED: 'checks windows vscode-windows' })).toBe(1)
     expect(gate({ ...light, 'vscode-windows': 'success' }, { EVENT: 'push', REQUIRED: 'checks windows vscode-windows' })).toBe(0)
+    // Run workflow: vscode-windows is needed only with windows and vscode both ticked; a failure fails it regardless.
+    expect(gate({ checks: 'success', panel: 'success', 'vscode-windows': 'skipped' }, { EVENT: 'workflow_dispatch', LIGHT: 'true' })).toBe(0)
+    expect(gate({ ...light, vscode: 'success', 'vscode-windows': 'skipped' }, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true', VSCODE: 'true' })).toBe(1)
+    expect(gate({ checks: 'success', panel: 'success', 'vscode-windows': 'failure' }, { EVENT: 'workflow_dispatch', LIGHT: 'true' })).toBe(1)
   })
 
   it('gives each job only the permissions it needs', () => {

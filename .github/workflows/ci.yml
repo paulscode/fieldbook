@@ -22,12 +22,12 @@
 #   step is the VS Code extension's first run (test/windows/first-run.mjs: the panel's runner code drives setup.ps1
 #   --events, then starts the agent as a window does).
 # - vscode-windows runs with the light jobs: the extension's suites in VS Code on Windows, koffi in its extension
-#   host. The gate waits for it, but on a push or by Run workflow its failure is reported and not counted until it
-#   has been green twice on main's pushes (DECISIONS-AUTONOMOUS); the release needs it (release.yml).
+#   host. A push needs it (green twice on main's pushes first, 2026-12-06), as does Run workflow with windows and
+#   vscode ticked, and the release (release.yml).
 # - dsh_pin_gate runs the gate for moving the dsh pin: the contract tests (in integration) and privacy.
 # - gate runs last, always: it fails if a job failed or was cancelled, or if one the run needs was skipped (release.yml
-#   names those it needs, Windows' two included; a push needs checks, panel, macos and windows; Run workflow, those
-#   ticked).
+#   names those it needs, Windows' two included; a push needs checks, panel, macos, windows and vscode-windows; Run
+#   workflow, those ticked).
 #
 # scripts/ci-local.sh runs the same jobs locally (test/README.md, "CI"). No job uses a secret: the dev stack's token
 # is made in the job.
@@ -728,9 +728,8 @@ jobs:
           }
 
   vscode-windows:
-    # The extension's suites in VS Code on Windows (W5b): with the light jobs, as windows. The gate counts its failure
-    # only where a run needs it by name (the release does) until it has been green twice on main's pushes
-    # (DECISIONS-AUTONOMOUS). On request, with windows and vscode both ticked. Besides the suites as on Linux (their Windows forms where they differ: PowerShell in the terminal, setup.ps1), koffi is loaded
+    # The extension's suites in VS Code on Windows (W5b): with the light jobs, as windows, and needed by a push, by
+    # the release, and by Run workflow with windows and vscode both ticked. Besides the suites as on Linux (their Windows forms where they differ: PowerShell in the terminal, setup.ps1), koffi is loaded
     # in VS Code's own extension host and a file is read through Windows' handle-relative calls with it.
     if: >-
       (github.event_name == 'push') ||
@@ -791,7 +790,7 @@ jobs:
           required=${REQUIRED:-}
           if [ -z "$required" ]; then
             case $EVENT in
-              push) required='checks panel macos windows' ;;
+              push) required='checks panel macos windows vscode-windows' ;;
               workflow_dispatch)
                 if [ "$LIGHT" = true ]; then required="$required checks panel"; fi
                 if [ "$INTEGRATION" = true ] || [ "$PIN_GATE" = true ]; then
@@ -804,12 +803,13 @@ jobs:
                 if [ "$ARM64" = true ]; then required="$required arm64"; fi
                 if [ "$MACOS" = true ]; then required="$required macos"; fi
                 if [ "$WINDOWS" = true ]; then required="$required windows"; fi
+                if [ "$WINDOWS" = true ] && [ "$VSCODE" = true ]; then required="$required vscode-windows"; fi
                 ;;
             esac
           fi
-          # Jobs whose failure counts only where this run needs them by name: vscode-windows, until it has been green
-          # twice on main's pushes (DECISIONS-AUTONOMOUS). Take it out of this list to count it always.
-          advisory=' vscode-windows '
+          # Jobs whose failure counts only where this run needs them by name (a new job, until it has been green
+          # twice on main's pushes): none now. Put ' name ' here to make a job advisory.
+          advisory=' '
           failed=0
           for job in $(jq -r 'keys[]' <<< "$RESULTS"); do
             result=$(jq -r --arg j "$job" '.[$j].result' <<< "$RESULTS")
