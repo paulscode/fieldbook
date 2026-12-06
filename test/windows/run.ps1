@@ -153,6 +153,8 @@ if ((Log 'setup-again') -notmatch 'Nothing changed') { Fail 'setup, run again, d
 # 6. Uninstall, and what is left.
 $code = Step 'uninstall' $fieldbook @('uninstall', '--purge', '--keep-token', '--yes')
 if ($code -ne 0) { Fail "uninstall ended with exit code $code" }
+# What uninstall runs on (its Node, koffi's DLL, fieldbook.cmd) goes once it has ended, by a PowerShell of its own.
+foreach ($i in 1..120) { if (-not (Test-Path -LiteralPath $root)) { break }; Start-Sleep 1 }
 $gone = SandboxState
 Note "after uninstall: $(($gone.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
 if ($gone['fieldbook-sandbox'] -or $gone['fieldbook-sandboxnet'] -or $gone['group'] -or $gone['record'] -or $gone['filters'] -gt 0) { Fail 'uninstall left the accounts, the group, the record or network filters' }
