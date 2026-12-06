@@ -158,7 +158,8 @@ describe('the report', () => {
   })
 })
 
-describe.skipIf(!pwsh)('with PowerShell 7', () => {
+// Each PowerShell start takes a second or more on CI's runners.
+describe.skipIf(!pwsh)('with PowerShell 7', { timeout: 120000 }, () => {
   let folder = ''
   beforeAll(() => {
     folder = mkdtempSync(join(tmpdir(), 'fieldbook-windows-setup-'))
