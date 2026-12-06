@@ -1,13 +1,17 @@
 // Setup's one elevated step on Windows, and its undo: what the fieldbook command runs and how. The steps themselves are
 // PowerShell (setup/windows/sandbox-elevated.ps1 and sandbox-person.ps1, which say what they do): Windows PowerShell 5.1
 // is in every Windows 10 and 11, signed by Microsoft, and is what the administrator's UAC prompt names; the accounts,
-// logon rights, profiles and filtering platform are reached through C# it compiles, with nothing of the person's
-// (Fieldbook's own Node and koffi live in the person's profile, which the person, or a program of theirs, may change)
-// running as an administrator.
+// logon rights, profiles and filtering platform are reached through C# it compiles. Nothing of the person's runs as
+// an administrator (Fieldbook's own Node and koffi live in the person's profile, which the person, or a program of
+// theirs, may change; PowerShell's modules are kept to its own folder). That holds where another administrator answers
+// the prompt, as for a standard user. Where the person answers their own prompt, UAC is no boundary against what
+// already runs as them (their HKCU\Environment can steer any elevated program they start), and nothing more is
+// claimed there.
 //
 // How it runs (W5 puts it into `fieldbook setup` and `fieldbook uninstall`; each piece here is tested alone):
 // 1. checkSandbox (D7): sandbox-person.ps1 -Check, as the person. strongSandboxRefusal says why the strong sandbox
-//    cannot run here (Secondary Logon turned off; DPAPI unavailable in a sign-in without a password), before any prompt.
+//    cannot run here (Secondary Logon turned off; DPAPI unavailable in a sign-in without a password; PowerShell in
+//    Constrained Language Mode), before any prompt.
 // 2. The elevated step: a new handoff number (newHandoff), then elevatedLaunch: Windows PowerShell, as the person, asks
 //    Windows to start Windows PowerShell elevated (UAC), with a short command (elevatedBootstrap) that reads the
 //    script's file once, checks its SHA-256 against the one built into this Fieldbook (windows-setup-scripts.ts), and
@@ -37,6 +41,8 @@ export const ELEVATED_EXIT = {
   notOurs: 7,
   changedScript: 9,
   /** The person said no to the UAC prompt (ERROR_CANCELLED). */
+  /** Windows could not start the elevated step at all (no prompt could be shown: no desktop, a policy). */
+  launchFailed: 10,
   cancelled: 1223,
 } as const
 
@@ -140,10 +146,13 @@ export function bootstrapCommand(scriptPath: string, sha256: string, args: reado
   // The arguments are the scripts' options and checked values (SIDs, hex, plain paths): no control character.
   // eslint-disable-next-line no-control-regex
   if (!args.every((arg) => arg !== '' && !/[\0-\x1f\x7f]/.test(arg))) throw new Error('windows sandbox: an argument is empty or has a control character.')
-  const rendered = args.map((arg) => (arg.startsWith('-') ? arg : quoted(arg))).join(' ')
+  const rendered = args.map((arg) => (/^-[A-Za-z]+$/.test(arg) ? arg : quoted(arg))).join(' ')
   return [
     "$ErrorActionPreference = 'Stop'",
     "$ProgressPreference = 'SilentlyContinue'",
+    // Modules from PowerShell's own folder only: the person's Documents\WindowsPowerShell\Modules comes first otherwise,
+    // and a cmdlet the script calls would load from there.
+    "$env:PSModulePath = Join-Path $PSHOME 'Modules'",
     `$bytes = [IO.File]::ReadAllBytes(${quoted(scriptPath)})`,
     '$sha = [Security.Cryptography.SHA256]::Create()',
     "$digest = -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })",
@@ -178,8 +187,8 @@ export function personLaunch(run: ScriptRun, request: PersonRequest): string[] {
 /**
  * How to run the elevated step from the person's unelevated process: Windows PowerShell asks Windows to start Windows
  * PowerShell elevated (Start-Process -Verb RunAs: the UAC prompt) with the bootstrap, waits for it, and ends with its
- * exit code; 1223 when the person said no. Its output is not seen (an elevated process cannot write into an unelevated
- * one's): the report comes through the handoff folder.
+ * exit code; 1223 when the person said no, 10 when Windows could not start it at all. Its output is not seen (an
+ * elevated process cannot write into an unelevated one's): the report comes through the handoff folder.
  * @throws as its parts do.
  */
 export function elevatedLaunch(run: ScriptRun, request: ElevatedRequest): string[] {
@@ -190,7 +199,13 @@ export function elevatedLaunch(run: ScriptRun, request: ElevatedRequest): string
     'try {',
     `  $p = Start-Process -FilePath ${quoted(run.powershell)} -ArgumentList ${quoted(inner)} -Verb RunAs -WindowStyle Hidden -Wait -PassThru`,
     '  exit $p.ExitCode',
-    `} catch { exit ${String(ELEVATED_EXIT.cancelled)} }`,
+    // 1223 (ERROR_CANCELLED) is the person saying no; anything else is Windows not starting it at all.
+    '} catch {',
+    '  $e = $_.Exception; while ($e -and -not ($e -is [ComponentModel.Win32Exception])) { $e = $e.InnerException }',
+    `  if ($e -and $e.NativeErrorCode -eq 1223) { exit ${String(ELEVATED_EXIT.cancelled)} }`,
+    "  [Console]::Out.WriteLine('failed: Windows could not start the elevated step: ' + ($_.Exception.Message -replace '\\s+', ' '))",
+    `  exit ${String(ELEVATED_EXIT.launchFailed)}`,
+    '}',
   ].join('\n')
   return [run.powershell, ...POWERSHELL_OPTIONS, '-EncodedCommand', encodePowerShell(outer)]
 }
@@ -201,6 +216,8 @@ export interface SandboxCheck {
   readonly dpapiError: string
   /** The Secondary Logon service's start type: Manual, Automatic, Disabled, or Missing. */
   readonly seclogon: string
+  /** PowerShell's language mode in the person's sign-in: FullLanguage, or ConstrainedLanguage under application control. */
+  readonly languageMode: string
 }
 
 /** sandbox-person.ps1 -Check's line (the first that is a JSON object), or undefined when there is none. */
@@ -210,9 +227,9 @@ export function parseSandboxCheck(text: string): SandboxCheck | undefined {
     if (line === undefined) return undefined
     const value: unknown = JSON.parse(line)
     if (value === null || typeof value !== 'object') return undefined
-    const { dpapi, dpapiError, seclogon } = value as Record<string, unknown>
-    if (typeof dpapi !== 'boolean' || typeof seclogon !== 'string') return undefined
-    return { dpapi, dpapiError: typeof dpapiError === 'string' ? dpapiError : '', seclogon }
+    const { dpapi, dpapiError, seclogon, languageMode } = value as Record<string, unknown>
+    if (typeof dpapi !== 'boolean' || typeof seclogon !== 'string' || typeof languageMode !== 'string') return undefined
+    return { dpapi, dpapiError: typeof dpapiError === 'string' ? dpapiError : '', seclogon, languageMode }
   } catch {
     return undefined
   }
@@ -225,6 +242,9 @@ export function parseSandboxCheck(text: string): SandboxCheck | undefined {
 export function strongSandboxRefusal(check: SandboxCheck): string | undefined {
   if (check.seclogon === 'Missing' || check.seclogon === 'Disabled') {
     return "Windows' Secondary Logon service is turned off on this computer (or not there). Fieldbook's sandbox runs each of the agent's commands as an account of its own through that service, so it cannot run here. Whoever manages this computer can set Secondary Logon back to Manual (Services), then run setup again."
+  }
+  if (check.languageMode !== 'FullLanguage') {
+    return `PowerShell runs in ${check.languageMode === '' ? 'a restricted language mode' : check.languageMode} on this computer (an application control policy), which refuses what Fieldbook's setup needs to make its sandbox (compiling the Windows calls it makes), so the sandbox cannot be set up here. Whoever manages this computer would have to allow it.`
   }
   if (!check.dpapi) {
     return `This Windows sign-in cannot keep secrets with DPAPI${check.dpapiError === '' ? '' : ` (${check.dpapiError})`}: that happens when you signed in without a password, as with an SSH key. Fieldbook's sandbox keeps its account's password that way, so it cannot run in this sign-in. Sign in to Windows itself (with your password, PIN or face), then run setup again there.`
@@ -258,16 +278,20 @@ export function elevatedExitMessage(code: number | null): string {
     case ELEVATED_EXIT.notAdministrator:
       return 'it did not run as an administrator, so nothing was changed'
     case ELEVATED_EXIT.noSecondaryLogon:
-      return "Windows' Secondary Logon service is turned off, so the sandbox cannot run here; nothing was changed"
+      return "Windows' Secondary Logon service is turned off, so the sandbox cannot run here; nothing was changed. Set Secondary Logon to Manual (Services), then run setup again"
     case ELEVATED_EXIT.profileInUse:
       return 'a sandbox account\'s profile is still in use by Windows: restart the computer, then run this again'
     case ELEVATED_EXIT.notOurs:
       return 'an account or group with the sandbox\'s name is on this computer and Fieldbook did not make it, so nothing was changed'
     case ELEVATED_EXIT.changedScript:
       return 'the script on disk is not the one this Fieldbook was built with, so it was not run'
+    case ELEVATED_EXIT.launchFailed:
+      return 'Windows could not start the administrator step (no prompt could be shown), so nothing was changed'
+    case ELEVATED_EXIT.failed:
+      return 'it failed part way: its report says what was done and what failed'
     case ELEVATED_EXIT.usage:
       return 'it was not given what it needs (a bug in Fieldbook)'
     default:
-      return `it failed (exit code ${String(code)}): the report says where`
+      return `it ended with exit code ${String(code)}, which Fieldbook does not know: what it did, if anything, is not known`
   }
 }

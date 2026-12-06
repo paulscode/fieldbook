@@ -21,6 +21,10 @@
 //   projectWriteSid, and labelled Low integrity, inheritably, through the API (which carries the label down as it does a
 //   DACL; icacls does not); the protected names denied to the group. A folder Windows does not let commands write in
 //   needs both.
+// - W3/W4 (the proxy on its fixed port): setup's filters let fieldbook-sandbox reach 127.0.0.1 on the port recorded in
+//   HKLM\SOFTWARE\Fieldbook\Sandbox (ProxyPort) and nothing else. The proxy must bind it exclusively
+//   (SO_EXCLUSIVEADDRUSE) and say when it cannot: while it is not listening, a command of fieldbook-sandboxnet (no
+//   filter) could take the port, and fieldbook-sandbox's commands would then reach that instead.
 // - W5: the patch's `sandbox` row and the supervisor take this command when setup chose it.
 import { createHash } from 'node:crypto'
 import { win32 } from 'node:path'

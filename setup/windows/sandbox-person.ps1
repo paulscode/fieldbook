@@ -9,10 +9,13 @@
 # -Check (D7): whether this computer and this sign-in can run the strong sandbox: Secondary Logon (the seclogon service,
 #   not turned off) starts each command as the sandbox account, and DPAPI keeps that account's password for the person
 #   (it needs a sign-in with a password: one with an SSH key alone has no key for it). One line of JSON:
-#   {"dpapi":true|false,"dpapiError":"...","seclogon":"Manual|Automatic|Disabled|Missing"}.
+#   {"dpapi":true|false,"dpapiError":"...","seclogon":"Manual|Automatic|Disabled|Missing","languageMode":"FullLanguage|..."}.
+#   languageMode: PowerShell's here; under Constrained Language Mode (an application-control policy) Add-Type, which
+#   both scripts need, is refused, so setup cannot make the sandbox.
 # -Store: after sandbox-elevated.ps1 -Install -Handoff: each account's password, from the handoff folder in ProgramData,
 #   kept with DPAPI (the person's own key, entropy "fieldbook-sandbox", as the runner reads it back) in
-#   <ConfigDir>\<account>.dpapi; then the handoff folder is removed (whether or not that worked), and its report shown.
+#   <ConfigDir>\<account>.dpapi; then the handoff folder's files are removed (whether or not that worked), its report
+#   shown, and the folder removed if the elevated step has let the person do so (it does when it is done writing).
 # -Report: after sandbox-elevated.ps1 -Uninstall -Handoff: its report shown, the handoff folder removed.
 # -Forget: the DPAPI files removed (uninstall).
 #
@@ -37,10 +40,11 @@ function IsPlainPath([string]$Path) {
 
 $modes = @(@($Check.IsPresent, $Store.IsPresent, $Report.IsPresent, $Forget.IsPresent) | Where-Object { $_ }).Count
 if ($modes -ne 1) { Say 'failed' 'give one of -Check, -Store, -Report, -Forget'; exit 2 }
-if (($Store -or $Report) -and ($Handoff -cnotmatch '^[0-9a-f]{32}$')) { Say 'failed' '-Handoff must be 32 lowercase hex digits'; exit 2 }
+if (($Store -or $Report) -and ($Handoff -cnotmatch '^[0-9a-f]{32}\z')) { Say 'failed' '-Handoff must be 32 lowercase hex digits'; exit 2 }
 if (($Store -or $Forget) -and -not (IsPlainPath $ConfigDir)) { Say 'failed' '-ConfigDir must be a plain absolute path (C:\...)'; exit 2 }
 
-Add-Type -AssemblyName System.Security
+# Refused under Constrained Language Mode: -Check says so (languageMode), the rest fails.
+try { Add-Type -AssemblyName System.Security } catch { }
 $entropyBytes = [Text.Encoding]::UTF8.GetBytes($Entropy)
 $folder = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) ($HandoffPrefix + $Handoff)
 
@@ -52,10 +56,10 @@ function CloseHandoff {
   if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { Say 'failed' "$folder is not the folder setup made"; return }
   $reportFile = Join-Path $folder 'report.txt'
   if (Test-Path -LiteralPath $reportFile) { foreach ($line in [IO.File]::ReadAllLines($reportFile)) { if ($line -ne '') { [Console]::Out.WriteLine($line) } } }
-  # [IO.File]::Delete and ::Delete of the folder ask for DELETE alone (Remove-Item -Force also asks to change
-  # attributes, which the person may not).
+  # [IO.File]::Delete asks for DELETE alone (Remove-Item -Force also asks to change attributes, which the person may
+  # not). The folder: only once the elevated step let the person remove it; otherwise the next setup does.
   foreach ($file in @(Get-ChildItem -LiteralPath $folder -Force -File)) { [IO.File]::Delete($file.FullName) }
-  [IO.Directory]::Delete($folder)
+  try { [IO.Directory]::Delete($folder) } catch { Say 'note' "$folder is left empty: the next setup removes it" }
 }
 
 if ($Check) {
@@ -71,7 +75,8 @@ if ($Check) {
   } catch { $dpapiError = $_.Exception.Message -replace '\s+', ' ' }
   $service = Get-Service -Name seclogon -ErrorAction SilentlyContinue
   $seclogon = if ($service) { [string]$service.StartType } else { 'Missing' }
-  [Console]::Out.WriteLine((@{ dpapi = $dpapi; dpapiError = $dpapiError; seclogon = $seclogon } | ConvertTo-Json -Compress))
+  $languageMode = [string]$ExecutionContext.SessionState.LanguageMode
+  [Console]::Out.WriteLine((@{ dpapi = $dpapi; dpapiError = $dpapiError; seclogon = $seclogon; languageMode = $languageMode } | ConvertTo-Json -Compress))
   exit 0
 }
 
@@ -93,8 +98,9 @@ if ($Store) {
       $target = Join-Path $ConfigDir "$name.dpapi"
       $partial = "$target.part-$([Guid]::NewGuid().ToString('N'))"
       [IO.File]::WriteAllBytes($partial, $sealed)
-      if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
-      Move-Item -LiteralPath $partial -Destination $target
+      # ([NullString]::Value: PowerShell would pass $null as "", which Replace refuses.)
+      # In one step where there is one already (ReplaceFile), so that a stop in between leaves the old or the new.
+      if (Test-Path -LiteralPath $target) { [IO.File]::Replace($partial, $target, [NullString]::Value) } else { [IO.File]::Move($partial, $target) }
       Say 'made' "the password of $name, kept with DPAPI in $target"
     }
   } catch {

@@ -25,6 +25,8 @@ const RUN = { powershell: windowsPowerShellPath('C:\\Windows'), scriptPath: 'C:\
 
 const decode = (base64: string): string => Buffer.from(base64, 'base64').toString('utf16le')
 const pwsh = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-Command', 'exit 0']).status === 0
+// CI's checks job sets FIELDBOOK_REQUIRE_PWSH: there, a skip would hide that the scripts were never run.
+if (process.env['FIELDBOOK_REQUIRE_PWSH'] === '1' && !pwsh) throw new Error('FIELDBOOK_REQUIRE_PWSH is set, and there is no pwsh here to run the scripts with')
 
 describe('the scripts built in', () => {
   it('are the files in setup/windows (scripts/windows-setup-digest.mjs keeps them together)', () => {
@@ -54,10 +56,21 @@ describe('the scripts built in', () => {
     expect(WINDOWS_PERSON_SOURCE).toContain('Join-Path $ConfigDir "$name.dpapi"')
   })
 
-  it('has the exit codes this module knows', () => {
-    for (const [name, code] of [['usage', 2], ['notAdministrator', 3], ['noSecondaryLogon', 4], ['failed', 5], ['profileInUse', 6], ['notOurs', 7]] as const) {
+  it('ends with the exit codes this module knows, each where the script says why', () => {
+    const lines = WINDOWS_ELEVATED_SOURCE.split('\n')
+    for (const [name, code, why] of [
+      ['usage', 2, '-PersonSid must be'],
+      ['notAdministrator', 3, 'must run as an administrator'],
+      ['noSecondaryLogon', 4, 'Secondary Logon (the seclogon service) is turned off'],
+      ['failed', 5, 'could not be compiled'],
+      ['profileInUse', 6, 'is in use by Windows'],
+      ['notOurs', 7, 'an account named $name is on this computer'],
+    ] as const) {
       expect(ELEVATED_EXIT[name]).toBe(code)
-      expect(WINDOWS_ELEVATED_SOURCE).toMatch(new RegExp(`(exit|return|\\$code =) ${String(code)}\\b`))
+      const line = lines.findIndex((each) => each.includes(why))
+      expect(line, why).toBeGreaterThan(-1)
+      // The exit on the same line as the message, or on one of the two after it.
+      expect(lines.slice(line, line + 3).join('\n')).toMatch(new RegExp(`(exit|return|\\$code =) ${String(code)}\\b`))
     }
   })
 })
@@ -103,6 +116,9 @@ describe('the bootstrap', () => {
     expect(command).toContain(`[IO.File]::ReadAllBytes('${RUN.scriptPath}')`)
     expect(command).toContain(`if ($digest -ne '${'a'.repeat(64)}')`)
     expect(command).toContain(`exit ${String(ELEVATED_EXIT.changedScript)}`)
+    expect(command).toContain("$env:PSModulePath = Join-Path $PSHOME 'Modules'")
+    // Only plain options go bare; anything else is quoted.
+    expect(bootstrapCommand(RUN.scriptPath, RUN.sha256, ['-Install', '-x;y', '--'])).toContain("-Install '-x;y' '--'")
     expect(command).toContain(`[scriptblock]::Create([Text.Encoding]::UTF8.GetString($bytes))) -Install -PersonSid '${SID}' -Handoff '${HANDOFF}'`)
     expect(() => bootstrapCommand('script.ps1', RUN.sha256, [])).toThrow(/plain/)
     expect(() => bootstrapCommand(RUN.scriptPath, 'abc', [])).toThrow(/SHA-256/)
@@ -121,7 +137,8 @@ describe('the bootstrap', () => {
     expect(outer).toContain(`Start-Process -FilePath '${RUN.powershell}'`)
     expect(outer).toContain('-Verb RunAs -WindowStyle Hidden -Wait -PassThru')
     expect(outer).toContain('exit $p.ExitCode')
-    expect(outer).toContain('catch { exit 1223 }')
+    expect(outer).toContain('if ($e -and $e.NativeErrorCode -eq 1223) { exit 1223 }')
+    expect(outer).toContain('exit 10')
     const inner = /-EncodedCommand ([A-Za-z0-9+/=]+)'/.exec(outer)?.[1] ?? ''
     expect(decode(inner)).toBe(bootstrapCommand(RUN.scriptPath, RUN.sha256, ['-Install', '-PersonSid', SID, '-Handoff', HANDOFF]))
     expect(encodePowerShell('ab')).toBe(Buffer.from('a\0b\0', 'latin1').toString('base64'))
@@ -136,13 +153,15 @@ describe('the bootstrap', () => {
 
 describe('D7: where the strong sandbox cannot run', () => {
   it('reads the check, and says why it refuses', () => {
-    const fine = parseSandboxCheck('#< CLIXML\r\n{"dpapi":true,"dpapiError":"","seclogon":"Manual"}\r\n<Objs Version="1.1.0.1"></Objs>')
-    expect(fine).toEqual({ dpapi: true, dpapiError: '', seclogon: 'Manual' })
+    const fine = parseSandboxCheck('#< CLIXML\r\n{"dpapi":true,"dpapiError":"","seclogon":"Manual","languageMode":"FullLanguage"}\r\n<Objs Version="1.1.0.1"></Objs>')
+    expect(fine).toEqual({ dpapi: true, dpapiError: '', seclogon: 'Manual', languageMode: 'FullLanguage' })
     expect(strongSandboxRefusal(fine!)).toBeUndefined()
-    expect(strongSandboxRefusal({ dpapi: true, dpapiError: '', seclogon: 'Disabled' })).toMatch(/Secondary Logon service is turned off/)
-    expect(strongSandboxRefusal({ dpapi: true, dpapiError: '', seclogon: 'Missing' })).toMatch(/Secondary Logon/)
-    expect(strongSandboxRefusal({ dpapi: false, dpapiError: 'Access is denied.', seclogon: 'Manual' })).toMatch(/DPAPI \(Access is denied\.\).*SSH key/)
-    for (const bad of ['', 'not json', '{"dpapi":"yes","seclogon":"Manual"}', 'null']) expect(parseSandboxCheck(bad)).toBeUndefined()
+    const ok = fine!
+    expect(strongSandboxRefusal({ ...ok, seclogon: 'Disabled' })).toMatch(/Secondary Logon service is turned off.*set Secondary Logon back to Manual/)
+    expect(strongSandboxRefusal({ ...ok, seclogon: 'Missing' })).toMatch(/Secondary Logon/)
+    expect(strongSandboxRefusal({ ...ok, dpapi: false, dpapiError: 'Access is denied.' })).toMatch(/DPAPI \(Access is denied\.\).*SSH key/)
+    expect(strongSandboxRefusal({ ...ok, languageMode: 'ConstrainedLanguage' })).toMatch(/ConstrainedLanguage.*application control/)
+    for (const bad of ['', 'not json', '{"dpapi":"yes","seclogon":"Manual","languageMode":"FullLanguage"}', '{"dpapi":true,"seclogon":"Manual"}', 'null']) expect(parseSandboxCheck(bad)).toBeUndefined()
   })
 })
 
@@ -154,7 +173,10 @@ describe('the report', () => {
     ])
     expect(elevatedExitMessage(1223)).toMatch(/answered no/)
     expect(elevatedExitMessage(6)).toMatch(/restart/)
-    expect(elevatedExitMessage(42)).toMatch(/exit code 42/)
+    expect(elevatedExitMessage(10)).toMatch(/could not start/)
+    expect(elevatedExitMessage(5)).toMatch(/report says what/)
+    expect(elevatedExitMessage(42)).toMatch(/exit code 42.*not known/)
+    expect(elevatedExitMessage(42)).not.toMatch(/report/)
   })
 })
 
@@ -192,6 +214,23 @@ describe.skipIf(!pwsh)('with PowerShell 7', { timeout: 120000 }, () => {
     expect(person('-Check', '-Forget').status).toBe(2)
     expect(person('-Store', '-Handoff', HANDOFF, '-ConfigDir', 'relative').status).toBe(2)
     expect(person('-Report', '-Handoff', 'x').status).toBe(2)
+    // A line break at the end is not the end of the value (PowerShell's $ would let it through).
+    expect(elevated('-Install', '-PersonSid', `${SID}\n`).status).toBe(2)
+    expect(elevated('-Install', '-PersonSid', SID, '-Handoff', `${HANDOFF}\n`).status).toBe(2)
+    expect(person('-Report', '-Handoff', `${HANDOFF}\n`).status).toBe(2)
+  })
+
+  it('tells the person saying no (1223) from Windows not starting the elevated step (10)', () => {
+    const outer = decode(elevatedLaunch(RUN, { mode: 'uninstall' }).at(-1) ?? '')
+    // As if Windows had shown the prompt and the person said no.
+    const refused = run('-Command', `function Start-Process { throw (New-Object ComponentModel.Win32Exception 1223) }\n${outer}`)
+    // exit 1223 (Unix keeps the low 8 bits of an exit status).
+    expect(refused.status).toBe(process.platform === 'win32' ? 1223 : 1223 % 256)
+    // Here, as with no desktop to show the prompt on, Start-Process -Verb RunAs fails otherwise.
+    const failed = run('-Command', `function Start-Process { throw (New-Object InvalidOperationException 'no desktop') }\n${outer}`)
+    expect(failed).toEqual({ status: 10, stdout: 'failed: Windows could not start the elevated step: no desktop\n' })
+    const done = run('-Command', `function Start-Process { [pscustomobject]@{ ExitCode = 6 } }\n${outer}`)
+    expect(done.status).toBe(6)
   })
 
   it('runs a script through the bootstrap only when its SHA-256 is the one given, with the arguments', () => {
