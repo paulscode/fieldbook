@@ -236,6 +236,19 @@ describe('a client that starts the supervisor through its launcher (a VS Code wi
     expect(await startsIn(join(root, 'launches'))).toBe(1)
   })
 
+  it.skipIf(process.platform !== 'linux')('reads the line whole, not a part of it that came first', async () => {
+    const { startTime } = await identityOf(process.pid)
+    const line = `supervisor ${String(process.pid)} ${String(startTime)}`
+    const script = join(root, 'halting-launcher.mjs')
+    await writeFile(
+      script,
+      `import { appendFileSync } from 'node:fs'\nappendFileSync(${JSON.stringify(join(root, 'launches'))}, 'x')\nprocess.stdout.write(${JSON.stringify(line.slice(0, -3))})\nsetTimeout(() => process.stdout.write(${JSON.stringify(`${line.slice(-3)}\n`)}), 500)\n`,
+    )
+    const supervisor = { command: process.execPath, args: [script], launcher: true as const, env: { ...process.env, FIELDBOOK_HOME: root } }
+    await expect(findOrStartAgent(paths, { supervisor, client: 'vscode', lease: 'none', timeoutMs: 3000 })).rejects.toMatchObject({ code: 'timeout' })
+    expect(await startsIn(join(root, 'launches'))).toBe(1)
+  })
+
   it.skipIf(process.platform !== 'linux')("pairs a launcher's ID without a start time with the one it reads at once", async () => {
     const supervisor = await sayingLauncher(`supervisor ${String(process.pid)}`)
     await expect(findOrStartAgent(paths, { supervisor, client: 'vscode', lease: 'none', timeoutMs: 3000 })).rejects.toMatchObject({ code: 'timeout' })

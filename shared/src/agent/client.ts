@@ -339,7 +339,8 @@ function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEn
   child.stdout.on('data', (chunk: string) => {
     if (said.length < 1000) said += chunk
     if (named !== undefined) return
-    const found = parseLauncherLine(said)
+    // Whole lines only: a line read half ("supervisor 12" of "supervisor 1234 …") would name another process.
+    const found = parseLauncherLine(said.slice(0, said.lastIndexOf('\n') + 1))
     if (found === undefined) return
     named = { ...found }
     // A launcher that did not say when the supervisor started: read here, at once, while the supervisor is most
