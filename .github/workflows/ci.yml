@@ -18,7 +18,11 @@
 #   with koffi, then setup end to end (test/windows/run.ps1) against a stand-in for Outcrop (test/windows/fake-outcrop.mjs:
 #   Outcrop's dev stack does not run on Windows): setup.ps1 with Windows PowerShell 5.1, the sandbox's accounts and
 #   network filters made (the runner is an administrator, so Windows shows no prompt), doctor, a command through the
-#   installed agent as the sandbox account, setup again, and uninstall with everything it made checked gone.
+#   installed agent as the sandbox account, setup again, and uninstall with everything it made checked gone. Its setup
+#   step is the VS Code extension's first run (test/windows/first-run.mjs: the panel's runner code drives setup.ps1
+#   --events, then starts the agent as a window does).
+# - vscode-windows runs with the light jobs: the extension's suites in VS Code on Windows, koffi in its extension
+#   host; not needed by the gate until it has been green twice.
 # - dsh_pin_gate runs the gate for moving the dsh pin: the contract tests (in integration) and privacy.
 # - gate runs last, always: it fails if a job failed or was cancelled, or if one the run needs was skipped (release.yml
 #   names those it needs; a push needs checks, panel, macos and windows; Run workflow, those ticked).
@@ -721,13 +725,49 @@ jobs:
             if (Test-Path $file) { "=== $file"; Get-Content $file -Tail 150 }
           }
 
+  vscode-windows:
+    # The extension's suites in VS Code on Windows (W5b): with the light jobs, as windows; not needed by the gate until
+    # it has been green twice (DECISIONS-AUTONOMOUS). On request, with windows and vscode both ticked. Besides the
+    # suites as on Linux (their Windows forms where they differ: PowerShell in the terminal, setup.ps1), koffi is loaded
+    # in VS Code's own extension host and a file is read through Windows' handle-relative calls with it.
+    if: >-
+      (github.event_name == 'push') ||
+      (github.event_name == 'workflow_dispatch' && inputs.windows && inputs.vscode) ||
+      (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
+       github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pinned-node
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/npm-cache
+          key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Install
+        shell: bash
+        run: npm ci --ignore-scripts
+      # VS Code itself, the version extension/test/vscode/run.mjs names, downloaded into extension/.vscode-test/
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: extension/.vscode-test
+          key: vscode-${{ runner.os }}-${{ hashFiles('extension/test/vscode/run.mjs') }}
+      - name: The extension in VS Code, with koffi in its extension host
+        shell: bash
+        run: |
+          FIELDBOOK_TEST_KOFFI="$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi")"
+          export FIELDBOOK_TEST_KOFFI
+          npm run test:vscode --workspace extension
+
   gate:
     # Last, whatever happened: fails if a job failed or was cancelled, or if one this run needs was skipped. Which
     # jobs are needed: those release.yml names (required); on a push, checks and panel; by Run workflow, those ticked.
     # A pull request needs none by name, since which of its jobs run depends on its label and fork; where none of its
     # jobs ran (a label other than heavy-ci, a branch of this repository), the gate does not run either.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}
-    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, macos, windows]
+    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, macos, windows, vscode-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

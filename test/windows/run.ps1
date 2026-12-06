@@ -2,9 +2,10 @@
 # does it on a Mac: on the machine itself, as the account that runs it (on GitHub's runners an administrator, so the
 # one administrator prompt setup asks for is not shown: the real prompt is a manual check, test/windows/README.md).
 #   1. what is there before: no sandbox accounts, group, record or Fieldbook folder, nothing of Fieldbook's on PATH;
-#   2. setup.ps1 --server URL --token-file TOKEN --yes from the setup folder given (scripts/setup-folder.mjs), with
-#      Windows PowerShell 5.1: Node downloaded from nodejs.org and checked, DeepSeek Harness from npm, the sandbox's
-#      accounts, group and network filters made by its elevated step; its output must say the server answered;
+#   2. setup.ps1 from the setup folder given (scripts/setup-folder.mjs), run by the VS Code extension's first-run code
+#      (first-run.mjs) with Windows PowerShell 5.1, --events, the token on its stdin: Node downloaded from nodejs.org and
+#      checked, DeepSeek Harness from npm, the sandbox's accounts, group and network filters made by its elevated step;
+#      its output must say the server answered; then the agent started as a window starts it;
 #   3. fieldbook doctor, which must end with exit code 0;
 #   4. fieldbook run in a project folder, with a PowerShell command scripted for the fake engine ([[call pwsh ...]]):
 #      run by the installed agent through Fieldbook's runner as the sandbox account, it must write in the project, and
@@ -16,7 +17,8 @@
 #   4c. the supervisor ended hard (TerminateProcess): its dsh must not be left running; a dsh left so (or, where Windows
 #      ended it with its supervisor's job, a stand-in with that dsh's command line, recorded in agent.json as it) must
 #      be stopped by the next supervisor, which tells processes apart by their start times and this boot;
-#   5. setup again, which must report that nothing changed;
+#   5. setup again, as a person runs it (setup.ps1 --server URL --token-file TOKEN --yes), which must report that
+#      nothing changed;
 #   6. fieldbook uninstall --purge --keep-token --yes, then: no sandbox accounts, group, record, network filters,
 #      Fieldbook folder or PATH entry left, the project's permissions as before, and no process of Fieldbook's running.
 # Each step's output and time go to the log folder; the last line says how it went.
@@ -109,9 +111,12 @@ if ($code -ne 0) { Fail "setup.ps1 --events --dry-run ended with exit code $code
 if ($events.Count -eq 0 -or $events[-1] -ne '{"type":"done","code":0}') { Fail "setup.ps1 --events --dry-run did not end with its done event (last: $(if ($events.Count -gt 0) { $events[-1] } else { 'none' }))" }
 if (Test-Path -LiteralPath $root) { Fail "the dry run wrote $root" }
 
-# 2. Setup, with Windows PowerShell 5.1, as a person runs it.
-$code = Step 'setup' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--server', $Server, '--token-file', $Token, '--yes')
-if ($code -ne 0) { Fail "setup ended with exit code $code" }
+# 2. Setup, as the VS Code extension's first run does it (test/windows/first-run.mjs: the panel's own runner code runs
+# setup.ps1 --events with Windows PowerShell 5.1, Install then Connect with a pasted token on setup's stdin, then
+# starts the agent as a window does). Setup's words go to the log as a terminal shows them.
+$node = (Get-Command node).Source
+$code = Step 'setup' $node @((Join-Path $PSScriptRoot 'first-run.mjs'), '--setup', $Setup, '--server', $Server, '--token', $Token)
+if ($code -ne 0) { Fail "the extension's first run ended with exit code $code (logs\setup.txt says which check)" }
 $said = Log 'setup'
 if ($said -notmatch 'Your server answered in') { Fail 'setup did not say that the server answered' }
 if ($said -notmatch 'Set up the sandbox') { Fail 'setup did not say that it set up the sandbox' }

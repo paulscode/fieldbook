@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { defaultConfig, fieldbookPaths } from '@fieldbook/shared'
 import type { FieldbookConfig, InstallRecord } from '@fieldbook/shared'
 import { describe, expect, it } from 'vitest'
-import { addressReach, privacyLines, privacyView, runPrivacyCheck } from '../../src/host/privacy.ts'
+import { addressReach, offersForget, privacyLines, privacyView, runPrivacyCheck } from '../../src/host/privacy.ts'
 import type { PrivacyFacts } from '../../src/host/privacy.ts'
 
 const INSTALL: InstallRecord = { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g' }, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [] } }
@@ -97,6 +97,35 @@ describe('the privacy panel', () => {
     // Local servers: only "Allowed" reaches them, and the other settings say so.
     for (const network of ['ask', 'per-site', 'every-site'] as const) expect(commands({ commandsNetwork: network })?.detail).toContain('They cannot reach servers on this Mac either')
     expect(commands({ commandsNetwork: 'allow' })?.detail).not.toContain('cannot reach servers')
+  })
+
+  it("says on Windows that commands run as the sandbox's account, off the network but for the proxy, or that the sandbox is not set up", () => {
+    const WIN: InstallRecord = { ...INSTALL, node: { path: 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data\\node\\24.22.3\\node.exe', version: '24.22.3' }, sandbox: { windowsRunner: 'C:\\r.mjs', koffi: 'C:\\k', groupSid: 'S-1-5-21-1-2-3-1001' } }
+    const paths = fieldbookPaths({ LOCALAPPDATA: 'C:\\Users\\you\\AppData\\Local', USERPROFILE: 'C:\\Users\\you' }, { platform: 'win32' })
+    const commands = (options: Partial<FieldbookConfig['options']>, install: InstallRecord = WIN) => line(privacyLines(facts({ config: config('https://s.local', options), install, platform: 'win32', paths })), 'commands')
+    const who = "run as fieldbook-sandbox, an account of their own, at Low integrity: they cannot read your profile, Fieldbook's token among it"
+    expect(commands({ commandsNetwork: 'per-site' })).toMatchObject({ value: `ask before each new site · ${who}`, tone: 'plain' })
+    expect(commands({ commandsNetwork: 'per-site' })?.detail).toContain("Windows' filters keep that account off the network but for Fieldbook's proxy")
+    expect(commands({ commandsNetwork: 'ask' })).toMatchObject({ value: `no network · ${who}`, tone: 'plain' })
+    expect(commands({ commandsNetwork: 'every-site' })).toMatchObject({ value: `reach every site on the internet without asking · ${who}`, tone: 'warning' })
+    expect(commands({ commandsNetwork: 'allow' })).toMatchObject({ value: `can use the network · ${who}`, tone: 'warning' })
+    // What stays in each folder a session runs in, and how it is taken back.
+    expect(commands({ commandsNetwork: 'ask' })?.detail).toContain('forgetting the folder, takes it back')
+    const none = commands({ commandsNetwork: 'per-site' }, { ...WIN, sandbox: null, sandboxProblem: { kind: 'refused', message: 'you said no to setting up the sandbox now' } })
+    expect(none).toMatchObject({ value: "can use the network, and read every file you can, Fieldbook's token among them", tone: 'warning' })
+    expect(none?.detail).toContain('(you said no to setting up the sandbox now)')
+    expect(none?.detail).toContain('Windows asks an administrator once')
+    for (const each of [commands({ commandsNetwork: 'allow' }), none]) expect(each?.value).not.toMatch(/desktop session/)
+  })
+
+  it('offers "Forget this folder" on Windows with its sandbox and a folder open, and nowhere else', () => {
+    const WIN: InstallRecord = { ...INSTALL, sandbox: { windowsRunner: 'C:\\r.mjs', koffi: 'C:\\k', groupSid: 'S-1-5-21-1-2-3-1001' } }
+    expect(offersForget(facts({ install: WIN, platform: 'win32' }), 'C:\\p')).toBe(true)
+    expect(offersForget(facts({ install: WIN, platform: 'win32' }), undefined)).toBe(false)
+    expect(offersForget(facts({ install: { ...WIN, sandbox: null }, platform: 'win32' }), 'C:\\p')).toBe(false)
+    expect(offersForget(facts({ platform: 'linux' }), '/p')).toBe(false)
+    expect(privacyView(facts({ install: WIN, platform: 'win32' }), 1, false, { folder: 'C:\\p', working: false }).forget).toEqual({ folder: 'C:\\p', working: false })
+    expect(privacyView(facts(), 1, false).forget).toBeUndefined()
   })
 
   it('says, in every line the check covers, that a check that failed does not vouch for it, and what it found', () => {

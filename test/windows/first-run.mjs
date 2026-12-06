@@ -1,0 +1,146 @@
+// The extension's first run on Windows, without VS Code (CI's windows job, test/windows/run.ps1's setup step): the
+// panel's own runner code (extension/src/host/install/firstrun.ts) drives setup.ps1 --events from a setup folder, as
+// the panel does: Install (setup.ps1 --install-only --yes --events, through Windows PowerShell 5.1), then Connect to
+// the server with a pasted token (--token-stdin: the token on setup's stdin, through PowerShell to the core). Then the
+// agent is started as a VS Code window starts it (find.ts: Fieldbook's node.exe running `agent launch`), in a child
+// process standing in for the extension host, whose output is a pipe this process reads.
+//
+// It checks: every step ends as the panel would show it done; the events came; the token went nowhere but setup's
+// stdin; the window's agent starts through the launcher, signs in, and the stand-in host's own handles keep their
+// inherit flag (nothing swept them) while the supervisor holds none of them (the host's output pipe closes when the
+// host ends, not when the agent stops).
+//
+//   node test\windows\first-run.mjs --setup FOLDER --server URL --token FILE
+//
+// Setup's words go to stdout (as `fieldbook setup` says them in a terminal) and the checks to stderr; exit 1 when any
+// failed. Run with the repository's Node 24 (it runs the TypeScript sources as they are).
+import { spawn } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import process from 'node:process'
+import console from 'node:console'
+import { setTimeout } from 'node:timers'
+import { findInstall, pathsFor } from '../../extension/src/host/install/find.ts'
+import { directHealth, FirstRun, readSaved, setupEnvironment, spawnSetup, whatExists } from '../../extension/src/host/install/firstrun.ts'
+import { openAgent } from '../../extension/src/host/backend/connection.ts'
+import { koffiFolderOf, loadKoffi } from '../../shared/src/held/koffi.ts'
+
+const args = process.argv.slice(2)
+const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
+
+if (args[0] === '--host') {
+  // The stand-in for the extension host: start the agent as a window does, sign in, and say what became of its handles.
+  const { paths, env } = pathsFor(process.env, '')
+  const found = await findInstall(paths, env)
+  if (found.kind !== 'ok') {
+    console.log(JSON.stringify({ failed: `the install is ${found.kind}${'message' in found ? `: ${found.message}` : ''}` }))
+    process.exit(1)
+  }
+  const kernel32 = loadKoffi(koffiFolderOf(found.record.dsh.root)).load('kernel32.dll')
+  const getStdHandle = kernel32.func('__stdcall', 'GetStdHandle', 'uintptr_t', ['int32'])
+  const getHandleInformation = kernel32.func('__stdcall', 'GetHandleInformation', 'int', ['uintptr_t', '_Out_ uint32 *'])
+  const inherit = () => {
+    const flags = [0]
+    return getHandleInformation(getStdHandle(-11), flags) !== 0 ? (flags[0] & 1) === 1 : undefined
+  }
+  const before = inherit()
+  const started = Date.now()
+  const agent = await openAgent(paths, found.supervisor)
+  const report = { launcher: found.supervisor.launcher === true, command: found.supervisor.command, args: found.supervisor.args, before, after: inherit(), seconds: Math.round((Date.now() - started) / 1000), dsh: agent.status.versions.dsh }
+  agent.client.close()
+  await agent.release()
+  console.log(JSON.stringify(report))
+  process.exit(0)
+}
+
+const setup = option('--setup')
+const server = option('--server')
+const tokenFile = option('--token')
+if (setup === undefined || server === undefined || tokenFile === undefined) {
+  console.error('usage: node test/windows/first-run.mjs --setup FOLDER --server URL --token FILE')
+  process.exit(2)
+}
+const token = readFileSync(tokenFile, 'utf8').trim()
+
+let failures = 0
+const check = (ok, what) => {
+  console.error(`${ok ? 'ok  ' : 'FAIL'} ${what}`)
+  if (!ok) failures += 1
+}
+
+const { paths, env } = pathsFor(process.env, '')
+const events = []
+const spawnOne = spawnSetup(join(setup, 'setup.sh'))
+const firstRun = new FirstRun(
+  {
+    paths,
+    env: setupEnvironment(env),
+    // The panel's spawn, with what setup says kept: its events, and its words (to stdout, as a terminal shows them).
+    spawn: (argv, runEnv, stdinLine) => {
+      const child = spawnOne(argv, runEnv, stdinLine)
+      child.onLine((stream, line) => {
+        if (stream === 'err') process.stdout.write(`${line}\n`)
+        else if (line.startsWith('{')) events.push(line)
+      })
+      return child
+    },
+    health: directHealth,
+    // VS Code's own dialogs: every one answered yes, as the person would to go on.
+    confirm: async () => true,
+    details: { line: () => undefined },
+    now: () => Date.now(),
+    changed: () => undefined,
+    log: { info: (line) => console.error(`  ${line}`), warn: (line) => console.error(`  ! ${line}`) },
+  },
+  await whatExists(paths),
+  await readSaved(paths),
+)
+
+// 1. Install.
+let started = Date.now()
+await firstRun.install()
+let view = firstRun.view()
+check(view.install.state === 'done', `Install: ${view.install.state}${view.install.problem === undefined ? '' : ` (${view.install.problem.text})`}, ${Math.round((Date.now() - started) / 1000)} s`)
+check(events.some((line) => line.startsWith('{"type":"node"')), "Install: setup.ps1's own events came (Node)")
+check(events.includes('{"type":"done","code":0}'), 'Install: the core said it was done')
+// GitHub's runners run as an administrator with UAC off: setup says the prompt is coming all the same.
+const administrator = events.some((line) => line.startsWith('{"type":"administrator"'))
+console.error(`  the administrator event: ${administrator ? 'said' : 'not said (the sandbox was set up already)'}`)
+
+// 2. Connect, with a pasted token (the stand-in cannot pair).
+events.length = 0
+started = Date.now()
+await firstRun.connect(server, 'per-site', false)
+view = firstRun.view()
+check(view.connect.how === 'paste', `Connect: asks for a token (${view.connect.state}, ${view.connect.how ?? 'no way chosen'})`)
+await firstRun.token(token)
+view = firstRun.view()
+check(view.connect.state === 'done', `Connect: ${view.connect.state}${view.connect.problem === undefined ? '' : ` (${view.connect.problem.text})`}, ${Math.round((Date.now() - started) / 1000)} s`)
+check(view.check.state === 'done' && view.ready, `Check: ${view.check.state}; ${view.check.lines.map((line) => `${line.mark} ${line.text}`).join('; ')}`)
+check(events.some((line) => line.startsWith('{"type":"token"')), 'Connect: setup took the token from its stdin')
+check(!events.some((line) => line.includes(token)), 'the token is in no event')
+check(!readFileSync(join(paths.configDir, 'config.json'), 'utf8').includes(token), 'the token is not in config.json')
+
+// 3. The agent, as a window starts it: in a stand-in host whose output is a pipe read here.
+const host = spawn(process.execPath, [import.meta.filename, '--host'], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
+let said = ''
+host.stdout.on('data', (chunk) => (said += chunk))
+const exited = new Promise((resolve) => host.once('exit', () => resolve(Date.now())))
+const closed = new Promise((resolve) => host.stdout.once('close', () => resolve(Date.now())))
+const timeout = new Promise((resolve) => setTimeout(() => resolve('timeout'), 180_000).unref())
+const hostEnded = await Promise.race([exited, timeout])
+check(hostEnded !== 'timeout', 'the stand-in host started the agent and ended')
+const pipeClosed = await Promise.race([closed, new Promise((resolve) => setTimeout(() => resolve('open'), 15_000).unref())])
+check(pipeClosed !== 'open', `the host's output pipe closed when the host ended (the supervisor holds none of its handles)${typeof pipeClosed === 'number' && typeof hostEnded === 'number' ? `: ${pipeClosed - hostEnded} ms after` : ''}`)
+let report
+try {
+  report = JSON.parse(said.trim().split('\n').at(-1) ?? '')
+} catch {
+  report = { failed: `no report: ${said.slice(0, 500)}` }
+}
+check(report.failed === undefined, `the window's agent: ${JSON.stringify(report)}`)
+check(report.launcher === true && /node\.exe$/i.test(report.command ?? '') && report.args?.at(-1) === 'launch', "started by Fieldbook's node.exe through agent launch, never fieldbook.cmd")
+check(report.before === report.after, `the host's own handles kept their inherit flag (${String(report.before)} → ${String(report.after)})`)
+
+console.error(failures === 0 ? 'first run: PASSED' : `first run: ${failures} FAILED`)
+process.exit(failures === 0 ? 0 : 1)

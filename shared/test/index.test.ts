@@ -17,6 +17,12 @@ const PUBLIC_API: string[] = [
   'gitSearch',
   'koffiFolderOf',
   'koffiProblem',
+  'methodWithKoffi',
+  'launchSupervisor',
+  'ForgetError',
+  'forgetWindowsFolder',
+  'WINDOWS_PRIVACY_PROJECTS',
+  'windowsPrivacyNotReady',
   'noFollowMethodFor',
   'readThrough',
   // config

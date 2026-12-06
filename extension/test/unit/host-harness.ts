@@ -61,7 +61,7 @@ export interface Harness {
 
 /** A host over a FakeBackend, for a folder (a real one when the test reads files). */
 export function harness(
-  options: { folder?: string; settings?: Partial<HostSettings>; backend?: FakeBackend; status?: OutcropStatus | null; monitor?: boolean; setup?: Partial<HostSetup>; links?: string[]; terminals?: string[]; switchAnswer?: (preset: string) => Promise<SwitchAnswer>; health?: OutcropHealth; getStatus?: () => Promise<OutcropStatus> } = {},
+  options: { folder?: string; settings?: Partial<HostSettings>; backend?: FakeBackend; status?: OutcropStatus | null; monitor?: boolean; setup?: Partial<HostSetup>; links?: string[]; terminals?: string[]; switchAnswer?: (preset: string) => Promise<SwitchAnswer>; health?: OutcropHealth; getStatus?: () => Promise<OutcropStatus>; platform?: NodeJS.Platform } = {},
 ): Harness {
   const backend = options.backend ?? new FakeBackend()
   const memory = new Map<string, string | undefined>()
@@ -129,6 +129,7 @@ export function harness(
     statusBar: () => undefined,
     setContext: (key, value) => void state.contexts.set(key, value),
     log: { info: () => undefined, warn: (line) => void state.warnings.push(line), error: (line) => void state.warnings.push(line) },
+    ...(options.platform === undefined ? {} : { platform: options.platform }),
   }
   const host = new FieldbookHost({
     environment: env,

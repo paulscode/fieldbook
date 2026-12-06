@@ -12,7 +12,7 @@
 // It prints each check and the race counts, and exits 1 when any check failed.
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,6 +24,8 @@ import { NO_LINKS_HERE } from '../../../shared/src/checkpoints/restore-held.ts'
 import { loadKoffi } from '../../../shared/src/held/koffi.ts'
 import { readThrough } from '../../../shared/src/held/read.ts'
 import { windowsFiles } from '../../../shared/src/held/windows.ts'
+import { realFolder } from '../../../shared/src/checkpoints/service.ts'
+import { readForMessage } from '../../../extension/src/host/context/files.ts'
 
 const args = process.argv.slice(2)
 const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback)
@@ -248,6 +250,28 @@ await check('reads a file of the folder; names a folder, a large file and a junc
   assert.deepEqual(await readThrough(files, project, join(project, 'd'), 50), { kind: 'other', why: 'it is a folder' })
   assert.equal((await readThrough(files, project, join(project, 'J', 'x'), 50)).kind, 'refused')
   assert.deepEqual(await readThrough(files, project, join(project, 'nothing'), 50), { kind: 'other', why: 'it cannot be read here' })
+})
+
+/** A folder's 8.3 short name, as Windows gives it (itself where the volume makes none). */
+function shortName(path) {
+  const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const said = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', '(New-Object -ComObject Scripting.FileSystemObject).GetFolder($args[0]).ShortPath', path], { encoding: 'utf8' })
+  return said.status === 0 && said.stdout.trim() !== '' ? said.stdout.trim() : path
+}
+
+// A project VS Code opened by its 8.3 short name (C:\Users\RUNNER~1\...): the extension's attach and the checkpoints'
+// undo take the folder by its real path, long names (W5a: GetFinalPathNameByHandle names the long one).
+await check('a project opened by its 8.3 short name: a file is read for the message, and undo writes there', async ({ base, project }) => {
+  const short = join(shortName(base), 'project')
+  if (short === project) return 'skipped: this volume makes no 8.3 names'
+  writeFileSync(join(project, 'd', 'f.txt'), 'inside\n')
+  assert.deepEqual(await readForMessage(short, join('d', 'f.txt'), 50, method), { kind: 'text', text: 'inside\n', bytes: 7 })
+  const real = await realFolder(short)
+  assert.equal(real, project)
+  const result = await restoreFiles(real, [file('d/f.txt', 'after\n')], options())
+  assert.deepEqual(result, { restored: ['d/f.txt'], deleted: [], failed: [] })
+  assert.equal(readFileSync(join(project, 'd', 'f.txt'), 'utf8'), 'after\n')
+  return `opened as ${short}`
 })
 
 await check('undo writes and removes nothing outside the folder while a folder on the way is swapped for a junction to outside, again and again', async ({ project, outside }) => {

@@ -1,9 +1,10 @@
 // The first run and the privacy panel in the host: when the panel shows the first run instead of a blocker, what the
 // page's intents can and cannot do there, Start (and the walkthrough it opens), "Connect again", and the privacy panel's lines from a check.
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultConfig, fieldbookPaths, OutcropError, parseHealth, saveConfig } from '@fieldbook/shared'
+import { defaultConfig, fieldbookPaths, ForgetError, OutcropError, parseHealth, saveConfig } from '@fieldbook/shared'
+import type { ForgetOutcome } from '@fieldbook/shared'
 import { ServerMonitor } from '../../src/host/outcrop/monitor.ts'
 import { describe, expect, it } from 'vitest'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
@@ -210,6 +211,62 @@ describe('what the page may send for the first run', () => {
   it('takes a token of one word of printable characters, and nothing that is not one', () => {
     expect(intent({ type: 'setupToken', token: ` ${TOKEN}\n` })).toEqual({ type: 'intent', intent: { type: 'setupToken', token: TOKEN } })
     for (const token of ['two words', 'line\nbreak', '', 'é', 'x'.repeat(1025), 5]) expect(intent({ type: 'setupToken', token })).toBeUndefined()
+  })
+})
+
+describe('"Forget this folder" in the privacy panel (Windows)', () => {
+  it("is offered with Windows' sandbox, asks in VS Code's dialog, asks the agent, and says how it went", async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fieldbook-forget-'))
+    try {
+      const paths = fieldbookPaths({ FIELDBOOK_HOME: root })
+      await saveConfig(paths.configJson, defaultConfig('https://ai-server.local'))
+      mkdirSync(paths.dataDir, { recursive: true })
+      // Paths as this system writes them (install.json is read here): what matters is the Windows sandbox's record.
+      writeFileSync(paths.installJson, JSON.stringify({ version: 1, node: { path: '/n/node.exe', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g.mjs' }, sandbox: { windowsRunner: '/r.mjs', koffi: '/k', groupSid: 'S-1-5-21-1-2-3-1001' } }))
+      const asked: string[] = []
+      let outcome: ForgetOutcome | Error = { kind: 'forgotten' }
+      const h = harness({
+        platform: 'win32',
+        folder: 'C:\\Users\\you\\project',
+        setup: {
+          paths: () => ({ paths, env: {} }),
+          privacyCheck: async () => ({ state: 'passed', findings: [] }),
+          addressReach: async () => ({ kind: 'private', why: 'your network' }),
+          forgetFolder: async (_paths, folder) => {
+            asked.push(folder)
+            if (outcome instanceof Error) throw outcome
+            return outcome
+          },
+        },
+      })
+      await h.host.start()
+      await h.host.showPrivacy(true)
+      expect(h.host.state.privacyPanel?.forget).toEqual({ folder: 'C:\\Users\\you\\project', working: false })
+      // No, in VS Code's dialog: nothing asked of the agent.
+      await h.host.handle({ type: 'action', action: 'forgetFolder' })
+      expect(h.dialogs.at(-1)?.action).toBe('Forget this folder')
+      expect(asked).toEqual([])
+      h.answer = true
+      await h.host.handle({ type: 'action', action: 'forgetFolder' })
+      expect(asked).toEqual(['C:\\Users\\you\\project'])
+      expect(h.host.state.notices.find((notice) => notice.id === 'forget-folder')?.text).toBe("Fieldbook's sandbox has nothing in this folder any more.")
+      outcome = new ForgetError('busy', 'A session is running in this folder: stop it, then forget the folder.')
+      await h.host.handle({ type: 'action', action: 'forgetFolder' })
+      expect(h.host.state.notices.find((notice) => notice.id === 'forget-folder')).toMatchObject({ tone: 'warning', text: 'The folder was not forgotten. A session is running in this folder: stop it, then forget the folder.' })
+      await h.host.dispose()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('is not offered on Linux', async () => {
+    const h = harness({ platform: 'linux', setup: { privacyCheck: async () => ({ state: 'passed', findings: [] }) } })
+    await h.host.start()
+    await h.host.showPrivacy(true)
+    expect(h.host.state.privacyPanel?.forget).toBeUndefined()
+    await h.host.handle({ type: 'action', action: 'forgetFolder' })
+    expect(h.dialogs).toEqual([])
+    await h.host.dispose()
   })
 })
 

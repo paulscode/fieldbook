@@ -118,6 +118,13 @@ appears in the secondary side bar, on the right, beside Chat. You can drag it el
 If setup has already been run on this computer (in a terminal), the panel ticks the steps that are done and shows only
 what is left.
 
+**On Windows** the panel runs the Windows setup it carries (`setup.ps1`, with Windows PowerShell), and installs into
+`%LOCALAPPDATA%\Fieldbook`, with the command `bin\fieldbook.cmd`. During **Install**, the panel says when Windows is
+about to ask for an administrator's permission (once, for the sandbox's accounts and network filters; see
+[On Windows](#on-windows)). Answer **Yes**, or have an administrator type their password. If you answer **No**, setup
+goes on without Fieldbook's sandbox and says so; run **Install** again (or `fieldbook setup`) when you want it.
+**Cancel** ends setup and everything it started.
+
 The panel cannot apply the Ubuntu sandbox fix, because that needs `sudo`. If it is needed, setup says what to run in a
 terminal (see [The AppArmor fix](#the-apparmor-fix-ubuntu-2404-and-later)).
 
@@ -180,8 +187,12 @@ What is different on Windows:
   before each turn; while the agent works there, a new repository is moved aside at once (see
   [A new repository in the project](#a-new-repository-in-the-project)). A big folder takes a few seconds the first
   time. Fieldbook takes all of that back when you uninstall it.
+- **Forgetting a folder.** **Forget this folder**, in the [Privacy panel](#the-privacy-panel), takes all of that back
+  for the folder open in VS Code, now (not while a session runs there). The next session in that folder gives it
+  again.
 - **Commands run in PowerShell**, not bash: PowerShell 7 where it is installed for everyone, Windows PowerShell 5.1
-  otherwise. Tools installed in your profile (Python from the Microsoft Store, scoop, nvm, cargo) cannot be read by the
+  otherwise. The panel's command cards and approvals show them as PowerShell, and the commands Fieldbook types into a
+  terminal for you (setup, doctor, update) are PowerShell's, in a Windows PowerShell terminal. Tools installed in your profile (Python from the Microsoft Store, scoop, nvm, cargo) cannot be read by the
   sandbox's account; tools installed for everyone (in Program Files) work. Git Bash and its Unix tools (`bash.exe`,
   `sh.exe`, hooks run through `sh`) do not run in the sandbox; `git.exe` does.
 
@@ -674,8 +685,8 @@ Undo puts back files, not the conversation. The next message tells the agent wha
 was. So Undo opens each folder on the way inside the one before it and holds it open, never through a link, and makes,
 replaces or removes each file by its name in the folder it holds: a folder swapped for a link meanwhile is refused,
 and nothing is written or removed outside the session's folder. Attaching a file reads it the same way. On Linux this
-goes through `/proc`; on a Mac through macOS's own folder-relative calls (`openat` and the others); on Windows,
-once Fieldbook supports it, through Windows' own (`NtCreateFile` relative to a folder, never through a junction or a
+goes through `/proc`; on a Mac through macOS's own folder-relative calls (`openat` and the others); on Windows
+through Windows' own (`NtCreateFile` relative to a folder, never through a junction or a
 link), and Undo there does not make links. On a Mac and on Windows these calls are reached through a library that
 comes with Fieldbook's copy of DeepSeek Harness: if that copy is missing or damaged, Undo and attaching a file refuse,
 and say so (`fieldbook doctor` finds it; `fieldbook setup` puts it right).
@@ -877,6 +888,8 @@ fails, it says so at the top with what it found, and the agent will not start un
 | **The model** | Your server's name, where it leads (your network, this computer, or an address on the internet), and whether it is HTTPS or plain HTTP. Amber for an address on the internet, one that could not be placed, or plain HTTP. |
 | **Web search** | Off, or which folders have it on, and that queries go through your Outcrop server to the search engines. |
 | **Agent commands** | How commands may use the network: "ask before each new site", "reach every site on the internet without asking", "no network", or "can use the network, and reach your desktop session" ("Allowed"). Where the sandbox cannot start: "can use the network, reach your desktop session and read Fieldbook's token". |
+| **Agent commands, on Windows** | The same network settings, and that commands run as `fieldbook-sandbox`, an account of their own, at Low integrity, which cannot read your profile (Fieldbook's token among it) and which Windows' filters keep off the network but for Fieldbook's proxy; what each folder you open is given, and that forgetting the folder takes it back. Without Fieldbook's sandbox: "can use the network, and read every file you can, Fieldbook's token among them". |
+| **This folder** (Windows) | **Forget this folder**: takes back what Fieldbook's sandbox was given in the folder open in VS Code (see [On Windows](#on-windows)). VS Code asks you to confirm first. |
 | **The agent's tools** | "can read any file you can, and change files in this folder". Amber when your settings offer Full access. |
 | **Reports to DeepSeek** | "off": DeepSeek Harness's telemetry is turned off, in its settings and in its environment, as the check confirms. |
 | **Session upload to DeepSeek** | "off": DeepSeek Harness's session upload is turned off, as the check confirms. |

@@ -65,3 +65,26 @@ describe('which files a command runs, of those this session changed', () => {
     expect(changedFilesItRuns('./build.sh', ['build.sh'])).toEqual(['build.sh'])
   })
 })
+
+describe('the changed files a PowerShell command runs (Windows, the pwsh tool)', () => {
+  it('finds programs past the call operator, dot-sourcing, cmd /c, pwsh -c, iex and Start-Process, without case or .exe/.cmd', () => {
+    expect(programsOf('& .\\build.ps1; npm.cmd test', 0, 'pwsh')).toEqual(['build.ps1', 'npm'])
+    expect(programsOf('. ./env.ps1 && NPM run build', 0, 'pwsh')).toEqual(['env.ps1', 'npm'])
+    expect(programsOf('cmd /c "make all"', 0, 'pwsh')).toEqual(['cmd', 'make'])
+    expect(programsOf("pwsh -Command 'cargo test'", 0, 'pwsh')).toEqual(['pwsh', 'cargo'])
+    expect(programsOf("iex 'pip install -e .'", 0, 'pwsh')).toEqual(['iex', 'pip'])
+    expect(programsOf('Start-Process -FilePath C:\\tools\\gradlew.bat -Wait', 0, 'pwsh')).toEqual(['start-process', 'gradlew'])
+    expect(programsOf('Set-Location sub; $out = git status', 0, 'pwsh')).toEqual(['git'])
+  })
+
+  it('names a changed script the command runs, with either slash and in any case', () => {
+    expect(changedFilesItRuns('& .\\Scripts\\Build.ps1', ['scripts/build.ps1', 'other.ps1'], 'pwsh')).toEqual(['scripts/build.ps1'])
+    expect(changedFilesItRuns('npm.cmd install', ['package.json', 'src\\a.ts'], 'pwsh')).toEqual(['package.json'])
+    expect(changedFilesItRuns('git commit -m x', ['.git\\hooks\\pre-commit'], 'pwsh')).toEqual(['.git\\hooks\\pre-commit'])
+  })
+
+  it('reads bash commands as before', () => {
+    expect(changedFilesItRuns('& .\\build.ps1', ['build.ps1'])).toEqual(['build.ps1'])
+    expect(programsOf('NPM test')).toEqual(['NPM'])
+  })
+})

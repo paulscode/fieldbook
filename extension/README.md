@@ -22,7 +22,9 @@ agent do. Three things work differently:
 
 ## What you need
 
-- Linux on x86-64 or arm64, or macOS 13.5 or newer (Apple silicon or Intel). Windows comes later.
+- Linux on x86-64 or arm64, macOS 13.5 or newer (Apple silicon or Intel), or Windows 11 on x86-64 (Windows 10
+  version 1809 or newer, and arm64, are expected to work and are not tested). On Windows the sandbox needs an
+  administrator's permission once, during setup (see "On Windows" below).
 - VS Code 1.106 or newer, with the folder on this computer: remote folders (SSH, WSL, containers) are not supported
   yet.
 - An Outcrop server on your network, and a way to approve this computer there: its console, or a token made in it.
@@ -166,6 +168,38 @@ there, and only the ones still needed can be done: a computer where setup ran in
   panel says it may be the console. The first run does not apply `--fix-sandbox` (it needs `sudo`): setup says what
   to run in a terminal. A pairing's code and name are the server's; the name asked under is this computer's host name,
   as setup makes it without a terminal (setup at a terminal lets you change it).
+
+## On Windows
+
+The same panel and first run, with what Windows needs (the guide's "On Windows" says what it means for a person):
+
+- **Setup** is the carried `dist/setup/setup.ps1`, run by Windows PowerShell 5.1 by its full path
+  (`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File setup.ps1 …`), never `setup.cmd` or any
+  `.cmd`: Node does not start one, and cmd.exe would read `& | < > ^ %` in an argument as its own. The options and the
+  token on stdin (`--token-stdin`) are as on Linux; PowerShell passes its stdin on to the core. Its `administrator`
+  event (setup is about to run its one step as an administrator) has the panel say that Windows' prompt is coming and
+  what answering No means. Cancel ends setup's whole process tree (`taskkill /T /F`).
+- **The agent** is started by Fieldbook's own `node.exe` running the installed core (`install.json`'s `node.path` and
+  `core.file`), Node's trust variables left out as `fieldbook.cmd` leaves them out, through `fieldbook agent launch`: a
+  short-lived process with pipes of its own, which starts the supervisor detached and says its process ID. On Windows
+  a child gets every inheritable handle of the process that starts it, and the core clears that flag on every handle
+  of its own before it starts the supervisor; done in the extension host, that would change other extensions'
+  handles too, so it is done in the launcher instead (`SupervisorCommand.launcher` in the shared core).
+- **koffi** (the native library in Fieldbook's copy of DeepSeek Harness that reaches Windows' handle-relative calls)
+  is loaded in the extension host for attaching a file and for the privacy check's look at who may read Fieldbook's
+  files; CI loads it in VS Code's own extension host on Windows x64 and reads a file through it. Everything that
+  changes a folder's permissions is the agent's (below), never the extension host's.
+- **Terminals** that the extension opens (setup, doctor, update) are Windows PowerShell, whatever the default shell,
+  and get PowerShell's text (`& 'C:\…\fieldbook.cmd' doctor`).
+- **Commands** are dsh's `pwsh` tool: cards, approvals and the export treat it as they treat `bash`, and the warning
+  about files the session changed that a command runs reads PowerShell's forms (`& .\build.ps1`, `. .\env.ps1`,
+  `iex`, `pwsh -c`, `cmd /c`, `Start-Process`), without case and with either slash.
+- **Privacy** says what the Windows sandbox does (its account, Low integrity, the network only through the proxy, what
+  each folder is given), or that it is not set up; and offers **Forget this folder**, which asks the agent
+  (`windows-forget` on its control pipe) to take back what its sandbox was given in the open folder, after VS Code's
+  own dialog, and not while a session runs there.
+- **Paths** are compared by their real paths with long names (Node's native `realpath`), so a folder opened by an 8.3
+  short name (`C:\Users\RUNNER~1\…`) attaches and undoes as by its long one.
 
 ## The server: another one, its console, StartOS
 

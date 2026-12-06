@@ -98,7 +98,7 @@ export function serverDialog(server: string, saved: string | undefined): { messa
 export interface SetupChild {
   /** Each line of stdout (an event), and of stderr (setup's words). */
   onLine(listener: (stream: 'out' | 'err', line: string) => void): void
-  /** Stop it: SIGTERM to its process group; on Windows, its whole tree ended (taskkill /T /F). */
+  /** Stop it: SIGTERM to its process group; on Windows, its stdin ended, then its whole tree ended (taskkill /T /F). */
   stop(): void
   /** Its exit code (130 when it was stopped by a signal; 1 when it could not start). */
   readonly exited: Promise<number>
@@ -112,6 +112,9 @@ export function windowsSystemProgram(env: NodeJS.ProcessEnv, ...parts: string[])
   const root = env['SystemRoot'] ?? env['SYSTEMROOT'] ?? env['windir'] ?? 'C:\\Windows'
   return win32.join(/^[A-Za-z]:\\/.test(root) ? root : 'C:\\Windows', 'System32', ...parts)
 }
+
+/** How long setup on Windows has to stop by itself, once its stdin has ended, before its tree is ended. */
+const WINDOWS_STOP_GRACE_MS = 3000
 
 /**
  * setup.sh from the extension's own folder, by the system's sh, in a process group of its own; on Windows, setup.ps1
@@ -162,8 +165,16 @@ export function spawnSetup(script: string, platform: NodeJS.Platform = process.p
         if (child.pid === undefined || child.exitCode !== null) return
         stopped = true
         if (windows) {
-          // The whole tree: PowerShell, the core it runs, and what that runs (npm, the elevated step's waiting).
-          spawn(windowsSystemProgram(env, 'taskkill.exe'), ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore', windowsHide: true }).once('error', () => child.kill())
+          // Windows has no SIGTERM to give: stdin's end first, which setup takes as a stop where one matters (a
+          // pairing that waits, npm installing: it cleans up then), and after a moment the whole tree ended, PowerShell,
+          // the core it runs and what that runs.
+          child.stdin.end()
+          const pid = child.pid
+          const timer = setTimeout(() => {
+            if (child.exitCode !== null) return
+            spawn(windowsSystemProgram(env, 'taskkill.exe'), ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true }).once('error', () => child.kill())
+          }, WINDOWS_STOP_GRACE_MS)
+          timer.unref?.()
           return
         }
         try {

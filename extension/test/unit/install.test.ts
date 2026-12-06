@@ -79,6 +79,26 @@ describe('finding the install', () => {
     expect(found.kind === 'ok' && found.supervisor.env?.['FIELDBOOK_HOME']).toBe(root)
   })
 
+  it("on Windows starts the agent with Fieldbook's node.exe through agent launch, never the .cmd, without Node's trust variables", async () => {
+    const { paths, env } = home()
+    const core = join(root ?? '', 'core', 'fieldbook.js')
+    const node = join(root ?? '', 'node.exe')
+    mkdirSync(dirname(paths.installJson), { recursive: true })
+    writeFileSync(paths.installJson, JSON.stringify({ version: 1, node: { path: node, version: '24.22.3' }, dsh: { root: '/x/dsh', version: '0.2.2-rc.5' }, core: { pin: '/x/pin', guard: '/x/g.mjs', file: core, version: '0.1.0' }, sandbox: null }))
+    mkdirSync(dirname(paths.binLink), { recursive: true })
+    writeFileSync(paths.binLink, '@echo off\r\n')
+    // node.exe and the core are needed as well as the command.
+    expect(await findInstall(paths, env, 'win32')).toMatchObject({ kind: 'broken', message: expect.stringContaining(node) })
+    writeFileSync(node, '')
+    mkdirSync(dirname(core), { recursive: true })
+    writeFileSync(core, '')
+    const found = await findInstall(paths, { ...env, NODE_OPTIONS: '--require x', node_extra_ca_certs: '/x.pem', VSCODE_PID: '1' }, 'win32')
+    expect(found).toMatchObject({ kind: 'ok', supervisor: { command: node, args: [core, 'agent', 'launch'], launcher: true } })
+    const passed = found.kind === 'ok' ? (found.supervisor.env ?? {}) : {}
+    expect(Object.keys(passed).filter((name) => /^(node_options|node_extra_ca_certs|vscode_pid)$/i.test(name))).toEqual([])
+    expect(passed['FIELDBOOK_HOME']).toBe(root)
+  })
+
   it("leaves VS Code's own variables out of the agent's environment", () => {
     const env = agentEnvironment({ PATH: '/usr/bin', HOME: '/home/you', VSCODE_IPC_HOOK_CLI: '/run/user/1000/vscode.sock', ELECTRON_RUN_AS_NODE: '1', VSCODE_PID: '42', FIELDBOOK_AGENT_STARTED_BY: 'cli' })
     expect(env).toEqual({ PATH: '/usr/bin', HOME: '/home/you' })

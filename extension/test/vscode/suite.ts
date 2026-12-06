@@ -8,7 +8,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AddressInfo } from 'node:net'
-import { fieldbookPaths, getHealth, shellQuote } from '@fieldbook/shared'
+import { fieldbookPaths, getHealth, methodWithKoffi, shellQuote } from '@fieldbook/shared'
 import * as vscode from 'vscode'
 import { applyPatches, sameValue } from '../../src/shared/bridge.ts'
 import type { HostMessage } from '../../src/shared/bridge.ts'
@@ -17,6 +17,8 @@ import type { FieldbookApi } from '../../src/host/extension.ts'
 import type { InstallVerdict } from '../../src/host/install/find.ts'
 import { directFetch } from '../../src/host/outcrop/direct.ts'
 import type { SetupChild } from '../../src/host/install/firstrun.ts'
+import { windowsSystemProgram } from '../../src/host/install/firstrun.ts'
+import { readForMessage } from '../../src/host/context/files.ts'
 import { FakeBackend } from '../fake-backend.ts'
 
 const OK: InstallVerdict = {
@@ -224,7 +226,8 @@ const tests: [string, () => Promise<void>][] = [
       const host = testing.host()
       // Files that sort before math.js and are not to be listed: one through a link, one files.exclude leaves out.
       const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
-      symlinkSync(join(workspace, 'math.js'), join(workspace, 'a-linked.js'))
+      // (Windows: a file link needs a privilege the person seldom has; the excluded file alone.)
+      if (process.platform !== 'win32') symlinkSync(join(workspace, 'math.js'), join(workspace, 'a-linked.js'))
       writeFileSync(join(workspace, 'a-skipped.log'), 'x\n')
       await vscode.workspace.getConfiguration('files').update('exclude', { '**/*.log': true }, vscode.ConfigurationTarget.Global)
       const picking = host.handle({ type: 'pickFile' })
@@ -558,7 +561,9 @@ const tests: [string, () => Promise<void>][] = [
       const home = join(process.env['FIELDBOOK_TEST_SCRATCH'] ?? tmpdir(), 'doctor-home')
       const ran = join(home, 'ran.txt')
       mkdirSync(join(home, 'bin'), { recursive: true })
-      writeFileSync(join(home, 'bin', 'fieldbook'), `#!/bin/sh\nprintf '%s\\n' "$*" > ${shellQuote(ran)}\n`, { mode: 0o755 })
+      // On Windows the command is fieldbook.cmd, which the terminal (Windows PowerShell) runs with its call operator.
+      if (process.platform === 'win32') writeFileSync(join(home, 'bin', 'fieldbook.cmd'), `@echo off\r\n>"${ran}" echo %*\r\n`)
+      else writeFileSync(join(home, 'bin', 'fieldbook'), `#!/bin/sh\nprintf '%s\\n' "$*" > ${shellQuote(ran)}\n`, { mode: 0o755 })
       const testing = api.testing
       assert.ok(testing)
       testing.restart({ backend: () => fake, findInstall: async () => OK, exists: SET_UP, monitor: async () => undefined, paths: () => ({ paths: fieldbookPaths({ FIELDBOOK_HOME: home }), env: { FIELDBOOK_HOME: home } }) })
@@ -567,7 +572,7 @@ const tests: [string, () => Promise<void>][] = [
       await until(() => vscode.window.terminals.some((terminal) => terminal.name === 'Fieldbook doctor'), 'the terminal')
       assert.equal(vscode.window.terminals.length, before + 1)
       await until(() => existsSync(ran), 'the fieldbook command to run', 30_000)
-      assert.equal(readFileSync(ran, 'utf8'), 'doctor\n')
+      assert.equal(readFileSync(ran, 'utf8').replace(/\r\n/g, '\n'), 'doctor\n')
       for (const terminal of vscode.window.terminals) terminal.dispose()
     },
   ],
@@ -578,8 +583,12 @@ const tests: [string, () => Promise<void>][] = [
       assert.ok(testing)
       // The extension carries the release bundle's setup: setup.sh, the core and its pin. Its help runs, offline.
       const carried = join(vscode.extensions.getExtension('paulscode.fieldbook')?.extensionPath ?? '', 'dist', 'setup')
-      for (const file of ['setup.sh', 'fieldbook.js', join('pin', 'pin.json'), join('pin', 'package-lock.json')]) assert.ok(existsSync(join(carried, file)), `dist/setup/${file}`)
-      const help = spawnSync('/bin/sh', [join(carried, 'setup.sh'), '--help'], { encoding: 'utf8' })
+      for (const file of ['setup.sh', 'setup.ps1', 'setup.cmd', 'fieldbook.js', join('pin', 'pin.json'), join('pin', 'package-lock.json')]) assert.ok(existsSync(join(carried, file)), `dist/setup/${file}`)
+      // On Windows, setup.ps1, by Windows PowerShell 5.1, as the first run starts it.
+      const help =
+        process.platform === 'win32'
+          ? spawnSync(windowsSystemProgram(process.env, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(carried, 'setup.ps1'), '--help'], { encoding: 'utf8', windowsHide: true })
+          : spawnSync('/bin/sh', [join(carried, 'setup.sh'), '--help'], { encoding: 'utf8' })
       assert.equal(help.status, 0)
       assert.match(help.stdout, /--install-only/)
       // A stand-in for setup.sh, which ends at once: what Install runs it with.
@@ -682,6 +691,25 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
 ]
+
+// Windows: koffi, the native module Fieldbook's attach uses (and the privacy check's file-access reader), in VS Code's
+// own extension host (Electron's Node, not Fieldbook's), from the folder CI's windows job unpacked at the pinned
+// version (scripts/test-koffi.mjs): it loads, binds Windows' calls, and a file of the folder is read through them.
+if (process.platform === 'win32') {
+  tests.push([
+    "koffi loads in VS Code's extension host, and a file of the folder is read through Windows' handle-relative calls",
+    async () => {
+      const folder = process.env['FIELDBOOK_TEST_KOFFI'] ?? ''
+      assert.ok(folder !== '', 'FIELDBOOK_TEST_KOFFI names the koffi folder')
+      const method = methodWithKoffi(folder)
+      assert.equal(method.kind, 'nt')
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
+      const read = await readForMessage(workspace, 'math.js', undefined, method)
+      assert.deepEqual(read, { kind: 'text', text: readFileSync(join(workspace, 'math.js'), 'utf8'), bytes: readFileSync(join(workspace, 'math.js')).length })
+      console.log(`    (koffi in ${process.versions['electron'] === undefined ? 'Node' : `Electron ${process.versions['electron']}`}, ${process.arch})`)
+    },
+  ])
+}
 
 /** The entry point @vscode/test-electron calls in the extension host. */
 export async function run(): Promise<void> {

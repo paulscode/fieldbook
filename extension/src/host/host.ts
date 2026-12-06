@@ -3466,6 +3466,7 @@ export class FieldbookHost {
         webHere: this.#folderReal !== undefined && folders.includes(this.#folderReal),
         fullAccessOffered: this.#env.settings().allowFullAccess,
         vscodeProxy: this.#env.proxy(),
+        ...(this.#env.platform === undefined ? {} : { platform: this.#env.platform }),
       }
       this.#privacy.checkedAt = this.#now()
     } catch (error) {

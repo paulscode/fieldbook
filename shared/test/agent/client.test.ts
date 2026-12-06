@@ -167,6 +167,49 @@ describe('a client whose supervisor goes', () => {
   })
 })
 
+/**
+ * A launcher, run as `fieldbook agent launch` would be: launchSupervisor starts the stand-in, and the launcher says its
+ * process ID and ends; or, with `fail`, ends without starting anything.
+ */
+async function launcherOf(supervisor: { command: string; args: string[] }, fail = false): Promise<{ command: string; args: string[]; launcher: true }> {
+  const script = join(root, 'launcher.mts')
+  const client = new URL('../../src/agent/client.ts', import.meta.url).pathname
+  const pathsModule = new URL('../../src/paths.ts', import.meta.url).pathname
+  await writeFile(
+    script,
+    `import { launchSupervisor } from ${JSON.stringify(client)}
+import { fieldbookPaths } from ${JSON.stringify(pathsModule)}
+if (${String(fail)}) process.exit(1)
+const pid = await launchSupervisor(fieldbookPaths(process.env), ${JSON.stringify(supervisor)})
+process.stdout.write('supervisor ' + pid + '\\n')
+`,
+  )
+  return { command: process.execPath, args: [script], launcher: true }
+}
+
+describe('a client that starts the supervisor through its launcher (a VS Code window on Windows)', () => {
+  afterEach(async () => {
+    await stopAgent(paths, { force: true }).catch(() => undefined)
+  })
+
+  it('waits for the supervisor the launcher started, the launcher gone, and starts no other', async () => {
+    const { count, ...supervisor } = await standIn(0)
+    const launcher = await launcherOf(supervisor)
+    const agent = await findOrStartAgent(paths, { supervisor: { ...launcher, env: { ...process.env, FIELDBOOK_HOME: root } }, client: 'vscode', lease: 'none', timeoutMs: 20_000 })
+    expect(agent.status.state).toBe('ready')
+    expect(await startsIn(count)).toBe(1)
+    // The supervisor's output went to the agent's log, which the launcher opened.
+    await expect(readFile(paths.agentLog, 'utf8')).resolves.toBe('')
+  })
+
+  it('counts a launcher that ended without naming a supervisor as one gone, and says so in the end', async () => {
+    const { count, ...supervisor } = await standIn(0)
+    const launcher = await launcherOf(supervisor, true)
+    await expect(findOrStartAgent(paths, { supervisor: { ...launcher, env: { ...process.env, FIELDBOOK_HOME: root } }, client: 'vscode', lease: 'none', timeoutMs: 60_000 })).rejects.toMatchObject({ code: 'start-failed' })
+    expect(await startsIn(count)).toBe(0)
+  })
+})
+
 describe.skipIf(process.platform !== 'linux')('a client whose supervisor is alive but does not answer', () => {
   it('starts no second one while agent.where names a live supervisor, and says so when its wait is over', async () => {
     // This test's own process stands for the supervisor: alive, recorded in agent.where, and not answering.
