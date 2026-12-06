@@ -2,7 +2,9 @@
 // supervisor's control socket, as it follows the network questions, and dismisses one the person has read.
 import type { FieldbookPaths } from '../paths.ts'
 import { askControl } from './control.ts'
-import type { NestedGitNotice } from './nested-git-guard.ts'
+import type { NestedGitKind, NestedGitNotice } from './nested-git-guard.ts'
+
+const KINDS: readonly NestedGitKind[] = ['folder', 'file', 'link', 'other', 'gitdir', 'repo-file', 'unreadable']
 import { locateAgent } from './where.ts'
 
 /** How long each long poll waits for a change. */
@@ -20,12 +22,12 @@ export function parseNestedGitNotice(value: unknown): NestedGitNotice | undefine
   const kind = v['kind']
   const outcome = v['outcome']
   if (id === undefined || folder === undefined || path === undefined || at === undefined) return undefined
-  if (kind !== 'folder' && kind !== 'file' && kind !== 'link' && kind !== 'other') return undefined
-  if (outcome !== 'moved' && outcome !== 'left') return undefined
+  if (typeof kind !== 'string' || !KINDS.includes(kind as NestedGitKind)) return undefined
+  if (outcome !== 'moved' && outcome !== 'left' && outcome !== 'opened') return undefined
   const movedTo = text('movedTo')
   const why = text('why')
   if (outcome === 'moved' && movedTo === undefined) return undefined
-  return { id, folder, path, kind, outcome, at, ...(movedTo === undefined ? {} : { movedTo }), ...(why === undefined ? {} : { why }) }
+  return { id, folder, path, kind: kind as NestedGitKind, outcome, at, ...(movedTo === undefined ? {} : { movedTo }), ...(why === undefined ? {} : { why }) }
 }
 
 /**
@@ -33,13 +35,19 @@ export function parseNestedGitNotice(value: unknown): NestedGitNotice | undefine
  * at version -1.
  * @throws AgentUnreachableError when the supervisor cannot be asked.
  */
-export async function nestedGitNotices(paths: FieldbookPaths, after: number | undefined, waitMs = NESTED_GIT_WAIT_MS, signal?: AbortSignal): Promise<{ readonly version: number; readonly notices: readonly NestedGitNotice[] }> {
+export async function nestedGitNotices(
+  paths: FieldbookPaths,
+  after: { readonly version: number; readonly instance: string } | undefined,
+  waitMs = NESTED_GIT_WAIT_MS,
+  signal?: AbortSignal,
+): Promise<{ readonly version: number; readonly instance: string; readonly notices: readonly NestedGitNotice[] }> {
   const files = await locateAgent(paths)
-  const answer = await askControl(files.socket, { type: 'nested-git-notices', ...(after === undefined ? {} : { after }), waitMs }, { timeoutMs: waitMs + 10_000, signal })
-  if (answer['ok'] !== true) return { version: -1, notices: [] }
+  const answer = await askControl(files.socket, { type: 'nested-git-notices', ...(after === undefined ? {} : { after: after.version, instance: after.instance }), waitMs }, { timeoutMs: waitMs + 10_000, signal })
+  if (answer['ok'] !== true) return { version: -1, instance: '', notices: [] }
   const version = typeof answer['version'] === 'number' ? answer['version'] : 0
+  const instance = typeof answer['instance'] === 'string' ? answer['instance'] : ''
   const notices = Array.isArray(answer['notices']) ? answer['notices'].flatMap((notice) => parseNestedGitNotice(notice) ?? []) : []
-  return { version, notices }
+  return { version, instance, notices }
 }
 
 /**
@@ -71,7 +79,7 @@ export function watchNestedGitNotices(paths: FieldbookPaths, options: NestedGitW
   const ask = options.ask ?? nestedGitNotices
   const retryMs = options.retryMs ?? 15_000
   void (async () => {
-    let version: number | undefined
+    let version: { version: number; instance: string } | undefined
     let last = ''
     while (!stop.signal.aborted) {
       let waitAfter = 0
@@ -83,7 +91,8 @@ export function watchNestedGitNotices(paths: FieldbookPaths, options: NestedGitW
           last = key
           options.onNotices(found.notices)
         }
-        version = found.version
+        // A supervisor started again is another instance: its version 3 is not this one's.
+        version = { version: found.version, instance: found.instance }
         // A supervisor from before the watch: asked again later, not at once.
         if (found.version < 0) waitAfter = retryMs
       } catch {

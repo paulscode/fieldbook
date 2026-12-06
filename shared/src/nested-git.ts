@@ -1,58 +1,75 @@
 // Repositories a command plants in a project (N1). The sandbox keeps the project's own `.git` read-only, but it cannot
-// forbid the name `.git` at any depth (bwrap mounts what exists; Linux has no rule by name), so a command can make
-// `docs/.git` with a `core.fsmonitor`, or a `.git` file naming a folder of its own (`gitdir: ../x`), or move a folder
-// into that name; and the person's git (`git -C docs status`), or VS Code's git extension, which opens repositories in
-// subfolders by itself, runs the program it names outside the sandbox. The sandbox runs as the person, so git's
+// forbid a name at any depth (bwrap mounts what exists; Linux has no rule by name), so a command can make `docs/.git`
+// with a `core.fsmonitor`, or a `.git` file naming a folder of its own (`gitdir: ../x`), or move a folder into that
+// name, or make a folder look like a git directory itself (HEAD, objects, refs: git takes `docs` for a bare repository,
+// and with `core.worktree` set runs its fsmonitor), or change the settings of a repository already nested in the
+// project; and the person's git (`git -C docs status`), or VS Code's git extension, which opens repositories in
+// subfolders by itself, runs the program they name outside the sandbox. The sandbox runs as the person, so git's
 // safe.directory does not help.
 //
 // What this file gives the supervisor (agent/nested-git-guard.ts):
-// - findGitEntries: every entry named `.git` in a folder, at any depth, the top included, with what it is (its
-//   identity), never following a link and never going into a `.git`;
-// - NestedGitWatch: a watch of every folder of a project (one inotify watch each, by fs.watch on that folder alone,
-//   so that it goes into no `.git` and follows no link), which says at once when an entry named `.git` comes, changes
-//   or goes anywhere in it; up to a number of folders, past which it says it cannot watch them all;
-// - quarantineEntry: move such an entry aside to `.git.fieldbook-quarantine-<time>-<random>`, in the same folder, by
-//   its name in that folder held open, so that no link swapped in on the way sends the rename elsewhere (Linux, through
-//   /proc/self/fd, as undo writes: checkpoints/restore.ts). Elsewhere there is no such way yet (no-follow.ts), and
-//   nothing is moved: the person is told.
+// - readFolders: every folder of a project read through, with the `.git` entries (any depth, the top's included) and
+//   the folders shaped like a git directory found in them; never following a link, never going into a `.git`;
+// - NestedGitWatch: a watch of every folder of a project (one inotify watch each, made on the folder held open, so
+//   that it goes into no `.git` and follows no link), which says at once when an entry named `.git`, or one of the
+//   names that make a folder a git directory, comes, changes or goes; within a number of folders shared by every watch;
+// - moveAside: move an entry aside to `<name>.fieldbook-quarantine-<time>-<random>`, in the same folder, by its name in
+//   that folder held open, so that no link swapped in on the way sends the rename elsewhere (Linux, through
+//   /proc/self/fd, as undo writes: checkpoints/restore.ts). Elsewhere there is no such way yet (no-follow.ts): nothing
+//   is moved, and the person is told.
+//
+// A folder the person may not read or search (a command can `chmod 311` one) is given back its owner's read and search
+// to be looked into; the folder a `.git` is in, which its owner may not write in (`chmod 555`), is given back write for
+// the move, and its mode as it was after.
 //
 // Names are compared in any case: on a case-insensitive file system (an ext4 folder with casefold, vfat, NTFS, APFS),
 // git finds `.GIT` as `.git`.
 import { createHash, randomBytes } from 'node:crypto'
 import { constants, readFileSync, watch } from 'node:fs'
 import type { Dirent, FSWatcher, Stats } from 'node:fs'
-import { lstat, open, readdir, readlink, rename } from 'node:fs/promises'
+import { chmod, lstat, open, readdir, readlink, rename, stat, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
-import { noFollowMethod } from './no-follow.ts'
+import { insideHeld, NOFOLLOW_DIRECTORY, noFollowMethod } from './no-follow.ts'
 import type { NoFollowMethod } from './no-follow.ts'
 
+/** The middle of the name an entry is moved aside to. */
+export const QUARANTINE_MARK = '.fieldbook-quarantine-'
+
 /** The start of the name a `.git` is moved aside to. */
-export const QUARANTINE_PREFIX = '.git.fieldbook-quarantine-'
+export const QUARANTINE_PREFIX = `.git${QUARANTINE_MARK}`
 
 /** Whether a name is `.git`, in any case. */
 export function isGitName(name: string): boolean {
   return name.length === 4 && name.toLowerCase() === '.git'
 }
 
-/** Whether a name is one a `.git` was moved aside to: such a folder is neither watched nor looked into. */
-export function isQuarantineName(name: string): boolean {
-  return name.toLowerCase().startsWith(QUARANTINE_PREFIX)
-}
-
-/** The name to move a `.git` aside to: the time, as UTC, and a random part no command can guess. */
-export function quarantineName(now: Date = new Date()): string {
+/** The name to move `name` aside to: the time, as UTC, and a random part no command can guess. */
+export function quarantineName(now: Date = new Date(), name = '.git'): string {
   const time = now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
-  return `${QUARANTINE_PREFIX}${time}-${randomBytes(4).toString('hex')}`
+  return `${name}${QUARANTINE_MARK}${time}-${randomBytes(4).toString('hex')}`
 }
 
-/** The most bytes of a `.git` file read for its identity: a `gitdir:` line is short. */
-const FILE_BYTES = 64 * 1024
+/** The names that make a folder a git directory (git's is_git_directory): HEAD, with objects and refs, or commondir. */
+export const GITDIR_NAMES = ['head', 'objects', 'refs', 'commondir']
+
+/** Whether a name is one of GITDIR_NAMES, in any case. */
+export function isGitDirName(name: string): boolean {
+  return GITDIR_NAMES.includes(name.toLowerCase())
+}
+
+/** Whether a folder's names make it a git directory: HEAD, and objects and refs, or commondir (in any case). */
+export function looksLikeGitDir(names: Iterable<string>): boolean {
+  const lower = new Set([...names].map((name) => name.toLowerCase()))
+  return lower.has('head') && ((lower.has('objects') && lower.has('refs')) || lower.has('commondir'))
+}
+
+/** The most bytes of a file read for its identity: a `gitdir:` line, a config, a hook are short. */
+const FILE_BYTES = 256 * 1024
 
 /**
  * What an entry is, as a string that changes when it is replaced or (a file, a link) rewritten: its kind, device and
- * inode; a file's content; a link's target. A folder's content is not part of it: what is in a `.git` folder changes
- * as git is used.
+ * inode; a file's content; a link's target. A folder's content is not part of it.
  */
 export async function identityOf(path: string, stats: Stats): Promise<string> {
   const base = `${stats.dev}:${stats.ino}`
@@ -61,15 +78,16 @@ export async function identityOf(path: string, stats: Stats): Promise<string> {
   if (!stats.isFile()) return `other ${base}`
   let handle: FileHandle | undefined
   try {
-    // Never waits: a plain file was asked for, and a pipe swapped in since fails O_NOFOLLOW's check below.
+    // Never waits: a plain file was asked for, and a pipe swapped in since fails the check below.
     handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const opened = await handle.stat()
     if (!opened.isFile() || opened.ino !== stats.ino || opened.dev !== stats.dev) return `changed ${base}`
     const bytes = Buffer.alloc(Math.min(FILE_BYTES, opened.size))
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
-    return `file ${base} ${createHash('sha256').update(bytes.subarray(0, bytesRead)).digest('hex')}`
+    return `file ${base} ${opened.size} ${createHash('sha256').update(bytes.subarray(0, bytesRead)).digest('hex')}`
   } catch {
-    return `file ${base} ?`
+    // Not readable (a command's chmod 000): by its size, time and mode, which a rewrite changes.
+    return `file ${base} ? ${stats.size} ${stats.mtimeMs} ${stats.mode}`
   } finally {
     await handle?.close().catch(() => undefined)
   }
@@ -83,144 +101,404 @@ export function kindOfIdentity(identity: string): GitEntryKind {
   return word === 'folder' ? 'folder' : word === 'link' ? 'link' : word === 'file' || word === 'changed' ? 'file' : 'other'
 }
 
-/** The most folders a scan goes through: a project larger than this is scanned that far. */
-export const MAX_SCAN_FOLDERS = 1_000_000
+/** A folder's device and inode, as `dev:ino`. */
+export function folderKey(stats: Pick<Stats, 'dev' | 'ino'>): string {
+  return `${stats.dev}:${stats.ino}`
+}
+
+// --- Reading a folder, held open ---
+
+/** O_PATH (Linux): a descriptor that names a file without opening it, which needs no permission on the file itself. */
+const O_PATH = 0o10000000
+
+/** A folder of the project, open and read. */
+export interface OpenFolder {
+  /** Held open (Linux): names in it are reached through it. Closed by whoever asked. */
+  readonly handle: FileHandle | undefined
+  /** `dev:ino`. */
+  readonly key: string
+  readonly entries: readonly Dirent[]
+  /** Its owner could not read or search it: it was given back u+rx to be read. */
+  readonly opened: boolean
+}
+
+/** Why a folder was not read. */
+export type ReadRefusal = 'gone' | 'unreadable'
 
 /**
- * Every entry named `.git` (in any case) in a folder, at any depth, the folder's own included, by its path relative
- * to the folder, with its identity. No link is followed, no `.git` and no quarantined folder is gone into.
- * @returns the entries, and whether the scan stopped short (`complete: false`: the folder holds more than
- * MAX_SCAN_FOLDERS folders, or the signal was aborted).
+ * Open and read a folder of the project, `relative` to `folder` (its real path). On Linux it is opened without
+ * following a link at its last part, and kept only if the kernel names what was opened by that very path (no folder on
+ * the way was a link); one its owner may not read or search is given back u+rx (through an O_PATH descriptor, which
+ * needs neither), and read then. Elsewhere it is read by its path, and one that cannot be read is said to be.
  */
-export async function findGitEntries(folder: string, { maxFolders = MAX_SCAN_FOLDERS, signal }: { readonly maxFolders?: number; readonly signal?: AbortSignal } = {}): Promise<{ entries: Map<string, string>; complete: boolean }> {
-  const entries = new Map<string, string>()
-  const queue = ['']
-  let visited = 0
+export async function openFolder(folder: string, relative: string, method: NoFollowMethod = noFollowMethod()): Promise<OpenFolder | ReadRefusal> {
+  const path = relative === '' ? folder : join(folder, relative)
+  if (method.kind !== 'proc') {
+    const stats = await lstat(path).catch(() => undefined)
+    if (stats === undefined || !stats.isDirectory()) return 'gone'
+    try {
+      return { handle: undefined, key: folderKey(stats), entries: await readdir(path, { withFileTypes: true }), opened: false }
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'EACCES' ? 'unreadable' : 'gone'
+    }
+  }
+  let opened = false
+  let handle: FileHandle
+  try {
+    handle = await open(path, NOFOLLOW_DIRECTORY)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EACCES') return 'gone'
+    if (!(await giveBack(path, 0o500))) return 'unreadable'
+    opened = true
+    try {
+      handle = await open(path, NOFOLLOW_DIRECTORY)
+    } catch {
+      return 'unreadable'
+    }
+  }
+  try {
+    // A folder on the way that was a link would have the kernel name another path.
+    if ((await readlink(insideHeld(handle)).catch(() => '')) !== path) {
+      await handle.close()
+      return 'gone'
+    }
+    const stats = await handle.stat()
+    if ((stats.mode & 0o500) !== 0o500) {
+      // Readable but not searchable: the names in it could not be looked at.
+      await handle.chmod((stats.mode & 0o7777) | 0o500)
+      opened = true
+    }
+    const entries = await readdir(insideHeld(handle), { withFileTypes: true })
+    return { handle, key: folderKey(stats), entries, opened }
+  } catch (error) {
+    await handle.close().catch(() => undefined)
+    return (error as NodeJS.ErrnoException).code === 'EACCES' ? 'unreadable' : 'gone'
+  }
+}
+
+/**
+ * Add `bits` to the mode of the folder at `path` (Linux), through an O_PATH descriptor of it opened without following a
+ * link and checked to be that very path, by its /proc name (fchmod of an O_PATH descriptor is refused).
+ * @returns whether it was done.
+ */
+async function giveBack(path: string, bits: number): Promise<boolean> {
+  let handle: FileHandle | undefined
+  try {
+    handle = await open(path, O_PATH | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    if ((await readlink(insideHeld(handle))) !== path) return false
+    const stats = await stat(insideHeld(handle))
+    await chmod(insideHeld(handle), (stats.mode & 0o7777) | bits)
+    return true
+  } catch {
+    return false
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
+}
+
+/** What reading a project through found. */
+export interface FolderReading {
+  /** Entries named `.git`, by relative path: their identities. */
+  readonly gits: Map<string, string>
+  /** Folders shaped like a git directory (the top too, as `''`), by relative path: the identity of their HEAD. */
+  readonly gitdirs: Map<string, string>
+  /** Folders whose owner could not read or search them, given back u+rx to be read. */
+  readonly opened: string[]
+  /** Folders that could not be read all the same. */
+  readonly unreadable: string[]
+  /** How many folders were read. */
+  readonly folders: number
+  /** The reading did not stop short (more than `maxFolders` folders, or the signal). */
+  readonly complete: boolean
+  /** The `Stats` of each `.git` entry and git directory's HEAD found, by relative path (of the `.git`, or the folder). */
+  readonly stats: Map<string, Stats>
+}
+
+/** The most folders a reading goes through. */
+export const MAX_SCAN_FOLDERS = 1_000_000
+
+export interface ReadOptions {
+  readonly maxFolders?: number
+  readonly signal?: AbortSignal
+  readonly method?: NoFollowMethod
+  /** Folders not to go into, by `dev:ino`: those the guard moved aside itself. */
+  readonly skip?: (key: string) => boolean
+  /** Each folder as it is read (the watch watches it then), while it is held open. */
+  readonly visit?: (relative: string, folder: OpenFolder) => void
+}
+
+/**
+ * Read a folder through, every folder in it, the shallowest first: the `.git` entries (any case, the top's own too)
+ * and the folders shaped like a git directory. No link is followed; no `.git`, and no folder `skip` names, is gone into.
+ */
+export async function readFolders(folder: string, options: ReadOptions = {}): Promise<FolderReading> {
+  const method = options.method ?? noFollowMethod()
+  const maxFolders = options.maxFolders ?? MAX_SCAN_FOLDERS
+  const gits = new Map<string, string>()
+  const gitdirs = new Map<string, string>()
+  const stats = new Map<string, Stats>()
+  const opened: string[] = []
+  const unreadable: string[] = []
+  let folders = 0
   let complete = true
+  const queue = ['']
+  let next = 0
+  let busy = 0
   const worker = async (): Promise<void> => {
-    for (let relative = queue.pop(); relative !== undefined; relative = queue.pop()) {
-      if (signal?.aborted === true || visited >= maxFolders) {
-        complete = false
-        queue.length = 0
-        return
-      }
-      visited += 1
-      let names: Dirent[]
-      try {
-        names = await readdir(join(folder, relative), { withFileTypes: true })
-      } catch {
+    for (;;) {
+      if (next >= queue.length) {
+        // Others still read folders that may add to the queue: wait for them.
+        if (busy === 0) return
+        await new Promise((resolve) => setImmediate(resolve))
         continue
       }
-      for (const entry of names) {
-        const child = relative === '' ? entry.name : `${relative}/${entry.name}`
-        if (isGitName(entry.name)) {
-          const path = join(folder, child)
-          const stats = await lstat(path).catch(() => undefined)
-          if (stats !== undefined) entries.set(child, await identityOf(path, stats))
-        } else if (entry.isDirectory() && !isQuarantineName(entry.name)) {
-          queue.push(child)
+      if (options.signal?.aborted === true || folders >= maxFolders) {
+        complete = false
+        return
+      }
+      const relative = queue[next++] as string
+      folders += 1
+      busy += 1
+      try {
+        const read = await openFolder(folder, relative, method)
+        if (read === 'gone') continue
+        if (read === 'unreadable') {
+          unreadable.push(relative)
+          continue
         }
+        try {
+          if (read.opened) opened.push(relative)
+          options.visit?.(relative, read)
+          const at = (name: string): string => (read.handle === undefined ? join(folder, relative, name) : insideHeld(read.handle, name))
+          if (looksLikeGitDir(read.entries.map((entry) => entry.name))) {
+            const head = read.entries.find((entry) => entry.name.toLowerCase() === 'head')
+            const headStats = head === undefined ? undefined : await lstat(at(head.name)).catch(() => undefined)
+            if (head !== undefined && headStats !== undefined) {
+              gitdirs.set(relative, await identityOf(at(head.name), headStats))
+              stats.set(relative, headStats)
+            }
+          }
+          for (const entry of read.entries) {
+            const child = relative === '' ? entry.name : `${relative}/${entry.name}`
+            if (isGitName(entry.name)) {
+              const entryStats = await lstat(at(entry.name)).catch(() => undefined)
+              if (entryStats !== undefined) {
+                gits.set(child, await identityOf(at(entry.name), entryStats))
+                stats.set(child, entryStats)
+              }
+            } else if (entry.isDirectory()) {
+              if (options.skip !== undefined && entry.name.includes(QUARANTINE_MARK)) {
+                const childStats = await lstat(at(entry.name)).catch(() => undefined)
+                if (childStats !== undefined && options.skip(folderKey(childStats))) continue
+              }
+              queue.push(child)
+            }
+          }
+        } finally {
+          await read.handle?.close().catch(() => undefined)
+        }
+      } finally {
+        busy -= 1
       }
     }
   }
-  // A few folders at a time: a large tree is read in parallel, and a folder never waits for all the others.
+  // A few folders at a time: a large tree is read in parallel, the shallowest first (the queue is read in order).
   await Promise.all(Array.from({ length: 8 }, worker))
-  return { entries, complete }
+  return { gits, gitdirs, stats, opened, unreadable, folders, complete }
 }
 
-// --- Moving a `.git` aside ---
+// --- Moving aside ---
 
-const DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
-
-/** A name inside a folder held open: the kernel goes from the descriptor, never from a path looked up again. */
-function inside(handle: FileHandle, name: string): string {
-  return `/proc/self/fd/${handle.fd}/${name}`
-}
-
-/** What became of a `.git` found. */
+/** What became of an entry to move aside. */
 export type QuarantineOutcome =
-  /** Moved aside, to `movedTo` (relative to the folder, in the same folder as it was). */
-  | { readonly outcome: 'moved'; readonly movedTo: string; readonly identity: string }
+  /** Moved aside, to `movedTo` (relative to the project, in the same folder as it was). */
+  | { readonly outcome: 'moved'; readonly movedTo: string; readonly identity: string; readonly key: string; readonly stats: Stats }
   /** Not there any more (or a folder on its way is no longer a folder): nothing to move. */
   | { readonly outcome: 'gone' }
-  /** There, and as `keep` says it may be (the identity it had when the watch began): left as it is. */
-  | { readonly outcome: 'kept'; readonly identity: string }
-  /** There, and not moved: this system has no safe way to, or the move failed. */
+  /** There, and as `keep` says it may be: left as it is. */
+  | { readonly outcome: 'kept'; readonly identity: string; readonly stats: Stats }
+  /** There, and not moved: this system has no safe way to, the move failed, or `keep` said `left`. */
   | { readonly outcome: 'left'; readonly identity: string | undefined; readonly why: string }
 
 /** Why nothing is moved on a system without /proc/self/fd. */
-export const NO_SAFE_MOVE = 'Fieldbook has no safe way on this system yet to move it without following a link a command could put on its way.'
+export const NO_SAFE_MOVE = 'there is no safe way on this system yet to move it without following a link a command could put on its way'
+
+/** What a moved-aside `.git` folder holds, beside what it held, so that whoever finds it knows what it is. */
+export const QUARANTINE_README = 'FIELDBOOK-README.txt'
+
+export interface MoveOptions {
+  readonly method?: NoFollowMethod
+  readonly now?: Date
+  /**
+   * Once moved, a folder is made inert: its HEAD (if any) is moved aside inside it too, so that git does not take the
+   * folder for a git directory, and a note says what it is.
+   */
+  readonly inert?: boolean
+}
+
+/** Whether to move what is there: `true` to keep it, `false` to move it, or a reason to leave it (and say so). */
+export type KeepVerdict = boolean | { readonly leave: string }
 
 /**
- * Move the `.git` at `relative` (its last part is the `.git` name) aside, unless it is what `keep` says it may be.
- * Every folder on the way is opened inside the one before it, never through a link (O_NOFOLLOW): a folder on the way
- * swapped for a link makes it stop, with nothing moved.
+ * Move the entry at `relative` aside, unless `keep` says to keep or leave it. Every folder on the way is opened inside
+ * the one before it, never through a link (O_NOFOLLOW): a folder on the way swapped for a link makes it stop, with
+ * nothing moved. A folder on the way its owner may not search is given back u+rx; the folder the entry is in, which its
+ * owner may not write in, is given u+w for the move, and its mode as it was after.
  * @param folder - the project's real path.
- * @param keep - whether an entry with this identity, at this path, is one to leave (it was there when the watch began).
  */
-export async function quarantineEntry(folder: string, relative: string, keep: (identity: string) => boolean | Promise<boolean>, { method = noFollowMethod(), now = new Date() }: { readonly method?: NoFollowMethod; readonly now?: Date } = {}): Promise<QuarantineOutcome> {
+export async function moveAside(folder: string, relative: string, keep: (identity: string, stats: Stats) => KeepVerdict | Promise<KeepVerdict>, { method = noFollowMethod(), now = new Date(), inert = false }: MoveOptions = {}): Promise<QuarantineOutcome> {
   const parts = relative.split('/')
   const name = parts.pop() ?? ''
-  if (!isGitName(name) || parts.some((part) => part === '' || part === '.' || part === '..')) return { outcome: 'gone' }
+  if (name === '' || parts.some((part) => part === '' || part === '.' || part === '..')) return { outcome: 'gone' }
   if (method.kind !== 'proc') {
     const path = join(folder, relative)
     const stats = await lstat(path).catch(() => undefined)
     if (stats === undefined) return { outcome: 'gone' }
     const identity = await identityOf(path, stats)
-    return (await keep(identity)) ? { outcome: 'kept', identity } : { outcome: 'left', identity, why: NO_SAFE_MOVE }
+    const verdict = await keep(identity, stats)
+    if (verdict === true) return { outcome: 'kept', identity, stats }
+    return { outcome: 'left', identity, why: verdict === false ? NO_SAFE_MOVE : verdict.leave }
   }
   const held: FileHandle[] = []
   try {
-    try {
-      held.push(await open(folder, DIRECTORY))
-      for (const part of parts) held.push(await open(inside(held.at(-1) as FileHandle, part), DIRECTORY))
-    } catch {
-      // A folder on the way gone, or no longer a folder (a link, now): what was found is not at that path any more.
-      return { outcome: 'gone' }
+    const top = await openHeld(folder)
+    if (top === undefined) return { outcome: 'gone' }
+    held.push(top)
+    for (const part of parts) {
+      const next = await openHeld(insideHeld(held.at(-1) as FileHandle, part))
+      if (next === undefined) return { outcome: 'gone' }
+      held.push(next)
     }
     const parent = held.at(-1) as FileHandle
-    const path = inside(parent, name)
+    const path = insideHeld(parent, name)
     const stats = await lstat(path).catch(() => undefined)
     if (stats === undefined) return { outcome: 'gone' }
     const identity = await identityOf(path, stats)
-    if (await keep(identity)) return { outcome: 'kept', identity }
-    const aside = quarantineName(now)
-    try {
-      await rename(path, inside(parent, aside))
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ENOENT') return { outcome: 'gone' }
-      return { outcome: 'left', identity, why: `It could not be moved: ${code === 'EACCES' || code === 'EPERM' ? 'no permission' : error instanceof Error ? error.message : String(error)}.` }
-    }
-    return { outcome: 'moved', movedTo: [...parts, aside].join('/'), identity }
+    const verdict = await keep(identity, stats)
+    if (verdict === true) return { outcome: 'kept', identity, stats }
+    if (verdict !== false) return { outcome: 'left', identity, why: verdict.leave }
+    const aside = quarantineName(now, name)
+    const moved = await renameIn(parent, name, aside)
+    if (moved !== true) return moved === 'gone' ? { outcome: 'gone' } : { outcome: 'left', identity, why: moved }
+    if (inert && stats.isDirectory()) await makeInert(insideHeld(parent, aside), now)
+    return { outcome: 'moved', movedTo: [...parts, aside].join('/'), identity, key: folderKey(stats), stats }
   } finally {
     for (const handle of held.reverse()) await handle.close().catch(() => undefined)
   }
 }
 
-// --- Watching a project ---
-
 /**
- * The `.git` a changed path (relative, with `/` or the system's separator) is, or is in: `docs/.git` for
- * `docs/.git/config`; `undefined` when it is in none.
+ * Open a folder to hold, by a path that is a held folder's name for it (never through a link); one its owner may not
+ * read or search is given back u+rx.
  */
-export function gitEntryOf(path: string): string | undefined {
-  const parts = path.split(/[\\/]/)
-  const at = parts.findIndex(isGitName)
-  if (at < 0 || parts.slice(0, at).some(isQuarantineName)) return undefined
-  return parts.slice(0, at + 1).join('/')
+async function openHeld(path: string): Promise<FileHandle | undefined> {
+  try {
+    const handle = await open(path, NOFOLLOW_DIRECTORY)
+    const stats = await handle.stat().catch(() => undefined)
+    if (stats !== undefined && (stats.mode & 0o100) === 0) await handle.chmod((stats.mode & 0o7777) | 0o500).catch(() => undefined)
+    return handle
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EACCES') return undefined
+    let pathHandle: FileHandle | undefined
+    try {
+      pathHandle = await open(path, O_PATH | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+      const stats = await stat(insideHeld(pathHandle))
+      await chmod(insideHeld(pathHandle), (stats.mode & 0o7777) | 0o500)
+      // By the same name in the held parent (a /proc/self/fd name is itself a link, which O_NOFOLLOW refuses).
+      const handle = await open(path, NOFOLLOW_DIRECTORY)
+      if (folderKey(await handle.stat()) !== folderKey(stats)) {
+        await handle.close()
+        return undefined
+      }
+      return handle
+    } catch {
+      return undefined
+    } finally {
+      await pathHandle?.close().catch(() => undefined)
+    }
+  }
 }
 
 /**
- * The most folders one watch watches. Measured on Linux with Node 24: each costs the supervisor about 2.5 KB, and the
- * start reads 50,000 folders in about 2 s; and each is one of the person's inotify watches, which VS Code's own file
- * watcher needs too.
+ * Rename `from` to `to` in a folder held open. Where its owner may not write in it (a command's `chmod 555`), it is
+ * given u+wx for the rename, and its mode as it was after.
+ * @returns true, `gone`, or why it failed.
+ */
+async function renameIn(parent: FileHandle, from: string, to: string): Promise<true | 'gone' | string> {
+  const attempt = async (): Promise<true | 'gone' | NodeJS.ErrnoException> => {
+    try {
+      await rename(insideHeld(parent, from), insideHeld(parent, to))
+      return true
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'gone' : (error as NodeJS.ErrnoException)
+    }
+  }
+  const first = await attempt()
+  if (first === true || first === 'gone') return first
+  if (first.code !== 'EACCES' && first.code !== 'EPERM') return `It could not be moved: ${first.message}.`
+  let mode: number
+  try {
+    mode = (await parent.stat()).mode & 0o7777
+    await parent.chmod(mode | 0o300)
+  } catch {
+    return 'It could not be moved: no permission.'
+  }
+  try {
+    const second = await attempt()
+    return second === true || second === 'gone' ? second : `It could not be moved: ${second.message}.`
+  } finally {
+    await parent.chmod(mode).catch(() => undefined)
+  }
+}
+
+/** A moved-aside folder, made one git does not take for a repository, with a note of what it is. */
+async function makeInert(path: string, now: Date): Promise<void> {
+  const folder = await openHeld(path)
+  if (folder === undefined) return
+  try {
+    const names = await readdir(insideHeld(folder)).catch(() => [] as string[])
+    for (const name of names) if (name.toLowerCase() === 'head') await renameIn(folder, name, quarantineName(now, name))
+    await writeFile(insideHeld(folder, QUARANTINE_README), README, { flag: constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode: 0o644 }).catch(() => undefined)
+  } finally {
+    await folder.close().catch(() => undefined)
+  }
+}
+
+const README = `Fieldbook moved this folder aside: it appeared while the agent worked in the project, as a .git or as a
+folder git would take for a repository, and a repository's settings can make your git, and VS Code's git
+extension, run a program outside the agent's sandbox. Its HEAD was renamed too (HEAD.fieldbook-quarantine-...), so
+that git does not take this folder for a repository.
+
+To keep it: read its config file and its hooks folder first. Then rename HEAD.fieldbook-quarantine-... back to HEAD,
+delete this file, and rename the folder back to .git.
+`
+
+// --- Watching a project ---
+
+/**
+ * What a changed path (relative, `/` or the system's separator) is to the watch: in or of a `.git` (`{git:
+ * 'docs/.git'}` for `docs/.git/config`), or one of the names that make its folder a git directory (`{gitdir: 'docs'}`
+ * for `docs/HEAD`); `undefined` for anything else.
+ */
+export function changeOf(path: string): { readonly git: string } | { readonly gitdir: string } | undefined {
+  const parts = path.split(/[\\/]/)
+  const at = parts.findIndex(isGitName)
+  if (at >= 0) return { git: parts.slice(0, at + 1).join('/') }
+  const last = parts.at(-1) ?? ''
+  if (isGitDirName(last)) return { gitdir: parts.slice(0, -1).join('/') }
+  return undefined
+}
+
+/**
+ * The most folders watched at once, by every watch together. Measured on Linux with Node 24: each costs the supervisor
+ * about 2.5 KB, and 50,000 folders are read and watched in about 2 s; and each is one of the person's inotify watches,
+ * which VS Code's own file watcher needs too.
  */
 export const MAX_WATCHED_FOLDERS = 30_000
 
 /**
- * How many folders a watch may watch here: MAX_WATCHED_FOLDERS, and at most a quarter of the person's inotify
- * watches (fs.inotify.max_user_watches: 8,192 on older kernels), so that VS Code's own watcher and others keep theirs.
+ * How many folders may be watched here, by every watch together: MAX_WATCHED_FOLDERS, and at most a quarter of the
+ * person's inotify watches (fs.inotify.max_user_watches: 8,192 on older kernels).
  */
 export function watchBudget(limitFile = '/proc/sys/fs/inotify/max_user_watches'): number {
   if (process.platform !== 'linux') return MAX_WATCHED_FOLDERS
@@ -232,213 +510,265 @@ export function watchBudget(limitFile = '/proc/sys/fs/inotify/max_user_watches')
   }
 }
 
+/** The folders every watch may watch together, and how many they do. */
+export class WatchBudget {
+  used = 0
+  readonly max: number
+  constructor(max: number = watchBudget()) {
+    this.max = max
+  }
+}
+
+/** Why a watch does not watch every folder. */
+export type Degraded = { readonly reason: 'budget'; readonly max: number } | { readonly reason: 'system'; readonly code: string }
+
 export interface NestedGitWatchHandlers {
-  /**
-   * An entry named `.git` at `relative` came, changed or went, after the watch began (or it is in a folder that came
-   * since): whoever is told looks at what is there now.
-   */
+  /** An entry named `.git` at `relative` came, changed or went: whoever is told looks at what is there now. */
   readonly found: (relative: string) => void
-  /** The watch cannot watch every folder (too many, or the system's limit on watches): said once, with why. */
-  readonly degraded: (why: string) => void
+  /** One of the names that make a folder a git directory came, changed or went in the folder `relative`. */
+  readonly gitdir: (relative: string) => void
+  /** A file of a repository watched with watchRepo changed: `relative` is the repository's folder. */
+  readonly repo?: (relative: string) => void
+  /** Some folders are not watched (`why`), or every folder is again (`undefined`): said when that changes. */
+  readonly degraded: (why: Degraded | undefined) => void
+  /** A folder that was not readable, given back u+rx (`opened`), or still not readable. */
+  readonly unreadable?: (relative: string, opened: boolean) => void
 }
 
 interface Watched {
   readonly watcher: FSWatcher
-  readonly identity: string
+}
+
+export interface NestedGitWatchOptions {
+  /** The folders every watch may watch, together. */
+  readonly budget?: WatchBudget
+  /**
+   * The system's own watch of the whole tree, rather than one per folder: macOS's (FSEvents), by default there.
+   * Linux has none (Node's watches every folder itself, and every link's target with it).
+   */
+  readonly recursive?: boolean
+  readonly method?: NoFollowMethod
+  /** Folders not to go into, by `dev:ino`: those the guard moved aside itself. */
+  readonly skip?: (key: string) => boolean
 }
 
 /**
- * Watches every folder of a project, each by itself, for entries named `.git`. A folder that comes is watched, then
- * read (so that what came into it before its watch is seen too); one that goes, or is replaced, is let go, with all
- * the folders inside it. No `.git` and no quarantined folder is watched or read, and no link is followed.
+ * Watches every folder of a project, each by itself, held open while its watch is made. A folder that comes, or
+ * comes again under a name watched before (the same inode may be another folder now), is watched anew, then read (so
+ * that what came into it before its watch is seen too); one that goes is let go, with every folder inside it. No `.git`
+ * and no folder the guard moved aside is watched or read, and no link is followed.
  */
 export class NestedGitWatch {
   readonly #folder: string
   readonly #handlers: NestedGitWatchHandlers
-  readonly #maxFolders: number
+  readonly #budget: WatchBudget
   readonly #recursive: boolean
+  readonly #method: NoFollowMethod
+  readonly #skip: ((key: string) => boolean) | undefined
   /** The system's watch of the whole tree, where it has one that costs no watch per folder (macOS). */
   #tree: FSWatcher | undefined
   /** By path relative to the project, `''` for the top. */
   readonly #watched = new Map<string, Watched>()
-  #degraded = false
+  /** Repositories' folders watched for their files (watchRepo): the folder, and its hooks folder. */
+  readonly #repos = new Map<string, Watched[]>()
+  /** Why some folders went unwatched, since the last sweep began. */
+  #degraded: Degraded | undefined
+  /** What the handler was last told. */
+  #told: Degraded | undefined
   #closed = false
 
-  /**
-   * @param recursive - the system's own watch of the whole tree, rather than one watch per folder: macOS's (FSEvents),
-   * by default there. Linux has none (Node's watches every folder itself, and every link's target with it).
-   */
-  constructor(folder: string, handlers: NestedGitWatchHandlers, { maxFolders = watchBudget(), recursive = process.platform === 'darwin' }: { readonly maxFolders?: number; readonly recursive?: boolean } = {}) {
+  constructor(folder: string, handlers: NestedGitWatchHandlers, options: NestedGitWatchOptions = {}) {
     this.#folder = folder
     this.#handlers = handlers
-    this.#maxFolders = maxFolders
-    this.#recursive = recursive
+    this.#budget = options.budget ?? new WatchBudget()
+    this.#recursive = options.recursive ?? process.platform === 'darwin'
+    this.#method = options.method ?? noFollowMethod()
+    this.#skip = options.skip
   }
 
-  /** How many folders are watched now. */
+  /** How many folders this watch watches now. */
   get size(): number {
-    return this.#watched.size
+    let size = this.#watched.size
+    for (const list of this.#repos.values()) size += list.length
+    return size
   }
 
-  /** Whether the watch could not watch every folder. */
-  get degraded(): boolean {
-    return this.#degraded
+  /** Why some folders are not watched, while they are not. */
+  get degraded(): Degraded | undefined {
+    return this.#told
   }
 
   /**
    * Watch the project, every folder of it, and read each.
-   * @returns the `.git` entries there were when each folder was read, with their identities: what the watch began
-   * with. One that comes into a folder already watched is reported to `found` instead.
+   * @returns what the reading found as each folder was watched: what the watch began with. What comes into a folder
+   * already watched is reported instead.
    */
-  async start(): Promise<Map<string, string>> {
-    if (this.#recursive) return this.#startRecursive()
-    const found = new Map<string, string>()
-    await this.#add('', found)
-    return found
+  async start(): Promise<FolderReading> {
+    if (this.#recursive) this.#startTree()
+    return this.sweep()
+  }
+
+  /**
+   * Read the project through again, watching every folder not watched yet (within the budget): what the watch could
+   * not watch before, or missed, is found. Whether some folders are still not watched is said, when that changed.
+   */
+  async sweep(): Promise<FolderReading> {
+    this.#degraded = undefined
+    const reading = await readFolders(this.#folder, {
+      method: this.#method,
+      ...(this.#skip === undefined ? {} : { skip: this.#skip }),
+      visit: (relative, folder) => {
+        if (!this.#recursive && !this.#watched.has(relative)) this.#watch(relative, folder)
+      },
+    })
+    for (const relative of reading.opened) this.#handlers.unreadable?.(relative, true)
+    for (const relative of reading.unreadable) this.#handlers.unreadable?.(relative, false)
+    this.#tell()
+    return reading
   }
 
   close(): void {
+    const size = this.size
     this.#closed = true
     for (const { watcher } of this.#watched.values()) watcher.close()
     this.#watched.clear()
+    for (const list of this.#repos.values()) for (const { watcher } of list) watcher.close()
+    this.#repos.clear()
+    this.#release(size)
     this.#tree?.close()
     this.#tree = undefined
   }
 
+  #release(count: number): void {
+    this.#budget.used = Math.max(0, this.#budget.used - count)
+  }
+
   /**
-   * The system's own watch of the whole tree (macOS's FSEvents: one stream, however many folders), then a read of it:
-   * every change is reported with its path, and one inside a `.git` (or that is one) is reported as that `.git`.
+   * Watch a repository nested in the project (the folder `relative`, a `.git` or one shaped like one) for the files git
+   * runs or reads as settings: the folder itself, and its hooks folder. Changes go to `repo`.
    */
-  async #startRecursive(): Promise<Map<string, string>> {
+  async watchRepo(relative: string): Promise<void> {
+    if (this.#closed || this.#recursive || this.#repos.has(relative)) return
+    const list: Watched[] = []
+    this.#repos.set(relative, list)
+    for (const path of [relative, relative === '' ? 'hooks' : `${relative}/hooks`]) {
+      const read = await openFolder(this.#folder, path, this.#method)
+      if (typeof read === 'string') continue
+      try {
+        const watched = this.#make(read, () => this.#handlers.repo?.(relative))
+        if (watched !== undefined && this.#repos.get(relative) === list) list.push(watched)
+        else watched?.watcher.close()
+      } finally {
+        await read.handle?.close().catch(() => undefined)
+      }
+    }
+  }
+
+  /** Stop watching a repository's files. */
+  unwatchRepo(relative: string): void {
+    const list = this.#repos.get(relative)
+    if (list === undefined) return
+    for (const { watcher } of list) watcher.close()
+    this.#release(list.length)
+    this.#repos.delete(relative)
+  }
+
+  /** The system's own watch of the whole tree (macOS's FSEvents: one stream, however many folders). */
+  #startTree(): void {
     try {
       this.#tree = watch(this.#folder, { persistent: false, recursive: true }, (_event, name) => {
-        if (this.#closed) return
-        const path = name ?? ''
-        const entry = path === '' ? undefined : gitEntryOf(path)
-        if (entry !== undefined) this.#handlers.found(entry)
+        if (this.#closed || name === null) return
+        const change = changeOf(name)
+        if (change === undefined) return
+        if ('git' in change) this.#handlers.found(change.git)
+        else this.#handlers.gitdir(change.gitdir)
       })
-      this.#tree.on('error', (error: Error) => this.#degrade(`The system stopped watching the folder: ${error.message}`))
+      this.#tree.on('error', () => undefined)
     } catch (error) {
-      this.#degrade(`The system would not watch the folder: ${error instanceof Error ? error.message : String(error)}`)
-    }
-    return (await findGitEntries(this.#folder)).entries
-  }
-
-  #path(relative: string): string {
-    return relative === '' ? this.#folder : join(this.#folder, relative)
-  }
-
-  /**
-   * Watch a folder and every folder in it, and read each once watched. A `.git` in them goes into `initial` when
-   * given (the start), and is reported otherwise. The shallowest first: past the limit, the folders left unwatched are
-   * the deepest, and VS Code's git extension looks for repositories near the top by itself.
-   */
-  async #add(top: string, initial?: Map<string, string>): Promise<void> {
-    const queue = [top]
-    for (let next = 0; next < queue.length; next += 1) {
-      const relative = queue[next] as string
-      if (this.#closed) return
-      // Watched already (a change reported it while the start read the folders): read when it was watched.
-      if (this.#watched.has(relative)) continue
-      const path = this.#path(relative)
-      const stats = await lstat(path).catch(() => undefined)
-      if (stats === undefined || !stats.isDirectory() || this.#closed || this.#watched.has(relative)) continue
-      // Past the limit, the folders are still read (a `.git` in them counts), only not watched.
-      this.#watch(relative, `${stats.dev}:${stats.ino}`)
-      let names: Dirent[]
-      try {
-        names = await readdir(path, { withFileTypes: true })
-      } catch {
-        continue
-      }
-      for (const entry of names) {
-        const child = relative === '' ? entry.name : `${relative}/${entry.name}`
-        if (isGitName(entry.name)) {
-          if (initial === undefined) this.#handlers.found(child)
-          else {
-            const entryStats = await lstat(join(path, entry.name)).catch(() => undefined)
-            if (entryStats !== undefined) initial.set(child, await identityOf(join(path, entry.name), entryStats))
-          }
-        } else if (entry.isDirectory() && !isQuarantineName(entry.name)) {
-          queue.push(child)
-        }
-      }
+      this.#degrade({ reason: 'system', code: (error as NodeJS.ErrnoException).code ?? 'error' })
+      this.#tell()
     }
   }
 
-  /** Watch one folder, unless the limit is reached or the system refuses. */
-  #watch(relative: string, identity: string): void {
-    if (this.#watched.size >= this.#maxFolders) {
-      this.#degrade(`The project has more than ${this.#maxFolders} folders, more than Fieldbook watches.`)
-      return
+  /** Watch a folder just read, unless the budget is spent or the system refuses. */
+  #watch(relative: string, folder: OpenFolder): void {
+    const watched = this.#make(folder, (name) => this.#event(relative, name))
+    if (watched !== undefined) this.#watched.set(relative, watched)
+  }
+
+  /** A watch of a folder held open, by its descriptor: the very folder read, whatever its path leads to now. */
+  #make(folder: OpenFolder, onEvent: (name: string | null) => void): Watched | undefined {
+    if (this.#closed || folder.handle === undefined) return undefined
+    if (this.#budget.used >= this.#budget.max) {
+      this.#degrade({ reason: 'budget', max: this.#budget.max })
+      return undefined
     }
+    // An event of the folder itself comes named as the path it was watched by: the descriptor's number.
+    const self = String(folder.handle.fd)
     try {
-      const watcher = watch(this.#path(relative), { persistent: false }, (_event, name) => this.#event(relative, name))
-      watcher.on('error', () => this.#forget(relative))
-      this.#watched.set(relative, { watcher, identity })
+      const watcher = watch(insideHeld(folder.handle), { persistent: false }, (_event, name) => onEvent(name === self ? null : name))
+      watcher.on('error', () => undefined)
+      this.#budget.used += 1
+      return { watcher }
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ENOSPC' || code === 'EMFILE' || code === 'ENFILE' || code === 'ENOMEM') {
-        this.#degrade(`The system would not let Fieldbook watch more folders (${code}): its limit on watches (fs.inotify.max_user_watches) or open files is reached.`)
-      }
-      // ENOENT, ENOTDIR: gone since it was looked at; the folder above reports it.
+      const code = (error as NodeJS.ErrnoException).code ?? 'error'
+      if (code === 'ENOSPC' || code === 'EMFILE' || code === 'ENFILE' || code === 'ENOMEM') this.#degrade({ reason: 'system', code })
+      return undefined
     }
   }
 
-  #degrade(why: string): void {
-    if (this.#degraded) return
-    this.#degraded = true
-    this.#handlers.degraded(why)
+  #degrade(why: Degraded): void {
+    this.#degraded ??= why
+    // Between sweeps (a folder that came, and could not be watched): said at once.
+    if (this.#told === undefined) this.#tell()
   }
 
-  /** A change in a watched folder, of the entry `name` when the system says which. */
-  #event(relative: string, name: string | Buffer | null): void {
-    if (this.#closed) return
-    const entry = typeof name === 'string' ? name : (name?.toString('utf8') ?? '')
-    if (entry === '') {
-      void this.#reread(relative)
-      return
-    }
-    const child = relative === '' ? entry : `${relative}/${entry}`
-    if (isGitName(entry)) {
+  #tell(): void {
+    const now = this.#degraded
+    if (JSON.stringify(now) === JSON.stringify(this.#told)) return
+    this.#told = now
+    this.#handlers.degraded(now)
+  }
+
+  /** A change in a watched folder, of the entry `name`; `null` for the folder itself (its parent reports it too). */
+  #event(relative: string, name: string | null): void {
+    if (this.#closed || name === null || name === '') return
+    const child = relative === '' ? name : `${relative}/${name}`
+    if (isGitName(name)) {
       this.#handlers.found(child)
       return
     }
-    if (isQuarantineName(entry)) return
+    if (isGitDirName(name)) this.#handlers.gitdir(relative)
     void this.#look(child)
   }
 
-  /** An entry that came, changed or went: a folder new here is watched and read; one gone or replaced, let go. */
+  /**
+   * An entry that came, changed or went. A folder under that name is watched and read anew, whatever was watched under
+   * it before; one gone is let go, with those inside it.
+   */
   async #look(relative: string): Promise<void> {
-    const stats = await lstat(this.#path(relative)).catch(() => undefined)
+    const stats = await lstat(join(this.#folder, relative)).catch(() => undefined)
     if (this.#closed) return
-    const current = this.#watched.get(relative)
-    if (stats === undefined || !stats.isDirectory()) {
-      if (current !== undefined || this.#hasInside(relative)) this.#forget(relative)
-      return
-    }
-    if (current !== undefined) {
-      if (current.identity === `${stats.dev}:${stats.ino}`) return
-      // Another folder under that name now: its watch, and those inside it, are of the one that was there.
-      this.#forget(relative)
-    }
-    await this.#add(relative)
+    if (this.#watched.has(relative) || this.#hasInside(relative)) this.#forget(relative)
+    if (stats === undefined || !stats.isDirectory()) return
+    if (this.#skip?.(folderKey(stats)) === true) return
+    await this.#addTree(relative)
   }
 
-  /** A change the system did not name: the folder is read again for what came. */
-  async #reread(relative: string): Promise<void> {
-    let names: Dirent[]
-    try {
-      names = await readdir(this.#path(relative), { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const entry of names) {
-      if (this.#closed) return
-      const child = relative === '' ? entry.name : `${relative}/${entry.name}`
-      if (isGitName(entry.name)) this.#handlers.found(child)
-      else if (entry.isDirectory() && !isQuarantineName(entry.name) && !this.#watched.has(child)) await this.#add(child)
-    }
+  /** Watch and read a folder new here, and every folder in it, reporting each `.git` and git directory in them. */
+  async #addTree(top: string): Promise<void> {
+    const prefix = (relative: string): string => (relative === '' ? top : `${top}/${relative}`)
+    const reading = await readFolders(join(this.#folder, top), {
+      method: this.#method,
+      skip: (key) => this.#skip?.(key) === true,
+      visit: (relative, folder) => {
+        if (!this.#watched.has(prefix(relative))) this.#watch(prefix(relative), folder)
+      },
+    })
+    for (const relative of reading.gits.keys()) this.#handlers.found(prefix(relative))
+    for (const relative of reading.gitdirs.keys()) this.#handlers.gitdir(prefix(relative))
+    for (const relative of reading.opened) this.#handlers.unreadable?.(prefix(relative), true)
+    for (const relative of reading.unreadable) this.#handlers.unreadable?.(prefix(relative), false)
   }
 
   #hasInside(relative: string): boolean {
@@ -447,14 +777,21 @@ export class NestedGitWatch {
     return false
   }
 
-  /** Stop watching a folder and every folder inside it. */
+  /** Stop watching a folder and every folder inside it (one the guard moved aside, say). */
+  forget(relative: string): void {
+    this.#forget(relative)
+  }
+
   #forget(relative: string): void {
     const prefix = `${relative}/`
+    let closed = 0
     for (const [key, { watcher }] of this.#watched) {
       if (key === relative || key.startsWith(prefix)) {
         watcher.close()
         this.#watched.delete(key)
+        closed += 1
       }
     }
+    this.#release(closed)
   }
 }

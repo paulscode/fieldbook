@@ -38,7 +38,7 @@ import type { SnapshotRecord } from './store.ts'
 /** What the tracker needs of the running dsh. */
 export interface TrackerHost {
   /** A session's folder and parent, from dsh's session list; `undefined` for a session dsh does not list. */
-  sessionInfo(sessionId: string): Promise<{ readonly cwd: string | undefined; readonly parentSessionId: string | undefined } | undefined>
+  sessionInfo(sessionId: string): Promise<{ readonly cwd: string | undefined; readonly parentSessionId: string | undefined; readonly fullAccess?: boolean } | undefined>
   /** Follow a session's log (the snapshot's events first, then each new one) until closed. */
   follow(sessionId: string, handlers: { onEvents(events: readonly SessionEvent[]): void; onEnd(): void }): Promise<{ close(): void }>
   /** Whether another session than this one (and its subagents), in the folder or one inside or above it, has a background command running. */
@@ -48,12 +48,13 @@ export interface TrackerHost {
   /** A folder's real path (links resolved), so that one folder named two ways is one; the path itself by default. */
   readonly realFolder?: (folder: string) => Promise<string | undefined>
   /**
-   * Told when a session (with its subagents, by its root) begins to run in a folder (its real path) and stops, and
-   * when one of its turns ends: the watch for a planted `.git` (agent/nested-git-guard.ts) follows these.
+   * Told when each session (a subagent too, in its own folder) begins to run in a folder (its real path), as dsh said
+   * (`at`), and in which mode, and when it stops; and when a turn ends: the watch for a planted `.git`
+   * (agent/nested-git-guard.ts) follows these.
    */
   readonly running?: {
-    started(folder: string, root: string): void
-    stopped(folder: string, root: string): void
+    started(folder: string, sessionId: string, how: { readonly fullAccess: boolean; readonly at: number }): void
+    stopped(folder: string, sessionId: string): void
     turnEnded(folder: string): void
   }
 }
@@ -164,7 +165,7 @@ export class TurnTracker {
   }
 
   /** The root session (no parent) a session belongs to, and its folder. */
-  async #familyOf(sessionId: string): Promise<{ root: string; folder: string; cwd: string; child: boolean } | undefined> {
+  async #familyOf(sessionId: string): Promise<{ root: string; folder: string; cwd: string; child: boolean; fullAccess: boolean } | undefined> {
     let id = sessionId
     let info = await this.#host.sessionInfo(id)
     for (let depth = 0; info?.parentSessionId !== undefined && depth < 8; depth += 1) {
@@ -177,7 +178,7 @@ export class TurnTracker {
     const cwd = own?.cwd ?? info?.cwd
     if (cwd === undefined) return undefined
     const folder = (await this.#host.realFolder?.(cwd)) ?? cwd
-    return { root: id, folder, cwd, child: id !== sessionId }
+    return { root: id, folder, cwd, child: id !== sessionId, fullAccess: own?.fullAccess === true }
   }
 
   async #started(sessionId: string, at: number, late: boolean): Promise<void> {
@@ -186,6 +187,7 @@ export class TurnTracker {
     if (family === undefined || this.#closed) return
     const wasActive = this.#activeRoots(family.folder)
     this.#running.set(sessionId, { root: family.root, folder: family.folder, cwd: family.cwd })
+    this.#host.running?.started(family.folder, sessionId, { fullAccess: family.fullAccess, at })
     // Every turn already open in the folder (or one inside or above it), of another session, now overlaps with this one.
     if (!wasActive.has(family.root)) for (const run of this.#runs.values()) if (related(run.folder, family.folder) && run.root !== family.root) run.open?.otherSessions.add(family.root)
     let run = this.#runs.get(family.root)
@@ -198,7 +200,6 @@ export class TurnTracker {
       const before = fresh ? pending.snapshot : this.#snapshot(family.folder)
       run = { root: family.root, folder: family.folder, startedAt: at, late, nextBefore: before, nextBeforeLate: late, open: undefined, seen: new Set(), members: new Set() }
       this.#runs.set(family.root, run)
-      this.#host.running?.started(family.folder, family.root)
     }
     run.members.add(sessionId)
     await this.#follow(sessionId, family.root)
@@ -210,6 +211,7 @@ export class TurnTracker {
     this.#follows.delete(sessionId)
     this.#running.delete(sessionId)
     if (member === undefined) return
+    this.#host.running?.stopped(member.folder, sessionId)
     const run = this.#runs.get(member.root)
     if (run === undefined) return
     run.members.delete(sessionId)
@@ -219,7 +221,6 @@ export class TurnTracker {
       return
     }
     this.#runs.delete(member.root)
-    this.#host.running?.stopped(run.folder, run.root)
     // A turn whose end the log did not show (the follow came too late, or was lost), or that waited for its subagents.
     if (run.open !== undefined) this.#endOpen(run, this.#now())
     this.#dropRun(run)
@@ -448,8 +449,8 @@ export class TurnTracker {
     for (const run of this.#runs.values()) {
       if (run.open !== undefined) this.#endOpen(run, this.#now())
       this.#dropRun(run)
-      this.#host.running?.stopped(run.folder, run.root)
     }
+    for (const [sessionId, member] of this.#running) this.#host.running?.stopped(member.folder, sessionId)
     this.#runs.clear()
     this.#running.clear()
     for (const pending of this.#pendingBefore.values()) this.#release(pending.snapshot)

@@ -75,7 +75,12 @@ export class AgentCheckpoints {
       realBirthTimes: (device) => realBirthTimes(device, [options.paths.cacheDir, options.paths.stateDir]),
       log: options.log,
     })
-    this.nestedGit = new NestedGitGuard({ ...options.nestedGit, log: options.log, jobsIn: (folder) => this.#jobsAnywhereIn(folder) })
+    this.nestedGit = new NestedGitGuard({
+      realBirthTimes: (device) => realBirthTimes(device, [options.paths.cacheDir, options.paths.stateDir]),
+      ...options.nestedGit,
+      log: options.log,
+      jobsIn: (folder) => this.#jobsAnywhereIn(folder),
+    })
   }
 
   /** Prune now, and every day from now on, until disposed. */
@@ -118,8 +123,8 @@ export class AgentCheckpoints {
         realFolder: (folder) => realFolder(folder),
         log: this.#options.log,
         running: {
-          started: (folder, root) => this.nestedGit.sessionStarted(folder, root),
-          stopped: (folder, root) => this.nestedGit.sessionStopped(folder, root),
+          started: (folder, sessionId, how) => this.nestedGit.sessionStarted(folder, sessionId, how),
+          stopped: (folder, sessionId) => this.nestedGit.sessionStopped(folder, sessionId),
           turnEnded: (folder) => this.nestedGit.turnEnded(folder),
         },
       },
@@ -199,13 +204,13 @@ export class AgentCheckpoints {
     await this.#tracker?.settled()
   }
 
-  async #sessionInfo(sessionId: string): Promise<{ cwd: string | undefined; parentSessionId: string | undefined } | undefined> {
+  async #sessionInfo(sessionId: string): Promise<{ cwd: string | undefined; parentSessionId: string | undefined; fullAccess: boolean } | undefined> {
     let found = this.#sessions.get(sessionId)
     if (found === undefined) {
       await this.#refreshSessions(false)
       found = this.#sessions.get(sessionId)
     }
-    return found === undefined ? undefined : { cwd: found.cwd, parentSessionId: found.parentSessionId }
+    return found === undefined ? undefined : { cwd: found.cwd, parentSessionId: found.parentSessionId, fullAccess: isFullAccess(found) }
   }
 
   /** dsh's session list again; calls that come while one is under way share it. */
@@ -332,6 +337,12 @@ export class AgentCheckpoints {
       }),
     }
   }
+}
+
+/** Whether dsh's list says a session is in Full access (its permission preset `danger-full-access`): its commands are not sandboxed. */
+function isFullAccess(session: SessionSummary): boolean {
+  const permissions = session.projections['permissions']
+  return typeof permissions === 'object' && permissions !== null && (permissions as Record<string, unknown>)['currentValue'] === 'danger-full-access'
 }
 
 function text(request: Readonly<Record<string, unknown>>, key: string): string {
