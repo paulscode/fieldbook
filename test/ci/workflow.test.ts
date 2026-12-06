@@ -79,7 +79,9 @@ const SETS_PIPEFAIL = /^\s*set\s+-[a-z]*o\s+pipefail\b|^\s*set\s+-o\s+pipefail\b
 function withoutPipefail(steps: readonly Step[], where: string, inherited: string | undefined): string[] {
   return steps
     .filter((step) => step.run !== undefined && pipes(step.run))
-    .filter((step) => (step.shell ?? inherited) !== 'bash' && !SETS_PIPEFAIL.test(step.run ?? ''))
+    // PowerShell's pipes are not bash's: GitHub runs a pwsh step with $ErrorActionPreference = 'stop', so a command that
+    // fails anywhere in a pipeline stops the step.
+    .filter((step) => !['bash', 'pwsh'].includes(step.shell ?? inherited ?? '') && !SETS_PIPEFAIL.test(step.run ?? ''))
     .map((step) => `${where}: ${step.name ?? step.run?.split('\n')[0] ?? ''}`)
 }
 
@@ -93,6 +95,7 @@ describe('the CI workflow', () => {
     expect(withoutPipefail([{ run: 'a | tee b', shell: 'bash' }], 'job', undefined)).toEqual([])
     expect(withoutPipefail([{ run: 'set -euo pipefail\na | tee b' }], 'job', undefined)).toEqual([])
     expect(withoutPipefail([{ run: 'a | tee b' }], 'job', 'bash')).toEqual([])
+    expect(withoutPipefail([{ run: 'Get-Content a | Add-Content b', shell: 'pwsh' }], 'job', undefined)).toEqual([])
   })
 
   it('runs every step that pipes with pipefail, in the workflows and the actions', () => {

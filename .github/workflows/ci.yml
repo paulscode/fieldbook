@@ -13,6 +13,12 @@
 #   a KVM virtual machine on the runner; arm64 runs the checks on an arm64 runner.
 # - macos runs with the light jobs: on a macOS runner, the macOS sandbox script's tests and its profile enforced by
 #   macOS's own sandbox (shared/test/integration/seatbelt.test.ts: canary writes and reads, connections, other programs).
+# - windows runs with the light jobs, not yet needed by the gate (DECISIONS-AUTONOMOUS, W5): on a Windows runner, the
+#   unit tests that matter there, the lists of Node's files for Windows, undo's and attaching's handle-relative calls
+#   with koffi, then setup end to end (test/windows/run.ps1) against a stand-in for Outcrop (test/windows/fake-outcrop.mjs:
+#   Outcrop's dev stack does not run on Windows): setup.ps1 with Windows PowerShell 5.1, the sandbox's accounts and
+#   network filters made (the runner is an administrator, so Windows shows no prompt), doctor, a command through the
+#   installed agent as the sandbox account, setup again, and uninstall with everything it made checked gone.
 # - dsh_pin_gate runs the gate for moving the dsh pin: the contract tests (in integration) and privacy.
 # - gate runs last, always: it fails if a job failed or was cancelled, or if one the run needs was skipped (release.yml
 #   names those it needs; a push needs checks, panel and macos; Run workflow, those ticked).
@@ -59,6 +65,10 @@ on:
         description: The macOS sandbox's tests, its profile enforced by macOS's sandbox (macos-latest)
         type: boolean
         default: true
+      windows:
+        description: Windows (windows-latest) - the unit tests there, and setup end to end with its sandbox
+        type: boolean
+        default: true
       outcrop_ref:
         description: The commit of paulscode/outcrop whose dev stack the integration tests use
         type: string
@@ -97,6 +107,10 @@ on:
         default: false
       macos:
         description: The macOS sandbox's tests, its profile enforced by macOS's sandbox (macos-latest)
+        type: boolean
+        default: true
+      windows:
+        description: Windows (windows-latest) - the unit tests there, and setup end to end with its sandbox
         type: boolean
         default: true
       outcrop_ref:
@@ -595,13 +609,108 @@ jobs:
         timeout-minutes: 10
         run: node scripts/macos-trustd-experiment.mjs
 
+  windows:
+    # With the light jobs (not needed by the gate yet: DECISIONS-AUTONOMOUS, W5). See the comment at the top.
+    if: >-
+      (github.event_name == 'push') ||
+      (github.event_name == 'workflow_dispatch' && inputs.windows) ||
+      (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
+       github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      FIELDBOOK_REQUIRE_KOFFI: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pinned-node
+      - name: Windows, and who runs this
+        shell: pwsh
+        run: |
+          [Environment]::OSVersion.VersionString
+          $env:PROCESSOR_ARCHITECTURE
+          whoami /user /groups | Select-String -Pattern 'S-1-5-32-544|Mandatory Label|User Name' -SimpleMatch:$false
+          "session $((Get-Process -Id $PID).SessionId); seclogon $((Get-Service seclogon).StartType)"
+          $PSVersionTable.PSVersion.ToString()
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+      # The lists of Node's files for Windows (pin/pin.json's filesSha256), made here with .NET's zip as setup.ps1
+      # unpacks the archives: the runner's archive from pinned-node, the other downloaded from nodejs.org, each checked
+      # against its pinned SHA-256 first.
+      - name: The lists of Node's files for Windows, against pin/pin.json
+        shell: bash
+        run: node scripts/pin-node-files.mjs --check "$RUNNER_TEMP/node"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/npm-cache
+          key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Install
+        shell: bash
+        run: npm ci --ignore-scripts
+      - name: Type check
+        shell: bash
+        run: npm run typecheck
+      # The tests of what is Windows' own: paths, the control pipe (on a real pipe here), the session folder rule, who may
+      # reach a file, git's trust, the runner and its options, the projects' permissions, setup's scripts and steps.
+      - name: The unit tests that matter on Windows
+        shell: bash
+        run: |
+          npx vitest run shared/test/windows-core.test.ts shared/test/windows-acl.test.ts shared/test/windows-project-access.test.ts \
+            shared/test/windows-runner.test.ts setup/cli/test/windows-sandbox.test.ts setup/cli/test/windows-setup.test.ts
+      # Undo's writes and the attach guard through Windows' handle-relative calls (NtCreateFile and the others, with
+      # koffi at the pinned dsh's version, checked against pin/package-lock.json), and the swap race: nothing written,
+      # removed or read outside.
+      - name: Undo and attaching through Windows' handle-relative calls, and the swap race
+        shell: bash
+        run: |
+          FIELDBOOK_TEST_KOFFI=$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi")
+          export FIELDBOOK_TEST_KOFFI
+          npx vitest run shared/test/held/held.test.ts
+      - name: The setup folder, as the release bundle and the extension carry it
+        shell: bash
+        run: node --input-type=module -e "const { makeSetupFolder } = await import('./scripts/setup-folder.mjs'); makeSetupFolder('dist/setup-windows')"
+      - name: A stand-in for Outcrop, with a token for it
+        shell: pwsh
+        run: |
+          $token = Join-Path $env:RUNNER_TEMP 'outcrop-token'
+          Start-Process -FilePath node -ArgumentList @('test/windows/fake-outcrop.mjs', '--port', '18088', '--token-file', $token) -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'fake-outcrop.log') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'fake-outcrop.err') -WindowStyle Hidden
+          foreach ($i in 1..30) { try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18088/health | Out-Null; break } catch { Start-Sleep 1 } }
+          "FIELDBOOK_TEST_SERVER=http://127.0.0.1:18088" >> $env:GITHUB_ENV
+          "FIELDBOOK_TEST_TOKEN_FILE=$token" >> $env:GITHUB_ENV
+      - name: "Setup end to end on this Windows: setup, doctor, the sandbox through the installed agent, setup again, uninstall"
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          ./test/windows/run.ps1 -Setup dist/setup-windows -Server $env:FIELDBOOK_TEST_SERVER -Token $env:FIELDBOOK_TEST_TOKEN_FILE -Dir (Join-Path $env:RUNNER_TEMP 'windows-setup')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - if: always()
+        name: The job's summary, from the end-to-end run
+        shell: pwsh
+        run: |
+          $summary = Join-Path $env:RUNNER_TEMP 'windows-setup/logs/summary.txt'
+          if (Test-Path $summary) { Get-Content $summary | Add-Content $env:GITHUB_STEP_SUMMARY }
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-setup
+          path: ${{ runner.temp }}/windows-setup/logs
+          if-no-files-found: ignore
+          retention-days: 10
+      - if: failure()
+        name: What Fieldbook logged, if anything is left of it
+        shell: pwsh
+        run: |
+          foreach ($file in @("$env:LOCALAPPDATA\Fieldbook\state\agent.log", "$env:LOCALAPPDATA\Fieldbook\state\setup.log", "$env:RUNNER_TEMP\fake-outcrop.err")) {
+            if (Test-Path $file) { "=== $file"; Get-Content $file -Tail 150 }
+          }
+
   gate:
     # Last, whatever happened: fails if a job failed or was cancelled, or if one this run needs was skipped. Which
     # jobs are needed: those release.yml names (required); on a push, checks and panel; by Run workflow, those ticked.
     # A pull request needs none by name, since which of its jobs run depends on its label and fork; where none of its
     # jobs ran (a label other than heavy-ci, a branch of this repository), the gate does not run either.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}
-    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, macos]
+    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, macos, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -618,6 +727,7 @@ jobs:
           SETUP_MATRIX: ${{ inputs.setup_matrix }}
           ARM64: ${{ inputs.arm64 }}
           MACOS: ${{ inputs.macos }}
+          WINDOWS: ${{ inputs.windows }}
         run: |
           required=${REQUIRED:-}
           if [ -z "$required" ]; then
@@ -634,6 +744,7 @@ jobs:
                 if [ "$SETUP_MATRIX" = true ]; then required="$required setup-matrix"; fi
                 if [ "$ARM64" = true ]; then required="$required arm64"; fi
                 if [ "$MACOS" = true ]; then required="$required macos"; fi
+                # windows is not needed yet, on any event: it is shown, and fails nothing (DECISIONS-AUTONOMOUS, W5).
                 ;;
             esac
           fi
@@ -641,6 +752,8 @@ jobs:
           for job in $(jq -r 'keys[]' <<< "$RESULTS"); do
             result=$(jq -r --arg j "$job" '.[$j].result' <<< "$RESULTS")
             echo "$job: $result"
+            # windows is shown, and fails nothing yet, unless release.yml names it (DECISIONS-AUTONOMOUS, W5).
+            if [ "$job" = windows ] && [[ " $required " != *" windows "* ]]; then continue; fi
             case $result in failure | cancelled) failed=1 ;; esac
           done
           for job in $required; do

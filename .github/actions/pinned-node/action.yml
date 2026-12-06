@@ -2,7 +2,8 @@
 # against the SHA-256 in pin/pin.json before it is unpacked. actions/setup-node would take the version but check no
 # hash of ours. Puts its bin/ first on PATH and names the archive in FIELDBOOK_TEST_NODE_ARCHIVE (setup.test.ts
 # installs from it rather than download it again). For this runner's system and processor: linux-x64, or linux-arm64
-# on an arm64 runner; darwin-arm64 or darwin-x64 on a macOS runner (which has shasum, not sha256sum).
+# on an arm64 runner; darwin-arm64 or darwin-x64 on a macOS runner (which has shasum, not sha256sum); win-x64 on a
+# Windows runner (its .zip, unpacked with Windows' own tar, node.exe at the top of the folder, put on PATH).
 name: Pinned Node
 description: The Node of pin/pin.json, its archive checked against the pinned SHA-256
 runs:
@@ -17,6 +18,7 @@ runs:
           Linux-aarch64) platform=linux-arm64 ;;
           Darwin-arm64) platform=darwin-arm64 ;;
           Darwin-x86_64) platform=darwin-x64 ;;
+          MINGW*-x86_64 | MSYS*-x86_64) platform=win-x64 ;;
           *) echo "No pinned Node for $(uname -s) $(uname -m)"; exit 1 ;;
         esac
         base=$(jq -r '.node.baseUrl' pin/pin.json)
@@ -31,9 +33,20 @@ runs:
         else
           printf '%s  %s\n' "$sha" "$dir/$file" | sha256sum -c -
         fi
-        tar -xJf "$dir/$file" -C "$dir"
-        echo "$dir/${file%.tar.xz}/bin" >> "$GITHUB_PATH"
-        echo "FIELDBOOK_TEST_NODE_ARCHIVE=$dir/$file" >> "$GITHUB_ENV"
+        case $platform in
+          win-*)
+            # Windows' own tar (bsdtar) reads a .zip, and takes a drive's path; Git's GNU tar takes neither.
+            "$SYSTEMROOT/System32/tar.exe" -xf "$(cygpath -w "$dir/$file")" -C "$(cygpath -w "$dir")"
+            cygpath -w "$dir/${file%.zip}" >> "$GITHUB_PATH"
+            echo "FIELDBOOK_TEST_NODE_ARCHIVE=$(cygpath -w "$dir/$file")" >> "$GITHUB_ENV"
+            ;;
+          *)
+            tar -xJf "$dir/$file" -C "$dir"
+            echo "$dir/${file%.tar.xz}/bin" >> "$GITHUB_PATH"
+            echo "FIELDBOOK_TEST_NODE_ARCHIVE=$dir/$file" >> "$GITHUB_ENV"
+            ;;
+        esac
+
     - name: The pinned Node runs
       shell: bash
       run: |

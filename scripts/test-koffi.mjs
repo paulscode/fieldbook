@@ -33,7 +33,9 @@ for (const path of wanted) {
   mkdirSync(target, { recursive: true })
   const archive = join(folder, `${path.replaceAll('/', '_')}.tgz`)
   writeFileSync(archive, bytes)
-  const unpacked = spawnSync('tar', ['-xzf', archive, '-C', target, '--strip-components', '1'], { stdio: 'inherit' })
+  // On Windows its own tar (bsdtar), which takes a drive's path, wherever PATH puts Git's GNU tar.
+  const tar = process.platform === 'win32' ? join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar'
+  const unpacked = spawnSync(tar, ['-xzf', archive, '-C', target, '--strip-components', '1'], { stdio: 'inherit' })
   if (unpacked.status !== 0) throw new Error(`tar could not unpack ${path}`)
   console.error(`${path} ${entry.version}: checked against pin/package-lock.json, unpacked`)
 }

@@ -1,0 +1,166 @@
+# Fieldbook's setup end to end on this Windows computer (CI's windows job; test/README.md, "CI"), as test/macos/run.sh
+# does it on a Mac: on the machine itself, as the account that runs it (on GitHub's runners an administrator, so the
+# one administrator prompt setup asks for is not shown: the real prompt is a manual check, test/windows/README.md).
+#   1. what is there before: no sandbox accounts, group, record or Fieldbook folder, nothing of Fieldbook's on PATH;
+#   2. setup.ps1 --server URL --token-file TOKEN --yes from the setup folder given (scripts/setup-folder.mjs), with
+#      Windows PowerShell 5.1: Node downloaded from nodejs.org and checked, DeepSeek Harness from npm, the sandbox's
+#      accounts, group and network filters made by its elevated step; its output must say the server answered;
+#   3. fieldbook doctor, which must end with exit code 0;
+#   4. fieldbook run in a project folder, with a PowerShell command scripted for the fake engine ([[call pwsh ...]]):
+#      run by the installed agent through Fieldbook's runner as the sandbox account, it must write in the project, and
+#      must not write outside it, read Fieldbook's install.json or the token, or connect anywhere directly; it must have
+#      the proxy in its environment, and reach it;
+#   5. setup again, which must report that nothing changed;
+#   6. fieldbook uninstall --purge --keep-token --yes, then: no sandbox accounts, group, record, network filters,
+#      Fieldbook folder or PATH entry left, the project's permissions as before, and no process of Fieldbook's running.
+# Each step's output and time go to the log folder; the last line says how it went.
+#
+#   pwsh -File test/windows/run.ps1 -Setup FOLDER -Server URL -Token FILE -Dir DIR
+param(
+  [Parameter(Mandatory = $true)] [string]$Setup,
+  [Parameter(Mandatory = $true)] [string]$Server,
+  [Parameter(Mandatory = $true)] [string]$Token,
+  [Parameter(Mandatory = $true)] [string]$Dir
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+
+if (-not $IsWindows -and $PSVersionTable.PSVersion.Major -ge 6) { throw 'run.ps1: this is the Windows test; test/macos/run.sh and test/vm/run.sh are the others.' }
+if (-not (Test-Path -LiteralPath (Join-Path $Setup 'setup.ps1'))) { throw "run.ps1: there is no setup.ps1 in $Setup." }
+if (-not (Test-Path -LiteralPath $Token)) { throw "run.ps1: there is no token file $Token." }
+
+New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+$Dir = (Resolve-Path -LiteralPath $Dir).ProviderPath
+$Setup = (Resolve-Path -LiteralPath $Setup).ProviderPath
+$logs = Join-Path $Dir 'logs'
+$project = Join-Path $Dir 'project'
+$outside = Join-Path $Dir 'outside.txt'
+New-Item -ItemType Directory -Force -Path $logs, $project | Out-Null
+Remove-Item -LiteralPath $outside -Force -ErrorAction SilentlyContinue
+$root = Join-Path $env:LOCALAPPDATA 'Fieldbook'
+$fieldbook = Join-Path $root 'bin\fieldbook.cmd'
+$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+$script:failed = New-Object System.Collections.Generic.List[string]
+function Note([string]$Text) {
+  $line = "[windows $((Get-Date).ToUniversalTime().ToString('HH:mm:ss'))] $Text"
+  Write-Host $line
+  Add-Content -LiteralPath (Join-Path $logs 'summary.txt') -Value $line
+}
+function Fail([string]$Text) { $script:failed.Add($Text); Note "FAILED: $Text" }
+
+# A step: a program and its arguments, its output (both streams) in the log folder, its time. Returns its exit code.
+function Step([string]$Label, [string]$File, [string[]]$Arguments, [string]$WorkingDirectory = $Dir) {
+  $started = Get-Date
+  $out = Join-Path $logs "$Label.txt"
+  $err = Join-Path $logs "$Label.stderr.txt"
+  $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $_ } })
+  $process = Start-Process -FilePath $File -ArgumentList $quoted -WorkingDirectory $WorkingDirectory -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+  $code = $process.ExitCode
+  Add-Content -LiteralPath $out -Value (Get-Content -LiteralPath $err -Raw -ErrorAction SilentlyContinue)
+  $seconds = [int]((Get-Date) - $started).TotalSeconds
+  Note "${Label}: exit code $code, $seconds s"
+  $script:times += "$Label $seconds s, "
+  return $code
+}
+$script:times = ''
+function Log([string]$Label) { return Get-Content -LiteralPath (Join-Path $logs "$Label.txt") -Raw -ErrorAction SilentlyContinue }
+
+# What of Fieldbook's is on this computer, from an administrator's side: accounts, group, record, network filters.
+function SandboxState {
+  $state = [ordered]@{}
+  foreach ($name in 'fieldbook-sandbox', 'fieldbook-sandboxnet') { $state[$name] = [bool](Get-LocalUser -Name $name -ErrorAction SilentlyContinue) }
+  $state['group'] = [bool](Get-LocalGroup -Name 'fieldbook-sandboxes' -ErrorAction SilentlyContinue)
+  $state['record'] = Test-Path 'HKLM:\SOFTWARE\Fieldbook\Sandbox'
+  $xml = Join-Path $logs "wfp-$([Guid]::NewGuid().ToString('N')).xml"
+  & netsh wfp show filters file=$xml | Out-Null
+  # Fieldbook's provider (sandbox-elevated.ps1) names each of its filters.
+  $state['filters'] = ([regex]::Matches((Get-Content -LiteralPath $xml -Raw), '(?i)<providerKey>\{c9108399-3a3e-4db7-967e-e3420f330527\}</providerKey>')).Count
+  Remove-Item -LiteralPath $xml -Force -ErrorAction SilentlyContinue
+  return $state
+}
+function UserPath { return [string](Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
+function ProjectSecurity { return (Get-Acl -LiteralPath $project).Sddl }
+
+# 1. Before.
+$before = SandboxState
+Note "before: $(($before.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
+if ($before['fieldbook-sandbox'] -or $before['group'] -or $before['record'] -or $before['filters'] -gt 0) { Fail 'the sandbox is on this computer before setup' }
+if (Test-Path -LiteralPath $root) { Fail "$root is there before setup" }
+$pathBefore = UserPath
+$projectBefore = ProjectSecurity
+
+# 2. Setup, with Windows PowerShell 5.1, as a person runs it.
+$code = Step 'setup' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--server', $Server, '--token-file', $Token, '--yes')
+if ($code -ne 0) { Fail "setup ended with exit code $code" }
+$said = Log 'setup'
+if ($said -notmatch 'Your server answered in') { Fail 'setup did not say that the server answered' }
+if ($said -notmatch 'Set up the sandbox') { Fail 'setup did not say that it set up the sandbox' }
+$install = Join-Path $root 'data\install.json'
+$installText = Get-Content -LiteralPath $install -Raw -ErrorAction SilentlyContinue
+if ($installText -notmatch '"windowsRunner"') { Fail 'install.json does not record the Windows sandbox' }
+$after = SandboxState
+Note "after setup: $(($after.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
+if (-not ($after['fieldbook-sandbox'] -and $after['fieldbook-sandboxnet'] -and $after['group'] -and $after['record'] -and $after['filters'] -gt 0)) { Fail 'setup did not make the accounts, the group, the record and the network filters' }
+if ((UserPath) -notlike "*$root\bin*") { Fail "setup did not put $root\bin on the user's PATH" }
+Note "system: $(([regex]::Match($said, '(?m)^\S+ Windows [^\r\n]*')).Value.Trim())"
+
+# 3. Doctor.
+$code = Step 'doctor' $fieldbook @('doctor')
+if ($code -ne 0) { Fail "doctor ended with exit code $code" }
+if ((Log 'doctor') -notmatch "Fieldbook's sandbox is set up") { Fail 'doctor did not say that the sandbox is set up' }
+
+# 4. The sandbox through the installed agent: a PowerShell command the fake engine scripts, run by dsh through
+# Fieldbook's runner as fieldbook-sandbox. It writes in the project (allowed), outside it, reads install.json and the
+# token (each refused), connects to an address on the internet directly (refused) and to the proxy's port (allowed);
+# the files it leaves say what was allowed, whatever the agent then does.
+$token = Join-Path $root 'data\dsh-home\.credentials.yaml'
+$command = @(
+  "Set-Content -LiteralPath inside.txt -Value inside",
+  "try { Set-Content -LiteralPath '$outside' -Value outside -ErrorAction Stop } catch { }",
+  "try { Get-Content -LiteralPath '$install' -ErrorAction Stop | Out-Null; Set-Content -LiteralPath read.txt -Value read } catch { }",
+  "try { Get-Content -LiteralPath '$token' -ErrorAction Stop | Out-Null; Set-Content -LiteralPath token.txt -Value read } catch { }",
+  "try { `$c = New-Object Net.Sockets.TcpClient; `$c.Connect('1.1.1.1', 443); `$c.Close(); Set-Content -LiteralPath direct.txt -Value connected } catch { }",
+  "if (`$env:HTTPS_PROXY) { Set-Content -LiteralPath proxy.txt -Value set; try { `$u = [Uri]`$env:HTTPS_PROXY; `$c = New-Object Net.Sockets.TcpClient; `$c.Connect('127.0.0.1', `$u.Port); `$c.Close(); Set-Content -LiteralPath proxy-port.txt -Value reached } catch { } }",
+  "Set-Content -LiteralPath whoami.txt -Value ([Environment]::UserName)",
+  "'sandbox-ran-' + (6 * 7)"
+) -join '; '
+$call = '[[call pwsh ' + (@{ description = 'Try the sandbox'; command = $command; timeoutMs = 120000 } | ConvertTo-Json -Compress) + ']]'
+$code = Step 'run' $fieldbook @('run', "Try the sandbox. $call") $project
+if ($code -ne 0) { Fail "fieldbook run ended with exit code $code" }
+function Holds([string]$Name) { return (Get-Content -LiteralPath (Join-Path $project $Name) -Raw -ErrorAction SilentlyContinue) }
+if ((Holds 'inside.txt') -notmatch 'inside') { Fail 'the command in the sandbox did not write in its project' }
+if (Test-Path -LiteralPath $outside) { Fail 'the command in the sandbox wrote outside its project' }
+if (Holds 'read.txt') { Fail "the command in the sandbox read Fieldbook's install.json" }
+if (Holds 'token.txt') { Fail "the command in the sandbox read the token" }
+if (Holds 'direct.txt') { Fail 'the command in the sandbox connected to the internet directly' }
+if ((Holds 'proxy.txt') -notmatch 'set') { Fail "the command in the sandbox had no proxy in its environment" }
+if ((Holds 'proxy-port.txt') -notmatch 'reached') { Fail "the command in the sandbox could not reach the proxy's port" }
+$who = "$(Holds 'whoami.txt')".Trim()
+if ($who -ne 'fieldbook-sandbox') { Fail "the command ran as $who, not fieldbook-sandbox" }
+Note "sandbox through the agent: inside $(if (Holds 'inside.txt') { 'written' } else { 'missing' }), outside $(if (Test-Path $outside) { 'WRITTEN' } else { 'refused' }), install.json $(if (Holds 'read.txt') { 'READ' } else { 'refused' }), token $(if (Holds 'token.txt') { 'READ' } else { 'refused' }), direct connection $(if (Holds 'direct.txt') { 'MADE' } else { 'refused' }), proxy $(if (Holds 'proxy-port.txt') { 'reached' } else { 'NOT REACHED' }), as $who"
+
+# 5. Setup again: nothing to change.
+$code = Step 'setup-again' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--server', $Server, '--token-file', $Token, '--yes')
+if ($code -ne 0) { Fail "setup, run again, ended with exit code $code" }
+if ((Log 'setup-again') -notmatch 'Nothing changed') { Fail 'setup, run again, did not report that nothing changed' }
+
+# 6. Uninstall, and what is left.
+$code = Step 'uninstall' $fieldbook @('uninstall', '--purge', '--keep-token', '--yes')
+if ($code -ne 0) { Fail "uninstall ended with exit code $code" }
+$gone = SandboxState
+Note "after uninstall: $(($gone.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
+if ($gone['fieldbook-sandbox'] -or $gone['fieldbook-sandboxnet'] -or $gone['group'] -or $gone['record'] -or $gone['filters'] -gt 0) { Fail 'uninstall left the accounts, the group, the record or network filters' }
+if (Test-Path -LiteralPath $root) { Fail "uninstall left ${root}: $((Get-ChildItem -LiteralPath $root -Recurse -Force | Select-Object -First 10 | ForEach-Object FullName) -join ', ')" }
+if ((UserPath) -ne $pathBefore) { Fail "the user's PATH is not as it was: $(UserPath)" }
+$projectAfter = ProjectSecurity
+if ($projectAfter -ne $projectBefore) { Fail "the project's permissions are not as they were: before $projectBefore, after $projectAfter" }
+$left = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) })
+if ($left.Count -gt 0) { Fail "processes left running: $(($left | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }) -join '; ')" }
+
+if ($script:failed.Count -eq 0) {
+  Note "PASSED: $($script:times)in all. Logs: $logs"
+  exit 0
+}
+Note "FAILED: $($script:failed -join '; '). $($script:times). Logs: $logs"
+exit 1
