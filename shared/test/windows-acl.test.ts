@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { join, posix } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  ace, aclText, addToPath, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectLabel,
+  ace, aclText, addToPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectLabel,
   protectedAces, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
@@ -24,7 +24,7 @@ const IDS = { groupSid: GROUP, projectSid: PROJECT_SID, personSid: PERSON }
 
 /** As Windows wrote them on the test machine (W3), before and after Fieldbook's grant. */
 const ROOT_BEFORE = `D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;${PERSON})`
-const ROOT_AFTER = `D:AI(D;;SD;;;${GROUP})(A;OICI;0x1301bf;;;${GROUP})(A;OICI;0x1301bf;;;${PROJECT_SID})(A;OICI;RC;;;OW)(A;OICI;RCWDWO;;;${PERSON})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;${PERSON})S:AI(ML;OICI;NW;;;LW)`
+const ROOT_AFTER = `D:AI(D;;DTSD;;;${GROUP})(D;OICI;WDWO;;;${GROUP})(A;OICI;0x1301bf;;;${GROUP})(A;OICI;0x1301bf;;;${PROJECT_SID})(A;OICI;RC;;;OW)(A;OICI;RCWDWO;;;${PERSON})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;${PERSON})S:AI(ML;OICI;NW;;;LW)`
 const GIT_FILE = `D:AI(D;ID;DCLCRPDTCRSD;;;${GROUP})(A;ID;0x1301bf;;;${GROUP})(A;ID;FA;;;SY)S:AI(ML;ID;NW;;;LW)`
 
 describe('SDDL', () => {
@@ -32,7 +32,8 @@ describe('SDDL', () => {
     const after = parseSddl(ROOT_AFTER)
     expect(after.dacl?.flags).toBe('AI')
     expect(after.dacl?.aces.map((entry) => [entry.type, entry.flags.join(''), entry.mask, entry.sid])).toEqual([
-      ['D', '', RIGHTS.delete, GROUP],
+      ['D', '', RIGHTS.deleteAndChild, GROUP],
+      ['D', 'OICI', RIGHTS.writeDac | RIGHTS.writeOwner, GROUP],
       ['A', 'OICI', RIGHTS.modify, GROUP],
       ['A', 'OICI', RIGHTS.modify, PROJECT_SID],
       ['A', 'OICI', RIGHTS.readControl, OWNER_RIGHTS_SID],
@@ -61,8 +62,8 @@ describe('SDDL', () => {
     const before = parseSddl(ROOT_BEFORE).dacl
     if (before === null) throw new Error('no DACL')
     const { acl, added } = mergeAces(before, projectAces(IDS))
-    expect(added).toHaveLength(5)
-    expect(aclText('D', acl)).toBe(`D:AI(D;;0x10000;;;${GROUP})(A;OICI;0x1301bf;;;${GROUP})(A;OICI;0x1301bf;;;${PROJECT_SID})(A;OICI;0x20000;;;${OWNER_RIGHTS_SID})(A;OICI;0xe0000;;;${PERSON})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;${PERSON})`)
+    expect(added).toHaveLength(6)
+    expect(aclText('D', acl)).toBe(`D:AI(D;OICI;0xc0000;;;${GROUP})(D;;0x10040;;;${GROUP})(A;OICI;0x1301bf;;;${GROUP})(A;OICI;0x1301bf;;;${PROJECT_SID})(A;OICI;0x20000;;;${OWNER_RIGHTS_SID})(A;OICI;0xe0000;;;${PERSON})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;${PERSON})`)
     // What Windows wrote back counts as there, whatever its letters.
     const again = mergeAces(parseSddl(ROOT_AFTER).dacl ?? before, projectAces(IDS))
     expect(again.added).toEqual([])
@@ -78,23 +79,25 @@ describe('SDDL', () => {
 })
 
 describe('the plan', () => {
-  it("gives the project's folder the group's and the project's Modify, OWNER RIGHTS read only, the person their rights back, no DELETE to the group, and a Low label", () => {
+  it("gives the project's folder the group's and the project's Modify, OWNER RIGHTS read only, the person their rights back, no WRITE_DAC, WRITE_OWNER, DELETE or FILE_DELETE_CHILD to the group, and a Low label", () => {
     expect(projectAces(IDS).map((entry) => entry.raw)).toEqual([
       `(A;OICI;0x1301bf;;;${GROUP})`,
       `(A;OICI;0x1301bf;;;${PROJECT_SID})`,
       `(A;OICI;0x20000;;;${OWNER_RIGHTS_SID})`,
       `(A;OICI;0xe0000;;;${PERSON})`,
-      `(D;;0x10000;;;${GROUP})`,
+      `(D;OICI;0xc0000;;;${GROUP})`,
+      `(D;;0x10040;;;${GROUP})`,
     ])
     expect(projectLabel().raw).toBe('(ML;OICI;NW;;;S-1-16-4096)')
   })
 
-  it('denies the group writes on a protected folder (inherited) or file with the exact mask, and DELETE alone on a folder on the way to a .git', () => {
-    expect(protectedAces({ path: 'C:\\p\\.git', kind: 'git', directory: true }, GROUP).map((entry) => entry.raw)).toEqual([`(D;OICI;0x10156;;;${GROUP})`])
-    expect(protectedAces({ path: 'C:\\p\\.envrc', kind: 'top', directory: false }, GROUP).map((entry) => entry.raw)).toEqual([`(D;;0x10156;;;${GROUP})`])
-    expect(protectedAces({ path: 'C:\\p\\sub', kind: 'holder', directory: true }, GROUP).map((entry) => entry.raw)).toEqual([`(D;;0x10000;;;${GROUP})`])
+  it('denies the group writes, WRITE_DAC and WRITE_OWNER on a protected folder (inherited) or file, and DELETE with FILE_DELETE_CHILD on a folder on the way to a .git', () => {
+    expect(protectedAces({ path: 'C:\\p\\.git', kind: 'git', directory: true }, GROUP).map((entry) => entry.raw)).toEqual([`(D;OICI;0xd0156;;;${GROUP})`])
+    expect(protectedAces({ path: 'C:\\p\\.envrc', kind: 'top', directory: false }, GROUP).map((entry) => entry.raw)).toEqual([`(D;;0xd0156;;;${GROUP})`])
+    expect(protectedAces({ path: 'C:\\p\\sub', kind: 'holder', directory: true }, GROUP).map((entry) => entry.raw)).toEqual([`(D;;0x10040;;;${GROUP})`])
+    expect(protectedAces({ path: 'C:\\p\\.vscode', kind: 'both', directory: true }, GROUP).map((entry) => entry.raw)).toEqual([`(D;;0x10040;;;${GROUP})`, `(D;OICI;0xd0156;;;${GROUP})`])
     // No read is denied: git must still read HEAD (W1: icacls' (W) took SYNCHRONIZE and READ_CONTROL too).
-    expect(RIGHTS.denyWrite & (0x1 | 0x8 | 0x80 | 0x20000 | 0x100000)).toBe(0)
+    expect(RIGHTS.protectedPath & (0x1 | 0x8 | 0x80 | 0x20000 | 0x100000)).toBe(0)
   })
 
   it("names at the top as Linux protects them, in any case, and VS Code's workspace files", () => {
@@ -173,9 +176,9 @@ describe('granting, refreshing and taking back', () => {
     const backend = memoryBackend({ [real]: ROOT_BEFORE, [git.path]: inherited, [nested.path]: inherited, [holder.path]: inherited })
     const { record, failed } = await grantProject(backend, { folder: real, real, ids: IDS, now: 1, scan: scanOf([git]) })
     expect(failed).toEqual([])
-    expect(record.root).toHaveLength(5)
+    expect(record.root).toHaveLength(6)
     expect(record.label).toEqual({ set: '(ML;OICI;NW;;;S-1-16-4096)', before: undefined })
-    expect(record.protected).toEqual([{ path: git.path, added: [`(D;OICI;0x10156;;;${GROUP})`] }])
+    expect(record.protected).toEqual([{ path: git.path, added: [`(D;OICI;0xd0156;;;${GROUP})`] }])
     expect(backend.state.get(real)).toContain('S:(ML;OICI;NW;;;S-1-16-4096)')
     // Before the next turn: a nested repository the person made since, and the folder holding it.
     const writes = backend.writes.length
@@ -261,6 +264,64 @@ describe('granting, refreshing and taking back', () => {
     expect(failed).toEqual([expect.stringContaining(git.path)])
     expect(record.protected).toEqual([])
     await expect(addToPath(memoryBackend({ [real]: 'D:NO_ACCESS_CONTROL' }), real, projectAces(IDS))).rejects.toThrow(/no access control list/)
+  })
+})
+
+describe("the review's cases", () => {
+  const real = 'C:\\Users\\you\\proj'
+  const inherited = `D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`
+
+  it("looks again at what the listing calls a link, and passes over only symbolic links and junctions (a OneDrive placeholder is looked into)", async () => {
+    const listed = { isDirectory: () => false, isSymbolicLink: () => true }
+    const as = (directory: boolean, link: boolean) => async () => ({ isDirectory: () => directory, isSymbolicLink: () => link })
+    expect(await entryKind(listed, as(true, false))).toEqual({ directory: true, link: false })
+    expect(await entryKind(listed, as(false, false))).toEqual({ directory: false, link: false })
+    expect(await entryKind(listed, as(false, true))).toEqual({ directory: false, link: true })
+    expect(await entryKind(listed, async () => Promise.reject(new Error('gone')))).toEqual({ directory: false, link: true })
+    expect(await entryKind({ isDirectory: () => true, isSymbolicLink: () => false }, async () => Promise.reject(new Error('not asked')))).toEqual({ directory: true, link: false })
+  })
+
+  it("takes a path's entries off when it is no longer protected but still there, and keeps it where the folder was not looked through whole", async () => {
+    const git = { path: `${real}\\old\\.git`, kind: 'git' as const, directory: true }
+    const backend = memoryBackend({ [real]: ROOT_BEFORE, [git.path]: inherited })
+    const { record } = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([git]) })
+    const partial = await refreshProject(backend, record, { scan: async () => ({ paths: [], folders: 1, partial: true, unreadable: [] }) })
+    expect(partial.record.protected.map((entry) => entry.path)).toEqual([git.path])
+    expect(backend.state.get(git.path)).toContain(GROUP)
+    const whole = await refreshProject(backend, partial.record, { scan: scanOf([]) })
+    expect(whole.record.protected).toEqual([])
+    expect(backend.state.get(git.path)).toBe(inherited)
+  })
+
+  it("checks the folder's own entries again at each refresh", async () => {
+    const backend = memoryBackend({ [real]: ROOT_BEFORE })
+    const { record } = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]) })
+    backend.state.set(real, ROOT_BEFORE)
+    const again = await refreshProject(backend, record, { scan: scanOf([]) })
+    expect(backend.state.get(real)).toContain(`(A;OICI;0x1301bf;;;${PROJECT_SID})`)
+    expect(backend.state.get(real)).toContain('S:(ML;OICI;NW;;;S-1-16-4096)')
+    await removeProjectAccess(backend, again.record)
+    expect(backend.state.get(real)).toBe(ROOT_BEFORE)
+  })
+
+  it('takes nothing back, and fails nothing, where the folder is gone', async () => {
+    const backend = memoryBackend({ [real]: ROOT_BEFORE })
+    const { record } = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]) })
+    backend.state.delete(real)
+    expect(await removeProjectAccess(backend, record, [GROUP], ['S-1-5-21-1-2-3-1029'])).toEqual([])
+  })
+
+  it("strips what a command gave the files it made (entries naming the group, the accounts or the project, and a Low label) once they are the person's", async () => {
+    const root = mkdtempSync(join(testFolder(), 'fbstrip-'))
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }))
+    writeFileSync(join(root, 'made.txt'), 'x')
+    const ACCOUNT = 'S-1-5-21-1-2-3-1029'
+    const made = join(root, 'made.txt')
+    const backend = memoryBackend({ [root]: inherited, [made]: `D:(A;;FA;;;${ACCOUNT})(A;;FA;;;${GROUP})(A;;FA;;;${PROJECT_SID})(A;ID;FA;;;SY)S:(ML;;NW;;;LW)` })
+    const owners = new Map([[made, ACCOUNT]])
+    const withOwners: AclBackend = { ...backend, owner: async (path) => owners.get(path) ?? PERSON, setOwner: async (path, sid) => void owners.set(path, sid) }
+    expect(await returnOwnership(withOwners, root, [ACCOUNT], PERSON, { join: posix.join, strip: [GROUP, PROJECT_SID] })).toEqual({ changed: 1, failed: [] })
+    expect(backend.state.get(made)).toBe('D:(A;ID;FA;;;SY)')
   })
 })
 

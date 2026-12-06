@@ -17,14 +17,20 @@
 //   the commands write here at all (they are refused everything else of the account's, whoever the DACL lets write).
 //   Set through the API: Windows carries an inheritable label to what is in the folder as it does a DACL (icacls does
 //   not, on what exists already);
-// - DELETE denied to the group on the folder itself (not inherited): commands cannot move the project.
+// - WRITE_DAC and WRITE_OWNER denied to the group, inherited: nothing Fieldbook grants gives them, but a folder above
+//   may (Everyone: Full, as on drives formatted elsewhere or C:\tools-style folders; Everyone is one of the restricted
+//   token's SIDs), and with them a command could rewrite a protected path's permissions;
+// - DELETE and FILE_DELETE_CHILD denied to the group on the folder itself (not inherited): commands cannot move the
+//   project, nor remove or rename what is at its top through the folder's own FILE_DELETE_CHILD (which a parent's
+//   Everyone: Full would give, and which lets a child go whatever the child's own entries say).
 // On each `.git` at any depth (a folder, or a file in a worktree or submodule), and on each of the names at the top that
 // other programs run what is in (the Linux list, PROTECTED_IN_PROJECTS, and VS Code's workspace files there): the
-// writes denied to the group with the exact mask DENY_WRITE (W1: icacls' (W) deny includes SYNCHRONIZE and READ_CONTROL
-// and so stops git from even reading HEAD). Inheritable on a folder. And DELETE denied to the group on each folder on
-// the way from the project to a `.git` (W1's gap: a command renamed the folder holding one, and could put a new folder
-// of its own making in its place). Windows' permissions cannot refuse a name that is not there yet, so a `.git` made
-// later is covered from the next refresh on (before each turn: WindowsProjectAccess).
+// writes denied to the group with the exact mask PROTECTED (W1: icacls' (W) deny includes SYNCHRONIZE and READ_CONTROL
+// and so stops git from even reading HEAD), WRITE_DAC and WRITE_OWNER with them. Inheritable on a folder. And DELETE
+// and FILE_DELETE_CHILD denied to the group on each folder on the way from the project to a `.git` (W1's gap: a command
+// renamed the folder holding one, and could put a new folder of its own making in its place; and a folder's
+// FILE_DELETE_CHILD would let its `.git` be renamed). Windows' permissions cannot refuse a name that is not there yet,
+// so a `.git` made later is covered from the next refresh on (before each turn: WindowsProjectAccess).
 //
 // What is added is recorded (AccessRecord), so that it can all be taken back (removeProjectAccess): at uninstall, when
 // the person forgets the folder, and when setup's group was made anew (its SID changes, so the grants are made again).
@@ -43,7 +49,12 @@ export const RIGHTS = {
   readExecute: 0x1200a9,
   /** WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteChild: no write of any kind, reads kept. */
   denyWrite: 0x10156,
+  /** denyWrite, WRITE_DAC and WRITE_OWNER: what a protected path denies the group. */
+  protectedPath: 0xd0156,
   delete: 0x10000,
+  /** DELETE and FILE_DELETE_CHILD: the folder cannot be moved, nor what is in it removed through it. */
+  deleteAndChild: 0x10040,
+  deleteChild: 0x40,
   readControl: 0x20000,
   writeDac: 0x40000,
   writeOwner: 0x80000,
@@ -281,7 +292,8 @@ export function projectAces(ids: AccessIds): Ace[] {
     ace('A', INHERIT, RIGHTS.modify, ids.projectSid),
     ace('A', INHERIT, RIGHTS.readControl, OWNER_RIGHTS_SID),
     ace('A', INHERIT, RIGHTS.readControl | RIGHTS.writeDac | RIGHTS.writeOwner, ids.personSid),
-    ace('D', [], RIGHTS.delete, ids.groupSid),
+    ace('D', INHERIT, RIGHTS.writeDac | RIGHTS.writeOwner, ids.groupSid),
+    ace('D', [], RIGHTS.deleteAndChild, ids.groupSid),
   ]
 }
 
@@ -293,14 +305,15 @@ export function projectLabel(): Ace {
 /** A path in a project that commands must not change, or must not move. */
 export interface ProtectedPath {
   readonly path: string
-  readonly kind: 'git' | 'top' | 'holder'
+  readonly kind: 'git' | 'top' | 'holder' | 'both'
   readonly directory: boolean
 }
 
 /** The DACL entries for a protected path. */
 export function protectedAces(entry: ProtectedPath, groupSid: string): Ace[] {
-  if (entry.kind === 'holder') return [ace('D', [], RIGHTS.delete, groupSid)]
-  return [ace('D', entry.directory ? INHERIT : [], RIGHTS.denyWrite, groupSid)]
+  if (entry.kind === 'holder') return [ace('D', [], RIGHTS.deleteAndChild, groupSid)]
+  if (entry.kind === 'both') return [ace('D', [], RIGHTS.deleteAndChild, groupSid), ace('D', entry.directory ? INHERIT : [], RIGHTS.protectedPath, groupSid)]
+  return [ace('D', entry.directory ? INHERIT : [], RIGHTS.protectedPath, groupSid)]
 }
 
 /** Whether a name at the top of a project is one other programs run what is in (any case: NTFS does not tell). */
@@ -325,11 +338,28 @@ export interface ScanFs {
   readdir(folder: string): Promise<{ readonly name: string; readonly directory: boolean; readonly link: boolean }[]>
 }
 
+/**
+ * What a folder's entry is. On Windows, Node's directory listing calls every reparse point a link: a OneDrive
+ * placeholder, a deduplicated file, an app alias as much as a symbolic link or a junction. Those it calls links are
+ * looked at again (lstat, which says link only of a symbolic link or a junction), so that a synced project is not
+ * passed over whole.
+ */
+export async function entryKind(entry: { isDirectory(): boolean; isSymbolicLink(): boolean }, lstatOf: () => Promise<{ isDirectory(): boolean; isSymbolicLink(): boolean }>): Promise<{ readonly directory: boolean; readonly link: boolean }> {
+  if (!entry.isSymbolicLink()) return { directory: entry.isDirectory(), link: false }
+  try {
+    const found = await lstatOf()
+    return { directory: found.isDirectory() && !found.isSymbolicLink(), link: found.isSymbolicLink() }
+  } catch {
+    // Gone, or not to be read: a link as far as anything here goes (not followed, not protected).
+    return { directory: false, link: true }
+  }
+}
+
 const nodeScanFs: ScanFs = {
   async readdir(folder) {
     const entries: { name: string; directory: boolean; link: boolean }[] = []
     const dir = await opendir(folder, { bufferSize: 256 })
-    for await (const entry of dir) entries.push({ name: entry.name, directory: entry.isDirectory(), link: entry.isSymbolicLink() })
+    for await (const entry of dir) entries.push({ name: entry.name, ...(await entryKind(entry, () => lstat(win32.join(folder, entry.name)))) })
     return entries
   },
 }
@@ -349,9 +379,10 @@ export async function scanProject(project: string, { fs = nodeScanFs, join = win
   const add = (entry: ProtectedPath): void => {
     const key = entry.path.toLowerCase()
     const there = found.get(key)
-    // A path that is both on the way to a .git and protected for itself gets the stronger entry: the write deny, whose
-    // mask holds DELETE.
-    if (there === undefined || (there.kind === 'holder' && entry.kind !== 'holder')) found.set(key, entry)
+    // A path both on the way to a .git and protected for itself (.git in .git's place, or a protected folder holding a
+    // repository): it gets both entries.
+    if (there === undefined) found.set(key, entry)
+    else if (there.kind !== entry.kind && there.kind !== 'both') found.set(key, { ...there, kind: 'both' })
   }
   while (queue.length > 0) {
     const next = queue.shift()
@@ -425,6 +456,8 @@ export interface ProjectRecord {
   readonly label: { readonly set: string; readonly before: string | undefined } | undefined
   /** The protected paths in it, and what each was given. */
   readonly protected: readonly PathRecord[]
+  /** A grant under this group's SID was begun and not finished (the record before it is kept whole meanwhile). */
+  readonly pendingGroupSid?: string | undefined
   /** When it was granted, and last refreshed (ms). */
   readonly grantedAt: number
   readonly refreshedAt: number
@@ -463,7 +496,7 @@ export async function addToPath(backend: AclBackend, path: string, wanted: reado
  * Take entries off a path's DACL: those named (SDDL, compared as grants), and any explicit entry for one of `sids`.
  * A path that is gone is left. @returns how many were taken off.
  */
-export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }): Promise<number> {
+export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }, { rewrite = false }: { rewrite?: boolean } = {}): Promise<number> {
   let text: string
   try {
     text = await backend.read(path)
@@ -482,8 +515,10 @@ export async function removeFromPath(backend: AclBackend, path: string, named: r
     // Only Fieldbook's own label goes: one the person set since is theirs.
     if (explicitLabel !== undefined && sameAce(explicitLabel, set)) labelText = `S:${label.before ?? ''}`
   }
-  if (removed.length === 0 && labelText === undefined) return 0
-  await backend.write(path, { dacl: removed.length > 0 && acl !== null ? aclText('D', acl) : undefined, label: labelText })
+  if (removed.length === 0 && labelText === undefined && !(rewrite && acl !== null)) return 0
+  // rewrite: written again even with nothing to take off, so that Windows carries the folder's entries down afresh
+  // (a grant cut short in its propagation leaves some of what is inside with entries the folder no longer has).
+  await backend.write(path, { dacl: (removed.length > 0 || rewrite) && acl !== null ? aclText('D', acl) : undefined, label: labelText })
   return removed.length
 }
 
@@ -521,6 +556,7 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
     folder,
     real,
     ids,
+    pendingGroupSid: undefined,
     root: unique([...keptRoot, ...root.added]),
     label,
     protected: changed ? [] : (earlier?.protected ?? []),
@@ -546,17 +582,45 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
 }
 
 /**
+ * What a first grant is about to add to the project's folder, read before anything is written: kept in the record
+ * first (project-access.ts), so that a grant cut short (the supervisor killed) is still taken back as Fieldbook's.
+ */
+export async function plannedGrant(backend: AclBackend, real: string, ids: AccessIds): Promise<{ readonly root: readonly string[]; readonly label: { readonly set: string; readonly before: string | undefined } | undefined }> {
+  const now = parseSddl(await backend.read(real))
+  if (now.dacl === null) return { root: [], label: undefined }
+  const { added } = mergeAces(now.dacl, projectAces(ids))
+  const explicitLabel = now.label?.aces.find((entry) => entry.type === 'ML' && isExplicit(entry))
+  const label = projectLabel()
+  const labelSet = explicitLabel === undefined || !sameAce(explicitLabel, label)
+  return { root: added.map((entry) => entry.raw), label: labelSet ? { set: label.raw, before: explicitLabel?.raw } : undefined }
+}
+
+/**
  * Before a turn: look through the project again, and deny the group what it must not change on each protected path
- * (new ones, and those whose entries are gone); drop paths no longer there from the record.
+ * (new ones, and those whose entries are gone), the folder's own entries checked again too. A path recorded before and
+ * not found now has its entries taken off where it still is (it was renamed, or is no longer a repository), and stays
+ * in the record where that fails or the folder could not be looked through whole.
  */
 export async function refreshProject(backend: AclBackend, record: ProjectRecord, { now = Date.now(), scan = (path: string) => scanProject(path) }: { now?: number; scan?: (path: string) => Promise<ProjectScan> } = {}): Promise<GrantOutcome> {
+  const failed: string[] = []
+  let root = record.root
+  let label = record.label
+  try {
+    const again = await addToPath(backend, record.real, projectAces(record.ids), projectLabel())
+    root = unique([...root, ...again.added])
+    if (again.labelSet) label = { set: projectLabel().raw, before: label?.before ?? again.labelBefore }
+  } catch (error) {
+    failed.push(`${record.real}: ${error instanceof Error ? error.message : String(error)}`)
+  }
   const found = await scan(record.real)
-  const failed: string[] = found.unreadable.map((line) => `could not look in ${line}`)
+  failed.push(...found.unreadable.map((line) => `could not look in ${line}`))
   if (found.partial) failed.push(`${record.real} has more than ${MAX_SCANNED_FOLDERS} folders: those past them were not looked through`)
   const before = new Map(record.protected.map((entry) => [entry.path.toLowerCase(), entry]))
   const paths: PathRecord[] = []
+  const seen = new Set<string>()
   for (const entry of found.paths) {
     const earlier = before.get(entry.path.toLowerCase())
+    seen.add(entry.path.toLowerCase())
     try {
       const { added } = await addToPath(backend, entry.path, protectedAces(entry, record.ids.groupSid))
       paths.push({ path: entry.path, added: unique([...(earlier?.added ?? []), ...added]) })
@@ -565,7 +629,21 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
       failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
-  return { record: { ...record, protected: paths, refreshedAt: now }, failed, scan: found }
+  const whole = !found.partial && found.unreadable.length === 0
+  for (const earlier of record.protected) {
+    if (seen.has(earlier.path.toLowerCase())) continue
+    if (!whole) {
+      paths.push(earlier)
+      continue
+    }
+    try {
+      await removeFromPath(backend, earlier.path, earlier.added)
+    } catch (error) {
+      paths.push(earlier)
+      failed.push(`${earlier.path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return { record: { ...record, root, label, protected: paths, refreshedAt: now }, failed, scan: found }
 }
 
 /**
@@ -574,18 +652,25 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
  * Fieldbook's grant gives them: so before that entry goes, the person becomes the owner (WRITE_OWNER, which that entry
  * holds, lets them). Links are neither followed nor changed. @returns how many changed hands, and what could not.
  */
-export async function returnOwnership(backend: AclBackend, folder: string, owners: readonly string[], personSid: string, { fs = nodeScanFs, join = win32.join }: { fs?: ScanFs; join?: (...parts: string[]) => string } = {}): Promise<{ readonly changed: number; readonly failed: readonly string[] }> {
+export async function returnOwnership(backend: AclBackend, folder: string, owners: readonly string[], personSid: string, { fs = nodeScanFs, join = win32.join, strip = [] }: { fs?: ScanFs; join?: (...parts: string[]) => string; strip?: readonly string[] } = {}): Promise<{ readonly changed: number; readonly failed: readonly string[] }> {
   const failed: string[] = []
   if (backend.owner === undefined || backend.setOwner === undefined || owners.length === 0) return { changed: 0, failed }
   const theirs = new Set(owners.map(normalSid))
+  // A command may also have given what it made entries or a label of its own (explicit, so not taken back with the
+  // folder's): those naming the group, the accounts or the project go, and an explicit Low label.
+  const named = new Set([...owners, ...strip].map(normalSid))
   let changed = 0
   const give = async (path: string): Promise<void> => {
     try {
       if (!theirs.has(normalSid(await (backend.owner as (path: string) => Promise<string>)(path)))) return
       await (backend.setOwner as (path: string, sid: string) => Promise<void>)(path, personSid)
       changed += 1
+      const now = parseSddl(await backend.read(path))
+      const { acl, removed } = now.dacl === null ? { acl: null, removed: [] } : removeAces(now.dacl, (entry) => named.has(entry.sid))
+      const low = now.label?.aces.some((entry) => entry.type === 'ML' && isExplicit(entry) && entry.sid === LOW_LABEL_SID) === true
+      if (removed.length > 0 || low) await backend.write(path, { dacl: removed.length > 0 && acl !== null ? aclText('D', acl) : undefined, label: low ? 'S:' : undefined })
     } catch (error) {
-      if (failed.length < 20) failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
+      if (!isGone(error) && failed.length < 20) failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
   await give(folder)
@@ -596,7 +681,8 @@ export async function returnOwnership(backend: AclBackend, folder: string, owner
     try {
       entries = await fs.readdir(next)
     } catch (error) {
-      if (failed.length < 20) failed.push(`${next}: ${error instanceof Error ? error.message : String(error)}`)
+      // A folder that is gone has nothing to give back.
+      if (!isGone(error) && failed.length < 20) failed.push(`${next}: ${error instanceof Error ? error.message : String(error)}`)
       continue
     }
     for (const entry of entries) {
@@ -617,7 +703,7 @@ export async function returnOwnership(backend: AclBackend, folder: string, owner
  */
 export async function removeProjectAccess(backend: AclBackend, record: ProjectRecord, groupSids: readonly string[] = [record.ids.groupSid], owners: readonly string[] = []): Promise<string[]> {
   const failed: string[] = []
-  if (owners.length > 0) failed.push(...(await returnOwnership(backend, record.real, owners, record.ids.personSid)).failed)
+  if (owners.length > 0) failed.push(...(await returnOwnership(backend, record.real, owners, record.ids.personSid, { strip: [...groupSids, record.ids.projectSid] })).failed)
   for (const entry of record.protected) {
     try {
       await removeFromPath(backend, entry.path, entry.added, groupSids)
@@ -626,7 +712,8 @@ export async function removeProjectAccess(backend: AclBackend, record: ProjectRe
     }
   }
   try {
-    await removeFromPath(backend, record.real, record.root, [], record.label)
+    // A grant never finished (cut short): the folder is written again whatever is on it now.
+    await removeFromPath(backend, record.real, record.root, [], record.label, { rewrite: record.refreshedAt === 0 || record.pendingGroupSid !== undefined })
   } catch (error) {
     failed.push(`${record.real}: ${error instanceof Error ? error.message : String(error)}`)
   }

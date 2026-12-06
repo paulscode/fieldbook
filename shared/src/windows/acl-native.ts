@@ -4,6 +4,7 @@
 // Writes go through SetNamedSecurityInfoW, which carries what is inheritable to everything in a folder (and the label
 // with it: icacls does not, on what exists already). On a big folder that takes seconds (W1: 2.6 s for 25,000 files),
 // so it runs on koffi's own thread (`.async`), never on the supervisor's.
+import { lstat } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { win32 } from 'node:path'
 import type { AclBackend } from './acl.ts'
@@ -173,11 +174,29 @@ function callAsync(fn: KoffiFunction, args: unknown[]): Promise<unknown> {
   return new Promise((resolve, reject) => fn.async(...args, (error: unknown, result: unknown) => (error ? reject(error as Error) : resolve(result))))
 }
 
+/**
+ * A path as Windows' security calls take it: in the `\\?\` form past 240 characters (MAX_PATH less room for a name),
+ * where Windows does not hold paths to MAX_PATH whether or not long paths are turned on.
+ */
+export function longPath(path: string): string {
+  return path.length >= 240 && /^[A-Za-z]:\\/.test(path) ? `\\\\?\\${path}` : path
+}
+
+/**
+ * Refuse a path that is a link now (a symbolic link or a junction): the security calls would follow it out of the
+ * project. Checked just before each change; a link made between this and the call is not seen (the change would then
+ * be the group's deny or the project's grant on what it leads to; W6).
+ */
+async function notALink(path: string): Promise<void> {
+  if ((await lstat(path)).isSymbolicLink()) throw new Error(`${path} is a link now: Fieldbook does not change permissions through it`)
+}
+
 /** Read and write permissions through Windows' API: acl.ts's backend on Windows. */
 export function nativeAclBackend(koffiFolder: string): AclBackend {
   const native = bindings(koffiFolder)
   return {
     async read(path) {
+      path = longPath(path)
       const descriptor = Buffer.alloc(8)
       const status = (await callAsync(native.GetNamedSecurityInfoW, [path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION, null, null, null, null, descriptor])) as number
       if (status !== 0) throw new WindowsCallError(`GetNamedSecurityInfoW (${path})`, status)
@@ -196,6 +215,7 @@ export function nativeAclBackend(koffiFolder: string): AclBackend {
       }
     },
     async owner(path) {
+      path = longPath(path)
       const owner = Buffer.alloc(8)
       const descriptor = Buffer.alloc(8)
       const status = (await callAsync(native.GetNamedSecurityInfoW, [path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, owner, null, null, null, descriptor])) as number
@@ -207,6 +227,8 @@ export function nativeAclBackend(koffiFolder: string): AclBackend {
       }
     },
     async setOwner(path, sid) {
+      await notALink(path)
+      path = longPath(path)
       // SetFileSecurityW: that path alone, nothing carried down (SetNamedSecurityInfo goes through a whole folder).
       const out = Buffer.alloc(8)
       check(native, 'ConvertStringSecurityDescriptorToSecurityDescriptorW', native.ConvertStringSecurityDescriptorToSecurityDescriptorW(`O:${sid}`, SDDL_REVISION_1, out, null))
@@ -218,6 +240,8 @@ export function nativeAclBackend(koffiFolder: string): AclBackend {
       }
     },
     async write(path, change) {
+      await notALink(path)
+      path = longPath(path)
       const parts: { info: number; text: string }[] = []
       if (change.dacl !== undefined) parts.push({ info: DACL_SECURITY_INFORMATION | (/^D:[A-Z]*P/.test(change.dacl) ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION), text: change.dacl })
       if (change.label !== undefined) parts.push({ info: LABEL_SECURITY_INFORMATION, text: change.label })
