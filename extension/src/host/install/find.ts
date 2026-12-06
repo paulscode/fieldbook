@@ -42,16 +42,29 @@ export function agentEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return result
 }
 
+/** Node reads these when it starts: none is to change what Fieldbook trusts or runs (the launcher unsets them too). */
+const NODE_TRUST = /^(NODE_OPTIONS|NODE_EXTRA_CA_CERTS|NODE_TLS_REJECT_UNAUTHORIZED)$/i
+
 /**
  * How this window starts the agent: `fieldbook agent serve`, the command setup installed, with the person's
  * environment. The supervisor finds everything else from the Fieldbook home.
+ *
+ * On Windows the command is a .cmd, which Node does not start (and cmd.exe would read what is passed to it as its own
+ * syntax): Fieldbook's node.exe runs the installed core itself, as fieldbook.cmd would, Node's trust variables left
+ * out as it leaves them out. And through `agent launch`, which starts the supervisor and ends: the handles it keeps
+ * from the supervisor are its own, never this extension host's (SupervisorCommand.launcher).
  */
-export function supervisorCommand(paths: FieldbookPaths, env: NodeJS.ProcessEnv): SupervisorCommand {
+export function supervisorCommand(paths: FieldbookPaths, env: NodeJS.ProcessEnv, record?: InstallRecord, platform: NodeJS.Platform = process.platform): SupervisorCommand {
+  if (platform === 'win32' && record?.core.file !== undefined) {
+    const own = agentEnvironment(env)
+    for (const name of Object.keys(own)) if (NODE_TRUST.test(name)) delete own[name]
+    return { command: record.node.path, args: [record.core.file, 'agent', 'launch'], env: own, launcher: true }
+  }
   return { command: paths.binLink, args: ['agent', 'serve'], env: agentEnvironment(env) }
 }
 
 /** Read install.json and check it against what this extension supports. */
-export async function findInstall(paths: FieldbookPaths, env: NodeJS.ProcessEnv): Promise<InstallVerdict> {
+export async function findInstall(paths: FieldbookPaths, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): Promise<InstallVerdict> {
   let record: InstallRecord | undefined
   try {
     record = await readInstall(paths.installJson)
@@ -62,10 +75,15 @@ export async function findInstall(paths: FieldbookPaths, env: NodeJS.ProcessEnv)
   const version = checkVersion(record.dsh.version)
   if (version.kind === 'older') return { kind: 'needs-update', installed: version.installed, wanted: version.wanted }
   if (version.kind === 'untested') return { kind: 'untested', installed: version.installed, wanted: version.wanted }
-  try {
-    await access(paths.binLink, constants.X_OK)
-  } catch {
-    return { kind: 'broken', message: `Fieldbook's command is missing from ${paths.binLink}, so the agent cannot be started. Run Fieldbook's setup again.` }
+  // What starts the agent: the command; on Windows, Fieldbook's node.exe and core, which it runs.
+  const needed = platform === 'win32' ? [paths.binLink, record.node.path, ...(record.core.file === undefined ? [] : [record.core.file])] : [paths.binLink]
+  for (const file of needed) {
+    try {
+      await access(file, platform === 'win32' ? constants.F_OK : constants.X_OK)
+    } catch {
+      return { kind: 'broken', message: `${file === paths.binLink ? "Fieldbook's command is missing from" : 'A file of Fieldbook\'s is missing:'} ${file}, so the agent cannot be started. Run Fieldbook's setup again.` }
+    }
   }
-  return { kind: 'ok', record, supervisor: supervisorCommand(paths, env) }
+  if (platform === 'win32' && record.core.file === undefined) return { kind: 'broken', message: `${paths.installJson} does not say where Fieldbook's core is, so the agent cannot be started. Run Fieldbook's setup again.` }
+  return { kind: 'ok', record, supervisor: supervisorCommand(paths, env, record, platform) }
 }

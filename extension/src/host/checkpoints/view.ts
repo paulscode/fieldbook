@@ -22,7 +22,9 @@ export function offText(availability: CheckpointAvailability): string | undefine
   if (availability.available) return undefined
   switch (availability.problem) {
     case 'no-git':
-      return "Undo is off: it needs git. Install it with your system's package manager, then open the panel again."
+      return process.platform === 'win32'
+        ? 'Undo is off: it needs Git for Windows, installed for everyone (in Program Files) or in your own Programs folder. Install it, then open the panel again.'
+        : "Undo is off: it needs git. Install it with your system's package manager, then open the panel again."
     case 'off':
       return 'Undo is off: checkpoints are turned off in Fieldbook\'s configuration ("checkpoints" in config.json).'
     case 'folder-refused':

@@ -157,6 +157,7 @@ const ACTION_IDS = oneOf<ActionId>(
   'compareAgain',
   'usePlainHttp',
   'checkPrivacy',
+  'forgetFolder',
   'pairAgain',
   'changeServer',
   'openStartos',
@@ -519,6 +520,7 @@ const isPrivacyView = record<PrivacyView>({
   checking: isBoolean,
   check: oneOf('passed', 'failed', 'not-run', 'unknown'),
   findings: arrayOf(isString),
+  forget: optional(record<NonNullable<PrivacyView['forget']>>({ folder: isString, working: isBoolean })),
 })
 
 /** Every field of the state but the conversation: a `set` patch is checked by its key's guard. */

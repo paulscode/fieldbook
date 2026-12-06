@@ -76,12 +76,27 @@ const PREFIXES: ReadonlyMap<string, ReadonlySet<string>> = new Map(
 /** Shells, whose `-c` takes a command line of its own. */
 const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|fish)$/
 
+/** The shell a command line is written for: dsh's bash tool, or its pwsh tool (Windows). */
+export type CommandShell = 'bash' | 'pwsh'
+
+/** PowerShell's words before a program: `.` (dot-sourcing a script; `&`, its call operator, splits) and keywords. */
+const POWERSHELL_PREFIXES: ReadonlySet<string> = new Set(['.', 'if', 'else', 'elseif', 'foreach', 'while', 'do', 'try', 'finally'])
+
+/** PowerShell's own shells: `-c` and `-Command` (or a prefix of it) take a command line. */
+const POWERSHELL_SHELLS = /^(pwsh|powershell)$/
+/** PowerShell's eval: `iex`, `Invoke-Expression`. */
+const POWERSHELL_EVAL = /^(iex|invoke-expression)$/
+/** Starting a program by name: Start-Process (or start, saps), whose -FilePath is the program. */
+const POWERSHELL_START = /^(start-process|start|saps)$/
+
 /**
  * The programs a command line starts: the first word of each part, past `cd …`, assignments, prefixes and the
- * shell's keywords; and those of the command lines it hands on (`bash -c "…"`, `eval "…"`). Quotes are not
- * followed: a quoted `;` splits too, which can only find more.
+ * shell's keywords; and those of the command lines it hands on (`bash -c "…"`, `eval "…"`; in PowerShell `pwsh -c`,
+ * `cmd /c`, `iex`, `Start-Process`). Quotes are not followed: a quoted `;` splits too, which can only find more.
+ * In PowerShell, names are compared without case and without `.exe`, `.cmd`, `.bat` or `.com` (`npm.cmd` is npm).
  */
-export function programsOf(command: string, depth = 0): string[] {
+export function programsOf(command: string, depth = 0, shell: CommandShell = 'bash'): string[] {
+  if (shell === 'pwsh') return powershellProgramsOf(command, depth)
   const programs: string[] = []
   for (const part of command.split(/&&|\|\||[;|&\n(){}]|\$\(|`/)) {
     const words = part
@@ -134,17 +149,77 @@ export function programsOf(command: string, depth = 0): string[] {
   return programs
 }
 
+/** A program's name as PowerShell finds it: its last part, without case, without the extensions Windows runs. */
+function powershellName(program: string): string {
+  return basename(program.replace(/\\/g, '/'))
+    .toLowerCase()
+    .replace(/\.(exe|cmd|bat|com)$/, '')
+}
+
+/** programsOf, for PowerShell's command lines. */
+function powershellProgramsOf(command: string, depth: number): string[] {
+  const programs: string[] = []
+  // PowerShell's separators: ; | && || newlines, script blocks and subexpressions; `&` is its call operator.
+  for (const part of command.split(/&&|\|\||[;|&\n(){}]|\$\(/)) {
+    const words = part
+      .trim()
+      .split(/\s+/)
+      .map((word) => word.replace(/^['"]+|['"]+$/g, ''))
+      .filter((word) => word !== '')
+    let index = 0
+    while (index < words.length) {
+      const word = (words[index] ?? '').toLowerCase()
+      if (POWERSHELL_PREFIXES.has(word)) {
+        index += 1
+        continue
+      }
+      // An assignment's left side (`$x = …`): what follows is the program.
+      if (/^\$[A-Za-z_][A-Za-z0-9_:]*$/.test(word) && words[index + 1] === '=') {
+        index += 2
+        continue
+      }
+      break
+    }
+    const program = words[index]
+    if (program === undefined) continue
+    const name = powershellName(program)
+    if (name === 'cd' || name === 'set-location' || name === 'sl' || name === 'pushd' || name === 'push-location') continue
+    programs.push(name)
+    if (/^python[0-9.]*$|^py$/.test(name) && words[index + 1] === '-m' && words[index + 2] !== undefined) programs.push(words[index + 2] ?? '')
+    if (depth >= 3) continue
+    const rest = words.slice(index + 1)
+    if (POWERSHELL_EVAL.test(name)) programs.push(...powershellProgramsOf(rest.filter((word) => !/^-/.test(word)).join(' '), depth + 1))
+    if (POWERSHELL_SHELLS.test(name)) {
+      const flag = rest.findIndex((word) => /^-(c|co|com|comm|comma|comman|command)$/i.test(word))
+      if (flag !== -1) programs.push(...powershellProgramsOf(rest.slice(flag + 1).join(' '), depth + 1))
+    }
+    if (name === 'cmd') {
+      const flag = rest.findIndex((word) => /^\/[ck]$/i.test(word))
+      if (flag !== -1) programs.push(...powershellProgramsOf(rest.slice(flag + 1).join(' '), depth + 1))
+    }
+    if (POWERSHELL_START.test(name)) {
+      const named = rest.findIndex((word) => /^-(filepath|fi|path)$/i.test(word))
+      const started = named !== -1 ? rest[named + 1] : rest.find((word) => !/^-/.test(word))
+      if (started !== undefined) programs.push(powershellName(started))
+    }
+  }
+  return programs
+}
+
 /**
  * The files of `changed` that the command runs, by the rules above, or because the command names them (a script
- * run by path: `./build.sh`, `python tools/gen.py`).
+ * run by path: `./build.sh`, `python tools/gen.py`; in PowerShell `& .\build.ps1`, `. .\env.ps1`).
  * @param changed - paths relative to the session's folder (or absolute ones), as the session's tools reported them.
+ * @param shell - the shell the command is for: PowerShell's paths are compared with either slash, and without case.
  */
-export function changedFilesItRuns(command: string, changed: Iterable<string>): string[] {
-  const programs = programsOf(command)
+export function changedFilesItRuns(command: string, changed: Iterable<string>, shell: CommandShell = 'bash'): string[] {
+  const programs = programsOf(command, 0, shell)
+  const windows = shell === 'pwsh'
+  const line = windows ? command.replace(/\\/g, '/').toLowerCase() : command
   const found = new Set<string>()
   for (const path of changed) {
-    const normal = path.replace(/^\.\//, '')
-    const named = commandNames(command, normal)
+    const normal = (windows ? path.replace(/\\/g, '/') : path).replace(/^\.\//, '')
+    const named = commandNames(line, windows ? normal.toLowerCase() : normal)
     const byRule = RULES.some((rule) => programs.some((program) => rule.programs.test(program)) && rule.files.test(normal))
     if (named || byRule) found.add(path)
   }

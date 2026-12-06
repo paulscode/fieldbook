@@ -512,6 +512,7 @@ const ACTION_SET = {
   compareAgain: true,
   usePlainHttp: true,
   checkPrivacy: true,
+  forgetFolder: true,
   pairAgain: true,
   changeServer: true,
   openStartos: true,

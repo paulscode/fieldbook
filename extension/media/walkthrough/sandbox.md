@@ -24,3 +24,10 @@ like). Use Fieldbook for your own projects, and for code you would run yourself.
 All this holds where the sandbox works. On a system that will not let it start, commands can use the network,
 reach your desktop session and read Fieldbook's token: "Privacy", in the panel's menu, says whether the sandbox works
 here, and what this computer is configured to do now.
+
+**On Windows,** commands are PowerShell, and each runs as an account of its own (`fieldbook-sandbox`), at Low
+integrity: it cannot read your profile's files at all, Fieldbook's token among them, and Windows' filters keep it off
+the network but for Fieldbook's proxy. Tools installed in your profile rather than in Program Files do not run there
+unless setup lets that folder in. Setting this up needs an administrator once (Windows asks during setup); without it,
+commands get DeepSeek Harness's own, weaker sandbox, and "Privacy" says so. Each folder a session runs in is opened to
+that account while Fieldbook is installed: "Forget this folder", in "Privacy", takes that back.

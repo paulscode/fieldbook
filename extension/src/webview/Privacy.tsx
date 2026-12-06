@@ -79,6 +79,19 @@ export function Privacy({ view, send }: { view: PrivacyView; send: (intent: Inte
             </dd>
           </div>
         ))}
+        {view.forget !== undefined ? (
+          <div className="privacy-line forget">
+            <dt>This folder</dt>
+            <dd>
+              <span className="privacy-detail muted">
+                Fieldbook’s sandbox may write in <bdi>{view.forget.folder}</bdi> while Fieldbook is installed. Forgetting the folder takes that back now; the next session here gives it again.
+              </span>{' '}
+              <button type="button" className="secondary" aria-disabled={view.forget.working} onClick={() => (view.forget?.working === true ? undefined : send({ type: 'action', action: 'forgetFolder' }))}>
+                {view.forget.working ? 'Forgetting…' : 'Forget this folder'}
+              </button>
+            </dd>
+          </div>
+        ) : null}
         <div className="privacy-line checked">
           <dt>Last checked</dt>
           <dd>

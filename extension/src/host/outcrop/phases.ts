@@ -213,6 +213,7 @@ function preparing(toolName: string | undefined, target: string | undefined): st
     case 'write':
       return `Preparing to write${about || ' a file'}…`
     case 'bash':
+    case 'pwsh':
       return 'Preparing a command…'
     case 'read':
     case 'read_image':

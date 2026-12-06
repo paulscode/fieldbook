@@ -2035,7 +2035,8 @@ input[type='password']:focus {
   padding-left: 5px;
 }
 
-.privacy-line.checked dd {
+.privacy-line.checked dd,
+.privacy-line.forget dd {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;

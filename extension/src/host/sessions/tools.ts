@@ -1,11 +1,12 @@
 // What a tool call is, for the panel: its kind, a one-line title, and the details its card shows. Read from the
 // call's name and arguments (as the model wrote them) and, once it finished, from dsh's result.
 //
-// The tool names are dsh's at the pinned version, as Fieldbook's presets mount them (shared/src/presets.ts): bash,
+// The tool names are dsh's at the pinned version, as Fieldbook's presets mount them (shared/src/presets.ts): bash (pwsh on Windows),
 // read, read_image, write, edit, glob, grep, job_output, job_list, job_kill, todo_write, and the tools that are not
 // drawn as tool cards (ask_user_question, exit_plan_mode). Anything else is drawn as "other", by its name.
 import { homedir } from 'node:os'
 import { isAbsolute, relative, resolve } from 'node:path'
+import { COMMAND_TOOLS } from '../../shared/model.ts'
 import type { FileDiff, LineRange, ProposedChange, Todo, ToolDetail, ToolKind, ToolState } from '../../shared/model.ts'
 import { showCodePoints, showControls } from '../../shared/text.ts'
 import { isInside, resolveWorkdir } from '../paths.ts'
@@ -20,7 +21,7 @@ export function parseArguments(text: string): Record<string, unknown> | undefine
   }
 }
 
-const COMMANDS = new Set(['bash'])
+const COMMANDS = new Set(COMMAND_TOOLS)
 const READS = new Set(['read', 'read_image'])
 const EDITS = new Set(['edit', 'write'])
 const SEARCHES = new Set(['grep', 'glob'])

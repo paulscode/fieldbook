@@ -3,6 +3,7 @@
 // will run, written so that it cannot look like anything else: every line break marked, the folder it runs in
 // named, and every character outside printable ASCII as its code point (a Cyrillic letter in a package name can look
 // exactly like a Latin one).
+import { isCommandTool } from '../../shared/model.ts'
 import type { ApprovalItem } from '../../shared/model.ts'
 import { markLineBreaks, showCodePoints } from '../../shared/text.ts'
 import { lineCount } from '../sessions/tools.ts'
@@ -79,7 +80,7 @@ export function quoted(text: string, head: number, tail: number): string[] {
  */
 export function approvalConfirmation(item: ApprovalItem, sessionFolder: string | undefined, source: ApprovalSource, real?: RealLocation): Confirmation {
   const lines = item.subject.split('\n').length
-  const command = item.toolName === 'bash'
+  const command = isCommandTool(item.toolName)
   const parts: string[] = []
   if (item.confirmation === 'protected-file') {
     parts.push('Other programs run what is in this file on their own (git, VS Code, direnv and the like), outside the sandbox.')

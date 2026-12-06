@@ -20,6 +20,7 @@
 // npm installs.
 import { spawn } from 'node:child_process'
 import { access, constants } from 'node:fs/promises'
+import { join, win32 } from 'node:path'
 import { canPair, DSH_DOWNLOAD, getHealth, loadConfig, normalizeServer, readToken, ServerAddressError } from '@fieldbook/shared'
 import type { FieldbookPaths, OutcropHealth } from '@fieldbook/shared'
 import pin from '../../../../pin/pin.json' with { type: 'json' }
@@ -40,13 +41,15 @@ export interface Existing {
 }
 
 /** Look at what exists, without reading any file's contents but config.json's and whether the token is there. */
-export async function whatExists(paths: FieldbookPaths): Promise<Existing> {
+export async function whatExists(paths: FieldbookPaths, platform: NodeJS.Platform = process.platform): Promise<Existing> {
   const there = (file: string): Promise<boolean> =>
     access(file, constants.F_OK).then(
       () => true,
       () => false,
     )
-  const installed = (await there(`${paths.nodeDir(pin.node.version)}/bin/node`)) && (await there(`${paths.dshDir(pin.dsh.version)}/.fieldbook-files`)) && (await there(paths.binLink))
+  // Windows' Node has node.exe at the top of its folder; the others, bin/node.
+  const node = platform === 'win32' ? join(paths.nodeDir(pin.node.version), 'node.exe') : join(paths.nodeDir(pin.node.version), 'bin', 'node')
+  const installed = (await there(node)) && (await there(join(paths.dshDir(pin.dsh.version), '.fieldbook-files'))) && (await there(paths.binLink))
   const config = await loadConfig(paths.configJson).catch(() => undefined)
   const token = config === undefined ? undefined : await readToken(paths.credentialsFile).catch(() => undefined)
   return { installed, connected: config !== undefined && token !== undefined, recorded: await there(paths.installJson) }
@@ -95,19 +98,37 @@ export function serverDialog(server: string, saved: string | undefined): { messa
 export interface SetupChild {
   /** Each line of stdout (an event), and of stderr (setup's words). */
   onLine(listener: (stream: 'out' | 'err', line: string) => void): void
-  /** Stop it: SIGTERM to its process group. */
+  /** Stop it: SIGTERM to its process group; on Windows, its whole tree ended (taskkill /T /F). */
   stop(): void
   /** Its exit code (130 when it was stopped by a signal; 1 when it could not start). */
   readonly exited: Promise<number>
 }
 
-/** Start setup.sh with these options, this environment, and, when given, a first line on its stdin. */
+/** Start setup (setup.sh, or setup.ps1 on Windows) with these options, this environment, and, when given, a first line on its stdin. */
 export type SpawnSetup = (args: readonly string[], env: NodeJS.ProcessEnv, stdinLine: string | undefined) => SetupChild
 
-/** setup.sh from the extension's own folder, by the system's sh, in a process group of its own. */
-export function spawnSetup(script: string): SpawnSetup {
+/** Windows' own programs, by their full paths: never one found on PATH, or in the folder setup runs in. */
+export function windowsSystemProgram(env: NodeJS.ProcessEnv, ...parts: string[]): string {
+  const root = env['SystemRoot'] ?? env['SYSTEMROOT'] ?? env['windir'] ?? 'C:\\Windows'
+  return win32.join(/^[A-Za-z]:\\/.test(root) ? root : 'C:\\Windows', 'System32', ...parts)
+}
+
+/**
+ * setup.sh from the extension's own folder, by the system's sh, in a process group of its own; on Windows, setup.ps1
+ * beside it, by Windows PowerShell 5.1 with the execution policy set aside for that one process (never setup.cmd:
+ * Node does not start a .cmd, and cmd.exe would read & | < > ^ % in an argument as its own).
+ */
+export function spawnSetup(script: string, platform: NodeJS.Platform = process.platform): SpawnSetup {
   return (args, env, stdinLine) => {
-    const child = spawn('/bin/sh', [script, ...args], { env, cwd: '/', stdio: ['pipe', 'pipe', 'pipe'], detached: true })
+    const windows = platform === 'win32'
+    const child = windows
+      ? spawn(windowsSystemProgram(env, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', win32.join(win32.dirname(script), 'setup.ps1'), ...args], {
+          env,
+          cwd: win32.dirname(script),
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        })
+      : spawn('/bin/sh', [script, ...args], { env, cwd: '/', stdio: ['pipe', 'pipe', 'pipe'], detached: true })
     const listeners: ((stream: 'out' | 'err', line: string) => void)[] = []
     const reader = (stream: 'out' | 'err') => {
       let pending = ''
@@ -117,7 +138,8 @@ export function spawnSetup(script: string): SpawnSetup {
         pending = lines.pop() ?? ''
         // A line without an end, past 64 KiB, is cut: nothing setup says is that long.
         if (pending.length > 65_536) pending = ''
-        for (const line of lines) for (const listener of listeners) listener(stream, line)
+        // Windows PowerShell ends its lines with CR LF.
+        for (const line of lines) for (const listener of listeners) listener(stream, windows ? line.replace(/\r$/, '') : line)
       }
     }
     child.stdout.on('data', reader('out'))
@@ -125,17 +147,25 @@ export function spawnSetup(script: string): SpawnSetup {
     child.stdin.on('error', () => undefined)
     // The token, when one is given, is the first line; stdin then stays open: its end tells setup this window is gone.
     if (stdinLine !== undefined) child.stdin.write(`${stdinLine}\n`)
+    let stopped = false
     const exited = new Promise<number>((resolve) => {
       child.once('error', () => resolve(1))
       child.once('close', (code, signal) => {
         child.stdin.destroy()
-        resolve(code ?? (signal === null ? 1 : 130))
+        // Windows has no signals: a tree ended by taskkill ends with code 1, said here as stopped.
+        resolve(stopped && windows ? 130 : (code ?? (signal === null ? 1 : 130)))
       })
     })
     return {
       onLine: (listener) => void listeners.push(listener),
       stop: () => {
         if (child.pid === undefined || child.exitCode !== null) return
+        stopped = true
+        if (windows) {
+          // The whole tree: PowerShell, the core it runs, and what that runs (npm, the elevated step's waiting).
+          spawn(windowsSystemProgram(env, 'taskkill.exe'), ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore', windowsHide: true }).once('error', () => child.kill())
+          return
+        }
         try {
           process.kill(-child.pid, 'SIGTERM')
         } catch {
@@ -185,6 +215,13 @@ const STEP_WORDS: Readonly<Record<number, string>> = {
   6: 'Checking that it works: the agent starts and the server answers a first question (the first one is the slow one)',
   7: 'Installing the fieldbook command',
 }
+
+/**
+ * What the panel says when setup is about to run its one step as an administrator (Windows: the sandbox's accounts and
+ * network filters), for which Windows shows its own prompt.
+ */
+export const ADMINISTRATOR_WORDS =
+  "Windows is about to ask for an administrator's permission, once: Fieldbook's sandbox needs two accounts of its own and Windows' network filters for them. If you answer No, setup goes on without that sandbox and says so: the agent's commands then run with DeepSeek Harness's own, weaker sandbox, which keeps their writes in the folder but not their network or reads."
 
 /** What the panel says when setup changed nothing because a session runs in the agent. */
 export const AGENT_BUSY_TEXT = 'Fieldbook is working in a session; try again when it finishes.'
@@ -272,10 +309,12 @@ interface RunFacts {
   questionSkipped: boolean
   paired: { name: string; scopes: readonly string[] } | undefined
   nodeState: string | undefined
+  /** Setup said Windows' administrator prompt is coming (its `administrator` event). */
+  administrator?: boolean
 }
 
 function newFacts(): RunFacts {
-  return { step: undefined, failure: undefined, bootstrapError: undefined, compare: undefined, server: undefined, token: undefined, sandbox: undefined, network: undefined, web: undefined, privacy: false, answered: undefined, questionSkipped: false, paired: undefined, nodeState: undefined }
+  return { step: undefined, failure: undefined, bootstrapError: undefined, compare: undefined, server: undefined, token: undefined, sandbox: undefined, network: undefined, web: undefined, privacy: false, answered: undefined, questionSkipped: false, paired: undefined, nodeState: undefined, administrator: false }
 }
 
 /** The connection the person asked for: the host's own copy of their choices. */
@@ -421,7 +460,8 @@ export class FirstRun {
               ? 'Unpacking Node, and listing its files'
               : 'Checking Node, which Fieldbook runs on'
       const seconds = event?.type === 'installing' ? ` (${String(event['seconds'])} s so far)` : ''
-      this.#install = { ...this.#install, progress: { done: stage, total: 4 }, doing: `${doing ?? ''}${seconds}` }
+      // Windows' prompt for an administrator: said until setup moves on.
+      this.#install = { ...this.#install, progress: { done: stage, total: 4 }, doing: facts.administrator === true ? ADMINISTRATOR_WORDS : `${doing ?? ''}${seconds}` }
     })
     if (this.#disposed) return
     if (code === 0) {
@@ -615,6 +655,8 @@ export class FirstRun {
         this.#check = { state: 'running', lines: checkLines(facts, asked) }
       }
       if (this.#connect.pairing === undefined && facts.step !== undefined) this.#connect = { ...this.#connect, doing: this.#connect.state === 'running' ? STEP_WORDS[facts.step] : undefined }
+      // Setup sets the sandbox up again where it is missing (Windows): its prompt said, until setup moves on.
+      if (facts.administrator === true && this.#connect.state === 'running') this.#connect = { ...this.#connect, doing: ADMINISTRATOR_WORDS }
     })
     if (this.#disposed) return
     if (facts.network !== undefined) {
@@ -698,7 +740,7 @@ export class FirstRun {
     child.onLine((stream, line) => {
       if (stream === 'err') {
         this.#env.details.line(line)
-        const said = /^setup\.sh: (.*)$/.exec(line)
+        const said = /^setup\.(?:sh|ps1): (.*)$/.exec(line)
         if (said !== null) facts.bootstrapError = said[1]
         return
       }
@@ -747,6 +789,7 @@ export function applyEvent(facts: RunFacts, event: Record<string, unknown>): voi
       return
     case 'step':
       if (typeof event['step'] === 'number') facts.step = event['step']
+      facts.administrator = false
       return
     case 'failed':
       facts.failure = { code: typeof event['code'] === 'number' ? event['code'] : 1, message: text(event['message']), fix: (strings(event['fix']) ?? []).map(showControls), reason: typeof event['reason'] === 'string' ? event['reason'] : undefined }
@@ -761,6 +804,7 @@ export function applyEvent(facts: RunFacts, event: Record<string, unknown>): voi
       facts.token = { name: typeof event['name'] === 'string' ? showControls(event['name']) : null, scopes: strings(event['scopes']) }
       return
     case 'sandbox':
+      facts.administrator = false
       facts.sandbox = { ok: event['ok'] === true, headline: text(event['headline']) }
       return
     case 'network':
@@ -777,6 +821,9 @@ export function applyEvent(facts: RunFacts, event: Record<string, unknown>): voi
       return
     case 'question-skipped':
       facts.questionSkipped = true
+      return
+    case 'administrator':
+      facts.administrator = true
       return
     case 'paired':
       facts.paired = { name: text(event['name']), scopes: strings(event['scopes']) ?? [] }

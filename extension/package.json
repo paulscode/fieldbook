@@ -518,7 +518,7 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "The Fieldbook home, when setup was run with FIELDBOOK_HOME set to a folder of its own. Leave empty for the usual folders (~/.local/share/fieldbook and its neighbours)."
+          "description": "The Fieldbook home, when setup was run with FIELDBOOK_HOME set to a folder of its own. Leave empty for the usual folders (~/.local/share/fieldbook and its neighbours; on Windows, %LOCALAPPDATA%\\Fieldbook)."
         }
       }
     }

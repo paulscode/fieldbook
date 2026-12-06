@@ -7,7 +7,7 @@ import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { unusableOf, checkPlan, classifyAddress, ConfigError, InstallError, isSeatbeltRunner, loadConfig, makeRunFolder, planStart, readInstall, sandboxRunnerFor, throughProxy, writePlanCopies } from '@fieldbook/shared'
+import { unusableOf, checkPlan, classifyAddress, ConfigError, InstallError, isSeatbeltRunner, isWindowsRunner, loadConfig, makeRunFolder, planStart, readInstall, sandboxRunnerFor, throughProxy, WINDOWS_PRIVACY_PROJECTS, WINDOWS_SANDBOX_ACCOUNT, writePlanCopies } from '@fieldbook/shared'
 import type { CheckFinding, FieldbookConfig, FieldbookPaths, InstallRecord, SandboxRunner } from '@fieldbook/shared'
 import root from '../../../package.json' with { type: 'json' }
 import type { PrivacyLine, PrivacyView } from '../shared/model.ts'
@@ -223,6 +223,8 @@ function commandsLine(config: FieldbookConfig | undefined, install: InstallRecor
   const runner = sandboxRunnerFor(paths, install.sandbox, setting, undefined, install.node.path)
   // macOS: its own sandbox, with Fieldbook's profile (seatbelt-runner.ts), or dsh's, which confines writes only.
   if (platform === 'darwin' || (runner !== undefined && isSeatbeltRunner(runner))) return macCommandsLine(label, setting, install, runner, found)
+  // Windows: Fieldbook's runner, as the sandbox's accounts (windows/runner.ts), or dsh's own, which confines writes only.
+  if (platform === 'win32' || (runner !== undefined && isWindowsRunner(runner))) return windowsCommandsLine(label, setting, install, runner, found)
   if (runner === undefined) {
     const why = install.sandbox === null ? `This system's sandbox cannot start${install.sandboxProblem === undefined ? '' : ` (${showControls(install.sandboxProblem.message)})`}` : `Fieldbook's sandbox script did not work here with this setting (${showControls(unusableOf(install.sandbox)[setting] ?? setting)})`
     return {
@@ -279,6 +281,38 @@ function macCommandsLine(label: string, setting: FieldbookConfig['options']['com
   }
 }
 
+/**
+ * "Agent commands" on Windows (DESIGN-platforms §4, option D): each command runs as an account of its own, at Low
+ * integrity, which cannot read the person's profile (Fieldbook's token among it), may write only in the session's
+ * folder, and which Windows' filters keep off the network but for Fieldbook's proxy. Without it (no administrator's
+ * permission, another person's sandbox on this computer), dsh's own runner: writes kept in the folder, nothing else.
+ */
+function windowsCommandsLine(label: string, setting: FieldbookConfig['options']['commandsNetwork'], install: InstallRecord, runner: SandboxRunner | undefined, found: string): PrivacyLine {
+  if (runner === undefined || !isWindowsRunner(runner)) {
+    const why = install.sandboxProblem !== undefined ? `Fieldbook's sandbox is not set up on this Windows (${showControls(install.sandboxProblem.message)})` : "Fieldbook's sandbox is not set up on this Windows"
+    return {
+      id: 'commands',
+      label,
+      value: "can use the network, and read every file you can, Fieldbook's token among them",
+      detail: `${why}: DeepSeek Harness's own, weaker sandbox keeps their writes in this folder only. Run fieldbook setup to set it up (Windows asks an administrator once); fieldbook doctor says more.${found}`,
+      tone: 'warning',
+    }
+  }
+  const who = `run as ${WINDOWS_SANDBOX_ACCOUNT}, an account of their own, at Low integrity: they cannot read your profile, Fieldbook's token among it`
+  const projects = ` ${WINDOWS_PRIVACY_PROJECTS}`
+  const effective = throughProxy(setting) && runner.proxy === undefined ? 'ask' : setting
+  switch (effective) {
+    case 'per-site':
+      return { id: 'commands', label, value: `ask before each new site · ${who}`, detail: `Windows' filters keep that account off the network but for Fieldbook's proxy, which asks you the first time a session reaches a site ("Ask per site").${projects}${found}`, tone: 'plain' }
+    case 'every-site':
+      return { id: 'commands', label, value: `reach every site on the internet without asking · ${who}`, detail: `Through Fieldbook's proxy, the only address Windows' filters let that account reach ("Every site"): a command can send what it can read to any site. Hosts on your network are still asked about.${projects}${found}`, tone: 'warning' }
+    case 'ask':
+      return { id: 'commands', label, value: `no network · ${who}`, detail: `Windows' filters keep that account off the network: a command that needs it asks to run outside the sandbox ("Off").${projects}${found}`, tone: 'plain' }
+    case 'allow':
+      return { id: 'commands', label, value: `can use the network · ${who}`, detail: `"Allowed": against a misled model that is as good as no sandbox for what it can send out.${projects}${found}`, tone: 'warning' }
+  }
+}
+
 /** A line the lockdown check vouches for: what it says only once the check passed; a failure or no check said as such. */
 function checkedLine(id: PrivacyLine['id'], label: string, check: PrivacyCheck, about: (finding: CheckFinding) => boolean, passed: string, value = 'off'): PrivacyLine {
   if (check.state === 'not-run') return { id, label, value: 'not confirmed', detail: `The privacy check could not run: ${showControls(check.why)}`, tone: 'error' }
@@ -288,15 +322,24 @@ function checkedLine(id: PrivacyLine['id'], label: string, check: PrivacyCheck, 
   return { id, label, value, detail: `Checked: ${passed}.`, tone: 'plain' }
 }
 
+/**
+ * Whether the panel offers "Forget this folder" (Windows): where install.json has Fieldbook's Windows sandbox, which
+ * gives each folder a session runs in a permission entry and a Low label, and a folder is open.
+ */
+export function offersForget(facts: PrivacyFacts | undefined, folder: string | undefined): boolean {
+  const sandbox = facts?.install?.sandbox
+  return (facts?.platform ?? process.platform) === 'win32' && folder !== undefined && sandbox !== undefined && sandbox !== null && 'windowsRunner' in sandbox
+}
+
 /** The view the panel draws: the lines, when they were checked, and what the check found. */
-export function privacyView(facts: PrivacyFacts | undefined, checkedAt: number | undefined, checking: boolean): PrivacyView {
+export function privacyView(facts: PrivacyFacts | undefined, checkedAt: number | undefined, checking: boolean, forget?: PrivacyView['forget']): PrivacyView {
   if (facts === undefined) return { lines: [], checkedAt, checking, check: 'unknown', findings: [] }
   const check = facts.check
   const findings =
     check.state === 'not-run'
       ? [showControls(check.why)]
       : check.findings.filter((finding) => check.state === 'passed' ? finding.warning === true : finding.warning !== true).map((finding) => showControls(finding.message))
-  return { lines: privacyLines(facts), checkedAt, checking, check: check.state, findings: findings.slice(0, 20) }
+  return { lines: privacyLines(facts), checkedAt, checking, check: check.state, findings: findings.slice(0, 20), ...(forget === undefined ? {} : { forget }) }
 }
 
 function messageOf(error: unknown): string {

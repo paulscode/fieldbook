@@ -3,6 +3,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import type { Intent } from '../shared/bridge.ts'
+import { isCommandTool } from '../shared/model.ts'
 import type { ApprovalItem, ContextChip, FileDiff, Item, NoticeItem, PanelSettings, PlanDecision, PlanItem, ProposedChange, QuestionItem, SummaryItem, TextItem, ThinkingItem, Todo, ToolItem, TurnChanges, UserItem } from '../shared/model.ts'
 import { changedText, count, duration, turnFigures } from '../shared/summary.ts'
 import { showControls } from '../shared/text.ts'
@@ -392,7 +393,7 @@ export function TodoList({ todos, label }: { todos: readonly Todo[]; label?: str
 // --- What waits for the person ---
 
 function approvalHeading(item: ApprovalItem): string {
-  const command = item.toolName === 'bash'
+  const command = isCommandTool(item.toolName)
   if (item.toolName.endsWith('__web_search')) return 'The agent asks to search the web'
   if (item.toolName.endsWith('__open_page')) return 'The agent asks to open a web page'
   if (item.toolName.startsWith('mcp__') || item.toolName.endsWith('_mcp_resource') || item.toolName.endsWith('_mcp_resources') || item.toolName.endsWith('_mcp_resource_templates')) return `The agent asks to use ${item.toolName} on your server`
@@ -487,7 +488,7 @@ export function approvalKey(event: { readonly key: string; readonly code: string
 function ApprovalCard({ item, send }: { item: ApprovalItem; send: Send }) {
   const headingId = useId()
   const card = useRef<HTMLDivElement>(null)
-  const command = item.toolName === 'bash'
+  const command = isCommandTool(item.toolName)
   const heading = approvalHeading(item)
   const answered =
     item.state === 'allowed'

@@ -1355,7 +1355,7 @@ class Draft {
       background: command !== undefined && args?.['run_in_background'] === true,
       change: call === undefined ? undefined : proposedChange(call.name, args),
       reason: said === undefined ? undefined : showControls(said),
-      changedFilesItRuns: command === undefined ? [] : changedFilesItRuns(command, this.#memory.changed).map(showControls),
+      changedFilesItRuns: command === undefined ? [] : changedFilesItRuns(command, this.#memory.changed, toolName === 'pwsh' ? 'pwsh' : 'bash').map(showControls),
       state,
       answerable: state === 'waiting' && joined && call !== undefined,
       confirmation,

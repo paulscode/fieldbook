@@ -33,7 +33,7 @@ export function needsUpdate(installed: string, wanted: string): Blocker {
   return {
     kind: 'needs-update',
     title: `This version of the extension needs DeepSeek Harness ${wanted}; Fieldbook's agent has ${installed}.`,
-    text: "Run the setup from the Fieldbook release that matches this extension (./setup.sh in its bundle): it installs that version beside the one you have. Fieldbook's update command does not move to another version yet. Then choose Check again.",
+    text: "Run the setup from the Fieldbook release that matches this extension (./setup.sh in its bundle, or setup.cmd on Windows): it installs that version beside the one you have. Fieldbook's update command does not move to another version yet. Then choose Check again.",
     details: [],
     actions: [CHECK_AGAIN, RUN_DOCTOR],
   }
@@ -43,7 +43,7 @@ export function untestedVersion(installed: string, wanted: string): Blocker {
   return {
     kind: 'untested-version',
     title: 'This combination has not been tested.',
-    text: `Fieldbook's agent has DeepSeek Harness ${installed}, and this version of the extension was tested with ${wanted} only. Install the extension that came with your Fieldbook, or the Fieldbook release that matches this extension (./setup.sh in its bundle). Then choose Check again.`,
+    text: `Fieldbook's agent has DeepSeek Harness ${installed}, and this version of the extension was tested with ${wanted} only. Install the extension that came with your Fieldbook, or the Fieldbook release that matches this extension (./setup.sh in its bundle, or setup.cmd on Windows). Then choose Check again.`,
     details: [],
     actions: [CHECK_AGAIN, RUN_DOCTOR],
   }

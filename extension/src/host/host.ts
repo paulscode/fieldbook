@@ -4,8 +4,10 @@
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, noFollowMethod, noFollowMethodFor, presetIdFor, readToken, saveConfig, serverTrustOf, shellQuote, stopAgent } from '@fieldbook/shared'
-import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, NestedGitNotice, NoFollowMethod, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
+import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, noFollowMethod, noFollowMethodFor, presetIdFor, readToken, saveConfig, serverTrustOf, stopAgent, ForgetError, forgetWindowsFolder } from '@fieldbook/shared'
+import { commandLine, notInstalledComment, sayFirst, terminalShell } from './terminal-text.ts'
+import type { TerminalShell } from './terminal-text.ts'
+import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, ForgetOutcome, NestedGitNotice, NoFollowMethod, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { chipKey, hasWebTools, isChat, MODES } from '../shared/model.ts'
 import { noIcons, showControls } from '../shared/text.ts'
@@ -21,6 +23,7 @@ import type {
   Mode,
   PanelNotice,
   PanelState,
+  PrivacyView,
   PlanDecision,
   ServerView,
   SessionStatus,
@@ -51,7 +54,7 @@ import type { InstallVerdict } from './install/find.ts'
 import { agentEnvironment } from './install/find.ts'
 import { directHealth, FirstRun, readSaved, setupEnvironment, whatExists } from './install/firstrun.ts'
 import type { Existing, SpawnSetup } from './install/firstrun.ts'
-import { addressReach, privacyView, readPrivacyFiles, runPrivacyCheck } from './privacy.ts'
+import { addressReach, offersForget, privacyView, readPrivacyFiles, runPrivacyCheck } from './privacy.ts'
 import type { AddressReach, PrivacyCheck, PrivacyFacts } from './privacy.ts'
 import type { OutcropHealth, OutcropPreset, OutcropStatus } from '@fieldbook/shared'
 import { ServerMonitor } from './outcrop/monitor.ts'
@@ -169,8 +172,13 @@ export interface HostEnvironment {
   openLink(href: string): Promise<void>
   /** VS Code's own proxy setting (`http.proxy`), with any user and password left out; `undefined` when none is set. */
   proxy(): string | undefined
-  /** A terminal with a command in it: run at once, or typed for the person to run. */
+  /**
+   * A terminal with a command in it: run at once, or typed for the person to run. The text is a POSIX shell's, or on
+   * Windows Windows PowerShell's (terminal-text.ts), which the terminal is there.
+   */
   terminal(name: string, text: string, run: boolean, env: Readonly<Record<string, string>>): void
+  /** The system the host runs on (the terminal's text and some words are its): this process's when left out. */
+  readonly platform?: NodeJS.Platform
   /** "Show details" of the first run: setup's own words, line by line, in an output channel of their own. */
   readonly setupDetails?: { line(text: string): void; show(): void }
   /** One of VS Code's commands: open a folder, manage trust, show the panel, or open Fieldbook's walkthrough. */
@@ -247,6 +255,8 @@ export interface HostSetup {
   readonly privacyCheck?: (paths: FieldbookPaths, env: NodeJS.ProcessEnv) => Promise<PrivacyCheck>
   /** Where the server's name leads, for the privacy panel (the default looks it up). */
   readonly addressReach?: (host: string) => Promise<AddressReach>
+  /** Windows' "Forget this folder", asked of the agent: forgetWindowsFolder unless given. */
+  readonly forgetFolder?: (paths: FieldbookPaths, folder: string) => Promise<ForgetOutcome>
 }
 
 /** What the panel changes of the agent's own settings (config.json), and how it restarts the agent to load them. */
@@ -365,6 +375,11 @@ const PLACEHOLDER = 'Ask Fieldbook…'
 export const EXPLAIN_PROMPT = 'Explain this code.'
 
 export class FieldbookHost {
+  /** The shell the terminal's text is written for. */
+  get #shell(): TerminalShell {
+    return terminalShell(this.#env.platform ?? process.platform)
+  }
+
   readonly #setup: HostSetup
   readonly #env: HostEnvironment
   readonly #listeners = new Set<(state: PanelState) => void>()
@@ -495,6 +510,8 @@ export class FieldbookHost {
   #linksFrom: OutcropHealth | undefined
   /** The privacy panel: whether it is open, and what it last read and checked. */
   readonly #privacy: { shown: boolean; facts: PrivacyFacts | undefined; checkedAt: number | undefined; checking: boolean } = { shown: false, facts: undefined, checkedAt: undefined, checking: false }
+  /** Windows' "Forget this folder" is under way. */
+  #forgetting = false
 
   constructor(setup: HostSetup) {
     this.#setup = setup
@@ -2209,13 +2226,13 @@ export class FieldbookHost {
         }
         this.#env.terminal(
           'Fieldbook setup',
-          paths !== undefined && (await this.#commandExists(paths)) ? `${shellQuote(paths.binLink)} setup` : "# Fieldbook's agent is not installed: unpack Fieldbook's setup bundle and run ./setup.sh in it (its README says how).",
+          paths !== undefined && (await this.#commandExists(paths)) ? commandLine(this.#shell, paths.binLink, ['setup']) : notInstalledComment(this.#shell),
           false,
           env,
         )
         return
       case 'update':
-        this.#env.terminal('Fieldbook update', paths === undefined ? 'fieldbook update' : `${shellQuote(paths.binLink)} update`, false, env)
+        this.#env.terminal('Fieldbook update', paths === undefined ? 'fieldbook update' : commandLine(this.#shell, paths.binLink, ['update']), false, env)
         return
       case 'runDoctor':
         this.runDoctor()
@@ -2258,6 +2275,9 @@ export class FieldbookHost {
       case 'checkPrivacy':
         await this.checkPrivacy()
         return
+      case 'forgetFolder':
+        await this.forgetFolder()
+        return
       case 'serverMenu':
         // The server menu opened: its status asked once, for the Model section (it is otherwise asked only while a
         // request runs), where the server offers a status.
@@ -2282,7 +2302,7 @@ export class FieldbookHost {
           await this.#beginFirstRun({ allowSwitch: true })
           return
         }
-        this.#env.terminal('Fieldbook setup', paths !== undefined && (await this.#commandExists(paths)) ? `${shellQuote(paths.binLink)} setup --pair --allow-switch on` : 'fieldbook setup --pair --allow-switch on', false, env)
+        this.#env.terminal('Fieldbook setup', paths !== undefined && (await this.#commandExists(paths)) ? commandLine(this.#shell, paths.binLink, ['setup', '--pair', '--allow-switch', 'on']) : 'fieldbook setup --pair --allow-switch on', false, env)
         return
       case 'pairAgain':
         // "How to grant it": the first run's server step, with web search on, only while the host says the token lacks it.
@@ -2290,7 +2310,7 @@ export class FieldbookHost {
           await this.#beginFirstRun({ webSearch: true })
           return
         }
-        this.#env.terminal('Fieldbook setup', paths !== undefined && (await this.#commandExists(paths)) ? `${shellQuote(paths.binLink)} setup --pair --web-search on` : 'fieldbook setup --pair --web-search on', false, env)
+        this.#env.terminal('Fieldbook setup', paths !== undefined && (await this.#commandExists(paths)) ? commandLine(this.#shell, paths.binLink, ['setup', '--pair', '--web-search', 'on']) : 'fieldbook setup --pair --web-search on', false, env)
         return
       case 'startAgent':
         // The person says to start it: stopped on purpose no longer, and the connection starts it.
@@ -2554,7 +2574,7 @@ export class FieldbookHost {
     if (await this.#beginFirstRun()) return
     const { paths } = this.#setup.paths(this.#env.settings().home)
     const home = this.#env.settings().home.trim()
-    const command = (await this.#commandExists(paths)) ? `${shellQuote(paths.binLink)} setup` : "# Fieldbook's agent is not installed: unpack Fieldbook's setup bundle and run ./setup.sh in it (its README says how)."
+    const command = (await this.#commandExists(paths)) ? commandLine(this.#shell, paths.binLink, ['setup']) : notInstalledComment(this.#shell)
     this.#env.terminal('Fieldbook setup', command, false, home === '' ? {} : { FIELDBOOK_HOME: home })
   }
 
@@ -2635,9 +2655,9 @@ export class FieldbookHost {
     const { paths } = this.#setup.paths(home)
     // What only VS Code knows goes with it: its own proxy setting, said first in the terminal and passed on.
     const proxy = this.#env.proxy()
-    const said = proxy === undefined ? '' : `printf '%s\\n' ${shellQuote(words.proxyNote(proxy, this.#monitor?.host))}; `
+    const said = proxy === undefined ? '' : sayFirst(this.#shell, words.proxyNote(proxy, this.#monitor?.host))
     const env: Record<string, string> = { ...(home === '' ? {} : { FIELDBOOK_HOME: home }), ...(proxy === undefined ? {} : { FIELDBOOK_VSCODE_PROXY: proxy }) }
-    this.#env.terminal('Fieldbook doctor', `${said}${shellQuote(paths.binLink)} doctor`, true, env)
+    this.#env.terminal('Fieldbook doctor', `${said}${commandLine(this.#shell, paths.binLink, ['doctor'])}`, true, env)
   }
 
   async dispose(): Promise<void> {
@@ -3324,7 +3344,7 @@ export class FieldbookHost {
       answeredSites: this.#blocker === undefined ? this.#sessionSites.view : undefined,
       network: this.#blocker === undefined ? siteViews(this.#siteQuestions, (cwd) => this.#siteHere(cwd), projection?.conversation.sessionId, (id) => this.#sessionName(id)) : [],
       firstRun: this.#firstRun?.view(),
-      privacyPanel: this.#privacy.shown ? privacyView(this.#privacy.facts, this.#privacy.checkedAt, this.#privacy.checking) : undefined,
+      privacyPanel: this.#privacy.shown ? privacyView(this.#privacy.facts, this.#privacy.checkedAt, this.#privacy.checking, this.#forgetView()) : undefined,
     }
   }
 
@@ -3457,6 +3477,52 @@ export class FieldbookHost {
       this.#notice(words.failedAction('privacy', `The privacy panel could not read Fieldbook's configuration: ${showControls(message(error))}`))
     } finally {
       this.#privacy.checking = false
+      this.#refresh()
+    }
+  }
+
+  /** "Forget this folder" in the Privacy panel, where it is offered (Windows' sandbox, a folder open). */
+  #forgetView(): PrivacyView['forget'] {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok' || !offersForget(this.#privacy.facts, folder.path)) return undefined
+    return { folder: showControls(folder.path), working: this.#forgetting }
+  }
+
+  /**
+   * Windows' "Forget this folder": what Fieldbook's sandbox was given in the open folder (the permission entry of its
+   * accounts' group, the Low label, the denials on .git and the protected names) taken back by the agent, which keeps
+   * the record of them, once VS Code's own dialog has said what it does. Not while a session runs there (the agent
+   * refuses it then). The next session in the folder gives them again.
+   */
+  async forgetFolder(): Promise<void> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok' || this.#forgetting || !offersForget(this.#privacy.facts, folder.path)) return
+    const sure = await this.#env.confirm(
+      `Take back what Fieldbook's sandbox was given in ${showControls(basename(folder.path) || folder.path)}?`,
+      `${showControls(folder.path)}\n\nFieldbook removes the permission its sandbox's accounts have there and the Low integrity label, and stops keeping .git and the protected files from them. Nothing in the folder is changed. The next session in this folder gives them again.`,
+      'Forget this folder',
+    )
+    if (!sure) return
+    this.#forgetting = true
+    this.#notices.delete('forget-folder')
+    this.#refresh()
+    try {
+      const { paths } = this.#setup.paths(this.#env.settings().home)
+      const outcome = await (this.#setup.forgetFolder ?? forgetWindowsFolder)(paths, folder.path)
+      const text =
+        outcome.kind === 'forgotten'
+          ? "Fieldbook's sandbox has nothing in this folder any more."
+          : outcome.kind === 'none'
+            ? "Fieldbook's sandbox had nothing in this folder to take back."
+            : `Fieldbook could not take back everything its sandbox had in this folder: ${showControls(outcome.problems.join(' '))} fieldbook uninstall tries again.`
+      this.#env.log.info(`Forget this folder (${folder.path}): ${outcome.kind}.`)
+      this.#notice({ id: 'forget-folder', tone: outcome.kind === 'incomplete' ? 'warning' : 'info', text, actions: [] })
+    } catch (error) {
+      const why = error instanceof ForgetError && error.code === 'not-running' ? "Fieldbook's agent is not running, and it keeps the record of what its sandbox was given: start a session, or choose Retry, then try again." : showControls(message(error))
+      this.#env.log.warn(`Forget this folder (${folder.path}) failed: ${message(error)}`)
+      this.#notice({ id: 'forget-folder', tone: 'warning', text: `The folder was not forgotten. ${why}`, actions: [] })
+    } finally {
+      this.#forgetting = false
       this.#refresh()
     }
   }

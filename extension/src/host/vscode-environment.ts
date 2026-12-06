@@ -7,6 +7,7 @@ import type { Problem } from './context/problems.ts'
 import { MAX_IMAGE_BYTES } from './context/images.ts'
 import type { HostEnvironment, HostSettings, ReviewFile } from './host.ts'
 import { WALKTHROUGH } from './host.ts'
+import { windowsSystemProgram } from './install/firstrun.ts'
 import { realPathOf } from './paths.ts'
 import { PERSON_ONLY, proxyShown, readSettings } from './settings.ts'
 
@@ -365,7 +366,9 @@ export class VsCodeEnvironment implements HostEnvironment {
 
   terminal(name: string, text: string, run: boolean, env: Readonly<Record<string, string>>): void {
     const folder = this.folder()
-    const terminal = vscode.window.createTerminal({ name, env: { ...env }, ...(folder.kind === 'ok' ? { cwd: folder.path } : {}) })
+    // Windows: Windows PowerShell, whatever the person's default terminal is (cmd, Git Bash): the text is its (terminal-text.ts).
+    const shell = process.platform === 'win32' ? { shellPath: windowsSystemProgram(process.env, 'WindowsPowerShell', 'v1.0', 'powershell.exe') } : {}
+    const terminal = vscode.window.createTerminal({ name, env: { ...env }, ...shell, ...(folder.kind === 'ok' ? { cwd: folder.path } : {}) })
     terminal.show()
     terminal.sendText(text, run)
   }

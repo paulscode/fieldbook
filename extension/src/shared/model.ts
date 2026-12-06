@@ -154,6 +154,8 @@ export type ActionId =
   | 'leaveFullAccess'
   /** Restart Fieldbook's agent, when nothing runs, so that it loads a change of its settings (web search, say). */
   | 'restartAgent'
+  /** Windows: take back what Fieldbook's sandbox was given in the open folder (the Privacy panel's "Forget this folder"). */
+  | 'forgetFolder'
   /** "Fieldbook: Manage Always-Allow Rules": VS Code's own list of the rules, to remove some. */
   | 'manageRules'
   /** Start a chat: a session with no tools. */
@@ -1073,6 +1075,17 @@ export interface FirstRunView {
   readonly leave?: string | undefined
 }
 
+/**
+ * The tools that run a command: dsh's bash, or on Windows its pwsh (Fieldbook's presets mount one of them, by system),
+ * with the same arguments (command, workdir, timeoutMs, run_in_background).
+ */
+export const COMMAND_TOOLS: readonly string[] = ['bash', 'pwsh']
+
+/** Whether a tool runs a command (COMMAND_TOOLS). */
+export function isCommandTool(name: string): boolean {
+  return COMMAND_TOOLS.includes(name)
+}
+
 // --- Privacy made visible (PLAN §4.10) ---
 
 /** One line of the privacy panel: what it is about, what is so, and a line under it, in a tone. */
@@ -1094,6 +1107,11 @@ export interface PrivacyView {
   /** The lockdown check's outcome: passed, failed (with `findings`), or could not run (with `findings` saying why). */
   readonly check: 'passed' | 'failed' | 'not-run' | 'unknown'
   readonly findings: readonly string[]
+  /**
+   * Windows: "Forget this folder", which takes back what Fieldbook's sandbox was given in the open folder (its
+   * permission entry and Low label); `working` while the agent does it. Not there where there is nothing to forget.
+   */
+  readonly forget?: { readonly folder: string; readonly working: boolean } | undefined
 }
 
 /** Everything the panel draws. */

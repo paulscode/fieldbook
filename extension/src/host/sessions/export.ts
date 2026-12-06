@@ -13,7 +13,7 @@
 // same events the panel draws, and leaves out what the panel folds away: the model's thinking, tool output.
 import { basename } from 'node:path'
 import type { ContextChip, Conversation, Item, SummaryItem, ToolItem } from '../../shared/model.ts'
-import { MODES } from '../../shared/model.ts'
+import { isCommandTool, MODES } from '../../shared/model.ts'
 import { turnFigures } from '../../shared/summary.ts'
 import { showControls } from '../../shared/text.ts'
 
@@ -59,7 +59,7 @@ function itemSection(item: Exclude<Item, ToolItem>): string | undefined {
     case 'text':
       return item.text.trim() === '' ? undefined : `### The agent\n\n${fenced(item.text.trim())}${item.interrupted ? '\n\n_(cut off: the turn was stopped here)_' : ''}`
     case 'approval': {
-      const what = item.toolName === 'bash' ? `run ${code(item.subject)}` : `change ${code(item.path ?? item.subject)}`
+      const what = isCommandTool(item.toolName) ? `run ${code(item.subject)}` : `change ${code(item.path ?? item.subject)}`
       const answer = item.state === 'allowed' ? 'allowed once' : item.state === 'denied' ? 'denied' : item.state === 'waiting' ? 'not answered yet' : 'no longer needed'
       return `_The agent asked to ${what}${item.fullAccess ? ' outside the sandbox' : ''}: ${answer}._`
     }
