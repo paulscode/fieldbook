@@ -4,6 +4,9 @@
 //
 //   <data>\node\node.exe cases.mjs [--sandbox fieldbook-sandbox] [--network ask|allow|...] [--only <case>] [--ui <hwnd>]
 //                                    [--file <probe.ps1> --args '<arguments, space-separated>']
+//                                    [--project <folder>] [--access <markers' folder>] [--session <dsh session ID>]
+// --access: the runner waits for the supervisor's markers of each folder's permissions (W3); --session: the command's
+// DSH_SESSION_ID, whose proxy file it reads with per-site and every-site (the proxy folder in the data folder).
 import { Buffer } from 'node:buffer'
 import { spawn, spawnSync } from 'node:child_process'
 import console from 'node:console'
@@ -22,7 +25,7 @@ const fb = join(home, 'AppData', 'Local', 'Fieldbook')
 const data = join(fb, 'data')
 const node = join(data, 'node', 'node.exe')
 const script = join(data, 'windows', 'fieldbook-sandbox.mjs')
-const project = join(home, 'proj')
+const project = option('--project', join(home, 'proj'))
 const other = join(home, 'other')
 const probes = 'C:\\fb-w1r\\probes'
 const ps51 = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
@@ -31,7 +34,14 @@ const FIXED = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc'
 const write = (...roots) => [...FIXED, '--tmpfs', '/tmp', ...roots.flatMap((root) => ['--bind', root, root])]
 
 function options(extra = {}) {
-  const value = { v: 1, account: sandbox, group: option('--group', 'fieldbook-sandboxes'), passwordFile: join(fb, 'config', `${sandbox}.dpapi`), node, koffi: join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'), network: option('--network', 'ask'), ...extra }
+  const network = option('--network', 'ask')
+  const access = option('--access', undefined)
+  const value = {
+    v: 1, account: sandbox, group: option('--group', 'fieldbook-sandboxes'), passwordFile: join(fb, 'config', `${sandbox}.dpapi`), node, koffi: join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'), network,
+    ...(network === 'per-site' || network === 'every-site' ? { proxy: { portsDir: join(data, 'proxy') } } : {}),
+    ...(access === undefined ? {} : { access: { dir: access } }),
+    ...extra,
+  }
   return Buffer.from(JSON.stringify(value)).toString('base64url')
 }
 const pwsh = (command, program = ps51) => [program, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${PREAMBLE}${command}`]
@@ -39,7 +49,8 @@ const pwsh = (command, program = ps51) => [program, '-NoLogo', '-NoProfile', '-N
 const probe = (file, ...rest) => [ps51, '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', `${probes}\\${file}`, ...rest]
 
 /** Runs the runner as dsh would; returns status, stdout, stderr, milliseconds. */
-function run(dshArgs, command, { opts = options(), input, env = process.env, cwd = project } = {}) {
+const session = option('--session', undefined)
+function run(dshArgs, command, { opts = options(), input, env = session === undefined ? process.env : { ...process.env, DSH_SESSION_ID: session }, cwd = project } = {}) {
   const started = Date.now()
   const result = spawnSync(node, [script, opts, ...dshArgs, '--', ...command], { cwd, env, input, encoding: 'utf8', windowsHide: true, timeout: 120000 })
   return { status: result.status, stdout: result.stdout, stderr: result.stderr, ms: Date.now() - started }

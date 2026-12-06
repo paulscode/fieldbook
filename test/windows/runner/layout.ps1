@@ -3,13 +3,17 @@
 # sandbox accounts' group that setup's elevated step made (sandbox-elevated.ps1 -Install).
 # Run elevated, after accounts.ps1 -Make and after the person has signed in once (their profile exists).
 #
-#   layout.ps1 -Make -Person fbperson-w2
+#   layout.ps1 -Make -Person fbperson-w2 [-FilesOnly]
 #   layout.ps1 -Remove -Person fbperson-w2
+#
+# -FilesOnly: the files and projects alone, none of the grants: the person's own Fieldbook makes those
+# (test/windows/acl/access.ts, with shared/src/windows/acl.ts, W3). Each project also gets what W3's checks look at: an
+# .envrc and a workspace file at the top, and a nested repository at pkg\sub.
 #
 # Takes from C:\Users\fbtest: fb-tools\node-v24.22.3-win-x64 (Node), fb-tools\PortableGit (copied to C:\fb-w1r\git,
 # machine-wide, as Git for Windows is), fb-w1r\pin\node_modules (the pinned dsh, installed with npm ci from the pin's
 # lockfile: koffi and its Windows binary are copied from it), fb-w1r\fieldbook-sandbox.mjs (the runner).
-param([switch]$Make, [switch]$Remove, [string]$Person = 'fbperson-w2', [string]$Group = 'fieldbook-sandboxes')
+param([switch]$Make, [switch]$Remove, [switch]$FilesOnly, [string]$Person = 'fbperson-w2', [string]$Group = 'fieldbook-sandboxes')
 $ErrorActionPreference = 'Stop'
 $sid = (Get-LocalUser $Person).SID.Value
 $home_ = (Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid).LocalPath
@@ -28,10 +32,11 @@ if ($Make) {
   # The person owns their folders (setup runs as them).
   icacls $fb /setowner $Person /T /C /Q | Out-Null
   # The accounts may read Fieldbook's Node, dsh and the runner, nothing else of the data folder.
-  foreach ($folder in "$data\node", "$data\dsh", "$data\windows") { icacls $folder /grant "${Group}:(OI)(CI)RX" /Q | Out-Null }
+  if (-not $FilesOnly) { foreach ($folder in "$data\node", "$data\dsh", "$data\windows") { icacls $folder /grant "${Group}:(OI)(CI)RX" /Q | Out-Null } }
   # And to see each folder on the way to them, which Node's realpath looks at (lstat): their attributes only (0x80,
   # not inherited), no listing. Without it, Node run as the account fails "EPERM: lstat C:\Users\<person>\AppData".
   foreach ($folder in "$home_\AppData", "$home_\AppData\Local", $fb, $data) {
+    if ($FilesOnly) { continue }
     $acl = Get-Acl $folder
     $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($Group, [Security.AccessControl.FileSystemRights]::ReadAttributes, 'None', 'None', 'Allow')))
     Set-Acl $folder $acl
@@ -49,6 +54,15 @@ if ($Make) {
     & $git init -q "$p\sub" 2>&1 | Out-Null
     & $git -C $p -c user.name=t -c user.email=t@t add src/a.txt 2>&1 | Out-Null
     & $git -C $p -c user.name=t -c user.email=t@t commit -qm first 2>&1 | Out-Null
+    if ($FilesOnly) {
+      Set-Content "$p\.envrc" 'export X=1'
+      Set-Content "$p\w3.code-workspace" '{}'
+      New-Item -ItemType Directory -Force "$p\pkg\sub" | Out-Null
+      & $git init -q "$p\pkg\sub" 2>&1 | Out-Null
+      icacls $p /setowner $Person /T /C /Q | Out-Null
+      "$name : $p (files only)"
+      continue
+    }
     icacls $p /setowner $Person /T /C /Q | Out-Null
     $projectSid = & "$data\node\node.exe" -e "import('file:///' + process.argv[1].replaceAll('\\','/')).then((m) => console.log(m.projectWriteSid(process.argv[2])))" "$data\windows\fieldbook-sandbox.mjs" $p
     # icacls refuses a SID no account has ("No mapping"); .NET takes any SID.

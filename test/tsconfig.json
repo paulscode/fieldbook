@@ -1,4 +1,4 @@
 {
   "extends": "../tsconfig.base.json",
-  "include": ["eval", "ci"]
+  "include": ["eval", "ci", "windows"]
 }
