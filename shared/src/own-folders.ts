@@ -22,7 +22,7 @@
 import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync } from 'node:fs'
 import { mkdir, open } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
-import { posix } from 'node:path'
+import { dirname, posix } from 'node:path'
 
 /** Fieldbook's folders as they were written, each with where the system had it when this process first named it, and when. */
 const noted = new Map<string, { readonly real: string; readonly at: number }>()
@@ -199,7 +199,8 @@ function opening(file: string, error: unknown): unknown {
  * @throws OwnFolderError when it is not such a file; what the file system said otherwise.
  */
 export async function openOwnFile(file: string, how: 'append' | 'replace', mode = 0o600, uid: number | undefined = process.getuid?.()): Promise<FileHandle> {
-  await makeOwnFolder(posix.dirname(file))
+  // The system's own dirname: a Windows path has no / in it.
+  await makeOwnFolder(dirname(file))
   let handle: FileHandle
   try {
     handle = await open(file, constants.O_WRONLY | constants.O_CREAT | NO_FOLLOW | (how === 'append' ? constants.O_APPEND : 0), mode)
@@ -219,7 +220,7 @@ export async function openOwnFile(file: string, how: 'append' | 'replace', mode 
 
 /** openOwnFile, for code that cannot wait (logs): a file descriptor, to close. */
 export function openOwnFileSync(file: string, how: 'append' | 'replace', mode = 0o600, uid: number | undefined = process.getuid?.()): number {
-  makeOwnFolderSync(posix.dirname(file))
+  makeOwnFolderSync(dirname(file))
   let fd: number
   try {
     fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | NO_FOLLOW | (how === 'append' ? constants.O_APPEND : 0), mode)

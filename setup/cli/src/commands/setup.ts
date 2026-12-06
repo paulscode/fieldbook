@@ -503,7 +503,8 @@ class Setup {
       if (found.kind === 'refused') {
         report.warn(`Fieldbook's sandbox cannot run here: ${found.why ?? ''}`, WINDOWS_WITHOUT_SANDBOX)
         this.#events({ type: 'sandbox', ok: false, headline: `Fieldbook's sandbox cannot run here: ${found.why ?? ''}` })
-      } else report.ok("This sign-in can run Fieldbook's sandbox (Secondary Logon, DPAPI, PowerShell)")
+      } else if (this.#options.dryRun) report.note("Would check that this sign-in can run Fieldbook's sandbox (Secondary Logon, DPAPI, PowerShell).")
+      else report.ok("This sign-in can run Fieldbook's sandbox (Secondary Logon, DPAPI, PowerShell)")
       return { nodePath, sandbox: found, dshIntact }
     }
     // macOS: its own sandbox, Fieldbook's profile tried in each setting and checked to be enforced (seatbelt.ts), with

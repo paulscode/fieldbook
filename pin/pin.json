@@ -29,7 +29,8 @@
       },
       "win-arm64": {
         "file": "node-v24.22.3-win-arm64.zip",
-        "sha256": "b3cc74a295b39d4f273271e96f58c06dd2b35757ca12abec64c7d0598b434f14"
+        "sha256": "b3cc74a295b39d4f273271e96f58c06dd2b35757ca12abec64c7d0598b434f14",
+        "filesSha256": "8ff687c7f4a7ac32c7fd1096943bd913b09ce32b4a9206482c86bd87c18e2624"
       },
       "win-x64": {
         "file": "node-v24.22.3-win-x64.zip",
