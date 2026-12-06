@@ -1,7 +1,8 @@
 import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmodSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { changeOf, isGitName, kindOfIdentity, looksLikeGitDir, moveAside, NestedGitWatch, QUARANTINE_README, quarantineName, readFolders, WatchBudget } from '../src/nested-git.ts'
+import { changeOf, isGitName, kindOfIdentity, looksLikeGitDir, moveAside, NestedGitWatch, openFolder, QUARANTINE_README, quarantineName, readFolders, WatchBudget } from '../src/nested-git.ts'
 import type { Degraded } from '../src/nested-git.ts'
 import { NestedGitGuard } from '../src/agent/nested-git-guard.ts'
 import type { NestedGitGuardOptions, NestedGitNotice } from '../src/agent/nested-git-guard.ts'
@@ -150,6 +151,15 @@ describe('readFolders', () => {
   it('stops at its limit of folders, and says it did not read them all', async () => {
     await mkdir(join(project, 'a', 'b', 'c'), { recursive: true })
     expect((await readFolders(project, { maxFolders: 2 })).complete).toBe(false)
+  })
+  it.skipIf(!MOVES || ROOT)('reads a folder made unreadable between its opening and its reading (a command\'s chmod 311), given back u+rx; not said to be unreadable', async () => {
+    await plant(join(project, 'hid', 'x', '.git'))
+    const read = await openFolder(project, 'hid/x', undefined, () => chmodSync(join(project, 'hid', 'x'), 0o311))
+    if (typeof read === 'string') throw new Error(`not read: ${read}`)
+    await read.handle?.close()
+    expect(read.entries.map((entry) => entry.name)).toEqual(['.git'])
+    expect(read.opened).toBe(true)
+    expect((await stat(join(project, 'hid', 'x'))).mode & 0o777).toBe(0o711)
   })
 })
 

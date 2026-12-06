@@ -217,7 +217,17 @@ export async function openFolder(folder: string, relative: string, method: NoFol
       opened = true
     }
     beforeRead?.(handle)
-    const entries = await readdir(insideHeld(handle), { withFileTypes: true })
+    let entries: Dirent[]
+    try {
+      entries = await readdir(insideHeld(handle), { withFileTypes: true })
+    } catch (error) {
+      // Read by its /proc name, it is opened anew, and its mode checked again: a command's chmod since it was opened
+      // (`chmod 311`) refuses that. Given back u+rx through what is held, it is read then.
+      if ((error as NodeJS.ErrnoException).code !== 'EACCES') throw error
+      await handle.chmod(((await handle.stat()).mode & 0o7777) | 0o500)
+      opened = true
+      entries = await readdir(insideHeld(handle), { withFileTypes: true })
+    }
     return { handle, key: folderKey(stats), entries, opened }
   } catch (error) {
     await handle.close().catch(() => undefined)
