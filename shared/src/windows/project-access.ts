@@ -19,7 +19,7 @@
 // with a new install), every recorded folder is granted again under the new SID and the old entries taken off
 // (reapplyAccess), at setup and when the supervisor finds the SID changed.
 import { readFile, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
 import { EMPTY_RECORD, grantProject, grantReads, plannedGrant, readPlan, refreshProject, removeProjectAccess, removeReads } from './acl.ts'
@@ -151,6 +151,19 @@ interface FolderState {
   work: Promise<void>
 }
 
+/** What a window's forget came to: the recorded folders it was about, and what could not be taken back. */
+export interface ForgetResult {
+  readonly folders: readonly string[]
+  readonly failed: readonly string[]
+}
+
+/** Whether one folder holds the other, or is it: by their names, as Windows compares them (no case, either slash). */
+function related(one: string, other: string): boolean {
+  const normal = (path: string): string => win32.normalize(path).replace(/\\+$/, '').toLowerCase()
+  const [a, b] = [normal(one), normal(other)]
+  return a === b || a.startsWith(`${b}\\`) || b.startsWith(`${a}\\`)
+}
+
 /** A folder's key: the same normal form as its SID's (case, a final backslash), so that one folder is one key. */
 function keyOf(folder: string): string {
   return projectWriteSid(folder)
@@ -211,43 +224,61 @@ export class WindowsProjectAccess {
    */
   async forget(folder: string): Promise<readonly string[]> {
     const outcome = await this.#forget(folder, false)
-    return outcome === 'busy' ? [] : outcome
+    return outcome === 'busy' ? [] : outcome.failed
   }
 
   /**
-   * The same, from a window's "Forget this folder": not while a session runs there (its commands would find the folder
-   * closed to them), as found in the folder's own queue, after whatever was under way for it.
-   * @returns what could not be taken back, or `busy`.
+   * A window's "Forget this folder": what was given in every recorded folder that holds this one or is inside it (a
+   * grant to a folder above covers this one too), each in its own queue, after whatever was under way for it. Not while
+   * a session runs in any of them (its commands would find the folder closed to them): `busy`, and nothing is taken
+   * back. A session that starts in one meanwhile keeps it: it is named in `failed`.
+   * @returns the recorded folders it was about, and what could not be taken back; or `busy`.
    */
-  forgetUnlessRunning(folder: string): Promise<readonly string[] | 'busy'> {
+  forgetUnlessRunning(folder: string): Promise<ForgetResult | 'busy'> {
     return this.#forget(folder, true)
   }
 
-  async #forget(folder: string, unlessRunning: boolean): Promise<readonly string[] | 'busy'> {
+  async #forget(folder: string, unlessRunning: boolean): Promise<ForgetResult | 'busy'> {
     const real = await this.#real(folder)
-    const state = this.#state(real)
-    let failed: string[] = []
-    let busy = false
-    await this.#queue(state, async () => {
-      if (unlessRunning && state.running.size > 0) {
-        busy = true
-        return
-      }
-      const keys = new Set([keyOf(folder), keyOf(real)])
-      const projects = this.#record.projects.filter((project) => keys.has(keyOf(project.folder)) || keys.has(keyOf(project.real)))
-      if (projects.length === 0) return
-      this.#ids ??= this.#options.ids()
-      const owners = await this.#ids.then((ids) => ids.accountSids ?? [], () => [])
-      const left: ProjectRecord[] = []
-      for (const project of projects) {
-        const problems = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record), owners)
-        if (problems.length > 0) left.push(project)
-        failed = [...failed, ...problems]
-        await rm(this.#markerFile(project.real), { force: true })
-      }
-      await this.#save({ ...this.#record, projects: [...this.#record.projects.filter((each) => !projects.includes(each)), ...left] })
-    })
-    return busy ? 'busy' : failed
+    // The window's: every recorded folder that holds this one or is inside it. Otherwise this folder alone.
+    const keys = new Set([keyOf(folder), keyOf(real)])
+    const matches = (project: ProjectRecord): boolean =>
+      unlessRunning ? [project.folder, project.real].some((each) => related(each, folder) || related(each, real)) : keys.has(keyOf(project.folder)) || keys.has(keyOf(project.real))
+    const projects = this.#record.projects.filter(matches)
+    if (unlessRunning && [...this.#folders.values()].some((state) => state.running.size > 0 && (related(state.real, real) || projects.some((project) => related(state.real, project.real))))) return 'busy'
+    // The folder's own queue too, where it has no record of its own: what was under way for it is done first.
+    const queues = projects.length === 0 ? [this.#state(real)] : [...new Map(projects.map((project) => [keyOf(project.real), this.#state(project.real)])).values()]
+    const failed: string[] = []
+    const folders: string[] = []
+    await Promise.all(
+      queues.map((state) =>
+        this.#queue(state, async () => {
+          const here = this.#record.projects.filter((project) => matches(project) && keyOf(project.real) === keyOf(state.real))
+          if (here.length === 0) return
+          if (unlessRunning && state.running.size > 0) {
+            failed.push(`a session began in ${state.real} meanwhile, so its permissions stay`)
+            return
+          }
+          try {
+            this.#ids ??= this.#options.ids()
+            const owners = await this.#ids.then((ids) => ids.accountSids ?? [], () => [])
+            const left: ProjectRecord[] = []
+            for (const project of here) {
+              folders.push(project.real)
+              const problems = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record), owners)
+              if (problems.length > 0) left.push(project)
+              failed.push(...problems)
+              await rm(this.#markerFile(project.real), { force: true })
+            }
+            await this.#save({ ...this.#record, projects: [...this.#record.projects.filter((each) => !here.includes(each)), ...left] })
+          } catch (error) {
+            // Said, never taken for done: the request answers with it.
+            failed.push(`${state.real}: ${messageOf(error)}`)
+          }
+        }),
+      ),
+    )
+    return { folders, failed }
   }
 
   /** What doctor should say: folders whose permissions could not all be set, or not all looked through. */

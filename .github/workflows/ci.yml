@@ -726,8 +726,9 @@ jobs:
           }
 
   vscode-windows:
-    # The extension's suites in VS Code on Windows (W5b): with the light jobs, as windows; not needed by the gate until
-    # it has been green twice (DECISIONS-AUTONOMOUS). On request, with windows and vscode both ticked. Besides the
+    # The extension's suites in VS Code on Windows (W5b): with the light jobs, as windows. Not among the gate's needs
+    # (a needed job that fails fails the gate) until it has been green twice (DECISIONS-AUTONOMOUS). On request, with
+    # windows and vscode both ticked. Besides the
     # suites as on Linux (their Windows forms where they differ: PowerShell in the terminal, setup.ps1), koffi is loaded
     # in VS Code's own extension host and a file is read through Windows' handle-relative calls with it.
     if: >-
@@ -767,7 +768,7 @@ jobs:
     # A pull request needs none by name, since which of its jobs run depends on its label and fork; where none of its
     # jobs ran (a label other than heavy-ci, a branch of this repository), the gate does not run either.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}
-    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, macos, windows, vscode-windows]
+    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, macos, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

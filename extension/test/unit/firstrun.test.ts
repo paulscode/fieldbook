@@ -7,8 +7,10 @@ import { join } from 'node:path'
 import { defaultConfig, fieldbookPaths, parseHealth, saveConfig, writeToken } from '@fieldbook/shared'
 import type { FieldbookPaths, OutcropHealth } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { checkLines, EVERY_SITE_DIALOG, FirstRun, PER_SITE_DIALOG, PLAIN_HTTP_DIALOG, readSaved, SWITCH_SCOPE_HOW, WEB_SEARCH_DIALOG, whatExists } from '../../src/host/install/firstrun.ts'
-import type { FirstRunEnvironment, Saved, SetupChild } from '../../src/host/install/firstrun.ts'
+import { ADMINISTRATOR_WORDS, checkLines, EVERY_SITE_DIALOG, spawnSetup, windowsTreeKillScript, FirstRun, PER_SITE_DIALOG, PLAIN_HTTP_DIALOG, readSaved, SWITCH_SCOPE_HOW, WEB_SEARCH_DIALOG, whatExists } from '../../src/host/install/firstrun.ts'
+import type { FirstRunEnvironment, Saved, SetupChild, SpawnSetupSystem } from '../../src/host/install/firstrun.ts'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import pin from '../../../pin/pin.json' with { type: 'json' }
 
 const TOKEN = 'lls_TESTTEST_0123456789abcdefghijklmnopqrstuv'
@@ -114,6 +116,26 @@ describe('the first run: installing', () => {
     expect(firstRun.view()).toMatchObject({ running: false, install: { state: 'done', already: false } })
     // What setup said goes to "Show details", line by line.
     expect(details).toContain('   ✓ Installed DeepSeek Harness 0.2.2-rc.5')
+  })
+
+  it("says Windows' administrator prompt is coming while setup waits on it, and no more once setup moves on", async () => {
+    const { firstRun, runs } = setup()
+    const installing = firstRun.install()
+    await settle()
+    const run = runs[0]
+    if (run === undefined) throw new Error('setup did not run')
+    run.out({ type: 'step', step: 1, title: 'This computer' })
+    run.out({ type: 'administrator', state: 'asking' })
+    expect(firstRun.view().install.doing).toBe(ADMINISTRATOR_WORDS)
+    // Setup's words meanwhile keep it said.
+    run.err('   ✓ Set up the sandbox')
+    expect(firstRun.view().install.doing).toBe(ADMINISTRATOR_WORDS)
+    run.out({ type: 'sandbox', ok: true, headline: "Fieldbook's sandbox is set up" })
+    run.out({ type: 'step', step: 2, title: "DeepSeek Harness and Fieldbook's core" })
+    expect(firstRun.view().install.doing).not.toBe(ADMINISTRATOR_WORDS)
+    run.exit(0)
+    await installing
+    expect(firstRun.view().install.doing).toBeUndefined()
   })
 
   it("ticks the step when setup was run before, and does not run it again", async () => {
@@ -462,5 +484,78 @@ describe('what exists', () => {
     expect((await whatExists(paths)).connected).toBe(false)
     await writeToken(paths.credentialsFile, TOKEN)
     expect((await whatExists(paths)).connected).toBe(true)
+  })
+})
+
+describe("setup on Windows, as the first run starts it", () => {
+  /** A stand-in for Windows PowerShell running setup.ps1, and for the PowerShell that ends its tree. */
+  function fakeWindows() {
+    const started: { command: string; args: readonly string[] }[] = []
+    let setupChild: (EventEmitter & { stdout: PassThrough; stderr: PassThrough; stdin: PassThrough; pid: number; exitCode: number | null; kill: () => boolean }) | undefined
+    const spawn = ((command: string, args: readonly string[]) => {
+      started.push({ command, args })
+      const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), pid: 4000 + started.length, exitCode: null as number | null, kill: () => true })
+      if (setupChild === undefined) setupChild = child
+      return child
+    }) as unknown as NonNullable<SpawnSetupSystem['spawn']>
+    const end = (code: number): void => {
+      if (setupChild === undefined) return
+      setupChild.exitCode = code
+      setupChild.emit('close', code, null)
+    }
+    return { spawn, started, child: () => setupChild, end }
+  }
+
+  it('runs setup.ps1 with Windows PowerShell by its full path, and reads its CR LF lines', async () => {
+    const fake = fakeWindows()
+    const run = spawnSetup('C:\\ext\\dist\\setup\\setup.sh', 'win32', { spawn: fake.spawn })(['--install-only', '--events'], { SystemRoot: 'C:\\Windows' }, 'TOKEN')
+    expect(fake.started[0]).toEqual({ command: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\ext\\dist\\setup\\setup.ps1', '--install-only', '--events'] })
+    const lines: string[] = []
+    run.onLine((stream, line) => lines.push(`${stream} ${line}`))
+    fake.child()?.stdout.write('{"type":"node","state":"ready"}\r\n{"type"')
+    fake.child()?.stdout.write(':"done","code":0}\r\n')
+    fake.child()?.stderr.write('setup.ps1: words\r\n')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(lines).toEqual(['out {"type":"node","state":"ready"}', 'out {"type":"done","code":0}', 'err setup.ps1: words'])
+    // The token went to its stdin, first.
+    expect(String(fake.child()?.stdin.read())).toBe('TOKEN\n')
+    fake.end(0)
+    expect(await run.exited).toBe(0)
+  })
+
+  it("stops by ending stdin first, then ends what is left of setup's tree but the agent; twice is once; a run that ends well meanwhile ended well", async () => {
+    const fake = fakeWindows()
+    const run = spawnSetup('C:\\s\\setup.sh', 'win32', { spawn: fake.spawn, graceMs: 20 })([], { SystemRoot: 'C:\\Windows' }, undefined)
+    const ended = new Promise((resolve) => fake.child()?.stdin.once('finish', resolve))
+    run.stop()
+    run.stop()
+    await ended
+    expect(fake.started).toHaveLength(1)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    // One PowerShell to end the tree, its script encoded: setup's PowerShell (still running) included, the agent not.
+    expect(fake.started).toHaveLength(2)
+    const killer = fake.started[1]
+    expect(killer?.args.slice(0, 3)).toEqual(['-NoProfile', '-NonInteractive', '-EncodedCommand'])
+    const script = Buffer.from(String(killer?.args[3]), 'base64').toString('utf16le')
+    expect(script).toContain('$root = 4001')
+    expect(script).toContain("agent (serve|launch)")
+    expect(script).toContain('$out.Add($root)')
+    fake.end(1)
+    expect(await run.exited).toBe(130)
+
+    // Ends well within the wait: 0, and nothing is ended.
+    const well = fakeWindows()
+    const second = spawnSetup('C:\\s\\setup.sh', 'win32', { spawn: well.spawn, graceMs: 20 })([], {}, undefined)
+    second.stop()
+    well.end(0)
+    expect(await second.exited).toBe(0)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(well.started).toHaveLength(1)
+  })
+
+  it("still ends what is left of the tree where setup's PowerShell has ended, never naming it again", () => {
+    expect(windowsTreeKillScript(42, new Date(0), false)).not.toContain('$out.Add($root)')
+    expect(windowsTreeKillScript(42, new Date(0), true)).toContain('$out.Add($root)')
+    expect(windowsTreeKillScript(42, new Date(0), true)).toContain('FromFileTimeUtc(116444736000000000)')
   })
 })

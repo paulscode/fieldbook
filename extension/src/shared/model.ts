@@ -1111,7 +1111,18 @@ export interface PrivacyView {
    * Windows: "Forget this folder", which takes back what Fieldbook's sandbox was given in the open folder (its
    * permission entry and Low label); `working` while the agent does it. Not there where there is nothing to forget.
    */
-  readonly forget?: { readonly folder: string; readonly working: boolean } | undefined
+  readonly forget?:
+    | {
+        readonly folder: string
+        readonly working: boolean
+        /**
+         * What the record of the folders' permissions says of it: given to the sandbox (`through` the recorded folder
+         * that holds it, or itself), only folders inside it, or nothing; `unknown` where the record cannot be read.
+         */
+        readonly grant: 'covers' | 'inside' | 'none' | 'unknown'
+        readonly through?: string | undefined
+      }
+    | undefined
 }
 
 /** Everything the panel draws. */

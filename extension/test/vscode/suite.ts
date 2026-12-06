@@ -577,7 +577,8 @@ const tests: [string, () => Promise<void>][] = [
       await vscode.commands.executeCommand('fieldbook.runDoctor')
       await until(() => vscode.window.terminals.some((terminal) => terminal.name === 'Fieldbook doctor'), 'the terminal')
       assert.equal(vscode.window.terminals.length, before + 1)
-      await until(() => existsSync(ran), 'the fieldbook command to run', 30_000)
+      // Written whole, not only made (cmd.exe makes the file, then writes it).
+      await until(() => existsSync(ran) && readFileSync(ran, 'utf8').trim() !== '', 'the fieldbook command to run', 30_000)
       assert.equal(readFileSync(ran, 'utf8').replace(/\r\n/g, '\n'), 'doctor\n')
       for (const terminal of vscode.window.terminals) terminal.dispose()
     },

@@ -179,7 +179,10 @@ async function launcherOf(supervisor: { command: string; args: string[] }, fail 
     script,
     `import { launchSupervisor } from ${JSON.stringify(client)}
 import { fieldbookPaths } from ${JSON.stringify(pathsModule)}
-if (${String(fail)}) process.exit(1)
+if (${String(fail)}) {
+  process.stderr.write('no koffi here\\n')
+  process.exit(1)
+}
 const pid = await launchSupervisor(fieldbookPaths(process.env), ${JSON.stringify(supervisor)})
 process.stdout.write('supervisor ' + pid + '\\n')
 `,
@@ -202,10 +205,13 @@ describe('a client that starts the supervisor through its launcher (a VS Code wi
     await expect(readFile(paths.agentLog, 'utf8')).resolves.toBe('')
   })
 
-  it('counts a launcher that ended without naming a supervisor as one gone, and says so in the end', async () => {
+  it('counts a launcher that ended without naming a supervisor as one gone, and says what it said in the end', async () => {
     const { count, ...supervisor } = await standIn(0)
     const launcher = await launcherOf(supervisor, true)
-    await expect(findOrStartAgent(paths, { supervisor: { ...launcher, env: { ...process.env, FIELDBOOK_HOME: root } }, client: 'vscode', lease: 'none', timeoutMs: 60_000 })).rejects.toMatchObject({ code: 'start-failed' })
+    await expect(findOrStartAgent(paths, { supervisor: { ...launcher, env: { ...process.env, FIELDBOOK_HOME: root } }, client: 'vscode', lease: 'none', timeoutMs: 60_000 })).rejects.toMatchObject({
+      code: 'start-failed',
+      message: expect.stringContaining('Its launcher said: no koffi here'),
+    })
     expect(await startsIn(count)).toBe(0)
   })
 })

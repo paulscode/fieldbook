@@ -26,12 +26,15 @@ import { keepStdioFromChildren } from '../windows/acl-native.ts'
  * install.json names; where that cannot be done, the supervisor gets them, and a reader of this process's output waits
  * for the agent to stop.
  */
-async function keepOwnStdio(paths: Pick<FieldbookPaths, 'installJson'>): Promise<void> {
+async function keepOwnStdio(paths: Pick<FieldbookPaths, 'installJson'>): Promise<string | undefined> {
   try {
     const install = await readInstall(paths.installJson)
-    if (install !== undefined) keepStdioFromChildren(koffiFolderOf(install.dsh.root))
-  } catch {
+    if (install === undefined) return `${paths.installJson} is not there`
+    keepStdioFromChildren(koffiFolderOf(install.dsh.root))
+    return undefined
+  } catch (error) {
     // As said above.
+    return error instanceof Error ? error.message.split('\n')[0] : String(error)
   }
 }
 
@@ -145,7 +148,7 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
     if (status.state === 'failed') await askControl(files.socket, { type: 'stop', force: true }).catch(() => undefined)
     await waitForExit(status.supervisorPid, 30_000)
   }
-  let started: { readonly exited: boolean } | undefined
+  let started: { readonly exited: boolean; readonly said?: string } | undefined
   let starts = 0
   let goneSince: number | undefined
   /** A supervisor is alive that does not answer the status in time: busy, or paused. */
@@ -178,7 +181,7 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
     } else {
       // The supervisors started here stopped, and nothing answers: the last did not get as far as the socket.
       goneSince ??= Date.now()
-      if (Date.now() - goneSince > 3000) throw new AgentError('start-failed', `The agent stopped while it was starting. Its log is ${files.log}.`)
+      if (Date.now() - goneSince > 3000) throw new AgentError('start-failed', `The agent stopped while it was starting. Its log is ${files.log}.${started?.said === undefined || started.said === '' ? '' : ` Its launcher said: ${started.said}`}`)
     }
     if (Date.now() > deadline) {
       const seconds = Math.round(timeoutMs / 1000)
@@ -233,7 +236,7 @@ async function signIn(files: AgentFiles, status: AgentStatus, options: Pick<Find
 }
 
 /** Start the supervisor in a session of its own, its output going to the agent's log; or have its launcher start it. */
-async function startSupervisor(files: AgentFiles, options: FindOrStartOptions, paths: Pick<FieldbookPaths, 'installJson'>): Promise<{ readonly exited: boolean }> {
+async function startSupervisor(files: AgentFiles, options: FindOrStartOptions, paths: Pick<FieldbookPaths, 'installJson'>): Promise<{ readonly exited: boolean; readonly said?: string }> {
   // What the supervisor would refuse, refused here first, so that the message is the reason and not "it stopped".
   const tooLong = socketPathProblem(files.socket)
   if (tooLong !== undefined) throw new AgentError('start-failed', tooLong)
@@ -258,9 +261,14 @@ async function startSupervisor(files: AgentFiles, options: FindOrStartOptions, p
  * too, which starts it through `fieldbook agent launch` instead).
  * @returns its process ID, where it started.
  */
-async function spawnSupervisor(files: AgentFiles, paths: Pick<FieldbookPaths, 'installJson'>, supervisor: Pick<SupervisorCommand, 'command' | 'args'>, env: NodeJS.ProcessEnv, onExit: () => void): Promise<number | undefined> {
-  // Windows: none of this process's handles are to go to the supervisor too (keepStdioFromChildren).
-  if (process.platform === 'win32') await keepOwnStdio(paths)
+async function spawnSupervisor(files: AgentFiles, paths: Pick<FieldbookPaths, 'installJson'>, supervisor: Pick<SupervisorCommand, 'command' | 'args'>, env: NodeJS.ProcessEnv, onExit: () => void, { mustKeepStdio = false }: { mustKeepStdio?: boolean } = {}): Promise<number | undefined> {
+  // Windows: none of this process's handles are to go to the supervisor too (keepStdioFromChildren). The launcher
+  // refuses where it cannot: its output is a pipe its window reads, which the supervisor would hold for as long as it
+  // runs; the CLI goes on (a reader of its output then waits for the agent to stop).
+  if (process.platform === 'win32') {
+    const problem = await keepOwnStdio(paths)
+    if (problem !== undefined && mustKeepStdio) throw new Error(`its launcher's handles could not be kept from it (${problem}), and it is not started with them. Run fieldbook doctor, or fieldbook setup.`)
+  }
   // Not through a link at its name, nor into a file that is not a plain one of this user's (own-folders.ts).
   const log = await openOwnFile(files.log, 'append')
   try {
@@ -289,7 +297,7 @@ async function spawnSupervisor(files: AgentFiles, paths: Pick<FieldbookPaths, 'i
 export async function launchSupervisor(paths: FieldbookPaths, supervisor: Pick<SupervisorCommand, 'command' | 'args'>): Promise<number | undefined> {
   const files = agentFiles(paths)
   await makeRunFolder(files.runDir)
-  return spawnSupervisor(files, paths, supervisor, process.env, () => undefined)
+  return spawnSupervisor(files, paths, supervisor, process.env, () => undefined, { mustKeepStdio: true })
 }
 
 /** The longest a launcher may take to start the supervisor and end. */
@@ -300,16 +308,22 @@ const LAUNCHER_TIMEOUT_MS = 30_000
  * of this process's to give it. Gone, as findOrStartAgent counts it, once the launcher ended without naming the
  * supervisor, or the supervisor it named has ended.
  */
-function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEnv): { readonly exited: boolean } {
+function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEnv): { readonly exited: boolean; readonly said: string } {
   let ended = false
   let pid: number | undefined
   let said = ''
-  const child = spawn(launcher.command, [...launcher.args], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env })
+  let complaint = ''
+  // Its error output too, kept short: what findOrStartAgent says if the agent never comes.
+  const child = spawn(launcher.command, [...launcher.args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env })
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', (chunk: string) => {
     if (said.length < 1000) said += chunk
     const found = /^supervisor (\d+)\r?$/m.exec(said)
     if (found !== null && isPid(Number(found[1]))) pid = Number(found[1])
+  })
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', (chunk: string) => {
+    if (complaint.length < 1024) complaint = (complaint + chunk).slice(0, 1024)
   })
   const timer = setTimeout(() => child.kill(), LAUNCHER_TIMEOUT_MS)
   timer.unref?.()
@@ -318,14 +332,23 @@ function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEn
     ended = true
   }
   child.once('close', finish)
-  // Its output's end, not only its own: a supervisor that has the launcher's pipe after all (no koffi to clear it)
-  // would hold 'close' back for as long as it runs.
+  // Its output's end, not only its own: a supervisor that held the launcher's pipes after all would hold 'close' back
+  // for as long as it runs.
   child.once('exit', () => setTimeout(finish, 2000).unref?.())
-  child.once('error', finish)
+  child.once('error', (error) => {
+    complaint ||= error.message
+    finish()
+  })
   return {
+    // The supervisor by its process ID alone: an ID reused by another process within the start's wait would count as
+    // the supervisor still alive, and the wait would end in its timeout rather than a second start. Windows' process
+    // identity (start times, on the windows-watch branch) can pair the ID with its start time once both are in.
     get exited(): boolean {
       if (!ended) return false
       return pid === undefined || !isAlive(pid)
+    },
+    get said(): string {
+      return complaint.replace(/\s+/g, ' ').trim()
     },
   }
 }

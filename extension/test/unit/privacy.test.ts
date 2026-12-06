@@ -5,9 +5,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defaultConfig, fieldbookPaths } from '@fieldbook/shared'
-import type { FieldbookConfig, InstallRecord } from '@fieldbook/shared'
+import type { AccessRecord, FieldbookConfig, InstallRecord } from '@fieldbook/shared'
 import { describe, expect, it } from 'vitest'
-import { addressReach, offersForget, privacyLines, privacyView, runPrivacyCheck } from '../../src/host/privacy.ts'
+import { addressReach, offersForget, privacyLines, privacyView, runPrivacyCheck, windowsGrantOf } from '../../src/host/privacy.ts'
 import type { PrivacyFacts } from '../../src/host/privacy.ts'
 
 const INSTALL: InstallRecord = { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g' }, sandbox: { bwrap: '/usr/bin/bwrap', extraSockets: [] } }
@@ -124,8 +124,20 @@ describe('the privacy panel', () => {
     expect(offersForget(facts({ install: WIN, platform: 'win32' }), undefined)).toBe(false)
     expect(offersForget(facts({ install: { ...WIN, sandbox: null }, platform: 'win32' }), 'C:\\p')).toBe(false)
     expect(offersForget(facts({ platform: 'linux' }), '/p')).toBe(false)
-    expect(privacyView(facts({ install: WIN, platform: 'win32' }), 1, false, { folder: 'C:\\p', working: false }).forget).toEqual({ folder: 'C:\\p', working: false })
+    expect(privacyView(facts({ install: WIN, platform: 'win32' }), 1, false, { folder: 'C:\\p', working: false, grant: 'covers' }).forget).toEqual({ folder: 'C:\\p', working: false, grant: 'covers' })
     expect(privacyView(facts(), 1, false).forget).toBeUndefined()
+  })
+
+  it("reads from the record of the folders' permissions whether the sandbox may write in the open folder", () => {
+    const project = (folder: string, real = folder) => ({ folder, real }) as unknown as AccessRecord['projects'][number]
+    const record = (...projects: AccessRecord['projects']): AccessRecord => ({ v: 1, projects, reads: [] })
+    expect(windowsGrantOf(record(project('C:\\Users\\you\\work')), ['c:\\users\\YOU\\work\\app'])).toEqual({ kind: 'covers', through: 'C:\\Users\\you\\work' })
+    expect(windowsGrantOf(record(project('C:\\Users\\you\\work\\')), ['C:\\Users\\you\\work'])).toMatchObject({ kind: 'covers' })
+    // The open folder by a short name; the record by Windows' long one.
+    expect(windowsGrantOf(record(project('C:\\Users\\you\\A long name')), ['C:\\Users\\you\\ALONGN~1', 'C:\\Users\\you\\A long name'])).toMatchObject({ kind: 'covers' })
+    expect(windowsGrantOf(record(project('C:\\Users\\you\\work\\app'), project('C:\\Users\\you\\work\\lib')), ['C:\\Users\\you\\work'])).toEqual({ kind: 'inside', count: 2 })
+    expect(windowsGrantOf(record(project('C:\\Users\\you\\workshop')), ['C:\\Users\\you\\work'])).toEqual({ kind: 'none' })
+    expect(windowsGrantOf(record(), ['C:\\p'])).toEqual({ kind: 'none' })
   })
 
   it('says, in every line the check covers, that a check that failed does not vouch for it, and what it found', () => {

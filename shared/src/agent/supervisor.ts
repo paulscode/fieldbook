@@ -45,7 +45,7 @@
 import type { ChildProcess } from 'node:child_process'
 import { rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { dirname, join, win32 } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { writeFileAtomic } from '../atomic.ts'
 import { readCookieSecret, removeCookieSecret } from '../credentials.ts'
@@ -65,7 +65,7 @@ import type { CheckResult, DshProgram, VerifyRunning } from './dsh.ts'
 import { agentFiles, isCurrentRecord, readAgentRecord, writeAgentRecord } from './files.ts'
 import { HomeWatch, homeFingerprint, refusedName, SETTLE_MS, waitForDshWrite, watchedFolders } from './home-watch.ts'
 import type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './files.ts'
-import { PinFilesError, readInstall, resolveDshLauncher } from './install.ts'
+import { isWindowsSandboxRecord, PinFilesError, readInstall, resolveDshLauncher } from './install.ts'
 import type { AgentsHome } from './launch.ts'
 import { liveLeases, removeTimedLeases } from './leases.ts'
 import { withLock } from './lock.ts'
@@ -87,6 +87,7 @@ import { throughProxy } from '../config.ts'
 import { isSeatbeltRunner } from '../seatbelt-runner.ts'
 import { currentUserSid, localAccountSid, localGroupSid, nativeAclBackend } from '../windows/acl-native.ts'
 import { WINDOWS_FORGET_REQUEST, WindowsProjectAccess } from '../windows/project-access.ts'
+import { windowsForgetHandler } from '../windows/forget.ts'
 import { readWindowsProxyPort } from '../windows/proxy-port.ts'
 import { isWindowsRunner, WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT } from '../windows/runner.ts'
 import { PROXY_PORT_UNKNOWN_MESSAGE, proxyPortTakenMessage } from '../windows/wording.ts'
@@ -1164,25 +1165,16 @@ class Supervisor {
       ...this.#networkHandlers(),
       ...this.#checkpoints.nestedGit.handlers(),
       // A window's "Forget this folder" (Windows): what Fieldbook gave its sandbox in the folder, taken back.
-      [WINDOWS_FORGET_REQUEST]: async (request) => this.#windowsForget(request),
+      [WINDOWS_FORGET_REQUEST]: windowsForgetHandler({
+        access: () => this.#windowsAccess,
+        hasWindowsSandbox: async () => {
+          const install = await readInstall(this.#options.paths.installJson).catch(() => undefined)
+          return install?.sandbox !== undefined && install.sandbox !== null && isWindowsSandboxRecord(install.sandbox)
+        },
+      }),
     }
   }
 
-  /**
-   * `windows-forget {folder}`: take back the sandbox's permissions in a folder (WindowsProjectAccess.forget), not while
-   * a session runs there. `none` where this agent has no Windows sandbox (nothing was given).
-   */
-  async #windowsForget(request: Readonly<Record<string, unknown>>): Promise<ControlAnswer> {
-    const folder = request['folder']
-    if (typeof folder !== 'string' || folder.length === 0 || folder.length > 32_767 || !win32.isAbsolute(folder) || folder.includes('\0')) {
-      throw new ControlRefusal('bad-request', 'The folder to forget is named by its full path.')
-    }
-    const access = this.#windowsAccess
-    if (access === undefined) return { outcome: 'none', problems: [] }
-    const outcome = await access.forgetUnlessRunning(folder)
-    if (outcome === 'busy') throw new ControlRefusal('busy', 'A session is running in this folder: stop it, then forget the folder.')
-    return { outcome: outcome.length === 0 ? 'forgotten' : 'incomplete', problems: outcome.slice(0, 20) }
-  }
 
   /** The network requests, each answered by whatever proxy there is when it comes: none until dsh is first ready with one. */
   #networkHandlers(): Record<string, ControlHandler> {

@@ -224,7 +224,10 @@ describe('"Forget this folder" in the privacy panel (Windows)', () => {
       // Paths as this system writes them (install.json is read here): what matters is the Windows sandbox's record.
       writeFileSync(paths.installJson, JSON.stringify({ version: 1, node: { path: '/n/node.exe', version: '24.22.3' }, dsh: { root: '/d', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g.mjs' }, sandbox: { windowsRunner: '/r.mjs', koffi: '/k', groupSid: 'S-1-5-21-1-2-3-1001' } }))
       const asked: string[] = []
-      let outcome: ForgetOutcome | Error = { kind: 'forgotten' }
+      let outcome: ForgetOutcome | Error = { kind: 'forgotten', folders: ['C:\\Users\\you\\project'] }
+      // The supervisor's record of the folders' permissions: this folder was given to the sandbox.
+      mkdirSync(paths.stateDir, { recursive: true })
+      writeFileSync(join(paths.stateDir, 'windows-access.json'), JSON.stringify({ v: 1, projects: [{ folder: 'C:\\Users\\you\\project', real: 'C:\\Users\\you\\project' }], reads: [] }))
       const h = harness({
         platform: 'win32',
         folder: 'C:\\Users\\you\\project',
@@ -241,7 +244,7 @@ describe('"Forget this folder" in the privacy panel (Windows)', () => {
       })
       await h.host.start()
       await h.host.showPrivacy(true)
-      expect(h.host.state.privacyPanel?.forget).toEqual({ folder: 'C:\\Users\\you\\project', working: false })
+      expect(h.host.state.privacyPanel?.forget).toEqual({ folder: 'C:\\Users\\you\\project', working: false, grant: 'covers', through: 'C:\\Users\\you\\project' })
       // No, in VS Code's dialog: nothing asked of the agent.
       await h.host.handle({ type: 'action', action: 'forgetFolder' })
       expect(h.dialogs.at(-1)?.action).toBe('Forget this folder')
@@ -249,7 +252,10 @@ describe('"Forget this folder" in the privacy panel (Windows)', () => {
       h.answer = true
       await h.host.handle({ type: 'action', action: 'forgetFolder' })
       expect(asked).toEqual(['C:\\Users\\you\\project'])
-      expect(h.host.state.notices.find((notice) => notice.id === 'forget-folder')?.text).toBe("Fieldbook's sandbox has nothing in this folder any more.")
+      expect(h.host.state.notices.find((notice) => notice.id === 'forget-folder')?.text).toBe("Fieldbook's sandbox has nothing in this folder any more (C:\\Users\\you\\project).")
+      outcome = new ForgetError('not-ready', 'not read yet')
+      await h.host.handle({ type: 'action', action: 'forgetFolder' })
+      expect(h.host.state.notices.find((notice) => notice.id === 'forget-folder')?.text).toContain('has not read its record')
       outcome = new ForgetError('busy', 'A session is running in this folder: stop it, then forget the folder.')
       await h.host.handle({ type: 'action', action: 'forgetFolder' })
       expect(h.host.state.notices.find((notice) => notice.id === 'forget-folder')).toMatchObject({ tone: 'warning', text: 'The folder was not forgotten. A session is running in this folder: stop it, then forget the folder.' })

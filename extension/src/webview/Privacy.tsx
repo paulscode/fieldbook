@@ -84,11 +84,30 @@ export function Privacy({ view, send }: { view: PrivacyView; send: (intent: Inte
             <dt>This folder</dt>
             <dd>
               <span className="privacy-detail muted">
-                Fieldbook’s sandbox may write in <bdi>{view.forget.folder}</bdi> while Fieldbook is installed. Forgetting the folder takes that back now; the next session here gives it again.
+                {view.forget.grant === 'covers' ? (
+                  <>
+                    Fieldbook’s sandbox may write in <bdi>{view.forget.folder}</bdi>
+                    {view.forget.through !== undefined && view.forget.through.toLowerCase() !== view.forget.folder.toLowerCase() ? (
+                      <>
+                        {' '}
+                        (given through <bdi>{view.forget.through}</bdi>, which holds it)
+                      </>
+                    ) : null}{' '}
+                    while Fieldbook is installed. Forgetting the folder takes that back now; the next session here gives it again.
+                  </>
+                ) : view.forget.grant === 'inside' ? (
+                  'Fieldbook’s sandbox was given folders inside this one. Forgetting the folder takes that back now.'
+                ) : view.forget.grant === 'none' ? (
+                  'Fieldbook’s sandbox has not been given this folder: no session has run in it, or it was forgotten.'
+                ) : (
+                  'Fieldbook’s record of what its sandbox was given could not be read here. Where a session has run in this folder, its sandbox may write in it; forgetting the folder takes that back.'
+                )}
               </span>{' '}
-              <button type="button" className="secondary" aria-disabled={view.forget.working} onClick={() => (view.forget?.working === true ? undefined : send({ type: 'action', action: 'forgetFolder' }))}>
-                {view.forget.working ? 'Forgetting…' : 'Forget this folder'}
-              </button>
+              {view.forget.grant === 'none' ? null : (
+                <button type="button" className="secondary" aria-disabled={view.forget.working} onClick={() => (view.forget?.working === true ? undefined : send({ type: 'action', action: 'forgetFolder' }))}>
+                  {view.forget.working ? 'Forgetting…' : 'Forget this folder'}
+                </button>
+              )}
             </dd>
           </div>
         ) : null}

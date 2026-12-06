@@ -83,6 +83,37 @@ describe('the changed files a PowerShell command runs (Windows, the pwsh tool)',
     expect(changedFilesItRuns('git commit -m x', ['.git\\hooks\\pre-commit'], 'pwsh')).toEqual(['.git\\hooks\\pre-commit'])
   })
 
+  it('names a script run without its extension, as written, in any case and with either slash', () => {
+    for (const command of ['.\\build', '& ./tools/gen', 'cmd /c build', 'Start-Process build', '& .\\TOOLS\\Gen.ps1']) {
+      expect(changedFilesItRuns(command, ['build.ps1', 'build.bat', 'tools/gen.ps1', 'other.ps1'], 'pwsh'), command).not.toEqual([])
+    }
+    expect(changedFilesItRuns('.\\build', ['build.ps1', 'build.bat', 'rebuild.ps1'], 'pwsh')).toEqual(['build.bat', 'build.ps1'])
+    expect(changedFilesItRuns('& ./tools/gen', ['tools/gen.ps1', 'gen.ps1x'], 'pwsh')).toEqual(['tools/gen.ps1'])
+  })
+
+  it('takes the program after an assignment written without spaces', () => {
+    expect(programsOf('$x=npm install', 0, 'pwsh')).toEqual(['npm'])
+    expect(changedFilesItRuns('$out=NPM install', ['package.json'], 'pwsh')).toEqual(['package.json'])
+  })
+
+  it("matches the rules' files without case", () => {
+    expect(changedFilesItRuns('make', ['MAKEFILE', 'Package.JSON'], 'pwsh')).toEqual(['MAKEFILE'])
+    expect(changedFilesItRuns('npm test', ['Package.JSON'], 'pwsh')).toEqual(['Package.JSON'])
+  })
+
+  it('names every changed file when a command line is handed on encoded, which cannot be read', () => {
+    for (const flag of ['-EncodedCommand', '-e', '-ec', '-enc']) {
+      expect(changedFilesItRuns(`pwsh ${flag} ZQBjAGgAbwA=`, ['a.ps1', 'b.txt'], 'pwsh'), flag).toEqual(['a.ps1', 'b.txt'])
+    }
+    expect(changedFilesItRuns('powershell -NoProfile -ec ZQBjAGgAbwA=', ['x.json'], 'pwsh')).toEqual(['x.json'])
+  })
+
+  it('compares whole path components: .\\data.ps1 does not name a.ps1', () => {
+    expect(changedFilesItRuns('& .\\data.ps1', ['a.ps1', 'data.ps1'], 'pwsh')).toEqual(['data.ps1'])
+    expect(changedFilesItRuns('Get-Content mydata.json', ['data.json'], 'pwsh')).toEqual([])
+    expect(changedFilesItRuns('Get-Content sub\\data.json', ['data.json'], 'pwsh')).toEqual(['data.json'])
+  })
+
   it('reads bash commands as before', () => {
     expect(changedFilesItRuns('& .\\build.ps1', ['build.ps1'])).toEqual(['build.ps1'])
     expect(programsOf('NPM test')).toEqual(['NPM'])

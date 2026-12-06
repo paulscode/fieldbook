@@ -1,6 +1,6 @@
 // The supervisor's keeper of the Windows sandbox's project permissions (src/windows/project-access.ts), with the
 // permissions in memory: the markers the runner waits on, the record, taking back. Windows' own side: test/windows/acl/.
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { aclText, parseSddl } from '../src/windows/acl.ts'
@@ -231,6 +231,58 @@ describe("the review's cases", () => {
     expect(access.record.projects).toEqual([])
     expect(backend.state.get(PROJECT)).toBe(BEFORE)
     expect(backend.state.get(OTHER)).toBe(BEFORE)
+  })
+
+  it("a window's forget: refused while a session runs in the folder, one that holds it or one inside it; then every related recorded folder", async () => {
+    const SUB = `${PROJECT}\\app`
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [SUB]: BEFORE, [`${SUB}\\.git`]: BEFORE, [OTHER]: BEFORE, [`${OTHER}\\.git`]: BEFORE })
+    const { access, marker } = keeper(backend)
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.started(OTHER, 's2')
+    await access.stopped(OTHER, 's2')
+    // A session runs in the folder that holds it: refused, and nothing taken back.
+    expect(await access.forgetUnlessRunning(SUB)).toBe('busy')
+    expect(await access.forgetUnlessRunning(PROJECT.toUpperCase())).toBe('busy')
+    expect(backend.state.get(PROJECT)).not.toBe(BEFORE)
+    await access.stopped(PROJECT, 's1')
+    // Opened by a folder inside the recorded one: the grant above is what covers it, and is taken back. OTHER stays.
+    expect(await access.forgetUnlessRunning(SUB)).toEqual({ folders: [PROJECT], failed: [] })
+    expect(backend.state.get(PROJECT)).toBe(BEFORE)
+    expect(marker(PROJECT)).toBeUndefined()
+    expect(access.record.projects.map((project) => project.real)).toEqual([OTHER])
+    // Nothing recorded for it, one that holds it, or one inside it.
+    expect(await access.forgetUnlessRunning('C:\\Users\\you\\elsewhere')).toEqual({ folders: [], failed: [] })
+  })
+
+  it("a window's forget says what failed, never forgotten: an error while taking back is in failed", async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access } = keeper(backend)
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.stopped(PROJECT, 's1')
+    backend.read = async () => {
+      throw new Error('the disk went away')
+    }
+    backend.write = async () => {
+      throw new Error('the disk went away')
+    }
+    const outcome = await access.forgetUnlessRunning(PROJECT)
+    expect(outcome).not.toBe('busy')
+    expect(outcome === 'busy' ? [] : outcome.failed).not.toEqual([])
+    expect(access.record.projects.map((project) => project.real)).toEqual([PROJECT])
+  })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)("a window's forget whose work throws (the record cannot be written) says so in failed", async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access, stateDir } = keeper(backend)
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.stopped(PROJECT, 's1')
+    chmodSync(stateDir, 0o500)
+    cleanup.unshift(() => chmodSync(stateDir, 0o700))
+    const outcome = await access.forgetUnlessRunning(PROJECT)
+    expect(outcome === 'busy' ? [] : outcome.failed.join(' ')).toMatch(/EACCES|permission/i)
   })
 
   it('drops a forgotten folder that is gone from the record', async () => {

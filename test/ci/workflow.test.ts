@@ -211,7 +211,8 @@ describe('the release workflow', () => {
     expect(ci.on.push?.tags).toBeUndefined()
     const ciGate = ci.jobs['gate']
     expect(ciGate?.if).toBe("${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}")
-    expect([...(ciGate?.needs ?? [])].sort()).toEqual(Object.keys(ci.jobs).filter((job) => job !== 'gate').sort())
+    // vscode-windows waits outside the gate until it has been green twice (DECISIONS-AUTONOMOUS, W5b).
+    expect([...(ciGate?.needs ?? [])].sort()).toEqual(Object.keys(ci.jobs).filter((job) => job !== 'gate' && job !== 'vscode-windows').sort())
     expect(all['ci.yml']?.text).toMatch(/^ {2}group: \$\{\{ github\.workflow \}\}-ci-/m)
     expect(release.jobs['draft']?.needs).toEqual(['settings', 'artifacts', 'rebuild', 'ci'])
   })

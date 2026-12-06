@@ -114,24 +114,57 @@ export function windowsSystemProgram(env: NodeJS.ProcessEnv, ...parts: string[])
 }
 
 /** How long setup on Windows has to stop by itself, once its stdin has ended, before its tree is ended. */
-const WINDOWS_STOP_GRACE_MS = 3000
+const WINDOWS_STOP_GRACE_MS = 10_000
+
+/**
+ * Windows PowerShell's script that ends what is left of setup's tree: every process under `root` (by its parent
+ * process IDs, started since setup was), children first, but for the agent's supervisor (`agent serve`, or its
+ * launcher) and everything under it, which setup's check started to run on by itself; then `root` itself, where it is
+ * still setup's PowerShell (`killRoot`).
+ */
+export function windowsTreeKillScript(root: number, since: Date, killRoot: boolean): string {
+  return [
+    "$ProgressPreference = 'SilentlyContinue'",
+    `$root = ${String(root)}`,
+    `$since = [DateTime]::FromFileTimeUtc(${String(BigInt(since.getTime()) * 10_000n + 116_444_736_000_000_000n)})`,
+    '$all = @(Get-CimInstance Win32_Process | Where-Object { $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $since.AddSeconds(-2) })',
+    '$kids = @{}',
+    'foreach ($p in $all) { $parent = [int]$p.ParentProcessId; if (-not $kids.ContainsKey($parent)) { $kids[$parent] = @() }; $kids[$parent] += $p }',
+    '$seen = @{}',
+    '$out = New-Object System.Collections.Generic.List[int]',
+    'function Walk([int]$id) { if (-not $kids.ContainsKey($id)) { return }; foreach ($c in $kids[$id]) { $cid = [int]$c.ProcessId; if ($seen.ContainsKey($cid)) { continue }; $seen[$cid] = $true; if ([string]$c.CommandLine -match \' agent (serve|launch)\\s*$\') { continue }; Walk $cid; $out.Add($cid) } }',
+    'Walk $root',
+    ...(killRoot ? ['$out.Add($root)'] : []),
+    'foreach ($id in $out) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }',
+  ].join('\n')
+}
+
+/** What spawnSetup uses of the system: for its tests. */
+export interface SpawnSetupSystem {
+  readonly spawn?: typeof spawn
+  /** How long a stop waits for setup to end by itself on Windows. */
+  readonly graceMs?: number
+}
 
 /**
  * setup.sh from the extension's own folder, by the system's sh, in a process group of its own; on Windows, setup.ps1
  * beside it, by Windows PowerShell 5.1 with the execution policy set aside for that one process (never setup.cmd:
  * Node does not start a .cmd, and cmd.exe would read & | < > ^ % in an argument as its own).
  */
-export function spawnSetup(script: string, platform: NodeJS.Platform = process.platform): SpawnSetup {
+export function spawnSetup(script: string, platform: NodeJS.Platform = process.platform, system: SpawnSetupSystem = {}): SpawnSetup {
+  const start = system.spawn ?? spawn
   return (args, env, stdinLine) => {
     const windows = platform === 'win32'
+    const began = new Date()
+    const powershell = windowsSystemProgram(env, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     const child = windows
-      ? spawn(windowsSystemProgram(env, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', win32.join(win32.dirname(script), 'setup.ps1'), ...args], {
+      ? start(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', win32.join(win32.dirname(script), 'setup.ps1'), ...args], {
           env,
           cwd: win32.dirname(script),
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
         })
-      : spawn('/bin/sh', [script, ...args], { env, cwd: '/', stdio: ['pipe', 'pipe', 'pipe'], detached: true })
+      : start('/bin/sh', [script, ...args], { env, cwd: '/', stdio: ['pipe', 'pipe', 'pipe'], detached: true })
     const listeners: ((stream: 'out' | 'err', line: string) => void)[] = []
     const reader = (stream: 'out' | 'err') => {
       let pending = ''
@@ -151,32 +184,43 @@ export function spawnSetup(script: string, platform: NodeJS.Platform = process.p
     // The token, when one is given, is the first line; stdin then stays open: its end tells setup this window is gone.
     if (stdinLine !== undefined) child.stdin.write(`${stdinLine}\n`)
     let stopped = false
+    let closed = false
     const exited = new Promise<number>((resolve) => {
       child.once('error', () => resolve(1))
       child.once('close', (code, signal) => {
+        closed = true
         child.stdin.destroy()
-        // Windows has no signals: a tree ended by taskkill ends with code 1, said here as stopped.
-        resolve(stopped && windows ? 130 : (code ?? (signal === null ? 1 : 130)))
+        // A run that ended well, during a stop's wait, ended well. Windows has no signals: a tree ended by the stop ends
+        // with code 1, said here as stopped.
+        if (code === 0) resolve(0)
+        else resolve(stopped && windows ? 130 : (code ?? (signal === null ? 1 : 130)))
       })
     })
     return {
       onLine: (listener) => void listeners.push(listener),
       stop: () => {
-        if (child.pid === undefined || child.exitCode !== null) return
-        stopped = true
+        if (child.pid === undefined || stopped) return
         if (windows) {
+          if (closed) return
+          stopped = true
           // Windows has no SIGTERM to give: stdin's end first, which setup takes as a stop where one matters (a
-          // pairing that waits, npm installing: it cleans up then), and after a moment the whole tree ended, PowerShell,
-          // the core it runs and what that runs.
+          // pairing that waits, npm installing: it cleans up then, and its agent stays). After a while, what is left of
+          // setup's tree is ended, PowerShell (where it is still running) and what it started, but the agent's
+          // supervisor setup's check left running for windows to use (windowsTreeKillScript).
           child.stdin.end()
           const pid = child.pid
           const timer = setTimeout(() => {
-            if (child.exitCode !== null) return
-            spawn(windowsSystemProgram(env, 'taskkill.exe'), ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true }).once('error', () => child.kill())
-          }, WINDOWS_STOP_GRACE_MS)
+            if (closed) return
+            const script = windowsTreeKillScript(pid, began, child.exitCode === null)
+            start(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { stdio: 'ignore', windowsHide: true }).once('error', () => {
+              if (child.exitCode === null) child.kill()
+            })
+          }, system.graceMs ?? WINDOWS_STOP_GRACE_MS)
           timer.unref?.()
           return
         }
+        if (child.exitCode !== null) return
+        stopped = true
         try {
           process.kill(-child.pid, 'SIGTERM')
         } catch {

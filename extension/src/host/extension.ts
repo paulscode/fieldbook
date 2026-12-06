@@ -63,7 +63,8 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     backend: (install, paths, env) => new GatewayBackend({ paths, env, open: (signal) => openAgent(paths, install.supervisor, signal), log: (line) => log.info(line) }),
     // Fieldbook's setup as the extension carries it (dist/setup/, the release bundle's), for the first run in the panel.
     spawnSetup: spawnSetup(vscode.Uri.joinPath(context.extensionUri, 'dist', 'setup', 'setup.sh').fsPath),
-    // VS Code's tests on macOS and Windows have no install to take koffi from: the folder CI unpacked it into.
+    // VS Code's tests on Windows (CI's vscode-windows job) have no install to take koffi from: the folder that job
+    // unpacked it into (scripts/test-koffi.mjs), named by FIELDBOOK_TEST_KOFFI, in test mode only.
     ...(context.extensionMode === vscode.ExtensionMode.Test && (process.env['FIELDBOOK_TEST_KOFFI'] ?? '') !== '' ? { noFollow: async () => methodWithKoffi(process.env['FIELDBOOK_TEST_KOFFI'] ?? '') } : {}),
   }
   const testing = context.extensionMode === vscode.ExtensionMode.Test

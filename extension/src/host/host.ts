@@ -4,7 +4,7 @@
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, noFollowMethod, noFollowMethodFor, presetIdFor, readToken, saveConfig, serverTrustOf, stopAgent, ForgetError, forgetWindowsFolder } from '@fieldbook/shared'
+import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, noFollowMethod, noFollowMethodFor, presetIdFor, readToken, saveConfig, serverTrustOf, stopAgent, ForgetError, forgetWindowsFolder, accessRecordFile, readAccessRecord } from '@fieldbook/shared'
 import { commandLine, notInstalledComment, sayFirst, terminalShell } from './terminal-text.ts'
 import type { TerminalShell } from './terminal-text.ts'
 import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, ForgetOutcome, NestedGitNotice, NoFollowMethod, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
@@ -54,8 +54,8 @@ import type { InstallVerdict } from './install/find.ts'
 import { agentEnvironment } from './install/find.ts'
 import { directHealth, FirstRun, readSaved, setupEnvironment, whatExists } from './install/firstrun.ts'
 import type { Existing, SpawnSetup } from './install/firstrun.ts'
-import { addressReach, offersForget, privacyView, readPrivacyFiles, runPrivacyCheck } from './privacy.ts'
-import type { AddressReach, PrivacyCheck, PrivacyFacts } from './privacy.ts'
+import { addressReach, offersForget, privacyView, readPrivacyFiles, runPrivacyCheck, windowsGrantOf } from './privacy.ts'
+import type { AddressReach, PrivacyCheck, PrivacyFacts, WindowsGrant } from './privacy.ts'
 import type { OutcropHealth, OutcropPreset, OutcropStatus } from '@fieldbook/shared'
 import { ServerMonitor } from './outcrop/monitor.ts'
 import { contextGapNotice, modelChangedNotice, modelChoice, refusalWords, switchDialog, switchEnded, switchNotice } from './outcrop/models.ts'
@@ -514,6 +514,8 @@ export class FieldbookHost {
   readonly #privacy: { shown: boolean; facts: PrivacyFacts | undefined; checkedAt: number | undefined; checking: boolean } = { shown: false, facts: undefined, checkedAt: undefined, checking: false }
   /** Windows' "Forget this folder" is under way. */
   #forgetting = false
+  /** Windows: what the record says of the open folder (`undefined`: not read, or it could not be). */
+  #grant: WindowsGrant | undefined
 
   constructor(setup: HostSetup) {
     this.#setup = setup
@@ -3473,6 +3475,7 @@ export class FieldbookHost {
         vscodeProxy: this.#env.proxy(),
         ...(this.#env.platform === undefined ? {} : { platform: this.#env.platform }),
       }
+      await this.#readGrant()
       this.#privacy.checkedAt = this.#now()
     } catch (error) {
       // Nothing from before is left standing: every line says the configuration could not be read now.
@@ -3491,7 +3494,24 @@ export class FieldbookHost {
   #forgetView(): PrivacyView['forget'] {
     const folder = this.#env.folder()
     if (folder.kind !== 'ok' || !offersForget(this.#privacy.facts, folder.path)) return undefined
-    return { folder: showControls(folder.path), working: this.#forgetting }
+    const grant = this.#grant
+    return { folder: showControls(folder.path), working: this.#forgetting, grant: grant?.kind ?? 'unknown', ...(grant?.kind === 'covers' ? { through: showControls(grant.through) } : {}) }
+  }
+
+  /** Windows: what the record of the folders' permissions says of the open folder, as last read (checkPrivacy). */
+  async #readGrant(): Promise<void> {
+    const folder = this.#env.folder()
+    if (folder.kind !== 'ok' || !offersForget(this.#privacy.facts, folder.path)) {
+      this.#grant = undefined
+      return
+    }
+    try {
+      const { paths } = this.#setup.paths(this.#env.settings().home)
+      const record = await readAccessRecord(accessRecordFile(paths.stateDir))
+      this.#grant = windowsGrantOf(record, [folder.path, ...(this.#folderReal === undefined ? [] : [this.#folderReal])])
+    } catch {
+      this.#grant = undefined
+    }
   }
 
   /**
@@ -3503,9 +3523,18 @@ export class FieldbookHost {
   async forgetFolder(): Promise<void> {
     const folder = this.#env.folder()
     if (folder.kind !== 'ok' || this.#forgetting || !offersForget(this.#privacy.facts, folder.path)) return
+    await this.#readGrant()
+    const grant = this.#grant
+    const name = showControls(basename(folder.path) || folder.path)
+    const where =
+      grant?.kind === 'covers' && grant.through.toLowerCase() !== folder.path.toLowerCase() && grant.through.toLowerCase() !== (this.#folderReal ?? '').toLowerCase()
+        ? `It was given through ${showControls(grant.through)}, which holds this folder: forgetting takes that back for the whole of it. `
+        : grant?.kind === 'inside'
+          ? `It was given folders inside this one (${String(grant.count)}): forgetting takes each back. `
+          : ''
     const sure = await this.#env.confirm(
-      `Take back what Fieldbook's sandbox was given in ${showControls(basename(folder.path) || folder.path)}?`,
-      `${showControls(folder.path)}\n\nFieldbook removes the permission its sandbox's accounts have there and the Low integrity label, and stops keeping .git and the protected files from them. Nothing in the folder is changed. The next session in this folder gives them again.`,
+      `Take back what Fieldbook's sandbox was given in ${name}?`,
+      `${showControls(folder.path)}\n\n${where}Fieldbook removes the permission its sandbox's accounts have there and the Low integrity label, and stops keeping .git and the protected files from them. Nothing in the folder is changed. The next session in this folder gives them again.`,
       'Forget this folder',
     )
     if (!sure) return
@@ -3515,19 +3544,26 @@ export class FieldbookHost {
     try {
       const { paths } = this.#setup.paths(this.#env.settings().home)
       const outcome = await (this.#setup.forgetFolder ?? forgetWindowsFolder)(paths, folder.path)
+      const named = (folders: readonly string[]): string => (folders.length === 0 ? '' : ` (${folders.slice(0, 3).map(showControls).join(', ')}${folders.length > 3 ? `, and ${String(folders.length - 3)} more` : ''})`)
       const text =
         outcome.kind === 'forgotten'
-          ? "Fieldbook's sandbox has nothing in this folder any more."
+          ? `Fieldbook's sandbox has nothing in this folder any more${named(outcome.folders)}.`
           : outcome.kind === 'none'
-            ? "Fieldbook's sandbox had nothing in this folder to take back."
-            : `Fieldbook could not take back everything its sandbox had in this folder: ${showControls(outcome.problems.join(' '))} fieldbook uninstall tries again.`
+            ? "Fieldbook's record has nothing given to its sandbox for this folder, one that holds it, or one inside it: there was nothing to take back."
+            : `Fieldbook could not take back everything its sandbox had in this folder${named(outcome.folders)}: ${showControls(outcome.problems.join(' '))} fieldbook uninstall tries again.`
       this.#env.log.info(`Forget this folder (${folder.path}): ${outcome.kind}.`)
       this.#notice({ id: 'forget-folder', tone: outcome.kind === 'incomplete' ? 'warning' : 'info', text, actions: [] })
     } catch (error) {
-      const why = error instanceof ForgetError && error.code === 'not-running' ? "Fieldbook's agent is not running, and it keeps the record of what its sandbox was given: start a session, or choose Retry, then try again." : showControls(message(error))
+      const why =
+        error instanceof ForgetError && error.code === 'not-running'
+          ? "Fieldbook's agent is not running, and it keeps the record of what its sandbox was given: start a session, or choose Retry, then try again."
+          : error instanceof ForgetError && error.code === 'not-ready'
+            ? "Fieldbook's agent has not read its record of what its sandbox was given yet (it does when a session first starts): try again once a session has started."
+            : showControls(message(error))
       this.#env.log.warn(`Forget this folder (${folder.path}) failed: ${message(error)}`)
       this.#notice({ id: 'forget-folder', tone: 'warning', text: `The folder was not forgotten. ${why}`, actions: [] })
     } finally {
+      await this.#readGrant()
       this.#forgetting = false
       this.#refresh()
     }

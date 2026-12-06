@@ -6,9 +6,9 @@
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { rm, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import { unusableOf, checkPlan, classifyAddress, ConfigError, InstallError, isSeatbeltRunner, isWindowsRunner, loadConfig, makeRunFolder, planStart, readInstall, sandboxRunnerFor, throughProxy, WINDOWS_PRIVACY_PROJECTS, WINDOWS_SANDBOX_ACCOUNT, writePlanCopies } from '@fieldbook/shared'
-import type { CheckFinding, FieldbookConfig, FieldbookPaths, InstallRecord, SandboxRunner } from '@fieldbook/shared'
+import type { AccessRecord, CheckFinding, FieldbookConfig, FieldbookPaths, InstallRecord, SandboxRunner } from '@fieldbook/shared'
 import root from '../../../package.json' with { type: 'json' }
 import type { PrivacyLine, PrivacyView } from '../shared/model.ts'
 import { showControls } from '../shared/text.ts'
@@ -329,6 +329,23 @@ function checkedLine(id: PrivacyLine['id'], label: string, check: PrivacyCheck, 
 export function offersForget(facts: PrivacyFacts | undefined, folder: string | undefined): boolean {
   const sandbox = facts?.install?.sandbox
   return (facts?.platform ?? process.platform) === 'win32' && folder !== undefined && sandbox !== undefined && sandbox !== null && 'windowsRunner' in sandbox
+}
+
+/**
+ * What Windows' record of the folders' permissions (the supervisor's windows-access.json, read here as plain JSON)
+ * says of the open folder: a recorded folder that is it or holds it (the sandbox may write in it), only folders inside
+ * it, or none. Compared by name as Windows compares them, the folder as VS Code names it and as Windows does.
+ */
+export type WindowsGrant = { readonly kind: 'covers'; readonly through: string } | { readonly kind: 'inside'; readonly count: number } | { readonly kind: 'none' }
+
+export function windowsGrantOf(record: AccessRecord, folders: readonly string[]): WindowsGrant {
+  const normal = (path: string): string => win32.normalize(path).replace(/\\+$/, '').toLowerCase()
+  const mine = folders.map(normal)
+  const recorded = record.projects.flatMap((project) => [project.real, project.folder]).filter((path) => win32.isAbsolute(path))
+  const holder = recorded.find((path) => mine.some((folder) => folder === normal(path) || folder.startsWith(`${normal(path)}\\`)))
+  if (holder !== undefined) return { kind: 'covers', through: holder }
+  const inside = record.projects.filter((project) => [project.real, project.folder].some((path) => mine.some((folder) => normal(path).startsWith(`${folder}\\`))))
+  return inside.length > 0 ? { kind: 'inside', count: inside.length } : { kind: 'none' }
 }
 
 /** The view the panel draws: the lines, when they were checked, and what the check found. */

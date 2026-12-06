@@ -156,13 +156,48 @@ function powershellName(program: string): string {
     .replace(/\.(exe|cmd|bat|com)$/, '')
 }
 
+/**
+ * A path as PowerShell's command line and a changed file are compared: `/` for `\`, without case, without a leading
+ * `./`, and without the extension Windows (or PowerShell) adds when the program is named without it.
+ */
+function powershellWritten(path: string): string {
+  return path
+    .replace(/\\/g, '/')
+    .toLowerCase()
+    .replace(/^(\.\/)+/, '')
+    .replace(/\.(ps1|bat|cmd|exe|com)$/, '')
+}
+
+/** What a PowerShell command line starts: the programs' names, the programs as written, and whether any part is hidden. */
+interface PowerShellRuns {
+  readonly names: string[]
+  readonly written: string[]
+  /** A command line handed on encoded (`-EncodedCommand`): what it runs cannot be read. */
+  encoded: boolean
+}
+
+/** `-EncodedCommand`, or any prefix PowerShell takes for it (`-e`, `-ec`, `-enc`, …). */
+const ENCODED = /^-(e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)$/i
+
 /** programsOf, for PowerShell's command lines. */
 function powershellProgramsOf(command: string, depth: number): string[] {
-  const programs: string[] = []
+  return powershellRuns(command, depth).names
+}
+
+function powershellRuns(command: string, depth: number, into: PowerShellRuns = { names: [], written: [], encoded: false }): PowerShellRuns {
+  const { names, written } = into
+  const add = (program: string): string => {
+    const name = powershellName(program)
+    names.push(name)
+    written.push(powershellWritten(program))
+    return name
+  }
   // PowerShell's separators: ; | && || newlines, script blocks and subexpressions; `&` is its call operator.
   for (const part of command.split(/&&|\|\||[;|&\n(){}]|\$\(/)) {
     const words = part
       .trim()
+      // An assignment's `=`, spaced or not (`$x=npm`, `$x = npm`), stands apart.
+      .replace(/^(\$[A-Za-z_][A-Za-z0-9_:]*)\s*=\s*/, '$1 = ')
       .split(/\s+/)
       .map((word) => word.replace(/^['"]+|['"]+$/g, ''))
       .filter((word) => word !== '')
@@ -184,46 +219,81 @@ function powershellProgramsOf(command: string, depth: number): string[] {
     if (program === undefined) continue
     const name = powershellName(program)
     if (name === 'cd' || name === 'set-location' || name === 'sl' || name === 'pushd' || name === 'push-location') continue
-    programs.push(name)
-    if (/^python[0-9.]*$|^py$/.test(name) && words[index + 1] === '-m' && words[index + 2] !== undefined) programs.push(words[index + 2] ?? '')
-    if (depth >= 3) continue
+    add(program)
+    if (/^python[0-9.]*$|^py$/.test(name) && words[index + 1] === '-m' && words[index + 2] !== undefined) names.push(words[index + 2] ?? '')
     const rest = words.slice(index + 1)
-    if (POWERSHELL_EVAL.test(name)) programs.push(...powershellProgramsOf(rest.filter((word) => !/^-/.test(word)).join(' '), depth + 1))
+    if (POWERSHELL_SHELLS.test(name) && rest.some((word) => ENCODED.test(word))) into.encoded = true
+    if (depth >= 3) continue
+    if (POWERSHELL_EVAL.test(name)) powershellRuns(rest.filter((word) => !/^-/.test(word)).join(' '), depth + 1, into)
     if (POWERSHELL_SHELLS.test(name)) {
       const flag = rest.findIndex((word) => /^-(c|co|com|comm|comma|comman|command)$/i.test(word))
-      if (flag !== -1) programs.push(...powershellProgramsOf(rest.slice(flag + 1).join(' '), depth + 1))
+      if (flag !== -1) powershellRuns(rest.slice(flag + 1).join(' '), depth + 1, into)
     }
     if (name === 'cmd') {
       const flag = rest.findIndex((word) => /^\/[ck]$/i.test(word))
-      if (flag !== -1) programs.push(...powershellProgramsOf(rest.slice(flag + 1).join(' '), depth + 1))
+      if (flag !== -1) powershellRuns(rest.slice(flag + 1).join(' '), depth + 1, into)
     }
     if (POWERSHELL_START.test(name)) {
       const named = rest.findIndex((word) => /^-(filepath|fi|path)$/i.test(word))
       const started = named !== -1 ? rest[named + 1] : rest.find((word) => !/^-/.test(word))
-      if (started !== undefined) programs.push(powershellName(started))
+      if (started !== undefined) add(started)
     }
   }
-  return programs
+  return into
 }
+
+/** The rules, without case: for PowerShell's command lines (Windows' names have none). */
+const RULES_ANY_CASE: readonly Rule[] = RULES.map((rule) => ({ programs: new RegExp(rule.programs.source, 'i'), files: new RegExp(rule.files.source, 'i') }))
 
 /**
  * The files of `changed` that the command runs, by the rules above, or because the command names them (a script
- * run by path: `./build.sh`, `python tools/gen.py`; in PowerShell `& .\build.ps1`, `. .\env.ps1`).
+ * run by path: `./build.sh`, `python tools/gen.py`; in PowerShell `& .\build.ps1`, `. .\env.ps1`, `.\build`).
+ * PowerShell's are compared with either slash, without case, by whole path components, and a script named without its
+ * extension counts (`.\build` runs build.ps1). A command line handed on encoded (`pwsh -EncodedCommand`) cannot be
+ * read: every changed file is named then.
  * @param changed - paths relative to the session's folder (or absolute ones), as the session's tools reported them.
- * @param shell - the shell the command is for: PowerShell's paths are compared with either slash, and without case.
+ * @param shell - the shell the command is for.
  */
 export function changedFilesItRuns(command: string, changed: Iterable<string>, shell: CommandShell = 'bash'): string[] {
-  const programs = programsOf(command, 0, shell)
-  const windows = shell === 'pwsh'
-  const line = windows ? command.replace(/\\/g, '/').toLowerCase() : command
+  if (shell === 'pwsh') return powershellFilesItRuns(command, changed)
+  const programs = programsOf(command)
   const found = new Set<string>()
   for (const path of changed) {
-    const normal = (windows ? path.replace(/\\/g, '/') : path).replace(/^\.\//, '')
-    const named = commandNames(line, windows ? normal.toLowerCase() : normal)
+    const normal = path.replace(/^\.\//, '')
+    const named = commandNames(command, normal)
     const byRule = RULES.some((rule) => programs.some((program) => rule.programs.test(program)) && rule.files.test(normal))
     if (named || byRule) found.add(path)
   }
   return [...found].sort()
+}
+
+/** changedFilesItRuns, for PowerShell's command lines. */
+function powershellFilesItRuns(command: string, changed: Iterable<string>): string[] {
+  const runs = powershellRuns(command, 0)
+  const all = [...changed]
+  if (runs.encoded) return [...new Set(all)].sort()
+  const line = command.replace(/\\/g, '/').toLowerCase()
+  const found = new Set<string>()
+  for (const path of all) {
+    const normal = path.replace(/\\/g, '/').replace(/^(\.\/)+/, '')
+    const lower = normal.toLowerCase()
+    const asWritten = runs.written.some((program) => program === powershellWritten(normal) || program.endsWith(`/${powershellWritten(normal)}`))
+    const named = componentNames(line, lower)
+    const byRule = RULES_ANY_CASE.some((rule) => runs.names.some((program) => rule.programs.test(program)) && rule.files.test(normal))
+    if (asWritten || named || byRule) found.add(path)
+  }
+  return [...found].sort()
+}
+
+/** A path in a PowerShell command line by whole components: `.\data.ps1` does not name `a.ps1`. */
+function componentNames(line: string, path: string): boolean {
+  const escape = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const edge = `(^|[\\s/'"=(,;&|])`
+  const end = `($|[\\s/'";|&),])`
+  if (new RegExp(`${edge}${escape(path)}${end}`).test(line)) return true
+  const name = basename(path)
+  if (!/\.[A-Za-z0-9]+$/.test(name)) return false
+  return new RegExp(`${edge}${escape(name)}${end}`).test(line)
 }
 
 /** Whether the command names the file: as written, or by its name alone when that is distinctive. */

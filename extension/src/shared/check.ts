@@ -520,7 +520,7 @@ const isPrivacyView = record<PrivacyView>({
   checking: isBoolean,
   check: oneOf('passed', 'failed', 'not-run', 'unknown'),
   findings: arrayOf(isString),
-  forget: optional(record<NonNullable<PrivacyView['forget']>>({ folder: isString, working: isBoolean })),
+  forget: optional(record<NonNullable<PrivacyView['forget']>>({ folder: isString, working: isBoolean, grant: oneOf('covers', 'inside', 'none', 'unknown'), through: optional(isString) })),
 })
 
 /** Every field of the state but the conversation: a `set` patch is checked by its key's guard. */
