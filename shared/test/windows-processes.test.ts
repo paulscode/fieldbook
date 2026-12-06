@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process'
 import { hostname } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
 import { loadKoffi } from '../src/held/koffi.ts'
-import { bootId, commandLineOf, identityOf, isSameProcess, processStartTime, waitForExit } from '../src/agent/processes.ts'
+import { bootId, commandLineOf, identityOf, isOurDshCommandLine, isSameProcess, processStartTime, sameWindowsPath, waitForExit } from '../src/agent/processes.ts'
 import { parseWindowsCommandLine, useWindowsProcesses, windowsProcessCalls } from '../src/agent/windows-processes.ts'
 import { isLive } from '../src/agent/where.ts'
 
@@ -109,5 +109,19 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("a process's identity, through 
     if ((await processStartTime(process.pid)) !== undefined) return
     expect(await bootId()).toBeUndefined()
     expect(await isSameProcess({ pid: process.pid, startTime: '1' })).toBe(false)
+  })
+})
+
+describe("the dsh a supervisor left, by its command line", () => {
+  it('compares paths on Windows by their long names, in any case, and exactly elsewhere', () => {
+    const longNames = (path: string): string => path.replace(/RUNNER~1/i, 'runneradmin')
+    expect(sameWindowsPath('C:\\Users\\RUNNER~1\\dsh.js', 'c:\\users\\runneradmin\\DSH.js', longNames)).toBe(true)
+    expect(sameWindowsPath('C:\\a\\dsh.js', 'C:\\b\\dsh.js', longNames)).toBe(false)
+    const launcher = 'C:\\Users\\runneradmin\\dsh.js'
+    const patch = 'C:\\Users\\runneradmin\\run\\patch.json'
+    const argv = ['node.exe', 'C:\\Users\\RUNNER~1\\dsh.js', 'web', '--patch', 'c:\\users\\runneradmin\\run\\PATCH.json']
+    expect(isOurDshCommandLine(argv, launcher, patch)).toBe(false)
+    expect(isOurDshCommandLine(argv, launcher, patch, (a, b) => sameWindowsPath(a, b, longNames))).toBe(true)
+    expect(isOurDshCommandLine([...argv.slice(0, 2), 'other', ...argv.slice(3)], launcher, patch, (a, b) => sameWindowsPath(a, b, longNames))).toBe(false)
   })
 })

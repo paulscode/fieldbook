@@ -72,7 +72,7 @@ import { withLock } from './lock.ts'
 import { AgentLog } from './log.ts'
 import { checkPlanCopy, checkPlanDump, checkPlanFiles, onlyWarnings, planStart, stepFinding, STEPS, timeoutFinding, webProgram, writePlanCopies } from './plan.ts'
 import type { StartPlan } from './plan.ts'
-import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, stopChild, stopProcess } from './processes.ts'
+import { bootId, commandLineOf, identityOf, isAlive, isOurDshCommandLine, isSameProcess, sameWindowsPath, stopChild, stopProcess } from './processes.ts'
 import { prepareFailure } from './prepare-failure.ts'
 import { DEFAULT_RESTART_POLICY, restartDecision } from './restart.ts'
 import { makeRunFolder, noteRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
@@ -956,7 +956,7 @@ class Supervisor {
       const argv = await commandLineOf(pid)
       if (!(await isSameProcess(previous.dsh))) {
         this.#log.note(`process ${pid} named in agent.json started at another time: it is not the DeepSeek Harness recorded there; left alone`)
-      } else if (launcher === undefined || argv === undefined || !isOurDshCommandLine(argv, launcher, startPatchIn(dirname(recordFile)))) {
+      } else if (launcher === undefined || argv === undefined || !isOurDshCommandLine(argv, launcher, startPatchIn(dirname(recordFile)), process.platform === 'win32' ? (a, b) => sameWindowsPath(a, b) : undefined)) {
         this.#log.note(`process ${pid} named in agent.json is not this Fieldbook's DeepSeek Harness; left alone`)
       } else {
         this.#log.note(`stopping DeepSeek Harness (process ${pid}) left running by supervisor ${previous.supervisor.pid}`)

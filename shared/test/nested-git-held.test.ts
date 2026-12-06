@@ -3,7 +3,7 @@
 // on Linux and macOS with their *at calls (`at`) through the same code, with koffi from a pinned dsh install
 // (FIELDBOOK_TEST_KOFFI, its node_modules/koffi folder; FIELDBOOK_REQUIRE_KOFFI makes a missing one a failure). The rest
 // of the guard is nested-git.test.ts's.
-import { realpathSync } from 'node:fs'
+import { realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -170,11 +170,13 @@ describe('moveAside, through held folders, when a rename is refused', () => {
 
   it('tries again while something is open in it (Windows refuses to rename a folder then), and says why when it stays so', async () => {
     await plant(join(project, 'a', '.git'))
-    const busy = refusing('EACCES', 3)
+    const busy = refusing('EACCES', 2)
     expect((await moveAside(project, 'a/.git', () => false, { method: busy.method })).outcome).toBe('moved')
-    expect(busy.tries()).toBe(4)
+    expect(busy.tries()).toBe(3)
+    // A few tries at once, briefly (the guard's looks wait in one line), then worth trying again later.
     const stuck = refusing('EBUSY', 1000)
-    expect(await moveAside(project, 'a/.git', () => false, { method: stuck.method })).toMatchObject({ outcome: 'left', why: expect.stringMatching(/another program may have a file in it open \(EBUSY\)/) })
+    expect(await moveAside(project, 'a/.git', () => false, { method: stuck.method })).toMatchObject({ outcome: 'left', transient: true, why: expect.stringMatching(/another program may have a file in it open \(EBUSY\)/) })
+    expect(stuck.tries()).toBe(3)
     const held = refusing('EBUSY', 0)
     const opening: NoFollowMethod = {
       kind: 'nt',
@@ -185,9 +187,11 @@ describe('moveAside, through held folders, when a rename is refused', () => {
         },
       },
     }
-    expect(await moveAside(project, 'a/.git', () => false, { method: opening })).toMatchObject({ outcome: 'left', why: expect.stringMatching(/a folder on its way could not be opened \(EBUSY\)/) })
+    expect(await moveAside(project, 'a/.git', () => false, { method: opening })).toMatchObject({ outcome: 'left', transient: true, why: expect.stringMatching(/a folder on its way could not be opened \(EBUSY\)/) })
     const other = refusing('ENOSPC', 1000)
-    expect(await moveAside(project, 'a/.git', () => false, { method: other.method })).toMatchObject({ outcome: 'left', why: expect.stringMatching(/^It could not be moved: ENOSPC/) })
+    const failed = await moveAside(project, 'a/.git', () => false, { method: other.method })
+    expect(failed).toMatchObject({ outcome: 'left', why: expect.stringMatching(/^It could not be moved: ENOSPC/) })
+    expect(failed.outcome === 'left' && failed.transient).toBeUndefined()
     expect(other.tries()).toBe(1)
   })
 })
@@ -277,5 +281,138 @@ describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves
     await place(join(project, '.git'))
     await until(() => notices().some((notice) => notice.path === '.git' && notice.outcome === 'left'), 'the notice of the one left')
     expect(await gits(project)).toEqual(['.git'])
+  })
+})
+
+describe('NestedGitGuard, through a stand-in for held folders that refuses renames (any system)', () => {
+  /**
+   * The `nt` method's shape with plain path calls (no koffi): a rename of a name `refuse` says no to fails with its
+   * code, as Windows refuses one while a file in the folder is open. `tries` counts each name's renames.
+   */
+  function standIn(refuse: (name: string, attempt: number) => string | undefined): { method: NoFollowMethod; tries: Map<string, number> } {
+    const tries = new Map<string, number>()
+    type Held = { readonly path: string; close(): void }
+    const held = (path: string): Held => ({ path, close: () => undefined })
+    const at = (parent: unknown, name: string): string => join((parent as Held).path, name)
+    const files: HeldFiles = {
+      system: 'win32',
+      refusal: () => undefined,
+      openTop: (path) => held(path),
+      openFolder: (parent, name) => {
+        if (!statSync(at(parent, name), { throwIfNoEntry: false })?.isDirectory()) throw heldError('ENOENT', name)
+        return held(at(parent, name))
+      },
+      makeFolder: () => undefined,
+      look: () => ({ kind: 'missing' }),
+      writeReplacing: (parent, name, _temp, content) => writeFileSync(at(parent, name), content),
+      linkReplacing: () => undefined,
+      rename: (parent, from, to) => {
+        const attempt = (tries.get(from) ?? 0) + 1
+        tries.set(from, attempt)
+        const code = refuse(from, attempt)
+        if (code !== undefined) throw heldError(code, 'refused')
+        renameSync(at(parent, from), at(parent, to))
+      },
+      remove: () => undefined,
+      removeFolder: () => undefined,
+      folderTimes: () => ({ birthtimeMs: 0, ctimeMs: 0, dev: 0 }),
+      isOverlay: async () => false,
+      openToRead: () => held(''),
+      info: () => ({ kind: 'file', size: 0 }),
+      read: async () => 0,
+      pathOf: () => undefined,
+    }
+    return { method: { kind: 'nt', files }, tries }
+  }
+
+  let guard: NestedGitGuard | undefined
+  const logged: string[] = []
+  afterEach(async () => {
+    await guard?.close()
+    guard = undefined
+    logged.length = 0
+  })
+  function make(method: NoFollowMethod, options: Partial<NestedGitGuardOptions> = {}): NestedGitGuard {
+    guard = new NestedGitGuard({ log: (line) => logged.push(line), graceMs: 50, jobsPollMs: 50, sweepMs: 50, retryMs: 50, recursive: true, isOverlay: async () => false, method, ...options })
+    return guard
+  }
+  const notices = (): NestedGitNotice[] => [...(guard?.notices ?? [])]
+  async function begin(target: NestedGitGuard): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    target.sessionStarted(project, 's1')
+    await target.settled()
+  }
+
+  it("tries a nested repository's changed config again until it can be moved, keeping what it was as what is known", async () => {
+    await plant(join(project, 'mine-bare'))
+    // Refused through the first look's tries and once more: the second look must still see the change.
+    const busy = standIn((name, attempt) => (name === 'config' && attempt <= 4 ? 'EBUSY' : undefined))
+    const target = make(busy.method)
+    await begin(target)
+    await writeFile(join(project, 'mine-bare', 'config'), '[core]\n\tfsmonitor = touch /nowhere/again; false\n')
+    await until(async () => !(await readdir(join(project, 'mine-bare'))).includes('config'), 'the config moved', 15_000)
+    await until(() => notices().some((notice) => notice.path === 'mine-bare/config' && notice.outcome === 'moved'), 'the notice of the move')
+    expect(notices().find((notice) => notice.path === 'mine-bare/config' && notice.outcome === 'left')?.why).toMatch(/another program may have a file in it open \(EBUSY\)/)
+    expect(busy.tries.get('config')).toBeGreaterThan(3)
+  })
+
+  it('does not try again what will not pass, nor once the watch stops', async () => {
+    const stuck = standIn((name) => (name === '.git' ? 'ENOSPC' : undefined))
+    const target = make(stuck.method)
+    await begin(target)
+    await place(join(project, 'a', '.git'))
+    await until(() => notices().some((notice) => notice.path === 'a/.git' && notice.outcome === 'left'), 'the notice')
+    await target.settled()
+    const once = stuck.tries.get('.git')
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(stuck.tries.get('.git')).toBe(once)
+    const busy = standIn((name) => (name === '.git' ? 'EBUSY' : undefined))
+    await target.close()
+    const second = make(busy.method)
+    await begin(second)
+    await place(join(project, 'b', '.git'))
+    await until(() => (busy.tries.get('.git') ?? 0) >= 3, 'the first tries')
+    second.sessionStopped(project, 's1')
+    await second.close()
+    const stopped = busy.tries.get('.git')
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(busy.tries.get('.git')).toBe(stopped)
+  })
+
+  it('takes a config renamed to another case for a new one where names fold (NTFS, APFS)', async () => {
+    await plant(join(project, 'mine-bare'))
+    const target = make(standIn(() => undefined).method, { foldCase: true })
+    await begin(target)
+    await rm(join(project, 'mine-bare', 'config'))
+    await writeFile(join(project, 'mine-bare', 'Config'), '[core]\n\tfsmonitor = touch /nowhere/again; false\n')
+    target.turnEnded(project)
+    await until(async () => !(await readdir(join(project, 'mine-bare'))).includes('Config'), 'Config moved')
+    await target.settled()
+    expect(notices().map((notice) => notice.path)).toContain('mine-bare/Config')
+  })
+
+  it("says a moved .git whose HEAD could not be renamed, and keeps looking at it as a git directory", async () => {
+    const headStuck = standIn((name) => (name === 'HEAD' ? 'EBUSY' : undefined))
+    const target = make(headStuck.method)
+    await begin(target)
+    await place(join(project, 'a', '.git'))
+    await until(() => notices().some((notice) => notice.kind === 'gitdir' && notice.outcome === 'left' && notice.path.startsWith('a/.git.fieldbook-quarantine-')), 'the notice of its HEAD')
+    expect(notices().some((notice) => notice.path === 'a/.git' && notice.outcome === 'moved')).toBe(true)
+    expect(logged.some((line) => line.includes('still has its HEAD'))).toBe(true)
+  })
+
+  it('reads the folder through when the system lost changes, and once more when that came during a reading', async () => {
+    const target = make(standIn(() => undefined).method)
+    await begin(target)
+    const before = target.readings
+    target.changesLost(project)
+    await target.settled()
+    expect(target.readings).toBe(before + 1)
+    target.changesLost(project)
+    target.changesLost(project)
+    await until(() => target.readings === before + 3, 'the reading again')
+    await target.settled()
+    expect(target.readings).toBe(before + 3)
+    expect(logged.filter((line) => line.includes('lost changes'))).toHaveLength(3)
   })
 })

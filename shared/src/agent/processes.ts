@@ -8,6 +8,7 @@
 // ending the whole tree (taskkill /T), which is what stopping does there.
 import { execFile } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
+import { realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -50,12 +51,27 @@ export async function commandLineOf(pid: number): Promise<string[] | undefined> 
  * then `web`, then `--patch` with this home's own patch file. Another person's dsh, a dsh started by hand, or any
  * other program does not match.
  */
-export function isOurDshCommandLine(argv: readonly string[], launcher: string, patchFile: string): boolean {
-  const at = argv.indexOf(launcher)
+export function isOurDshCommandLine(argv: readonly string[], launcher: string, patchFile: string, same: (a: string, b: string) => boolean = (a, b) => a === b): boolean {
+  const at = argv.findIndex((arg) => same(arg, launcher))
   if (at === -1 || argv[at + 1] !== 'web') return false
   const rest = argv.slice(at + 2)
   const patch = rest.indexOf('--patch')
-  return patch !== -1 && rest[patch + 1] === patchFile
+  return patch !== -1 && rest[patch + 1] !== undefined && same(rest[patch + 1] as string, patchFile)
+}
+
+/**
+ * Whether two paths name the same file on Windows: by their long names (a path may carry 8.3 short names, such as
+ * RUNNER~1), in any case. A path that cannot be resolved is taken as it is.
+ */
+export function sameWindowsPath(a: string, b: string, realpath: (path: string) => string = realpathSync.native): boolean {
+  const long = (path: string): string => {
+    try {
+      return realpath(path)
+    } catch {
+      return path
+    }
+  }
+  return a.toLowerCase() === b.toLowerCase() || long(a).toLowerCase() === long(b).toLowerCase()
 }
 
 /**

@@ -131,6 +131,16 @@ export function folderKey(stats: Pick<Stats, 'dev' | 'ino'>): string {
   return `${stats.dev}:${stats.ino}`
 }
 
+/**
+ * A folder's `dev:ino` from its path and the Stats read of it: on Windows from exact (bigint) values, as identityOf's
+ * (exactBase); elsewhere folderKey.
+ */
+export async function keyAt(path: string, stats: Pick<Stats, 'dev' | 'ino'>): Promise<string> {
+  if (process.platform !== 'win32') return folderKey(stats)
+  const exact = await lstat(path, { bigint: true }).catch(() => undefined)
+  return exact === undefined || Number(exact.ino) !== stats.ino || Number(exact.dev) !== stats.dev ? `changed ${folderKey(stats)}` : `${exact.dev}:${exact.ino}`
+}
+
 // --- Reading a folder, held open ---
 
 /** O_PATH (Linux): a descriptor that names a file without opening it, which needs no permission on the file itself. */
@@ -162,7 +172,7 @@ export async function openFolder(folder: string, relative: string, method: NoFol
     const stats = await lstat(path).catch(() => undefined)
     if (stats === undefined || !stats.isDirectory()) return 'gone'
     try {
-      return { handle: undefined, key: folderKey(stats), entries: await readdir(path, { withFileTypes: true }), opened: false }
+      return { handle: undefined, key: await keyAt(path, stats), entries: await readdir(path, { withFileTypes: true }), opened: false }
     } catch (error) {
       return (error as NodeJS.ErrnoException).code === 'EACCES' ? 'unreadable' : 'gone'
     }
@@ -314,7 +324,7 @@ export async function readFolders(folder: string, options: ReadOptions = {}): Pr
             } else if (entry.isDirectory()) {
               if (options.skip !== undefined && entry.name.includes(QUARANTINE_MARK)) {
                 const childStats = await lstat(at(entry.name)).catch(() => undefined)
-                if (childStats !== undefined && options.skip(folderKey(childStats))) continue
+                if (childStats !== undefined && options.skip(await keyAt(at(entry.name), childStats))) continue
               }
               queue.push(child)
             }
@@ -336,14 +346,20 @@ export async function readFolders(folder: string, options: ReadOptions = {}): Pr
 
 /** What became of an entry to move aside. */
 export type QuarantineOutcome =
-  /** Moved aside, to `movedTo` (relative to the project, in the same folder as it was). */
-  | { readonly outcome: 'moved'; readonly movedTo: string; readonly identity: string; readonly key: string; readonly stats: Stats }
+  /**
+   * Moved aside, to `movedTo` (relative to the project, in the same folder as it was). `notInert`: a folder to be made
+   * inert whose HEAD could not be renamed (Windows: something open in it): still a git directory under its new name.
+   */
+  | { readonly outcome: 'moved'; readonly movedTo: string; readonly identity: string; readonly key: string; readonly stats: Stats; readonly notInert?: true }
   /** Not there any more (or a folder on its way is no longer a folder): nothing to move. */
   | { readonly outcome: 'gone' }
   /** There, and as `keep` says it may be: left as it is. */
   | { readonly outcome: 'kept'; readonly identity: string; readonly stats: Stats }
-  /** There, and not moved: this system has no safe way to, the move failed, or `keep` said `left`. */
-  | { readonly outcome: 'left'; readonly identity: string | undefined; readonly why: string }
+  /**
+   * There, and not moved: this system has no safe way to, the move failed, or `keep` said `left`. `transient`: it failed
+   * for something that may pass (Windows: a file open in it, a folder on the way open for removal), worth trying again.
+   */
+  | { readonly outcome: 'left'; readonly identity: string | undefined; readonly why: string; readonly transient?: true }
 
 /** Why nothing is moved on a system without /proc/self/fd. */
 export const NO_SAFE_MOVE = 'there is no safe way on this system yet to move it without following a link a command could put on its way'
@@ -413,14 +429,20 @@ export async function moveAside(folder: string, relative: string, keep: (identit
   }
 }
 
-/** How many times a rename refused because something is open in what is moved is tried (Windows), 100 ms apart. */
-const HELD_RENAME_TRIES = 20
+/**
+ * How many times a rename refused because something is open in what is moved is tried at once (Windows), 50 ms apart:
+ * briefly, as the guard's looks wait in one line; the guard tries again later, less and less often.
+ */
+const HELD_RENAME_TRIES = 3
 
 /**
  * moveAside through a system's handle-relative calls (held/): every folder on the way opened in the one before it,
  * never through a link or a junction, and held while the entry is looked at and renamed in the last of them. On
  * Windows a held folder cannot be renamed or removed by anyone meanwhile (it is held without sharing delete), so the
- * entry's path names the very entry in the folder held, and it is looked at by that path.
+ * entry's path names the very entry in the folder held, and it is looked at by that path. Not so on POSIX systems,
+ * where a held folder can still be renamed: there the entry is looked at by a path that may lead elsewhere by then, and
+ * a folder its owner may not write in is not given write for the move (moveAside's Linux way does both). So only
+ * Windows' `nt` method is given to the guard; the `at` method here serves the tests of this code on Linux and macOS.
  */
 async function moveAsideHeld(files: HeldFiles, folder: string, parts: readonly string[], name: string, keep: (identity: string, stats: Stats) => KeepVerdict | Promise<KeepVerdict>, now: Date, inert: boolean): Promise<QuarantineOutcome> {
   const held: HeldHandle[] = []
@@ -434,7 +456,7 @@ async function moveAsideHeld(files: HeldFiles, folder: string, parts: readonly s
       if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR' || code === 'EINVAL') return { outcome: 'gone' }
       // Held by another program in a way that keeps it from being held (on Windows, open for removal): said, and tried
       // again while the folder is watched, never taken for gone.
-      return { outcome: 'left', identity: undefined, why: `It could not be moved: a folder on its way could not be opened (${code ?? 'error'}). Fieldbook tries again while it watches the folder.` }
+      return { outcome: 'left', identity: undefined, why: `It could not be moved: a folder on its way could not be opened (${code ?? 'error'}). Fieldbook tries again while it watches the folder.`, transient: true }
     }
     const parent = held.at(-1) as HeldHandle
     const path = join(folder, ...parts, name)
@@ -446,9 +468,10 @@ async function moveAsideHeld(files: HeldFiles, folder: string, parts: readonly s
     if (verdict !== false) return { outcome: 'left', identity, why: verdict.leave }
     const aside = quarantineName(now, name)
     const moved = await renameHeld(files, parent, name, aside)
-    if (moved !== true) return moved === 'gone' ? { outcome: 'gone' } : { outcome: 'left', identity, why: moved }
-    if (inert && stats.isDirectory()) await makeInertHeld(files, parent, aside, join(folder, ...parts, aside), now)
-    return { outcome: 'moved', movedTo: [...parts, aside].join('/'), identity, key: folderKey(stats), stats }
+    if (moved !== true) return moved === 'gone' ? { outcome: 'gone' } : { outcome: 'left', identity, why: moved.why, ...(moved.transient ? { transient: true as const } : {}) }
+    const key = await keyAt(join(folder, ...parts, aside), stats)
+    const madeInert = inert && stats.isDirectory() ? await makeInertHeld(files, parent, aside, join(folder, ...parts, aside), now) : true
+    return { outcome: 'moved', movedTo: [...parts, aside].join('/'), identity, key, stats, ...(madeInert ? {} : { notInert: true }) }
   } finally {
     closeEvery(held.reverse())
   }
@@ -456,10 +479,10 @@ async function moveAsideHeld(files: HeldFiles, folder: string, parts: readonly s
 
 /**
  * Rename `from` to `to` in a held folder. Windows refuses to rename a folder while a file in it is open (a command's
- * git still writing there): tried again for two seconds.
+ * git still writing there): tried a few times at once, then said to be worth trying again later.
  * @returns true, `gone`, or why it failed.
  */
-async function renameHeld(files: HeldFiles, parent: HeldHandle, from: string, to: string): Promise<true | 'gone' | string> {
+async function renameHeld(files: HeldFiles, parent: HeldHandle, from: string, to: string): Promise<true | 'gone' | { readonly why: string; readonly transient: boolean }> {
   for (let attempt = 1; ; attempt += 1) {
     try {
       files.rename(parent, from, to)
@@ -467,28 +490,33 @@ async function renameHeld(files: HeldFiles, parent: HeldHandle, from: string, to
     } catch (error) {
       const code = codeOf(error)
       if (code === 'ENOENT') return 'gone'
-      if ((code === 'EACCES' || code === 'EBUSY') && attempt < HELD_RENAME_TRIES) {
-        await sleep(100)
+      const busy = code === 'EACCES' || code === 'EBUSY'
+      if (busy && attempt < HELD_RENAME_TRIES) {
+        await sleep(50)
         continue
       }
-      return code === 'EACCES' || code === 'EBUSY'
-        ? `It could not be moved: another program may have a file in it open (${code}). Fieldbook tries again while it watches the folder.`
-        : `It could not be moved: ${error instanceof Error ? error.message : String(error)}.`
+      return busy
+        ? { why: `It could not be moved: another program may have a file in it open (${code}). Fieldbook tries again while it watches the folder.`, transient: true }
+        : { why: `It could not be moved: ${error instanceof Error ? error.message : String(error)}.`, transient: false }
     }
   }
 }
 
-/** makeInert through held folders: the moved folder opened in the held one, its HEAD renamed, the note written. */
-async function makeInertHeld(files: HeldFiles, parent: HeldHandle, aside: string, path: string, now: Date): Promise<void> {
+/**
+ * makeInert through held folders: the moved folder opened in the held one, its HEAD renamed, the note written.
+ * @returns whether no HEAD is left in it (false when one could not be renamed, or the folder not opened).
+ */
+async function makeInertHeld(files: HeldFiles, parent: HeldHandle, aside: string, path: string, now: Date): Promise<boolean> {
   let folder: HeldHandle
   try {
     folder = files.openFolder(parent, aside)
   } catch {
-    return
+    return false
   }
+  let inert = true
   try {
     const names = await readdir(path).catch(() => [] as string[])
-    for (const name of names) if (name.toLowerCase() === 'head') await renameHeld(files, folder, name, quarantineName(now, name))
+    for (const name of names) if (name.toLowerCase() === 'head' && (await renameHeld(files, folder, name, quarantineName(now, name))) !== true) inert = false
     try {
       files.writeReplacing(folder, QUARANTINE_README, `${QUARANTINE_README}${QUARANTINE_MARK}${randomBytes(4).toString('hex')}`, Buffer.from(README), 0o644)
     } catch {
@@ -497,6 +525,7 @@ async function makeInertHeld(files: HeldFiles, parent: HeldHandle, aside: string
   } finally {
     folder.close()
   }
+  return inert
 }
 
 /**
@@ -806,8 +835,9 @@ export class NestedGitWatch {
       this.#tree = watch(this.#folder, { persistent: false, recursive: true }, (event, name) => {
         if (this.#closed) return
         if (name === null || name === '') {
-          // Windows says no name when its buffer of changes ran over: what changed is not known.
-          this.#handlers.lost?.()
+          // Windows says no name when its buffer of changes ran over: what changed is not known. (macOS may say none
+          // for the folder itself: nothing to read through for that.)
+          if (name === null && process.platform === 'win32') this.#handlers.lost?.()
           return
         }
         const path = name.split(/[\\/]/).join('/')
@@ -847,8 +877,11 @@ export class NestedGitWatch {
     this.#treeWork = this.#treeWork.then(async () => {
       this.#treeDue.delete(path)
       if (this.#closed) return
-      const stats = await lstat(join(this.#folder, path)).catch(() => undefined)
-      if (stats === undefined || !stats.isDirectory() || this.#skip?.(folderKey(stats)) === true) return
+      const full = join(this.#folder, path)
+      const stats = await lstat(full).catch(() => undefined)
+      if (stats === undefined || !stats.isDirectory()) return
+      // As readFolders: only a folder named like a quarantine can be one the guard moved aside.
+      if (this.#skip !== undefined && (path.split('/').at(-1) ?? '').includes(QUARANTINE_MARK) && this.#skip(await keyAt(full, stats))) return
       await this.#addTree(path).catch(() => undefined)
     })
   }
@@ -919,7 +952,7 @@ export class NestedGitWatch {
     if (this.#closed) return
     if (this.#watched.has(relative) || this.#hasInside(relative)) this.#forget(relative)
     if (stats === undefined || !stats.isDirectory()) return
-    if (this.#skip?.(folderKey(stats)) === true) return
+    if (this.#skip?.(await keyAt(join(this.#folder, relative), stats)) === true) return
     await this.#addTree(relative)
   }
 

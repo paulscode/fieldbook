@@ -45,7 +45,7 @@ import { ControlRefusal } from './control.ts'
 import type { ControlAnswer, ControlHandler } from './control.ts'
 import type { CheckFinding } from './files.ts'
 import { bornAfter, isOverlay } from '../checkpoints/restore.ts'
-import { identityOf, kindOfIdentity, looksLikeGitDir, MAX_WATCHED_FOLDERS, moveAside, NestedGitWatch, NO_SAFE_MOVE, openFolder, REPO_FILES, WatchBudget, watchBudget } from '../nested-git.ts'
+import { identityOf, kindOfIdentity, looksLikeGitDir, MAX_WATCHED_FOLDERS, moveAside, NestedGitWatch, openFolder, REPO_FILES, WatchBudget, watchBudget } from '../nested-git.ts'
 import type { Degraded, FolderReading, GitEntryKind, KeepVerdict } from '../nested-git.ts'
 import { insideHeld, noFollowMethod } from '../no-follow.ts'
 import type { NoFollowMethod } from '../no-follow.ts'
@@ -65,8 +65,11 @@ export const MAX_NOTICES = 50
 /** The longest a long poll for the notices waits. */
 export const MAX_WAIT_MS = 60_000
 
-/** How long after a move that failed (something open in it, on Windows) the guard looks again. */
+/** How long after a move that failed (something open in it, on Windows) the guard looks again, at first. */
 export const RETRY_MS = 2_000
+
+/** The longest between two looks again. */
+export const MAX_RETRY_MS = 60_000
 
 export { REPO_FILES }
 
@@ -114,6 +117,8 @@ export interface NestedGitGuardOptions {
   readonly graceMs?: number
   readonly jobsPollMs?: number
   readonly sweepMs?: number
+  /** Whether repository files' names are taken in any case: Windows' and macOS's when left out. */
+  readonly foldCase?: boolean
   /** How long after a move that failed the guard looks again (RETRY_MS). */
   readonly retryMs?: number
   /** The most folders every watch together watches (nested-git.ts, watchBudget). */
@@ -159,6 +164,12 @@ interface Folder {
   degraded: Degraded | undefined
   /** Looks again after moves that failed. */
   readonly retries: Set<NodeJS.Timeout>
+  /** How many times each look was tried again, by its key. */
+  readonly retried: Map<string, number>
+  /** The system lost changes while a reading went on: another reading once it ends. */
+  readAgain: boolean
+  /** Its watch is stopping: nothing more is tried again. */
+  stopping: boolean
   closed: boolean
 }
 
@@ -177,6 +188,7 @@ export class NestedGitGuard {
   readonly #warnings = new Map<string, CheckFinding>()
   readonly #fullAccess = new Set<string>()
   #closed = false
+  #readings = 0
 
   constructor(options: NestedGitGuardOptions) {
     this.#options = options
@@ -247,6 +259,23 @@ export class NestedGitGuard {
       await watched.watch.settled()
       await watched.work
     }
+  }
+
+  /**
+   * The system lost changes in a folder (Windows' buffer of changes ran over): it is read through; if a reading is under
+   * way, once more after it, as it may have read past what changed.
+   */
+  changesLost(folder: string): void {
+    const watched = this.#folders.get(folder)
+    if (watched === undefined || watched.closed) return
+    this.#options.log(`nested-git: the system lost changes in ${folder}: reading it through`)
+    if (watched.sweeping !== undefined) watched.readAgain = true
+    else void this.#sweep(watched)
+  }
+
+  /** How many readings of whole folders began: for tests. */
+  get readings(): number {
+    return this.#readings
   }
 
   /** The folders watched now: for tests. */
@@ -324,10 +353,7 @@ export class NestedGitGuard {
         repo: (relative) => this.#due(watched, `repo:${relative}`, () => this.#checkRepo(watched, relative)),
         degraded: (why) => this.#degraded(watched, why),
         unreadable: (relative, opened) => this.#unreadable(watched, relative, opened),
-        lost: () => {
-          this.#options.log(`nested-git: the system lost changes in ${folder}: reading it through`)
-          void this.#sweep(watched)
-        },
+        lost: () => this.changesLost(folder),
       },
       { budget: this.#budget, method, skip: (key) => this.#own.has(key), ...(this.#options.recursive === undefined ? {} : { recursive: this.#options.recursive }) },
     )
@@ -350,6 +376,9 @@ export class NestedGitGuard {
       sweepMs: 0,
       degraded: undefined,
       retries: new Set(),
+      retried: new Map(),
+      readAgain: false,
+      stopping: false,
       closed: false,
     }
     const ready = (async () => {
@@ -408,7 +437,8 @@ export class NestedGitGuard {
       if (typeof read === 'string') continue
       try {
         for (const entry of read.entries) {
-          if (names !== undefined && !names.includes(entry.name)) continue
+          // In any case where the file system takes `Config` for `config` (NTFS, APFS), as git then reads it.
+          if (names !== undefined && !names.includes((this.#options.foldCase ?? FOLDED_NAMES) ? entry.name.toLowerCase() : entry.name)) continue
           const path = read.handle === undefined ? join(folder, repo, inside, entry.name) : insideHeld(read.handle, entry.name)
           const stats = await lstat(path).catch(() => undefined)
           if (stats !== undefined) files.set(inside === '' ? entry.name : `${inside}/${entry.name}`, await identityOf(path, stats))
@@ -458,6 +488,7 @@ export class NestedGitGuard {
    */
   #sweep(watched: Folder): Promise<void> {
     if (watched.sweeping !== undefined) return watched.sweeping
+    this.#readings += 1
     const sweeping = (async () => {
       await watched.ready
       const started = Date.now()
@@ -474,6 +505,10 @@ export class NestedGitGuard {
     watched.sweeping = sweeping
     void sweeping.finally(() => {
       if (watched.sweeping === sweeping) watched.sweeping = undefined
+      if (watched.readAgain && !watched.closed) {
+        watched.readAgain = false
+        void this.#sweep(watched)
+      }
     })
     return sweeping
   }
@@ -522,10 +557,15 @@ export class NestedGitGuard {
         if (watched.repos.has(relative)) await this.#checkRepo(watched, relative)
         return
       case 'moved':
-        if (outcome.stats.isDirectory()) {
+        if (outcome.stats.isDirectory() && outcome.notInert !== true) {
           this.#own.add(outcome.key)
           // Its new name may have been watched already, as any folder that came.
           watched.watch.forget(outcome.movedTo)
+        } else if (outcome.notInert === true) {
+          // Its HEAD could not be renamed (something open in it): not taken for the guard's own, so that it is looked at
+          // as any folder shaped like a git directory, and its HEAD moved when it can be.
+          this.#options.log(`nested-git: ${outcome.movedTo} in ${watched.folder} still has its HEAD: looking at it again`)
+          this.#due(watched, `gitdir:${outcome.movedTo}`, () => this.#lookGitDir(watched, outcome.movedTo))
         }
         this.#forgetRepo(watched, relative)
         this.#options.log(`nested-git: moved ${relative} in ${watched.folder} aside to ${outcome.movedTo}`)
@@ -533,7 +573,7 @@ export class NestedGitGuard {
         return
       case 'left':
         this.#leftNotice(watched, `git:${relative}`, outcome.identity, { path: relative, kind: outcome.identity === undefined ? 'other' : kindOfIdentity(outcome.identity), why: outcome.why })
-        this.#retry(watched, outcome.why, `git:${relative}`, () => this.#lookGit(watched, relative))
+        this.#retry(watched, outcome, `git:${relative}`, () => this.#lookGit(watched, relative))
         return
     }
   }
@@ -573,7 +613,7 @@ export class NestedGitGuard {
       this.#notice({ folder: watched.folder, path, kind: 'gitdir', outcome: 'moved', movedTo: outcome.movedTo })
     } else if (outcome.outcome === 'left') {
       this.#leftNotice(watched, `gitdir:${relative}`, `${read.key} ${outcome.identity ?? ''}`, { path, kind: 'gitdir', why: outcome.why })
-      this.#retry(watched, outcome.why, `gitdir:${relative}`, () => this.#lookGitDir(watched, relative))
+      this.#retry(watched, outcome, `gitdir:${relative}`, () => this.#lookGitDir(watched, relative))
     }
   }
 
@@ -588,20 +628,29 @@ export class NestedGitGuard {
     if (known === undefined) return
     const now = await this.#repoFiles(watched, relative)
     let hooksMoved = false
+    /** Those left where they are: what they were stays what is known of them, so that a look again sees the change. */
+    const left = new Set<string>()
     for (const [name, identity] of now) {
       if (known.get(name) === identity || (hooksMoved && name.startsWith('hooks/'))) continue
       const outcome = await moveAside(watched.folder, `${relative}/${name}`, (current) => known.get(name) === current, { method: watched.method })
       if (outcome.outcome === 'moved') {
-        if (name === 'hooks') hooksMoved = true
+        if (name.toLowerCase() === 'hooks') hooksMoved = true
         this.#options.log(`nested-git: ${relative}/${name} in ${watched.folder} changed: moved aside to ${outcome.movedTo}`)
         this.#notice({ folder: watched.folder, path: `${relative}/${name}`, kind: 'repo-file', outcome: 'moved', movedTo: outcome.movedTo })
       } else if (outcome.outcome === 'left') {
         this.#leftNotice(watched, `repo:${relative}/${name}`, outcome.identity, { path: `${relative}/${name}`, kind: 'repo-file', why: outcome.why })
-        this.#retry(watched, outcome.why, `repo:${relative}`, () => this.#checkRepo(watched, relative))
+        left.add(name)
+        this.#retry(watched, outcome, `repo:${relative}`, () => this.#checkRepo(watched, relative))
       }
     }
     if (!watched.repos.has(relative)) return
-    watched.repos.set(relative, await this.#repoFiles(watched, relative))
+    const after = await this.#repoFiles(watched, relative)
+    for (const name of left) {
+      const was = known.get(name)
+      if (was === undefined) after.delete(name)
+      else after.set(name, was)
+    }
+    watched.repos.set(relative, after)
     if (hooksMoved) {
       // The hooks folder watched was the one moved: the new one, if any, is watched in its place.
       watched.watch.unwatchRepo(relative)
@@ -620,15 +669,22 @@ export class NestedGitGuard {
   }
 
   /**
-   * A move that failed (not one left on purpose, nor for want of a safe way): looked at again in a while, for as long as
-   * the folder is watched. Windows will not rename a folder while a file in it is open.
+   * A move that failed for something that may pass (Windows will not rename a folder while a file in it is open): looked
+   * at again in a while, less and less often, until the watch begins to stop. Failures that will not pass (and those
+   * left on purpose, or for want of a safe way) are not tried again.
    */
-  #retry(watched: Folder, why: string, key: string, look: () => Promise<void>): void {
-    if (why === TOP_LEFT || why === NO_SAFE_MOVE || watched.closed) return
-    const timer = setTimeout(() => {
-      watched.retries.delete(timer)
-      this.#due(watched, key, look)
-    }, this.#options.retryMs ?? RETRY_MS)
+  #retry(watched: Folder, outcome: { readonly transient?: true }, key: string, look: () => Promise<void>): void {
+    if (outcome.transient !== true || watched.closed || watched.stopping) return
+    // Less and less often: 2 s, 4 s, ... up to a minute.
+    const tries = watched.retried.get(key) ?? 0
+    watched.retried.set(key, tries + 1)
+    const timer = setTimeout(
+      () => {
+        watched.retries.delete(timer)
+        if (!watched.stopping) this.#due(watched, key, look)
+      },
+      Math.min(MAX_RETRY_MS, (this.#options.retryMs ?? RETRY_MS) * 2 ** Math.min(tries, 5)),
+    )
     timer.unref()
     watched.retries.add(timer)
   }
@@ -676,6 +732,10 @@ export class NestedGitGuard {
     clearTimeout(watched.sweepTimer)
     watched.idle = undefined
     watched.sweepTimer = undefined
+    // Nothing is tried again from now on: the drain below ends.
+    watched.stopping = true
+    for (const timer of watched.retries) clearTimeout(timer)
+    watched.retries.clear()
     if (this.#folders.get(watched.folder) === watched) this.#folders.delete(watched.folder)
     await watched.ready
     this.#checkRepos(watched)
@@ -684,13 +744,14 @@ export class NestedGitGuard {
     do await watched.work.catch(() => undefined)
     while (watched.due.size > 0)
     watched.closed = true
-    for (const timer of watched.retries) clearTimeout(timer)
-    watched.retries.clear()
     watched.watch.close()
     if (this.#warnings.delete(watched.folder)) this.#options.warnings?.([...this.#warnings.values()])
     this.#options.log(`nested-git: stopped watching ${watched.folder}`)
   }
 }
+
+/** Whether repository files' names are taken in any case: the file systems of Windows and macOS fold case by default. */
+const FOLDED_NAMES = process.platform === 'win32' || process.platform === 'darwin'
 
 /** Why a `.git` at the top, or the top made to look like a git directory, is only said. */
 const TOP_LEFT = "it appeared at the top of the folder after the agent's commands had ended, so it may be your own (a git init); Fieldbook left it"

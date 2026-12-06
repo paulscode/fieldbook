@@ -136,6 +136,12 @@ export function posixFiles(koffi: Koffi, { platform = process.platform, arch = p
   // macOS on Intel has two: the one with 64-bit inodes is named so.
   const fstatat = libc.func('__cdecl', darwin && arch === 'x64' ? 'fstatat$INODE64' : 'fstatat', 'int', ['int', 'const char *', 'void *', 'int'])
   const fcntl = darwin ? bind('int fcntl(int fd, int cmd, ...)') : undefined
+  // A rename that never replaces what is at the new name: renameatx_np with RENAME_EXCL on macOS, renameat2 with
+  // RENAME_NOREPLACE on Linux (glibc 2.28 and later).
+  const renameExclusive: NativeFunction = darwin
+    ? bind('int renameatx_np(int fromfd, const char *from, int tofd, const char *to, unsigned int flags)')
+    : bind('int renameat2(int fromfd, const char *from, int tofd, const char *to, unsigned int flags)')
+  const RENAME_EXCLUSIVE = darwin ? 0x4 : 0x1
 
   const fail = (call: string, name: string): never => {
     const errno = koffi.errno()
@@ -228,8 +234,8 @@ export function posixFiles(koffi: Koffi, { platform = process.platform, arch = p
       checkName(from)
       checkName(to)
       const dir = fdOf(parent)
-      // renameat renames a link itself; `to` is a new random name, so nothing is there to replace.
-      if ((renameat(dir, from, dir, to) as number) !== 0) fail('renameat', from)
+      // A link is renamed itself; something already at `to` makes it fail (EEXIST), never replaced.
+      if ((renameExclusive(dir, from, dir, to, RENAME_EXCLUSIVE) as number) !== 0) fail('rename', from)
     },
     remove(parent, name) {
       checkName(name)
