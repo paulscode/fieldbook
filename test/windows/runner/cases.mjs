@@ -5,6 +5,7 @@
 //   <data>\node\node.exe cases.mjs [--sandbox fieldbook-sandbox] [--network ask|allow|...] [--only <case>] [--ui <hwnd>]
 //                                    [--file <probe.ps1> --args '<arguments, space-separated>']
 //                                    [--project <folder>] [--access <markers' folder>] [--session <dsh session ID>]
+//                                    [--extra <a further writable folder>]
 // --access: the runner waits for the supervisor's markers of each folder's permissions (W3); --session: the command's
 // DSH_SESSION_ID, whose proxy file it reads with per-site and every-site (the proxy folder in the data folder).
 import { Buffer } from 'node:buffer'
@@ -31,7 +32,9 @@ const probes = 'C:\\fb-w1r\\probes'
 const ps51 = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 const PREAMBLE = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
 const FIXED = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent']
-const write = (...roots) => [...FIXED, '--tmpfs', '/tmp', ...roots.flatMap((root) => ['--bind', root, root])]
+// --extra <folder>: a further folder dsh lets the command write in (Fieldbook does not grant those on Windows: W3).
+const extra = option('--extra', undefined)
+const write = (...roots) => [...FIXED, '--tmpfs', '/tmp', ...[...roots, ...(extra === undefined ? [] : [extra])].flatMap((root) => ['--bind', root, root])]
 
 function options(extra = {}) {
   const network = option('--network', 'ask')
