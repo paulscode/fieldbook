@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:net'
 import type { Server } from 'node:net'
 import { fieldbookPaths } from '@fieldbook/shared'
@@ -123,25 +124,29 @@ describe('checkSandbox', () => {
 
   it('tries the script with many sockets found, as the agent runs it: the list in a file, not written into the script', async () => {
     mkdirSync(join(root, 'home'))
-    // 700 sockets in a folder of their own, each in a folder below it: written into the script, they made it, one
-    // argument of /bin/sh, longer than the kernel takes (E2BIG), and every setting failed.
-    const folder = join(root, 'socks')
+    // 1,500 sockets in a folder of their own, each in a folder below it: written into the script, they made it, one
+    // argument of /bin/sh, longer than the kernel takes (E2BIG), and every setting failed. Not under /tmp, where the
+    // search never looks (CI's temporary folder is there): in node_modules/.cache of this repository.
+    const cache = fileURLToPath(new URL('../../../node_modules/.cache/', import.meta.url))
+    mkdirSync(cache, { recursive: true })
+    const folder = mkdtempSync(join(cache, 'fbs-'))
     const servers: Server[] = []
     try {
-      for (let i = 0; i < 700; i += 1) {
-        mkdirSync(join(folder, `fieldbook-sandbox-check-${String(i).padStart(6, '0')}`), { recursive: true })
+      for (let i = 0; i < 1500; i += 1) {
+        mkdirSync(join(folder, `s${String(i).padStart(6, '0')}`))
         const listening = createServer()
         servers.push(listening)
-        await new Promise<void>((resolve) => listening.listen(join(folder, `fieldbook-sandbox-check-${String(i).padStart(6, '0')}`, 'fieldbook-check'), resolve))
+        await new Promise<void>((resolve) => listening.listen(join(folder, `s${String(i).padStart(6, '0')}`, 's'), resolve))
       }
       const bwrap = fakeBwrap('exit 0')
       const found = await checkSandbox({ paths: paths(), env: env(), bwrap, socketTimeMs: 10_000, socketRoots: [folder] })
-      expect(found.extraSockets).toHaveLength(700)
+      expect(found.extraSockets).toHaveLength(1500)
       expect(found.kind).toBe('works')
       expect(found.unusable.ask).toBeUndefined()
       expect(found.unusable.allow).toBeUndefined()
     } finally {
       await Promise.all(servers.map((listening) => new Promise((resolve) => listening.close(resolve))))
+      rmSync(folder, { recursive: true, force: true })
     }
   }, 60_000)
 

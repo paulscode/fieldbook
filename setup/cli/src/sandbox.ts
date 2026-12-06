@@ -117,9 +117,10 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
   if (bwrap === undefined) return { kind: 'bwrap-missing', bwrap: undefined, version: undefined, detail: undefined, ...none }
   const version = /bubblewrap (\S+)/.exec(run(bwrap, ['--version']).stdout)?.[1]
   const workspace = mkdtempSync(join(tmpdir(), 'fieldbook-sandbox-check-'))
-  // The list, outside the folder the try's command may write in.
-  const listFolder = mkdtempSync(join(tmpdir(), 'fieldbook-sandbox-list-'))
+  let listFolder: string | undefined
   try {
+    // The list, outside the folder the try's command may write in.
+    listFolder = mkdtempSync(join(tmpdir(), 'fieldbook-sandbox-list-'))
     const plain = run(bwrap, [...dshBwrapArguments(workspace), '--unshare-net', '--', 'true'])
     if (plain.status !== 0) {
       return { kind: apparmorRestrictsNamespaces() ? 'apparmor' : 'refused', bwrap, version, detail: firstLine(plain.stderr), ...none }
@@ -128,7 +129,8 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
     const socketsFile = join(listFolder, 'hidden-sockets')
     const listText = socketsFileText(sockets.sockets)
     writeFileSync(socketsFile, listText, { mode: 0o600 })
-    const listed = listText.split('\n').filter((line) => line !== '')
+    // The sockets as listed (each also where it leads), not the folders the list names to hide whole.
+    const listed = listText.split('\n').filter((line) => line.startsWith('/'))
     const unusable: Partial<Record<CommandsNetwork, string>> = {}
     const nodePath = options.nodePath ?? process.execPath
     for (const network of SETTINGS) {
@@ -148,7 +150,7 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
     return { kind, bwrap, version, extraSockets: sockets.sockets, socketsComplete: sockets.complete, socketsStopped: sockets.stopped, unusable, detail: undefined }
   } finally {
     rmSync(workspace, { recursive: true, force: true })
-    rmSync(listFolder, { recursive: true, force: true })
+    if (listFolder !== undefined) rmSync(listFolder, { recursive: true, force: true })
   }
 }
 
