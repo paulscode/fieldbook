@@ -771,7 +771,12 @@ async function renameHeld(files: HeldFiles, parent: HeldHandle, from: string, to
   }
 }
 
-/** renameHeld on POSIX: u+wx given to the held folder where the rename is refused, its mode put back after. */
+/**
+ * renameHeld on POSIX: u+wx given to the held folder where the rename is refused, its mode put back after; and where
+ * that is not enough, a folder moved that its owner may not write in given u+w for the move, its mode put back after.
+ * macOS 15 refuses to rename such a folder even within the folder it is in (to rewrite its `..`, as a move to another
+ * folder needs on every system); macOS 26 and Linux do not.
+ */
 function renameGivingBack(files: HeldFiles, parent: HeldHandle, from: string, to: string): true | 'gone' | { readonly why: string; readonly transient: boolean; readonly code?: string } {
   const calls = posixCalls(files)
   const attempt = (): true | 'gone' | Error => {
@@ -795,7 +800,10 @@ function renameGivingBack(files: HeldFiles, parent: HeldHandle, from: string, to
   }
   try {
     const second = attempt()
-    return second === true || second === 'gone' ? second : failed(second)
+    if (second === true || second === 'gone') return second
+    if (codeOf(second) !== 'EACCES' && codeOf(second) !== 'EPERM') return failed(second)
+    const third = renameFolderGivingBack(files, parent, from, to, attempt)
+    return third === true || third === 'gone' ? third : failed(third ?? second)
   } finally {
     try {
       calls.setModeOf(parent, mode)
@@ -803,6 +811,33 @@ function renameGivingBack(files: HeldFiles, parent: HeldHandle, from: string, to
       // As moveAside's Linux way: the folder keeps the bits given, which only its owner has.
     }
   }
+}
+
+/**
+ * The rename tried again with `from`, a folder its owner may not write in, given u+w (fchmodat in the held folder,
+ * never through a link), and its mode put back after: on the folder at `to` once moved, where it is still the one given
+ * u+w, or at `from` when the move failed.
+ * @returns the rename's outcome, or `undefined` when `from` is no such folder, or its mode cannot be given.
+ */
+function renameFolderGivingBack(files: HeldFiles, parent: HeldHandle, from: string, to: string, attempt: () => true | 'gone' | Error): true | 'gone' | Error | undefined {
+  const calls = posixCalls(files)
+  let looked: EntryStatus | undefined
+  try {
+    looked = statusIn(files, parent, from)
+    if (looked === undefined || looked.kind !== 'folder' || (looked.mode & 0o200) !== 0) return undefined
+    calls.setMode(parent, from, (looked.mode & 0o7777) | 0o200)
+  } catch {
+    return undefined
+  }
+  const outcome = attempt()
+  const at = outcome === true ? to : from
+  try {
+    const now = statusIn(files, parent, at)
+    if (now !== undefined && sameEntry(now, looked)) calls.setMode(parent, at, looked.mode & 0o7777)
+  } catch {
+    // The folder keeps u+w, which only its owner has, as the folders on the way keep u+rx.
+  }
+  return outcome
 }
 
 /**

@@ -411,6 +411,34 @@ describe.skipIf(method === undefined || WINDOWS)('moveAside on macOS (and Linux,
     expect(statSync(join(project, 'h', 'i', aside)).mode & 0o7777).toBe(0o555)
   })
 
+  it.skipIf(ROOT)('moves a .git its owner may not write in where the system will not rename such a folder (macOS 15), and gives it its mode back', async () => {
+    // macOS 15 refuses to rename a folder its owner may not write in, even within the folder it is in; macOS 26 and
+    // Linux do not: their rename made to refuse it as macOS 15's does.
+    const files = (how as { files: HeldFiles }).files
+    const refusing: NoFollowMethod = {
+      kind: 'at',
+      files: {
+        ...files,
+        rename: (parent, from, to) => {
+          const status = files.status?.(parent, from)
+          if (status?.kind === 'folder' && (status.mode & 0o200) === 0) throw heldError('EACCES', `rename ${from}`)
+          files.rename(parent, from, to)
+        },
+      },
+    }
+    await plant(join(project, 'a', '.git'))
+    await chmod(join(project, 'a', '.git'), 0o555)
+    await chmod(join(project, 'a'), 0o555)
+    const outcome = await moveAside(project, 'a/.git', () => false, { method: refusing, inert: true })
+    expect(outcome).toMatchObject({ outcome: 'moved' })
+    expect(outcome.outcome === 'moved' && outcome.notInert).toBeUndefined()
+    const [aside = ''] = await gits(join(project, 'a'))
+    expect(aside).toMatch(/^\.git\.fieldbook-quarantine-/)
+    expect(statSync(join(project, 'a', aside)).mode & 0o7777).toBe(0o555)
+    expect(statSync(join(project, 'a')).mode & 0o7777).toBe(0o555)
+    expect(await readdir(join(project, 'a', aside))).not.toContain('HEAD')
+  })
+
   it.skipIf(ROOT)('reads a folder its owner may not read or search, giving it back u+rx through the folders held', async () => {
     await plant(join(project, 'h', 'bare'))
     await chmod(join(project, 'h'), 0o311)
