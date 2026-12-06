@@ -1,0 +1,273 @@
+// Setup's one elevated step on Windows, and its undo: what the fieldbook command runs and how. The steps themselves are
+// PowerShell (setup/windows/sandbox-elevated.ps1 and sandbox-person.ps1, which say what they do): Windows PowerShell 5.1
+// is in every Windows 10 and 11, signed by Microsoft, and is what the administrator's UAC prompt names; the accounts,
+// logon rights, profiles and filtering platform are reached through C# it compiles, with nothing of the person's
+// (Fieldbook's own Node and koffi live in the person's profile, which the person, or a program of theirs, may change)
+// running as an administrator.
+//
+// How it runs (W5 puts it into `fieldbook setup` and `fieldbook uninstall`; each piece here is tested alone):
+// 1. checkSandbox (D7): sandbox-person.ps1 -Check, as the person. strongSandboxRefusal says why the strong sandbox
+//    cannot run here (Secondary Logon turned off; DPAPI unavailable in a sign-in without a password), before any prompt.
+// 2. The elevated step: a new handoff number (newHandoff), then elevatedLaunch: Windows PowerShell, as the person, asks
+//    Windows to start Windows PowerShell elevated (UAC), with a short command (elevatedBootstrap) that reads the
+//    script's file once, checks its SHA-256 against the one built into this Fieldbook (windows-setup-scripts.ts), and
+//    runs what it read with the person's SID and the handoff number: never a file that may have changed between the
+//    check and the run.
+// 3. sandbox-person.ps1 -Store, as the person: the passwords kept with DPAPI where the runner reads them
+//    (windowsSandboxAccounts), the handoff folder removed, the elevated step's report shown.
+// Uninstall: the elevated step with -Uninstall (and a handoff number for its report), sandbox-person.ps1 -Report, then
+// -Forget.
+import { randomBytes } from 'node:crypto'
+import { win32 } from 'node:path'
+import { WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT } from '@fieldbook/shared'
+
+export { WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT }
+
+/** The folder in ProgramData the elevated step hands the passwords and its report over in: this, then the number. */
+export const WINDOWS_HANDOFF_PREFIX = 'Fieldbook-handoff-'
+
+/** The elevated step's exit codes (sandbox-elevated.ps1), and the bootstrap's own. */
+export const ELEVATED_EXIT = {
+  ok: 0,
+  usage: 2,
+  notAdministrator: 3,
+  noSecondaryLogon: 4,
+  failed: 5,
+  profileInUse: 6,
+  notOurs: 7,
+  changedScript: 9,
+  /** The person said no to the UAC prompt (ERROR_CANCELLED). */
+  cancelled: 1223,
+} as const
+
+/** sandbox-person.ps1's exit codes. */
+export const PERSON_EXIT = { ok: 0, usage: 2, noDpapi: 4, failed: 5, changedScript: 9 } as const
+
+/** Windows PowerShell 5.1, where every Windows 10 and 11 has it. */
+export function windowsPowerShellPath(systemRoot: string): string {
+  return win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+}
+
+/** A new handoff number: 32 lowercase hex digits (128 random bits), so that nobody else can make the folder first. */
+export function newHandoff(): string {
+  return randomBytes(16).toString('hex')
+}
+
+/** Whether a string is a handoff number. */
+export function isHandoff(text: string): boolean {
+  return /^[0-9a-f]{32}$/.test(text)
+}
+
+/** Whether a string is the SID of a person's account: local, Microsoft or domain (S-1-5-21-…), or Entra ID (S-1-12-1-…). */
+export function isPersonSid(text: string): boolean {
+  return /^S-1-(5-21|12-1)(-[0-9]{1,10}){4}$/.test(text)
+}
+
+/** A plain absolute path of a drive (C:\…), as the scripts take them: no device or UNC form, no `.` or `..`. */
+export function isPlainWindowsPath(path: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  if (!/^[A-Za-z]:\\/.test(path) || path.length > 1024 || /[\0-\x1f"*?<>|/:]/.test(path.slice(2))) return false
+  const parts = path.slice(3).replace(/\\+$/, '').split('\\')
+  return parts.every((part) => part !== '' && part !== '.' && part !== '..')
+}
+
+/** Where the elevated step hands over (sandbox-person.ps1 finds the same folder). */
+export function handoffFolder(programData: string, handoff: string): string {
+  return win32.join(programData, `${WINDOWS_HANDOFF_PREFIX}${handoff}`)
+}
+
+export type ElevatedRequest =
+  | { readonly mode: 'install'; readonly personSid: string; readonly handoff?: string | undefined }
+  | { readonly mode: 'uninstall'; readonly personSid?: string | undefined; readonly handoff?: string | undefined }
+
+/**
+ * The elevated step's arguments, checked here as the script checks them again.
+ * @throws when the SID or the handoff number is not one.
+ */
+export function elevatedArguments(request: ElevatedRequest): string[] {
+  const { personSid, handoff } = request
+  if ((request.mode === 'install' || handoff !== undefined) && (personSid === undefined || !isPersonSid(personSid))) throw new Error('windows sandbox: the person\'s SID is not one.')
+  if (handoff !== undefined && !isHandoff(handoff)) throw new Error('windows sandbox: the handoff number is not 32 hex digits.')
+  if (request.mode === 'uninstall' && personSid !== undefined && handoff === undefined) throw new Error('windows sandbox: uninstall takes the person\'s SID only with a handoff number.')
+  return [
+    request.mode === 'install' ? '-Install' : '-Uninstall',
+    ...(personSid !== undefined ? ['-PersonSid', personSid] : []),
+    ...(handoff !== undefined ? ['-Handoff', handoff] : []),
+  ]
+}
+
+export type PersonRequest =
+  | { readonly mode: 'check' }
+  | { readonly mode: 'store'; readonly handoff: string; readonly configDir: string }
+  | { readonly mode: 'report'; readonly handoff: string }
+  | { readonly mode: 'forget'; readonly configDir: string }
+
+/**
+ * The person's step's arguments, checked.
+ * @throws when the handoff number or the configuration folder is not one.
+ */
+export function personArguments(request: PersonRequest): string[] {
+  switch (request.mode) {
+    case 'check':
+      return ['-Check']
+    case 'report':
+      if (!isHandoff(request.handoff)) throw new Error('windows sandbox: the handoff number is not 32 hex digits.')
+      return ['-Report', '-Handoff', request.handoff]
+    case 'store':
+    case 'forget': {
+      if (!isPlainWindowsPath(request.configDir)) throw new Error('windows sandbox: the configuration folder is not a plain absolute path.')
+      if (request.mode === 'forget') return ['-Forget', '-ConfigDir', request.configDir]
+      if (!isHandoff(request.handoff)) throw new Error('windows sandbox: the handoff number is not 32 hex digits.')
+      return ['-Store', '-Handoff', request.handoff, '-ConfigDir', request.configDir]
+    }
+  }
+}
+
+/** A string in PowerShell's single quotes (which are ' and the typographic ones too: each doubled inside). */
+export function quoted(text: string): string {
+  return `'${text.replace(/['\u2018\u2019\u201a\u201b]/g, (quote) => quote + quote)}'`
+}
+
+/**
+ * The command Windows PowerShell runs to run a script of setup's: read the file once, check its SHA-256, run what was
+ * read (a script block made from those bytes) with the arguments, and end with its exit code. A file whose SHA-256 is
+ * not the one built in is not run: exit 9.
+ * @throws when the path is not plain, the SHA-256 not 64 hex digits, or an argument has a character it does not take.
+ */
+export function bootstrapCommand(scriptPath: string, sha256: string, args: readonly string[]): string {
+  if (!isPlainWindowsPath(scriptPath)) throw new Error('windows sandbox: the script\'s path is not a plain absolute path.')
+  if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error('windows sandbox: the SHA-256 is not 64 hex digits.')
+  // The arguments are the scripts' options and checked values (SIDs, hex, plain paths): no control character.
+  // eslint-disable-next-line no-control-regex
+  if (!args.every((arg) => arg !== '' && !/[\0-\x1f\x7f]/.test(arg))) throw new Error('windows sandbox: an argument is empty or has a control character.')
+  const rendered = args.map((arg) => (arg.startsWith('-') ? arg : quoted(arg))).join(' ')
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    `$bytes = [IO.File]::ReadAllBytes(${quoted(scriptPath)})`,
+    '$sha = [Security.Cryptography.SHA256]::Create()',
+    "$digest = -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })",
+    `if ($digest -ne '${sha256}') { [Console]::Out.WriteLine('failed: the script is not the one this Fieldbook was built with, so it was not run'); exit ${String(ELEVATED_EXIT.changedScript)} }`,
+    `& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($bytes))) ${rendered}`,
+    'exit $LASTEXITCODE',
+  ].join('\n')
+}
+
+/** A command for PowerShell's -EncodedCommand: UTF-16LE, in base64 (no quoting rules in between). */
+export function encodePowerShell(command: string): string {
+  return Buffer.from(command, 'utf16le').toString('base64')
+}
+
+/** The options every Windows PowerShell of setup's starts with. */
+const POWERSHELL_OPTIONS = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass']
+
+export interface ScriptRun {
+  /** Windows PowerShell (windowsPowerShellPath). */
+  readonly powershell: string
+  /** Where setup wrote the script (its text is the one built in). */
+  readonly scriptPath: string
+  /** The SHA-256 built in (windows-setup-scripts.ts). */
+  readonly sha256: string
+}
+
+/** How to run the person's step: Windows PowerShell, as the person, with the bootstrap. @throws as its parts do. */
+export function personLaunch(run: ScriptRun, request: PersonRequest): string[] {
+  return [run.powershell, ...POWERSHELL_OPTIONS, '-EncodedCommand', encodePowerShell(bootstrapCommand(run.scriptPath, run.sha256, personArguments(request)))]
+}
+
+/**
+ * How to run the elevated step from the person's unelevated process: Windows PowerShell asks Windows to start Windows
+ * PowerShell elevated (Start-Process -Verb RunAs: the UAC prompt) with the bootstrap, waits for it, and ends with its
+ * exit code; 1223 when the person said no. Its output is not seen (an elevated process cannot write into an unelevated
+ * one's): the report comes through the handoff folder.
+ * @throws as its parts do.
+ */
+export function elevatedLaunch(run: ScriptRun, request: ElevatedRequest): string[] {
+  if (!isPlainWindowsPath(run.powershell)) throw new Error('windows sandbox: PowerShell\'s path is not a plain absolute path.')
+  const inner = [...POWERSHELL_OPTIONS, '-WindowStyle', 'Hidden', '-EncodedCommand', encodePowerShell(bootstrapCommand(run.scriptPath, run.sha256, elevatedArguments(request)))].join(' ')
+  const outer = [
+    "$ProgressPreference = 'SilentlyContinue'",
+    'try {',
+    `  $p = Start-Process -FilePath ${quoted(run.powershell)} -ArgumentList ${quoted(inner)} -Verb RunAs -WindowStyle Hidden -Wait -PassThru`,
+    '  exit $p.ExitCode',
+    `} catch { exit ${String(ELEVATED_EXIT.cancelled)} }`,
+  ].join('\n')
+  return [run.powershell, ...POWERSHELL_OPTIONS, '-EncodedCommand', encodePowerShell(outer)]
+}
+
+/** What sandbox-person.ps1 -Check found. */
+export interface SandboxCheck {
+  readonly dpapi: boolean
+  readonly dpapiError: string
+  /** The Secondary Logon service's start type: Manual, Automatic, Disabled, or Missing. */
+  readonly seclogon: string
+}
+
+/** sandbox-person.ps1 -Check's line (the first that is a JSON object), or undefined when there is none. */
+export function parseSandboxCheck(text: string): SandboxCheck | undefined {
+  try {
+    const line = text.split(/\r?\n/).find((each) => each.startsWith('{'))
+    if (line === undefined) return undefined
+    const value: unknown = JSON.parse(line)
+    if (value === null || typeof value !== 'object') return undefined
+    const { dpapi, dpapiError, seclogon } = value as Record<string, unknown>
+    if (typeof dpapi !== 'boolean' || typeof seclogon !== 'string') return undefined
+    return { dpapi, dpapiError: typeof dpapiError === 'string' ? dpapiError : '', seclogon }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * D7: why the strong sandbox cannot run on this computer, in this sign-in; undefined when it can. There is no weaker
+ * sandbox shown as protection in its place.
+ */
+export function strongSandboxRefusal(check: SandboxCheck): string | undefined {
+  if (check.seclogon === 'Missing' || check.seclogon === 'Disabled') {
+    return "Windows' Secondary Logon service is turned off on this computer (or not there). Fieldbook's sandbox runs each of the agent's commands as an account of its own through that service, so it cannot run here. Whoever manages this computer can set Secondary Logon back to Manual (Services), then run setup again."
+  }
+  if (!check.dpapi) {
+    return `This Windows sign-in cannot keep secrets with DPAPI${check.dpapiError === '' ? '' : ` (${check.dpapiError})`}: that happens when you signed in without a password, as with an SSH key. Fieldbook's sandbox keeps its account's password that way, so it cannot run in this sign-in. Sign in to Windows itself (with your password, PIN or face), then run setup again there.`
+  }
+  return undefined
+}
+
+/** A line of a step's report: made, changed, removed, kept, note or failed, and what. */
+export interface ReportLine {
+  readonly what: 'made' | 'changed' | 'removed' | 'kept' | 'note' | 'failed'
+  readonly text: string
+}
+
+/** The lines of a step's report (its output, or report.txt), those it knows; others are left out. */
+export function parseReport(text: string): ReportLine[] {
+  const lines: ReportLine[] = []
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^(made|changed|removed|kept|note|failed): (.+)$/.exec(line)
+    if (match !== null) lines.push({ what: match[1] as ReportLine['what'], text: match[2] ?? '' })
+  }
+  return lines
+}
+
+/** What an exit code of the elevated step means, for a person. */
+export function elevatedExitMessage(code: number | null): string {
+  switch (code) {
+    case ELEVATED_EXIT.ok:
+      return 'done'
+    case ELEVATED_EXIT.cancelled:
+      return 'the administrator prompt was answered no, so nothing was changed'
+    case ELEVATED_EXIT.notAdministrator:
+      return 'it did not run as an administrator, so nothing was changed'
+    case ELEVATED_EXIT.noSecondaryLogon:
+      return "Windows' Secondary Logon service is turned off, so the sandbox cannot run here; nothing was changed"
+    case ELEVATED_EXIT.profileInUse:
+      return 'a sandbox account\'s profile is still in use by Windows: restart the computer, then run this again'
+    case ELEVATED_EXIT.notOurs:
+      return 'an account or group with the sandbox\'s name is on this computer and Fieldbook did not make it, so nothing was changed'
+    case ELEVATED_EXIT.changedScript:
+      return 'the script on disk is not the one this Fieldbook was built with, so it was not run'
+    case ELEVATED_EXIT.usage:
+      return 'it was not given what it needs (a bug in Fieldbook)'
+    default:
+      return `it failed (exit code ${String(code)}): the report says where`
+  }
+}

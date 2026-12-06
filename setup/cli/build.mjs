@@ -10,6 +10,7 @@ import { build } from 'esbuild'
 import { writeGuardDigest } from '../../scripts/guard-digest.mjs'
 import { writePinDigest } from '../../scripts/pin-digest.mjs'
 import { writeWindowsRunnerDigest } from '../../scripts/windows-runner-digest.mjs'
+import { writeWindowsSetupDigest } from '../../scripts/windows-setup-digest.mjs'
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url))
 
@@ -19,6 +20,8 @@ await writePinDigest()
 await writeGuardDigest()
 // The Windows sandbox runner this build ships, and its digest, built into it, likewise.
 writeWindowsRunnerDigest()
+// Setup's PowerShell scripts for Windows (the elevated step and the person's), and their digests, likewise.
+writeWindowsSetupDigest()
 
 await build({
   // From the repository's root whatever folder the build is run from: the comments esbuild writes name files relative

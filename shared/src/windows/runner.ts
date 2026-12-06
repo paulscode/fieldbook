@@ -8,13 +8,14 @@
 // and checks the installed one, as it does the guard plugin.
 //
 // Seams for the chunks after this one:
-// - W2 (setup's elevated helper): the two accounts and WINDOWS_SANDBOX_GROUP with both in it; each account's password
-//   kept with DPAPI in the configuration folder (windowsSandboxAccounts names the files); read access for the accounts
-//   to Fieldbook's Node, dsh and this runner, and FILE_READ_ATTRIBUTES alone on each folder on the way to them in the
-//   profile, which Node's realpath looks at. Commands run at Low integrity, so the account's profile and HKCU are
-//   theirs to read only, but for the two places Windows keeps for Low programs, AppData\LocalLow and
-//   HKCU\Software\AppDataLow, which outlast a command: setup should take the accounts' write access there away (or
-//   leave nothing that reads them).
+// - W2 (setup's elevated step, setup/windows/sandbox-elevated.ps1, and the person's, sandbox-person.ps1; run by
+//   setup/cli/src/windows-sandbox.ts): the two accounts and WINDOWS_SANDBOX_GROUP with both in it, each account's
+//   password kept with DPAPI in the configuration folder (windowsSandboxAccounts names the files), the accounts'
+//   profiles read-only to commands (what Windows labels Low there, AppData\LocalLow and the like, raised to Medium), the
+//   filtering platform's filters for WINDOWS_SANDBOX_ACCOUNT and the proxy's one port. Still to do (W5, each run of
+//   setup): read access for the group to Fieldbook's Node, dsh and this runner, and FILE_READ_ATTRIBUTES alone on each
+//   folder on the way to them in the profile, which Node's realpath looks at. Grants name the group by its SID, which
+//   an uninstall and a new install change: setup grants again each time.
 // - W3 (the session's ACLs): each project granted to WINDOWS_SANDBOX_GROUP (never to an account: the account's SID is
 //   one of the restricted token's, so a grant to it would let every project's commands write there) and to
 //   projectWriteSid, and labelled Low integrity, inheritably, through the API (which carries the label down as it does a

@@ -244,3 +244,7 @@ export { forgetOwnFolders, makeOwnFolder, makeOwnFolderSync, openOwnFile, openOw
 export { dismissNestedGitNotice, nestedGitNotices, NESTED_GIT_WAIT_MS, parseNestedGitNotice, watchNestedGitNotices } from './agent/nested-git-client.ts'
 export type { NestedGitWatchOptions } from './agent/nested-git-client.ts'
 export type { NestedGitKind, NestedGitNotice } from './agent/nested-git-guard.ts'
+
+// The Windows sandbox (setup's elevated step makes the accounts and group; the runner runs commands as them).
+export { WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT, windowsSandboxAccounts } from './windows/runner.ts'
+export type { WindowsSandboxAccount } from './windows/runner.ts'

@@ -1,0 +1,120 @@
+# Fieldbook's setup on Windows: the person's own side of the sandbox accounts, run as the person (not elevated), in
+# Windows PowerShell 5.1.
+#
+#   sandbox-person.ps1 -Check
+#   sandbox-person.ps1 -Store -Handoff <32 hex digits> -ConfigDir <Fieldbook's configuration folder>
+#   sandbox-person.ps1 -Report -Handoff <32 hex digits>
+#   sandbox-person.ps1 -Forget -ConfigDir <Fieldbook's configuration folder>
+#
+# -Check (D7): whether this computer and this sign-in can run the strong sandbox: Secondary Logon (the seclogon service,
+#   not turned off) starts each command as the sandbox account, and DPAPI keeps that account's password for the person
+#   (it needs a sign-in with a password: one with an SSH key alone has no key for it). One line of JSON:
+#   {"dpapi":true|false,"dpapiError":"...","seclogon":"Manual|Automatic|Disabled|Missing"}.
+# -Store: after sandbox-elevated.ps1 -Install -Handoff: each account's password, from the handoff folder in ProgramData,
+#   kept with DPAPI (the person's own key, entropy "fieldbook-sandbox", as the runner reads it back) in
+#   <ConfigDir>\<account>.dpapi; then the handoff folder is removed (whether or not that worked), and its report shown.
+# -Report: after sandbox-elevated.ps1 -Uninstall -Handoff: its report shown, the handoff folder removed.
+# -Forget: the DPAPI files removed (uninstall).
+#
+# Each line it writes is "<what>: <text>" as sandbox-elevated.ps1's, but -Check's. Exit codes: 0 done, 2 arguments not
+# understood, 4 DPAPI cannot keep the passwords in this sign-in, 5 something else failed.
+[CmdletBinding()]
+param([switch]$Check, [switch]$Store, [switch]$Report, [switch]$Forget, [string]$Handoff, [string]$ConfigDir)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Set-StrictMode -Version 2
+
+$Accounts = @('fieldbook-sandbox', 'fieldbook-sandboxnet')
+$Entropy = 'fieldbook-sandbox'
+$HandoffPrefix = 'Fieldbook-handoff-'
+
+function Say([string]$What, [string]$Text) { [Console]::Out.WriteLine("${What}: $Text") }
+function IsPlainPath([string]$Path) {
+  if ($Path -cnotmatch '^[A-Za-z]:\\' -or $Path.Length -gt 1024 -or $Path.Substring(2) -match '[\x00-\x1f"*?<>|/:]') { return $false }
+  foreach ($part in $Path.Substring(3).TrimEnd('\').Split('\')) { if ($part -eq '' -or $part -eq '.' -or $part -eq '..') { return $false } }
+  return $true
+}
+
+$modes = @(@($Check.IsPresent, $Store.IsPresent, $Report.IsPresent, $Forget.IsPresent) | Where-Object { $_ }).Count
+if ($modes -ne 1) { Say 'failed' 'give one of -Check, -Store, -Report, -Forget'; exit 2 }
+if (($Store -or $Report) -and ($Handoff -cnotmatch '^[0-9a-f]{32}$')) { Say 'failed' '-Handoff must be 32 lowercase hex digits'; exit 2 }
+if (($Store -or $Forget) -and -not (IsPlainPath $ConfigDir)) { Say 'failed' '-ConfigDir must be a plain absolute path (C:\...)'; exit 2 }
+
+Add-Type -AssemblyName System.Security
+$entropyBytes = [Text.Encoding]::UTF8.GetBytes($Entropy)
+$folder = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) ($HandoffPrefix + $Handoff)
+
+# The handoff folder's report shown, and the folder removed with all in it (the person may delete each file and the
+# folder, nothing more: the elevated step made it so).
+function CloseHandoff {
+  if (-not (Test-Path -LiteralPath $folder)) { return }
+  $item = Get-Item -LiteralPath $folder -Force
+  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { Say 'failed' "$folder is not the folder setup made"; return }
+  $reportFile = Join-Path $folder 'report.txt'
+  if (Test-Path -LiteralPath $reportFile) { foreach ($line in [IO.File]::ReadAllLines($reportFile)) { if ($line -ne '') { [Console]::Out.WriteLine($line) } } }
+  # [IO.File]::Delete and ::Delete of the folder ask for DELETE alone (Remove-Item -Force also asks to change
+  # attributes, which the person may not).
+  foreach ($file in @(Get-ChildItem -LiteralPath $folder -Force -File)) { [IO.File]::Delete($file.FullName) }
+  [IO.Directory]::Delete($folder)
+}
+
+if ($Check) {
+  $dpapi = $false
+  $dpapiError = ''
+  try {
+    $probe = New-Object byte[] 32
+    $random = [Security.Cryptography.RandomNumberGenerator]::Create(); $random.GetBytes($probe); $random.Dispose()
+    $sealed = [Security.Cryptography.ProtectedData]::Protect($probe, $entropyBytes, 'CurrentUser')
+    $opened = [Security.Cryptography.ProtectedData]::Unprotect($sealed, $entropyBytes, 'CurrentUser')
+    $dpapi = [Convert]::ToBase64String($opened) -eq [Convert]::ToBase64String($probe)
+    if (-not $dpapi) { $dpapiError = 'what was read back is not what was kept' }
+  } catch { $dpapiError = $_.Exception.Message -replace '\s+', ' ' }
+  $service = Get-Service -Name seclogon -ErrorAction SilentlyContinue
+  $seclogon = if ($service) { [string]$service.StartType } else { 'Missing' }
+  [Console]::Out.WriteLine((@{ dpapi = $dpapi; dpapiError = $dpapiError; seclogon = $seclogon } | ConvertTo-Json -Compress))
+  exit 0
+}
+
+if ($Store) {
+  $code = 0
+  try {
+    if (-not (Test-Path -LiteralPath $folder)) { Say 'failed' "there is no $folder (the elevated step did not run, or it was already collected)"; exit 5 }
+    if (-not (Test-Path -LiteralPath $ConfigDir)) { New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null }
+    foreach ($name in $Accounts) {
+      $file = Join-Path $folder "$name.password"
+      $plain = [IO.File]::ReadAllBytes($file)
+      try {
+        $sealed = [Security.Cryptography.ProtectedData]::Protect($plain, $entropyBytes, 'CurrentUser')
+      } catch {
+        Say 'failed' "Windows cannot keep the password of $name for you (DPAPI: $($_.Exception.Message -replace '\s+', ' ')): this needs a Windows sign-in with a password"
+        $code = 4
+        break
+      } finally { [Array]::Clear($plain, 0, $plain.Length) }
+      $target = Join-Path $ConfigDir "$name.dpapi"
+      $partial = "$target.part-$([Guid]::NewGuid().ToString('N'))"
+      [IO.File]::WriteAllBytes($partial, $sealed)
+      if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+      Move-Item -LiteralPath $partial -Destination $target
+      Say 'made' "the password of $name, kept with DPAPI in $target"
+    }
+  } catch {
+    Say 'failed' ($_.Exception.Message -replace '\s+', ' ')
+    $code = 5
+  } finally {
+    try { CloseHandoff } catch { Say 'failed' "the handoff folder could not be removed: $($_.Exception.Message -replace '\s+', ' ')"; $code = 5 }
+  }
+  exit $code
+}
+
+if ($Report) {
+  try { CloseHandoff } catch { Say 'failed' ($_.Exception.Message -replace '\s+', ' '); exit 5 }
+  exit 0
+}
+
+if ($Forget) {
+  foreach ($name in $Accounts) {
+    $target = Join-Path $ConfigDir "$name.dpapi"
+    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force; Say 'removed' "the kept password of $name ($target)" }
+  }
+  exit 0
+}

@@ -124,6 +124,11 @@ const PUBLIC_API: string[] = [
   'openOwnFileSync',
   'OwnFolderError',
   'writeOwnFile',
+  // windows/runner (setup's elevated step names the same accounts and group)
+  'WINDOWS_SANDBOX_ACCOUNT',
+  'WINDOWS_SANDBOX_GROUP',
+  'WINDOWS_SANDBOX_NET_ACCOUNT',
+  'windowsSandboxAccounts',
   // session-folder
   'checkSessionFolder',
   // modules
