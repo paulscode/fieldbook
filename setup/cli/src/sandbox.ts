@@ -5,11 +5,11 @@
 // Nothing here changes the system but fixApparmor, which runs two commands with sudo, and only when asked to.
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:net'
-import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
-import { findReachableSockets, hiddenByRule, PROXY_PORT, sandboxFolders, sandboxRunnerCommand, searchRoots, shellQuote, throughProxy } from '@fieldbook/shared'
+import { findReachableSockets, hiddenByRule, PROXY_PORT, sandboxFolders, sandboxRunnerCommand, searchRoots, shellQuote, socketsFileText, throughProxy } from '@fieldbook/shared'
 import type { CommandsNetwork, FieldbookPaths, SandboxProblem, SandboxProblemKind, SandboxRecord, SocketSearchResult } from '@fieldbook/shared'
 
 /** bwrap's own arguments as dsh 0.2.2-rc.5 builds them for `workspace-write` (dsh-sandbox-local, bwrapProfileArgs). */
@@ -106,7 +106,9 @@ export function apparmorRestrictsNamespaces(): boolean {
 
 /**
  * Try the sandbox: bwrap with dsh's own arguments and no network, running `true`; then, where that works, the script
- * the patch would carry, with each setting of the network, the same way.
+ * the patch would carry, with each setting of the network, the same way. The sockets found are handed to the script
+ * as the agent's are, in a file of them it reads when it starts (socketsFile), not written into it: with some hundreds
+ * of them the script, one argument of /bin/sh, would pass the kernel's limit on one argument (E2BIG).
  */
 export async function checkSandbox(options: SandboxCheckOptions): Promise<SandboxFinding> {
   const { paths, env } = options
@@ -115,31 +117,38 @@ export async function checkSandbox(options: SandboxCheckOptions): Promise<Sandbo
   if (bwrap === undefined) return { kind: 'bwrap-missing', bwrap: undefined, version: undefined, detail: undefined, ...none }
   const version = /bubblewrap (\S+)/.exec(run(bwrap, ['--version']).stdout)?.[1]
   const workspace = mkdtempSync(join(tmpdir(), 'fieldbook-sandbox-check-'))
+  // The list, outside the folder the try's command may write in.
+  const listFolder = mkdtempSync(join(tmpdir(), 'fieldbook-sandbox-list-'))
   try {
     const plain = run(bwrap, [...dshBwrapArguments(workspace), '--unshare-net', '--', 'true'])
     if (plain.status !== 0) {
       return { kind: apparmorRestrictsNamespaces() ? 'apparmor' : 'refused', bwrap, version, detail: firstLine(plain.stderr), ...none }
     }
     const sockets = await searchSockets(paths, env, options.socketTimeMs, options.socketRoots)
+    const socketsFile = join(listFolder, 'hidden-sockets')
+    const listText = socketsFileText(sockets.sockets)
+    writeFileSync(socketsFile, listText, { mode: 0o600 })
+    const listed = listText.split('\n').filter((line) => line !== '')
     const unusable: Partial<Record<CommandsNetwork, string>> = {}
     const nodePath = options.nodePath ?? process.execPath
     for (const network of SETTINGS) {
       if (throughProxy(network)) {
-        const why = await tryProxy(bwrap, paths, env, sockets.sockets, workspace, network, nodePath)
+        const why = await tryProxy(bwrap, paths, env, { socketsFile, listed }, workspace, network, nodePath)
         if (why !== undefined) unusable[network] = why
         continue
       }
-      const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), extraSockets: sockets.sockets, network })
+      const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), socketsFile, network })
       // Tried twice before it counts: a socket the script saw can go before bwrap mounts over it (a program that
       // ended meanwhile), and bwrap then fails on its path, which says nothing of the setting.
       let tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', 'true'])
       if (tried.status !== 0) tried = run(shell, [...script, ...dshBwrapArguments(workspace), '--', 'true'])
-      if (tried.status !== 0 && !vanishedSocket(tried.stderr, sockets.sockets, homeOf(env))) unusable[network] = firstLine(tried.stderr) || `it ended with exit code ${tried.status ?? 'none'}`
+      if (tried.status !== 0 && !vanishedSocket(tried.stderr, listed, homeOf(env))) unusable[network] = firstLine(tried.stderr) || `it ended with exit code ${tried.status ?? 'none'}`
     }
     const kind = Object.keys(unusable).length === SETTINGS.length ? 'script' : 'works'
     return { kind, bwrap, version, extraSockets: sockets.sockets, socketsComplete: sockets.complete, socketsStopped: sockets.stopped, unusable, detail: undefined }
   } finally {
     rmSync(workspace, { recursive: true, force: true })
+    rmSync(listFolder, { recursive: true, force: true })
   }
 }
 
@@ -153,19 +162,19 @@ const PROXY_TRY_WORD = 'fieldbook-proxy-ok'
  * tried. Twice before it counts, as for the other settings.
  * @returns why it does not work, or `undefined` when it does.
  */
-async function tryProxy(bwrap: string, paths: FieldbookPaths, env: NodeJS.ProcessEnv, sockets: readonly string[], workspace: string, network: CommandsNetwork, nodePath: string): Promise<string | undefined> {
+async function tryProxy(bwrap: string, paths: FieldbookPaths, env: NodeJS.ProcessEnv, sockets: { socketsFile: string; listed: readonly string[] }, workspace: string, network: CommandsNetwork, nodePath: string): Promise<string | undefined> {
   const folder = mkdtempSync(join(tmpdir(), 'fbp-'))
   const sessionId = 'fieldbook-check'
   const server = createServer((connection) => connection.end(PROXY_TRY_WORD))
   try {
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(join(folder, sessionId), resolve))
-    const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), extraSockets: sockets, network, proxy: { socketsDir: folder, nodePath } })
+    const [shell = '/bin/sh', ...script] = sandboxRunnerCommand({ bwrapPath: bwrap, ...sandboxFolders(paths), home: homeOf(env), socketsFile: sockets.socketsFile, network, proxy: { socketsDir: folder, nodePath } })
     const command = [nodePath, '-e', `require('node:net').connect(${PROXY_PORT},'127.0.0.1').on('data',(d)=>{process.stdout.write(d);process.exit(0)}).on('error',()=>process.exit(3))`]
     let why: string | undefined
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const tried = await runAsync(shell, [...script, ...dshBwrapArguments(workspace), '--', ...command], { ...process.env, DSH_SESSION_ID: sessionId })
       if (tried.status === 0 && tried.stdout === PROXY_TRY_WORD) return undefined
-      if (tried.status !== 0 && vanishedSocket(tried.stderr, sockets, homeOf(env))) return undefined
+      if (tried.status !== 0 && vanishedSocket(tried.stderr, sockets.listed, homeOf(env))) return undefined
       why = firstLine(tried.stderr) || `the command in the sandbox could not reach Fieldbook's proxy (exit code ${tried.status ?? 'none'})`
     }
     return why

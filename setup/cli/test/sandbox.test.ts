@@ -1,6 +1,8 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createServer } from 'node:net'
+import type { Server } from 'node:net'
 import { fieldbookPaths } from '@fieldbook/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
@@ -118,6 +120,30 @@ describe('checkSandbox', () => {
     expect(canAsk(found)).toBe(true)
     expect(sandboxRecordOf(found, 'x')).toEqual({ sandbox: { bwrap, extraSockets: found.extraSockets, unusable: found.unusable }, sandboxProblem: undefined })
   })
+
+  it('tries the script with many sockets found, as the agent runs it: the list in a file, not written into the script', async () => {
+    mkdirSync(join(root, 'home'))
+    // 700 sockets in a folder of their own, each in a folder below it: written into the script, they made it, one
+    // argument of /bin/sh, longer than the kernel takes (E2BIG), and every setting failed.
+    const folder = join(root, 'socks')
+    const servers: Server[] = []
+    try {
+      for (let i = 0; i < 700; i += 1) {
+        mkdirSync(join(folder, `fieldbook-sandbox-check-${String(i).padStart(6, '0')}`), { recursive: true })
+        const listening = createServer()
+        servers.push(listening)
+        await new Promise<void>((resolve) => listening.listen(join(folder, `fieldbook-sandbox-check-${String(i).padStart(6, '0')}`, 'fieldbook-check'), resolve))
+      }
+      const bwrap = fakeBwrap('exit 0')
+      const found = await checkSandbox({ paths: paths(), env: env(), bwrap, socketTimeMs: 10_000, socketRoots: [folder] })
+      expect(found.extraSockets).toHaveLength(700)
+      expect(found.kind).toBe('works')
+      expect(found.unusable.ask).toBeUndefined()
+      expect(found.unusable.allow).toBeUndefined()
+    } finally {
+      await Promise.all(servers.map((listening) => new Promise((resolve) => listening.close(resolve))))
+    }
+  }, 60_000)
 
   it('says the script is not usable when it fails in both settings', async () => {
     mkdirSync(join(root, 'home'))

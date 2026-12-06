@@ -265,6 +265,7 @@ const PUBLIC_API: string[] = [
   'checkSocketsFile',
   'SOCKETS_FILE',
   'socketsFileOf',
+  'socketsFileText',
   'writeSocketsFile',
   'checkPlan',
   'checkPlanDump',
