@@ -68,6 +68,8 @@ function openFolder(files: HeldFiles, parent: HeldHandle, name: string, make: bo
   try {
     files.makeFolder(parent, name)
   } catch (error) {
+    // Windows: a junction put there since the look (OBJ_DONT_REPARSE refuses to make anything through it).
+    if (codeOf(error) === 'ELOOP') throw new Refused(`${name} on its way is a link: Fieldbook does not write through links.`)
     if (codeOf(error) !== 'EEXIST') throw error
   }
   return openFolder(files, parent, name, false)

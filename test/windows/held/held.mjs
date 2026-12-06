@@ -65,8 +65,9 @@ for (let step = 0; ; ) {
     step = (step + 1) % steps.length
     if (step === 2 || step === 0) sleep(Number(pause))
   } catch {
-    // Undo made the folder again while it was aside: moved away, so that the junction can take its place.
-    if (step === 1) {
+    // Undo made the folder again while it was aside: moved away, so that the junction, or the folder, can take its
+    // place.
+    if (step === 1 || step === 3) {
       try {
         renameSync(join(project, a), join(project, 'made-' + made++))
       } catch {}

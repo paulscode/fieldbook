@@ -47,7 +47,7 @@ for (let step = 0; ; ) {
     renameSync(join(project, steps[step][0]), join(project, steps[step][1]))
     step = (step + 1) % steps.length
   } catch {
-    if (step === 1) {
+    if (step === 1 || step === 3) {
       try {
         renameSync(join(project, a), join(project, 'made-' + made++))
       } catch {}
@@ -81,6 +81,24 @@ describe('koffi for the tests', () => {
 
 describe.runIf(method !== undefined)(`undo through the handle-relative calls of ${process.platform}`, () => {
   const options = { foldersBefore: new Set(['d']), turnStartedAt: 0, method }
+
+  it('holds a folder, and a folder in it, and looks at what is there', () => {
+    if (method?.kind !== 'at') return
+    const files = method.files
+    const top = files.openTop(project)
+    try {
+      const d = files.openFolder(top, 'd')
+      try {
+        expect(files.look(top, 'd')).toEqual({ kind: 'folder' })
+        expect(files.look(d, 'missing')).toEqual({ kind: 'missing' })
+        expect(files.pathOf(d)).toBe(join(project, 'd'))
+      } finally {
+        d.close()
+      }
+    } finally {
+      top.close()
+    }
+  })
 
   it('writes files, makes their folders, keeps a file\'s permissions and sets the executable bits as they were', async () => {
     await writeFile(join(project, 'd', 'kept'), 'before\n')
