@@ -80,7 +80,9 @@ const PAUSE = option('--pause', '2')
 let failures = 0
 const results = []
 async function check(name, body) {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), 'fieldbook-held-')))
+  // realpath.native: as Windows names it, long names for 8.3 ones (a runner's TEMP is C:\Users\RUNNER~1\...), as
+  // GetFinalPathNameByHandle names an open file.
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'fieldbook-held-')))
   const project = join(base, 'project')
   const outside = join(base, 'outside')
   mkdirSync(join(project, 'd'), { recursive: true })
