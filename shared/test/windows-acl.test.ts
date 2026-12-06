@@ -2,7 +2,7 @@
 // SDDL, on any system. What Windows does with them (the label carried down, the deny entries honoured) needs Windows:
 // test/windows/acl/, run on the Windows VM.
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   ace, aclText, addToPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectLabel,
@@ -117,7 +117,7 @@ describe('the plan', () => {
     mkdirSync(join(root, 'wt'))
     writeFileSync(join(root, 'wt', '.git'), 'gitdir: ../.git/worktrees/wt\n')
     symlinkSync(outside, join(root, 'link'))
-    const scan = await scanProject(root, { join })
+    const scan = await scanProject(root, { join: posix.join })
     expect(scan.partial).toBe(false)
     expect(scan.paths.map((entry) => [entry.path.slice(root.length + 1), entry.kind, entry.directory])).toEqual(
       [
@@ -137,7 +137,7 @@ describe('the plan', () => {
       ].sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     )
     // Too many folders: what is past the limit is said to be not looked at.
-    expect((await scanProject(root, { join, maxFolders: 2 })).partial).toBe(true)
+    expect((await scanProject(root, { join: posix.join, maxFolders: 2 })).partial).toBe(true)
   })
 })
 

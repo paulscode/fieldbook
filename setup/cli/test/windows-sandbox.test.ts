@@ -181,7 +181,8 @@ describe('the report', () => {
 })
 
 // Each PowerShell start takes a second or more on CI's runners.
-describe.skipIf(!pwsh)('with PowerShell 7', { timeout: 120000 }, () => {
+// On Linux (CI's checks job): Windows itself runs the scripts end to end in CI's windows job (test/windows/run.ps1).
+describe.skipIf(!pwsh || process.platform === 'win32')('with PowerShell 7', { timeout: 120000 }, () => {
   let folder = ''
   beforeAll(() => {
     folder = mkdtempSync(join(tmpdir(), 'fieldbook-windows-setup-'))
