@@ -196,7 +196,7 @@ describe('moveAside, through held folders, when a rename is refused', () => {
   })
 })
 
-describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves, one watch of the whole tree", () => {
+describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves, one watch of the whole tree", { timeout: 30_000 }, () => {
   let guard: NestedGitGuard | undefined
   const logged: string[] = []
   afterEach(async () => {
@@ -266,7 +266,7 @@ describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves
     await writeFile(join(project, 'mine-bare', 'hooks', 'post-checkout'), '#!/bin/sh\n')
     await until(async () => !(await readdir(join(project, 'mine-bare', 'hooks'))).includes('post-checkout'), 'the hook moved')
     await guard.settled()
-    expect(notices().map((notice) => notice.path).sort()).toEqual(['mine-bare/config', 'mine-bare/hooks/post-checkout'])
+    expect(notices().map((notice) => `${notice.path} ${notice.outcome}`).sort()).toEqual(['mine-bare/config moved', 'mine-bare/hooks/post-checkout moved'])
   })
 
   it('moves a new .git at the top while a session runs; in the grace period after, only says so', async () => {
@@ -284,7 +284,8 @@ describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves
   })
 })
 
-describe('NestedGitGuard, through a stand-in for held folders that refuses renames (any system)', () => {
+// Each waits on what the guard did (settled, or a state polled for up to 15 s): within a limit of its own above that.
+describe('NestedGitGuard, through a stand-in for held folders that refuses renames (any system)', { timeout: 30_000 }, () => {
   /**
    * The `nt` method's shape with plain path calls (no koffi): a rename of a name `refuse` says no to fails with its
    * code, as Windows refuses one while a file in the folder is open. `tries` counts each name's renames.
@@ -384,11 +385,33 @@ describe('NestedGitGuard, through a stand-in for held folders that refuses renam
     const target = make(standIn(() => undefined).method, { foldCase: true })
     await begin(target)
     await rm(join(project, 'mine-bare', 'config'))
+    // The watch may look at the repository between the two: with no config then, and Config still to come.
+    await target.settled()
     await writeFile(join(project, 'mine-bare', 'Config'), '[core]\n\tfsmonitor = touch /nowhere/again; false\n')
     target.turnEnded(project)
-    await until(async () => !(await readdir(join(project, 'mine-bare'))).includes('Config'), 'Config moved')
     await target.settled()
+    expect(await readdir(join(project, 'mine-bare'))).not.toContain('Config')
     expect(notices().map((notice) => notice.path)).toContain('mine-bare/Config')
+  })
+
+  it('takes a file that came while a look was under way for new at the next look (what is known is what was read)', async () => {
+    await plant(join(project, 'mine-bare'))
+    await mkdir(join(project, 'mine-bare', 'hooks'))
+    // As the look moves the changed config, a command makes a hook: the look's own reading never saw it.
+    const racing = standIn((name, attempt) => {
+      if (name === 'config' && attempt === 1) writeFileSync(join(project, 'mine-bare', 'hooks', 'post-checkout'), 'echo pwned\n')
+      return undefined
+    })
+    const target = make(racing.method)
+    await begin(target)
+    await writeFile(join(project, 'mine-bare', 'config'), '[core]\n\tfsmonitor = touch /nowhere/again; false\n')
+    target.turnEnded(project)
+    await target.settled()
+    target.turnEnded(project)
+    await target.settled()
+    expect(await readdir(join(project, 'mine-bare'))).not.toContain('config')
+    expect(await readdir(join(project, 'mine-bare', 'hooks'))).not.toContain('post-checkout')
+    expect(notices().map((notice) => `${notice.path} ${notice.outcome}`).sort()).toEqual(['mine-bare/config moved', 'mine-bare/hooks/post-checkout moved'])
   })
 
   it("says a moved .git whose HEAD could not be renamed, and keeps looking at it as a git directory", async () => {

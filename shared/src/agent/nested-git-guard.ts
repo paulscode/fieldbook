@@ -45,7 +45,7 @@ import { ControlRefusal } from './control.ts'
 import type { ControlAnswer, ControlHandler } from './control.ts'
 import type { CheckFinding } from './files.ts'
 import { bornAfter, isOverlay } from '../checkpoints/restore.ts'
-import { identityOf, kindOfIdentity, looksLikeGitDir, MAX_WATCHED_FOLDERS, moveAside, NestedGitWatch, openFolder, REPO_FILES, WatchBudget, watchBudget } from '../nested-git.ts'
+import { identityOf, kindOfIdentity, looksLikeGitDir, MAX_WATCHED_FOLDERS, moveAside, NestedGitWatch, openFolder, QUARANTINE_MARK, REPO_FILES, WatchBudget, watchBudget } from '../nested-git.ts'
 import type { Degraded, FolderReading, GitEntryKind, KeepVerdict } from '../nested-git.ts'
 import { insideHeld, noFollowMethod } from '../no-follow.ts'
 import type { NoFollowMethod } from '../no-follow.ts'
@@ -439,6 +439,8 @@ export class NestedGitGuard {
         for (const entry of read.entries) {
           // In any case where the file system takes `Config` for `config` (NTFS, APFS), as git then reads it.
           if (names !== undefined && !names.includes((this.#options.foldCase ?? FOLDED_NAMES) ? entry.name.toLowerCase() : entry.name)) continue
+          // What the guard moved aside itself, beside the hooks: git runs a hook by its exact name, never one of these.
+          if (names === undefined && entry.name.includes(QUARANTINE_MARK)) continue
           const path = read.handle === undefined ? join(folder, repo, inside, entry.name) : insideHeld(read.handle, entry.name)
           const stats = await lstat(path).catch(() => undefined)
           if (stats !== undefined) files.set(inside === '' ? entry.name : `${inside}/${entry.name}`, await identityOf(path, stats))
@@ -630,10 +632,16 @@ export class NestedGitGuard {
     let hooksMoved = false
     /** Those left where they are: what they were stays what is known of them, so that a look again sees the change. */
     const left = new Set<string>()
+    const moved = new Set<string>()
+    /** What a move found when it looked (kept as it was known, or gone since the reading): known as that. */
+    const found = new Map<string, string | undefined>()
     for (const [name, identity] of now) {
       if (known.get(name) === identity || (hooksMoved && name.startsWith('hooks/'))) continue
       const outcome = await moveAside(watched.folder, `${relative}/${name}`, (current) => known.get(name) === current, { method: watched.method })
+      if (outcome.outcome === 'kept') found.set(name, outcome.identity)
+      else if (outcome.outcome === 'gone') found.set(name, undefined)
       if (outcome.outcome === 'moved') {
+        moved.add(name)
         if (name.toLowerCase() === 'hooks') hooksMoved = true
         this.#options.log(`nested-git: ${relative}/${name} in ${watched.folder} changed: moved aside to ${outcome.movedTo}`)
         this.#notice({ folder: watched.folder, path: `${relative}/${name}`, kind: 'repo-file', outcome: 'moved', movedTo: outcome.movedTo })
@@ -644,7 +652,15 @@ export class NestedGitGuard {
       }
     }
     if (!watched.repos.has(relative)) return
-    const after = await this.#repoFiles(watched, relative)
+    // What is known from now on is what was looked at, never a reading taken after: a file that came meanwhile (a
+    // config removed, then one made under another case) must still be new to the next look. Those moved are gone;
+    // those left stay as they were known.
+    const after = new Map(now)
+    for (const name of now.keys()) if (moved.has(name) || (hooksMoved && name.toLowerCase().startsWith('hooks/'))) after.delete(name)
+    for (const [name, identity] of found) {
+      if (identity === undefined) after.delete(name)
+      else after.set(name, identity)
+    }
     for (const name of left) {
       const was = known.get(name)
       if (was === undefined) after.delete(name)
