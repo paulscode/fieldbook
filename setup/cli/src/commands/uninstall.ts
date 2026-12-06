@@ -433,9 +433,14 @@ async function removeFiles(
   const env = io.env
   const done: string[] = []
   const left: string[] = []
+  // Windows: the Node this command runs on cannot be removed while it runs, nor a DLL it loaded (koffi's); and cmd.exe
+  // reads fieldbook.cmd, which may be what runs this, a line at a time. They go once this ends (removeAfterExit).
+  const windows = process.platform === 'win32'
+  const deferred: string[] = []
   const launcher = readLauncher(paths.binLink)
   if (launcher !== undefined && isOurLauncher(launcher)) {
-    await rm(paths.binLink, { force: true })
+    if (windows) deferred.push(paths.binLink)
+    else await rm(paths.binLink, { force: true })
     done.push(`Removed the fieldbook command (${tilde(paths.binLink, env)})`)
   } else if (launcher !== undefined) {
     report.warn(`${tilde(paths.binLink, env)} is not Fieldbook's, and was left as it is.`)
@@ -444,8 +449,6 @@ async function removeFiles(
   for (const folder of runFolders(paths, otherRunDirs)) {
     if (existsSync(folder) && !isLink(folder)) await rm(folder, { recursive: true, force: true })
   }
-  // Windows: the Node this command runs on cannot be removed while it runs; it goes once this ends (removeAfterExit).
-  const deferred: string[] = []
   const what: Record<string, string> = {
     [paths.dataDir]: keepSessions ? "Node, DeepSeek Harness, Fieldbook's core and this computer's token" : "Node, DeepSeek Harness, Fieldbook's core, this computer's token and your sessions",
     [paths.configDir]: "config.json, DeepSeek Harness's patch and the server's certificate authority",
@@ -460,7 +463,7 @@ async function removeFiles(
         if (!left.includes(entry)) left.push(entry)
         continue
       }
-      if (process.platform === 'win32' && folder === paths.dataDir && name === 'node' && isInsideFolder(process.execPath, entry)) {
+      if (windows && folder === paths.dataDir && name === 'node' && isInsideFolder(process.execPath, entry)) {
         deferred.push(entry)
       } else if (folder === paths.dataDir && name === 'dsh-home' && keepSessions) {
         // dsh's home but its sessions; and of those, the sessions of setup's and doctor's test questions, which are
@@ -470,8 +473,15 @@ async function removeFiles(
         }
         await rm(join(paths.dshHome, 'sessions', dshProjectKey(questionFolder(paths))), { recursive: true, force: true })
       } else {
-        // rm does not follow a link: one in place of an entry goes, and what it leads to stays.
-        await rm(entry, { recursive: true, force: true })
+        // rm does not follow a link: one in place of an entry goes, and what it leads to stays. On Windows, what this
+        // process holds open (a DLL it loaded) goes after it.
+        try {
+          await rm(entry, { recursive: true, force: true })
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (!windows || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'ENOTEMPTY')) throw error
+          deferred.push(entry)
+        }
       }
       removedHere = true
     }
@@ -482,8 +492,10 @@ async function removeFiles(
   const removed = await removeEmptyFolders(made)
   if (removed.length > 0) done.push(`Removed the empty folders setup had made (${removed.map((folder) => tilde(folder, env)).join(', ')})`)
   if (deferred.length > 0) {
-    removeAfterExit(deferred, [...(ownFolders ? [paths.dataDir] : []), ...[...made].sort((a, b) => b.length - a.length)])
-    done.push(`Fieldbook's Node, which this command runs on, is removed as soon as it ends (${deferred.map((entry) => tilde(entry, env)).join(', ')})`)
+    const folders = ownFolders ? folderEntries(paths).map(([folder]) => folder) : []
+    removeAfterExit(deferred, [...folders, dirname(paths.binLink), ...[...made].sort((a, b) => b.length - a.length)])
+    const late = deferred.filter((entry) => entry !== paths.binLink)
+    if (late.length > 0) done.push(`What this command runs on goes as soon as it ends (${late.map((entry) => tilde(entry, env)).join(', ')})`)
   }
   return { done, left }
 }
@@ -496,14 +508,16 @@ function isInsideFolder(path: string, folder: string): boolean {
 }
 
 /**
- * Windows: remove what this process runs from once it has ended (a program that runs cannot be removed there), then
- * each folder of `thenIfEmpty` that is empty by then: a Windows PowerShell of its own, detached, which waits for this
- * process (a minute at most).
+ * Windows: remove what this process runs from once it has ended (a program that runs, or a DLL it loaded, cannot be
+ * removed there; nor should fieldbook.cmd while cmd.exe reads it), then each folder of `thenIfEmpty` that is empty by
+ * then: a Windows PowerShell of its own, detached, which waits for this process and its parent (a minute at most).
  */
 function removeAfterExit(paths: readonly string[], thenIfEmpty: readonly string[]): void {
   const list = (items: readonly string[]): string => items.map((item) => `'${item.replace(/'/g, "''")}'`).join(', ')
   const script = [
-    `Wait-Process -Id ${String(process.pid)} -Timeout 60 -ErrorAction SilentlyContinue`,
+    // This process, and the cmd.exe of fieldbook.cmd where that started it (it reads the file after this ends).
+    `Wait-Process -Id ${String(process.pid)}, ${String(process.ppid)} -Timeout 60 -ErrorAction SilentlyContinue`,
+    'Start-Sleep -Milliseconds 500',
     `Remove-Item -LiteralPath ${list(paths)} -Recurse -Force -ErrorAction SilentlyContinue`,
     ...(thenIfEmpty.length === 0 ? [] : [`foreach ($f in @(${list(thenIfEmpty)})) { if ((Test-Path -LiteralPath $f) -and -not (Get-ChildItem -LiteralPath $f -Force)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }`]),
   ].join('\n')

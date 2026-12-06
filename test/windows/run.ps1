@@ -55,7 +55,10 @@ function Step([string]$Label, [string]$File, [string[]]$Arguments, [string]$Work
   $out = Join-Path $logs "$Label.txt"
   $err = Join-Path $logs "$Label.stderr.txt"
   $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $_ } })
-  $process = Start-Process -FilePath $File -ArgumentList $quoted -WorkingDirectory $WorkingDirectory -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+  # Not Start-Process -Wait, which waits for every process the program started too: the agent it starts stays.
+  $process = Start-Process -FilePath $File -ArgumentList $quoted -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+  $null = $process.Handle
+  $process.WaitForExit()
   $code = $process.ExitCode
   Add-Content -LiteralPath $out -Value (Get-Content -LiteralPath $err -Raw -ErrorAction SilentlyContinue)
   $seconds = [int]((Get-Date) - $started).TotalSeconds
@@ -103,7 +106,7 @@ $after = SandboxState
 Note "after setup: $(($after.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
 if (-not ($after['fieldbook-sandbox'] -and $after['fieldbook-sandboxnet'] -and $after['group'] -and $after['record'] -and $after['filters'] -gt 0)) { Fail 'setup did not make the accounts, the group, the record and the network filters' }
 if ((UserPath) -notlike "*$root\bin*") { Fail "setup did not put $root\bin on the user's PATH" }
-Note "system: $(([regex]::Match($said, '(?m)^\S+ Windows [^\r\n]*')).Value.Trim())"
+Note "system: $(([regex]::Match($said, '(?m)^\s*\S+ (Windows [^\r\n]*)')).Groups[1].Value.Trim())"
 
 # 3. Doctor.
 $code = Step 'doctor' $fieldbook @('doctor')
