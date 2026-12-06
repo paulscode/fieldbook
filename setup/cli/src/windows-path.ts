@@ -26,8 +26,10 @@ export function userPathScript(folder: string, change: 'add' | 'remove' | 'has')
     change === 'has'
       ? "  if ($there) { 'there' } else { 'not-there' }; exit 0"
       : change === 'add'
-        ? "  if ($there) { 'same'; exit 0 }; $key.SetValue('Path', (@($parts + $folder) -join ';'), $kind)"
-        : "  if (-not $there) { 'same'; exit 0 }; $left = @($parts | Where-Object { -not (& $same $_) }); if ($left.Count -eq 0 -and $has) { $key.DeleteValue('Path') } else { $key.SetValue('Path', ($left -join ';'), $kind) }",
+        ? // Added at the end, the value otherwise as it was (a ; at its end kept after the folder, so that taking it out again gives the value back).
+          "  if ($there) { 'same'; exit 0 }; $new = if ($raw -eq '') { $folder } elseif ($raw.EndsWith(';')) { $raw + $folder + ';' } else { $raw + ';' + $folder }; $key.SetValue('Path', $new, $kind)"
+        : // Every other part kept as it is, empty ones too.
+          "  if (-not $there) { 'same'; exit 0 }; $left = @($raw -split ';' | Where-Object { $_ -eq '' -or -not (& $same $_) }); $new = $left -join ';'; if ($new -eq '' -and $has) { $key.DeleteValue('Path') } else { $key.SetValue('Path', $new, $kind) }",
     '} finally { $key.Close() }',
     // Tells every program that the environment changed (a value of no consequence, set to nothing: .NET broadcasts).
     "[Environment]::SetEnvironmentVariable('FIELDBOOK_PATH_CHANGED', $null, 'User')",

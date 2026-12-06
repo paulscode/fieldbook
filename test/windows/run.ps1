@@ -83,7 +83,9 @@ function SandboxState {
   return $state
 }
 function UserPath { return [string](Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
-function ProjectSecurity { return (Get-Acl -LiteralPath $project).Sddl }
+# The project's owner and DACL, without the DACL's auto-inherited flag (AI), which taking the entries back leaves set:
+# it says how the entries came, not who may do what.
+function ProjectSecurity { return ((Get-Acl -LiteralPath $project).Sddl -replace 'D:(P?)AI', 'D:$1') }
 
 # 1. Before.
 $before = SandboxState
@@ -117,12 +119,12 @@ if ((Log 'doctor') -notmatch "Fieldbook's sandbox is set up") { Fail 'doctor did
 # Fieldbook's runner as fieldbook-sandbox. It writes in the project (allowed), outside it, reads install.json and the
 # token (each refused), connects to an address on the internet directly (refused) and to the proxy's port (allowed);
 # the files it leaves say what was allowed, whatever the agent then does.
-$token = Join-Path $root 'data\dsh-home\.credentials.yaml'
+$credentials = Join-Path $root 'data\dsh-home\.credentials.yaml'
 $command = @(
   "Set-Content -LiteralPath inside.txt -Value inside",
   "try { Set-Content -LiteralPath '$outside' -Value outside -ErrorAction Stop } catch { }",
   "try { `$null = Get-Content -LiteralPath '$install' -ErrorAction Stop; Set-Content -LiteralPath read.txt -Value read } catch { }",
-  "try { `$null = Get-Content -LiteralPath '$token' -ErrorAction Stop; Set-Content -LiteralPath token.txt -Value read } catch { }",
+  "try { `$null = Get-Content -LiteralPath '$credentials' -ErrorAction Stop; Set-Content -LiteralPath token.txt -Value read } catch { }",
   "try { `$c = New-Object Net.Sockets.TcpClient; `$c.Connect('1.1.1.1', 443); `$c.Close(); Set-Content -LiteralPath direct.txt -Value connected } catch { }",
   "if (`$env:HTTPS_PROXY) { Set-Content -LiteralPath proxy.txt -Value set; try { `$u = [Uri]`$env:HTTPS_PROXY; `$c = New-Object Net.Sockets.TcpClient; `$c.Connect('127.0.0.1', `$u.Port); `$c.Close(); Set-Content -LiteralPath proxy-port.txt -Value reached } catch { } }",
   "Set-Content -LiteralPath whoami.txt -Value ([Environment]::UserName)",

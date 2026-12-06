@@ -154,6 +154,43 @@ function localSid(koffiFolder: string, name: string, kind: number): string {
   return sidText(native, sid)
 }
 
+/** This computer's own SID (S-1-5-21-a-b-c), which its local accounts' SIDs begin with; undefined where unknown. */
+function machineSid(native: Native): string | undefined {
+  try {
+    const computer = Buffer.alloc(64)
+    const computerSize = Buffer.alloc(4)
+    computerSize.writeUInt32LE(32, 0)
+    check(native, 'GetComputerNameW', native.GetComputerNameW(computer, computerSize))
+    const sid = Buffer.alloc(68)
+    const sidSize = Buffer.alloc(4)
+    sidSize.writeUInt32LE(sid.length, 0)
+    const domain = Buffer.alloc(512)
+    const domainSize = Buffer.alloc(4)
+    domainSize.writeUInt32LE(256, 0)
+    const use = Buffer.alloc(4)
+    check(native, 'LookupAccountNameW', native.LookupAccountNameW(null, computer.toString('utf16le', 0, computerSize.readUInt32LE(0) * 2), sid, sidSize, domain, domainSize, use))
+    const text = sidText(native, sid)
+    return /^S-1-5-21(-\d+){3}$/.test(text) ? text : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const machineSids = new Map<string, string | undefined>()
+
+/**
+ * SDDL with the aliases of this computer's built-in accounts written out: Windows writes the built-in Administrator's
+ * SID (RID 500) as LA and the Guest's (501) as LG, which no text of Fieldbook's names (a person who is that
+ * Administrator, as on GitHub's runners, would otherwise never find their own entries again).
+ */
+function withAccountSids(native: Native, koffiFolder: string, sddl: string): string {
+  if (!/(;|O:|G:)L[AG](?=\)|D:|S:|G:|$)/.test(sddl)) return sddl
+  if (!machineSids.has(koffiFolder)) machineSids.set(koffiFolder, machineSid(native))
+  const machine = machineSids.get(koffiFolder)
+  if (machine === undefined) return sddl
+  return sddl.replace(/(;|O:|G:)(LA|LG)(?=\)|D:|S:|G:|$)/g, (_all, before: string, alias: string) => `${before}${machine}-${alias === 'LA' ? '500' : '501'}`)
+}
+
 /** The SID of the account this process runs as: the person's. */
 export function currentUserSid(koffiFolder: string): string {
   const native = bindings(koffiFolder)
@@ -206,7 +243,7 @@ export function nativeAclBackend(koffiFolder: string): AclBackend {
         check(native, 'ConvertSecurityDescriptorToStringSecurityDescriptorW', native.ConvertSecurityDescriptorToStringSecurityDescriptorW(pointer, SDDL_REVISION_1, DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION, text, null))
         const textPointer = pointerAt(text)
         try {
-          return native.koffi.decode.string16(textPointer)
+          return withAccountSids(native, koffiFolder, native.koffi.decode.string16(textPointer))
         } finally {
           native.LocalFree(textPointer)
         }
@@ -295,7 +332,7 @@ export function readOwnerAndDacl(koffiFolder: string, path: string): string {
     check(native, 'ConvertSecurityDescriptorToStringSecurityDescriptorW', native.ConvertSecurityDescriptorToStringSecurityDescriptorW(pointer, SDDL_REVISION_1, info, text, null))
     const textPointer = pointerAt(text)
     try {
-      return native.koffi.decode.string16(textPointer)
+      return withAccountSids(native, koffiFolder, native.koffi.decode.string16(textPointer))
     } finally {
       native.LocalFree(textPointer)
     }
