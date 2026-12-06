@@ -20,7 +20,7 @@ import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, rename, rm, rmdir, statfs, symlink, unlink } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
-import { noFollowMethod } from '../no-follow.ts'
+import { insideHeld, NOFOLLOW_DIRECTORY, noFollowMethod } from '../no-follow.ts'
 import type { NoFollowMethod } from '../no-follow.ts'
 import { isSafeRelative } from './changes.ts'
 import type { TreeEntry } from './changes.ts'
@@ -76,12 +76,8 @@ export const MAX_DEPTH = 512
 /** A path undo will not write, with why, in words. */
 class Refused extends Error {}
 
-const DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
-
-/** A name inside a folder held open: the kernel goes from the descriptor, never from a path looked up again. */
-function inside(handle: FileHandle, name: string): string {
-  return `/proc/self/fd/${handle.fd}/${name}`
-}
+const DIRECTORY = NOFOLLOW_DIRECTORY
+const inside = insideHeld
 
 /**
  * Put files back, one at a time; a failure of one does not stop the others.
