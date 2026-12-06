@@ -1221,7 +1221,7 @@ class Setup {
       }
     }
     if (chosen !== undefined && chosen !== network) report.note(`This computer's sandbox cannot give the setting you chose (${chosen === 'ask' ? 'off' : chosen}), which is kept for when it can; until then ${commandsNetworkWords(network)}.`)
-    else if (current !== undefined && current.options.commandsNetwork !== network) report.note(networkChangeNote(current.options.commandsNetwork, network))
+    else if (current !== undefined && current.options.commandsNetwork !== network) report.note(networkChangeNote(current.options.commandsNetwork, network, requested === network))
 
     const found = computer.sandbox
     // The sockets kept before stay, with those found now (socketsToKeep). They are not in the patch but in a file the
@@ -1708,8 +1708,12 @@ export function zprofileCommand(folder: string | undefined): string {
   return `printf '%s\\n' ${shellQuoted(line)} >> ~/.zprofile`
 }
 
-/** What setup says when it changed the setting, from what it was to what it is now. */
-export function networkChangeNote(before: CommandsNetwork, now: CommandsNetwork): string {
+/**
+ * What setup says when it changed the setting, from what it was to what it is now: why, unless it is what the person
+ * asked for (`asked`, --network), which needs no reason.
+ */
+export function networkChangeNote(before: CommandsNetwork, now: CommandsNetwork, asked = false): string {
+  if (asked) return `"Commands and the network" is now: ${commandsNetworkWords(now)}.`
   if (now === 'allow') return 'The sandbox cannot keep commands off the network here, so "Commands and the network" is now "Allowed".'
   if (before === 'allow' && now === 'every-site') {
     return '"Commands and the network" was "Allowed", which "Every site" replaces: commands reach sites on the internet through Fieldbook\'s proxy, and no longer your desktop session or this computer\'s own services. A tool that ignores proxy settings (ssh, for one) asks to run outside the sandbox.'

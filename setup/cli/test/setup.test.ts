@@ -68,6 +68,9 @@ describe('what setup decides', () => {
   it('says what changed in the setting, and why', () => {
     expect(networkChangeNote('allow', 'every-site')).toMatch(/"Every site" replaces/)
     expect(networkChangeNote('per-site', 'ask')).toMatch(/proxy cannot run in the sandbox here/)
+    // Asked for with --network: no reason given, the proxy's least of all.
+    expect(networkChangeNote('per-site', 'ask', true)).toBe('"Commands and the network" is now: commands have no network, and ask to run outside the sandbox when they need it ("Off").')
+    expect(networkChangeNote('ask', 'per-site', true)).not.toMatch(/new default|To keep "Off"/)
     expect(networkChangeNote('ask', 'allow')).toMatch(/now "Allowed"/)
     expect(networkChangeNote('allow', 'ask')).toMatch(/no network again/)
     expect(networkChangeNote('ask', 'per-site')).toBe('"Commands and the network" is now "Ask per site", the new default: commands reach sites through Fieldbook\'s proxy, which asks you for each one. To keep "Off", run fieldbook setup --network off.')
