@@ -177,8 +177,9 @@ What is different on Windows:
 - **The folders you open.** The first time a session runs in a folder, Fieldbook gives the sandbox's group write
   access to it and labels it Low integrity (which also lets your own Low-integrity programs, such as a browser's
   sandboxed parts, write there), denies it every `.git` and the editor's settings in it, and looks it through again
-  before each turn. A big folder takes a few seconds the first time. Fieldbook takes all of that back when you
-  uninstall it.
+  before each turn; while the agent works there, a new repository is moved aside at once (see
+  [A new repository in the project](#a-new-repository-in-the-project)). A big folder takes a few seconds the first
+  time. Fieldbook takes all of that back when you uninstall it.
 - **Commands run in PowerShell**, not bash: PowerShell 7 where it is installed for everyone, Windows PowerShell 5.1
   otherwise. Tools installed in your profile (Python from the Microsoft Store, scoop, nvm, cargo) cannot be read by the
   sandbox's account; tools installed for everyone (in Program Files) work. Git Bash and its Unix tools (`bash.exe`,
@@ -587,10 +588,11 @@ project's own git as an untracked folder: do not `git add -A` it.
 
 Limits:
 
-- Fieldbook watches at most 30,000 folders at once, for all the projects the agent works in together, and at most a
-  quarter of the inotify watches your system allows (`fs.inotify.max_user_watches`). Past that, it watches the
+- On Linux, Fieldbook watches at most 30,000 folders at once, for all the projects the agent works in together, and at
+  most a quarter of the inotify watches your system allows (`fs.inotify.max_user_watches`). Past that, it watches the
   shallowest folders and reads the others through every few seconds, so a repository planted deep down may be open in
-  VS Code for those few seconds first; `fieldbook doctor` says when that happens.
+  VS Code for those few seconds first; `fieldbook doctor` says when that happens. On a Mac and on Windows one watch
+  covers the whole folder, however many folders it has.
 - Fieldbook reads the folder through as the watch begins; a repository that appears in a folder it has not read yet
   counts as one that was there, unless the file system says it was made after the turn began (not on an overlay file
   system, such as a container's).
@@ -598,6 +600,11 @@ Limits:
   sandboxed.
 - On a Mac, macOS's sandbox refuses the name `.git` at any depth, and the panel says if a repository appears anyway
   (Fieldbook cannot move it safely there yet).
+- On Windows, Fieldbook moves as on Linux, without following a junction or a link on the way. The sandbox's accounts
+  are also denied every `.git` that is in the folder as each turn begins, but a new one only from the next turn: the
+  watch is what moves it at once, and what catches a folder made to look like a repository under another name.
+  Windows will not rename a folder while a program has a file in it open: Fieldbook then tries again every few
+  seconds, and the panel says it could not move it yet.
 
 ### What the sandbox does not do
 
