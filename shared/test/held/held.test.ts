@@ -86,6 +86,7 @@ describe.runIf(method !== undefined)(`undo through the handle-relative calls of 
     if (method?.kind !== 'at') return
     const files = method.files
     const top = files.openTop(project)
+    console.log(`the at method on ${process.platform}: ${files.describe?.() ?? ''}`)
     try {
       const d = files.openFolder(top, 'd')
       try {

@@ -141,13 +141,26 @@ export function posixFiles(koffi: Koffi, { platform = process.platform, arch = p
     const errno = koffi.errno()
     throw heldError(ERRNO_NAMES.get(errno) ?? `E${errno}`, `${call} ${name}`)
   }
-  const open = (dir: number, name: string, flags: number, mode?: number): number => {
-    const fd = (mode === undefined ? openat(dir, name, flags | c.O_CLOEXEC | c.O_NOFOLLOW_ANY, 'int', 0) : openat(dir, name, flags | c.O_CLOEXEC | c.O_NOFOLLOW_ANY, 'int', mode)) as number
-    return fd < 0 ? fail('openat', name) : fd
+  // How O_NOFOLLOW_ANY is asked for: in place of O_NOFOLLOW, beside it, or (where this macOS refuses both with EINVAL)
+  // not at all, O_NOFOLLOW alone, which is enough for one name relative to a held folder. Learnt on the first open.
+  const ways = c.O_NOFOLLOW_ANY === 0 ? ['none'] : ['instead', 'beside', 'none']
+  let way = 0
+  const withWay = (flags: number): number => {
+    if (!(flags & c.O_NOFOLLOW) || ways[way] === 'none') return flags
+    return ways[way] === 'instead' ? (flags & ~c.O_NOFOLLOW) | c.O_NOFOLLOW_ANY : flags | c.O_NOFOLLOW_ANY
+  }
+  const open = (dir: number, name: string, flags: number, mode = 0): number => {
+    for (;;) {
+      const fd = openat(dir, name, withWay(flags) | c.O_CLOEXEC, 'int', mode) as number
+      if (fd >= 0) return fd
+      if (ERRNO_NAMES.get(koffi.errno()) !== 'EINVAL' || way === ways.length - 1 || !(flags & c.O_NOFOLLOW)) return fail('openat', name)
+      way += 1
+    }
   }
 
   return {
     system: darwin ? 'darwin' : 'linux',
+    describe: () => `O_NOFOLLOW_ANY: ${c.O_NOFOLLOW_ANY === 0 ? 'not on this system' : ways[way] === 'none' ? 'refused (EINVAL), O_NOFOLLOW alone' : `${ways[way]} O_NOFOLLOW`}`,
     refusal(name) {
       if (darwin && name.replace(IGNORED, '').toLowerCase() === '.git') return 'Its name is .git on this Mac.'
       return undefined

@@ -48,6 +48,8 @@ export interface FolderTimes {
 export interface HeldFiles {
   /** The system it is for. */
   readonly system: 'darwin' | 'linux' | 'win32'
+  /** How it works here, in words, for the tests' logs. */
+  describe?(): string
   /** Why a name cannot be used as it is on this system (one that could reach something other than itself), or none. */
   refusal(name: string): string | undefined
   /** Open a folder by its absolute real path, no link at its end (macOS: nowhere on it). */
