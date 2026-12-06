@@ -115,7 +115,7 @@ jobs:
         run: |
           npm run release:artifacts
           node scripts/version.mjs --notes > dist/release/NOTES.md
-          printf '\n## Checking the downloads\n\nIn the folder you downloaded them to: `sha256sum -c SHA256SUMS`.\n' >> dist/release/NOTES.md
+          printf '\n## Checking the downloads\n\nIn the folder you downloaded them to: `sha256sum -c SHA256SUMS` (on a Mac, `shasum -a 256 -c SHA256SUMS`). On Windows, in PowerShell: `Get-FileHash -Algorithm SHA256 fieldbook-setup-*-windows.zip`, and compare its Hash (in capitals) with the line for that file in `SHA256SUMS`.\n' >> dist/release/NOTES.md
           cat dist/release/SHA256SUMS
           {
             echo 'sums<<SHA256SUMS_END'

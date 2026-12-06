@@ -20,7 +20,7 @@ preview, with DeepSeek Harness 0.2.2-rc.5 on Node 24.22.3. The setup bundle for 
   Undo and attaching go through Windows' handle-relative calls. A preview because the Windows sandbox has not yet
   passed an independent test of whether commands can get out of it: do not rely on it to contain commands you would
   not run yourself.
-- **The server's model:** pairing can ask that this computer may switch the server's model (`--allow-switch`, or a
+- **The server's model:** pairing can ask that this computer may switch the server's model (`--allow-switch on|off`, or a
   box in the first run; off unless chosen); the server menu offers the server's other model and switches it where
   the server allows, and a session says when the model changed under it.
 
