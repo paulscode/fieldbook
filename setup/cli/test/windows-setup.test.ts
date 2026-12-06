@@ -205,7 +205,7 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
     expect(again.ran).toContain('elevated -Install')
   })
 
-  it("refuses, without a prompt, where it is set up for another person on this computer", async () => {
+  it.runIf(process.platform === 'win32')("refuses, without a prompt, where it is set up for another person on this computer", async () => {
     const { ran, setup } = computer({ record: '    PersonSid    REG_SZ    S-1-5-21-1111111111-2222222222-3333333333-1077\r\n    AccountSids    REG_MULTI_SZ    S-1-5-21-1-2-3-1005\r\n' })
     const { finding } = await setUpWindowsSandbox(setup, before)
     expect(finding.kind).toBe('refused')
