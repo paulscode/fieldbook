@@ -89,7 +89,7 @@ What it holds to, where the code does it:
 ## The first run
 
 Where Fieldbook is not set up (no `install.json`, or no server connected: no `config.json`, or no token), the panel is
-the setup guide (PLAN §4.3), once a folder is open and trusted. It shows three steps, each ticked when what it makes is
+the setup guide, once a folder is open and trusted. It shows three steps, each ticked when what it makes is
 there, and only the ones still needed can be done: a computer where setup ran in a terminal has its install ticked.
 
 - **It runs Fieldbook's own setup, not a copy of it.** The extension carries the release bundle's setup in
@@ -195,7 +195,7 @@ there, and only the ones still needed can be done: a computer where setup ran in
 ## Privacy
 
 "Privacy", in the view's "…" menu, the status bar's menu and the palette ("Fieldbook: Privacy"), opens a short panel
-(PLAN §4.10) that reports what this computer is configured to do, read from disk and checked, not promised: the model's
+(the guide's "The Privacy panel") that reports what this computer is configured to do, read from disk and checked, not promised: the model's
 server (its name, and where it leads: your network, this computer, or, in amber, an address on the internet, or one
 of no network of yours (link-local, a cloud's metadata address, documentation, reserved); HTTPS or
 plain HTTP, named, with what plain HTTP means and how to switch); web search (off, or the folders it is on for and that
@@ -230,7 +230,7 @@ blocker says when that fails), and what the server does with what it is sent.
   left, with Restore offered, at the next message or when the panel is shown again.
 - **Another folder's session** opens in a new window on that folder, once VS Code's own dialog has named it; one of
   another folder of this workspace opens in this window (see "Several folders").
-- **Not in the list's lines:** a session's count of turns and files changed (PLAN §4.8's "9 turns · 3 files
+- **Not in the list's lines:** a session's count of turns and files changed ("9 turns · 3 files
   changed"). dsh's session list carries neither, and working them out means reading each session's whole history.
 - **History** is paged as the conversation is scrolled up, a page at a time, each beginning where a turn does; the
   place read stays where it was. A turn that ran while no window watched is drawn whole when the session opens.
@@ -282,7 +282,7 @@ blocker says when that fails), and what the server does with what it is sent.
   with this computer's own token, named in dsh's configuration by reference and filled in by dsh from its credentials
   file. Sessions already started keep their tools, chats never get them. The folders are kept in VS Code's global
   storage, not in a VS Code setting, so that a repository's `.vscode/settings.json` cannot turn web search on for
-  itself (a change from PLAN §4.11's `webSearch` setting). The lockdown check allows that one MCP server, at that
+  itself (rather than a `webSearch` setting). The lockdown check allows that one MCP server, at that
   address and with that token reference, in those presets, and no other anywhere.
   - At the pin, dsh connects to a preset's MCP server when it loads the preset, once for each of the six presets with
     web search, when it starts, whether or not a session uses them. So the web tools are in those presets only while
@@ -293,8 +293,8 @@ blocker says when that fails), and what the server does with what it is sent.
     a server whose endpoint does not answer makes every start of the agent up to 5 s longer; a refused token is tried
     twice more, not ten times (Outcrop alerts on 20 refused requests in 5 minutes).
   - The server must let the token use the web tools (its `web` scope) and have Internet access on; its status says
-    whether it does, and the panel says when it does not ("This computer's token doesn't include web search.", PLAN
-    §4.12), with **How to grant it**, which opens the first run's server step with web search on: pairing then asks the
+    whether it does, and the panel says when it does not ("This computer's token doesn't include web search."),
+    with **How to grant it**, which opens the first run's server step with web search on: pairing then asks the
     server for the web tools (or, in the Outcrop console, Access: give this computer's token the web scope; Settings →
     Chat, Internet access on; then restart the agent). A
     token without the scope gets the presets' web tools refused at the endpoint: the session works without them.
@@ -332,7 +332,7 @@ blocker says when that fails), and what the server does with what it is sent.
   Always-Allow Rules" (VS Code's own list; removing asks nothing).
 ## Giving context
 
-- **Each chip says what it costs** (PLAN §4.7): "retry.ts · about 1,900 tokens · 10 s to read", from the server's own
+- **Each chip says what it costs:** "retry.ts · about 1,900 tokens · 10 s to read", from the server's own
   reading speed; a token is counted as 3.5 characters, so it is an estimate, said as one. When what the chips put in
   the message comes to 4,000 tokens or more, the message box says what the whole message adds.
 - **Small things go inline, large things by path.** A text file of up to about 6,000 tokens (21,000 characters) is put
@@ -405,7 +405,7 @@ blocker says when that fails), and what the server does with what it is sent.
 
 ## Subagents and conversations
 
-- **The limit follows the server** (PLAN §3.4): `fieldbook.subagents` is `auto` (only as far as the server answers
+- **The limit follows the server** (the guide's "Goals and subagents"): `fieldbook.subagents` is `auto` (only as far as the server answers
   more conversations at once than are running: none on a server that answers one at a time, or that does not say),
   `off`, or a number (that many at one time, running together with the agent as far as the server answers
   conversations at once and taking turns beyond that; above 8, dsh's own most, 8). `auto` starts none where each
@@ -427,7 +427,7 @@ blocker says when that fails), and what the server does with what it is sent.
   session that started it; while one works the status line says "Waiting for a subagent".
 - **When this computer's sessions and subagents take turns** (more run than the server answers at once), the panel
   says so, and what each step costs when the server keeps fewer conversations ready than are taking turns.
-- **At the open session's size** (DESIGN-model-choice §3): where the status gives what a conversation costs the cache
+- **At the open session's size:** where the status gives what a conversation costs the cache
   (`conversations.cache.per_conversation`, `outside_budget`), `keptReadyAt` counts every conversation that takes turns
   at the open session's size (`context.used`): as many as fit in `budget_mib` (at most `slots`), plus those outside it,
   never more than `kept_ready`. The details and the taking-turns notice say "conversations the size of this session",
@@ -437,7 +437,7 @@ blocker says when that fails), and what the server does with what it is sent.
 
 ## The server's model
 
-- **The Model section** of the server's details (DESIGN-model-choice §2), where the status's `presets[]` name two
+- **The Model section** of the server's details (the guide's "The server's model"), where the status's `presets[]` name two
   models (`model_id`; an Outcrop older than the model choice names none, and the section is not shown): each model,
   the one that runs with its measured speeds, the other with what it trades in Fieldbook's own words, keyed by
   `model_id` (the status's `summary` is the preset's description, not a comparison; a model Fieldbook does not know
