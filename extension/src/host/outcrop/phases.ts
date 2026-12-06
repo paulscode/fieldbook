@@ -190,7 +190,9 @@ function readingLine(request: OutcropRequest, status: OutcropStatus, activity: A
   const speed = status.speed.readsTokS
   if (total === null) return line('reading', 'Reading the prompt', { since })
   const counted = request.promptRead
-  const estimated = speed === null || request.readingForS === null ? undefined : Math.min(total, Math.round(request.readingForS * speed))
+  // An estimate of nothing yet (no time spent, or no speed measured) is not said as "about 0 of" the total.
+  const reckoned = speed === null || request.readingForS === null ? undefined : Math.min(total, Math.round(request.readingForS * speed))
+  const estimated = reckoned === undefined || reckoned <= 0 ? undefined : reckoned
   const done = counted ?? estimated
   const about = counted === null ? 'about ' : ''
   const last = activity.lastUsage

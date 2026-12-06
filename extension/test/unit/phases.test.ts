@@ -87,6 +87,11 @@ describe('the status line, phase by phase (PLAN §4.4)', () => {
     expect(line).toMatchObject({ phase: 'reading', text: 'Reading the prompt: about 3,300 of 12,200 tokens · about 45 s left', progress: { done: 3300, total: 12_200 } })
   })
 
+  it('says the total alone, not "about 0 of" it, before anything can be estimated', () => {
+    const line = statusLine(input({ server: server({ status: status({ phase: 'reading', prompt_tokens: 12_200, reading_for_s: 0, prompt_read: null }) }) }))
+    expect(line?.text).toMatch(/^Reading the prompt: 12,200 tokens/)
+  })
+
   it("shows the engine's own count without \"about\" when it has one", () => {
     const line = statusLine(input({ server: server({ status: status({ phase: 'reading', prompt_tokens: 40_000, reading_for_s: 50, prompt_read: 8192 }) }) }))
     expect(line?.text).toBe('Reading the prompt: 8,192 of 40,000 tokens · about 2 min 39 s left')

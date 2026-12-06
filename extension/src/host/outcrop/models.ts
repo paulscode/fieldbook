@@ -388,12 +388,12 @@ function tokens(count: number): string {
   return count.toLocaleString('en-US')
 }
 
-/** A speed as the status gives it (two significant figures): whole. */
 /** A speed the server has measured; none, or one that rounds to 0, is not measured yet and is left out rather than said as "about 0". */
 function measured(speed: number | null): number | null {
   return speed === null || Math.round(speed) <= 0 ? null : speed
 }
 
+/** A speed as the status gives it (two significant figures): whole. */
 function figure(value: number): string {
   return Math.round(value).toLocaleString('en-US')
 }
