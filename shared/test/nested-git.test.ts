@@ -154,11 +154,17 @@ describe('readFolders', () => {
   })
   it.skipIf(!MOVES || ROOT)('reads a folder made unreadable between its opening and its reading (a command\'s chmod 311), given back u+rx; not said to be unreadable', async () => {
     await plant(join(project, 'hid', 'x', '.git'))
-    const read = await openFolder(project, 'hid/x', undefined, () => chmodSync(join(project, 'hid', 'x'), 0o311))
+    let calls = 0
+    // Once, as a command would: the folder is watched again (called again) once given back.
+    const read = await openFolder(project, 'hid/x', undefined, () => {
+      if ((calls += 1) === 1) chmodSync(join(project, 'hid', 'x'), 0o311)
+      return undefined
+    })
     if (typeof read === 'string') throw new Error(`not read: ${read}`)
     await read.handle?.close()
     expect(read.entries.map((entry) => entry.name)).toEqual(['.git'])
     expect(read.opened).toBe(true)
+    expect(calls).toBe(2)
     expect((await stat(join(project, 'hid', 'x'))).mode & 0o777).toBe(0o711)
   })
 })

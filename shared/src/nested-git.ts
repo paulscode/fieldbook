@@ -171,9 +171,10 @@ export type ReadRefusal = 'gone' | 'unreadable'
  * (the `at` method), one its owner may not read or search is first given back u+rx through the folders held on its way
  * (fchmodat in the one above it, never through a link), as on Linux.
  * @param beforeRead - on Linux, the folder held open, before its entries are read: a watch made of it then misses
- * nothing that comes into it after the reading (one made after would miss what came between the two).
+ * nothing that comes into it after the reading (one made after would miss what came between the two). It may return
+ * how to let go of what it made, which is done when the folder turns out to be gone.
  */
-export async function openFolder(folder: string, relative: string, method: NoFollowMethod = noFollowMethod(), beforeRead?: (handle: FileHandle) => void): Promise<OpenFolder | ReadRefusal> {
+export async function openFolder(folder: string, relative: string, method: NoFollowMethod = noFollowMethod(), beforeRead?: BeforeRead): Promise<OpenFolder | ReadRefusal> {
   const path = relative === '' ? folder : join(folder, relative)
   if (method.kind !== 'proc') {
     let stats = await lstat(path).catch(() => undefined)
@@ -204,6 +205,11 @@ export async function openFolder(folder: string, relative: string, method: NoFol
       return 'unreadable'
     }
   }
+  const letGo: (() => void)[] = []
+  const before = (held: FileHandle): void => {
+    const undo = beforeRead?.(held)
+    if (undo !== undefined) letGo.push(undo)
+  }
   try {
     // A folder on the way that was a link would have the kernel name another path.
     if ((await readlink(insideHeld(handle)).catch(() => '')) !== path) {
@@ -216,24 +222,39 @@ export async function openFolder(folder: string, relative: string, method: NoFol
       await handle.chmod((stats.mode & 0o7777) | 0o500)
       opened = true
     }
-    beforeRead?.(handle)
+    before(handle)
     let entries: Dirent[]
     try {
       entries = await readdir(insideHeld(handle), { withFileTypes: true })
     } catch (error) {
       // Read by its /proc name, it is opened anew, and its mode checked again: a command's chmod since it was opened
-      // (`chmod 311`) refuses that. Given back u+rx through what is held, it is read then.
+      // (`chmod 311`) refuses that. Given back u+rx through what is held (only if it lacks them now), it is read again;
+      // and watched again (`beforeRead`), as a watch made while it was unreadable fails.
       if ((error as NodeJS.ErrnoException).code !== 'EACCES') throw error
-      await handle.chmod(((await handle.stat()).mode & 0o7777) | 0o500)
-      opened = true
+      try {
+        const mode = (await handle.stat()).mode & 0o7777
+        if ((mode & 0o500) !== 0o500) {
+          await handle.chmod(mode | 0o500)
+          opened = true
+        }
+      } catch {
+        // Not given back (EPERM): unreadable, as the reading said.
+        throw error
+      }
+      before(handle)
       entries = await readdir(insideHeld(handle), { withFileTypes: true })
     }
     return { handle, key: folderKey(stats), entries, opened }
   } catch (error) {
     await handle.close().catch(() => undefined)
-    return (error as NodeJS.ErrnoException).code === 'EACCES' ? 'unreadable' : 'gone'
+    if ((error as NodeJS.ErrnoException).code === 'EACCES') return 'unreadable'
+    for (const undo of letGo) undo()
+    return 'gone'
   }
 }
+
+/** What openFolder calls with a folder held open before it reads it (Linux): how to let go of what it made, if anything. */
+export type BeforeRead = (handle: FileHandle) => (() => void) | undefined
 
 /**
  * Add `bits` to the mode of the folder at `path` (Linux), through an O_PATH descriptor of it opened without following a
@@ -308,9 +329,10 @@ export interface ReadOptions {
   readonly skip?: (key: string) => boolean
   /**
    * Each folder held open (Linux), before its entries are read: the watch watches it then, so that what comes into it
-   * is either read or reported by the watch (a `mkdir upper && mkdir upper/.git` reported neither otherwise).
+   * is either read or reported by the watch (a `mkdir upper && mkdir upper/.git` reported neither otherwise). Returns
+   * how to let go of the watch it made, done when the folder turns out to be gone.
    */
-  readonly visit?: (relative: string, handle: FileHandle) => void
+  readonly visit?: (relative: string, handle: FileHandle) => (() => void) | undefined
 }
 
 /**
@@ -355,9 +377,32 @@ export async function readFolders(folder: string, options: ReadOptions = {}): Pr
         try {
           if (read.opened) opened.push(relative)
           const at = (name: string): string => (read.handle === undefined ? join(folder, relative, name) : insideHeld(read.handle, name))
+          /**
+           * An entry's Stats, looked up through the held folder: one made unsearchable since it was read (a command's
+           * `chmod 600`) is given back u+rx through what is held, and looked up again; if it cannot be, the folder is
+           * said to be unreadable rather than its `.git` passed over.
+           */
+          const lstatAt = async (name: string): Promise<Stats | undefined> => {
+            try {
+              return await lstat(at(name))
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'EACCES' || read.handle === undefined) return undefined
+            }
+            try {
+              const mode = (await read.handle.stat()).mode & 0o7777
+              if ((mode & 0o500) !== 0o500) {
+                await read.handle.chmod(mode | 0o500)
+                if (!opened.includes(relative)) opened.push(relative)
+              }
+              return await lstat(at(name))
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !unreadable.includes(relative)) unreadable.push(relative)
+              return undefined
+            }
+          }
           if (looksLikeGitDir(read.entries.map((entry) => entry.name))) {
             const head = read.entries.find((entry) => entry.name.toLowerCase() === 'head')
-            const headStats = head === undefined ? undefined : await lstat(at(head.name)).catch(() => undefined)
+            const headStats = head === undefined ? undefined : await lstatAt(head.name)
             if (head !== undefined && headStats !== undefined) {
               gitdirs.set(relative, await identityOf(at(head.name), headStats))
               stats.set(relative, headStats)
@@ -366,14 +411,14 @@ export async function readFolders(folder: string, options: ReadOptions = {}): Pr
           for (const entry of read.entries) {
             const child = relative === '' ? entry.name : `${relative}/${entry.name}`
             if (isGitName(entry.name)) {
-              const entryStats = await lstat(at(entry.name)).catch(() => undefined)
+              const entryStats = await lstatAt(entry.name)
               if (entryStats !== undefined) {
                 gits.set(child, await identityOf(at(entry.name), entryStats))
                 stats.set(child, entryStats)
               }
             } else if (entry.isDirectory()) {
               if (options.skip !== undefined && entry.name.includes(QUARANTINE_MARK)) {
-                const childStats = await lstat(at(entry.name)).catch(() => undefined)
+                const childStats = await lstatAt(entry.name)
                 if (childStats !== undefined && options.skip(await keyAt(at(entry.name), childStats))) continue
               }
               queue.push(child)
@@ -1131,9 +1176,7 @@ export class NestedGitWatch {
     const reading = await readFolders(this.#folder, {
       method: this.#method,
       ...(this.#skip === undefined ? {} : { skip: this.#skip }),
-      visit: (relative, handle) => {
-        if (!this.#recursive && !this.#watched.has(relative)) this.#watch(relative, handle)
-      },
+      visit: (relative, handle) => (!this.#recursive && !this.#watched.has(relative) ? this.#watch(relative, handle) : undefined),
     })
     for (const relative of reading.opened) this.#handlers.unreadable?.(relative, true)
     for (const relative of reading.unreadable) this.#handlers.unreadable?.(relative, false)
@@ -1257,10 +1300,20 @@ export class NestedGitWatch {
     await this.#treeWork
   }
 
-  /** Watch a folder held open, before it is read, unless the budget is spent or the system refuses. */
-  #watch(relative: string, handle: FileHandle): void {
+  /**
+   * Watch a folder held open, before it is read, unless the budget is spent or the system refuses.
+   * @returns how to let go of that watch (the folder was gone after all), if one was made.
+   */
+  #watch(relative: string, handle: FileHandle): (() => void) | undefined {
     const watched = this.#make(handle, (name) => this.#event(relative, name))
-    if (watched !== undefined) this.#watched.set(relative, watched)
+    if (watched === undefined) return undefined
+    this.#watched.set(relative, watched)
+    return () => {
+      if (this.#watched.get(relative) !== watched) return
+      watched.watcher.close()
+      this.#watched.delete(relative)
+      this.#release(1)
+    }
   }
 
   /** A watch of a folder held open, by its descriptor: the very folder read, whatever its path leads to now. */
@@ -1270,10 +1323,11 @@ export class NestedGitWatch {
       this.#degrade({ reason: 'budget', max: this.#budget.max })
       return undefined
     }
-    // An event of the folder itself comes named as the path it was watched by: the descriptor's number.
-    const self = String(handle.fd)
+    // An event of the folder itself comes named as the path it was watched by: the descriptor's number. It is passed on
+    // all the same, as an entry of that name: one may be there (`F/20`, watched as descriptor 20), and a look finds
+    // whether it is.
     try {
-      const watcher = watch(insideHeld(handle), { persistent: false }, (_event, name) => onEvent(name === self ? null : name))
+      const watcher = watch(insideHeld(handle), { persistent: false }, (_event, name) => onEvent(name))
       watcher.on('error', () => undefined)
       this.#budget.used += 1
       return { watcher }
@@ -1297,7 +1351,7 @@ export class NestedGitWatch {
     this.#handlers.degraded(now)
   }
 
-  /** A change in a watched folder, of the entry `name`; `null` for the folder itself (its parent reports it too). */
+  /** A change in a watched folder, of the entry `name` (or of the folder itself, named as its descriptor: looked at as an entry of that name); `null` when none is said. */
   #event(relative: string, name: string | null): void {
     if (this.#closed || name === null || name === '') return
     const child = relative === '' ? name : `${relative}/${name}`
@@ -1328,9 +1382,7 @@ export class NestedGitWatch {
     const reading = await readFolders(join(this.#folder, top), {
       method: this.#method,
       skip: (key) => this.#skip?.(key) === true,
-      visit: (relative, handle) => {
-        if (!this.#recursive && !this.#watched.has(prefix(relative))) this.#watch(prefix(relative), handle)
-      },
+      visit: (relative, handle) => (!this.#recursive && !this.#watched.has(prefix(relative)) ? this.#watch(prefix(relative), handle) : undefined),
     })
     for (const relative of reading.gits.keys()) this.#handlers.found(prefix(relative))
     for (const relative of reading.gitdirs.keys()) this.#handlers.gitdir(prefix(relative))

@@ -422,7 +422,7 @@ export class NestedGitGuard {
     ]
     for (const relative of repos) {
       watched.repos.set(relative, await this.#repoFiles(watched, relative))
-      await watched.watch.watchRepo(relative)
+      await this.#watchRepo(watched, relative)
     }
   }
 
@@ -589,7 +589,17 @@ export class NestedGitGuard {
     if (files === undefined) return
     this.#forgetRepo(watched, from)
     watched.repos.set(to, files)
-    void watched.watch.watchRepo(to)
+    void this.#watchRepo(watched, to)
+  }
+
+  /**
+   * Watch a nested repository's files, then look at them once: what changed between the reading of them known and the
+   * watch (a config rewritten as the watch was made) is reported by neither, and git (VS Code's too) may read it during
+   * the turn.
+   */
+  async #watchRepo(watched: Folder, relative: string): Promise<void> {
+    await watched.watch.watchRepo(relative)
+    this.#due(watched, `repo:${relative}`, () => this.#checkRepo(watched, relative))
   }
 
   #forgetRepo(watched: Folder, relative: string): void {
@@ -672,7 +682,7 @@ export class NestedGitGuard {
     if (hooksMoved) {
       // The hooks folder watched was the one moved: the new one, if any, is watched in its place.
       watched.watch.unwatchRepo(relative)
-      await watched.watch.watchRepo(relative)
+      await this.#watchRepo(watched, relative)
     }
   }
 
