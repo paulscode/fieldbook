@@ -27,8 +27,14 @@ import type { SessionProxy } from './server.ts'
 /** The most a connection may send before the end of its first request's headers. */
 export const MAX_HEAD = 16 * 1024
 
-/** How long a connection may take to send them. */
-const HEADERS_MS = 30_000
+/**
+ * How long a connection may take to send them: short, since every session shares MAX_PENDING (a client that has its
+ * secret sends it in its first bytes).
+ */
+const HEADERS_MS = 5_000
+
+/** How long a refused connection is given to read its answer before it is closed whatever the other side does. */
+const LINGER_MS = 2_000
 
 /** The most connections waiting to say whose they are, at once: more are closed. */
 const MAX_PENDING = 256
@@ -38,7 +44,12 @@ export class ProxyPortTakenError extends Error {
   override name = 'ProxyPortTakenError'
   readonly port: number
   constructor(port: number, cause: unknown) {
-    super(`another program listens on 127.0.0.1 port ${String(port)}, the port setup kept for Fieldbook's proxy (${cause instanceof Error ? cause.message : String(cause)})`)
+    const code = (cause as NodeJS.ErrnoException | undefined)?.code
+    super(
+      code === 'EACCES'
+        ? `Windows does not let Fieldbook's proxy listen on 127.0.0.1 port ${String(port)}, the port setup kept for it: Windows may have reserved it since (an excluded port range), or another program holds it (${cause instanceof Error ? cause.message : String(cause)}); running setup again picks another`
+        : `another program listens on 127.0.0.1 port ${String(port)}, the port setup kept for Fieldbook's proxy (${cause instanceof Error ? cause.message : String(cause)})`,
+    )
     this.port = port
   }
 }
@@ -67,6 +78,7 @@ export function proxyAuthorization(head: string): string | undefined {
 }
 
 export class SharedProxyPort {
+  /** The port it listens on (the one asked for; the system's pick where 0 was asked, in tests). */
   readonly port: number
   readonly #server: Server
   readonly #sessions = new Map<string, SessionProxy>()
@@ -92,7 +104,8 @@ export class SharedProxyPort {
     })
     server.removeAllListeners('error')
     server.on('error', (error) => log?.(`network: the proxy's port: ${error.message}`))
-    return new SharedProxyPort(port, server)
+    const address = server.address()
+    return new SharedProxyPort(typeof address === 'object' && address !== null ? address.port : port, server)
   }
 
   /** A session's proxy, reached with its secret from now on. */
@@ -136,6 +149,8 @@ export class SharedProxyPort {
     const refuse = (status: number, code: string, reason: string, extra: readonly string[] = []): void => {
       done()
       socket.end(refusalText(status, code, reason, extra))
+      // Half-open sockets are kept (allowHalfOpen): one that never closes its side is closed here.
+      setTimeout(() => socket.destroy(), LINGER_MS).unref()
     }
     const onData = (chunk: Buffer): void => {
       head = Buffer.concat([head, chunk])

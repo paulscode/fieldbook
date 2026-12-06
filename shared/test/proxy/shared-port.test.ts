@@ -22,15 +22,6 @@ afterEach(async () => {
   for (const step of cleanup.splice(0).reverse()) await step()
 })
 
-/** A port of 127.0.0.1 nobody listens on now. */
-async function freePort(): Promise<number> {
-  const server = createServer()
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
-  const { port } = server.address() as AddressInfo
-  await new Promise<void>((resolve) => server.close(() => resolve()))
-  return port
-}
-
 /** A site the proxy connects to: it says hello, then echoes what it gets. */
 async function site(): Promise<Server> {
   const server = createServer((socket) => {
@@ -72,7 +63,7 @@ describe('SharedProxyPort', () => {
     const decided: string[] = []
     // Every site allowed, each decision noted with its session.
     const policy = { check: async (sessionId: string) => (decided.push(sessionId), { ok: true, addresses: ['93.184.216.34'] }) } as unknown as NetworkPolicy
-    const listener = await SharedProxyPort.listen({ port: await freePort() })
+    const listener = await SharedProxyPort.listen({ port: 0 })
     cleanup.push(() => listener.close())
     const connectTo = (): Socket => connect(upstreamPort, '127.0.0.1')
     const a = SessionProxy.shared({ sessionId: 'session-a', policy, connect: connectTo, secret: SECRET_A, port: listener.port })
@@ -110,7 +101,7 @@ describe('SharedProxyPort', () => {
     cleanup.push(() => new Promise<void>((resolve) => web.close(() => resolve())))
     const connectTo = (): Socket => connect((web.address() as AddressInfo).port, '127.0.0.1')
     const policy = { check: async () => ({ ok: true, addresses: ['93.184.216.34'] }) } as unknown as NetworkPolicy
-    const listener = await SharedProxyPort.listen({ port: await freePort() })
+    const listener = await SharedProxyPort.listen({ port: 0 })
     cleanup.push(() => listener.close())
     const a = SessionProxy.shared({ sessionId: 'session-a', policy, connect: connectTo, secret: SECRET_A, port: listener.port })
     const b = SessionProxy.shared({ sessionId: 'session-b', policy, connect: connectTo, secret: SECRET_B, port: listener.port })
@@ -123,11 +114,33 @@ describe('SharedProxyPort', () => {
   })
 
   it('refuses headers longer than it takes, and says when another program has the port', async () => {
-    const listener = await SharedProxyPort.listen({ port: await freePort() })
+    const listener = await SharedProxyPort.listen({ port: 0 })
     cleanup.push(() => listener.close())
     const { got } = await exchange(listener.port, `CONNECT x:1 HTTP/1.1\r\nX-Long: ${'y'.repeat(MAX_HEAD + 10)}\r\n`)
     expect(got).toMatch(/^HTTP\/1\.1 400 /)
     await expect(SharedProxyPort.listen({ port: listener.port })).rejects.toBeInstanceOf(ProxyPortTakenError)
+  })
+
+  it('closes a refused connection whose other side keeps its half open', async () => {
+    const listener = await SharedProxyPort.listen({ port: 0 })
+    cleanup.push(() => listener.close())
+    const closed = await new Promise<number>((resolve, reject) => {
+      const started = Date.now()
+      const socket = connect({ port: listener.port, host: '127.0.0.1', allowHalfOpen: true })
+      socket.on('connect', () => socket.write(connectHead(undefined)))
+      socket.on('data', () => undefined)
+      // Its side stays open: whether the proxy has let go shows when what it sends next is refused.
+      let timer: NodeJS.Timeout | undefined
+      socket.on('end', () => (timer = setInterval(() => socket.write('x'), 100)))
+      const done = (): void => {
+        clearInterval(timer)
+        resolve(Date.now() - started)
+      }
+      socket.on('close', done)
+      socket.on('error', () => undefined)
+      setTimeout(() => reject(new Error('still open')), 4500).unref()
+    })
+    expect(closed).toBeLessThan(5000)
   })
 
   it('reads the Proxy-Authorization header of a request head, in any case, and nothing in the request line', () => {
@@ -150,6 +163,26 @@ function fakeGateway(sessions: string[]): { gateway: GatewayClient; notice(notic
   return { gateway, notice: (notice) => onNotice?.(notice) }
 }
 
+/**
+ * Whether nothing listens on 127.0.0.1:port within a few seconds: a close under way may still take a connection into
+ * its backlog, so a connection that is made is closed and tried again.
+ */
+async function refusedSoon(port: number): Promise<string> {
+  for (let tries = 0; tries < 60; tries += 1) {
+    const outcome = await new Promise<string>((resolve) => {
+      const socket = connect(port, '127.0.0.1')
+      socket.on('connect', () => {
+        socket.destroy()
+        resolve('connected')
+      })
+      socket.on('error', (error: NodeJS.ErrnoException) => resolve(error.code ?? 'error'))
+    })
+    if (outcome !== 'connected') return outcome
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  return 'connected'
+}
+
 const until = async (check: () => boolean): Promise<void> => {
   for (let waited = 0; !check(); waited += 10) {
     if (waited > 3000) throw new Error('timed out')
@@ -160,8 +193,9 @@ const until = async (check: () => boolean): Promise<void> => {
 describe("AgentNetwork on Windows' one port", () => {
   it("gives every session the same port with a secret of its own, routes each to its own policy questions, and keeps the port while sessions come and go", async () => {
     const dataDir = mkdtempSync(join(testFolder(), 'fbsp-'))
-    const port = await freePort()
-    const net = new AgentNetwork({ paths: { dataDir }, mode: 'per-site', transport: 'shared-loopback', sharedPort: port, log: () => undefined, resolve: async () => ['93.184.216.34'], localAddresses: () => [] })
+    // Port 0: the system picks one, and every session's file says which.
+    let port = 0
+    const net = new AgentNetwork({ paths: { dataDir }, mode: 'per-site', transport: 'shared-loopback', sharedPort: 0, log: () => undefined, resolve: async () => ['93.184.216.34'], localAddresses: () => [] })
     cleanup.push(() => rmSync(dataDir, { recursive: true, force: true }), () => net.dispose())
     const dir = join(dataDir, 'proxy')
     const gw = fakeGateway(['session-a', 'session-b'])
@@ -170,7 +204,9 @@ describe("AgentNetwork on Windows' one port", () => {
     const secrets = new Map<string, string>()
     for (const id of ['session-a', 'session-b']) {
       const [portText = '', secret = ''] = readFileSync(join(dir, id), 'utf8').trimEnd().split(' ')
+      if (port === 0) port = Number(portText)
       expect(Number(portText)).toBe(port)
+      expect(port).toBeGreaterThan(0)
       expect(secret).toMatch(/^[0-9a-f]{64}$/)
       secrets.set(id, secret)
     }
@@ -192,7 +228,7 @@ describe("AgentNetwork on Windows' one port", () => {
     await net.detach()
     expect((await exchange(port, connectHead(secrets.get('session-b')))).got).toMatch(/^HTTP\/1\.1 407 /)
     await net.dispose()
-    await expect(new Promise((resolve, reject) => connect(port, '127.0.0.1').on('connect', resolve).on('error', reject))).rejects.toThrow(/ECONNREFUSED/)
+    expect(await refusedSoon(port)).toBe('ECONNREFUSED')
   })
 
   it('gives no session a proxy, and says why, when another program has the port', async () => {

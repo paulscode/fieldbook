@@ -69,7 +69,8 @@ export interface AgentNetworkOptions {
   /**
    * For `shared-loopback` (Windows): the one port of 127.0.0.1 every session's proxy is reached on, which setup's
    * network filters let fieldbook-sandbox reach (shared-port.ts). Each session's file holds that port and the session's
-   * secret, as with `loopback`.
+   * secret, as with `loopback`. Read once by the supervisor, for this AgentNetwork's life (setup changes it only when a
+   * kept port has since been reserved by Windows: the next start of the agent takes the new one).
    */
   readonly sharedPort?: number | undefined
   /** The Outcrop server: no other port of it is reached through the proxy. */

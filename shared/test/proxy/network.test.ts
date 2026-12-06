@@ -110,6 +110,26 @@ function tunnel(path: string): Promise<Socket> {
   })
 }
 
+/**
+ * Whether nothing listens on 127.0.0.1:port within a few seconds: a close under way may still take a connection into
+ * its backlog, so a connection that is made is closed and tried again.
+ */
+async function refusedSoon(port: number): Promise<string> {
+  for (let tries = 0; tries < 60; tries += 1) {
+    const outcome = await new Promise<string>((resolve) => {
+      const socket = connect(port, '127.0.0.1')
+      socket.on('connect', () => {
+        socket.destroy()
+        resolve('connected')
+      })
+      socket.on('error', (error: NodeJS.ErrnoException) => resolve(error.code ?? 'error'))
+    })
+    if (outcome !== 'connected') return outcome
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  return 'connected'
+}
+
 const until = async (check: () => boolean): Promise<void> => {
   for (let waited = 0; !check(); waited += 10) {
     if (waited > 3000) throw new Error('timed out')
@@ -284,7 +304,7 @@ describe('AgentNetwork, while dsh runs, is ready again, and stops', () => {
     // Closed with the session: the file goes first, then the port.
     gw.notice({ kind: 'removed', sessionId: 'session-a' })
     await until(() => !existsSync(file))
-    await expect(new Promise((resolve, reject) => connect(port, '127.0.0.1').on('connect', resolve).on('error', reject))).rejects.toThrow(/ECONNREFUSED/)
+    expect(await refusedSoon(port)).toBe('ECONNREFUSED')
     // A file written there since, for another port, is not removed when an older proxy of the session closes.
     gw.notice({ kind: 'status', sessionId: 'session-a', running: true })
     await until(() => existsSync(file))
