@@ -8,11 +8,11 @@ runs on your own hardware. It configures dsh to talk to that server and nothing 
 agent starts. It has two parts:
 
 - **Setup** (`setup/`): installs a pinned copy of DeepSeek Harness, connects it to your Outcrop server, checks it, and
-  adds the `fieldbook` command. Linux first; macOS and Windows later.
+  adds the `fieldbook` command. Linux and macOS; Windows later.
 - **The VS Code extension** (`extension/`): a chat panel in VS Code's secondary side bar, beside Chat and Claude Code.
   It works on the folder you have open, and keeps a history of sessions you can reopen and continue.
 
-**Status:** early, and not released yet. Setup and the extension work on Linux; macOS and Windows come later.
+**Status:** early, and not released yet. Setup and the extension work on Linux and macOS; Windows comes later.
 
 It is for people who run an Outcrop server at home (often on StartOS) and use VS Code: when a cloud allowance has run
 out, when a task does not need a frontier model, or when the project should not leave your network. It sits beside
@@ -26,12 +26,14 @@ from its speed.
 
 ## What it needs
 
-- Linux on x86-64 or arm64, with glibc 2.28 or newer. Tested on Ubuntu 22.04 and 24.04, Debian 12 and 13, and Fedora
-  45.
+- Linux on x86-64 or arm64, with glibc 2.28 or newer. Tested on Ubuntu 24.04, Debian 12 and Fedora 45, and earlier on
+  Ubuntu 22.04 and Debian 13.
+- Or macOS 13.5 or newer, on Apple silicon or Intel. Tested on GitHub's macOS runners (Apple silicon).
 - An Outcrop server on your network, where you can approve this computer (pairing, in its console or with `outcrop
   pair`), or a token for it made in the console under Tokens.
-- 1.5 GB free, and `curl` or `wget`, `tar`, `xz` and `sha256sum`. `git` for undo, and `bubblewrap` for the sandbox
-  that keeps the agent's commands in the project folder and off the network until you allow it.
+- 1.5 GB free, and `curl` or `wget`, `tar`, `xz` and `sha256sum` (on a Mac, `curl`, `tar` and `shasum`, which every
+  Mac has). `git` for undo, and on Linux `bubblewrap` for the sandbox that keeps the agent's commands in the project
+  folder and off the network until you allow it; a Mac uses macOS's own sandbox.
 
 ## Install
 

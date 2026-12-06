@@ -22,12 +22,13 @@ agent do. Three things work differently:
 
 ## What you need
 
-- Linux on x86-64 or arm64. macOS and Windows come later.
+- Linux on x86-64 or arm64, or macOS 13.5 or newer (Apple silicon or Intel). Windows comes later.
 - VS Code 1.106 or newer, with the folder on this computer: remote folders (SSH, WSL, containers) are not supported
   yet.
 - An Outcrop server on your network, and a way to approve this computer there: its console, or a token made in it.
-- 1.5 GB free, `bubblewrap` for the sandbox and `git` 2.25 or newer for Undo (`sudo apt install bubblewrap git`).
-  Without bubblewrap Fieldbook still works, but the agent's commands can use the network without asking, reach your
+- 1.5 GB free, `git` 2.25 or newer for Undo and, on Linux, `bubblewrap` for the sandbox (`sudo apt install
+  bubblewrap git`; a Mac uses macOS's own sandbox, and git from Apple's command line tools or Homebrew). Without
+  bubblewrap Fieldbook still works, but the agent's commands can use the network without asking, reach your
   desktop session (your screen, keyboard and clipboard) and read Fieldbook's token. Without git, turns cannot be undone.
 
 ## Getting started
@@ -54,8 +55,9 @@ window.
 **Status:** not released yet. It has the panel and its sessions list, plan mode with its review, questions, messages
 that wait, what each turn changed with Review and Undo, chats, web search per folder, the Full access mode behind its
 setting, always-allow rules for edits; context with its cost, goals, subagents that follow the server, the context
-meter, notifications and workspaces of several folders; the first run in the panel, the privacy panel, and a
-walkthrough of what works differently from Claude Code.
+meter, notifications and workspaces of several folders; the server's model, switched where the server lets this
+computer; a notice when a repository planted in the project was moved aside; the first run in the panel, the privacy
+panel, and a walkthrough of what works differently from Claude Code.
 
 What it holds to, where the code does it:
 
@@ -406,8 +408,9 @@ blocker says when that fails), and what the server does with what it is sent.
 - **The limit follows the server** (PLAN §3.4): `fieldbook.subagents` is `auto` (only as far as the server answers
   more conversations at once than are running: none on a server that answers one at a time, or that does not say),
   `off`, or a number (that many at one time, running together with the agent as far as the server answers
-  conversations at once and taking turns beyond that; above 8, dsh's own most, 8). It, `fieldbook.goals` and
-  `fieldbook.workflows` are read from the person's own settings only: a workspace's or folder's value, which a
+  conversations at once and taking turns beyond that; above 8, dsh's own most, 8). `auto` starts none where each
+  conversation holds fewer than 65,536 tokens (AUTO_MIN_CONTEXT: the dense model run four at once). It,
+  `fieldbook.goals` and `fieldbook.workflows` are read from the person's own settings only: a workspace's or folder's value, which a
   repository could carry, is not. The token's own limit counts too, and with several of
   this computer's sessions running each gets its share. Fieldbook sets it in the running agent through its
   supervisor (which checks dsh's files around the write) once it has stayed the same a moment, and again after the
