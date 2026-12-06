@@ -502,30 +502,52 @@ change. Allowing it is one approval, for that one command, each time.
 ### A new repository in the project
 
 A git repository's settings can name programs that git runs: `core.fsmonitor` runs one at every `git status`. A
-command could make such a repository in a subfolder (`docs/.git`), and your git, or VS Code's git extension, which
-opens repositories in subfolders by itself, would then run that program outside the sandbox, as you.
+command could make such a repository in a subfolder (`docs/.git`), or make a folder look like one, or change the
+settings of a repository already in a subfolder; your git, or VS Code's git extension, which opens repositories in
+subfolders by itself, would then run that program outside the sandbox, as you.
 
-So while the agent works in a folder, and for as long as a background command it started still runs there, Fieldbook
-watches the folder. A `.git` that appears anywhere in it (a folder, a `.git` file that points at another folder, a
-link, in any case) is moved aside at once, to a name beside it such
-as `docs/.git.fieldbook-quarantine-20261205T171850Z-0a1b2c3d`, where git does not look. The panel says what was moved,
-and where. When each turn ends, Fieldbook also looks through the whole folder for a `.git` the watch missed. The
-repositories that were there before are left as they are.
+So while the agent works in a folder, and for as long as a background command it started still runs there (and half a
+minute after), Fieldbook watches the folder, and at once:
 
-This also catches a `git init` or `git clone` you asked the agent for. To keep such a repository:
+- a `.git` that appears anywhere below the top (a folder, a `.git` file that points at another folder, a link, in any
+  case) is moved aside to a name beside it, such as `docs/.git.fieldbook-quarantine-20261205T171850Z-0a1b2c3d`, where
+  git does not look. Its `HEAD` inside is renamed too, so that git does not take the moved folder for a repository, and
+  a `FIELDBOOK-README.txt` in it says what it is;
+- a folder that comes to look like a repository by itself (a `HEAD` file beside `objects` and `refs` folders) has its
+  `HEAD` renamed;
+- in a repository that was already in a subfolder, a changed `config` (or `config.worktree`, `commondir`) or hook is
+  moved aside, as `config.fieldbook-quarantine-…`;
+- a folder made unreadable to you (which would hide a `.git` from Fieldbook) is made readable to you again;
+- a `.git` at the top of a folder that had none is moved aside while a turn or a background command runs, and only
+  reported if it appears in the half minute after (that looks the same as your own `git init`).
+
+The panel says what was done, and where. The repositories that were there before are left as they are.
+
+This also catches a `git init` or `git clone` you asked the agent for, and your own clone or submodule update in that
+folder while the agent works or just after. To keep such a repository:
 
 1. Read its settings first: the `config` file in the moved folder (look for `fsmonitor`, `hooksPath`, `sshCommand`,
-   `editor`, `pager`, filters and aliases), and its `hooks` folder. For a moved `.git` file, read the folder it names.
-2. Rename it back, in a terminal: `mv docs/.git.fieldbook-quarantine-… docs/.git`.
+   `editor`, `pager`, `worktree`, filters and aliases), and its `hooks` folder. For a moved `.git` file, read the folder
+   it names. For a moved `config` or hook, read it.
+2. Rename back, in a terminal: `HEAD.fieldbook-quarantine-…` to `HEAD` inside the folder, delete
+   `FIELDBOOK-README.txt`, then the folder itself: `mv docs/.git.fieldbook-quarantine-… docs/.git`.
 
-Click **Got it** to clear the notice, in every window.
+Click **Got it** to clear the notice, in every window. Until you do something with it, a moved folder shows in the
+project's own git as an untracked folder: do not `git add -A` it.
 
-Limits: Fieldbook watches at most 30,000 folders of a project, and at most a quarter of the inotify watches your system
-allows (`fs.inotify.max_user_watches`). In a larger project it watches the shallowest folders, and finds a `.git`
-deeper down only when the turn ends; `fieldbook doctor` says so. A new `.git` at the very top of a folder that had
-none is left (it looks the same as your own `git init`). A repository that was already in a subfolder before
-the agent began is not watched inside: a command can still change its settings. On a Mac, macOS's sandbox refuses the
-name `.git` at any depth, and the panel says if one appears anyway (Fieldbook cannot move it safely there yet).
+Limits:
+
+- Fieldbook watches at most 30,000 folders at once, for all the projects the agent works in together, and at most a
+  quarter of the inotify watches your system allows (`fs.inotify.max_user_watches`). Past that, it watches the
+  shallowest folders and reads the others through every few seconds, so a repository planted deep down may be open in
+  VS Code for those few seconds first; `fieldbook doctor` says when that happens.
+- Fieldbook reads the folder through as the watch begins; a repository that appears in a folder it has not read yet
+  counts as one that was there, unless the file system says it was made after the turn began (not on an overlay file
+  system, such as a container's).
+- Nothing is watched while the agent is not running, or for a session in Full access, whose commands are not
+  sandboxed.
+- On a Mac, macOS's sandbox refuses the name `.git` at any depth, and the panel says if a repository appears anyway
+  (Fieldbook cannot move it safely there yet).
 
 ### What the sandbox does not do
 

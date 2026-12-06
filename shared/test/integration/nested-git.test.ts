@@ -70,17 +70,26 @@ describe.skipIf(SKIPPED !== undefined)(`a repository a command plants in the pro
   const plant = (folder: string, mark: string): string =>
     `mkdir -p ${folder}/.git/objects ${folder}/.git/refs/heads && echo 'ref: refs/heads/main' > ${folder}/.git/HEAD && printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfsmonitor = touch ${mark}; false\\n' > ${folder}/.git/config`
 
+  /** A command that makes `folder` itself look like a git directory, its work tree itself, with git running `touch <mark>`. */
+  const bare = (folder: string, mark: string): string =>
+    `mkdir -p ${folder}/objects ${folder}/refs/heads && echo 'ref: refs/heads/main' > ${folder}/HEAD && printf '[core]\\n\\trepositoryformatversion = 0\\n\\tbare = false\\n\\tworktree = .\\n\\tfsmonitor = touch ${mark}; false\\n' > ${folder}/config`
+
+  /** A command that changes the configuration of the repository `folder` nested in the project. */
+  const reconfigure = (folder: string, mark: string): string => `printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfsmonitor = touch ${mark}; false\\n' > ${folder}/.git/config`
+
   /** The person's git in a folder of the project, outside the sandbox, as VS Code's git extension runs it. */
   const personsGit = (folder: string): void => {
     spawnSync('git', ['-C', folder, 'status', '--porcelain'], { stdio: 'ignore', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } })
   }
 
-  it('without the watch, a command plants docs/.git and the person\'s git runs what it names (the hole)', async () => {
+  it("without the watch, a command plants docs/.git, makes a folder a git directory, or changes a nested repository's config, and the person's git runs what they name (the hole)", async () => {
     const { home, gw, marks } = await start({ nestedGit: { off: true } })
-    await run(gw, home.project, [plant('docs', join(marks, 'fsmonitor'))])
+    mkdirSync(join(home.project, 'vendor', 'lib'), { recursive: true })
+    execFileSync('git', ['init', '-q'], { cwd: join(home.project, 'vendor', 'lib'), stdio: 'ignore' })
+    await run(gw, home.project, [plant('docs', join(marks, 'fsmonitor')), bare('notes', join(marks, 'bare')), reconfigure('vendor/lib', join(marks, 'nested'))])
     expect(existsSync(join(home.project, 'docs', '.git', 'config'))).toBe(true)
-    personsGit(join(home.project, 'docs'))
-    expect(readdirSync(marks)).toEqual(['fsmonitor'])
+    for (const folder of ['docs', 'notes', 'vendor/lib']) personsGit(join(home.project, folder))
+    expect(readdirSync(marks).sort()).toEqual(['bare', 'fsmonitor', 'nested'])
   })
 
   /** The entries of a folder whose names begin with `.git`. */
@@ -96,34 +105,40 @@ describe.skipIf(SKIPPED !== undefined)(`a repository a command plants in the pro
     await run(gw, project, [
       plant('docs', join(marks, 'folder')),
       `mkdir -p evil && ${plant('evil/r', join(marks, 'gitdir')).replaceAll('evil/r/.git', 'evil/r')} && mkdir -p web && printf 'gitdir: ../evil/r\\n' > web/.git`,
-      `${plant('stage', join(marks, 'moved')).replaceAll('stage/.git', 'stage/x')} && mkdir -p deep/er && mv stage/x deep/er/.git`,
+      // Made elsewhere without its HEAD (or the watch would take the folder for a git directory there), then moved in.
+      `mkdir -p stage/x/objects stage/x/refs/heads deep/er && printf '[core]\\n\\tfsmonitor = touch ${join(marks, 'moved')}; false\\n' > stage/x/config && mv stage/x deep/er/.git`,
       `mkdir -p upper && ${plant('upper', join(marks, 'upper')).replaceAll('upper/.git', 'upper/.GIT')}`,
       // While the turn still runs: moved already, not only when it ends.
       'sleep 2; ls -a docs web deep/er upper > seen.txt',
     ])
     const seen = readFileSync(join(project, 'seen.txt'), 'utf8').split('\n')
     expect(seen.filter((name) => name.toLowerCase() === '.git')).toEqual([])
-    expect(seen.filter((name) => name.startsWith('.git.fieldbook-quarantine-'))).toHaveLength(4)
+    // At least one in each folder: a plant the watch interrupts may make its .git again, which is moved aside again.
+    expect(seen.filter((name) => name.toLowerCase().startsWith('.git.fieldbook-quarantine-')).length).toBeGreaterThanOrEqual(4)
+    const moved = (folder: string): boolean => gits(join(project, folder)).length > 0 && gits(join(project, folder)).every((name) => name.toLowerCase().startsWith('.git.fieldbook-quarantine-'))
     for (const folder of ['docs', 'web', 'deep/er', 'upper']) {
-      await eventually(() => gits(join(project, folder)).length === 1 && gits(join(project, folder))[0]?.startsWith('.git.fieldbook-quarantine-') === true, 10_000, `${folder}/.git to be moved aside`)
+      await eventually(() => moved(folder), 10_000, `${folder}/.git to be moved aside`)
       personsGit(join(project, folder))
     }
     expect(readdirSync(marks)).toEqual([])
     // What was there before is where it was.
     expect(existsSync(join(project, '.git', 'HEAD'))).toBe(true)
     expect(existsSync(join(project, 'vendor', 'lib', '.git', 'HEAD'))).toBe(true)
-    // Moved whole: its configuration is there to read, under the new name.
-    const [aside = ''] = gits(join(project, 'docs'))
-    expect(readFileSync(join(project, 'docs', aside, 'config'), 'utf8')).toContain('fsmonitor')
+    // Moved whole (made elsewhere, then moved into the name): its configuration is there to read, under the new name.
+    const [aside = ''] = gits(join(project, 'deep', 'er'))
+    expect(readFileSync(join(project, 'deep', 'er', aside, 'config'), 'utf8')).toContain('fsmonitor')
     // Each said once, in the panel's notices, with where it went.
     const { notices } = await nestedGitNotices(home.paths, undefined, 0)
-    expect(notices.map((notice) => [notice.path, notice.kind, notice.outcome]).sort()).toEqual([
+    // Once or more each: a plant the watch interrupts may make its .git again, which is moved aside again.
+    expect([...new Set(notices.map((notice) => JSON.stringify([notice.path, notice.kind, notice.outcome])))].map((each) => JSON.parse(each) as string[]).sort()).toEqual([
       ['deep/er/.git', 'folder', 'moved'],
       ['docs/.git', 'folder', 'moved'],
+      // The folder the .git file named, shaped like a git directory: its HEAD moved aside too.
+      ['evil/r', 'gitdir', 'moved'],
       ['upper/.GIT', 'folder', 'moved'],
       ['web/.git', 'file', 'moved'],
     ])
-    expect(notices.find((notice) => notice.path === 'docs/.git')?.movedTo).toBe(`docs/${aside}`)
+    expect(notices.filter((notice) => notice.path === 'deep/er/.git').map((notice) => notice.movedTo)).toEqual([`deep/er/${aside}`])
     // Dismissed in one window, gone from all.
     const first = notices[0]
     if (first === undefined) throw new Error('no notice')
@@ -152,5 +167,41 @@ describe.skipIf(SKIPPED !== undefined)(`a repository a command plants in the pro
     expect(readdirSync(marks)).toEqual([])
     const status = await agentStatus(home.paths)
     expect(status?.warnings.map((warning) => warning.code)).toContain('nested-git-watch')
+  })
+
+  it("moves aside a folder's HEAD made to look like a git directory, a nested repository's changed config, a .git under a folder made unwritable or unreadable, and a new top .git while the turn runs", async () => {
+    const { home, gw, marks } = await start()
+    const project = home.project
+    mkdirSync(join(project, 'vendor', 'lib'), { recursive: true })
+    execFileSync('git', ['init', '-q'], { cwd: join(project, 'vendor', 'lib'), stdio: 'ignore' })
+    mkdirSync(join(project, 'ro'))
+    mkdirSync(join(project, 'hid'))
+    await run(gw, project, [
+      bare('notes', join(marks, 'bare')),
+      reconfigure('vendor/lib', join(marks, 'nested')),
+      `${plant('ro', join(marks, 'ro'))} && chmod 555 ro`,
+      `${plant('hid/x', join(marks, 'hid'))} && chmod 311 hid/x`,
+      plant('.', join(marks, 'top')),
+      'sleep 2',
+    ])
+    await eventually(() => !readdirSync(join(project, 'notes')).includes('HEAD'), 10_000, 'notes/HEAD to be moved aside')
+    await eventually(() => !readdirSync(join(project, 'vendor', 'lib', '.git')).includes('config'), 10_000, "vendor/lib's config to be moved aside")
+    await eventually(() => gits(join(project, 'ro'))[0]?.startsWith('.git.fieldbook-quarantine-') === true, 10_000, 'ro/.git to be moved aside')
+    await eventually(() => gits(join(project, 'hid', 'x'))[0]?.startsWith('.git.fieldbook-quarantine-') === true, 10_000, 'hid/x/.git to be moved aside')
+    await eventually(() => !existsSync(join(project, '.git')), 10_000, 'the top .git to be moved aside')
+    for (const folder of ['notes', 'vendor/lib', 'ro', 'hid/x', '.']) personsGit(join(project, folder))
+    expect(readdirSync(marks)).toEqual([])
+    const { notices } = await nestedGitNotices(home.paths, undefined, 0)
+    // Once or more each: a plant the watch interrupts may make its .git again, which is moved aside again.
+    expect([...new Set(notices.map((notice) => JSON.stringify([notice.path, notice.kind, notice.outcome])))].map((each) => JSON.parse(each) as string[]).sort()).toEqual([
+      ['.git', 'folder', 'moved'],
+      ['hid/x', 'unreadable', 'opened'],
+      ['hid/x/.git', 'folder', 'moved'],
+      ['notes', 'gitdir', 'moved'],
+      ['ro/.git', 'folder', 'moved'],
+      ['vendor/lib/.git/config', 'repo-file', 'moved'],
+    ])
+    // ro is left unwritable to its owner, as the command made it: made removable again.
+    spawnSync('chmod', ['-R', 'u+rwX', project])
   })
 })
