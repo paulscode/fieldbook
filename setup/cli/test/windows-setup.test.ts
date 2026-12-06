@@ -2,8 +2,8 @@
 // fieldbook.cmd launcher, the user's PATH script, the person's processes, Windows' version line, npm beside node.exe,
 // the setup lock in the bootstrap's name, and the sandbox's step 2 with Windows' programs and calls stood in for. CI's
 // windows job runs them there too; what needs Windows itself is test/windows/run.ps1.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { accessRecordFile, fieldbookPaths, WINDOWS_RUNNER_SOURCE, windowsRunnerPath, windowsSandboxAccounts } from '@fieldbook/shared'
@@ -119,7 +119,7 @@ describe("Windows' other parts of setup", () => {
 describe("the sandbox's step 2, with Windows' programs and calls stood in for", () => {
   let root = ''
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'fieldbook-windows-setup-'))
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'fieldbook-windows-setup-')))
   })
   afterEach(() => {
     rmSync(root, { recursive: true, force: true })
@@ -127,7 +127,7 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
 
   /** A computer as the stand-ins have it: setup's record, the group, and what each program was asked. */
   function computer({ record, group = GROUP, elevatedCode = 0 }: { record?: string; group?: string | undefined; elevatedCode?: number }) {
-    const paths = fieldbookPaths({ FIELDBOOK_HOME: root }, { platform: process.platform })
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: root, USERPROFILE: homedir() }, { platform: process.platform })
     const ran: string[] = []
     const backend: AclBackend = { read: () => Promise.resolve('D:(A;;FA;;;SY)'), write: () => Promise.resolve() }
     let groupNow = group
@@ -247,7 +247,7 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
 describe("uninstall's taking away of the sandbox, with Windows' programs and calls stood in for", () => {
   let root = ''
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'fieldbook-windows-remove-'))
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'fieldbook-windows-remove-')))
   })
   afterEach(() => {
     rmSync(root, { recursive: true, force: true })
@@ -255,7 +255,7 @@ describe("uninstall's taking away of the sandbox, with Windows' programs and cal
 
   /** A home with a folder granted to the sandbox, setup's record naming `owner`, and what each program was asked. */
   async function home({ owner = PERSON, readFails = false }: { owner?: string; readFails?: boolean } = {}) {
-    const paths = fieldbookPaths({ FIELDBOOK_HOME: root }, { platform: process.platform })
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: root, USERPROFILE: homedir() }, { platform: process.platform })
     const ids = { groupSid: GROUP, personSid: PERSON, projectSid: 'S-1-4-1-2-2' }
     const project = { folder: 'C:\\p', real: 'C:\\p', ids, root: [`(A;OICI;0x1301bf;;;${GROUP})`], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }
     mkdirSync(paths.stateDir, { recursive: true })

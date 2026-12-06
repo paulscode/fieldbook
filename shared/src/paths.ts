@@ -3,7 +3,7 @@
 // stand-in for that), and, the first time a process names each of Fieldbook's folders, where it is with links followed,
 // which Fieldbook then makes its folders by (own-folders.ts).
 import { createHash } from 'node:crypto'
-import { lstatSync } from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, win32 } from 'node:path'
 import { noteOwnFolders } from './own-folders.ts'
 
@@ -152,7 +152,9 @@ function windowsPaths(env: PathEnvironment, home: string | undefined): Fieldbook
     // the folder it is made in, which commonly let every account of the computer read it, and change what is in it.
     const profile = env.USERPROFILE
     const inside = (path: string, folder: string): boolean => path.toLowerCase().startsWith(`${win32.normalize(folder).replace(/\\+$/, '').toLowerCase()}\\`)
-    if (profile === undefined || !onDrive(profile) || !inside(win32.normalize(root), profile)) {
+    // Either may be written with 8.3 short names (C:\Users\RUNNER~1): compared as written, and by their long names.
+    const within = (path: string, folder: string): boolean => inside(path, folder) || inside(longName(path), longName(folder))
+    if (profile === undefined || !onDrive(profile) || !within(win32.normalize(root), profile)) {
       throw new Error(`FIELDBOOK_HOME must be a folder in your profile folder (${profile ?? '%USERPROFILE%'}), such as ${profile === undefined ? 'C:\\Users\\you' : profile}\\fieldbook, on Windows: a folder elsewhere would let other accounts of this computer read Fieldbook's files (found "${root}").`)
     }
   } else {
@@ -247,6 +249,23 @@ function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: 
 }
 
 const defaultJoin = join
+
+/**
+ * A Windows path by its long names, as far as it exists (Windows' own realpath expands 8.3 short names); as written
+ * where nothing of it can be looked at, or on another system.
+ */
+function longName(path: string): string {
+  if (process.platform !== 'win32') return path
+  const rest: string[] = []
+  for (let at = win32.normalize(path); ; at = win32.dirname(at)) {
+    try {
+      return win32.join(realpathSync.native(at), ...rest.reverse())
+    } catch {
+      if (at === win32.dirname(at)) return path
+      rest.push(win32.basename(at))
+    }
+  }
+}
 
 function nonEmpty(value: string | undefined): string | undefined {
   return value === undefined || value === '' ? undefined : value
