@@ -5,13 +5,24 @@ one version.
 
 ## 0.1.0 (not released yet)
 
-The first release, for Linux on x86-64 and arm64 and for macOS 13.5 or newer, with DeepSeek Harness 0.2.2-rc.5 on
-Node 24.22.3.
+The first release, for Linux on x86-64 and arm64 and for macOS 13.5 or newer, and for Windows 11 on x86-64 as a
+preview, with DeepSeek Harness 0.2.2-rc.5 on Node 24.22.3. The setup bundle for Linux and macOS is
+`fieldbook-setup-0.1.0-unix.tar.gz`; Windows' is `fieldbook-setup-0.1.0-windows.zip`.
 
 - **macOS:** setup installs on Apple silicon (also from a terminal under Rosetta) and Intel, from the same bundle, and
   records macOS's own sandbox (Seatbelt, with Fieldbook's profile) once it has checked that it holds; doctor and
   uninstall run there too (tested end to end on GitHub's macOS runners). Undo and attaching a file work there too, through
   macOS's folder-relative calls (`openat` and the others), with Apple's git or Homebrew's.
+- **Windows, a preview:** setup (`setup.cmd`, Windows PowerShell 5.1) and the panel's first run install into
+  `%LOCALAPPDATA%\Fieldbook`; the agent's commands run as a sandbox account of their own at Low integrity, kept off
+  the network except through Fieldbook's proxy by Windows' filters, after one administrator (UAC) prompt; the folders you
+  open are given to that account and taken back by **Forget this folder** or uninstall; commands are PowerShell's;
+  Undo and attaching go through Windows' handle-relative calls. A preview because the Windows sandbox has not yet
+  passed an independent test of whether commands can get out of it: do not rely on it to contain commands you would
+  not run yourself.
+- **The server's model:** pairing can ask that this computer may switch the server's model (`--allow-switch`, or a
+  box in the first run; off unless chosen); the server menu offers the server's other model and switches it where
+  the server allows, and a session says when the model changed under it.
 
 - **Setup:** installs a pinned copy of DeepSeek Harness, checked against its lockfile, connects it to your Outcrop
   server by pairing or with a token, moves to the server's HTTPS once you have confirmed its certificate authority,
