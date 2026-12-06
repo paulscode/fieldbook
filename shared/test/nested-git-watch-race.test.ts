@@ -194,7 +194,12 @@ describe.skipIf(!LINUX)('openFolder and readFolders, a mode changed between two 
 })
 
 describe.skipIf(!LINUX)("NestedGitGuard, a nested repository's config rewritten as the watch of its files is made (Linux)", () => {
-  function make(): Guard {
+  /**
+   * A guard, after a moment: a repository planted in the same millisecond as the session begins would be born after it
+   * (its birth time has a fraction, the session's start none), and taken for a new one.
+   */
+  async function make(): Promise<Guard> {
+    await new Promise((resolve) => setTimeout(resolve, 20))
     guard = new NestedGitGuard({ log: () => undefined, graceMs: 50, jobsPollMs: 50, sweepMs: 50, recursive: false, isOverlay: async () => false })
     return guard
   }
@@ -204,7 +209,7 @@ describe.skipIf(!LINUX)("NestedGitGuard, a nested repository's config rewritten 
   it('moves it aside while the turn runs, as the watch begins', async () => {
     plant(join(project, 'vendor', 'lib', '.git'))
     stand.onWatch.set('.git', (folder) => writeFileSync(join(folder, 'config'), EVIL))
-    const current = make()
+    const current = await make()
     current.sessionStarted(project, 's1')
     await current.settled()
     await until(() => configMoved('vendor/lib/.git'), "vendor/lib/.git's config moved")
@@ -212,7 +217,7 @@ describe.skipIf(!LINUX)("NestedGitGuard, a nested repository's config rewritten 
 
   it('moves it aside once the repository was moved elsewhere in the project and watched there', async () => {
     plant(join(project, 'vendor', 'lib', '.git'))
-    const current = make()
+    const current = await make()
     current.sessionStarted(project, 's1')
     await current.settled()
     stand.onWatch.set('.git', (folder) => writeFileSync(join(folder, 'config'), EVIL))
@@ -223,7 +228,7 @@ describe.skipIf(!LINUX)("NestedGitGuard, a nested repository's config rewritten 
   it('moves it aside once its hooks folder, replaced, was moved aside and the repository watched again', async () => {
     plant(join(project, 'vendor', 'lib', '.git'))
     await mkdir(join(project, 'vendor', 'lib', '.git', 'hooks'))
-    const current = make()
+    const current = await make()
     current.sessionStarted(project, 's1')
     await current.settled()
     stand.onWatch.set('.git', (folder) => writeFileSync(join(folder, 'config'), EVIL))
