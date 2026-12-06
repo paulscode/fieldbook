@@ -142,7 +142,8 @@ describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile
     // xcrun's stand-ins (/usr/bin/git) keep their cache in the command's own temp folder: with the copy taken away,
     // git makes it again there, and none says it cannot write it.
     const git = await allowed('ask', 'case $xcrun_db in "$TMPDIR"/*) echo own ;; esac; rm -f "$xcrun_db"; /usr/bin/git --version 2>&1; if [ -f "$xcrun_db" ]; then echo made; fi; /usr/bin/git --version 2>&1')
-    expect(git).toMatch(/^own\ngit version .*\nmade\ngit version /)
+    // (Made from nothing, xcrun may ask xcodebuild, whose own complaint about file events can come first: not checked.)
+    expect(git).toMatch(/^own\n(?:.*\n)?git version .*\nmade\ngit version /)
     expect(git).not.toMatch(/cache file/)
     expect(readdirSync(join(data, 'tmp'))).toEqual([])
     expect(readdirSync(outside)).toEqual([])
