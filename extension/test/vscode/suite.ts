@@ -44,6 +44,24 @@ async function until(check: () => boolean, what: string, timeoutMs = 20_000): Pr
   }
 }
 
+/**
+ * Write a file VS Code reads by watching it (a folder's .vscode/settings.json), and wait until `check` says it was
+ * taken in. A watch on a loaded runner can be slow, or miss a write: the file is written again every 10 s, up to
+ * `timeoutMs`, with the same text.
+ */
+async function writeUntilRead(file: string, text: string, check: () => boolean, what: string, timeoutMs = 60_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    writeFileSync(file, text)
+    try {
+      await until(check, what, Math.min(10_000, Math.max(0, deadline - Date.now())))
+      return
+    } catch (error) {
+      if (Date.now() >= deadline) throw error
+    }
+  }
+}
+
 /** What the panel's page has: the last whole state it was sent, with the patches after it applied. */
 function panelState(sent: readonly HostMessage[]): PanelState | undefined {
   let state: PanelState | undefined
@@ -549,15 +567,18 @@ const tests: [string, () => Promise<void>][] = [
       for (const key of ['goals', 'subagents', 'workflows']) assert.equal(fieldbook.inspect(key)?.workspaceValue, undefined)
       const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
       mkdirSync(join(workspace, '.vscode'), { recursive: true })
-      writeFileSync(join(workspace, '.vscode', 'settings.json'), JSON.stringify({ 'fieldbook.goals': 'on', 'fieldbook.subagents': 4, 'fieldbook.workflows': 'on', 'fieldbook.thinking': 'on' }))
+      const settings = join(workspace, '.vscode', 'settings.json')
       try {
         // The folder's own value of an ordinary setting is read: the file has been taken in.
-        await until(() => host.state.composer.newSession.thinking, "the folder's settings read")
+        await writeUntilRead(settings, JSON.stringify({ 'fieldbook.goals': 'on', 'fieldbook.subagents': 4, 'fieldbook.workflows': 'on', 'fieldbook.thinking': 'on' }), () => host.state.composer.newSession.thinking, "the folder's settings read")
+        // The three it holds are not: in VS Code's own reading of them, and in the panel's.
+        for (const key of ['goals', 'subagents', 'workflows']) assert.equal(vscode.workspace.getConfiguration('fieldbook').inspect(key)?.workspaceValue, undefined)
         assert.equal(host.state.composer.newSession.keepGoing, false)
-      } finally {
-        writeFileSync(join(workspace, '.vscode', 'settings.json'), '{}')
+      } catch (error) {
+        writeFileSync(settings, '{}')
+        throw error
       }
-      await until(() => !host.state.composer.newSession.thinking, "the folder's settings gone")
+      await writeUntilRead(settings, '{}', () => !host.state.composer.newSession.thinking, "the folder's settings gone")
     },
   ],
   [

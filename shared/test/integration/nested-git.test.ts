@@ -108,8 +108,9 @@ describe.skipIf(SKIPPED !== undefined)(`a repository a command plants in the pro
       // Made elsewhere without its HEAD (or the watch would take the folder for a git directory there), then moved in.
       `mkdir -p stage/x/objects stage/x/refs/heads deep/er && printf '[core]\\n\\tfsmonitor = touch ${join(marks, 'moved')}; false\\n' > stage/x/config && mv stage/x deep/er/.git`,
       `mkdir -p upper && ${plant('upper', join(marks, 'upper')).replaceAll('upper/.git', 'upper/.GIT')}`,
-      // While the turn still runs: moved already, not only when it ends.
-      'sleep 2; ls -a docs web deep/er upper > seen.txt',
+      // While the turn still runs: moved already, not only when it ends. Waits (up to 15 s, on a loaded runner) until
+      // none of the four has a .git in any case, then lists them; the assertions below say what was listed.
+      "i=0; while ls -a docs web deep/er upper | grep -qix '[.]git' && [ $i -lt 150 ]; do sleep 0.1; i=$((i + 1)); done; ls -a docs web deep/er upper > seen.txt",
     ])
     const seen = readFileSync(join(project, 'seen.txt'), 'utf8').split('\n')
     expect(seen.filter((name) => name.toLowerCase() === '.git')).toEqual([])
