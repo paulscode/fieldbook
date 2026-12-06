@@ -10,8 +10,8 @@
 #                v<version>, the changelog's heading is dated and the README no longer says "not released yet"
 #                (scripts/version.mjs --release); the files kept as the run's artifact release-files
 #   rebuild      the same build on another runner, which must give the same SHA256SUMS
-#   ci           the gate: ci.yml, called with every job but arm64, whose own job "gate" fails if one it needs did
-#                not succeed
+#   ci           the gate: ci.yml, called with every job but arm64 (macos, the macOS sandbox and setup on a Mac,
+#                included), whose own job "gate" fails if one it needs did not succeed
 #   draft        a draft GitHub release for the tag with the three files, never a published one
 #   marketplace  vsce publish by Trusted Publishing (OIDC: no stored secret)
 #   open-vsx     ovsx publish, with the repository's one secret, OVSX_TOKEN
@@ -161,7 +161,8 @@ jobs:
       vscode: true
       setup_matrix: true
       arm64: false
-      required: checks panel integration privacy setup-matrix
+      macos: true
+      required: checks panel integration privacy setup-matrix macos
 
   draft:
     needs: [settings, artifacts, rebuild, ci]

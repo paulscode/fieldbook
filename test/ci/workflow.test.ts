@@ -189,7 +189,7 @@ describe('the release workflow', () => {
     const gate = release.jobs['ci']
     expect(gate?.uses).toBe('./.github/workflows/ci.yml')
     expect(gate?.needs).toEqual(['artifacts'])
-    expect(gate?.with).toEqual({ light: true, integration: true, privacy: true, dsh_pin_gate: false, vscode: true, setup_matrix: true, arm64: false, required: 'checks panel integration privacy setup-matrix' })
+    expect(gate?.with).toEqual({ light: true, integration: true, privacy: true, dsh_pin_gate: false, vscode: true, setup_matrix: true, arm64: false, macos: true, required: 'checks panel integration privacy setup-matrix macos' })
     const callInputs = ci.on.workflow_call?.inputs ?? {}
     expect(Object.keys(gate?.with ?? {}).filter((input) => !(input in callInputs))).toEqual([])
     const { required, ...same } = callInputs
