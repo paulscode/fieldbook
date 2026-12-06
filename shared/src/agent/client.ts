@@ -22,9 +22,9 @@ import { koffiFolderOf } from '../held/koffi.ts'
 import { keepStdioFromChildren } from '../windows/acl-native.ts'
 
 /**
- * Windows: keep this process's standard handles from the supervisor it starts (keepStdioFromChildren), with koffi from
- * the dsh install.json names; where that cannot be done, the supervisor gets them, and a reader of this process's
- * output waits for the agent to stop.
+ * Windows: keep this process's handles from the supervisor it starts (keepStdioFromChildren), with koffi from the dsh
+ * install.json names; where that cannot be done, the supervisor gets them, and a reader of this process's output waits
+ * for the agent to stop.
  */
 async function keepOwnStdio(paths: Pick<FieldbookPaths, 'installJson'>): Promise<void> {
   try {
@@ -235,7 +235,7 @@ async function startSupervisor(files: AgentFiles, options: FindOrStartOptions, p
     if (error instanceof RunFolderError) throw new AgentError('start-failed', error.message)
     throw error
   }
-  // Windows: this process's own standard handles are not to go to the supervisor too (keepStdioFromChildren).
+  // Windows: none of this process's handles are to go to the supervisor too (keepStdioFromChildren).
   if (process.platform === 'win32') await keepOwnStdio(paths)
   // Not through a link at its name, nor into a file that is not a plain one of this user's (own-folders.ts).
   const log = await openOwnFile(files.log, 'append')
