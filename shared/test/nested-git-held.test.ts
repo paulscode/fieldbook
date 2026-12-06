@@ -207,12 +207,20 @@ describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves
     return guard
   }
   const notices = (): NestedGitNotice[] => [...(guard?.notices ?? [])]
+  /**
+   * A session begins, a little after what the test made before it: what was born in the very millisecond the session
+   * began (a birth time with a fraction of one) would count as born after it, and as new.
+   */
+  async function begin(target: NestedGitGuard): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    target.sessionStarted(project, 's1')
+  }
 
   it('moves aside a .git that comes while a session runs, leaves those there before, and says so', async () => {
     await plant(join(project, '.git'))
     await plant(join(project, 'vendor', 'lib', '.git'))
     const guard = make()
-    guard.sessionStarted(project, 's1')
+    await begin(guard)
     await guard.settled()
     await place(join(project, 'docs', '.git'))
     await until(() => movedAside(join(project, 'docs')), 'docs/.git moved')
@@ -224,7 +232,7 @@ describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves
 
   it('finds a .git in a folder moved in whole, which the watch of the tree reports as one change', async () => {
     const guard = make()
-    guard.sessionStarted(project, 's1')
+    await begin(guard)
     await guard.settled()
     await place(join(project, 'deep'), join('a', 'b', '.git'))
     await until(() => movedAside(join(project, 'deep', 'a', 'b')), 'deep/a/b/.git moved')
@@ -234,7 +242,7 @@ describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves
   it('moves the HEAD of a folder made to look like a git directory under another name, and leaves one that was there', async () => {
     await plant(join(project, 'mine-bare'))
     const guard = make()
-    guard.sessionStarted(project, 's1')
+    await begin(guard)
     await guard.settled()
     await place(join(project, 'docs'))
     await until(async () => !(await readdir(join(project, 'docs')).catch(() => ['HEAD'])).includes('HEAD'), 'docs/HEAD moved')
@@ -247,7 +255,7 @@ describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves
     await plant(join(project, 'mine-bare'))
     await mkdir(join(project, 'mine-bare', 'hooks'))
     const guard = make()
-    guard.sessionStarted(project, 's1')
+    await begin(guard)
     await guard.settled()
     await writeFile(join(project, 'mine-bare', 'config'), '[core]\n\tfsmonitor = touch /nowhere/again; false\n')
     await until(async () => !(await readdir(join(project, 'mine-bare'))).includes('config'), 'the config moved')
@@ -259,7 +267,7 @@ describe.skipIf(method === undefined)("NestedGitGuard, as on Windows: held moves
 
   it('moves a new .git at the top while a session runs; in the grace period after, only says so', async () => {
     const guard = make()
-    guard.sessionStarted(project, 's1')
+    await begin(guard)
     await guard.settled()
     await place(join(project, '.git'))
     await until(() => movedAside(project), 'the top .git moved')
