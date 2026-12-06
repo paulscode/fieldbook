@@ -1,11 +1,13 @@
 // A file of the folder, read to go in the message (PLAN §4.7, "small things go inline, large things by path"). Only a
 // regular file whose real path is inside the folder is read, through a descriptor opened on that real path and checked
 // again once open (a link swapped in meanwhile is not followed out of the folder), at most INLINE_BYTES of it; text
-// only. Anything else is named, and the model reads it, or not, with its own tools, in its own sandbox.
+// only. Anything else is named, and the model reads it, or not, with its own tools, in its own sandbox. On macOS and
+// Windows the real path is walked from the folder's through the system's handle-relative calls instead, never through a
+// link (the shared core's held/read.ts).
 import { constants } from 'node:fs'
 import { open, readlink } from 'node:fs/promises'
 import { join } from 'node:path'
-import { noFollowMethod } from '@fieldbook/shared'
+import { noFollowMethod, readThrough } from '@fieldbook/shared'
 import type { NoFollowMethod } from '@fieldbook/shared'
 import { isInside, realPathOf } from '../paths.ts'
 import { INLINE_BYTES } from './estimate.ts'
@@ -23,19 +25,23 @@ export type FileContent =
   /** Not inside the folder (through a link, say): not sent at all, not even its name. */
   | { readonly kind: 'refused'; readonly why: string }
 
-/** Why no file is read for the message on a system without /proc/self/fd (the shared core's no-follow.ts). */
+/** Why no file is read for the message on a system without a safe way (the shared core's no-follow.ts). */
 export const ATTACH_UNAVAILABLE = 'reading a file into the message is not available on this system yet'
 
 /**
  * Read a file of `folder` (`path` relative to it) for the message: its text when it is small text, otherwise what it
- * is. Never follows a link out of the folder. Linux only, for now: elsewhere every file is refused
- * (ATTACH_UNAVAILABLE), since what was opened cannot be named back safely.
- * @param method - whether what was opened can be named back: this system's when left out.
+ * is. Never follows a link out of the folder. Where there is no safe way (no-follow.ts) every file is refused
+ * (ATTACH_UNAVAILABLE).
+ * @param method - how a name is reached without a link on the way: Linux's when left out there, none elsewhere.
  */
 export async function readForMessage(folder: string, path: string, maxBytes = INLINE_BYTES, method: NoFollowMethod = noFollowMethod()): Promise<FileContent> {
-  if (method.kind !== 'proc') return { kind: 'refused', why: ATTACH_UNAVAILABLE }
+  if (method.kind === 'unavailable') return { kind: 'refused', why: ATTACH_UNAVAILABLE }
   const [real, realFolder] = await Promise.all([realPathOf(join(folder, path)), realPathOf(folder)])
   if (real === undefined || realFolder === undefined || !isInside(real, realFolder) || real === realFolder) return { kind: 'refused', why: 'it is not a file inside this folder' }
+  if (method.kind !== 'proc') {
+    const read = readThrough(method.files, realFolder, real, maxBytes)
+    return read.kind === 'bytes' ? contentOf(read.bytes) : read
+  }
   let handle
   try {
     // The real path, opened without following a link at its end: one put there since is refused.
@@ -71,6 +77,18 @@ export async function readForMessage(folder: string, path: string, maxBytes = IN
   } finally {
     await handle.close()
   }
+}
+
+/** Bytes read through a handle-relative method, as text when they are UTF-8 with no NUL (as the Linux reading above). */
+function contentOf(bytes: Buffer): FileContent {
+  if (bytes.includes(0)) return { kind: 'binary', bytes: bytes.length }
+  let text: string
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    return { kind: 'binary', bytes: bytes.length }
+  }
+  return { kind: 'text', text, bytes: bytes.length }
 }
 
 /** The language a fence names for a file, from its extension: what readers of Markdown know. */

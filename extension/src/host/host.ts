@@ -4,8 +4,8 @@
 // the HostEnvironment, so that the whole of this can run in a test with a stand-in for VS Code and for the agent.
 import { access, lstat, readlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, presetIdFor, readToken, saveConfig, serverTrustOf, shellQuote, stopAgent } from '@fieldbook/shared'
-import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, NestedGitNotice, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
+import { AGENT_PRESET_CHOICES, AgentError, CHAT_PRESET_ID, CheckpointRequestError, clearStoppedOnPurpose, DEFAULT_CHECKPOINT_SETTINGS, getHealth, isSafeRelative, loadConfig, MAX_UNDO_PATHS, noFollowMethod, noFollowMethodFor, presetIdFor, readToken, saveConfig, serverTrustOf, shellQuote, stopAgent } from '@fieldbook/shared'
+import type { AgentPresetId, CheckpointAvailability, CommandsNetwork, FieldbookPaths, NestedGitNotice, NoFollowMethod, NetworkQuestion, OtherInteraction, PresetId, PromptPart, QuestionAnswer, SessionEvent, SessionNotice, SessionSummary, SubagentSetting, TurnCheckpoint } from '@fieldbook/shared'
 import type { ApprovalAnswer, Intent, QuestionChoice } from '../shared/bridge.ts'
 import { chipKey, hasWebTools, isChat, MODES } from '../shared/model.ts'
 import { noIcons, showControls } from '../shared/text.ts'
@@ -3049,7 +3049,7 @@ export class FieldbookHost {
         continue
       }
       if (chip.kind === 'file') {
-        const content = await readForMessage(folder.path, chip.path)
+        const content = await readForMessage(folder.path, chip.path, undefined, await this.#noFollow())
         if (content.kind === 'refused') {
           this.#notice(words.failedAction('chips', `Fieldbook left out ${showControls(chip.path)}: ${content.why}.`))
           continue
@@ -3779,7 +3779,7 @@ export class FieldbookHost {
       if (known !== undefined) return [known]
       const cost =
         chip.kind === 'file'
-          ? this.#costs.get(folder.path, chip, version, () => fileCost(folder.path, chip, speed))
+          ? this.#costs.get(folder.path, chip, version, async () => fileCost(folder.path, chip, speed, await this.#noFollow()))
           : chip.kind === 'selection'
             ? this.#costs.get(folder.path, chip, version, async () => {
                 const selected = await this.#env.selection(chip.path, chip.lines)
@@ -3798,6 +3798,14 @@ export class FieldbookHost {
 
   #now(): number {
     return this.#setup.now?.() ?? Date.now()
+  }
+
+  /**
+   * How a file of the folder is reached without a link on the way, to read it for the message: Linux's own; on macOS
+   * and Windows the system's calls through koffi from Fieldbook's copy of dsh (none before setup put it there).
+   */
+  async #noFollow(): Promise<NoFollowMethod> {
+    return this.#paths === undefined ? noFollowMethod() : noFollowMethodFor(this.#paths.installJson)
   }
 
   /** "@ File": a file of the folder the person picks joins what the message box offers; only one really inside it. */
@@ -3824,7 +3832,7 @@ export class FieldbookHost {
     }
     const chip: ContextChip = { kind: 'file', path: relative(folder.path, inside).split(sep).join('/') }
     const speed = this.#monitor?.facts.status?.speed.readsTokS ?? undefined
-    const cost = await fileCost(folder.path, chip, speed)
+    const cost = await fileCost(folder.path, chip, speed, await this.#noFollow())
     if (cost === undefined) {
       this.#notice(words.failedAction('chips', `Fieldbook attaches only files inside this folder: ${showControls(shown)} is not.`))
       return

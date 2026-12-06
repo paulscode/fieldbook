@@ -7,6 +7,7 @@ import { chipKey } from '../../shared/model.ts'
 import type { ChipCost, ContextChip } from '../../shared/model.ts'
 import { inlineCost, INLINE_TOKENS, namedCost, tokensOf, tokensOfBytes } from './estimate.ts'
 import { readForMessage } from './files.ts'
+import type { NoFollowMethod } from '@fieldbook/shared'
 import type { Picture } from './images.ts'
 import { megabytes } from './images.ts'
 
@@ -94,9 +95,10 @@ export function pictureCost(chip: ContextChip, picture: Picture): ChipCost {
 /**
  * The cost of a file: in the message when it is small text, named otherwise; `undefined` when it cannot be sent at
  * all (not inside the folder). Reads at most the inline limit of it.
+ * @param method - how the file is reached without a link on the way (readForMessage): this system's when left out.
  */
-export async function fileCost(folder: string, chip: Extract<ContextChip, { kind: 'file' }>, readsPerSecond: number | undefined): Promise<ChipCost | undefined> {
-  const content = await readForMessage(folder, chip.path)
+export async function fileCost(folder: string, chip: Extract<ContextChip, { kind: 'file' }>, readsPerSecond: number | undefined, method?: NoFollowMethod): Promise<ChipCost | undefined> {
+  const content = await readForMessage(folder, chip.path, undefined, method)
   const key = chipKey(chip)
   switch (content.kind) {
     case 'text': {
