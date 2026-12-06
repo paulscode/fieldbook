@@ -22,10 +22,15 @@
 // - git itself is taken only from the system's folders (GIT_FOLDERS), by a real path nobody else can write to. On macOS
 //   (MACOS_GIT_FOLDERS): Apple's (/usr/bin/git, only where Apple's command line tools are installed: otherwise it is a
 //   stand-in that opens an install dialog), then Homebrew's, whose folders belong to the person and to the admin group
-//   (gitTrust: group-writable only by admin, whose members can act as root anyway; never by everyone).
+//   (gitTrust: group-writable only by admin, whose members can act as root anyway; never by everyone). On Windows
+//   (windowsGitFolders): Git for Windows where its installer puts it, for the computer (Program Files) or for the
+//   person alone (their AppData\Local\Programs), each file and folder on the way owned by the person, SYSTEM, the
+//   Administrators or TrustedInstaller and changeable by nobody else (isTrustedWindowsPath).
 import { spawn, spawnSync } from 'node:child_process'
 import { access, constants, lstat, realpath } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, join, win32 } from 'node:path'
+import { windowsSecurityReader } from '../file-access.ts'
+import { normalSid, parseSddl } from '../windows/acl.ts'
 
 /** The oldest git with what the snapshots use (`git add --pathspec-from-file`). */
 export const OLDEST_GIT: readonly [number, number] = [2, 25]
@@ -88,7 +93,8 @@ export function appleToolsInstalled(): boolean {
  * Where git is looked for, and how a path is trusted, on a system: on macOS Homebrew's folders too (their group, admin,
  * may write to them), and Apple's /usr/bin/git only where the command line tools are installed.
  */
-export function gitSearch(platform: NodeJS.Platform = process.platform, toolsInstalled: () => boolean = appleToolsInstalled): { folders: readonly string[]; trusted: (path: string) => Promise<boolean> } {
+export function gitSearch(platform: NodeJS.Platform = process.platform, toolsInstalled: () => boolean = appleToolsInstalled, env: NodeJS.ProcessEnv = process.env): { folders: readonly string[]; trusted: (path: string) => Promise<boolean>; program?: string } {
+  if (platform === 'win32') return { folders: windowsGitFolders(env), trusted: (path) => isTrustedWindowsPath(path), program: 'git.exe' }
   if (platform !== 'darwin') return { folders: GIT_FOLDERS, trusted: (path) => isTrustedPath(path) }
   return { folders: MACOS_GIT_FOLDERS.filter((folder) => folder !== '/usr/bin' || toolsInstalled()), trusted: (path) => isTrustedPath(path, { writableGroup: MACOS_ADMIN_GID }) }
 }
@@ -98,14 +104,15 @@ export function gitSearch(platform: NodeJS.Platform = process.platform, toolsIns
  * path, when that path and every folder above it belong to root or to the person and nobody else can write to them.
  * @returns the program, or `undefined` when there is none (or only an older one, or one others could replace).
  */
-export async function findGit({ folders, run = gitVersion, trusted }: { folders?: readonly string[]; run?: (path: string) => Promise<string | undefined>; trusted?: (path: string) => Promise<boolean> } = {}): Promise<GitTool | undefined> {
+export async function findGit({ folders, run = gitVersion, trusted, program }: { folders?: readonly string[]; run?: (path: string) => Promise<string | undefined>; trusted?: (path: string) => Promise<boolean>; program?: string | undefined } = {}): Promise<GitTool | undefined> {
   const search = folders === undefined || trusted === undefined ? gitSearch() : undefined
   folders ??= search?.folders ?? GIT_FOLDERS
   trusted ??= search?.trusted ?? ((path) => isTrustedPath(path))
+  program ??= search?.program ?? 'git'
   for (const folder of folders) {
     let path: string
     try {
-      path = await realpath(join(folder, 'git'))
+      path = await realpath(join(folder, program))
       await access(path, constants.X_OK)
     } catch {
       continue
@@ -137,6 +144,70 @@ export async function isTrustedPath(path: string, { look = lstat, writableGroup 
       return false
     }
     if (at === dirname(at)) return true
+  }
+}
+
+/**
+ * Where Git for Windows' installer puts git.exe: for the computer (Program Files, 64-bit then 32-bit), or for the
+ * person alone (AppData\Local\Programs\Git). Its cmd folder: the git.exe there is the one meant to be run from outside
+ * Git Bash. A PortableGit unpacked anywhere else is not looked for (it could be anywhere the person may write).
+ */
+export function windowsGitFolders(env: NodeJS.ProcessEnv): string[] {
+  const roots = [env['ProgramW6432'], env['ProgramFiles'], env['ProgramFiles(x86)']].filter((root): root is string => root !== undefined && /^[A-Za-z]:\\/.test(root))
+  const local = env['LOCALAPPDATA']
+  const folders = roots.map((root) => win32.join(root, 'Git', 'cmd'))
+  if (local !== undefined && /^[A-Za-z]:\\/.test(local)) folders.push(win32.join(local, 'Programs', 'Git', 'cmd'))
+  return [...new Set(folders.map((folder) => folder.toLowerCase()))].map((lower) => folders.find((folder) => folder.toLowerCase() === lower) ?? lower)
+}
+
+/** Who may own and change what git is taken from on Windows: SYSTEM, the Administrators, TrustedInstaller. */
+const WINDOWS_TRUSTED_OWNERS = new Set(['S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'])
+
+/**
+ * The rights that let another account change what runs: any write of the file itself; on its folder, adding a file
+ * too (a DLL beside git.exe is loaded by it); on each folder above, deleting or renaming what is in it, or the folder
+ * itself, or its permissions or owner. Generic all and generic write count everywhere they could reach.
+ */
+const FILE_CHANGING = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000
+const NEAREST_FOLDER_CHANGING = 0x2 | 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000
+const FOLDER_CHANGING = 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x10000000
+
+/**
+ * Whether one path's security (SDDL with its owner and DACL) lets only the trusted (WINDOWS_TRUSTED_OWNERS and the
+ * person) change it, as `rights` counts a change.
+ */
+export function windowsSecurityTrusted(sddl: string, personSid: string | undefined, rights: number): boolean {
+  try {
+    const owner = /(?:^|\))O:(S-[0-9-]+|[A-Z]{2})/i.exec(sddl)?.[1]
+    if (owner === undefined) return false
+    const ownerSid = normalSid(owner)
+    const person = personSid?.toUpperCase()
+    const ok = (sid: string): boolean => WINDOWS_TRUSTED_OWNERS.has(sid) || (person !== undefined && sid === person)
+    if (!ok(ownerSid)) return false
+    const { dacl } = parseSddl(sddl)
+    if (dacl === null) return false
+    return dacl.aces.every((ace) => ace.type !== 'A' || ace.flags.includes('IO') || ok(ace.sid) || ace.sid === 'S-1-3-4' || (ace.mask !== undefined && (ace.mask & rights) === 0))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Windows: whether git.exe at a real path, its folder and every folder above it are owned by the person, SYSTEM, the
+ * Administrators or TrustedInstaller, and no other account may change them (windowsSecurityTrusted). Read through the
+ * process's reader of security (file-access.ts, useWindowsSecurity); without one, nothing is trusted.
+ */
+export async function isTrustedWindowsPath(path: string, reader = windowsSecurityReader()): Promise<boolean> {
+  if (reader === undefined) return false
+  let rights = FILE_CHANGING
+  for (let at = path; ; at = win32.dirname(at)) {
+    try {
+      if (!windowsSecurityTrusted(reader.read(at), reader.personSid, rights)) return false
+    } catch {
+      return false
+    }
+    if (at === win32.dirname(at)) return true
+    rights = rights === FILE_CHANGING ? NEAREST_FOLDER_CHANGING : FOLDER_CHANGING
   }
 }
 

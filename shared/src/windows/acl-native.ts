@@ -275,3 +275,40 @@ export function nativeAclBackend(koffiFolder: string): AclBackend {
     },
   }
 }
+
+/**
+ * A path's owner and DACL as SDDL (`O:…D:…`), read at once on this thread: for the check of who may reach one of
+ * Fieldbook's own files (file-access.ts), a quick call on a single file. The path's own security, not a link's
+ * target's: GetNamedSecurityInfoW reads a link's.
+ * @throws when it cannot be read.
+ */
+export function readOwnerAndDacl(koffiFolder: string, path: string): string {
+  const native = bindings(koffiFolder)
+  path = longPath(path)
+  const descriptor = Buffer.alloc(8)
+  const info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+  const status = native.GetNamedSecurityInfoW(path, SE_FILE_OBJECT, info, null, null, null, null, descriptor) as number
+  if (status !== 0) throw new WindowsCallError(`GetNamedSecurityInfoW (${path})`, status)
+  const pointer = pointerAt(descriptor)
+  try {
+    const text = Buffer.alloc(8)
+    check(native, 'ConvertSecurityDescriptorToStringSecurityDescriptorW', native.ConvertSecurityDescriptorToStringSecurityDescriptorW(pointer, SDDL_REVISION_1, info, text, null))
+    const textPointer = pointerAt(text)
+    try {
+      return native.koffi.decode.string16(textPointer)
+    } finally {
+      native.LocalFree(textPointer)
+    }
+  } finally {
+    native.LocalFree(pointer)
+  }
+}
+
+/**
+ * How a process reads who may reach a file (file-access.ts's useWindowsSecurity takes it), with koffi from Fieldbook's
+ * copy of dsh, and the person's SID. @throws when koffi cannot be loaded from there.
+ */
+export function windowsSecurityFrom(koffiFolder: string): { readonly read: (path: string) => string; readonly personSid: string } {
+  const personSid = currentUserSid(koffiFolder)
+  return { read: (path) => readOwnerAndDacl(koffiFolder, path), personSid }
+}

@@ -87,7 +87,7 @@ export interface StartOptions {
 export function startDsh(program: DshProgram, options: StartOptions = {}): Promise<StartedDsh> {
   const readyTimeoutMs = options.readyTimeoutMs ?? 60_000
   return new Promise((resolve, reject) => {
-    const child = spawn(program.command, [...program.args], { cwd: program.cwd, env: program.env, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(program.command, [...program.args], { cwd: program.cwd, env: program.env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((settle) => child.once('exit', (code, signal) => settle({ code, signal })))
     let pending = true
     // Enough of the newest output to find the ready line in, however it is cut into chunks.

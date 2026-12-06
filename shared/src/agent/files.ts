@@ -4,14 +4,15 @@
 //   agent.json         mode 0600: the processes, versions, state and last error. Never dsh's sign-in URL: the
 //                      agent's own file tools can read any file the person can, and the URL would let the model sign
 //                      in to the agent. Clients get the URL from the control socket instead.
-//   agent.sock         mode 0600: the supervisor's control socket
+//   agent.sock         mode 0600: the supervisor's control socket (on Windows agent.pipe instead, which names the
+//                      supervisor's named pipe: control.ts)
 //   agent.sock.lock    held for a moment while a stale socket file is replaced
 //   clients/           one lease for each client while it is open (leases.ts)
 // In the data folder: agent.where, which runtime folder the running agent uses (where.ts), and agent.where.lock,
 // held for a moment while a supervisor claims it.
 // In the state folder: agent.log, dsh's output and the supervisor's notes, tokens redacted (agent.log.1 before it).
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join as nativeJoin, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { FieldbookPaths } from '../paths.ts'
 
@@ -31,12 +32,14 @@ export interface AgentFiles {
  * The agent's files for a Fieldbook home, in its runtime folder: this process's own (`paths.runDir`), or, for an
  * agent that runs elsewhere (where.ts), that one.
  */
-export function agentFiles(paths: FieldbookPaths, runDir: string = paths.runDir): AgentFiles {
+export function agentFiles(paths: FieldbookPaths, runDir: string = paths.runDir, platform: NodeJS.Platform = process.platform): AgentFiles {
+  const socket = platform === 'win32' ? 'agent.pipe' : 'agent.sock'
+  const join = platform === 'win32' ? win32.join : nativeJoin
   return {
     runDir,
     record: join(runDir, 'agent.json'),
-    socket: join(runDir, 'agent.sock'),
-    socketLock: join(runDir, 'agent.sock.lock'),
+    socket: join(runDir, socket),
+    socketLock: join(runDir, `${socket}.lock`),
     clientsDir: join(runDir, 'clients'),
     log: paths.agentLog,
     where: join(paths.dataDir, 'agent.where'),

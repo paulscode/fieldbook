@@ -121,7 +121,7 @@ describe.skipIf(!made)('the authority Fieldbook keeps', () => {
       expect(await readServerCa(file, sha256, windows)).toEqual({
         ok: true,
         ca: expect.objectContaining({ sha256 }),
-        accessNotChecked: `${file}, the server's certificate authority, was not checked for who else may read or change it: Fieldbook does not check that on Windows yet.`,
+        accessNotChecked: `${file}, the server's certificate authority, was not checked for who else may read or change it: Fieldbook checks that on Windows once DeepSeek Harness is installed.`,
       })
       expect(await readServerCa(file, parseServerCa(read('other.pem')).sha256, windows)).toMatchObject({ ok: false, problem: { code: 'server-ca-changed' } })
       expect(await readServerCa(file, sha256, { platform: 'darwin' })).toMatchObject({ ok: false, problem: { code: 'server-ca-mode' } })

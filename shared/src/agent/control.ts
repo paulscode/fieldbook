@@ -10,10 +10,63 @@
 // it removed and the listen tried again, under a lock file, so that of two supervisors starting at the same moment
 // exactly one removes it and listens. The supervisor has claimed agent.where before (supervisor.ts), which it does
 // only when no live supervisor is recorded there: so a socket is replaced only when no live supervisor is known.
-import { chmod, lstat, rm } from 'node:fs/promises'
-import { createConnection, createServer } from 'node:net'
-import type { Server, Socket } from 'node:net'
+//
+// On Windows, Node has no Unix sockets (a path that is not a pipe's is refused: EACCES), so the supervisor listens on a
+// named pipe, and the socket's path holds its name instead (agent.pipe, in the runtime folder): \\.\pipe\fieldbook-
+// and 32 random hex digits, new for each supervisor. Pipe names are one namespace for every account of the computer,
+// which any of them may list, so a fixed name could be taken first by another account and answer in the supervisor's
+// place; a random one, written where only the person can read it, cannot be known beforehand. Its DACL is the one
+// Windows gives a pipe by default (full control for the person, SYSTEM and Administrators, read for others, who can
+// then send nothing), and the sandbox's commands, at Low integrity, may not write to it (no-write-up). Which
+// supervisor listens is decided under the lock file as above: a name file whose pipe answers is left to it.
+import { randomBytes } from 'node:crypto'
+import { chmod, lstat, readFile, rm } from 'node:fs/promises'
+import { createConnection, createServer, Socket } from 'node:net'
+import type { Server } from 'node:net'
+import { writeFileAtomic } from '../atomic.ts'
 import { withLock } from './lock.ts'
+
+/** A named pipe of the supervisor's, as agent.pipe names it on Windows. */
+const PIPE_NAME = /^\\\\\.\\pipe\\fieldbook-[0-9a-f]{32}$/
+
+/** Whether the control endpoint is a named pipe whose name is in the file (Windows), not a socket. */
+export function usesPipeFile(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32'
+}
+
+/** A new pipe name for a supervisor: \\.\pipe\fieldbook- and 32 random hex digits. */
+export function newPipeName(): string {
+  return `\\\\.\\pipe\\fieldbook-${randomBytes(16).toString('hex')}`
+}
+
+/** The pipe name a name file holds, or undefined where there is none or it holds something else. */
+export function parsePipeName(text: string): string | undefined {
+  const name = text.split(/\r?\n/)[0]?.trim() ?? ''
+  return PIPE_NAME.test(name) ? name : undefined
+}
+
+/**
+ * Where to connect for a control endpoint: the socket's path itself; on Windows, the pipe its name file names (a file
+ * that is not there, or names nothing of the supervisor's form, is no endpoint: ENOENT, as for a socket file).
+ */
+export async function connectPath(socketPath: string, platform: NodeJS.Platform = process.platform): Promise<string> {
+  if (!usesPipeFile(platform)) return socketPath
+  const name = parsePipeName(await readFile(socketPath, 'utf8').catch(() => ''))
+  if (name === undefined) throw Object.assign(new Error(`No agent's pipe is named in ${socketPath}.`), { code: 'ENOENT' })
+  return name
+}
+
+/** Connect to a control endpoint (connectPath), as net.createConnection does: errors come as the socket's `error`. */
+function connectTo(socketPath: string): Socket {
+  if (!usesPipeFile()) return createConnection(socketPath)
+  // The pipe's name is read first; the socket connects once it is known, and fails as a socket does when it is not.
+  const socket = new Socket()
+  void connectPath(socketPath).then(
+    (pipe) => socket.connect(pipe),
+    (error: unknown) => socket.destroy(error as Error),
+  )
+  return socket
+}
 
 export type ControlAnswer = Readonly<Record<string, unknown>>
 
@@ -54,10 +107,13 @@ const PING_TIMEOUT_MS = 3000
 export class ControlServer {
   readonly #server: Server
   readonly #sockets: Set<Socket>
+  /** On Windows: the file that names the pipe, and the pipe, so that closing takes the name away if it is still ours. */
+  readonly #pipe: { readonly nameFile: string; readonly pipe: string } | undefined
 
-  private constructor(server: Server, sockets: Set<Socket>) {
+  private constructor(server: Server, sockets: Set<Socket>, pipe?: { readonly nameFile: string; readonly pipe: string }) {
     this.#server = server
     this.#sockets = sockets
+    this.#pipe = pipe
   }
 
   /**
@@ -66,6 +122,7 @@ export class ControlServer {
    * @returns the server, or `already-running`.
    */
   static async listen(socketPath: string, lockPath: string, handlers: Readonly<Record<string, ControlHandler>>): Promise<ControlServer | 'already-running'> {
+    if (usesPipeFile()) return ControlServer.#listenOnPipe(socketPath, lockPath, handlers)
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const sockets = new Set<Socket>()
       const server = createServer((socket) => serve(socket, sockets, handlers))
@@ -83,6 +140,25 @@ export class ControlServer {
     throw new Error(`Could not listen on ${socketPath}, and nothing answers there.`)
   }
 
+  /**
+   * Windows: under the lock, a supervisor whose pipe the name file names and that answers (or is silent) is left to;
+   * otherwise a new pipe, and its name written in the file.
+   */
+  static async #listenOnPipe(nameFile: string, lockPath: string, handlers: Readonly<Record<string, ControlHandler>>): Promise<ControlServer | 'already-running'> {
+    return withLock(lockPath, async () => {
+      if ((await probeSocket(nameFile)) !== 'none') return 'already-running' as const
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const sockets = new Set<Socket>()
+        const server = createServer((socket) => serve(socket, sockets, handlers))
+        const pipe = newPipeName()
+        if (!(await listenOn(server, pipe))) continue
+        await writeFileAtomic(nameFile, `${pipe}\n`, { mode: 0o600, dirMode: 0o700 })
+        return new ControlServer(server, sockets, { nameFile, pipe })
+      }
+      throw new Error(`Could not listen on a named pipe for ${nameFile}.`)
+    })
+  }
+
   static async #ready(server: Server, sockets: Set<Socket>, socketPath: string): Promise<ControlServer> {
     // Reachable only by the person anyway (the run folder is 0700); the file says so as well.
     await chmod(socketPath, 0o600)
@@ -97,6 +173,8 @@ export class ControlServer {
       for (const socket of this.#sockets) socket.destroy()
     }, 1000).unref()
     await closed
+    const pipe = this.#pipe
+    if (pipe !== undefined && parsePipeName(await readFile(pipe.nameFile, 'utf8').catch(() => '')) === pipe.pipe) await rm(pipe.nameFile, { force: true })
   }
 }
 
@@ -145,7 +223,7 @@ const NOTHING_THERE = ['ENOENT', 'ECONNREFUSED', 'ENOTDIR', 'EINVAL', 'ENAMETOOL
 
 export function probeSocket(socketPath: string, timeoutMs = PING_TIMEOUT_MS): Promise<SocketProbe> {
   return new Promise((resolve) => {
-    const socket = createConnection(socketPath)
+    const socket = connectTo(socketPath)
     socket.setEncoding('utf8')
     let buffer = ''
     let settled = false
@@ -229,7 +307,7 @@ export async function askControl(
   { timeoutMs = 5000, signal }: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<ControlAnswer> {
   return new Promise((resolve, reject) => {
-    const socket = createConnection(socketPath)
+    const socket = connectTo(socketPath)
     socket.setEncoding('utf8')
     let buffer = ''
     let settled = false

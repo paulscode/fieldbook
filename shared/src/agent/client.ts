@@ -225,6 +225,8 @@ async function startSupervisor(files: AgentFiles, options: FindOrStartOptions): 
     const child = spawn(options.supervisor.command, [...options.supervisor.args], {
       cwd: files.runDir,
       detached: true,
+      // Windows: no console window of its own (detached gives it one otherwise).
+      windowsHide: true,
       stdio: ['ignore', log.fd, log.fd],
       env: supervisorEnvironment(options.supervisor.env ?? process.env, options.client),
     })

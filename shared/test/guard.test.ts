@@ -248,7 +248,7 @@ describe("the guard plugin's digest", () => {
       chmodSync(copy, 0o644)
       const windows = { platform: 'win32', uid: undefined } as const
       expect(await checkGuardCopy(copy, windows)).toEqual([
-        { code: 'access-not-checked', message: `dsh's copy of Fieldbook's guard for this start, ${copy}, was not checked for who else may read or change it: Fieldbook does not check that on Windows yet.`, warning: true },
+        { code: 'access-not-checked', message: `dsh's copy of Fieldbook's guard for this start, ${copy}, was not checked for who else may read or change it: Fieldbook checks that on Windows once DeepSeek Harness is installed.`, warning: true },
       ])
       expect(await checkGuardCopy(copy, { platform: 'darwin' })).toEqual([{ code: 'guard-plugin', message: expect.stringContaining('has mode 0644, not 0600') }])
       writeFileSync(copy, `${GUARD_PLUGIN_SOURCE} `)

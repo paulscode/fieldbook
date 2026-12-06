@@ -85,7 +85,9 @@ export const SOCKET_PATH_LIMIT = process.platform === 'linux' ? 108 : 104
  * Why the agent's control socket cannot be at `socket`: its path is longer than a socket's may be. `undefined` when it
  * fits.
  */
-export function socketPathProblem(socket: string, limit: number = SOCKET_PATH_LIMIT): string | undefined {
+export function socketPathProblem(socket: string, limit: number = SOCKET_PATH_LIMIT, platform: NodeJS.Platform = process.platform): string | undefined {
+  // Windows: the path is a file naming the supervisor's pipe (control.ts), of any length a file may have.
+  if (platform === 'win32') return undefined
   const bytes = Buffer.byteLength(socket)
   if (bytes <= limit) return undefined
   return (

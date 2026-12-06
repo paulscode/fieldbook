@@ -51,11 +51,11 @@ describe('whether a file is the person\'s alone, on each system', () => {
     expect(result).toEqual({ kind: 'not-checked', what: NOT_CHECKED_ON_WINDOWS })
     expect(checkOwnerOnly(any.path, any.stats, 'owner-only', { platform: 'win32', uid: uid + 1 })).toEqual(result)
     expect(checkWindowsAccess(any.path)).toEqual(result)
-    expect(NOT_CHECKED_ON_WINDOWS).toMatch(/not check that on Windows yet/)
+    expect(NOT_CHECKED_ON_WINDOWS).toMatch(/checks that on Windows once DeepSeek Harness is installed/)
   })
 
   it("says the same in the guard plugin as in the core, which has its own copy of the seam", () => {
     expect(pluginWindowsAccess(join(root, 'x'))).toEqual(checkWindowsAccess(join(root, 'x')))
-    expect(readFileSync(new URL('../dsh-plugins/fieldbook-guard.mjs', import.meta.url), 'utf8')).toContain('TO DO in the Windows phase')
+    expect(readFileSync(new URL('../dsh-plugins/fieldbook-guard.mjs', import.meta.url), 'utf8')).toContain("Windows, as Fieldbook's core says it")
   })
 })

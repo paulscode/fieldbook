@@ -67,6 +67,7 @@
 import { createHash, X509Certificate } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import net from 'node:net'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import process from 'node:process'
@@ -97,16 +98,16 @@ function fingerprintOf(der) {
 }
 
 /**
- * The seam for Windows, as in Fieldbook's core (shared/src/file-access.ts, checkWindowsAccess): whether only the
- * person may reach `path`, from its access control list. TO DO in the Windows phase: read the list, and refuse a file
- * another account may read or change. Until then it refuses nothing and says the check was not made; the guard has
- * nobody to show that to, and Fieldbook's own check of the file before the start shows it.
+ * Windows, as Fieldbook's core says it before it reads the access control list (shared/src/file-access.ts,
+ * checkWindowsAccess): whether only the person may reach `path` is not checked here. The core reads the file's owner
+ * and list, and refuses one another account may read or change, before every start of dsh, which this runs in; the
+ * guard has nobody to show a finding to, so it says the check was not made rather than read the list again.
  * @param {string} path
  * @returns {{ kind: 'ok' } | { kind: 'refused', what: string } | { kind: 'not-checked', what: string }}
  */
 export function checkWindowsAccess(path) {
   void path
-  return { kind: 'not-checked', what: 'was not checked for who else may read or change it: Fieldbook does not check that on Windows yet' }
+  return { kind: 'not-checked', what: 'was not checked for who else may read or change it: Fieldbook checks that on Windows once DeepSeek Harness is installed' }
 }
 
 /**
@@ -268,7 +269,7 @@ export function askSupervisor(socketPath, request, timeoutMs = FOLDER_CHECK_MS, 
       reject(signal.reason ?? new Error('the call was cancelled'))
       return
     }
-    const socket = net.createConnection(socketPath)
+    const socket = new net.Socket()
     socket.setEncoding('utf8')
     let buffer = ''
     let settled = false
@@ -303,7 +304,32 @@ export function askSupervisor(socketPath, request, timeoutMs = FOLDER_CHECK_MS, 
     })
     socket.on('error', (error) => finish(new Error(error.code === 'ENOENT' || error.code === 'ECONNREFUSED' ? 'the agent is not running' : `the agent could not be asked: ${error.code ?? error.message}`)))
     socket.on('close', () => finish(new Error('the agent closed the connection without an answer')))
+    controlPath(socketPath).then(
+      (path) => {
+        if (!settled) socket.connect(path)
+      },
+      (error) => finish(error),
+    )
   })
+}
+
+/**
+ * Where to connect for the supervisor's control socket: the socket itself; on Windows, the named pipe that the file of
+ * that path names (control.ts: `\\.\pipe\fieldbook-` and 32 hex digits, a new one for each supervisor).
+ * @param {string} socketPath
+ * @returns {Promise<string>}
+ */
+export async function controlPath(socketPath) {
+  if (process.platform !== 'win32') return socketPath
+  let text
+  try {
+    text = await readFile(socketPath, 'utf8')
+  } catch {
+    throw new Error('the agent is not running')
+  }
+  const name = text.split(/\r?\n/)[0]?.trim() ?? ''
+  if (!/^\\\\\.\\pipe\\fieldbook-[0-9a-f]{32}$/.test(name)) throw new Error('the agent is not running')
+  return name
 }
 
 /** The rule's message, on one line, at most 2000 characters: it goes into what the model is told. */
@@ -496,7 +522,8 @@ async function ask(ctx, actor, path, verb) {
  */
 export function apply(ctx, config) {
   // The supervisor that started this dsh listens in the runtime folder, the folder it started dsh in.
-  const socketPath = join(process.cwd(), 'agent.sock')
+  // On Windows a file there names its named pipe instead (controlPath).
+  const socketPath = join(process.cwd(), process.platform === 'win32' ? 'agent.pipe' : 'agent.sock')
   const askFolder =
     typeof config?.askFolder === 'function' ? config.askFolder : (folder, signal) => askSupervisor(socketPath, { type: SESSION_FOLDER_REQUEST, folder }, FOLDER_CHECK_MS, signal)
   /** The session's working directory now (dsh's working-directory service: the folder `working_directory` moved it to). */

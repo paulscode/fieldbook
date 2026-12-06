@@ -52,7 +52,7 @@ describe("dsh's copy of the patch for a start", () => {
     await chmod(file, 0o644)
     const windows = { platform: 'win32', uid: undefined } as const
     expect(await checkStartPatch(file, TEXT, windows)).toEqual([
-      { code: 'access-not-checked', message: `dsh's copy of the patch for this start, ${file}, was not checked for who else may read or change it: Fieldbook does not check that on Windows yet.`, warning: true },
+      { code: 'access-not-checked', message: `dsh's copy of the patch for this start, ${file}, was not checked for who else may read or change it: Fieldbook checks that on Windows once DeepSeek Harness is installed.`, warning: true },
     ])
     expect(await checkStartPatch(file, `${TEXT}# more\n`, windows)).toEqual([expect.objectContaining({ code: 'patch-copy', message: expect.stringContaining('it was changed') })])
     // macOS is held to the owner and the mode, as Linux is.

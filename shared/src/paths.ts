@@ -4,7 +4,7 @@
 // which Fieldbook then makes its folders by (own-folders.ts).
 import { createHash } from 'node:crypto'
 import { lstatSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, win32 } from 'node:path'
 import { noteOwnFolders } from './own-folders.ts'
 
 /** The environment variables that decide where Fieldbook's files live. `process.env` fits. */
@@ -19,6 +19,8 @@ export interface PathEnvironment {
   readonly XDG_CACHE_HOME?: string | undefined
   /** The person's runtime folder (`/run/user/<uid>`): on this computer's own disk, and emptied at every boot. */
   readonly XDG_RUNTIME_DIR?: string | undefined
+  /** On Windows: the person's local application data (`C:\Users\<name>\AppData\Local`), where Fieldbook lives. */
+  readonly LOCALAPPDATA?: string | undefined
 }
 
 export interface PathOptions {
@@ -27,7 +29,12 @@ export interface PathOptions {
    * require of the runtime folder. The runtime folder is used only then. The default looks at the folder on disk.
    */
   readonly isPrivateFolder?: (folder: string) => boolean
+  /** The system the layout is for: this process's when left out (tests give another). */
+  readonly platform?: NodeJS.Platform
 }
+
+/** The name of the `fieldbook` command's file: a .cmd on Windows (WINDOWS_COMMAND_NAME), a sh launcher elsewhere. */
+export const WINDOWS_COMMAND_NAME = 'fieldbook.cmd'
 
 /** Every file and folder Fieldbook uses on this computer. */
 export interface FieldbookPaths {
@@ -97,7 +104,9 @@ export interface FieldbookPaths {
  * @throws when the home folder is needed and not known, or `FIELDBOOK_HOME` is not an absolute path.
  */
 export function fieldbookPaths(env: PathEnvironment, options: PathOptions = {}): FieldbookPaths {
+  const platform = options.platform ?? process.platform
   const root = nonEmpty(env.FIELDBOOK_HOME)
+  if (platform === 'win32') return windowsPaths(env, root)
   if (root !== undefined) {
     if (!isAbsolute(root)) throw new Error(`FIELDBOOK_HOME must be an absolute path (found "${root}").`)
     return layout({
@@ -124,6 +133,36 @@ export function fieldbookPaths(env: PathEnvironment, options: PathOptions = {}):
     binDir: join(home, '.local', 'bin'),
     runtimeDir: runtime !== undefined && isAbsolute(runtime) && isPrivate(runtime) ? join(runtime, runDirName(dataDir)) : undefined,
   })
+}
+
+/**
+ * Windows (DESIGN-platforms §6.2, decision D5): everything in one folder, `%LOCALAPPDATA%\Fieldbook` (FIELDBOOK_HOME
+ * instead, where given), with `data`, `config`, `state`, `cache` and `bin` in it, nothing in the roaming profile; the
+ * runtime folder is `run` in the data folder (Windows has no per-boot one of the person's), and the command is
+ * `bin\fieldbook.cmd`, which setup puts on the person's own PATH.
+ */
+function windowsPaths(env: PathEnvironment, home: string | undefined): FieldbookPaths {
+  let root = home
+  if (root !== undefined) {
+    if (!win32.isAbsolute(root) || !/^[A-Za-z]:\\/.test(win32.normalize(root))) throw new Error(`FIELDBOOK_HOME must be an absolute path on a drive, such as C:\\fieldbook (found "${root}").`)
+  } else {
+    const local = nonEmpty(env.LOCALAPPDATA)
+    if (local === undefined || !win32.isAbsolute(local)) throw new Error('Fieldbook cannot tell where your local application data is: the LOCALAPPDATA variable is not set to a folder.')
+    root = win32.join(local, 'Fieldbook')
+  }
+  root = win32.normalize(root).replace(/(?<=.{3})\\+$/, '')
+  return layout(
+    {
+      dataDir: win32.join(root, 'data'),
+      configDir: win32.join(root, 'config'),
+      stateDir: win32.join(root, 'state'),
+      cacheDir: win32.join(root, 'cache'),
+      binDir: win32.join(root, 'bin'),
+      runtimeDir: undefined,
+    },
+    win32.join,
+    WINDOWS_COMMAND_NAME,
+  )
 }
 
 /**
@@ -165,7 +204,7 @@ interface BaseFolders {
   runtimeDir: string | undefined
 }
 
-function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: BaseFolders): FieldbookPaths {
+function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: BaseFolders, join: (...parts: string[]) => string = defaultJoin, command = 'fieldbook'): FieldbookPaths {
   const dshHome = join(dataDir, 'dsh-home')
   const runDir = runtimeDir ?? join(dataDir, 'run')
   const nodeFolder = join(dataDir, 'node')
@@ -189,13 +228,15 @@ function layout({ dataDir, configDir, stateDir, cacheDir, binDir, runtimeDir }: 
     configJson: join(configDir, 'config.json'),
     patchFile: join(configDir, 'dsh.patch.yml'),
     serverCa: (sha256) => join(configDir, `server-ca-${sha256.replace(/:/g, '').slice(0, 16).toLowerCase()}.pem`),
-    binLink: join(binDir, 'fieldbook'),
+    binLink: join(binDir, command),
     nodeFolder,
     dshFolder,
     nodeDir: (version) => join(nodeFolder, versionFolder(version)),
     dshDir: (version) => join(dshFolder, versionFolder(version)),
   }
 }
+
+const defaultJoin = join
 
 function nonEmpty(value: string | undefined): string | undefined {
   return value === undefined || value === '' ? undefined : value

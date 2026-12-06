@@ -56,7 +56,7 @@ describe('the runtime folder on disk', () => {
     const windows = { platform: 'win32', uid: undefined } as const
     const open = join(root, 'open')
     await mkdir(open, { mode: 0o755 })
-    const notChecked = { kind: 'not-checked', what: 'was not checked for who else may read or change it: Fieldbook does not check that on Windows yet' }
+    const notChecked = { kind: 'not-checked', what: 'was not checked for who else may read or change it: Fieldbook checks that on Windows once DeepSeek Harness is installed' }
     expect(await checkRunFolder(open, windows)).toEqual(notChecked)
     expect(await makeRunFolder(join(root, 'new'), windows)).toEqual(notChecked)
     expect(await runFolderFindings(open, windows)).toEqual([{ code: 'access-not-checked', message: `${open}, where the agent's files for this start are, ${notChecked.what}.`, warning: true }])

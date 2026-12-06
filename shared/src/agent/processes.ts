@@ -1,5 +1,11 @@
 // Processes by ID: is one alive, is it the dsh we started, and stopping it.
+//
+// Windows has no signals: a "SIGTERM" is TerminateProcess of that one process. What a process started is ended with it
+// where Node started it (libuv puts a child that is not detached in a job that ends with its parent), and otherwise by
+// ending the whole tree (taskkill /T), which is what stopping does there.
+import { execFile } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
+import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isPid } from './files.ts'
@@ -103,6 +109,10 @@ export async function waitForExit(pid: number, timeoutMs: number): Promise<boole
  */
 export async function stopProcess(pid: number, timeoutMs: number): Promise<'gone' | 'stopped' | 'killed' | 'survived'> {
   if (!isAlive(pid)) return 'gone'
+  if (process.platform === 'win32') {
+    await killTree(pid)
+    return (await waitForExit(pid, Math.max(timeoutMs, 5000))) ? 'killed' : 'survived'
+  }
   try {
     process.kill(pid, 'SIGTERM')
   } catch {
@@ -123,6 +133,12 @@ export async function stopProcess(pid: number, timeoutMs: number): Promise<'gone
 export async function stopChild(child: ChildProcess, timeoutMs: number): Promise<'stopped' | 'killed'> {
   if (child.exitCode !== null || child.signalCode !== null) return 'stopped'
   const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()))
+  if (process.platform === 'win32' && child.pid !== undefined) {
+    // No signal to ask it to stop with: its whole tree ended at once.
+    await killTree(child.pid)
+    await exited
+    return 'killed'
+  }
   child.kill('SIGTERM')
   let timer: NodeJS.Timeout | undefined
   const late = new Promise<boolean>((resolve) => {
@@ -134,4 +150,15 @@ export async function stopChild(child: ChildProcess, timeoutMs: number): Promise
   child.kill('SIGKILL')
   await exited
   return 'killed'
+}
+
+/**
+ * Windows: end a process and every process it started (taskkill /T /F, Windows' own, from System32). Resolves once
+ * taskkill is done, whatever it said (a process gone already is not an error here).
+ */
+export function killTree(pid: number, systemRoot: string = process.env['SystemRoot'] ?? 'C:\\Windows'): Promise<void> {
+  if (!isPid(pid)) return Promise.resolve()
+  return new Promise((resolve) => {
+    execFile(join(systemRoot, 'System32', 'taskkill.exe'), ['/T', '/F', '/PID', String(pid)], { windowsHide: true, timeout: 15_000 }, () => resolve())
+  })
 }

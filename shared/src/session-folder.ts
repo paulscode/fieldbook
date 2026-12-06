@@ -34,6 +34,7 @@ import { posix } from 'node:path'
 import { ControlRefusal } from './agent/control.ts'
 import type { ControlHandler } from './agent/control.ts'
 import type { FieldbookPaths, PathEnvironment } from './paths.ts'
+import { checkWindowsSessionFolder } from './windows/session-folder.ts'
 
 /** The control socket's request the guard plugin sends before each tool call: `{type, folder}` (fieldbook-guard.mjs). */
 export const SESSION_FOLDER_REQUEST = 'session-folder'
@@ -152,7 +153,9 @@ function protectedFolders(home: string, env: PathEnvironment): ProtectedFolder[]
  * @param env - the environment the paths were worked out from; its HOME is the home folder, its XDG_CONFIG_HOME and
  *   XDG_DATA_HOME say where systemd and the desktop look.
  */
-export function checkSessionFolder(folder: string, paths: FieldbookPaths, env: PathEnvironment): SessionFolderCheck {
+export function checkSessionFolder(folder: string, paths: FieldbookPaths, env: PathEnvironment, platform: NodeJS.Platform = process.platform): SessionFolderCheck {
+  // Windows' folders, names and cases: its own rule (windows/session-folder.ts).
+  if (platform === 'win32') return checkWindowsSessionFolder(folder, paths, env as Readonly<Record<string, string | undefined>>)
   if (!posix.isAbsolute(folder)) {
     return refuse('not-absolute', `A session's folder must be given by its full path, from "/": ${shown(folder)} is not.`)
   }
