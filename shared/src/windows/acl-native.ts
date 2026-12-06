@@ -9,6 +9,8 @@ import { win32 } from 'node:path'
 import type { AclBackend } from './acl.ts'
 
 const SE_FILE_OBJECT = 1
+const OWNER_SECURITY_INFORMATION = 0x1
+const SidTypeUser = 1
 const DACL_SECURITY_INFORMATION = 0x4
 const LABEL_SECURITY_INFORMATION = 0x10
 const PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
@@ -55,6 +57,7 @@ interface Native {
   readonly ConvertStringSecurityDescriptorToSecurityDescriptorW: KoffiFunction
   readonly GetSecurityDescriptorDacl: KoffiFunction
   readonly GetSecurityDescriptorSacl: KoffiFunction
+  readonly SetFileSecurityW: KoffiFunction
 }
 
 const loaded = new Map<string, Native>()
@@ -63,7 +66,9 @@ const loaded = new Map<string, Native>()
 function bindings(koffiFolder: string): Native {
   const known = loaded.get(koffiFolder)
   if (known !== undefined) return known
-  const koffi = createRequire(import.meta.url)(win32.join(koffiFolder, 'index.cjs')) as Koffi
+  // A require of its own, rooted in koffi's folder: this module is bundled into both ESM and CommonJS programs.
+  const entry = win32.join(koffiFolder, 'index.cjs')
+  const koffi = createRequire(entry)(entry) as Koffi
   const kernel32 = koffi.load('kernel32.dll')
   const advapi32 = koffi.load('advapi32.dll')
   const fn = (library: ReturnType<Koffi['load']>, name: string, result: string, args: string[]): KoffiFunction => library.func('__stdcall', name, result, args)
@@ -88,6 +93,7 @@ function bindings(koffiFolder: string): Native {
     ConvertStringSecurityDescriptorToSecurityDescriptorW: fn(advapi32, 'ConvertStringSecurityDescriptorToSecurityDescriptorW', I, [S, U, P, P]),
     GetSecurityDescriptorDacl: fn(advapi32, 'GetSecurityDescriptorDacl', I, [P, P, P, P]),
     GetSecurityDescriptorSacl: fn(advapi32, 'GetSecurityDescriptorSacl', I, [P, P, P, P]),
+    SetFileSecurityW: fn(advapi32, 'SetFileSecurityW', I, [S, U, P]),
   }
   loaded.set(koffiFolder, native)
   return native
@@ -117,6 +123,19 @@ function sidText(native: Native, sid: unknown): string {
 
 /** The SID of a local group of this computer (never a domain's of the same name). */
 export function localGroupSid(koffiFolder: string, name: string): string {
+  return localSid(koffiFolder, name, SidTypeAlias)
+}
+
+/** The SID of a local account of this computer, or undefined when there is none of that name. */
+export function localAccountSid(koffiFolder: string, name: string): string | undefined {
+  try {
+    return localSid(koffiFolder, name, SidTypeUser)
+  } catch {
+    return undefined
+  }
+}
+
+function localSid(koffiFolder: string, name: string, kind: number): string {
   const native = bindings(koffiFolder)
   const computer = Buffer.alloc(64)
   const computerSize = Buffer.alloc(4)
@@ -130,7 +149,7 @@ export function localGroupSid(koffiFolder: string, name: string): string {
   domainSize.writeUInt32LE(256, 0)
   const use = Buffer.alloc(4)
   check(native, `LookupAccountNameW (${name})`, native.LookupAccountNameW(null, `${computer.toString('utf16le', 0, computerSize.readUInt32LE(0) * 2)}\\${name}`, sid, sidSize, domain, domainSize, use))
-  if (use.readUInt32LE(0) !== SidTypeAlias) throw new Error(`${name} on this computer is not a local group`)
+  if (use.readUInt32LE(0) !== kind) throw new Error(`${name} on this computer is not a local ${kind === SidTypeAlias ? 'group' : 'account'}`)
   return sidText(native, sid)
 }
 
@@ -174,6 +193,28 @@ export function nativeAclBackend(koffiFolder: string): AclBackend {
         }
       } finally {
         native.LocalFree(pointer)
+      }
+    },
+    async owner(path) {
+      const owner = Buffer.alloc(8)
+      const descriptor = Buffer.alloc(8)
+      const status = (await callAsync(native.GetNamedSecurityInfoW, [path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, owner, null, null, null, descriptor])) as number
+      if (status !== 0) throw new WindowsCallError(`GetNamedSecurityInfoW (${path})`, status)
+      try {
+        return sidText(native, pointerAt(owner))
+      } finally {
+        native.LocalFree(pointerAt(descriptor))
+      }
+    },
+    async setOwner(path, sid) {
+      // SetFileSecurityW: that path alone, nothing carried down (SetNamedSecurityInfo goes through a whole folder).
+      const out = Buffer.alloc(8)
+      check(native, 'ConvertStringSecurityDescriptorToSecurityDescriptorW', native.ConvertStringSecurityDescriptorToSecurityDescriptorW(`O:${sid}`, SDDL_REVISION_1, out, null))
+      const descriptor = pointerAt(out)
+      try {
+        check(native, `SetFileSecurityW (${path})`, native.SetFileSecurityW(path, OWNER_SECURITY_INFORMATION, descriptor))
+      } finally {
+        native.LocalFree(descriptor)
       }
     },
     async write(path, change) {

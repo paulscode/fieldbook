@@ -84,10 +84,10 @@ import { clearStoppedOnPurpose } from './stopped.ts'
 import { AgentCheckpoints } from '../checkpoints/agent.ts'
 import { throughProxy } from '../config.ts'
 import { isSeatbeltRunner } from '../seatbelt-runner.ts'
-import { currentUserSid, localGroupSid, nativeAclBackend } from '../windows/acl-native.ts'
+import { currentUserSid, localAccountSid, localGroupSid, nativeAclBackend } from '../windows/acl-native.ts'
 import { WindowsProjectAccess } from '../windows/project-access.ts'
 import { readWindowsProxyPort } from '../windows/proxy-port.ts'
-import { isWindowsRunner, WINDOWS_SANDBOX_GROUP } from '../windows/runner.ts'
+import { isWindowsRunner, WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT } from '../windows/runner.ts'
 import { PROXY_PORT_UNKNOWN_MESSAGE } from '../windows/wording.ts'
 import { AgentNetwork, networkHandlers } from '../proxy/network.ts'
 import type { AgentNetworkOptions } from '../proxy/network.ts'
@@ -972,7 +972,11 @@ class Supervisor {
     const koffi = sandbox.koffiFolder
     const access = new WindowsProjectAccess({
       backend: nativeAclBackend(koffi),
-      ids: async () => ({ groupSid: localGroupSid(koffi, sandbox.group ?? WINDOWS_SANDBOX_GROUP), personSid: currentUserSid(koffi) }),
+      ids: async () => ({
+        groupSid: localGroupSid(koffi, sandbox.group ?? WINDOWS_SANDBOX_GROUP),
+        personSid: currentUserSid(koffi),
+        accountSids: [WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_NET_ACCOUNT].map((name) => localAccountSid(koffi, name)).filter((sid) => sid !== undefined),
+      }),
       stateDir: this.#options.paths.stateDir,
       log: (line) => this.#log.note(line),
       onFindings: (findings) => this.#takeWarnings('windowsAccess', findings),

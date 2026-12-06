@@ -399,6 +399,10 @@ export interface AclBackend {
    * inheritable is carried to what is in a folder, and what is inherited there comes from its folder.
    */
   write(path: string, change: { readonly dacl?: string | undefined; readonly label?: string | undefined }): Promise<void>
+  /** A path's owner's SID (for giving the person back what a sandbox account made: returnOwnership). */
+  owner?(path: string): Promise<string>
+  /** Make a SID a path's owner, that path alone (nothing carried to what is in a folder). */
+  setOwner?(path: string, sid: string): Promise<void>
 }
 
 /** What was added to one path, to take back. */
@@ -498,25 +502,47 @@ export interface GrantOutcome {
 
 /**
  * Grant a project to the sandbox (first time, or again where the group or the person changed): the folder's own
- * entries and label, then each protected path's. With a record of an earlier grant under other SIDs, its entries are
- * taken back first.
+ * entries and label, then each protected path's. With a record of an earlier grant under other SIDs, its entries that
+ * the new grant does not keep are taken off after the new ones are on, never before: in a folder outside the
+ * person's profile, what a sandbox account made belongs to it, and the person may change its permissions only through
+ * the entry this grant gives them (measured on the test machine: taking that entry off first left the person unable
+ * to give such a file its new entries).
  */
 export async function grantProject(backend: AclBackend, { folder, real, ids, earlier, now = Date.now(), scan = (path: string) => scanProject(path) }: { folder: string; real: string; ids: AccessIds; earlier?: ProjectRecord | undefined; now?: number; scan?: (path: string) => Promise<ProjectScan> }): Promise<GrantOutcome> {
-  if (earlier !== undefined && !sameIds(earlier.ids, ids)) await removeProjectAccess(backend, earlier, [earlier.ids.groupSid])
-  const kept = earlier !== undefined && sameIds(earlier.ids, ids) ? earlier : undefined
-  const root = await addToPath(backend, real, projectAces(ids), projectLabel())
-  const label = root.labelSet ? { set: projectLabel().raw, before: root.labelBefore } : kept?.label
+  const wanted = projectAces(ids)
+  const root = await addToPath(backend, real, wanted, projectLabel())
+  // What the earlier grant added that this one asks for too stays Fieldbook's (the person's entry, OWNER RIGHTS', and
+  // the label, when only the group changed); the rest of it goes once the new grant is on.
+  const earlierRoot = earlier?.root ?? []
+  const keptRoot = earlierRoot.filter((text) => wanted.some((entry) => sameAce(entry, parseAce(text))))
+  const label = root.labelSet ? { set: projectLabel().raw, before: root.labelBefore } : earlier?.label
+  const changed = earlier !== undefined && !sameIds(earlier.ids, ids)
   const base: ProjectRecord = {
     folder,
     real,
     ids,
-    root: unique([...(kept?.root ?? []), ...root.added]),
+    root: unique([...keptRoot, ...root.added]),
     label,
-    protected: kept?.protected ?? [],
-    grantedAt: kept?.grantedAt ?? now,
+    protected: changed ? [] : (earlier?.protected ?? []),
+    grantedAt: changed ? now : (earlier?.grantedAt ?? now),
     refreshedAt: now,
   }
-  return refreshProject(backend, base, { now, scan })
+  const outcome = await refreshProject(backend, base, { now, scan })
+  if (!changed) return outcome
+  const failed = [...outcome.failed]
+  for (const entry of earlier.protected) {
+    try {
+      await removeFromPath(backend, entry.path, entry.added.filter((text) => !text.endsWith(`;${ids.groupSid})`)), [earlier.ids.groupSid].filter((sid) => sid !== ids.groupSid))
+    } catch (error) {
+      failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  try {
+    await removeFromPath(backend, real, earlierRoot.filter((text) => !keptRoot.includes(text)))
+  } catch (error) {
+    failed.push(`${real}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  return { ...outcome, failed }
 }
 
 /**
@@ -543,12 +569,55 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
 }
 
 /**
+ * Give the person what a sandbox account made in a folder: its ownership. What a command made belongs to the account,
+ * and where the folder is outside the person's profile, the person may change its permissions only through the entry
+ * Fieldbook's grant gives them: so before that entry goes, the person becomes the owner (WRITE_OWNER, which that entry
+ * holds, lets them). Links are neither followed nor changed. @returns how many changed hands, and what could not.
+ */
+export async function returnOwnership(backend: AclBackend, folder: string, owners: readonly string[], personSid: string, { fs = nodeScanFs, join = win32.join }: { fs?: ScanFs; join?: (...parts: string[]) => string } = {}): Promise<{ readonly changed: number; readonly failed: readonly string[] }> {
+  const failed: string[] = []
+  if (backend.owner === undefined || backend.setOwner === undefined || owners.length === 0) return { changed: 0, failed }
+  const theirs = new Set(owners.map(normalSid))
+  let changed = 0
+  const give = async (path: string): Promise<void> => {
+    try {
+      if (!theirs.has(normalSid(await (backend.owner as (path: string) => Promise<string>)(path)))) return
+      await (backend.setOwner as (path: string, sid: string) => Promise<void>)(path, personSid)
+      changed += 1
+    } catch (error) {
+      if (failed.length < 20) failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  await give(folder)
+  const queue = [folder]
+  for (let folders = 0; queue.length > 0 && folders < MAX_SCANNED_FOLDERS; folders += 1) {
+    const next = queue.shift() as string
+    let entries: Awaited<ReturnType<ScanFs['readdir']>>
+    try {
+      entries = await fs.readdir(next)
+    } catch (error) {
+      if (failed.length < 20) failed.push(`${next}: ${error instanceof Error ? error.message : String(error)}`)
+      continue
+    }
+    for (const entry of entries) {
+      if (entry.link) continue
+      const path = join(next, entry.name)
+      await give(path)
+      if (entry.directory) queue.push(path)
+    }
+  }
+  return { changed, failed }
+}
+
+/**
  * Take back what Fieldbook added to a project: its protected paths' entries, then the folder's own entries and label.
  * `groupSids`: every group SID Fieldbook's grants ever named (an earlier setup's too), whose entries on the protected
- * paths go whatever the record says. @returns what could not be taken back.
+ * paths go whatever the record says. With `owners` (the sandbox accounts' SIDs), what they own there is the person's
+ * first (returnOwnership). @returns what could not be taken back.
  */
-export async function removeProjectAccess(backend: AclBackend, record: ProjectRecord, groupSids: readonly string[] = [record.ids.groupSid]): Promise<string[]> {
+export async function removeProjectAccess(backend: AclBackend, record: ProjectRecord, groupSids: readonly string[] = [record.ids.groupSid], owners: readonly string[] = []): Promise<string[]> {
   const failed: string[] = []
+  if (owners.length > 0) failed.push(...(await returnOwnership(backend, record.real, owners, record.ids.personSid)).failed)
   for (const entry of record.protected) {
     try {
       await removeFromPath(backend, entry.path, entry.added, groupSids)

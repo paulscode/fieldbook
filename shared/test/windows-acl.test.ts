@@ -6,7 +6,7 @@ import { join, posix } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   ace, aclText, addToPath, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectLabel,
-  protectedAces, readPlan, refreshProject, removeAces, removeProjectAccess, RIGHTS, sameAce, scanProject,
+  protectedAces, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import { testFolder } from './test-folder.ts'
@@ -207,15 +207,52 @@ describe('granting, refreshing and taking back', () => {
     expect(backend.state.get(real)).toMatch(/S:\(ML;OICI;NW;;;S-1-16-12288\)$/)
   })
 
-  it("grants anew under a new group's SID, taking the old group's entries off", async () => {
+  it("grants anew under a new group's SID, taking the old group's entries off only once the new ones are on, and never the person's", async () => {
     const backend = memoryBackend({ [real]: ROOT_BEFORE, [git.path]: inherited })
     const first = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([git]) })
+    const states: string[] = []
+    const write = backend.write.bind(backend)
+    backend.write = async (path, change) => {
+      await write(path, change)
+      if (path === real) states.push(backend.state.get(real) ?? '')
+    }
     const second = await grantProject(backend, { folder: real, real, ids: { ...IDS, groupSid: NEW_GROUP }, earlier: first.record, scan: scanOf([git]) })
+    expect(states[0]).toContain(GROUP)
+    expect(states[0]).toContain(NEW_GROUP)
+    for (const state of states) expect(state).toContain(`(A;OICI;0xe0000;;;${PERSON})`)
+    expect(second.record.root).toContain(`(A;OICI;0xe0000;;;${PERSON})`)
+    expect(second.record.label).toEqual(first.record.label)
     for (const path of [real, git.path]) {
       expect(backend.state.get(path)).not.toContain(GROUP)
       expect(backend.state.get(path)).toContain(NEW_GROUP)
     }
     expect(second.record.ids.groupSid).toBe(NEW_GROUP)
+  })
+
+  it("gives the person what a sandbox account owns in the folder before taking the person's entry back, through no link", async () => {
+    const root = mkdtempSync(join(testFolder(), 'fbown-'))
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }))
+    mkdirSync(join(root, 'made', 'deep'), { recursive: true })
+    writeFileSync(join(root, 'made', 'deep', 'f.txt'), 'x')
+    writeFileSync(join(root, 'mine.txt'), 'x')
+    symlinkSync(join(root, 'made'), join(root, 'link'))
+    const ACCOUNT = 'S-1-5-21-1-2-3-1029'
+    const owners = new Map<string, string>([[root, PERSON], [join(root, 'made'), ACCOUNT], [join(root, 'made', 'deep'), ACCOUNT], [join(root, 'made', 'deep', 'f.txt'), ACCOUNT], [join(root, 'mine.txt'), PERSON]])
+    const set: string[] = []
+    const backend: AclBackend = {
+      read: async () => ROOT_BEFORE,
+      write: async () => undefined,
+      owner: async (path) => owners.get(path) ?? 'S-1-5-18',
+      setOwner: async (path, sid) => {
+        set.push(path)
+        owners.set(path, sid)
+      },
+    }
+    const { changed, failed } = await returnOwnership(backend, root, [ACCOUNT], PERSON, { join: posix.join })
+    expect(failed).toEqual([])
+    expect(changed).toBe(3)
+    expect(set.sort()).toEqual([join(root, 'made'), join(root, 'made', 'deep'), join(root, 'made', 'deep', 'f.txt')])
+    expect([...owners.values()].every((sid) => sid === PERSON)).toBe(true)
   })
 
   it('keeps going past a path it cannot change, says so, and refuses a folder with no DACL', async () => {

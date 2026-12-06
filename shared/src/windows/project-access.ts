@@ -103,13 +103,17 @@ export async function reapplyAccess(backend: AclBackend, record: AccessRecord, {
   return { record: { v: 1, projects, reads: granted.reads }, failed }
 }
 
-/** Uninstall: everything Fieldbook added, taken back. @returns what could not be (the record keeps it). */
-export async function removeAllAccess(backend: AclBackend, record: AccessRecord): Promise<{ readonly record: AccessRecord; readonly failed: readonly string[] }> {
+/**
+ * Uninstall (before setup's elevated step removes the accounts and the group): everything Fieldbook added, taken back;
+ * with `owners` (the sandbox accounts' SIDs), what they made in each project is the person's first.
+ * @returns what could not be (the record keeps it).
+ */
+export async function removeAllAccess(backend: AclBackend, record: AccessRecord, { owners = [] }: { owners?: readonly string[] } = {}): Promise<{ readonly record: AccessRecord; readonly failed: readonly string[] }> {
   const groups = recordedGroupSids(record)
   const failed: string[] = []
   const left: ProjectRecord[] = []
   for (const project of record.projects) {
-    const problems = await removeProjectAccess(backend, project, groups)
+    const problems = await removeProjectAccess(backend, project, groups, owners)
     if (problems.length > 0) left.push(project)
     failed.push(...problems)
   }
@@ -120,8 +124,11 @@ export async function removeAllAccess(backend: AclBackend, record: AccessRecord)
 
 export interface WindowsProjectAccessOptions {
   readonly backend: AclBackend
-  /** The group's SID as setup made it last, and the person's. Asked when the supervisor opens this. */
-  readonly ids: () => Promise<{ readonly groupSid: string; readonly personSid: string }>
+  /**
+   * The group's SID as setup made it last, and the person's; and the sandbox accounts' (what they own in a forgotten
+   * folder becomes the person's). Asked when first needed.
+   */
+  readonly ids: () => Promise<{ readonly groupSid: string; readonly personSid: string; readonly accountSids?: readonly string[] }>
   readonly stateDir: string
   readonly log: (line: string) => void
   /** A folder's real path (links followed): node:fs's realpath by default. */
@@ -146,7 +153,7 @@ export class WindowsProjectAccess {
   readonly #options: WindowsProjectAccessOptions
   readonly #folders = new Map<string, FolderState>()
   #record: AccessRecord = EMPTY_RECORD
-  #ids: Promise<{ readonly groupSid: string; readonly personSid: string }> | undefined
+  #ids: Promise<{ readonly groupSid: string; readonly personSid: string; readonly accountSids?: readonly string[] }> | undefined
   #saving: Promise<void> = Promise.resolve()
   /** Problems of the last grant or refresh, by folder: doctor's "worth a look". */
   readonly #problems = new Map<string, CheckFinding>()
@@ -187,7 +194,9 @@ export class WindowsProjectAccess {
     await this.#queue(state, async () => {
       const project = this.#find(folder)
       if (project === undefined) return
-      failed = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record))
+      this.#ids ??= this.#options.ids()
+      const owners = await this.#ids.then((ids) => ids.accountSids ?? [], () => [])
+      failed = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record), owners)
       if (failed.length === 0) await this.#save({ ...this.#record, projects: this.#record.projects.filter((each) => each !== project) })
       await rm(this.#markerFile(folder), { force: true })
     })
