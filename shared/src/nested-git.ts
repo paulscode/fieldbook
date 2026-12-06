@@ -170,8 +170,10 @@ export type ReadRefusal = 'gone' | 'unreadable'
  * needs neither), and read then. Elsewhere it is read by its path, and one that cannot be read is said to be; on macOS
  * (the `at` method), one its owner may not read or search is first given back u+rx through the folders held on its way
  * (fchmodat in the one above it, never through a link), as on Linux.
+ * @param beforeRead - on Linux, the folder held open, before its entries are read: a watch made of it then misses
+ * nothing that comes into it after the reading (one made after would miss what came between the two).
  */
-export async function openFolder(folder: string, relative: string, method: NoFollowMethod = noFollowMethod()): Promise<OpenFolder | ReadRefusal> {
+export async function openFolder(folder: string, relative: string, method: NoFollowMethod = noFollowMethod(), beforeRead?: (handle: FileHandle) => void): Promise<OpenFolder | ReadRefusal> {
   const path = relative === '' ? folder : join(folder, relative)
   if (method.kind !== 'proc') {
     let stats = await lstat(path).catch(() => undefined)
@@ -214,6 +216,7 @@ export async function openFolder(folder: string, relative: string, method: NoFol
       await handle.chmod((stats.mode & 0o7777) | 0o500)
       opened = true
     }
+    beforeRead?.(handle)
     const entries = await readdir(insideHeld(handle), { withFileTypes: true })
     return { handle, key: folderKey(stats), entries, opened }
   } catch (error) {
@@ -293,8 +296,11 @@ export interface ReadOptions {
   readonly method?: NoFollowMethod
   /** Folders not to go into, by `dev:ino`: those the guard moved aside itself. */
   readonly skip?: (key: string) => boolean
-  /** Each folder as it is read (the watch watches it then), while it is held open. */
-  readonly visit?: (relative: string, folder: OpenFolder) => void
+  /**
+   * Each folder held open (Linux), before its entries are read: the watch watches it then, so that what comes into it
+   * is either read or reported by the watch (a `mkdir upper && mkdir upper/.git` reported neither otherwise).
+   */
+  readonly visit?: (relative: string, handle: FileHandle) => void
 }
 
 /**
@@ -330,7 +336,7 @@ export async function readFolders(folder: string, options: ReadOptions = {}): Pr
       folders += 1
       busy += 1
       try {
-        const read = await openFolder(folder, relative, method)
+        const read = await openFolder(folder, relative, method, options.visit === undefined ? undefined : (handle) => options.visit?.(relative, handle))
         if (read === 'gone') continue
         if (read === 'unreadable') {
           unreadable.push(relative)
@@ -338,7 +344,6 @@ export async function readFolders(folder: string, options: ReadOptions = {}): Pr
         }
         try {
           if (read.opened) opened.push(relative)
-          options.visit?.(relative, read)
           const at = (name: string): string => (read.handle === undefined ? join(folder, relative, name) : insideHeld(read.handle, name))
           if (looksLikeGitDir(read.entries.map((entry) => entry.name))) {
             const head = read.entries.find((entry) => entry.name.toLowerCase() === 'head')
@@ -1116,8 +1121,8 @@ export class NestedGitWatch {
     const reading = await readFolders(this.#folder, {
       method: this.#method,
       ...(this.#skip === undefined ? {} : { skip: this.#skip }),
-      visit: (relative, folder) => {
-        if (!this.#recursive && !this.#watched.has(relative)) this.#watch(relative, folder)
+      visit: (relative, handle) => {
+        if (!this.#recursive && !this.#watched.has(relative)) this.#watch(relative, handle)
       },
     })
     for (const relative of reading.opened) this.#handlers.unreadable?.(relative, true)
@@ -1161,7 +1166,7 @@ export class NestedGitWatch {
       const read = await openFolder(this.#folder, path, this.#method)
       if (typeof read === 'string') continue
       try {
-        const watched = this.#make(read, () => this.#handlers.repo?.(relative))
+        const watched = this.#make(read.handle, () => this.#handlers.repo?.(relative))
         if (watched !== undefined && this.#repos.get(relative) === list) list.push(watched)
         else watched?.watcher.close()
       } finally {
@@ -1242,23 +1247,23 @@ export class NestedGitWatch {
     await this.#treeWork
   }
 
-  /** Watch a folder just read, unless the budget is spent or the system refuses. */
-  #watch(relative: string, folder: OpenFolder): void {
-    const watched = this.#make(folder, (name) => this.#event(relative, name))
+  /** Watch a folder held open, before it is read, unless the budget is spent or the system refuses. */
+  #watch(relative: string, handle: FileHandle): void {
+    const watched = this.#make(handle, (name) => this.#event(relative, name))
     if (watched !== undefined) this.#watched.set(relative, watched)
   }
 
   /** A watch of a folder held open, by its descriptor: the very folder read, whatever its path leads to now. */
-  #make(folder: OpenFolder, onEvent: (name: string | null) => void): Watched | undefined {
-    if (this.#closed || folder.handle === undefined) return undefined
+  #make(handle: FileHandle | undefined, onEvent: (name: string | null) => void): Watched | undefined {
+    if (this.#closed || handle === undefined) return undefined
     if (this.#budget.used >= this.#budget.max) {
       this.#degrade({ reason: 'budget', max: this.#budget.max })
       return undefined
     }
     // An event of the folder itself comes named as the path it was watched by: the descriptor's number.
-    const self = String(folder.handle.fd)
+    const self = String(handle.fd)
     try {
-      const watcher = watch(insideHeld(folder.handle), { persistent: false }, (_event, name) => onEvent(name === self ? null : name))
+      const watcher = watch(insideHeld(handle), { persistent: false }, (_event, name) => onEvent(name === self ? null : name))
       watcher.on('error', () => undefined)
       this.#budget.used += 1
       return { watcher }
@@ -1313,8 +1318,8 @@ export class NestedGitWatch {
     const reading = await readFolders(join(this.#folder, top), {
       method: this.#method,
       skip: (key) => this.#skip?.(key) === true,
-      visit: (relative, folder) => {
-        if (!this.#recursive && !this.#watched.has(prefix(relative))) this.#watch(prefix(relative), folder)
+      visit: (relative, handle) => {
+        if (!this.#recursive && !this.#watched.has(prefix(relative))) this.#watch(prefix(relative), handle)
       },
     })
     for (const relative of reading.gits.keys()) this.#handlers.found(prefix(relative))
