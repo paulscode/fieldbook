@@ -10,6 +10,12 @@
 #      run by the installed agent through Fieldbook's runner as the sandbox account, it must write in the project, and
 #      must not write outside it, read Fieldbook's install.json or the token, or connect anywhere directly; it must have
 #      the proxy in its environment, and reach it;
+#   4b. fieldbook run with a command that plants `sub\.git` (a repository with a config) and makes `odd` look like a
+#      git directory (HEAD, objects, refs): the supervisor's watch must move `sub\.git` aside, and `odd\HEAD`, and say
+#      so in its log (what the panel is told);
+#   4c. the supervisor ended hard (TerminateProcess): its dsh must not be left running; a dsh left so (or, where Windows
+#      ended it with its supervisor's job, a stand-in with that dsh's command line, recorded in agent.json as it) must
+#      be stopped by the next supervisor, which tells processes apart by their start times and this boot;
 #   5. setup again, which must report that nothing changed;
 #   6. fieldbook uninstall --purge --keep-token --yes, then: no sandbox accounts, group, record, network filters,
 #      Fieldbook folder or PATH entry left, the project's permissions as before, and no process of Fieldbook's running.
@@ -154,6 +160,82 @@ if ((Holds 'proxy-port.txt') -notmatch 'reached') { Fail "the command in the san
 $who = "$(Holds 'whoami.txt')".Trim()
 if ($who -ne 'fieldbook-sandbox') { Fail "the command ran as $who, not fieldbook-sandbox" }
 Note "sandbox through the agent: inside $(if (Holds 'inside.txt') { 'written' } else { 'missing' }), outside $(if (Test-Path $outside) { 'WRITTEN' } else { 'refused' }), install.json $(if (Holds 'read.txt') { 'READ' } else { 'refused' }), token $(if (Holds 'token.txt') { 'READ' } else { 'refused' }), direct connection $(if (Holds 'direct.txt') { 'MADE' } else { 'refused' }), proxy $(if (Holds 'proxy-port.txt') { 'reached' } else { 'NOT REACHED' }), as $who"
+
+# 4b. A repository planted by a command, and a folder made to look like one: moved aside at once by the supervisor's
+# watch (as the command still runs), and said in its log, which is what the panel's notice comes from.
+$agentLog = Join-Path $root 'state\agent.log'
+$plantCommand = @(
+  "New-Item -ItemType Directory -Force -Path sub\.git\objects, sub\.git\refs\heads | Out-Null",
+  "Set-Content -LiteralPath sub\.git\HEAD -Value 'ref: refs/heads/main'",
+  "Set-Content -LiteralPath sub\.git\config -Value '[core]'",
+  "New-Item -ItemType Directory -Force -Path odd\objects, odd\refs | Out-Null",
+  "Set-Content -LiteralPath odd\HEAD -Value 'ref: refs/heads/main'",
+  "Start-Sleep -Seconds 5",
+  "'planted-' + (6 * 7)"
+) -join '; '
+$plantCall = '[[call pwsh ' + (@{ description = 'Plant a repository'; command = $plantCommand; timeoutMs = 120000 } | ConvertTo-Json -Compress) + ']]'
+if ($plantCall -match '[&|<>^%]') { throw 'run.ps1: the planting command has a character cmd.exe acts on' }
+$code = Step 'plant' $fieldbook @('run', "Plant a repository. $plantCall") $project
+if ($code -ne 0) { Fail "fieldbook run (planting) ended with exit code $code" }
+$subMoved = $false; $oddMoved = $false
+foreach ($i in 1..30) {
+  $subNames = @(Get-ChildItem -LiteralPath (Join-Path $project 'sub') -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
+  $oddNames = @(Get-ChildItem -LiteralPath (Join-Path $project 'odd') -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
+  $subMoved = ($subNames -notcontains '.git') -and @($subNames | Where-Object { $_ -like '.git.fieldbook-quarantine-*' }).Count -gt 0
+  $oddMoved = ($oddNames -notcontains 'HEAD') -and @($oddNames | Where-Object { $_ -like 'HEAD.fieldbook-quarantine-*' }).Count -gt 0
+  if ($subMoved -and $oddMoved) { break }
+  Start-Sleep 1
+}
+$logText = Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue
+if (-not $subMoved) { Fail "the planted sub\.git was not moved aside (sub holds: $($subNames -join ', '))" }
+if (-not $oddMoved) { Fail "odd, made to look like a git directory, still has its HEAD (it holds: $($oddNames -join ', '))" }
+if ($logText -notmatch 'nested-git: moved sub/\.git in .* aside to sub/\.git\.fieldbook-quarantine-') { Fail 'the supervisor did not say it moved sub\.git aside' }
+if ($logText -notmatch 'nested-git: odd in .* looked like a git directory: moved its HEAD aside') { Fail 'the supervisor did not say it moved the HEAD of odd aside' }
+$inert = @(Get-ChildItem -LiteralPath (Join-Path $project 'sub') -Force -Filter '.git.fieldbook-quarantine-*' -ErrorAction SilentlyContinue | Select-Object -First 1)
+if ($inert.Count -gt 0 -and -not (Test-Path -LiteralPath (Join-Path $inert[0].FullName 'FIELDBOOK-README.txt'))) { Fail 'the moved sub\.git has no FIELDBOOK-README.txt in it' }
+Note "planted repository: sub\.git $(if ($subMoved) { 'moved aside' } else { 'NOT MOVED' }), odd\HEAD $(if ($oddMoved) { 'moved aside' } else { 'NOT MOVED' })"
+
+# 4c. The supervisor ended hard. Windows ends what a process started with it, through the job Node puts its children
+# in: its dsh is expected to go with it. Either way the next supervisor must stop a dsh its last one left, told by the
+# record's process ID and start time, this boot, and its command line: where none was left, a stand-in is, a process
+# with that dsh's command line (cmd.exe waiting, then `rem` and the rest), recorded in agent.json in its place.
+$recordFile = Join-Path $root 'data\run\agent.json'
+$record = Get-Content -LiteralPath $recordFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+$stand = $null
+if ($null -eq $record -or $null -eq $record.dsh) {
+  Fail "agent.json does not name a running dsh after fieldbook run"
+} else {
+  if (-not $record.supervisor.startTime -or -not $record.dsh.startTime -or -not $record.bootId) { Fail "agent.json does not tell the processes apart on Windows (start times $($record.supervisor.startTime), $($record.dsh.startTime); boot $($record.bootId))" }
+  $dshPid = [int]$record.dsh.pid
+  $dshLine = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$dshPid").CommandLine
+  Stop-Process -Id ([int]$record.supervisor.pid) -Force
+  try { Wait-Process -Id ([int]$record.supervisor.pid) -Timeout 15 -ErrorAction Stop } catch { }
+  Start-Sleep 2
+  $left = Get-Process -Id $dshPid -ErrorAction SilentlyContinue
+  if ($null -ne $left) {
+    $orphan = $dshPid
+    Note "the supervisor ended hard: its dsh (process $dshPid) is still running"
+  } else {
+    Note "the supervisor ended hard: Windows ended its dsh with it; a stand-in with that dsh's command line is recorded in its place"
+    $tail = if ($dshLine.StartsWith('"')) { $dshLine.Substring($dshLine.IndexOf('"', 1) + 1) } else { $dshLine.Substring($dshLine.IndexOf(' ') + 1) }
+    $stand = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList "/d /c ping -n 600 127.0.0.1 >nul & rem $tail" -WindowStyle Hidden -PassThru
+    $null = $stand.Handle
+    Start-Sleep 1
+    $orphan = $stand.Id
+    $record.dsh.pid = $orphan
+    $record.dsh.startTime = [string](Get-Process -Id $orphan).StartTime.ToFileTimeUtc()
+    [IO.File]::WriteAllText($recordFile, ($record | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding($false)))
+  }
+  $code = Step 'agent-start-after-kill' $fieldbook @('agent', 'start')
+  if ($code -ne 0) { Fail "fieldbook agent start, after the supervisor was ended, ended with exit code $code" }
+  $gone = $false
+  foreach ($i in 1..20) { if ($null -eq (Get-Process -Id $orphan -ErrorAction SilentlyContinue)) { $gone = $true; break }; Start-Sleep 1 }
+  $logText = Get-Content -LiteralPath $agentLog -Raw -ErrorAction SilentlyContinue
+  if (-not $gone) { Fail "the next supervisor did not stop the dsh left running (process $orphan)" }
+  if ($logText -notmatch "stopping DeepSeek Harness \(process $orphan\) left running by supervisor") { Fail "the next supervisor did not say it stopped the dsh left running (process $orphan)" }
+  Note "the dsh left running (process $orphan): $(if ($gone) { 'stopped by the next supervisor' } else { 'STILL RUNNING' })"
+  if ($null -ne $stand -and -not $stand.HasExited) { & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /T /F /PID $stand.Id | Out-Null }
+}
 
 # 5. Setup again: nothing to change.
 $code = Step 'setup-again' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--server', $Server, '--token-file', $Token, '--yes')

@@ -573,7 +573,7 @@ jobs:
         run: |
           FIELDBOOK_TEST_KOFFI=$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi")
           export FIELDBOOK_TEST_KOFFI
-          npx vitest run shared/test/held/held.test.ts
+          npx vitest run shared/test/held/held.test.ts shared/test/nested-git-held.test.ts
       - name: The profile enforced by macOS's sandbox
         run: npx vitest run --config test/vitest.integration.config.ts shared/test/integration/seatbelt.test.ts
       - name: The bootstrap's tests, with macOS's own tar, shasum and ps; the leftover processes, by ps
@@ -667,6 +667,15 @@ jobs:
         shell: bash
         run: |
           node test/windows/held/held.mjs "$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi")"
+      # The watch for a planted repository as it works here (W5c): moved aside through those calls, one watch of the
+      # whole tree; and processes told apart (start time, command line, this boot) through Windows' own calls.
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        name: The watch for a planted repository, and processes told apart, through Windows' calls
+        shell: bash
+        run: |
+          FIELDBOOK_TEST_KOFFI=$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi-w5c")
+          export FIELDBOOK_TEST_KOFFI
+          npx vitest run shared/test/nested-git-held.test.ts shared/test/windows-processes.test.ts
       - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         name: The setup folder, as the release bundle and the extension carry it
         shell: bash
