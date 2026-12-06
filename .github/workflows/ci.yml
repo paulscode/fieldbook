@@ -22,10 +22,12 @@
 #   step is the VS Code extension's first run (test/windows/first-run.mjs: the panel's runner code drives setup.ps1
 #   --events, then starts the agent as a window does).
 # - vscode-windows runs with the light jobs: the extension's suites in VS Code on Windows, koffi in its extension
-#   host; not needed by the gate until it has been green twice.
+#   host. The gate waits for it, but on a push or by Run workflow its failure is reported and not counted until it
+#   has been green twice on main's pushes (DECISIONS-AUTONOMOUS); the release needs it (release.yml).
 # - dsh_pin_gate runs the gate for moving the dsh pin: the contract tests (in integration) and privacy.
 # - gate runs last, always: it fails if a job failed or was cancelled, or if one the run needs was skipped (release.yml
-#   names those it needs; a push needs checks, panel, macos and windows; Run workflow, those ticked).
+#   names those it needs, Windows' two included; a push needs checks, panel, macos and windows; Run workflow, those
+#   ticked).
 #
 # scripts/ci-local.sh runs the same jobs locally (test/README.md, "CI"). No job uses a secret: the dev stack's token
 # is made in the job.
@@ -482,7 +484,7 @@ jobs:
           mkdir -m 700 "$RUNNER_TEMP/share"
           cp -p "$FIELDBOOK_TEST_TOKEN_FILE" "$RUNNER_TEMP/share/dev-stack-token"
           # shellcheck disable=SC2086 # FLAGS is a list of options
-          test/vm/run.sh --image "$IMAGE_FILE" --name "$RUN" --bundle "$(ls dist/fieldbook-setup-*-linux.tar.gz)" \
+          test/vm/run.sh --image "$IMAGE_FILE" --name "$RUN" --bundle "$(ls dist/fieldbook-setup-*-unix.tar.gz)" \
             --share "$RUNNER_TEMP/share" --token dev-stack-token --server http://10.0.2.2:18088 \
             --dir "$RUNNER_TEMP/vm" --memory 4096 --cpus 2 $FLAGS
       - if: always()
@@ -522,7 +524,7 @@ jobs:
       - name: Unit tests
         run: npm test
       - name: The setup bundle
-        run: npm run build:setup && cat dist/fieldbook-setup-*-linux.tar.gz.sha256
+        run: npm run build:setup && cat dist/fieldbook-setup-*-unix.tar.gz.sha256
 
   macos:
     # With the light jobs: the macOS sandbox script (shared/src/seatbelt-runner.ts) and the setup check of it, then its
@@ -726,10 +728,9 @@ jobs:
           }
 
   vscode-windows:
-    # The extension's suites in VS Code on Windows (W5b): with the light jobs, as windows. Not among the gate's needs
-    # (a needed job that fails fails the gate) until it has been green twice (DECISIONS-AUTONOMOUS). On request, with
-    # windows and vscode both ticked. Besides the
-    # suites as on Linux (their Windows forms where they differ: PowerShell in the terminal, setup.ps1), koffi is loaded
+    # The extension's suites in VS Code on Windows (W5b): with the light jobs, as windows. The gate counts its failure
+    # only where a run needs it by name (the release does) until it has been green twice on main's pushes
+    # (DECISIONS-AUTONOMOUS). On request, with windows and vscode both ticked. Besides the suites as on Linux (their Windows forms where they differ: PowerShell in the terminal, setup.ps1), koffi is loaded
     # in VS Code's own extension host and a file is read through Windows' handle-relative calls with it.
     if: >-
       (github.event_name == 'push') ||
@@ -768,7 +769,7 @@ jobs:
     # A pull request needs none by name, since which of its jobs run depends on its label and fork; where none of its
     # jobs ran (a label other than heavy-ci, a branch of this repository), the gate does not run either.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}
-    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, macos, windows]
+    needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, macos, windows, vscode-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -806,11 +807,22 @@ jobs:
                 ;;
             esac
           fi
+          # Jobs whose failure counts only where this run needs them by name: vscode-windows, until it has been green
+          # twice on main's pushes (DECISIONS-AUTONOMOUS). Take it out of this list to count it always.
+          advisory=' vscode-windows '
           failed=0
           for job in $(jq -r 'keys[]' <<< "$RESULTS"); do
             result=$(jq -r --arg j "$job" '.[$j].result' <<< "$RESULTS")
             echo "$job: $result"
-            case $result in failure | cancelled) failed=1 ;; esac
+            case $result in
+              failure | cancelled)
+                if [[ $advisory == *" $job "* && " $required " != *" $job "* ]]; then
+                  echo "  $job is not needed by this run: reported, not counted."
+                else
+                  failed=1
+                fi
+                ;;
+            esac
           done
           for job in $required; do
             result=$(jq -r --arg j "$job" '.[$j].result // "unknown"' <<< "$RESULTS")

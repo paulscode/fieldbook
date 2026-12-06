@@ -5,7 +5,9 @@
 // And the release workflow: it starts only on a tag or by hand, a dry run by default; each job has only the permissions
 // it needs; the jobs that build hold no credential, and those that hold one build nothing and check what they fetch;
 // nothing is published but by the jobs that wait for the environment "release", and the GitHub release is a draft.
+import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
@@ -201,7 +203,7 @@ describe('the release workflow', () => {
     const gate = release.jobs['ci']
     expect(gate?.uses).toBe('./.github/workflows/ci.yml')
     expect(gate?.needs).toEqual(['artifacts'])
-    expect(gate?.with).toEqual({ light: true, integration: true, privacy: true, dsh_pin_gate: false, vscode: true, setup_matrix: true, arm64: false, macos: true, required: 'checks panel integration privacy setup-matrix macos' })
+    expect(gate?.with).toEqual({ light: true, integration: true, privacy: true, dsh_pin_gate: false, vscode: true, setup_matrix: true, arm64: false, macos: true, windows: true, required: 'checks panel integration privacy setup-matrix macos windows vscode-windows' })
     const callInputs = ci.on.workflow_call?.inputs ?? {}
     expect(Object.keys(gate?.with ?? {}).filter((input) => !(input in callInputs))).toEqual([])
     const { required, ...same } = callInputs
@@ -211,10 +213,27 @@ describe('the release workflow', () => {
     expect(ci.on.push?.tags).toBeUndefined()
     const ciGate = ci.jobs['gate']
     expect(ciGate?.if).toBe("${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}")
-    // vscode-windows waits outside the gate until it has been green twice (DECISIONS-AUTONOMOUS, W5b).
-    expect([...(ciGate?.needs ?? [])].sort()).toEqual(Object.keys(ci.jobs).filter((job) => job !== 'gate' && job !== 'vscode-windows').sort())
+    expect([...(ciGate?.needs ?? [])].sort()).toEqual(Object.keys(ci.jobs).filter((job) => job !== 'gate').sort())
     expect(all['ci.yml']?.text).toMatch(/^ {2}group: \$\{\{ github\.workflow \}\}-ci-/m)
     expect(release.jobs['draft']?.needs).toEqual(['settings', 'artifacts', 'rebuild', 'ci'])
+  })
+
+  // The gate's own script, run with bash as GitHub runs it: a failed job fails it, but vscode-windows's failure counts
+  // only where the run names it (the release) until it has been green twice on main's pushes.
+  it("counts vscode-windows's failure only where the run needs it by name", () => {
+    const step = (ci.jobs['gate']?.steps ?? [])[0]
+    const gate = (results: Record<string, string>, environment: Record<string, string>) =>
+      spawnSync('bash', ['-eo', 'pipefail', '-c', String(step?.run)], {
+        encoding: 'utf8',
+        env: { PATH: process.env['PATH'] ?? '', RESULTS: JSON.stringify(Object.fromEntries(Object.entries(results).map(([job, result]) => [job, { result }]))), ...environment },
+      }).status
+    const light = { checks: 'success', panel: 'success', macos: 'success', windows: 'success' }
+    expect(gate({ ...light, 'vscode-windows': 'success' }, { EVENT: 'push' })).toBe(0)
+    expect(gate({ ...light, 'vscode-windows': 'failure' }, { EVENT: 'push' })).toBe(0)
+    expect(gate({ ...light, windows: 'failure', 'vscode-windows': 'success' }, { EVENT: 'push' })).toBe(1)
+    expect(gate({ ...light, 'vscode-windows': 'failure' }, { EVENT: 'push', REQUIRED: 'checks windows vscode-windows' })).toBe(1)
+    expect(gate({ ...light, 'vscode-windows': 'skipped' }, { EVENT: 'push', REQUIRED: 'checks windows vscode-windows' })).toBe(1)
+    expect(gate({ ...light, 'vscode-windows': 'success' }, { EVENT: 'push', REQUIRED: 'checks windows vscode-windows' })).toBe(0)
   })
 
   it('gives each job only the permissions it needs', () => {

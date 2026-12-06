@@ -11,8 +11,10 @@
 #                (scripts/version.mjs --release); the files kept as the run's artifact release-files
 #   rebuild      the same build on another runner, which must give the same SHA256SUMS
 #   ci           the gate: ci.yml, called with every job but arm64 (macos, the macOS sandbox and setup on a Mac,
+#                windows, setup end to end on Windows, and vscode-windows, the extension in VS Code on Windows,
 #                included), whose own job "gate" fails if one it needs did not succeed
-#   draft        a draft GitHub release for the tag with the three files, never a published one
+#   draft        a draft GitHub release for the tag with the four files (both setup bundles, the .vsix,
+#                SHA256SUMS), never a published one
 #   marketplace  vsce publish by Trusted Publishing (OIDC: no stored secret)
 #   open-vsx     ovsx publish, with the repository's one secret, OVSX_TOKEN
 #
@@ -162,7 +164,8 @@ jobs:
       setup_matrix: true
       arm64: false
       macos: true
-      required: checks panel integration privacy setup-matrix macos
+      windows: true
+      required: checks panel integration privacy setup-matrix macos windows vscode-windows
 
   draft:
     needs: [settings, artifacts, rebuild, ci]
@@ -188,7 +191,7 @@ jobs:
           printf '%s\n' "$SUMS" > "$RUNNER_TEMP/SHA256SUMS"
           cmp "$RUNNER_TEMP/SHA256SUMS" "$RUNNER_TEMP/release/SHA256SUMS"
           (cd "$RUNNER_TEMP/release" && sha256sum -c SHA256SUMS)
-      - name: A draft release for the tag, with the three files and the changelog's entry
+      - name: A draft release for the tag, with the four files and the changelog's entry
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -201,7 +204,7 @@ jobs:
           fi
           cd "$RUNNER_TEMP/release"
           gh release create "$TAG" --draft --verify-tag --title "Fieldbook $VERSION" --notes-file NOTES.md \
-            "fieldbook-setup-$VERSION-linux.tar.gz" "fieldbook-setup-$VERSION-windows.zip" "fieldbook-$VERSION.vsix" SHA256SUMS
+            "fieldbook-setup-$VERSION-unix.tar.gz" "fieldbook-setup-$VERSION-windows.zip" "fieldbook-$VERSION.vsix" SHA256SUMS
 
   marketplace:
     needs: [settings, artifacts, draft]
