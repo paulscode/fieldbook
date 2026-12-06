@@ -1032,7 +1032,8 @@ export class FieldbookHost {
    * repository in every folder above the one it runs in).
    */
   #nestedGitHere(notice: NestedGitNotice): boolean {
-    const gitFolder = dirname(join(notice.folder, notice.path))
+    // The folder git would find it from: the `.git`'s, or the folder itself for a git directory or an unreadable one.
+    const gitFolder = notice.kind === 'gitdir' || notice.kind === 'unreadable' ? join(notice.folder, notice.path) : dirname(join(notice.folder, notice.path))
     const folder = this.#env.folder()
     if (folder.kind !== 'ok') return false
     return [folder.path, this.#folderReal].some((here) => here !== undefined && (folderHolds(here, gitFolder) || folderHolds(gitFolder, here)))

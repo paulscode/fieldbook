@@ -95,6 +95,9 @@ describe.skipIf(settings === undefined)('Full access and always-allow rules, thr
     expect(existsSync(join(project, 'notes.md'))).toBe(false)
     await host.handle({ type: 'answerApproval', id: write?.id ?? '', decision: 'deny' })
     expect(sessionId).not.toBe('')
+    // Ended before the next test makes the project's .git: one made at the top while a turn runs there is the agent's
+    // to Fieldbook, which moves it aside (nested-git-guard.ts).
+    await eventually(() => host.state.conversation?.running === false, 120_000, 'the turn to end')
   })
 
   it('never lets a rule for "config" answer a write to "l/../config" that lands in .git/config, and the question waits for the person', async () => {

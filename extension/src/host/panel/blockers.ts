@@ -191,18 +191,46 @@ export function approvalElsewhere(sessionId: string, cwd: string | undefined, he
 export function nestedGitNotice(notice: NestedGitNotice): PanelNotice {
   const path = showControls(notice.path)
   const folder = showControls(notice.folder)
-  const what =
-    notice.kind === 'file'
-      ? `a .git file, which points git at a repository in another folder, appeared at ${path} in ${folder}`
-      : notice.kind === 'link'
-        ? `a link named .git appeared at ${path} in ${folder}`
-        : `a git repository appeared at ${path} in ${folder}`
+  const movedTo = showControls(notice.movedTo ?? '')
+  const why = showControls(notice.why ?? '')
+  const name = (shown: string): string => shown.slice(shown.lastIndexOf('/') + 1)
+  // A folder: the session's own (`.`), or one in it.
+  const theFolder = notice.path === '.' ? `the folder ${folder}` : `the folder ${path} in ${folder}`
   const risk = "A repository's settings can make your git, and VS Code's git extension, run a program outside the sandbox"
-  const check = notice.kind === 'file' ? 'read it, and the config file and hooks folder of the repository it names' : 'read its config file and hooks folder'
-  const text =
-    notice.outcome === 'moved'
-      ? `While the agent worked, ${what}. ${risk}, so Fieldbook moved it aside to ${showControls(notice.movedTo ?? '')}. If you or the agent meant to make it (a git init or git clone you asked for), ${check}, then rename it back to ${path.slice(path.lastIndexOf('/') + 1)}.`
-      : `While the agent worked, ${what}. ${risk}. Fieldbook could not move it aside here (${showControls(notice.why ?? 'no safe way to')}): before you use git in that folder, ${check}, or delete it.`
+  let text: string
+  switch (notice.kind) {
+    case 'unreadable':
+      text =
+        notice.outcome === 'opened'
+          ? `While the agent worked, ${theFolder} was made unreadable to you, which could hide a git repository in it from Fieldbook. Fieldbook made it readable to you again, to look inside.`
+          : `While the agent worked, ${theFolder} was made unreadable to you, and Fieldbook could not look inside it (${why}). Before you use git there, check it for a .git or a git repository's files.`
+      break
+    case 'gitdir':
+      text =
+        notice.outcome === 'moved'
+          ? `While the agent worked, ${theFolder} came to look like a git repository (a HEAD file with objects and refs folders), which git would open. ${risk}, so Fieldbook renamed its HEAD to ${movedTo}. If it is meant to be a repository, read its config file and hooks folder, then rename that file back to HEAD.`
+          : `While the agent worked, ${theFolder} came to look like a git repository (a HEAD file with objects and refs folders), which git would open. ${risk}. It was left as it is: ${why}. Before you use git there, read its config file and hooks folder.`
+      break
+    case 'repo-file':
+      text =
+        notice.outcome === 'moved'
+          ? `While the agent worked, ${path} in ${folder} changed: a file of a git repository's settings or hooks. ${risk}, so Fieldbook moved it aside to ${movedTo}. If the change was meant, read it, then rename it back to ${name(path)}.`
+          : `While the agent worked, ${path} in ${folder} changed: a file of a git repository's settings or hooks. ${risk}. It was left as it is: ${why}. Read it before you use git there.`
+      break
+    default: {
+      const what =
+        notice.kind === 'file'
+          ? `a .git file, which points git at a repository in another folder, appeared at ${path} in ${folder}`
+          : notice.kind === 'link'
+            ? `a link named .git appeared at ${path} in ${folder}`
+            : `a git repository appeared at ${path} in ${folder}`
+      const check = notice.kind === 'file' ? 'read it, and the config file and hooks folder of the repository it names' : `read its config file and hooks folder, rename the file inside it named HEAD.fieldbook-quarantine-… back to HEAD`
+      text =
+        notice.outcome === 'moved'
+          ? `While the agent worked, ${what}. ${risk}, so Fieldbook moved it aside to ${movedTo}. If you or the agent meant to make it (a git init, a clone, a submodule update), ${check}, then rename it back to ${name(path)}.`
+          : `While the agent worked, ${what}. ${risk}. It was left where it is: ${why}. Before you use git in that folder, ${notice.kind === 'file' ? check : 'read its config file and hooks folder'}, or delete it.`
+    }
+  }
   return { id: `nested-git:${notice.id}`, tone: 'warning', text, actions: [{ id: 'dismissNestedGit', label: 'Got it', target: notice.id }] }
 }
 

@@ -2773,12 +2773,32 @@ describe("a .git the agent's commands planted in a session's folder, through the
     const moved = shown.find((each) => each.id === 'nested-git:n1')
     expect(moved?.tone).toBe('warning')
     expect(moved?.text).toBe(
-      "While the agent worked, a git repository appeared at docs/.git in /home/you/project. A repository's settings can make your git, and VS Code's git extension, run a program outside the sandbox, so Fieldbook moved it aside to docs/.git.fieldbook-quarantine-20261205T171850Z-0a1b2c3d. If you or the agent meant to make it (a git init or git clone you asked for), read its config file and hooks folder, then rename it back to .git.",
+      "While the agent worked, a git repository appeared at docs/.git in /home/you/project. A repository's settings can make your git, and VS Code's git extension, run a program outside the sandbox, so Fieldbook moved it aside to docs/.git.fieldbook-quarantine-20261205T171850Z-0a1b2c3d. If you or the agent meant to make it (a git init, a clone, a submodule update), read its config file and hooks folder, rename the file inside it named HEAD.fieldbook-quarantine-… back to HEAD, then rename it back to .git.",
     )
     expect(shown.find((each) => each.id === 'nested-git:n3')?.text).toContain('a .git file, which points git at a repository in another folder, appeared at project/.git in /home/you')
-    expect(shown.find((each) => each.id === 'nested-git:n4')?.text).toContain('Fieldbook could not move it aside here (Fieldbook has no safe way on this system yet.)')
+    expect(shown.find((each) => each.id === 'nested-git:n4')?.text).toContain('It was left where it is: Fieldbook has no safe way on this system yet.')
     expect(moved?.actions).toEqual([{ id: 'dismissNestedGit', label: 'Got it', target: 'n1' }])
     expect(parseHostMessage(JSON.parse(JSON.stringify({ type: 'state', seq: 1, state: h.state })))).toBeDefined()
+    await h.dispose()
+  })
+
+  it('says what it did to a folder made to look like a repository, to a nested repository\'s settings, and to an unreadable folder', async () => {
+    const { host: h, backend } = host()
+    await h.start()
+    backend.setNestedGit([
+      notice({ id: 'g', path: 'docs', kind: 'gitdir', movedTo: 'docs/HEAD.fieldbook-quarantine-x' }),
+      notice({ id: 'r', path: 'vendor/lib/.git/config', kind: 'repo-file', movedTo: 'vendor/lib/.git/config.fieldbook-quarantine-x' }),
+      notice({ id: 'u', path: 'secret', kind: 'unreadable', outcome: 'opened', movedTo: undefined }),
+      notice({ id: 't', path: '.', kind: 'gitdir', outcome: 'left', movedTo: undefined, why: 'it appeared at the top of the folder after the agent\'s commands had ended' }),
+    ])
+    const text = (id: string): string => h.state.notices.find((each) => each.id === `nested-git:${id}`)?.text ?? ''
+    expect(text('g')).toContain('the folder docs in /home/you/project came to look like a git repository')
+    expect(text('g')).toContain('renamed its HEAD to docs/HEAD.fieldbook-quarantine-x')
+    expect(text('r')).toContain('vendor/lib/.git/config in /home/you/project changed')
+    expect(text('r')).toContain('rename it back to config.')
+    expect(text('u')).toContain('the folder secret in /home/you/project was made unreadable to you')
+    expect(text('t')).toContain('While the agent worked, the folder /home/you/project came to look like a git repository')
+    expect(text('t')).toContain('It was left as it is: it appeared at the top')
     await h.dispose()
   })
 
