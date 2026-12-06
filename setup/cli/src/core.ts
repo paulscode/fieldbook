@@ -134,7 +134,7 @@ function cmdQuote(text: string): string {
 /**
  * The Windows launcher, fieldbook.cmd (CRLF lines, as cmd.exe reads them): Node's trust variables taken out for this
  * run alone (setlocal), FIELDBOOK_HOME where Fieldbook's folders are moved, then the core with the private Node, and
- * its exit code.
+ * its exit code (the core's: `call` reads %ERRORLEVEL% once the core has ended, on the line already read).
  */
 export function windowsLauncherText(nodePath: string, coreFile: string, fieldbookHome: string | undefined): string {
   return [
@@ -145,8 +145,8 @@ export function windowsLauncherText(nodePath: string, coreFile: string, fieldboo
     ...(fieldbookHome === undefined ? [] : [`set ${cmdQuote(`FIELDBOOK_HOME=${fieldbookHome}`)}`]),
     'rem Node reads these when it starts: none of them is to change what Fieldbook trusts or runs.',
     ...NODE_TRUST_VARIABLES.map((name) => `set "${name}="`),
-    `${cmdQuote(nodePath)} ${cmdQuote(coreFile)} %*`,
-    'exit /b %ERRORLEVEL%',
+    // One line: cmd reads a batch file a line at a time, and uninstall removes this one while the core runs.
+    `${cmdQuote(nodePath)} ${cmdQuote(coreFile)} %* & call exit /b %%ERRORLEVEL%%`,
     '',
   ].join('\r\n')
 }

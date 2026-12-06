@@ -49,8 +49,7 @@ describe('the fieldbook command on Windows', () => {
       'set "NODE_TLS_REJECT_UNAUTHORIZED="',
       'set "NODE_OPTIONS="',
       'set "NODE_EXTRA_CA_CERTS="',
-      '"C:\\fb\\data\\node\\24.22.3\\node.exe" "C:\\fb\\data\\core\\0.1.0\\fieldbook.js" %*',
-      'exit /b %ERRORLEVEL%',
+      '"C:\\fb\\data\\node\\24.22.3\\node.exe" "C:\\fb\\data\\core\\0.1.0\\fieldbook.js" %* & call exit /b %%ERRORLEVEL%%',
       '',
     ])
     expect(isOurLauncher(text)).toBe(true)

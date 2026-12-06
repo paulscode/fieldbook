@@ -17,6 +17,23 @@ import type { AgentStatus } from './supervisor.ts'
 import { makeRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
 import { isLive, locateAgent, readWhere, thisMachine } from './where.ts'
 import { openOwnFile } from '../own-folders.ts'
+import { readInstall } from './install.ts'
+import { koffiFolderOf } from '../held/koffi.ts'
+import { keepStdioFromChildren } from '../windows/acl-native.ts'
+
+/**
+ * Windows: keep this process's standard handles from the supervisor it starts (keepStdioFromChildren), with koffi from
+ * the dsh install.json names; where that cannot be done, the supervisor gets them, and a reader of this process's
+ * output waits for the agent to stop.
+ */
+async function keepOwnStdio(paths: Pick<FieldbookPaths, 'installJson'>): Promise<void> {
+  try {
+    const install = await readInstall(paths.installJson)
+    if (install !== undefined) keepStdioFromChildren(koffiFolderOf(install.dsh.root))
+  } catch {
+    // As said above.
+  }
+}
 
 export type AgentErrorCode =
   /** The agent is not running because a check failed or Fieldbook is not set up; `findings` says what. */
@@ -147,7 +164,7 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
         if (stopped !== undefined) throw new AgentError('stopped', `The agent was stopped (${stopped.by}), and Fieldbook does not start it again by itself.`)
       }
       // A supervisor this process starts uses this process's own runtime folder.
-      started = await startSupervisor(agentFiles(paths), options)
+      started = await startSupervisor(agentFiles(paths), options, paths)
       starts += 1
       goneSince = undefined
     } else {
@@ -208,7 +225,7 @@ async function signIn(files: AgentFiles, status: AgentStatus, options: Pick<Find
 }
 
 /** Start the supervisor in a session of its own, its output going to the agent's log. */
-async function startSupervisor(files: AgentFiles, options: FindOrStartOptions): Promise<{ exited: boolean }> {
+async function startSupervisor(files: AgentFiles, options: FindOrStartOptions, paths: Pick<FieldbookPaths, 'installJson'>): Promise<{ exited: boolean }> {
   // What the supervisor would refuse, refused here first, so that the message is the reason and not "it stopped".
   const tooLong = socketPathProblem(files.socket)
   if (tooLong !== undefined) throw new AgentError('start-failed', tooLong)
@@ -218,6 +235,8 @@ async function startSupervisor(files: AgentFiles, options: FindOrStartOptions): 
     if (error instanceof RunFolderError) throw new AgentError('start-failed', error.message)
     throw error
   }
+  // Windows: this process's own standard handles are not to go to the supervisor too (keepStdioFromChildren).
+  if (process.platform === 'win32') await keepOwnStdio(paths)
   // Not through a link at its name, nor into a file that is not a plain one of this user's (own-folders.ts).
   const log = await openOwnFile(files.log, 'append')
   const state = { exited: false }

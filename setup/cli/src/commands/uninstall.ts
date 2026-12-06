@@ -9,6 +9,7 @@
 // link: anything else in those folders stays, and it says so. It needs install.json, which says setup ran here;
 // without it, or with one it cannot read, it removes nothing unless --clean says to remove what it names anyway. It
 // asks first, or takes --yes; with no terminal to ask on, it needs --yes.
+import { spawn } from 'node:child_process'
 import { existsSync, lstatSync } from 'node:fs'
 import { readdir, rm, rmdir } from 'node:fs/promises'
 import { dirname, join, posix } from 'node:path'
@@ -20,6 +21,8 @@ import {
   getHealth,
   isOwnRunDir,
   isWindowsSandboxRecord,
+  keepStdioFromChildren,
+  koffiFolderOf,
   loadConfig,
   makeRunFolder,
   markStoppedOnPurpose,
@@ -217,6 +220,15 @@ async function removeWindows(io: Io, report: Report, paths: FieldbookPaths, inst
   const run = io.runProgram ?? runProgram
   const systemRoot = env['SystemRoot'] !== undefined && /^[A-Za-z]:\\/.test(env['SystemRoot']) ? env['SystemRoot'] : 'C:\\Windows'
   const sandbox = install?.sandbox !== null && install?.sandbox !== undefined && isWindowsSandboxRecord(install.sandbox) ? install.sandbox : undefined
+  // Programs this starts (the elevated step, the removal of Node after this ends) are not to hold this process's
+  // standard handles: a reader of its output would wait for them (keepStdioFromChildren).
+  if (install !== undefined) {
+    try {
+      keepStdioFromChildren(koffiFolderOf(install.dsh.root))
+    } catch {
+      // koffi gone: they get them.
+    }
+  }
   const registry = await readSandboxRegistry(run, systemRoot)
   if (options.dryRun) {
     if (sandbox !== undefined || registry !== undefined) report.note("Would take back the sandbox's permissions on your folders, then remove its accounts, their group and Windows' network filters (one administrator prompt).")
@@ -432,6 +444,8 @@ async function removeFiles(
   for (const folder of runFolders(paths, otherRunDirs)) {
     if (existsSync(folder) && !isLink(folder)) await rm(folder, { recursive: true, force: true })
   }
+  // Windows: the Node this command runs on cannot be removed while it runs; it goes once this ends (removeAfterExit).
+  const deferred: string[] = []
   const what: Record<string, string> = {
     [paths.dataDir]: keepSessions ? "Node, DeepSeek Harness, Fieldbook's core and this computer's token" : "Node, DeepSeek Harness, Fieldbook's core, this computer's token and your sessions",
     [paths.configDir]: "config.json, DeepSeek Harness's patch and the server's certificate authority",
@@ -446,7 +460,9 @@ async function removeFiles(
         if (!left.includes(entry)) left.push(entry)
         continue
       }
-      if (folder === paths.dataDir && name === 'dsh-home' && keepSessions) {
+      if (process.platform === 'win32' && folder === paths.dataDir && name === 'node' && isInsideFolder(process.execPath, entry)) {
+        deferred.push(entry)
+      } else if (folder === paths.dataDir && name === 'dsh-home' && keepSessions) {
         // dsh's home but its sessions; and of those, the sessions of setup's and doctor's test questions, which are
         // Fieldbook's, not the person's.
         for (const inside of await namesIn(paths.dshHome)) {
@@ -465,7 +481,34 @@ async function removeFiles(
   // The folders setup made on the way: those that hold something now (the sessions, the person's own files) stay.
   const removed = await removeEmptyFolders(made)
   if (removed.length > 0) done.push(`Removed the empty folders setup had made (${removed.map((folder) => tilde(folder, env)).join(', ')})`)
+  if (deferred.length > 0) {
+    removeAfterExit(deferred, [...(ownFolders ? [paths.dataDir] : []), ...[...made].sort((a, b) => b.length - a.length)])
+    done.push(`Fieldbook's Node, which this command runs on, is removed as soon as it ends (${deferred.map((entry) => tilde(entry, env)).join(', ')})`)
+  }
   return { done, left }
+}
+
+/** Whether a path is in a folder (any case, as Windows compares). */
+function isInsideFolder(path: string, folder: string): boolean {
+  const p = path.toLowerCase()
+  const f = folder.toLowerCase()
+  return p === f || p.startsWith(`${f}\\`) || p.startsWith(`${f}/`)
+}
+
+/**
+ * Windows: remove what this process runs from once it has ended (a program that runs cannot be removed there), then
+ * each folder of `thenIfEmpty` that is empty by then: a Windows PowerShell of its own, detached, which waits for this
+ * process (a minute at most).
+ */
+function removeAfterExit(paths: readonly string[], thenIfEmpty: readonly string[]): void {
+  const list = (items: readonly string[]): string => items.map((item) => `'${item.replace(/'/g, "''")}'`).join(', ')
+  const script = [
+    `Wait-Process -Id ${String(process.pid)} -Timeout 60 -ErrorAction SilentlyContinue`,
+    `Remove-Item -LiteralPath ${list(paths)} -Recurse -Force -ErrorAction SilentlyContinue`,
+    ...(thenIfEmpty.length === 0 ? [] : [`foreach ($f in @(${list(thenIfEmpty)})) { if ((Test-Path -LiteralPath $f) -and -not (Get-ChildItem -LiteralPath $f -Force)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }`]),
+  ].join('\n')
+  const powershell = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  spawn(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
 }
 
 /** The names in a folder, sorted; none when it is not there, or is not a folder. */

@@ -151,6 +151,7 @@ const PUBLIC_API: string[] = [
   'removeAllAccess',
   'writeAccessRecord',
   'currentUserSid',
+  'keepStdioFromChildren',
   'localAccountSid',
   'localGroupSid',
   'nativeAclBackend',

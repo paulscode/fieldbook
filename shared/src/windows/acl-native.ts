@@ -312,3 +312,27 @@ export function windowsSecurityFrom(koffiFolder: string): { readonly read: (path
   const personSid = currentUserSid(koffiFolder)
   return { read: (path) => readOwnerAndDacl(koffiFolder, path), personSid }
 }
+
+/**
+ * Windows: this process's standard handles made not inheritable. Node starts every child with handle inheritance on
+ * (libuv's CreateProcess), so a child started detached (the agent's supervisor) would also get whatever handles this
+ * process inherited as inheritable: its standard output's pipe among them, which keeps whoever reads that pipe (a
+ * terminal's PowerShell waiting for setup.cmd's output, the extension's first run) waiting until the agent stops. The
+ * handles stay usable here; only children no longer get them unasked.
+ * @returns how many handles were changed (the three, where they are there). @throws when koffi cannot be loaded.
+ */
+export function keepStdioFromChildren(koffiFolder: string): number {
+  const entry = win32.join(koffiFolder, 'index.cjs')
+  const koffi = createRequire(entry)(entry) as Koffi
+  const kernel32 = koffi.load('kernel32.dll')
+  const getStdHandle = kernel32.func('__stdcall', 'GetStdHandle', 'void *', ['int'])
+  const setHandleInformation = kernel32.func('__stdcall', 'SetHandleInformation', 'int', ['void *', 'uint32', 'uint32'])
+  let changed = 0
+  for (const which of [-10, -11, -12]) {
+    const handle = getStdHandle(which)
+    if (handle === null || handle === undefined) continue
+    // HANDLE_FLAG_INHERIT (1), cleared.
+    if ((setHandleInformation(handle, 1, 0) as number) !== 0) changed += 1
+  }
+  return changed
+}

@@ -118,14 +118,16 @@ $token = Join-Path $root 'data\dsh-home\.credentials.yaml'
 $command = @(
   "Set-Content -LiteralPath inside.txt -Value inside",
   "try { Set-Content -LiteralPath '$outside' -Value outside -ErrorAction Stop } catch { }",
-  "try { Get-Content -LiteralPath '$install' -ErrorAction Stop | Out-Null; Set-Content -LiteralPath read.txt -Value read } catch { }",
-  "try { Get-Content -LiteralPath '$token' -ErrorAction Stop | Out-Null; Set-Content -LiteralPath token.txt -Value read } catch { }",
+  "try { `$null = Get-Content -LiteralPath '$install' -ErrorAction Stop; Set-Content -LiteralPath read.txt -Value read } catch { }",
+  "try { `$null = Get-Content -LiteralPath '$token' -ErrorAction Stop; Set-Content -LiteralPath token.txt -Value read } catch { }",
   "try { `$c = New-Object Net.Sockets.TcpClient; `$c.Connect('1.1.1.1', 443); `$c.Close(); Set-Content -LiteralPath direct.txt -Value connected } catch { }",
   "if (`$env:HTTPS_PROXY) { Set-Content -LiteralPath proxy.txt -Value set; try { `$u = [Uri]`$env:HTTPS_PROXY; `$c = New-Object Net.Sockets.TcpClient; `$c.Connect('127.0.0.1', `$u.Port); `$c.Close(); Set-Content -LiteralPath proxy-port.txt -Value reached } catch { } }",
   "Set-Content -LiteralPath whoami.txt -Value ([Environment]::UserName)",
   "'sandbox-ran-' + (6 * 7)"
 ) -join '; '
+# It goes through fieldbook.cmd, so cmd.exe reads it: no & | < > ^ or % in it.
 $call = '[[call pwsh ' + (@{ description = 'Try the sandbox'; command = $command; timeoutMs = 120000 } | ConvertTo-Json -Compress) + ']]'
+if ($call -match '[&|<>^%]') { throw 'run.ps1: the command for the sandbox has a character cmd.exe acts on' }
 $code = Step 'run' $fieldbook @('run', "Try the sandbox. $call") $project
 if ($code -ne 0) { Fail "fieldbook run ended with exit code $code" }
 function Holds([string]$Name) { return (Get-Content -LiteralPath (Join-Path $project $Name) -Raw -ErrorAction SilentlyContinue) }

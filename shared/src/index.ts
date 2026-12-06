@@ -254,7 +254,7 @@ export type { NestedGitKind, NestedGitNotice } from './agent/nested-git-guard.ts
 export { isWindowsRunner, WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT, windowsKoffiFolder, windowsRunnerPath, windowsSandboxAccounts } from './windows/runner.ts'
 export { WINDOWS_RUNNER_SHA256, WINDOWS_RUNNER_SOURCE } from './windows/runner-digest.ts'
 export { accessMarkersDir, accessRecordFile, readAccessRecord, reapplyAccess, recordedGroupSids, removeAllAccess, writeAccessRecord } from './windows/project-access.ts'
-export { currentUserSid, localAccountSid, localGroupSid, nativeAclBackend, readOwnerAndDacl, windowsSecurityFrom } from './windows/acl-native.ts'
+export { currentUserSid, keepStdioFromChildren, localAccountSid, localGroupSid, nativeAclBackend, readOwnerAndDacl, windowsSecurityFrom } from './windows/acl-native.ts'
 export { profileToolFolders } from './windows/acl.ts'
 export type { AccessRecord, AclBackend } from './windows/acl.ts'
 export { PROXY_PORT_RANGE, readWindowsProxyPort, SANDBOX_RECORD_KEY } from './windows/proxy-port.ts'
