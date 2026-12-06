@@ -59,8 +59,9 @@ Contents:
   network without asking, reach your desktop session (your screen, keyboard and clipboard) and read Fieldbook's token.
   See [When the sandbox cannot start](#when-the-sandbox-cannot-start). A Mac needs nothing for it: Fieldbook uses
   macOS's own sandbox.
-- **`git` 2.25 or newer, for Undo.** Without it, turns cannot be undone. (Undo is not available on macOS yet: see
-  [Changes: Review and Undo](#changes-review-and-undo).)
+- **`git` 2.25 or newer, for Undo.** Without it, turns cannot be undone. On a Mac, Undo uses Apple's git, or
+  Homebrew's when Homebrew's folders belong to you and the admin group (as Homebrew makes them) and nobody else can
+  write to them.
 
 On Ubuntu or Debian: `sudo apt install bubblewrap git`. On a Mac, git comes with Apple's command line tools
 (`xcode-select --install`) or Homebrew (`brew install git`); setup checks for them without opening Apple's install
@@ -613,9 +614,15 @@ whether a file tool, `sed` or a formatter changed it.
 
 Undo puts back files, not the conversation. The next message tells the agent what was undone.
 
-**On a Mac, Undo is not available yet:** it refuses, and says so. Writing files back safely there, where a command may
-have swapped a folder for a link, needs a way to reach each file through its folder that Fieldbook does not have on
-macOS yet.
+**How Undo writes, on each system.** A command of the agent's may still be running, or have left a link where a folder
+was. So Undo opens each folder on the way inside the one before it and holds it open, never through a link, and makes,
+replaces or removes each file by its name in the folder it holds: a folder swapped for a link meanwhile is refused,
+and nothing is written or removed outside the session's folder. Attaching a file reads it the same way. On Linux this
+goes through `/proc`; on a Mac through macOS's own folder-relative calls (`openat` and the others); on Windows,
+once Fieldbook supports it, through Windows' own (`NtCreateFile` relative to a folder, never through a junction or a
+link), and Undo there does not make links. On a Mac and on Windows these calls are reached through a library that
+comes with Fieldbook's copy of DeepSeek Harness: if that copy is missing or damaged, Undo and attaching a file refuse,
+and say so (`fieldbook doctor` finds it; `fieldbook setup` puts it right).
 
 ### What the checkpoints cover, and what they do not
 

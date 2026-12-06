@@ -16,7 +16,7 @@ later.
 - Your Outcrop server's name (the one in its console's address), and a way to approve this computer there: pairing
   (Connect → Pair a device in the console, or `outcrop pair` on the server), or a token made in the console under
   Tokens.
-- Worth having: `git` (Fieldbook's undo uses it; undo is not available on macOS yet) and, on Linux, `bwrap`, from the
+- Worth having: `git` (Fieldbook's undo uses it) and, on Linux, `bwrap`, from the
   package `bubblewrap` (the sandbox for the agent's commands). On macOS the sandbox is macOS's own, and git comes with
   Apple's command line tools (`xcode-select --install`) or Homebrew.
 
@@ -205,7 +205,9 @@ The same bundle and the same `setup.sh` (POSIX `sh`, which macOS's `/bin/sh` run
   skips, would do); doctor and `fieldbook update` find one without it.
 - **The command** is the same `#!/bin/sh` launcher in `~/.local/bin`. macOS puts nothing there on `PATH`: setup says
   how to add it in `~/.zprofile`.
-- **Undo** is not available on macOS yet (it refuses, and says so); uninstall finds Fieldbook's leftover processes with
+- **Undo** writes files back through macOS's own folder-relative calls (`openat` and the others, reached with koffi
+  from the installed DeepSeek Harness), with git from Apple's command line tools, or Homebrew's when its folders belong
+  to you and the admin group and nobody else can write to them; uninstall finds Fieldbook's leftover processes with
   `ps`.
 
 ## Where it puts things

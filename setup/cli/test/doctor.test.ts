@@ -216,6 +216,8 @@ describe('fieldbook doctor', () => {
     expect(readFileSync(join(paths.stateDir, report ?? ''), 'utf8')).toMatch(/^System: macOS 15\.5 on (x86-64|arm64); Node /m)
     expect(out.stdout).toContain(`✗ The sandbox worked when setup ran, and does not now: The sandbox cannot start: ${SANDBOX_EXEC} is not on this Mac.`)
     expect(out.stdout).not.toMatch(/bubblewrap|bwrap|sockets/)
+    // No koffi in this install (nor macOS's calls on this computer): undo and attaching say they are off, and why.
+    expect(out.stdout).toMatch(/! Undo and attaching a file are off: they need macOS's folder-relative calls, through koffi, and it cannot be loaded from /)
     // Setup records macOS's sandbox: doctor sends the person to it, as on Linux.
     expect(out.stdout).toContain('Run fieldbook setup again: it uses what works here.')
     // None recorded: what it found, and that commands are not kept off the network.

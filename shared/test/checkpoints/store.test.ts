@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { changedFiles, changedGitFiles, newRepositories } from '../../src/checkpoints/changes.ts'
-import { findGit, GIT_FOLDERS, gitConfigArgs, gitEnvironment, isRecentEnough, isTrustedPath } from '../../src/checkpoints/git.ts'
+import { findGit, GIT_FOLDERS, gitConfigArgs, gitEnvironment, gitSearch, isRecentEnough, isTrustedPath, MACOS_ADMIN_GID, MACOS_GIT_FOLDERS } from '../../src/checkpoints/git.ts'
 import type { GitTool } from '../../src/checkpoints/git.ts'
 import { INFO_ATTRIBUTES, MAX_NAMES_BYTES, ShadowRepo, withoutComment } from '../../src/checkpoints/store.ts'
 
@@ -372,6 +372,42 @@ describe('ShadowRepo', () => {
     tree['/nix/store'] = stat(0, 0o41775)
     tree['/nix/store/abc-git/git'] = stat(0, 0o100777, false)
     expect(await isTrustedPath('/nix/store/abc-git/git', { look })).toBe(false)
+  })
+
+  it("trusts Homebrew's git on macOS: folders of the person writable by the admin group, never by everyone", async () => {
+    const uid = process.getuid?.() ?? 501
+    const stat = (owner: number, gid: number, mode: number, directory = true) => ({ uid: owner, gid, mode, isDirectory: () => directory, isSymbolicLink: () => false })
+    const tree: Record<string, ReturnType<typeof stat>> = {
+      '/': stat(0, 0, 0o40755),
+      '/opt': stat(0, 0, 0o40755),
+      '/opt/homebrew': stat(uid, MACOS_ADMIN_GID, 0o40775),
+      '/opt/homebrew/Cellar': stat(uid, MACOS_ADMIN_GID, 0o40775),
+      '/opt/homebrew/Cellar/git': stat(uid, MACOS_ADMIN_GID, 0o40755),
+      '/opt/homebrew/Cellar/git/bin': stat(uid, MACOS_ADMIN_GID, 0o40755),
+      '/opt/homebrew/Cellar/git/bin/git': stat(uid, MACOS_ADMIN_GID, 0o100755, false),
+    }
+    const look = async (path: string) => {
+      const found = tree[path]
+      if (found === undefined) throw new Error('none')
+      return found
+    }
+    const git = '/opt/homebrew/Cellar/git/bin/git'
+    expect(await isTrustedPath(git, { look, writableGroup: MACOS_ADMIN_GID })).toBe(true)
+    // Not on Linux's rule, which lets no group write.
+    expect(await isTrustedPath(git, { look })).toBe(false)
+    // Another group that may write, everyone, or another owner: refused.
+    tree['/opt/homebrew/Cellar'] = stat(uid, 20, 0o40775)
+    expect(await isTrustedPath(git, { look, writableGroup: MACOS_ADMIN_GID })).toBe(false)
+    tree['/opt/homebrew/Cellar'] = stat(uid, MACOS_ADMIN_GID, 0o40777)
+    expect(await isTrustedPath(git, { look, writableGroup: MACOS_ADMIN_GID })).toBe(false)
+    tree['/opt/homebrew/Cellar'] = stat(uid + 1, MACOS_ADMIN_GID, 0o40755)
+    expect(await isTrustedPath(git, { look, writableGroup: MACOS_ADMIN_GID })).toBe(false)
+  })
+
+  it("looks on macOS in Apple's folder only where its command line tools are, then in Homebrew's", () => {
+    expect(gitSearch('darwin', () => true).folders).toEqual(MACOS_GIT_FOLDERS)
+    expect(gitSearch('darwin', () => false).folders).toEqual(['/opt/homebrew/bin', '/usr/local/bin'])
+    expect(gitSearch('linux', () => true).folders).toEqual(GIT_FOLDERS)
   })
 
   it("strips a comment outside quotes on a line with quotes, and names every path a program setting's command gives", async () => {

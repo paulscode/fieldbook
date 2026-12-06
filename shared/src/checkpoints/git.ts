@@ -19,8 +19,11 @@
 // - A folder inside the project that is a repository of its own (a nested .git) is never handed to git: a git command
 //   that looks into one (status does, which a snapshot never runs) reads its configuration and runs its core.fsmonitor
 //   (shown in the tests). store.ts keeps such folders out of every command, and reports them.
-// - git itself is taken only from the system's folders (GIT_FOLDERS), by a real path nobody else can write to.
-import { spawn } from 'node:child_process'
+// - git itself is taken only from the system's folders (GIT_FOLDERS), by a real path nobody else can write to. On macOS
+//   (MACOS_GIT_FOLDERS): Apple's (/usr/bin/git, only where Apple's command line tools are installed: otherwise it is a
+//   stand-in that opens an install dialog), then Homebrew's, whose folders belong to the person and to the admin group
+//   (gitTrust: group-writable only by admin, whose members can act as root anyway; never by everyone).
+import { spawn, spawnSync } from 'node:child_process'
 import { access, constants, lstat, realpath } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
@@ -70,12 +73,35 @@ export class GitError extends Error {
  */
 export const GIT_FOLDERS: readonly string[] = ['/usr/bin', '/bin', '/run/current-system/sw/bin', '/run/current-system/profile/bin']
 
+/** On macOS: Apple's, then Homebrew's (Apple silicon, then Intel). */
+export const MACOS_GIT_FOLDERS: readonly string[] = ['/usr/bin', '/opt/homebrew/bin', '/usr/local/bin']
+
+/** macOS's admin group (gid 80): the people who may act as root, and the group Homebrew gives its folders. */
+export const MACOS_ADMIN_GID = 80
+
+/** Whether Apple's command line tools (or Xcode) are installed, by `xcode-select -p`, which opens no dialog. */
+export function appleToolsInstalled(): boolean {
+  return spawnSync('/usr/bin/xcode-select', ['-p'], { stdio: 'ignore', timeout: 10_000 }).status === 0
+}
+
 /**
- * Find git: the first `git` in GIT_FOLDERS that can be run, at OLDEST_GIT or newer, by its real path, when that path
- * and every folder above it belong to root or to the person and nobody else can write to them.
+ * Where git is looked for, and how a path is trusted, on a system: on macOS Homebrew's folders too (their group, admin,
+ * may write to them), and Apple's /usr/bin/git only where the command line tools are installed.
+ */
+export function gitSearch(platform: NodeJS.Platform = process.platform, toolsInstalled: () => boolean = appleToolsInstalled): { folders: readonly string[]; trusted: (path: string) => Promise<boolean> } {
+  if (platform !== 'darwin') return { folders: GIT_FOLDERS, trusted: (path) => isTrustedPath(path) }
+  return { folders: MACOS_GIT_FOLDERS.filter((folder) => folder !== '/usr/bin' || toolsInstalled()), trusted: (path) => isTrustedPath(path, { writableGroup: MACOS_ADMIN_GID }) }
+}
+
+/**
+ * Find git: the first `git` in GIT_FOLDERS (on macOS, gitSearch's) that can be run, at OLDEST_GIT or newer, by its real
+ * path, when that path and every folder above it belong to root or to the person and nobody else can write to them.
  * @returns the program, or `undefined` when there is none (or only an older one, or one others could replace).
  */
-export async function findGit({ folders = GIT_FOLDERS, run = gitVersion, trusted = isTrustedPath }: { folders?: readonly string[]; run?: (path: string) => Promise<string | undefined>; trusted?: (path: string) => Promise<boolean> } = {}): Promise<GitTool | undefined> {
+export async function findGit({ folders, run = gitVersion, trusted }: { folders?: readonly string[]; run?: (path: string) => Promise<string | undefined>; trusted?: (path: string) => Promise<boolean> } = {}): Promise<GitTool | undefined> {
+  const search = folders === undefined || trusted === undefined ? gitSearch() : undefined
+  folders ??= search?.folders ?? GIT_FOLDERS
+  trusted ??= search?.trusted ?? ((path) => isTrustedPath(path))
   for (const folder of folders) {
     let path: string
     try {
@@ -91,8 +117,11 @@ export async function findGit({ folders = GIT_FOLDERS, run = gitVersion, trusted
   return undefined
 }
 
-/** Whether a real path and every folder above it belong to root or to this person, and only the owner can write them. */
-export async function isTrustedPath(path: string, { look = lstat }: { look?: (path: string) => Promise<{ uid: number; mode: number; isDirectory(): boolean; isSymbolicLink(): boolean }> } = {}): Promise<boolean> {
+/**
+ * Whether a real path and every folder above it belong to root or to this person, and only the owner can write them
+ * (or, with `writableGroup`, that group too: macOS's admin group, for Homebrew's folders).
+ */
+export async function isTrustedPath(path: string, { look = lstat, writableGroup }: { look?: (path: string) => Promise<{ uid: number; gid?: number; mode: number; isDirectory(): boolean; isSymbolicLink(): boolean }>; writableGroup?: number } = {}): Promise<boolean> {
   const uid = process.getuid?.()
   for (let at = path; ; at = dirname(at)) {
     try {
@@ -101,7 +130,9 @@ export async function isTrustedPath(path: string, { look = lstat }: { look?: (pa
       // A folder others may write to is trusted only when it is root's and sticky: then nobody can remove or replace
       // what another put there. NixOS's /nix/store is so (root:nixbld, mode 1775): its builders add, never replace.
       const stickyRoot = status.isDirectory() && status.uid === 0 && (status.mode & 0o1000) !== 0
-      if ((status.mode & 0o022) !== 0 && !status.isSymbolicLink() && !(stickyRoot && at !== path)) return false
+      // Homebrew's folders on macOS: the person's, writable by the admin group too; never by everyone.
+      const others = writableGroup !== undefined && status.gid === writableGroup ? 0o002 : 0o022
+      if ((status.mode & others) !== 0 && !status.isSymbolicLink() && !(stickyRoot && at !== path)) return false
     } catch {
       return false
     }

@@ -7,9 +7,9 @@ You need: Linux on x86-64 or arm64 with glibc 2.28 or newer (Ubuntu 20.04, Debia
 free, `curl` or `wget`, `tar`, `xz`, `sha256sum`, and a token for your Outcrop server (made in its console, under
 Tokens). `git` is used for undo, and `bwrap` (the package `bubblewrap`) for the sandbox.
 
-Or macOS 13.5 or newer, on Apple silicon or Intel: a Mac has the tools it needs, and the sandbox is macOS's own. Undo
-is not available on macOS yet; the `git` it will use comes with Apple's command line tools (`xcode-select --install`). macOS does not put `~/.local/bin` on your PATH: setup
-says how to add it in `~/.zprofile`.
+Or macOS 13.5 or newer, on Apple silicon or Intel: a Mac has the tools it needs, and the sandbox is macOS's own. The
+`git` undo uses comes with Apple's command line tools (`xcode-select --install`) or Homebrew. macOS does not put
+`~/.local/bin` on your PATH: setup says how to add it in `~/.zprofile`.
 
     ./setup.sh --server YOUR-SERVER.local
 

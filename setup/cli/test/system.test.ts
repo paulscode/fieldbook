@@ -128,9 +128,9 @@ describe('macOS, as setup and doctor say it', () => {
   it("names the system, and says of git what Fieldbook's undo does with it on each", () => {
     expect(systemName('darwin', parseOsRelease(''), '15.5')).toBe('macOS 15.5')
     expect(systemName('linux', parseOsRelease('PRETTY_NAME="Ubuntu 24.04.1 LTS"\n'))).toBe('Ubuntu 24.04.1 LTS')
-    expect(gitWords('2.50.1', 'darwin').headline).toBe("git 2.50.1 (Fieldbook's undo will use it; undo is not available on macOS yet)")
+    expect(gitWords('2.50.1', 'darwin').headline).toBe("git 2.50.1 (Fieldbook's undo uses it)")
     expect(gitWords('2.43.0', 'linux').headline).toBe("git 2.43.0 (Fieldbook's undo uses it)")
-    expect(gitWords(undefined, 'darwin')).toMatchObject({ mark: 'warn', lines: [expect.stringContaining('xcode-select --install')] })
+    expect(gitWords(undefined, 'darwin')).toMatchObject({ mark: 'warn', headline: "git is not installed: Fieldbook's undo needs it.", lines: [expect.stringContaining('xcode-select --install')] })
     expect(gitWords(undefined, 'linux', parseOsRelease('ID=ubuntu\n'))).toEqual({ mark: 'warn', headline: "git is not installed: Fieldbook's undo needs it.", lines: ['Install it: sudo apt install git.'] })
   })
 

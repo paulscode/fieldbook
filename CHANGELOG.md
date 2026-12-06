@@ -10,7 +10,8 @@ Node 24.22.3.
 
 - **macOS:** setup installs on Apple silicon (also from a terminal under Rosetta) and Intel, from the same bundle, and
   records macOS's own sandbox (Seatbelt, with Fieldbook's profile) once it has checked that it holds; doctor and
-  uninstall run there too (tested end to end on GitHub's macOS runners). Undo is not available on macOS yet.
+  uninstall run there too (tested end to end on GitHub's macOS runners). Undo and attaching a file work there too, through
+  macOS's folder-relative calls (`openat` and the others), with Apple's git or Homebrew's.
 
 - **Setup:** installs a pinned copy of DeepSeek Harness, checked against its lockfile, connects it to your Outcrop
   server by pairing or with a token, moves to the server's HTTPS once you have confirmed its certificate authority,

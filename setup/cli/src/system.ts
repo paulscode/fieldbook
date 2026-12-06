@@ -164,22 +164,17 @@ function onPath(program: string, env: NodeJS.ProcessEnv): string | undefined {
 }
 
 /**
- * What setup and doctor say of git: its version, or how to get it. On Linux Fieldbook's undo uses it; on macOS, where
- * undo is not available yet, it is said as what undo will use.
+ * What setup and doctor say of git: its version, or how to get it. Fieldbook's undo uses it, on Linux and on macOS
+ * (where it takes Apple's, or Homebrew's: the shared core's gitSearch).
  */
 export function gitWords(version: string | undefined, platform: NodeJS.Platform = process.platform, os?: OsRelease): { readonly mark: 'ok' | 'warn'; readonly headline: string; readonly lines: readonly string[] } {
-  const mac = platform === 'darwin'
-  if (version !== undefined) return { mark: 'ok', headline: `git ${version} (${mac ? "Fieldbook's undo will use it; undo is not available on macOS yet" : "Fieldbook's undo uses it"})`, lines: [] }
-  return {
-    mark: 'warn',
-    headline: mac ? "git is not installed. Fieldbook's undo is not available on macOS yet; once it is, it will need git." : "git is not installed: Fieldbook's undo needs it.",
-    lines: [gitInstallHint(platform, os)],
-  }
+  if (version !== undefined) return { mark: 'ok', headline: `git ${version} (Fieldbook's undo uses it)`, lines: [] }
+  return { mark: 'warn', headline: "git is not installed: Fieldbook's undo needs it.", lines: [gitInstallHint(platform, os)] }
 }
 
 /** How to get git, as a sentence: the system's package (installCommand), or on macOS Apple's command line tools. */
 export function gitInstallHint(platform: NodeJS.Platform = process.platform, os?: OsRelease): string {
-  if (platform === 'darwin') return "Install Apple's command line tools, which have it: xcode-select --install (or git from Homebrew: brew install git)."
+  if (platform === 'darwin') return "Install Apple's command line tools, which have it: xcode-select --install (or git from Homebrew: brew install git; undo uses Homebrew's when its folders are yours and the admin group's, as Homebrew makes them, and nobody else can write to them)."
   return `Install it: ${installCommand(os ?? osRelease(), 'git') ?? "install the package git with your system's package manager"}.`
 }
 

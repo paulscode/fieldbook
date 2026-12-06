@@ -309,7 +309,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     const out = io({ PATH: join(root, 'empty-bin') })
     expect(await main(['setup', '--dry-run', '--fix-sandbox', '--server', url, '--token-file', 'token'], { ...out, platform: 'darwin', macosVersion: '15.5' })).toBe(EXIT.ok)
     expect(out.stdout).toMatch(/✓ macOS 15\.5 on (x86-64|arm64)\n/)
-    expect(out.stdout).toContain("git is not installed. Fieldbook's undo is not available on macOS yet")
+    expect(out.stdout).toContain("git is not installed: Fieldbook's undo needs it.")
     // The fieldbook command's folder, FIELDBOOK_HOME's here: how to add it in ~/.zprofile, quoted.
     expect(out.stdout).toContain(zprofileCommand(join(root, 'fb', 'bin')))
     expect(out.stdout).not.toMatch(/glibc|bwrap|bubblewrap|AppArmor stops/)

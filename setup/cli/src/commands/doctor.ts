@@ -27,6 +27,8 @@ import {
   readInstall,
   isLimitedTo,
   isSeatbeltRecord,
+  koffiFolderOf,
+  koffiProblem,
   readServerCa,
   readStoppedOnPurpose,
   readToken,
@@ -267,7 +269,25 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
   const platform = io.platform ?? process.platform
   const git = gitWords(gitVersion(env, platform), platform)
   checks.push(check('git', git.mark, git.headline, ...git.lines))
+  if (install !== undefined && (platform === 'darwin' || platform === 'win32')) checks.push(reachCheck(install, platform))
   return { checks, secrets }
+}
+
+/**
+ * Whether undo and attaching a file can reach files without a link on the way (the shared core's no-follow.ts): on
+ * macOS and Windows through the system's own handle-relative calls, with koffi from Fieldbook's copy of dsh.
+ */
+function reachCheck(install: InstallRecord, platform: 'darwin' | 'win32'): DoctorCheck {
+  const folder = koffiFolderOf(install.dsh.root)
+  const problem = koffiProblem(folder, platform)
+  const calls = platform === 'darwin' ? "macOS's folder-relative calls" : "Windows' handle-relative calls"
+  if (problem === undefined) return check('undo-writes', 'ok', `Undo and attaching a file reach files through ${calls} (koffi, in Fieldbook's copy of DeepSeek Harness)`)
+  return check(
+    'undo-writes',
+    'warn',
+    `Undo and attaching a file are off: they need ${calls}, through koffi, and it cannot be loaded from ${folder} (${problem}).`,
+    'Run fieldbook setup again: it installs DeepSeek Harness, and koffi with it, anew.',
+  )
 }
 
 /** Node and dsh: there, the pinned versions, whole; the pin files the core was built with; and the guard plugin. */
