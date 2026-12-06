@@ -48,20 +48,25 @@ Contents:
 - **Linux** on x86-64 or arm64, with glibc 2.28 or newer (Ubuntu 20.04, Debian 10, Fedora 29 or later). It is tested on
   Ubuntu 24.04, Debian 12 and Fedora 45, and earlier on Ubuntu 22.04 and Debian 13.
 - **Or macOS 13.5 (Ventura) or newer**, on Apple silicon or Intel. It is tested on GitHub's macOS runners (Apple
-  silicon). Windows comes later.
+  silicon).
+- **Or Windows 11** on x86-64 (arm64 and Windows 10 version 1809 or later are expected to work, and are not tested).
+  It is tested on GitHub's Windows runners (Windows Server 2025) and on a Windows 11 machine. You need an
+  administrator's permission once, for the sandbox (see [Install on Windows](#on-windows)), and you must be signed in
+  to Windows itself, with your password, PIN or face: not over SSH with a key alone.
 - **VS Code 1.106 or newer.** The folder you work on must be on this computer: remote folders (SSH, WSL, containers)
   are not supported yet.
 - **An Outcrop server** on your network, and a way to approve this computer there: you are signed in to its console,
   or you can make a token in it.
 - **1.5 GB of free disk space**, and the programs `curl` (or `wget`), `tar`, `xz` and `sha256sum`. Most systems have
-  them; a Mac has what it needs (`curl`, `tar` and `shasum`).
+  them; a Mac has what it needs (`curl`, `tar` and `shasum`), and so does Windows (Windows PowerShell 5.1).
 - **On Linux, `bubblewrap`, for the sandbox.** Without it Fieldbook still works, but the agent's commands can use the
   network without asking, reach your desktop session (your screen, keyboard and clipboard) and read Fieldbook's token.
   See [When the sandbox cannot start](#when-the-sandbox-cannot-start). A Mac needs nothing for it: Fieldbook uses
   macOS's own sandbox.
 - **`git` 2.25 or newer, for Undo.** Without it, turns cannot be undone. On a Mac, Undo uses Apple's git, or
   Homebrew's when Homebrew's folders belong to you and the admin group (as Homebrew makes them) and nobody else can
-  write to them.
+  write to them. On Windows, Git for Windows, installed for everyone (in Program Files) or for you alone (its
+  installer's "only for me"), where nobody but you, SYSTEM and the administrators can change it.
 
 On Ubuntu or Debian: `sudo apt install bubblewrap git`. On a Mac, git comes with Apple's command line tools
 (`xcode-select --install`) or Homebrew (`brew install git`); setup checks for them without opening Apple's install
@@ -134,6 +139,49 @@ Then install the extension and open the panel: it finds what setup installed and
 You can run setup again at any time (`fieldbook setup`). It changes only what is not as it should be, and says "Nothing
 changed" when everything is. Every option is in [`setup/README.md`](../setup/README.md), and `fieldbook setup --help`
 lists them.
+
+#### On Windows
+
+The Windows bundle is the same folder in a zip, `dist/fieldbook-setup-0.1.0-windows.zip`. Unpack it (Explorer's
+**Extract all**, or `Expand-Archive`), then in PowerShell or a command prompt, in that folder:
+
+```bat
+setup.cmd --server YOUR-SERVER.local
+```
+
+`setup.cmd` runs `setup.ps1` with Windows PowerShell, setting its execution policy aside for that one run (Windows
+refuses `.ps1` files by default). It is the same as
+`powershell -NoProfile -ExecutionPolicy Bypass -File setup.ps1 --server YOUR-SERVER.local`, and takes the same options
+as `./setup.sh`.
+
+What is different on Windows:
+
+- **One administrator prompt, for the sandbox.** The agent's commands run as an account of their own,
+  `fieldbook-sandbox` (or `fieldbook-sandboxnet` when you allow commands the network), in a group
+  `fieldbook-sandboxes`, never as you: they can write only in the session's folder, cannot read your profile
+  (Fieldbook's token included), and reach the network only through Fieldbook's proxy. Making those accounts and
+  Windows' network filters for them needs an administrator, once: Windows asks for that permission (UAC) during step
+  2. If you are not an administrator, someone who is types their password there. Setup asks again only if the
+  accounts were removed or made anew. The accounts are hidden from the sign-in screen; you see them in Settings →
+  Accounts → Other users.
+- **One person per computer, for now.** If the sandbox is already set up for another Windows account on this
+  computer, setup says so and leaves it as it is; Fieldbook then runs without its sandbox for you (below).
+- **Without the sandbox** (a sign-in with an SSH key alone, where Windows cannot keep its accounts' passwords for you;
+  Secondary Logon turned off; PowerShell restricted by an application-control policy; or you said no to the prompt),
+  Fieldbook still works, and says why: DeepSeek Harness's own, weaker sandbox keeps the agent's commands to the
+  project folder for writes, but they run as you, can read your files and use the network.
+- **The folders.** Everything is in `%LOCALAPPDATA%\Fieldbook` (`data`, `config`, `state`, `cache` and `bin`), nothing
+  in your roaming profile. The `fieldbook` command is `bin\fieldbook.cmd`, which setup adds to your own PATH: open a
+  new terminal to type just `fieldbook`.
+- **The folders you open.** The first time a session runs in a folder, Fieldbook gives the sandbox's group write
+  access to it and labels it Low integrity (which also lets your own Low-integrity programs, such as a browser's
+  sandboxed parts, write there), denies it every `.git` and the editor's settings in it, and looks it through again
+  before each turn. A big folder takes a few seconds the first time. Fieldbook takes all of that back when you
+  uninstall it.
+- **Commands run in PowerShell**, not bash: PowerShell 7 where it is installed for everyone, Windows PowerShell 5.1
+  otherwise. Tools installed in your profile (Python from the Microsoft Store, scoop, nvm, cargo) cannot be read by the
+  sandbox's account; tools installed for everyone (in Program Files) work. Git Bash and its Unix tools (`bash.exe`,
+  `sh.exe`, hooks run through `sh`) do not run in the sandbox; `git.exe` does.
 
 **On a Mac** the same bundle and the same `./setup.sh` work (the bundle's name still says `linux`; its contents are only
 text, so Gatekeeper has nothing to check). Setup takes the Node for your Mac's processor, Apple silicon or Intel, also
@@ -989,9 +1037,9 @@ other secrets are taken out, so you can attach it to an issue; look it over firs
 | --- | --- |
 | The panel's log | VS Code's Output panel, "Fieldbook" (**Fieldbook: Show Log**) |
 | What setup said during the first run | VS Code's Output panel, "Fieldbook Setup" (**Show details**) |
-| Setup's log | `~/.local/state/fieldbook/setup.log` |
-| The agent's log | `~/.local/state/fieldbook/agent.log` |
-| Doctor's reports | `~/.local/state/fieldbook/doctor-*.txt` |
+| Setup's log | `~/.local/state/fieldbook/setup.log` (on Windows, `%LOCALAPPDATA%\Fieldbook\state\setup.log`) |
+| The agent's log | `~/.local/state/fieldbook/agent.log` (on Windows, `%LOCALAPPDATA%\Fieldbook\state\agent.log`) |
+| Doctor's reports | `~/.local/state/fieldbook/doctor-*.txt` (on Windows, in `%LOCALAPPDATA%\Fieldbook\state`) |
 
 The token is taken out of every log.
 
@@ -1030,6 +1078,11 @@ It asks before it removes anything (`--yes` skips the question), and `--dry-run`
 
 It removes only the files and folders Fieldbook made, and says what it left. The AppArmor profile, if setup added one,
 is a change to the system: it stays, and uninstall says how to remove it.
+
+On Windows it also takes back what Fieldbook gave the sandbox on each folder you opened (the files its accounts made
+there become yours), then removes the sandbox's accounts, their group and Windows' network filters for them, which
+needs an administrator again: Windows asks once. It takes `%LOCALAPPDATA%\Fieldbook\bin` off your PATH. If Windows
+still has an account's profile in use, uninstall says so and removes nothing more: restart Windows, then run it again.
 
 Then remove the extension in VS Code's Extensions view. Fieldbook's uninstall does not touch VS Code, so your
 always-allow rules and the list of folders with web search on stay in VS Code's own storage.

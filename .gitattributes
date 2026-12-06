@@ -1,0 +1,3 @@
+# Every text file is checked out with LF line ends, on Windows too: the core holds the SHA-256 of files it installs
+# (the guard plugin, the Windows runner, setup's PowerShell scripts), which a CRLF checkout would change.
+* text=auto eol=lf

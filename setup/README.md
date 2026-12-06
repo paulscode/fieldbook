@@ -1,8 +1,8 @@
 # Setup
 
 Fieldbook's setup installs DeepSeek Harness (`dsh`, an open-source coding agent) on your computer, connects it to
-your Outcrop server, and checks that it is configured to talk to that server and nothing else. Linux and macOS; Windows
-later.
+your Outcrop server, and checks that it is configured to talk to that server and nothing else. Linux, macOS and
+Windows.
 
 ## What it needs
 
@@ -11,6 +11,11 @@ later.
   (`test/vm/RESULTS.md`).
 - Or macOS 13.5 or newer (the oldest the pinned Node runs on), on Apple silicon or Intel. It is tested end to end on
   GitHub's macOS runners (Apple silicon, CI's `macos` job), and its bootstrap on macOS 15.5 on Intel.
+- Or Windows 11 on x86-64 (arm64, and Windows 10 version 1809 or later, expected to work and not tested), with Windows
+  PowerShell 5.1 (every Windows 10 and 11 has it). It is tested end to end on GitHub's Windows runners (CI's
+  `windows` job) and on a Windows 11 machine. The sandbox needs an administrator's permission once (one UAC prompt),
+  Windows' Secondary Logon service not turned off, and a sign-in to Windows itself (with a password, PIN or face; not
+  over SSH with a key alone, where Windows cannot keep the sandbox accounts' passwords for you).
 - 1.5 GB free where Fieldbook's files go, and `curl` or `wget`, `tar`, `xz` and `sha256sum`; on macOS, `curl`, `tar`
   and `shasum`, which every Mac has.
 - Your Outcrop server's name (the one in its console's address), and a way to approve this computer there: pairing
@@ -210,6 +215,46 @@ The same bundle and the same `setup.sh` (POSIX `sh`, which macOS's `/bin/sh` run
   to you and the admin group and nobody else can write to them; uninstall finds Fieldbook's leftover processes with
   `ps`.
 
+## Windows
+
+The same setup folder, in a zip (`fieldbook-setup-<version>-windows.zip`), with `setup.ps1` for Windows PowerShell
+5.1 and `setup.cmd`, which runs it with the execution policy set aside for that one run:
+`setup.cmd --server YOUR-SERVER.local` (or `powershell -NoProfile -ExecutionPolicy Bypass -File setup.ps1 ...`), with
+the same options as `setup.sh`, and the same exit codes before the hand-over (`setup.ps1 --help`).
+
+- **Windows 10 version 1809 (build 17763) or newer**, from `[Environment]::OSVersion`; older stops with exit code 22.
+  The processor from `PROCESSOR_ARCHITEW6432` or `PROCESSOR_ARCHITECTURE`: `AMD64` or `ARM64`.
+- **Node:** `node-v24.22.3-win-x64.zip` (or `-win-arm64`), downloaded with `Invoke-WebRequest` (TLS 1.2), checked
+  against its pinned SHA-256, unpacked with .NET's `ZipFile`, and its files listed and checked against the pin's list
+  for that platform (made on Windows by CI's `windows` job). `node.exe` is at the top of its folder.
+- **The lock** names setup.ps1's process ID and its start time (Get-Process's StartTime, in UTC, as YYYYMMDDHHMMSS).
+  Windows has no `exec`: setup.ps1 starts the core and waits for it, and the core holds the lock in setup.ps1's name
+  (it is told whose it is, and takes it only from its own parent), which setup.ps1 lets go of when the core ends.
+- **The sandbox** is Fieldbook's own (`shared/windows/fieldbook-sandbox.mjs`): each command runs as an account of its
+  own with a write-restricted token at Low integrity, and Windows' filtering platform keeps that account off the network
+  but for Fieldbook's proxy. In step 2, once DeepSeek Harness (whose koffi it uses) is installed, setup installs the
+  runner, then, where the sandbox is not set up for this person (setup's record in `HKLM\SOFTWARE\Fieldbook\Sandbox`
+  names another, the accounts' group is not the one `install.json` has, or the passwords kept for the person are
+  missing), runs its one step as an administrator (`setup/windows/sandbox-elevated.ps1`, through a UAC prompt; with
+  `--events`, an `administrator` event first) and keeps the accounts' passwords with DPAPI
+  (`sandbox-person.ps1 -Store`). Every run it gives the accounts' group read access to Fieldbook's Node, DeepSeek
+  Harness and the runner, and grants every folder sessions ran in again under the group's current SID. Where it cannot
+  be had (Secondary Logon off, DPAPI unavailable in a sign-in with an SSH key alone, PowerShell in Constrained Language
+  Mode, set up for another person on this computer, or the prompt answered no), setup says why and goes on without it:
+  `install.json` records no sandbox, and DeepSeek Harness's own runner keeps commands' writes to the project.
+  `install.json` records the sandbox as `"sandbox": {"windowsRunner": ..., "koffi": ..., "groupSid": ...}`.
+- **The command** is `fieldbook.cmd` in `%LOCALAPPDATA%\Fieldbook\bin`, which setup adds to the user's own `Path`
+  (`HKCU\Environment`, no administrator; new terminals see it).
+- **The agent** listens on a named pipe of a random name, which `run\agent.pipe` names (Node has no Unix sockets on
+  Windows); processes are ended as trees (`taskkill /T`); who may reach Fieldbook's files is read from their owner and
+  ACL. Commands run in PowerShell (dsh's `tool-pwsh`).
+- **Undo** uses Git for Windows from where its installer puts it (`Program Files\Git\cmd`, or the person's
+  `AppData\Local\Programs\Git\cmd`), where every file and folder on the way belongs to the person, SYSTEM, the
+  Administrators or TrustedInstaller and nobody else can change it.
+- **Uninstall** takes back the sandbox's permissions on every folder (as the person, with what the accounts made there
+  given to the person), runs the administrator step's undo (a UAC prompt again: the accounts, the group, the filters,
+  the record), removes the kept passwords, and takes the command's folder off the user's `Path`.
+
 ## Where it puts things
 
 | Folder | What |
@@ -219,6 +264,8 @@ The same bundle and the same `setup.sh` (POSIX `sh`, which macOS's `/bin/sh` run
 | `~/.local/state/fieldbook` | `setup.log`, `agent.log`, doctor's reports |
 | `~/.cache/fieldbook` | downloads, and npm's cache |
 | `~/.local/bin/fieldbook` | the command |
+
+On Windows, all of it is in `%LOCALAPPDATA%\Fieldbook`: `data`, `config`, `state`, `cache`, and `bin\fieldbook.cmd`.
 
 With `FIELDBOOK_HOME=/some/folder`, all of it goes in that one folder instead, in folders named `data`, `config`,
 `state`, `cache` and `bin`. It must be a folder of Fieldbook's own: setup refuses your home folder, a folder that holds

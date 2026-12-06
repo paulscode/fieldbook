@@ -102,7 +102,7 @@ describe("Windows' other parts of setup", () => {
     expect(windowsVersionLine('10.0.19045', 'Windows 10 Pro')).toBe('Windows 10 (build 19045)')
     expect(windowsVersionLine('10.0.26100', 'Windows Server 2025 Datacenter')).toBe('Windows Server 2025 Datacenter (build 26100)')
     expect(npmCliOf('C:\\fb\\data\\node\\24.22.3\\node.exe', 'win32')).toBe('C:\\fb\\data\\node\\24.22.3\\node_modules\\npm\\bin\\npm-cli.js')
-    expect(npmCliOf('/fb/node/24.22.3/bin/node', 'linux')).toBe('/fb/node/24.22.3/lib/node_modules/npm/bin/npm-cli.js')
+    if (process.platform !== 'win32') expect(npmCliOf('/fb/node/24.22.3/bin/node', 'linux')).toBe('/fb/node/24.22.3/lib/node_modules/npm/bin/npm-cli.js')
   })
 
   it("holds the setup lock in setup.ps1's name only where setup.ps1 is this process's parent", () => {

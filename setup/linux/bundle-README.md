@@ -1,4 +1,4 @@
-# Fieldbook setup for Linux and macOS
+# Fieldbook setup for Linux, macOS and Windows
 
 Fieldbook runs the open-source coding agent DeepSeek Harness on your computer against your own Outcrop server, for
 VS Code and the `fieldbook` command. This folder installs it.
@@ -30,3 +30,15 @@ The `.sha256` file beside this bundle's archive tells a damaged download from a 
 the bundle is the one built, compare its SHA-256 with one you have by another way you trust.
 
 `LICENSE` is Fieldbook's licence; `THIRD_PARTY_NOTICES.md` holds those of the code it includes.
+
+## Windows
+
+Windows 11 on x86-64 (arm64, and Windows 10 version 1809 or later, are expected to work). In PowerShell or a command
+prompt, in this folder:
+
+    setup.cmd --server YOUR-SERVER.local
+
+`setup.cmd` runs `setup.ps1` with Windows PowerShell, the execution policy set aside for that one run. Everything goes
+in `%LOCALAPPDATA%\Fieldbook`, and `fieldbook.cmd` on your own PATH (open a new terminal for it). The sandbox for the
+agent's commands needs an administrator's permission once: Windows asks during setup, and again when you uninstall.
+Sign in to Windows itself (not over SSH with a key alone) for the sandbox to be set up. Undo uses Git for Windows.
