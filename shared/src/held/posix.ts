@@ -1,5 +1,5 @@
 // The handle-relative operations of a POSIX system (macOS's `at` method), through koffi: openat, mkdirat, renameat,
-// unlinkat, symlinkat and fstatat relative to folder descriptors held open, every open with O_NOFOLLOW and O_CLOEXEC
+// unlinkat, symlinkat, fstatat, readlinkat and fchmodat relative to folder descriptors held open, every open with O_NOFOLLOW and O_CLOEXEC
 // (and on macOS 11 and later O_NOFOLLOW_ANY, which refuses a link anywhere in the path), fcntl(F_GETPATH) to name an
 // opened file back. The descriptors are ordinary ones of this process: Node's fs reads, writes, syncs and stats them.
 //
@@ -8,7 +8,7 @@
 import { closeSync, fchmodSync, fstatSync, fsyncSync, read, readlinkSync, statfsSync, writeSync } from 'node:fs'
 import { constants as osConstants, release } from 'node:os'
 import { heldError } from './held.ts'
-import type { FolderTimes, HeldFiles, HeldHandle, Look, OpenedInfo } from './held.ts'
+import type { EntryStatus, FolderTimes, HeldFiles, HeldHandle, Look, OpenedInfo } from './held.ts'
 import type { Koffi, NativeFunction } from './koffi.ts'
 
 interface Constants {
@@ -28,6 +28,11 @@ interface Constants {
   /** Where st_mode is in struct stat, and how wide. */
   readonly modeOffset: number
   readonly modeBytes: 2 | 4
+  /** st_dev: macOS's is a signed 32-bit dev_t (at 0), Linux's an unsigned 64-bit one. */
+  readonly devBytes: 4 | 8
+  /** Where st_size (64 bits) and st_mtim (64-bit seconds, then nanoseconds) are in struct stat. st_ino is at 8. */
+  readonly sizeOffset: number
+  readonly mtimeOffset: number
 }
 
 /** macOS's (the SDK's sys/fcntl.h, sys/stat.h; the same on arm64 and x86_64). */
@@ -43,9 +48,14 @@ const DARWIN: Omit<Constants, 'O_NOFOLLOW_ANY'> = {
   AT_FDCWD: -2,
   AT_SYMLINK_NOFOLLOW: 0x20,
   AT_REMOVEDIR: 0x80,
-  // struct stat (64-bit inodes): dev_t st_dev (4), mode_t st_mode (2).
+  // struct stat (64-bit inodes): dev_t st_dev (4), mode_t st_mode (2), nlink_t st_nlink (2), ino_t st_ino (8), uid,
+  // gid, rdev (4 each), 4 of padding, then the timespecs of access (32), modification (48), change and birth, then
+  // off_t st_size (96).
   modeOffset: 4,
   modeBytes: 2,
+  devBytes: 4,
+  sizeOffset: 96,
+  mtimeOffset: 48,
 }
 
 /** O_NOFOLLOW_ANY: macOS 11 (Darwin 20) and later. */
@@ -69,9 +79,13 @@ function linuxConstants(arch: string): Constants {
     AT_FDCWD: -100,
     AT_SYMLINK_NOFOLLOW: 0x100,
     AT_REMOVEDIR: 0x200,
-    // x86_64: st_dev (8), st_ino (8), st_nlink (8), st_mode (4); arm64: st_dev (8), st_ino (8), st_mode (4).
+    // x86_64: st_dev (8), st_ino (8), st_nlink (8), st_mode (4); arm64: st_dev (8), st_ino (8), st_mode (4). Both:
+    // st_size at 48, st_mtim at 88.
     modeOffset: arm ? 16 : 24,
     modeBytes: 4,
+    devBytes: 8,
+    sizeOffset: 48,
+    mtimeOffset: 88,
   }
 }
 
@@ -136,6 +150,8 @@ export function posixFiles(koffi: Koffi, { platform = process.platform, arch = p
   // macOS on Intel has two: the one with 64-bit inodes is named so.
   const fstatat = libc.func('__cdecl', darwin && arch === 'x64' ? 'fstatat$INODE64' : 'fstatat', 'int', ['int', 'const char *', 'void *', 'int'])
   const fcntl = darwin ? bind('int fcntl(int fd, int cmd, ...)') : undefined
+  const readlinkat = bind('intptr_t readlinkat(int fd, const char *path, void *buf, size_t size)')
+  const fchmodat = bind(`int fchmodat(int fd, const char *path, ${darwin ? 'uint16_t' : 'uint32_t'} mode, int flags)`)
   // A rename that never replaces what is at the new name: renameatx_np with RENAME_EXCL on macOS, renameat2 with
   // RENAME_NOREPLACE on Linux (glibc 2.28 and later).
   const renameExclusive: NativeFunction = darwin
@@ -163,6 +179,25 @@ export function posixFiles(koffi: Koffi, { platform = process.platform, arch = p
       if (ERRNO_NAMES.get(koffi.errno()) !== 'EINVAL' || way === ways.length - 1 || !(flags & c.O_NOFOLLOW)) return fail('openat', name)
       way += 1
     }
+  }
+
+  /** struct stat, read as Node reads it (libuv: dev and ino as unsigned 64-bit; times as seconds * 1000 + ns / 1e6). */
+  const parse = (status: Buffer): EntryStatus => {
+    const mode = c.modeBytes === 2 ? status.readUInt16LE(c.modeOffset) : status.readUInt32LE(c.modeOffset)
+    const type = mode & S_IFMT
+    return {
+      kind: type === S_IFLNK ? 'link' : type === S_IFDIR ? 'folder' : type === S_IFREG ? 'file' : 'other',
+      dev: c.devBytes === 4 ? BigInt.asUintN(64, BigInt(status.readInt32LE(0))) : status.readBigUInt64LE(0),
+      ino: status.readBigUInt64LE(8),
+      mode,
+      size: Number(status.readBigInt64LE(c.sizeOffset)),
+      mtimeMs: Number(status.readBigInt64LE(c.mtimeOffset)) * 1000 + Number(status.readBigInt64LE(c.mtimeOffset + 8)) / 1_000_000,
+    }
+  }
+  const statAt = (dir: number, name: string): EntryStatus => {
+    const status = Buffer.alloc(256)
+    if ((fstatat(dir, name, status, c.AT_SYMLINK_NOFOLLOW) as number) !== 0) fail('fstatat', name)
+    return parse(status)
   }
 
   return {
@@ -273,6 +308,37 @@ export function posixFiles(koffi: Koffi, { platform = process.platform, arch = p
     read(file, buffer, offset, length, position) {
       const fd = fdOf(file)
       return new Promise((resolve, reject) => read(fd, buffer, offset, length, position, (error, bytes) => (error === null ? resolve(bytes) : reject(error))))
+    },
+    status(parent, name) {
+      checkName(name)
+      return statAt(fdOf(parent), name)
+    },
+    statusOf(handle) {
+      const fd = fdOf(handle)
+      const exact = fstatSync(fd, { bigint: true })
+      const status = fstatSync(fd)
+      return {
+        kind: status.isSymbolicLink() ? 'link' : status.isDirectory() ? 'folder' : status.isFile() ? 'file' : 'other',
+        dev: BigInt.asUintN(64, exact.dev),
+        ino: BigInt.asUintN(64, exact.ino),
+        mode: status.mode,
+        size: status.size,
+        mtimeMs: status.mtimeMs,
+      }
+    },
+    readLink(parent, name) {
+      checkName(name)
+      const target = Buffer.alloc(MAXPATHLEN * 4)
+      const length = Number(readlinkat(fdOf(parent), name, target, target.length))
+      if (length < 0) fail('readlinkat', name)
+      return target.subarray(0, length).toString('utf8')
+    },
+    setMode(parent, name, mode) {
+      checkName(name)
+      if ((fchmodat(fdOf(parent), name, mode & 0o7777, c.AT_SYMLINK_NOFOLLOW) as number) !== 0) fail('fchmodat', name)
+    },
+    setModeOf(handle, mode) {
+      fchmodSync(fdOf(handle), mode & 0o7777)
     },
     pathOf(handle) {
       const fd = fdOf(handle)

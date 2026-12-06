@@ -3,8 +3,9 @@
 // folder on the way swapped for a link at any moment can never send an open, a write, a rename or a removal out of the
 // folder. Each system's calls are reached through koffi, from Fieldbook's copy of dsh (load.ts):
 //
-// - macOS (`at`, posix.ts): openat, mkdirat, renameat, unlinkat, symlinkat and fstatat relative to held descriptors,
-//   every open with O_NOFOLLOW (and O_NOFOLLOW_ANY), and fcntl(F_GETPATH) to name an opened file back.
+// - macOS (`at`, posix.ts): openat, mkdirat, renameat, unlinkat, symlinkat, fstatat, readlinkat and fchmodat relative
+//   to held descriptors, every open with O_NOFOLLOW (and O_NOFOLLOW_ANY), and fcntl(F_GETPATH) to name an opened file
+//   back.
 // - Windows (`nt`, windows.ts): NtCreateFile relative to a held folder's handle (OBJECT_ATTRIBUTES.RootDirectory), with
 //   OBJ_DONT_REPARSE and FILE_OPEN_REPARSE_POINT (a reparse point found is refused, never followed), renames and
 //   removals through NtSetInformationFile on handles opened that way, GetFinalPathNameByHandleW to name one back; each
@@ -39,6 +40,21 @@ export interface FolderTimes {
   readonly birthtimeMs: number
   readonly ctimeMs: number
   readonly dev: number
+}
+
+/**
+ * What an entry is, from the system's stat of it (the name itself, never what a link leads to; or an open file).
+ * `dev` and `ino` exactly, unsigned, as the system gives them; the rest as Node's Stats has them, so that an identity
+ * made of these is the one made of Node's Stats of the same entry (nested-git.ts).
+ */
+export interface EntryStatus {
+  readonly kind: 'file' | 'folder' | 'link' | 'other'
+  readonly dev: bigint
+  readonly ino: bigint
+  /** st_mode, its type bits included. */
+  readonly mode: number
+  readonly size: number
+  readonly mtimeMs: number
 }
 
 /**
@@ -96,6 +112,19 @@ export interface HeldFiles {
   read(file: HeldHandle, buffer: Buffer, offset: number, length: number, position: number): Promise<number>
   /** Where the system has an open file or folder now, as an absolute path; `undefined` when it cannot be told. */
   pathOf(handle: HeldHandle): string | undefined
+  // POSIX only (the `at` method): what Linux's /proc way does by a held folder's name, for moving a repository aside
+  // (nested-git.ts). A held folder on POSIX can still be renamed, so a path to it may lead elsewhere by then: these
+  // look at, read and change the very entry in the held folder. (Windows' holds pin the path itself: no sharing delete.)
+  /** What is at `name` in a held folder, the name itself (fstatat, AT_SYMLINK_NOFOLLOW); ENOENT when nothing is. */
+  status?(parent: HeldHandle, name: string): EntryStatus
+  /** What a held file or folder is (fstat). */
+  statusOf?(handle: HeldHandle): EntryStatus
+  /** The target of the link `name` in a held folder (readlinkat). */
+  readLink?(parent: HeldHandle, name: string): string
+  /** Set the permission bits of `name` in a held folder, never through a link (fchmodat, AT_SYMLINK_NOFOLLOW). */
+  setMode?(parent: HeldHandle, name: string, mode: number): void
+  /** Set the permission bits of a held file or folder (fchmod). */
+  setModeOf?(handle: HeldHandle, mode: number): void
 }
 
 /** An Error with a Node-like code. */

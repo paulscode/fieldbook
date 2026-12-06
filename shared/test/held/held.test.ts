@@ -19,7 +19,7 @@ import { hasNoFollowAny, posixFiles } from '../../src/held/posix.ts'
 import { readThrough } from '../../src/held/read.ts'
 import { dosPath, looksShort, ntPath, windowsRefusal } from '../../src/held/windows.ts'
 import { loadKoffi } from '../../src/held/koffi.ts'
-import type { HeldFiles } from '../../src/held/held.ts'
+import type { HeldFiles, HeldHandle } from '../../src/held/held.ts'
 import type { NoFollowMethod } from '../../src/no-follow.ts'
 
 const KOFFI = process.env['FIELDBOOK_TEST_KOFFI']
@@ -287,6 +287,75 @@ describe.runIf(method !== undefined)(`a file read for the message through the ha
     expect(kinds['bytes'] ?? 0).toBeGreaterThan(0)
     expect(kinds['refused'] ?? 0).toBeGreaterThan(0)
   }, 120_000)
+})
+
+describe.runIf(method !== undefined)(`what moving a repository aside needs, through the handle-relative calls of ${process.platform}`, () => {
+  const ROOT = process.getuid?.() === 0
+  const files = (): HeldFiles => (method as { files: HeldFiles }).files
+  /** Calls `use` with the project held, and `d` in it. */
+  function holding<T>(use: (top: HeldHandle, d: HeldHandle) => T): T {
+    const top = files().openTop(project)
+    try {
+      const d = files().openFolder(top, 'd')
+      try {
+        return use(top, d)
+      } finally {
+        d.close()
+      }
+    } finally {
+      top.close()
+    }
+  }
+
+  it('says what an entry is, the name itself (never what a link leads to), as Node does by its path', async () => {
+    await writeFile(join(project, 'd', 'f'), 'some text\n', { mode: 0o640 })
+    await mkdir(join(project, 'd', 'sub'))
+    await symlink(join(outside, 'secret'), join(project, 'd', 'l'))
+    await writeFile(join(outside, 'secret'), 'outside\n')
+    const status = holding((_top, d) => ({ f: files().status?.(d, 'f'), sub: files().status?.(d, 'sub'), l: files().status?.(d, 'l') }))
+    for (const [name, kind] of [['f', 'file'], ['sub', 'folder'], ['l', 'link']] as const) {
+      const exact = await lstat(join(project, 'd', name), { bigint: true })
+      const plain = await lstat(join(project, 'd', name))
+      expect(status[name]).toEqual({ kind, dev: BigInt.asUintN(64, exact.dev), ino: exact.ino, mode: plain.mode, size: plain.size, mtimeMs: plain.mtimeMs })
+    }
+    holding((_top, d) => expect(() => files().status?.(d, 'missing')).toThrow(expect.objectContaining({ code: 'ENOENT' })))
+  })
+
+  it('says what a held folder or an opened file is, as the name in its folder', () => {
+    holding((top, d) => {
+      expect(files().statusOf?.(d)).toEqual(files().status?.(top, 'd'))
+    })
+  })
+
+  it("reads a link's target, without following it", async () => {
+    await symlink('../../somewhere/else', join(project, 'd', 'l'))
+    await writeFile(join(project, 'd', 'f'), 'x')
+    holding((_top, d) => {
+      expect(files().readLink?.(d, 'l')).toBe('../../somewhere/else')
+      expect(() => files().readLink?.(d, 'f')).toThrow(expect.objectContaining({ code: 'EINVAL' }))
+    })
+  })
+
+  it.skipIf(ROOT)("sets a name's mode in a held folder, and a held folder's own, never through a link", async () => {
+    await mkdir(join(project, 'd', 'sub'))
+    await writeFile(join(outside, 'secret'), 'outside\n', { mode: 0o600 })
+    await symlink(join(outside, 'secret'), join(project, 'd', 'l'))
+    holding((top, d) => {
+      files().setMode?.(d, 'sub', 0o500)
+      files().setModeOf?.(d, 0o555)
+      // macOS sets the link's own mode; Linux has no mode for a link and refuses. Never the file it leads to.
+      try {
+        files().setMode?.(d, 'l', 0o777)
+      } catch (error) {
+        expect((error as NodeJS.ErrnoException).code).toMatch(/^(EOPNOTSUPP|ENOTSUP)$/)
+      }
+      expect(files().status?.(top, 'd')?.mode).toBe(0o40555)
+    })
+    expect((await stat(join(project, 'd', 'sub'))).mode & 0o7777).toBe(0o500)
+    expect((await stat(join(project, 'd'))).mode & 0o7777).toBe(0o555)
+    expect((await stat(join(outside, 'secret'))).mode & 0o7777).toBe(0o600)
+    await chmod(join(project, 'd'), 0o755)
+  })
 })
 
 describe('the methods, wherever the tests run', () => {
