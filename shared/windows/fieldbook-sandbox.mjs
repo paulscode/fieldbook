@@ -38,8 +38,9 @@
 //      pipes, events) can be opened by another command of the account.
 //    Its environment: the person's, as dsh gives it, with the account's profile and temp folder in place of the
 //    person's, without what leads to a service of the person's (key agents, VS Code's sockets, askpass helpers), with
-//    the session's proxy where commands have Fieldbook's, and safe.directory for each folder commands write in (the
-//    project belongs to the person: git refuses another account's repository without it). A pwsh.exe the account
+//    the session's proxy where commands have Fieldbook's, safe.directory for each folder commands write in (the
+//    project belongs to the person: git refuses another account's repository without it), and npm's cache in the
+//    command's temp folder (the account's profile is read-only to commands: setup's elevated step sees to it). A pwsh.exe the account
 //    cannot read (one in the person's profile, a Store alias) becomes Windows PowerShell 5.1. Then the command runs
 //    with that token (CreateProcessAsUser, inheriting its standard handles and no other), in a job of the second
 //    stage's own nested in the runner's, on its own desktop. When it ends, whatever it left running is ended, and its
@@ -419,6 +420,15 @@ export function profileVariables({ home, temp, user, domain }) {
     USERNAME: user,
     USERDOMAIN: domain,
   }
+}
+
+/**
+ * The tools' caches, in the command's temp folder: the account's profile, where they would go, is read-only to commands
+ * (setup's elevated step takes away what Windows lets Low programs write there), and a cache that outlasted the
+ * command would carry one project's files into another's commands.
+ */
+export function cacheVariables(temp) {
+  return { npm_config_cache: win32.join(temp, 'npm-cache') }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1089,9 +1099,11 @@ export function stage2() {
         }
       },
     })
+    const caches = cacheVariables(temp)
     const environmentOfCommand = {
-      ...without(payload.environment, PROFILE_VARIABLES),
+      ...without(payload.environment, [...PROFILE_VARIABLES, ...Object.keys(caches)]),
       ...profileVariables({ home, temp, user: userInfo().username, domain: computerName(native) }),
+      ...caches,
     }
     if (lookup(environmentOfCommand, 'PATH') === undefined) environmentOfCommand.Path = systemPath(systemRoot)
     // CreateProcess looks for a program named without a folder on this process's own PATH: the command's.

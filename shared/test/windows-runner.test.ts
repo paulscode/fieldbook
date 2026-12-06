@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
   choosePowerShell, commandEnvironment, commandLine, decodeOptions, environmentBlock, FAILURE_STATUS, isPlainWindowsPath, isSid,
-  encodePayload, NAME, PAYLOAD_VARIABLE, parseDshArguments, profileVariables, projectWriteSid as runnerProjectSid, quoteArgument, readPayload, readProxy,
+  cacheVariables, encodePayload, NAME, PAYLOAD_VARIABLE, parseDshArguments, profileVariables, projectWriteSid as runnerProjectSid, quoteArgument, readPayload, readProxy,
   runner, RunnerError, stage2Environment, windowsPowerShell,
 } from '../windows/fieldbook-sandbox.mjs'
 import {
@@ -266,6 +266,12 @@ describe("the command's environment", () => {
       TMP: 'C:\\Users\\fieldbook-sandbox\\AppData\\Local\\Temp\\fieldbook-1',
       USERNAME: 'fieldbook-sandbox',
       USERDOMAIN: 'PC',
+    })
+  })
+
+  it("puts npm's cache in the command's temp folder: the account's profile is read-only to commands", () => {
+    expect(cacheVariables('C:\\Users\\fieldbook-sandbox\\AppData\\Local\\Temp\\fieldbook-1')).toEqual({
+      npm_config_cache: 'C:\\Users\\fieldbook-sandbox\\AppData\\Local\\Temp\\fieldbook-1\\npm-cache',
     })
   })
 })

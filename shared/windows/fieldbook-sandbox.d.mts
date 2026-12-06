@@ -47,5 +47,6 @@ export declare function readPayload(bytes: Uint8Array): Stage2Payload
 export declare function windowsPowerShell(systemRoot: string): string
 export declare function choosePowerShell(command: readonly string[], facts: { systemRoot: string; readable: (file: string) => boolean }): string[]
 export declare function profileVariables(facts: { home: string; temp: string; user: string; domain: string }): Record<string, string>
+export declare function cacheVariables(temp: string): Record<string, string>
 export declare function runner(argv: readonly string[], facts?: { environment?: Record<string, string | undefined>; cwd?: string; script?: string }): number
 export declare function stage2(): number
