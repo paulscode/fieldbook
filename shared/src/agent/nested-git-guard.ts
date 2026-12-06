@@ -33,10 +33,11 @@
 // the person's own (a clone, a submodule update) during a turn or the grace period: commands are not refused for it (a
 // command line cannot be read reliably for what it does); the notice says what to do if it was wanted.
 //
-// Linux moves; macOS's sandbox refuses the name `.git` itself (seatbelt-runner.ts), and here, with no safe way to move
-// (no-follow.ts), the person is told and nothing is moved. Windows moves too, through its handle-relative calls (W4's,
-// loaded with koffi from Fieldbook's copy of dsh: useMethod); its sandbox's accounts are also denied every `.git` that
-// is there as each turn begins (windows/project-access.ts), which a new one is not until the next turn.
+// Linux moves. macOS and Windows move too, through their handle-relative calls (W4's, loaded with koffi from Fieldbook's
+// copy of dsh: useMethod); without koffi there, nothing is moved and the person is told. macOS's sandbox also refuses
+// the name `.git` itself (seatbelt-runner.ts), so what moves there is a folder shaped like a git directory under another
+// name and a changed setting or hook of a repository nested before; Windows' sandbox accounts are denied every `.git`
+// that is there as each turn begins (windows/project-access.ts), which a new one is not until the next turn.
 import { randomBytes } from 'node:crypto'
 import type { Stats } from 'node:fs'
 import { lstat } from 'node:fs/promises'
@@ -197,8 +198,8 @@ export class NestedGitGuard {
   }
 
   /**
-   * The way to move without following a link, from now on (folders watched already keep theirs): Windows', once koffi
-   * is loaded from Fieldbook's copy of dsh (checkpoints/agent.ts, as dsh is attached).
+   * The way to move without following a link, from now on (folders watched already keep theirs): macOS's or Windows',
+   * once koffi is loaded from Fieldbook's copy of dsh (checkpoints/agent.ts, as dsh is attached).
    */
   useMethod(method: NoFollowMethod): void {
     if (this.#options.method === undefined) this.#method = method

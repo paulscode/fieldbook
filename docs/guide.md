@@ -611,8 +611,9 @@ Limits:
   system, such as a container's).
 - Nothing is watched while the agent is not running, or for a session in Full access, whose commands are not
   sandboxed.
-- On a Mac, macOS's sandbox refuses the name `.git` at any depth, and the panel says if a repository appears anyway
-  (Fieldbook cannot move it safely there yet).
+- On a Mac, macOS's sandbox refuses the name `.git` at any depth; Fieldbook moves, as on Linux, a folder made to look
+  like a repository under another name and a changed setting or hook of a repository that was already there, without
+  following a link on the way.
 - On Windows, Fieldbook moves as on Linux, without following a junction or a link on the way. The sandbox's accounts
   are also denied every `.git` that is in the folder as each turn begins, but a new one only from the next turn: the
   watch is what moves it at once, and what catches a folder made to look like a repository under another name.
