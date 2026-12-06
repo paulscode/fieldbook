@@ -223,17 +223,18 @@ export function windowsFiles(koffi: Koffi): HeldFiles {
     }
     if (status !== STATUS_SUCCESS) fail(status, what)
   }
-  /** Rename an open file to `name` in the held folder `root`, over a file or link there. */
-  const renameTo = (handle: bigint, root: bigint, name: string): void => {
+  /** Rename an open file to `name` in the held folder `root`, over a file or link there unless `replace` is false. */
+  const renameTo = (handle: bigint, root: bigint, name: string, replace = true): void => {
     const text = Buffer.from(name, 'utf16le')
     const info = Buffer.alloc(24 + text.length)
-    info.writeUInt32LE(FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, 0)
+    info.writeUInt32LE((replace ? FILE_RENAME_REPLACE_IF_EXISTS : 0) | FILE_RENAME_POSIX_SEMANTICS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, 0)
     info.writeBigUInt64LE(root, 8)
     info.writeUInt32LE(text.length, 16)
     text.copy(info, 20)
     let status = set(handle, info, FileRenameInformationEx)
     if (unsupported(status)) {
-      info.writeUInt32LE(1, 0)
+      // The older class: its first byte is ReplaceIfExists, in the same place.
+      info.writeUInt32LE(replace ? 1 : 0, 0)
       status = set(handle, info, FileRenameInformation)
     }
     if (status !== STATUS_SUCCESS) fail(status, `renaming to ${name}`)
@@ -345,6 +346,19 @@ export function windowsFiles(koffi: Koffi): HeldFiles {
     },
     linkReplacing() {
       throw heldError('ENOTSUP', 'undo does not make links on Windows')
+    },
+    rename(parent, from, to) {
+      checkName(from)
+      checkName(to)
+      const root = valueOf(parent)
+      // The entry itself (FILE_OPEN_REPARSE_POINT: a link or a junction is renamed, never what it leads to), for DELETE,
+      // which a rename needs, sharing everything so that no one else's handle is in the way.
+      const handle = opened(create(root, from, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT), from)
+      try {
+        renameTo(handle.value, root, to, false)
+      } finally {
+        handle.close()
+      }
     },
     remove(parent, name) {
       checkName(name)

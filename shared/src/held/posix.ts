@@ -224,6 +224,13 @@ export function posixFiles(koffi: Koffi, { platform = process.platform, arch = p
         throw error
       }
     },
+    rename(parent, from, to) {
+      checkName(from)
+      checkName(to)
+      const dir = fdOf(parent)
+      // renameat renames a link itself; `to` is a new random name, so nothing is there to replace.
+      if ((renameat(dir, from, dir, to) as number) !== 0) fail('renameat', from)
+    },
     remove(parent, name) {
       checkName(name)
       if ((unlinkat(fdOf(parent), name, 0) as number) !== 0) fail('unlinkat', name)

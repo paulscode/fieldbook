@@ -68,6 +68,11 @@ export interface HeldFiles {
   writeReplacing(parent: HeldHandle, name: string, temp: string, content: Buffer, mode: number): void
   /** The same with a link to `target` (ENOTSUP where links are not made). */
   linkReplacing(parent: HeldHandle, name: string, temp: string, target: string): void
+  /**
+   * Rename what is at `from` in a held folder (a file, a folder, a link itself: never what a link leads to) to `to` in
+   * the same folder, where nothing is (EEXIST otherwise, where the system can tell; `to` is a new random name).
+   */
+  rename(parent: HeldHandle, from: string, to: string): void
   /** Remove the file or link `name` in a held folder; never a folder. */
   remove(parent: HeldHandle, name: string): void
   /** Remove the empty folder `name` of `above`, which is `self` (held), when it still is. */
