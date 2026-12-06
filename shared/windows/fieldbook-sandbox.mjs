@@ -336,26 +336,40 @@ export function readAccess(dir, folder, read = (file) => {
   return 'missing'
 }
 
+/** How long a command waits for a folder the supervisor has no marker of at all (not yet heard of, or never granted). */
+export const ACCESS_MISSING_WAIT_MS = 30_000
+
 /**
- * Wait until every folder commands may write in is ready, as the supervisor says: it looks each through for a `.git`
- * made since the last turn, and grants a folder the first time (its first command waits for that). A folder whose
- * permissions could not be set, or that does not become ready in time, and the command is not run.
+ * Wait until every folder commands may write in is ready, as the supervisor says, all at once (each looked at again
+ * after any wait): it looks each through for a `.git` made since the last turn, and grants a folder the first time
+ * (its first command waits for that). A folder whose permissions could not be set, or that does not become ready in
+ * time, and the command is not run. Fieldbook grants a session's own folder only: a further folder dsh lets commands
+ * write in has no marker, and its command is refused after ACCESS_MISSING_WAIT_MS (W3: not supported on Windows yet).
  */
-export function waitForAccess(dir, writable, { read, sleep = sleepFor, now = Date.now, notice = (line) => process.stderr.write(line), waitMs = ACCESS_WAIT_MS } = {}) {
-  const until = now() + waitMs
+export function waitForAccess(dir, writable, { read, sleep = sleepFor, now = Date.now, notice = (line) => process.stderr.write(line), waitMs = ACCESS_WAIT_MS, missingWaitMs = ACCESS_MISSING_WAIT_MS } = {}) {
+  const started = now()
   let told = false
-  for (const folder of writable) {
-    for (;;) {
-      const state = readAccess(dir, folder, read)
-      if (state === 'ready') break
-      if (typeof state === 'object') fail(`${state.failed} So the command was not run`)
-      if (now() >= until) fail(`Fieldbook did not finish preparing ${folder} for the sandbox in ${String(Math.round(waitMs / 1000))} seconds (is the agent's supervisor running?), so the command was not run`)
-      if (!told) {
-        notice(`Fieldbook: waiting while Fieldbook prepares ${folder} for the sandbox (the first time in a big folder takes a while)\n`)
-        told = true
-      }
-      sleep(200)
+  for (;;) {
+    const states = writable.map((folder) => ({ folder, state: readAccess(dir, folder, read) }))
+    const failed = states.find((each) => typeof each.state === 'object')
+    if (failed !== undefined) fail(`${failed.state.failed} So the command was not run`)
+    const waiting = states.filter((each) => each.state !== 'ready')
+    if (waiting.length === 0) return
+    const missing = waiting.find((each) => each.state === 'missing')
+    const waited = now() - started
+    if (missing !== undefined && waited >= missingWaitMs) {
+      fail(`Fieldbook has not prepared ${missing.folder} for the sandbox: it prepares the session's own folder only (other folders commands may write in are not supported on Windows yet), or the agent's supervisor is not running, so the command was not run`)
     }
+    if (waited >= waitMs) {
+      const { folder, state } = waiting[0]
+      const why = state === 'pending' ? 'it is still setting its permissions (a very big folder?)' : 'no session of the agent began to run there since its last turn (is the agent\'s supervisor running?)'
+      fail(`Fieldbook did not finish preparing ${folder} for the sandbox in ${String(Math.round(waitMs / 1000))} seconds: ${why}, so the command was not run`)
+    }
+    if (!told) {
+      notice(`Fieldbook: waiting while Fieldbook prepares ${waiting[0].folder} for the sandbox (the first time in a big folder takes a while)\n`)
+      told = true
+    }
+    sleep(200)
   }
 }
 

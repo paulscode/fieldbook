@@ -22,7 +22,7 @@ import { readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
-import { EMPTY_RECORD, grantProject, grantReads, readPlan, refreshProject, removeProjectAccess, removeReads } from './acl.ts'
+import { EMPTY_RECORD, grantProject, grantReads, plannedGrant, readPlan, refreshProject, removeProjectAccess, removeReads } from './acl.ts'
 import type { AccessIds, AccessRecord, AclBackend, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
 import { projectWriteSid } from './runner.ts'
 import { WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
@@ -70,7 +70,7 @@ export async function writeAccessRecord(file: string, record: AccessRecord): Pro
 
 /** Every group SID the record names: an earlier setup's too. */
 export function recordedGroupSids(record: AccessRecord, current?: string): string[] {
-  return [...new Set([...record.projects.map((project) => project.ids.groupSid), ...(current === undefined ? [] : [current])])]
+  return [...new Set([...record.projects.flatMap((project) => [project.ids.groupSid, ...(project.pendingGroupSid === undefined ? [] : [project.pendingGroupSid])]), ...(current === undefined ? [] : [current])])]
 }
 
 /**
@@ -140,18 +140,25 @@ export interface WindowsProjectAccessOptions {
 }
 
 interface FolderState {
-  /** The folder as dsh gives it (the runner's writable root). */
-  readonly folder: string
+  /** The folder as Windows names it, links followed: what dsh lets commands write in, and what is granted. */
+  readonly real: string
   /** Sessions running there now. */
   readonly running: Set<string>
   /** The work under way for it, one after another. */
   work: Promise<void>
 }
 
+/** A folder's key: the same normal form as its SID's (case, a final backslash), so that one folder is one key. */
+function keyOf(folder: string): string {
+  return projectWriteSid(folder)
+}
+
 /** The supervisor's keeper of project permissions on Windows: follows sessions as the checkpoints' tracker sees them. */
 export class WindowsProjectAccess {
   readonly #options: WindowsProjectAccessOptions
   readonly #folders = new Map<string, FolderState>()
+  /** Each folder dsh named, as Windows names it: one lookup, shared by a session's start and stop, in their order. */
+  readonly #reals = new Map<string, Promise<string>>()
   #record: AccessRecord = EMPTY_RECORD
   #ids: Promise<{ readonly groupSid: string; readonly personSid: string; readonly accountSids?: readonly string[] }> | undefined
   #saving: Promise<void> = Promise.resolve()
@@ -165,40 +172,58 @@ export class WindowsProjectAccess {
   /** Read the record, and mark every folder stale: while the supervisor was not running, anything may have changed. */
   async open(): Promise<void> {
     this.#record = await readAccessRecord(accessRecordFile(this.#options.stateDir))
-    for (const project of this.#record.projects) await this.#mark(project.folder, 'stale').catch(() => undefined)
+    for (const project of this.#record.projects) await this.#mark(project.real, 'stale').catch(() => undefined)
   }
 
-  /** A session (or subagent) began to run in a folder, as dsh gives it: look it through before its commands run. */
+  /**
+   * A session (or subagent) began to run in a folder, as dsh gives it: look it through before its commands run. The
+   * folder is taken as Windows names it (links followed), as dsh hands it to the runner, whose marker it reads.
+   */
   started(folder: string, sessionId: string): Promise<void> {
-    const state = this.#state(folder)
-    state.running.add(sessionId)
-    return this.#queue(state, async () => {
-      await this.#mark(folder, 'pending')
-      await this.#prepare(folder)
+    return this.#real(folder).then(async (real) => {
+      const state = this.#state(real)
+      state.running.add(sessionId)
+      await this.#queue(state, async () => {
+        await this.#mark(real, 'pending')
+        await this.#prepare(folder, real)
+      })
     })
   }
 
   /** A session stopped there. The last one gone, the folder goes stale. */
   stopped(folder: string, sessionId: string): Promise<void> {
-    const state = this.#state(folder)
-    if (!state.running.delete(sessionId)) return state.work
-    return this.#queue(state, async () => {
-      if (state.running.size === 0) await this.#mark(folder, 'stale')
+    return this.#real(folder).then(async (real) => {
+      const state = this.#state(real)
+      if (!state.running.delete(sessionId)) return state.work
+      await this.#queue(state, async () => {
+        if (state.running.size === 0) await this.#mark(real, 'stale')
+      })
     })
   }
 
-  /** The person forgets a folder: what Fieldbook added there is taken back. @returns what could not be. */
+  /**
+   * The person forgets a folder: what Fieldbook added there is taken back, under whatever folder it was granted (one
+   * the folder named before, through another link, too). A folder that is gone has nothing left to take back.
+   * @returns what could not be.
+   */
   async forget(folder: string): Promise<readonly string[]> {
-    const state = this.#state(folder)
-    let failed: readonly string[] = []
+    const real = await this.#real(folder)
+    const state = this.#state(real)
+    let failed: string[] = []
     await this.#queue(state, async () => {
-      const project = this.#find(folder)
-      if (project === undefined) return
+      const keys = new Set([keyOf(folder), keyOf(real)])
+      const projects = this.#record.projects.filter((project) => keys.has(keyOf(project.folder)) || keys.has(keyOf(project.real)))
+      if (projects.length === 0) return
       this.#ids ??= this.#options.ids()
       const owners = await this.#ids.then((ids) => ids.accountSids ?? [], () => [])
-      failed = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record), owners)
-      if (failed.length === 0) await this.#save({ ...this.#record, projects: this.#record.projects.filter((each) => each !== project) })
-      await rm(this.#markerFile(folder), { force: true })
+      const left: ProjectRecord[] = []
+      for (const project of projects) {
+        const problems = await removeProjectAccess(this.#options.backend, project, recordedGroupSids(this.#record), owners)
+        if (problems.length > 0) left.push(project)
+        failed = [...failed, ...problems]
+        await rm(this.#markerFile(project.real), { force: true })
+      }
+      await this.#save({ ...this.#record, projects: [...this.#record.projects.filter((each) => !projects.includes(each)), ...left] })
     })
     return failed
   }
@@ -215,72 +240,97 @@ export class WindowsProjectAccess {
 
   /** Every queued piece of work done. */
   async settled(): Promise<void> {
+    await Promise.all([...this.#reals.values()].map((real) => real.catch(() => undefined)))
     await Promise.all([...this.#folders.values()].map((state) => state.work))
     await this.#saving
   }
 
-  #state(folder: string): FolderState {
-    const key = folder.toLowerCase()
+  #real(folder: string): Promise<string> {
+    const key = keyOf(folder)
+    let real = this.#reals.get(key)
+    if (real === undefined) {
+      // A folder Windows cannot name is kept as dsh gave it: its grant then fails, and says why.
+      real = (this.#options.realFolder ?? defaultRealFolder)(folder).catch(() => folder)
+      this.#reals.set(key, real)
+      // Looked up again next time: a link may lead elsewhere by then.
+      void real.then(() => setTimeout(() => this.#reals.get(key) === real && this.#reals.delete(key), 1000).unref?.())
+    }
+    return real
+  }
+
+  #state(real: string): FolderState {
+    const key = keyOf(real)
     let state = this.#folders.get(key)
     if (state === undefined) {
-      state = { folder, running: new Set(), work: Promise.resolve() }
+      state = { real, running: new Set(), work: Promise.resolve() }
       this.#folders.set(key, state)
     }
     return state
   }
 
   #queue(state: FolderState, work: () => Promise<void>): Promise<void> {
-    const next = state.work.then(work).catch((error: unknown) => this.#options.log(`windows access: ${state.folder}: ${messageOf(error)}`))
+    const next = state.work.then(work).catch((error: unknown) => this.#options.log(`windows access: ${state.real}: ${messageOf(error)}`))
     state.work = next
     return next
   }
 
-  #find(folder: string): ProjectRecord | undefined {
-    const key = folder.toLowerCase()
-    return this.#record.projects.find((project) => project.folder.toLowerCase() === key)
+  #find(real: string): ProjectRecord | undefined {
+    const key = keyOf(real)
+    return this.#record.projects.find((project) => keyOf(project.real) === key)
   }
 
-  async #prepare(folder: string): Promise<void> {
+  async #prepare(folder: string, real: string): Promise<void> {
     const now = this.#options.now?.() ?? Date.now()
     let ids: AccessIds
-    let real: string
     try {
       this.#ids ??= this.#options.ids()
       const { groupSid, personSid } = await this.#ids
-      ids = { groupSid, personSid, projectSid: projectWriteSid(folder) }
-      real = await (this.#options.realFolder ?? defaultRealFolder)(folder)
+      // The SID the runner gives the command's token is worked out from the folder dsh lets it write in, which is the
+      // folder as Windows names it.
+      ids = { groupSid, personSid, projectSid: projectWriteSid(real) }
     } catch (error) {
       this.#ids = undefined
-      await this.#failed(folder, `the sandbox's group or this folder could not be found (${messageOf(error)})`)
+      await this.#failed(real, `the sandbox's group could not be found (${messageOf(error)})`)
       return
     }
-    const earlier = this.#find(folder)
-    const first = earlier === undefined || earlier.ids.groupSid !== ids.groupSid || earlier.ids.personSid !== ids.personSid || earlier.real.toLowerCase() !== real.toLowerCase()
+    // Granted under another real folder before (the folder dsh names now leads elsewhere): that record stays, apart,
+    // until the folder is forgotten or Fieldbook uninstalled.
+    const earlier = this.#find(real)
+    const first = earlier === undefined || earlier.ids.groupSid !== ids.groupSid || earlier.ids.personSid !== ids.personSid || earlier.ids.projectSid !== ids.projectSid
     const started = Date.now()
     try {
+      if (first) {
+        // What the grant is about to add, recorded before anything is written: a grant cut short is still taken back.
+        const planned = await plannedGrant(this.#options.backend, real, ids)
+        const provisional: ProjectRecord =
+          earlier === undefined
+            ? { folder, real, ids, root: planned.root, label: planned.label, protected: [], grantedAt: now, refreshedAt: 0 }
+            : { ...earlier, root: [...new Set([...earlier.root, ...planned.root])], label: earlier.label ?? planned.label, pendingGroupSid: ids.groupSid }
+        await this.#save({ ...this.#record, projects: [...this.#record.projects.filter((project) => project !== earlier), provisional] })
+      }
       const outcome =
         first || earlier === undefined
-          ? await grantProject(this.#options.backend, { folder, real, ids, earlier: earlier?.real.toLowerCase() === real.toLowerCase() ? earlier : undefined, now, scan: this.#options.scan })
+          ? await grantProject(this.#options.backend, { folder, real, ids, earlier, now, scan: this.#options.scan })
           : await refreshProject(this.#options.backend, earlier, { now, scan: this.#options.scan })
-      const others = this.#record.projects.filter((project) => project.folder.toLowerCase() !== folder.toLowerCase())
+      const others = this.#record.projects.filter((project) => keyOf(project.real) !== keyOf(real))
       await this.#save({ ...this.#record, projects: [...others, outcome.record] })
-      if (first) this.#options.log(`windows access: ${folder}: granted to the sandbox in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths)`)
+      if (first) this.#options.log(`windows access: ${real}: granted to the sandbox in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths)`)
       if (outcome.failed.length > 0) {
-        this.#problems.set(folder.toLowerCase(), { code: WINDOWS_ACCESS_CODES.incomplete, message: windowsAccessMessage('incomplete', { folder, detail: outcome.failed.slice(0, 5).join('; ') }), warning: true })
-        this.#options.log(`windows access: ${folder}: ${outcome.failed.length} problems: ${outcome.failed.slice(0, 5).join('; ')}`)
-      } else this.#problems.delete(folder.toLowerCase())
+        this.#problems.set(keyOf(real), { code: WINDOWS_ACCESS_CODES.incomplete, message: windowsAccessMessage('incomplete', { folder: real, detail: outcome.failed.slice(0, 5).join('; ') }), warning: true })
+        this.#options.log(`windows access: ${real}: ${outcome.failed.length} problems: ${outcome.failed.slice(0, 5).join('; ')}`)
+      } else this.#problems.delete(keyOf(real))
       this.#options.onFindings?.(this.findings())
       // A protected path that could not be denied leaves a way out: no command runs there until it can be.
       const unprotected = outcome.failed.filter((line) => !line.startsWith('could not look in') && !line.includes('were not looked through'))
-      await this.#mark(folder, unprotected.length === 0 ? 'ready' : { failed: windowsAccessMessage('incomplete', { folder, detail: unprotected.slice(0, 3).join('; ') }) })
+      await this.#mark(real, unprotected.length === 0 ? 'ready' : { failed: windowsAccessMessage('incomplete', { folder: real, detail: unprotected.slice(0, 3).join('; ') }) })
     } catch (error) {
-      await this.#failed(folder, messageOf(error))
+      await this.#failed(real, messageOf(error))
     }
   }
 
   async #failed(folder: string, why: string): Promise<void> {
     const message = windowsAccessMessage('failed', { folder, detail: why })
-    this.#problems.set(folder.toLowerCase(), { code: WINDOWS_ACCESS_CODES.failed, message, warning: true })
+    this.#problems.set(keyOf(folder), { code: WINDOWS_ACCESS_CODES.failed, message, warning: true })
     this.#options.onFindings?.(this.findings())
     this.#options.log(`windows access: ${folder}: ${why}`)
     await this.#mark(folder, { failed: message })
@@ -293,12 +343,13 @@ export class WindowsProjectAccess {
     await saving
   }
 
-  #markerFile(folder: string): string {
-    return join(accessMarkersDir(this.#options.stateDir), projectWriteSid(folder))
+  /** The marker of a folder, by its SID: the runner reads it by the folder dsh lets the command write in. */
+  #markerFile(real: string): string {
+    return join(accessMarkersDir(this.#options.stateDir), projectWriteSid(real))
   }
 
-  async #mark(folder: string, state: MarkerState): Promise<void> {
-    await writeFileAtomic(this.#markerFile(folder), markerText(state), { mode: 0o600, dirMode: 0o700 })
+  async #mark(real: string, state: MarkerState): Promise<void> {
+    await writeFileAtomic(this.#markerFile(real), markerText(state), { mode: 0o600, dirMode: 0o700 })
   }
 }
 

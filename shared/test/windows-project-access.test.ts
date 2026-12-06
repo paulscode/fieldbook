@@ -69,7 +69,7 @@ describe('WindowsProjectAccess', () => {
     await started
     expect(marker(PROJECT)).toBe('ready\n')
     expect(backend.state.get(PROJECT)).toContain(`(A;OICI;0x1301bf;;;${projectWriteSid(PROJECT)})`)
-    expect(backend.state.get(`${PROJECT}\\.git`)).toContain(`(D;OICI;0x10156;;;${GROUP})`)
+    expect(backend.state.get(`${PROJECT}\\.git`)).toContain(`(D;OICI;0xd0156;;;${GROUP})`)
     // The runner (on Windows, as the person) reads the same file by the folder's SID.
     expect(readAccess(accessMarkersDir(stateDir), PROJECT, (file) => readFileSync(file.replaceAll('\\', '/').replace(/^.*\//, `${accessMarkersDir(stateDir)}/`), 'utf8'))).toBe('ready')
     // A second session there: the folder stays ready while either runs.
@@ -108,7 +108,7 @@ describe('WindowsProjectAccess', () => {
     const broken = new WindowsProjectAccess({ backend: memoryBackend({}), ids: async () => Promise.reject(new Error('no group')), stateDir: none.stateDir, log: () => undefined, realFolder: async (folder) => folder })
     await broken.open()
     await broken.started(OTHER, 's1')
-    expect(none.marker(OTHER)).toMatch(/^failed Fieldbook could not give the sandbox's accounts what they need in C:\\Users\\you\\other \(the sandbox's group or this folder could not be found \(no group\)\)/)
+    expect(none.marker(OTHER)).toMatch(/^failed Fieldbook could not give the sandbox's accounts what they need in C:\\Users\\you\\other \(the sandbox's group could not be found \(no group\)\)/)
     expect(broken.findings()).toMatchObject([{ code: 'windows-access-failed' }])
   })
 
@@ -127,7 +127,7 @@ describe('WindowsProjectAccess', () => {
     expect(backend.state.get(`${PROJECT}\\sub\\.git`)).toBe(BEFORE)
     await access.started(PROJECT, 's1')
     expect(scans).toBe(2)
-    expect(backend.state.get(`${PROJECT}\\sub\\.git`)).toContain(`(D;OICI;0x10156;;;${GROUP})`)
+    expect(backend.state.get(`${PROJECT}\\sub\\.git`)).toContain(`(D;OICI;0xd0156;;;${GROUP})`)
     expect(access.record.projects[0]?.protected.map((entry) => entry.path)).toEqual([`${PROJECT}\\.git`, `${PROJECT}\\sub\\.git`])
   })
 
@@ -171,5 +171,73 @@ describe('setup and uninstall', () => {
     expect(markerText('ready')).toBe('ready\n')
     expect(markerText({ failed: 'why\nnot' })).toBe('failed why not\n')
     expect(await readAccessRecord('/nonexistent/windows-access.json')).toEqual({ v: 1, projects: [], reads: [] })
+  })
+})
+
+describe("the review's cases", () => {
+  it('records what a first grant will add before writing it, so that a grant cut short is still taken back', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE })
+    const { access, stateDir, marker } = keeper(backend, { scan: async () => Promise.reject(new Error('the supervisor was stopped')) })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    expect(marker(PROJECT)).toMatch(/^failed /)
+    // The folder's own entries and label were written before the scan failed: the record names them.
+    const record = await readAccessRecord(accessRecordFile(stateDir))
+    expect(record.projects[0]?.root.length).toBe(6)
+    expect(record.projects[0]?.label).toEqual({ set: '(ML;OICI;NW;;;S-1-16-4096)', before: undefined })
+    expect(backend.state.get(PROJECT)).not.toBe(BEFORE)
+    const removed = await removeAllAccess(backend, record)
+    expect(removed.failed).toEqual([])
+    expect(backend.state.get(PROJECT)).toBe(BEFORE)
+    // Cut short before the folder itself was written (Windows writes what is inside first): it is written again all the
+    // same at removal, so that what is inside takes its entries from it afresh.
+    const writes: string[] = []
+    const watching: typeof backend = { ...backend, write: async (path, change) => (writes.push(path), backend.write(path, change)) }
+    expect(await removeAllAccess(watching, record)).toMatchObject({ failed: [] })
+    expect(writes).toEqual([PROJECT])
+  })
+
+  it("grants and marks the folder as Windows names it, with that folder's SID, and keeps an earlier real folder's grant to take back with the folder", async () => {
+    const LINKED = 'C:\\Users\\you\\link'
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [OTHER]: BEFORE, [`${OTHER}\\.git`]: BEFORE })
+    let target = PROJECT
+    const stateDir = mkdtempSync(join(testFolder(), 'fbwa-'))
+    cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
+    const access = new WindowsProjectAccess({
+      backend,
+      ids: async () => ({ groupSid: GROUP, personSid: PERSON }),
+      stateDir,
+      log: () => undefined,
+      realFolder: async (folder) => (folder === LINKED ? target : folder),
+      scan: async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] }),
+    })
+    await access.open()
+    await access.started(LINKED, 's1')
+    await access.settled()
+    expect(existsSync(join(accessMarkersDir(stateDir), projectWriteSid(PROJECT)))).toBe(true)
+    expect(existsSync(join(accessMarkersDir(stateDir), projectWriteSid(LINKED)))).toBe(false)
+    expect(backend.state.get(PROJECT)).toContain(`(A;OICI;0x1301bf;;;${projectWriteSid(PROJECT)})`)
+    await access.stopped(LINKED, 's1')
+    await access.settled()
+    // The link now leads elsewhere (after the folder's lookup has expired).
+    await new Promise((resolve) => setTimeout(resolve, 1100))
+    target = OTHER
+    await access.started(LINKED, 's2')
+    await access.settled()
+    expect(access.record.projects.map((project) => project.real).sort()).toEqual([OTHER, PROJECT].sort())
+    expect(await access.forget(LINKED)).toEqual([])
+    expect(access.record.projects).toEqual([])
+    expect(backend.state.get(PROJECT)).toBe(BEFORE)
+    expect(backend.state.get(OTHER)).toBe(BEFORE)
+  })
+
+  it('drops a forgotten folder that is gone from the record', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access } = keeper(backend)
+    await access.open()
+    await access.started(PROJECT, 's1')
+    backend.state.clear()
+    expect(await access.forget(PROJECT)).toEqual([])
+    expect(access.record.projects).toEqual([])
   })
 })

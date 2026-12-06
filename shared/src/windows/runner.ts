@@ -23,8 +23,13 @@
 // - W3 (the proxy on its fixed port, proxy/shared-port.ts): setup's filters let fieldbook-sandbox reach 127.0.0.1 on
 //   the port recorded in HKLM\SOFTWARE\Fieldbook\Sandbox (ProxyPort) and nothing else; every session's proxy is
 //   reached there, told apart by its secret, which the runner reads from the session's file in `proxy.portsDir`.
-// - W5: the patch's `sandbox` row and the supervisor take this command when setup chose it, with `access` and `proxy`;
-//   setup grants the reads (acl.ts readPlan) and re-applies the projects' grants (reapplyAccess) each run.
+// - W5: the patch's `sandbox` row and the supervisor take this command when setup chose it, with `access`
+//   (accessMarkersDir) and `proxy`; setup grants the reads (acl.ts readPlan, through reapplyAccess) and re-applies the
+//   projects' grants each run; `fieldbook uninstall` runs removeAllAccess as the person with the accounts' SIDs as
+//   `owners`, before the elevated step removes them; doctor shows AgentNetwork.sharedPortProblem
+//   (proxyPortTakenMessage) and WindowsProjectAccess's findings; the port is read once per AgentNetwork (a new port
+//   from setup takes a restart of the agent); "Forget this folder" calls WindowsProjectAccess.forget. Only a
+//   session's own folder is granted: dsh's further writable folders are refused by the runner (no marker).
 import { createHash } from 'node:crypto'
 import { win32 } from 'node:path'
 import type { CommandsNetwork } from '../config.ts'

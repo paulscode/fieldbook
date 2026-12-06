@@ -58,7 +58,7 @@ export const PROXY_PORT_UNKNOWN_MESSAGE =
  */
 export const WINDOWS_PRIVACY_PROJECTS =
   "On Windows, each folder a session runs in is opened to Fieldbook's sandbox accounts: the agent's commands may change files there, but not .git (at any depth) or " +
-  `${topNames()}, and the folder is labelled Low integrity so that the sandbox may write in it and nowhere else. That stays while Fieldbook is installed: uninstalling Fieldbook, or forgetting the folder, takes it back.`
+  `${topNames()}, and the folder is labelled Low integrity so that the sandbox may write in it and nowhere else (your own Low-integrity programs, such as a browser's sandboxed parts, may then write there too). That stays while Fieldbook is installed: uninstalling Fieldbook, or forgetting the folder, takes it back.`
 
 /** The Privacy panel's words when a folder could not be prepared: no command runs there. */
 export function windowsPrivacyNotReady(folder: string): string {

@@ -234,7 +234,22 @@ describe("the folders' permissions", () => {
     expect(notices).toEqual([`Fieldbook: waiting while Fieldbook prepares ${PROJECT} for the sandbox (the first time in a big folder takes a while)\n`])
     expect(refusal(() => waitForAccess(dir, [PROJECT], { read: () => 'failed Fieldbook could not give the sandbox what it needs.\n', now: () => 0, sleep: () => undefined, notice: () => undefined }))).toBe("Fieldbook could not give the sandbox what it needs. So the command was not run")
     clock = 0
-    expect(refusal(() => waitForAccess(dir, [PROJECT], { read: () => 'stale\n', now: () => clock, sleep: (ms) => (clock += ms), notice: () => undefined, waitMs: 1000 }))).toMatch(/did not finish preparing .* in 1 seconds/)
+    expect(refusal(() => waitForAccess(dir, [PROJECT], { read: () => 'stale\n', now: () => clock, sleep: (ms) => (clock += ms), notice: () => undefined, waitMs: 1000 }))).toMatch(/did not finish preparing .* in 1 seconds: no session of the agent began to run there/)
+    clock = 0
+    expect(refusal(() => waitForAccess(dir, [PROJECT], { read: () => 'pending\n', now: () => clock, sleep: (ms) => (clock += ms), notice: () => undefined, waitMs: 1000 }))).toMatch(/: it is still setting its permissions/)
+    // A further folder dsh lets commands write in has no marker: refused after a short wait, saying why.
+    clock = 0
+    const missing = (file: string): string => {
+      if (file === marker(PROJECT)) return 'ready\n'
+      throw new Error('ENOENT')
+    }
+    expect(refusal(() => waitForAccess(dir, [PROJECT, OTHER], { read: missing, now: () => clock, sleep: (ms) => (clock += ms), notice: () => undefined }))).toMatch(/has not prepared C:\\Users\\you\\other .* session's own folder only/)
+    expect(clock).toBe(30_000)
+    // Every folder looked at again after a wait: one that went stale meanwhile is waited for too.
+    clock = 0
+    const sequence: Record<string, string[]> = { [marker(PROJECT)]: ['ready', 'stale', 'ready'], [marker(OTHER)]: ['pending', 'ready', 'ready'] }
+    waitForAccess(dir, [PROJECT, OTHER], { read: (file) => `${sequence[file]?.shift() ?? 'ready'}\n`, now: () => clock, sleep: (ms) => (clock += ms), notice: () => undefined })
+    expect(clock).toBe(400)
   })
 })
 
