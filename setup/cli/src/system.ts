@@ -84,6 +84,7 @@ export function macosVersion(): string | undefined {
 
 /** The system in the person's words: "macOS 15.5", or Linux's own name ("Ubuntu 24.04.1 LTS"). */
 export function systemName(platform: NodeJS.Platform = process.platform, os: OsRelease = osRelease(), macos?: string): string {
+  if (platform === 'win32') return windowsVersionLine()
   if (platform === 'darwin') {
     const version = macos ?? macosVersion()
     return version === undefined ? 'macOS' : `macOS ${version}`

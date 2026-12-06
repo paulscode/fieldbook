@@ -697,7 +697,7 @@ async function writeReport(paths: FieldbookPaths, io: Io, found: Found): Promise
   const platform = io.platform ?? process.platform
   const lines = [
     `Fieldbook doctor ${VERSION}, ${new Date().toISOString()}`,
-    `System: ${systemName(platform, osRelease(), io.macosVersion)} on ${architectureName(process.arch)}${platform === 'darwin' ? '' : `, glibc ${glibcVersion() ?? 'none'}`}; Node ${process.versions.node}`,
+    `System: ${systemName(platform, osRelease(), io.macosVersion)} on ${architectureName(process.arch)}${platform === 'darwin' || platform === 'win32' ? '' : `, glibc ${glibcVersion() ?? 'none'}`}; Node ${process.versions.node}`,
     `Folders: data ${paths.dataDir}, config ${paths.configDir}, state ${paths.stateDir}, cache ${paths.cacheDir}, run ${paths.runDir}`,
     '',
     ...found.checks.flatMap((entry) => [`${entry.mark === 'ok' ? '✓' : entry.mark === 'warn' ? '!' : '✗'} ${entry.headline}`, ...entry.lines.map((line) => `    ${line}`)]),
