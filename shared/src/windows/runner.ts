@@ -16,16 +16,15 @@
 //   setup): read access for the group to Fieldbook's Node, dsh and this runner, and FILE_READ_ATTRIBUTES alone on each
 //   folder on the way to them in the profile, which Node's realpath looks at. Grants name the group by its SID, which
 //   an uninstall and a new install change: setup grants again each time.
-// - W3 (the session's ACLs): each project granted to WINDOWS_SANDBOX_GROUP (never to an account: the account's SID is
-//   one of the restricted token's, so a grant to it would let every project's commands write there) and to
-//   projectWriteSid, and labelled Low integrity, inheritably, through the API (which carries the label down as it does a
-//   DACL; icacls does not); the protected names denied to the group. A folder Windows does not let commands write in
-//   needs both.
-// - W3/W4 (the proxy on its fixed port): setup's filters let fieldbook-sandbox reach 127.0.0.1 on the port recorded in
-//   HKLM\SOFTWARE\Fieldbook\Sandbox (ProxyPort) and nothing else. The proxy must bind it exclusively
-//   (SO_EXCLUSIVEADDRUSE) and say when it cannot: while it is not listening, a command of fieldbook-sandboxnet (no
-//   filter) could take the port, and fieldbook-sandbox's commands would then reach that instead.
-// - W5: the patch's `sandbox` row and the supervisor take this command when setup chose it.
+// - W3 (the session's ACLs, acl.ts and project-access.ts): each project granted to WINDOWS_SANDBOX_GROUP (never to an
+//   account: the account's SID is one of the restricted token's, so a grant to it would let every project's commands
+//   write there) and to projectWriteSid, and labelled Low integrity, inheritably, through the API; the protected names
+//   denied to the group. The supervisor keeps a marker per folder that the runner waits on (`access`).
+// - W3 (the proxy on its fixed port, proxy/shared-port.ts): setup's filters let fieldbook-sandbox reach 127.0.0.1 on
+//   the port recorded in HKLM\SOFTWARE\Fieldbook\Sandbox (ProxyPort) and nothing else; every session's proxy is
+//   reached there, told apart by its secret, which the runner reads from the session's file in `proxy.portsDir`.
+// - W5: the patch's `sandbox` row and the supervisor take this command when setup chose it, with `access` and `proxy`;
+//   setup grants the reads (acl.ts readPlan) and re-applies the projects' grants (reapplyAccess) each run.
 import { createHash } from 'node:crypto'
 import { win32 } from 'node:path'
 import type { CommandsNetwork } from '../config.ts'
@@ -72,6 +71,12 @@ export interface WindowsRunnerOptions {
   readonly network: CommandsNetwork
   /** For `per-site` and `every-site`: the folder where the supervisor writes each session's proxy port and secret. */
   readonly proxy?: { readonly portsDir: string } | undefined
+  /**
+   * The folder of the supervisor's markers of the projects' permissions (project-access.ts: accessMarkersDir): each
+   * command waits until every folder it may write in is ready there. Without it, commands run whatever the folder's
+   * permissions are (W5 gives it wherever the supervisor keeps them).
+   */
+  readonly access?: { readonly dir: string } | undefined
 }
 
 /** Whether a sandbox script's options are the Windows runner's. */
@@ -121,6 +126,7 @@ export function windowsRunnerArgument(options: WindowsRunnerOptions): string {
     ['koffiFolder', options.koffiFolder],
     ['passwordFile', account.passwordFile],
     ...(proxied && options.proxy !== undefined ? [['proxy', options.proxy.portsDir] as [string, string]] : []),
+    ...(options.access !== undefined ? [['access', options.access.dir] as [string, string]] : []),
   ]
   for (const [name, path] of paths) if (!isPlainWindowsPath(path)) throw new Error(`windowsRunnerCommand: ${name} must be a plain absolute path (C:\\…).`)
   const value = {
@@ -132,6 +138,7 @@ export function windowsRunnerArgument(options: WindowsRunnerOptions): string {
     koffi: options.koffiFolder,
     network,
     ...(proxied && options.proxy !== undefined ? { proxy: { portsDir: options.proxy.portsDir } } : {}),
+    ...(options.access !== undefined ? { access: { dir: options.access.dir } } : {}),
   }
   return Buffer.from(JSON.stringify(value), 'utf8').toString('base64url')
 }

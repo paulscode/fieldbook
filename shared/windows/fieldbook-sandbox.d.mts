@@ -18,6 +18,7 @@ export interface RunnerOptions {
   koffi: string
   network: 'ask' | 'allow' | 'per-site' | 'every-site'
   proxy?: { portsDir: string }
+  access?: { dir: string }
 }
 export interface Stage2Payload {
   koffi: string
@@ -36,6 +37,13 @@ export declare function isSid(text: unknown): boolean
 export declare function quoteArgument(word: string): string
 export declare function commandLine(argv: readonly string[], limit?: number): string
 export declare function environmentBlock(environment: Record<string, string | undefined>): Buffer
+export declare const ACCESS_WAIT_MS: number
+export declare function readAccess(dir: string, folder: string, read?: (file: string) => string | undefined): 'ready' | 'pending' | 'stale' | 'missing' | { failed: string }
+export declare function waitForAccess(
+  dir: string,
+  writable: readonly string[],
+  facts?: { read?: (file: string) => string | undefined; sleep?: (ms: number) => void; now?: () => number; notice?: (line: string) => void; waitMs?: number },
+): void
 export declare function readProxy(portsDir: string, sessionId: string | undefined, read?: (file: string) => string | undefined): { port: number; secret: string } | undefined
 export declare function commandEnvironment(
   personal: Record<string, string | undefined>,

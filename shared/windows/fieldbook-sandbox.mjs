@@ -9,7 +9,9 @@
 // as the person:
 //
 // 1. Here, as the person: dsh's arguments are checked against exactly what dsh 0.2.2-rc.5 gives (anything else, and
-//    the command does not run); the account's password is read from the file the person's own process kept it in with
+//    the command does not run); each folder the command may write in must be ready, as the supervisor's marker for it
+//    says (shared/src/windows/project-access.ts: granted to the sandbox, labelled Low, each `.git` and protected name
+//    denied, looked through again since the last turn), and the command waits while it is not; the account's password is read from the file the person's own process kept it in with
 //    DPAPI (CryptUnprotectData: only the person's account can read it back); a desktop for the second stage is made in
 //    the window station Windows names after the person's logon (not the one on the screen), for the person and the
 //    sandbox accounts' group; a job that kills everything in it when this program ends, with the user-interface limits
@@ -117,7 +119,7 @@ export function decodeOptions(text) {
     fail("its options cannot be read, so the command was not run")
   }
   if (options === null || typeof options !== 'object' || options.v !== 1) fail('its options are not ones it knows, so the command was not run')
-  const { account, group, passwordFile, node, koffi, network, proxy } = options
+  const { account, group, passwordFile, node, koffi, network, proxy, access } = options
   if (typeof account !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$/.test(account)) fail('the sandbox account in its options is not a plain account name, so the command was not run')
   if (typeof group !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(group)) fail('the group of the sandbox accounts in its options is not a plain group name, so the command was not run')
   for (const [name, value] of [['passwordFile', passwordFile], ['node', node], ['koffi', koffi]]) {
@@ -126,7 +128,8 @@ export function decodeOptions(text) {
   if (!['ask', 'allow', 'per-site', 'every-site'].includes(network)) fail('the network setting in its options is not one it knows, so the command was not run')
   const proxied = network === 'per-site' || network === 'every-site'
   if (proxied && (proxy === null || typeof proxy !== 'object' || !isPlainWindowsPath(proxy.portsDir))) fail('per-site and every-site need the folder of the proxy ports, so the command was not run')
-  return { account, group, passwordFile, node, koffi, network, ...(proxied ? { proxy: { portsDir: proxy.portsDir } } : {}) }
+  if (access !== undefined && (access === null || typeof access !== 'object' || !isPlainWindowsPath(access.dir))) fail("the folder of the projects' permissions in its options is not a plain absolute path, so the command was not run")
+  return { account, group, passwordFile, node, koffi, network, ...(proxied ? { proxy: { portsDir: proxy.portsDir } } : {}), ...(access !== undefined ? { access: { dir: access.dir } } : {}) }
 }
 
 /** dsh's own arguments before `--`, for read-only and workspace-write (sandbox-local's bwrapProfileArgs at rc.5). */
@@ -307,6 +310,58 @@ export function readProxy(portsDir, sessionId, read = (file) => {
   const match = typeof text === 'string' ? /^([1-9][0-9]{0,4}) ([0-9a-f]{64})(?:[ \r\n]|$)/.exec(text) : null
   if (match === null || Number(match[1]) > 65535) return undefined
   return { port: Number(match[1]), secret: match[2] }
+}
+
+/** How long a command waits for its folder's permissions: the first grant of a big folder takes a while (project-access.ts). */
+export const ACCESS_WAIT_MS = 5 * 60_000
+
+/**
+ * What the supervisor's marker says of a folder's permissions (project-access.ts), in the folder of markers, by the
+ * folder's SID: `ready`, `pending`, `stale`, `missing` (no marker), or `{ failed }` with why.
+ */
+export function readAccess(dir, folder, read = (file) => {
+  if (!lstatSync(file).isFile()) return undefined
+  return readFileSync(file, 'utf8')
+}) {
+  let text
+  try {
+    text = read(win32.join(dir, projectWriteSid(folder)))
+  } catch {
+    return 'missing'
+  }
+  if (typeof text !== 'string') return 'missing'
+  const line = text.split(/\r?\n/)[0] ?? ''
+  if (line === 'ready' || line === 'pending' || line === 'stale') return line
+  if (line.startsWith('failed ')) return { failed: line.slice('failed '.length) }
+  return 'missing'
+}
+
+/**
+ * Wait until every folder commands may write in is ready, as the supervisor says: it looks each through for a `.git`
+ * made since the last turn, and grants a folder the first time (its first command waits for that). A folder whose
+ * permissions could not be set, or that does not become ready in time, and the command is not run.
+ */
+export function waitForAccess(dir, writable, { read, sleep = sleepFor, now = Date.now, notice = (line) => process.stderr.write(line), waitMs = ACCESS_WAIT_MS } = {}) {
+  const until = now() + waitMs
+  let told = false
+  for (const folder of writable) {
+    for (;;) {
+      const state = readAccess(dir, folder, read)
+      if (state === 'ready') break
+      if (typeof state === 'object') fail(`${state.failed} So the command was not run`)
+      if (now() >= until) fail(`Fieldbook did not finish preparing ${folder} for the sandbox in ${String(Math.round(waitMs / 1000))} seconds (is the agent's supervisor running?), so the command was not run`)
+      if (!told) {
+        notice(`Fieldbook: waiting while Fieldbook prepares ${folder} for the sandbox (the first time in a big folder takes a while)\n`)
+        told = true
+      }
+      sleep(200)
+    }
+  }
+}
+
+/** Sleep, the thread held (the runner does nothing else meanwhile). */
+function sleepFor(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
 /**
@@ -836,6 +891,7 @@ export function runner(argv, { environment = process.env, cwd = process.cwd(), s
   const { writable, command } = parseDshArguments(rest)
   if (!isPlainWindowsPath(cwd)) fail("the command's folder is not a plain absolute path, so the command was not run")
   if (!isPlainWindowsPath(script)) fail("the runner's own path is not a plain absolute path, so the command was not run")
+  if (options.access !== undefined) waitForAccess(options.access.dir, writable)
   let proxy
   if (options.proxy !== undefined) {
     proxy = readProxy(options.proxy.portsDir, lookup(environment, 'DSH_SESSION_ID'))

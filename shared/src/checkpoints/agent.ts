@@ -41,6 +41,14 @@ export interface AgentCheckpointsOptions {
   readonly log: (line: string) => void
   /** The watch for a `.git` a command plants in a session's folder: its options besides those given here. */
   readonly nestedGit?: Omit<NestedGitGuardOptions, 'log' | 'jobsIn'>
+  /**
+   * Told too when each session (a subagent too) begins to run, and stops, with its folder as dsh gives it: the Windows
+   * sandbox's project permissions follow these (windows/project-access.ts).
+   */
+  readonly sessions?: {
+    started(cwd: string, sessionId: string, how: { readonly fullAccess: boolean }): void
+    stopped(cwd: string, sessionId: string): void
+  }
 }
 
 export class AgentCheckpoints {
@@ -126,8 +134,14 @@ export class AgentCheckpoints {
         realFolder: (folder) => realFolder(folder),
         log: this.#options.log,
         running: {
-          started: (folder, sessionId, how) => this.nestedGit.sessionStarted(folder, sessionId, how),
-          stopped: (folder, sessionId) => this.nestedGit.sessionStopped(folder, sessionId),
+          started: (folder, sessionId, how) => {
+            this.#options.sessions?.started(how.cwd, sessionId, { fullAccess: how.fullAccess })
+            this.nestedGit.sessionStarted(folder, sessionId, how)
+          },
+          stopped: (folder, sessionId, cwd) => {
+            this.#options.sessions?.stopped(cwd, sessionId)
+            this.nestedGit.sessionStopped(folder, sessionId)
+          },
           turnEnded: (folder) => this.nestedGit.turnEnded(folder),
         },
       },

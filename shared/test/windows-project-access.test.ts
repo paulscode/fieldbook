@@ -1,0 +1,175 @@
+// The supervisor's keeper of the Windows sandbox's project permissions (src/windows/project-access.ts), with the
+// permissions in memory: the markers the runner waits on, the record, taking back. Windows' own side: test/windows/acl/.
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { aclText, parseSddl } from '../src/windows/acl.ts'
+import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
+import { accessMarkersDir, accessRecordFile, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess } from '../src/windows/project-access.ts'
+import { projectWriteSid } from '../src/windows/runner.ts'
+import { readAccess } from '../windows/fieldbook-sandbox.mjs'
+import { testFolder } from './test-folder.ts'
+
+const cleanup: (() => void)[] = []
+afterEach(() => {
+  for (const step of cleanup.splice(0)) step()
+})
+
+const PERSON = 'S-1-5-21-1-2-3-1003'
+const GROUP = 'S-1-5-21-1-2-3-1010'
+const PROJECT = 'C:\\Users\\you\\proj'
+const OTHER = 'C:\\Users\\you\\other'
+const BEFORE = `D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`
+
+function memoryBackend(initial: Record<string, string>, { failOn }: { failOn?: string } = {}): AclBackend & { readonly state: Map<string, string> } {
+  const state = new Map(Object.entries(initial))
+  return {
+    state,
+    async read(path) {
+      const text = state.get(path)
+      if (text === undefined) throw Object.assign(new Error(`no ${path}`), { code: 'ENOENT' })
+      return text
+    },
+    async write(path, change) {
+      if (path === failOn) throw new Error('Access is denied')
+      const now = parseSddl(state.get(path) ?? '')
+      const dacl = change.dacl ?? (now.dacl === null ? 'D:NO_ACCESS_CONTROL' : aclText('D', now.dacl))
+      const label = change.label ?? (now.label === undefined ? '' : aclText('S', now.label))
+      state.set(path, `${dacl}${label === 'S:' ? '' : label}`)
+    },
+  }
+}
+
+function keeper(backend: AclBackend, { scan, groupSid = GROUP }: { scan?: (folder: string) => Promise<ProjectScan>; groupSid?: string } = {}): { access: WindowsProjectAccess; stateDir: string; marker: (folder: string) => string | undefined; logs: string[] } {
+  const stateDir = mkdtempSync(join(testFolder(), 'fbwa-'))
+  cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }))
+  const logs: string[] = []
+  const access = new WindowsProjectAccess({
+    backend,
+    ids: async () => ({ groupSid, personSid: PERSON }),
+    stateDir,
+    log: (line) => logs.push(line),
+    realFolder: async (folder) => folder,
+    scan: scan ?? (async (folder) => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] })),
+  })
+  // The markers' folder as the runner reads it: by the folder's SID, in win32 terms, which is one file name here.
+  const marker = (folder: string): string | undefined => {
+    const file = join(accessMarkersDir(stateDir), projectWriteSid(folder))
+    return existsSync(file) ? readFileSync(file, 'utf8') : undefined
+  }
+  return { access, stateDir, marker, logs }
+}
+
+describe('WindowsProjectAccess', () => {
+  it('marks a folder pending while it grants it, ready once done, and stale when its last session stops; the runner reads the same marker', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access, stateDir, marker } = keeper(backend)
+    await access.open()
+    const started = access.started(PROJECT, 's1')
+    await started
+    expect(marker(PROJECT)).toBe('ready\n')
+    expect(backend.state.get(PROJECT)).toContain(`(A;OICI;0x1301bf;;;${projectWriteSid(PROJECT)})`)
+    expect(backend.state.get(`${PROJECT}\\.git`)).toContain(`(D;OICI;0x10156;;;${GROUP})`)
+    // The runner (on Windows, as the person) reads the same file by the folder's SID.
+    expect(readAccess(accessMarkersDir(stateDir), PROJECT, (file) => readFileSync(file.replaceAll('\\', '/').replace(/^.*\//, `${accessMarkersDir(stateDir)}/`), 'utf8'))).toBe('ready')
+    // A second session there: the folder stays ready while either runs.
+    await access.started(PROJECT, 's2')
+    await access.stopped(PROJECT, 's1')
+    expect(marker(PROJECT)).toBe('ready\n')
+    await access.stopped(PROJECT, 's2')
+    expect(marker(PROJECT)).toBe('stale\n')
+    // A stop it never heard start of changes nothing.
+    await access.stopped(PROJECT, 'unknown')
+    expect(marker(PROJECT)).toBe('stale\n')
+    const record = await readAccessRecord(accessRecordFile(stateDir))
+    expect(record.projects).toMatchObject([{ folder: PROJECT, ids: { groupSid: GROUP, personSid: PERSON, projectSid: projectWriteSid(PROJECT) } }])
+  })
+
+  it('marks every recorded folder stale when it opens: anything may have changed while no supervisor ran', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access, stateDir, marker } = keeper(backend)
+    await access.open()
+    await access.started(PROJECT, 's1')
+    expect(marker(PROJECT)).toBe('ready\n')
+    const again = new WindowsProjectAccess({ backend, ids: async () => ({ groupSid: GROUP, personSid: PERSON }), stateDir, log: () => undefined, realFolder: async (folder) => folder })
+    await again.open()
+    expect(marker(PROJECT)).toBe('stale\n')
+  })
+
+  it('marks a folder failed, with why, when a protected path cannot be denied, and says so to doctor', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE }, { failOn: `${PROJECT}\\.git` })
+    const { access, marker } = keeper(backend)
+    await access.open()
+    await access.started(PROJECT, 's1')
+    expect(marker(PROJECT)).toMatch(/^failed In C:\\Users\\you\\proj, Fieldbook could not protect .*\.git: Access is denied/)
+    expect(access.findings()).toMatchObject([{ code: 'windows-access-incomplete', warning: true }])
+    // The group cannot be found (setup undone): failed too.
+    const none = keeper(memoryBackend({ [OTHER]: BEFORE }))
+    const broken = new WindowsProjectAccess({ backend: memoryBackend({}), ids: async () => Promise.reject(new Error('no group')), stateDir: none.stateDir, log: () => undefined, realFolder: async (folder) => folder })
+    await broken.open()
+    await broken.started(OTHER, 's1')
+    expect(none.marker(OTHER)).toMatch(/^failed Fieldbook could not give the sandbox's accounts what they need in C:\\Users\\you\\other \(the sandbox's group or this folder could not be found \(no group\)\)/)
+    expect(broken.findings()).toMatchObject([{ code: 'windows-access-failed' }])
+  })
+
+  it('grants each folder once, and looks it through again at each start', async () => {
+    let scans = 0
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, [`${PROJECT}\\sub\\.git`]: BEFORE })
+    const { access } = keeper(backend, {
+      scan: async (folder) => {
+        scans += 1
+        return { paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }, ...(scans > 1 ? [{ path: `${folder}\\sub\\.git`, kind: 'git' as const, directory: true }] : [])], folders: 2, partial: false, unreadable: [] }
+      },
+    })
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.stopped(PROJECT, 's1')
+    expect(backend.state.get(`${PROJECT}\\sub\\.git`)).toBe(BEFORE)
+    await access.started(PROJECT, 's1')
+    expect(scans).toBe(2)
+    expect(backend.state.get(`${PROJECT}\\sub\\.git`)).toContain(`(D;OICI;0x10156;;;${GROUP})`)
+    expect(access.record.projects[0]?.protected.map((entry) => entry.path)).toEqual([`${PROJECT}\\.git`, `${PROJECT}\\sub\\.git`])
+  })
+
+  it('takes a forgotten folder back, its marker with it', async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE })
+    const { access, marker } = keeper(backend)
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.stopped(PROJECT, 's1')
+    expect(await access.forget(PROJECT)).toEqual([])
+    expect(backend.state.get(PROJECT)).toBe(BEFORE)
+    expect(backend.state.get(`${PROJECT}\\.git`)).toBe(BEFORE)
+    expect(marker(PROJECT)).toBeUndefined()
+    expect(access.record.projects).toEqual([])
+  })
+})
+
+describe('setup and uninstall', () => {
+  it("re-applies every recorded folder under the group's new SID with the reads, and uninstall takes all of it back", async () => {
+    const backend = memoryBackend({ [PROJECT]: BEFORE, [`${PROJECT}\\.git`]: BEFORE, 'C:\\Users\\you\\AppData': BEFORE, 'C:\\Users\\you\\AppData\\Local': BEFORE, 'C:\\Users\\you\\AppData\\Local\\Fieldbook': BEFORE, 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data': BEFORE, 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\data\\node': BEFORE })
+    const { access } = keeper(backend)
+    await access.open()
+    await access.started(PROJECT, 's1')
+    await access.settled()
+    const newGroup = 'S-1-5-21-1-2-3-2020'
+    const home = 'C:\\Users\\you'
+    const scan = async (folder: string): Promise<ProjectScan> => ({ paths: [{ path: `${folder}\\.git`, kind: 'git', directory: true }], folders: 1, partial: false, unreadable: [] })
+    const { record, failed } = await reapplyAccess(backend, access.record, { groupSid: newGroup, personSid: PERSON, home, readFolders: [`${home}\\AppData\\Local\\Fieldbook\\data\\node`], scan })
+    expect(failed).toEqual([])
+    for (const text of backend.state.values()) expect(text).not.toContain(GROUP)
+    expect(backend.state.get(PROJECT)).toContain(newGroup)
+    expect(backend.state.get(`${home}\\AppData`)).toContain(`(A;;0x80;;;${newGroup})`)
+    expect(record.reads).toHaveLength(5)
+    const removed = await removeAllAccess(backend, record)
+    expect(removed.failed).toEqual([])
+    expect(removed.record).toEqual({ v: 1, projects: [], reads: [] })
+    for (const text of backend.state.values()) expect(text).toBe(BEFORE)
+  })
+
+  it('writes markers the runner reads, and reads a record it cannot read as empty', async () => {
+    expect(markerText('ready')).toBe('ready\n')
+    expect(markerText({ failed: 'why\nnot' })).toBe('failed why not\n')
+    expect(await readAccessRecord('/nonexistent/windows-access.json')).toEqual({ v: 1, projects: [], reads: [] })
+  })
+})

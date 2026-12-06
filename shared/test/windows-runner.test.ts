@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 import {
   choosePowerShell, commandEnvironment, commandLine, decodeOptions, environmentBlock, FAILURE_STATUS, isPlainWindowsPath, isSid,
   cacheVariables, encodePayload, NAME, PAYLOAD_VARIABLE, parseDshArguments, profileVariables, projectWriteSid as runnerProjectSid, quoteArgument, readPayload, readProxy,
-  runner, RunnerError, stage2Environment, windowsPowerShell,
+  readAccess, runner, RunnerError, stage2Environment, waitForAccess, windowsPowerShell,
 } from '../windows/fieldbook-sandbox.mjs'
 import {
   isWindowsRunner, projectWriteSid, WINDOWS_FAILURE_SIGNATURES, WINDOWS_RUNNER_NAME, windowsKoffiFolder, windowsRunnerArgument, windowsRunnerCommand,
@@ -184,6 +184,57 @@ describe('command lines', () => {
     const block = environmentBlock({ b: '2', A: '1', 'C=D': 'x', '=C:': 'C:\\', E: 'a\0b', Path: 'C:\\x;C:\\é', PATH: 'C:\\other', a: 'lower' })
     expect(block.toString('utf16le')).toBe('A=1\0b=2\0Path=C:\\x;C:\\é\0\0')
     expect(environmentBlock({}).toString('utf16le')).toBe('\0')
+  })
+})
+
+describe("the folders' permissions", () => {
+  const dir = 'C:\\Users\\you\\AppData\\Local\\Fieldbook\\state\\windows-access'
+  const OTHER = 'C:\\Users\\you\\other'
+  const marker = (folder: string): string => `${dir}\\${runnerProjectSid(folder)}`
+
+  it("are given to the runner as the folder of the supervisor's markers, a plain path, or not at all", () => {
+    expect(decodeOptions(windowsRunnerArgument({ ...OPTIONS, access: { dir } }))).toMatchObject({ access: { dir } })
+    expect(decodeOptions(windowsRunnerArgument(OPTIONS))).not.toHaveProperty('access')
+    expect(() => windowsRunnerArgument({ ...OPTIONS, access: { dir: 'state\\windows-access' } })).toThrow(/access must be a plain absolute path/)
+    const good = JSON.parse(Buffer.from(windowsRunnerArgument(OPTIONS), 'base64url').toString('utf8')) as Record<string, unknown>
+    const encode = (value: object): string => Buffer.from(JSON.stringify(value)).toString('base64url')
+    for (const bad of [null, 'C:\\x', { dir: '..\\x' }]) expect(refusal(() => decodeOptions(encode({ ...good, access: bad })))).toMatch(/permissions/)
+  })
+
+  it("read each folder's marker by its SID: ready, pending, stale, failed with why, or missing", () => {
+    const files: Record<string, string> = { [marker(PROJECT)]: 'ready\n', [marker(OTHER)]: 'failed it could not\n' }
+    const read = (file: string): string => {
+      const text = files[file]
+      if (text === undefined) throw new Error('ENOENT')
+      return text
+    }
+    expect(readAccess(dir, PROJECT, read)).toBe('ready')
+    // The same folder, written in another case or with a final backslash: the same SID, the same marker.
+    expect(readAccess(dir, `${PROJECT.toUpperCase()}\\`, read)).toBe('ready')
+    expect(readAccess(dir, OTHER, read)).toEqual({ failed: 'it could not' })
+    expect(readAccess(dir, 'C:\\nowhere', read)).toBe('missing')
+    files[marker(PROJECT)] = 'pending\n'
+    expect(readAccess(dir, PROJECT, read)).toBe('pending')
+    files[marker(PROJECT)] = 'something else'
+    expect(readAccess(dir, PROJECT, read)).toBe('missing')
+  })
+
+  it('run a command at once in ready folders, wait while one is not, and refuse it where one failed or stays unready', () => {
+    let clock = 0
+    const states: string[] = ['missing', 'pending', 'pending', 'ready']
+    const notices: string[] = []
+    const read = (file: string): string => {
+      if (file === marker(OTHER)) return 'ready\n'
+      const next = states.shift() ?? 'ready'
+      if (next === 'missing') throw new Error('ENOENT')
+      return `${next}\n`
+    }
+    waitForAccess(dir, [OTHER, PROJECT], { read, now: () => clock, sleep: (ms) => (clock += ms), notice: (line) => notices.push(line) })
+    expect(clock).toBe(600)
+    expect(notices).toEqual([`Fieldbook: waiting while Fieldbook prepares ${PROJECT} for the sandbox (the first time in a big folder takes a while)\n`])
+    expect(refusal(() => waitForAccess(dir, [PROJECT], { read: () => 'failed Fieldbook could not give the sandbox what it needs.\n', now: () => 0, sleep: () => undefined, notice: () => undefined }))).toBe("Fieldbook could not give the sandbox what it needs. So the command was not run")
+    clock = 0
+    expect(refusal(() => waitForAccess(dir, [PROJECT], { read: () => 'stale\n', now: () => clock, sleep: (ms) => (clock += ms), notice: () => undefined, waitMs: 1000 }))).toMatch(/did not finish preparing .* in 1 seconds/)
   })
 })
 
