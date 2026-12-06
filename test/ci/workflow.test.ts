@@ -139,6 +139,9 @@ describe("the macOS job", () => {
     expect(scripts).toContain('test -x /usr/bin/sandbox-exec')
     expect(scripts).toMatch(/npx vitest run [^\n]*shared\/test\/seatbelt-runner\.test\.ts[^\n]*setup\/cli\/test\/seatbelt\.test\.ts/)
     expect(scripts).toContain('npx vitest run --config test/vitest.integration.config.ts shared/test/integration/seatbelt.test.ts')
+    // Undo and attaching through macOS's handle-relative calls, with koffi checked against the pin, required.
+    expect(scripts).toContain('npx vitest run shared/test/held/held.test.ts')
+    expect((macos?.steps ?? []).find((step) => (step.run ?? '').includes('scripts/test-koffi.mjs'))?.env).toEqual({ FIELDBOOK_REQUIRE_KOFFI: '1' })
     expect((macos?.steps ?? []).map((step) => step.uses)).toContain('./.github/actions/pinned-node')
     // The trustd experiment informs a decision and fails nothing.
     const experiment = (macos?.steps ?? []).find((step) => step.run === 'node scripts/macos-trustd-experiment.mjs') as (Step & { 'continue-on-error'?: boolean; if?: string }) | undefined

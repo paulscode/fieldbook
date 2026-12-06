@@ -549,6 +549,17 @@ jobs:
         run: |
           npx vitest run shared/test/seatbelt-runner.test.ts setup/cli/test/seatbelt.test.ts shared/test/nested-git.test.ts
           npx vitest run shared/test/proxy/network.test.ts -t 'on macOS'
+      # Undo's writes and the attach guard through macOS's handle-relative calls (openat and the others, with koffi at
+      # the pinned dsh's version, checked against pin/package-lock.json): what they do, an undo end to end with the git
+      # undo finds on this Mac, and the swap race (a folder on the way swapped for a link to outside, again and again):
+      # nothing written, removed or read outside. FIELDBOOK_REQUIRE_KOFFI makes a missing koffi a failure.
+      - name: Undo and attaching through macOS's handle-relative calls, and the swap race
+        env:
+          FIELDBOOK_REQUIRE_KOFFI: "1"
+        run: |
+          FIELDBOOK_TEST_KOFFI=$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi")
+          export FIELDBOOK_TEST_KOFFI
+          npx vitest run shared/test/held/held.test.ts
       - name: The profile enforced by macOS's sandbox
         run: npx vitest run --config test/vitest.integration.config.ts shared/test/integration/seatbelt.test.ts
       - name: The bootstrap's tests, with macOS's own tar, shasum and ps; the leftover processes, by ps
