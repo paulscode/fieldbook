@@ -175,6 +175,17 @@ describe('moveAside, through held folders, when a rename is refused', () => {
     expect(busy.tries()).toBe(4)
     const stuck = refusing('EBUSY', 1000)
     expect(await moveAside(project, 'a/.git', () => false, { method: stuck.method })).toMatchObject({ outcome: 'left', why: expect.stringMatching(/another program may have a file in it open \(EBUSY\)/) })
+    const held = refusing('EBUSY', 0)
+    const opening: NoFollowMethod = {
+      kind: 'nt',
+      files: {
+        ...(held.method as { files: HeldFiles }).files,
+        openFolder: () => {
+          throw heldError('EBUSY', 'in use')
+        },
+      },
+    }
+    expect(await moveAside(project, 'a/.git', () => false, { method: opening })).toMatchObject({ outcome: 'left', why: expect.stringMatching(/a folder on its way could not be opened \(EBUSY\)/) })
     const other = refusing('ENOSPC', 1000)
     expect(await moveAside(project, 'a/.git', () => false, { method: other.method })).toMatchObject({ outcome: 'left', why: expect.stringMatching(/^It could not be moved: ENOSPC/) })
     expect(other.tries()).toBe(1)

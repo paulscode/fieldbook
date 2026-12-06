@@ -428,9 +428,13 @@ async function moveAsideHeld(files: HeldFiles, folder: string, parts: readonly s
     try {
       held.push(files.openTop(folder))
       for (const part of parts) held.push(files.openFolder(held.at(-1) as HeldHandle, part))
-    } catch {
+    } catch (error) {
+      const code = codeOf(error)
       // Gone, or a folder on the way is a link or a junction now: nothing of the project's to move there.
-      return { outcome: 'gone' }
+      if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR' || code === 'EINVAL') return { outcome: 'gone' }
+      // Held by another program in a way that keeps it from being held (on Windows, open for removal): said, and tried
+      // again while the folder is watched, never taken for gone.
+      return { outcome: 'left', identity: undefined, why: `It could not be moved: a folder on its way could not be opened (${code ?? 'error'}). Fieldbook tries again while it watches the folder.` }
     }
     const parent = held.at(-1) as HeldHandle
     const path = join(folder, ...parts, name)
