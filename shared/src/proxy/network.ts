@@ -40,6 +40,8 @@ import { proxySocketsDir } from '../agent/install.ts'
 import { NetworkPolicy } from './policy.ts'
 import type { ProxyMode, SessionInfo } from './policy.ts'
 import { SessionProxy } from './server.ts'
+import type { SessionProxyOptions } from './server.ts'
+import { SharedProxyPort } from './shared-port.ts'
 import { normalHost, siteKey } from './sites.ts'
 import type { Site } from './sites.ts'
 import { makeOwnFolder } from '../own-folders.ts'
@@ -60,9 +62,16 @@ export interface AgentNetworkOptions {
    * How a session's commands reach its proxy: `socket` (Linux, the default), a unix socket in the proxy folder that the
    * sandbox script mounts into each command; `loopback` (macOS), a port of 127.0.0.1 for each session, written into a
    * file named by the session in the proxy folder with a secret of the session's that each request must carry, which the
-   * Seatbelt script reads and allows that command alone.
+   * Seatbelt script reads and allows that command alone; `shared-loopback` (Windows), one fixed port of 127.0.0.1 for
+   * every session (sharedPort), told apart by each session's secret, in the same file.
    */
-  readonly transport?: 'socket' | 'loopback'
+  readonly transport?: 'socket' | 'loopback' | 'shared-loopback'
+  /**
+   * For `shared-loopback` (Windows): the one port of 127.0.0.1 every session's proxy is reached on, which setup's
+   * network filters let fieldbook-sandbox reach (shared-port.ts). Each session's file holds that port and the session's
+   * secret, as with `loopback`.
+   */
+  readonly sharedPort?: number | undefined
   /** The Outcrop server: no other port of it is reached through the proxy. */
   readonly server?: { readonly host: string; readonly port: number } | undefined
   /**
@@ -112,6 +121,11 @@ export class AgentNetwork {
   /** The Outcrop server's addresses as last found; `undefined` while none is known. */
   #serverAddresses: readonly string[] | undefined
   #serverTimer: NodeJS.Timeout | undefined
+  /** The listener on the shared port (`shared-loopback`), kept from the first attach until dispose. */
+  #shared: Promise<SharedProxyPort | undefined> | undefined
+  /** Why the shared port could not be listened on, the last time it was tried. */
+  #sharedProblem: Error | undefined
+  #sharedTriedAt = 0
 
   constructor(options: AgentNetworkOptions) {
     this.#options = options
@@ -143,6 +157,7 @@ export class AgentNetwork {
     const attached = ++this.#attached
     this.#gateway = gateway
     await this.#prepareFolder()
+    if (this.#options.transport === 'shared-loopback') await this.#sharedListener()
     await this.refreshServer()
     if (this.#serverTimer === undefined && this.#options.server !== undefined && isIP(this.#options.server.host) === 0) {
       this.#serverTimer = setInterval(() => void this.refreshServer(), this.#options.serverRefreshMs ?? 60_000)
@@ -174,7 +189,7 @@ export class AgentNetwork {
       const path = join(this.#dir, name)
       const found = await lstat(path).catch(() => undefined)
       // A port file of an earlier supervisor's, whose proxy is gone: a session's name, holding nothing but a number.
-      const stalePort = this.#options.transport === 'loopback' && found?.isFile() === true && SESSION_SOCKET_NAME.test(name) && found.size <= 80
+      const stalePort = this.#options.transport !== undefined && this.#options.transport !== 'socket' && found?.isFile() === true && SESSION_SOCKET_NAME.test(name) && found.size <= 80
       if (found?.isSocket() === true || stalePort) await rm(path, { force: true }).catch(() => undefined)
     }
   }
@@ -242,7 +257,13 @@ export class AgentNetwork {
     const closing = this.#closing.get(sessionId) ?? Promise.resolve()
     const listening = { sessionId, policy: this.policy, connect: this.#options.connect, limits: this.#options.limits, log: this.#options.log }
     const opening: Promise<SessionProxy | undefined> = closing
-      .then(() => (this.#options.transport === 'loopback' ? this.#listenLoopback(path, listening) : SessionProxy.listen({ socketPath: path, ...listening })))
+      .then(() =>
+        this.#options.transport === 'loopback'
+          ? this.#listenLoopback(path, listening)
+          : this.#options.transport === 'shared-loopback'
+            ? this.#listenShared(path, listening)
+            : SessionProxy.listen({ socketPath: path, ...listening }),
+      )
       .then(
         async (proxy) => {
           // Closed meanwhile (dsh went, or the session was closed): not kept open.
@@ -284,6 +305,59 @@ export class AgentNetwork {
     return proxy
   }
 
+  /**
+   * The listener on the shared port, listening from the first time it is asked for until dispose. One that could not
+   * listen is tried again when asked for at least ten seconds later; meanwhile there is none.
+   */
+  async #sharedListener(): Promise<SharedProxyPort | undefined> {
+    const port = this.#options.sharedPort
+    if (port === undefined) return undefined
+    const known = await this.#shared
+    if (known !== undefined) return known
+    const now = Date.now()
+    if (this.#shared !== undefined && now - this.#sharedTriedAt < 10_000) return undefined
+    this.#sharedTriedAt = now
+    const listening = SharedProxyPort.listen({ port, log: this.#options.log }).then(
+      (listener) => {
+        if (this.#sharedProblem !== undefined) this.#options.log(`network: the proxy listens on 127.0.0.1 port ${String(port)} now`)
+        this.#sharedProblem = undefined
+        return listener
+      },
+      (error: unknown) => {
+        this.#sharedProblem = error instanceof Error ? error : new Error(String(error))
+        this.#options.log(`network: the proxy could not listen, so commands have no network through it: ${messageOf(error)}`)
+        return undefined
+      },
+    )
+    this.#shared = listening
+    return listening
+  }
+
+  /** Why the shared port is not listened on, where it is not: for doctor (wording.ts's proxyPortTakenMessage). */
+  get sharedPortProblem(): Error | undefined {
+    return this.#sharedProblem
+  }
+
+  /**
+   * A session's proxy on the shared port: its secret registered with the listener, and its file written (mode 0600, in
+   * one step) for the runner. Taken back when the file cannot be written.
+   */
+  async #listenShared(file: string, listening: Omit<SessionProxyOptions, 'socketPath' | 'secret'>): Promise<SessionProxy> {
+    const listener = await this.#sharedListener()
+    if (listener === undefined) throw this.#sharedProblem ?? new Error("the proxy's port is not known")
+    const secret = randomBytes(32).toString('hex')
+    const proxy = SessionProxy.shared({ ...listening, secret, port: listener.port })
+    listener.add(secret, proxy)
+    try {
+      await writeFileAtomic(file, `${String(listener.port)} ${secret}\n`, { mode: 0o600, dirMode: 0o700 })
+    } catch (error) {
+      listener.remove(proxy)
+      await proxy.close()
+      throw error
+    }
+    return proxy
+  }
+
   /** Remove a loopback proxy's port file, where it still names that proxy's port (not one written since). */
   async #removePortFile(sessionId: string, proxy: SessionProxy | undefined): Promise<void> {
     if (proxy?.port === undefined) return
@@ -304,6 +378,7 @@ export class AgentNetwork {
         const open = await proxy
         // The port file first, so that no command is given a port nobody listens on, or another program will.
         await this.#removePortFile(sessionId, open)
+        if (open !== undefined) (await this.#shared)?.remove(open)
         await open?.close()
       })
       .catch(() => undefined)
@@ -348,6 +423,9 @@ export class AgentNetwork {
     if (this.#serverTimer !== undefined) clearInterval(this.#serverTimer)
     this.#serverTimer = undefined
     await this.detach()
+    const shared = await this.#shared
+    this.#shared = undefined
+    await shared?.close()
     this.policy.close()
   }
 

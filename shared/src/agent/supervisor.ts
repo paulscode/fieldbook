@@ -84,6 +84,11 @@ import { clearStoppedOnPurpose } from './stopped.ts'
 import { AgentCheckpoints } from '../checkpoints/agent.ts'
 import { throughProxy } from '../config.ts'
 import { isSeatbeltRunner } from '../seatbelt-runner.ts'
+import { currentUserSid, localGroupSid, nativeAclBackend } from '../windows/acl-native.ts'
+import { WindowsProjectAccess } from '../windows/project-access.ts'
+import { readWindowsProxyPort } from '../windows/proxy-port.ts'
+import { isWindowsRunner, WINDOWS_SANDBOX_GROUP } from '../windows/runner.ts'
+import { PROXY_PORT_UNKNOWN_MESSAGE } from '../windows/wording.ts'
 import { AgentNetwork, networkHandlers } from '../proxy/network.ts'
 import type { AgentNetworkOptions } from '../proxy/network.ts'
 import { makeOwnFolder } from '../own-folders.ts'
@@ -308,11 +313,13 @@ class Supervisor {
     )
   })
   /** The warnings of the last checks that passed: of dsh's home and its dump, and of the running dsh. */
-  #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[]; readonly nestedGit: readonly CheckFinding[] } = { home: [], running: [], nestedGit: [] }
+  #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[]; readonly nestedGit: readonly CheckFinding[]; readonly windowsAccess: readonly CheckFinding[] } = { home: [], running: [], nestedGit: [], windowsAccess: [] }
   /** Undo's snapshots of each session's folder, taken as its turns begin and end (PLAN §4.6). */
   readonly #checkpoints: AgentCheckpoints
   /** The network proxy for the commands, with "Ask per site" and "Every site"; kept from one start of dsh to the next. */
   #network: AgentNetwork | undefined
+  /** The Windows sandbox's permissions on the folders sessions run in (windows/project-access.ts); Windows' runner only. */
+  #windowsAccess: WindowsProjectAccess | undefined
 
   constructor(options: ServeAgentOptions) {
     this.#options = options
@@ -326,6 +333,13 @@ class Supervisor {
         ...options.nestedGit,
         off: options.nestedGit?.off === true || process.platform === 'win32',
         warnings: (warnings) => this.#takeWarnings('nestedGit', warnings),
+      },
+      // Windows: each folder a session runs in is granted to the sandbox, and looked through before each turn.
+      sessions: {
+        started: (cwd, sessionId, how) => {
+          if (!how.fullAccess) void this.#windowsAccess?.started(cwd, sessionId)
+        },
+        stopped: (cwd, sessionId) => void this.#windowsAccess?.stopped(cwd, sessionId),
       },
     })
     this.#idleMs = options.idleMs ?? 10 * 60_000
@@ -611,6 +625,8 @@ class Supervisor {
     // check refuses that came while dsh started stops it now.
     this.#homeWatch?.startChecks()
     if (this.#nameFindings.length > 0) void this.#haltDsh('failed', NAME_REFUSED, [...this.#nameFindings])
+    // On Windows, before the turns are followed: the folders' permissions follow them.
+    await this.#prepareWindowsAccess(prepared)
     // The turns of every session, followed from now on through this supervisor's own client, for the checkpoints.
     void this.#checkpoints.attach(gateway)
     this.#checkpoints.startPruning()
@@ -730,14 +746,14 @@ class Supervisor {
 
   /** Every warning the last checks that passed found. */
   get #allWarnings(): readonly CheckFinding[] {
-    return [...this.#warnings.home, ...this.#warnings.running, ...this.#warnings.nestedGit]
+    return [...this.#warnings.home, ...this.#warnings.running, ...this.#warnings.nestedGit, ...this.#warnings.windowsAccess]
   }
 
   /**
    * The warnings of a check that passed, of dsh's home and dump or of the running dsh: kept for the status answer and
    * agent.json, and logged when new.
    */
-  #takeWarnings(source: 'home' | 'running' | 'nestedGit', findings: readonly CheckFinding[]): void {
+  #takeWarnings(source: 'home' | 'running' | 'nestedGit' | 'windowsAccess', findings: readonly CheckFinding[]): void {
     const key = (finding: CheckFinding): string => `${finding.code}\0${finding.message}`
     const warnings = [...new Map(findings.filter((finding) => finding.warning === true).map((finding) => [key(finding), finding])).values()]
     const known = new Set(this.#allWarnings.map(key))
@@ -947,6 +963,29 @@ class Supervisor {
   }
 
   /**
+   * Windows' runner: the keeper of the folders' permissions, made once (it reads its record and marks every folder
+   * stale: anything may have changed while no supervisor ran), with the sandbox group's SID and the person's.
+   */
+  async #prepareWindowsAccess(prepared: Prepared): Promise<void> {
+    const sandbox = prepared.sandbox
+    if (this.#windowsAccess !== undefined || sandbox === undefined || !isWindowsRunner(sandbox)) return
+    const koffi = sandbox.koffiFolder
+    const access = new WindowsProjectAccess({
+      backend: nativeAclBackend(koffi),
+      ids: async () => ({ groupSid: localGroupSid(koffi, sandbox.group ?? WINDOWS_SANDBOX_GROUP), personSid: currentUserSid(koffi) }),
+      stateDir: this.#options.paths.stateDir,
+      log: (line) => this.#log.note(line),
+      onFindings: (findings) => this.#takeWarnings('windowsAccess', findings),
+    })
+    try {
+      await access.open()
+      this.#windowsAccess = access
+    } catch (error) {
+      this.#log.note(`windows access: could not read the record of the folders' permissions, so commands wait until it can: ${messageOf(error)}`)
+    }
+  }
+
+  /**
    * The proxy for this start of dsh, where its sandbox script gives commands one: made again when the setting changed
    * since the last start (its answers go then), attached to the running dsh to hear of its sessions.
    */
@@ -958,12 +997,21 @@ class Supervisor {
       this.#network = undefined
     }
     if (wanted === undefined) return
+    // Windows: every session's proxy on the one port setup's filters let the sandbox reach, recorded by setup.
+    const windows = prepared.sandbox !== undefined && isWindowsRunner(prepared.sandbox)
+    const sharedPort = windows && this.#network === undefined ? await readWindowsProxyPort() : undefined
+    if (windows && this.#network === undefined && sharedPort === undefined) {
+      this.#log.note(`network: ${PROXY_PORT_UNKNOWN_MESSAGE}`)
+      return
+    }
     if (this.#network === undefined) {
       this.#network = new AgentNetwork({
         paths: this.#options.paths,
         mode: wanted,
-        // macOS's sandbox gives each session's commands a loopback port of its proxy, not a socket.
+        // macOS's sandbox gives each session's commands a loopback port of its proxy, not a socket; Windows', one port
+        // for every session.
         ...(prepared.sandbox !== undefined && isSeatbeltRunner(prepared.sandbox) ? { transport: 'loopback' as const } : {}),
+        ...(windows ? { transport: 'shared-loopback' as const, sharedPort } : {}),
         server: serverOf(prepared.config.server.url),
         log: (line) => this.#log.note(line),
         ...this.#options.network,
@@ -994,7 +1042,7 @@ class Supervisor {
 
   async #fail(message: string, findings: readonly CheckFinding[]): Promise<void> {
     // The failure's findings say all there is, warnings included.
-    this.#warnings = { home: [], running: [], nestedGit: [] }
+    this.#warnings = { home: [], running: [], nestedGit: [], windowsAccess: [] }
     this.#lastError = { message, findings, at: new Date().toISOString() }
     this.#log.note(`not running: ${message}`)
     for (const finding of findings) this.#log.note(`  ${finding.code}: ${finding.message}`)
@@ -1264,6 +1312,7 @@ class Supervisor {
     await this.#checkpoints.dispose().catch((error: unknown) => this.#log.note(`checkpoints: ${messageOf(error)}`))
     await this.#network?.dispose().catch((error: unknown) => this.#log.note(`network: ${messageOf(error)}`))
     this.#network = undefined
+    await this.#windowsAccess?.settled().catch(() => undefined)
     this.#gateway?.close()
     this.#gateway = undefined
     const child = this.#dsh

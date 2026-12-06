@@ -168,6 +168,35 @@ export class SessionProxy {
     return proxy
   }
 
+  /**
+   * A session's proxy that listens on nothing of its own, for Windows, where every session's proxy is reached on the one
+   * port setup's network filters let fieldbook-sandbox reach (shared-port.ts): that listener reads which session's
+   * secret a connection's first request carries, and hands the connection here (adopt). `port` is the shared port, as
+   * the session's file says it to the runner.
+   */
+  static shared(options: Omit<SessionProxyOptions, 'socketPath'> & { readonly secret: string; readonly port: number }): SessionProxy {
+    const proxy = new SessionProxy({ ...options, socketPath: '' })
+    proxy.#port = options.port
+    return proxy
+  }
+
+  /**
+   * Take a connection the shared listener accepted, with what it read of it put back: from here it is this session's,
+   * under its limits, and each request on it must still carry this session's secret.
+   */
+  adopt(socket: Socket): void {
+    if (this.#closing.signal.aborted) {
+      socket.destroy()
+      return
+    }
+    this.#server.emit('connection', socket)
+  }
+
+  /** Whether it was closed. */
+  get closed(): boolean {
+    return this.#closing.signal.aborted
+  }
+
   /** The loopback port it listens on, for one made by listenLoopback. */
   get port(): number | undefined {
     return this.#port
@@ -186,6 +215,7 @@ export class SessionProxy {
   /** Stop listening (the socket file goes), and close every connection at once. */
   async close(): Promise<void> {
     this.#closing.abort()
+    // One made by shared() never listened: its server closes at once, and says it was not running.
     const closed = new Promise<void>((resolve) => this.#server.close(() => resolve()))
     for (const socket of [...this.#clients, ...this.#upstreams]) socket.destroy()
     await closed
@@ -421,7 +451,7 @@ function connectionHeaders(value: string | string[] | undefined): Set<string> {
   return new Set(text.split(',').map((name) => name.trim().toLowerCase()).filter((name) => name !== ''))
 }
 
-const NOT_THIS_SESSION = "This is Fieldbook's proxy for one session's commands, and the request does not carry that session's secret."
+export const NOT_THIS_SESSION = "This is Fieldbook's proxy for one session's commands, and the request does not carry that session's secret."
 
 const STATUS_TEXT: Readonly<Record<number, string>> = { 400: 'Bad Request', 403: 'Forbidden', 407: 'Proxy Authentication Required', 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout' }
 
