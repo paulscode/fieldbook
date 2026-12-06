@@ -16,6 +16,8 @@ import { HELP, main } from '../src/main.ts'
 import { checkSandbox } from '../src/sandbox.ts'
 import type * as Sandbox from '../src/sandbox.ts'
 import type { SandboxFinding } from '../src/sandbox.ts'
+import { checkSeatbelt } from '../src/seatbelt.ts'
+import type * as Seatbelt from '../src/seatbelt.ts'
 
 // Setup's try of the sandbox (step 1): the real one, but where a test says what it finds, so that what that test sees
 // does not depend on whether this computer has a bwrap that works (CI's runners have none).
@@ -24,6 +26,12 @@ vi.mock('../src/sandbox.ts', async (importOriginal) => {
   return { ...real, checkSandbox: vi.fn(real.checkSandbox) }
 })
 const realCheckSandbox = (await vi.importActual<typeof Sandbox>('../src/sandbox.ts')).checkSandbox
+// And macOS's (setup tries it in place of bwrap's on a Mac), for the tests that say there is no sandbox.
+vi.mock('../src/seatbelt.ts', async (importOriginal) => {
+  const real = await importOriginal<typeof Seatbelt>()
+  return { ...real, checkSeatbelt: vi.fn(real.checkSeatbelt) }
+})
+const realCheckSeatbelt = (await vi.importActual<typeof Seatbelt>('../src/seatbelt.ts')).checkSeatbelt
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
 // Obviously not real.
@@ -68,9 +76,12 @@ describe('what setup decides', () => {
   it('says what changed in the setting, and why', () => {
     expect(networkChangeNote('allow', 'every-site')).toMatch(/"Every site" replaces/)
     expect(networkChangeNote('per-site', 'ask')).toMatch(/proxy cannot run in the sandbox here/)
-    // Asked for with --network: no reason given, the proxy's least of all.
-    expect(networkChangeNote('per-site', 'ask', true)).toBe('"Commands and the network" is now: commands have no network, and ask to run outside the sandbox when they need it ("Off").')
-    expect(networkChangeNote('ask', 'per-site', true)).not.toMatch(/new default|To keep "Off"/)
+    // The person's own choice, asked for with --network or kept from before: no reason given, the proxy's least of all.
+    expect(networkChangeNote('per-site', 'ask', 'asked')).toBe('"Commands and the network" is now: commands have no network, and ask to run outside the sandbox when they need it ("Off").')
+    expect(networkChangeNote('ask', 'per-site', 'asked')).not.toMatch(/new default|To keep "Off"/)
+    expect(networkChangeNote('ask', 'per-site', 'kept')).toBe('"Commands and the network" is now the setting you chose, which this computer\'s sandbox can give now: commands reach the network only through Fieldbook\'s proxy, which asks you for each site ("Ask per site").')
+    // "Every site" in place of "Allowed" says what it no longer gives, asked for or not.
+    for (const chosen of ['asked', 'kept', undefined] as const) expect(networkChangeNote('allow', 'every-site', chosen)).toMatch(/"Every site" replaces: .*desktop session.*ssh/)
     expect(networkChangeNote('ask', 'allow')).toMatch(/now "Allowed"/)
     expect(networkChangeNote('allow', 'ask')).toMatch(/no network again/)
     expect(networkChangeNote('ask', 'per-site')).toBe('"Commands and the network" is now "Ask per site", the new default: commands reach sites through Fieldbook\'s proxy, which asks you for each one. To keep "Off", run fieldbook setup --network off.')
@@ -190,6 +201,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
 
   afterEach(() => {
     vi.mocked(checkSandbox).mockImplementation(realCheckSandbox)
+    vi.mocked(checkSeatbelt).mockImplementation(realCheckSeatbelt)
     rmSync(root, { recursive: true, force: true })
   })
 
@@ -222,10 +234,24 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     expect(off.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands have no network/)
     // Without a sandbox, commands may use the network whatever was chosen, and setup says so; the choice is kept.
     vi.mocked(checkSandbox).mockResolvedValue(MISSING)
+    vi.mocked(checkSeatbelt).mockResolvedValue({ kind: 'missing', sandboxExec: undefined, unusable: {} })
     const none = io()
     expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token', '--network', 'off'], none)).toBe(EXIT.ok)
     expect(none.stdout).toMatch(/Would write config\.json: server http:\/\/127\.0\.0\.1:\d+, commands may use the network \("Allowed"\)/)
     expect(none.stdout).toContain('This computer\'s sandbox cannot give the setting you chose (off), which is kept for when it can; until then commands may use the network ("Allowed").')
+  })
+
+  it('says a setting asked for with --network as it is, with no reason of its own', async () => {
+    vi.mocked(checkSandbox).mockResolvedValue(WORKS)
+    // A setup of before, with "Ask per site" (the default), in a home of Fieldbook's.
+    const paths = fieldbookPaths({ FIELDBOOK_HOME: join(root, 'fb') })
+    await saveConfig(paths.configJson, defaultConfig(url))
+    mkdirSync(paths.dataDir, { recursive: true })
+    writeFileSync(join(paths.dataDir, 'made-folders'), '')
+    const off = io()
+    expect(await main(['setup', '--dry-run', '--server', url, '--token-file', 'token', '--network', 'off'], off)).toBe(EXIT.ok)
+    expect(off.stdout).toContain('"Commands and the network" is now: commands have no network, and ask to run outside the sandbox when they need it ("Off").')
+    expect(off.stdout).not.toMatch(/proxy cannot run in the sandbox here/)
   })
 
   /** The events a run with --events wrote on its stdout: every line one JSON object. */

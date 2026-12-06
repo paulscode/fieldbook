@@ -1221,7 +1221,7 @@ class Setup {
       }
     }
     if (chosen !== undefined && chosen !== network) report.note(`This computer's sandbox cannot give the setting you chose (${chosen === 'ask' ? 'off' : chosen}), which is kept for when it can; until then ${commandsNetworkWords(network)}.`)
-    else if (current !== undefined && current.options.commandsNetwork !== network) report.note(networkChangeNote(current.options.commandsNetwork, network, requested === network))
+    else if (current !== undefined && current.options.commandsNetwork !== network) report.note(networkChangeNote(current.options.commandsNetwork, network, chosen !== network ? undefined : requested === undefined ? 'kept' : 'asked'))
 
     const found = computer.sandbox
     // The sockets kept before stay, with those found now (socketsToKeep). They are not in the patch but in a file the
@@ -1709,11 +1709,15 @@ export function zprofileCommand(folder: string | undefined): string {
 }
 
 /**
- * What setup says when it changed the setting, from what it was to what it is now: why, unless it is what the person
- * asked for (`asked`, --network), which needs no reason.
+ * What setup says when it changed the setting, from what it was to what it is now: why, unless it is the person's own
+ * choice, asked for now with --network (`asked`) or kept from before in config.json and given now that the sandbox can
+ * (`kept`). "Every site" in place of "Allowed" always says what it no longer gives.
  */
-export function networkChangeNote(before: CommandsNetwork, now: CommandsNetwork, asked = false): string {
-  if (asked) return `"Commands and the network" is now: ${commandsNetworkWords(now)}.`
+export function networkChangeNote(before: CommandsNetwork, now: CommandsNetwork, chosen?: 'asked' | 'kept'): string {
+  if (before !== 'allow' || now !== 'every-site') {
+    if (chosen === 'asked') return `"Commands and the network" is now: ${commandsNetworkWords(now)}.`
+    if (chosen === 'kept') return `"Commands and the network" is now the setting you chose, which this computer's sandbox can give now: ${commandsNetworkWords(now)}.`
+  }
   if (now === 'allow') return 'The sandbox cannot keep commands off the network here, so "Commands and the network" is now "Allowed".'
   if (before === 'allow' && now === 'every-site') {
     return '"Commands and the network" was "Allowed", which "Every site" replaces: commands reach sites on the internet through Fieldbook\'s proxy, and no longer your desktop session or this computer\'s own services. A tool that ignores proxy settings (ssh, for one) asks to run outside the sandbox.'
