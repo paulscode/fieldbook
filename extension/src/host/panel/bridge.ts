@@ -7,6 +7,9 @@ import type { PanelState } from '../../shared/model.ts'
 /** How long changes are collected before they are sent: between 30 and 50 ms, as the design asks. */
 export const BATCH_MS = 40
 
+/** How long a view shown again is given for its new page to say ready before it is sent the whole state anyway. */
+export const SHOWN_WAIT_MS = 5000
+
 export interface BridgeOptions {
   /** Where the panel's messages go; `false` (or a rejection) when the page has gone. */
   readonly post: (message: HostMessage) => PromiseLike<boolean>
@@ -15,6 +18,7 @@ export interface BridgeOptions {
   /** A message from the panel that is not one Fieldbook sends: logged, never acted on. */
   readonly onRejected?: (message: unknown) => void
   readonly batchMs?: number
+  readonly shownWaitMs?: number
 }
 
 export class PanelBridge {
@@ -24,6 +28,7 @@ export class PanelBridge {
   #current: PanelState
   #seq = 0
   #timer: ReturnType<typeof setTimeout> | undefined
+  #shownTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(initial: PanelState, options: BridgeOptions) {
     this.#current = initial
@@ -93,10 +98,34 @@ export class PanelBridge {
   detach(): void {
     clearTimeout(this.#timer)
     this.#timer = undefined
+    clearTimeout(this.#shownTimer)
+    this.#shownTimer = undefined
     this.#sent = undefined
   }
 
+  /**
+   * The view was hidden: VS Code destroys a page it does not keep (this one is not kept), so nothing is sent until a
+   * page says ready. Patches sent meanwhile would reach the new page, when it loads, before its whole state.
+   */
+  hidden(): void {
+    this.detach()
+  }
+
+  /**
+   * The view was shown again. Its new page asks for the whole state when it loads (`ready`); in case VS Code kept the
+   * old page after all and no `ready` comes, the whole state is sent after SHOWN_WAIT_MS.
+   */
+  shown(): void {
+    if (this.attached || this.#shownTimer !== undefined) return
+    this.#shownTimer = setTimeout(() => {
+      this.#shownTimer = undefined
+      if (!this.attached) this.#sendState()
+    }, this.#options.shownWaitMs ?? SHOWN_WAIT_MS)
+  }
+
   #sendState(): void {
+    clearTimeout(this.#shownTimer)
+    this.#shownTimer = undefined
     clearTimeout(this.#timer)
     this.#timer = undefined
     this.#sent = this.#current

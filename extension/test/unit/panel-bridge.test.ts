@@ -97,4 +97,43 @@ describe("the host's end of the bridge", () => {
     expect(intents).toEqual([{ type: 'stop' }])
     expect(rejected).toHaveLength(1)
   })
+
+  it('sends nothing to a hidden view, and to a page made when it is shown again the whole state first, once', async () => {
+    const panel = fakePanel()
+    const bridge = new PanelBridge(BASE, { post: panel.post, onIntent: () => undefined })
+    bridge.receive({ type: 'ready' })
+    await vi.advanceTimersByTimeAsync(0)
+    bridge.hidden()
+    expect(bridge.attached).toBe(false)
+    bridge.update({ ...BASE, agent: { state: 'ready', dshVersion: '0.2.2-rc.5' } })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(panel.messages.map((message) => message.type)).toEqual(['state'])
+    // Shown: the new page loads and says ready; changes meanwhile are not patches it would get before its state.
+    bridge.shown()
+    bridge.update({ ...BASE, agent: { state: 'ready', dshVersion: '0.2.2-rc.6' } })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(panel.messages.map((message) => message.type)).toEqual(['state'])
+    bridge.receive({ type: 'ready' })
+    bridge.update({ ...BASE, agent: { state: 'ready', dshVersion: '0.2.2-rc.7' } })
+    await vi.advanceTimersByTimeAsync(10_000)
+    // The new page's messages: its whole state, then patches, and no second whole state from the wait.
+    expect(panel.messages.slice(1).map((message) => message.type)).toEqual(['state', 'patch'])
+    expect(panel.state).toEqual({ ...BASE, agent: { state: 'ready', dshVersion: '0.2.2-rc.7' } })
+  })
+
+  it('sends the whole state to a view shown again whose page says nothing (one VS Code kept)', async () => {
+    const panel = fakePanel()
+    const bridge = new PanelBridge(BASE, { post: panel.post, onIntent: () => undefined, shownWaitMs: 5000 })
+    bridge.receive({ type: 'ready' })
+    await vi.advanceTimersByTimeAsync(0)
+    bridge.hidden()
+    bridge.update({ ...BASE, agent: { state: 'ready', dshVersion: '0.2.2-rc.5' } })
+    bridge.shown()
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(panel.messages.map((message) => message.type)).toEqual(['state'])
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(panel.messages.map((message) => message.type)).toEqual(['state', 'state'])
+    expect(panel.state).toEqual({ ...BASE, agent: { state: 'ready', dshVersion: '0.2.2-rc.5' } })
+  })
+
 })
