@@ -53,7 +53,7 @@ export async function checkRunFolder(folder: string, facts: AccessFacts = {}): P
   const access = checkOwnerOnly(folder, status, 'exact', { platform, uid: owner })
   if (access.kind === 'refused') {
     if (status.uid !== owner) refuse(`belongs to another user (user ID ${status.uid})`, 'Remove it, or have it removed (Fieldbook makes the folder again), then try again.')
-    refuse(access.what, `Run chmod 700 ${folder}, then try again.`)
+    refuse(access.what, platform === 'win32' ? 'Remove it (Fieldbook makes the folder again, as yours alone), then try again.' : `Run chmod 700 ${folder}, then try again.`)
   }
   return access.kind === 'not-checked' ? access : { kind: 'ok' }
 }

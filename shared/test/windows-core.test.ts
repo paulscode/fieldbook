@@ -119,6 +119,8 @@ describe("who may reach Fieldbook's files, by their security", () => {
     expect(judgeWindowsSecurity(`O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;${PERSON})(A;OICIIO;FA;;;CO)`, PERSON)).toEqual({ kind: 'ok' })
     // A deny entry, and an entry that reads attributes alone (the sandbox's group, on the folders on the way).
     expect(judgeWindowsSecurity(`O:${PERSON}D:(D;;FA;;;WD)(A;;FA;;;${PERSON})(A;;0x80;;;${OTHER})`, PERSON)).toEqual({ kind: 'ok' })
+    // The computer's built-in Administrator account, as GitHub's runners list it on the profile's folders.
+    expect(judgeWindowsSecurity(`O:${PERSON}D:AI(A;OICIID;FA;;;LA)(A;OICIID;FA;;;S-1-5-21-1-2-3-500)(A;OICIID;FA;;;${PERSON})`, PERSON)).toEqual({ kind: 'ok' })
   })
 
   it('refuses one another account owns, may read or change, or that has no list at all', () => {
