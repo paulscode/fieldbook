@@ -515,14 +515,17 @@ function isInsideFolder(path: string, folder: string): boolean {
 function removeAfterExit(paths: readonly string[], thenIfEmpty: readonly string[]): void {
   const list = (items: readonly string[]): string => items.map((item) => `'${item.replace(/'/g, "''")}'`).join(', ')
   const script = [
-    // This process, and the cmd.exe of fieldbook.cmd where that started it (it reads the file after this ends).
-    `Wait-Process -Id ${String(process.pid)}, ${String(process.ppid)} -Timeout 60 -ErrorAction SilentlyContinue`,
+    // This process, and the cmd.exe of fieldbook.cmd where that started it (it reads the file after this ends); a minute
+    // at most each.
+    `foreach ($id in @(${String(process.pid)}, ${String(process.ppid)})) { try { $p = Get-Process -Id $id -ErrorAction Stop; if ($id -eq ${String(process.pid)} -or $p.ProcessName -eq 'cmd') { [void]$p.WaitForExit(60000) } } catch { } }`,
     'Start-Sleep -Milliseconds 500',
     `Remove-Item -LiteralPath ${list(paths)} -Recurse -Force -ErrorAction SilentlyContinue`,
     ...(thenIfEmpty.length === 0 ? [] : [`foreach ($f in @(${list(thenIfEmpty)})) { if ((Test-Path -LiteralPath $f) -and -not (Get-ChildItem -LiteralPath $f -Force)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }`]),
   ].join('\n')
   const powershell = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  spawn(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+  // Through cmd's start: a Windows PowerShell started detached straight from Node does not run at all (seen on the VM).
+  const cmd = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'cmd.exe')
+  spawn(cmd, ['/d', '/c', 'start', '""', '/b', powershell, '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
 }
 
 /** The names in a folder, sorted; none when it is not there, or is not a folder. */
