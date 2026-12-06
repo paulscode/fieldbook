@@ -406,11 +406,17 @@ function serverWords(url: string, health: OutcropHealth): string {
   return `The server ${state}: ${url}, Outcrop (${facts})${url.startsWith('https://') ? ', over HTTPS' : ', over plain HTTP'}`
 }
 
-function statusWords(status: OutcropStatus): string {
-  const reads = status.speed.readsTokS
-  const writes = status.speed.writesTokS
+/** The preset and the speeds the server has measured; a speed it has not measured yet (none, or 0) is left out, not said as 0. */
+export function statusWords(status: OutcropStatus): string {
+  const measured = (speed: number | null): number | null => (speed === null || Math.round(speed) <= 0 ? null : Math.round(speed))
+  const reads = measured(status.speed.readsTokS)
+  const writes = measured(status.speed.writesTokS)
   const preset = status.engine.preset === null ? '' : `; preset ${status.engine.preset}`
-  const speeds = reads === null && writes === null ? '' : `; it reads about ${Math.round(reads ?? 0)} tokens a second and writes about ${Math.round(writes ?? 0)}`
+  const speeds =
+    reads !== null && writes !== null ? `; it reads about ${reads} tokens a second and writes about ${writes}`
+    : reads !== null ? `; it reads about ${reads} tokens a second (it has not measured how fast it writes yet)`
+    : writes !== null ? `; it writes about ${writes} tokens a second (it has not measured how fast it reads yet)`
+    : ''
   return `${preset}${speeds}`
 }
 

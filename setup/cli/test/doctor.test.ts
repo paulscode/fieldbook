@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { defaultConfig, extraSocketsOf, fieldbookPaths, markStoppedOnPurpose, parseStatus, readInstall, SANDBOX_EXEC, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
 import type { FieldbookConfig, FieldbookPaths, OutcropStatus } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { DOCTOR_HELP, runChecks, WEB_SCOPE_FIX, webScopeCheck } from '../src/commands/doctor.ts'
+import { DOCTOR_HELP, runChecks, statusWords, WEB_SCOPE_FIX, webScopeCheck } from '../src/commands/doctor.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
@@ -380,5 +380,19 @@ describe("doctor and web search's scope", () => {
     expect(missing?.mark).toBe('warn')
     expect(missing?.lines).toEqual([WEB_SCOPE_FIX])
     expect(WEB_SCOPE_FIX).toContain('fieldbook setup --pair --web-search on')
+  })
+})
+
+describe("doctor and the server's speeds", () => {
+  const status = (reads: number | null, writes: number | null): OutcropStatus => parseStatus({ engine: { state: 'ready', preset: 'speed' }, speed: { reads_tok_s: reads, writes_tok_s: writes } })
+
+  it('says only the speeds the server has measured, never "about 0"', () => {
+    expect(statusWords(status(198.4, 44))).toBe('; preset speed; it reads about 198 tokens a second and writes about 44')
+    expect(statusWords(status(76, null))).toBe('; preset speed; it reads about 76 tokens a second (it has not measured how fast it writes yet)')
+    expect(statusWords(status(76, 0))).toBe('; preset speed; it reads about 76 tokens a second (it has not measured how fast it writes yet)')
+    expect(statusWords(status(null, 40))).toBe('; preset speed; it writes about 40 tokens a second (it has not measured how fast it reads yet)')
+    expect(statusWords(status(0, 0.2))).toBe('; preset speed')
+    expect(statusWords(status(null, null))).toBe('; preset speed')
+    for (const [reads, writes] of [[76, null], [76, 0], [null, 40], [0, 0]] as const) expect(statusWords(status(reads, writes))).not.toMatch(/about 0\b/)
   })
 })

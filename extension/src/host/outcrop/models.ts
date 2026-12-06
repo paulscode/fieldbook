@@ -98,8 +98,8 @@ export function modelChoice(input: ModelChoiceInput): ModelChoice | undefined {
 
 /** The running model: its measured speeds, where the server has them. */
 function runningAbout(preset: OutcropPreset | undefined, status: OutcropStatus): string {
-  const reads = preset?.speed.readsTokS ?? status.speed.readsTokS
-  const writes = preset?.speed.writesTokS ?? status.speed.writesTokS
+  const reads = measured(preset?.speed.readsTokS ?? status.speed.readsTokS)
+  const writes = measured(preset?.speed.writesTokS ?? status.speed.writesTokS)
   if (reads !== null && writes !== null) return `Reads about ${figure(reads)} tokens a second, writes about ${figure(writes)}.`
   if (reads !== null) return `Reads about ${figure(reads)} tokens a second.`
   return writes !== null ? `Writes about ${figure(writes)} tokens a second.` : ''
@@ -115,8 +115,8 @@ function otherAbout(group: ModelGroup, target: OutcropPreset | undefined, runnin
   const keptNow = running?.keptReady ?? null
   if (kept !== null) figures.push(keptNow !== null && Math.abs(kept - keptNow) <= 1 ? 'keeps about as many conversations ready' : `keeps about ${kept} ${kept === 1 ? 'conversation' : 'conversations'} ready`)
   if (figures.length > 0) parts.push(`${upperFirst(figures.join('; '))}.`)
-  const reads = target?.speed.readsTokS ?? null
-  const writes = target?.speed.writesTokS ?? null
+  const reads = measured(target?.speed.readsTokS ?? null)
+  const writes = measured(target?.speed.writesTokS ?? null)
   if (reads !== null && writes !== null) parts.push(`Measured on this server: reads about ${figure(reads)} tokens a second, writes about ${figure(writes)}.`)
   return parts.join(' ')
 }
@@ -389,6 +389,11 @@ function tokens(count: number): string {
 }
 
 /** A speed as the status gives it (two significant figures): whole. */
+/** A speed the server has measured; none, or one that rounds to 0, is not measured yet and is left out rather than said as "about 0". */
+function measured(speed: number | null): number | null {
+  return speed === null || Math.round(speed) <= 0 ? null : speed
+}
+
 function figure(value: number): string {
   return Math.round(value).toLocaleString('en-US')
 }

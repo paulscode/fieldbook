@@ -81,6 +81,15 @@ describe('the Model section', () => {
     expect(choice?.models[1]).toMatchObject({ label: 'Dense', detail: 'dense', running: true, about: 'Reads about 110 tokens a second, writes about 27.' })
   })
 
+  it('leaves out a speed the server has not measured yet (none, or 0), never "about 0"', () => {
+    const unmeasured = (reads: number | null, writes: number | null) => modelChoice(input(status({ speed: { reads_tok_s: reads, writes_tok_s: writes }, presets: [{ ...SPEED, speed: { reads_tok_s: reads, writes_tok_s: writes } }, { ...DENSE, speed: { reads_tok_s: 110, writes_tok_s: 0 } }] })))
+    expect(unmeasured(76, null)?.models[0]?.about).toBe('Reads about 76 tokens a second.')
+    expect(unmeasured(76, 0)?.models[0]?.about).toBe('Reads about 76 tokens a second.')
+    expect(unmeasured(0, 40)?.models[0]?.about).toBe('Writes about 40 tokens a second.')
+    expect(unmeasured(0, 0)?.models[0]?.about).toBe('')
+    expect(unmeasured(76, 0)?.models[1]?.about).not.toContain('Measured on this server')
+  })
+
   it('says neutral words for a model Fieldbook does not know, and the figures it has', () => {
     const other = { ...DENSE, name: 'coder', model: 'qwen3.8-flash-next:coder', model_id: 'some-coder-9b', label: 'Coder', context: 131072, kept_ready: 6, speed: { reads_tok_s: null, writes_tok_s: null } }
     const choice = modelChoice(input(status({ presets: [SPEED, other] })))
