@@ -101,6 +101,12 @@ export function activate(context: vscode.ExtensionContext): FieldbookApi {
     },
     onVisibility: (shown) => {
       visible = shown
+      // Hidden, the page is gone (VS Code destroys a view's page it does not keep, and this one is not kept): nothing
+      // is sent to it until it says ready again. Patches sent meanwhile would reach the new page before its whole
+      // state, when it loads, and it would have to ask for that state again (a resync). Shown, it is sent the whole
+      // state at once, in case VS Code kept the page after all: a new page takes it as its first state.
+      if (!shown) bridge.detach()
+      else if (post !== undefined && !bridge.attached) bridge.receive({ type: 'ready' })
       state.host.setVisible(shown)
     },
     onView: (made) => environment.attachView(made),
