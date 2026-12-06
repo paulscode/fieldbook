@@ -14,6 +14,7 @@
 //   remove-all                    uninstall: everything recorded goes (what the accounts made becomes the person's)
 //   owners <folder>               who owns what in a folder, counted
 //   show <path>...                the DACL and label, as SDDL
+//   record                        what the record holds
 //   make-big <folder> <files>     a tree of that many files, a tenth of them in .git (W1's measure)
 // FBW3_GROUP_SID in the environment stands in for the group's SID (as after a new install).
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -111,6 +112,12 @@ switch (command) {
     console.log(`owners in ${rest[0] ?? ''}: ${[...counts].map(([sid, count]) => `${sid} ${String(count)}`).join(', ')}`)
     break
   }
+  case 'record': {
+    const record = await readAccessRecord(accessRecordFile(stateDir))
+    for (const project of record.projects) console.log(`record: ${project.real}: root [${project.root.join('')}] label ${JSON.stringify(project.label)} protected ${String(project.protected.length)} refreshed ${String(project.refreshedAt)}`)
+    console.log(`record: ${String(record.projects.length)} projects, ${String(record.reads.length)} read grants`)
+    break
+  }
   case 'show': {
     for (const path of rest) console.log(`${path}: ${await backend.read(path).catch((error: unknown) => `(${String(error)})`)}`)
     break
@@ -131,6 +138,6 @@ switch (command) {
     break
   }
   default:
-    console.log('commands: reads, start, stop, forget, reapply, remove-all, owners, show, make-big')
+    console.log('commands: reads, start, stop, forget, reapply, remove-all, owners, record, show, make-big')
     process.exitCode = 2
 }
