@@ -25,6 +25,8 @@ agent do. Three things work differently:
 - Linux on x86-64 or arm64, macOS 13.5 or newer (Apple silicon or Intel), or Windows 11 on x86-64 (Windows 10
   version 1809 or newer, and arm64, are expected to work and are not tested). On Windows the sandbox needs an
   administrator's permission once, during setup (see "On Windows" below).
+  **Windows is a preview.** Linux and macOS are supported; on Windows, setup, the sandbox and the panel work, but the
+  Windows sandbox has not yet passed an independent test of whether the agent's commands can get out of it. Until it has, do not rely on it to contain commands you would not run yourself.
 - VS Code 1.106 or newer, with the folder on this computer: remote folders (SSH, WSL, containers) are not supported
   yet.
 - An Outcrop server on your network, and a way to approve this computer there: its console, or a token made in it.

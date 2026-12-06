@@ -29,7 +29,7 @@ const CONTEXT = 'setup/cli/src/context.ts'
 const CONTEXT_LINE = /^export const VERSION = '([^']*)'$/m
 /** The documents that show the artifacts by name. test/vm/RESULTS.md is a record of past builds, and keeps its own. */
 const DOCUMENTS = ['README.md', 'setup/README.md', 'extension/README.md', 'test/vm/README.md', 'docs/guide.md']
-const ARTIFACT_NAMES = /fieldbook-setup-(\d[0-9A-Za-z.-]*?)-linux|fieldbook-(\d[0-9A-Za-z.-]*?)\.vsix/g
+const ARTIFACT_NAMES = /fieldbook-setup-(\d[0-9A-Za-z.-]*?)-(?:unix|windows)|fieldbook-(\d[0-9A-Za-z.-]*?)\.vsix/g
 
 const read = (repo, path) => readFileSync(join(repo, path), 'utf8')
 const readJson = (repo, path) => JSON.parse(read(repo, path))

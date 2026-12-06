@@ -1,8 +1,8 @@
 // Builds what a release carries, twice, and checks that both builds are the same bytes:
-//   fieldbook-setup-<version>-linux.tar.gz   the setup bundle for Linux and macOS (scripts/build-setup.mjs)
+//   fieldbook-setup-<version>-unix.tar.gz   the setup bundle for Linux and macOS (scripts/build-setup.mjs)
 //   fieldbook-setup-<version>-windows.zip    the same setup folder, for Windows
 //   fieldbook-<version>.vsix                 the extension (npm run package in extension/)
-//   SHA256SUMS                               all three, in sha256sum's format: sha256sum -c SHA256SUMS checks them
+//   SHA256SUMS                               the three, in sha256sum's format: sha256sum -c SHA256SUMS checks them
 // into dist/release/ (or --out DIR). Every copy of the version must agree first (scripts/version.mjs), and with --tag
 // the tag must be v<version>, with what a release needs besides (scripts/version.mjs --release). The .vsix's
 // dist/setup/ must be the bundle's folder, file for file.
@@ -49,7 +49,7 @@ if (problems.length > 0) fail(`the version disagrees:\n  ${problems.join('\n  ')
 const version = sourceVersion()
 if (tag !== undefined && tag !== `v${version}`) fail(`the tag is ${tag}, and the version ${version}: a release's tag is v<version>.`)
 
-const BUNDLE = `fieldbook-setup-${version}-linux.tar.gz`
+const BUNDLE = `fieldbook-setup-${version}-unix.tar.gz`
 const WINDOWS_BUNDLE = `fieldbook-setup-${version}-windows.zip`
 const VSIX = `fieldbook-${version}.vsix`
 const pinned = JSON.parse(readFileSync(at('pin', 'pin.json'), 'utf8')).pinned
@@ -75,7 +75,7 @@ function filesIn(folder) {
 
 const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex')
 
-/** One build of both into `folder`. */
+/** One build of the three into `folder`. */
 function build(folder) {
   rmSync(folder, { recursive: true, force: true })
   mkdirSync(folder, { recursive: true })
@@ -85,7 +85,7 @@ function build(folder) {
   run('npm', ['run', 'package', '--workspace', 'extension', '--', '--out', join(folder, VSIX)])
   writeFileSync(join(folder, VSIX), normaliseZipModes(readFileSync(join(folder, VSIX))))
   // The extension runs the bundle's setup: its copy must be the same, file for file.
-  const bundled = at('dist', `fieldbook-setup-${version}-linux`)
+  const bundled = at('dist', `fieldbook-setup-${version}-unix`)
   const carried = at('extension', 'dist', 'setup')
   const names = filesIn(bundled)
   const differ = [...new Set([...names, ...filesIn(carried)])].filter((path) => {

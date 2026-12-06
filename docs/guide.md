@@ -53,6 +53,8 @@ Contents:
   It is tested on GitHub's Windows runners (Windows Server 2025) and on a Windows 11 machine. You need an
   administrator's permission once, for the sandbox (see [Install on Windows](#on-windows)), and you must be signed in
   to Windows itself, with your password, PIN or face: not over SSH with a key alone.
+  **Windows is a preview.** Linux and macOS are supported; on Windows, setup, the sandbox and the panel work, but the
+  Windows sandbox has not yet passed an independent test of whether the agent's commands can get out of it. Until it has, do not rely on it to contain commands you would not run yourself.
 - **VS Code 1.106 or newer.** The folder you work on must be on this computer: remote folders (SSH, WSL, containers)
   are not supported yet.
 - **An Outcrop server** on your network, and a way to approve this computer there: you are signed in to its console,
@@ -87,7 +89,7 @@ yourself. (Once a release exists, you download them instead and skip this.)
 1. Install Node 24 (from nodejs.org, or your system's packages if they have version 24).
 2. Get this repository: `git clone https://github.com/paulscode/fieldbook`, then `cd fieldbook`.
 3. Run `npm ci` to fetch what the build needs.
-4. Run `npm run build:setup`. It makes the setup bundle, `dist/fieldbook-setup-0.1.0-linux.tar.gz`.
+4. Run `npm run build:setup`. It makes the setup bundle, `dist/fieldbook-setup-0.1.0-unix.tar.gz`.
 5. Run `npm run package --workspace extension`. It makes the extension, `extension/fieldbook-0.1.0.vsix`.
 
 To install the extension: in VS Code, open the Extensions view, click its "…" menu, choose **Install from VSIX…** and
@@ -131,8 +133,8 @@ terminal (see [The AppArmor fix](#the-apparmor-fix-ubuntu-2404-and-later)).
 ### From a terminal
 
 ```sh
-tar -xzf dist/fieldbook-setup-0.1.0-linux.tar.gz
-cd fieldbook-setup-0.1.0-linux
+tar -xzf dist/fieldbook-setup-0.1.0-unix.tar.gz
+cd fieldbook-setup-0.1.0-unix
 ./setup.sh --server YOUR-SERVER.local
 ```
 
@@ -196,7 +198,7 @@ What is different on Windows:
   sandbox's account; tools installed for everyone (in Program Files) work. Git Bash and its Unix tools (`bash.exe`,
   `sh.exe`, hooks run through `sh`) do not run in the sandbox; `git.exe` does.
 
-**On a Mac** the same bundle and the same `./setup.sh` work (the bundle's name still says `linux`; its contents are only
+**On a Mac** the same bundle and the same `./setup.sh` work (its contents are only
 text, so Gatekeeper has nothing to check). Setup takes the Node for your Mac's processor, Apple silicon or Intel, also
 from a terminal running under Rosetta, and checks macOS's own sandbox (below). Its folders are the same as on Linux:
 `~/.local/share/fieldbook`, `~/.config/fieldbook`, `~/.local/state/fieldbook`, `~/.cache/fieldbook`, and the

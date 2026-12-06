@@ -8,11 +8,12 @@ runs on your own hardware. It configures dsh to talk to that server and nothing 
 agent starts. It has two parts:
 
 - **Setup** (`setup/`): installs a pinned copy of DeepSeek Harness, connects it to your Outcrop server, checks it, and
-  adds the `fieldbook` command. Linux and macOS; Windows later.
+  adds the `fieldbook` command. Linux, macOS and Windows.
 - **The VS Code extension** (`extension/`): a chat panel in VS Code's secondary side bar, beside Chat and Claude Code.
   It works on the folder you have open, and keeps a history of sessions you can reopen and continue.
 
-**Status:** early, and not released yet. Setup and the extension work on Linux and macOS; Windows comes later.
+**Status:** early, and not released yet. Linux and macOS are supported. **Windows is a preview:** setup, the sandbox and
+the extension work there and are tested on Windows 11 and GitHub's Windows runners, but the Windows sandbox has not yet passed an independent test of whether the agent's commands can get out of it. Until it has, do not rely on it to contain commands you would not run yourself.
 
 It is for people who run an Outcrop server at home (often on StartOS) and use VS Code: when a cloud allowance has run
 out, when a task does not need a frontier model, or when the project should not leave your network. It sits beside
@@ -29,6 +30,8 @@ from its speed.
 - Linux on x86-64 or arm64, with glibc 2.28 or newer. Tested on Ubuntu 24.04, Debian 12 and Fedora 45, and earlier on
   Ubuntu 22.04 and Debian 13.
 - Or macOS 13.5 or newer, on Apple silicon or Intel. Tested on GitHub's macOS runners (Apple silicon).
+- Or Windows 11 on x86-64, signed in to Windows itself (not over SSH with a key alone), with an administrator's
+  permission once for the sandbox. Tested on GitHub's Windows runners and a Windows 11 machine.
 - An Outcrop server on your network, where you can approve this computer (pairing, in its console or with `outcrop
   pair`), or a token for it made in the console under Tokens.
 - 1.5 GB free, and `curl` or `wget`, `tar`, `xz` and `sha256sum` (on a Mac, `curl`, `tar` and `shasum`, which every
@@ -41,11 +44,14 @@ Until there is a download address, build the release bundle from this repository
 
 ```sh
 npm ci && npm run build:setup
-tar -xzf dist/fieldbook-setup-0.1.0-linux.tar.gz && cd fieldbook-setup-0.1.0-linux
+tar -xzf dist/fieldbook-setup-0.1.0-unix.tar.gz && cd fieldbook-setup-0.1.0-unix
 ./setup.sh --server YOUR-SERVER.local
 ```
 
-It pairs this computer with the server (it shows a code; you approve it in the Outcrop console), or asks for a token
+On Windows, unpack `dist/fieldbook-setup-0.1.0-windows.zip` and run `setup.cmd --server YOUR-SERVER.local` in that
+folder; the guide's [On Windows](docs/guide.md#on-windows) says what is different there.
+
+Setup pairs this computer with the server (it shows a code; you approve it in the Outcrop console), or asks for a token
 (or give it with `--token-file FILE`); moves to the server's HTTPS once the fingerprint of its certificate authority is
 confirmed, never putting it in the system's store (`setup/README.md`, "HTTPS", says who then trusts it); installs everything in
 `~/.local/share/fieldbook`; and ends by asking your server a first question: "Your server answered in 24 s (the first question is the slow one)."

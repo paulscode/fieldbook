@@ -15,7 +15,8 @@ Windows.
   PowerShell 5.1 (every Windows 10 and 11 has it). It is tested end to end on GitHub's Windows runners (CI's
   `windows` job) and on a Windows 11 machine. The sandbox needs an administrator's permission once (one UAC prompt),
   Windows' Secondary Logon service not turned off, and a sign-in to Windows itself (with a password, PIN or face; not
-  over SSH with a key alone, where Windows cannot keep the sandbox accounts' passwords for you).
+  over SSH with a key alone, where Windows cannot keep the sandbox accounts' passwords for you). **Windows is a
+  preview:** its sandbox has not yet passed an independent test of whether the agent's commands can get out of it. Until it has, do not rely on it to contain commands you would not run yourself.
 - 1.5 GB free where Fieldbook's files go, and `curl` or `wget`, `tar`, `xz` and `sha256sum`; on macOS, `curl`, `tar`
   and `shasum`, which every Mac has.
 - Your Outcrop server's name (the one in its console's address), and a way to approve this computer there: pairing
@@ -32,8 +33,8 @@ Until there is a download address, the release bundle is built from this reposit
 ```sh
 npm ci
 npm run build:setup
-tar -xzf dist/fieldbook-setup-0.1.0-linux.tar.gz
-cd fieldbook-setup-0.1.0-linux
+tar -xzf dist/fieldbook-setup-0.1.0-unix.tar.gz
+cd fieldbook-setup-0.1.0-unix
 ./setup.sh --server YOUR-SERVER.local
 ```
 

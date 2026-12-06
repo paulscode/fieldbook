@@ -118,7 +118,7 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
     if (settings === undefined) return
     const built = spawnSync(process.execPath, [join(REPO, 'scripts', 'build-setup.mjs')], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`the build of the bundle failed: ${built.stderr}`)
-    bundle = join(REPO, 'dist', `fieldbook-setup-${VERSION}-linux`)
+    bundle = join(REPO, 'dist', `fieldbook-setup-${VERSION}-unix`)
     root = mkdtempSync(join(tmpdir(), 'fieldbook-setup-it-'))
     mkdirSync(join(home(), '.ssh'), { recursive: true, mode: 0o700 })
     writeFileSync(join(home(), '.profile'), '# the person\'s own\n')
@@ -306,7 +306,7 @@ describe.skipIf(PAIRING_SKIPPED !== undefined)(`fieldbook setup pairs with the t
     if (settings === undefined) return
     const built = spawnSync(process.execPath, [join(REPO, 'scripts', 'build-setup.mjs')], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`the build of the bundle failed: ${built.stderr}`)
-    bundle = join(REPO, 'dist', `fieldbook-setup-${VERSION}-linux`)
+    bundle = join(REPO, 'dist', `fieldbook-setup-${VERSION}-unix`)
     root = mkdtempSync(join(tmpdir(), 'fieldbook-pair-it-'))
     for (const which of ['paired', 'pasted']) {
       mkdirSync(join(root, which, 'home'), { recursive: true })
@@ -450,7 +450,7 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup against a hostile pairin
   beforeAll(async () => {
     const built = spawnSync(process.execPath, [join(REPO, 'scripts', 'build-setup.mjs')], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`the build of the bundle failed: ${built.stderr}`)
-    bundle = join(REPO, 'dist', `fieldbook-setup-${VERSION}-linux`)
+    bundle = join(REPO, 'dist', `fieldbook-setup-${VERSION}-unix`)
     root = mkdtempSync(join(tmpdir(), 'fieldbook-hostile-it-'))
     mkdirSync(join(root, 'home'))
     mkdirSync(join(fb(), 'data'), { recursive: true, mode: 0o700 })

@@ -1,4 +1,4 @@
-// Builds the release bundles: dist/fieldbook-setup-<version>-linux.tar.gz (for Linux and macOS) and
+// Builds the release bundles: dist/fieldbook-setup-<version>-unix.tar.gz (for Linux and macOS) and
 // dist/fieldbook-setup-<version>-windows.zip, each holding the setup folder (scripts/setup-folder.mjs: setup.sh,
 // setup.ps1 and setup.cmd, fieldbook.js, pin/, the licences and the README), and beside each its SHA-256, in
 // sha256sum's format. The folder is the same in both; the archive is the one each system unpacks by itself.
@@ -23,10 +23,10 @@ function fail(message) {
 
 let version
 let pin
-const name = () => `fieldbook-setup-${version}-linux`
+const name = () => `fieldbook-setup-${version}-unix`
 try {
   version = setupVersion()
-  ;({ pin } = makeSetupFolder(at('dist', `fieldbook-setup-${version}-linux`)))
+  ;({ pin } = makeSetupFolder(at('dist', `fieldbook-setup-${version}-unix`)))
 } catch (error) {
   fail(error instanceof Error ? error.message : String(error))
 }

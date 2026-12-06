@@ -34,14 +34,14 @@ a log folder under `--dir`; the last line says `PASSED` or `FAILED` and why. Its
   Or, to pair, a program that approves a code on the server (`--approve`); the share is still mounted. Pairing from
   the VM needs a server that takes `10.0.2.2` as one of its names (Outcrop's `gateway.hosts`), and, for its HTTPS, a
   certificate authority whose names include it.
-- The release bundle: `npm run build:setup` makes `dist/fieldbook-setup-<version>-linux.tar.gz`.
+- The release bundle: `npm run build:setup` makes `dist/fieldbook-setup-<version>-unix.tar.gz`.
 
 ## Running it
 
 ```sh
 npm run build:setup
 test/vm/run.sh --image ~/vm/noble-server-cloudimg-amd64.img --name ubuntu-24.04 \
-  --bundle dist/fieldbook-setup-0.1.0-linux.tar.gz \
+  --bundle dist/fieldbook-setup-0.1.0-unix.tar.gz \
   --share ~/fieldbook-tokens --token dev-stack-token --server http://10.0.2.2:18188 \
   --dir ~/vm/runs --expect-sandbox apparmor
 ```

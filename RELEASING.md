@@ -8,12 +8,17 @@ when you push a tag, and nothing is published until you approve it.
 
 | File | What it is |
 | --- | --- |
-| `fieldbook-setup-<version>-linux.tar.gz` | The setup bundle: `setup.sh`, the core `fieldbook.js`, the pin, the licences |
+| `fieldbook-setup-<version>-unix.tar.gz` | The setup bundle for Linux and macOS: `setup.sh`, the core `fieldbook.js`, the pin, the licences (and the Windows scripts, unused there) |
+| `fieldbook-setup-<version>-windows.zip` | The same setup folder in a zip, for Windows: `setup.cmd` and `setup.ps1` |
 | `fieldbook-<version>.vsix` | The extension, which carries the same setup in `dist/setup/` |
-| `SHA256SUMS` | The SHA-256 of both, in `sha256sum`'s format |
+| `SHA256SUMS` | The SHA-256 of the other three, in `sha256sum`'s format |
 
-`npm run release:artifacts` (`scripts/release-artifacts.mjs`) makes all three in `dist/release/`. It builds each
+The Linux and macOS bundle was named `-linux.tar.gz` before the Windows one came; no release was made under that name.
+
+`npm run release:artifacts` (`scripts/release-artifacts.mjs`) makes all four in `dist/release/`. It builds each
 twice and stops if the two builds differ by a byte, and checks that the `.vsix`'s setup is the bundle's, file for file.
+The zip is written by `scripts/zip-folder.mjs` (entries in order, the pin's date, fixed modes), so it is the same bytes
+on Linux as well: it is built on Linux, never on Windows.
 The same commit gives the same bytes on any Linux computer with the pinned Node (`pin/pin.json`), GNU tar and gzip:
 dates are the pin's date, entries are in order, modes and owners are fixed. CI runs it on every push.
 
@@ -71,8 +76,31 @@ dates are the pin's date, entries are in order, modes and owners are fixed. CI r
    audience `marketplace.visualstudio.com` and trades it for a short-lived credential (`vsce publish --oidc`, vsce
    4.1.1 from the lockfile). No token is stored. (Personal access tokens were retired on 2026-12-01.)
 
+## Windows is a preview
+
+Windows ships in the release (the zip, and the `.vsix` runs there), but as a **preview**: an independent test of
+whether the agent's commands can get out of the Windows sandbox, and the adversarial reviews of the Windows work, are
+still to come. The README, `docs/guide.md`, `extension/README.md` and `setup/README.md` each say so in one place, a
+paragraph beginning "**Windows is a preview**" (in the README, in its "Status" line). When the escape test has passed,
+change those four to say Windows is supported, and add a line to the changelog.
+
 ## Cutting a release
 
+0. **The checks that need a person,** on hardware CI does not have. Do them on the commit you mean to release, with
+   the bundles `npm run release:artifacts` makes from it, and fix or note what fails before going on:
+   - **Windows, the administrator prompt:** a standard (non-administrator) person's setup on a signed-in Windows 11
+     desktop, from a terminal and from the panel's **Install**: the UAC prompt answered with another administrator's
+     name and password (the sandbox is made), and answered **No** (setup carries on without the sandbox and says
+     "the administrator prompt was answered no"); `fieldbook doctor` after each; uninstall's own prompt. CI runs as an
+     administrator with no prompt, so only a person sees these.
+   - **Windows, in a real VS Code:** Install from the panel (Yes and No at the prompt), **Forget this folder** in
+     Privacy, **Run Doctor** opening a Windows PowerShell terminal, and PowerShell commands shown as PowerShell in the
+     panel's tool cards and approvals.
+   - **Windows, the firewall rules:** on a machine used for testing, that the count of Windows' firewall rules
+     (`(Get-NetFirewallRule | Measure-Object).Count`) is what it was before setup and uninstall: Fieldbook's setup and
+     uninstall add and remove only rules and filters of their own.
+   - **macOS on a real Mac:** CI tests on GitHub's macOS runners only; setup, a session with a command in the sandbox,
+     and Undo, on a Mac of your own.
 1. **Start from master with CI green.** `scripts/ci-local.sh` runs the light jobs here; the release runs the heavy ones.
 2. **The version**, three numbers (the Marketplace takes no pre-release such as `-rc.1`):
 
@@ -114,8 +142,8 @@ dates are the pin's date, entries are in order, modes and owners are fixed. CI r
 | `settings` | Stops the release unless the environment `release` has a required reviewer and lets only `v*` tags deploy | read Actions |
 | `artifacts` | Checks the version (every copy; on a tag, the tag, the changelog's date and the README), builds the artifacts twice and compares them, keeps them 30 days as the run's artifact `release-files` with the release's notes, and passes `SHA256SUMS` on | read the repository |
 | `rebuild` | The same build on another runner: its `SHA256SUMS` must be the same | read the repository |
-| `ci` | After `artifacts`, the gate: `ci.yml` with every job (checks, panel, integration with VS Code's tests and the contract tests, privacy, the clean-machine test on each distribution, macos: the macOS sandbox and setup on a Mac); arm64 stays on request. Its last job, `gate`, fails if any of them did not succeed | read the repository |
-| `draft` | After all four: fetches `release-files`, checks it against `SHA256SUMS`, and makes a **draft** release for the tag with the three files and the changelog's entry as its notes | read Actions; write to the repository's contents (releases) |
+| `ci` | After `artifacts`, the gate: `ci.yml` with every job (checks, panel, integration with VS Code's tests and the contract tests, privacy, the clean-machine test on each distribution, macos: the macOS sandbox and setup on a Mac, windows: setup end to end with its sandbox on Windows, vscode-windows: the extension in VS Code on Windows); arm64 stays on request. Its last job, `gate`, fails if any of them did not succeed | read the repository |
+| `draft` | After all four: fetches `release-files`, checks it against `SHA256SUMS`, and makes a **draft** release for the tag with the four files and the changelog's entry as its notes | read Actions; write to the repository's contents (releases) |
 | `marketplace` | After the draft, and your approval of `release`: fetches and checks the files, then the pinned Node and vsce (`scripts/vsce/`, `--ignore-scripts`), and `vsce publish --oidc` | read Actions; an OIDC token |
 | `open-vsx` | After the draft, and your approval of `release`: fetches and checks the files, then the pinned Node and ovsx (`scripts/ovsx/`), and `ovsx publish` with `OVSX_TOKEN` | read Actions |
 
@@ -128,7 +156,7 @@ ticked, the last three do not run. Every action is pinned by its commit; no scri
 ## Approving
 
 1. Wait for the gate. A failure in `ci` stops the release before the draft; see "Rolling back".
-2. Open the draft (Releases): the three files, the notes. Download them and check them (below) against the
+2. Open the draft (Releases): the four files, the notes. Download them and check them (below) against the
    `SHA256SUMS` you kept from your own build.
 3. In the run, **Review deployments** → tick `release` → **Approve and deploy**. Both publishing jobs start; each can be
    approved or rejected on its own. Reject, and nothing is published.
@@ -147,7 +175,7 @@ upload that `.vsix` on the store's own page.
 sha256sum -c SHA256SUMS
 ```
 
-in the folder holding the three files: each must say `OK`. To check that a release is what its commit builds: check
+in the folder holding the four files: each of the three it names must say `OK`. To check that a release is what its commit builds: check
 out the tag, `npm ci --ignore-scripts`, `npm run release:artifacts` with the pinned Node (24.22.3) first on `PATH`, and compare
 `dist/release/SHA256SUMS` with the release's.
 

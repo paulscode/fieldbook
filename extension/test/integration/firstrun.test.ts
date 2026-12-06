@@ -148,7 +148,7 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     if (settings === undefined) return
     const built = spawnSync(process.execPath, [join(REPO, 'scripts', 'build-setup.mjs')], { encoding: 'utf8' })
     if (built.status !== 0) throw new Error(`the build of the bundle failed: ${built.stderr}`)
-    bundle = join(REPO, 'dist', `fieldbook-setup-${APP_VERSION}-linux`)
+    bundle = join(REPO, 'dist', `fieldbook-setup-${APP_VERSION}-unix`)
     // The extension's own copy of setup, built from its folder as `npm run build --workspace extension` builds it, is
     // the release bundle's, byte for byte.
     const extension = spawnSync(process.execPath, [join(REPO, 'extension', 'build.mjs')], { cwd: join(REPO, 'extension'), encoding: 'utf8' })

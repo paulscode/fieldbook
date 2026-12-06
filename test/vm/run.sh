@@ -40,7 +40,7 @@ Usage: test/vm/run.sh --image IMAGE --bundle BUNDLE.tar.gz --share FOLDER (--tok
                       [--boot-only] [--keep]
 
   --image IMAGE       a cloud image (qcow2) with cloud-init; it is not changed
-  --bundle FILE       the release bundle, dist/fieldbook-setup-<version>-linux.tar.gz (npm run build:setup)
+  --bundle FILE       the release bundle, dist/fieldbook-setup-<version>-unix.tar.gz (npm run build:setup)
   --share FOLDER      a folder of this computer the VM reads, read-only, at /mnt/share
   --token PATH        the token file's path inside FOLDER
   --approve PROGRAM   pair instead of giving a token: setup runs with --pair, and PROGRAM CODE is run on this
@@ -232,7 +232,7 @@ fail() { failed="$failed; $*"; note "FAILED: $*"; }
 
 # 3. Setup: with the token file, or by pairing, the code it prints approved here by --approve's program.
 if [ -n "$approve" ]; then
-  setup="cd /tmp/bundle/fieldbook-setup-*-linux && ./setup.sh --server '$server' --pair --yes"
+  setup="cd /tmp/bundle/fieldbook-setup-*-unix && ./setup.sh --server '$server' --pair --yes"
   (
     for _ in $(seq 1 1200); do
       paired_code=$(grep -m1 -oE '^Pairing code: [A-Z0-9]{4}-[A-Z0-9]{4}' "$logs/setup.txt" 2> /dev/null | cut -d' ' -f3 || true)
@@ -246,7 +246,7 @@ if [ -n "$approve" ]; then
   ) &
   approver=$!
 else
-  setup="cd /tmp/bundle/fieldbook-setup-*-linux && ./setup.sh --server '$server' --token-file '/mnt/share/$token' --yes"
+  setup="cd /tmp/bundle/fieldbook-setup-*-unix && ./setup.sh --server '$server' --token-file '/mnt/share/$token' --yes"
 fi
 step setup "$setup $fix"
 setup_code=$code setup_seconds=$seconds
