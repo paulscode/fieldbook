@@ -7,7 +7,7 @@ import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { checkPlan, classifyAddress, ConfigError, InstallError, isSeatbeltRunner, loadConfig, makeRunFolder, planStart, readInstall, sandboxRunnerFor, throughProxy, writePlanCopies } from '@fieldbook/shared'
+import { unusableOf, checkPlan, classifyAddress, ConfigError, InstallError, isSeatbeltRunner, loadConfig, makeRunFolder, planStart, readInstall, sandboxRunnerFor, throughProxy, writePlanCopies } from '@fieldbook/shared'
 import type { CheckFinding, FieldbookConfig, FieldbookPaths, InstallRecord, SandboxRunner } from '@fieldbook/shared'
 import root from '../../../package.json' with { type: 'json' }
 import type { PrivacyLine, PrivacyView } from '../shared/model.ts'
@@ -224,7 +224,7 @@ function commandsLine(config: FieldbookConfig | undefined, install: InstallRecor
   // macOS: its own sandbox, with Fieldbook's profile (seatbelt-runner.ts), or dsh's, which confines writes only.
   if (platform === 'darwin' || (runner !== undefined && isSeatbeltRunner(runner))) return macCommandsLine(label, setting, install, runner, found)
   if (runner === undefined) {
-    const why = install.sandbox === null ? `This system's sandbox cannot start${install.sandboxProblem === undefined ? '' : ` (${showControls(install.sandboxProblem.message)})`}` : `Fieldbook's sandbox script did not work here with this setting (${showControls(install.sandbox.unusable?.[setting] ?? setting)})`
+    const why = install.sandbox === null ? `This system's sandbox cannot start${install.sandboxProblem === undefined ? '' : ` (${showControls(install.sandboxProblem.message)})`}` : `Fieldbook's sandbox script did not work here with this setting (${showControls(unusableOf(install.sandbox)[setting] ?? setting)})`
     return {
       id: 'commands',
       label,
@@ -257,7 +257,7 @@ const LOCAL_SERVERS = ' They cannot reach servers on this Mac either, one an ear
 function macCommandsLine(label: string, setting: FieldbookConfig['options']['commandsNetwork'], install: InstallRecord, runner: SandboxRunner | undefined, found: string): PrivacyLine {
   const hidden = "cannot read Fieldbook's token or reach other programs (macOS sandbox)"
   if (runner === undefined) {
-    const why = install.sandbox === null ? `macOS's sandbox did not hold Fieldbook's profile here${install.sandboxProblem === undefined ? '' : ` (${showControls(install.sandboxProblem.message)})`}` : `Fieldbook's sandbox profile did not work here with this setting (${showControls(install.sandbox.unusable?.[setting] ?? setting)})`
+    const why = install.sandbox === null ? `macOS's sandbox did not hold Fieldbook's profile here${install.sandboxProblem === undefined ? '' : ` (${showControls(install.sandboxProblem.message)})`}` : `Fieldbook's sandbox profile did not work here with this setting (${showControls(unusableOf(install.sandbox)[setting] ?? setting)})`
     return {
       id: 'commands',
       label,

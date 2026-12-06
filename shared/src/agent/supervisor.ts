@@ -88,7 +88,7 @@ import { currentUserSid, localAccountSid, localGroupSid, nativeAclBackend } from
 import { WindowsProjectAccess } from '../windows/project-access.ts'
 import { readWindowsProxyPort } from '../windows/proxy-port.ts'
 import { isWindowsRunner, WINDOWS_SANDBOX_ACCOUNT, WINDOWS_SANDBOX_GROUP, WINDOWS_SANDBOX_NET_ACCOUNT } from '../windows/runner.ts'
-import { PROXY_PORT_UNKNOWN_MESSAGE } from '../windows/wording.ts'
+import { PROXY_PORT_UNKNOWN_MESSAGE, proxyPortTakenMessage } from '../windows/wording.ts'
 import { AgentNetwork, networkHandlers } from '../proxy/network.ts'
 import type { AgentNetworkOptions } from '../proxy/network.ts'
 import { makeOwnFolder } from '../own-folders.ts'
@@ -313,7 +313,7 @@ class Supervisor {
     )
   })
   /** The warnings of the last checks that passed: of dsh's home and its dump, and of the running dsh. */
-  #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[]; readonly nestedGit: readonly CheckFinding[]; readonly windowsAccess: readonly CheckFinding[] } = { home: [], running: [], nestedGit: [], windowsAccess: [] }
+  #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[]; readonly nestedGit: readonly CheckFinding[]; readonly windowsAccess: readonly CheckFinding[]; readonly network: readonly CheckFinding[] } = { home: [], running: [], nestedGit: [], windowsAccess: [], network: [] }
   /** Undo's snapshots of each session's folder, taken as its turns begin and end (PLAN §4.6). */
   readonly #checkpoints: AgentCheckpoints
   /** The network proxy for the commands, with "Ask per site" and "Every site"; kept from one start of dsh to the next. */
@@ -749,14 +749,14 @@ class Supervisor {
 
   /** Every warning the last checks that passed found. */
   get #allWarnings(): readonly CheckFinding[] {
-    return [...this.#warnings.home, ...this.#warnings.running, ...this.#warnings.nestedGit, ...this.#warnings.windowsAccess]
+    return [...this.#warnings.home, ...this.#warnings.running, ...this.#warnings.nestedGit, ...this.#warnings.windowsAccess, ...this.#warnings.network]
   }
 
   /**
    * The warnings of a check that passed, of dsh's home and dump or of the running dsh: kept for the status answer and
    * agent.json, and logged when new.
    */
-  #takeWarnings(source: 'home' | 'running' | 'nestedGit' | 'windowsAccess', findings: readonly CheckFinding[]): void {
+  #takeWarnings(source: 'home' | 'running' | 'nestedGit' | 'windowsAccess' | 'network', findings: readonly CheckFinding[]): void {
     const key = (finding: CheckFinding): string => `${finding.code}\0${finding.message}`
     const warnings = [...new Map(findings.filter((finding) => finding.warning === true).map((finding) => [key(finding), finding])).values()]
     const known = new Set(this.#allWarnings.map(key))
@@ -1009,6 +1009,7 @@ class Supervisor {
     const sharedPort = windows && this.#network === undefined ? await readWindowsProxyPort() : undefined
     if (windows && this.#network === undefined && sharedPort === undefined) {
       this.#log.note(`network: ${PROXY_PORT_UNKNOWN_MESSAGE}`)
+      this.#takeWarnings('network', [{ code: 'proxy-port', message: PROXY_PORT_UNKNOWN_MESSAGE, warning: true }])
       return
     }
     if (this.#network === undefined) {
@@ -1019,6 +1020,9 @@ class Supervisor {
         // for every session.
         ...(prepared.sandbox !== undefined && isSeatbeltRunner(prepared.sandbox) ? { transport: 'loopback' as const } : {}),
         ...(windows ? { transport: 'shared-loopback' as const, sharedPort } : {}),
+        // Windows: doctor's "worth a look" while the proxy's port cannot be listened on.
+        onSharedProblem: (problem: Error | undefined) =>
+          this.#takeWarnings('network', problem === undefined || sharedPort === undefined ? [] : [{ code: 'proxy-port', message: proxyPortTakenMessage(sharedPort), warning: true }]),
         server: serverOf(prepared.config.server.url),
         log: (line) => this.#log.note(line),
         ...this.#options.network,
@@ -1049,7 +1053,7 @@ class Supervisor {
 
   async #fail(message: string, findings: readonly CheckFinding[]): Promise<void> {
     // The failure's findings say all there is, warnings included.
-    this.#warnings = { home: [], running: [], nestedGit: [], windowsAccess: [] }
+    this.#warnings = { home: [], running: [], nestedGit: [], windowsAccess: [], network: [] }
     this.#lastError = { message, findings, at: new Date().toISOString() }
     this.#log.note(`not running: ${message}`)
     for (const finding of findings) this.#log.note(`  ${finding.code}: ${finding.message}`)

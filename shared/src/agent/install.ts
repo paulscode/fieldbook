@@ -2,7 +2,7 @@
 // to check it against. Options can name dsh and Node instead (tests, and development, use FIELDBOOK_DSH_ROOT and the
 // running Node).
 import { lstat } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import { COMMANDS_NETWORK_SETTINGS, throughProxy } from '../config.ts'
 import type { CommandsNetwork } from '../config.ts'
@@ -19,6 +19,9 @@ import { FOLDER_LINE, sandboxFolders, socketFoldersToHide } from '../sandbox-run
 import { seatbeltFolders } from '../seatbelt-runner.ts'
 import type { SeatbeltRunnerOptions } from '../seatbelt-runner.ts'
 import { PIN_DIGEST } from './pin-digest.ts'
+import { ACCESS_MARKERS_NAME } from '../windows/project-access.ts'
+import { windowsSandboxAccounts, WINDOWS_SANDBOX_GROUP } from '../windows/runner.ts'
+import type { WindowsRunnerOptions } from '../windows/runner.ts'
 import { realPath } from '../own-folders.ts'
 
 /**
@@ -63,7 +66,7 @@ export interface InstallRecord {
    * the script to hide from commands, which setup and `fieldbook doctor` fill with what `findReachableSockets`
    * finds; empty when install.json leaves them out.
    */
-  readonly sandbox: SandboxRecord | SeatbeltRecord | null
+  readonly sandbox: SandboxRecord | SeatbeltRecord | WindowsSandboxRecord | null
   /** Why there is no sandbox script, where `sandbox` is null: what setup found when it tried bwrap. */
   readonly sandboxProblem?: SandboxProblem
   /**
@@ -94,14 +97,36 @@ export interface SeatbeltRecord {
   readonly unusable?: Readonly<Partial<Record<CommandsNetwork, string>>>
 }
 
+/**
+ * The sandbox on Windows, where setup set it up (its one elevated step: the two accounts, their group and the network
+ * filters; WINDOWS-W1 §3): Fieldbook's runner (shared/windows/fieldbook-sandbox.mjs, installed by setup), koffi in
+ * Fieldbook's copy of dsh, which the runner loads, and the SID the sandbox accounts' group had when setup granted the
+ * folders to it (a new install of the accounts gives the group a new SID: setup grants everything again then).
+ */
+export interface WindowsSandboxRecord {
+  readonly windowsRunner: string
+  readonly koffi: string
+  readonly groupSid: string
+}
+
 /** Whether install.json's sandbox is macOS's (Seatbelt) rather than bwrap's. */
-export function isSeatbeltRecord(sandbox: SandboxRecord | SeatbeltRecord): sandbox is SeatbeltRecord {
+export function isSeatbeltRecord(sandbox: SandboxRecord | SeatbeltRecord | WindowsSandboxRecord): sandbox is SeatbeltRecord {
   return 'seatbelt' in sandbox
 }
 
-/** The sockets install.json lists for the Linux script to hide: none for macOS's sandbox, which reaches no socket. */
+/** Whether install.json's sandbox is Windows' (Fieldbook's runner, as the sandbox accounts). */
+export function isWindowsSandboxRecord(sandbox: SandboxRecord | SeatbeltRecord | WindowsSandboxRecord): sandbox is WindowsSandboxRecord {
+  return 'windowsRunner' in sandbox
+}
+
+/** The settings of "Commands and the network" a sandbox failed with when setup tried it: none for Windows'. */
+export function unusableOf(sandbox: InstallRecord['sandbox']): Readonly<Partial<Record<CommandsNetwork, string>>> {
+  return sandbox === null || isWindowsSandboxRecord(sandbox) ? {} : (sandbox.unusable ?? {})
+}
+
+/** The sockets install.json lists for the Linux script to hide: none for macOS's or Windows' sandbox, which have none. */
 export function extraSocketsOf(sandbox: InstallRecord['sandbox']): readonly string[] {
-  return sandbox === null || isSeatbeltRecord(sandbox) ? [] : sandbox.extraSockets
+  return sandbox === null || isSeatbeltRecord(sandbox) || isWindowsSandboxRecord(sandbox) ? [] : sandbox.extraSockets
 }
 
 /** The sandbox script where bwrap works: see InstallRecord. */
@@ -150,6 +175,7 @@ export function sandboxRunnerFor(
 ): SandboxRunner | undefined {
   if (sandbox === null) return undefined
   if (isSeatbeltRecord(sandbox)) return seatbeltRunnerFor(paths, sandbox, network, home)
+  if (isWindowsSandboxRecord(sandbox)) return windowsRunnerFor(paths, sandbox, network, nodePath)
   // "Ask per site" or "Every site" where the proxy could not be made to work in the sandbox: the script without it,
   // which takes the network away ("Off"), rather than none, which would leave commands the network.
   if (throughProxy(network) && sandbox.unusable?.[network] !== undefined && sandbox.unusable.ask === undefined) {
@@ -174,6 +200,25 @@ function seatbeltRunnerFor(paths: FieldbookPaths, sandbox: SeatbeltRecord, netwo
   if (throughProxy(network) && sandbox.unusable?.[network] !== undefined && sandbox.unusable.ask === undefined) return base
   if (sandbox.unusable?.[network] !== undefined) return undefined
   return { ...base, ...(throughProxy(network) ? { proxy: { portsDir: proxySocketsDir(paths) } } : {}) }
+}
+
+/**
+ * The Windows runner's options (windows/runner.ts): the accounts' password files in the configuration folder, the
+ * supervisor's markers of the folders' permissions (which each command waits on), and with a proxy setting, the folder
+ * of the sessions' proxy files.
+ */
+function windowsRunnerFor(paths: FieldbookPaths, sandbox: WindowsSandboxRecord, network: CommandsNetwork, nodePath: string): Omit<WindowsRunnerOptions, 'network'> {
+  return {
+    kind: 'windows',
+    nodePath,
+    scriptPath: sandbox.windowsRunner,
+    koffiFolder: sandbox.koffi,
+    group: WINDOWS_SANDBOX_GROUP,
+    accounts: windowsSandboxAccounts(paths.configDir),
+    // Windows' own joins: the runner takes only plain Windows paths (and so do the tests of this on other systems).
+    access: { dir: win32.join(paths.stateDir, ACCESS_MARKERS_NAME) },
+    ...(throughProxy(network) ? { proxy: { portsDir: win32.join(paths.dataDir, 'proxy') } } : {}),
+  }
 }
 
 /**
@@ -281,6 +326,7 @@ export function parseInstall(value: unknown, file = 'install.json'): InstallReco
     const seatbelt = fields['seatbelt']
     const bwrap = fields['bwrap']
     if (seatbelt !== undefined) sandboxRecord = parseSeatbelt(fields, problem)
+    else if (fields['windowsRunner'] !== undefined) sandboxRecord = parseWindowsSandbox(fields, problem)
     else {
     if (typeof bwrap !== 'string' || !isAbsolute(bwrap)) throw problem('does not say whether the sandbox script is in use, or with which bwrap')
     const extraSockets = fields['extraSockets'] ?? []
@@ -320,6 +366,16 @@ function parseSeatbelt(fields: Record<string, unknown>, problem: (what: string) 
   const unusable = parseUnusable(fields['unusable'])
   if (unusable === false) throw problem('lists settings the sandbox script failed with in a form Fieldbook does not know')
   return { seatbelt, ...(unusable === undefined ? {} : { unusable }) }
+}
+
+/** install.json's sandbox on Windows: `{windowsRunner, koffi, groupSid}`, and nothing else. */
+function parseWindowsSandbox(fields: Record<string, unknown>, problem: (what: string) => Error): WindowsSandboxRecord {
+  const { windowsRunner, koffi, groupSid } = fields
+  if (typeof windowsRunner !== 'string' || !isAbsolute(windowsRunner) || typeof koffi !== 'string' || !isAbsolute(koffi) || Object.keys(fields).length !== 3) {
+    throw problem("does not say where Fieldbook's sandbox runner and koffi are")
+  }
+  if (typeof groupSid !== 'string' || !/^S-1-5-21(-[0-9]{1,10}){4}$/.test(groupSid)) throw problem("gives the sandbox group's SID as something that is not one")
+  return { windowsRunner, koffi, groupSid }
 }
 
 /** @returns the settings and why, `undefined` when there are none, or `false` when it is not such a list. */

@@ -6,7 +6,7 @@
 //
 // Every row and key was run at the pinned dsh, 0.2.2-rc.5. `why` is the reason for a row in a few words; it goes
 // into the patch as a comment and into the check's messages.
-import { posix } from 'node:path'
+import { posix, win32 } from 'node:path'
 import type { FieldbookConfig } from './config.ts'
 import { TOKEN_REF } from './credentials.ts'
 import { GOAL_ROUND_LIMIT } from './gateway/goals.ts'
@@ -15,11 +15,16 @@ import { sandboxRunnerCommand } from './sandbox-runner.ts'
 import type { SandboxRunnerOptions } from './sandbox-runner.ts'
 import { isSeatbeltRunner, SEATBELT_FAILURE_SIGNATURES, seatbeltRunnerCommand } from './seatbelt-runner.ts'
 import type { SeatbeltRunnerOptions } from './seatbelt-runner.ts'
+import { isWindowsRunner, WINDOWS_FAILURE_SIGNATURES, windowsRunnerCommand } from './windows/runner.ts'
+import type { WindowsRunnerOptions } from './windows/runner.ts'
 import { JsExpression } from './values.ts'
 import type { PatchValue } from './values.ts'
 
-/** What either sandbox script is made for, but the network setting: bwrap's on Linux, Seatbelt's on macOS. */
-export type SandboxRunner = Omit<SandboxRunnerOptions, 'network'> | Omit<SeatbeltRunnerOptions, 'network'>
+/**
+ * What the sandbox script is made for, but the network setting: bwrap's on Linux, Seatbelt's on macOS, Fieldbook's
+ * runner on Windows.
+ */
+export type SandboxRunner = Omit<SandboxRunnerOptions, 'network'> | Omit<SeatbeltRunnerOptions, 'network'> | Omit<WindowsRunnerOptions, 'network'>
 
 /** What the patch is made for, besides `config.json`. */
 export interface PatchOptions {
@@ -44,6 +49,13 @@ export interface PatchOptions {
    * trusts. Required when config.json names an authority; left out otherwise.
    */
   readonly serverCaFile?: string | undefined
+  /** The system the patch is for: this process's when left out (the presets' command tool depends on it). */
+  readonly platform?: NodeJS.Platform | undefined
+}
+
+/** An absolute path, on POSIX (/…) or on a Windows drive (C:\…). */
+function isAbsolutePath(path: string): boolean {
+  return posix.isAbsolute(path) || (/^[A-Za-z]:\\/.test(path) && win32.isAbsolute(path))
 }
 
 /** One of dsh's own rows as Fieldbook wants it: switched off, or with exactly this configuration. */
@@ -218,6 +230,13 @@ function sandboxAndLimits(config: FieldbookConfig, options: PatchOptions): RowRu
 
 /** The `sandbox` row: dsh runs every sandboxed command through Fieldbook's script, written out in it. */
 function sandboxRow(runner: SandboxRunner, network: FieldbookConfig['options']['commandsNetwork']): RowRule {
+  if (isWindowsRunner(runner)) {
+    return set(
+      'sandbox',
+      { runnerCommand: windowsRunnerCommand({ ...runner, network }), runnerFailureSignatures: [...WINDOWS_FAILURE_SIGNATURES] },
+      "every sandboxed command runs through Fieldbook's runner: as a sandbox account of its own, never as you, with a write-restricted token at Low integrity, so that it writes only in the session's folder (whose repository and editor settings stay read-only to it), cannot read your profile, Fieldbook's files among it, and reaches the network only as Windows' filters let that account: Fieldbook's proxy alone, unless commands are allowed the network",
+    )
+  }
   if (isSeatbeltRunner(runner)) {
     return set(
       'sandbox',
@@ -298,7 +317,7 @@ function provider(config: FieldbookConfig, options: PatchOptions): RowRule[] {
  */
 export function patchModel(config: FieldbookConfig, options: PatchOptions): PatchModel {
   if (!/^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/.test(options.appVersion)) throw new Error('appVersion must be a version number such as 0.1.0.')
-  if (typeof options.guardPlugin !== 'string' || !posix.isAbsolute(options.guardPlugin) || /\p{Cc}/u.test(options.guardPlugin)) {
+  if (typeof options.guardPlugin !== 'string' || !isAbsolutePath(options.guardPlugin) || /\p{Cc}/u.test(options.guardPlugin)) {
     throw new Error("guardPlugin must be the absolute path of Fieldbook's guard plugin, on one line.")
   }
   const guardConfig = guardConfigFor(config, options)
@@ -309,6 +328,8 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
   const commandsAskForNetwork = network === 'ask' && runner !== undefined
   const commandsThroughProxy = runner !== undefined && (network === 'per-site' || network === 'every-site') ? network : undefined
   const gitReadOnly = runner !== undefined
+  // On Windows dsh runs commands in PowerShell, not bash (its bash rows are off there): the presets' command tool too.
+  const shell = (options.platform ?? process.platform) === 'win32' ? 'pwsh' : 'bash'
   const webServer = config.options.webSearch === true ? config.server.url : undefined
   return {
     sections: [
@@ -332,7 +353,7 @@ export function patchModel(config: FieldbookConfig, options: PatchOptions): Patc
     inserted: ALL_PRESET_IDS.map((id) => ({
       id: presetRowId(id),
       name: PRESET_PACKAGE,
-      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, commandsThroughProxy, gitReadOnly, webServer }) },
+      config: { id, plugins: presetPlugins(id, { commandsAskForNetwork, commandsThroughProxy, gitReadOnly, webServer, shell }) },
     })),
     webServer,
   }
@@ -346,7 +367,7 @@ function guardConfigFor(config: FieldbookConfig, options: PatchOptions): GuardCo
   const sha256 = config.server.caSha256
   if (sha256 === undefined) return undefined
   const file = options.serverCaFile
-  if (typeof file !== 'string' || !posix.isAbsolute(file) || /\p{Cc}/u.test(file)) {
+  if (typeof file !== 'string' || !isAbsolutePath(file) || /\p{Cc}/u.test(file)) {
     throw new Error("serverCaFile must be the absolute path of the server's certificate authority, on one line, where config.json names one.")
   }
   return { serverCa: { file, sha256 } }

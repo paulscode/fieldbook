@@ -227,6 +227,11 @@ export interface PresetSettings {
    * presets are then the same as the presets without (dsh connects to an MCP server in a preset when it starts).
    */
   readonly webServer: string | undefined
+  /**
+   * The shell commands run in: `bash` (dsh's tool-bash), or on Windows `pwsh` (dsh's tool-pwsh: dsh switches its bash
+   * rows off there, and runs PowerShell 7 where it is installed, Windows PowerShell 5.1 otherwise). bash when left out.
+   */
+  readonly shell?: 'bash' | 'pwsh' | undefined
 }
 
 /** The name the web tools' MCP server has in dsh: the model sees its tools as `mcp__web__web_search`, `mcp__web__open_page`. */
@@ -314,7 +319,7 @@ export function presetPlugins(id: PresetId, settings: PresetSettings): PluginRow
     plugin('agent-instructions', '@deepseek-ai/dsh-agent-instructions', { maxBytes: 65536 }),
     TIME_CONTEXT,
     WORKING_DIRECTORY,
-    plugin('tool-bash', '@deepseek-ai/dsh-tool-bash'),
+    settings.shell === 'pwsh' ? plugin('tool-pwsh', '@deepseek-ai/dsh-tool-pwsh') : plugin('tool-bash', '@deepseek-ai/dsh-tool-bash'),
     plugin('tool-fs', '@deepseek-ai/dsh-tool-fs', { applyPatch: false }),
     plugin('tool-fs-search', '@deepseek-ai/dsh-tool-fs-search', { sampleOverCapGlobResults: false }),
     // A background command that finishes wakes the agent; three in a row is the limit.

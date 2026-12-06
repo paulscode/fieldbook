@@ -73,6 +73,8 @@ export interface AgentNetworkOptions {
    * kept port has since been reserved by Windows: the next start of the agent takes the new one).
    */
   readonly sharedPort?: number | undefined
+  /** Told each time the shared port starts or stops being listened on: why not (sharedPortProblem), or undefined. */
+  readonly onSharedProblem?: ((problem: Error | undefined) => void) | undefined
   /** The Outcrop server: no other port of it is reached through the proxy. */
   readonly server?: { readonly host: string; readonly port: number } | undefined
   /**
@@ -322,11 +324,13 @@ export class AgentNetwork {
       (listener) => {
         if (this.#sharedProblem !== undefined) this.#options.log(`network: the proxy listens on 127.0.0.1 port ${String(port)} now`)
         this.#sharedProblem = undefined
+        this.#options.onSharedProblem?.(undefined)
         return listener
       },
       (error: unknown) => {
         this.#sharedProblem = error instanceof Error ? error : new Error(String(error))
         this.#options.log(`network: the proxy could not listen, so commands have no network through it: ${messageOf(error)}`)
+        this.#options.onSharedProblem?.(this.#sharedProblem)
         return undefined
       },
     )

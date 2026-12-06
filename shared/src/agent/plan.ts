@@ -22,6 +22,10 @@ import { redactedTail, redactSecrets } from '../redact.ts'
 import { readServerCa } from '../server-ca.ts'
 import type { SandboxRunner } from '../rows.ts'
 import { isSeatbeltRunner } from '../seatbelt-runner.ts'
+import { isWindowsRunner } from '../windows/runner.ts'
+import { windowsSecurityFrom } from '../windows/acl-native.ts'
+import { useWindowsSecurity, windowsSecurityReader } from '../file-access.ts'
+import { koffiFolderOf } from '../held/koffi.ts'
 import { DeadlineError, withDeadline } from './deadline.ts'
 import { providerBaseUrl, runDump } from './dsh.ts'
 import type { CheckResult, DshProgram } from './dsh.ts'
@@ -131,13 +135,16 @@ export async function planStart(options: PlanOptions): Promise<StartPlan> {
   if (dshRoot === undefined || nodePath === undefined || pinDir === undefined || guardSource === undefined) {
     throw new NotSetUp('DeepSeek Harness is not installed for Fieldbook yet. Run fieldbook setup.')
   }
+  // Windows: who may reach Fieldbook's files is read through koffi in this dsh, from now on (file-access.ts).
+  if (process.platform === 'win32') useWindowsSecurityOf(dshRoot)
   const { launcher, version } = await resolveDshLauncher(dshRoot)
   const nodeVersion = nodePath === process.execPath ? process.versions.node : (install?.node.version ?? (await nodeVersionOf(nodePath)))
   const config = await loadConfig(paths.configJson)
   if (config === undefined) throw new NotSetUp(`Fieldbook is not set up: ${paths.configJson} does not exist. Run fieldbook setup.`)
   const pin = await readPinFiles(pinDir)
   // The home folder, for the sockets Docker Desktop keeps there: as this environment has it.
-  const home = env['HOME'] !== undefined && isAbsolute(env['HOME']) ? env['HOME'] : undefined
+  const homeVariable = process.platform === 'win32' ? env['USERPROFILE'] : env['HOME']
+  const home = homeVariable !== undefined && isAbsolute(homeVariable) ? homeVariable : undefined
   const sandbox = sandboxRunnerFor(paths, install?.sandbox ?? null, config.options.commandsNetwork, home, nodePath)
   // dsh loads the guard from a copy of its own in the data folder, never from where it is installed.
   const guardPlugin = guardCopyIn(paths.dataDir)
@@ -231,7 +238,7 @@ export async function writePlanCopies(plan: StartPlan, patchFile: string): Promi
 
 /** The file of sockets the Linux script reads (macOS's sandbox reaches no socket, and has none). */
 function socketsFileOfPlan(plan: StartPlan): string | undefined {
-  return plan.sandbox === undefined || isSeatbeltRunner(plan.sandbox) ? undefined : plan.sandbox.socketsFile
+  return plan.sandbox === undefined || isSeatbeltRunner(plan.sandbox) || isWindowsRunner(plan.sandbox) ? undefined : plan.sandbox.socketsFile
 }
 
 /**
@@ -373,4 +380,17 @@ function nodeVersionOf(nodePath: string): Promise<string> {
       resolve(error === null ? stdout.trim().replace(/^v/, '') : 'unknown')
     })
   })
+}
+
+/**
+ * Windows: read who may reach Fieldbook's files through koffi in Fieldbook's copy of dsh (file-access.ts), once a
+ * process has it; left as it is (checks then say "not checked") when koffi cannot be loaded.
+ */
+export function useWindowsSecurityOf(dshRoot: string): void {
+  if (windowsSecurityReader() !== undefined) return
+  try {
+    useWindowsSecurity(windowsSecurityFrom(koffiFolderOf(dshRoot)))
+  } catch {
+    // Not loaded: the checks say they could not be made.
+  }
 }
