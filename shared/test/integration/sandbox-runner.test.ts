@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../../src/paths.ts'
 import type { FieldbookPaths } from '../../src/paths.ts'
 import { socketsFileText } from '../../src/agent/install.ts'
-import { FOLDER_LINE, LISTED_ONE_BY_ONE, sandboxFolders, sandboxRunnerCommand } from '../../src/sandbox-runner.ts'
+import { FOLDER_LINE, sandboxFolders, sandboxRunnerCommand } from '../../src/sandbox-runner.ts'
 
 /**
  * bwrap's own arguments as dsh 0.2.2-rc.5 builds them (dsh-sandbox-local, bwrapProfileArgs): with a project folder
@@ -635,7 +635,7 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
     rmSync(list)
   })
 
-  it("hides a long list of sockets, folder by folder where it can: bwrap takes 9000 arguments at most, three a socket", async () => {
+  describe('a long list of sockets', () => {
     /** Listen on `count` sockets, each in a folder of its own in `folder`; they close with the others after the tests. */
     const make = async (folder: string, count: number): Promise<string[]> => {
       const made: string[] = []
@@ -649,35 +649,73 @@ describe.skipIf(SKIPPED !== undefined)(`the sandbox script under the real bwrap$
       }
       return made
     }
-    const many = join(root, 'many')
-    const few = join(root, 'few')
-    const lots = await make(many, 3100)
-    const some = await make(few, LISTED_ONE_BY_ONE)
-    const other = join(root, 'other project')
-    const inOther = await make(join(other, 'sockets'), 20)
-    writeFileSync(join(many, 'note'), 'a file beside the sockets\n')
-    const list = join(root, 'long-list')
-    writeFileSync(list, socketsFileText([...lots, ...some, ...inOther, foundSocket()]), { mode: 0o600 })
-    expect(readFileSync(list, 'utf8').split('\n').filter((line) => line.startsWith(FOLDER_LINE))).toEqual([few, many, join(other, 'sockets')].map((folder) => `${FOLDER_LINE}${folder}`))
-    const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home: homeFolder(), socketsFile: list, network: 'ask' })
     const reach = [process.execPath, '-e', "for (const p of process.argv.slice(1)) { const s = require('net').connect(p); s.on('connect', () => { console.log('connected'); s.destroy() }); s.on('error', (e) => console.log(e.code)) }"]
-    const tryIt = (projectFolder: string, ...targets: string[]): Promise<Run> => run(shell, [...rest, ...dshArguments(projectFolder), '--', ...reach, ...targets])
-    // One by one, the 3,100 would be 9,300 arguments: bwrap refuses that many. Folder by folder, the command runs, and
-    // nothing in those folders is there, the other files neither; the socket on its own is /dev/null as before.
-    const started = Date.now()
-    const whole = await tryIt(project(), lots[0] ?? '', lots[3099] ?? '', some[0] ?? '', foundSocket())
-    expect(whole).toEqual({ status: 0, stdout: 'ENOENT\nENOENT\nENOENT\nECONNREFUSED\n', stderr: '' })
-    expect(Date.now() - started).toBeLessThan(30_000)
-    expect(await run(shell, [...rest, ...dshArguments(project()), '--', 'sh', '-c', 'ls -A "$1"; test -e "$2" || echo gone', 'sh', many, join(many, 'note')])).toEqual({ status: 0, stdout: 'gone\n', stderr: '' })
-    // A folder that holds the project is not hidden whole: its sockets are hidden one by one, and the project stays.
-    const inside = join(few, 'project')
-    mkdirSync(inside)
-    expect(await tryIt(inside, some[0] ?? '', some[LISTED_ONE_BY_ONE - 1] ?? '')).toEqual({ status: 0, stdout: 'ECONNREFUSED\nECONNREFUSED\n', stderr: '' })
-    expect(await run(shell, [...rest, ...dshArguments(inside), '--', 'sh', '-c', 'echo written > "$1/f" && cat "$1/f"', 'sh', inside])).toEqual({ status: 0, stdout: 'written\n', stderr: '' })
-    // Nor one in a folder commands may write in: commands keep the project's files.
-    expect(await tryIt(other, inOther[0] ?? '')).toEqual({ status: 0, stdout: 'ECONNREFUSED\n', stderr: '' })
-    expect(await tryIt(project(), inOther[0] ?? '')).toEqual({ status: 0, stdout: 'ENOENT\n', stderr: '' })
-  }, 240_000)
+    /** The script reading `list`, with `home` as the home folder; a command run in `projectFolder`. */
+    const withList = (list: string, home = homeFolder()) => {
+      const [shell = '', ...rest] = sandboxRunnerCommand({ bwrapPath: String(BWRAP), ...sandboxFolders(paths), home, socketsFile: list, network: 'ask' })
+      return (projectFolder: string, command: readonly string[]): Promise<Run> => run(shell, [...rest, ...dshArguments(projectFolder), '--', ...command])
+    }
+    /** A list naming `folder` to hide whole, with its sockets, as socketsFileText writes one. */
+    const listOf = (name: string, made: readonly string[], folder: string): string => {
+      const list = join(root, name)
+      writeFileSync(list, [...made, `${FOLDER_LINE}${folder}`].map((line) => `${line}\n`).join(''), { mode: 0o600 })
+      return list
+    }
+
+    it('is hidden folder by folder: one by one, 3,100 sockets would pass the 9,000 arguments bwrap takes', async () => {
+      const many = join(root, 'many')
+      const lots = await make(many, 3100)
+      writeFileSync(join(many, 'note'), 'a file beside the sockets\n')
+      const list = join(root, 'long-list')
+      writeFileSync(list, socketsFileText([...lots, foundSocket()]), { mode: 0o600 })
+      expect(readFileSync(list, 'utf8').split('\n').filter((line) => line.startsWith(FOLDER_LINE))).toEqual([`${FOLDER_LINE}${many}`])
+      const tryIt = withList(list)
+      // Nothing in the folder is there, its other files neither; the socket on its own is /dev/null as before.
+      const started = Date.now()
+      expect(await tryIt(project(), [...reach, lots[0] ?? '', lots[3099] ?? '', foundSocket()])).toEqual({ status: 0, stdout: 'ENOENT\nENOENT\nECONNREFUSED\n', stderr: '' })
+      expect(Date.now() - started).toBeLessThan(30_000)
+      expect(await tryIt(project(), ['sh', '-c', 'ls -A "$1"; test -e "$2" || echo gone', 'sh', many, join(many, 'note')])).toEqual({ status: 0, stdout: 'gone\n', stderr: '' })
+    }, 240_000)
+
+    it('keeps a folder that holds the project, or is in it, and hides its sockets one by one', async () => {
+      const few = join(root, 'few')
+      const some = await make(few, 20)
+      const tryIt = withList(listOf('few-list', some, few))
+      const inside = join(few, 'project')
+      mkdirSync(inside)
+      expect(await tryIt(inside, [...reach, some[0] ?? '', some[19] ?? ''])).toEqual({ status: 0, stdout: 'ECONNREFUSED\nECONNREFUSED\n', stderr: '' })
+      expect(await tryIt(inside, ['sh', '-c', 'echo written > "$1/f" && cat "$1/f"', 'sh', inside])).toEqual({ status: 0, stdout: 'written\n', stderr: '' })
+      // In the project: commands keep its files. Elsewhere, the same folder is hidden whole.
+      const other = join(root, 'other project')
+      const inOther = await make(join(other, 'sockets'), 20)
+      const otherList = withList(listOf('other-list', inOther, join(other, 'sockets')))
+      expect(await otherList(other, [...reach, inOther[0] ?? ''])).toEqual({ status: 0, stdout: 'ECONNREFUSED\n', stderr: '' })
+      expect(await otherList(project(), [...reach, inOther[0] ?? ''])).toEqual({ status: 0, stdout: 'ENOENT\n', stderr: '' })
+    })
+
+    it('compares where links lead: a project, or the home folder, reached through a link into the folder keeps it', async () => {
+      // /x/lnk/proj, with lnk a link into the folder of sockets: the project is really in it.
+      const folder = join(root, 'data', 'w')
+      const made = await make(folder, 20)
+      mkdirSync(join(folder, 'inner', 'proj'), { recursive: true })
+      mkdirSync(join(root, 'x'))
+      // Relative: bwrap does not follow an absolute link on the way to a mount's destination at all.
+      symlinkSync(join('..', 'data', 'w', 'inner'), join(root, 'x', 'lnk'))
+      const linked = join(root, 'x', 'lnk', 'proj')
+      const tryIt = withList(listOf('linked-list', made, folder))
+      expect(await tryIt(linked, [...reach, made[0] ?? ''])).toEqual({ status: 0, stdout: 'ECONNREFUSED\n', stderr: '' })
+      expect(await tryIt(linked, ['sh', '-c', 'echo written > "$1/f" && cat "$1/f"', 'sh', linked])).toEqual({ status: 0, stdout: 'written\n', stderr: '' })
+      // The home folder given through a link into another folder of sockets: not hidden with it.
+      const homes = join(root, 'homes')
+      const inHomes = await make(homes, 20)
+      mkdirSync(join(homes, 'you'))
+      writeFileSync(join(homes, 'you', 'kept'), 'still here\n')
+      symlinkSync(join('homes', 'you'), join(root, 'home-link'))
+      const homeTry = withList(listOf('home-list', inHomes, homes), join(root, 'home-link'))
+      expect(await homeTry(project(), ['sh', '-c', 'cat "$1"', 'sh', join(root, 'home-link', 'kept')])).toEqual({ status: 0, stdout: 'still here\n', stderr: '' })
+      expect(await homeTry(project(), [...reach, inHomes[0] ?? ''])).toEqual({ status: 0, stdout: 'ECONNREFUSED\n', stderr: '' })
+    })
+  })
 
   it('ask: a connection to a port on this computer fails', async () => {
     const result = await sandboxed('ask', dshArguments(project()), [...CONNECT, String(port)])

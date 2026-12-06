@@ -45,9 +45,10 @@
 //   `fieldbook doctor` fill with what `findReachableSockets` finds on this computer, and write into a file of the data
 //   folder the script reads at each start (so that one they add needs no new patch). Each where it is a socket when the
 //   command starts; any other socket outside /run and /tmp stays in reach, one made after the last search until
-//   doctor searches again. A long list (LISTED_ONE_BY_ONE) also names the folders that hold many of its sockets, and
-//   the script hides each such folder whole where that hides none of dsh's mounts nor Fieldbook's folders: bwrap takes
-//   9000 arguments at most, and some thousands of sockets one by one would have every command fail;
+//   doctor searches again. A list too long for bwrap (ONE_BY_ONE_ARGUMENTS) also names folders that hold many of its
+//   sockets, and the script hides each such folder whole where that hides none of dsh's mounts, the home folder nor
+//   Fieldbook's folders: bwrap takes 9000 arguments at most, and some thousands of sockets one by one would have every
+//   command fail;
 // - before those, each folder on the way to one of Fieldbook's own that is in a folder commands may write in (a
 //   session in the home folder: ~/.config, ~/.local/share), mounted on itself, so that no command can rename or remove
 //   it: one that moved ~/.config aside would have the next command find no ~/.config/fieldbook to hide, and read it
@@ -314,36 +315,60 @@ const BASH_PATHS = ['/usr/bin/bash', '/bin/bash', '/run/current-system/sw/bin/ba
 /**
  * A long list of sockets is not all mounted over one by one: bwrap takes 9000 arguments at most, and each socket takes
  * three, so a computer with some thousands of them (a shared TMPDIR full of programs' leftover sockets) would have every
- * command fail. From LISTED_ONE_BY_ONE sockets on, each folder holding SOCKETS_TO_HIDE_FOLDER or more of them (the
- * deepest such, and none below one already chosen) is listed too, on a line of its own starting with FOLDER_LINE; the
- * script then hides that folder whole (an empty folder in its place, where sockets made later are hidden too) instead
- * of each socket in it, unless that would hide one of dsh's mounts, the home folder or one of Fieldbook's, or it is in a
- * folder commands may write in: then each socket in it is hidden as before. Its other files are hidden with it.
+ * command fail. Where the list's sockets would take more than ONE_BY_ONE_ARGUMENTS arguments, folders that hold
+ * SOCKETS_TO_HIDE_FOLDER or more of them are listed too, each on a line of its own starting with FOLDER_LINE, only until
+ * what is left fits (socketFoldersToHide). The script hides such a folder whole (an empty folder in its place, where a
+ * socket made later is hidden too) instead of each socket in it, unless, by the paths links lead to, that would hide one
+ * of dsh's mounts, the home folder or one of Fieldbook's folders, or the folder is in one commands may write in: then
+ * each socket in it is hidden one by one, as before. The folder's other files are hidden with it.
  */
-export const LISTED_ONE_BY_ONE = 256
+export const ONE_BY_ONE_ARGUMENTS = 6000
 export const SOCKETS_TO_HIDE_FOLDER = 16
 export const FOLDER_LINE = 'folder '
 
 /**
- * The folders to hide whole for a list of sockets (absolute paths), as LISTED_ONE_BY_ONE says: none for a short list;
- * never / nor a folder at the top of it.
+ * The folders to hide whole for a list of sockets (absolute paths, one each: as the list file has them): none while
+ * the sockets fit in ONE_BY_ONE_ARGUMENTS. Otherwise, until what is left fits, the folder with the most sockets not
+ * yet in a folder chosen, of those holding SOCKETS_TO_HIDE_FOLDER or more such sockets and with no folder in them that
+ * does (so never a folder above one that would do, which would hide more); never / nor a folder at the top of it.
  */
 export function socketFoldersToHide(sockets: readonly string[]): string[] {
   const unique = [...new Set(sockets)]
-  if (unique.length < LISTED_ONE_BY_ONE) return []
+  const fits = (left: number, folders: number): boolean => left * 3 + folders * 2 <= ONE_BY_ONE_ARGUMENTS
+  if (fits(unique.length, 0)) return []
   const under = new Map<string, string[]>()
   for (const socket of unique) {
-    for (let folder = posix.dirname(socket); folder.split('/').length > 2; folder = posix.dirname(folder)) under.set(folder, [...(under.get(folder) ?? []), socket])
+    for (let folder = posix.dirname(socket); folder.split('/').length > 2; folder = posix.dirname(folder)) {
+      const held = under.get(folder)
+      if (held === undefined) under.set(folder, [socket])
+      else held.push(socket)
+    }
   }
-  const depth = (folder: string): number => folder.split('/').length
-  const chosen: string[] = []
   const covered = new Set<string>()
-  for (const [folder, held] of [...under].sort(([a], [b]) => depth(b) - depth(a) || (a < b ? -1 : a > b ? 1 : 0))) {
-    if (chosen.some((done) => isInside(folder, done))) continue
-    const left = held.filter((socket) => !covered.has(socket))
-    if (left.length < SOCKETS_TO_HIDE_FOLDER) continue
-    chosen.push(folder)
-    for (const socket of held) covered.add(socket)
+  const chosen: string[] = []
+  let left = unique.length
+  while (!fits(left, chosen.length)) {
+    const uncovered = new Map<string, number>()
+    for (const [folder, held] of under) {
+      let count = 0
+      for (const socket of held) if (!covered.has(socket)) count += 1
+      if (count >= SOCKETS_TO_HIDE_FOLDER) uncovered.set(folder, count)
+    }
+    // A folder that holds another of those is left for it.
+    const holding = new Set<string>()
+    for (const folder of uncovered.keys()) holding.add(posix.dirname(folder))
+    let best: string | undefined
+    for (const [folder, count] of uncovered) {
+      if (holding.has(folder)) continue
+      const most = best === undefined ? -1 : (uncovered.get(best) ?? 0)
+      if (count > most || (count === most && best !== undefined && folder < best)) best = folder
+    }
+    if (best === undefined) break
+    chosen.push(best)
+    for (const socket of under.get(best) ?? []) {
+      if (!covered.has(socket)) left -= 1
+      covered.add(socket)
+    }
   }
   return chosen.sort()
 }
@@ -468,21 +493,6 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     '  case $t in read | keep | near) kind=$t; continue ;; esac',
     ...pin,
     'done',
-    ...(listFile === undefined
-      ? []
-      : [
-          "# And the folder of each socket in Fieldbook's list, one a line (so split at line breaks only, and not expanded).",
-          'kind=near',
-          'set -f',
-          'IFS=$nl',
-          'for s in $listed; do',
-          "  IFS=' '",
-          '  t=${s%/*}',
-          ...pin,
-          'done',
-          "IFS=' '",
-          'set +f',
-        ]),
   ]
   const ours = [
     ...UNSET_VARIABLES.flatMap((name) => ['--unsetenv', name]),
@@ -641,43 +651,59 @@ export function sandboxRunnerScript(options: SandboxRunnerOptions): string {
     ...(listFile === undefined
       ? []
       : [
-          '# Then each folder the list names to hide whole, where it is now, as an empty folder: not where that would hide',
-          "# one of dsh's mounts (one that is that folder or in it), the home folder or one of Fieldbook's (a folder that is",
-          '# that folder or holds it), nor in a folder commands may write in. bwrap takes 9000 arguments at most: a long list',
-          '# of sockets, one by one, would pass that.',
-          "whole=''",
+          '# Then each folder the list names to hide whole, where it leads now, as an empty folder; but not where that would',
+          "# hide one of dsh's mounts (its destination, where it really is, is that folder or in it, or cannot be told), the",
+          "# home folder or one of Fieldbook's (the same), nor where the folder is in one commands may write in (where dsh's",
+          '# mount comes from or goes to, really). Each compared by the path links lead to, never by the path as written. Only',
+          '# with readlink, which tells where a folder leads. bwrap takes 9000 arguments at most: a long list of sockets, one by',
+          '# one, would pass that. The sockets of a folder hidden whole are not mounted over, nor their folders kept in place.',
+          "whole=''; hid=''",
           'set -f',
           'IFS=$nl',
           'for g in $folders; do',
           "  IFS=' '",
-          '  if ! real "$g" || [ ! -d "$r" ] || [ "$r" = / ]; then continue; fi',
-          "  ok=1",
+          '  if [ -z "$readlink" ] || ! real "$g" || [ ! -d "$r" ] || [ "$r" = / ]; then continue; fi',
+          '  w=$r; ok=1',
           '  for p in $mounts; do',
           '    eval "v=\\${$((m + p + 2))}"',
-          '    while [ -n "$v" ] && [ $ok = 1 ]; do',
-          '      if [ "$v" -ef "$r" ]; then ok=0; fi',
-          '      v=${v%/*}',
-          '    done',
+          '    if ! real "$v"; then ok=0; break; fi',
+          '    case $r in "$w" | "$w"/*) ok=0; break ;; esac',
           '  done',
           `  for v in ${guarded.join(' ')}; do`,
-          '    while [ -n "$v" ] && [ $ok = 1 ]; do',
-          '      if [ "$v" -ef "$r" ]; then ok=0; fi',
-          '      v=${v%/*}',
-          '    done',
+          '    if [ $ok = 0 ]; then break; fi',
+          '    if [ ! -e "$v" ] && [ ! -L "$v" ]; then continue; fi',
+          '    if ! real "$v"; then ok=0; break; fi',
+          '    case $r in "$w" | "$w"/*) ok=0; break ;; esac',
           '  done',
           '  for p in $writable; do',
-          '    eval "from=\\${$((m + p + 1))}"',
-          '    v=$r',
-          '    while [ -n "$v" ] && [ $ok = 1 ]; do',
-          '      if [ "$v" -ef "$from" ]; then ok=0; fi',
-          '      v=${v%/*}',
+          '    if [ $ok = 0 ]; then break; fi',
+          '    eval "from=\\${$((m + p + 1))}; to=\\${$((m + p + 2))}"',
+          '    for v in "$from" "$to"; do',
+          '      if ! real "$v" || [ "$r" = / ]; then ok=0; break; fi',
+          '      case $w in "$r" | "$r"/*) ok=0; break ;; esac',
           '    done',
           '  done',
-          '  if [ $ok = 1 ]; then set -- "$@" --tmpfs "$r"; whole=$whole$r$nl; fi',
-          '  IFS=$nl',
+          '  if [ $ok = 1 ]; then set -- "$@" --tmpfs "$w"; whole=$whole$w$nl; hid=$hid$g$nl; fi',
           'done',
-          "# Then /dev/null in place of each socket of the list that is a socket now, but for those in a folder hidden whole.",
+          "# The folder of each other socket in Fieldbook's list, one a line (so split at line breaks only, and not expanded),",
+          '# kept in place as those above are.',
+          'kind=near',
+          'IFS=$nl',
           'for s in $listed; do',
+          '  IFS=$nl',
+          '  for h in $hid; do',
+          '    case $s in "$h"/*) continue 2 ;; esac',
+          '  done',
+          "  IFS=' '",
+          '  t=${s%/*}',
+          ...pin,
+          'done',
+          "# Then /dev/null in place of each other socket of the list that is a socket now.",
+          'IFS=$nl',
+          'for s in $listed; do',
+          '  for h in $hid; do',
+          '    case $s in "$h"/*) continue 2 ;; esac',
+          '  done',
           '  if [ -S "$s" ] && real "$s"; then',
           '    for w in $whole; do',
           '      case $r in "$w"/*) continue 2 ;; esac',

@@ -304,9 +304,10 @@ setup and `fieldbook doctor` find in each file system mounted, to eight folders 
 home folder, to eight below it, within 20 seconds (doctor's within 60, which setup keeps when its own runs out of
 time); a socket deeper than that, or made after the last search, stays in reach until a search finds it. Their list
 is a file the sandbox reads at each command's start, so a socket setup or doctor adds is hidden from the next command
-on, without restarting the agent. With 256 or more of them, a folder that holds 16 or more is hidden whole instead,
-with whatever else is in it (bwrap takes at most 9,000 arguments, three for each socket), unless it holds the project,
-your home folder or Fieldbook's own folders, or is in the project: then its sockets are hidden one by one, as before.
+on, without restarting the agent. bwrap takes at most 9,000 arguments, three for each socket: with more than 2,000
+sockets, the folders that hold the most of them (16 or more each) are hidden whole instead, with whatever else is in
+them, until the rest fits. Not a folder where, links followed, the project or another folder the sandbox mounts, your
+home folder or Fieldbook's own folders are, nor one in the project: its sockets are then hidden one by one.
 
 What that means for ssh and gpg: a folder of `~/.ssh` that holds a socket when a command starts is hidden whole, and
 so is `~/.gnupg` then: a socket made there while the command runs is hidden too, and so is anything kept beside the

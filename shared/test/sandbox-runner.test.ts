@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fieldbookPaths } from '../src/paths.ts'
-import { FOLDER_LINE, FORWARDER, LISTED_ONE_BY_ONE, PROXY_SOCKET, PROXY_VARIABLES, sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript, socketFoldersToHide, SOCKETS_TO_HIDE_FOLDER } from '../src/sandbox-runner.ts'
+import { FOLDER_LINE, FORWARDER, ONE_BY_ONE_ARGUMENTS, PROXY_SOCKET, PROXY_VARIABLES, sandboxFolders, sandboxRunnerCommand, sandboxRunnerScript, socketFoldersToHide, SOCKETS_TO_HIDE_FOLDER } from '../src/sandbox-runner.ts'
 import { socketsFileText } from '../src/agent/install.ts'
 import type { SandboxRunnerOptions } from '../src/sandbox-runner.ts'
 import { testFolder } from './test-folder.ts'
@@ -65,6 +65,14 @@ describe('sandboxRunnerScript: the text', () => {
   it.each(['ask', 'allow'] as const)('is the script in golden/sandbox-%s.sh', (network) => {
     const file = fileURLToPath(new URL(`./golden/sandbox-${network}.sh`, import.meta.url))
     const script = sandboxRunnerScript({ ...PATHS, network })
+    if (process.env['FIELDBOOK_UPDATE_GOLDEN'] === '1') writeFileSync(file, script)
+    expect(existsSync(file), `${file} is missing`).toBe(true)
+    expect(script).toBe(readFileSync(file, 'utf8'))
+  })
+
+  it('is the script in golden/sandbox-ask-list.sh with the list of sockets it reads at each start, as the agent runs it', () => {
+    const file = fileURLToPath(new URL('./golden/sandbox-ask-list.sh', import.meta.url))
+    const script = sandboxRunnerScript({ ...PATHS, socketsFile: '/home/YOU/.local/share/fieldbook/hidden-sockets', network: 'ask' })
     if (process.env['FIELDBOOK_UPDATE_GOLDEN'] === '1') writeFileSync(file, script)
     expect(existsSync(file), `${file} is missing`).toBe(true)
     expect(script).toBe(readFileSync(file, 'utf8'))
@@ -473,24 +481,28 @@ describe.skipIf(process.platform !== 'linux')('sandboxRunnerScript: run by sh', 
 describe('the folders a long list of sockets is hidden by', () => {
   const each = (folder: string, count: number): string[] => Array.from({ length: count }, (_, i) => `${folder}/${i}/s`)
 
-  it('are none for a short list, so that it is hidden one socket at a time as before', () => {
-    expect(socketFoldersToHide(each('/srv/sockets', LISTED_ONE_BY_ONE - 1))).toEqual([])
+  it('are none while the sockets fit in bwrap\'s arguments one by one, however they lie', () => {
+    expect(socketFoldersToHide(each('/srv/sockets', ONE_BY_ONE_ARGUMENTS / 3))).toEqual([])
+    expect(socketFoldersToHide([...Array.from({ length: 300 }, (_, i) => `/mnt/data/d${i}/s.sock`), ...each('/mnt/data/x', 16)])).toEqual([])
     expect(socketsFileText(['/srv/a.sock'])).toBe('/srv/a.sock\n')
   })
 
-  it('are, for a long one, the deepest folders holding enough of them, never one at the top of the disk, nor one in a folder chosen', () => {
-    const tmp = each('/mnt/data/tmp', 600)
+  it('are, for a long one, the folders with the most of them, only until the rest fits, never one above a folder that would do', () => {
+    const tmp = each('/mnt/data/tmp', 2500)
     const deep = each('/home/you/.cache/app/sockets', SOCKETS_TO_HIDE_FOLDER)
     const scattered = Array.from({ length: SOCKETS_TO_HIDE_FOLDER - 1 }, (_, i) => `/home/you/p${i}/s.sock`)
     const top = Array.from({ length: SOCKETS_TO_HIDE_FOLDER }, (_, i) => `/srv${i}/s.sock`)
-    expect(socketFoldersToHide([...tmp, ...deep, ...scattered, ...top])).toEqual(['/home/you/.cache/app/sockets', '/mnt/data/tmp'])
-    // Folders of a few each are not hidden whole, even when there are many.
-    expect(socketFoldersToHide(Array.from({ length: 300 }, (_, i) => `/data/d${i}/s.sock`)).filter((folder) => folder !== '/data')).toEqual([])
+    // /mnt/data/tmp alone brings the rest within bounds: not /mnt/data above it, nor the small folder in the home.
+    expect(socketFoldersToHide([...tmp, ...deep, ...scattered, ...top])).toEqual(['/mnt/data/tmp'])
+    // Two large folders side by side: both, and not their common folder, which holds no socket of its own left.
+    expect(socketFoldersToHide([...each('/mnt/data/a', 2500), ...each('/mnt/data/b', 2500)])).toEqual(['/mnt/data/a', '/mnt/data/b'])
+    // Spread too thin to fold (no folder but the top's with 16): nothing is chosen, rather than the top of the disk.
+    expect(socketFoldersToHide(Array.from({ length: 2500 }, (_, i) => `/d${i}/s.sock`))).toEqual([])
   })
 
   it('are written after the sockets, on lines of their own that an older script reads past', () => {
-    const text = socketsFileText(each('/mnt/data/tmp', LISTED_ONE_BY_ONE))
-    expect(text.endsWith(`/mnt/data/tmp/255/s\n${FOLDER_LINE}/mnt/data/tmp\n`)).toBe(true)
+    const text = socketsFileText(each('/mnt/data/tmp', 2500))
+    expect(text.endsWith(`/mnt/data/tmp/2499/s\n${FOLDER_LINE}/mnt/data/tmp\n`)).toBe(true)
     expect(text.split('\n').filter((line) => line !== '' && !line.startsWith('/'))).toEqual([`${FOLDER_LINE}/mnt/data/tmp`])
   })
 })
