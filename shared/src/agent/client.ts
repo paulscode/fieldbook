@@ -8,11 +8,11 @@ import { isOwnRunDir } from '../paths.ts'
 import type { FieldbookPaths } from '../paths.ts'
 import { AgentUnreachableError, askControl, probeSocket } from './control.ts'
 import { agentFiles, isPid, parseEnvironmentReport, parseFindings } from './files.ts'
-import type { AgentFailure, AgentFiles, AgentState, CheckFinding } from './files.ts'
+import type { AgentFailure, AgentFiles, AgentState, CheckFinding, ProcessIdentity } from './files.ts'
 import { supervisorEnvironment } from './launch.ts'
 import { readStoppedOnPurpose } from './stopped.ts'
 import { takeLease, takeTimedLease } from './leases.ts'
-import { waitForExit } from './processes.ts'
+import { identityOf, processStartTime, waitForExit } from './processes.ts'
 import type { AgentStatus } from './supervisor.ts'
 import { makeRunFolder, RunFolderError, socketPathProblem } from './run-folder.ts'
 import { isLive, locateAgent, readWhere, thisMachine } from './where.ts'
@@ -148,7 +148,7 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
     if (status.state === 'failed') await askControl(files.socket, { type: 'stop', force: true }).catch(() => undefined)
     await waitForExit(status.supervisorPid, 30_000)
   }
-  let started: { readonly exited: boolean; readonly said?: string } | undefined
+  let started: StartedSupervisor | undefined
   let starts = 0
   let goneSince: number | undefined
   /** A supervisor is alive that does not answer the status in time: busy, or paused. */
@@ -163,7 +163,7 @@ export async function findOrStartAgent(paths: FieldbookPaths, options: FindOrSta
       if (connection !== undefined) return connection
     }
     if (status?.state === 'failed') throw new AgentError('failed', status.lastError?.message ?? 'The agent could not start.', status.lastError?.findings ?? [])
-    if (status !== undefined || (started !== undefined && !started.exited)) {
+    if (status !== undefined || (started !== undefined && !(await started.exited()))) {
       goneSince = undefined
     } else if ((silent = await liveSupervisor(paths, files)) !== undefined) {
       // A slow answer means busy, not gone: no second supervisor while this one is alive.
@@ -235,8 +235,14 @@ async function signIn(files: AgentFiles, status: AgentStatus, options: Pick<Find
   return { launchUrl, status, dispose: release }
 }
 
+/** A supervisor this client started: whether it has ended, and what its launcher said, if it had one. */
+interface StartedSupervisor {
+  readonly exited: () => Promise<boolean>
+  readonly said?: string
+}
+
 /** Start the supervisor in a session of its own, its output going to the agent's log; or have its launcher start it. */
-async function startSupervisor(files: AgentFiles, options: FindOrStartOptions, paths: Pick<FieldbookPaths, 'installJson'>): Promise<{ readonly exited: boolean; readonly said?: string }> {
+async function startSupervisor(files: AgentFiles, options: FindOrStartOptions, paths: Pick<FieldbookPaths, 'installJson'>): Promise<StartedSupervisor> {
   // What the supervisor would refuse, refused here first, so that the message is the reason and not "it stopped".
   const tooLong = socketPathProblem(files.socket)
   if (tooLong !== undefined) throw new AgentError('start-failed', tooLong)
@@ -248,11 +254,11 @@ async function startSupervisor(files: AgentFiles, options: FindOrStartOptions, p
   }
   const env = supervisorEnvironment(options.supervisor.env ?? process.env, options.client)
   if (options.supervisor.launcher === true) return startThroughLauncher(options.supervisor, env)
-  const state = { exited: false }
+  let exited = false
   await spawnSupervisor(files, paths, options.supervisor, env, () => {
-    state.exited = true
+    exited = true
   })
-  return state
+  return { exited: () => Promise.resolve(exited) }
 }
 
 /**
@@ -291,26 +297,40 @@ async function spawnSupervisor(files: AgentFiles, paths: Pick<FieldbookPaths, 'i
 
 /**
  * `fieldbook agent launch`: start the supervisor for this Fieldbook home, detached, with this process's environment as
- * it is (the client that runs the launcher made it, supervisorEnvironment), and say its process ID.
- * @returns its process ID; `undefined` where it could not be started (the agent's log may say why).
+ * it is (the client that runs the launcher made it, supervisorEnvironment), and say its process ID and start time.
+ * @returns its process ID and start time (read at once, while it is this process's child; `null` where it cannot be
+ *   read); `undefined` where it could not be started (the agent's log may say why).
  */
-export async function launchSupervisor(paths: FieldbookPaths, supervisor: Pick<SupervisorCommand, 'command' | 'args'>): Promise<number | undefined> {
+export async function launchSupervisor(paths: FieldbookPaths, supervisor: Pick<SupervisorCommand, 'command' | 'args'>): Promise<ProcessIdentity | undefined> {
   const files = agentFiles(paths)
   await makeRunFolder(files.runDir)
-  return spawnSupervisor(files, paths, supervisor, process.env, () => undefined, { mustKeepStdio: true })
+  const pid = await spawnSupervisor(files, paths, supervisor, process.env, () => undefined, { mustKeepStdio: true })
+  return pid === undefined ? undefined : identityOf(pid)
 }
 
 /** The longest a launcher may take to start the supervisor and end. */
 const LAUNCHER_TIMEOUT_MS = 30_000
 
 /**
+ * What a launcher says when it has started the supervisor (`fieldbook agent launch`): `supervisor PID START`, START
+ * its start time as processStartTime reads it, which pairs the ID with that one process; `supervisor PID` alone from
+ * a launcher that could not read it (or one from before the start time was said).
+ */
+export function parseLauncherLine(output: string): { readonly pid: number; readonly startTime?: string } | undefined {
+  const found = /^supervisor (\d+)(?: (\d+))?\r?$/m.exec(output)
+  if (found === null || !isPid(Number(found[1]))) return undefined
+  return found[2] === undefined ? { pid: Number(found[1]) } : { pid: Number(found[1]), startTime: found[2] }
+}
+
+/**
  * Start the supervisor through its launcher (SupervisorCommand.launcher), which has pipes of its own and nothing else
  * of this process's to give it. Gone, as findOrStartAgent counts it, once the launcher ended without naming the
- * supervisor, or the supervisor it named has ended.
+ * supervisor, or the supervisor it named has ended: its ID no longer in use, or in use by a process that started at
+ * another time than the one the launcher said (the ID given to another since).
  */
-function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEnv): { readonly exited: boolean; readonly said: string } {
+function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEnv): StartedSupervisor {
   let ended = false
-  let pid: number | undefined
+  let named: { readonly pid: number; startTime?: string } | undefined
   let said = ''
   let complaint = ''
   // Its error output too, kept short: what findOrStartAgent says if the agent never comes.
@@ -318,8 +338,18 @@ function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEn
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', (chunk: string) => {
     if (said.length < 1000) said += chunk
-    const found = /^supervisor (\d+)\r?$/m.exec(said)
-    if (found !== null && isPid(Number(found[1]))) pid = Number(found[1])
+    if (named !== undefined) return
+    const found = parseLauncherLine(said)
+    if (found === undefined) return
+    named = { ...found }
+    // A launcher that did not say when the supervisor started: read here, at once, while the supervisor is most
+    // likely still the process of that ID.
+    if (found.startTime === undefined) {
+      const pairing = named
+      void processStartTime(found.pid).then((startTime) => {
+        pairing.startTime ??= startTime
+      })
+    }
   })
   child.stderr.setEncoding('utf8')
   child.stderr.on('data', (chunk: string) => {
@@ -340,12 +370,14 @@ function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEn
     finish()
   })
   return {
-    // The supervisor by its process ID alone: an ID reused by another process within the start's wait would count as
-    // the supervisor still alive, and the wait would end in its timeout rather than a second start. Windows' process
-    // identity (start times, on the windows-watch branch) can pair the ID with its start time once both are in.
-    get exited(): boolean {
+    // The supervisor by its ID and start time: an ID given to another process within the start's wait is not taken
+    // for the supervisor still alive. Where either start time cannot be read (no /proc, no koffi), by its ID alone.
+    async exited(): Promise<boolean> {
       if (!ended) return false
-      return pid === undefined || !isAlive(pid)
+      if (named === undefined || !isAlive(named.pid)) return true
+      if (named.startTime === undefined) return false
+      const now = await processStartTime(named.pid)
+      return now !== undefined && now !== named.startTime
     },
     get said(): string {
       return complaint.replace(/\s+/g, ' ').trim()

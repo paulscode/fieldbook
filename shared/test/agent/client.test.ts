@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { agentStatus, AgentError, findOrStartAgent, MAX_SUPERVISOR_STARTS, stopAgent } from '../../src/agent/client.ts'
+import { agentStatus, AgentError, findOrStartAgent, MAX_SUPERVISOR_STARTS, parseLauncherLine, stopAgent } from '../../src/agent/client.ts'
 import { ControlRefusal, ControlServer } from '../../src/agent/control.ts'
 import type { ControlHandler } from '../../src/agent/control.ts'
 import { agentFiles } from '../../src/agent/files.ts'
@@ -183,12 +183,28 @@ if (${String(fail)}) {
   process.stderr.write('no koffi here\\n')
   process.exit(1)
 }
-const pid = await launchSupervisor(fieldbookPaths(process.env), ${JSON.stringify(supervisor)})
-process.stdout.write('supervisor ' + pid + '\\n')
+const started = await launchSupervisor(fieldbookPaths(process.env), ${JSON.stringify(supervisor)})
+process.stdout.write('supervisor ' + started.pid + (started.startTime === null ? '' : ' ' + started.startTime) + '\\n')
 `,
   )
   return { command: process.execPath, args: [script], launcher: true }
 }
+
+/** A launcher that starts nothing, says `line`, and counts its runs in `launches`. */
+async function sayingLauncher(line: string): Promise<{ command: string; args: string[]; launcher: true; env: NodeJS.ProcessEnv }> {
+  const script = join(root, 'saying-launcher.mjs')
+  await writeFile(script, `import { appendFileSync } from 'node:fs'\nappendFileSync(${JSON.stringify(join(root, 'launches'))}, 'x')\nprocess.stdout.write(${JSON.stringify(`${line}\n`)})\n`)
+  return { command: process.execPath, args: [script], launcher: true, env: { ...process.env, FIELDBOOK_HOME: root } }
+}
+
+describe("a launcher's line", () => {
+  it('names the supervisor by its ID, and its start time where the launcher read it', () => {
+    expect(parseLauncherLine('supervisor 4242 123456\n')).toEqual({ pid: 4242, startTime: '123456' })
+    expect(parseLauncherLine('supervisor 4242\r\n')).toEqual({ pid: 4242 })
+    expect(parseLauncherLine('starting\nsupervisor 4242 133780000000000000\r\n')).toEqual({ pid: 4242, startTime: '133780000000000000' })
+    for (const line of ['supervisor 0', 'supervisor -1', 'supervisor 4242 soon', 'supervisor  4242', 'the supervisor 4242', '']) expect(parseLauncherLine(line), line).toBeUndefined()
+  })
+})
 
 describe('a client that starts the supervisor through its launcher (a VS Code window on Windows)', () => {
   afterEach(async () => {
@@ -203,6 +219,27 @@ describe('a client that starts the supervisor through its launcher (a VS Code wi
     expect(await startsIn(count)).toBe(1)
     // The supervisor's output went to the agent's log, which the launcher opened.
     await expect(readFile(paths.agentLog, 'utf8')).resolves.toBe('')
+  })
+
+  // The process IDs a launcher names are this test's own: alive, and not a supervisor. The client waits for one it
+  // takes as the supervisor (no second start, then its timeout), and starts again for one it does not.
+  it.skipIf(process.platform !== 'linux')('takes an ID now used by a process that started at another time for a supervisor gone, and starts again', async () => {
+    const supervisor = await sayingLauncher(`supervisor ${String(process.pid)} 1`)
+    await expect(findOrStartAgent(paths, { supervisor, client: 'vscode', lease: 'none', timeoutMs: 30_000 })).rejects.toMatchObject({ code: 'start-failed' })
+    expect(await startsIn(join(root, 'launches'))).toBe(MAX_SUPERVISOR_STARTS)
+  })
+
+  it.skipIf(process.platform !== 'linux')('waits for the supervisor a launcher named while its ID and start time are still that process', async () => {
+    const { startTime } = await identityOf(process.pid)
+    const supervisor = await sayingLauncher(`supervisor ${String(process.pid)} ${String(startTime)}`)
+    await expect(findOrStartAgent(paths, { supervisor, client: 'vscode', lease: 'none', timeoutMs: 3000 })).rejects.toMatchObject({ code: 'timeout' })
+    expect(await startsIn(join(root, 'launches'))).toBe(1)
+  })
+
+  it.skipIf(process.platform !== 'linux')("pairs a launcher's ID without a start time with the one it reads at once", async () => {
+    const supervisor = await sayingLauncher(`supervisor ${String(process.pid)}`)
+    await expect(findOrStartAgent(paths, { supervisor, client: 'vscode', lease: 'none', timeoutMs: 3000 })).rejects.toMatchObject({ code: 'timeout' })
+    expect(await startsIn(join(root, 'launches'))).toBe(1)
   })
 
   it('counts a launcher that ended without naming a supervisor as one gone, and says what it said in the end', async () => {

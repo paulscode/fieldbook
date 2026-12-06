@@ -47,17 +47,19 @@ async function start(io: Io): Promise<number> {
 
 /**
  * Start the supervisor, detached, with this process's environment as it is (the window that runs this made it), say
- * its process ID (`supervisor PID`), and end. On Windows the handles cleared of their inherit flag are this process's
+ * its process ID and start time (`supervisor PID START`, or `supervisor PID` where the time cannot be read), and end. On Windows the handles cleared of their inherit flag are this process's
  * own, not the window's (keepStdioFromChildren).
  */
 async function launch(io: Io): Promise<number> {
   try {
-    const pid = await launchSupervisor(pathsOf(io), { command: process.execPath, args: [io.script, 'agent', 'serve'] })
-    if (pid === undefined) {
+    const supervisor = await launchSupervisor(pathsOf(io), { command: process.execPath, args: [io.script, 'agent', 'serve'] })
+    if (supervisor === undefined) {
       io.err('The agent could not be started.\n')
       return EXIT.failed
     }
-    io.out(`supervisor ${String(pid)}\n`)
+    // With its start time where it can be read: the client pairs the two, so that the ID given to another process
+    // later is not taken for the supervisor (parseLauncherLine).
+    io.out(`supervisor ${String(supervisor.pid)}${supervisor.startTime === null ? '' : ` ${supervisor.startTime}`}\n`)
     return EXIT.ok
   } catch (error) {
     io.err(`The agent could not be started: ${error instanceof Error ? error.message : String(error)}\n`)
