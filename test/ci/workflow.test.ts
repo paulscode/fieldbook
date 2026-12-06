@@ -154,10 +154,19 @@ describe("the macOS job", () => {
 
   it('is needed by the gate on a push, and when ticked', () => {
     const gate = (ci.jobs['gate']?.steps ?? [])[0]
-    expect(gate?.run).toContain("push) required='checks panel macos' ;;")
+    expect(gate?.run).toContain("push) required='checks panel macos windows' ;;")
     expect(gate?.run).toContain('if [ "$MACOS" = true ]; then required="$required macos"; fi')
     expect(gate?.env?.['MACOS']).toBe('${{ inputs.macos }}')
     expect(ci.on.workflow_dispatch?.inputs?.['macos']).toEqual(expect.objectContaining({ type: 'boolean', default: true }))
+  })
+
+  it('has a Windows job the gate needs on a push and when ticked, as the macOS one', () => {
+    const gate = (ci.jobs['gate']?.steps ?? [])[0]
+    expect(ci.jobs['windows']?.['runs-on']).toBe('windows-latest')
+    expect(ci.jobs['gate']?.needs).toContain('windows')
+    expect(gate?.run).toContain('if [ "$WINDOWS" = true ]; then required="$required windows"; fi')
+    expect(gate?.env?.['WINDOWS']).toBe('${{ inputs.windows }}')
+    expect(ci.on.workflow_dispatch?.inputs?.['windows']).toEqual(expect.objectContaining({ type: 'boolean', default: true }))
   })
 })
 
