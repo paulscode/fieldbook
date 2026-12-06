@@ -5,7 +5,11 @@ import { join } from 'node:path'
 
 /** A C function bound by koffi. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type NativeFunction = (...args: any[]) => any
+export type NativeFunction = ((...args: any[]) => any) & {
+  /** The same call on koffi's own thread; the last argument is a callback (error, result). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async: (...args: any[]) => void
+}
 
 export interface KoffiLibrary {
   func(definition: string): NativeFunction

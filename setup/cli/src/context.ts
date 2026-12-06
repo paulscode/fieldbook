@@ -49,6 +49,8 @@ export interface Io {
   readonly platform?: NodeJS.Platform
   /** macOS's version, such as "15.5": sw_vers's when left out (tests give one). */
   readonly macosVersion?: string
+  /** On macOS, the version of the git undo will use: the shared core's findGit's when left out (tests give one). */
+  readonly undoGit?: () => Promise<string | undefined>
   /** Both stdin and stderr are a terminal: a question can be asked and answered. */
   readonly interactive: boolean
   /** stdout and stderr are the same terminal, so their lines interleave. */

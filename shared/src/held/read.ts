@@ -21,10 +21,13 @@ export function isInsideFolder(path: string, folder: string): boolean {
 }
 
 /**
- * Read at most `maxBytes` of the file at `real`, a real path inside the real folder `realFolder`.
+ * Read at most `maxBytes` of the file at `real`, a real path inside the real folder `realFolder`. The opens are quick
+ * calls on this thread; the reads are off it.
+ * @param hydrate - whether a file whose content is elsewhere (a cloud file's placeholder, on Windows) is fetched to be
+ * read: not when only its cost is wanted.
  * @returns its bytes when it is a regular file no larger; otherwise what it is.
  */
-export function readThrough(files: HeldFiles, realFolder: string, real: string, maxBytes: number): HeldRead {
+export async function readThrough(files: HeldFiles, realFolder: string, real: string, maxBytes: number, { hydrate = true }: { readonly hydrate?: boolean } = {}): Promise<HeldRead> {
   const parts = relative(realFolder, real).split(sep)
   if (parts.length === 0 || parts.some((part) => part === '' || part === '.' || part === '..')) return { kind: 'refused', why: 'it is not a file inside this folder' }
   const name = parts.pop() as string
@@ -39,9 +42,11 @@ export function readThrough(files: HeldFiles, realFolder: string, real: string, 
     }
     let file: HeldHandle
     try {
-      file = files.openToRead(held.at(-1) as HeldHandle, name)
+      file = files.openToRead(held.at(-1) as HeldHandle, name, { hydrate })
     } catch (error) {
-      return codeOf(error) === 'ELOOP' ? { kind: 'refused', why: 'it moved out of the folder while it was read' } : { kind: 'other', why: 'it cannot be read here' }
+      const code = codeOf(error)
+      if (code === 'EAGAIN') return { kind: 'other', why: 'its content is not on this computer yet' }
+      return code === 'ELOOP' ? { kind: 'refused', why: 'it moved out of the folder while it was read' } : { kind: 'other', why: 'it cannot be read here' }
     }
     held.push(file)
     // What was opened, as the system names it: never outside the folder (the walk saw to that; this is a second look).
@@ -53,7 +58,7 @@ export function readThrough(files: HeldFiles, realFolder: string, real: string, 
     const buffer = Buffer.alloc(maxBytes + 1)
     let length = 0
     for (;;) {
-      const read = files.read(file, buffer, length, buffer.length - length, length)
+      const read = await files.read(file, buffer, length, buffer.length - length, length)
       if (read === 0) break
       length += read
       if (length > maxBytes) return { kind: 'large', bytes: Math.max(info.size, length) }

@@ -5,7 +5,7 @@
 //
 // Linux has its own way (/proc/self/fd, no-follow.ts) and keeps it; the Linux constants here are so that this same code
 // is tested on Linux as well as on a Mac.
-import { closeSync, fchmodSync, fstatSync, fsyncSync, readlinkSync, readSync, statfsSync, writeSync } from 'node:fs'
+import { closeSync, fchmodSync, fstatSync, fsyncSync, read, readlinkSync, statfsSync, writeSync } from 'node:fs'
 import { constants as osConstants, release } from 'node:os'
 import { heldError } from './held.ts'
 import type { FolderTimes, HeldFiles, HeldHandle, Look, OpenedInfo } from './held.ts'
@@ -141,8 +141,9 @@ export function posixFiles(koffi: Koffi, { platform = process.platform, arch = p
     const errno = koffi.errno()
     throw heldError(ERRNO_NAMES.get(errno) ?? `E${errno}`, `${call} ${name}`)
   }
-  // How O_NOFOLLOW_ANY is asked for: in place of O_NOFOLLOW, beside it, or (where this macOS refuses both with EINVAL)
-  // not at all, O_NOFOLLOW alone, which is enough for one name relative to a held folder. Learnt on the first open.
+  // How O_NOFOLLOW_ANY is asked for: in place of O_NOFOLLOW ('instead': what GitHub's macOS runner takes; it refuses the
+  // two together with EINVAL), beside it, or (where this macOS refuses both) not at all, O_NOFOLLOW alone, which is
+  // enough for one name relative to a held folder. Learnt on the first open.
   const ways = c.O_NOFOLLOW_ANY === 0 ? ['none'] : ['instead', 'beside', 'none']
   let way = 0
   const withWay = (flags: number): number => {
@@ -227,8 +228,13 @@ export function posixFiles(koffi: Koffi, { platform = process.platform, arch = p
       checkName(name)
       if ((unlinkat(fdOf(parent), name, 0) as number) !== 0) fail('unlinkat', name)
     },
-    removeFolder(above, name) {
+    removeFolder(above, name, self) {
       checkName(name)
+      // Only while the name is still the folder held (st_ino, at 8 in struct stat on these systems): never another
+      // put there meanwhile. It can only be another of the project's, in the folder held above; this is a second guard.
+      const status = Buffer.alloc(256)
+      if ((fstatat(fdOf(above), name, status, c.AT_SYMLINK_NOFOLLOW) as number) !== 0) fail('fstatat', name)
+      if (status.readBigUInt64LE(8) !== fstatSync(fdOf(self), { bigint: true }).ino) throw heldError('ESTALE', `${name} is another folder now`)
       if ((unlinkat(fdOf(above), name, c.AT_REMOVEDIR) as number) !== 0) fail('unlinkat', name)
     },
     folderTimes(folder): FolderTimes {
@@ -252,7 +258,8 @@ export function posixFiles(koffi: Koffi, { platform = process.platform, arch = p
       return { kind: status.isFile() ? 'file' : status.isDirectory() ? 'folder' : 'other', size: status.size }
     },
     read(file, buffer, offset, length, position) {
-      return readSync(fdOf(file), buffer, offset, length, position)
+      const fd = fdOf(file)
+      return new Promise((resolve, reject) => read(fd, buffer, offset, length, position, (error, bytes) => (error === null ? resolve(bytes) : reject(error))))
     },
     pathOf(handle) {
       const fd = fdOf(handle)

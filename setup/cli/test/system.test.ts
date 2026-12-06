@@ -9,7 +9,7 @@ import { zprofileCommand } from '../src/commands/setup.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, PIN_COPY, readOwnPin } from '../src/core.ts'
 import { BOOTSTRAP_MADE_VARIABLE, bootstrapMade, missingFolders, outerFolders, readMadeFolders, recordMadeFolders, removeEmptyFolders } from '../src/folders.ts'
 import { isFieldbookCommand, isFieldbookCommandLine } from '../src/processes.ts'
-import { architectureName, freeSpace, gitVersion, gitWords, installCommand, isOnPath, parseOsRelease, proxyVariables, sizeText, systemName, versionAtLeast } from '../src/system.ts'
+import { architectureName, freeSpace, gitVersion, gitWords, undoGitVersion, installCommand, isOnPath, parseOsRelease, proxyVariables, sizeText, systemName, versionAtLeast } from '../src/system.ts'
 
 const REPO_PIN = fileURLToPath(new URL('../../../pin', import.meta.url))
 const REPO_GUARD = fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))
@@ -123,6 +123,12 @@ describe('macOS, as setup and doctor say it', () => {
     expect(gitVersion(env, 'darwin', { standIn: () => true, toolsInstalled: () => true })).toBe('9.9.9')
     expect(gitVersion(env, 'darwin', { standIn: () => false, toolsInstalled: () => false })).toBe('9.9.9')
     expect(gitVersion({ PATH: join(root, 'none') }, 'darwin', { toolsInstalled: () => true })).toBeUndefined()
+  })
+
+  it('asks, on macOS, for the git undo will use, and elsewhere for the one on PATH', async () => {
+    expect(await undoGitVersion({ PATH: join(root, 'none') }, 'darwin', async () => '2.50.1')).toBe('2.50.1')
+    expect(await undoGitVersion({ PATH: join(root, 'none') }, 'darwin', async () => undefined)).toBeUndefined()
+    expect(await undoGitVersion({ PATH: join(root, 'none') }, 'linux', async () => '9.9.9')).toBeUndefined()
   })
 
   it("names the system, and says of git what Fieldbook's undo does with it on each", () => {

@@ -209,13 +209,15 @@ describe('fieldbook doctor', () => {
   it.skipIf(existsSync(SANDBOX_EXEC))("on macOS, tries macOS's sandbox, and fails when the one setup found no longer works", async () => {
     await setUp({ seatbelt: SANDBOX_EXEC })
     const out = io()
-    await main(['doctor'], { ...out, platform: 'darwin' })
+    await main(['doctor'], { ...out, platform: 'darwin', undoGit: async () => '2.50.1' })
     // The report says the Mac's system, and no glibc.
     await main(['doctor', '--report'], { ...io(), platform: 'darwin', macosVersion: '15.5' })
     const [report] = readdirSync(paths.stateDir).filter((name) => name.startsWith('doctor-'))
     expect(readFileSync(join(paths.stateDir, report ?? ''), 'utf8')).toMatch(/^System: macOS 15\.5 on (x86-64|arm64); Node /m)
     expect(out.stdout).toContain(`✗ The sandbox worked when setup ran, and does not now: The sandbox cannot start: ${SANDBOX_EXEC} is not on this Mac.`)
     expect(out.stdout).not.toMatch(/bubblewrap|bwrap|sockets/)
+    // The git undo will use, as the shared core finds it (not merely the first on PATH).
+    expect(out.stdout).toContain("✓ git 2.50.1 (Fieldbook's undo uses it)")
     // No koffi in this install (nor macOS's calls on this computer): undo and attaching say they are off, and why.
     expect(out.stdout).toMatch(/! Undo and attaching a file are off: they need macOS's folder-relative calls, through koffi, and it cannot be loaded from /)
     // Setup records macOS's sandbox: doctor sends the person to it, as on Linux.

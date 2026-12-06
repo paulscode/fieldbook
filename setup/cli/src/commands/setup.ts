@@ -83,7 +83,7 @@ import { processSignals } from '../signals.ts'
 import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock.ts'
 import type { SetupLock } from '../setup-lock.ts'
 import type { Signals } from '../signals.ts'
-import { architectureName, freeSpace, gitVersion, gitWords, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, MACOS_NEEDED, macosVersion, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
+import { architectureName, freeSpace, gitWords, undoGitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, MACOS_NEEDED, macosVersion, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
 import { isSeatbeltRecord } from '@fieldbook/shared'
 import { makeOwnFolder } from '@fieldbook/shared'
 
@@ -470,7 +470,7 @@ class Setup {
     }
     if (space !== undefined) report.ok(`${sizeText(space.bytes)} free in ${tilde(space.measured, env)}${dshIntact ? '' : ` (${sizeText(SPACE_NEEDED)} needed)`}`)
 
-    const git = gitWords(gitVersion(env, platform), platform, os)
+    const git = gitWords(await undoGitVersion(env, platform, this.#io.undoGit), platform, os)
     report.mark(git.mark, git.headline, ...git.lines)
 
     const proxies = proxyVariables(env)

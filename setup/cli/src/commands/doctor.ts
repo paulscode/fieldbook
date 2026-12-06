@@ -54,7 +54,7 @@ import { checkSandbox, commandsNetworkWords, describeSandbox, LONG_SOCKET_SEARCH
 import { checkSeatbelt, describeSeatbelt } from '../seatbelt.ts'
 import { changedCaFix, trustNote, UNLIMITED_NOTE } from '../server.ts'
 import { tokenIsFor } from '../token-host.ts'
-import { architectureName, freeSpace, gitVersion, gitWords, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW, systemName } from '../system.ts'
+import { architectureName, freeSpace, gitWords, undoGitVersion, glibcVersion, installCommand, osRelease, proxyVariables, sizeText, SPACE_LOW, systemName } from '../system.ts'
 
 export const DOCTOR_HELP = `fieldbook doctor: check everything Fieldbook needs, one line each, with what to do about what is not right
 
@@ -267,7 +267,7 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
     )
   }
   const platform = io.platform ?? process.platform
-  const git = gitWords(gitVersion(env, platform), platform)
+  const git = gitWords(await undoGitVersion(env, platform, io.undoGit), platform)
   checks.push(check('git', git.mark, git.headline, ...git.lines))
   if (install !== undefined && (platform === 'darwin' || platform === 'win32')) checks.push(reachCheck(install, platform))
   return { checks, secrets }

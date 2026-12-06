@@ -4,6 +4,7 @@
 import { spawnSync } from 'node:child_process'
 import { accessSync, constants, readFileSync, realpathSync, statSync, statfsSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
+import { appleToolsInstalled, findGit, gitSearch } from '@fieldbook/shared'
 
 /** Node 24 needs glibc 2.28 or newer (its official Linux builds are made against it). */
 export const GLIBC_NEEDED = '2.28'
@@ -133,10 +134,8 @@ export function gitVersion(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = p
   return /git version (\S+)/.exec(result.stdout)?.[1] ?? result.stdout.trim()
 }
 
-/** Whether Apple's command line tools (or Xcode) are installed, by `xcode-select -p`, which opens no dialog. */
-export function appleToolsInstalled(): boolean {
-  return spawnSync('/usr/bin/xcode-select', ['-p'], { stdio: 'ignore', timeout: 10_000 }).status === 0
-}
+/** Whether Apple's command line tools (or Xcode) are installed, by `xcode-select -p`: the shared core's. */
+export { appleToolsInstalled }
 
 /** The programs in /usr/bin that macOS makes stand-ins for the command line tools: git is one. */
 export function isAppleStandIn(path: string): boolean {
@@ -161,6 +160,16 @@ function onPath(program: string, env: NodeJS.ProcessEnv): string | undefined {
     }
   }
   return undefined
+}
+
+/**
+ * The version of the git Fieldbook's undo will use: on macOS the one the shared core's findGit takes (Apple's, where its
+ * command line tools are, or Homebrew's, by the trust rule), not merely the first on PATH; elsewhere gitVersion's.
+ * @param find - on macOS, how it is found (tests give one).
+ */
+export async function undoGitVersion(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, find?: () => Promise<string | undefined>): Promise<string | undefined> {
+  if (platform !== 'darwin') return gitVersion(env, platform)
+  return (find ?? (async () => (await findGit(gitSearch('darwin')))?.version))()
 }
 
 /**

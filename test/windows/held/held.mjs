@@ -123,12 +123,20 @@ const fileLinks = (() => {
 
 await check('writes files and their folders, over a file there, and leaves no handle open', async ({ project }) => {
   writeFileSync(join(project, 'd', 'kept'), 'before\n')
+  // One read first: koffi's thread for calls off the main thread, and its handles, are made once, on the first.
+  await readThrough(files, project, join(project, 'd', 'kept'), 50)
   const before = handles()
-  const result = await restoreFiles(project, [file('d/kept', 'after\n'), file('new/deep/f.txt', 'deep\n'), file('top.txt', 'top\n'), file('big.bin', 'x'.repeat(3 * 1024 * 1024 + 5))], options())
+  // Bytes that differ along the file, so that a chunk written at the wrong place shows.
+  const big = Buffer.alloc(3 * 1024 * 1024 + 5)
+  for (let at = 0; at < big.length; at += 4) big.writeUInt32LE(at, at > big.length - 4 ? big.length - 4 : at)
+  const result = await restoreFiles(project, [file('d/kept', 'after\n'), file('new/deep/f.txt', 'deep\n'), file('top.txt', 'top\n'), { path: 'big.bin', action: 'restore', entry: { mode: '100644', oid: 'x' }, content: big }], options())
   assert.deepEqual(result, { restored: ['d/kept', 'new/deep/f.txt', 'top.txt', 'big.bin'], deleted: [], failed: [] })
   assert.equal(readFileSync(join(project, 'd', 'kept'), 'utf8'), 'after\n')
   assert.equal(readFileSync(join(project, 'new', 'deep', 'f.txt'), 'utf8'), 'deep\n')
-  assert.equal(statSync(join(project, 'big.bin')).size, 3 * 1024 * 1024 + 5)
+  assert.ok(readFileSync(join(project, 'big.bin')).equals(big), 'big.bin is not byte for byte what was written')
+  // Read back through the method too.
+  const back = await readThrough(files, project, join(project, 'big.bin'), big.length)
+  assert.ok(back.kind === 'bytes' && back.bytes.equals(big), 'big.bin read back is not what was written')
   assert.deepEqual(readdirSync(join(project, 'd')), ['kept'])
   const after = handles()
   assert.ok(after <= before + 2, `handles ${before} → ${after}`)
@@ -187,6 +195,21 @@ await check(fileLinks ? 'replaces a file link at the name, never writing through
   assert.equal(readFileSync(join(outside, 'target'), 'utf8'), 'outside\n')
 })
 
+await check('replaces a junction at a file\'s name (the junction itself, never what it leads to); writes and reads names with ~ that are not short names', async ({ project, outside }) => {
+  mkdirSync(join(outside, 'inner'))
+  writeFileSync(join(outside, 'inner', 'keep'), 'outside\n')
+  symlinkSync(join(outside, 'inner'), join(project, 'd', 'f'), 'junction')
+  const result = await restoreFiles(project, [file('d/f', 'inside\n'), file('d/longer-name~1.txt', 'tilde\n'), file('d/foo~1.txt', 'short\n')], options())
+  assert.deepEqual(result.restored, ['d/f', 'd/longer-name~1.txt'])
+  assert.deepEqual(result.failed.map((failure) => failure.path), ['d/foo~1.txt'])
+  assert.ok(lstatSync(join(project, 'd', 'f')).isFile())
+  assert.equal(readFileSync(join(project, 'd', 'f'), 'utf8'), 'inside\n')
+  assert.deepEqual(readdirSync(join(outside, 'inner')), ['keep'])
+  // Attaching does not refuse a name for its shape: only characters Windows does not allow.
+  writeFileSync(join(project, 'd', 'foo~1.txt'), 'attached\n')
+  assert.deepEqual(await readThrough(files, project, join(project, 'd', 'foo~1.txt'), 50), { kind: 'bytes', bytes: Buffer.from('attached\n') })
+})
+
 await check('makes no link', async ({ project }) => {
   const result = await restoreFiles(project, [{ path: 'd/l', action: 'restore', entry: { mode: '120000', oid: 'x' }, content: Buffer.from('target') }], options())
   assert.deepEqual(result.failed, [{ path: 'd/l', why: NO_LINKS_HERE }])
@@ -218,11 +241,11 @@ await check('reads a file of the folder; names a folder, a large file and a junc
   writeFileSync(join(project, 'd', 'big'), 'x'.repeat(100))
   writeFileSync(join(outside, 'x'), 'SECRET\n')
   symlinkSync(outside, join(project, 'J'), 'junction')
-  assert.deepEqual(readThrough(files, project, join(project, 'd', 'f.txt'), 50), { kind: 'bytes', bytes: Buffer.from('inside\n') })
-  assert.deepEqual(readThrough(files, project, join(project, 'd', 'big'), 50), { kind: 'large', bytes: 100 })
-  assert.deepEqual(readThrough(files, project, join(project, 'd'), 50), { kind: 'other', why: 'it is a folder' })
-  assert.equal(readThrough(files, project, join(project, 'J', 'x'), 50).kind, 'refused')
-  assert.deepEqual(readThrough(files, project, join(project, 'nothing'), 50), { kind: 'other', why: 'it cannot be read here' })
+  assert.deepEqual(await readThrough(files, project, join(project, 'd', 'f.txt'), 50), { kind: 'bytes', bytes: Buffer.from('inside\n') })
+  assert.deepEqual(await readThrough(files, project, join(project, 'd', 'big'), 50), { kind: 'large', bytes: 100 })
+  assert.deepEqual(await readThrough(files, project, join(project, 'd'), 50), { kind: 'other', why: 'it is a folder' })
+  assert.equal((await readThrough(files, project, join(project, 'J', 'x'), 50)).kind, 'refused')
+  assert.deepEqual(await readThrough(files, project, join(project, 'nothing'), 50), { kind: 'other', why: 'it cannot be read here' })
 })
 
 await check('undo writes and removes nothing outside the folder while a folder on the way is swapped for a junction to outside, again and again', async ({ project, outside }) => {
@@ -259,7 +282,8 @@ await check('undo writes and removes nothing outside the folder while a folder o
   return `${moved} folders undo made again moved away by the swapper; ${tries} tries, ${kinds.restored} files written inside, ${kinds.deleted} removed inside, ${kinds.refused} refused (${JSON.stringify(why)}); outside: ${JSON.stringify(readdirSync(outside))}`
 })
 
-await check('a file read for the message is never the outside one while a folder on its way is swapped for a junction out of the folder', async ({ project, outside }) => {
+/** Reads a/b/f.txt through `through` while `a` is swapped for a junction to outside; at least 4,000 reads. */
+async function attachRace({ project, outside }, through) {
   mkdirSync(join(project, 'a', 'b'), { recursive: true })
   mkdirSync(join(outside, 'b'))
   writeFileSync(join(project, 'a', 'b', 'f.txt'), 'inside\n')
@@ -272,9 +296,9 @@ await check('a file read for the message is never the outside one while a folder
   try {
     await new Promise((resolve) => setTimeout(resolve, 300))
     const started = Date.now()
-    while ((Date.now() - started < SECONDS * 1000 || reads < 2000) && Date.now() - started < 120_000) {
+    while ((Date.now() - started < SECONDS * 1000 || reads < 4000) && Date.now() - started < 180_000) {
       reads += 1
-      const read = readThrough(files, project, join(project, 'a', 'b', 'f.txt'), 1000)
+      const read = await readThrough(through, project, join(project, 'a', 'b', 'f.txt'), 1000)
       kinds[read.kind] = (kinds[read.kind] ?? 0) + 1
       if (read.kind === 'bytes' && read.bytes.toString().includes('SECRET')) leaks += 1
       if (reads % 50 === 0) await new Promise((resolve) => setImmediate(resolve))
@@ -282,10 +306,29 @@ await check('a file read for the message is never the outside one while a folder
   } finally {
     swapper.kill()
   }
-  console.log(`     ${reads} reads, ${JSON.stringify(kinds)}`)
-  assert.equal(leaks, 0)
-  assert.ok((kinds.bytes ?? 0) > 0)
+  assert.equal(leaks, 0, `${leaks} reads of the outside file: ${JSON.stringify(kinds)}`)
+  assert.ok((kinds.bytes ?? 0) > 0, `nothing read: ${JSON.stringify(kinds)}`)
+  return { reads, kinds, leaks }
+}
+
+await check('a file read for the message is never the outside one while a folder on its way is swapped for a junction out of the folder', async (folders) => {
+  const { reads, kinds, leaks } = await attachRace(folders, files)
   assert.ok((kinds.refused ?? 0) + (kinds.other ?? 0) > 0, 'the swap never showed')
+  return `${reads} reads, ${JSON.stringify(kinds)}, outside read: ${leaks}`
+})
+
+await check('... with the walk alone: the name Windows gives the opened file taken on trust', async (folders) => {
+  const real = join(folders.project, 'a', 'b', 'f.txt')
+  const walkOnly = { ...files, pathOf: (handle) => (files.info(handle).kind === 'file' ? real : files.pathOf(handle)) }
+  const { reads, kinds, leaks } = await attachRace(folders, walkOnly)
+  assert.ok((kinds.refused ?? 0) + (kinds.other ?? 0) > 0, 'the swap never showed')
+  return `${reads} reads, ${JSON.stringify(kinds)}, outside read: ${leaks}`
+})
+
+await check('... with the name check alone: a walk that follows junctions', async (folders) => {
+  const following = { ...files, openFolder: (parent, name) => files.openTop(realpathSync.native(join(files.pathOf(parent) ?? 'C:\\nowhere', name))) }
+  const { reads, kinds, leaks } = await attachRace(folders, following)
+  assert.ok((kinds.refused ?? 0) > 0, `the name check never refused: ${JSON.stringify(kinds)}`)
   return `${reads} reads, ${JSON.stringify(kinds)}, outside read: ${leaks}`
 })
 

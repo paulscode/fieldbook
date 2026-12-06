@@ -5,7 +5,7 @@
 // file is read for the message: no file written, removed or made outside, and nothing outside read. Windows' method is
 // tested on Windows itself (test/windows/held/).
 import { spawn } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -17,8 +17,9 @@ import { NO_LINKS_HERE } from '../../src/checkpoints/restore-held.ts'
 import { koffiProblem, methodWithKoffi } from '../../src/held/load.ts'
 import { hasNoFollowAny, posixFiles } from '../../src/held/posix.ts'
 import { readThrough } from '../../src/held/read.ts'
-import { dosPath, ntPath, windowsRefusal } from '../../src/held/windows.ts'
+import { dosPath, looksShort, ntPath, windowsRefusal } from '../../src/held/windows.ts'
 import { loadKoffi } from '../../src/held/koffi.ts'
+import type { HeldFiles } from '../../src/held/held.ts'
 import type { NoFollowMethod } from '../../src/no-follow.ts'
 
 const KOFFI = process.env['FIELDBOOK_TEST_KOFFI']
@@ -221,15 +222,18 @@ describe.runIf(method !== undefined)(`a file read for the message through the ha
     await writeFile(join(project, 'd', 'f.txt'), 'inside\n')
     await writeFile(join(project, 'd', 'big'), 'x'.repeat(100))
     await symlink(join(outside), join(project, 'L'))
-    expect(readThrough(files, project, join(project, 'd', 'f.txt'), 50)).toEqual({ kind: 'bytes', bytes: Buffer.from('inside\n') })
-    expect(readThrough(files, project, join(project, 'd', 'big'), 50)).toEqual({ kind: 'large', bytes: 100 })
-    expect(readThrough(files, project, join(project, 'd'), 50)).toEqual({ kind: 'other', why: 'it is a folder' })
-    expect(readThrough(files, project, join(project, 'L', 'x'), 50).kind).toBe('refused')
-    expect(readThrough(files, project, join(project, 'nothing'), 50)).toEqual({ kind: 'other', why: 'it cannot be read here' })
+    expect(await readThrough(files, project, join(project, 'd', 'f.txt'), 50)).toEqual({ kind: 'bytes', bytes: Buffer.from('inside\n') })
+    expect(await readThrough(files, project, join(project, 'd', 'big'), 50)).toEqual({ kind: 'large', bytes: 100 })
+    expect(await readThrough(files, project, join(project, 'd'), 50)).toEqual({ kind: 'other', why: 'it is a folder' })
+    expect((await readThrough(files, project, join(project, 'L', 'x'), 50)).kind).toBe('refused')
+    expect(await readThrough(files, project, join(project, 'nothing'), 50)).toEqual({ kind: 'other', why: 'it cannot be read here' })
   })
 
-  it('never reads the outside file while a folder on its way is swapped for a link out of the folder', async () => {
-    if (files === undefined) return
+  /**
+   * Reads `<project>/a/b/f.txt` through `through` while a command swaps `a` for a link to `outside` (whose b/f.txt
+   * holds SECRET), for at least 3 s and 4,000 reads: what each read came to, and how many read the outside file.
+   */
+  async function race(through: HeldFiles, label: string): Promise<{ kinds: Record<string, number>; leaks: number }> {
     await mkdir(join(project, 'a', 'b'), { recursive: true })
     await mkdir(join(outside, 'b'))
     await writeFile(join(project, 'a', 'b', 'f.txt'), 'inside\n')
@@ -240,11 +244,10 @@ describe.runIf(method !== undefined)(`a file read for the message through the ha
     let leaks = 0
     let attempts = 0
     try {
-      // At least 3 s and 2,000 reads, whichever is later, within 60 s.
       const started = Date.now()
-      for (let attempt = 0; (Date.now() - started < 3000 || attempt < 2000) && Date.now() - started < 60_000; attempt += 1) {
+      for (let attempt = 0; (Date.now() - started < 3000 || attempt < 4000) && Date.now() - started < 60_000; attempt += 1) {
         attempts += 1
-        const read = readThrough(files, project, join(project, 'a', 'b', 'f.txt'), 1000)
+        const read = await readThrough(through, project, join(project, 'a', 'b', 'f.txt'), 1000)
         kinds[read.kind] = (kinds[read.kind] ?? 0) + 1
         if (read.kind === 'bytes' && read.bytes.toString().includes('SECRET')) leaks += 1
         if (attempt % 50 === 0) await new Promise((resolve) => setImmediate(resolve))
@@ -252,10 +255,37 @@ describe.runIf(method !== undefined)(`a file read for the message through the ha
     } finally {
       swapper.kill('SIGKILL')
     }
-    console.log(`the attach swap race on ${process.platform}: ${attempts} reads, ${JSON.stringify(kinds)}`)
+    console.log(`the attach swap race on ${process.platform}, ${label}: ${attempts} reads, ${JSON.stringify(kinds)}, ${leaks} outside`)
+    return { kinds, leaks }
+  }
+
+  it('never reads the outside file while a folder on its way is swapped for a link out of the folder', async () => {
+    if (files === undefined) return
+    const { kinds, leaks } = await race(files, 'walk and name check')
     expect(leaks).toBe(0)
     expect(kinds['bytes'] ?? 0).toBeGreaterThan(0)
     expect((kinds['refused'] ?? 0) + (kinds['other'] ?? 0)).toBeGreaterThan(0)
+  }, 120_000)
+
+  it('never reads it with the walk alone: the system\'s name of what was opened taken on trust', async () => {
+    if (files === undefined) return
+    const real = join(project, 'a', 'b', 'f.txt')
+    // pathOf says every file is the one asked for: only the walk keeps the outside one out.
+    const walkOnly: HeldFiles = { ...files, pathOf: (handle) => (files.info(handle).kind === 'file' ? real : files.pathOf(handle)) }
+    const { kinds, leaks } = await race(walkOnly, 'walk alone')
+    expect(leaks).toBe(0)
+    expect(kinds['bytes'] ?? 0).toBeGreaterThan(0)
+    expect((kinds['refused'] ?? 0) + (kinds['other'] ?? 0)).toBeGreaterThan(0)
+  }, 120_000)
+
+  it('never reads it with the name check alone: a walk that follows links', async () => {
+    if (files === undefined) return
+    // Each folder opened by its path, links followed: only the name the system gives the opened file keeps it out.
+    const following: HeldFiles = { ...files, openFolder: (parent, name) => files.openTop(realpathSync(join(files.pathOf(parent) ?? '/nowhere', name))) }
+    const { kinds, leaks } = await race(following, 'name check alone')
+    expect(leaks).toBe(0)
+    expect(kinds['bytes'] ?? 0).toBeGreaterThan(0)
+    expect(kinds['refused'] ?? 0).toBeGreaterThan(0)
   }, 120_000)
 })
 
@@ -272,7 +302,10 @@ describe('the methods, wherever the tests run', () => {
 
   it('refuses on Windows a name that is another name there', () => {
     for (const name of ['a:b', '.git.', 'x ', 'GIT~1', 'gi1a2b~1', 'a\\b', 'a*b', 'con\u0001']) expect(windowsRefusal(name), name).toBeDefined()
-    for (const name of ['readme.md', 'a~b', '.github', 'x.y.z']) expect(windowsRefusal(name), name).toBeUndefined()
+    for (const name of ['readme.md', 'a~b', '.github', 'x.y.z', 'longer-name~1.txt', 'backup~1.tar.gz', 'v~1.json5', 'notes~2024-01.md']) expect(windowsRefusal(name), name).toBeUndefined()
+    // The shape of a short name, which NTFS may give another file: refused for undo.
+    for (const name of ['foo~1.txt', 'PROGRA~1', 'abcde~12.c']) expect(looksShort(name), name).toBe(true)
+    for (const name of ['abcdef~12.c', 'foo~1.text', 'a~b']) expect(looksShort(name), name).toBe(false)
   })
 
   it('names Windows paths the NT way, and back', () => {

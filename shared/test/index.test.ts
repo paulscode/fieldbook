@@ -12,6 +12,9 @@ const PUBLIC_API: string[] = [
   // no-follow
   'noFollowMethod',
   // held
+  'appleToolsInstalled',
+  'findGit',
+  'gitSearch',
   'koffiFolderOf',
   'koffiProblem',
   'noFollowMethodFor',

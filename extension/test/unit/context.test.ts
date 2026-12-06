@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { parseStatus } from '@fieldbook/shared'
+import type { NoFollowMethod } from '@fieldbook/shared'
+import { loadKoffi } from '../../../shared/src/held/koffi.ts'
+import { posixFiles } from '../../../shared/src/held/posix.ts'
 import { parsePanelMessage } from '../../src/shared/bridge.ts'
 import { chipKey } from '../../src/shared/model.ts'
 import type { ContextChip } from '../../src/shared/model.ts'
@@ -71,9 +74,23 @@ describe('a file, for the message', () => {
     expect(await readForMessage(folder, '.')).toMatchObject({ kind: 'refused' })
   })
 
-  it('reads nothing, and says so, on a system without /proc (until a handle-relative way exists)', async () => {
+  it('reads nothing, and says so, where there is no safe way (no /proc, no koffi)', async () => {
     expect(await readForMessage(folder, 'src/small.ts', INLINE_BYTES, { kind: 'unavailable' })).toEqual({ kind: 'refused', why: ATTACH_UNAVAILABLE })
     expect(ATTACH_UNAVAILABLE).toMatch(/not available on this system yet/)
+  })
+
+  // macOS's and Windows' way (the `at` method; Linux's own calls through koffi here, FIELDBOOK_TEST_KOFFI).
+  it.runIf(process.env['FIELDBOOK_TEST_KOFFI'] !== undefined)('reads through the handle-relative calls as through /proc: text, large, binary, and never a link out', async () => {
+    const at: NoFollowMethod = { kind: 'at', files: posixFiles(loadKoffi(process.env['FIELDBOOK_TEST_KOFFI'] ?? '')) }
+    expect(await readForMessage(folder, 'src/small.ts', INLINE_BYTES, at)).toEqual({ kind: 'text', text: 'export const a = 1\n', bytes: 19 })
+    expect(await readForMessage(folder, 'src/large.ts', INLINE_BYTES, at)).toEqual({ kind: 'large', bytes: INLINE_BYTES + 10 })
+    expect((await readForMessage(folder, 'logo.png', INLINE_BYTES, at)).kind).toBe('binary')
+    expect((await readForMessage(folder, 'link.txt', INLINE_BYTES, at)).kind).toBe('refused')
+    expect(await readForMessage(folder, 'src', INLINE_BYTES, at)).toEqual({ kind: 'other', why: 'it is a folder' })
+    for (const kind of ['proc', 'at'] as const) {
+      const method: NoFollowMethod = kind === 'proc' ? { kind } : at
+      expect(await readForMessage(folder, 'src/small.ts', INLINE_BYTES, method), kind).toEqual(await readForMessage(folder, 'src/small.ts', INLINE_BYTES, { kind: 'proc' }))
+    }
   })
 })
 

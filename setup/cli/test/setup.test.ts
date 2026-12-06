@@ -307,7 +307,7 @@ describe('fieldbook setup, run with a server of the test\'s own', () => {
     // A PATH of the test's own, with no git on it: what this computer has does not count.
     mkdirSync(join(root, 'empty-bin'))
     const out = io({ PATH: join(root, 'empty-bin') })
-    expect(await main(['setup', '--dry-run', '--fix-sandbox', '--server', url, '--token-file', 'token'], { ...out, platform: 'darwin', macosVersion: '15.5' })).toBe(EXIT.ok)
+    expect(await main(['setup', '--dry-run', '--fix-sandbox', '--server', url, '--token-file', 'token'], { ...out, platform: 'darwin', macosVersion: '15.5', undoGit: async () => undefined })).toBe(EXIT.ok)
     expect(out.stdout).toMatch(/✓ macOS 15\.5 on (x86-64|arm64)\n/)
     expect(out.stdout).toContain("git is not installed: Fieldbook's undo needs it.")
     // The fieldbook command's folder, FIELDBOOK_HOME's here: how to add it in ~/.zprofile, quoted.

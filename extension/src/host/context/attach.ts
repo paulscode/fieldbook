@@ -98,7 +98,8 @@ export function pictureCost(chip: ContextChip, picture: Picture): ChipCost {
  * @param method - how the file is reached without a link on the way (readForMessage): this system's when left out.
  */
 export async function fileCost(folder: string, chip: Extract<ContextChip, { kind: 'file' }>, readsPerSecond: number | undefined, method?: NoFollowMethod): Promise<ChipCost | undefined> {
-  const content = await readForMessage(folder, chip.path, undefined, method)
+  // Only what it costs: a cloud file's content is not fetched for that (Windows).
+  const content = await readForMessage(folder, chip.path, undefined, method, { hydrate: false })
   const key = chipKey(chip)
   switch (content.kind) {
     case 'text': {

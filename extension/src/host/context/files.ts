@@ -33,13 +33,14 @@ export const ATTACH_UNAVAILABLE = 'reading a file into the message is not availa
  * is. Never follows a link out of the folder. Where there is no safe way (no-follow.ts) every file is refused
  * (ATTACH_UNAVAILABLE).
  * @param method - how a name is reached without a link on the way: Linux's when left out there, none elsewhere.
+ * @param hydrate - on Windows, whether a cloud file's content is fetched to be read (not for a cost alone).
  */
-export async function readForMessage(folder: string, path: string, maxBytes = INLINE_BYTES, method: NoFollowMethod = noFollowMethod()): Promise<FileContent> {
+export async function readForMessage(folder: string, path: string, maxBytes = INLINE_BYTES, method: NoFollowMethod = noFollowMethod(), { hydrate = true }: { readonly hydrate?: boolean } = {}): Promise<FileContent> {
   if (method.kind === 'unavailable') return { kind: 'refused', why: ATTACH_UNAVAILABLE }
   const [real, realFolder] = await Promise.all([realPathOf(join(folder, path)), realPathOf(folder)])
   if (real === undefined || realFolder === undefined || !isInside(real, realFolder) || real === realFolder) return { kind: 'refused', why: 'it is not a file inside this folder' }
   if (method.kind !== 'proc') {
-    const read = readThrough(method.files, realFolder, real, maxBytes)
+    const read = await readThrough(method.files, realFolder, real, maxBytes, { hydrate })
     return read.kind === 'bytes' ? contentOf(read.bytes) : read
   }
   let handle

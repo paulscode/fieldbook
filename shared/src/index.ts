@@ -236,6 +236,7 @@ export type { ChangedFile, CheckpointAvailability, CheckpointProblem, TurnCheckp
 export { isProtectedRelative, isSafeRelative } from './checkpoints/changes.ts'
 export { MAX_UNDO_PATHS } from './agent/control.ts'
 export { checkpointSettingsOf, DEFAULT_CHECKPOINT_SETTINGS } from './checkpoints/service.ts'
+export { appleToolsInstalled, findGit, gitSearch } from './checkpoints/git.ts'
 export type { CheckpointSettings } from './checkpoints/service.ts'
 export type { CheckpointOptions } from './config.ts'
 export { answerNetworkQuestion, forgetNetworkSite, networkQuestions, networkSites, parseNetworkQuestion, parseSiteAnswer, POLL_WAIT_MS, rebindingWords, watchNetworkQuestions } from './proxy/client.ts'

@@ -76,12 +76,19 @@ export interface HeldFiles {
   folderTimes(folder: HeldHandle): FolderTimes
   /** Whether a held folder is on an overlay file system (only Linux has them). */
   isOverlay(folder: HeldHandle): Promise<boolean>
-  /** Open the file `name` in a held folder to read it, never through a link (ELOOP), without waiting on a pipe. */
-  openToRead(parent: HeldHandle, name: string): HeldHandle
+  /**
+   * Open the file `name` in a held folder to read it, never through a link (ELOOP), without waiting on a pipe. A file
+   * whose content is elsewhere (a cloud file's placeholder, on Windows) is opened for its content only with `hydrate`;
+   * EAGAIN otherwise.
+   */
+  openToRead(parent: HeldHandle, name: string, options?: { readonly hydrate?: boolean }): HeldHandle
   /** What an opened file is. */
   info(file: HeldHandle): OpenedInfo
-  /** Read into `buffer` at `offset`, at most `length` bytes, from `position`: the bytes read, 0 at the end. */
-  read(file: HeldHandle, buffer: Buffer, offset: number, length: number, position: number): number
+  /**
+   * Read into `buffer` at `offset`, at most `length` bytes, from `position`: the bytes read, 0 at the end. Off the main
+   * thread (libuv's pool, or koffi's), so that a slow disk does not hold up the process.
+   */
+  read(file: HeldHandle, buffer: Buffer, offset: number, length: number, position: number): Promise<number>
   /** Where the system has an open file or folder now, as an absolute path; `undefined` when it cannot be told. */
   pathOf(handle: HeldHandle): string | undefined
 }

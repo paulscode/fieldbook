@@ -83,16 +83,27 @@ function milliseconds(filetime: bigint): number {
   return Number(filetime - 116444736000000000n) / 10_000
 }
 
+/** Whether a name has a character Windows does not allow in names (a colon would name a stream of the file). */
+function badCharacters(name: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  return /[\0-\x1f<>:"/\\|?*]/.test(name)
+}
+
+/** Whether a name has the shape of an 8.3 short name: at most 8 characters ending in ~N, then at most 3 after a dot. */
+export function looksShort(name: string): boolean {
+  const match = /^([^.]*~\d+)(\.[^.]{0,3})?$/.exec(name)
+  return match !== null && (match[1] ?? '').length <= 8
+}
+
 /**
- * Why a name cannot be used as it is on Windows: what the file system would take as another name (a stream after a
- * colon, trailing dots and spaces, which Windows' own calls drop, an 8.3 short name such as GIT~1, which NTFS gives
+ * Why undo will not write a name as it is on Windows: what the file system would take as another name (a stream after
+ * a colon, trailing dots and spaces, which Windows' own calls drop, an 8.3 short name such as GIT~1, which NTFS gives
  * `.git`), or a character Windows does not allow in names.
  */
 export function windowsRefusal(name: string): string | undefined {
-  // eslint-disable-next-line no-control-regex
-  if (/[\0-\x1f<>:"/\\|?*]/.test(name)) return 'Its name has a character Windows does not allow in names.'
+  if (badCharacters(name)) return 'Its name has a character Windows does not allow in names.'
   if (/[. ]$/.test(name)) return 'Its name ends with a dot or a space, which Windows drops.'
-  if (/~\d/.test(name)) return 'Its name could be a short (8.3) name of another file on Windows.'
+  if (looksShort(name)) return 'Its name has the shape of a short (8.3) name, which could be another file on Windows.'
   return undefined
 }
 
@@ -156,35 +167,30 @@ export function windowsFiles(koffi: Koffi): HeldFiles {
   const fail = (status: number, what: string): never => {
     throw heldError(CODES.get(status) ?? `NTSTATUS_0x${status.toString(16)}`, what)
   }
+  // OBJ_DONT_REPARSE where this Windows has it (asked once, below): one name at a time with FILE_OPEN_REPARSE_POINT
+  // follows nothing anyway; it is a second guard.
   let dontReparse = OBJ_DONT_REPARSE
 
   /** NtCreateFile of `name`, relative to `root` (or an NT path when there is none); the handle, or the status. */
   const create = (root: bigint | undefined, name: string, access: number, share: number, disposition: number, options: number): bigint | number => {
-    // Its own memory (never a slice of Node's shared pool), whose address goes in the structure.
-    const text = Buffer.alloc(Buffer.byteLength(name, 'utf16le'))
-    text.write(name, 'utf16le')
-    if (text.length > 0xfffe) return 0xc0000033
-    const unicode = Buffer.alloc(16)
-    unicode.writeUInt16LE(text.length, 0)
-    unicode.writeUInt16LE(text.length, 2)
-    unicode.writeBigUInt64LE(koffi.address(text), 8)
-    const attributes = Buffer.alloc(48)
+    // OBJECT_ATTRIBUTES (48 bytes), then the UNICODE_STRING it points to (16), then the name that points to: one buffer
+    // of its own (never a slice of Node's shared pool), the very argument of the call, so that nothing the pointers
+    // name can be collected before the call has returned.
+    const bytes = Buffer.byteLength(name, 'utf16le')
+    if (bytes > 0xfffe) return 0xc0000033
+    const attributes = Buffer.alloc(64 + bytes)
+    attributes.write(name, 64, 'utf16le')
+    const base = koffi.address(attributes)
+    attributes.writeUInt16LE(bytes, 48)
+    attributes.writeUInt16LE(bytes, 50)
+    attributes.writeBigUInt64LE(base + 64n, 56)
     attributes.writeUInt32LE(48, 0)
     attributes.writeBigUInt64LE(root ?? 0n, 8)
-    attributes.writeBigUInt64LE(koffi.address(unicode), 16)
+    attributes.writeBigUInt64LE(base + 48n, 16)
     attributes.writeUInt32LE(OBJ_CASE_INSENSITIVE | (root === undefined ? 0 : dontReparse), 24)
     const out = Buffer.alloc(8)
     const io = Buffer.alloc(16)
-    let status = NtCreateFile(out, access, attributes, io, null, FILE_ATTRIBUTE_NORMAL, share, disposition, options | FILE_SYNCHRONOUS_IO_NONALERT, null, 0) as number
-    if (status === STATUS_INVALID_PARAMETER && root !== undefined && dontReparse !== 0) {
-      // A Windows without OBJ_DONT_REPARSE: one name at a time, with FILE_OPEN_REPARSE_POINT, follows nothing anyway.
-      attributes.writeUInt32LE(OBJ_CASE_INSENSITIVE, 24)
-      const again = NtCreateFile(out, access, attributes, io, null, FILE_ATTRIBUTE_NORMAL, share, disposition, options | FILE_SYNCHRONOUS_IO_NONALERT, null, 0) as number
-      if (again !== STATUS_INVALID_PARAMETER) {
-        dontReparse = 0
-        status = again
-      }
-    }
+    const status = NtCreateFile(out, access, attributes, io, null, FILE_ATTRIBUTE_NORMAL, share, disposition, options | FILE_SYNCHRONOUS_IO_NONALERT, null, 0) as number
     return status === STATUS_SUCCESS ? out.readBigUInt64LE(0) : status
   }
   const opened = (result: bigint | number, what: string): NtHandle => (typeof result === 'bigint' ? new NtHandle(result, close) : fail(result, what))
@@ -210,7 +216,11 @@ export function windowsFiles(koffi: Koffi): HeldFiles {
     const ex = Buffer.alloc(4)
     ex.writeUInt32LE(FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE, 0)
     let status = set(handle, ex, FileDispositionInformationEx)
-    if (unsupported(status)) status = set(handle, Buffer.from([1, 0, 0, 0, 0, 0, 0, 0]), FileDispositionInformation)
+    if (unsupported(status)) {
+      const old = Buffer.alloc(8)
+      old.writeUInt8(1, 0)
+      status = set(handle, old, FileDispositionInformation)
+    }
     if (status !== STATUS_SUCCESS) fail(status, what)
   }
   /** Rename an open file to `name` in the held folder `root`, over a file or link there. */
@@ -244,8 +254,20 @@ export function windowsFiles(koffi: Koffi): HeldFiles {
     }
     return handle
   }
+  /** One name, never empty, `.`, `..`, or with a separator or another character Windows does not allow. */
   const checkName = (name: string): void => {
-    if (name === '' || name === '.' || name === '..' || windowsRefusal(name) !== undefined) throw heldError('EINVAL', `"${name}" is not one name Windows takes as it is`)
+    if (name === '' || name === '.' || name === '..' || badCharacters(name)) throw heldError('EINVAL', `"${name}" is not one name Windows takes as it is`)
+  }
+  // Whether this Windows takes OBJ_DONT_REPARSE: a folder of the system's opened relative to its own with it.
+  {
+    const system = process.env['SystemRoot'] ?? 'C:\\Windows'
+    const root = create(undefined, ntPath(system), FILE_TRAVERSE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_DIRECTORY_FILE)
+    if (typeof root === 'bigint') {
+      const probe = create(root, 'System32', FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)
+      if (probe === STATUS_INVALID_PARAMETER) dontReparse = 0
+      if (typeof probe === 'bigint') close(probe)
+      close(root)
+    }
   }
 
   return {
@@ -260,7 +282,7 @@ export function windowsFiles(koffi: Koffi): HeldFiles {
     },
     makeFolder(parent, name) {
       checkName(name)
-      opened(create(valueOf(parent), name, FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE, FILE_DIRECTORY_FILE), name).close()
+      opened(create(valueOf(parent), name, FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT), name).close()
     },
     look(parent, name): Look {
       checkName(name)
@@ -297,6 +319,18 @@ export function windowsFiles(koffi: Koffi): HeldFiles {
         }
         const flushed = NtFlushBuffersFile(file.value, Buffer.alloc(16)) as number
         if (flushed !== STATUS_SUCCESS) fail(flushed, `flushing ${temp}`)
+        // A junction or a link to a folder at the name: Windows will not rename a file over a folder's entry, so it is
+        // removed first (the link itself, never what it leads to), as a rename over it does on Linux and macOS.
+        const there = create(root, name, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT)
+        if (typeof there === 'bigint') {
+          const link = new NtHandle(there, close)
+          try {
+            const found = tag(link.value)
+            if (isLink(found) && (found.attributes & FILE_ATTRIBUTE_DIRECTORY) !== 0) dispose(link.value, name)
+          } finally {
+            link.close()
+          }
+        }
         renameTo(file.value, root, name)
       } catch (error) {
         try {
@@ -350,7 +384,7 @@ export function windowsFiles(koffi: Koffi): HeldFiles {
     async isOverlay() {
       return false
     },
-    openToRead(parent, name) {
+    openToRead(parent, name, { hydrate = true } = {}) {
       checkName(name)
       const root = valueOf(parent)
       const access = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
@@ -360,6 +394,7 @@ export function windowsFiles(koffi: Koffi): HeldFiles {
         const found = tag(handle.value)
         if (isLink(found)) throw heldError('ELOOP', `${name} is a link or a junction`)
         if ((found.attributes & FILE_ATTRIBUTE_REPARSE_POINT) === 0) return handle
+        if (!hydrate) throw heldError('EAGAIN', `${name} is a file whose content is elsewhere`)
         // Another kind of reparse point (a cloud file's placeholder): opened again so that its driver gives the
         // content, and kept only when it is the same file.
         const id = fileId(handle.value)
@@ -385,14 +420,30 @@ export function windowsFiles(koffi: Koffi): HeldFiles {
       return { kind, size: Number(standard.readBigInt64LE(8)) }
     },
     read(file, buffer, offset, length, at) {
+      const handle = valueOf(file)
       const io = Buffer.alloc(16)
       const into = Buffer.alloc(length)
-      const status = NtReadFile(valueOf(file), null, null, null, io, into, length, position(at), null) as number
-      if (status === STATUS_END_OF_FILE) return 0
-      if (status !== STATUS_SUCCESS) fail(status, 'reading')
-      const read = Number(io.readBigUInt64LE(8))
-      into.copy(buffer, offset, 0, read)
-      return read
+      const offsetAt = position(at)
+      // On koffi's own thread: the main thread goes on while Windows reads.
+      return new Promise((resolve, reject) => {
+        NtReadFile.async(handle, null, null, null, io, into, length, offsetAt, null, (error: unknown, result: number) => {
+          // The buffers stay referenced here until the call is done.
+          void [io, into, offsetAt]
+          if (error !== null && error !== undefined) return reject(error instanceof Error ? error : new Error(String(error)))
+          const status = result >>> 0
+          if (status === STATUS_END_OF_FILE) return resolve(0)
+          if (status !== STATUS_SUCCESS) {
+            try {
+              fail(status, 'reading')
+            } catch (failure) {
+              return reject(failure as Error)
+            }
+          }
+          const read = Number(io.readBigUInt64LE(8))
+          into.copy(buffer, offset, 0, read)
+          resolve(read)
+        })
+      })
     },
     pathOf(handle) {
       let size = 1024
