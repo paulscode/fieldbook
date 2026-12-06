@@ -314,7 +314,10 @@ const LAUNCHER_TIMEOUT_MS = 30_000
 /**
  * What a launcher says when it has started the supervisor (`fieldbook agent launch`): `supervisor PID START`, START
  * its start time as processStartTime reads it, which pairs the ID with that one process; `supervisor PID` alone from
- * a launcher that could not read it (or one from before the start time was said).
+ * a launcher that could not read it (or one from before the start time was said). A client from before the start time
+ * was said reads `supervisor PID START` as no line at all (its pattern ends after the ID) and counts the supervisor
+ * gone when the launcher ends: a launcher and a client of different versions must not meet. They do not today: the
+ * extension runs the core it installed with itself, and no release has the older form (0.1.0 is the first).
  */
 export function parseLauncherLine(output: string): { readonly pid: number; readonly startTime?: string } | undefined {
   const found = /^supervisor (\d+)(?: (\d+))?\r?$/m.exec(output)
@@ -331,16 +334,21 @@ export function parseLauncherLine(output: string): { readonly pid: number; reado
 function startThroughLauncher(launcher: SupervisorCommand, env: NodeJS.ProcessEnv): StartedSupervisor {
   let ended = false
   let named: { readonly pid: number; startTime?: string } | undefined
-  let said = ''
+  /** The line being read, until its end comes. */
+  let line = ''
   let complaint = ''
   // Its error output too, kept short: what findOrStartAgent says if the agent never comes.
   const child = spawn(launcher.command, [...launcher.args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env })
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', (chunk: string) => {
-    if (said.length < 1000) said += chunk
     if (named !== undefined) return
-    // Whole lines only: a line read half ("supervisor 12" of "supervisor 1234 …") would name another process.
-    const found = parseLauncherLine(said.slice(0, said.lastIndexOf('\n') + 1))
+    // Line by line as they come, each only once whole: a line read half ("supervisor 12" of "supervisor 1234 …")
+    // would name another process. A line longer than any the launcher says is let go, not kept growing.
+    const lines = (line + chunk).split('\n')
+    line = lines.pop() ?? ''
+    if (line.length > 1000) line = ''
+    let found: ReturnType<typeof parseLauncherLine>
+    for (const each of lines) found ??= parseLauncherLine(each)
     if (found === undefined) return
     named = { ...found }
     // A launcher that did not say when the supervisor started: read here, at once, while the supervisor is most

@@ -249,7 +249,14 @@ describe('a client that starts the supervisor through its launcher (a VS Code wi
     expect(await startsIn(join(root, 'launches'))).toBe(1)
   })
 
-  it.skipIf(process.platform !== 'linux')("pairs a launcher's ID without a start time with the one it reads at once", async () => {
+  it.skipIf(process.platform !== 'linux')('reads a supervisor line that comes after much other output', async () => {
+    const { startTime } = await identityOf(process.pid)
+    const supervisor = await sayingLauncher(`${'a word of warning\n'.repeat(200)}supervisor ${String(process.pid)} ${String(startTime)}`)
+    await expect(findOrStartAgent(paths, { supervisor, client: 'vscode', lease: 'none', timeoutMs: 3000 })).rejects.toMatchObject({ code: 'timeout' })
+    expect(await startsIn(join(root, 'launches'))).toBe(1)
+  })
+
+  it.skipIf(process.platform !== 'linux')('waits for the supervisor an older launcher named by its ID alone, without its start time', async () => {
     const supervisor = await sayingLauncher(`supervisor ${String(process.pid)}`)
     await expect(findOrStartAgent(paths, { supervisor, client: 'vscode', lease: 'none', timeoutMs: 3000 })).rejects.toMatchObject({ code: 'timeout' })
     expect(await startsIn(join(root, 'launches'))).toBe(1)
