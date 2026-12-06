@@ -24,6 +24,18 @@ dates are the pin's date, entries are in order, modes and owners are fixed. CI r
 
 ## Once, before the first release
 
+Where it stands (checked 2026-12-06):
+
+- [x] 1. The repository is public.
+- [x] 2. The environment `release`: required reviewer `paulscode`, deployment policy the tag rule `v*`.
+- [x] 3. A tag ruleset for `v*`.
+- [x] 4. Open VSX: `OVSX_TOKEN` in the environment `release`; the namespace `paulscode` verified.
+- [x] 5. ovsx pinned in `scripts/ovsx/` (1.4.0, with its lockfile).
+- [ ] 6. The Marketplace: the publisher `paulscode` (verified domain paulscode.com) — **check** its trusted publisher
+      for `paulscode/fieldbook`, `release.yml` and the environment `release` before the first release.
+
+What each was, for setting it up again:
+
 1. **The repository.** The Marketplace's page links to it, and the extension's README should link the user guide by
    its GitHub address (a TODO in `extension/README.md`). Both need the repository public; until then, those links are
    broken for everyone but you.
@@ -54,8 +66,8 @@ dates are the pin's date, entries are in order, modes and owners are fixed. CI r
    unset OVSX_PAT
    ```
 
-5. **ovsx, pinned.** The Open VSX job installs ovsx from `scripts/ovsx/`, which has no version yet (it was prepared
-   offline). Once, online, with the version you have checked:
+5. **ovsx, pinned.** The Open VSX job installs ovsx from `scripts/ovsx/`, at an exact version with its lockfile. To
+   pin it (again), online, with the version you have checked:
 
    ```sh
    cd scripts/ovsx
@@ -80,9 +92,15 @@ dates are the pin's date, entries are in order, modes and owners are fixed. CI r
 
 Windows ships in the release (the zip, and the `.vsix` runs there), but as a **preview**: an independent test of
 whether the agent's commands can get out of the Windows sandbox, and the adversarial reviews of the Windows work, are
-still to come. The README, `docs/guide.md`, `extension/README.md` and `setup/README.md` each say so in one place, a
-paragraph beginning "**Windows is a preview**" (in the README, in its "Status" line). When the escape test has passed,
-change those four to say Windows is supported, and add a line to the changelog.
+still to come. Four passages say so, each beginning "**Windows is a preview**" (or "**Windows is a preview:**"):
+
+- `README.md`: the paragraph "**Status:**" under the list of the two parts, from its second sentence on.
+- `docs/guide.md`: "What you need", the bullet "**Or Windows 11**", its second paragraph (indented under it).
+- `extension/README.md`: "What you need", the first bullet (Linux, macOS or Windows 11), its second paragraph.
+- `setup/README.md`: "What it needs", the bullet "Or Windows 11", its last sentences.
+
+When the escape test has passed, change those four to say Windows is supported, the changelog's "**Windows, a
+preview:**" item with them, and add a line to the changelog.
 
 ## Cutting a release
 
@@ -101,7 +119,8 @@ change those four to say Windows is supported, and add a line to the changelog.
      uninstall add and remove only rules and filters of their own.
    - **macOS on a real Mac:** CI tests on GitHub's macOS runners only; setup, a session with a command in the sandbox,
      and Undo, on a Mac of your own.
-1. **Start from master with CI green.** `scripts/ci-local.sh` runs the light jobs here; the release runs the heavy ones.
+1. **Start from `main` with CI green.** (A checkout whose local branch is `master` tracks `origin/main`: push it as
+   `master:main`, below. The repository has no `master` branch; never push one.) `scripts/ci-local.sh` runs the light jobs here; the release runs the heavy ones.
 2. **The version**, three numbers (the Marketplace takes no pre-release such as `-rc.1`):
 
    ```sh
@@ -119,14 +138,14 @@ change those four to say Windows is supported, and add a line to the changelog.
 5. **Check,** with the pinned Node (`pin/pin.json`, 24.22.3) first on `PATH`: `node scripts/version.mjs --release`
    (prints the version, or what a release still lacks), `npm ci --ignore-scripts` (fails if the lockfile does not
    match), `npm test`, and `npm run release:artifacts`. Keep its `SHA256SUMS`.
-6. **Optionally, a dry run on GitHub:** Actions → release → Run workflow, on master, with "Dry run" ticked (it is by
-   default), or `gh workflow run release --ref master -f dry_run=true`. It builds, compares and runs the whole gate,
+6. **Optionally, a dry run on GitHub:** Actions → release → Run workflow, on `main`, with "Dry run" ticked (it is by
+   default), or `gh workflow run release --ref main -f dry_run=true`. It builds, compares and runs the whole gate,
    and makes no draft and publishes nothing.
 7. **Commit, push, tag:**
 
    ```sh
    git commit -am "Release 0.2.0"
-   git push origin master
+   git push origin master:main    # the local master to GitHub's main
    git tag -s v0.2.0 -m "Fieldbook 0.2.0"
    git push origin v0.2.0
    ```
@@ -175,7 +194,8 @@ upload that `.vsix` on the store's own page.
 sha256sum -c SHA256SUMS
 ```
 
-in the folder holding the four files: each of the three it names must say `OK`. To check that a release is what its commit builds: check
+in the folder holding the four files: each of the three it names must say `OK`. On Windows, in PowerShell,
+`Get-FileHash -Algorithm SHA256 <file>` prints each file's SHA-256 (in capitals) to compare with its line in `SHA256SUMS`. To check that a release is what its commit builds: check
 out the tag, `npm ci --ignore-scripts`, `npm run release:artifacts` with the pinned Node (24.22.3) first on `PATH`, and compare
 `dist/release/SHA256SUMS` with the release's.
 
