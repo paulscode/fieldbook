@@ -183,7 +183,7 @@ The same panel and first run, with what Windows needs (the guide's "On Windows" 
   what answering No means. Cancel ends setup's whole process tree (`taskkill /T /F`).
 - **The agent** is started by Fieldbook's own `node.exe` running the installed core (`install.json`'s `node.path` and
   `core.file`), Node's trust variables left out as `fieldbook.cmd` leaves them out, through `fieldbook agent launch`: a
-  short-lived process with pipes of its own, which starts the supervisor detached and says its process ID. On Windows
+  short-lived process with pipes of its own, which starts the supervisor detached and says its process ID and start time (the panel takes the two together, so an ID Windows has given to another process since is not taken for the supervisor). On Windows
   a child gets every inheritable handle of the process that starts it, and the core clears that flag on every handle
   of its own before it starts the supervisor; done in the extension host, that would change other extensions'
   handles too, so it is done in the launcher instead (`SupervisorCommand.launcher` in the shared core).
