@@ -6,7 +6,9 @@
 // it needs; the jobs that build hold no credential, and those that hold one build nothing and check what they fetch;
 // nothing is published but by the jobs that wait for the environment "release", and the GitHub release is a draft.
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -156,7 +158,7 @@ describe("the macOS job", () => {
 
   it('is needed by the gate on a push, and when ticked', () => {
     const gate = (ci.jobs['gate']?.steps ?? [])[0]
-    expect(gate?.run).toContain("push) required='checks panel macos windows vscode-windows' ;;")
+    expect(gate?.run).toContain("push) required='checks panel changes macos windows vscode-windows' ;;")
     expect(gate?.run).toContain('if [ "$MACOS" = true ]; then required="$required macos"; fi')
     expect(gate?.env?.['MACOS']).toBe('${{ inputs.macos }}')
     expect(ci.on.workflow_dispatch?.inputs?.['macos']).toEqual(expect.objectContaining({ type: 'boolean', default: true }))
@@ -169,6 +171,28 @@ describe("the macOS job", () => {
     expect(gate?.run).toContain('if [ "$WINDOWS" = true ]; then required="$required windows"; fi')
     expect(gate?.env?.['WINDOWS']).toBe('${{ inputs.windows }}')
     expect(ci.on.workflow_dispatch?.inputs?.['windows']).toEqual(expect.objectContaining({ type: 'boolean', default: true }))
+  })
+
+  it("runs the end-to-end tests of setup where the changes job says, each saying it ran; Windows' install alone on a runner of its own", () => {
+    const e2eStep = (job: string) => (ci.jobs[job]?.steps ?? []).find((step) => step.id === 'e2e') as (Step & { if?: string }) | undefined
+    for (const job of ['windows', 'macos']) {
+      expect(ci.jobs[job]?.needs, job).toEqual('changes')
+      expect((ci.jobs[job] as Job & { outputs?: Record<string, string> }).outputs, job).toEqual({ e2e: '${{ steps.e2e.outputs.ran }}' })
+      expect(e2eStep(job)?.if, job).toContain("needs.changes.outputs.e2e == 'true'")
+    }
+    expect(e2eStep('windows')?.run).toContain('./test/windows/run.ps1 -Part setup ')
+    expect(e2eStep('windows')?.run).toContain("if ($code -eq 0) { 'ran=true' | Add-Content -LiteralPath $env:GITHUB_OUTPUT }")
+    expect(e2eStep('macos')?.run).toMatch(/test\/macos\/run\.sh [^]*\n\s*echo "ran=true" >> "\$GITHUB_OUTPUT"/)
+    const installOnly = ci.jobs['windows-install-only']
+    expect(installOnly?.['runs-on']).toBe('windows-latest')
+    expect(installOnly?.if).toMatch(/^needs\.changes\.outputs\.e2e == 'true' && \(/)
+    expect((installOnly?.steps ?? []).map((step) => step.run ?? '').join('\n')).toContain('./test/windows/run.ps1 -Part install-only ')
+    // Defender's exclusions (CI only), before any npm or setup work, in each Windows job.
+    for (const job of ['windows', 'windows-install-only', 'vscode-windows']) {
+      const uses = (ci.jobs[job]?.steps ?? []).map((step) => step.uses ?? step.run ?? '')
+      expect(uses.indexOf('./.github/actions/windows-runner'), job).toBeGreaterThan(-1)
+      expect(uses.indexOf('./.github/actions/windows-runner'), job).toBeLessThan(uses.findIndex((each) => each.includes('npm ci')))
+    }
   })
 })
 
@@ -203,7 +227,7 @@ describe('the release workflow', () => {
     const gate = release.jobs['ci']
     expect(gate?.uses).toBe('./.github/workflows/ci.yml')
     expect(gate?.needs).toEqual(['artifacts'])
-    expect(gate?.with).toEqual({ light: true, integration: true, privacy: true, dsh_pin_gate: false, vscode: true, setup_matrix: true, arm64: false, macos: true, windows: true, required: 'checks panel integration privacy setup-matrix macos windows vscode-windows' })
+    expect(gate?.with).toEqual({ light: true, integration: true, privacy: true, dsh_pin_gate: false, vscode: true, setup_matrix: true, arm64: false, macos: true, windows: true, required: 'checks panel integration privacy setup-matrix macos windows windows-install-only vscode-windows' })
     const callInputs = ci.on.workflow_call?.inputs ?? {}
     expect(Object.keys(gate?.with ?? {}).filter((input) => !(input in callInputs))).toEqual([])
     const { required, ...same } = callInputs
@@ -222,22 +246,122 @@ describe('the release workflow', () => {
   // run needs that did not succeed (a push needs vscode-windows since it was green twice on main's pushes).
   it('fails on any failed job, and on a needed job that did not succeed', () => {
     const step = (ci.jobs['gate']?.steps ?? [])[0]
-    const gate = (results: Record<string, string>, environment: Record<string, string>) =>
+    const gate = (results: Record<string, string | { result: string; outputs: Record<string, string> }>, environment: Record<string, string>) =>
       spawnSync('bash', ['-eo', 'pipefail', '-c', String(step?.run)], {
         encoding: 'utf8',
-        env: { PATH: process.env['PATH'] ?? '', RESULTS: JSON.stringify(Object.fromEntries(Object.entries(results).map(([job, result]) => [job, { result }]))), ...environment },
+        env: { PATH: process.env['PATH'] ?? '', RESULTS: JSON.stringify(Object.fromEntries(Object.entries(results).map(([job, result]) => [job, typeof result === 'string' ? { result, outputs: {} } : result]))), ...environment },
       }).status
-    const light = { checks: 'success', panel: 'success', macos: 'success', windows: 'success' }
+    const light = { checks: 'success', panel: 'success', changes: { result: 'success', outputs: { e2e: 'false' } }, macos: 'success', windows: 'success' }
     expect(gate({ ...light, 'vscode-windows': 'success' }, { EVENT: 'push' })).toBe(0)
     expect(gate({ ...light, 'vscode-windows': 'failure' }, { EVENT: 'push' })).toBe(1)
     expect(gate({ ...light, 'vscode-windows': 'skipped' }, { EVENT: 'push' })).toBe(1)
     expect(gate({ ...light, windows: 'failure', 'vscode-windows': 'success' }, { EVENT: 'push' })).toBe(1)
     expect(gate({ ...light, 'vscode-windows': 'failure' }, { EVENT: 'push', REQUIRED: 'checks windows vscode-windows' })).toBe(1)
-    expect(gate({ ...light, 'vscode-windows': 'success' }, { EVENT: 'push', REQUIRED: 'checks windows vscode-windows' })).toBe(0)
+    // (A release's run needs the end-to-end test of setup too: windows saying it ran, and windows-install-only.)
+    expect(gate({ ...light, windows: { result: 'success', outputs: { e2e: 'true' } }, 'windows-install-only': 'success', 'vscode-windows': 'success' }, { EVENT: 'push', REQUIRED: 'checks windows vscode-windows' })).toBe(0)
+    expect(gate({ ...light, 'vscode-windows': 'success' }, { EVENT: 'push', REQUIRED: 'checks windows vscode-windows' })).toBe(1)
     // Run workflow: vscode-windows is needed only with windows and vscode both ticked; a failure fails it regardless.
     expect(gate({ checks: 'success', panel: 'success', 'vscode-windows': 'skipped' }, { EVENT: 'workflow_dispatch', LIGHT: 'true' })).toBe(0)
     expect(gate({ ...light, vscode: 'success', 'vscode-windows': 'skipped' }, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true', VSCODE: 'true' })).toBe(1)
     expect(gate({ checks: 'success', panel: 'success', 'vscode-windows': 'failure' }, { EVENT: 'workflow_dispatch', LIGHT: 'true' })).toBe(1)
+  })
+
+  // The end-to-end tests of setup (windows' and macos' last steps, windows-install-only): where the changes job says
+  // they are not needed, their skipping is by design; where it says they are, or on a release or Run workflow, each
+  // must have run.
+  it('needs the end-to-end tests of setup where the changes job, a release or Run workflow says so, and only there', () => {
+    const step = (ci.jobs['gate']?.steps ?? [])[0]
+    type Result = string | { result: string; outputs: Record<string, string> }
+    const gate = (results: Record<string, Result>, environment: Record<string, string>) =>
+      spawnSync('bash', ['-eo', 'pipefail', '-c', String(step?.run)], {
+        encoding: 'utf8',
+        env: { PATH: process.env['PATH'] ?? '', RESULTS: JSON.stringify(Object.fromEntries(Object.entries(results).map(([job, result]) => [job, typeof result === 'string' ? { result, outputs: {} } : result]))), ...environment },
+      }).status
+    const ran = { result: 'success', outputs: { e2e: 'true' } }
+    const changes = (e2e: string): Result => ({ result: 'success', outputs: { e2e } })
+    const base = { checks: 'success', panel: 'success', 'vscode-windows': 'success' }
+    // A branch's push that changed nothing setup or the sandbox runs: the end-to-end steps skipped, install-only too.
+    const skipped = { ...base, changes: changes('false'), macos: 'success', windows: 'success', 'windows-install-only': 'skipped' }
+    expect(gate(skipped, { EVENT: 'push' })).toBe(0)
+    // ... but changes itself is needed: not run, or failed, the push does not pass.
+    expect(gate({ ...skipped, changes: 'skipped' }, { EVENT: 'push' })).toBe(1)
+    expect(gate({ ...skipped, changes: 'failure', windows: 'skipped', macos: 'skipped' }, { EVENT: 'push' })).toBe(1)
+    // A branch that changed setup/ (or a push to main: changes says true there whatever changed): all three needed.
+    const needed = { ...base, changes: changes('true'), macos: ran, windows: ran, 'windows-install-only': 'success' }
+    expect(gate(needed, { EVENT: 'push' })).toBe(0)
+    expect(gate({ ...needed, 'windows-install-only': 'skipped' }, { EVENT: 'push' })).toBe(1)
+    expect(gate({ ...needed, windows: 'success' }, { EVENT: 'push' })).toBe(1)
+    expect(gate({ ...needed, macos: 'success' }, { EVENT: 'push' })).toBe(1)
+    expect(gate({ ...needed, 'windows-install-only': 'failure' }, { EVENT: 'push' })).toBe(1)
+    // A release: needed whatever changes said, by the jobs release.yml names and by the end-to-end steps' outputs.
+    const releaseNeeds = 'checks panel integration privacy setup-matrix macos windows windows-install-only vscode-windows'
+    const release = { ...needed, integration: 'success', privacy: 'success', 'setup-matrix': 'success' }
+    expect(gate(release, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(0)
+    expect(gate({ ...release, changes: changes('false') }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(0)
+    expect(gate({ ...release, changes: changes('false'), windows: 'success' }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(1)
+    expect(gate({ ...release, changes: changes('false'), macos: 'success' }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(1)
+    expect(gate({ ...release, 'windows-install-only': 'skipped' }, { EVENT: 'push', REQUIRED: releaseNeeds })).toBe(1)
+    // Run workflow with windows ticked: always needed.
+    const dispatch = { checks: 'success', panel: 'success', changes: changes('true'), windows: ran, 'windows-install-only': 'success' }
+    expect(gate(dispatch, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true' })).toBe(0)
+    expect(gate({ ...dispatch, 'windows-install-only': 'skipped' }, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true' })).toBe(1)
+    expect(gate({ ...dispatch, windows: 'success' }, { EVENT: 'workflow_dispatch', LIGHT: 'true', WINDOWS: 'true' })).toBe(1)
+    // ... and without it, neither windows job.
+    expect(gate({ checks: 'success', panel: 'success' }, { EVENT: 'workflow_dispatch', LIGHT: 'true' })).toBe(0)
+  })
+
+  // The changes job's own script, in a repository of its own: which pushes need the end-to-end tests.
+  it('says the end-to-end tests are needed on main, a tag, a release and Run workflow, and on a branch that changed what setup runs', () => {
+    const step = (ci.jobs['changes']?.steps ?? []).find((each) => each.id === 'changes')
+    const repo = mkdtempSync(join(tmpdir(), 'ci-changes-'))
+    const git = (...args: string[]) => {
+      const done = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, encoding: 'utf8' })
+      if (done.status !== 0) throw new Error(done.stderr)
+    }
+    const commit = (file: string) => {
+      mkdirSync(dirname(join(repo, file)), { recursive: true })
+      writeFileSync(join(repo, file), `${file}\n`)
+      git('add', '.')
+      git('commit', '-q', '-m', file)
+    }
+    try {
+      git('init', '-q', '-b', 'main')
+      commit('README.md')
+      git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+      const changes = (environment: Record<string, string>): string => {
+        const output = `${repo}.output`
+        writeFileSync(output, '')
+        const done = spawnSync('bash', ['-eo', 'pipefail', '-c', String(step?.run)], { cwd: repo, encoding: 'utf8', env: { PATH: process.env['PATH'] ?? '', GITHUB_OUTPUT: output, EVENT: 'push', REF: 'refs/heads/topic', BASE_REF: '', REQUIRED: '', ...environment } })
+        if (done.status !== 0) return `failed: ${done.stderr}`
+        return readFileSync(output, 'utf8').trim()
+      }
+      git('checkout', '-q', '-b', 'topic')
+      commit('docs/guide.md')
+      commit('extension/src/webview/panel.ts')
+      expect(changes({})).toBe('e2e=false')
+      expect(changes({ REF: 'refs/heads/main' })).toBe('e2e=true')
+      expect(changes({ REF: 'refs/tags/v1.0.0' })).toBe('e2e=true')
+      expect(changes({ REQUIRED: 'checks windows' })).toBe('e2e=true')
+      expect(changes({ EVENT: 'workflow_dispatch' })).toBe('e2e=true')
+      // A pull request, against its base.
+      expect(changes({ EVENT: 'pull_request', REF: 'refs/pull/1/merge', BASE_REF: 'main' })).toBe('e2e=false')
+      // Any commit of the branch since it left main counts, not only the last.
+      commit('setup/cli/src/commands/setup.ts')
+      commit('README.md.extra')
+      expect(changes({})).toBe('e2e=true')
+      expect(changes({ EVENT: 'pull_request', REF: 'refs/pull/1/merge', BASE_REF: 'main' })).toBe('e2e=true')
+      for (const file of ['shared/src/paths.ts', 'pin/pin.json', 'scripts/setup-folder.mjs', 'test/windows/run.ps1', 'test/macos/run.sh', '.github/workflows/ci.yml', '.github/actions/windows-runner/action.yml', 'extension/src/host/install/firstrun.ts', 'package-lock.json']) {
+        git('checkout', '-q', '-B', 'other', 'main')
+        commit(file)
+        expect(changes({}), file).toBe('e2e=true')
+      }
+      // Without main's history, it fails (and the gate with it) rather than say false.
+      git('update-ref', '-d', 'refs/remotes/origin/main')
+      expect(changes({})).toMatch(/^failed/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(`${repo}.output`, { force: true })
+    }
   })
 
   it('gives each job only the permissions it needs', () => {
