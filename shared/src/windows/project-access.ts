@@ -30,6 +30,9 @@ import { WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
 /** The control request a window sends for "Forget this folder" (the supervisor answers it; forgetWindowsFolder asks). */
 export const WINDOWS_FORGET_REQUEST = 'windows-forget'
 
+/** The most of the runner's notes said in the log at each look (the rest are counted). */
+export const RUNNER_NOTES_PER_CHECK = 20
+
 /** The record's file name in the state folder. */
 export const ACCESS_RECORD_NAME = 'windows-access.json'
 
@@ -283,22 +286,29 @@ export class WindowsProjectAccess {
 
   /**
    * The runner's notes of its failures (fieldbook-sandbox.mjs noteFailure: a command that did not run, and why), moved
-   * to the log, oldest first: each said once, then removed. A note that cannot be read is left for the next time.
+   * to the log, oldest first: at most RUNNER_NOTES_PER_CHECK said each time, with how many more there were; every one
+   * removed once looked at. A note that cannot be read is left for the next time.
    * @returns how many were said.
    */
   async collectRunnerNotes(): Promise<number> {
     const folder = join(accessMarkersDir(this.#options.stateDir), WINDOWS_RUNNER_NOTES_NAME)
-    const names = await readdir(folder).catch(() => [] as string[])
+    const names = (await readdir(folder).catch(() => [] as string[]))
+      .filter((each) => /^\d+-[0-9a-f]+\.txt$/.test(each))
+      .sort((a, b) => Number(a.split('-')[0]) - Number(b.split('-')[0]) || a.localeCompare(b))
     let said = 0
-    for (const name of names.filter((each) => /^\d+-[0-9a-f]+\.txt$/.test(each)).sort((a, b) => Number(a.split('-')[0]) - Number(b.split('-')[0]) || a.localeCompare(b))) {
+    let more = 0
+    for (const name of names) {
       const file = join(folder, name)
       const text = await readFile(file, 'utf8').catch(() => undefined)
       if (text === undefined) continue
-      const when = new Date(Number(name.split('-')[0]))
-      this.#options.log(`windows runner: a command did not run (${Number.isNaN(when.getTime()) ? 'at an unknown time' : when.toISOString()}): ${text.replace(/[\r\n]+/g, ' ').trim().slice(0, 2000)}`)
-      said += 1
+      if (said < RUNNER_NOTES_PER_CHECK) {
+        const when = new Date(Number(name.split('-')[0]))
+        this.#options.log(`windows runner: a command did not run (${Number.isNaN(when.getTime()) ? 'at an unknown time' : when.toISOString()}): ${text.replace(/[\r\n]+/g, ' ').trim().slice(0, 2000)}`)
+        said += 1
+      } else more += 1
       await rm(file, { force: true }).catch(() => undefined)
     }
+    if (more > 0) this.#options.log(`windows runner: and ${String(more)} more commands did not run, not said one by one`)
     return said
   }
 

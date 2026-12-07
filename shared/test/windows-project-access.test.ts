@@ -163,6 +163,19 @@ describe("the runner's notes", () => {
     expect(await access.collectRunnerNotes()).toBe(0)
     expect(logs).toHaveLength(2)
   })
+
+  it('says at most 20 at each look, counts the rest, and removes them all', async () => {
+    const { access, stateDir, logs } = keeper(memoryBackend({}))
+    const folder = join(accessMarkersDir(stateDir), WINDOWS_RUNNER_NOTES_NAME)
+    mkdirSync(folder, { recursive: true })
+    for (let index = 0; index < 25; index += 1) writeFileSync(join(folder, `${String(1700000000000 + index)}-0000000${String(index % 10)}.txt`), `failure ${String(index)}\n`)
+    expect(await access.collectRunnerNotes()).toBe(20)
+    expect(logs).toHaveLength(21)
+    expect(logs[0]).toMatch(/: failure 0$/)
+    expect(logs[19]).toMatch(/: failure 19$/)
+    expect(logs[20]).toBe('windows runner: and 5 more commands did not run, not said one by one')
+    expect(readdirSync(folder)).toEqual([])
+  })
 })
 
 describe('setup and uninstall', () => {
