@@ -121,13 +121,13 @@ If setup has already been run on this computer (in a terminal), the panel ticks 
 what is left.
 
 **On Windows** the panel runs the Windows setup it carries (`setup.ps1`, with Windows PowerShell), and installs into
-`%LOCALAPPDATA%\Fieldbook`, with the command `bin\fieldbook.cmd`. Within a few seconds of clicking **Install**, before
-DeepSeek Harness is installed, the panel says that Windows is about to ask for an administrator's permission (once, for
-the sandbox's accounts and network filters; see [On Windows](#on-windows)). Answer **Yes**, or have an administrator
+`%LOCALAPPDATA%\Fieldbook`, with the command `bin\fieldbook.cmd`. Soon after you click **Install** (once Node, about
+30 MB, is downloaded), and before DeepSeek Harness is installed, the panel says that Windows is about to ask for an
+administrator's permission (once, for the sandbox's accounts and network filters; see [On Windows](#on-windows)). Answer **Yes**, or have an administrator
 type their password. If the prompt is answered **No**, or goes unanswered until Windows closes it (Windows reports both
 the same way), setup goes on without Fieldbook's sandbox, and the Install step says so when it is done, with **Set up
-the sandbox**: it runs setup again, which finds DeepSeek Harness installed and asks again within a few seconds (in a
-terminal, `fieldbook setup` does the same). **Cancel** ends setup and everything it started.
+the sandbox**: it runs setup again, which finds DeepSeek Harness installed and asks again after its first checks,
+without the long install (in a terminal, `fieldbook setup` does the same). **Cancel** ends setup and everything it started.
 
 The panel cannot apply the Ubuntu sandbox fix, because that needs `sudo`. If it is needed, setup says what to run in a
 terminal (see [The AppArmor fix](#the-apparmor-fix-ubuntu-2404-and-later)).

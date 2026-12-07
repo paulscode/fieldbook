@@ -6,7 +6,7 @@
 // process standing in for the extension host, whose output is a pipe this process reads.
 //
 // It checks: every step ends as the panel would show it done; the administrator event came before DeepSeek Harness's
-// install; Set up the sandbox (the same install again) goes on without npm; the events came; the token went nowhere but setup's
+// install; the same install again (what Set up the sandbox runs) goes on without npm; the events came; the token went nowhere but setup's
 // stdin; the window's agent starts through the launcher, signs in, and the stand-in host's own handles keep their
 // inherit flag (nothing swept them) while the supervisor holds none of them (the host's output pipe closes when the
 // host ends, not when the agent stops).
@@ -116,16 +116,17 @@ console.error(`  the administrator event: ${administrator !== -1 ? 'said' : 'not
 const stepTwo = events.findIndex((line) => line.startsWith('{"type":"step","step":2'))
 if (administrator !== -1) check(stepTwo !== -1 && administrator < stepTwo, `Install: the administrator event came before step 2 (events ${administrator} and ${stepTwo})`)
 
-// 1b. Set up the sandbox, as the panel's button runs it: the same install again, which finds DeepSeek Harness
-// installed and whole and goes straight on (here the sandbox is set up already, so no prompt), without npm.
+// 1b. The install again, which is what Set up the sandbox runs (offered only where the sandbox was left unset, which
+// CI's runner never leaves it): it finds DeepSeek Harness installed and whole and goes straight on (here the sandbox
+// is set up already, so no prompt), without npm.
 events.length = 0
 started = Date.now()
-await firstRun.setUpSandbox()
+await firstRun.install()
 view = firstRun.view()
 const again = Math.round((Date.now() - started) / 1000)
-check(view.install.state === 'done' && view.install.sandbox === undefined, `Set up the sandbox: ${view.install.state}${view.install.sandbox === undefined ? '' : ` (${view.install.sandbox.text})`}, ${again} s`)
-check(!events.some((line) => line.startsWith('{"type":"installing"')), 'Set up the sandbox: npm did not run again')
-check(again < 120, `Set up the sandbox: done within two minutes (${again} s)`)
+check(view.install.state === 'done' && view.install.sandbox === undefined, `The install again: ${view.install.state}${view.install.sandbox === undefined ? '' : ` (${view.install.sandbox.text})`}, ${again} s`)
+check(!events.some((line) => line.startsWith('{"type":"installing"')), 'The install again: npm did not run again')
+check(again < 120, `The install again: done within two minutes (${again} s)`)
 
 // 2. Connect, with a pasted token (the stand-in cannot pair).
 events.length = 0
