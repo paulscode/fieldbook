@@ -10,7 +10,7 @@
 #   not turned off) starts each command as the sandbox account, and DPAPI keeps that account's password for the person
 #   (it needs a sign-in with a password: one with an SSH key alone has no key for it). One line of JSON:
 #   {"dpapi":true|false,"dpapiError":"...","seclogon":"Manual|Automatic|Disabled|Missing","languageMode":"FullLanguage|...",
-#    "personSid":"S-1-...","groupSid":"S-1-..."|null,"accountSids":["S-1-...",...]}.
+#    "personSid":"S-1-...","groupSid":"S-1-..."|null,"accountSids":["S-1-...",...],"lookupError":"..."}.
 #   languageMode: PowerShell's here; under Constrained Language Mode (an application-control policy) Add-Type, which
 #   both scripts need, is refused, so setup cannot make the sandbox. personSid: the person's own; groupSid and
 #   accountSids: those of the sandbox's group and accounts on this computer, where they are there (none of them needs
@@ -85,11 +85,14 @@ if ($Check) {
   try { $personSid = [string][Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { }
   # This computer's own group and accounts of those names (Get-LocalGroup and Get-LocalUser read the local accounts'
   # database), where they are there.
+  # lookupError: why a lookup failed, where that was not the group's or account's absence (GroupNotFoundException,
+  # UserNotFoundException), so that setup can say why it sets the sandbox up again.
+  $lookupError = ''
   $groupSid = $null
-  try { $groupSid = [string](Get-LocalGroup -Name $Group -ErrorAction Stop).SID.Value } catch { }
+  try { $groupSid = [string](Get-LocalGroup -Name $Group -ErrorAction Stop).SID.Value } catch { if ($_.Exception.GetType().Name -notmatch 'NotFound') { $lookupError = $_.Exception.Message -replace '\s+', ' ' } }
   $accountSids = New-Object System.Collections.Generic.List[string]
-  foreach ($name in $Accounts) { try { $accountSids.Add([string](Get-LocalUser -Name $name -ErrorAction Stop).SID.Value) } catch { } }
-  [Console]::Out.WriteLine((@{ dpapi = $dpapi; dpapiError = $dpapiError; seclogon = $seclogon; languageMode = $languageMode; personSid = $personSid; groupSid = $groupSid; accountSids = [string[]]$accountSids.ToArray() } | ConvertTo-Json -Compress))
+  foreach ($name in $Accounts) { try { $accountSids.Add([string](Get-LocalUser -Name $name -ErrorAction Stop).SID.Value) } catch { if ($lookupError -eq '' -and $_.Exception.GetType().Name -notmatch 'NotFound') { $lookupError = $_.Exception.Message -replace '\s+', ' ' } } }
+  [Console]::Out.WriteLine((@{ dpapi = $dpapi; dpapiError = $dpapiError; seclogon = $seclogon; languageMode = $languageMode; personSid = $personSid; groupSid = $groupSid; accountSids = [string[]]$accountSids.ToArray(); lookupError = $lookupError } | ConvertTo-Json -Compress))
   exit 0
 }
 

@@ -280,7 +280,7 @@ function stepWords(platform: NodeJS.Platform): Readonly<Record<number, string>> 
  * network filters), for which Windows shows its own prompt.
  */
 export const ADMINISTRATOR_WORDS =
-  "Windows is about to ask for an administrator's permission, once, before DeepSeek Harness is installed: Fieldbook's sandbox needs two accounts of its own and Windows' network filters for them. If you answer No, or the prompt goes unanswered until Windows closes it, setup goes on without that sandbox and says so (Set up the sandbox asks again): the agent's commands then run with DeepSeek Harness's own, weaker sandbox, which keeps their writes in the folder but not their network or reads."
+  "Windows is about to ask for an administrator's permission: Fieldbook's sandbox needs two accounts of its own and Windows' network filters for them, made once. Answer it now. If it is answered No, or goes unanswered until Windows closes it, setup goes on without that sandbox and says so: the agent's commands then run with DeepSeek Harness's own, weaker sandbox, which keeps their writes in the folder but not their network or reads."
 
 /** What installed without Fieldbook's sandbox means (Windows), and what Set up the sandbox does. */
 export const WITHOUT_SANDBOX_WORDS = "Until it is, the agent's commands run with DeepSeek Harness's own, weaker sandbox: their writes stay in the folder, but they run as you, can read your files and use the network."
@@ -377,6 +377,9 @@ interface RunFacts {
   nodeState: string | undefined
   /** Setup said Windows' administrator prompt is coming (its `administrator` event). */
   administrator?: boolean
+  /** Windows' administrator prompt was shown in this run (`administrator` asking), and the sandbox's accounts were made (`done`). */
+  asked?: boolean
+  sandboxMade?: boolean
 }
 
 function newFacts(): RunFacts {
@@ -456,8 +459,12 @@ export class FirstRun {
   }
 
   view(): FirstRunView {
+    // Set up the sandbox is offered only where it can start now: never a button that does nothing.
+    const busy = this.#child !== undefined || this.#pending > 0
+    const sandbox = this.#install.sandbox
+    const offered = sandbox === undefined || !busy ? sandbox : { ...sandbox, actions: sandbox.actions.filter((action) => action.id !== SET_UP_SANDBOX.id) }
     return {
-      install: { ...this.#install, already: this.#alreadyInstalled, where: this.#where() },
+      install: { ...this.#install, ...(offered === undefined ? {} : { sandbox: offered }), already: this.#alreadyInstalled, where: this.#where() },
       connect: this.#connect,
       check: { state: this.#check.state, lines: [...this.#check.lines] },
       ready: this.#check.state === 'done',
@@ -543,6 +550,9 @@ export class FirstRun {
 
   async #installRun(): Promise<void> {
     const words = stepWords(this.#platform())
+    // Installed before this run (Set up the sandbox, or the install run again): a run that stops or fails leaves it so.
+    const wasInstalled = this.#installed
+    const sandboxBefore = this.#install.sandbox
     this.#install = { state: 'running', progress: { done: 0, total: 4 }, doing: 'Checking Node, which Fieldbook runs on', since: this.#env.now(), problem: undefined }
     this.#env.changed()
     const facts = newFacts()
@@ -566,10 +576,18 @@ export class FirstRun {
       // Installed without Fieldbook's sandbox (Windows): said in the step, with Set up the sandbox where that can change.
       const sandbox = this.#sandboxSaid(facts.sandbox, true)
       this.#install = { state: 'done', progress: undefined, doing: undefined, since: undefined, problem: undefined, ...(sandbox === undefined ? {} : { sandbox }) }
+    } else if (wasInstalled) {
+      // Still installed: the step stays done, with what this run found of the sandbox (or what was said before), and
+      // why this run ended.
+      const sandbox = this.#sandboxSaid(facts.sandbox, true) ?? (facts.sandbox?.ok === true ? undefined : sandboxBefore)
+      const ended = code === 130 ? { text: 'Stopped. Fieldbook is installed as before.', fix: [], actions: [] } : problemOf(facts, code, [SHOW_DETAILS])
+      this.#install = { state: 'done', progress: undefined, doing: undefined, since: undefined, problem: ended, ...(sandbox === undefined ? {} : { sandbox }) }
     } else if (code === 130) {
-      this.#install = { state: 'todo', progress: undefined, doing: undefined, since: undefined, problem: { text: 'The install was stopped. Nothing of it was kept but Node\'s download, which the next install uses.', fix: [], actions: [] } }
+      this.#install = { state: 'todo', progress: undefined, doing: undefined, since: undefined, problem: { text: stoppedText(facts), fix: [], actions: [] } }
     } else {
-      this.#install = { state: 'failed', progress: undefined, doing: undefined, since: undefined, problem: problemOf(facts, code, [SHOW_DETAILS]) }
+      const problem = problemOf(facts, code, [SHOW_DETAILS])
+      const kept = sandboxKept(facts)
+      this.#install = { state: 'failed', progress: undefined, doing: undefined, since: undefined, problem: kept === undefined ? problem : { ...problem, fix: [...problem.fix, kept] } }
     }
     this.#env.changed()
   }
@@ -763,7 +781,7 @@ export class FirstRun {
     if (facts.sandbox !== undefined && this.#install.state === 'done') {
       const sandbox = this.#sandboxSaid(facts.sandbox, false)
       const { sandbox: _was, ...install } = this.#install
-      this.#install = { ...install, ...(sandbox === undefined ? {} : { sandbox }) }
+      this.#install = { ...install, problem: undefined, ...(sandbox === undefined ? {} : { sandbox }) }
     }
     if (facts.network !== undefined) {
       const setting = facts.network.setting
@@ -929,12 +947,35 @@ export function applyEvent(facts: RunFacts, event: Record<string, unknown>): voi
       facts.questionSkipped = true
       return
     case 'administrator':
-      facts.administrator = true
+      if (event['state'] === 'done') {
+        facts.administrator = false
+        facts.sandboxMade = true
+      } else {
+        facts.administrator = true
+        facts.asked = true
+      }
       return
     case 'paired':
       facts.paired = { name: text(event['name']), scopes: strings(event['scopes']) ?? [] }
       return
   }
+}
+
+/**
+ * Windows: what a run that ended before the install was done left of the sandbox, which setup makes before it (its
+ * accounts, group, filters and record, and the passwords kept): undefined where it made none.
+ */
+function sandboxKept(facts: RunFacts): string | undefined {
+  const sandboxFailed = facts.sandbox?.ok === false
+  if (facts.sandboxMade !== true && !(facts.asked === true && !sandboxFailed)) return undefined
+  const stay = facts.sandboxMade === true ? "Fieldbook's sandbox accounts, made before the install, stay" : "Fieldbook's sandbox accounts may have been made before the stop, and stay if so"
+  return `${stay}: Install again finishes setting Fieldbook up, and fieldbook uninstall then removes everything, the accounts included.`
+}
+
+/** What the Install step says when the install was stopped. */
+function stoppedText(facts: RunFacts): string {
+  const kept = sandboxKept(facts)
+  return kept === undefined ? "The install was stopped. Nothing of it was kept but Node's download, which the next install uses." : `The install was stopped. Nothing of DeepSeek Harness's install was kept but Node's download. ${kept}`
 }
 
 /** What a run that stopped says, and what can be done. */

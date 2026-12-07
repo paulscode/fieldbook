@@ -199,6 +199,8 @@ export interface WindowsSay {
   detail(text: string): void
   /** Before the elevated step: for a program that runs setup, an event that Windows is about to ask. */
   asking?(): void
+  /** After it, once the accounts are made and their passwords kept: an event that they are (they stay, whatever follows). */
+  made?(): void
 }
 
 /** What step 1 needs to tell (it changes nothing): what setup will find in step 2, and what it says now. */
@@ -249,6 +251,9 @@ export interface WindowsSandboxSetup extends WindowsSandboxContext {
   readonly native?: { readonly personSid: () => string; readonly groupSid: () => string | undefined; readonly accountSids: () => string[]; readonly backend: () => AclBackend }
 }
 
+/** The elevated step's ends after which running setup again may set the sandbox up, as things are. */
+const AGAIN_CODES = [ELEVATED_EXIT.cancelled, ELEVATED_EXIT.launchFailed, ELEVATED_EXIT.failed, ELEVATED_EXIT.endUnknown, ELEVATED_EXIT.profileInUse] as const
+
 /** The words for passwords that could not be kept with DPAPI in this sign-in: a sign-in of another kind is needed. */
 const NO_DPAPI_STORE = "Windows cannot keep the sandbox accounts' passwords for you (DPAPI) in this sign-in: sign in to Windows with your password, PIN or face, then run setup again"
 
@@ -295,6 +300,7 @@ export async function askForWindowsSandbox(setup: WindowsSandboxAsk, before: Win
     return { finding: { ...before, accountsReady: true }, changes }
   }
   const scripts = await writeSetupScripts(paths, setup.systemRoot)
+  if (check.lookupError !== '') say.note(`Setup could not read the sandbox's accounts and group on this computer (${check.lookupError}), so it sets them up again.`)
   say.note(
     "Fieldbook's sandbox runs each of the agent's commands as an account of its own, which only the project folder lets write and Windows' filters keep off the network but for Fieldbook's proxy. Making those accounts and filters needs an administrator, once: Windows asks for that permission now, before DeepSeek Harness is installed.",
   )
@@ -310,12 +316,18 @@ export async function askForWindowsSandbox(setup: WindowsSandboxAsk, before: Win
   for (const line of stored?.lines ?? []) say.detail(`${line.what}: ${line.text}`)
   if (code !== ELEVATED_EXIT.ok || stored === undefined) {
     if (code === ELEVATED_EXIT.otherPerson) return { finding: { ...none, kind: 'refused', why: elevatedExitMessage(code) }, changes }
-    return { finding: { ...none, kind: 'failed', again: true, why: `the administrator step did not set it up: ${elevatedExitMessage(code)}` }, changes }
+    // Again only where the same step may go through next time as it is: the prompt answered no or not in time, Windows
+    // not showing it, a step that failed part way or whose end is not known, a profile in use (after a restart). Not an
+    // account of another's with the sandbox's name, a changed script, a bug, or Secondary Logon off (its words say what
+    // to change first).
+    const again = code !== null && (AGAIN_CODES as readonly number[]).includes(code)
+    return { finding: { ...none, kind: 'failed', ...(again ? { again: true } : {}), why: `the administrator step did not set it up: ${elevatedExitMessage(code)}` }, changes }
   }
   if (stored.code !== PERSON_EXIT.ok) {
     return { finding: stored.code === PERSON_EXIT.noDpapi ? { ...none, kind: 'failed', why: NO_DPAPI_STORE } : { ...none, kind: 'failed', again: true, why: "the sandbox accounts' passwords could not be kept for you (its report above says why)" }, changes }
   }
   say.ok("Set up the sandbox: its two accounts, their group, and Windows' network filters for them")
+  say.made?.()
   changes.push('set up the sandbox')
   return { finding: { ...before, accountsReady: true }, changes }
 }
@@ -353,7 +365,7 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
     if (runner.changed) say.note(`Would install Fieldbook's sandbox runner (${runner.path}), and give the sandbox read access to Fieldbook's Node, DeepSeek Harness and the runner.`)
     return { finding: { ...none, kind: 'needs-setup' }, changes }
   }
-  if (before.accountsReady !== true) return { finding: { ...none, kind: 'failed', again: true, why: "the sandbox's accounts were not set up before DeepSeek Harness's install (a bug in Fieldbook)" }, changes }
+  if (before.accountsReady !== true) return { finding: { ...none, kind: 'failed', why: "the sandbox's accounts were not set up before DeepSeek Harness's install (a bug in Fieldbook)" }, changes }
   let native: NonNullable<WindowsSandboxSetup['native']>
   let personSid: string
   try {
@@ -361,7 +373,7 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
     personSid = native.personSid()
   } catch (error) {
     const why = `Windows' calls (koffi, in Fieldbook's copy of DeepSeek Harness) could not be made: ${messageOf(error)}`
-    return { finding: { ...none, kind: 'failed', again: true, why }, changes }
+    return { finding: { ...none, kind: 'failed', why }, changes }
   }
   const runner = await installRunner(paths, { dryRun: false })
   if (runner.changed) {
@@ -370,7 +382,7 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
   }
   // Every run: the reads, and every folder granted again under the group's SID now.
   const group = native.groupSid()
-  if (group === undefined) return { finding: { ...none, kind: 'failed', again: true, why: `the group ${WINDOWS_SANDBOX_GROUP} is not there` }, changes }
+  if (group === undefined) return { finding: { ...none, kind: 'failed', why: `the group ${WINDOWS_SANDBOX_GROUP} is not there` }, changes }
   const home = setup.env['USERPROFILE']
   if (home === undefined || !win32.isAbsolute(home)) return { finding: { ...none, kind: 'failed', why: 'USERPROFILE does not say where your profile folder is' }, changes }
   const recordFile = accessRecordFile(paths.stateDir)
@@ -379,7 +391,7 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
   try {
     applied = await reapplyAccess(native.backend(), before2, { groupSid: group, personSid, home, readFolders: [setup.nodeDir, setup.dshDir, dirname(runner.path)] })
   } catch (error) {
-    return { finding: { ...none, kind: 'failed', again: true, why: `the sandbox's permissions could not be given: ${messageOf(error)}` }, changes }
+    return { finding: { ...none, kind: 'failed', why: `the sandbox's permissions could not be given: ${messageOf(error)}` }, changes }
   }
   await writeAccessRecord(recordFile, applied.record)
   for (const problem of applied.failed.slice(0, 10)) say.detail(`not done: ${problem}`)

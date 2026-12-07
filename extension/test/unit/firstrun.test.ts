@@ -180,6 +180,62 @@ describe('the first run: installing', () => {
     expect(firstRun.view().install.sandbox).toBeUndefined()
   })
 
+  it('keeps the agent installed when Set up the sandbox is stopped or fails, with the sandbox still said and offered', async () => {
+    const declined = { type: 'sandbox', ok: false, again: true, headline: "Fieldbook's sandbox is not set up: the administrator step did not set it up: the administrator prompt was answered no, or not answered in time, so nothing was changed" }
+    for (const [end, said] of [[130, /^Stopped\. Fieldbook is installed as before\.$/], [11, /^Fieldbook's sandbox could not/]] as const) {
+      const { firstRun, runs } = setup({ platform: 'win32' })
+      const installing = firstRun.install()
+      await settle()
+      runs[0]?.out(declined)
+      runs[0]?.exit(0)
+      await installing
+      const again = firstRun.setUpSandbox()
+      await settle()
+      // While it runs, the Install step offers no button of its own that would do nothing.
+      expect(firstRun.view().install.sandbox?.actions.map((action) => action.id) ?? []).not.toContain('setUpSandbox')
+      if (end === 11) runs[1]?.out({ type: 'failed', code: 11, message: "Fieldbook's sandbox could not be checked", fix: [] })
+      runs[1]?.exit(end)
+      await again
+      const view = firstRun.view()
+      expect(view.install).toMatchObject({ state: 'done', problem: { text: expect.stringMatching(said) }, sandbox: { text: declined.headline } })
+      expect(view.install.sandbox?.actions.map((action) => action.id)).toEqual(['setUpSandbox', 'showSetupDetails'])
+      // The connection can go on: the agent is installed.
+      const connecting = firstRun.connect('your-server.local', 'per-site', false)
+      await settle()
+      await settle()
+      expect(runs).toHaveLength(3)
+      runs[2]?.exit(0)
+      await connecting
+    }
+  })
+
+  it("says that the sandbox's accounts stay when a first install is stopped or fails after Windows' prompt made them", async () => {
+    for (const end of [130, 11]) {
+      const { firstRun, runs } = setup({ platform: 'win32' })
+      const installing = firstRun.install()
+      await settle()
+      runs[0]?.out({ type: 'step', step: 1, title: 'This computer' })
+      runs[0]?.out({ type: 'administrator', state: 'asking' })
+      runs[0]?.out({ type: 'administrator', state: 'done' })
+      runs[0]?.out({ type: 'step', step: 2, title: "DeepSeek Harness and Fieldbook's core" })
+      if (end === 11) runs[0]?.out({ type: 'failed', code: 11, message: 'DeepSeek Harness could not be installed: npm ci ended with exit code 1', fix: [] })
+      runs[0]?.exit(end)
+      await installing
+      const install = firstRun.view().install
+      const words = end === 130 ? install.problem?.text : install.problem?.fix.join(' ')
+      expect(install.state).toBe(end === 130 ? 'todo' : 'failed')
+      expect(words).toMatch(/Fieldbook's sandbox accounts, made before the install, stay: Install again finishes setting Fieldbook up, and fieldbook uninstall then removes everything, the accounts included\./)
+    }
+    // Stopped while Windows asked: they may have been made.
+    const { firstRun, runs } = setup({ platform: 'win32' })
+    const installing = firstRun.install()
+    await settle()
+    runs[0]?.out({ type: 'administrator', state: 'asking' })
+    runs[0]?.exit(130)
+    await installing
+    expect(firstRun.view().install.problem?.text).toMatch(/may have been made before the stop, and stay if so/)
+  })
+
   it("offers no Set up the sandbox where that cannot change (another person's, this sign-in), and none before an install", async () => {
     const { firstRun, runs } = setup({ platform: 'win32' })
     expect(firstRun.view().install.sandbox).toBeUndefined()

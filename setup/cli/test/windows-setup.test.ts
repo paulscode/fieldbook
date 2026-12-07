@@ -201,7 +201,7 @@ describe("the sandbox's administrator step (before the install) and step 2, with
       return Promise.resolve({ code: 0, stdout: '' })
     }
     const said: string[] = []
-    const say = { ok: (text: string) => said.push(`ok ${text}`), warn: (text: string) => said.push(`warn ${text}`), note: (text: string) => said.push(`note ${text}`), detail: (text: string) => said.push(`detail ${text}`), asking: () => said.push('asking') }
+    const say = { ok: (text: string) => said.push(`ok ${text}`), warn: (text: string) => said.push(`warn ${text}`), note: (text: string) => said.push(`note ${text}`), detail: (text: string) => said.push(`detail ${text}`), asking: () => said.push('asking'), made: () => said.push('made') }
     const ask: WindowsSandboxAsk = { paths, env: { USERPROFILE: 'C:\\Users\\you' }, run, systemRoot: 'C:\\Windows', previous: undefined, dryRun: false, confirm: () => Promise.resolve(true), say }
     const setup: WindowsSandboxSetup = {
       paths,
@@ -215,7 +215,7 @@ describe("the sandbox's administrator step (before the install) and step 2, with
       native: { personSid: () => PERSON, groupSid: () => groupNow, accountSids: () => accountsNow, backend: () => backend },
     }
     // What step 1's -Check saw: the SIDs of the group and accounts there now.
-    const before: WindowsSandboxFinding = { windowsSandbox: true, kind: 'needs-setup', unusable: {}, check: { dpapi: true, dpapiError: '', seclogon: 'Manual', languageMode: 'FullLanguage', personSid: PERSON, groupSid: group, accountSids: accountsNow } }
+    const before: WindowsSandboxFinding = { windowsSandbox: true, kind: 'needs-setup', unusable: {}, check: { dpapi: true, dpapiError: '', seclogon: 'Manual', languageMode: 'FullLanguage', personSid: PERSON, groupSid: group, accountSids: accountsNow, lookupError: '' } }
     return { paths, ran, said, ask, setup, before }
   }
 
@@ -227,6 +227,7 @@ describe("the sandbox's administrator step (before the install) and step 2, with
     expect(asked.changes).toEqual(['set up the sandbox'])
     expect(ran).toEqual(['reg query', 'elevated -Install', 'person -Store'])
     expect(said.indexOf('asking')).toBeLessThan(said.findIndex((line) => line.startsWith('detail made')))
+    expect(said.at(-1)).toBe('made')
     // Step 2, after the install: no reg query, no prompt, only koffi's calls (stood in for).
     const { finding, changes } = await setUpWindowsSandbox(setup, asked.finding)
     expect(finding.kind).toBe('works')
@@ -297,6 +298,20 @@ describe("the sandbox's administrator step (before the install) and step 2, with
       await askForWindowsSandbox(failed.ask, failed.before)
       expect(failed.ran).toEqual(['reg query', 'elevated -Install', 'person -Store'])
     }
+    // A profile in use: after a restart, setup again may go through.
+    const inUse = computer({ group: undefined, elevatedCode: 6 })
+    expect((await askForWindowsSandbox(inUse.ask, inUse.before)).finding).toMatchObject({ again: true })
+    // An account of another's with the sandbox's name, a changed script, a bug, Secondary Logon off: not as they are.
+    for (const elevatedCode of [7, 9, 2, 4]) {
+      const fixed = computer({ group: undefined, elevatedCode })
+      const finding = (await askForWindowsSandbox(fixed.ask, fixed.before)).finding
+      expect(finding.kind).toBe('failed')
+      expect(finding.again, String(elevatedCode)).toBeUndefined()
+    }
+    // A lookup that failed for a reason of its own is said before the prompt.
+    const unread = computer({ group: undefined })
+    await askForWindowsSandbox(unread.ask, { ...unread.before, check: { ...unread.before.check!, lookupError: 'the module could not be loaded' } })
+    expect(unread.said).toContain("note Setup could not read the sandbox's accounts and group on this computer (the module could not be loaded), so it sets them up again.")
     // Another person's, found by the step itself; passwords DPAPI cannot keep in this sign-in: not to be tried again as is.
     const other = computer({ group: undefined, elevatedCode: 8 })
     expect((await askForWindowsSandbox(other.ask, other.before)).finding).toMatchObject({ kind: 'refused' })
@@ -312,6 +327,15 @@ describe("the sandbox's administrator step (before the install) and step 2, with
       const found: WindowsSandboxFinding = { windowsSandbox: true, kind, why: 'no', unusable: {} }
       expect((await setUpWindowsSandbox(setup, found)).finding).toBe(found)
     }
+    expect(ran).toEqual([])
+  })
+
+  it("step 2's own failures (koffi, the group, the grants) are not offered again: no administrator prompt would fix them", async () => {
+    const { ran, setup, before } = computer({})
+    const ready: WindowsSandboxFinding = { ...before, accountsReady: true }
+    const noKoffi = await setUpWindowsSandbox({ ...setup, native: { ...setup.native!, personSid: () => { throw new Error('no koffi') } } }, ready)
+    expect(noKoffi.finding).toMatchObject({ kind: 'failed', why: expect.stringMatching(/koffi/) })
+    expect(noKoffi.finding.again).toBeUndefined()
     expect(ran).toEqual([])
   })
 })

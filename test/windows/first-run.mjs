@@ -15,7 +15,7 @@
 //
 // Setup's words go to stdout (as `fieldbook setup` says them in a terminal) and the checks to stderr; exit 1 when any
 // failed. Run with the repository's Node 24 (it runs the TypeScript sources as they are).
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -76,6 +76,8 @@ const check = (ok, what) => {
 
 const { paths, env } = pathsFor(process.env, '')
 const events = []
+// Setup's words, as a terminal shows them (each run's, from its start).
+const words = []
 const spawnOne = spawnSetup(join(setup, 'setup.sh'))
 const firstRun = new FirstRun(
   {
@@ -85,7 +87,10 @@ const firstRun = new FirstRun(
     spawn: (argv, runEnv, stdinLine) => {
       const child = spawnOne(argv, runEnv, stdinLine)
       child.onLine((stream, line) => {
-        if (stream === 'err') process.stdout.write(`${line}\n`)
+        if (stream === 'err') {
+          process.stdout.write(`${line}\n`)
+          words.push(line)
+        }
         else if (line.startsWith('{')) events.push(line)
       })
       return child
@@ -102,6 +107,11 @@ const firstRun = new FirstRun(
   await readSaved(paths),
 )
 
+// Whether the sandbox was set up on this computer before (setup's record in the registry): on CI's fresh runner it
+// is not, and the Install must then say Windows' prompt is coming.
+const systemRoot = process.env['SystemRoot'] ?? 'C:\\Windows'
+const recordBefore = spawnSync(join(systemRoot, 'System32', 'reg.exe'), ['query', 'HKLM\\SOFTWARE\\Fieldbook\\Sandbox'], { windowsHide: true }).status === 0
+
 // 1. Install.
 let started = Date.now()
 await firstRun.install()
@@ -110,8 +120,9 @@ check(view.install.state === 'done', `Install: ${view.install.state}${view.insta
 check(events.some((line) => line.startsWith('{"type":"node"')), "Install: setup.ps1's own events came (Node)")
 check(events.includes('{"type":"done","code":0}'), 'Install: the core said it was done')
 // GitHub's runners run as an administrator with UAC off: setup says the prompt is coming all the same.
-const administrator = events.findIndex((line) => line.startsWith('{"type":"administrator"'))
-console.error(`  the administrator event: ${administrator !== -1 ? 'said' : 'not said (the sandbox was set up already)'}`)
+const administrator = events.findIndex((line) => line.startsWith('{"type":"administrator","state":"asking"'))
+console.error(`  the sandbox's record before Install: ${recordBefore ? 'there' : 'none'}; the administrator event: ${administrator !== -1 ? 'said' : 'not said'}`)
+if (!recordBefore) check(administrator !== -1, 'Install: with no sandbox before, setup said that Windows asks for an administrator')
 // The prompt comes before DeepSeek Harness's install (minutes on Windows), while the person is still there.
 const stepTwo = events.findIndex((line) => line.startsWith('{"type":"step","step":2'))
 if (administrator !== -1) check(stepTwo !== -1 && administrator < stepTwo, `Install: the administrator event came before step 2 (events ${administrator} and ${stepTwo})`)
@@ -120,12 +131,13 @@ if (administrator !== -1) check(stepTwo !== -1 && administrator < stepTwo, `Inst
 // CI's runner never leaves it): it finds DeepSeek Harness installed and whole and goes straight on (here the sandbox
 // is set up already, so no prompt), without npm.
 events.length = 0
+words.length = 0
 started = Date.now()
 await firstRun.install()
 view = firstRun.view()
 const again = Math.round((Date.now() - started) / 1000)
 check(view.install.state === 'done' && view.install.sandbox === undefined, `The install again: ${view.install.state}${view.install.sandbox === undefined ? '' : ` (${view.install.sandbox.text})`}, ${again} s`)
-check(!events.some((line) => line.startsWith('{"type":"installing"')), 'The install again: npm did not run again')
+check(words.some((line) => /DeepSeek Harness \S+ is installed, and whole, in /.test(line)) && !words.some((line) => /Installing DeepSeek Harness /.test(line)), 'The install again: DeepSeek Harness was found installed and whole, and npm did not run')
 check(again < 120, `The install again: done within two minutes (${again} s)`)
 
 // 2. Connect, with a pasted token (the stand-in cannot pair).

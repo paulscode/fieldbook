@@ -439,7 +439,7 @@ class Setup {
           error.at === 'waiting'
             ? '\nSetup stopped while it waited for the approval; nothing after that step was done.'
             : error.at === 'install'
-              ? '\nSetup stopped while it installed DeepSeek Harness; nothing of that install was kept, and nothing after it was done.'
+              ? `\nSetup stopped while it installed DeepSeek Harness; nothing of that install was kept, and nothing after it was done.${this.#changes.includes('set up the sandbox') ? " Fieldbook's sandbox accounts, made before it, stay: run setup again to finish, and fieldbook uninstall then removes everything." : ''}`
               : '\nSetup stopped at a question; nothing after that step was done.',
         )
         return EXIT.cancelled
@@ -585,6 +585,7 @@ class Setup {
       note: (text) => report.note(text),
       detail: (text) => report.detail(text),
       asking: () => this.#events({ type: 'administrator', state: 'asking' }),
+      made: () => this.#events({ type: 'administrator', state: 'done' }),
     }
   }
 

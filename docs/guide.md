@@ -104,7 +104,9 @@ appears in the secondary side bar, on the right, beside Chat. You can drag it el
    - **1. Install the agent.** Click **Install**. It installs DeepSeek Harness (an open-source coding agent) into
      `~/.local/share/fieldbook`, Fieldbook's settings into `~/.config/fieldbook`, and a `fieldbook` command into
      `~/.local/bin`. Nothing else is touched. It takes about two minutes (about ten on Windows). **Show details** shows what setup is saying;
-     **Cancel** stops it, and keeps nothing but Node's download.
+     **Cancel** stops it, and keeps nothing but Node's download (on Windows, also the sandbox's accounts, where you had
+     already answered Windows' prompt: **Install** again finishes setup, and `fieldbook uninstall` then removes
+     everything).
    - **2. Connect your server.** First open pairing in your Outcrop console (**Connect → Pair a device**; it stays open
      for ten minutes). Then, in the panel, type the server's name (the one in the address of its Outcrop console, for
      example `YOUR-SERVER.local`), choose how commands may use the network (see

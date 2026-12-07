@@ -30,8 +30,8 @@ export type SetupEvent =
   | { readonly type: 'server'; readonly url: string; readonly model: string; readonly context: number }
   /** The server accepts the token: what it is called there, and what it may use, where the server says. */
   | { readonly type: 'token'; readonly name: string | null; readonly scopes: readonly string[] | null }
-  /** Windows: setup is about to start its one step as an administrator, for which Windows asks (UAC). */
-  | { readonly type: 'administrator'; readonly state: 'asking' }
+  /** Windows: setup is about to start its one step as an administrator, for which Windows asks (UAC) (`asking`); it made the sandbox's accounts, which stay whatever follows (`done`). */
+  | { readonly type: 'administrator'; readonly state: 'asking' | 'done' }
   /**
    * What the sandbox can do here (step 1). `again` (Windows): it is not set up for a reason that can change (the
    * administrator's prompt answered no or not in time, a step that failed), so running setup again may set it up.

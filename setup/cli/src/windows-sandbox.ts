@@ -259,6 +259,8 @@ export interface SandboxCheck {
   readonly groupSid: string | undefined
   /** The SIDs of the sandbox's accounts on this computer that are there (none, one or both). */
   readonly accountSids: readonly string[]
+  /** Why the group's or the accounts' lookup failed, other than their absence; '' where none did. */
+  readonly lookupError: string
 }
 
 /** sandbox-person.ps1 -Check's line (the first that is a JSON object), or undefined when there is none. */
@@ -268,7 +270,7 @@ export function parseSandboxCheck(text: string): SandboxCheck | undefined {
     if (line === undefined) return undefined
     const value: unknown = JSON.parse(line)
     if (value === null || typeof value !== 'object') return undefined
-    const { dpapi, dpapiError, seclogon, languageMode, personSid, groupSid, accountSids } = value as Record<string, unknown>
+    const { dpapi, dpapiError, seclogon, languageMode, personSid, groupSid, accountSids, lookupError } = value as Record<string, unknown>
     if (typeof dpapi !== 'boolean' || typeof seclogon !== 'string' || typeof languageMode !== 'string') return undefined
     const localSid = (sid: unknown): sid is string => typeof sid === 'string' && /^S-1-5-21(-[0-9]{1,10}){4}$/.test(sid)
     // Windows PowerShell 5.1 may write an array of one as that one.
@@ -281,6 +283,7 @@ export function parseSandboxCheck(text: string): SandboxCheck | undefined {
       personSid: typeof personSid === 'string' && isPersonSid(personSid) ? personSid : undefined,
       groupSid: localSid(groupSid) ? groupSid : undefined,
       accountSids: accounts,
+      lookupError: typeof lookupError === 'string' ? lookupError : '',
     }
   } catch {
     return undefined
