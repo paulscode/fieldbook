@@ -18,13 +18,13 @@
 // uninstall` runs before setup's elevated step removes the group). After setup made the group anew (its SID changes
 // with a new install), every recorded folder is granted again under the new SID and the old entries taken off
 // (reapplyAccess), at setup and when the supervisor finds the SID changed.
-import { readFile, rm } from 'node:fs/promises'
+import { readdir, readFile, rm } from 'node:fs/promises'
 import { join, win32 } from 'node:path'
 import { writeFileAtomic } from '../atomic.ts'
 import type { CheckFinding } from '../agent/files.ts'
 import { EMPTY_RECORD, grantProject, grantReads, plannedGrant, readPlan, refreshProject, removeProjectAccess, removeReads } from './acl.ts'
 import type { AccessIds, AccessRecord, AclBackend, PathRecord, ProjectRecord, ProjectScan } from './acl.ts'
-import { projectWriteSid } from './runner.ts'
+import { projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from './runner.ts'
 import { WINDOWS_ACCESS_CODES, windowsAccessMessage } from './wording.ts'
 
 /** The control request a window sends for "Forget this folder" (the supervisor answers it; forgetWindowsFolder asks). */
@@ -279,6 +279,27 @@ export class WindowsProjectAccess {
       ),
     )
     return { folders, failed }
+  }
+
+  /**
+   * The runner's notes of its failures (fieldbook-sandbox.mjs noteFailure: a command that did not run, and why), moved
+   * to the log, oldest first: each said once, then removed. A note that cannot be read is left for the next time.
+   * @returns how many were said.
+   */
+  async collectRunnerNotes(): Promise<number> {
+    const folder = join(accessMarkersDir(this.#options.stateDir), WINDOWS_RUNNER_NOTES_NAME)
+    const names = await readdir(folder).catch(() => [] as string[])
+    let said = 0
+    for (const name of names.filter((each) => /^\d+-[0-9a-f]+\.txt$/.test(each)).sort((a, b) => Number(a.split('-')[0]) - Number(b.split('-')[0]) || a.localeCompare(b))) {
+      const file = join(folder, name)
+      const text = await readFile(file, 'utf8').catch(() => undefined)
+      if (text === undefined) continue
+      const when = new Date(Number(name.split('-')[0]))
+      this.#options.log(`windows runner: a command did not run (${Number.isNaN(when.getTime()) ? 'at an unknown time' : when.toISOString()}): ${text.replace(/[\r\n]+/g, ' ').trim().slice(0, 2000)}`)
+      said += 1
+      await rm(file, { force: true }).catch(() => undefined)
+    }
+    return said
   }
 
   /** What doctor should say: folders whose permissions could not all be set, or not all looked through. */

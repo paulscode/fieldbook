@@ -1106,6 +1106,8 @@ class Supervisor {
     if (this.#stopped || this.#checkingIdle) return
     this.#checkingIdle = true
     try {
+      // Windows: what the sandbox's runner noted of commands that did not run, into this log.
+      await this.#windowsAccess?.collectRunnerNotes().catch((error: unknown) => this.#log.note(`windows runner: could not read its notes: ${messageOf(error)}`))
       if (await this.#inUse()) {
         this.#idleSince = undefined
         return

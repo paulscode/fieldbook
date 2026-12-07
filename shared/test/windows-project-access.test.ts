@@ -1,12 +1,12 @@
 // The supervisor's keeper of the Windows sandbox's project permissions (src/windows/project-access.ts), with the
 // permissions in memory: the markers the runner waits on, the record, taking back. Windows' own side: test/windows/acl/.
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { aclText, parseSddl } from '../src/windows/acl.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import { accessMarkersDir, accessRecordFile, markerText, readAccessRecord, reapplyAccess, removeAllAccess, WindowsProjectAccess } from '../src/windows/project-access.ts'
-import { projectWriteSid } from '../src/windows/runner.ts'
+import { projectWriteSid, WINDOWS_RUNNER_NOTES_NAME } from '../src/windows/runner.ts'
 import { readAccess } from '../windows/fieldbook-sandbox.mjs'
 import { testFolder } from './test-folder.ts'
 
@@ -142,6 +142,26 @@ describe('WindowsProjectAccess', () => {
     expect(backend.state.get(`${PROJECT}\\.git`)).toBe(BEFORE)
     expect(marker(PROJECT)).toBeUndefined()
     expect(access.record.projects).toEqual([])
+  })
+})
+
+describe("the runner's notes", () => {
+  it('go to the log, oldest first, each once, and anything else in their folder is left alone', async () => {
+    const { access, stateDir, logs } = keeper(memoryBackend({}))
+    expect(await access.collectRunnerNotes()).toBe(0)
+    const folder = join(accessMarkersDir(stateDir), WINDOWS_RUNNER_NOTES_NAME)
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, '1700000000500-0a0b0c0d.txt'), "the sandbox's second stage ended before it started the command (exit code 0xC0000142)\n")
+    writeFileSync(join(folder, '1700000000000-01020304.txt'), 'koffi cannot be loaded\n')
+    writeFileSync(join(folder, 'other.txt'), 'not a note')
+    expect(await access.collectRunnerNotes()).toBe(2)
+    expect(logs).toEqual([
+      'windows runner: a command did not run (2023-11-14T22:13:20.000Z): koffi cannot be loaded',
+      "windows runner: a command did not run (2023-11-14T22:13:20.500Z): the sandbox's second stage ended before it started the command (exit code 0xC0000142)",
+    ])
+    expect(readdirSync(folder)).toEqual(['other.txt'])
+    expect(await access.collectRunnerNotes()).toBe(0)
+    expect(logs).toHaveLength(2)
   })
 })
 
