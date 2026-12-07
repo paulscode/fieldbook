@@ -160,7 +160,13 @@ describe('the bootstrap', () => {
 describe('D7: where the strong sandbox cannot run', () => {
   it('reads the check, and says why it refuses', () => {
     const fine = parseSandboxCheck('#< CLIXML\r\n{"dpapi":true,"dpapiError":"","seclogon":"Manual","languageMode":"FullLanguage"}\r\n<Objs Version="1.1.0.1"></Objs>')
-    expect(fine).toEqual({ dpapi: true, dpapiError: '', seclogon: 'Manual', languageMode: 'FullLanguage' })
+    expect(fine).toEqual({ dpapi: true, dpapiError: '', seclogon: 'Manual', languageMode: 'FullLanguage', personSid: undefined, groupSid: undefined, accountSids: [] })
+    // The SIDs it reads, where they are SIDs: the person's (an Entra ID one too), the group's, the accounts' (Windows
+    // PowerShell 5.1 may write an array of one as that one).
+    const group = 'S-1-5-21-1-2-3-1009'
+    expect(parseSandboxCheck(`{"dpapi":true,"dpapiError":"","seclogon":"Manual","languageMode":"FullLanguage","personSid":"${SID}","groupSid":"${group}","accountSids":["S-1-5-21-1-2-3-1005","S-1-5-21-1-2-3-1006"]}`)).toMatchObject({ personSid: SID, groupSid: group, accountSids: ['S-1-5-21-1-2-3-1005', 'S-1-5-21-1-2-3-1006'] })
+    expect(parseSandboxCheck('{"dpapi":true,"seclogon":"Manual","languageMode":"FullLanguage","personSid":"S-1-12-1-1-2-3-4","groupSid":null,"accountSids":"S-1-5-21-1-2-3-1005"}')).toMatchObject({ personSid: 'S-1-12-1-1-2-3-4', groupSid: undefined, accountSids: ['S-1-5-21-1-2-3-1005'] })
+    expect(parseSandboxCheck('{"dpapi":true,"seclogon":"Manual","languageMode":"FullLanguage","personSid":"S-1-5-18","groupSid":"x","accountSids":["S-1-5-32-544"]}')).toMatchObject({ personSid: undefined, groupSid: undefined, accountSids: [] })
     expect(strongSandboxRefusal(fine!)).toBeUndefined()
     const ok = fine!
     expect(strongSandboxRefusal({ ...ok, seclogon: 'Disabled' })).toMatch(/Secondary Logon service is turned off.*set Secondary Logon back to Manual/)
@@ -177,7 +183,7 @@ describe('the report', () => {
       { what: 'made', text: 'the account fieldbook-sandbox' },
       { what: 'failed', text: 'x: y' },
     ])
-    expect(elevatedExitMessage(1223)).toMatch(/answered no/)
+    expect(elevatedExitMessage(1223)).toBe('the administrator prompt was answered no, or not answered in time, so nothing was changed')
     expect(elevatedExitMessage(6)).toMatch(/restart/)
     expect(elevatedExitMessage(10)).toMatch(/could not start/)
     expect(elevatedExitMessage(11)).toMatch(/started, and how it ended could not be told/)

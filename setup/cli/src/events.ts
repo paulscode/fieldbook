@@ -32,8 +32,11 @@ export type SetupEvent =
   | { readonly type: 'token'; readonly name: string | null; readonly scopes: readonly string[] | null }
   /** Windows: setup is about to start its one step as an administrator, for which Windows asks (UAC). */
   | { readonly type: 'administrator'; readonly state: 'asking' }
-  /** What the sandbox can do here (step 1). */
-  | { readonly type: 'sandbox'; readonly ok: boolean; readonly headline: string }
+  /**
+   * What the sandbox can do here (step 1). `again` (Windows): it is not set up for a reason that can change (the
+   * administrator's prompt answered no or not in time, a step that failed), so running setup again may set it up.
+   */
+  | { readonly type: 'sandbox'; readonly ok: boolean; readonly headline: string; readonly again?: true }
   /** "Commands and the network" as config.json has it now, and the person's own choice, where they made one. */
   | { readonly type: 'network'; readonly setting: CommandsNetwork; readonly chosen: string | null }
   /** Web search for the agent (config.json's options.webSearch) as written. */

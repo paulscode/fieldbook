@@ -66,7 +66,7 @@ import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, readLauncher, readOwnPin } from '../core.ts'
 import type { CoreSource, InstalledCore, PinJson } from '../core.ts'
 import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders, readUserPathNote, recordMadeFolders } from '../folders.ts'
-import { checkDshInstall, DSH_DOWNLOAD, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
+import { checkDshInstall, dshDownload, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
 import { originOf, readTokenCa, readTokenHost, tokenIsFor, writeTokenCa, writeTokenHost } from '../token-host.ts'
@@ -85,8 +85,8 @@ import type { SetupLock } from '../setup-lock.ts'
 import type { Signals } from '../signals.ts'
 import { architectureName, freeSpace, gitWords, undoGitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, MACOS_NEEDED, macosVersion, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
 import { checkWindowsRunner, isSeatbeltRecord, isWindowsSandboxRecord, windowsRunnerCheckOptions } from '@fieldbook/shared'
-import { isWindowsFinding, runProgram, setUpWindowsSandbox, windowsSandboxBefore } from '../windows-setup.ts'
-import type { RunProgram, WindowsSandboxFinding } from '../windows-setup.ts'
+import { askForWindowsSandbox, isWindowsFinding, runProgram, setUpWindowsSandbox, windowsSandboxBefore } from '../windows-setup.ts'
+import type { RunProgram, WindowsSandboxFinding, WindowsSay } from '../windows-setup.ts'
 import { changeUserPath } from '../windows-path.ts'
 import { WINDOWS_NEEDED, windowsBuild, windowsVersionLine } from '../system.ts'
 import { makeOwnFolder } from '@fieldbook/shared'
@@ -140,7 +140,8 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
 
 Steps, each with its exit code when it fails:
   10  1. this computer: Linux on x86-64 or arm64 with glibc ${GLIBC_NEEDED} or newer, or macOS ${MACOS_NEEDED} or newer,
-         1.5 GB free, the sandbox; and a FIELDBOOK_HOME of Fieldbook's own, where one is given
+         1.5 GB free, the sandbox (on Windows, its one administrator prompt, here, before the install); and a
+         FIELDBOOK_HOME of Fieldbook's own, where one is given
   11  2. DeepSeek Harness, installed with npm from Fieldbook's lockfile, and Fieldbook's core
   12  3. the server: it answers as Outcrop, over HTTPS where it offers it
   13  4. the token: pairing, or the token given; the server accepts it
@@ -179,6 +180,9 @@ export interface SetupOptions {
 /** What Fieldbook does on Windows without its sandbox, said with why it cannot be had. */
 const WINDOWS_WITHOUT_SANDBOX =
   "Fieldbook works without it: DeepSeek Harness falls back to its own, weaker sandbox, in which commands the agent runs write only in the project folder, but run as you: they can read your files, Fieldbook's token among them, and use the network."
+
+/** Where the Windows sandbox was not set up for a reason that can change: how to try again. */
+const SANDBOX_AGAIN = 'Run fieldbook setup again to set it up: Windows asks an administrator once, at its start.'
 
 /** --network's words, and the settings they name. */
 const NETWORK_WORDS: Readonly<Record<string, ChosenNetwork>> = { 'per-site': 'per-site', 'every-site': 'every-site', off: 'ask' }
@@ -402,8 +406,11 @@ class Setup {
       const source = coreSource(this.#io.script)
       const pin = await this.#readPin(source)
       let computer = await this.#checkComputer(pin, source)
+      // Windows: the sandbox's accounts, where they are not set up for this person (the administrator's prompt), before
+      // DeepSeek Harness's install, which takes minutes there: the prompt comes while the person is still there.
+      if (isWindowsFinding(computer.sandbox)) computer = { ...computer, sandbox: await this.#windowsAsk(computer.sandbox) }
       const core = await this.#install(computer, source, pin)
-      // Windows: the sandbox, made with koffi in the DeepSeek Harness just installed (windows-setup.ts).
+      // Windows: the runner and the grants, made with koffi in the DeepSeek Harness just installed (windows-setup.ts).
       if (isWindowsFinding(computer.sandbox)) computer = { ...computer, sandbox: await this.#windowsSandbox(computer.sandbox, pin) }
       if (this.#options.installOnly === true) {
         // What is installed, recorded now: uninstall needs it, and the setup that connects completes it (step 5).
@@ -569,14 +576,47 @@ class Setup {
     return root !== undefined && /^[A-Za-z]:\\/.test(root) ? root : 'C:\\Windows'
   }
 
-  /**
-   * Step 2 on Windows, once DeepSeek Harness is installed: the runner, the accounts and filters where they are not set
-   * up for this person (the administrator's prompt), and every grant made again (windows-setup.ts).
-   */
-  async #windowsSandbox(before: WindowsSandboxFinding, pin: PinJson): Promise<WindowsSandboxFinding> {
+  /** How the Windows sandbox's steps say what they do. */
+  #windowsSay(): WindowsSay {
     const report = this.#report
+    return {
+      ok: (text) => report.ok(text),
+      warn: (text, ...lines) => report.warn(text, ...lines),
+      note: (text) => report.note(text),
+      detail: (text) => report.detail(text),
+      asking: () => this.#events({ type: 'administrator', state: 'asking' }),
+    }
+  }
+
+  /**
+   * Windows, right after step 1's checks and before DeepSeek Harness's install: the accounts and filters, where they are
+   * not set up for this person (the administrator's prompt), and the person's passwords (windows-setup.ts).
+   */
+  async #windowsAsk(before: WindowsSandboxFinding): Promise<WindowsSandboxFinding> {
     const previous = await readInstall(this.#paths.installJson).catch(() => undefined)
     const recorded = previous?.sandbox !== null && previous?.sandbox !== undefined && isWindowsSandboxRecord(previous.sandbox) ? previous.sandbox : undefined
+    const { finding, changes } = await askForWindowsSandbox(
+      {
+        paths: this.#paths,
+        env: this.#io.env,
+        run: this.#run(),
+        systemRoot: this.#systemRoot(),
+        previous: recorded,
+        dryRun: this.#options.dryRun,
+        confirm: (question) => this.#confirm(question, true),
+        say: this.#windowsSay(),
+      },
+      before,
+    )
+    this.#changes.push(...changes)
+    return this.#windowsSaid(before, finding)
+  }
+
+  /**
+   * Step 2 on Windows, once DeepSeek Harness is installed: the runner, and every grant made again (windows-setup.ts),
+   * where the accounts are set up for this person.
+   */
+  async #windowsSandbox(before: WindowsSandboxFinding, pin: PinJson): Promise<WindowsSandboxFinding> {
     const { finding, changes } = await setUpWindowsSandbox(
       {
         paths: this.#paths,
@@ -585,16 +625,8 @@ class Setup {
         systemRoot: this.#systemRoot(),
         nodeDir: this.#paths.nodeDir(pin.node.version),
         dshDir: this.#paths.dshDir(pin.dsh.version),
-        previous: recorded,
         dryRun: this.#options.dryRun,
-        confirm: (question) => this.#confirm(question, true),
-        say: {
-          ok: (text) => report.ok(text),
-          warn: (text, ...lines) => report.warn(text, ...lines),
-          note: (text) => report.note(text),
-          detail: (text) => report.detail(text),
-          asking: () => this.#events({ type: 'administrator', state: 'asking' }),
-        },
+        say: this.#windowsSay(),
       },
       before,
     )
@@ -603,14 +635,19 @@ class Setup {
       // One command through it (WINDOWS-W1d): set up is not yet working.
       const options = windowsRunnerCheckOptions({ configDir: this.#paths.configDir, nodePath: win32.join(this.#paths.nodeDir(pin.node.version), 'node.exe'), windowsRunner: finding.record.windowsRunner, koffi: finding.record.koffi })
       const ran = await (this.#io.windowsRunnerCheck ?? checkWindowsRunner)(options)
-      if (ran.ok) report.ok(`A command ran through the sandbox (${String(ran.ms)} ms).`)
-      else report.warn(`Fieldbook's sandbox is set up, but a command could not run through it: ${ran.message}`, "The agent's commands fail the same way until it can. fieldbook doctor runs it again.")
+      if (ran.ok) this.#report.ok(`A command ran through the sandbox (${String(ran.ms)} ms).`)
+      else this.#report.warn(`Fieldbook's sandbox is set up, but a command could not run through it: ${ran.message}`, "The agent's commands fail the same way until it can. fieldbook doctor runs it again.")
     }
     if (finding.kind === 'works') this.#events({ type: 'sandbox', ok: true, headline: "Fieldbook's sandbox is set up" })
-    else if (finding.kind !== 'needs-setup' && finding.why !== undefined && before.kind !== 'refused') {
+    return finding === before ? finding : this.#windowsSaid(before, finding)
+  }
+
+  /** What became of the Windows sandbox, said where it was not set up now (once: a finding said before is not said again). */
+  #windowsSaid(before: WindowsSandboxFinding, finding: WindowsSandboxFinding): WindowsSandboxFinding {
+    if (finding.kind !== 'needs-setup' && finding.kind !== 'works' && finding.why !== undefined && finding !== before && before.kind !== 'refused') {
       if (finding.kind === 'failed') this.#sandboxLeft = sandboxLeftWhy(finding.why)
-      report.warn(`Fieldbook's sandbox is not set up: ${finding.why}`, WINDOWS_WITHOUT_SANDBOX)
-      this.#events({ type: 'sandbox', ok: false, headline: `Fieldbook's sandbox is not set up: ${finding.why}` })
+      this.#report.warn(`Fieldbook's sandbox is not set up: ${finding.why}`, WINDOWS_WITHOUT_SANDBOX, ...(finding.again === true ? [SANDBOX_AGAIN] : []))
+      this.#events({ type: 'sandbox', ok: false, headline: `Fieldbook's sandbox is not set up: ${finding.why}`, ...(finding.again === true ? { again: true } : {}) })
     }
     return finding
   }
@@ -648,17 +685,18 @@ class Setup {
     const env = this.#io.env
     report.step(2, "DeepSeek Harness and Fieldbook's core")
     const root = this.#paths.dshDir(pin.dsh.version)
+    const takes = dshDownload(this.#io.platform ?? process.platform)
     if (!this.#options.dryRun) for (const leftover of await removeLeftovers(this.#paths)) report.detail(`removed ${leftover}, left by an install that was stopped`)
     if (computer.dshIntact) {
       report.ok(`DeepSeek Harness ${pin.dsh.version} is installed, and whole, in ${tilde(root, env)}`)
     } else if (this.#options.dryRun) {
-      report.note(`Would install DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} with npm, from Fieldbook's lockfile (${DSH_DOWNLOAD}).`)
+      report.note(`Would install DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} with npm, from Fieldbook's lockfile (${takes}).`)
     } else {
-      if (!(await this.#confirm(`Install DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} (${DSH_DOWNLOAD})?`, true))) {
+      if (!(await this.#confirm(`Install DeepSeek Harness ${pin.dsh.version} in ${tilde(root, env)} (${takes})?`, true))) {
         throw new StepFailed(EXIT.install, 'DeepSeek Harness was not installed: you said no.', ['Run fieldbook setup again when you are ready.'])
       }
       await this.#stopIdleAgent('to replace DeepSeek Harness')
-      report.note(`Installing DeepSeek Harness ${pin.dsh.version} with npm, from Fieldbook's lockfile (${DSH_DOWNLOAD}); no package's install script runs...`)
+      report.note(`Installing DeepSeek Harness ${pin.dsh.version} with npm, from Fieldbook's lockfile (${takes}); no package's install script runs...`)
       const started = Date.now()
       // A stop (Ctrl-C, SIGTERM, SIGHUP, or with --events the end of stdin) stops npm, and nothing of the install is kept.
       const stop = new AbortController()

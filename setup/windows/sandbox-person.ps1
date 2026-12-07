@@ -9,9 +9,13 @@
 # -Check (D7): whether this computer and this sign-in can run the strong sandbox: Secondary Logon (the seclogon service,
 #   not turned off) starts each command as the sandbox account, and DPAPI keeps that account's password for the person
 #   (it needs a sign-in with a password: one with an SSH key alone has no key for it). One line of JSON:
-#   {"dpapi":true|false,"dpapiError":"...","seclogon":"Manual|Automatic|Disabled|Missing","languageMode":"FullLanguage|..."}.
+#   {"dpapi":true|false,"dpapiError":"...","seclogon":"Manual|Automatic|Disabled|Missing","languageMode":"FullLanguage|...",
+#    "personSid":"S-1-...","groupSid":"S-1-..."|null,"accountSids":["S-1-...",...]}.
 #   languageMode: PowerShell's here; under Constrained Language Mode (an application-control policy) Add-Type, which
-#   both scripts need, is refused, so setup cannot make the sandbox.
+#   both scripts need, is refused, so setup cannot make the sandbox. personSid: the person's own; groupSid and
+#   accountSids: those of the sandbox's group and accounts on this computer, where they are there (none of them needs
+#   an administrator to read): with setup's record in the registry, whether the sandbox is set up for this person, told
+#   before DeepSeek Harness (and its koffi) is installed, so that the one administrator prompt can come first.
 # -Store: after sandbox-elevated.ps1 -Install -Handoff: each account's password, from the handoff folder in ProgramData,
 #   kept with DPAPI (the person's own key, entropy "fieldbook-sandbox", as the runner reads it back) in
 #   <ConfigDir>\<account>.dpapi; then the handoff folder's files are removed (whether or not that worked), its report
@@ -28,6 +32,7 @@ $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version 2
 
 $Accounts = @('fieldbook-sandbox', 'fieldbook-sandboxnet')
+$Group = 'fieldbook-sandboxes'
 $Entropy = 'fieldbook-sandbox'
 $HandoffPrefix = 'Fieldbook-handoff-'
 
@@ -76,7 +81,15 @@ if ($Check) {
   $service = Get-Service -Name seclogon -ErrorAction SilentlyContinue
   $seclogon = if ($service) { [string]$service.StartType } else { 'Missing' }
   $languageMode = [string]$ExecutionContext.SessionState.LanguageMode
-  [Console]::Out.WriteLine((@{ dpapi = $dpapi; dpapiError = $dpapiError; seclogon = $seclogon; languageMode = $languageMode } | ConvertTo-Json -Compress))
+  $personSid = ''
+  try { $personSid = [string][Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { }
+  # This computer's own group and accounts of those names (Get-LocalGroup and Get-LocalUser read the local accounts'
+  # database), where they are there.
+  $groupSid = $null
+  try { $groupSid = [string](Get-LocalGroup -Name $Group -ErrorAction Stop).SID.Value } catch { }
+  $accountSids = New-Object System.Collections.Generic.List[string]
+  foreach ($name in $Accounts) { try { $accountSids.Add([string](Get-LocalUser -Name $name -ErrorAction Stop).SID.Value) } catch { } }
+  [Console]::Out.WriteLine((@{ dpapi = $dpapi; dpapiError = $dpapiError; seclogon = $seclogon; languageMode = $languageMode; personSid = $personSid; groupSid = $groupSid; accountSids = [string[]]$accountSids.ToArray() } | ConvertTo-Json -Compress))
   exit 0
 }
 

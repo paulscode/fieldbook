@@ -46,7 +46,10 @@ export const ELEVATED_EXIT = {
   launchFailed: 10,
   /** The elevated step started, and its end (its exit code) could not be told: it may have run, in part or whole. */
   endUnknown: 11,
-  /** The person said no to the UAC prompt (ERROR_CANCELLED). */
+  /**
+   * The UAC prompt was answered no, or not answered in time (ERROR_CANCELLED: Windows gives the same code for both, and
+   * nothing that tells them apart).
+   */
   cancelled: 1223,
 } as const
 
@@ -194,7 +197,8 @@ export function personLaunch(run: ScriptRun, request: PersonRequest): string[] {
 /**
  * How to run the elevated step from the person's unelevated process: Windows PowerShell asks Windows to start Windows
  * PowerShell elevated (.NET's Process.Start with the verb runas, through the shell: the UAC prompt) with the bootstrap,
- * waits for it, and ends with its exit code; 1223 when the person said no, 10 when Windows could not start it at all.
+ * waits for it, and ends with its exit code; 1223 when the prompt was answered no (or not in time), 10 when Windows
+ * could not start it at all.
  * Its output is not seen (an elevated process cannot write into an unelevated one's): the report comes through the
  * handoff folder.
  *
@@ -216,7 +220,8 @@ export function elevatedLaunch(run: ScriptRun, request: ElevatedRequest): string
     "$si.Verb = 'runas'",
     '$si.UseShellExecute = $true',
     '$si.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden',
-    // The start alone: 1223 (ERROR_CANCELLED) is the person saying no; anything else is Windows not starting it at all.
+    // The start alone: 1223 (ERROR_CANCELLED) is the prompt answered no, or left until it went; anything else is Windows
+    // not starting it at all.
     'try {',
     '  $p = [System.Diagnostics.Process]::Start($si)',
     '} catch {',
@@ -248,6 +253,12 @@ export interface SandboxCheck {
   readonly seclogon: string
   /** PowerShell's language mode in the person's sign-in: FullLanguage, or ConstrainedLanguage under application control. */
   readonly languageMode: string
+  /** The person's SID, where it is one (isPersonSid). */
+  readonly personSid: string | undefined
+  /** The SID of the sandbox's group on this computer, where it is there. */
+  readonly groupSid: string | undefined
+  /** The SIDs of the sandbox's accounts on this computer that are there (none, one or both). */
+  readonly accountSids: readonly string[]
 }
 
 /** sandbox-person.ps1 -Check's line (the first that is a JSON object), or undefined when there is none. */
@@ -257,9 +268,20 @@ export function parseSandboxCheck(text: string): SandboxCheck | undefined {
     if (line === undefined) return undefined
     const value: unknown = JSON.parse(line)
     if (value === null || typeof value !== 'object') return undefined
-    const { dpapi, dpapiError, seclogon, languageMode } = value as Record<string, unknown>
+    const { dpapi, dpapiError, seclogon, languageMode, personSid, groupSid, accountSids } = value as Record<string, unknown>
     if (typeof dpapi !== 'boolean' || typeof seclogon !== 'string' || typeof languageMode !== 'string') return undefined
-    return { dpapi, dpapiError: typeof dpapiError === 'string' ? dpapiError : '', seclogon, languageMode }
+    const localSid = (sid: unknown): sid is string => typeof sid === 'string' && /^S-1-5-21(-[0-9]{1,10}){4}$/.test(sid)
+    // Windows PowerShell 5.1 may write an array of one as that one.
+    const accounts = (Array.isArray(accountSids) ? accountSids : [accountSids]).filter(localSid)
+    return {
+      dpapi,
+      dpapiError: typeof dpapiError === 'string' ? dpapiError : '',
+      seclogon,
+      languageMode,
+      personSid: typeof personSid === 'string' && isPersonSid(personSid) ? personSid : undefined,
+      groupSid: localSid(groupSid) ? groupSid : undefined,
+      accountSids: accounts,
+    }
   } catch {
     return undefined
   }
@@ -304,7 +326,7 @@ export function elevatedExitMessage(code: number | null): string {
     case ELEVATED_EXIT.ok:
       return 'done'
     case ELEVATED_EXIT.cancelled:
-      return 'the administrator prompt was answered no, so nothing was changed'
+      return 'the administrator prompt was answered no, or not answered in time, so nothing was changed'
     case ELEVATED_EXIT.notAdministrator:
       return 'it did not run as an administrator, so nothing was changed'
     case ELEVATED_EXIT.noSecondaryLogon:
