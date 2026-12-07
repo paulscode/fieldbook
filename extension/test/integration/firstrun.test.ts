@@ -208,7 +208,8 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     await first
     expect(run.view().install).toMatchObject({ state: 'done' })
     expect(existsSync(join(fb(), 'data', 'setup.lock'))).toBe(false)
-    expect(await whatExists(paths())).toEqual({ installed: true, connected: false, recorded: false })
+    // Installed, not connected: install.json says what was installed (uninstall reads it), and there is no config.json.
+    expect(await whatExists(paths())).toEqual({ installed: true, connected: false, recorded: true })
     expect(details.join('\n')).toMatch(/Using the Node archive downloaded before/)
     expect(details.join('\n')).toMatch(/✓ Installed DeepSeek Harness 0\.2\.2-rc\.5/)
     expect(existsSync(paths().configJson)).toBe(false)
@@ -219,8 +220,8 @@ describe.skipIf(SKIPPED !== undefined)(`the first run in the panel, from an empt
     expect(run.view().install).toMatchObject({ state: 'done' })
     let code: string | undefined
     const connecting = run.connect(front.url, 'per-site', true)
-    // The code the host shows comes from setup, as Outcrop gave it. A first connection looks for sockets for up to a
-    // minute before it reaches the server (setup's step 1, with no install.json from before).
+    // The code the host shows comes from setup, as Outcrop gave it. A first connection may look for sockets for up to
+    // a minute before it reaches the server (setup's step 1, where install.json from the install has no sandbox).
     for (let tries = 0; tries < 3000 && code === undefined; tries += 1) {
       code = run.view().connect.pairing?.code
       await new Promise((resolve) => setTimeout(resolve, 100))
