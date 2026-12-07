@@ -127,7 +127,8 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
                      can leave it out. With on, a token that lacks it is paired again with --pair. Only on servers
                      that offer it.
   --install-only     steps 1, 2 and 7 alone: this computer, DeepSeek Harness and Fieldbook's core, and the fieldbook
-                     command. No server, no token, no configuration: run setup again for those.
+                     command, and install.json, which says what was installed (uninstall reads it). No server, no
+                     token, no configuration: run setup again for those.
   --fix-sandbox      on Ubuntu 24.04 and later, add the AppArmor profile that lets the sandbox start, with sudo,
                      after showing it and what it costs. Not on macOS, whose sandbox needs nothing added.
   --yes              answer yes to every question (needed when there is no terminal to ask on).
