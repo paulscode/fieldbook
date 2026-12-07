@@ -1399,8 +1399,11 @@ export function stage2() {
     }
     // The runner waits for this, at most SECOND_STAGE_START_MS, before it waits for the command.
     const started = BigInt(payload.started)
-    native.SetEvent(started)
-    native.CloseHandle(started)
+    try {
+      check(native, 'SetEvent (the command started)', native.SetEvent(started))
+    } finally {
+      native.CloseHandle(started)
+    }
     const code = waitFor(native, child)
     native.CloseHandle(child)
     if (code >>> 0 === STATUS_DLL_INIT_FAILED) fail(`the command could not start: Windows ended it with ${hexStatus(code)} before it ran (a DLL could not initialise, as when a program may not use the desktop the sandbox gives it)`)
