@@ -21,7 +21,7 @@
 import { spawn } from 'node:child_process'
 import { access, constants } from 'node:fs/promises'
 import { join, win32 } from 'node:path'
-import { canPair, DSH_DOWNLOAD, getHealth, loadConfig, normalizeServer, readToken, ServerAddressError } from '@fieldbook/shared'
+import { canPair, dshDownload, getHealth, loadConfig, normalizeServer, readToken, ServerAddressError } from '@fieldbook/shared'
 import type { FieldbookPaths, OutcropHealth } from '@fieldbook/shared'
 import pin from '../../../../pin/pin.json' with { type: 'json' }
 import type { Action, CheckLine, FirstRunStepState, FirstRunView, NetworkChoice, SetupProblem } from '../../shared/model.ts'
@@ -248,6 +248,8 @@ export interface FirstRunEnvironment {
   /** Something changed: draw again. */
   changed(): void
   readonly log: { info(line: string): void; warn(line: string): void }
+  /** The system setup runs on: this process's when left out (tests give another). */
+  readonly platform?: NodeJS.Platform
 }
 
 /** The default way the first run asks the server for its /health: straight, never through VS Code's proxy. */
@@ -260,15 +262,17 @@ export function setupEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return agentEnvironment(env)
 }
 
-/** What setup says it is doing at each of its steps, in the panel's words. */
-const STEP_WORDS: Readonly<Record<number, string>> = {
-  1: 'Checking this computer and its sandbox',
-  2: `Installing DeepSeek Harness (${DSH_DOWNLOAD})`,
-  3: 'Finding the server',
-  4: 'Getting this computer’s token',
-  5: 'Writing the configuration',
-  6: 'Checking that it works: the agent starts and the server answers a first question (the first one is the slow one)',
-  7: 'Installing the fieldbook command',
+/** What setup says it is doing at each of its steps, in the panel's words (on this system: the install's time). */
+function stepWords(platform: NodeJS.Platform): Readonly<Record<number, string>> {
+  return {
+    1: 'Checking this computer and its sandbox',
+    2: `Installing DeepSeek Harness (${dshDownload(platform)})`,
+    3: 'Finding the server',
+    4: 'Getting this computer’s token',
+    5: 'Writing the configuration',
+    6: 'Checking that it works: the agent starts and the server answers a first question (the first one is the slow one)',
+    7: 'Installing the fieldbook command',
+  }
 }
 
 /**
@@ -276,7 +280,14 @@ const STEP_WORDS: Readonly<Record<number, string>> = {
  * network filters), for which Windows shows its own prompt.
  */
 export const ADMINISTRATOR_WORDS =
-  "Windows is about to ask for an administrator's permission, once: Fieldbook's sandbox needs two accounts of its own and Windows' network filters for them. If you answer No, setup goes on without that sandbox and says so: the agent's commands then run with DeepSeek Harness's own, weaker sandbox, which keeps their writes in the folder but not their network or reads."
+  "Windows is about to ask for an administrator's permission, once, before DeepSeek Harness is installed: Fieldbook's sandbox needs two accounts of its own and Windows' network filters for them. If you answer No, or the prompt goes unanswered until Windows closes it, setup goes on without that sandbox and says so (Set up the sandbox asks again): the agent's commands then run with DeepSeek Harness's own, weaker sandbox, which keeps their writes in the folder but not their network or reads."
+
+/** What installed without Fieldbook's sandbox means (Windows), and what Set up the sandbox does. */
+export const WITHOUT_SANDBOX_WORDS = "Until it is, the agent's commands run with DeepSeek Harness's own, weaker sandbox: their writes stay in the folder, but they run as you, can read your files and use the network."
+export const SET_UP_SANDBOX_WORDS = "Set up the sandbox runs setup again: DeepSeek Harness is installed already, so Windows asks for the administrator's permission within a few seconds: answer it then."
+
+/** The action that runs setup's install again, to set up the Windows sandbox (its administrator's prompt comes first). */
+const SET_UP_SANDBOX: Action = { id: 'setUpSandbox', label: 'Set up the sandbox' }
 
 /** What the panel says when setup changed nothing because a session runs in the agent. */
 export const AGENT_BUSY_TEXT = 'Fieldbook is working in a session; try again when it finishes.'
@@ -356,7 +367,7 @@ interface RunFacts {
   compare: { host: string; sha256: string; limited: boolean } | undefined
   server: { url: string; model: string; context: number } | undefined
   token: { name: string | null; scopes: readonly string[] | null } | undefined
-  sandbox: { ok: boolean; headline: string } | undefined
+  sandbox: { ok: boolean; headline: string; again?: boolean } | undefined
   network: { setting: string; chosen: string | null } | undefined
   web: boolean | undefined
   privacy: boolean
@@ -384,7 +395,7 @@ export class FirstRun {
   readonly #env: FirstRunEnvironment
   #installed: boolean
   readonly #alreadyInstalled: boolean
-  #install: { state: FirstRunStepState; progress: { done: number; total: number } | undefined; doing: string | undefined; since: number | undefined; problem: SetupProblem | undefined } = {
+  #install: { state: FirstRunStepState; progress: { done: number; total: number } | undefined; doing: string | undefined; since: number | undefined; problem: SetupProblem | undefined; sandbox?: SetupProblem | undefined } = {
     state: 'todo',
     progress: undefined,
     doing: undefined,
@@ -490,7 +501,11 @@ export class FirstRun {
     const home = this.#env.env['HOME']
     const tilde = (path: string): string => (home !== undefined && home !== '' && home !== '/' && path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path)
     const paths = this.#env.paths
-    return { data: tilde(paths.dataDir), config: tilde(paths.configDir), command: tilde(paths.binLink), size: DSH_DOWNLOAD }
+    return { data: tilde(paths.dataDir), config: tilde(paths.configDir), command: tilde(paths.binLink), size: dshDownload(this.#platform()) }
+  }
+
+  #platform(): NodeJS.Platform {
+    return this.#env.platform ?? process.platform
   }
 
   /** Whether a run of setup is going. */
@@ -501,6 +516,20 @@ export class FirstRun {
   /** Step 1: setup's steps 1, 2 and 7 (this computer, DeepSeek Harness and the core, the command). */
   async install(): Promise<void> {
     if (this.#disposed || this.#child !== undefined) return
+    await this.#installRun()
+  }
+
+  /**
+   * Windows, once installed without Fieldbook's sandbox: the same run of setup again (--install-only), which finds
+   * DeepSeek Harness installed and whole and asks for the administrator's permission at once, before anything else.
+   */
+  async setUpSandbox(): Promise<void> {
+    if (this.#disposed || this.#child !== undefined || !this.#installed) return
+    await this.#installRun()
+  }
+
+  async #installRun(): Promise<void> {
+    const words = stepWords(this.#platform())
     this.#install = { state: 'running', progress: { done: 0, total: 4 }, doing: 'Checking Node, which Fieldbook runs on', since: this.#env.now(), problem: undefined }
     this.#env.changed()
     const facts = newFacts()
@@ -508,7 +537,7 @@ export class FirstRun {
       const stage = facts.step === undefined ? (facts.nodeState === 'ready' ? 1 : 0) : facts.step === 1 ? 1 : facts.step === 2 ? 2 : 3
       const doing =
         facts.step !== undefined
-          ? STEP_WORDS[facts.step]
+          ? words[facts.step]
           : facts.nodeState === 'downloading'
             ? 'Downloading Node from nodejs.org (about 30 MB), and checking its SHA-256'
             : facts.nodeState === 'unpacking'
@@ -521,7 +550,9 @@ export class FirstRun {
     if (this.#disposed) return
     if (code === 0) {
       this.#installed = true
-      this.#install = { state: 'done', progress: undefined, doing: undefined, since: undefined, problem: undefined }
+      // Installed without Fieldbook's sandbox (Windows): said in the step, with Set up the sandbox where that can change.
+      const sandbox = facts.sandbox?.ok === false ? { text: facts.sandbox.headline, fix: [WITHOUT_SANDBOX_WORDS, ...(facts.sandbox.again === true ? [SET_UP_SANDBOX_WORDS] : [])], actions: facts.sandbox.again === true ? [SET_UP_SANDBOX, SHOW_DETAILS] : [SHOW_DETAILS] } : undefined
+      this.#install = { state: 'done', progress: undefined, doing: undefined, since: undefined, problem: undefined, ...(sandbox === undefined ? {} : { sandbox }) }
     } else if (code === 130) {
       this.#install = { state: 'todo', progress: undefined, doing: undefined, since: undefined, problem: { text: 'The install was stopped. Nothing of it was kept but Node\'s download, which the next install uses.', fix: [], actions: [] } }
     } else {
@@ -688,7 +719,7 @@ export class FirstRun {
     const token = how === 'token' ? this.#pasted : undefined
     if (how === 'token' && token === undefined) return
     this.#compare = undefined
-    this.#connect = { ...this.#connect, state: 'running', how: how === 'token' ? 'paste' : how === 'pair' ? 'pair' : this.#connect.how, doing: STEP_WORDS[3], pairing: undefined, problem: undefined }
+    this.#connect = { ...this.#connect, state: 'running', how: how === 'token' ? 'paste' : how === 'pair' ? 'pair' : this.#connect.how, doing: stepWords(this.#platform())[3], pairing: undefined, problem: undefined }
     this.#check = { state: 'todo', lines: [] }
     this.#env.changed()
     const facts = newFacts()
@@ -709,7 +740,7 @@ export class FirstRun {
         this.#connect = { ...this.#connect, state: 'done', doing: undefined, pairing: undefined }
         this.#check = { state: 'running', lines: checkLines(facts, asked) }
       }
-      if (this.#connect.pairing === undefined && facts.step !== undefined) this.#connect = { ...this.#connect, doing: this.#connect.state === 'running' ? STEP_WORDS[facts.step] : undefined }
+      if (this.#connect.pairing === undefined && facts.step !== undefined) this.#connect = { ...this.#connect, doing: this.#connect.state === 'running' ? stepWords(this.#platform())[facts.step] : undefined }
       // Setup sets the sandbox up again where it is missing (Windows): its prompt said, until setup moves on.
       if (facts.administrator === true && this.#connect.state === 'running') this.#connect = { ...this.#connect, doing: ADMINISTRATOR_WORDS }
     })
@@ -860,7 +891,7 @@ export function applyEvent(facts: RunFacts, event: Record<string, unknown>): voi
       return
     case 'sandbox':
       facts.administrator = false
-      facts.sandbox = { ok: event['ok'] === true, headline: text(event['headline']) }
+      facts.sandbox = { ok: event['ok'] === true, headline: text(event['headline']), again: event['again'] === true }
       return
     case 'network':
       facts.network = { setting: text(event['setting']), chosen: typeof event['chosen'] === 'string' ? event['chosen'] : null }

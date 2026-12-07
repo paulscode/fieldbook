@@ -37,7 +37,7 @@ beforeEach(() => {
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
-function setup(options: { health?: OutcropHealth | Error; answers?: boolean[]; installed?: boolean; server?: boolean; saved?: Saved; seed?: { webSearch?: boolean; allowSwitch?: boolean } } = {}) {
+function setup(options: { health?: OutcropHealth | Error; answers?: boolean[]; installed?: boolean; server?: boolean; saved?: Saved; seed?: { webSearch?: boolean; allowSwitch?: boolean }; platform?: NodeJS.Platform } = {}) {
   const runs: Played[] = []
   const dialogs: { message: string; detail: string; action: string }[] = []
   const details: string[] = []
@@ -84,6 +84,7 @@ function setup(options: { health?: OutcropHealth | Error; answers?: boolean[]; i
     now: () => 1_000_000,
     changed: () => void (changes += 1),
     log: { info: () => undefined, warn: () => undefined },
+    ...(options.platform === undefined ? {} : { platform: options.platform }),
   }
   const firstRun = new FirstRun(env, { installed: options.installed ?? false, connected: false, recorded: false }, options.saved, options.seed)
   return { firstRun, runs, dialogs, details, changes: () => changes }
@@ -136,6 +137,60 @@ describe('the first run: installing', () => {
     run.exit(0)
     await installing
     expect(firstRun.view().install.doing).toBeUndefined()
+  })
+
+  it('says how long the install takes on this system: about ten minutes on Windows, two elsewhere', async () => {
+    for (const [platform, minutes] of [['win32', 'about ten minutes'], ['linux', 'about two minutes']] as const) {
+      const { firstRun, runs } = setup({ platform })
+      expect(firstRun.view().install.where.size).toMatch(new RegExp(`${minutes}$`))
+      const installing = firstRun.install()
+      await settle()
+      runs[0]?.out({ type: 'step', step: 2, title: "DeepSeek Harness and Fieldbook's core" })
+      expect(firstRun.view().install.doing).toBe(`Installing DeepSeek Harness (about 300 MB to download, 1.3 GB on disk, ${minutes})`)
+      runs[0]?.exit(0)
+      await installing
+    }
+  })
+
+  it("says plainly when it installed without Windows' sandbox, and Set up the sandbox runs setup's install again where that can change", async () => {
+    const { firstRun, runs } = setup({ platform: 'win32' })
+    const installing = firstRun.install()
+    await settle()
+    const headline = "Fieldbook's sandbox is not set up: the administrator step did not set it up: the administrator prompt was answered no, or not answered in time, so nothing was changed"
+    runs[0]?.out({ type: 'step', step: 1, title: 'This computer' })
+    runs[0]?.out({ type: 'administrator', state: 'asking' })
+    runs[0]?.out({ type: 'sandbox', ok: false, headline, again: true })
+    runs[0]?.out({ type: 'step', step: 2, title: "DeepSeek Harness and Fieldbook's core" })
+    runs[0]?.exit(0)
+    await installing
+    expect(firstRun.view().install).toMatchObject({ state: 'done', sandbox: { text: headline, fix: [expect.stringMatching(/weaker sandbox/), expect.stringMatching(/^Set up the sandbox runs setup again/)], actions: [{ id: 'setUpSandbox', label: 'Set up the sandbox' }, { id: 'showSetupDetails' }] } })
+    // The same install again: setup finds DeepSeek Harness installed, and asks for the administrator's permission first.
+    const again = firstRun.setUpSandbox()
+    await settle()
+    expect(runs[1]?.args).toEqual(['--install-only', '--yes', '--events'])
+    expect(firstRun.view().install.state).toBe('running')
+    runs[1]?.out({ type: 'step', step: 1, title: 'This computer' })
+    runs[1]?.out({ type: 'administrator', state: 'asking' })
+    expect(firstRun.view().install.doing).toBe(ADMINISTRATOR_WORDS)
+    runs[1]?.out({ type: 'step', step: 2, title: "DeepSeek Harness and Fieldbook's core" })
+    runs[1]?.out({ type: 'sandbox', ok: true, headline: "Fieldbook's sandbox is set up" })
+    runs[1]?.exit(0)
+    await again
+    expect(firstRun.view().install.state).toBe('done')
+    expect(firstRun.view().install.sandbox).toBeUndefined()
+  })
+
+  it("offers no Set up the sandbox where that cannot change (another person's, this sign-in), and none before an install", async () => {
+    const { firstRun, runs } = setup({ platform: 'win32' })
+    expect(firstRun.view().install.sandbox).toBeUndefined()
+    await firstRun.setUpSandbox()
+    expect(runs).toEqual([])
+    const installing = firstRun.install()
+    await settle()
+    runs[0]?.out({ type: 'sandbox', ok: false, headline: "Fieldbook's sandbox is not set up: Fieldbook's sandbox on this computer is set up for another person's Windows account" })
+    runs[0]?.exit(0)
+    await installing
+    expect(firstRun.view().install.sandbox).toMatchObject({ text: expect.stringMatching(/another person/), fix: [expect.stringMatching(/weaker sandbox/)], actions: [{ id: 'showSetupDetails' }] })
   })
 
   it("ticks the step when setup was run before, and does not run it again", async () => {

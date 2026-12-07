@@ -162,6 +162,8 @@ export type ActionId =
   | 'newChat'
   /** The first run: Fieldbook's setup's own words, in an output channel ("Show details"). */
   | 'showSetupDetails'
+  /** The first run (Windows): run setup's install again, which asks for the administrator's permission for the sandbox first. */
+  | 'setUpSandbox'
   /** The first run: open the server's Outcrop console (its name, on its usual address), once VS Code's dialog has shown it. */
   | 'openConsole'
   /** The first run: a pairing that cannot go on (not open, refused, ended): the page asks for a token made in the console. */
@@ -1035,6 +1037,11 @@ export interface FirstRunView {
     /** When it began, in ms since 1970: the panel shows the time since. */
     readonly since: number | undefined
     readonly problem: SetupProblem | undefined
+    /**
+     * Installed, but Fieldbook's sandbox is not set up (Windows): why, as setup said it, and, where that can change (the
+     * administrator's prompt answered no or not in time), the action that runs setup again to set it up.
+     */
+    readonly sandbox?: SetupProblem | undefined
     /** Where setup puts things here, as the host finds them (the Fieldbook home in use), and what it takes. */
     readonly where: { readonly data: string; readonly config: string; readonly command: string; readonly size: string }
   }

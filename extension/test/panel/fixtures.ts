@@ -17,7 +17,7 @@ import { contextGapNotice, modelChangedNotice, modelChoice, switchNotice } from 
 import { FULL_ACCESS_PAUSED } from '../../src/host/goals.ts'
 import { NO_SCOPE_TEXT, RESTART_TEXT } from '../../src/host/web-search.ts'
 import type { ApprovalItem, ChipCost, ContextChip, Conversation, GoalView, PanelNotice, Item, NoticeItem, PanelState, PlanItem, QuestionItem, SessionRow, SessionSitesView, SessionsView, SiteQuestionView, StatusLine, SummaryItem, TextItem, ThinkingItem, ToolItem, UserItem } from '../../src/shared/model.ts'
-import { checkLines } from '../../src/host/install/firstrun.ts'
+import { checkLines, SET_UP_SANDBOX_WORDS, WITHOUT_SANDBOX_WORDS } from '../../src/host/install/firstrun.ts'
 import { privacyView } from '../../src/host/privacy.ts'
 import type { PrivacyFacts } from '../../src/host/privacy.ts'
 import { defaultConfig, DSH_DOWNLOAD, fieldbookPaths } from '@fieldbook/shared'
@@ -1168,6 +1168,26 @@ export const FIRST_RUN: readonly Fixture[] = [
     name: 'first-run-installing',
     about: 'installing, with its progress bar, what it does and Cancel',
     state: base({ ...NOT_SET_UP, firstRun: firstRun({ install: { state: 'running', progress: { done: 2, total: 4 }, doing: 'Installing DeepSeek Harness (about 300 MB to download, two minutes) (60 s so far)', since: secondsAgo(75) }, running: true }) }),
+  },
+  {
+    name: 'first-run-installed-without-sandbox',
+    about: "Windows: installed, but the administrator's prompt was answered no or not in time: said, with Set up the sandbox",
+    state: base({
+      ...NOT_SET_UP,
+      firstRun: firstRun({
+        install: {
+          state: 'done',
+          sandbox: {
+            text: "Fieldbook's sandbox is not set up: the administrator step did not set it up: the administrator prompt was answered no, or not answered in time, so nothing was changed",
+            fix: [WITHOUT_SANDBOX_WORDS, SET_UP_SANDBOX_WORDS],
+            actions: [
+              { id: 'setUpSandbox', label: 'Set up the sandbox' },
+              { id: 'showSetupDetails', label: 'Show details' },
+            ],
+          },
+        },
+      }),
+    }),
   },
   {
     name: 'first-run-install-failed',

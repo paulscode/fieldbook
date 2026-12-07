@@ -41,6 +41,19 @@ test('shows the install going, with a bar that does not pulse, the time, Cancel 
   expect(await panel.intents()).toEqual([{ type: 'setupCancel' }, { type: 'action', action: 'showSetupDetails' }])
 })
 
+test("says when it installed without Windows' sandbox, and Set up the sandbox asks the host to run setup's install again", async ({ page }) => {
+  const panel = await panelWith(page, fixture('first-run-installed-without-sandbox'))
+  const step = page.locator('.step').first()
+  await expect(step).toContainText('Installed.')
+  await expect(step.getByRole('alert')).toContainText('the administrator prompt was answered no, or not answered in time')
+  await step.getByRole('button', { name: 'Set up the sandbox' }).click()
+  await step.getByRole('button', { name: 'Show details' }).click()
+  expect(await panel.intents()).toEqual([
+    { type: 'action', action: 'setUpSandbox' },
+    { type: 'action', action: 'showSetupDetails' },
+  ])
+})
+
 test("sends the server and the choices as the person made them, by keyboard, with setup's defaults to begin with", async ({ page }) => {
   const panel = await panelWith(page, fixture('first-run-connect'))
   await expect(page.locator('.step').first()).toContainText('Installed already: Fieldbook’s setup has been run on this computer.')

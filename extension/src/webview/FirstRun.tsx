@@ -118,7 +118,15 @@ function InstallStep({ view, send }: { view: FirstRunView; send: (intent: Intent
   const install = view.install
   const now = useNow(install.state === 'running')
   if (install.state === 'done') {
-    return <p className="muted">{install.already ? 'Installed already: Fieldbook’s setup has been run on this computer.' : 'Installed.'}</p>
+    const installed = <p className="muted">{install.already ? 'Installed already: Fieldbook’s setup has been run on this computer.' : 'Installed.'}</p>
+    // Installed without Fieldbook's sandbox (Windows): why, and Set up the sandbox where that can change.
+    if (install.sandbox === undefined) return installed
+    return (
+      <>
+        {installed}
+        <Problem problem={install.sandbox} send={send} />
+      </>
+    )
   }
   const where = install.where
   const about = (

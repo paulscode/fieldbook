@@ -2244,6 +2244,9 @@ export class FieldbookHost {
       case 'runDoctor':
         this.runDoctor()
         return
+      case 'setUpSandbox':
+        await this.#firstRun?.setUpSandbox()
+        return
       case 'showSetupDetails':
         if (this.#env.setupDetails !== undefined) this.#env.setupDetails.show()
         else this.#env.showLog()

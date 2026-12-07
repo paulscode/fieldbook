@@ -152,6 +152,7 @@ const ACTION_IDS = oneOf<ActionId>(
   'continueNew',
   'dismissBudget',
   'showSetupDetails',
+  'setUpSandbox',
   'openConsole',
   'pasteToken',
   'compareAgain',
@@ -488,6 +489,7 @@ const isFirstRun = record<FirstRunView>({
     doing: optional(isString),
     since: optional(isNumber),
     problem: optional(isProblem),
+    sandbox: optional(isProblem),
     where: record<FirstRunView['install']['where']>({ data: isString, config: isString, command: isString, size: isString }),
   }),
   connect: record<FirstRunView['connect']>({

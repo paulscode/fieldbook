@@ -507,6 +507,7 @@ const ACTION_SET = {
   manageRules: true,
   newChat: true,
   showSetupDetails: true,
+  setUpSandbox: true,
   openConsole: true,
   pasteToken: true,
   compareAgain: true,
