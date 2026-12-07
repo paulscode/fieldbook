@@ -77,8 +77,13 @@ describe.skipIf(!WINDOWS || KOFFI === undefined)("a process's identity, through 
     const identity = await identityOf(pid)
     expect(await isSameProcess(identity)).toBe(true)
     expect(await isSameProcess({ pid, startTime: `${BigInt(started ?? '0') + 1n}` })).toBe(false)
+    const exited = new Promise((resolve) => child.once('exit', resolve))
     child.kill()
     expect(await waitForExit(pid, 10_000)).toBe(true)
+    // TerminateProcess sets the exit code at once, which is what isAlive (process.kill(pid, 0)) reads, but Windows
+    // sets the exit time only when the process has ended, which its handle being signalled says: Node's 'exit' (CI
+    // run 47741403530 read the start time in between).
+    await exited
     expect(await processStartTime(pid)).toBeUndefined()
     expect(await isSameProcess(identity)).toBe(false)
   })
