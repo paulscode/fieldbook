@@ -284,7 +284,7 @@ export const ADMINISTRATOR_WORDS =
 
 /** What installed without Fieldbook's sandbox means (Windows), and what Set up the sandbox does. */
 export const WITHOUT_SANDBOX_WORDS = "Until it is, the agent's commands run with DeepSeek Harness's own, weaker sandbox: their writes stay in the folder, but they run as you, can read your files and use the network."
-export const SET_UP_SANDBOX_WORDS = "Set up the sandbox runs setup again: DeepSeek Harness is installed already, so Windows asks for the administrator's permission within a few seconds: answer it then."
+export const SET_UP_SANDBOX_WORDS = "Set up the sandbox runs setup again: DeepSeek Harness is installed already, so Windows asks for the administrator's permission after setup's first checks, without the long install: stay for it."
 
 /** The action that runs setup's install again, to set up the Windows sandbox (its administrator's prompt comes first). */
 const SET_UP_SANDBOX: Action = { id: 'setUpSandbox', label: 'Set up the sandbox' }
@@ -524,8 +524,21 @@ export class FirstRun {
    * DeepSeek Harness installed and whole and asks for the administrator's permission at once, before anything else.
    */
   async setUpSandbox(): Promise<void> {
-    if (this.#disposed || this.#child !== undefined || !this.#installed) return
+    // Only where the Install step offers it: Windows, installed, nothing running or about to (a connection asks the
+    // server first), and not connected by this first run (its own setup set the sandbox up, or said why not).
+    const offered = this.#install.sandbox?.actions.some((action) => action.id === SET_UP_SANDBOX.id) === true
+    if (this.#disposed || this.#child !== undefined || this.#pending > 0 || !this.#installed || !offered || this.#connect.state === 'running' || this.#connect.state === 'done') return
     await this.#installRun()
+  }
+
+  /**
+   * What the Install step says of Windows' sandbox, from a run's `sandbox` event: nothing where it is set up (or not
+   * Windows); why not, where it is not; and Set up the sandbox where that can change and `offer` allows it.
+   */
+  #sandboxSaid(sandbox: RunFacts['sandbox'], offer: boolean): SetupProblem | undefined {
+    if (this.#platform() !== 'win32' || sandbox === undefined || sandbox.ok) return undefined
+    const again = offer && sandbox.again === true
+    return { text: sandbox.headline, fix: [WITHOUT_SANDBOX_WORDS, ...(again ? [SET_UP_SANDBOX_WORDS] : [])], actions: again ? [SET_UP_SANDBOX, SHOW_DETAILS] : [SHOW_DETAILS] }
   }
 
   async #installRun(): Promise<void> {
@@ -551,7 +564,7 @@ export class FirstRun {
     if (code === 0) {
       this.#installed = true
       // Installed without Fieldbook's sandbox (Windows): said in the step, with Set up the sandbox where that can change.
-      const sandbox = facts.sandbox?.ok === false ? { text: facts.sandbox.headline, fix: [WITHOUT_SANDBOX_WORDS, ...(facts.sandbox.again === true ? [SET_UP_SANDBOX_WORDS] : [])], actions: facts.sandbox.again === true ? [SET_UP_SANDBOX, SHOW_DETAILS] : [SHOW_DETAILS] } : undefined
+      const sandbox = this.#sandboxSaid(facts.sandbox, true)
       this.#install = { state: 'done', progress: undefined, doing: undefined, since: undefined, problem: undefined, ...(sandbox === undefined ? {} : { sandbox }) }
     } else if (code === 130) {
       this.#install = { state: 'todo', progress: undefined, doing: undefined, since: undefined, problem: { text: 'The install was stopped. Nothing of it was kept but Node\'s download, which the next install uses.', fix: [], actions: [] } }
@@ -745,6 +758,13 @@ export class FirstRun {
       if (facts.administrator === true && this.#connect.state === 'running') this.#connect = { ...this.#connect, doing: ADMINISTRATOR_WORDS }
     })
     if (this.#disposed) return
+    // The connection's setup sets Windows' sandbox up too where it is missing (its prompt first): the Install step says
+    // what it found now, with no button of its own (the check says it, and the next setup asks again).
+    if (facts.sandbox !== undefined && this.#install.state === 'done') {
+      const sandbox = this.#sandboxSaid(facts.sandbox, false)
+      const { sandbox: _was, ...install } = this.#install
+      this.#install = { ...install, ...(sandbox === undefined ? {} : { sandbox }) }
+    }
     if (facts.network !== undefined) {
       const setting = facts.network.setting
       const network = setting === 'per-site' || setting === 'every-site' || setting === 'ask' ? setting : 'allow'

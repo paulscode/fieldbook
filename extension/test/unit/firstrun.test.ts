@@ -193,6 +193,42 @@ describe('the first run: installing', () => {
     expect(firstRun.view().install.sandbox).toMatchObject({ text: expect.stringMatching(/another person/), fix: [expect.stringMatching(/weaker sandbox/)], actions: [{ id: 'showSetupDetails' }] })
   })
 
+  it("says nothing of the sandbox in the Install step off Windows (the check says what Linux's and macOS's can do)", async () => {
+    const { firstRun, runs } = setup({ platform: 'linux' })
+    const installing = firstRun.install()
+    await settle()
+    runs[0]?.out({ type: 'sandbox', ok: false, headline: 'bwrap is not installed', again: true })
+    runs[0]?.exit(0)
+    await installing
+    expect(firstRun.view().install.sandbox).toBeUndefined()
+  })
+
+  it("follows the connection's own setup, which sets Windows' sandbox up too: the Install step's word goes, or loses its button", async () => {
+    const declined = { type: 'sandbox', ok: false, again: true, headline: "Fieldbook's sandbox is not set up: the administrator step did not set it up: the administrator prompt was answered no, or not answered in time, so nothing was changed" }
+    for (const then of [{ type: 'sandbox', ok: true, headline: "Fieldbook's sandbox is set up" }, declined]) {
+      const { firstRun, runs } = setup({ platform: 'win32', health: OLD_HEALTH })
+      const installing = firstRun.install()
+      await settle()
+      runs[0]?.out(declined)
+      runs[0]?.exit(0)
+      await installing
+      await firstRun.connect('your-server.local', 'per-site', false)
+      const connecting = firstRun.token(TOKEN)
+      await settle()
+      // While the connection runs, Set up the sandbox does nothing.
+      await firstRun.setUpSandbox()
+      expect(runs).toHaveLength(2)
+      runs[1]?.out(then)
+      runs[1]?.exit(13)
+      await connecting
+      const sandbox = firstRun.view().install.sandbox
+      if (then.ok === true) expect(sandbox).toBeUndefined()
+      else expect(sandbox?.actions).toEqual([{ id: 'showSetupDetails', label: 'Show details' }])
+      await firstRun.setUpSandbox()
+      expect(runs).toHaveLength(2)
+    }
+  })
+
   it("ticks the step when setup was run before, and does not run it again", async () => {
     const { firstRun, runs } = setup({ installed: true })
     expect(firstRun.view().install).toMatchObject({ state: 'done', already: true })

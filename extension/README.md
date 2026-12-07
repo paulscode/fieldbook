@@ -184,7 +184,8 @@ The same panel and first run, with what Windows needs (the guide's "On Windows" 
   without the sandbox for a reason that can change (its `sandbox` event says `again`: the prompt answered no or not in
   time, a step that failed), the Install step says so and offers **Set up the sandbox**, which runs
   `setup.ps1 --install-only --yes --events` again: DeepSeek Harness is found installed and whole, so the prompt comes
-  within seconds. Cancel ends setup's whole process tree (`taskkill /T /F`).
+  after step 1's checks, without the install (offered only before this first run connects: the connection's own setup
+  asks again where the sandbox is missing). Cancel ends setup's whole process tree (`taskkill /T /F`).
 - **The agent** is started by Fieldbook's own `node.exe` running the installed core (`install.json`'s `node.path` and
   `core.file`), Node's trust variables left out as `fieldbook.cmd` leaves them out, through `fieldbook agent launch`: a
   short-lived process with pipes of its own, which starts the supervisor detached and says its process ID and start time (the panel takes the two together, so an ID Windows has given to another process since is not taken for the supervisor). On Windows

@@ -273,7 +273,8 @@ describe("the sandbox's administrator step (before the install) and step 2, with
   it('says nothing can be told without the SID -Check gives, and does nothing in a dry run', async () => {
     const { ran, ask, before } = computer({})
     const blind = await askForWindowsSandbox(ask, { ...before, check: { ...before.check!, personSid: undefined } })
-    expect(blind.finding).toMatchObject({ kind: 'failed', again: true })
+    expect(blind.finding).toMatchObject({ kind: 'failed' })
+    expect(blind.finding.again).toBeUndefined()
     const dry = await askForWindowsSandbox({ ...ask, dryRun: true }, before)
     expect(dry.finding).toBe(before)
     expect(ran).toEqual([])

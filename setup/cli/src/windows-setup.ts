@@ -282,7 +282,7 @@ export async function askForWindowsSandbox(setup: WindowsSandboxAsk, before: Win
   }
   const check = before.check
   const personSid = check?.personSid
-  if (check === undefined || personSid === undefined) return { finding: { ...none, kind: 'failed', again: true, why: "your Windows account's SID could not be told (setup's check of this sign-in did not say it)" }, changes }
+  if (check === undefined || personSid === undefined) return { finding: { ...none, kind: 'failed', why: "your Windows account's SID could not be told (setup's check of this sign-in did not say it)" }, changes }
   // Set up for another person: nothing of the sandbox is written.
   const registry = await readSandboxRegistry(setup.run, setup.systemRoot)
   if (registry?.personSid !== undefined && registry.personSid !== personSid && registry.accountSids.length > 0) {
