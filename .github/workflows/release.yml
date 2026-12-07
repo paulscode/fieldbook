@@ -11,9 +11,9 @@
 #                (scripts/version.mjs --release); the files kept as the run's artifact release-files
 #   rebuild      the same build on another runner, which must give the same SHA256SUMS
 #   ci           the gate: ci.yml, called with every job but arm64 (macos, the macOS sandbox and setup on a Mac,
-#                windows and windows-install-only, setup end to end on Windows, and vscode-windows, the extension in
-#                VS Code on Windows, included), whose own job "gate" fails if one it needs did not succeed; the
-#                end-to-end tests of setup always run here, whatever changed
+#                windows, setup end to end on Windows, every step on one runner (uninstall, then the install alone
+#                again), and vscode-windows, the extension in VS Code on Windows, included), whose own job "gate"
+#                fails if one it needs did not succeed; the end-to-end tests of setup always run here, whatever changed
 #   draft        a draft GitHub release for the tag with the four files (both setup bundles, the .vsix,
 #                SHA256SUMS), never a published one
 #   marketplace  vsce publish by Trusted Publishing (OIDC: no stored secret)
@@ -166,7 +166,7 @@ jobs:
       arm64: false
       macos: true
       windows: true
-      required: checks panel integration privacy setup-matrix macos windows windows-install-only vscode-windows
+      required: checks panel integration privacy setup-matrix macos windows vscode-windows
 
   draft:
     needs: [settings, artifacts, rebuild, ci]

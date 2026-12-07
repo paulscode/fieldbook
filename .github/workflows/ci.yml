@@ -12,16 +12,18 @@
 #   extension's tests in VS Code; setup-matrix runs the clean-machine test (test/vm/run.sh) on each distribution, in
 #   a KVM virtual machine on the runner; arm64 runs the checks on an arm64 runner.
 # - changes runs with the light jobs (a few seconds on Ubuntu): whether the end-to-end tests of setup run. They always
-#   run on a push to main, a release and Run workflow; on another branch's push or a fork's pull request, when the
-#   branch changed, since it left main, setup/, shared/, pin/, scripts/, extension/src/host/ or shared/,
-#   test/windows/, test/macos/, .github/ or the lockfile (its step names the list). Elsewhere macos and windows run
-#   all but their end-to-end steps, and windows-install-only does not run.
+#   run on a push to main, a release and Run workflow; on another branch's push or a fork's pull request, unless
+#   every path the branch changed since it left main is in a short safe list (docs/, the top-level README, CHANGELOG
+#   and RELEASING, the panel's webview code, the extension's tests and media, test/eval, test/vm, test/ci: its step
+#   names it); anything else, new or unlisted, runs them. Where they do not run, macos and windows run all but their
+#   end-to-end steps, and windows-install-only does not run.
 # - macos runs with the light jobs: on a macOS runner, the macOS sandbox script's tests and its profile enforced by
 #   macOS's own sandbox (shared/test/integration/seatbelt.test.ts: canary writes and reads, connections, other programs),
 #   then, where changes says, setup end to end on the Mac (test/macos/run.sh).
 # - windows runs with the light jobs, and a push needs it (green twice: DECISIONS-AUTONOMOUS, W5a): on a Windows
 #   runner, the unit tests that matter there, the lists of Node's files for Windows, undo's and attaching's handle-relative calls
-#   with koffi, then, where changes says, setup end to end (test/windows/run.ps1 -Part setup) against a stand-in for
+#   with koffi, then, where changes says, setup end to end (test/windows/run.ps1 -Part setup; -Part all, every step,
+#   in a release's run) against a stand-in for
 #   Outcrop (test/windows/fake-outcrop.mjs: Outcrop's dev stack does not run on Windows): setup.ps1 with Windows
 #   PowerShell 5.1, the sandbox's accounts and network filters made (the runner is an administrator, so Windows shows
 #   no prompt), doctor, a command through the installed agent as the sandbox account, setup again, and uninstall with
@@ -30,17 +32,19 @@
 # - windows-install-only runs beside it, where changes says, on a runner of its own: run.ps1's step 7, setup.ps1
 #   --install-only, doctor (not connected), uninstall. Each of the two installs DeepSeek Harness from nothing, 20 to 25
 #   minutes of npm writing 95,000 files to C: and the uninstall 6 more removing them (the Fieldbook folder must be in
-#   the profile, on C:; the same npm ci takes a minute on D:); one after the other they took windows to 45-50 minutes.
+#   the profile, on C:; the same npm ci takes a minute on D:); one after the other they took windows to 43-65 minutes.
+#   A release's run keeps them one after the other on windows' runner (step 7 then also tests installing again where
+#   a full uninstall has just been), and windows-install-only does not run there.
 # - vscode-windows runs with the light jobs: the extension's suites in VS Code on Windows, koffi in its extension
 #   host. A push needs it (green twice on main's pushes first, 2026-12-06), as does Run workflow with windows and
 #   vscode ticked, and the release (release.yml).
 #   The Windows jobs first tell Defender to leave their folders alone (.github/actions/windows-runner; CI only).
 # - dsh_pin_gate runs the gate for moving the dsh pin: the contract tests (in integration) and privacy.
 # - gate runs last, always: it fails if a job failed or was cancelled, or if one the run needs was skipped (release.yml
-#   names those it needs, Windows' three included; a push needs checks, panel, changes, macos, windows and
+#   names those it needs, Windows' two included; a push needs checks, panel, changes, macos, windows and
 #   vscode-windows; Run workflow, those ticked). Where the end-to-end tests are needed (a release, Run workflow, and
-#   where changes says), it needs windows-install-only too, and windows and macos must each say their end-to-end step
-#   ran.
+#   where changes says), windows and macos must each say their end-to-end step ran, and windows-install-only is needed
+#   too, but in a release's run, where windows must say it ran every step (-Part all).
 #
 # scripts/ci-local.sh runs the same jobs locally (test/README.md, "CI"). No job uses a secret: the dev stack's token
 # is made in the job.
@@ -542,10 +546,10 @@ jobs:
   changes:
     # Whether the end-to-end tests of setup (windows' and macos' last steps, and windows-install-only) run: always on a
     # push to main, a tag, a release (release.yml's call) and Run workflow; on another branch's push or a pull request,
-    # when the branch changed, since it left main, something that can change what setup or the sandbox does (the paths
-    # below: setup and shared code, the pin, the scripts that build the setup folder, the extension's host and shared
-    # code the Windows first run and held tests drive, the end-to-end tests themselves, the workflows and actions, the
-    # lockfile). The gate reads its output too: an end-to-end test it says is needed must have run.
+    # unless every path the branch changed since it left main is in a short list known not to change what setup or the
+    # sandbox does (docs, the top-level README, CHANGELOG and RELEASING, the panel's webview code, the extension's tests
+    # and media, the evaluation, the VM test, the workflow test): anything else, new or unlisted, runs them. The gate
+    # reads its output too: an end-to-end test it says is needed must have run.
     if: >-
       (github.event_name == 'push') ||
       (github.event_name == 'workflow_dispatch' && (inputs.windows || inputs.macos)) ||
@@ -568,23 +572,31 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           REQUIRED: ${{ inputs.required }}
         run: |
-          # Whether this run's changes could change what setup or the sandbox does, so that the end-to-end tests of
-          # setup (Windows and macOS) must run. A push to main, a tag, a release's call (REQUIRED set) and Run workflow
-          # always run them; a pull request and another branch's push, when the branch changed one of these paths
-          # since it left main (all its commits, not only the last push's).
-          relevant='^(setup/|shared/|pin/|scripts/|test/windows/|test/macos/|\.github/|extension/src/host/|extension/src/shared/|package\.json$|package-lock\.json$|tsconfig[^/]*\.json$)'
+          # The paths known not to change what setup or the sandbox does, as git pathspecs (literal, from the top).
+          # THIRD_PARTY_NOTICES.md and LICENSE are not among them: the setup folder carries them (setup-folder.mjs).
+          safe=(docs README.md CHANGELOG.md RELEASING.md extension/src/webview extension/test extension/media
+            extension/README.md test/eval test/vm test/ci test/README.md)
           if [ -n "$REQUIRED" ] || [ "$EVENT" = workflow_dispatch ] || [ "$REF" = refs/heads/main ] || [[ $REF == refs/tags/* ]]; then
             e2e=true; why="$EVENT of $REF"
           else
             # The checkout has every branch's history (fetch-depth: 0); a merge base not found fails the job, and the gate.
             base=${BASE_REF:-main}
             since=$(git merge-base "origin/$base" HEAD)
-            changed=$(git diff --name-only "$since" HEAD)
-            if grep -Eq "$relevant" <<< "$changed"; then
-              e2e=true; why="changed since $base: $(grep -E "$relevant" <<< "$changed" | head -n 5 | tr '\n' ' ')"
-            else
-              e2e=false; why="nothing changed since $base under setup/, shared/, pin/, scripts/, the end-to-end tests or the workflows"
-            fi
+            excluded=()
+            for path in "${safe[@]}"; do excluded+=(":(exclude,top,literal)$path"); done
+            # Every path changed since main but those, a rename as its two paths (--no-renames: one leaving setup/ is
+            # a change there). --quiet: 1 when there is one, 0 when none, anything else is git failing.
+            status=0
+            git diff --no-renames --quiet "$since" HEAD -- . "${excluded[@]}" || status=$?
+            case $status in
+              0) e2e=false; why="every path changed since $base is in the safe list" ;;
+              1)
+                e2e=true
+                # The first few, for the log (sed reads to the end: nothing upstream is cut off under pipefail).
+                why="changed since $base: $(git -c core.quotePath=false diff --no-renames --name-only "$since" HEAD -- . "${excluded[@]}" | sed -n 1,5p | tr '\n' ' ')"
+                ;;
+              *) echo "git diff failed ($status)"; exit 1 ;;
+            esac
           fi
           echo "end-to-end tests: $e2e ($why)"
           echo "e2e=$e2e" >> "$GITHUB_OUTPUT"
@@ -689,8 +701,12 @@ jobs:
 
   windows:
     # With the light jobs; a push needs it. See the comment at the top. Its end-to-end part (steps 1 to 6 of
-    # test/windows/run.ps1) runs where the changes job says (e2e), and its step says it ran (outputs.e2e), which the
-    # gate checks; step 7, the install alone, runs at the same time in windows-install-only.
+    # test/windows/run.ps1) runs where the changes job says (e2e), and its step says it ran (outputs.e2e) and which
+    # part (outputs.part), which the gate checks; step 7, the install alone, runs at the same time in
+    # windows-install-only. A release's run (release.yml's call, inputs.required) runs every step here instead (-Part
+    # all), so that a release always installs again on the computer a full uninstall has just left, and
+    # windows-install-only does not run.
+
     needs: changes
     if: >-
       (github.event_name == 'push') ||
@@ -698,10 +714,12 @@ jobs:
       (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
        github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: windows-latest
-    # One install from nothing, mostly npm on C: (21 to 25 minutes), and the uninstall (about 6): 30 to 32 in all.
-    timeout-minutes: 55
+    # Measured (runs 47741404085 to 47745146059): one install from nothing, mostly npm on C:, took 1141 to 1340 s and
+    # the uninstall 287 to 406 s, the job 26 to 32 minutes; a release's two installs (-Part all), 43 to 65 minutes.
+    timeout-minutes: ${{ inputs.required && 100 || 55 }}
     outputs:
       e2e: ${{ steps.e2e.outputs.ran }}
+      part: ${{ steps.e2e.outputs.part }}
     env:
       FIELDBOOK_REQUIRE_KOFFI: "1"
     steps:
@@ -768,9 +786,11 @@ jobs:
       # The stand-in for Outcrop runs in the same step: Windows ends what a step started when the step ends.
       - id: e2e
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.changes.outputs.e2e == 'true' }}
-        name: "Setup end to end on this Windows: setup, doctor, the sandbox through the installed agent, setup again, uninstall"
-        timeout-minutes: 45
+        name: "Setup end to end on this Windows: setup, doctor, the sandbox through the installed agent, setup again, uninstall (and on a release, install-only then uninstall)"
+        timeout-minutes: ${{ inputs.required && 80 || 45 }}
         shell: pwsh
+        env:
+          PART: ${{ inputs.required && 'all' || 'setup' }}
         run: |
           $token = Join-Path $env:RUNNER_TEMP 'outcrop-token'
           $fakeArgs = @{
@@ -782,10 +802,10 @@ jobs:
           $fake = Start-Process @fakeArgs -WindowStyle Hidden -PassThru
           foreach ($i in 1..30) { try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18088/health | Out-Null; break } catch { Start-Sleep 1 } }
           try {
-            ./test/windows/run.ps1 -Part setup -Setup dist/setup-windows -Server http://127.0.0.1:18088 -Token $token -Dir (Join-Path $env:RUNNER_TEMP 'windows-setup')
+            ./test/windows/run.ps1 -Part $env:PART -Setup dist/setup-windows -Server http://127.0.0.1:18088 -Token $token -Dir (Join-Path $env:RUNNER_TEMP 'windows-setup')
             $code = $LASTEXITCODE
           } finally { Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue }
-          if ($code -eq 0) { 'ran=true' | Add-Content -LiteralPath $env:GITHUB_OUTPUT }
+          if ($code -eq 0) { 'ran=true', "part=$env:PART" | Add-Content -LiteralPath $env:GITHUB_OUTPUT }
           exit $code
       - if: always() && needs.changes.outputs.e2e == 'true'
         name: The job's summary, from the end-to-end run
@@ -813,16 +833,17 @@ jobs:
     # DeepSeek Harness from nothing, mostly npm; one after the other, they took the windows job past 40 minutes):
     # setup.ps1 --install-only, as the panel's Install, the sandbox set up by its elevated step, never connected;
     # install.json records what it installed; doctor says Fieldbook is not connected; uninstall without --clean leaves
-    # nothing. It runs where the changes job says the end-to-end tests run, and the gate needs it there.
+    # nothing. It runs where the changes job says the end-to-end tests run, and the gate needs it there; not in a
+    # release's run, where windows runs step 7 itself after its uninstall.
     needs: changes
     if: >-
-      needs.changes.outputs.e2e == 'true' && (
+      needs.changes.outputs.e2e == 'true' && !inputs.required && (
       (github.event_name == 'push') ||
       (github.event_name == 'workflow_dispatch' && inputs.windows) ||
       (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
        github.event.pull_request.head.repo.full_name != github.repository))
     runs-on: windows-latest
-    # One install from nothing (21 to 25 minutes), and the uninstall (about 6).
+    # Measured: the install 1059 to 1473 s, the uninstall 266 to 370 s, the job 23 to 32 minutes.
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -907,7 +928,10 @@ jobs:
     # changes; by Run workflow, those ticked. Where the end-to-end tests of setup are needed (a release, Run workflow,
     # and where changes says so: main's pushes, a branch that changed what setup or the sandbox does), windows-install-only
     # is needed beside windows, and windows and macos must each say their end-to-end step ran (outputs.e2e); elsewhere
-    # their skipping it is by design. A pull request needs none by name, since which of its jobs run depends on its label and fork; where none of its
+    # their skipping it is by design. A release's run needs windows to have run every step itself (outputs.part all).
+    # A pull request from a fork is not held to the end-to-end tests by name (nor to any job): its jobs run with a
+    # read-only token and no secrets, and the pull request could rewrite this workflow anyway; what merges is tested
+    # again by main's push, which needs them all. A pull request needs none by name, since which of its jobs run depends on its label and fork; where none of its
     # jobs ran (a label other than heavy-ci, a branch of this repository), the gate does not run either.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}
     needs: [checks, panel, integration, vscode, privacy, setup-matrix, arm64, changes, macos, windows, windows-install-only, vscode-windows]
@@ -953,7 +977,9 @@ jobs:
           e2e=$(jq -r '.changes.outputs.e2e // ""' <<< "$RESULTS")
           if [ -n "${REQUIRED:-}" ] || [ "$EVENT" = workflow_dispatch ]; then e2e=true; fi
           echo "the end-to-end tests of setup: ${e2e:-not said} (changes: $(jq -r '.changes.result // "not in this run"' <<< "$RESULTS"))"
-          if [ "$e2e" = true ] && [[ " $required " == *" windows "* && " $required " != *" windows-install-only "* ]]; then
+          # On a push or by Run workflow, step 7 runs beside windows, in windows-install-only; in a release's run (REQUIRED
+          # given), windows runs every step itself (-Part all) and says so (outputs.part).
+          if [ "$e2e" = true ] && [ -z "${REQUIRED:-}" ] && [[ " $required " == *" windows "* ]]; then
             required="$required windows-install-only"
           fi
           # Jobs whose failure counts only where this run needs them by name (a new job, until it has been green
@@ -984,5 +1010,9 @@ jobs:
                 failed=1
               fi
             done
+            if [ -n "${REQUIRED:-}" ] && [[ " $required " == *" windows "* ]] && [ "$(jq -r '.windows.outputs.part // ""' <<< "$RESULTS")" != all ]; then
+              echo "a release needs every step of Windows' end-to-end test on one runner (-Part all), and windows did not say it ran them."
+              failed=1
+            fi
           fi
           exit "$failed"
