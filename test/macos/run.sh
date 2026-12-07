@@ -12,7 +12,9 @@
 #      write outside it, nor read Fieldbook's install.json;
 #   5. runs setup again, which must report that nothing changed;
 #   6. runs fieldbook uninstall --purge --keep-token --yes, lists the home folder again and compares the two lists,
-#      and looks for processes left running.
+#      and looks for processes left running;
+#   7. runs ./setup.sh --install-only --yes (the panel's Install, never connected), fieldbook doctor, which must say it
+#      is not connected, and fieldbook uninstall --yes, which must leave the home folder as it was.
 # Each step's output and time go to the log folder; the last line says how it went.
 #
 #   test/macos/run.sh --setup FOLDER --server URL --token FILE --dir DIR
@@ -30,7 +32,7 @@ while [ $# -gt 0 ]; do
     --server) server=$2; shift 2 ;;
     --token) token=$2; shift 2 ;;
     --dir) dir=$2; shift 2 ;;
-    -h | --help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,21p' "$0"; exit 0 ;;
     *) echo "run.sh: $1 is not an option of this script." >&2; exit 2 ;;
   esac
 done
@@ -122,7 +124,27 @@ fi
 left=$(pgrep -fl "$home/.local/share/fieldbook" || true)
 [ -z "$left" ] || fail "processes left running: $left"
 
-times="setup $setup_seconds s, doctor $doctor_seconds s, run $run_seconds s, setup again $again_seconds s, uninstall $uninstall_seconds s, $SECONDS s in all"
+# 7. The install alone, as the panel's Install runs it (never connected): install.json records it, doctor says it is
+# not connected, and uninstall (without --clean) leaves the home folder as it was.
+step install-only /bin/sh -c 'cd "$1" && ./setup.sh --install-only --yes' sh "$setup"
+only_code=$code only_seconds=$seconds
+[ "$only_code" = 0 ] || fail "setup --install-only ended with exit code $only_code"
+[ -f "$home/.local/share/fieldbook/install.json" ] || fail 'setup --install-only wrote no install.json'
+step doctor-install-only "$fieldbook" doctor
+[ "$code" = 1 ] || fail "doctor, after setup --install-only, ended with exit code $code, not 1"
+grep -q 'not connected to a server yet' "$logs/doctor-install-only.txt" || fail 'doctor, after setup --install-only, did not say that Fieldbook is not connected'
+step uninstall-install-only "$fieldbook" uninstall --yes
+[ "$code" = 0 ] || fail "uninstall, after setup --install-only, ended with exit code $code"
+list > "$logs/home-after-install-only.txt"
+if diff "$logs/home-before.txt" "$logs/home-after-install-only.txt" > "$logs/home-diff-install-only.txt"; then
+  note 'the home folder holds what it held before, after setup --install-only and uninstall'
+else
+  fail "the home folder is not as it was after setup --install-only and uninstall: $(tr '\n' ' ' < "$logs/home-diff-install-only.txt")"
+fi
+left=$(pgrep -fl "$home/.local/share/fieldbook" || true)
+[ -z "$left" ] || fail "processes left running after the second uninstall: $left"
+
+times="setup $setup_seconds s, doctor $doctor_seconds s, run $run_seconds s, setup again $again_seconds s, uninstall $uninstall_seconds s, install alone $only_seconds s, $SECONDS s in all"
 if [ -z "$failed" ]; then
   note "PASSED: $times. Logs: $logs"
 else

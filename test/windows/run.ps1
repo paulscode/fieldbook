@@ -20,7 +20,9 @@
 #   5. setup again, as a person runs it (setup.ps1 --server URL --token-file TOKEN --yes), which must report that
 #      nothing changed;
 #   6. fieldbook uninstall --purge --keep-token --yes, then: no sandbox accounts, group, record, network filters,
-#      Fieldbook folder or PATH entry left, the project's permissions as before, and no process of Fieldbook's running.
+#      Fieldbook folder or PATH entry left, the project's permissions as before, and no process of Fieldbook's running;
+#   7. setup.ps1 --install-only --yes (the panel's Install, never connected): install.json records the sandbox it set up,
+#      doctor says Fieldbook is not connected, and fieldbook uninstall --yes takes everything away, as in 6.
 # Each step's output and time go to the log folder; the last line says how it went.
 #
 #   pwsh -File test/windows/run.ps1 -Setup FOLDER -Server URL -Token FILE -Dir DIR
@@ -261,6 +263,32 @@ $projectAfter = ProjectSecurity
 if ($projectAfter -ne $projectBefore) { Fail "the project's permissions are not as they were: before $projectBefore, after $projectAfter" }
 $left = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) })
 if ($left.Count -gt 0) { Fail "processes left running: $(($left | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }) -join '; ')" }
+
+# 7. The install alone, as the panel's Install runs it (setup.ps1 --install-only), the sandbox set up by its elevated
+# step, and never connected: install.json must record what it installed, the sandbox included, so that doctor says it
+# is not connected and uninstall takes everything away again without --clean.
+$code = Step 'install-only' $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Setup 'setup.ps1'), '--install-only', '--yes')
+if ($code -ne 0) { Fail "setup.ps1 --install-only ended with exit code $code" }
+if ((Log 'install-only') -notmatch 'Set up the sandbox') { Fail 'setup --install-only did not say that it set up the sandbox' }
+$installText = Get-Content -LiteralPath $install -Raw -ErrorAction SilentlyContinue
+if ($installText -notmatch '"windowsRunner"') { Fail 'install.json, after setup --install-only, does not record the Windows sandbox' }
+if ($installText -notmatch '"userPath"') { Fail "install.json, after setup --install-only, does not say that setup changed the user's PATH" }
+$onlyState = SandboxState
+Note "after setup --install-only: $(($onlyState.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
+if (-not ($onlyState['fieldbook-sandbox'] -and $onlyState['group'] -and $onlyState['record'] -and $onlyState['filters'] -gt 0)) { Fail 'setup --install-only did not make the accounts, the group, the record and the network filters' }
+$code = Step 'doctor-install-only' $fieldbook @('doctor')
+if ($code -ne 1) { Fail "doctor, after setup --install-only, ended with exit code $code, not 1" }
+if ((Log 'doctor-install-only') -notmatch 'not connected to a server yet') { Fail 'doctor, after setup --install-only, did not say that Fieldbook is not connected' }
+$code = Step 'uninstall-install-only' $fieldbook @('uninstall', '--yes')
+if ($code -ne 0) { Fail "uninstall, after setup --install-only, ended with exit code $code" }
+foreach ($i in 1..120) { if (-not (Test-Path -LiteralPath $root)) { break }; Start-Sleep 1 }
+$gone = SandboxState
+Note "after uninstall of the install alone: $(($gone.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
+if ($gone['fieldbook-sandbox'] -or $gone['fieldbook-sandboxnet'] -or $gone['group'] -or $gone['record'] -or $gone['filters'] -gt 0) { Fail 'uninstall, after setup --install-only, left the accounts, the group, the record or network filters' }
+if (Test-Path -LiteralPath $root) { Fail "uninstall, after setup --install-only, left ${root}: $((Get-ChildItem -LiteralPath $root -Recurse -Force | Select-Object -First 10 | ForEach-Object FullName) -join ', ')" }
+if ((UserPath) -ne $pathBefore) { Fail "the user's PATH, after setup --install-only and uninstall, is not as it was: $(UserPath)" }
+$left = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) })
+if ($left.Count -gt 0) { Fail "processes left running after the second uninstall: $(($left | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }) -join '; ')" }
 
 if ($script:failed.Count -eq 0) {
   Note "PASSED: $($script:times)in all. Logs: $logs"
