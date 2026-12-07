@@ -15,9 +15,10 @@
 //    DPAPI (CryptUnprotectData: only the person's account can read it back); a window station and desktop for the
 //    second stage are made, new, in a logon session of their own (not the one on the screen, and not the person's own
 //    logon session's station, which another program may have made first: Chromium's sandbox, in VS Code and Edge, does,
-//    with no room for the sandbox in it, and a second stage put there could not start), for the person and the account,
-//    at Medium integrity (nothing a command could change); a job that kills everything in it when this program ends,
-//    with the user-interface limits Chromium's sandbox uses; and the second stage is started as the account
+//    with no room for the sandbox in it, and a second stage put there could not start), for the person and the sandbox
+//    accounts' group, at Medium integrity with no read or write up (a command, Low, cannot open them); a job that kills
+//    everything in it when this program ends, with the user-interface limits Chromium's sandbox uses; and the second
+//    stage is started as the account
 //    (CreateProcessWithLogonW: Secondary Logon, one interactive logon of the account per command) in the system folder,
 //    suspended. Its instructions are in its pipe already, all of them (the pipe holds them: nothing waits on the second
 //    stage to read); while it is suspended, Windows is told to show no error dialog for it (one would wait for a click
@@ -65,7 +66,7 @@
 // up once by setup's elevated step (W2).
 import { Buffer } from 'node:buffer'
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir, userInfo } from 'node:os'
 import { win32 } from 'node:path'
@@ -90,8 +91,11 @@ export const PAYLOAD_VARIABLE = 'FIELDBOOK_SANDBOX_STAGE2_'
 /** The most the second stage reads of its instructions. */
 const PAYLOAD_LIMIT = 16 * 1024 * 1024
 
-/** Room in the second stage's pipe, beyond its instructions, for the line with the handles. */
-const STDIN_LINE_ROOM = 64
+/** Room in the second stage's pipe, beyond its instructions, for the line with the handles (two numbers): generous. */
+const STDIN_LINE_ROOM = 4096
+
+/** The most notes of failures the runner leaves for the supervisor (beyond them, it writes none until some are taken). */
+export const RUNNER_NOTES_LIMIT = 100
 
 /**
  * How long the second stage has to start the command: it reads its instructions, makes a window station, a temp folder
@@ -101,6 +105,15 @@ export const SECOND_STAGE_START_MS = 60_000
 
 /** Windows' status for a program it could not start: a DLL's initialisation failed (user32's, without a desktop). */
 export const STATUS_DLL_INIT_FAILED = 0xc0000142
+
+/**
+ * The user name of the NEW_CREDENTIALS logon the second stage's window station is made in (its identity is the
+ * person's own; the name is only its network credentials', never checked or used). Not the person's own name: with it
+ * and no password, LSA took those credentials as the person's, and DPAPI then refused the person's own secrets in that
+ * sign-in (measured on the VM: NTE_BAD_KEY_STATE for every later command). Not a sandbox account's, so that the
+ * Security log does not seem to name one.
+ */
+export const STATION_LOGON_USER = 'fieldbook-station'
 
 /** The folder, in the supervisor's markers' folder, where the runner leaves a note of each failure for its log. */
 export const RUNNER_NOTES_NAME = 'runner-notes'
@@ -884,12 +897,12 @@ function objectName(native, handle) {
  * the one Windows names after a logon session (no name given, as Chromium's sandbox does: a person who is not an
  * administrator may not name a new one, measured: error 5), made new or not at all (CWF_CREATE_ONLY): one there already
  * is another program's, with its own security. With `freshLogon`, the logon session is one made for it alone (a
- * NEW_CREDENTIALS logon of the person's own, no password checked, impersonated while the station is made, kept until
- * close): the person's own logon session's station is often taken already, by Chromium's sandbox in VS Code and Edge
+ * NEW_CREDENTIALS logon of the person's own, as `user`, their own name, so that the Security log names them; no
+ * password checked; impersonated while the station is made, kept until close): the person's own logon session's station is often taken already, by Chromium's sandbox in VS Code and Edge
  * (measured on a signed-in desktop: Service-0x0-<the person's logon>$ there while VS Code runs).
  * @returns the name for STARTUPINFO, and a function that closes both handles (and the logon's).
  */
-function desktopApart(native, sddl, what, { freshLogon = false } = {}) {
+function desktopApart(native, sddl, what, { freshLogon = false, user = '' } = {}) {
   const descriptor = securityDescriptor(native, sddl)
   let logon = null
   let station = null
@@ -897,7 +910,7 @@ function desktopApart(native, sddl, what, { freshLogon = false } = {}) {
     const attributes = securityAttributes(descriptor)
     if (freshLogon) {
       const out = Buffer.alloc(8)
-      if (native.LogonUserW(NAME, '.', '', LOGON32_LOGON_NEW_CREDENTIALS, LOGON32_PROVIDER_WINNT50, out) === 0) fail(`${what} cannot be made (LogonUserW, Windows error ${String(native.GetLastError())}), so the command was not run`)
+      if (native.LogonUserW(user, '.', '', LOGON32_LOGON_NEW_CREDENTIALS, LOGON32_PROVIDER_WINNT50, out) === 0) fail(`${what} cannot be made (LogonUserW, Windows error ${String(native.GetLastError())}), so the command was not run`)
       logon = pointerAt(out)
       if (native.ImpersonateLoggedOnUser(logon) === 0) fail(`${what} cannot be made (ImpersonateLoggedOnUser, Windows error ${String(native.GetLastError())}), so the command was not run`)
     }
@@ -1010,35 +1023,51 @@ function hexStatus(code) {
  * own accord, with 127, said so itself, on the same error output); one that has not started it in time is ended
  * (`stop`), and the command fails. Never waits on anything else of the second stage's.
  * @param waitExit (ms) whether the second stage has ended, waiting at most that long (INFINITE: until it does).
- * @returns the second stage's exit code: the command's.
+ * @returns the second stage's exit code (the command's, once it started), and whether the command started.
  */
 export function watchSecondStage({ waitExit, exitCode, commandStarted, stop, now = Date.now, limitMs = SECOND_STAGE_START_MS, sliceMs = 250 }) {
   const started = now()
   while (!commandStarted()) {
     if (waitExit(sliceMs)) {
       const code = exitCode()
-      if (commandStarted() || code === FAILURE_STATUS) return code
+      if (commandStarted()) return { code, started: true }
+      if (code === FAILURE_STATUS) return { code, started: false }
       const why = (code >>> 0) === STATUS_DLL_INIT_FAILED ? ': Windows could not start it, as when a program may not use the window station or desktop it is given' : ''
       fail(`the sandbox's second stage ended before it started the command (exit code ${hexStatus(code)}${why}), so the command was not run`)
     }
-    if (now() - started >= limitMs) {
+    // Looked at once more: the command may have started in the moment since.
+    if (now() - started >= limitMs && !commandStarted()) {
       stop()
       fail(`the sandbox's second stage did not start the command within ${String(Math.round(limitMs / 1000))} seconds, so it was ended and the command was not run`)
     }
   }
   waitExit(INFINITE)
-  return exitCode()
+  return { code: exitCode(), started: true }
 }
 
-/** Leaves a note of a failure in the supervisor's markers' folder, which the supervisor moves to its log. Best effort. */
-export function noteFailure(dir, message, { write = writeFileSync, made = mkdirSync, now = Date.now } = {}) {
+/**
+ * Leaves a note of a failure in the supervisor's markers' folder, which the supervisor moves to its log, unless
+ * RUNNER_NOTES_LIMIT are waiting there already. Best effort.
+ */
+export function noteFailure(dir, message, { write = writeFileSync, made = mkdirSync, list = readdirSync, now = Date.now } = {}) {
   try {
     const folder = win32.join(dir, RUNNER_NOTES_NAME)
     made(folder, { recursive: true })
+    // At most RUNNER_NOTES_LIMIT waiting: no supervisor to take them (or one stopped) must not fill the folder.
+    if (list(folder).length >= RUNNER_NOTES_LIMIT) return
     write(win32.join(folder, `${String(now())}-${randomBytes(4).toString('hex')}.txt`), `${message.replace(/[\r\n]+/g, ' ').slice(0, 2000)}\n`, { flag: 'wx' })
   } catch {
     // The command's own error output says it anyway.
   }
+}
+
+/**
+ * The note for the supervisor's log of how the second stage ended, if any: only one that ended before the command
+ * started (with 127, having said why on the command's error output). A command's own exit code, 127 ("not found")
+ * among them, is the command's.
+ */
+export function outcomeNote({ started }) {
+  return started ? undefined : "the sandbox's second stage failed before the command ran (exit code 127; what it said is in the command's error output)"
 }
 
 /** The first stage: as the person. @returns the command's exit code. */
@@ -1046,9 +1075,10 @@ export function runner(argv, { environment = process.env, cwd = process.cwd(), s
   const [encoded, ...rest] = argv
   const options = decodeOptions(encoded)
   try {
-    const code = firstStage(options, rest, { environment, cwd, script })
-    if (code === FAILURE_STATUS && options.access !== undefined) noteFailure(options.access.dir, "the sandbox's second stage failed before the command ran (exit code 127; what it said is in the command's error output)")
-    return code
+    const outcome = firstStage(options, rest, { environment, cwd, script })
+    const note = outcomeNote(outcome)
+    if (note !== undefined && options.access !== undefined) noteFailure(options.access.dir, note)
+    return outcome.code
   } catch (error) {
     if (options.access !== undefined) noteFailure(options.access.dir, error instanceof Error ? error.message : String(error))
     throw error
@@ -1085,8 +1115,8 @@ function firstStage(options, rest, { environment, cwd, script }) {
   } finally {
     native.CloseHandle(token)
   }
-  const account = localSid(native, options.account, SidTypeUser)
-  localSid(native, options.group, SidTypeAlias)
+  localSid(native, options.account, SidTypeUser)
+  const group = localSid(native, options.group, SidTypeAlias)
   const password = readPassword(native, options.passwordFile)
   let desktop
   let job
@@ -1096,10 +1126,11 @@ function firstStage(options, rest, { environment, cwd, script }) {
   let startedEvent = null
   try {
     // The second stage's own window station and desktop, apart from the person's and from any other program's: for the
-    // person (who makes them) and the account the second stage runs as (its logon SID is not known before it exists, and
-    // its token cannot be read then: measured, error 5). No label: Medium, so that a command, at Low integrity, may
-    // change nothing there.
-    desktop = desktopApart(native, `D:P(A;;GA;;;${person})(A;;GA;;;${account})(A;;GA;;;SY)`, 'a window station and desktop apart from yours for the sandbox', { freshLogon: true })
+    // person (who makes them) and the sandbox accounts' group, which the second stage's token carries (its logon SID is
+    // not known before it exists, and its token cannot be read then: measured, error 5). The group is not one of a
+    // command's restricting SIDs, so its write-restricted token gets no write access there by it; and the Medium label
+    // with no-read-up and no-write-up keeps a command (Low) from opening them at all.
+    desktop = desktopApart(native, `D:P(A;;GA;;;${person})(A;;GA;;;${group})(A;;GA;;;SY)S:(ML;;NWNRNX;;;ME)`, 'a window station and desktop apart from yours for the sandbox', { freshLogon: true, user: STATION_LOGON_USER })
     job = killingJob(native, { ui: true })
     // Set by the second stage once the command has started (manual reset, unnamed).
     startedEvent = check(native, 'CreateEventW', native.CreateEventW(null, 1, 0, null))

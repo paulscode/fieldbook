@@ -12,6 +12,7 @@ export declare const PROXY_USER: string
 export declare const SECOND_STAGE_START_MS: number
 export declare const STATUS_DLL_INIT_FAILED: number
 export declare const RUNNER_NOTES_NAME: string
+export declare const RUNNER_NOTES_LIMIT: number
 export declare class RunnerError extends Error {}
 export interface RunnerOptions {
   account: string
@@ -67,11 +68,12 @@ export declare function watchSecondStage(facts: {
   now?: () => number
   limitMs?: number
   sliceMs?: number
-}): number
+}): { code: number; started: boolean }
+export declare function outcomeNote(outcome: { code: number; started: boolean }): string | undefined
 export declare function noteFailure(
   dir: string,
   message: string,
-  facts?: { write?: (file: string, text: string, options: { flag: string }) => void; made?: (folder: string, options: { recursive: boolean }) => void; now?: () => number },
+  facts?: { write?: (file: string, text: string, options: { flag: string }) => void; made?: (folder: string, options: { recursive: boolean }) => void; list?: (folder: string) => string[]; now?: () => number },
 ): void
 export declare function windowsPowerShell(systemRoot: string): string
 export declare function choosePowerShell(command: readonly string[], facts: { systemRoot: string; readable: (file: string) => boolean }): string[]

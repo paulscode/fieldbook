@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 import {
   choosePowerShell, commandEnvironment, commandLine, decodeOptions, environmentBlock, FAILURE_STATUS, isPlainWindowsPath, isSid,
   cacheVariables, encodePayload, handlesLine, NAME, noteFailure, PAYLOAD_VARIABLE, parseDshArguments, pipeQuota, profileVariables, projectWriteSid as runnerProjectSid,
-  quoteArgument, readPayload, readProxy, readAccess, runner, RUNNER_NOTES_NAME, RunnerError, SECOND_STAGE_START_MS, STATUS_DLL_INIT_FAILED, stage2Environment,
+  quoteArgument, readPayload, readProxy, readAccess, runner, outcomeNote, RUNNER_NOTES_LIMIT, RUNNER_NOTES_NAME, RunnerError, SECOND_STAGE_START_MS, STATUS_DLL_INIT_FAILED, stage2Environment,
   waitForAccess, watchSecondStage, windowsPowerShell,
 } from '../windows/fieldbook-sandbox.mjs'
 import {
@@ -394,7 +394,7 @@ describe('waiting for the second stage', () => {
     const started = (): boolean => startsAt !== undefined && clock >= startsAt
     const ended = (): boolean => endsAt !== undefined && clock >= endsAt
     const watch = { stopped: false, calls }
-    const result = (): number | string => {
+    const result = (): { code: number; started: boolean } | string => {
       try {
         return watchSecondStage({
           waitExit: (ms: number) => {
@@ -435,8 +435,23 @@ describe('waiting for the second stage', () => {
     expect(stage({ endsAt: 10, code: 1 }).result()).toMatch(/exit code 0x00000001\), so the command was not run/)
   })
 
-  it('passes on 127 from a second stage that failed of its own accord: it said why itself', () => {
-    expect(stage({ endsAt: 400, code: FAILURE_STATUS }).result()).toBe(FAILURE_STATUS)
+  it('passes on 127 from a second stage that failed of its own accord (it said why itself), as not started', () => {
+    expect(stage({ endsAt: 400, code: FAILURE_STATUS }).result()).toEqual({ code: FAILURE_STATUS, started: false })
+  })
+
+  it("tells a command's own 127 (not found) from the second stage's: the command had started, and nothing is noted", () => {
+    const outcome = stage({ startsAt: 300, endsAt: 900, code: FAILURE_STATUS }).result()
+    expect(outcome).toEqual({ code: FAILURE_STATUS, started: true })
+    expect(outcomeNote(outcome as { code: number; started: boolean })).toBeUndefined()
+    expect(outcomeNote({ code: 0, started: true })).toBeUndefined()
+    expect(outcomeNote({ code: FAILURE_STATUS, started: false })).toMatch(/second stage failed before the command ran/)
+  })
+
+  it('does not end a second stage that started the command at the very last moment', () => {
+    // The limit is reached between two looks: the command started just then.
+    const late = stage({ startsAt: SECOND_STAGE_START_MS, endsAt: SECOND_STAGE_START_MS + 5000, code: 0 })
+    expect(late.result()).toEqual({ code: 0, started: true })
+    expect(late.watch.stopped).toBe(false)
   })
 
   it(`ends a second stage that has not started the command in ${String(SECOND_STAGE_START_MS / 1000)} seconds, and fails the command`, () => {
@@ -449,11 +464,11 @@ describe('waiting for the second stage', () => {
 
   it("waits as long as the command runs once it has started, and gives the command's exit code", () => {
     const long = stage({ startsAt: 600, endsAt: 10 * 60 * 60_000, code: 3 })
-    expect(long.result()).toBe(3)
+    expect(long.result()).toEqual({ code: 3, started: true })
     expect(long.watch.stopped).toBe(false)
     expect(long.watch.calls.at(-1)).toBe('wait all')
     // A command that ends at once is the command's ending, not the second stage's.
-    expect(stage({ startsAt: 100, endsAt: 120, code: -5 }).result()).toBe(-5)
+    expect(stage({ startsAt: 100, endsAt: 120, code: -5 }).result()).toEqual({ code: -5, started: true })
   })
 })
 
@@ -462,13 +477,18 @@ describe("the runner's notes for the supervisor's log", () => {
     expect(RUNNER_NOTES_NAME).toBe(WINDOWS_RUNNER_NOTES_NAME)
     const written: [string, string, unknown][] = []
     const made: string[] = []
-    noteFailure('C:\\state\\windows-access', 'it failed\r\nbadly', { write: (file: string, text: string, how: unknown) => written.push([file, text, how]), made: (folder: string) => made.push(folder), now: () => 1700000000000 })
+    noteFailure('C:\\state\\windows-access', 'it failed\r\nbadly', { write: (file: string, text: string, how: unknown) => written.push([file, text, how]), made: (folder: string) => made.push(folder), list: () => [], now: () => 1700000000000 })
     expect(made).toEqual(['C:\\state\\windows-access\\runner-notes'])
     expect(written[0]?.[0]).toMatch(/^C:\\state\\windows-access\\runner-notes\\1700000000000-[0-9a-f]{8}\.txt$/)
     expect(written[0]?.[1]).toBe('it failed badly\n')
     expect(written[0]?.[2]).toEqual({ flag: 'wx' })
     // Best effort: a note that cannot be written is no failure of its own.
-    expect(() => noteFailure('C:\\x', 'y', { write: () => { throw new Error('no') }, made: () => undefined })).not.toThrow()
+    expect(() => noteFailure('C:\\x', 'y', { write: () => { throw new Error('no') }, made: () => undefined, list: () => [] })).not.toThrow()
+    // No more than RUNNER_NOTES_LIMIT waiting: beyond them, none is written.
+    const full = Array.from({ length: RUNNER_NOTES_LIMIT }, (_, index) => `${String(index)}-00000000.txt`)
+    noteFailure('C:\\x', 'one too many', { write: (file: string, text: string, how: unknown) => written.push([file, text, how]), made: () => undefined, list: () => full })
+    expect(written).toHaveLength(1)
+    expect(RUNNER_NOTES_LIMIT).toBe(100)
   })
 })
 
