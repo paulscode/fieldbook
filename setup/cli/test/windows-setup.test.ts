@@ -337,7 +337,9 @@ describe("setup's order on Windows, with Windows' programs and npm stood in for"
     const repoPin = fileURLToPath(new URL('../../../pin', import.meta.url))
     for (const name of PIN_COPY) writeFileSync(join(bundle, 'pin', name), readFileSync(join(repoPin, name)))
     writeFileSync(join(bundle, 'dsh-plugins', 'fieldbook-guard.mjs'), readFileSync(fileURLToPath(new URL('../../../shared/dsh-plugins/fieldbook-guard.mjs', import.meta.url))))
-    const env = { FIELDBOOK_HOME: join(root, 'fb'), USERPROFILE: join(root, 'profile'), SystemRoot: process.env['SystemRoot'] ?? 'C:\\Windows', PATH: process.env['PATH'] }
+    // A home in the profile folder, as setup takes one on Windows.
+    mkdirSync(join(root, 'profile'))
+    const env = { FIELDBOOK_HOME: join(root, 'profile', 'fieldbook'), USERPROFILE: join(root, 'profile'), SystemRoot: process.env['SystemRoot'] ?? 'C:\\Windows', PATH: process.env['PATH'] }
     const paths = fieldbookPaths(env, { platform: 'win32' })
     // Fieldbook's own Node, as setup.ps1 leaves it before it runs the core.
     mkdirSync(paths.nodeDir(pin.node.version), { recursive: true })
