@@ -134,12 +134,18 @@ describe('the bootstrap', () => {
     const argv = elevatedLaunch(RUN, { mode: 'install', personSid: SID, handoff: HANDOFF })
     expect(argv.slice(0, -1)).toEqual([RUN.powershell, '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand'])
     const outer = decode(argv.at(-1) ?? '')
-    expect(outer).toContain(`Start-Process -FilePath '${RUN.powershell}'`)
-    expect(outer).toContain('-Verb RunAs -WindowStyle Hidden -Wait -PassThru')
+    // .NET's Process.Start through the shell, not Start-Process (whose error in Windows PowerShell 5.1 keeps no code).
+    expect(outer).not.toContain('Start-Process')
+    expect(outer).toContain(`$si.FileName = '${RUN.powershell}'`)
+    expect(outer).toContain("$si.Verb = 'runas'")
+    expect(outer).toContain('$si.UseShellExecute = $true')
+    expect(outer).toContain('$si.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden')
+    expect(outer).toContain('$p = [System.Diagnostics.Process]::Start($si)')
+    expect(outer).toContain('$p.WaitForExit()')
     expect(outer).toContain('exit $p.ExitCode')
     expect(outer).toContain('if ($e -and $e.NativeErrorCode -eq 1223) { exit 1223 }')
     expect(outer).toContain('exit 10')
-    const inner = /-EncodedCommand ([A-Za-z0-9+/=]+)'/.exec(outer)?.[1] ?? ''
+    const inner = /\$si\.Arguments = '.*-EncodedCommand ([A-Za-z0-9+/=]+)'/.exec(outer)?.[1] ?? ''
     expect(decode(inner)).toBe(bootstrapCommand(RUN.scriptPath, RUN.sha256, ['-Install', '-PersonSid', SID, '-Handoff', HANDOFF]))
     expect(encodePowerShell('ab')).toBe(Buffer.from('a\0b\0', 'latin1').toString('base64'))
   })
@@ -221,17 +227,36 @@ describe.skipIf(!pwsh || process.platform === 'win32')('with PowerShell 7', { ti
     expect(person('-Report', '-Handoff', `${HANDOFF}\n`).status).toBe(2)
   })
 
-  it('tells the person saying no (1223) from Windows not starting the elevated step (10)', () => {
+  it('tells the person saying no (1223) from Windows not starting the elevated step (10), by the error code', () => {
     const outer = decode(elevatedLaunch(RUN, { mode: 'uninstall' }).at(-1) ?? '')
-    // As if Windows had shown the prompt and the person said no.
-    const refused = run('-Command', `function Start-Process { throw (New-Object ComponentModel.Win32Exception 1223) }\n${outer}`)
+    const START = '[System.Diagnostics.Process]::Start($si)'
+    expect(outer).toContain(START)
+    // The start stood in for: what Process.Start does as Windows answers.
+    const startingWith = (standIn: string): string => outer.replace(START, standIn)
+    // As if Windows had shown the prompt and the person said no: Process.Start's Win32Exception, which PowerShell
+    // wraps in a MethodInvocationException, its message in the language of Windows.
+    const no = "throw (New-Object System.Management.Automation.MethodInvocationException 'Exception calling \"Start\" with \"1\" argument(s): \"Der Vorgang wurde durch den Benutzer abgebrochen\"', (New-Object ComponentModel.Win32Exception 1223))"
+    const refused = run('-Command', startingWith(`$(${no})`))
     // exit 1223 (Unix keeps the low 8 bits of an exit status).
-    expect(refused.status).toBe(process.platform === 'win32' ? 1223 : 1223 % 256)
-    // Here, as with no desktop to show the prompt on, Start-Process -Verb RunAs fails otherwise.
-    const failed = run('-Command', `function Start-Process { throw (New-Object InvalidOperationException 'no desktop') }\n${outer}`)
-    expect(failed).toEqual({ status: 10, stdout: 'failed: Windows could not start the elevated step: no desktop\n' })
-    const done = run('-Command', `function Start-Process { [pscustomobject]@{ ExitCode = 6 } }\n${outer}`)
+    expect(refused).toEqual({ status: process.platform === 'win32' ? 1223 : 1223 % 256, stdout: '' })
+    // Any other error code: Windows did not start it. A real Process.Start's error, here (a program that is not
+    // there, without the shell, which this system lacks): wrapped as Windows PowerShell wraps it.
+    const failed = run('-Command', startingWith("[System.Diagnostics.Process]::Start((New-Object System.Diagnostics.ProcessStartInfo -Property @{ FileName = '/nonexistent/program'; UseShellExecute = $false }))"))
+    expect(failed.status).toBe(10)
+    expect(failed.stdout).toMatch(/^failed: Windows could not start the elevated step: (?!Exception calling)\S.*\n$/)
+    // Windows PowerShell 5.1's Start-Process error as it is: no Win32Exception in it, so taken for a failed start.
+    const plain = run('-Command', startingWith("throw (New-Object InvalidOperationException 'This command cannot be run due to the error: The operation was canceled by the user.')"))
+    expect(plain.status).toBe(10)
+    const none = run('-Command', startingWith('$null'))
+    expect(none).toEqual({ status: 10, stdout: 'failed: Windows could not start the elevated step: it gave no process to wait for\n' })
+    // Started: its exit code, once it has ended.
+    const done = run('-Command', startingWith("([pscustomobject]@{ ExitCode = 6 } | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { } -PassThru)"))
     expect(done.status).toBe(6)
+    // The ProcessStartInfo as Windows gets it, with the elevated bootstrap as its arguments.
+    const info = run('-Command', startingWith("$([Console]::Out.WriteLine(('{0}|{1}|{2}|{3}' -f $si.FileName, $si.Verb, $si.UseShellExecute, $si.WindowStyle)); [Console]::Out.WriteLine($si.Arguments); exit 0)"))
+    const [line, args] = info.stdout.split('\n')
+    expect(line).toBe(`${RUN.powershell}|runas|True|Hidden`)
+    expect(args).toMatch(/^-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand [A-Za-z0-9+/=]+$/)
   })
 
   it('runs a script through the bootstrap only when its SHA-256 is the one given, with the arguments', () => {

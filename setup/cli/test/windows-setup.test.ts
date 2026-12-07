@@ -139,7 +139,7 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
         ran.push('reg query')
         return Promise.resolve(record === undefined ? { code: 1, stdout: '' } : { code: 0, stdout: record })
       }
-      if (decoded.includes('-Verb RunAs')) {
+      if (decoded.includes("$si.Verb = 'runas'")) {
         ran.push('elevated -Install')
         if (elevatedCode === 0) {
           groupNow = GROUP
@@ -231,9 +231,19 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
 
   // The scripts are written and run by Windows paths: on Windows only (CI's windows job).
   it.runIf(process.platform === 'win32')('says why when the administrator step did not set it up, and keeps nothing', async () => {
-    const { setup } = computer({ group: undefined, elevatedCode: 1223 })
+    const { ran, said, setup } = computer({ group: undefined, elevatedCode: 1223 })
     const { finding } = await setUpWindowsSandbox(setup, before)
     expect(finding).toMatchObject({ kind: 'failed', why: 'the administrator step did not set it up: the administrator prompt was answered no, so nothing was changed' })
+    // The prompt answered no: the step never ran, so there is no handoff folder to collect, and no "there is no ..." line.
+    expect(ran).toEqual(['reg query', 'elevated -Install'])
+    expect(said.filter((line) => line.startsWith('detail'))).toEqual([])
+    const unseen = computer({ group: undefined, elevatedCode: 10 })
+    expect((await setUpWindowsSandbox(unseen.setup, before)).finding.why).toMatch(/Windows could not start the administrator step/)
+    expect(unseen.ran).toEqual(['reg query', 'elevated -Install'])
+    // A step that ran and failed: its report is collected.
+    const failed = computer({ group: undefined, elevatedCode: 5 })
+    await setUpWindowsSandbox(failed.setup, before)
+    expect(failed.ran).toEqual(['reg query', 'elevated -Install', 'person -Store'])
   })
 
   it('does nothing where step 1 found it cannot be had here', async () => {
@@ -254,7 +264,7 @@ describe("uninstall's taking away of the sandbox, with Windows' programs and cal
   })
 
   /** A home with a folder granted to the sandbox, setup's record naming `owner`, and what each program was asked. */
-  async function home({ owner = PERSON, readFails = false }: { owner?: string; readFails?: boolean } = {}) {
+  async function home({ owner = PERSON, readFails = false, elevatedCode = 0 }: { owner?: string; readFails?: boolean; elevatedCode?: number } = {}) {
     const paths = fieldbookPaths({ FIELDBOOK_HOME: root, USERPROFILE: homedir() }, { platform: process.platform })
     const ids = { groupSid: GROUP, personSid: PERSON, projectSid: 'S-1-4-1-2-2' }
     const project = { folder: 'C:\\p', real: 'C:\\p', ids, root: [`(A;OICI;0x1301bf;;;${GROUP})`], label: undefined, protected: [], grantedAt: 1, refreshedAt: 1 }
@@ -272,12 +282,12 @@ describe("uninstall's taking away of the sandbox, with Windows' programs and cal
         ran.push('whoami')
         return Promise.resolve({ code: 0, stdout: `${PERSON}\r\n` })
       }
-      if (decoded.includes('-Verb RunAs')) {
+      if (decoded.includes("$si.Verb = 'runas'")) {
         // The elevated PowerShell's own command, encoded again inside this one.
         const inner = /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(decoded)?.[1]
         const innerText = inner === undefined ? '' : Buffer.from(inner, 'base64').toString('utf16le')
         ran.push(`elevated ${innerText.includes(`-PersonSid '${PERSON}'`) ? 'with' : 'without'} -PersonSid`)
-        return Promise.resolve({ code: 0, stdout: '' })
+        return Promise.resolve({ code: elevatedCode, stdout: '' })
       }
       ran.push('person')
       return Promise.resolve({ code: 0, stdout: '' })
@@ -312,6 +322,14 @@ describe("uninstall's taking away of the sandbox, with Windows' programs and cal
     const removed = await removeWindowsSandbox(context)
     expect(removed.problems).toEqual([])
     expect(ran).toEqual(['reg query', 'whoami', 'elevated with -PersonSid', 'person', 'person'])
+  })
+
+  // The scripts are written and run by Windows paths: on Windows only (CI's windows job).
+  it.runIf(process.platform === 'win32')('where the prompt is answered no, says so, collects no report, and keeps the passwords', async () => {
+    const { ran, context } = await home({ elevatedCode: 1223 })
+    const removed = await removeWindowsSandbox(context)
+    expect(removed.problems).toEqual(["the sandbox's accounts were not removed: the administrator prompt was answered no, so nothing was changed"])
+    expect(ran).toEqual(['reg query', 'whoami', 'elevated with -PersonSid'])
   })
 
   it.runIf(process.platform === 'win32')("leaves another person's accounts, and runs no elevated step", async () => {

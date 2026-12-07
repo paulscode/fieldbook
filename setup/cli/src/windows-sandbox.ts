@@ -42,9 +42,9 @@ export const ELEVATED_EXIT = {
   /** The sandbox's accounts are set up for another person on this computer (one person per computer, for now). */
   otherPerson: 8,
   changedScript: 9,
-  /** The person said no to the UAC prompt (ERROR_CANCELLED). */
   /** Windows could not start the elevated step at all (no prompt could be shown: no desktop, a policy). */
   launchFailed: 10,
+  /** The person said no to the UAC prompt (ERROR_CANCELLED). */
   cancelled: 1223,
 } as const
 
@@ -191,9 +191,15 @@ export function personLaunch(run: ScriptRun, request: PersonRequest): string[] {
 
 /**
  * How to run the elevated step from the person's unelevated process: Windows PowerShell asks Windows to start Windows
- * PowerShell elevated (Start-Process -Verb RunAs: the UAC prompt) with the bootstrap, waits for it, and ends with its
- * exit code; 1223 when the person said no, 10 when Windows could not start it at all. Its output is not seen (an
- * elevated process cannot write into an unelevated one's): the report comes through the handoff folder.
+ * PowerShell elevated (.NET's Process.Start with the verb runas, through the shell: the UAC prompt) with the bootstrap,
+ * waits for it, and ends with its exit code; 1223 when the person said no, 10 when Windows could not start it at all.
+ * Its output is not seen (an elevated process cannot write into an unelevated one's): the report comes through the
+ * handoff folder.
+ *
+ * Not Start-Process -Verb RunAs: Windows PowerShell 5.1's turns the Win32Exception it gets into an
+ * InvalidOperationException made from its message alone (no InnerException, no error code), so the person's no could be
+ * told only by the words of the message, in the language of Windows. Process.Start's Win32Exception keeps its
+ * NativeErrorCode (PowerShell wraps it, as the InnerException of a MethodInvocationException).
  * @throws as its parts do.
  */
 export function elevatedLaunch(run: ScriptRun, request: ElevatedRequest): string[] {
@@ -202,14 +208,24 @@ export function elevatedLaunch(run: ScriptRun, request: ElevatedRequest): string
   const outer = [
     "$ProgressPreference = 'SilentlyContinue'",
     '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
+    '$si = New-Object System.Diagnostics.ProcessStartInfo',
+    `$si.FileName = ${quoted(run.powershell)}`,
+    `$si.Arguments = ${quoted(inner)}`,
+    "$si.Verb = 'runas'",
+    '$si.UseShellExecute = $true',
+    '$si.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden',
     'try {',
-    `  $p = Start-Process -FilePath ${quoted(run.powershell)} -ArgumentList ${quoted(inner)} -Verb RunAs -WindowStyle Hidden -Wait -PassThru`,
+    '  $p = [System.Diagnostics.Process]::Start($si)',
+    // None when the shell handed the start to a process already running: not the case for powershell.exe.
+    `  if ($null -eq $p) { [Console]::Out.WriteLine('failed: Windows could not start the elevated step: it gave no process to wait for'); exit ${String(ELEVATED_EXIT.launchFailed)} }`,
+    '  $p.WaitForExit()',
     '  exit $p.ExitCode',
     // 1223 (ERROR_CANCELLED) is the person saying no; anything else is Windows not starting it at all.
     '} catch {',
     '  $e = $_.Exception; while ($e -and -not ($e -is [ComponentModel.Win32Exception])) { $e = $e.InnerException }',
     `  if ($e -and $e.NativeErrorCode -eq 1223) { exit ${String(ELEVATED_EXIT.cancelled)} }`,
-    "  [Console]::Out.WriteLine('failed: Windows could not start the elevated step: ' + ($_.Exception.Message -replace '\\s+', ' '))",
+    "  $why = if ($e) { $e.Message } else { $_.Exception.Message }",
+    "  [Console]::Out.WriteLine('failed: Windows could not start the elevated step: ' + ($why -replace '\\s+', ' '))",
     `  exit ${String(ELEVATED_EXIT.launchFailed)}`,
     '}',
   ].join('\n')

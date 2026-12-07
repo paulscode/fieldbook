@@ -178,6 +178,11 @@ async function elevatedStep(run: RunProgram, script: ScriptRun, request: Elevate
   return (await run(file ?? '', args, { timeoutMs: 30 * 60_000 })).code
 }
 
+/** Whether the elevated step may have run, by its exit code: not where the prompt was answered no, or not shown. */
+function elevatedRan(code: number | null): boolean {
+  return code !== ELEVATED_EXIT.cancelled && code !== ELEVATED_EXIT.launchFailed
+}
+
 /** How setup says what it does here: its report's marks, and asking before the administrator's prompt. */
 export interface WindowsSay {
   ok(text: string): void
@@ -299,10 +304,11 @@ export async function setUpWindowsSandbox(setup: WindowsSandboxSetup, before: Wi
     setup.say.asking?.()
     const handoff = newHandoff()
     const code = await elevatedStep(setup.run, scripts.elevated, { mode: 'install', personSid, handoff })
-    // The report and the passwords come back through the handoff folder, whatever the step's end.
-    const stored = await personStep(setup.run, scripts.person, { mode: 'store', handoff, configDir: paths.configDir })
-    for (const line of stored.lines) say.detail(`${line.what}: ${line.text}`)
-    if (code !== ELEVATED_EXIT.ok) {
+    // The report and the passwords come back through the handoff folder, whatever the step's end; where it never ran
+    // (the prompt answered no, or not shown), there is none to look for.
+    const stored = elevatedRan(code) ? await personStep(setup.run, scripts.person, { mode: 'store', handoff, configDir: paths.configDir }) : undefined
+    for (const line of stored?.lines ?? []) say.detail(`${line.what}: ${line.text}`)
+    if (code !== ELEVATED_EXIT.ok || stored === undefined) {
       const why = code === ELEVATED_EXIT.otherPerson ? elevatedExitMessage(code) : `the administrator step did not set it up: ${elevatedExitMessage(code)}`
       return { finding: { ...none, kind: code === ELEVATED_EXIT.otherPerson ? 'refused' : 'failed', why }, changes }
     }
@@ -414,8 +420,8 @@ export async function removeWindowsSandbox(context: WindowsSandboxContext & { re
       context.say.asking?.()
       const handoff = newHandoff()
       const code = await elevatedStep(context.run, scripts.elevated, { mode: 'uninstall', personSid, handoff })
-      const report = await personStep(context.run, scripts.person, { mode: 'report', handoff })
-      for (const line of report.lines) context.say.detail(`${line.what}: ${line.text}`)
+      const report = elevatedRan(code) ? await personStep(context.run, scripts.person, { mode: 'report', handoff }) : undefined
+      for (const line of report?.lines ?? []) context.say.detail(`${line.what}: ${line.text}`)
       if (code === ELEVATED_EXIT.ok) done.push("Removed the sandbox's accounts, their group and Windows' network filters for them")
       else if (code === ELEVATED_EXIT.otherPerson) done.push("Left the sandbox's accounts as they are: they are set up for another person on this computer")
       else problems.push(`the sandbox's accounts were not removed: ${elevatedExitMessage(code)}`)
