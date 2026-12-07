@@ -28,9 +28,9 @@
 #   everything it made checked gone. Its setup step is the VS Code extension's first run (test/windows/first-run.mjs:
 #   the panel's runner code drives setup.ps1 --events, then starts the agent as a window does).
 # - windows-install-only runs beside it, where changes says, on a runner of its own: run.ps1's step 7, setup.ps1
-#   --install-only, doctor (not connected), uninstall. Each of the two installs DeepSeek Harness from nothing, about 15
-#   minutes of npm writing 95,000 files to C: (the Fieldbook folder must be in the profile, on C:; the same npm ci takes
-#   a minute on D:); one after the other they took windows past 40 minutes.
+#   --install-only, doctor (not connected), uninstall. Each of the two installs DeepSeek Harness from nothing, 20 to 25
+#   minutes of npm writing 95,000 files to C: and the uninstall 6 more removing them (the Fieldbook folder must be in
+#   the profile, on C:; the same npm ci takes a minute on D:); one after the other they took windows to 45-50 minutes.
 # - vscode-windows runs with the light jobs: the extension's suites in VS Code on Windows, koffi in its extension
 #   host. A push needs it (green twice on main's pushes first, 2026-12-06), as does Run workflow with windows and
 #   vscode ticked, and the release (release.yml).
@@ -698,7 +698,7 @@ jobs:
       (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
        github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: windows-latest
-    # One install from nothing, mostly npm on C: (about 15 minutes), and the uninstall (about 5).
+    # One install from nothing, mostly npm on C: (21 to 25 minutes), and the uninstall (about 6): 30 to 32 in all.
     timeout-minutes: 55
     outputs:
       e2e: ${{ steps.e2e.outputs.ran }}
@@ -769,7 +769,7 @@ jobs:
       - id: e2e
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.changes.outputs.e2e == 'true' }}
         name: "Setup end to end on this Windows: setup, doctor, the sandbox through the installed agent, setup again, uninstall"
-        timeout-minutes: 40
+        timeout-minutes: 45
         shell: pwsh
         run: |
           $token = Join-Path $env:RUNNER_TEMP 'outcrop-token'
@@ -822,8 +822,8 @@ jobs:
       (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
        github.event.pull_request.head.repo.full_name != github.repository))
     runs-on: windows-latest
-    # One install from nothing (about 15 minutes), and the uninstall (about 5).
-    timeout-minutes: 45
+    # One install from nothing (21 to 25 minutes), and the uninstall (about 6).
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -841,7 +841,7 @@ jobs:
         shell: bash
         run: node --input-type=module -e "const { makeSetupFolder } = await import('./scripts/setup-folder.mjs'); makeSetupFolder('dist/setup-windows')"
       - name: "The install alone on this Windows: setup.ps1 --install-only, doctor (not connected), uninstall"
-        timeout-minutes: 35
+        timeout-minutes: 45
         shell: pwsh
         run: ./test/windows/run.ps1 -Part install-only -Setup dist/setup-windows -Dir (Join-Path $env:RUNNER_TEMP 'windows-install-only')
       - if: always()
