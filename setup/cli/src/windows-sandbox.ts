@@ -44,6 +44,8 @@ export const ELEVATED_EXIT = {
   changedScript: 9,
   /** Windows could not start the elevated step at all (no prompt could be shown: no desktop, a policy). */
   launchFailed: 10,
+  /** The elevated step started, and its end (its exit code) could not be told: it may have run, in part or whole. */
+  endUnknown: 11,
   /** The person said no to the UAC prompt (ERROR_CANCELLED). */
   cancelled: 1223,
 } as const
@@ -214,19 +216,25 @@ export function elevatedLaunch(run: ScriptRun, request: ElevatedRequest): string
     "$si.Verb = 'runas'",
     '$si.UseShellExecute = $true',
     '$si.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden',
+    // The start alone: 1223 (ERROR_CANCELLED) is the person saying no; anything else is Windows not starting it at all.
     'try {',
     '  $p = [System.Diagnostics.Process]::Start($si)',
-    // None when the shell handed the start to a process already running: not the case for powershell.exe.
-    `  if ($null -eq $p) { [Console]::Out.WriteLine('failed: Windows could not start the elevated step: it gave no process to wait for'); exit ${String(ELEVATED_EXIT.launchFailed)} }`,
-    '  $p.WaitForExit()',
-    '  exit $p.ExitCode',
-    // 1223 (ERROR_CANCELLED) is the person saying no; anything else is Windows not starting it at all.
     '} catch {',
     '  $e = $_.Exception; while ($e -and -not ($e -is [ComponentModel.Win32Exception])) { $e = $e.InnerException }',
     `  if ($e -and $e.NativeErrorCode -eq 1223) { exit ${String(ELEVATED_EXIT.cancelled)} }`,
     "  $why = if ($e) { $e.Message } else { $_.Exception.Message }",
     "  [Console]::Out.WriteLine('failed: Windows could not start the elevated step: ' + ($why -replace '\\s+', ' '))",
     `  exit ${String(ELEVATED_EXIT.launchFailed)}`,
+    '}',
+    // None when the shell handed the start to a process already running: not the case for powershell.exe.
+    `if ($null -eq $p) { [Console]::Out.WriteLine('failed: Windows could not start the elevated step: it gave no process to wait for'); exit ${String(ELEVATED_EXIT.launchFailed)} }`,
+    // Started: whatever goes wrong now, it may have run, and its handoff is to be collected (not 10, nor 1223).
+    'try {',
+    '  $p.WaitForExit()',
+    '  exit $p.ExitCode',
+    '} catch {',
+    "  [Console]::Out.WriteLine('failed: the elevated step started, and its end could not be told: ' + ($_.Exception.Message -replace '\\s+', ' '))",
+    `  exit ${String(ELEVATED_EXIT.endUnknown)}`,
     '}',
   ].join('\n')
   return [run.powershell, ...POWERSHELL_OPTIONS, '-EncodedCommand', encodePowerShell(outer)]
@@ -311,6 +319,8 @@ export function elevatedExitMessage(code: number | null): string {
       return 'the script on disk is not the one this Fieldbook was built with, so it was not run'
     case ELEVATED_EXIT.launchFailed:
       return 'Windows could not start the administrator step (no prompt could be shown), so nothing was changed'
+    case ELEVATED_EXIT.endUnknown:
+      return 'it started, and how it ended could not be told: its report says what was done'
     case ELEVATED_EXIT.failed:
       return 'it failed part way: its report says what was done and what failed'
     case ELEVATED_EXIT.usage:

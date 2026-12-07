@@ -246,6 +246,21 @@ async function runSetup(args: ReturnType<typeof parseArgs>, io: Io, events: Even
   }, events).run()
 }
 
+/** Why the Windows sandbox is not set up, in the closing line's few words: what the person needs, said once. */
+export function sandboxLeftWhy(why: string): string {
+  return why.replace(/^the administrator step did not set it up: /, '').replace(/,? so nothing was changed$/, '')
+}
+
+/** Setup's closing line: what this run changed, and the sandbox it tried to set up and did not (Windows). */
+export function closingLine({ dryRun, changes, socketsAdded, sandboxLeft }: { readonly dryRun: boolean; readonly changes: readonly string[]; readonly socketsAdded: number; readonly sandboxLeft: string | undefined }): string {
+  if (dryRun) return '\nA dry run: nothing was written or started.'
+  const sandbox = sandboxLeft === undefined ? '' : ` Fieldbook's sandbox is not set up: ${sandboxLeft}.`
+  if (changes.length === 0 && sandboxLeft !== undefined) return `\nNothing changed.${sandbox}`
+  if (changes.length === 0 && socketsAdded > 0) return `\nNothing changed: Fieldbook was already set up like this, but for ${socketsAdded === 1 ? 'a socket' : `${socketsAdded} sockets`} more that the sandbox hides from the next command on.`
+  if (changes.length === 0) return '\nNothing changed: Fieldbook was already set up like this.'
+  return `\nDone. This run ${changes.join(', ')}.${sandbox}`
+}
+
 /** A step failed: the run ends, with the step's exit code. The message says what happened; `fix`, what to do. */
 class StepFailed extends Error {
   override name = 'StepFailed'
@@ -586,7 +601,7 @@ class Setup {
     this.#changes.push(...changes)
     if (finding.kind === 'works') this.#events({ type: 'sandbox', ok: true, headline: "Fieldbook's sandbox is set up" })
     else if (finding.kind !== 'needs-setup' && finding.why !== undefined && before.kind !== 'refused') {
-      if (finding.kind === 'failed') this.#sandboxLeft = finding.why
+      if (finding.kind === 'failed') this.#sandboxLeft = sandboxLeftWhy(finding.why)
       report.warn(`Fieldbook's sandbox is not set up: ${finding.why}`, WINDOWS_WITHOUT_SANDBOX)
       this.#events({ type: 'sandbox', ok: false, headline: `Fieldbook's sandbox is not set up: ${finding.why}` })
     }
@@ -1252,7 +1267,7 @@ class Setup {
   }
 
   /** Write one file of the configuration where it is not already as it should be, and say which. */
-  async #write(name: string, same: boolean, what: string, write: () => Promise<void>, file: string): Promise<void> {
+  async #write(name: string, same: boolean, what: string, write: () => Promise<void>, file: string, { stopAgent = true, failCode = EXIT.config }: { readonly stopAgent?: boolean; readonly failCode?: number } = {}): Promise<void> {
     const where = tilde(file, this.#io.env)
     if (same) {
       this.#report.ok(`${name} is as it should be (${where})`)
@@ -1262,11 +1277,11 @@ class Setup {
       this.#report.note(`Would write ${name}: ${what} (${where}).`)
       return
     }
-    await this.#stopIdleBeforeWriting()
+    if (stopAgent) await this.#stopIdleBeforeWriting()
     try {
       await write()
     } catch (error) {
-      throw new StepFailed(EXIT.config, `${name} could not be written: ${error instanceof Error ? error.message : String(error)}`)
+      throw new StepFailed(failCode, `${name} could not be written: ${error instanceof Error ? error.message : String(error)}`)
     }
     this.#report.ok(`Wrote ${name}: ${what} (${where})`)
     this.#changes.push(`wrote ${name}`)
@@ -1317,6 +1332,8 @@ class Setup {
       // Windows: what setup did to the person's Path, kept (step 7 notes it the first time).
       ...(userPath === undefined ? {} : { userPath }),
     }
+    // --install-only has no step 5: install.json is part of what it installs (step 2's exit code).
+    const failCode = this.#options.installOnly === true ? EXIT.install : EXIT.config
     const sameRecord = previous !== undefined && canonicalJson(previous) === canonicalJson(record)
     // Only sockets added to the list: written, and said, but no change to how Fieldbook is set up.
     const withoutSockets = (entry: InstallRecord): string => canonicalJson({ ...entry, sandbox: entry.sandbox === null ? null : { ...entry.sandbox, extraSockets: [] } })
@@ -1325,14 +1342,17 @@ class Setup {
       try {
         await writeInstall(this.#paths.installJson, record)
       } catch (error) {
-        throw new StepFailed(EXIT.config, `install.json could not be written: ${error instanceof Error ? error.message : String(error)}`)
+        throw new StepFailed(failCode, `install.json could not be written: ${error instanceof Error ? error.message : String(error)}`)
       }
       report.ok(`install.json is as it should be, with ${added === 1 ? 'a socket' : `${added} sockets`} more for the sandbox to hide, from the next command on (${tilde(this.#paths.installJson, env)})`)
       this.#socketsAdded = added
     } else if (added > 0) {
       report.note(`Would add ${added === 1 ? 'a socket' : `${added} sockets`} to those the sandbox hides.`)
     } else {
-      await this.#write('install.json', sameRecord, 'what is installed, and where', () => writeInstall(this.#paths.installJson, record), this.#paths.installJson)
+      // --install-only leaves a running agent as it is (it has no step 6 to start it again): nothing it reads of
+      // install.json while it runs changes under it (a new DeepSeek Harness stopped it in step 2; the rest is read at
+      // its next start, as doctor's own writes of install.json are).
+      await this.#write('install.json', sameRecord, 'what is installed, and where', () => writeInstall(this.#paths.installJson, record), this.#paths.installJson, { stopAgent: this.#options.installOnly !== true, failCode })
     }
     // The list the sandbox script reads at each command's start, which refuses to run a command without it: there
     // before anything starts the agent (the supervisor writes it again before each start). Linux's script alone: macOS's
@@ -1519,13 +1539,8 @@ class Setup {
   }
 
   #finish(): void {
-    const report = this.#report
-    if (this.#options.dryRun) report.say('\nA dry run: nothing was written or started.')
-    else if (this.#changes.length === 0 && this.#sandboxLeft !== undefined) report.say(`\nNothing changed, and Fieldbook's sandbox is still not set up: ${this.#sandboxLeft}.`)
-    else if (this.#changes.length === 0 && this.#socketsAdded > 0) report.say(`\nNothing changed: Fieldbook was already set up like this, but for ${this.#socketsAdded === 1 ? 'a socket' : `${this.#socketsAdded} sockets`} more that the sandbox hides from the next command on.`)
-    else if (this.#changes.length === 0) report.say('\nNothing changed: Fieldbook was already set up like this.')
-    else report.say(`\nDone. This run ${this.#changes.join(', ')}.${this.#sandboxLeft === undefined ? '' : ` Fieldbook's sandbox is not set up: ${this.#sandboxLeft}.`}`)
-    report.say('Check it at any time with: fieldbook doctor')
+    this.#report.say(closingLine({ dryRun: this.#options.dryRun, changes: this.#changes, socketsAdded: this.#socketsAdded, sandboxLeft: this.#sandboxLeft }))
+    this.#report.say('Check it at any time with: fieldbook doctor')
   }
 
   // --- Helpers ---

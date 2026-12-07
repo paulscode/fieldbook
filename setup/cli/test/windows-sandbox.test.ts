@@ -180,6 +180,7 @@ describe('the report', () => {
     expect(elevatedExitMessage(1223)).toMatch(/answered no/)
     expect(elevatedExitMessage(6)).toMatch(/restart/)
     expect(elevatedExitMessage(10)).toMatch(/could not start/)
+    expect(elevatedExitMessage(11)).toMatch(/started, and how it ended could not be told/)
     expect(elevatedExitMessage(5)).toMatch(/report says what/)
     expect(elevatedExitMessage(42)).toMatch(/exit code 42.*not known/)
     expect(elevatedExitMessage(42)).not.toMatch(/report/)
@@ -252,6 +253,10 @@ describe.skipIf(!pwsh || process.platform === 'win32')('with PowerShell 7', { ti
     // Started: its exit code, once it has ended.
     const done = run('-Command', startingWith("([pscustomobject]@{ ExitCode = 6 } | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { } -PassThru)"))
     expect(done.status).toBe(6)
+    // Started, and the wait for it failed: not 10 (it may have run, and its handoff is to be collected), but 11.
+    const lost = run('-Command', startingWith("([pscustomobject]@{ ExitCode = 0 } | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { throw (New-Object ComponentModel.Win32Exception 5) } -PassThru)"))
+    expect(lost.status).toBe(11)
+    expect(lost.stdout).toMatch(/^failed: the elevated step started, and its end could not be told: /)
     // The ProcessStartInfo as Windows gets it, with the elevated bootstrap as its arguments.
     const info = run('-Command', startingWith("$([Console]::Out.WriteLine(('{0}|{1}|{2}|{3}' -f $si.FileName, $si.Verb, $si.UseShellExecute, $si.WindowStyle)); [Console]::Out.WriteLine($si.Arguments); exit 0)"))
     const [line, args] = info.stdout.split('\n')

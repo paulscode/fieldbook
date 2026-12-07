@@ -221,6 +221,18 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
     expect(await readStoppedOnPurpose(paths())).toBeUndefined()
   })
 
+  it('leaves the running agent as it is with --install-only over a connected install, and install.json as setup wrote it', async () => {
+    const pid = (await agentStatus(paths()))?.supervisorPid
+    expect(pid).toBeDefined()
+    const again = await fieldbook(['setup', '--install-only', '--yes'])
+    expect(again.stderr).toBe('')
+    expect(again.code).toBe(0)
+    expect(again.stdout).not.toContain('Stopped the agent')
+    // As it was, but perhaps for sockets the search found now (as in the run of setup above).
+    expect(again.stdout).toMatch(/✓ install\.json is as it should be/)
+    expect(await agentStatus(paths())).toMatchObject({ state: 'ready', supervisorPid: pid })
+  })
+
   it('removes everything with uninstall, the undo history too, and leaves the home and the folder around FIELDBOOK_HOME as they were', async () => {
     // A turn in a folder of the person's, as on the clean machines: its undo history (checkpoints) is in the state folder.
     const project = join(root, 'project')
@@ -266,7 +278,7 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
     const doctor = await fieldbook(['doctor'])
     expect(doctor.code).toBe(1)
     expect(doctor.stdout).toContain('✗ Fieldbook is installed, and not connected to a server yet.')
-    expect(doctor.stdout).not.toContain('is missing')
+    expect(doctor.stdout).not.toMatch(/config\.json is missing|This computer has no token/)
     const removed = await fieldbook(['uninstall', '--yes'])
     expect(removed.stderr).toBe('')
     expect(removed.code).toBe(0)

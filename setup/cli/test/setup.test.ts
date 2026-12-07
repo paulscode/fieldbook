@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_MODEL, defaultConfig, fieldbookPaths, parseHealth, parseStatus, SANDBOX_EXEC, saveConfig, writeToken } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { commandsNetwork, modelOf, networkChangeNote, optionsFor, readTokenFile, SETUP_HELP, zprofileCommand } from '../src/commands/setup.ts'
+import { closingLine, commandsNetwork, modelOf, sandboxLeftWhy, networkChangeNote, optionsFor, readTokenFile, SETUP_HELP, zprofileCommand } from '../src/commands/setup.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
 import { PIN_COPY } from '../src/core.ts'
@@ -71,6 +71,18 @@ describe('what setup decides', () => {
     const before = commandsNetwork('every-site', undefined, noProxy)
     expect(before).toBe('ask')
     expect(commandsNetwork('every-site', before, WORKS)).toBe('every-site')
+  })
+
+  it('ends by saying what changed, and, once, why the Windows sandbox is not set up where this run tried to set it up', () => {
+    const none = { dryRun: false, changes: [], socketsAdded: 0, sandboxLeft: undefined }
+    expect(closingLine(none)).toBe('\nNothing changed: Fieldbook was already set up like this.')
+    expect(closingLine({ ...none, socketsAdded: 2 })).toBe('\nNothing changed: Fieldbook was already set up like this, but for 2 sockets more that the sandbox hides from the next command on.')
+    expect(closingLine({ ...none, dryRun: true, sandboxLeft: 'x' })).toBe('\nA dry run: nothing was written or started.')
+    const no = sandboxLeftWhy('the administrator step did not set it up: the administrator prompt was answered no, so nothing was changed')
+    expect(no).toBe('the administrator prompt was answered no')
+    expect(closingLine({ ...none, sandboxLeft: no })).toBe("\nNothing changed. Fieldbook's sandbox is not set up: the administrator prompt was answered no.")
+    expect(closingLine({ ...none, changes: ['wrote install.json'], sandboxLeft: sandboxLeftWhy('you said no to setting up the sandbox now') })).toBe("\nDone. This run wrote install.json. Fieldbook's sandbox is not set up: you said no to setting up the sandbox now.")
+    expect(closingLine({ ...none, changes: ['installed the fieldbook command'] })).toBe('\nDone. This run installed the fieldbook command.')
   })
 
   it('says what changed in the setting, and why', () => {

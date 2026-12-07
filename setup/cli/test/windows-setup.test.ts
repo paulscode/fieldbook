@@ -240,10 +240,12 @@ describe("the sandbox's step 2, with Windows' programs and calls stood in for", 
     const unseen = computer({ group: undefined, elevatedCode: 10 })
     expect((await setUpWindowsSandbox(unseen.setup, before)).finding.why).toMatch(/Windows could not start the administrator step/)
     expect(unseen.ran).toEqual(['reg query', 'elevated -Install'])
-    // A step that ran and failed: its report is collected.
-    const failed = computer({ group: undefined, elevatedCode: 5 })
-    await setUpWindowsSandbox(failed.setup, before)
-    expect(failed.ran).toEqual(['reg query', 'elevated -Install', 'person -Store'])
+    // A step that ran and failed, or started and whose end could not be told: its handoff is collected.
+    for (const elevatedCode of [5, 11]) {
+      const failed = computer({ group: undefined, elevatedCode })
+      await setUpWindowsSandbox(failed.setup, before)
+      expect(failed.ran).toEqual(['reg query', 'elevated -Install', 'person -Store'])
+    }
   })
 
   it('does nothing where step 1 found it cannot be had here', async () => {

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { agentFiles, checkGuardPlugin, defaultConfig, runDirName, fieldbookPaths, makeRunFolder, readInstall, readStoppedOnPurpose, saveConfig, writeInstall, writeToken } from '@fieldbook/shared'
 import type { FieldbookPaths } from '@fieldbook/shared'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { UNINSTALL_HELP } from '../src/commands/uninstall.ts'
+import { UNINSTALL_HELP, uninstallDshDir } from '../src/commands/uninstall.ts'
 import { UPDATE_HELP } from '../src/commands/update.ts'
 import { EXIT } from '../src/context.ts'
 import type { Io } from '../src/context.ts'
@@ -368,6 +368,24 @@ describe('fieldbook uninstall', () => {
     const help = io()
     expect(await main(['uninstall', '--help'], help)).toBe(EXIT.ok)
     expect(help.stdout).toBe(UNINSTALL_HELP)
+  })
+})
+
+describe("the DeepSeek Harness uninstall takes the sandbox's permissions back with (Windows)", () => {
+  it("is install.json's; with --clean and no install.json, this Fieldbook's own where it is there and whole", async () => {
+    const script = join(root, 'bundle', 'fieldbook.js')
+    const record = { version: 1, node: { path: '/n', version: '24.22.3' }, dsh: { root: '/somewhere/dsh', version: '0.2.2-rc.5' }, core: { pin: '/p', guard: '/g.mjs' }, sandbox: null } as const
+    expect(await uninstallDshDir(paths, script, record, false)).toBe('/somewhere/dsh')
+    expect(await uninstallDshDir(paths, script, undefined, false)).toBeUndefined()
+    // --clean: not there, there and not whole, there and whole.
+    expect(await uninstallDshDir(paths, script, undefined, true)).toBeUndefined()
+    const own = paths.dshDir('0.2.2-rc.5')
+    mkdirSync(own, { recursive: true })
+    expect(await uninstallDshDir(paths, script, undefined, true)).toBeUndefined()
+    const asked: string[] = []
+    expect(await uninstallDshDir(paths, script, undefined, true, (dir) => (asked.push(dir), Promise.resolve([])))).toBe(own)
+    expect(asked).toEqual([own])
+    expect(await uninstallDshDir(paths, script, undefined, true, () => Promise.resolve(['node_modules/x is missing.']))).toBeUndefined()
   })
 })
 

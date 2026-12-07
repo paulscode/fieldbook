@@ -44,7 +44,8 @@ import { parseArgs, UsageError } from '../args.ts'
 import { Cancelled, terminalAsker } from '../ask.ts'
 import { EXIT, pathsOf } from '../context.ts'
 import type { Io } from '../context.ts'
-import { isOurLauncher, readLauncher } from '../core.ts'
+import { coreSource, isOurLauncher, readLauncher, readOwnPin } from '../core.ts'
+import { checkDshInstall } from '../install-dsh.ts'
 import { MADE_FOLDERS_FILE, onlyOuter, readMadeFolders, readUserPathNote, removeEmptyFolders, USER_PATH_FILE } from '../folders.ts'
 import { processesIn, stopProcesses } from '../processes.ts'
 import { dshProjectKey, questionFolder } from '../question.ts'
@@ -223,11 +224,12 @@ async function removeWindows(io: Io, report: Report, paths: FieldbookPaths, inst
   const run = io.runProgram ?? runProgram
   const systemRoot = env['SystemRoot'] !== undefined && /^[A-Za-z]:\\/.test(env['SystemRoot']) ? env['SystemRoot'] : 'C:\\Windows'
   const sandbox = install?.sandbox !== null && install?.sandbox !== undefined && isWindowsSandboxRecord(install.sandbox) ? install.sandbox : undefined
+  const dshDir = await uninstallDshDir(paths, io.script, install, options.clean)
   // Programs this starts (the elevated step, the removal of Node after this ends) are not to hold this process's
   // standard handles: a reader of its output would wait for them (keepStdioFromChildren).
-  if (install !== undefined) {
+  if (dshDir !== undefined) {
     try {
-      keepStdioFromChildren(koffiFolderOf(install.dsh.root))
+      keepStdioFromChildren(koffiFolderOf(dshDir))
     } catch {
       // koffi gone: they get them.
     }
@@ -244,7 +246,7 @@ async function removeWindows(io: Io, report: Report, paths: FieldbookPaths, inst
       env,
       run,
       systemRoot,
-      dshDir: install?.dsh.root,
+      dshDir,
       say: { ok: (text) => report.ok(text), warn: (text, ...lines) => report.warn(text, ...lines), note: (text) => report.note(text), detail: (text) => report.detail(text) },
     })
     for (const line of removed.done) report.ok(line)
@@ -262,6 +264,23 @@ async function removeWindows(io: Io, report: Report, paths: FieldbookPaths, inst
   if (path === 'changed') report.ok(`Took ${tilde(dirname(paths.binLink), env)} off your PATH`)
   else if (path === 'failed') report.warn(`${tilde(dirname(paths.binLink), env)} could not be taken off your PATH: remove it in Settings (environment variables, your user's Path).`)
   return true
+}
+
+/**
+ * The DeepSeek Harness whose koffi takes back the sandbox's permissions on Windows: install.json's; with --clean and no
+ * install.json, this Fieldbook's own (its pin's version in the data folder), where it is there and whole.
+ */
+export async function uninstallDshDir(paths: FieldbookPaths, script: string, install: InstallRecord | undefined, clean: boolean, check: typeof checkDshInstall = checkDshInstall): Promise<string | undefined> {
+  if (install !== undefined) return install.dsh.root
+  if (!clean) return undefined
+  try {
+    const source = coreSource(script)
+    const pin = await readOwnPin(source.pinDir)
+    const dir = paths.dshDir(pin.dsh.version)
+    return existsSync(dir) && (await check(dir, source.pinDir, pin.dsh.version)).length === 0 ? dir : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**
