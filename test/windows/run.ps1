@@ -7,6 +7,10 @@
 #      checked, DeepSeek Harness from npm, the sandbox's accounts, group and network filters made by its elevated step;
 #      its output must say the server answered; then the agent started as a window starts it;
 #   3. fieldbook doctor, which must end with exit code 0;
+#   3b. this logon session's own window station taken first, as Chromium's sandbox takes it wherever VS Code or Edge
+#      runs (runner/hold-station.mjs, its DACL checked to have no entry the sandbox account has), and held through 4
+#      and 4b: the runner must make one of its own for its second stage, and no command may fail for it (WINDOWS-W1d:
+#      on a desktop with VS Code open, every command hung);
 #   4. fieldbook run in a project folder, with a PowerShell command scripted for the fake engine ([[call pwsh ...]]):
 #      run by the installed agent through Fieldbook's runner as the sandbox account, it must write in the project, and
 #      must not write outside it, read Fieldbook's install.json or the token, or connect anywhere directly; it must have
@@ -146,6 +150,26 @@ if ($Part -ne 'install-only') {
   if ($code -ne 0) { Fail "doctor ended with exit code $code" }
   if ((Log 'doctor') -notmatch "Fieldbook's sandbox is set up") { Fail 'doctor did not say that the sandbox is set up' }
 
+  # 3b. The logon session's window station, taken as Chromium's sandbox takes it (VS Code, Edge), held through 4 and 4b.
+  # It must give the sandbox no entry (not its accounts, its group, Everyone, Authenticated Users, Users or INTERACTIVE),
+  # or this step would not be testing the case.
+  $holdState = Join-Path $logs 'hold-station.txt'
+  $holdStop = Join-Path $Dir 'hold-station.stop'
+  Set-Content -LiteralPath $holdStop -Value 'remove to stop'
+  Remove-Item -LiteralPath $holdState -Force -ErrorAction SilentlyContinue
+  $koffi = @(Get-ChildItem -LiteralPath (Join-Path $root 'data\dsh') -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'node_modules\koffi' } | Where-Object { Test-Path -LiteralPath $_ }) | Select-Object -First 1
+  $sandboxSids = @(@('fieldbook-sandbox', 'fieldbook-sandboxnet') | ForEach-Object { (Get-LocalUser -Name $_ -ErrorAction SilentlyContinue).SID.Value }) + @((Get-LocalGroup -Name 'fieldbook-sandboxes' -ErrorAction SilentlyContinue).SID.Value) | Where-Object { $_ }
+  $holder = $null
+  if (-not $koffi) { Fail "there is no koffi in Fieldbook's copy of dsh to hold the window station with" } else {
+    $holder = Start-Process -FilePath (Get-Command node).Source -ArgumentList @("`"$(Join-Path $PSScriptRoot 'runner\hold-station.mjs')`"", "`"$koffi`"", "`"$holdState`"", "`"$holdStop`"", ($sandboxSids -join ',')) -NoNewWindow -PassThru
+    $null = $holder.Handle
+    foreach ($i in 1..40) { if (Test-Path -LiteralPath $holdState) { break }; Start-Sleep -Milliseconds 250 }
+    $held = "$(Get-Content -LiteralPath $holdState -Raw -ErrorAction SilentlyContinue)".Trim()
+    Note "window station: $held"
+    if ($held -notlike 'held *') { Fail "the logon session's window station could not be taken first ($held)" }
+    elseif ($held -notmatch 'no entry for the sandbox') { Fail "the held window station gives the sandbox an entry, so step 3b does not test the case ($held)" }
+  }
+
   # 4. The sandbox through the installed agent: a PowerShell command the fake engine scripts, run by dsh through
   # Fieldbook's runner as fieldbook-sandbox. It writes in the project (allowed), outside it, reads install.json and the
   # token (each refused), connects to an address on the internet directly (refused) and to the proxy's port (allowed);
@@ -211,6 +235,16 @@ if ($Part -ne 'install-only') {
   $inert = @(Get-ChildItem -LiteralPath (Join-Path $project 'sub') -Force -Filter '.git.fieldbook-quarantine-*' -ErrorAction SilentlyContinue | Select-Object -First 1)
   if ($inert.Count -gt 0 -and -not (Test-Path -LiteralPath (Join-Path $inert[0].FullName 'FIELDBOOK-README.txt'))) { Fail 'the moved sub\.git has no FIELDBOOK-README.txt in it' }
   Note "planted repository: sub\.git $(if ($subMoved) { 'moved aside' } else { 'NOT MOVED' }), odd\HEAD $(if ($oddMoved) { 'moved aside' } else { 'NOT MOVED' })"
+
+  # 3b's end: the station held all along, and no command the runner failed (it notes each for the supervisor's log).
+  if ($null -ne $holder) {
+    if ($holder.HasExited) { Fail "the window station's holder ended before the commands were done (exit code $($holder.ExitCode))" }
+    Remove-Item -LiteralPath $holdStop -Force -ErrorAction SilentlyContinue
+    if (-not $holder.WaitForExit(15000)) { $holder.Kill(); Fail "the window station's holder did not stop" }
+  }
+  $notes = @(Get-ChildItem -LiteralPath (Join-Path $root 'state\windows-access\runner-notes') -File -ErrorAction SilentlyContinue)
+  if ($notes.Count -gt 0) { Fail "the sandbox's runner failed $($notes.Count) command(s): $((Get-Content -LiteralPath $notes[0].FullName -Raw).Trim())" }
+  if ($logText -match 'windows runner: ') { Fail "the supervisor's log says the sandbox's runner failed a command: $(([regex]::Match($logText, 'windows runner: [^\r\n]*')).Value)" }
 
   # 4c. The supervisor ended hard. Windows ends what a process started with it, through the job Node puts its children
   # in: its dsh is expected to go with it. Either way the next supervisor must stop a dsh its last one left, told by the
