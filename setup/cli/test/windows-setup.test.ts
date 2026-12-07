@@ -238,7 +238,8 @@ describe("the sandbox's administrator step (before the install) and step 2, with
     expect(said).toContain('detail made: the password of fieldbook-sandbox, kept with DPAPI')
   })
 
-  it('asks no administrator where it is set up for this person, with the group install.json has, and writes nothing', async () => {
+  // The passwords' files are found by Windows paths: on Windows only (CI's windows job); setUpForPerson, above, everywhere.
+  it.runIf(process.platform === 'win32')('asks no administrator where it is set up for this person, with the group install.json has, and writes nothing', async () => {
     const { ran, said, ask, before } = computer({ record: SET_UP, kept: true })
     const { finding, changes } = await askForWindowsSandbox({ ...ask, previous: { windowsRunner: '', koffi: '', groupSid: GROUP } }, before)
     expect(finding).toMatchObject({ kind: 'needs-setup', accountsReady: true })
