@@ -5,7 +5,8 @@
 // agent is started as a VS Code window starts it (find.ts: Fieldbook's node.exe running `agent launch`), in a child
 // process standing in for the extension host, whose output is a pipe this process reads.
 //
-// It checks: every step ends as the panel would show it done; the events came; the token went nowhere but setup's
+// It checks: every step ends as the panel would show it done; the administrator event came before DeepSeek Harness's
+// install; Set up the sandbox (the same install again) goes on without npm; the events came; the token went nowhere but setup's
 // stdin; the window's agent starts through the launcher, signs in, and the stand-in host's own handles keep their
 // inherit flag (nothing swept them) while the supervisor holds none of them (the host's output pipe closes when the
 // host ends, not when the agent stops).
@@ -109,8 +110,22 @@ check(view.install.state === 'done', `Install: ${view.install.state}${view.insta
 check(events.some((line) => line.startsWith('{"type":"node"')), "Install: setup.ps1's own events came (Node)")
 check(events.includes('{"type":"done","code":0}'), 'Install: the core said it was done')
 // GitHub's runners run as an administrator with UAC off: setup says the prompt is coming all the same.
-const administrator = events.some((line) => line.startsWith('{"type":"administrator"'))
-console.error(`  the administrator event: ${administrator ? 'said' : 'not said (the sandbox was set up already)'}`)
+const administrator = events.findIndex((line) => line.startsWith('{"type":"administrator"'))
+console.error(`  the administrator event: ${administrator !== -1 ? 'said' : 'not said (the sandbox was set up already)'}`)
+// The prompt comes before DeepSeek Harness's install (minutes on Windows), while the person is still there.
+const stepTwo = events.findIndex((line) => line.startsWith('{"type":"step","step":2'))
+if (administrator !== -1) check(stepTwo !== -1 && administrator < stepTwo, `Install: the administrator event came before step 2 (events ${administrator} and ${stepTwo})`)
+
+// 1b. Set up the sandbox, as the panel's button runs it: the same install again, which finds DeepSeek Harness
+// installed and whole and goes straight on (here the sandbox is set up already, so no prompt), without npm.
+events.length = 0
+started = Date.now()
+await firstRun.setUpSandbox()
+view = firstRun.view()
+const again = Math.round((Date.now() - started) / 1000)
+check(view.install.state === 'done' && view.install.sandbox === undefined, `Set up the sandbox: ${view.install.state}${view.install.sandbox === undefined ? '' : ` (${view.install.sandbox.text})`}, ${again} s`)
+check(!events.some((line) => line.startsWith('{"type":"installing"')), 'Set up the sandbox: npm did not run again')
+check(again < 120, `Set up the sandbox: done within two minutes (${again} s)`)
 
 // 2. Connect, with a pasted token (the stand-in cannot pair).
 events.length = 0

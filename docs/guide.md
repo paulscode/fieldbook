@@ -103,7 +103,7 @@ appears in the secondary side bar, on the right, beside Chat. You can drag it el
 3. Open the Fieldbook panel. Where Fieldbook is not set up, the panel is the setup guide, with three steps:
    - **1. Install the agent.** Click **Install**. It installs DeepSeek Harness (an open-source coding agent) into
      `~/.local/share/fieldbook`, Fieldbook's settings into `~/.config/fieldbook`, and a `fieldbook` command into
-     `~/.local/bin`. Nothing else is touched. It takes about two minutes. **Show details** shows what setup is saying;
+     `~/.local/bin`. Nothing else is touched. It takes about two minutes (about ten on Windows). **Show details** shows what setup is saying;
      **Cancel** stops it, and keeps nothing but Node's download.
    - **2. Connect your server.** First open pairing in your Outcrop console (**Connect → Pair a device**; it stays open
      for ten minutes). Then, in the panel, type the server's name (the one in the address of its Outcrop console, for
@@ -121,11 +121,13 @@ If setup has already been run on this computer (in a terminal), the panel ticks 
 what is left.
 
 **On Windows** the panel runs the Windows setup it carries (`setup.ps1`, with Windows PowerShell), and installs into
-`%LOCALAPPDATA%\Fieldbook`, with the command `bin\fieldbook.cmd`. During **Install**, the panel says when Windows is
-about to ask for an administrator's permission (once, for the sandbox's accounts and network filters; see
-[On Windows](#on-windows)). Answer **Yes**, or have an administrator type their password. If you answer **No**, setup
-goes on without Fieldbook's sandbox and says so; run **Install** again (or `fieldbook setup`) when you want it.
-**Cancel** ends setup and everything it started.
+`%LOCALAPPDATA%\Fieldbook`, with the command `bin\fieldbook.cmd`. Within a few seconds of clicking **Install**, before
+DeepSeek Harness is installed, the panel says that Windows is about to ask for an administrator's permission (once, for
+the sandbox's accounts and network filters; see [On Windows](#on-windows)). Answer **Yes**, or have an administrator
+type their password. If the prompt is answered **No**, or goes unanswered until Windows closes it (Windows reports both
+the same way), setup goes on without Fieldbook's sandbox, and the Install step says so when it is done, with **Set up
+the sandbox**: it runs setup again, which finds DeepSeek Harness installed and asks again within a few seconds (in a
+terminal, `fieldbook setup` does the same). **Cancel** ends setup and everything it started.
 
 The panel cannot apply the Ubuntu sandbox fix, because that needs `sudo`. If it is needed, setup says what to run in a
 terminal (see [The AppArmor fix](#the-apparmor-fix-ubuntu-2404-and-later)).
@@ -169,15 +171,17 @@ What is different on Windows:
   `fieldbook-sandbox` (or `fieldbook-sandboxnet` when you allow commands the network), in a group
   `fieldbook-sandboxes`, never as you: they can write only in the session's folder, cannot read your profile
   (Fieldbook's token included), and reach the network only through Fieldbook's proxy. Making those accounts and
-  Windows' network filters for them needs an administrator, once: Windows asks for that permission (UAC) during step
-  2. If you are not an administrator, someone who is types their password there. Setup asks again only when
+  Windows' network filters for them needs an administrator, once: Windows asks for that permission (UAC) at the end
+  of step 1, before DeepSeek Harness is installed (which takes about ten minutes on Windows), so stay for it. If you
+  are not an administrator, someone who is types their password there. Setup asks again only when
   something of the sandbox is missing or not as it made it: an account or their group removed or made anew, or the
   passwords Windows keeps for you gone. The accounts are hidden from the sign-in screen; you see them in Settings →
   Accounts → Other users.
 - **One person per computer, for now.** If the sandbox is already set up for another Windows account on this
   computer, setup says so and leaves it as it is; Fieldbook then runs without its sandbox for you (below).
 - **Without the sandbox** (a sign-in with an SSH key alone, where Windows cannot keep its accounts' passwords for you;
-  Secondary Logon turned off; PowerShell restricted by an application-control policy; or you said no to the prompt),
+  Secondary Logon turned off; PowerShell restricted by an application-control policy; or the prompt was answered no, or
+  not answered in time),
   Fieldbook still works, and says why: DeepSeek Harness's own, weaker sandbox keeps the agent's commands to the
   project folder for writes, but they run as you, can read your files and use the network.
 - **The folders.** Everything is in `%LOCALAPPDATA%\Fieldbook` (`data`, `config`, `state`, `cache` and `bin`), nothing

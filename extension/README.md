@@ -40,7 +40,7 @@ agent do. Three things work differently:
 1. Open a project folder, and trust it when VS Code asks.
 2. Open the Fieldbook panel, in the secondary side bar. Where Fieldbook is not set up yet, the panel is its setup:
    - **Install the agent:** DeepSeek Harness and the Node it runs on, downloaded once from registry.npmjs.org and
-     nodejs.org and checked against the versions Fieldbook pins (about two minutes).
+     nodejs.org and checked against the versions Fieldbook pins (about two minutes; about ten on Windows).
    - **Connect your server:** its name, then pair this computer or paste a token. VS Code asks you to confirm before
      anything is sent to it.
    - **Check:** the server answers, nothing is configured to leave your network, and whether the sandbox works here.
@@ -179,8 +179,12 @@ The same panel and first run, with what Windows needs (the guide's "On Windows" 
   (`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File setup.ps1 …`), never `setup.cmd` or any
   `.cmd`: Node does not start one, and cmd.exe would read `& | < > ^ %` in an argument as its own. The options and the
   token on stdin (`--token-stdin`) are as on Linux; PowerShell passes its stdin on to the core. Its `administrator`
-  event (setup is about to run its one step as an administrator) has the panel say that Windows' prompt is coming and
-  what answering No means. Cancel ends setup's whole process tree (`taskkill /T /F`).
+  event (setup is about to run its one step as an administrator, right after step 1 and before DeepSeek Harness's
+  install) has the panel say that Windows' prompt is coming and what answering No means. Where the install ends
+  without the sandbox for a reason that can change (its `sandbox` event says `again`: the prompt answered no or not in
+  time, a step that failed), the Install step says so and offers **Set up the sandbox**, which runs
+  `setup.ps1 --install-only --yes --events` again: DeepSeek Harness is found installed and whole, so the prompt comes
+  within seconds. Cancel ends setup's whole process tree (`taskkill /T /F`).
 - **The agent** is started by Fieldbook's own `node.exe` running the installed core (`install.json`'s `node.path` and
   `core.file`), Node's trust variables left out as `fieldbook.cmd` leaves them out, through `fieldbook agent launch`: a
   short-lived process with pipes of its own, which starts the supervisor detached and says its process ID and start time (the panel takes the two together, so an ID Windows has given to another process since is not taken for the supervisor). On Windows

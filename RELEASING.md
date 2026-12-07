@@ -107,10 +107,12 @@ preview:**" item with them, and add a line to the changelog.
 0. **The checks that need a person,** on hardware CI does not have. Do them on the commit you mean to release, with
    the bundles `npm run release:artifacts` makes from it, and fix or note what fails before going on:
    - **Windows, the administrator prompt:** a standard (non-administrator) person's setup on a signed-in Windows 11
-     desktop, from a terminal and from the panel's **Install**: the UAC prompt answered with another administrator's
-     name and password (the sandbox is made), and answered **No** (setup carries on without the sandbox and says
-     "the administrator prompt was answered no"); `fieldbook doctor` after each; uninstall's own prompt. CI runs as an
-     administrator with no prompt, so only a person sees these.
+     desktop, from a terminal and from the panel's **Install**: the UAC prompt comes within seconds, before DeepSeek
+     Harness's install; answered with another administrator's name and password (the sandbox is made), and answered
+     **No** (setup carries on without the sandbox and says "the administrator prompt was answered no, or not answered
+     in time"; the panel's Install step then offers **Set up the sandbox**, whose prompt again comes within seconds);
+     `fieldbook doctor` after each; uninstall's own prompt. CI runs as an administrator with no prompt, so only a
+     person sees these.
    - **Windows, in a real VS Code:** Install from the panel (Yes and No at the prompt), **Forget this folder** in
      Privacy, **Run Doctor** opening a Windows PowerShell terminal, and PowerShell commands shown as PowerShell in the
      panel's tool cards and approvals.
