@@ -344,8 +344,11 @@ describe("setup's order on Windows, with Windows' programs and npm stood in for"
     // Fieldbook's own Node, as setup.ps1 leaves it before it runs the core.
     mkdirSync(paths.nodeDir(pin.node.version), { recursive: true })
     writeFileSync(join(paths.nodeDir(pin.node.version), 'node.exe'), '')
+    // setup.ps1's note that the data folder is Fieldbook's (it made it, for Node).
+    writeFileSync(join(paths.dataDir, 'made-folders'), '')
     const ran: string[] = []
     let stdout = ''
+    let stderr = ''
     vi.mocked(installDsh).mockImplementationOnce((options) => {
       ran.push('npm')
       options.onProgress?.(10)
@@ -375,7 +378,7 @@ describe("setup's order on Windows, with Windows' programs and npm stood in for"
     }
     const code = await main(['setup', '--install-only', '--yes', '--events'], {
       out: (text) => (stdout += text),
-      err: () => undefined,
+      err: (text) => (stderr += text),
       env,
       cwd: root,
       interactive: false,
@@ -387,13 +390,13 @@ describe("setup's order on Windows, with Windows' programs and npm stood in for"
       runProgram: run,
     })
     const events = stdout.split('\n').filter((line) => line.startsWith('{')).map((line) => JSON.parse(line) as Record<string, unknown>)
-    return { code, ran, events }
+    return { code, ran, events, said: stderr }
   }
 
   // Windows' paths and its scripts' folder: on Windows only (CI's windows job).
   it.runIf(process.platform === 'win32')("asks for the administrator's permission right after step 1's checks, before npm installs DeepSeek Harness", async () => {
-    const { ran, events } = await installOnly()
-    expect(ran).toEqual(['person -Check', 'reg query', 'elevated -Install', 'person -Store', 'npm'])
+    const { ran, events, said } = await installOnly()
+    expect(ran, said).toEqual(['person -Check', 'reg query', 'elevated -Install', 'person -Store', 'npm'])
     const at = (match: (event: Record<string, unknown>) => boolean): number => events.findIndex(match)
     const asking = at((event) => event['type'] === 'administrator')
     expect(asking).toBeGreaterThan(at((event) => event['type'] === 'step' && event['step'] === 1))
@@ -402,8 +405,8 @@ describe("setup's order on Windows, with Windows' programs and npm stood in for"
   })
 
   it.runIf(process.platform === 'win32')('where the prompt is answered no (or not in time), says so before the install, which goes on, and that setup again may set it up', async () => {
-    const { ran, events } = await installOnly({ elevatedCode: 1223 })
-    expect(ran).toEqual(['person -Check', 'reg query', 'elevated -Install', 'npm'])
+    const { ran, events, said } = await installOnly({ elevatedCode: 1223 })
+    expect(ran, said).toEqual(['person -Check', 'reg query', 'elevated -Install', 'npm'])
     const sandbox = events.findIndex((event) => event['type'] === 'sandbox')
     expect(events[sandbox]).toEqual({ type: 'sandbox', ok: false, again: true, headline: "Fieldbook's sandbox is not set up: the administrator step did not set it up: the administrator prompt was answered no, or not answered in time, so nothing was changed" })
     expect(sandbox).toBeLessThan(events.findIndex((event) => event['type'] === 'step' && event['step'] === 2))
