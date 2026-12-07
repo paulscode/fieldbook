@@ -36,7 +36,7 @@ export interface Existing {
   readonly installed: boolean
   /** config.json, and a token in dsh's credentials file. */
   readonly connected: boolean
-  /** install.json, which setup writes once it has connected (step 5). */
+  /** install.json, which setup writes once it has installed (with --install-only too, before it connects). */
   readonly recorded: boolean
 }
 

@@ -182,9 +182,10 @@ export async function removeEmptyFolders(folders: readonly string[]): Promise<st
 }
 
 /**
- * Windows: the note of what setup did to the person's Path (`added` or `created`), where install.json was not there yet
- * to hold it (the extension's first run installs, `--install-only`, before it connects and writes install.json). Setup
- * moves it into install.json's `userPath` when it writes that; uninstall reads either.
+ * Windows: the note of what setup did to the person's Path (`added` or `created`), which setup of this unreleased
+ * version wrote where install.json was not there yet (`--install-only`, before it recorded what it installed). Setup
+ * no longer writes it (install.json is written before the Path is changed); it still reads one an install before left,
+ * into install.json's `userPath`, and uninstall reads it and removes it.
  */
 export const USER_PATH_FILE = 'user-path'
 
@@ -201,9 +202,4 @@ export async function readUserPathNote(paths: FieldbookPaths): Promise<'added' |
   } catch {
     return undefined
   }
-}
-
-/** Write the note. */
-export async function writeUserPathNote(paths: FieldbookPaths, change: 'added' | 'created'): Promise<void> {
-  await writeFileAtomic(userPathFile(paths), `${change}\n`, { mode: 0o600, dirMode: 0o700 })
 }

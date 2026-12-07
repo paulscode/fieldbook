@@ -106,6 +106,19 @@ describe('fieldbook doctor', () => {
     expect(help.stdout).toBe(DOCTOR_HELP)
   })
 
+  it('says Fieldbook is installed and not connected where setup --install-only ran, and checks the rest', async () => {
+    await setUp()
+    rmSync(paths.configJson)
+    rmSync(paths.credentialsFile)
+    const out = io()
+    expect(await main(['doctor'], out)).toBe(EXIT.failed)
+    expect(out.stdout).toContain("✗ Fieldbook is installed, and not connected to a server yet.\n     Connect it to your Outcrop server: Connect in VS Code's Fieldbook panel, or fieldbook setup --server NAME --pair.\n")
+    expect(out.stdout).not.toMatch(/config\.json is missing|has no token|not set up on this computer/)
+    // The rest is checked as it is: the install, the sandbox, the agent.
+    expect(out.stdout).toMatch(/✗ The install is not as Fieldbook put it\./)
+    expect(out.stdout).toMatch(/The agent is not running/)
+  })
+
   it("checks the token and the server, with the preset and speeds from the server's status, and fails on what does not work", async () => {
     await setUp()
     const out = io()

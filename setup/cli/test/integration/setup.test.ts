@@ -242,6 +242,39 @@ describe.skipIf(SKIPPED !== undefined)(`fieldbook setup from the bundle, in a FI
     // The npm cache it was given stays: only the link to it went.
     expect(existsSync(NPM_CACHE ?? '')).toBe(true)
   })
+
+  it('records what --install-only installed, so that doctor says it is not connected and uninstall removes it all without --clean', async () => {
+    // As setup.sh leaves its download (the first test above): the folders it made, noted, Node's archive and npm's cache.
+    mkdirSync(join(fb(), 'data'), { recursive: true, mode: 0o700 })
+    mkdirSync(join(fb(), 'cache'), { mode: 0o700 })
+    writeFileSync(join(fb(), 'data', 'made-folders'), `${fb()}\n`, { mode: 0o600 })
+    copyFileSync(ARCHIVE, join(fb(), 'cache', ARCHIVE_NAME))
+    symlinkSync(NPM_CACHE ?? '', join(fb(), 'cache', 'npm'))
+    const installed = await run(join(bundle, 'setup.sh'), ['--install-only', '--yes'])
+    expect(installed.stderr).toBe('')
+    expect(installed.code).toBe(0)
+    expect(installed.stdout).toContain(`✓ Wrote install.json: what is installed, and where (${paths().installJson})`)
+    const install = await readInstall(paths().installJson)
+    expect(install?.dsh.root).toBe(paths().dshDir(install?.dsh.version ?? ''))
+    expect(install?.madeFolders).toEqual([fb(), join(fb(), 'bin')])
+    expect(existsSync(paths().configJson)).toBe(false)
+    // Again: nothing to change.
+    const again = await run(join(bundle, 'setup.sh'), ['--install-only', '--yes'])
+    expect(again.code).toBe(0)
+    expect(again.stdout).toMatch(/✓ install\.json is as it should be/)
+    expect(again.stdout, again.stdout).toMatch(/\nNothing changed: Fieldbook was already set up like this(\.|, but for (a socket|\d+ sockets) more that the sandbox hides from the next command on\.)\n/)
+    const doctor = await fieldbook(['doctor'])
+    expect(doctor.code).toBe(1)
+    expect(doctor.stdout).toContain('✗ Fieldbook is installed, and not connected to a server yet.')
+    expect(doctor.stdout).not.toContain('is missing')
+    const removed = await fieldbook(['uninstall', '--yes'])
+    expect(removed.stderr).toBe('')
+    expect(removed.code).toBe(0)
+    expect(removed.stdout).toContain("None of Fieldbook's files are left.")
+    expect(listing(home())).toEqual(before.home)
+    expect(listing(place())).toEqual(before.place)
+    expect(await processesIn(paths())).toEqual([])
+  })
 })
 
 /**

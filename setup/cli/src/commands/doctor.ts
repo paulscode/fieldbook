@@ -144,6 +144,9 @@ export interface CheckOptions {
   readonly fileSystemOf?: (folder: string) => Promise<string | undefined>
 }
 
+/** What doctor says where there is no token: not said where Fieldbook was never connected (that line says it). */
+const NO_TOKEN = 'This computer has no token for the server.'
+
 /** The warning the data folder's own line gives (network-fs.ts): not repeated in the other checks' warnings. */
 const NETWORK_FILE_SYSTEM = 'network-file-system'
 
@@ -176,7 +179,10 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
     checks.push(check('install', 'fail', `Fieldbook is not installed here: ${tilde(paths.installJson, env)} is missing, so the privacy check and the sandbox cannot be checked.`, `Run ${BOOTSTRAP} from Fieldbook's release bundle, or fieldbook setup.`))
   }
 
+  // Installed, and never connected (setup --install-only, the panel's Install): no config.json yet, which is no fault.
+  const notConnected = install !== undefined && config === undefined && configError === undefined
   if (configError !== undefined) checks.push(check('config', 'fail', configError, 'Correct it, or run fieldbook setup again to write it anew.'))
+  else if (notConnected) checks.push(check('connection', 'fail', 'Fieldbook is installed, and not connected to a server yet.', "Connect it to your Outcrop server: Connect in VS Code's Fieldbook panel, or fieldbook setup --server NAME --pair."))
   else if (config === undefined) checks.push(check('config', 'fail', `${tilde(paths.configJson, env)} is missing.`, 'Run fieldbook setup again.'))
   else {
     const network = config.options.commandsNetwork
@@ -191,7 +197,7 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
   let tokenProblem: DoctorCheck | undefined
   try {
     token = await readToken(paths.credentialsFile)
-    if (token === undefined) tokenProblem = check('token', 'fail', 'This computer has no token for the server.', 'Give it one: fieldbook setup --token-file FILE.')
+    if (token === undefined) tokenProblem = check('token', 'fail', NO_TOKEN, 'Give it one: fieldbook setup --token-file FILE.')
   } catch (error) {
     // A file others can read says how to put that right; any other, setup writes the token into anew.
     tokenProblem =
@@ -234,7 +240,7 @@ export async function runChecks(io: Io, paths: FieldbookPaths, options: CheckOpt
     if (caAccess !== undefined) checks.push(caAccess)
     const web = webScopeCheck(config, status)
     if (web !== undefined) checks.push(web)
-  } else if (tokenProblem !== undefined) {
+  } else if (tokenProblem !== undefined && !(notConnected && token === undefined && tokenProblem.headline === NO_TOKEN)) {
     checks.push(tokenProblem)
   }
 

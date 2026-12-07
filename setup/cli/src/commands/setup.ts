@@ -65,7 +65,7 @@ import { describeAgentError, EXIT, exitCodeFor, overrides, pathsOf, VERSION } fr
 import type { Io } from '../context.ts'
 import { coreSource, installCore, isOurLauncher, launcherText, readLauncher, readOwnPin } from '../core.ts'
 import type { CoreSource, InstalledCore, PinJson } from '../core.ts'
-import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders, readUserPathNote, recordMadeFolders, writeUserPathNote } from '../folders.ts'
+import { bootstrapMade, homeProblem, missingFolders, onlyOuter, readMadeFolders, readUserPathNote, recordMadeFolders } from '../folders.ts'
 import { checkDshInstall, DSH_DOWNLOAD, DshInstallError, installDsh, removeLeftovers } from '../install-dsh.ts'
 import { FileLog } from '../log.ts'
 import { askFirstQuestion } from '../question.ts'
@@ -287,6 +287,8 @@ class Setup {
   readonly #changes: string[] = []
   /** Sockets this run added to those the sandbox hides, and nothing else in install.json. */
   #socketsAdded = 0
+  /** Windows: why the sandbox is still not set up, where this run tried to and did not (said again at the end). */
+  #sandboxLeft: string | undefined
   /** This run wrote the AppArmor profile for bwrap (--fix-sandbox): install.json says so, for uninstall. */
   #wroteApparmor = false
   /** The folders on the way to Fieldbook's own that were not there when this run began. */
@@ -388,6 +390,8 @@ class Setup {
       // Windows: the sandbox, made with koffi in the DeepSeek Harness just installed (windows-setup.ts).
       if (isWindowsFinding(computer.sandbox)) computer = { ...computer, sandbox: await this.#windowsSandbox(computer.sandbox, pin) }
       if (this.#options.installOnly === true) {
+        // What is installed, recorded now: uninstall needs it, and the setup that connects completes it (step 5).
+        await this.#recordInstall(computer, core, pin)
         await this.#installCommand(computer, core)
         this.#finish()
         return EXIT.ok
@@ -581,6 +585,7 @@ class Setup {
     this.#changes.push(...changes)
     if (finding.kind === 'works') this.#events({ type: 'sandbox', ok: true, headline: "Fieldbook's sandbox is set up" })
     else if (finding.kind !== 'needs-setup' && finding.why !== undefined && before.kind !== 'refused') {
+      if (finding.kind === 'failed') this.#sandboxLeft = finding.why
       report.warn(`Fieldbook's sandbox is not set up: ${finding.why}`, WINDOWS_WITHOUT_SANDBOX)
       this.#events({ type: 'sandbox', ok: false, headline: `Fieldbook's sandbox is not set up: ${finding.why}` })
     }
@@ -1184,7 +1189,6 @@ class Setup {
     const env = this.#io.env
     report.step(5, 'The configuration')
     const current = await this.#currentConfig()
-    const previous = await readInstall(this.#paths.installJson).catch(() => undefined)
     const requested = this.#options.network
     // The person's choice, now or from before, kept as it is; what the sandbox gives now is worked out from it.
     const chosen = requested ?? current?.options.commandsNetworkChosen
@@ -1223,63 +1227,7 @@ class Setup {
     if (chosen !== undefined && chosen !== network) report.note(`This computer's sandbox cannot give the setting you chose (${chosen === 'ask' ? 'off' : chosen}), which is kept for when it can; until then ${commandsNetworkWords(network)}.`)
     else if (current !== undefined && current.options.commandsNetwork !== network) report.note(networkChangeNote(current.options.commandsNetwork, network, chosen !== network ? undefined : requested === undefined ? 'kept' : 'asked'))
 
-    const found = computer.sandbox
-    // The sockets kept before stay, with those found now (socketsToKeep). They are not in the patch but in a file the
-    // sandbox script reads at each command's start (install.ts, socketsFileOf), so one added changes nothing in the
-    // agent's configuration: the agent hides it from its next command, without a restart. macOS's profile reaches no
-    // socket: nothing to keep there.
-    let sandbox: InstallRecord['sandbox']
-    let sandboxProblem: InstallRecord['sandboxProblem']
-    if (isWindowsFinding(found)) {
-      sandbox = found.kind === 'works' && found.record !== undefined ? found.record : null
-      sandboxProblem = sandbox === null ? { kind: 'refused', message: found.why ?? "Fieldbook's sandbox is not set up" } : undefined
-    } else if (isSeatbeltFinding(found)) {
-      ;({ sandbox, sandboxProblem } = seatbeltRecordOf(found, describeSeatbelt(found).headline))
-    } else {
-      const recorded = sandboxRecordOf(found, describeSandbox(found, undefined).headline)
-      sandboxProblem = recorded.sandboxProblem
-      sandbox = recorded.sandbox === null ? null : { ...recorded.sandbox, extraSockets: socketsToKeep(extraSocketsOf(previous?.sandbox ?? null), { sockets: recorded.sandbox.extraSockets, complete: found.socketsComplete }, { keep: true }) }
-    }
-    // The note of the folders setup made (folders.ts), with install.json's copy of it before: outer folders only.
-    const made = onlyOuter(this.#paths, env, [...(previous?.madeFolders ?? []), ...(await readMadeFolders(this.#paths, env)), ...(this.#options.dryRun ? this.#missingAtStart : [])])
-    // Windows: what setup did to the person's Path, from install.json, or the note an install before it left.
-    const userPath = previous?.userPath ?? (await readUserPathNote(this.#paths))
-    const record: InstallRecord = {
-      version: 1,
-      node: { path: computer.nodePath, version: pin.node.version },
-      dsh: { root: this.#paths.dshDir(pin.dsh.version), version: pin.dsh.version },
-      core: { pin: core.pinDir, guard: core.guard, file: core.file, version: VERSION },
-      sandbox,
-      ...(sandboxProblem === undefined ? {} : { sandboxProblem }),
-      ...(made.length === 0 ? {} : { madeFolders: made }),
-      // Once setup wrote the profile, install.json keeps saying so.
-      ...(this.#wroteApparmor || previous?.apparmorProfile === true ? { apparmorProfile: true } : {}),
-      // Windows: what setup did to the person's Path, kept (step 7 notes it the first time).
-      ...(userPath === undefined ? {} : { userPath }),
-    }
-    const sameRecord = previous !== undefined && canonicalJson(previous) === canonicalJson(record)
-    // Only sockets added to the list: written, and said, but no change to how Fieldbook is set up.
-    const withoutSockets = (entry: InstallRecord): string => canonicalJson({ ...entry, sandbox: entry.sandbox === null ? null : { ...entry.sandbox, extraSockets: [] } })
-    const added = sameRecord || previous === undefined || withoutSockets(previous) !== withoutSockets(record) ? 0 : extraSocketsOf(record.sandbox).length - extraSocketsOf(previous.sandbox).length
-    if (added > 0 && !this.#options.dryRun) {
-      try {
-        await writeInstall(this.#paths.installJson, record)
-      } catch (error) {
-        throw new StepFailed(EXIT.config, `install.json could not be written: ${error instanceof Error ? error.message : String(error)}`)
-      }
-      report.ok(`install.json is as it should be, with ${added === 1 ? 'a socket' : `${added} sockets`} more for the sandbox to hide, from the next command on (${tilde(this.#paths.installJson, env)})`)
-      this.#socketsAdded = added
-    } else if (added > 0) {
-      report.note(`Would add ${added === 1 ? 'a socket' : `${added} sockets`} to those the sandbox hides.`)
-    } else {
-      await this.#write('install.json', sameRecord, 'what is installed, and where', () => writeInstall(this.#paths.installJson, record), this.#paths.installJson)
-    }
-    // The list the sandbox script reads at each command's start, which refuses to run a command without it: there
-    // before anything starts the agent (the supervisor writes it again before each start). Linux's script alone: macOS's
-    // reads none.
-    if (!this.#options.dryRun && record.sandbox !== null && !isSeatbeltRecord(record.sandbox) && !isWindowsSandboxRecord(record.sandbox)) {
-      for (const dropped of await writeSocketsFile(this.#paths, extraSocketsOf(record.sandbox))) this.#log?.line(`   | left out of the list of sockets, not being a path on one line: ${JSON.stringify(dropped)}`)
-    }
+    const record = await this.#recordInstall(computer, core, pin)
 
     const windows = (this.#io.platform ?? process.platform) === 'win32'
     const home = windows ? env['USERPROFILE'] : env['HOME']
@@ -1321,6 +1269,77 @@ class Setup {
     }
     this.#report.ok(`Wrote ${name}: ${what} (${where})`)
     this.#changes.push(`wrote ${name}`)
+  }
+
+  /**
+   * install.json: what is installed, and where (Node, DeepSeek Harness, the core, the sandbox as step 1 and 2 found it,
+   * the folders setup made, the Path), written where it is not already so. Step 5 writes it; --install-only too, before
+   * step 7, so that uninstall knows what is Fieldbook's (on Windows, the sandbox it set up) without a server, and a
+   * later setup that connects reads it and writes it again with what it finds then. Nothing in it names the server.
+   */
+  async #recordInstall(computer: Computer, core: InstalledCore, pin: PinJson): Promise<InstallRecord> {
+    const report = this.#report
+    const env = this.#io.env
+    const previous = await readInstall(this.#paths.installJson).catch(() => undefined)
+    const found = computer.sandbox
+    // The sockets kept before stay, with those found now (socketsToKeep). They are not in the patch but in a file the
+    // sandbox script reads at each command's start (install.ts, socketsFileOf), so one added changes nothing in the
+    // agent's configuration: the agent hides it from its next command, without a restart. macOS's profile reaches no
+    // socket: nothing to keep there.
+    let sandbox: InstallRecord['sandbox']
+    let sandboxProblem: InstallRecord['sandboxProblem']
+    if (isWindowsFinding(found)) {
+      sandbox = found.kind === 'works' && found.record !== undefined ? found.record : null
+      sandboxProblem = sandbox === null ? { kind: 'refused', message: found.why ?? "Fieldbook's sandbox is not set up" } : undefined
+    } else if (isSeatbeltFinding(found)) {
+      ;({ sandbox, sandboxProblem } = seatbeltRecordOf(found, describeSeatbelt(found).headline))
+    } else {
+      const recorded = sandboxRecordOf(found, describeSandbox(found, undefined).headline)
+      sandboxProblem = recorded.sandboxProblem
+      sandbox = recorded.sandbox === null ? null : { ...recorded.sandbox, extraSockets: socketsToKeep(extraSocketsOf(previous?.sandbox ?? null), { sockets: recorded.sandbox.extraSockets, complete: found.socketsComplete }, { keep: true }) }
+    }
+    // The note of the folders setup made (folders.ts), with install.json's copy of it before: outer folders only.
+    const made = onlyOuter(this.#paths, env, [...(previous?.madeFolders ?? []), ...(await readMadeFolders(this.#paths, env)), ...(this.#options.dryRun ? this.#missingAtStart : [])])
+    // Windows: what setup did to the person's Path, from install.json, or the note an install of this version before
+    // it left (it no longer writes one: install.json is there before the Path is changed).
+    const userPath = previous?.userPath ?? (await readUserPathNote(this.#paths))
+    const record: InstallRecord = {
+      version: 1,
+      node: { path: computer.nodePath, version: pin.node.version },
+      dsh: { root: this.#paths.dshDir(pin.dsh.version), version: pin.dsh.version },
+      core: { pin: core.pinDir, guard: core.guard, file: core.file, version: VERSION },
+      sandbox,
+      ...(sandboxProblem === undefined ? {} : { sandboxProblem }),
+      ...(made.length === 0 ? {} : { madeFolders: made }),
+      // Once setup wrote the profile, install.json keeps saying so.
+      ...(this.#wroteApparmor || previous?.apparmorProfile === true ? { apparmorProfile: true } : {}),
+      // Windows: what setup did to the person's Path, kept (step 7 notes it the first time).
+      ...(userPath === undefined ? {} : { userPath }),
+    }
+    const sameRecord = previous !== undefined && canonicalJson(previous) === canonicalJson(record)
+    // Only sockets added to the list: written, and said, but no change to how Fieldbook is set up.
+    const withoutSockets = (entry: InstallRecord): string => canonicalJson({ ...entry, sandbox: entry.sandbox === null ? null : { ...entry.sandbox, extraSockets: [] } })
+    const added = sameRecord || previous === undefined || withoutSockets(previous) !== withoutSockets(record) ? 0 : extraSocketsOf(record.sandbox).length - extraSocketsOf(previous.sandbox).length
+    if (added > 0 && !this.#options.dryRun) {
+      try {
+        await writeInstall(this.#paths.installJson, record)
+      } catch (error) {
+        throw new StepFailed(EXIT.config, `install.json could not be written: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      report.ok(`install.json is as it should be, with ${added === 1 ? 'a socket' : `${added} sockets`} more for the sandbox to hide, from the next command on (${tilde(this.#paths.installJson, env)})`)
+      this.#socketsAdded = added
+    } else if (added > 0) {
+      report.note(`Would add ${added === 1 ? 'a socket' : `${added} sockets`} to those the sandbox hides.`)
+    } else {
+      await this.#write('install.json', sameRecord, 'what is installed, and where', () => writeInstall(this.#paths.installJson, record), this.#paths.installJson)
+    }
+    // The list the sandbox script reads at each command's start, which refuses to run a command without it: there
+    // before anything starts the agent (the supervisor writes it again before each start). Linux's script alone: macOS's
+    // reads none.
+    if (!this.#options.dryRun && record.sandbox !== null && !isSeatbeltRecord(record.sandbox) && !isWindowsSandboxRecord(record.sandbox)) {
+      for (const dropped of await writeSocketsFile(this.#paths, extraSocketsOf(record.sandbox))) this.#log?.line(`   | left out of the list of sockets, not being a path on one line: ${JSON.stringify(dropped)}`)
+    }
+    return record
   }
 
   /** Step 6: the lockdown check, then the agent, then a first question through it. */
@@ -1489,12 +1508,11 @@ class Setup {
     if (changed === 'changed' || changed === 'created') {
       report.ok(`Added ${where} to your PATH: terminals opened from now on find fieldbook`)
       this.#changes.push('added the fieldbook command to your PATH')
-      // Noted in install.json, so that uninstall takes off only what setup put there.
+      // Noted in install.json (written before this step, --install-only too), so that uninstall takes off only what
+      // setup put there.
       const record = await readInstall(this.#paths.installJson).catch(() => undefined)
       const userPath = changed === 'created' ? 'created' : 'added'
-      // No install.json yet (--install-only, the extension's first install): a note, which install.json takes later.
       if (record !== undefined) await writeInstall(this.#paths.installJson, { ...record, userPath }).catch(() => undefined)
-      else await writeUserPathNote(this.#paths, userPath).catch(() => undefined)
     } else report.ok(`${where} is on your PATH`)
     if (!isOnPath(folder, this.#io.env, 'win32')) report.note('This terminal started before that, so it does not find fieldbook by name: open a new one.')
   }
@@ -1502,9 +1520,10 @@ class Setup {
   #finish(): void {
     const report = this.#report
     if (this.#options.dryRun) report.say('\nA dry run: nothing was written or started.')
+    else if (this.#changes.length === 0 && this.#sandboxLeft !== undefined) report.say(`\nNothing changed, and Fieldbook's sandbox is still not set up: ${this.#sandboxLeft}.`)
     else if (this.#changes.length === 0 && this.#socketsAdded > 0) report.say(`\nNothing changed: Fieldbook was already set up like this, but for ${this.#socketsAdded === 1 ? 'a socket' : `${this.#socketsAdded} sockets`} more that the sandbox hides from the next command on.`)
     else if (this.#changes.length === 0) report.say('\nNothing changed: Fieldbook was already set up like this.')
-    else report.say(`\nDone. This run ${this.#changes.join(', ')}.`)
+    else report.say(`\nDone. This run ${this.#changes.join(', ')}.${this.#sandboxLeft === undefined ? '' : ` Fieldbook's sandbox is not set up: ${this.#sandboxLeft}.`}`)
     report.say('Check it at any time with: fieldbook doctor')
   }
 
