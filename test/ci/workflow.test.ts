@@ -350,7 +350,7 @@ describe('the release workflow', () => {
       commit('README.md.extra')
       expect(changes({})).toBe('e2e=true')
       expect(changes({ EVENT: 'pull_request', REF: 'refs/pull/1/merge', BASE_REF: 'main' })).toBe('e2e=true')
-      for (const file of ['shared/src/paths.ts', 'pin/pin.json', 'scripts/setup-folder.mjs', 'test/windows/run.ps1', 'test/macos/run.sh', '.github/workflows/ci.yml', '.github/actions/windows-runner/action.yml', 'extension/src/host/install/firstrun.ts', 'package-lock.json']) {
+      for (const file of ['shared/src/paths.ts', 'pin/pin.json', 'scripts/setup-folder.mjs', 'test/windows/run.ps1', 'test/macos/run.sh', '.github/workflows/ci.yml', '.github/actions/windows-runner/action.yml', 'extension/src/host/install/firstrun.ts', 'extension/src/shared/model.ts', 'package-lock.json']) {
         git('checkout', '-q', '-B', 'other', 'main')
         commit(file)
         expect(changes({}), file).toBe('e2e=true')

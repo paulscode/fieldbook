@@ -13,9 +13,9 @@
 #   a KVM virtual machine on the runner; arm64 runs the checks on an arm64 runner.
 # - changes runs with the light jobs (a few seconds on Ubuntu): whether the end-to-end tests of setup run. They always
 #   run on a push to main, a release and Run workflow; on another branch's push or a fork's pull request, when the
-#   branch changed, since it left main, setup/, shared/, pin/, scripts/, extension/src/host/, test/windows/,
-#   test/macos/, .github/ or the lockfile (its step names the list). Elsewhere macos and windows run all but their
-#   end-to-end steps, and windows-install-only does not run.
+#   branch changed, since it left main, setup/, shared/, pin/, scripts/, extension/src/host/ or shared/,
+#   test/windows/, test/macos/, .github/ or the lockfile (its step names the list). Elsewhere macos and windows run
+#   all but their end-to-end steps, and windows-install-only does not run.
 # - macos runs with the light jobs: on a macOS runner, the macOS sandbox script's tests and its profile enforced by
 #   macOS's own sandbox (shared/test/integration/seatbelt.test.ts: canary writes and reads, connections, other programs),
 #   then, where changes says, setup end to end on the Mac (test/macos/run.sh).
@@ -543,9 +543,9 @@ jobs:
     # Whether the end-to-end tests of setup (windows' and macos' last steps, and windows-install-only) run: always on a
     # push to main, a tag, a release (release.yml's call) and Run workflow; on another branch's push or a pull request,
     # when the branch changed, since it left main, something that can change what setup or the sandbox does (the paths
-    # below: setup and shared code, the pin, the scripts that build the setup folder, the extension's install code the
-    # Windows first run drives, the end-to-end tests themselves, the workflows and actions, the lockfile). The gate reads
-    # its output too: an end-to-end test it says is needed must have run.
+    # below: setup and shared code, the pin, the scripts that build the setup folder, the extension's host and shared
+    # code the Windows first run and held tests drive, the end-to-end tests themselves, the workflows and actions, the
+    # lockfile). The gate reads its output too: an end-to-end test it says is needed must have run.
     if: >-
       (github.event_name == 'push') ||
       (github.event_name == 'workflow_dispatch' && (inputs.windows || inputs.macos)) ||
@@ -572,7 +572,7 @@ jobs:
           # setup (Windows and macOS) must run. A push to main, a tag, a release's call (REQUIRED set) and Run workflow
           # always run them; a pull request and another branch's push, when the branch changed one of these paths
           # since it left main (all its commits, not only the last push's).
-          relevant='^(setup/|shared/|pin/|scripts/|test/windows/|test/macos/|\.github/|extension/src/host/|package\.json$|package-lock\.json$|tsconfig[^/]*\.json$)'
+          relevant='^(setup/|shared/|pin/|scripts/|test/windows/|test/macos/|\.github/|extension/src/host/|extension/src/shared/|package\.json$|package-lock\.json$|tsconfig[^/]*\.json$)'
           if [ -n "$REQUIRED" ] || [ "$EVENT" = workflow_dispatch ] || [ "$REF" = refs/heads/main ] || [[ $REF == refs/tags/* ]]; then
             e2e=true; why="$EVENT of $REF"
           else
