@@ -49,6 +49,12 @@ export const WINDOWS_SANDBOX_GROUP = 'fieldbook-sandboxes'
 /** What dsh looks for in a command's error output to tell that the runner, not the command, failed. */
 export const WINDOWS_FAILURE_SIGNATURES: readonly string[] = ['fieldbook-sandbox: ']
 
+/**
+ * The folder in the supervisor's markers' folder (accessMarkersDir) where the runner leaves a note of each failure, which
+ * the supervisor moves to its log (WindowsProjectAccess.collectRunnerNotes). The runner's RUNNER_NOTES_NAME.
+ */
+export const WINDOWS_RUNNER_NOTES_NAME = 'runner-notes'
+
 /** The runner's file name, where the core installs it (windowsRunnerPath). */
 export const WINDOWS_RUNNER_NAME = 'fieldbook-sandbox.mjs'
 

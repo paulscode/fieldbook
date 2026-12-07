@@ -9,6 +9,9 @@ export declare const PROFILE_VARIABLES: readonly string[]
 export declare const UNSET_VARIABLES: readonly string[]
 export declare const PROXY_URL_VARIABLES: readonly string[]
 export declare const PROXY_USER: string
+export declare const SECOND_STAGE_START_MS: number
+export declare const STATUS_DLL_INIT_FAILED: number
+export declare const RUNNER_NOTES_NAME: string
 export declare class RunnerError extends Error {}
 export interface RunnerOptions {
   account: string
@@ -27,6 +30,7 @@ export interface Stage2Payload {
   environment: Record<string, string>
   sids: string[]
   stdin: string | null
+  started: string
 }
 export declare function isPlainWindowsPath(path: unknown): boolean
 export declare function decodeOptions(text: unknown): RunnerOptions
@@ -52,7 +56,23 @@ export declare function commandEnvironment(
 ): Record<string, string>
 export declare function stage2Environment(personal: Record<string, string | undefined>): Record<string, string>
 export declare function encodePayload(payload: object): Buffer
+export declare function handlesLine(stdin: string | null, started: string): Buffer
+export declare function pipeQuota(instructions: Uint8Array): number
 export declare function readPayload(bytes: Uint8Array): Stage2Payload
+export declare function watchSecondStage(facts: {
+  waitExit: (ms: number) => boolean
+  exitCode: () => number
+  commandStarted: () => boolean
+  stop: () => void
+  now?: () => number
+  limitMs?: number
+  sliceMs?: number
+}): number
+export declare function noteFailure(
+  dir: string,
+  message: string,
+  facts?: { write?: (file: string, text: string, options: { flag: string }) => void; made?: (folder: string, options: { recursive: boolean }) => void; now?: () => number },
+): void
 export declare function windowsPowerShell(systemRoot: string): string
 export declare function choosePowerShell(command: readonly string[], facts: { systemRoot: string; readable: (file: string) => boolean }): string[]
 export declare function profileVariables(facts: { home: string; temp: string; user: string; domain: string }): Record<string, string>

@@ -12,17 +12,24 @@
 //    the command does not run); each folder the command may write in must be ready, as the supervisor's marker for it
 //    says (shared/src/windows/project-access.ts: granted to the sandbox, labelled Low, each `.git` and protected name
 //    denied, looked through again since the last turn), and the command waits while it is not; the account's password is read from the file the person's own process kept it in with
-//    DPAPI (CryptUnprotectData: only the person's account can read it back); a desktop for the second stage is made in
-//    the window station Windows names after the person's logon (not the one on the screen), for the person and the
-//    sandbox accounts' group; a job that kills everything in it when this program ends, with the user-interface limits
-//    Chromium's sandbox uses; and the second stage is started as the account (CreateProcessWithLogonW: Secondary Logon,
-//    one interactive logon of the account per command) in the system folder, suspended, put in the job, then let run,
-//    with this program's own standard handles.
+//    DPAPI (CryptUnprotectData: only the person's account can read it back); a window station and desktop for the
+//    second stage are made, new, in a logon session of their own (not the one on the screen, and not the person's own
+//    logon session's station, which another program may have made first: Chromium's sandbox, in VS Code and Edge, does,
+//    with no room for the sandbox in it, and a second stage put there could not start), for the person and the account,
+//    at Medium integrity (nothing a command could change); a job that kills everything in it when this program ends,
+//    with the user-interface limits Chromium's sandbox uses; and the second stage is started as the account
+//    (CreateProcessWithLogonW: Secondary Logon, one interactive logon of the account per command) in the system folder,
+//    suspended. Its instructions are in its pipe already, all of them (the pipe holds them: nothing waits on the second
+//    stage to read); while it is suspended, Windows is told to show no error dialog for it (one would wait for a click
+//    on the person's screen), it is given the command's standard input and an event to set once the command has
+//    started, and put in the job; then it runs, with this program's own standard handles. If it ends before it starts
+//    the command, or has not started it within SECOND_STAGE_START_MS, the command fails at once, saying why; with the
+//    supervisor's markers' folder, that is noted there for the supervisor's log as well.
 // 2. In the second stage, as the account (this same file, `--stage2`), which holds the account's unrestricted token
 //    and so must stay out of the command's reach: a window station and desktop of the command's own (named after this
-//    logon, for this logon alone), a temp folder of its own in the account's profile (for this logon alone), then its
-//    own process and threads are left to SYSTEM (OWNER RIGHTS: read only, so that the account's implicit rights as
-//    owner give nothing), and the command's token is made from its own:
+//    logon, made new or not at all, for this logon alone), a temp folder of its own in the account's profile (for this
+//    logon alone), then its own process and threads are left to SYSTEM (OWNER RIGHTS: read only, so that the account's
+//    implicit rights as owner give nothing), and the command's token is made from its own:
 //    - WRITE_RESTRICTED, with restricting SIDs the account's own, this logon's, Everyone and the SID of each folder dsh
 //      lets commands write in (projectWriteSid). A write needs an entry for one of those as well as the account's own
 //      access. Projects are granted (W3) to the sandbox accounts' group, for the account's own check, and to the
@@ -45,9 +52,10 @@
 //    command's temp folder (the account's profile is read-only to commands: setup's elevated step sees to it). A pwsh.exe the account
 //    cannot read (one in the person's profile, a Store alias) becomes Windows PowerShell 5.1. Then the command runs
 //    with that token (CreateProcessAsUser, inheriting its standard handles and no other), in a job of the second
-//    stage's own nested in the runner's, on its own desktop. When it ends, whatever it left running is ended, and its
-//    temp folder removed as the command's own token (impersonated), so that no link it left there leads the second
-//    stage anywhere the command could not go.
+//    stage's own nested in the runner's, on its own desktop, with Windows' error dialogs off (as Node has them for
+//    itself, and a program inherits). When it ends, whatever it left running is ended, and its temp folder removed as
+//    the command's own token (impersonated), so that no link it left there leads the second stage anywhere the command
+//    could not go. A command Windows could not start (0xC0000142) is said to be one.
 //
 // The command's exit code comes back through both stages. When either fails before the command runs, it says so on
 // standard error after "fieldbook-sandbox: ", which is the failure signature dsh is given, and ends with 127.
@@ -57,7 +65,7 @@
 // up once by setup's elevated step (W2).
 import { Buffer } from 'node:buffer'
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync } from 'node:fs'
+import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir, userInfo } from 'node:os'
 import { win32 } from 'node:path'
@@ -81,6 +89,21 @@ export const PAYLOAD_VARIABLE = 'FIELDBOOK_SANDBOX_STAGE2_'
 
 /** The most the second stage reads of its instructions. */
 const PAYLOAD_LIMIT = 16 * 1024 * 1024
+
+/** Room in the second stage's pipe, beyond its instructions, for the line with the handles. */
+const STDIN_LINE_ROOM = 64
+
+/**
+ * How long the second stage has to start the command: it reads its instructions, makes a window station, a temp folder
+ * and a token, and starts it (well under a second, measured). Past this, it is taken to be stuck, and ended.
+ */
+export const SECOND_STAGE_START_MS = 60_000
+
+/** Windows' status for a program it could not start: a DLL's initialisation failed (user32's, without a desktop). */
+export const STATUS_DLL_INIT_FAILED = 0xc0000142
+
+/** The folder, in the supervisor's markers' folder, where the runner leaves a note of each failure for its log. */
+export const RUNNER_NOTES_NAME = 'runner-notes'
 
 /** Windows' limit on a command line, in UTF-16 units, its NUL included. */
 const COMMAND_LINE_LIMIT = 32767
@@ -428,32 +451,58 @@ export function stage2Environment(personal) {
   return environment
 }
 
-/** The second stage's instructions as the runner writes them into its pipe: JSON, in UTF-8. */
+/**
+ * The second stage's instructions as the runner writes them into its pipe, before the second stage exists: one line of
+ * JSON, in UTF-8 (JSON.stringify writes no line break of its own).
+ */
 export function encodePayload(payload) {
-  return Buffer.from(JSON.stringify(payload), 'utf8')
+  return Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8')
 }
 
 /**
- * The second stage's instructions, read from what came through its pipe, checked; or a RunnerError. `stdin` is the
- * command's standard input as the runner put it in the second stage (a handle's value, in decimal), or null.
+ * The line after the instructions, written once the second stage exists, with two handles the runner put in it, by
+ * value, in decimal: the command's standard input (`-` for none), and an event the second stage sets once the command
+ * has started.
+ */
+export function handlesLine(stdin, started) {
+  return Buffer.from(`${stdin === null ? '-' : stdin} ${started}\n`, 'utf8')
+}
+
+/** The size of the second stage's pipe: its instructions and the line after them fit, so writing them never waits. */
+export function pipeQuota(instructions) {
+  return instructions.length + STDIN_LINE_ROOM
+}
+
+/**
+ * The second stage's instructions, read from what came through its pipe (the instructions' line, then the handles'),
+ * checked; or a RunnerError. `stdin` and `started` are handles' values in decimal; `stdin` may be null.
  */
 export function readPayload(bytes) {
   let payload
+  let stdin
+  let started
   try {
-    payload = JSON.parse(Buffer.from(bytes).toString('utf8'))
+    const text = Buffer.from(bytes).toString('utf8')
+    const lines = text.endsWith('\n') ? text.slice(0, -1).split('\n') : []
+    if (lines.length !== 2) throw new Error('not two lines')
+    payload = JSON.parse(lines[0])
+    const handles = lines[1].split(' ')
+    if (handles.length !== 2) throw new Error('not two handles')
+    stdin = handles[0] === '-' ? null : handles[0]
+    started = handles[1]
   } catch {
     fail('the second stage was given no instructions it can read, so the command was not run')
   }
-  const { v, koffi, cwd, command, environment: commandEnv, sids, stdin } = payload ?? {}
+  const { v, koffi, cwd, command, environment: commandEnv, sids } = payload ?? {}
   const strings = (list) => Array.isArray(list) && list.every((each) => typeof each === 'string')
   if (
     v !== 1 || !isPlainWindowsPath(koffi) || !isPlainWindowsPath(cwd) || !strings(command) || command.length === 0 || !strings(sids) || !sids.every(isSid) ||
     commandEnv === null || typeof commandEnv !== 'object' || Array.isArray(commandEnv) || !Object.values(commandEnv).every((value) => typeof value === 'string') ||
-    !(stdin === null || (typeof stdin === 'string' && /^[1-9][0-9]{0,19}$/.test(stdin)))
+    !(stdin === null || /^[1-9][0-9]{0,19}$/.test(stdin)) || !/^[1-9][0-9]{0,19}$/.test(started)
   ) {
     fail('the second stage was given instructions it does not know, so the command was not run')
   }
-  return { koffi, cwd, command, environment: commandEnv, sids, stdin }
+  return { koffi, cwd, command, environment: commandEnv, sids, stdin, started }
 }
 
 /** Windows PowerShell 5.1, always there, which a pwsh.exe the account cannot read is replaced with. */
@@ -507,6 +556,7 @@ export function cacheVariables(temp) {
 
 const INFINITE = 0xffffffff
 const WAIT_OBJECT_0 = 0
+const WAIT_TIMEOUT = 0x102
 const CREATE_SUSPENDED = 0x4
 const CREATE_UNICODE_ENVIRONMENT = 0x400
 const EXTENDED_STARTUPINFO_PRESENT = 0x80000
@@ -527,6 +577,17 @@ const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 const JOB_OBJECT_UILIMIT_ALL = 0xff
 const JOB_OBJECT_UILIMIT_DESKTOP = 0x40
 const WINSTA_ALL_ACCESS = 0x37f
+// CreateWindowStation: fail rather than open one of that name that is there already.
+const CWF_CREATE_ONLY = 0x1
+const ERROR_ALREADY_EXISTS = 183
+const LOGON32_LOGON_NEW_CREDENTIALS = 9
+const LOGON32_PROVIDER_WINNT50 = 3
+// NtSetInformationProcess's class for the error mode SetErrorMode sets, and the value it stores for
+// SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX (the first bit is stored the other way round:
+// set means "show critical errors"). A process Secondary Logon makes has 1: every dialog shown.
+const ProcessDefaultHardErrorMode = 12
+const QUIET_HARD_ERROR_MODE = 0x8002
+const QUIET_ERROR_MODE = 0x8003
 const UOI_NAME = 2
 const GENERIC_ALL = 0x10000000
 const TOKEN_ASSIGN_PRIMARY = 0x1
@@ -580,6 +641,9 @@ export function bindings(koffiFolder) {
   return {
     koffi,
     GetLastError: fn(kernel32, 'GetLastError', U, []),
+    SetErrorMode: fn(kernel32, 'SetErrorMode', U, [U]),
+    NtSetInformationProcess: koffi.load('ntdll.dll').func('__stdcall', 'NtSetInformationProcess', 'int32', [P, U, P, U]),
+    LogonUserW: fn(advapi32, 'LogonUserW', I, [S, S, S, U, U, P]),
     CloseHandle: fn(kernel32, 'CloseHandle', I, [P]),
     LocalFree: fn(kernel32, 'LocalFree', P, [P]),
     GetStdHandle: fn(kernel32, 'GetStdHandle', P, [I]),
@@ -601,6 +665,8 @@ export function bindings(koffiFolder) {
     Thread32Next: fn(kernel32, 'Thread32Next', I, [P, P]),
     OpenThread: fn(kernel32, 'OpenThread', P, [U, I, U]),
     CreatePipe: fn(kernel32, 'CreatePipe', I, [P, P, P, U]),
+    CreateEventW: fn(kernel32, 'CreateEventW', P, [P, I, I, P]),
+    SetEvent: fn(kernel32, 'SetEvent', I, [P]),
     DuplicateHandle: fn(kernel32, 'DuplicateHandle', I, [P, P, P, P, U, I, U]),
     WriteFile: fn(kernel32, 'WriteFile', I, [P, P, U, P, P]),
     InitializeProcThreadAttributeList: fn(kernel32, 'InitializeProcThreadAttributeList', I, [P, U, U, P]),
@@ -814,36 +880,71 @@ function objectName(native, handle) {
 }
 
 /**
- * A desktop in the window station Windows names after this process's logon session (no name given, as Chromium's
- * sandbox does: a person who is not an administrator may not name a new one, measured: error 5), made with `sddl`
- * whether the station is new or not, and a desktop of its own in it, named at random. The station's own security is
- * set only when this call makes it; it is given `sddl` too.
- * @returns the name for STARTUPINFO, and a function that closes both handles.
+ * A window station made new, and a desktop of its own in it, named at random, both made with `sddl`. The station is
+ * the one Windows names after a logon session (no name given, as Chromium's sandbox does: a person who is not an
+ * administrator may not name a new one, measured: error 5), made new or not at all (CWF_CREATE_ONLY): one there already
+ * is another program's, with its own security. With `freshLogon`, the logon session is one made for it alone (a
+ * NEW_CREDENTIALS logon of the person's own, no password checked, impersonated while the station is made, kept until
+ * close): the person's own logon session's station is often taken already, by Chromium's sandbox in VS Code and Edge
+ * (measured on a signed-in desktop: Service-0x0-<the person's logon>$ there while VS Code runs).
+ * @returns the name for STARTUPINFO, and a function that closes both handles (and the logon's).
  */
-function desktopApart(native, sddl, what) {
+function desktopApart(native, sddl, what, { freshLogon = false } = {}) {
   const descriptor = securityDescriptor(native, sddl)
+  let logon = null
+  let station = null
   try {
     const attributes = securityAttributes(descriptor)
-    const station = native.CreateWindowStationW(null, 0, WINSTA_ALL_ACCESS, attributes)
-    if (station === null) fail(`${what} cannot be made (CreateWindowStationW, Windows error ${String(native.GetLastError())}), so the command was not run`)
+    if (freshLogon) {
+      const out = Buffer.alloc(8)
+      if (native.LogonUserW(NAME, '.', '', LOGON32_LOGON_NEW_CREDENTIALS, LOGON32_PROVIDER_WINNT50, out) === 0) fail(`${what} cannot be made (LogonUserW, Windows error ${String(native.GetLastError())}), so the command was not run`)
+      logon = pointerAt(out)
+      if (native.ImpersonateLoggedOnUser(logon) === 0) fail(`${what} cannot be made (ImpersonateLoggedOnUser, Windows error ${String(native.GetLastError())}), so the command was not run`)
+    }
+    let error
+    try {
+      station = native.CreateWindowStationW(null, CWF_CREATE_ONLY, WINSTA_ALL_ACCESS, attributes)
+      error = native.GetLastError()
+    } finally {
+      // Never go on as another logon: this thread is the one everything else runs on.
+      if (logon !== null && native.RevertToSelf() === 0) process.exit(FAILURE_STATUS)
+    }
+    if (station === null) {
+      const taken = error === ERROR_ALREADY_EXISTS ? ': that logon has a window station already, which is not Fieldbook\'s' : ''
+      fail(`${what} cannot be made (CreateWindowStationW, Windows error ${String(error)}${taken}), so the command was not run`)
+    }
     const name = `fieldbook-${randomBytes(6).toString('hex')}`
     const previous = native.GetProcessWindowStation()
-    if (native.SetProcessWindowStation(station) === 0) {
-      const error = native.GetLastError()
-      native.CloseWindowStation(station)
-      fail(`${what} cannot be made (SetProcessWindowStation, Windows error ${String(error)}), so the command was not run`)
-    }
+    if (native.SetProcessWindowStation(station) === 0) fail(`${what} cannot be made (SetProcessWindowStation, Windows error ${String(native.GetLastError())}), so the command was not run`)
     const desktop = native.CreateDesktopW(name, null, null, 0, GENERIC_ALL, attributes)
-    const error = native.GetLastError()
+    const desktopError = native.GetLastError()
     native.SetProcessWindowStation(previous)
-    if (desktop === null) {
-      native.CloseWindowStation(station)
-      fail(`${what} cannot be made (CreateDesktopW, Windows error ${String(error)}), so the command was not run`)
+    if (desktop === null) fail(`${what} cannot be made (CreateDesktopW, Windows error ${String(desktopError)}), so the command was not run`)
+    const made = { station, desktop, logon }
+    station = null
+    logon = null
+    return {
+      name: `${objectName(native, made.station)}\\${name}`,
+      close: () => {
+        native.CloseDesktop(made.desktop)
+        native.CloseWindowStation(made.station)
+        if (made.logon !== null) native.CloseHandle(made.logon)
+      },
     }
-    return { name: `${objectName(native, station)}\\${name}`, close: () => (native.CloseDesktop(desktop), native.CloseWindowStation(station)) }
   } finally {
+    if (station !== null) native.CloseWindowStation(station)
+    if (logon !== null) native.CloseHandle(logon)
     native.LocalFree(descriptor)
   }
+}
+
+/** The logon SID in a token's groups, as text. */
+function logonSidOf(native, token) {
+  const groups = tokenInformation(native, token, TokenGroups)
+  for (let index = 0, count = groups.readUInt32LE(0); index < count; index += 1) {
+    if ((groups.readUInt32LE(8 + index * 16 + 8) & SE_GROUP_LOGON_ID) >>> 0 === SE_GROUP_LOGON_ID) return sidText(native, pointerAt(groups, 8 + index * 16))
+  }
+  return fail("the sandbox account's logon has no logon SID, so the command was not run")
 }
 
 /**
@@ -898,10 +999,63 @@ function writeAll(native, handle, bytes) {
   }
 }
 
+/** A process's exit code as Windows writes it (0xC0000142 rather than -1073741502). */
+function hexStatus(code) {
+  return `0x${(code >>> 0).toString(16).toUpperCase().padStart(8, '0')}`
+}
+
+/**
+ * Waits for the second stage: until it has started the command (`commandStarted`), at most `limitMs`, then for as long
+ * as it runs. One that ends before it starts the command fails the command at once, saying why (one that failed of its
+ * own accord, with 127, said so itself, on the same error output); one that has not started it in time is ended
+ * (`stop`), and the command fails. Never waits on anything else of the second stage's.
+ * @param waitExit (ms) whether the second stage has ended, waiting at most that long (INFINITE: until it does).
+ * @returns the second stage's exit code: the command's.
+ */
+export function watchSecondStage({ waitExit, exitCode, commandStarted, stop, now = Date.now, limitMs = SECOND_STAGE_START_MS, sliceMs = 250 }) {
+  const started = now()
+  while (!commandStarted()) {
+    if (waitExit(sliceMs)) {
+      const code = exitCode()
+      if (commandStarted() || code === FAILURE_STATUS) return code
+      const why = (code >>> 0) === STATUS_DLL_INIT_FAILED ? ': Windows could not start it, as when a program may not use the window station or desktop it is given' : ''
+      fail(`the sandbox's second stage ended before it started the command (exit code ${hexStatus(code)}${why}), so the command was not run`)
+    }
+    if (now() - started >= limitMs) {
+      stop()
+      fail(`the sandbox's second stage did not start the command within ${String(Math.round(limitMs / 1000))} seconds, so it was ended and the command was not run`)
+    }
+  }
+  waitExit(INFINITE)
+  return exitCode()
+}
+
+/** Leaves a note of a failure in the supervisor's markers' folder, which the supervisor moves to its log. Best effort. */
+export function noteFailure(dir, message, { write = writeFileSync, made = mkdirSync, now = Date.now } = {}) {
+  try {
+    const folder = win32.join(dir, RUNNER_NOTES_NAME)
+    made(folder, { recursive: true })
+    write(win32.join(folder, `${String(now())}-${randomBytes(4).toString('hex')}.txt`), `${message.replace(/[\r\n]+/g, ' ').slice(0, 2000)}\n`, { flag: 'wx' })
+  } catch {
+    // The command's own error output says it anyway.
+  }
+}
+
 /** The first stage: as the person. @returns the command's exit code. */
 export function runner(argv, { environment = process.env, cwd = process.cwd(), script = fileURLToPath(import.meta.url) } = {}) {
   const [encoded, ...rest] = argv
   const options = decodeOptions(encoded)
+  try {
+    const code = firstStage(options, rest, { environment, cwd, script })
+    if (code === FAILURE_STATUS && options.access !== undefined) noteFailure(options.access.dir, "the sandbox's second stage failed before the command ran (exit code 127; what it said is in the command's error output)")
+    return code
+  } catch (error) {
+    if (options.access !== undefined) noteFailure(options.access.dir, error instanceof Error ? error.message : String(error))
+    throw error
+  }
+}
+
+function firstStage(options, rest, { environment, cwd, script }) {
   const { writable, command } = parseDshArguments(rest)
   if (!isPlainWindowsPath(cwd)) fail("the command's folder is not a plain absolute path, so the command was not run")
   if (!isPlainWindowsPath(script)) fail("the runner's own path is not a plain absolute path, so the command was not run")
@@ -920,6 +1074,8 @@ export function runner(argv, { environment = process.env, cwd = process.cwd(), s
     sids: writable.map(projectWriteSid),
   }
   commandLine(command)
+  const instructions = encodePayload(payload)
+  if (pipeQuota(instructions) > PAYLOAD_LIMIT) fail('the command and its environment are more than the sandbox passes on, so the command was not run')
   const systemRoot = lookup(environment, 'SystemRoot') ?? 'C:\\Windows'
   const native = bindings(options.koffi)
   const token = processToken(native, TOKEN_QUERY)
@@ -929,68 +1085,97 @@ export function runner(argv, { environment = process.env, cwd = process.cwd(), s
   } finally {
     native.CloseHandle(token)
   }
-  localSid(native, options.account, SidTypeUser)
-  const group = localSid(native, options.group, SidTypeAlias)
+  const account = localSid(native, options.account, SidTypeUser)
+  localSid(native, options.group, SidTypeAlias)
   const password = readPassword(native, options.passwordFile)
   let desktop
   let job
+  let pipeRead = null
+  let pipeWrite = null
+  let child = null
+  let startedEvent = null
   try {
-    // The second stage's own desktop, apart from the person's: only the second stage of each command runs on it, as
-    // either account (the group), never a command (whose restricted token does not carry the group).
-    desktop = desktopApart(native, `D:P(A;;GA;;;${person})(A;;GA;;;${group})(A;;GA;;;SY)S:(ML;;NW;;;LW)`, "a desktop apart from yours for the sandbox")
+    // The second stage's own window station and desktop, apart from the person's and from any other program's: for the
+    // person (who makes them) and the account the second stage runs as (its logon SID is not known before it exists, and
+    // its token cannot be read then: measured, error 5). No label: Medium, so that a command, at Low integrity, may
+    // change nothing there.
+    desktop = desktopApart(native, `D:P(A;;GA;;;${person})(A;;GA;;;${account})(A;;GA;;;SY)`, 'a window station and desktop apart from yours for the sandbox', { freshLogon: true })
     job = killingJob(native, { ui: true })
+    // Set by the second stage once the command has started (manual reset, unnamed).
+    startedEvent = check(native, 'CreateEventW', native.CreateEventW(null, 1, 0, null))
     const stage2Line = wide(commandLine([options.node, script, STAGE2], LOGON_COMMAND_LINE_LIMIT))
     const block = environmentBlock(stage2Environment(environment))
     const desktopName = addressed(native, wide(desktop.name))
-    // The second stage's standard input is a pipe its instructions come through; its output and errors are the runner's.
+    // The second stage's standard input is a pipe its instructions come through, big enough to hold them and the line
+    // after: both are written without anyone reading, so nothing here ever waits on the second stage but its exit.
     const ends = Buffer.alloc(16)
-    check(native, 'CreatePipe', native.CreatePipe(ends, ends.subarray(8), null, 0))
-    const pipeRead = pointerAt(ends, 0)
-    let pipeWrite = pointerAt(ends, 8)
+    check(native, 'CreatePipe', native.CreatePipe(ends, ends.subarray(8), null, pipeQuota(instructions)))
+    pipeRead = pointerAt(ends, 0)
+    pipeWrite = pointerAt(ends, 8)
+    writeAll(native, pipeWrite, instructions)
     const [stdin, stdout, stderr] = standardHandles(native)
     const info = startupInfo(desktopName, [pipeRead, stdout, stderr])
     const processInfo = Buffer.alloc(24)
-    let child
+    // Started in the system folder, not the project: nothing of the command's choosing is near it.
+    const started = native.CreateProcessWithLogonW(
+      options.account, '.', password, LOGON_WITH_PROFILE, options.node, stage2Line,
+      CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, block, win32.join(systemRoot, 'System32'), info, processInfo,
+    )
+    const error = native.GetLastError()
+    password.fill(0)
+    void desktopName.buffer.length
+    native.CloseHandle(pipeRead)
+    pipeRead = null
+    if (started === 0) fail(`the sandbox account cannot start the command (CreateProcessWithLogonW, Windows error ${String(error)}), so the command was not run`)
+    child = pointerAt(processInfo, 0)
+    const thread = pointerAt(processInfo, 8)
     try {
-      // Started in the system folder, not the project: nothing of the command's choosing is near it.
-      const started = native.CreateProcessWithLogonW(
-        options.account, '.', password, LOGON_WITH_PROFILE, options.node, stage2Line,
-        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, block, win32.join(systemRoot, 'System32'), info, processInfo,
-      )
-      const error = native.GetLastError()
-      password.fill(0)
-      void desktopName.buffer.length
-      if (started === 0) fail(`the sandbox account cannot start the command (CreateProcessWithLogonW, Windows error ${String(error)}), so the command was not run`)
-      child = pointerAt(processInfo, 0)
-      const thread = pointerAt(processInfo, 8)
-      // The command's standard input, given to the second stage as a handle of its own, by value in its instructions.
-      let remote = null
-      if (stdin !== null) {
+      // No error dialog for it, on the person's screen, waiting for a click: a failure is the command's, said at once.
+      const mode = Buffer.alloc(4)
+      mode.writeUInt32LE(QUIET_HARD_ERROR_MODE, 0)
+      const status = native.NtSetInformationProcess(child, ProcessDefaultHardErrorMode, mode, 4)
+      if (status !== 0) fail(`the second stage's error mode cannot be set (status ${hexStatus(status)}), so the command was not run`)
+      // The command's standard input and the event, given to the second stage as handles of its own, by value, on the
+      // line after its instructions.
+      const give = (handle, what) => {
         const out = Buffer.alloc(8)
-        if (native.DuplicateHandle(native.GetCurrentProcess(), stdin, child, out, 0, 0, DUPLICATE_SAME_ACCESS) === 0) {
-          const duplicateError = native.GetLastError()
-          native.TerminateProcess(child, FAILURE_STATUS)
-          native.CloseHandle(thread)
-          fail(`the command's standard input cannot be given to it (Windows error ${String(duplicateError)}), so it was not run`)
-        }
-        remote = String(out.readBigUInt64LE(0))
+        if (native.DuplicateHandle(native.GetCurrentProcess(), handle, child, out, 0, 0, DUPLICATE_SAME_ACCESS) === 0) fail(`${what} cannot be given to the second stage (Windows error ${String(native.GetLastError())}), so the command was not run`)
+        return String(out.readBigUInt64LE(0))
       }
-      try {
-        startInJob(native, job, child, thread, 'the second stage')
-      } finally {
-        native.CloseHandle(thread)
-      }
-      writeAll(native, pipeWrite, encodePayload({ ...payload, stdin: remote }))
-    } finally {
-      native.CloseHandle(pipeRead)
-      if (pipeWrite !== null) native.CloseHandle(pipeWrite)
+      const remote = stdin === null ? null : give(stdin, "the command's standard input")
+      writeAll(native, pipeWrite, handlesLine(remote, give(startedEvent, 'the event it says the command started with')))
+      native.CloseHandle(pipeWrite)
       pipeWrite = null
+      startInJob(native, job, child, thread, 'the second stage')
+    } catch (failure) {
+      native.TerminateProcess(child, FAILURE_STATUS)
+      throw failure
+    } finally {
+      native.CloseHandle(thread)
     }
-    const code = waitFor(native, child)
-    native.CloseHandle(child)
-    return code
+    const runningJob = job
+    const event = startedEvent
+    return watchSecondStage({
+      waitExit: (ms) => {
+        const result = native.WaitForSingleObject(child, ms)
+        if (result === WAIT_OBJECT_0) return true
+        if (result === WAIT_TIMEOUT) return false
+        return fail(`waiting for the command failed (Windows error ${String(native.GetLastError())})`)
+      },
+      exitCode: () => {
+        const code = Buffer.alloc(4)
+        check(native, 'GetExitCodeProcess', native.GetExitCodeProcess(child, code))
+        return code.readInt32LE(0)
+      },
+      commandStarted: () => native.WaitForSingleObject(event, 0) === WAIT_OBJECT_0,
+      stop: () => native.TerminateJobObject(runningJob, FAILURE_STATUS),
+    })
   } finally {
     password.fill(0)
+    if (pipeRead !== null) native.CloseHandle(pipeRead)
+    if (pipeWrite !== null) native.CloseHandle(pipeWrite)
+    if (child !== null) native.CloseHandle(child)
+    if (startedEvent !== null) native.CloseHandle(startedEvent)
     if (job !== undefined) native.CloseHandle(job)
     desktop?.close()
   }
@@ -1121,22 +1306,19 @@ function readInstructions() {
 export function stage2() {
   const payload = readPayload(readInstructions())
   const native = bindings(payload.koffi)
+  // Windows' error dialogs off, for this process and the command, which inherits it: as Node has them for itself, and
+  // the runner had them for this one before it ran (a dialog would wait for a click on the person's screen).
+  native.SetErrorMode(QUIET_ERROR_MODE)
   const token = processToken(native, TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT)
   let restricted
   let desktop
   let job
   let temp
   try {
-    const groups = tokenInformation(native, token, TokenGroups)
-    let logonPointer
-    for (let index = 0, count = groups.readUInt32LE(0); index < count; index += 1) {
-      if ((groups.readUInt32LE(8 + index * 16 + 8) & SE_GROUP_LOGON_ID) >>> 0 === SE_GROUP_LOGON_ID) logonPointer = pointerAt(groups, 8 + index * 16)
-    }
-    if (logonPointer === undefined) fail("the sandbox account's logon has no logon SID, so the command was not run")
-    const logon = sidText(native, logonPointer)
+    const logon = logonSidOf(native, token)
     const user = userOf(native, token)
-    // The command's own window station (Windows names it after this logon, which is the command's alone) and desktop,
-    // for this logon only, at Low integrity so that the command can use them.
+    // The command's own window station (Windows names it after this logon, which is the command's alone: made new, or
+    // the command does not run) and desktop, for this logon only, at Low integrity so that the command can use them.
     desktop = desktopApart(native, `D:P(A;;GA;;;${logon})(A;;GA;;;SY)(A;;RC;;;OW)S:(ML;;NW;;;LW)`, "the command's own desktop")
     // The command's temp folder, in the account's profile (whose folders the command cannot change: they are not Low),
     // for this logon alone, at Low integrity, and with no implicit rights for the owner (the account).
@@ -1215,8 +1397,13 @@ export function stage2() {
     } finally {
       native.CloseHandle(thread)
     }
+    // The runner waits for this, at most SECOND_STAGE_START_MS, before it waits for the command.
+    const started = BigInt(payload.started)
+    native.SetEvent(started)
+    native.CloseHandle(started)
     const code = waitFor(native, child)
     native.CloseHandle(child)
+    if (code >>> 0 === STATUS_DLL_INIT_FAILED) fail(`the command could not start: Windows ended it with ${hexStatus(code)} before it ran (a DLL could not initialise, as when a program may not use the desktop the sandbox gives it)`)
     return code
   } finally {
     // What the command left running goes before its temp folder does.

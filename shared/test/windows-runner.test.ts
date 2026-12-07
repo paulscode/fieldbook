@@ -6,12 +6,13 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
   choosePowerShell, commandEnvironment, commandLine, decodeOptions, environmentBlock, FAILURE_STATUS, isPlainWindowsPath, isSid,
-  cacheVariables, encodePayload, NAME, PAYLOAD_VARIABLE, parseDshArguments, profileVariables, projectWriteSid as runnerProjectSid, quoteArgument, readPayload, readProxy,
-  readAccess, runner, RunnerError, stage2Environment, waitForAccess, windowsPowerShell,
+  cacheVariables, encodePayload, handlesLine, NAME, noteFailure, PAYLOAD_VARIABLE, parseDshArguments, pipeQuota, profileVariables, projectWriteSid as runnerProjectSid,
+  quoteArgument, readPayload, readProxy, readAccess, runner, RUNNER_NOTES_NAME, RunnerError, SECOND_STAGE_START_MS, STATUS_DLL_INIT_FAILED, stage2Environment,
+  waitForAccess, watchSecondStage, windowsPowerShell,
 } from '../windows/fieldbook-sandbox.mjs'
 import {
-  isWindowsRunner, projectWriteSid, WINDOWS_FAILURE_SIGNATURES, WINDOWS_RUNNER_NAME, windowsKoffiFolder, windowsRunnerArgument, windowsRunnerCommand,
-  windowsRunnerPath, windowsSandboxAccounts,
+  isWindowsRunner, projectWriteSid, WINDOWS_FAILURE_SIGNATURES, WINDOWS_RUNNER_NAME, WINDOWS_RUNNER_NOTES_NAME, windowsKoffiFolder, windowsRunnerArgument,
+  windowsRunnerCommand, windowsRunnerPath, windowsSandboxAccounts,
 } from '../src/windows/runner.ts'
 import type { WindowsRunnerOptions } from '../src/windows/runner.ts'
 import { WINDOWS_RUNNER_SHA256, WINDOWS_RUNNER_SOURCE } from '../src/windows/runner-digest.ts'
@@ -343,19 +344,35 @@ describe("the command's environment", () => {
 })
 
 describe('the second stage', () => {
-  const payload = { v: 1, koffi: 'C:\\fb\\dsh\\node_modules\\koffi', cwd: PROJECT, command: PWSH, environment: { Path: 'C:\\Windows' }, sids: [projectWriteSid(PROJECT), projectWriteSid('D:\\x')], stdin: null }
+  const payload = { v: 1, koffi: 'C:\\fb\\dsh\\node_modules\\koffi', cwd: PROJECT, command: PWSH, environment: { Path: 'C:\\Windows' }, sids: [projectWriteSid(PROJECT), projectWriteSid('D:\\x')] }
+  const sent = (instructions: object, stdin: string | null = null, started = '88'): Buffer => Buffer.concat([encodePayload(instructions), handlesLine(stdin, started)])
 
-  it('is given a few system variables, and its instructions through its standard input, which it reads back', () => {
+  it('is given a few system variables, and its instructions through its standard input, then its handles, which it reads back', () => {
     expect(stage2Environment({ SystemRoot: 'C:\\Windows', systemdrive: 'C:', USERPROFILE: 'C:\\Users\\you', SECRET: 'x' })).toEqual({ SystemRoot: 'C:\\Windows', SystemDrive: 'C:' })
-    const big = { ...payload, command: ['cmd.exe', '/c', 'echo', 'x'.repeat(70000)], stdin: '1234' }
-    expect(readPayload(encodePayload(big))).toEqual({ koffi: big.koffi, cwd: big.cwd, command: big.command, environment: big.environment, sids: big.sids, stdin: '1234' })
-    expect(readPayload(encodePayload({ ...payload, stdin: null })).stdin).toBeNull()
+    const big = { ...payload, command: ['cmd.exe', '/c', 'echo', 'x\ny'.repeat(70000)] }
+    expect(readPayload(sent(big, '1234', '5678'))).toEqual({ koffi: big.koffi, cwd: big.cwd, command: big.command, environment: big.environment, sids: big.sids, stdin: '1234', started: '5678' })
+    expect(readPayload(sent(payload)).stdin).toBeNull()
+    // One line of instructions, whatever the command holds: line breaks in it are JSON's escapes.
+    expect(encodePayload(big).subarray(0, -1).includes(0x0a)).toBe(false)
+  })
+
+  it("is written whole into a pipe that holds it before the second stage exists: nothing waits on it to read", () => {
+    const instructions = encodePayload({ ...payload, environment: { BIG: 'x'.repeat(20000) } })
+    const handles = handlesLine('18446744073709551615', '18446744073709551615')
+    expect(pipeQuota(instructions)).toBeGreaterThanOrEqual(instructions.length + handles.length)
   })
 
   it('refuses instructions it cannot read or does not know', () => {
     expect(refusal(() => readPayload(Buffer.alloc(0)))).toMatch(/no instructions/)
-    for (const bad of [{ ...payload, v: 2 }, { ...payload, sids: ['S-1-1-0', 'D:(A;;GA;;;WD)'] }, { ...payload, command: [] }, { ...payload, cwd: 'project' }, { ...payload, environment: { A: 1 } }, { ...payload, stdin: 'x' }, { ...payload, stdin: 5 }]) {
-      expect(refusal(() => readPayload(encodePayload(bad)))).toMatch(/does not know/)
+    // The instructions alone (a runner that never wrote the handles' line), or a line too many.
+    expect(refusal(() => readPayload(encodePayload(payload)))).toMatch(/no instructions/)
+    expect(refusal(() => readPayload(Buffer.concat([sent(payload), Buffer.from('more\n')])))).toMatch(/no instructions/)
+    expect(refusal(() => readPayload(Buffer.concat([encodePayload(payload), Buffer.from('- 1 2\n')])))).toMatch(/no instructions/)
+    for (const bad of [{ ...payload, v: 2 }, { ...payload, sids: ['S-1-1-0', 'D:(A;;GA;;;WD)'] }, { ...payload, command: [] }, { ...payload, cwd: 'project' }, { ...payload, environment: { A: 1 } }]) {
+      expect(refusal(() => readPayload(sent(bad)))).toMatch(/does not know/)
+    }
+    for (const [stdin, started] of [['x', '1'], ['0', '1'], [null, '-'], [null, '0'], ['1', 'x1']] as const) {
+      expect(refusal(() => readPayload(sent(payload, stdin, started)))).toMatch(/does not know/)
     }
   })
 
@@ -366,6 +383,92 @@ describe('the second stage', () => {
     expect(choosePowerShell(PWSH, { systemRoot: 'C:\\Windows', readable: () => true })).toEqual(PWSH)
     // Not PowerShell 7: left as it is, readable or not.
     expect(choosePowerShell(['C:\\x\\cmd.exe', '/c'], { systemRoot: 'C:\\Windows', readable: () => false })).toEqual(['C:\\x\\cmd.exe', '/c'])
+  })
+})
+
+describe('waiting for the second stage', () => {
+  /** A second stage as a script of what happens: `at` ms after the start it starts the command, or ends with `code`. */
+  function stage({ startsAt, endsAt, code = 0 }: { startsAt?: number; endsAt?: number; code?: number }) {
+    let clock = 0
+    const calls: string[] = []
+    const started = (): boolean => startsAt !== undefined && clock >= startsAt
+    const ended = (): boolean => endsAt !== undefined && clock >= endsAt
+    const watch = { stopped: false, calls }
+    const result = (): number | string => {
+      try {
+        return watchSecondStage({
+          waitExit: (ms: number) => {
+            calls.push(`wait ${ms === 0xffffffff ? 'all' : String(ms)}`)
+            if (ms === 0xffffffff) {
+              clock = Math.max(clock, endsAt ?? Infinity)
+              return true
+            }
+            const next = clock + ms
+            if (endsAt !== undefined && endsAt <= next) {
+              clock = Math.max(clock, endsAt)
+              return true
+            }
+            clock = next
+            return false
+          },
+          exitCode: () => (ended() ? code : 259),
+          commandStarted: started,
+          stop: () => {
+            watch.stopped = true
+          },
+          now: () => clock,
+        })
+      } catch (error) {
+        expect(error).toBeInstanceOf(RunnerError)
+        return (error as Error).message
+      }
+    }
+    return { result, watch, time: () => clock }
+  }
+
+  it("fails the command at once when the second stage ends before starting it, saying why (here: Windows could not start it)", () => {
+    // The VS Code case: the second stage put on a window station it may not use dies in its first moments, 0xC0000142.
+    const dead = stage({ endsAt: 30, code: STATUS_DLL_INIT_FAILED | 0 })
+    expect(dead.result()).toMatch(/second stage ended before it started the command \(exit code 0xC0000142: Windows could not start it/)
+    expect(dead.time()).toBeLessThan(1000)
+    expect(dead.watch.stopped).toBe(false)
+    expect(stage({ endsAt: 10, code: 1 }).result()).toMatch(/exit code 0x00000001\), so the command was not run/)
+  })
+
+  it('passes on 127 from a second stage that failed of its own accord: it said why itself', () => {
+    expect(stage({ endsAt: 400, code: FAILURE_STATUS }).result()).toBe(FAILURE_STATUS)
+  })
+
+  it(`ends a second stage that has not started the command in ${String(SECOND_STAGE_START_MS / 1000)} seconds, and fails the command`, () => {
+    const stuck = stage({})
+    expect(stuck.result()).toMatch(/did not start the command within 60 seconds, so it was ended/)
+    expect(stuck.watch.stopped).toBe(true)
+    expect(stuck.time()).toBeGreaterThanOrEqual(SECOND_STAGE_START_MS)
+    expect(stuck.time()).toBeLessThan(SECOND_STAGE_START_MS + 1000)
+  })
+
+  it("waits as long as the command runs once it has started, and gives the command's exit code", () => {
+    const long = stage({ startsAt: 600, endsAt: 10 * 60 * 60_000, code: 3 })
+    expect(long.result()).toBe(3)
+    expect(long.watch.stopped).toBe(false)
+    expect(long.watch.calls.at(-1)).toBe('wait all')
+    // A command that ends at once is the command's ending, not the second stage's.
+    expect(stage({ startsAt: 100, endsAt: 120, code: -5 }).result()).toBe(-5)
+  })
+})
+
+describe("the runner's notes for the supervisor's log", () => {
+  it('are files of one line each, in a folder of the markers\' folder that the core names the same, never written over', () => {
+    expect(RUNNER_NOTES_NAME).toBe(WINDOWS_RUNNER_NOTES_NAME)
+    const written: [string, string, unknown][] = []
+    const made: string[] = []
+    noteFailure('C:\\state\\windows-access', 'it failed\r\nbadly', { write: (file: string, text: string, how: unknown) => written.push([file, text, how]), made: (folder: string) => made.push(folder), now: () => 1700000000000 })
+    expect(made).toEqual(['C:\\state\\windows-access\\runner-notes'])
+    expect(written[0]?.[0]).toMatch(/^C:\\state\\windows-access\\runner-notes\\1700000000000-[0-9a-f]{8}\.txt$/)
+    expect(written[0]?.[1]).toBe('it failed badly\n')
+    expect(written[0]?.[2]).toEqual({ flag: 'wx' })
+    // Best effort: a note that cannot be written is no failure of its own.
+    expect(() => noteFailure('C:\\x', 'y', { write: () => { throw new Error('no') }, made: () => undefined })).not.toThrow()
   })
 })
 
