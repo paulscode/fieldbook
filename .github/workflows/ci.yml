@@ -623,7 +623,7 @@ jobs:
       (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
        github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 100
     env:
       FIELDBOOK_REQUIRE_KOFFI: "1"
     steps:
@@ -688,8 +688,9 @@ jobs:
         run: node --input-type=module -e "const { makeSetupFolder } = await import('./scripts/setup-folder.mjs'); makeSetupFolder('dist/setup-windows')"
       # The stand-in for Outcrop runs in the same step: Windows ends what a step started when the step ends.
       - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        name: "Setup end to end on this Windows: setup, doctor, the sandbox through the installed agent, setup again, uninstall"
-        timeout-minutes: 40
+        # Two installs from nothing (setup, then step 7's install-only after the uninstall), each mostly npm (~20 min).
+        name: "Setup end to end on this Windows: setup, doctor, the sandbox through the installed agent, setup again, uninstall, install-only then uninstall"
+        timeout-minutes: 75
         shell: pwsh
         run: |
           $token = Join-Path $env:RUNNER_TEMP 'outcrop-token'
