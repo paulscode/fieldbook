@@ -39,6 +39,8 @@ import {
   readAccessRecord,
   toolFoldersMessage,
   WINDOWS_RUNNER_SOURCE,
+  checkWindowsRunner,
+  windowsRunnerCheckOptions,
   WINDOWS_SANDBOX_ACCOUNT,
   WINDOWS_SANDBOX_GROUP,
   WINDOWS_SANDBOX_NET_ACCOUNT,
@@ -615,6 +617,8 @@ async function windowsSandboxChecks(io: Io, paths: FieldbookPaths, install: Inst
   } else {
     checks.push(check('sandbox', 'ok', `Fieldbook's sandbox is set up: commands run as ${WINDOWS_SANDBOX_ACCOUNT} (or ${WINDOWS_SANDBOX_NET_ACCOUNT} when they may use the network), write only in their session's folder, and reach the network only through Fieldbook's proxy${registry?.proxyPort === undefined ? '' : ` (127.0.0.1 port ${String(registry.proxyPort)})`}`))
   }
+  // One command through the runner, as the agent's run (WINDOWS-W1d: everything above can be right while none can).
+  if (problems.length === 0) checks.push(await windowsRunnerRunCheck(io, paths, install, sandbox))
   if (registry !== undefined && registry.proxyPort === undefined) checks.push(check('proxy-port', 'warn', PROXY_PORT_UNKNOWN))
   // The folders' permissions, as the supervisor left them: failed ones refuse commands.
   const record = await readAccessRecord(accessRecordFile(paths.stateDir))
@@ -632,6 +636,17 @@ async function windowsSandboxChecks(io: Io, paths: FieldbookPaths, install: Inst
     if (folders.length > 0) checks.push(check('tool-folders', 'warn', toolFoldersMessage(folders)))
   }
   return checks
+}
+
+/**
+ * One harmless command through the installed runner (shared's checkWindowsRunner: read-only, in the runner's own
+ * folder, as the account without network, at most 75 s): ok with how long it took, or the runner's own words.
+ */
+export async function windowsRunnerRunCheck(io: Io, paths: FieldbookPaths, install: InstallRecord, sandbox: { windowsRunner: string; koffi: string }): Promise<DoctorCheck> {
+  const options = windowsRunnerCheckOptions({ configDir: paths.configDir, nodePath: install.node.path, windowsRunner: sandbox.windowsRunner, koffi: sandbox.koffi })
+  const result = await (io.windowsRunnerCheck ?? checkWindowsRunner)(options)
+  if (result.ok) return check('sandbox-run', 'ok', `A command ran through the sandbox as ${WINDOWS_SANDBOX_ACCOUNT} (${String(result.ms)} ms)`)
+  return check('sandbox-run', 'fail', `A command could not run through Fieldbook's sandbox: ${result.message}`, "The agent's commands fail the same way. If this persists, run fieldbook setup again, and send this message to whoever looks after Fieldbook here.")
 }
 
 /** What doctor says where setup's record has no port for the proxy. */

@@ -1,6 +1,6 @@
 // What every command needs: where Fieldbook's files are, how to start the agent's supervisor, and what to write to.
 import { AgentError, fieldbookPaths, STARTED_BY_VARIABLE } from '@fieldbook/shared'
-import type { FieldbookPaths, SupervisorCommand } from '@fieldbook/shared'
+import type { FieldbookPaths, RunnerCheck, SupervisorCommand, WindowsRunnerOptions } from '@fieldbook/shared'
 import type { Asker } from './ask.ts'
 import type { Signals } from './signals.ts'
 import type { RunProgram } from './windows-setup.ts'
@@ -75,6 +75,11 @@ export interface Io {
   readonly exit?: (code: number) => void
   /** On Windows, how setup runs Windows' own programs (reg.exe, PowerShell): windows-setup.ts's when left out. */
   readonly runProgram?: RunProgram
+  /**
+   * On Windows, how doctor and setup run one command through the installed runner (shared's checkWindowsRunner when
+   * left out; tests give their own).
+   */
+  readonly windowsRunnerCheck?: (options: Omit<WindowsRunnerOptions, 'network'>) => Promise<RunnerCheck>
 }
 
 /**

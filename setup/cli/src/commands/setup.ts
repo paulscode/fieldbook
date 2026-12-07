@@ -7,7 +7,7 @@
 import { existsSync } from 'node:fs'
 import { lstat, readdir, readFile, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve, win32 } from 'node:path'
 import {
   agentStatus,
   askToPair,
@@ -84,7 +84,7 @@ import { LockPathError, setupRunningMessage, takeSetupLock } from '../setup-lock
 import type { SetupLock } from '../setup-lock.ts'
 import type { Signals } from '../signals.ts'
 import { architectureName, freeSpace, gitWords, undoGitVersion, GLIBC_NEEDED, glibcVersion, installCommand, isOnPath, MACOS_NEEDED, macosVersion, osRelease, proxyVariables, sizeText, SPACE_LOW, SPACE_NEEDED, versionAtLeast } from '../system.ts'
-import { isSeatbeltRecord, isWindowsSandboxRecord } from '@fieldbook/shared'
+import { checkWindowsRunner, isSeatbeltRecord, isWindowsSandboxRecord, windowsRunnerCheckOptions } from '@fieldbook/shared'
 import { isWindowsFinding, runProgram, setUpWindowsSandbox, windowsSandboxBefore } from '../windows-setup.ts'
 import type { RunProgram, WindowsSandboxFinding } from '../windows-setup.ts'
 import { changeUserPath } from '../windows-path.ts'
@@ -599,6 +599,13 @@ class Setup {
       before,
     )
     this.#changes.push(...changes)
+    if (finding.kind === 'works' && !this.#options.dryRun && finding.record !== undefined) {
+      // One command through it (WINDOWS-W1d): set up is not yet working.
+      const options = windowsRunnerCheckOptions({ configDir: this.#paths.configDir, nodePath: win32.join(this.#paths.nodeDir(pin.node.version), 'node.exe'), windowsRunner: finding.record.windowsRunner, koffi: finding.record.koffi })
+      const ran = await (this.#io.windowsRunnerCheck ?? checkWindowsRunner)(options)
+      if (ran.ok) report.ok(`A command ran through the sandbox (${String(ran.ms)} ms).`)
+      else report.warn(`Fieldbook's sandbox is set up, but a command could not run through it: ${ran.message}`, "The agent's commands fail the same way until it can. fieldbook doctor runs it again.")
+    }
     if (finding.kind === 'works') this.#events({ type: 'sandbox', ok: true, headline: "Fieldbook's sandbox is set up" })
     else if (finding.kind !== 'needs-setup' && finding.why !== undefined && before.kind !== 'refused') {
       if (finding.kind === 'failed') this.#sandboxLeft = sandboxLeftWhy(finding.why)
