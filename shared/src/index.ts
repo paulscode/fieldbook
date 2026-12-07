@@ -207,7 +207,7 @@ export { AUTO_MIN_CONTEXT, capacityFromStatus, keptReadyAt, LONG_SESSION_TOKENS,
 export type { CacheFigures, ServerCapacity, SessionSize, SubagentLimitDecision, SubagentLimitInput, SubagentSetting } from './outcrop/limit.ts'
 export { agentFiles, readAgentRecord } from './agent/files.ts'
 export type { AgentFailure, AgentFiles, AgentRecord, AgentState, CheckFinding, EnvironmentReport, ProcessIdentity } from './agent/files.ts'
-export { checkSocketsFile, DSH_DOWNLOAD, extraSocketsOf, InstallError, isSeatbeltRecord, isWindowsSandboxRecord, unusableOf, PinFilesError, readInstall, readPinFiles, proxySocketsDir, resolveDshLauncher, sandboxRunnerFor, SOCKETS_FILE, socketsFileOf, socketsFileText, writeInstall, writeSocketsFile } from './agent/install.ts'
+export { checkSocketsFile, DSH_DOWNLOAD, dshDownload, extraSocketsOf, InstallError, isSeatbeltRecord, isWindowsSandboxRecord, unusableOf, PinFilesError, readInstall, readPinFiles, proxySocketsDir, resolveDshLauncher, sandboxRunnerFor, SOCKETS_FILE, socketsFileOf, socketsFileText, writeInstall, writeSocketsFile } from './agent/install.ts'
 export type { DshLauncher, InstallRecord, PinFiles, SandboxProblem, SandboxProblemKind, SandboxRecord, SeatbeltRecord, WindowsSandboxRecord } from './agent/install.ts'
 export { checkPlan, checkPlanDump, checkPlanFiles, dumpProgram, NotSetUpError, planStart, webProgram, writePlanCopies } from './agent/plan.ts'
 export type { DumpCheck, PlanOptions, StartPlan } from './agent/plan.ts'

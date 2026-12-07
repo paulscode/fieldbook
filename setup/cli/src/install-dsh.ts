@@ -23,7 +23,7 @@ import { makeOwnFolder } from '@fieldbook/shared'
 export const DSH_FILES = '.fieldbook-files'
 
 /** What the install takes, as SPIKE.md §1 measured it: for the person, before it starts (the shared words). */
-export { DSH_DOWNLOAD } from '@fieldbook/shared'
+export { DSH_DOWNLOAD, dshDownload } from '@fieldbook/shared'
 
 /** Folders npm was installing into when it stopped: `.<version>.partial-<hex>`. */
 const PARTIAL = /^\.[0-9A-Za-z.+-]+\.(partial|old)-[0-9a-f]{12}$/

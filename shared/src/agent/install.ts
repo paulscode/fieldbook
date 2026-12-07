@@ -88,10 +88,19 @@ export interface InstallRecord {
 }
 
 /**
- * What installing DeepSeek Harness takes, as SPIKE.md §1 measured it: said by setup before it installs, and by the
- * extension's first run, in the same words.
+ * What installing DeepSeek Harness takes, as SPIKE.md §1 measured it (and the clean-machine tests since: 26 to 111 s on
+ * Linux): said by setup before it installs, and by the extension's first run, in the same words. On Windows, see
+ * dshDownload.
  */
 export const DSH_DOWNLOAD = 'about 300 MB to download, 1.3 GB on disk, about two minutes'
+
+/**
+ * The same, for this system: on Windows npm writes its 95,000 files far more slowly (8 to 9 minutes on a test machine,
+ * 12 to 14 on GitHub's runners), so it says about ten minutes there.
+ */
+export function dshDownload(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? 'about 300 MB to download, 1.3 GB on disk, about ten minutes' : DSH_DOWNLOAD
+}
 
 /**
  * The sandbox script on macOS, where setup found that sandbox-exec works with Fieldbook's profile (seatbelt-runner.ts):

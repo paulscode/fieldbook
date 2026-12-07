@@ -363,6 +363,7 @@ const PUBLIC_API: string[] = [
   'checkpointSettingsOf',
   'classifyAddress',
   'DSH_DOWNLOAD',
+  'dshDownload',
   'DEFAULT_CHECKPOINT_SETTINGS',
   // the network proxy's questions
   'answerNetworkQuestion',
