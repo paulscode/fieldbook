@@ -88,6 +88,14 @@ const POWERSHELL_SHELLS = /^(pwsh|powershell)$/
 const POWERSHELL_EVAL = /^(iex|invoke-expression)$/
 /** Starting a program by name: Start-Process (or start, saps), whose -FilePath is the program. */
 const POWERSHELL_START = /^(start-process|start|saps)$/
+/** PowerShell cmdlets/aliases whose dynamic command resolution or indirect dispatch cannot be statically bounded. */
+const POWERSHELL_UNRESOLVED = /^(get-command|gcm|invoke-expression|iex|invoke-command|icm|invoke-item|ii|start-job|sajb|start-threadjob)$/
+/** `-FilePath`, or any prefix PowerShell accepts for it, or its alias `-Path`. */
+const POWERSHELL_FILEPATH = /^-(f|fi|fil|file|filep|filepa|filepat|filepath|path)$/i
+/** `-File`, or any prefix PowerShell accepts for it (on pwsh / powershell). */
+const POWERSHELL_FILE_FLAG = /^-(f|fi|fil|file)$/i
+/** `-Command`, or any prefix PowerShell accepts for it (on pwsh / powershell). */
+const POWERSHELL_COMMAND_FLAG = /^-(c|co|com|comm|comma|comman|command)$/i
 
 /**
  * The programs a command line starts: the first word of each part, past `cd …`, assignments, prefixes and the
@@ -168,24 +176,53 @@ function powershellWritten(path: string): string {
     .replace(/\.(ps1|bat|cmd|exe|com)$/, '')
 }
 
-/** What a PowerShell command line starts: the programs' names, the programs as written, and whether any part is hidden. */
+/** What a PowerShell command line starts: the programs' names, the programs as written, and whether any target is unresolved. */
 interface PowerShellRuns {
   readonly names: string[]
   readonly written: string[]
-  /** A command line handed on encoded (`-EncodedCommand`): what it runs cannot be read. */
-  encoded: boolean
+  /**
+   * Encoded commands (`-EncodedCommand`), dynamic command resolution (`Get-Command`, variable/subexpression `-FilePath`
+   * or `&`/`.` targets), `Invoke-Expression`, or reflective dispatch whose target cannot be determined statically.
+   */
+  unresolved: boolean
 }
 
 /** `-EncodedCommand`, or any prefix PowerShell takes for it (`-e`, `-ec`, `-enc`, …). */
 const ENCODED = /^-(e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)$/i
+
+/** Whether a single PowerShell word depends on runtime resolution (variable, splatting, or backtick escape). */
+function isDynamicPowerShellWord(word: string): boolean {
+  return word === '' || word.includes('$') || word.includes('`') || /^@[A-Za-z_]/.test(word)
+}
+
+/**
+ * Detect PowerShell dynamic dispatch forms before subexpression delimiters (`(`, `$(`) are split away:
+ * call operator `&` (not `&&`) or dot-sourcing `.` with a variable/subexpression/splat/backtick target,
+ * `Start-Process` with a subexpression/variable/splat `-FilePath` or positional target, or reflective `.NET` /
+ * `$ExecutionContext` / `.Invoke(...)` execution.
+ */
+function hasDynamicPowerShellDispatch(command: string): boolean {
+  // Call operator `&` (never `&&`) followed by a subexpression, variable, splat, or interpolated/backtick-escaped token.
+  if (/(?<!&)&(?!&)\s*(?:\(|\$\(|\$|@|['"][^'"]*[$`]|[^\s;|&()'"]*[$`])/.test(command)) return true
+  // Dot-sourcing `.` at command position followed by a dynamic target.
+  if (/(?:^|[;|&({\n=])\s*\.\s+(?:\(|\$\(|\$|@|['"][^'"]*[$`]|[^\s;|&()'"]*[$`])/.test(command)) return true
+  // Start-Process (or aliases) with a dynamic -FilePath value or positional subexpression/variable/splat.
+  if (/\b(?:start-process|start|saps)\b[^\n;|&]*\s-(?:f|fi|fil|file|filep|filepa|filepat|filepath|path)\s+(?:\(|\$\(|\$|@|['"][^'"]*[$`]|[^\s;|&()'"]*[$`])/i.test(command)) return true
+  if (/\b(?:start-process|start|saps)\s+(?:\(|\$\(|\$|@|['"][^'"]*[$`]|[^\s;|&()'"]*[$`])/i.test(command)) return true
+  // Reflective process/scriptblock creation and execution.
+  if (/::\s*(?:start|create)\s*\(/i.test(command)) return true
+  if (/\$executioncontext\b|\.invoke(?:script|command|withcontext)?\s*\(/i.test(command)) return true
+  return false
+}
 
 /** programsOf, for PowerShell's command lines. */
 function powershellProgramsOf(command: string, depth: number): string[] {
   return powershellRuns(command, depth).names
 }
 
-function powershellRuns(command: string, depth: number, into: PowerShellRuns = { names: [], written: [], encoded: false }): PowerShellRuns {
+function powershellRuns(command: string, depth: number, into: PowerShellRuns = { names: [], written: [], unresolved: false }): PowerShellRuns {
   const { names, written } = into
+  if (hasDynamicPowerShellDispatch(command)) into.unresolved = true
   const add = (program: string): string => {
     const name = powershellName(program)
     names.push(name)
@@ -217,26 +254,47 @@ function powershellRuns(command: string, depth: number, into: PowerShellRuns = {
     }
     const program = words[index]
     if (program === undefined) continue
+    if (program.includes('`')) into.unresolved = true
     const name = powershellName(program)
     if (name === 'cd' || name === 'set-location' || name === 'sl' || name === 'pushd' || name === 'push-location') continue
     add(program)
+    if (POWERSHELL_UNRESOLVED.test(name)) into.unresolved = true
     if (/^python[0-9.]*$|^py$/.test(name) && words[index + 1] === '-m' && words[index + 2] !== undefined) names.push(words[index + 2] ?? '')
     const rest = words.slice(index + 1)
-    if (POWERSHELL_SHELLS.test(name) && rest.some((word) => ENCODED.test(word))) into.encoded = true
+    if (POWERSHELL_SHELLS.test(name) && rest.some((word) => ENCODED.test(word))) into.unresolved = true
+    if (POWERSHELL_START.test(name)) {
+      const named = rest.findIndex((word) => POWERSHELL_FILEPATH.test(word))
+      const splatted = rest.some((word) => /^@[A-Za-z_]/.test(word))
+      const started = named !== -1 ? rest[named + 1] : rest.find((word) => !/^-/.test(word))
+      if (splatted || started === undefined || /^-/.test(started) || isDynamicPowerShellWord(started)) {
+        into.unresolved = true
+      } else {
+        add(started)
+      }
+    }
     if (depth >= 3) continue
     if (POWERSHELL_EVAL.test(name)) powershellRuns(rest.filter((word) => !/^-/.test(word)).join(' '), depth + 1, into)
     if (POWERSHELL_SHELLS.test(name)) {
-      const flag = rest.findIndex((word) => /^-(c|co|com|comm|comma|comman|command)$/i.test(word))
-      if (flag !== -1) powershellRuns(rest.slice(flag + 1).join(' '), depth + 1, into)
+      const flag = rest.findIndex((word) => POWERSHELL_COMMAND_FLAG.test(word))
+      if (flag !== -1) {
+        const inner = rest.slice(flag + 1)
+        if (inner.length === 0 || inner.some(isDynamicPowerShellWord)) into.unresolved = true
+        powershellRuns(inner.join(' '), depth + 1, into)
+      }
+      const fileFlag = rest.findIndex((word) => POWERSHELL_FILE_FLAG.test(word))
+      if (fileFlag !== -1) {
+        const fileArg = rest[fileFlag + 1]
+        if (fileArg === undefined || /^-/.test(fileArg) || isDynamicPowerShellWord(fileArg)) into.unresolved = true
+        else add(fileArg)
+      }
     }
     if (name === 'cmd') {
       const flag = rest.findIndex((word) => /^\/[ck]$/i.test(word))
-      if (flag !== -1) powershellRuns(rest.slice(flag + 1).join(' '), depth + 1, into)
-    }
-    if (POWERSHELL_START.test(name)) {
-      const named = rest.findIndex((word) => /^-(filepath|fi|path)$/i.test(word))
-      const started = named !== -1 ? rest[named + 1] : rest.find((word) => !/^-/.test(word))
-      if (started !== undefined) add(started)
+      if (flag !== -1) {
+        const inner = rest.slice(flag + 1)
+        if (inner.length === 0 || inner.some((word) => isDynamicPowerShellWord(word) || /%[^%\s]+%/.test(word))) into.unresolved = true
+        powershellRuns(inner.join(' '), depth + 1, into)
+      }
     }
   }
   return into
@@ -249,8 +307,9 @@ const RULES_ANY_CASE: readonly Rule[] = RULES.map((rule) => ({ programs: new Reg
  * The files of `changed` that the command runs, by the rules above, or because the command names them (a script
  * run by path: `./build.sh`, `python tools/gen.py`; in PowerShell `& .\build.ps1`, `. .\env.ps1`, `.\build`).
  * PowerShell's are compared with either slash, without case, by whole path components, and a script named without its
- * extension counts (`.\build` runs build.ps1). A command line handed on encoded (`pwsh -EncodedCommand`) cannot be
- * read: every changed file is named then.
+ * extension counts (`.\build` runs build.ps1). Encoded commands (`pwsh -EncodedCommand`) and dynamic/unresolved
+ * dispatch (`Get-Command`, `Invoke-Expression`, variable or subexpression `-FilePath` / `&` / `.` targets) cannot be
+ * bounded statically: every changed file is named then.
  * @param changed - paths relative to the session's folder (or absolute ones), as the session's tools reported them.
  * @param shell - the shell the command is for.
  */
@@ -271,7 +330,7 @@ export function changedFilesItRuns(command: string, changed: Iterable<string>, s
 function powershellFilesItRuns(command: string, changed: Iterable<string>): string[] {
   const runs = powershellRuns(command, 0)
   const all = [...changed]
-  if (runs.encoded) return [...new Set(all)].sort()
+  if (runs.unresolved) return [...new Set(all)].sort()
   const line = command.replace(/\\/g, '/').toLowerCase()
   const found = new Set<string>()
   for (const path of all) {

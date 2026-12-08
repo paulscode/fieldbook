@@ -1,9 +1,11 @@
 // The Windows sandbox's project permissions (src/windows/acl.ts): which entries go on which paths, read and written as
 // SDDL, on any system. What Windows does with them (the label carried down, the deny entries honoured) needs Windows:
 // test/windows/acl/, run on the Windows VM.
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { join, posix } from 'node:path'
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join, posix, win32 } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments } from '../src/windows/acl-native.ts'
+import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
   ace, aclText, addToPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectLabel,
   protectedAces, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
@@ -361,5 +363,479 @@ describe('read grants and tool folders', () => {
       { entry: `${home}\\AppData\\Local\\Programs\\Python\\Python312`, grant: [`${home}\\AppData\\Local\\Programs\\Python\\Python312`] },
       { entry: `${home}\\AppData\\Roaming\\nvm`, grant: [`${home}\\AppData\\Roaming\\nvm`] },
     ])
+  })
+})
+
+const FILE_ATTRIBUTE_DIRECTORY = 0x10
+const FILE_ATTRIBUTE_NORMAL = 0x80
+const FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+const FILE_SHARE_DELETE = 0x4
+const FILE_OPEN_REPARSE_POINT = 0x200000
+const IO_REPARSE_TAG_MOUNT_POINT = 0xa0000003
+const IO_REPARSE_TAG_SYMLINK = 0xa000000c
+const IO_REPARSE_TAG_CLOUD = 0x9000001a
+const WRITE_OWNER_RIGHT = 0x80000
+const DACL_INFO = 0x4
+const LABEL_INFO = 0x10
+const ERROR_FILE_NOT_FOUND = 2
+const ERROR_ACCESS_DENIED = 5
+const ERROR_SHARING_VIOLATION = 32
+
+interface VirtualNode {
+  readonly id: bigint
+  readonly volume: number
+  kind: 'dir' | 'file' | 'junction' | 'symlink' | 'cloud'
+  target?: string | undefined
+  dacl: string
+  label: string
+  owner: string
+  /** Whether WRITE_OWNER is blocked until the person's DACL entry is added (folder outside profile). */
+  needsDaclForWriteOwner?: boolean | undefined
+  /** Number of currently open handles that did not share DELETE. */
+  pinned: number
+}
+
+interface VirtualHandle {
+  readonly hid: number
+  readonly node: VirtualNode
+  readonly shareDelete: boolean
+  closed: boolean
+}
+
+/**
+ * Deterministic in-memory model of NTFS handle-relative opens, reparse points, non-delete-shared pinning, object
+ * identity (volume + fileId), GetSecurityInfo, SetSecurityInfo, and NtSetSecurityObject.
+ */
+function virtualNtfs() {
+  const nodes = new Map<string, VirtualNode>()
+  const key = (path: string): string => win32.normalize(path).replace(/(?<=.{3})\\+$/, '').toLowerCase()
+  const pathOfNode = (target: VirtualNode): string | undefined => {
+    for (const [k, node] of nodes) if (node === target) return k
+    return undefined
+  }
+  let nextId = 100n
+  let nextHid = 1
+  const openHandles = new Set<VirtualHandle>()
+
+  const put = (path: string, spec: Omit<VirtualNode, 'id' | 'volume' | 'pinned'>): VirtualNode => {
+    const node: VirtualNode = { id: nextId++, volume: 0x12345678, pinned: 0, ...spec }
+    nodes.set(key(path), node)
+    return node
+  }
+
+  /** Resolve a path, optionally stopping on a leaf reparse point (FILE_OPEN_REPARSE_POINT). */
+  const lookup = (path: string, openReparseLeaf: boolean): VirtualNode | undefined => {
+    const norm = win32.normalize(path).replace(/(?<=.{3})\\+$/, '')
+    const parts = norm.split('\\')
+    let current = `${parts[0]}\\`
+    for (let index = 1; index < parts.length; index += 1) {
+      const part = parts[index] as string
+      current = current.endsWith('\\') ? `${current}${part}` : `${current}\\${part}`
+      const node = nodes.get(key(current))
+      if (node === undefined) return undefined
+      const isLast = index === parts.length - 1
+      if ((node.kind === 'junction' || node.kind === 'symlink') && node.target !== undefined && (!isLast || !openReparseLeaf)) {
+        current = node.target
+      }
+    }
+    return nodes.get(key(current))
+  }
+
+  /** Rename a path (refused with ERROR_SHARING_VIOLATION if any handle holds it without FILE_SHARE_DELETE). */
+  const rename = (from: string, to: string): void => {
+    const fromKey = key(from)
+    const node = nodes.get(fromKey)
+    if (node === undefined) throw new Error(`missing ${from}`)
+    if (node.pinned > 0) throw Object.assign(new Error(`sharing violation on ${from}`), { code: ERROR_SHARING_VIOLATION })
+    const toKey = key(to)
+    const prefix = `${fromKey}\\`
+    const moved: [string, VirtualNode][] = []
+    for (const [k, entry] of nodes) {
+      if (k === fromKey || k.startsWith(prefix)) moved.push([k, entry])
+    }
+    for (const [k] of moved) nodes.delete(k)
+    for (const [k, entry] of moved) nodes.set(k === fromKey ? toKey : `${toKey}${k.slice(fromKey.length)}`, entry)
+  }
+
+  const swapForJunction = (path: string, aside: string, target: string): void => {
+    rename(path, aside)
+    put(path, { kind: 'junction', target, dacl: 'D:AI', label: '', owner: PERSON })
+  }
+
+  const openNode = (node: VirtualNode, access: number, share: number): VirtualHandle | number => {
+    if ((access & WRITE_OWNER_RIGHT) !== 0 && node.needsDaclForWriteOwner === true && !node.dacl.includes(`;${PERSON})`)) {
+      return ERROR_ACCESS_DENIED
+    }
+    const shareDelete = (share & FILE_SHARE_DELETE) !== 0
+    const handle: VirtualHandle = { hid: nextHid++, node, shareDelete, closed: false }
+    if (!shareDelete) node.pinned += 1
+    openHandles.add(handle)
+    return handle
+  }
+
+  const hooks: {
+    onOpenRelative?: (parentPath: string, name: string) => void
+    onAfterRead?: (node: VirtualNode) => void
+    onBeforeWrite?: (node: VirtualNode, info: number) => void
+    onReopen?: (handle: VirtualHandle, access: number, real: () => VirtualHandle | number) => VirtualHandle | number
+    overrideFinalPath?: (handle: VirtualHandle, real: string | undefined) => string | undefined
+  } = {}
+
+  const ops: HandleSecurityOps<VirtualHandle> = {
+    openAbsolute(path, access, share, options) {
+      const node = lookup(path, (options & FILE_OPEN_REPARSE_POINT) !== 0)
+      if (node === undefined) return ERROR_FILE_NOT_FOUND
+      return openNode(node, access, share)
+    },
+    openRelative(parent, name, access, share, options) {
+      const parentPath = pathOfNode(parent.node)
+      if (parentPath === undefined) return ERROR_FILE_NOT_FOUND
+      hooks.onOpenRelative?.(parentPath, name)
+      const childPath = parentPath.endsWith('\\') ? `${parentPath}${name}` : `${parentPath}\\${name}`
+      const node = nodes.get(key(childPath))
+      if (node === undefined) return ERROR_FILE_NOT_FOUND
+      if ((node.kind === 'junction' || node.kind === 'symlink') && (options & FILE_OPEN_REPARSE_POINT) === 0) return 'link'
+      return openNode(node, access, share)
+    },
+    reopen(handle, access, share) {
+      const real = (): VirtualHandle | number => openNode(handle.node, access, share)
+      return hooks.onReopen !== undefined ? hooks.onReopen(handle, access, real) : real()
+    },
+    tag(handle): ReparseInfo {
+      switch (handle.node.kind) {
+        case 'dir':
+          return { attributes: FILE_ATTRIBUTE_DIRECTORY, tag: 0 }
+        case 'file':
+          return { attributes: FILE_ATTRIBUTE_NORMAL, tag: 0 }
+        case 'junction':
+          return { attributes: FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, tag: IO_REPARSE_TAG_MOUNT_POINT }
+        case 'symlink':
+          return { attributes: FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_REPARSE_POINT, tag: IO_REPARSE_TAG_SYMLINK }
+        case 'cloud':
+          return { attributes: FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_REPARSE_POINT, tag: IO_REPARSE_TAG_CLOUD }
+      }
+    },
+    identity(handle): ObjectIdentity {
+      return { volume: handle.node.volume, fileId: handle.node.id }
+    },
+    finalPath(handle) {
+      const real = pathOfNode(handle.node)
+      return hooks.overrideFinalPath !== undefined ? hooks.overrideFinalPath(handle, real) : real
+    },
+    async readSecurity(handle) {
+      const sddl = `${handle.node.dacl}${handle.node.label}`
+      hooks.onAfterRead?.(handle.node)
+      return sddl
+    },
+    async readOwner(handle) {
+      return handle.node.owner
+    },
+    async writeSecurity(handle, info, sddl) {
+      hooks.onBeforeWrite?.(handle.node, info)
+      const parsed = parseSddl(sddl)
+      if ((info & DACL_INFO) !== 0 && parsed.dacl !== null) handle.node.dacl = aclText('D', parsed.dacl)
+      if ((info & LABEL_INFO) !== 0) {
+        handle.node.label = parsed.label !== undefined && parsed.label.aces.length > 0 ? aclText('S', parsed.label) : ''
+      }
+      return 0
+    },
+    async writeOwner(handle, sid) {
+      handle.node.owner = sid
+      return 0
+    },
+    close(handle) {
+      if (handle.closed) return
+      handle.closed = true
+      if (!handle.shareDelete) handle.node.pinned -= 1
+      openHandles.delete(handle)
+    },
+  }
+
+  return {
+    ops,
+    backend: handleAclBackend(ops),
+    put,
+    get: (path: string) => nodes.get(key(path)),
+    rename,
+    swapForJunction,
+    hooks,
+    openCount: () => openHandles.size,
+  }
+}
+
+describe('handle-relative Windows ACL safety and deterministic TOCTOU races (F-W3-1)', () => {
+  const real = 'C:\\Users\\you\\proj'
+  const outside = 'C:\\Users\\you\\outside'
+  const outsideSecret = `${outside}\\secret`
+  const inherited = `D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`
+  const outsideDacl = `D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`
+
+  function setupTree() {
+    const fs = virtualNtfs()
+    fs.put('C:\\', { kind: 'dir', dacl: inherited, label: '', owner: PERSON })
+    fs.put('C:\\Users', { kind: 'dir', dacl: inherited, label: '', owner: PERSON })
+    fs.put('C:\\Users\\you', { kind: 'dir', dacl: inherited, label: '', owner: PERSON })
+    fs.put(real, { kind: 'dir', dacl: ROOT_BEFORE, label: '', owner: PERSON })
+    fs.put(`${real}\\sub`, { kind: 'dir', dacl: inherited, label: '', owner: PERSON })
+    fs.put(`${real}\\sub\\.git`, { kind: 'dir', dacl: inherited, label: '', owner: PERSON })
+    fs.put(outside, { kind: 'dir', dacl: outsideDacl, label: '', owner: PERSON })
+    fs.put(outsideSecret, { kind: 'dir', dacl: outsideDacl, label: '', owner: PERSON })
+    fs.put(`${outside}\\.git`, { kind: 'dir', dacl: outsideDacl, label: '', owner: PERSON })
+    return fs
+  }
+
+  it('refuses a nested .git swapped for a junction to outside after scanProject, leaving outside untouched', async () => {
+    const fs = setupTree()
+    const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]) })
+    expect(first.failed).toEqual([])
+    expect(fs.openCount()).toBe(0)
+
+    const nested = { path: `${real}\\sub\\.git`, kind: 'git' as const, directory: true }
+    const holder = { path: `${real}\\sub`, kind: 'holder' as const, directory: true }
+    const refreshed = await refreshProject(fs.backend, first.record, {
+      scan: async () => {
+        // Race window: after scan discovers sub\.git, attacker swaps it for a junction to outsideSecret.
+        fs.swapForJunction(`${real}\\sub\\.git`, `${real}\\sub\\git-aside`, outsideSecret)
+        return { paths: [holder, nested], folders: 2, partial: false, unreadable: [] }
+      },
+    })
+    expect(refreshed.failed).toEqual([expect.stringContaining('is a link now')])
+    expect(fs.get(outsideSecret)?.dacl).toBe(outsideDacl)
+    expect(fs.get(outsideSecret)?.label).toBe('')
+    expect(fs.openCount()).toBe(0)
+  })
+
+  it('refuses an intermediate folder swapped for a junction to outside (containing a real .git), leaving outside\\.git untouched', async () => {
+    const fs = setupTree()
+    const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]) })
+    const nested = { path: `${real}\\sub\\.git`, kind: 'git' as const, directory: true }
+    const refreshed = await refreshProject(fs.backend, first.record, {
+      scan: async () => {
+        // Race window: attacker swaps intermediate `sub` for a junction to `outside`, which holds a real `.git`.
+        fs.swapForJunction(`${real}\\sub`, `${real}\\sub-aside`, outside)
+        return { paths: [nested], folders: 2, partial: false, unreadable: [] }
+      },
+    })
+    expect(refreshed.failed).toEqual([expect.stringContaining('is a link now')])
+    expect(fs.get(`${outside}\\.git`)?.dacl).toBe(outsideDacl)
+    expect(fs.get(`${outside}\\.git`)?.label).toBe('')
+    expect(fs.openCount()).toBe(0)
+  })
+
+  it('pins intermediate folders without FILE_SHARE_DELETE during walk and refuses a leaf swapped mid-walk', async () => {
+    const fs = setupTree()
+    const first = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]) })
+    let subRenameBlocked = false
+    fs.hooks.onOpenRelative = (parentPath, name) => {
+      if (parentPath.toLowerCase() === `${real}\\sub`.toLowerCase() && name === '.git') {
+        // While `sub` is held without FILE_SHARE_DELETE, renaming `sub` itself is blocked by the OS.
+        try {
+          fs.swapForJunction(`${real}\\sub`, `${real}\\sub-aside`, outside)
+        } catch (error) {
+          subRenameBlocked = (error as { code?: number }).code === ERROR_SHARING_VIOLATION
+        }
+        // Swapping `.git` inside `sub` right before NtCreateFile opens it is caught by FILE_OPEN_REPARSE_POINT.
+        fs.swapForJunction(`${real}\\sub\\.git`, `${real}\\sub\\git-aside`, outsideSecret)
+      }
+    }
+    const nested = { path: `${real}\\sub\\.git`, kind: 'git' as const, directory: true }
+    const refreshed = await refreshProject(fs.backend, first.record, { scan: scanOf([nested]) })
+    expect(subRenameBlocked).toBe(true)
+    expect(refreshed.failed).toEqual([expect.stringContaining('is a link now')])
+    expect(fs.get(outsideSecret)?.dacl).toBe(outsideDacl)
+    expect(fs.get(outsideSecret)?.label).toBe('')
+    expect(fs.openCount()).toBe(0)
+  })
+
+  it('keeps read-modify-write on the same pinned handle and rejects object-identity mismatch on reopen', async () => {
+    const fs = setupTree()
+    const nestedPath = `${real}\\sub\\.git`
+    const originalNode = fs.get(nestedPath)
+    let swapBlocked = false
+    fs.hooks.onAfterRead = (node) => {
+      if (node === originalNode) {
+        try {
+          fs.swapForJunction(nestedPath, `${real}\\sub\\git-aside`, outsideSecret)
+        } catch (error) {
+          swapBlocked = (error as { code?: number }).code === ERROR_SHARING_VIOLATION
+        }
+      }
+    }
+    const added = await addToPath(fs.backend, nestedPath, protectedAces({ path: nestedPath, kind: 'git', directory: true }, GROUP), undefined, { root: real })
+    expect(swapBlocked).toBe(true)
+    expect(added.added).toHaveLength(1)
+    expect(fs.get(outsideSecret)?.dacl).toBe(outsideDacl)
+    expect(fs.openCount()).toBe(0)
+
+    // Defense in depth: even if reopen ever returned a handle to a different object (outsideSecret), identity check rejects it.
+    const fs2 = setupTree()
+    const outsideNode = fs2.get(outsideSecret)
+    fs2.hooks.onReopen = (_handle, access, _real) => {
+      if (outsideNode === undefined) throw new Error('missing outside')
+      return fs2.ops.openAbsolute(outsideSecret, access, 0, FILE_OPEN_REPARSE_POINT)
+    }
+    await expect(addToPath(fs2.backend, nestedPath, protectedAces({ path: nestedPath, kind: 'git', directory: true }, GROUP), undefined, { root: real })).rejects.toThrow(/changed object identity/)
+    expect(fs2.get(outsideSecret)?.dacl).toBe(outsideDacl)
+    expect(fs2.get(outsideSecret)?.label).toBe('')
+    expect(fs2.openCount()).toBe(0)
+  })
+
+  it('applies DACL then Low label on the same handle when WRITE_OWNER initially returns ACCESS_DENIED, never touching outside', async () => {
+    const fs = setupTree()
+    const rootNode = fs.get(real)
+    if (rootNode === undefined) throw new Error('missing root')
+    // Folder outside profile: WRITE_OWNER fails ACCESS_DENIED until the person's DACL entry is written.
+    rootNode.dacl = 'D:AI(A;OICIID;FA;;;SY)'
+    rootNode.needsDaclForWriteOwner = true
+    const writes: number[] = []
+    let swapBlocked = false
+    fs.hooks.onBeforeWrite = (node, info) => {
+      writes.push(info)
+      if (node === rootNode && (info & DACL_INFO) !== 0) {
+        try {
+          fs.swapForJunction(real, 'C:\\Users\\you\\proj-aside', outsideSecret)
+        } catch (error) {
+          swapBlocked = (error as { code?: number }).code === ERROR_SHARING_VIOLATION
+        }
+      }
+    }
+    const { record, failed } = await grantProject(fs.backend, { folder: real, real, ids: IDS, scan: scanOf([]) })
+    expect(failed).toEqual([])
+    expect(swapBlocked).toBe(true)
+    expect(writes).toEqual([DACL_INFO | 0x20000000, LABEL_INFO])
+    expect(rootNode.dacl).toContain(`(A;OICI;0xe0000;;;${PERSON})`)
+    expect(rootNode.label).toBe('S:(ML;OICI;NW;;;S-1-16-4096)')
+    expect(record.label).toEqual({ set: '(ML;OICI;NW;;;S-1-16-4096)', before: undefined })
+    expect(fs.get(outsideSecret)?.dacl).toBe(outsideDacl)
+    expect(fs.get(outsideSecret)?.label).toBe('')
+    expect(fs.openCount()).toBe(0)
+  })
+
+  it('refuses a symlink swap during returnOwnership and never modifies outside owner, DACL, or label', async () => {
+    const fs = setupTree()
+    const ACCOUNT = 'S-1-5-21-1-2-3-1029'
+    const madePath = `${real}\\made.txt`
+    const victimPath = `${outside}\\victim.txt`
+    fs.put(madePath, { kind: 'file', dacl: `D:(A;;FA;;;${ACCOUNT})(A;;FA;;;${GROUP})`, label: 'S:(ML;;NW;;;S-1-16-4096)', owner: ACCOUNT })
+    fs.put(victimPath, { kind: 'file', dacl: outsideDacl, label: '', owner: ACCOUNT })
+    const result = await returnOwnership(fs.backend, real, [ACCOUNT], PERSON, {
+      strip: [GROUP, PROJECT_SID],
+      fs: {
+        async readdir(folder) {
+          if (folder.toLowerCase() === real.toLowerCase()) {
+            // Attacker replaces made.txt with a symlink to outside\victim.txt right after listing.
+            fs.rename(madePath, `${real}\\made-aside.txt`)
+            fs.put(madePath, { kind: 'symlink', target: victimPath, dacl: 'D:AI', label: '', owner: ACCOUNT })
+            return [{ name: 'made.txt', directory: false, link: false }]
+          }
+          return []
+        },
+      },
+    })
+    expect(result.changed).toBe(0)
+    expect(result.failed).toEqual([expect.stringContaining('is a link now')])
+    expect(fs.get(victimPath)?.owner).toBe(ACCOUNT)
+    expect(fs.get(victimPath)?.dacl).toBe(outsideDacl)
+    expect(fs.get(victimPath)?.label).toBe('')
+    expect(fs.openCount()).toBe(0)
+  })
+
+  it('allows non-surrogate reparse points (OneDrive cloud placeholders) while refusing junctions, symlinks, escapes, and streams', async () => {
+    const fs = setupTree()
+    const cloudPath = `${real}\\.envrc`
+    fs.put(cloudPath, { kind: 'cloud', dacl: inherited, label: '', owner: PERSON })
+    const added = await addToPath(fs.backend, cloudPath, protectedAces({ path: cloudPath, kind: 'top', directory: false }, GROUP), undefined, { root: real })
+    expect(added.added).toHaveLength(1)
+    expect(fs.get(cloudPath)?.dacl).toContain(GROUP)
+    expect(fs.openCount()).toBe(0)
+
+    expect(() => relativeWinSegments(real, outsideSecret)).toThrow(/outside/)
+    expect(() => relativeWinSegments(real, `${real}\\sub\\..\\outside\\.git`)).toThrow(/\.\./)
+    expect(() => relativeWinSegments(real, `${real}\\.git:stream`)).toThrow(/invalid path segment/)
+
+    // Final-path verification catches unexpected redirection even if openRelative returned a handle.
+    fs.hooks.overrideFinalPath = (handle, realPath) => (realPath?.endsWith('\\.git') ? outsideSecret : realPath)
+    await expect(addToPath(fs.backend, `${real}\\sub\\.git`, protectedAces({ path: `${real}\\sub\\.git`, kind: 'git', directory: true }, GROUP), undefined, { root: real })).rejects.toThrow(/resolved to/)
+    expect(fs.openCount()).toBe(0)
+  })
+})
+
+const KOFFI = process.env['FIELDBOOK_TEST_KOFFI']
+const WINDOWS = process.platform === 'win32'
+
+describe.skipIf(!WINDOWS || KOFFI === undefined)("native Windows handle-relative ACL backend (koffi)", () => {
+  it('grants, propagates, refreshes, refuses swapped junctions (leaf and intermediate), and removes access without touching outside', async () => {
+    const koffi = KOFFI as string
+    const backend = nativeAclBackend(koffi)
+    const personSid = currentUserSid(koffi)
+    // Synthetic group/project SIDs are valid Windows SIDs for DACL write/read round-trips without requiring local accounts.
+    const testIds = { groupSid: 'S-1-5-21-999999999-888888888-777777777-5555', projectSid: 'S-1-4-925122407-490028416-99', personSid }
+    const base = realpathSync.native(mkdtempSync(join(testFolder(), 'fb-w3-native-')))
+    cleanup.push(() => rmSync(base, { recursive: true, force: true }))
+    const project = join(base, 'project')
+    const outside = join(base, 'outside')
+    const outsideSecret = join(outside, 'secret')
+    const outsideGit = join(outside, '.git')
+    mkdirSync(join(project, 'sub', '.git'), { recursive: true })
+    mkdirSync(join(project, 'mid', '.git'), { recursive: true })
+    mkdirSync(outsideSecret, { recursive: true })
+    mkdirSync(outsideGit, { recursive: true })
+    writeFileSync(join(project, 'sub', '.git', 'config'), '[core]\n')
+    writeFileSync(join(outsideSecret, 'canary.txt'), 'outside\n')
+    writeFileSync(join(outsideGit, 'config'), '[core]\n')
+
+    const secretBefore = await backend.read(outsideSecret)
+    const secretCanaryBefore = await backend.read(join(outsideSecret, 'canary.txt'))
+    const outsideGitBefore = await backend.read(outsideGit)
+
+    // 1. Grant project: DACL and Low label propagate to children through SetSecurityInfo on the verified handle.
+    const first = await grantProject(backend, { folder: project, real: project, ids: testIds, scan: scanOf([]) })
+    expect(first.failed).toEqual([])
+    const rootAfter = await backend.read(project)
+    expect(rootAfter).toContain(testIds.groupSid)
+    expect(rootAfter).toContain(testIds.projectSid)
+    expect(rootAfter).toMatch(/S:.*ML;.*LW/)
+    const childAfter = await backend.read(join(project, 'sub', '.git', 'config'))
+    expect(childAfter).toContain(testIds.groupSid)
+    expect(childAfter).toMatch(/S:.*ML;.*LW/)
+
+    // 2. Deterministic leaf swap race: swap sub\.git for a junction to outsideSecret right after scanProject returns.
+    const leafRace = await refreshProject(backend, first.record, {
+      scan: async (folder) => {
+        const scanned = await scanProject(folder)
+        renameSync(join(project, 'sub', '.git'), join(project, 'sub', 'git-aside'))
+        symlinkSync(outsideSecret, join(project, 'sub', '.git'), 'junction')
+        return scanned
+      },
+    })
+    expect(leafRace.failed.some((line) => line.includes('is a link now'))).toBe(true)
+    expect(await backend.read(outsideSecret)).toBe(secretBefore)
+    expect(await backend.read(join(outsideSecret, 'canary.txt'))).toBe(secretCanaryBefore)
+
+    // 3. Deterministic intermediate directory swap race: swap mid for a junction to outside (which holds a real .git).
+    const midRace = await refreshProject(backend, leafRace.record, {
+      scan: async (folder) => {
+        const scanned = await scanProject(folder)
+        renameSync(join(project, 'mid'), join(project, 'mid-aside'))
+        symlinkSync(outside, join(project, 'mid'), 'junction')
+        return scanned
+      },
+    })
+    expect(midRace.failed.some((line) => line.includes('is a link now'))).toBe(true)
+    expect(await backend.read(outsideGit)).toBe(outsideGitBefore)
+
+    // 4. Single-object setOwner via NtSetSecurityObject works on a real file and refuses a junction.
+    const ownFile = join(project, 'own.txt')
+    writeFileSync(ownFile, 'x')
+    await expect(backend.setOwner?.(ownFile, personSid)).resolves.toBeUndefined()
+    expect(await backend.owner?.(ownFile)).toBe(personSid)
+    await expect(backend.setOwner?.(join(project, 'sub', '.git'), personSid)).rejects.toThrow(/is a link now/)
+
+    // 5. Clean up project access and verify outside remains untouched.
+    rmSync(join(project, 'sub', '.git'), { recursive: true, force: true })
+    rmSync(join(project, 'mid'), { recursive: true, force: true })
+    expect(await removeProjectAccess(backend, midRace.record)).toEqual([])
+    expect(await backend.read(outsideSecret)).toBe(secretBefore)
+    expect(await backend.read(outsideGit)).toBe(outsideGitBefore)
   })
 })

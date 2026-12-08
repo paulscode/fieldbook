@@ -114,6 +114,57 @@ describe('the changed files a PowerShell command runs (Windows, the pwsh tool)',
     expect(changedFilesItRuns('Get-Content sub\\data.json', ['data.json'], 'pwsh')).toEqual(['data.json'])
   })
 
+  it('names every changed file on dynamic command resolution and unresolved PowerShell dispatch (F-APP-1)', () => {
+    const changed = ['package.json', 'src/app.ts']
+    for (const command of [
+      'Start-Process -FilePath (Get-Command npm).Source -ArgumentList install',
+      'Start-Process -FilePath (gcm npm).Source -ArgumentList install',
+      'Start-Process -f (Get-Command npm).Source -ArgumentList install',
+      'Start-Process -FilePath $exe -ArgumentList install',
+      'Start-Process -FilePath "$dir\\npm.cmd" -ArgumentList install',
+      'Start-Process -FilePath "C:\\tools\\$(foo)\\npm.exe"',
+      'Start-Process $exe install',
+      'Start-Process @params',
+      'Start-Process (Get-Command npm).Source',
+      'Get-Command npm',
+      'gcm npm',
+      '& (Get-Command npm) install',
+      "$cmd = 'npm'; & $cmd install",
+      "& ('n' + 'pm') install",
+      '& "$dir\\npm.cmd" install',
+      '& @cmd',
+      '. $script',
+      '. (Join-Path . build.ps1)',
+      '. "$dir\\env.ps1"',
+      "Invoke-Expression ('n' + 'pm install')",
+      'iex $cmd',
+      'Get-Content run.txt | iex',
+      'Invoke-Command -ScriptBlock { npm install }',
+      'icm $sb',
+      'Invoke-Item .\\run.bat',
+      'Start-Job { npm install }',
+      'pwsh -Command $cmd',
+      'pwsh -c (Get-Content cmd.txt)',
+      'pwsh -File $script',
+      'cmd /c $cmd',
+      'cmd /c %COMSPEC%',
+      'cmd /c (Get-Content cmd.txt)',
+      'n`pm install',
+      "[Diagnostics.Process]::Start('npm', 'install')",
+      "[scriptblock]::Create('npm install').Invoke()",
+      '$ExecutionContext.InvokeCommand.InvokeScript($s)',
+    ]) {
+      expect(changedFilesItRuns(command, changed, 'pwsh'), command).toEqual(changed)
+    }
+  })
+
+  it('keeps static PowerShell commands and plain variable reads precise', () => {
+    expect(changedFilesItRuns('Start-Process -FilePath C:\\tools\\gradlew.bat -Wait', ['package.json', 'build.gradle'], 'pwsh')).toEqual(['build.gradle'])
+    expect(changedFilesItRuns('echo hi && $x = 1', ['package.json'], 'pwsh')).toEqual([])
+    expect(changedFilesItRuns('Write-Output $env:PATH', ['package.json'], 'pwsh')).toEqual([])
+    expect(changedFilesItRuns('pwsh -File .\\scripts\\build.ps1', ['scripts/build.ps1', 'package.json'], 'pwsh')).toEqual(['scripts/build.ps1'])
+  })
+
   it('reads bash commands as before', () => {
     expect(changedFilesItRuns('& .\\build.ps1', ['build.ps1'])).toEqual(['build.ps1'])
     expect(programsOf('NPM test')).toEqual(['NPM'])

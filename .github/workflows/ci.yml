@@ -778,7 +778,7 @@ jobs:
         run: |
           FIELDBOOK_TEST_KOFFI=$(node scripts/test-koffi.mjs "$RUNNER_TEMP/koffi-w5c")
           export FIELDBOOK_TEST_KOFFI
-          npx vitest run shared/test/nested-git-held.test.ts shared/test/windows-processes.test.ts
+          npx vitest run shared/test/nested-git-held.test.ts shared/test/windows-processes.test.ts shared/test/windows-acl.test.ts
       - if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.changes.outputs.e2e == 'true' }}
         name: The setup folder, as the release bundle and the extension carry it
         shell: bash
