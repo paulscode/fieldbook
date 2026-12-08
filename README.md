@@ -20,8 +20,8 @@ out, when a task does not need a frontier model, or when the project should not 
 Claude Code, not in place of it.
 
 **Three ways in**, all to the same result: install the extension and let its panel set everything up; run setup in a
-terminal, then install the extension; or start from your Outcrop console's Connect page, which gives the setup
-command with your server filled in. The [user guide](docs/guide.md) walks through each, and everything after.
+terminal, then install the extension; or start from your Outcrop console's Connect page, which gives your server's
+name as Fieldbook takes it and approves this computer there. The [user guide](docs/guide.md) walks through each, and everything after.
 [Working with a local model](docs/local-model.md) says what the model is good at, how to ask, and what to expect
 from its speed.
 

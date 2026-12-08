@@ -107,11 +107,11 @@ appears in the secondary side bar, on the right, beside Chat. You can drag it el
      **Cancel** stops it, and keeps nothing but Node's download (on Windows, also the sandbox's accounts, where you had
      already answered Windows' prompt: **Install** again finishes setup, and `fieldbook uninstall` then removes
      everything).
-   - **2. Connect your server.** First open pairing in your Outcrop console (**Connect → Pair a device**; it stays open
-     for ten minutes). Then, in the panel, type the server's name (the one in the address of its Outcrop console, for
-     example `YOUR-SERVER.local`), choose how commands may use the network (see
-     [Commands and the network](#commands-and-the-network); "Ask per site" is the default), leave web search off unless
-     you want it, and click **Connect**. VS Code asks you to confirm: "Send your prompts and code to YOUR-SERVER.local?"
+   - **2. Connect your server.** First open pairing in your Outcrop console: **Connect → Fieldbook** (or **Pair a
+     device**) **→ Open pairing**; it stays open for ten minutes. Then, in the panel, type the server's name (the one
+     in the address of its Outcrop console, for example `YOUR-SERVER.local`), choose how commands may use the network
+     (see [Commands and the network](#commands-and-the-network); "Ask per site" is the default), leave web search off
+     unless you want it, and click **Connect**. VS Code asks you to confirm: "Send your prompts and code to YOUR-SERVER.local?"
      Then approve the computer in the console, or paste a token (see [Connect to your server](#connect-to-your-server)).
    - **3. Check.** Fieldbook checks everything and says what it found, in plain words: the server answers, HTTPS or
      plain HTTP, this computer's token works, nothing is configured to leave your network, the sandbox works, and how
@@ -217,16 +217,20 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile
 
 ### From Outcrop's Connect page
 
-In your Outcrop console, open **Connect** and choose **Fieldbook**. The console makes a token named for Fieldbook, and
-shows the server's name as setup takes it (with a port, when its API is not on the usual one) and the setup command
-with it filled in.
+In your Outcrop console, open **Connect** and choose **Fieldbook**. The page leads with pairing: it shows the server's
+name as Fieldbook takes it (with a port, when its API is not on the usual one), where to type it, and **Open pairing**
+with the approval right there. Type the name in the panel and click **Connect** (or run `fieldbook setup --server
+NAME` in a terminal), then approve the computer on that page (see [Pairing](#pairing-recommended)). The page says
+**Connected** once the computer's first request arrives. (An older Outcrop goes straight to the token below; pair
+from **Connect → Pair a device** there.)
 
-1. On the computer you code on, get the setup bundle and run `./setup.sh --server NAME`, with the name the Connect
-   page shows. (Once Fieldbook is installed, `fieldbook setup --server NAME` does the same.)
-2. When setup asks, answer no to pairing and paste the token from the Connect page.
-3. Install the extension. Its panel finds what setup installed.
+Where pairing will not do, choose **Make a token by hand instead**. The console makes a token named for Fieldbook,
+and shows it with the server's name and the setup command:
 
-You can also skip the token and pair instead: answer yes to pairing, and approve the computer in the console (below).
+1. In the panel, type the server's name and click **Connect**, then choose **Paste a token instead** and paste the
+   token. Or, at a terminal, run `fieldbook setup --server NAME` (or, before Fieldbook is installed, the setup
+   bundle's `./setup.sh --server NAME`), answer no when it asks to pair, and paste the token.
+2. Install the extension, if setup ran at a terminal. Its panel finds what setup installed.
 
 ### The walkthrough: how Fieldbook works
 
@@ -252,8 +256,9 @@ read any file you can (see [What the sandbox does not do](#what-the-sandbox-does
 
 Pairing brings the token to this computer without copying it.
 
-1. **Open pairing on the server.** In the Outcrop console: **Connect → Pair a device**. (Or run `outcrop pair open` on
-   the server.) Pairing stays open for ten minutes.
+1. **Open pairing on the server.** In your Outcrop console: **Connect → Fieldbook** (or **Pair a device**) **→ Open
+   pairing**. (Or run `outcrop pair open` on the server.) Pairing stays open for ten minutes. The Fieldbook page also
+   shows the server's name to type, as Fieldbook takes it.
 2. **Start pairing on this computer.** Click **Connect** in the panel, or run setup. Fieldbook shows a code and a name:
 
    ```text
@@ -262,8 +267,8 @@ Pairing brings the token to this computer without copying it.
    ```
 
    The name is this computer's host name. (At a terminal, setup lets you change it.)
-3. **Approve it in the console.** Check that the code matches, and type its last four characters. (Or run
-   `outcrop pair approve WXYZ-4821` on the server.)
+3. **Approve it in the console.** On the same page, check that the code matches, click **Approve…**, and type its
+   last four characters. (Or run `outcrop pair approve WXYZ-4821` on the server.)
 
 The token arrives by itself. If the request is rejected, setup stops and says so. If nobody approves it in time, or
 the server restarts meanwhile, Fieldbook says so and you can start again. **Paste a token instead** stops the pairing;
