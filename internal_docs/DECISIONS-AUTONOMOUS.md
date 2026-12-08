@@ -21,5 +21,5 @@
   `internal_docs/SECURITY-REVIEW-2026-12-07.md`.
 - CI run `47987762669` passed checks, Windows full setup and install-only,
   macOS, panel, and the gate. Windows reported all named W6 escapes refused.
-  Linux integration was skipped by the ordinary push policy and remains an
-  explicit follow-up.
+- Explicit integration run `47991837848` then passed the Linux integration job;
+  the ordinary push-policy skip is therefore covered by the requested dispatch.

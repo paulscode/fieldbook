@@ -10,9 +10,9 @@ treated as a release blocker for the Windows sandbox until fixed and retested.
 
 Recommendation: keep the Windows sandbox in Preview until the ACL operation is
 made handle-relative (or equivalently identity-safe). The real Windows CI run
-passed the network and DNS cases with the installed account-specific policy;
-Linux still needs its privileged integration evidence, while macOS passed. The
-local Linux run could not create the required unprivileged namespace.
+passed the network and DNS cases with the installed account-specific policy, and
+the explicit privileged Linux integration run passed alongside macOS. The local
+Linux run could not create the required unprivileged namespace.
 
 No product fix was made for either finding. The changes in this branch are review
 tests, harness wiring, and documentation.
@@ -150,10 +150,10 @@ refused`; the full setup lifecycle also passed after the W6 step. The macOS
 profile passed with the existing seatbelt test loading the W6 suite.
 
 The repository's ordinary push policy skipped the separate Linux integration job
-because it requires an integration request. The Linux suite is nevertheless
-included by `test/vitest.integration.config.ts`; run that job explicitly before
-making a Linux release decision. A green Windows/macOS push run does not close
-F-W3-1, because the source-level ACL race remains.
+because it requires an integration request. Explicit integration run
+`47991837848` completed that job successfully, so the privileged Linux suite is
+now covered as well. A green Windows/Linux/macOS run does not close F-W3-1,
+because the source-level ACL race remains.
 
 ## Optional owner follow-up
 
