@@ -31,8 +31,10 @@ Where it stands (checked 2026-12-06):
 - [x] 3. A tag ruleset for `v*`.
 - [x] 4. Open VSX: `OVSX_TOKEN` in the environment `release`; the namespace `paulscode` verified.
 - [x] 5. ovsx pinned in `scripts/ovsx/` (1.4.0, with its lockfile).
-- [ ] 6. The Marketplace: the publisher `paulscode` (verified domain paulscode.com) — **check** its trusted publisher
-      for `paulscode/fieldbook`, `release.yml` and the environment `release` before the first release.
+- [x] 6. The Marketplace: the publisher `paulscode` (verified domain paulscode.com) has the trusted publisher
+      "Fieldbook Release Workflow" for `paulscode/fieldbook`, `release.yml` and the environment `release` (checked
+      2026-12-07). It is not yet activated: its 48-hour activation window lapsed unused, so it is reopened on release
+      day (step 7 below); its first successful use activates it for good.
 
 What each was, for setting it up again:
 
@@ -143,7 +145,12 @@ preview:**" item with them, and add a line to the changelog.
 6. **Optionally, a dry run on GitHub:** Actions → release → Run workflow, on `main`, with "Dry run" ticked (it is by
    default), or `gh workflow run release --ref main -f dry_run=true`. It builds, compares and runs the whole gate,
    and makes no draft and publishes nothing.
-7. **Commit, push, tag:**
+7. **Until the Marketplace's trusted publisher has been used once:** on marketplace.visualstudio.com/manage → the
+   publisher `paulscode` → Trusted Publishing → "Fieldbook Release Workflow", click **Reopen activation window**
+   (it shows "Expired" while it has never been used). That opens 48 hours in which the release's `marketplace` job
+   must run; its first successful token exchange activates the policy for good, and this step is no longer needed.
+   Reopen it shortly before you tag, not days ahead.
+8. **Commit, push, tag:**
 
    ```sh
    git commit -am "Release 0.2.0"
