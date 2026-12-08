@@ -81,7 +81,7 @@ describe('asking to pair', () => {
   })
 
   it.each([
-    [403, 'pairing_closed', 'closed', /Pairing is not open on 127\.0\.0\.1:\d+\. In the Outcrop console, choose Connect → Pair a device \(or run `outcrop pair open` on the server\)\./],
+    [403, 'pairing_closed', 'closed', /Pairing is not open on 127\.0\.0\.1:\d+\. In the Outcrop console: Connect → Fieldbook \(or Pair a device\) → Open pairing \(or run `outcrop pair open` on the server\)\./],
     [403, 'host_refused', 'host', /not one of the server's own names/],
     [403, 'browser_refused', 'browser', /as one from a web browser/],
     [400, 'invalid_name', 'name', /refused the computer's name/],

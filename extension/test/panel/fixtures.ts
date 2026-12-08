@@ -1245,7 +1245,7 @@ export const FIRST_RUN: readonly Fixture[] = [
       ...NOT_SET_UP,
       firstRun: firstRun({
         install: INSTALLED,
-        connect: { state: 'failed', how: 'pair', server: SERVER, problem: { text: 'Pairing is not open on your-server.local.', fix: ['In the Outcrop console, choose Connect → Pair a device (or run `outcrop pair open` on the server). Then run setup again: pairing stays open for ten minutes.'], actions: [{ id: 'openConsole', label: "Open the server's page" }, { id: 'pasteToken', label: 'Paste a token instead' }, { id: 'showSetupDetails', label: 'Show details' }] } },
+        connect: { state: 'failed', how: 'pair', server: SERVER, problem: { text: 'Pairing is not open on your-server.local.', fix: ['In the Outcrop console: Connect → Fieldbook (or Pair a device) → Open pairing (or run `outcrop pair open` on the server). Then run setup again: pairing stays open for ten minutes.'], actions: [{ id: 'openConsole', label: "Open the server's page" }, { id: 'pasteToken', label: 'Paste a token instead' }, { id: 'showSetupDetails', label: 'Show details' }] } },
       }),
     }),
   },

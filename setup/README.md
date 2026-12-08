@@ -20,7 +20,7 @@ Windows.
 - 1.5 GB free where Fieldbook's files go, and `curl` or `wget`, `tar`, `xz` and `sha256sum`; on macOS, `curl`, `tar`
   and `shasum`, which every Mac has.
 - Your Outcrop server's name (the one in its console's address), and a way to approve this computer there: pairing
-  (Connect → Pair a device in the console, or `outcrop pair` on the server), or a token made in the console under
+  (Connect → Fieldbook, or Pair a device, in the console; or `outcrop pair` on the server), or a token made in the console under
   Tokens.
 - Worth having: `git` (Fieldbook's undo uses it) and, on Linux, `bwrap`, from the
   package `bubblewrap` (the sandbox for the agent's commands). On macOS the sandbox is macOS's own, and git comes with
@@ -127,7 +127,7 @@ and shows a code:
 
         W X Y Z  -  4 8 2 1
 
-   It asks to be called "my-laptop", and to use the model. In the Outcrop console, open Connect → Pair a device and type the last four characters; or run `outcrop pair approve WXYZ-4821` on the server.
+   It asks to be called "my-laptop", and to use the model. In the Outcrop console, on Connect → Fieldbook (or Pair a device), type the last four characters; or run `outcrop pair approve WXYZ-4821` on the server.
    Waiting for the approval (10 min left; Ctrl-C stops)...
 ```
 

@@ -93,11 +93,11 @@ export class PairingError extends OutcropError {
 }
 
 /** How to open pairing, for a message: on the console, or on the server. */
-export const HOW_TO_OPEN = 'In the Outcrop console, choose Connect → Pair a device (or run `outcrop pair open` on the server).'
+export const HOW_TO_OPEN = 'In the Outcrop console: Connect → Fieldbook (or Pair a device) → Open pairing (or run `outcrop pair open` on the server).'
 
 /** Where the person approves, for a message. */
 export function howToApprove(code: string): string {
-  return `In the Outcrop console, open Connect → Pair a device and type the last four characters; or run \`outcrop pair approve ${code}\` on the server.`
+  return `In the Outcrop console, on Connect → Fieldbook (or Pair a device), type the last four characters; or run \`outcrop pair approve ${code}\` on the server.`
 }
 
 /**
