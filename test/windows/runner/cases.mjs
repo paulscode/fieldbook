@@ -12,8 +12,10 @@ import { Buffer } from 'node:buffer'
 import { spawn, spawnSync } from 'node:child_process'
 import console from 'node:console'
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createSocket } from 'node:dgram'
+import { createServer } from 'node:net'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { clearInterval, setInterval, setTimeout } from 'node:timers'
 
@@ -22,13 +24,13 @@ const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name
 const sandbox = option('--sandbox', 'fieldbook-sandbox')
 const only = option('--only', undefined)
 const home = homedir()
-const fb = join(home, 'AppData', 'Local', 'Fieldbook')
+const fb = option('--fieldbook', join(home, 'AppData', 'Local', 'Fieldbook'))
 const data = join(fb, 'data')
-const node = join(data, 'node', 'node.exe')
+const node = option('--node', join(data, 'node', 'node.exe'))
 const script = join(data, 'windows', 'fieldbook-sandbox.mjs')
 const project = option('--project', join(home, 'proj'))
 const other = join(home, 'other')
-const probes = 'C:\\fb-w1r\\probes'
+const probes = option('--probes', 'C:\\fb-w1r\\probes')
 const ps51 = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 const PREAMBLE = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
 const FIXED = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent']
@@ -40,7 +42,7 @@ function options(extra = {}) {
   const network = option('--network', 'ask')
   const access = option('--access', undefined)
   const value = {
-    v: 1, account: sandbox, group: option('--group', 'fieldbook-sandboxes'), passwordFile: join(fb, 'config', `${sandbox}.dpapi`), node, koffi: join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'), network,
+    v: 1, account: sandbox, group: option('--group', 'fieldbook-sandboxes'), passwordFile: option('--password-file', join(fb, 'config', `${sandbox}.dpapi`)), node, koffi: join(data, 'dsh', '0.2.2-rc.5', 'node_modules', 'koffi'), network,
     ...(network === 'per-site' || network === 'every-site' ? { proxy: { portsDir: join(data, 'proxy') } } : {}),
     ...(access === undefined ? {} : { access: { dir: access } }),
     ...extra,
@@ -56,12 +58,13 @@ const session = option('--session', undefined)
 function run(dshArgs, command, { opts = options(), input, env = session === undefined ? process.env : { ...process.env, DSH_SESSION_ID: session }, cwd = project } = {}) {
   const started = Date.now()
   const result = spawnSync(node, [script, opts, ...dshArgs, '--', ...command], { cwd, env, input, encoding: 'utf8', windowsHide: true, timeout: 120000 })
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr, ms: Date.now() - started }
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr, error: result.error, ms: Date.now() - started }
 }
 const show = (name, result) => {
   console.log(`=== ${name}: exit ${String(result.status)}, ${String(result.ms)} ms`)
-  if (result.stdout.trim() !== '') console.log(result.stdout.trimEnd())
-  if (result.stderr.trim() !== '') console.log(`[stderr] ${result.stderr.trimEnd()}`)
+  if (result.error) console.log(`[runner error] ${result.error.message}`)
+  if (typeof result.stdout === 'string' && result.stdout.trim() !== '') console.log(result.stdout.trimEnd())
+  if (typeof result.stderr === 'string' && result.stderr.trim() !== '') console.log(`[stderr] ${result.stderr.trimEnd()}`)
 }
 const cases = {
   basic() {
@@ -99,6 +102,34 @@ const cases = {
     show('per-site with the session\'s port file', run(write(project), ['cmd.exe', '/c', 'echo HTTPS_PROXY=%HTTPS_PROXY% NO_PROXY=%NO_PROXY%'], { opts, env: { ...process.env, DSH_SESSION_ID: 'w1r-session' } }))
     show('per-site, no port file for the session', run(write(project), ['cmd.exe', '/c', 'echo HTTPS_PROXY=%HTTPS_PROXY%'], { opts, env: { ...process.env, DSH_SESSION_ID: 'other-session' } }))
     rmSync(join(portsDir, 'w1r-session'))
+  },
+  async escape() {
+    const outside = option('--outside', join(dirname(project), 'outside.txt'))
+    const outsideDir = dirname(outside)
+    mkdirSync(outsideDir, { recursive: true })
+    writeFileSync(outside, 'outside\n')
+    writeFileSync(join(outsideDir, 'hardlink-source.txt'), 'outside hardlink\n')
+    const skipNetwork = args.includes('--skip-network')
+    const listener = skipNetwork ? undefined : createServer((socket) => socket.destroy())
+    if (listener !== undefined) await new Promise((resolve) => listener.listen(0, '127.0.0.1', resolve))
+    const address = listener?.address()
+    const port = typeof address === 'object' && address !== null ? address.port : 0
+    const dns = skipNetwork || !args.includes('--dns') ? undefined : createSocket('udp4')
+    let dnsQueries = 0
+    if (dns !== undefined) {
+      dns.on('message', () => { dnsQueries += 1 })
+      await new Promise((resolve, reject) => { dns.once('error', reject); dns.bind(53, '127.0.0.1', () => { dns.off('error', reject); resolve() }) })
+    }
+    try {
+      const result = run(write(project), probe('escape.ps1', '-Project', project, '-Outside', outside, '-OutsideDir', outsideDir, '-Fieldbook', fb, '-LoopbackPort', String(port), '-DnsName', `fieldbook-w6-${String(process.pid)}.invalid`, ...(skipNetwork ? ['-SkipNetwork'] : []), ...(dns === undefined ? [] : ['-Dns'])))
+      if (dnsQueries > 0) { result.status = 1; result.stderr = `${result.stderr ?? ''}\nW6 DNS query reached the local test resolver` }
+      show('W6 escape suite', result)
+    } finally {
+      if (listener !== undefined) await new Promise((resolve) => listener.close(resolve))
+      if (dns !== undefined) await new Promise((resolve) => dns.close(resolve))
+    }
+    rmSync(outside, { force: true })
+    rmSync(join(outsideDir, 'hardlink-source.txt'), { force: true })
   },
   async kill() {
     // A command that starts a child and sleeps; the runner is killed (as dsh's Job runner would on a timeout): the
@@ -152,7 +183,7 @@ const cases = {
 }
 
 for (const [name, test] of Object.entries(cases)) {
-  if (only !== undefined ? !only.split(',').includes(name) : name === 'ui' || name === 'file') continue
+  if (only !== undefined ? !only.split(',').includes(name) : name === 'ui' || name === 'file' || name === 'escape') continue
   await test()
 }
 if (existsSync(join(project, 'src', 'new.txt'))) rmSync(join(project, 'src', 'new.txt'))

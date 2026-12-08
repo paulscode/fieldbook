@@ -17,6 +17,10 @@ const SKIPPED = process.platform !== 'darwin' ? 'not macOS' : existsSync(SANDBOX
 // The macOS CI job sets FIELDBOOK_REQUIRE_SEATBELT: there, a skip would hide that nothing was tried.
 if (process.env['FIELDBOOK_REQUIRE_SEATBELT'] === '1' && SKIPPED !== undefined) throw new Error(`FIELDBOOK_REQUIRE_SEATBELT is set, and these tests cannot run: ${SKIPPED}`)
 
+// The macOS CI profile explicitly selects this existing integration file. Load the cross-platform W6 cases here only
+// on macOS so Linux's globbed integration run discovers escape-suite.test.ts exactly once.
+if (process.platform === 'darwin') await import('./escape-suite.test.ts')
+
 describe.skipIf(SKIPPED !== undefined)("macOS's sandbox with Fieldbook's profile", () => {
   let root = ''
   let project = ''
