@@ -19,3 +19,7 @@
 - Required real Windows CI WFP/DNS evidence and privileged Linux/macOS CI
   evidence before treating the review as complete. The detailed report is
   `internal_docs/SECURITY-REVIEW-2026-12-07.md`.
+- CI run `47987762669` passed checks, Windows full setup and install-only,
+  macOS, panel, and the gate. Windows reported all named W6 escapes refused.
+  Linux integration was skipped by the ordinary push policy and remains an
+  explicit follow-up.

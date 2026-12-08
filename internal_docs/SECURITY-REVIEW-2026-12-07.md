@@ -143,11 +143,17 @@ unchanged and should be used for the release decision.
 
 ## CI status
 
-This branch is intended to trigger the existing Windows, Linux, and macOS checks
-because it changes shared code, Windows tests, integration tests, and CI wiring.
-The CI run identifiers and final status should be appended here after the branch
-push. A green run is required before merging; a skipped or environment-only run
-does not close F-W3-1.
+CI run `47987762669` for commit `d574cd0` completed green. Checks, panel,
+Windows full setup, Windows install-only, macOS, and the final gate all passed.
+The Windows full setup log reports `W6 Windows escape suite: all named escapes
+refused`; the full setup lifecycle also passed after the W6 step. The macOS
+profile passed with the existing seatbelt test loading the W6 suite.
+
+The repository's ordinary push policy skipped the separate Linux integration job
+because it requires an integration request. The Linux suite is nevertheless
+included by `test/vitest.integration.config.ts`; run that job explicitly before
+making a Linux release decision. A green Windows/macOS push run does not close
+F-W3-1, because the source-level ACL race remains.
 
 ## Owner-only follow-up
 
