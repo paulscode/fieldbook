@@ -8,11 +8,11 @@ probe passed all named non-network escape cases. The review did not reproduce a
 working escape, but it found one code-confirmed Windows ACL race that should be
 treated as a release blocker for the Windows sandbox until fixed and retested.
 
-Recommendation: keep the Windows sandbox in Preview. Do not call W6 complete
-until the ACL operation is made handle-relative (or equivalently identity-safe),
-and the real Windows CI run passes the network and DNS cases with the installed
-account-specific policy. Linux and macOS still need their privileged CI evidence;
-the local Linux run could not create the required unprivileged namespace.
+Recommendation: keep the Windows sandbox in Preview until the ACL operation is
+made handle-relative (or equivalently identity-safe). The real Windows CI run
+passed the network and DNS cases with the installed account-specific policy;
+Linux still needs its privileged integration evidence, while macOS passed. The
+local Linux run could not create the required unprivileged namespace.
 
 No product fix was made for either finding. The changes in this branch are review
 tests, harness wiring, and documentation.
@@ -155,14 +155,15 @@ included by `test/vitest.integration.config.ts`; run that job explicitly before
 making a Linux release decision. A green Windows/macOS push run does not close
 F-W3-1, because the source-level ACL race remains.
 
-## Owner-only follow-up
+## Optional owner follow-up
 
-The only remaining test action that cannot be completed from the workstation is
-an interactive Windows-owner validation of the installed account’s CurrentUser
-DPAPI context and the administrator-created WFP/DNS policy. Run the branch’s
-Windows W6 step from the owner’s existing Fieldbook checkout using the installed
-runner and the normal project setup, with `--dns` enabled. For a checkout that
-already has the Windows setup inputs, the complete command is:
+The completed Windows CI run is authoritative for the installed account’s WFP/DNS
+policy and passed the W6 network cases. No owner action is required for that
+evidence. If the owner wants an additional sign-off specifically for the
+interactive CurrentUser DPAPI context, run the branch’s Windows W6 step from the
+owner’s existing Fieldbook checkout using the installed runner and normal project
+setup, with `--dns` enabled. For a checkout that already has the Windows setup
+inputs, the complete command is:
 
 ```powershell
 $repo = 'C:\path\to\fieldbook'
