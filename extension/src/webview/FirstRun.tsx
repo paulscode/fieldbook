@@ -238,6 +238,7 @@ function ConnectForm({ view, send }: { view: FirstRunView; send: (intent: Intent
       <p id="server-about" className="muted">
         The name in the address of its Outcrop console.
       </p>
+      <p className="muted">First open pairing there: Connect → Fieldbook (or Pair a device) → Open pairing.</p>
       <fieldset className="choices">
         <legend>Commands and the network</legend>
         {NETWORK_CHOICES.map((choice) => (
@@ -303,7 +304,7 @@ function Pairing({ view, send }: { view: FirstRunView; send: (intent: Intent) =>
         </div>
       </dl>
       <p className="muted">
-        In the console, open Connect → Pair a device, and type the code’s last four characters. It asks to use {pairing.web ? 'the model and the web tools' : 'the model'}{pairing.switch === true ? ', and to switch the server’s model' : ''}.
+        In the console, on Connect → Fieldbook (or Pair a device), type the code’s last four characters. It asks to use {pairing.web ? 'the model and the web tools' : 'the model'}{pairing.switch === true ? ', and to switch the server’s model' : ''}.
       </p>
       <p>{left > 0 ? <>Waiting for approval… {clock(left)} left</> : 'The request has ended: it was not approved in time.'}</p>
       <p className="muted">“Open the server’s page” opens the server’s own address, which may be its console.</p>
