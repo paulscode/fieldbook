@@ -102,7 +102,7 @@ Run from Fieldbook's release bundle as ./setup.sh with the same options; it inst
   --server NAME      the server's name or address, as in its Outcrop console's address (YOUR-SERVER.local).
                      Asked for when it is not given and setup has none yet.
   --pair             get this computer's token by pairing: setup shows a code, and you approve it in the Outcrop
-                     console (Connect, Fieldbook or Pair a device) or with outcrop pair approve CODE on the
+                     console (Connect → Pair a device → Approve…) or with outcrop pair approve CODE on the
                      server. Offered first where there is a terminal and the server can pair; without a terminal,
                      only with this.
   --token-file FILE  a file holding this computer's token for the server, alone on one line. Without it, setup

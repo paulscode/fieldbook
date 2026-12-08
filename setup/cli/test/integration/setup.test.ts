@@ -377,7 +377,7 @@ describe.skipIf(PAIRING_SKIPPED !== undefined)(`fieldbook setup pairs with the t
     outcrop('pair', 'close')
     const closed = await setup('paired', ['--server', named, '--pair', '--yes'])
     expect(closed.code).toBe(13)
-    expect(closed.stdout).toMatch(/✗ Pairing is not open on localhost\.\n {5}In the Outcrop console: Connect → Fieldbook \(or Pair a device\) → Open pairing \(or run `outcrop pair open` on the server\)\. Then run setup again/)
+    expect(closed.stdout).toMatch(/✗ Pairing is not open on localhost\.\n {5}In the Outcrop console: Connect → Pair a device \(or the Fieldbook tile\) → Open pairing\. Or run `outcrop pair open` on the server\. Then run setup again/)
     expect(existsSync(paths('paired').configJson)).toBe(false)
   })
 

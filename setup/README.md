@@ -20,8 +20,8 @@ Windows.
 - 1.5 GB free where Fieldbook's files go, and `curl` or `wget`, `tar`, `xz` and `sha256sum`; on macOS, `curl`, `tar`
   and `shasum`, which every Mac has.
 - Your Outcrop server's name (the one in its console's address), and a way to approve this computer there: pairing
-  (Connect → Fieldbook, or Pair a device, in the console; or `outcrop pair` on the server), or a token made in the console under
-  Tokens.
+  (in the console: Connect → Pair a device, or the Fieldbook tile; or `outcrop pair` on the server), or a token made in the
+  console under Access (or on Connect, with the Fieldbook tile's Make a token by hand instead).
 - Worth having: `git` (Fieldbook's undo uses it) and, on Linux, `bwrap`, from the
   package `bubblewrap` (the sandbox for the agent's commands). On macOS the sandbox is macOS's own, and git comes with
   Apple's command line tools (`xcode-select --install`) or Homebrew.
@@ -117,17 +117,17 @@ that this fixes it). With `--allow-switch on` (kept in config.json from then on,
 server's model, for everyone using it, from the server menu in VS Code. It is never asked for unless chosen (here, or
 with the first run's box), only on a server whose `/health` lists `switch`, and `--pair` pairs again a computer whose
 token lacks it. The approver sees it on its own line and may leave it out; setup says so when the token came without
-it. Pairing must be open on the server first: Connect → Pair a
-device in the console, or `outcrop pair open` on the server (it stays open ten minutes). Setup asks under this
-computer's name (its host name, which you can change), for the model (and for the web tools too, with web search on),
-and shows a code:
+it. Pairing must be open on the server first: in the console, Connect → Pair a device (or the Fieldbook tile) → Open
+pairing. Or run `outcrop pair open` on the server. It stays open ten minutes. Setup asks under this computer's name
+(its host name, which you can change), for the model (and for the web tools too, with web search on), and shows a
+code:
 
 ```text
    Approve this computer in YOUR-SERVER.local's Outcrop console. Its code:
 
         W X Y Z  -  4 8 2 1
 
-   It asks to be called "my-laptop", and to use the model. In the Outcrop console, on Connect → Fieldbook (or Pair a device), type the last four characters; or run `outcrop pair approve WXYZ-4821` on the server.
+   It asks to be called "my-laptop", and to use the model. In the Outcrop console, on Connect → Pair a device (or the Fieldbook tile), click Approve…, then type the last four characters. Or run `outcrop pair approve WXYZ-4821` on the server.
    Waiting for the approval (10 min left; Ctrl-C stops)...
 ```
 
