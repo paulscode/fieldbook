@@ -18,3 +18,6 @@ dist/
 .vscode-test/
 *.tsbuildinfo
 __pycache__/
+
+# Playwright's default output folder, wherever it runs from
+test-results/
