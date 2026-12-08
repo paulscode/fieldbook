@@ -233,12 +233,14 @@ function ConnectForm({ view, send }: { view: FirstRunView; send: (intent: Intent
       ) : null}
       <label className="field">
         <span>Its name or address</span>
-        <input type="text" value={server} onChange={(event) => setServer(event.target.value)} onKeyDown={(event) => onEnter(event, submit)} placeholder="YOUR-SERVER.local" spellCheck={false} autoComplete="off" aria-describedby="server-about" />
+        <input type="text" value={server} onChange={(event) => setServer(event.target.value)} onKeyDown={(event) => onEnter(event, submit)} placeholder="YOUR-SERVER.local" spellCheck={false} autoComplete="off" aria-describedby="server-about pairing-about" />
       </label>
       <p id="server-about" className="muted">
         The name in the address of its Outcrop console.
       </p>
-      <p className="muted">First open pairing there: Connect → Fieldbook (or Pair a device) → Open pairing.</p>
+      <p id="pairing-about" className="muted">
+        First open pairing there: Connect → Pair a device (or the Fieldbook tile) → Open pairing.
+      </p>
       <fieldset className="choices">
         <legend>Commands and the network</legend>
         {NETWORK_CHOICES.map((choice) => (
@@ -304,7 +306,7 @@ function Pairing({ view, send }: { view: FirstRunView; send: (intent: Intent) =>
         </div>
       </dl>
       <p className="muted">
-        In the console, on Connect → Fieldbook (or Pair a device), type the code’s last four characters. It asks to use {pairing.web ? 'the model and the web tools' : 'the model'}{pairing.switch === true ? ', and to switch the server’s model' : ''}.
+        In the console, on Connect → Pair a device (or the Fieldbook tile), click Approve…, then type the code’s last four characters. It asks to use {pairing.web ? 'the model and the web tools' : 'the model'}{pairing.switch === true ? ', and to switch the server’s model' : ''}.
       </p>
       <p>{left > 0 ? <>Waiting for approval… {clock(left)} left</> : 'The request has ended: it was not approved in time.'}</p>
       <p className="muted">“Open the server’s page” opens the server’s own address, which may be its console.</p>

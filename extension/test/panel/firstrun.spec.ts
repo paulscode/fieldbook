@@ -62,7 +62,8 @@ test("sends the server and the choices as the person made them, by keyboard, wit
   await expect(page.getByRole('checkbox', { name: /^Allow this computer to switch the server’s model/ })).not.toBeChecked()
   await expect(page.getByRole('button', { name: 'Connect' })).toBeDisabled()
   // Where to open pairing first, as Outcrop's Connect page has it (and an older Outcrop's Pair a device).
-  await expect(page.locator('.step').nth(1)).toContainText('First open pairing there: Connect → Fieldbook (or Pair a device) → Open pairing.')
+  await expect(page.locator('.step').nth(1)).toContainText('First open pairing there: Connect → Pair a device (or the Fieldbook tile) → Open pairing.')
+  await expect(page.getByRole('textbox', { name: 'Its name or address' })).toHaveAccessibleDescription(/First open pairing there/)
   await page.getByRole('textbox', { name: 'Its name or address' }).focus()
   await page.keyboard.type('YOUR-SERVER.local')
   // The radio group, then the boxes, then Connect: all by the keyboard.
@@ -107,7 +108,7 @@ test("shows the code and the name the host gives, the time left by the clock, an
   const step = page.locator('.step').nth(1)
   await expect(step.locator('.pairing-code')).toHaveText('WXYZ-1234')
   await expect(step).toContainText('Namepauls-laptop')
-  await expect(step).toContainText('In the console, on Connect → Fieldbook (or Pair a device), type the code’s last four characters.')
+  await expect(step).toContainText('In the console, on Connect → Pair a device (or the Fieldbook tile), click Approve…, then type the code’s last four characters.')
   // The clock stopped five seconds on: 581 s left at first, 576 now.
   await page.clock.pauseAt(NOW + 5000)
   await expect(step).toContainText('Waiting for approval… 9:36 left')
