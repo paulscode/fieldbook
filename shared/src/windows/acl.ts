@@ -421,12 +421,26 @@ export async function scanProject(project: string, { fs = nodeScanFs, join = win
 // Applying it, and taking it back
 // ---------------------------------------------------------------------------------------------------------------------
 
+/** An opened, identity-verified target on Windows: held open so its read, write and ownership changes hit one object. */
+export interface AclTarget {
+  /** The DACL and the label of this opened object, as SDDL (`D:…S:…`). */
+  read(): Promise<string>
+  /** Write this opened object's DACL and/or label (as SetSecurityInfo does: inheritable entries carry down). */
+  write(change: { readonly dacl?: string | undefined; readonly label?: string | undefined }): Promise<void>
+  /** This opened object's owner's SID. */
+  owner?(): Promise<string>
+  /** Make a SID this opened object's owner, this object alone (nothing carried down). */
+  setOwner?(sid: string): Promise<void>
+  /** Release the held handle(s). */
+  close(): void
+}
+
 /** How permissions are read and written: Windows' API (acl-native.ts), or a stand-in in tests. */
 export interface AclBackend {
   /** The DACL and the label of a path, as SDDL (`D:…S:…`). Not through a link at the path. */
   read(path: string): Promise<string>
   /**
-   * Write a path's DACL (SDDL `D:…`) and/or its label (`S:…`), as Windows' SetNamedSecurityInfo does: what is
+   * Write a path's DACL (SDDL `D:…`) and/or its label (`S:…`), as Windows' SetSecurityInfo does: what is
    * inheritable is carried to what is in a folder, and what is inherited there comes from its folder.
    */
   write(path: string, change: { readonly dacl?: string | undefined; readonly label?: string | undefined }): Promise<void>
@@ -434,6 +448,30 @@ export interface AclBackend {
   owner?(path: string): Promise<string>
   /** Make a SID a path's owner, that path alone (nothing carried to what is in a folder). */
   setOwner?(path: string, sid: string): Promise<void>
+  /**
+   * Open `path` with reparse-point-safe, handle-relative semantics (relative to `root` when given) and hold it open so
+   * read, write and owner changes operate on the same verified object.
+   */
+  open?(path: string, options?: { readonly root?: string | undefined }): Promise<AclTarget>
+}
+
+async function withTarget<T>(backend: AclBackend, path: string, options: { readonly root?: string | undefined } | undefined, body: (target: AclTarget) => Promise<T>): Promise<T> {
+  if (backend.open !== undefined) {
+    const target = await backend.open(path, options)
+    try {
+      return await body(target)
+    } finally {
+      target.close()
+    }
+  }
+  const fallback: AclTarget = {
+    read: () => backend.read(path),
+    write: (change) => backend.write(path, change),
+    owner: backend.owner === undefined ? undefined : () => (backend.owner as (target: string) => Promise<string>)(path),
+    setOwner: backend.setOwner === undefined ? undefined : (sid) => (backend.setOwner as (target: string, ownerSid: string) => Promise<void>)(path, sid),
+    close: () => undefined,
+  }
+  return body(fallback)
 }
 
 /** What was added to one path, to take back. */
@@ -478,57 +516,60 @@ export const EMPTY_RECORD: AccessRecord = { v: 1, projects: [], reads: [] }
  * @returns the entries added (SDDL), and the label it had before, where one was set.
  * @throws where the path has no DACL (null DACL: everyone may do anything there; it is left as it is), or Windows refused.
  */
-export async function addToPath(backend: AclBackend, path: string, wanted: readonly Ace[], label?: Ace): Promise<{ readonly added: readonly string[]; readonly labelBefore: string | undefined; readonly labelSet: boolean }> {
-  const now = parseSddl(await backend.read(path))
-  if (now.dacl === null) throw new Error(`${path} has no access control list (anyone may do anything there): Fieldbook leaves it as it is`)
-  const merged = mergeAces(now.dacl, wanted)
-  const explicitLabel = now.label?.aces.find((entry) => entry.type === 'ML' && isExplicit(entry))
-  const labelSet = label !== undefined && (explicitLabel === undefined || !sameAce(explicitLabel, label))
-  if (merged.added.length === 0 && !labelSet) return { added: [], labelBefore: undefined, labelSet: false }
-  await backend.write(path, {
-    dacl: merged.added.length > 0 ? aclText('D', merged.acl) : undefined,
-    label: labelSet && label !== undefined ? `S:${label.raw}` : undefined,
+export async function addToPath(backend: AclBackend, path: string, wanted: readonly Ace[], label?: Ace, { root }: { readonly root?: string | undefined } = {}): Promise<{ readonly added: readonly string[]; readonly labelBefore: string | undefined; readonly labelSet: boolean }> {
+  return withTarget(backend, path, root === undefined ? undefined : { root }, async (target) => {
+    const now = parseSddl(await target.read())
+    if (now.dacl === null) throw new Error(`${path} has no access control list (anyone may do anything there): Fieldbook leaves it as it is`)
+    const merged = mergeAces(now.dacl, wanted)
+    const explicitLabel = now.label?.aces.find((entry) => entry.type === 'ML' && isExplicit(entry))
+    const labelSet = label !== undefined && (explicitLabel === undefined || !sameAce(explicitLabel, label))
+    if (merged.added.length === 0 && !labelSet) return { added: [], labelBefore: undefined, labelSet: false }
+    await target.write({
+      dacl: merged.added.length > 0 ? aclText('D', merged.acl) : undefined,
+      label: labelSet && label !== undefined ? `S:${label.raw}` : undefined,
+    })
+    return { added: merged.added.map((entry) => entry.raw), labelBefore: labelSet ? explicitLabel?.raw : undefined, labelSet }
   })
-  return { added: merged.added.map((entry) => entry.raw), labelBefore: labelSet ? explicitLabel?.raw : undefined, labelSet }
 }
 
 /**
  * Take entries off a path's DACL: those named (SDDL, compared as grants), and any explicit entry for one of `sids`.
  * A path that is gone is left. @returns how many were taken off.
  */
-export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }, { rewrite = false }: { rewrite?: boolean } = {}): Promise<number> {
-  let text: string
+export async function removeFromPath(backend: AclBackend, path: string, named: readonly string[], sids: readonly string[] = [], label?: { readonly set: string; readonly before: string | undefined }, { rewrite = false, root }: { readonly rewrite?: boolean; readonly root?: string | undefined } = {}): Promise<number> {
   try {
-    text = await backend.read(path)
+    return await withTarget(backend, path, root === undefined ? undefined : { root }, async (target) => {
+      const text = await target.read()
+      const now = parseSddl(text)
+      const wanted = named.map(parseAce)
+      const theirs = new Set(sids.map(normalSid))
+      const { acl, removed } = now.dacl === null ? { acl: null, removed: [] } : removeAces(now.dacl, (entry) => wanted.some((one) => sameAce(one, entry)) || theirs.has(entry.sid))
+      let labelText: string | undefined
+      if (label !== undefined) {
+        const set = parseAce(label.set)
+        const explicitLabel = now.label?.aces.find((entry) => entry.type === 'ML' && isExplicit(entry))
+        // Only Fieldbook's own label goes: one the person set since is theirs.
+        if (explicitLabel !== undefined && sameAce(explicitLabel, set)) labelText = `S:${label.before ?? ''}`
+        // A grant cut short may have carried its label into what is inside before the folder had it: written again too.
+        else if (explicitLabel === undefined && rewrite) labelText = `S:AI${label.before ?? ''}`
+      }
+      if (removed.length === 0 && labelText === undefined && !(rewrite && acl !== null)) return 0
+      // rewrite: written again even with nothing to take off, so that Windows carries the folder's entries down afresh
+      // (a grant cut short in its propagation leaves some of what is inside with entries the folder no longer has).
+      // Written again, it says its entries are inherited the automatic way (AI), so that Windows carries them down anew.
+      const written = acl !== null && rewrite && !acl.flags.includes('AI') && !acl.flags.includes('P') ? { ...acl, flags: `${acl.flags}AI` } : acl
+      await target.write({ dacl: (removed.length > 0 || rewrite) && written !== null ? aclText('D', written) : undefined, label: labelText })
+      return removed.length
+    })
   } catch (error) {
     if (isGone(error)) return 0
     throw error
   }
-  const now = parseSddl(text)
-  const wanted = named.map(parseAce)
-  const theirs = new Set(sids.map(normalSid))
-  const { acl, removed } = now.dacl === null ? { acl: null, removed: [] } : removeAces(now.dacl, (entry) => wanted.some((one) => sameAce(one, entry)) || theirs.has(entry.sid))
-  let labelText: string | undefined
-  if (label !== undefined) {
-    const set = parseAce(label.set)
-    const explicitLabel = now.label?.aces.find((entry) => entry.type === 'ML' && isExplicit(entry))
-    // Only Fieldbook's own label goes: one the person set since is theirs.
-    if (explicitLabel !== undefined && sameAce(explicitLabel, set)) labelText = `S:${label.before ?? ''}`
-    // A grant cut short may have carried its label into what is inside before the folder had it: written again too.
-    else if (explicitLabel === undefined && rewrite) labelText = `S:AI${label.before ?? ''}`
-  }
-  if (removed.length === 0 && labelText === undefined && !(rewrite && acl !== null)) return 0
-  // rewrite: written again even with nothing to take off, so that Windows carries the folder's entries down afresh
-  // (a grant cut short in its propagation leaves some of what is inside with entries the folder no longer has).
-  // Written again, it says its entries are inherited the automatic way (AI), so that Windows carries them down anew.
-  const written = acl !== null && rewrite && !acl.flags.includes('AI') && !acl.flags.includes('P') ? { ...acl, flags: `${acl.flags}AI` } : acl
-  await backend.write(path, { dacl: (removed.length > 0 || rewrite) && written !== null ? aclText('D', written) : undefined, label: labelText })
-  return removed.length
 }
 
 function isGone(error: unknown): boolean {
   const code = (error as { code?: unknown }).code
-  return code === 'ENOENT' || code === 'ENOTDIR' || code === 2 || code === 3
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 2 || code === 3 || code === 267
 }
 
 /** What granting or refreshing a project did. */
@@ -549,7 +590,7 @@ export interface GrantOutcome {
  */
 export async function grantProject(backend: AclBackend, { folder, real, ids, earlier, now = Date.now(), scan = (path: string) => scanProject(path) }: { folder: string; real: string; ids: AccessIds; earlier?: ProjectRecord | undefined; now?: number; scan?: (path: string) => Promise<ProjectScan> }): Promise<GrantOutcome> {
   const wanted = projectAces(ids)
-  const root = await addToPath(backend, real, wanted, projectLabel())
+  const root = await addToPath(backend, real, wanted, projectLabel(), { root: real })
   // What the earlier grant added that this one asks for too stays Fieldbook's (the person's entry, OWNER RIGHTS', and
   // the label, when only the group changed); the rest of it goes once the new grant is on.
   const earlierRoot = earlier?.root ?? []
@@ -572,13 +613,13 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
   const failed = [...outcome.failed]
   for (const entry of earlier.protected) {
     try {
-      await removeFromPath(backend, entry.path, entry.added.filter((text) => !text.endsWith(`;${ids.groupSid})`)), [earlier.ids.groupSid].filter((sid) => sid !== ids.groupSid))
+      await removeFromPath(backend, entry.path, entry.added.filter((text) => !text.endsWith(`;${ids.groupSid})`)), [earlier.ids.groupSid].filter((sid) => sid !== ids.groupSid), undefined, { root: real })
     } catch (error) {
       failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
   try {
-    await removeFromPath(backend, real, earlierRoot.filter((text) => !keptRoot.includes(text)))
+    await removeFromPath(backend, real, earlierRoot.filter((text) => !keptRoot.includes(text)), [], undefined, { root: real })
   } catch (error) {
     failed.push(`${real}: ${error instanceof Error ? error.message : String(error)}`)
   }
@@ -590,7 +631,7 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
  * first (project-access.ts), so that a grant cut short (the supervisor killed) is still taken back as Fieldbook's.
  */
 export async function plannedGrant(backend: AclBackend, real: string, ids: AccessIds): Promise<{ readonly root: readonly string[]; readonly label: { readonly set: string; readonly before: string | undefined } | undefined }> {
-  const now = parseSddl(await backend.read(real))
+  const now = parseSddl(await withTarget(backend, real, { root: real }, (target) => target.read()))
   if (now.dacl === null) return { root: [], label: undefined }
   const { added } = mergeAces(now.dacl, projectAces(ids))
   const explicitLabel = now.label?.aces.find((entry) => entry.type === 'ML' && isExplicit(entry))
@@ -610,7 +651,7 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
   let root = record.root
   let label = record.label
   try {
-    const again = await addToPath(backend, record.real, projectAces(record.ids), projectLabel())
+    const again = await addToPath(backend, record.real, projectAces(record.ids), projectLabel(), { root: record.real })
     root = unique([...root, ...again.added])
     if (again.labelSet) label = { set: projectLabel().raw, before: label?.before ?? again.labelBefore }
   } catch (error) {
@@ -626,7 +667,7 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
     const earlier = before.get(entry.path.toLowerCase())
     seen.add(entry.path.toLowerCase())
     try {
-      const { added } = await addToPath(backend, entry.path, protectedAces(entry, record.ids.groupSid))
+      const { added } = await addToPath(backend, entry.path, protectedAces(entry, record.ids.groupSid), undefined, { root: record.real })
       paths.push({ path: entry.path, added: unique([...(earlier?.added ?? []), ...added]) })
     } catch (error) {
       if (earlier !== undefined) paths.push(earlier)
@@ -641,7 +682,7 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
       continue
     }
     try {
-      await removeFromPath(backend, earlier.path, earlier.added)
+      await removeFromPath(backend, earlier.path, earlier.added, [], undefined, { root: record.real })
     } catch (error) {
       paths.push(earlier)
       failed.push(`${earlier.path}: ${error instanceof Error ? error.message : String(error)}`)
@@ -658,7 +699,8 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
  */
 export async function returnOwnership(backend: AclBackend, folder: string, owners: readonly string[], personSid: string, { fs = nodeScanFs, join = win32.join, strip = [] }: { fs?: ScanFs; join?: (...parts: string[]) => string; strip?: readonly string[] } = {}): Promise<{ readonly changed: number; readonly failed: readonly string[] }> {
   const failed: string[] = []
-  if (backend.owner === undefined || backend.setOwner === undefined || owners.length === 0) return { changed: 0, failed }
+  if ((backend.owner === undefined || backend.setOwner === undefined) && backend.open === undefined) return { changed: 0, failed }
+  if (owners.length === 0) return { changed: 0, failed }
   const theirs = new Set(owners.map(normalSid))
   // A command may also have given what it made entries or a label of its own (explicit, so not taken back with the
   // folder's): those naming the group, the accounts or the project go, and an explicit Low label.
@@ -666,13 +708,16 @@ export async function returnOwnership(backend: AclBackend, folder: string, owner
   let changed = 0
   const give = async (path: string): Promise<void> => {
     try {
-      if (!theirs.has(normalSid(await (backend.owner as (path: string) => Promise<string>)(path)))) return
-      await (backend.setOwner as (path: string, sid: string) => Promise<void>)(path, personSid)
-      changed += 1
-      const now = parseSddl(await backend.read(path))
-      const { acl, removed } = now.dacl === null ? { acl: null, removed: [] } : removeAces(now.dacl, (entry) => named.has(entry.sid))
-      const low = now.label?.aces.some((entry) => entry.type === 'ML' && isExplicit(entry) && entry.sid === LOW_LABEL_SID) === true
-      if (removed.length > 0 || low) await backend.write(path, { dacl: removed.length > 0 && acl !== null ? aclText('D', acl) : undefined, label: low ? 'S:' : undefined })
+      await withTarget(backend, path, { root: folder }, async (target) => {
+        if (target.owner === undefined || target.setOwner === undefined) return
+        if (!theirs.has(normalSid(await target.owner()))) return
+        await target.setOwner(personSid)
+        changed += 1
+        const now = parseSddl(await target.read())
+        const { acl, removed } = now.dacl === null ? { acl: null, removed: [] } : removeAces(now.dacl, (entry) => named.has(entry.sid))
+        const low = now.label?.aces.some((entry) => entry.type === 'ML' && isExplicit(entry) && entry.sid === LOW_LABEL_SID) === true
+        if (removed.length > 0 || low) await target.write({ dacl: removed.length > 0 && acl !== null ? aclText('D', acl) : undefined, label: low ? 'S:' : undefined })
+      })
     } catch (error) {
       if (!isGone(error) && failed.length < 20) failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -710,14 +755,14 @@ export async function removeProjectAccess(backend: AclBackend, record: ProjectRe
   if (owners.length > 0) failed.push(...(await returnOwnership(backend, record.real, owners, record.ids.personSid, { strip: [...groupSids, record.ids.projectSid] })).failed)
   for (const entry of record.protected) {
     try {
-      await removeFromPath(backend, entry.path, entry.added, groupSids)
+      await removeFromPath(backend, entry.path, entry.added, groupSids, undefined, { root: record.real })
     } catch (error) {
       failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
   try {
     // A grant never finished (cut short): the folder is written again whatever is on it now.
-    await removeFromPath(backend, record.real, record.root, [], record.label, { rewrite: record.refreshedAt === 0 || record.pendingGroupSid !== undefined })
+    await removeFromPath(backend, record.real, record.root, [], record.label, { rewrite: record.refreshedAt === 0 || record.pendingGroupSid !== undefined, root: record.real })
   } catch (error) {
     failed.push(`${record.real}: ${error instanceof Error ? error.message : String(error)}`)
   }
