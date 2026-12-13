@@ -25,8 +25,11 @@ const TokenUser = 1
 const SidTypeAlias = 4
 const ERROR_FILE_NOT_FOUND = 2
 const ERROR_ACCESS_DENIED = 5
+const ERROR_SHARING_VIOLATION = 32
+/** How long an open refused for sharing (another program holds the path open, not sharing it) is tried again. */
+const SHARING_RETRIES = 10
+const SHARING_RETRY_MS = 50
 
-const FILE_TRAVERSE = 0x20
 const FILE_READ_ATTRIBUTES = 0x80
 const READ_CONTROL = 0x20000
 const WRITE_DAC = 0x40000
@@ -187,7 +190,6 @@ function ntCreate(native: Native, root: bigint | undefined, name: string, access
 function bindings(koffiFolder: string): Native {
   const known = loaded.get(koffiFolder)
   if (known !== undefined) return known
-  if (process.arch !== 'x64' && process.arch !== 'arm64') throw new Error(`no Windows handle layout for ${process.arch}`)
   // A require of its own, rooted in koffi's folder: this module is bundled into both ESM and CommonJS programs.
   const entry = win32.join(koffiFolder, 'index.cjs')
   const koffi = createRequire(entry)(entry) as Koffi
@@ -229,7 +231,8 @@ function bindings(koffiFolder: string): Native {
   let dontReparse = OBJ_DONT_REPARSE
   const tempNative: Native = { ...baseNative, dontReparse }
   const system = process.env['SystemRoot'] ?? 'C:\\Windows'
-  const root = ntCreate(tempNative, undefined, ntPath(system), FILE_TRAVERSE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, OBJ_CASE_INSENSITIVE)
+  // Only where the handle structures' layout is known (64-bit): the SID helpers need none of it.
+  const root = !hasHandleLayout() ? undefined : ntCreate(tempNative, undefined, ntPath(system), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, OBJ_CASE_INSENSITIVE)
   if (typeof root === 'bigint') {
     const probe = ntCreate(tempNative, root, 'System32', FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE)
     if (probe === STATUS_INVALID_PARAMETER) dontReparse = 0
@@ -239,6 +242,15 @@ function bindings(koffiFolder: string): Native {
   const native: Native = { ...baseNative, dontReparse }
   loaded.set(koffiFolder, native)
   return native
+}
+
+/** Whether this process's architecture is one whose handle structures (OBJECT_ATTRIBUTES, IO_STATUS_BLOCK) are laid out here. */
+function hasHandleLayout(): boolean {
+  return process.arch === 'x64' || process.arch === 'arm64'
+}
+
+function requireHandleLayout(): void {
+  if (!hasHandleLayout()) throw new Error(`no Windows handle layout for ${process.arch}`)
 }
 
 /** A pointer read from a buffer (BigInt, or null for NULL). */
@@ -357,14 +369,6 @@ function callAsync(fn: KoffiFunction, args: unknown[]): Promise<unknown> {
   return new Promise((resolve, reject) => fn.async(...args, (error: unknown, result: unknown) => (error ? reject(error as Error) : resolve(result))))
 }
 
-/**
- * A path as Windows' security calls take it: in the `\\?\` form past 240 characters (MAX_PATH less room for a name),
- * where Windows does not hold paths to MAX_PATH whether or not long paths are turned on.
- */
-export function longPath(path: string): string {
-  return path.length >= 240 && /^[A-Za-z]:\\/.test(path) ? `\\\\?\\${path}` : path
-}
-
 /** An object's volume serial number and NTFS file ID, read from an open handle. */
 export interface ObjectIdentity {
   readonly volume: number
@@ -387,7 +391,8 @@ export interface HandleSecurityOps<H = bigint> {
   reopen(handle: H, access: number, share: number): H | number
   tag(handle: H): ReparseInfo
   identity(handle: H): ObjectIdentity
-  finalPath(handle: H): string | undefined
+  /** The handle's path, as GetFinalPathNameByHandleW gives it; or why it cannot be had (a Windows error), or undefined. */
+  finalPath(handle: H): string | number | undefined
   readSecurity(handle: H): Promise<string>
   readOwner(handle: H): Promise<string>
   writeSecurity(handle: H, info: number, sddl: string): Promise<number>
@@ -404,7 +409,16 @@ function sameIdentity(a: ObjectIdentity, b: ObjectIdentity): boolean {
 }
 
 function linkError(path: string): Error {
-  return new Error(`${path} is a link now: Fieldbook does not change permissions through it`)
+  return Object.assign(new Error(`${path} is a link now: Fieldbook does not change permissions through it`), { link: true })
+}
+
+/** Why an opened object's path could not be checked, in words. */
+function unverified(path: string, found: number | undefined): Error {
+  return new Error(`${path}: could not verify the opened object's path (GetFinalPathNameByHandleW: ${found === undefined ? 'no path' : `Windows error ${String(found)}`})`)
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 /**
@@ -412,13 +426,69 @@ function linkError(path: string): Error {
  * (walked one component at a time from `root` with OBJ_DONT_REPARSE when anchored), held without FILE_SHARE_DELETE so
  * it and its parents cannot be swapped while open, verified by reparse tag, final path, and object identity, and
  * modified strictly through handles reopened to that same object.
+ *
+ * Folders are opened for FILE_READ_ATTRIBUTES alone (what the reparse-tag check reads; a relative open needs no
+ * traverse right of the handle it is relative to); the target for READ_CONTROL (its security) and FILE_READ_ATTRIBUTES
+ * (its tag). Holding them without FILE_SHARE_DELETE, an open fails with a sharing violation where another program holds
+ * the path open for DELETE (a rename or delete under way): that is tried again for half a second, then said.
  */
 export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
   const SHARE_PIN = FILE_SHARE_READ | FILE_SHARE_WRITE
   const READ_ACCESS = READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE
-  const DIR_ACCESS = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+  const DIR_ACCESS = FILE_READ_ATTRIBUTES | SYNCHRONIZE
 
-  const openTarget = (path: string, root?: string): AclTarget => {
+  /** An open, tried again while it is refused for sharing. */
+  const opening = async <T>(path: string, open: () => T | number): Promise<T | number> => {
+    let result = open()
+    for (let attempt = 0; result === ERROR_SHARING_VIOLATION && attempt < SHARING_RETRIES; attempt += 1) {
+      await sleep(SHARING_RETRY_MS)
+      result = open()
+    }
+    if (result === ERROR_SHARING_VIOLATION) {
+      throw Object.assign(new Error(`${path} is held open by another program that does not share it (Windows error 32, a sharing violation, for ${String((SHARING_RETRIES * SHARING_RETRY_MS) / 1000)} s): Fieldbook changes its permissions the next time`), { code: ERROR_SHARING_VIOLATION })
+    }
+    return result
+  }
+
+  /** A folder of a walk, held open (relative to the one before it): `segment` as named in the path. */
+  interface Held {
+    readonly segment: string
+    readonly handle: H
+  }
+
+  /**
+   * A walk's root and the folders on the way to the last target, kept open between targets (a folder's files are
+   * looked at one after another): only the part of the way that differs is opened again.
+   */
+  interface Walk {
+    root: string
+    rootHandle: H
+    rootFinal: string
+    chain: Held[]
+  }
+
+  const openRoot = async (root: string, held: H[]): Promise<{ handle: H; final: string }> => {
+    const rootHandle = await opening(root, () => ops.openAbsolute(root, DIR_ACCESS, SHARE_PIN, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT))
+    if (typeof rootHandle === 'number') throw new WindowsCallError(`NtCreateFile (${root})`, rootHandle)
+    held.push(rootHandle)
+    if (isLink(ops.tag(rootHandle))) throw linkError(root)
+    const rootFinal = ops.finalPath(rootHandle)
+    if (typeof rootFinal !== 'string') throw unverified(root, rootFinal)
+    return { handle: rootHandle, final: rootFinal }
+  }
+
+  const openFolder = async (parent: H, segment: string, path: string): Promise<H> => {
+    const next = await opening(path, () => ops.openRelative(parent, segment, DIR_ACCESS, SHARE_PIN, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT))
+    if (next === 'link') throw linkError(path)
+    if (typeof next === 'number') throw new WindowsCallError(`NtCreateFile (${path})`, next)
+    if (isLink(ops.tag(next))) {
+      ops.close(next)
+      throw linkError(path)
+    }
+    return next
+  }
+
+  const openTarget = async (path: string, root?: string, walk?: Walk): Promise<AclTarget> => {
     const held: H[] = []
     const closeAll = (): void => {
       while (held.length > 0) ops.close(held.pop() as H)
@@ -428,44 +498,54 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
       if (root !== undefined) {
         const segments = relativeWinSegments(root, path)
         if (segments.length === 0) {
-          const opened = ops.openAbsolute(root, READ_ACCESS, SHARE_PIN, FILE_OPEN_REPARSE_POINT)
+          const opened = await opening(root, () => ops.openAbsolute(root, READ_ACCESS, SHARE_PIN, FILE_OPEN_REPARSE_POINT))
           if (typeof opened === 'number') throw new WindowsCallError(`NtCreateFile (${root})`, opened)
           held.push(opened)
           if (isLink(ops.tag(opened))) throw linkError(root)
-          if (ops.finalPath(opened) === undefined) throw new Error(`${root}: could not verify the opened object's path`)
+          const final = ops.finalPath(opened)
+          if (typeof final !== 'string') throw unverified(root, final)
           targetHandle = opened
         } else {
-          const rootHandle = ops.openAbsolute(root, DIR_ACCESS, SHARE_PIN, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)
-          if (typeof rootHandle === 'number') throw new WindowsCallError(`NtCreateFile (${root})`, rootHandle)
-          held.push(rootHandle)
-          if (isLink(ops.tag(rootHandle))) throw linkError(root)
-          const rootFinal = ops.finalPath(rootHandle)
-          if (rootFinal === undefined) throw new Error(`${root}: could not verify the opened object's path`)
-          let parent = rootHandle
-          for (let index = 0; index < segments.length - 1; index += 1) {
-            const segment = segments[index] as string
-            const next = ops.openRelative(parent, segment, DIR_ACCESS, SHARE_PIN, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)
-            if (next === 'link') throw linkError(path)
-            if (typeof next === 'number') throw new WindowsCallError(`NtCreateFile (${path})`, next)
-            held.push(next)
-            if (isLink(ops.tag(next))) throw linkError(path)
-            parent = next
+          let parent: H
+          let rootFinal: string
+          if (walk !== undefined) {
+            // The folders this target shares with the last one stay; the rest of the way is opened afresh.
+            const folders = segments.slice(0, -1)
+            let same = 0
+            while (same < walk.chain.length && same < folders.length && (walk.chain[same] as Held).segment.toLowerCase() === (folders[same] as string).toLowerCase()) same += 1
+            while (walk.chain.length > same) ops.close((walk.chain.pop() as Held).handle)
+            parent = walk.chain.length === 0 ? walk.rootHandle : (walk.chain[walk.chain.length - 1] as Held).handle
+            for (let index = same; index < folders.length; index += 1) {
+              const segment = folders[index] as string
+              parent = await openFolder(parent, segment, path)
+              walk.chain.push({ segment, handle: parent })
+            }
+            rootFinal = walk.rootFinal
+          } else {
+            const opened = await openRoot(root, held)
+            parent = opened.handle
+            rootFinal = opened.final
+            for (let index = 0; index < segments.length - 1; index += 1) {
+              parent = await openFolder(parent, segments[index] as string, path)
+              held.push(parent)
+            }
           }
           const leaf = segments[segments.length - 1] as string
-          const leafHandle = ops.openRelative(parent, leaf, READ_ACCESS, SHARE_PIN, FILE_OPEN_REPARSE_POINT)
+          const leafHandle = await opening(path, () => ops.openRelative(parent, leaf, READ_ACCESS, SHARE_PIN, FILE_OPEN_REPARSE_POINT))
           if (leafHandle === 'link') throw linkError(path)
           if (typeof leafHandle === 'number') throw new WindowsCallError(`NtCreateFile (${path})`, leafHandle)
           held.push(leafHandle)
           if (isLink(ops.tag(leafHandle))) throw linkError(path)
           const leafFinal = ops.finalPath(leafHandle)
           const expectedFinal = joinWinPath(rootFinal, segments)
-          if (leafFinal === undefined || normalizeWinPath(leafFinal).toLowerCase() !== normalizeWinPath(expectedFinal).toLowerCase()) {
-            throw new Error(`${path} resolved to ${leafFinal ?? 'an unknown path'} instead of ${expectedFinal}: Fieldbook does not change permissions there`)
+          if (typeof leafFinal !== 'string') throw unverified(path, leafFinal)
+          if (normalizeWinPath(leafFinal).toLowerCase() !== normalizeWinPath(expectedFinal).toLowerCase()) {
+            throw new Error(`${path} resolved to ${leafFinal} instead of ${expectedFinal}: Fieldbook does not change permissions there`)
           }
           targetHandle = leafHandle
         }
       } else {
-        const opened = ops.openAbsolute(path, READ_ACCESS, SHARE_PIN, FILE_OPEN_REPARSE_POINT)
+        const opened = await opening(path, () => ops.openAbsolute(path, READ_ACCESS, SHARE_PIN, FILE_OPEN_REPARSE_POINT))
         if (typeof opened === 'number') throw new WindowsCallError(`NtCreateFile (${path})`, opened)
         held.push(opened)
         if (isLink(ops.tag(opened))) throw linkError(path)
@@ -474,10 +554,13 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
 
       const identity = ops.identity(targetHandle)
       let closed = false
-
-      const reopenVerified = (access: number): H | number => {
+      const open = (): void => {
         if (closed) throw new Error(`${path}: handle is already closed`)
-        const reopened = ops.reopen(targetHandle, access, SHARE_PIN)
+      }
+
+      const reopenVerified = async (access: number): Promise<H | number> => {
+        open()
+        const reopened = await opening(path, () => ops.reopen(targetHandle, access, SHARE_PIN))
         if (typeof reopened === 'number') return reopened
         try {
           if (isLink(ops.tag(reopened))) throw linkError(path)
@@ -490,10 +573,16 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
       }
 
       return {
-        read: () => ops.readSecurity(targetHandle),
-        owner: () => ops.readOwner(targetHandle),
+        read: async () => {
+          open()
+          return ops.readSecurity(targetHandle)
+        },
+        owner: async () => {
+          open()
+          return ops.readOwner(targetHandle)
+        },
         async setOwner(sid) {
-          const handle = reopenVerified(WRITE_OWNER | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+          const handle = await reopenVerified(WRITE_OWNER | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
           if (typeof handle === 'number') throw new WindowsCallError(`NtCreateFile (${path})`, handle)
           try {
             const status = await ops.writeOwner(handle, sid)
@@ -510,10 +599,11 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
           const apply = async (each: readonly { info: number; text: string }[]): Promise<number> => {
             let info = 0
             for (const part of each) info |= part.info
+            // READ_CONTROL: SetSecurityInfo reads the object's descriptor to work out what it inherits.
             let access = READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE
             if ((info & DACL_SECURITY_INFORMATION) !== 0) access |= WRITE_DAC
             if ((info & LABEL_SECURITY_INFORMATION) !== 0) access |= WRITE_OWNER
-            const handle = reopenVerified(access)
+            const handle = await reopenVerified(access)
             if (typeof handle === 'number') return handle
             try {
               return await ops.writeSecurity(handle, info >>> 0, each.map((part) => part.text).join(''))
@@ -543,7 +633,7 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
   }
 
   const withOpened = async <T>(path: string, body: (target: AclTarget) => Promise<T>): Promise<T> => {
-    const target = openTarget(path)
+    const target = await openTarget(path)
     try {
       return await body(target)
     } finally {
@@ -552,7 +642,18 @@ export function handleAclBackend<H>(ops: HandleSecurityOps<H>): AclBackend {
   }
 
   return {
-    open: async (path, options) => openTarget(path, options?.root),
+    open: (path, options) => openTarget(path, options?.root),
+    async walk(root, body) {
+      const held: H[] = []
+      const opened = await openRoot(root, held)
+      const walk: Walk = { root, rootHandle: opened.handle, rootFinal: opened.final, chain: [] }
+      try {
+        return await body((path) => openTarget(path, root, walk))
+      } finally {
+        while (walk.chain.length > 0) ops.close((walk.chain.pop() as Held).handle)
+        while (held.length > 0) ops.close(held.pop() as H)
+      }
+    },
     read: (path) => withOpened(path, (target) => target.read()),
     owner: (path) => withOpened(path, (target) => (target.owner as () => Promise<string>)()),
     setOwner: (path, sid) => withOpened(path, (target) => (target.setOwner as (ownerSid: string) => Promise<void>)(sid)),
@@ -571,7 +672,7 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
 
   return {
     openAbsolute(path, access, share, options) {
-      const result = ntCreate(native, undefined, ntPath(path), access, share, options, OBJ_CASE_INSENSITIVE)
+      const result = ntCreate(native, undefined, ntPath(path.replace(/\//g, '\\')), access, share, options, OBJ_CASE_INSENSITIVE)
       return typeof result === 'bigint' ? result : ntToDos(native, result)
     },
     openRelative(parent, name, access, share, options) {
@@ -603,7 +704,7 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const out = Buffer.alloc(size * 2)
         const length = native.GetFinalPathNameByHandleW(handle, out, size, 0) as number
-        if (length === 0) return undefined
+        if (length === 0) return native.GetLastError() as number
         if (length < size) return dosPath(out.subarray(0, length * 2).toString('utf16le'))
         size = length + 1
       }
@@ -674,6 +775,7 @@ function windowsSecurityOps(native: Native, koffiFolder: string): HandleSecurity
 
 /** Read and write permissions through Windows' handle-relative API: acl.ts's backend on Windows. */
 export function nativeAclBackend(koffiFolder: string): AclBackend {
+  requireHandleLayout()
   return handleAclBackend(windowsSecurityOps(bindings(koffiFolder), koffiFolder))
 }
 
@@ -684,6 +786,7 @@ export function nativeAclBackend(koffiFolder: string): AclBackend {
  * @throws when it cannot be read.
  */
 export function readOwnerAndDacl(koffiFolder: string, path: string): string {
+  requireHandleLayout()
   const native = bindings(koffiFolder)
   const resolved = win32.resolve(path)
   const handle = ntCreate(native, undefined, ntPath(resolved), READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN_REPARSE_POINT, OBJ_CASE_INSENSITIVE)

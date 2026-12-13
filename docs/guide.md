@@ -191,7 +191,8 @@ What is different on Windows:
   new terminal to type just `fieldbook`.
 - **The folders you open.** The first time a session runs in a folder, Fieldbook gives the sandbox's group write
   access to it and labels it Low integrity (which also lets your own Low-integrity programs, such as a browser's
-  sandboxed parts, write there), denies it every `.git` and the editor's settings in it, and looks it through again
+  sandboxed parts, write there), denies it every `.git` and the editor's settings in it, keeps it from changing the files in it that are hard links
+  to files elsewhere (such as pnpm's `node_modules`), and looks it through again
   before each turn; while the agent works there, a new repository is moved aside at once (see
   [A new repository in the project](#a-new-repository-in-the-project)). A big folder takes a few seconds the first
   time. Fieldbook takes all of that back when you uninstall it.
@@ -501,7 +502,11 @@ began it: unprompted activity is never silent.
 The agent runs commands (tests, builds, `git status`) in a sandbox, where the sandbox can start (doctor and the
 Privacy panel say whether it does). In the sandbox, commands:
 
-- can write only in the session's folder;
+- can write only in the session's folder. One exception: a file in the folder that is a **hard link** (the same file
+  is also somewhere else, as pnpm links `node_modules` into its store) is changed everywhere it is when a command
+  changes it. On Windows, Fieldbook keeps commands from changing such files (they can still read and remove them); on
+  Linux and macOS it cannot, and doctor says which folders have them. To keep a project's packages apart from pnpm's
+  store, set `package-import-method=copy` in the project's `.npmrc` and install again;
 - cannot see Fieldbook's own files (the token among them) or your desktop session (the screen, keyboard and clipboard
   of the session you are logged in to);
 - see the project's `.git` and editor settings as read-only;

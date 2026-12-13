@@ -7,9 +7,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { currentUserSid, handleAclBackend, nativeAclBackend, relativeWinSegments } from '../src/windows/acl-native.ts'
 import type { HandleSecurityOps, ObjectIdentity, ReparseInfo } from '../src/windows/acl-native.ts'
 import {
-  ace, aclText, addToPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectLabel,
-  protectedAces, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
+  ace, aclText, addToPath, removeFromPath, entryKind, grantProject, isProtectedAtTop, mergeAces, normalSid, OWNER_RIGHTS_SID, parseAce, parseSddl, profileToolFolders, projectAces, projectLabel,
+  linkedFileAce, protectedAces, readPlan, refreshProject, removeAces, removeProjectAccess, returnOwnership, RIGHTS, sameAce, scanProject,
 } from '../src/windows/acl.ts'
+import type { LinkedFiles } from '../src/linked-files.ts'
 import type { AclBackend, ProjectScan } from '../src/windows/acl.ts'
 import { testFolder } from './test-folder.ts'
 
@@ -269,6 +270,71 @@ describe('granting, refreshing and taking back', () => {
   })
 })
 
+describe('hard-linked files in a project (SEC3)', () => {
+  const real = 'C:\\Users\\you\\proj'
+  const linkedPath = `${real}\\node_modules\\.pnpm\\pkg\\index.js`
+  const inherited = `D:AI(A;ID;FA;;;SY)(A;ID;FA;;;${PERSON})`
+  const linkedOf = (files: readonly string[], extra: Partial<LinkedFiles> = {}) => async (): Promise<LinkedFiles> => ({ files, count: files.length, partial: false, unreadable: [], ...extra })
+
+  it('denies the group writes (not reads, not DELETE) on each hard-linked file before the folder gets the entries it carries down', async () => {
+    const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: inherited })
+    const { record, failed } = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([linkedPath]) })
+    expect(failed).toEqual([])
+    expect(backend.writes.indexOf(linkedPath)).toBeLessThan(backend.writes.indexOf(real))
+    expect(record.linked).toEqual([{ path: linkedPath, added: [linkedFileAce(GROUP).raw] }])
+    const mask = linkedFileAce(GROUP).mask ?? 0
+    expect(mask & RIGHTS.delete).toBe(0)
+    expect(mask & RIGHTS.readExecute & ~0x100000).toBe(0)
+    expect(mask & 0x2).toBe(0x2)
+    expect(backend.state.get(linkedPath)).toContain(`(D;;0xc0116;;;${GROUP})`)
+    expect(await removeProjectAccess(backend, record)).toEqual([])
+    expect(backend.state.get(linkedPath)).toBe(inherited)
+  })
+
+  it("looks for them in a grant from before SEC3 and when the folder's entries are written again, not before every turn", async () => {
+    const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: inherited })
+    const first = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([]) })
+    let looked = 0
+    const counting = async (): Promise<LinkedFiles> => {
+      looked += 1
+      return { files: [linkedPath], count: 1, partial: false, unreadable: [] }
+    }
+    await refreshProject(backend, first.record, { scan: scanOf([]), linked: counting })
+    expect(looked).toBe(0)
+    const old = await refreshProject(backend, { ...first.record, linked: undefined }, { scan: scanOf([]), linked: counting })
+    expect(looked).toBe(1)
+    expect(old.record.linked?.map((entry) => entry.path)).toEqual([linkedPath])
+    // The folder's own entries gone (the person changed them): written again, so looked for first.
+    backend.state.set(real, ROOT_BEFORE)
+    await refreshProject(backend, old.record, { scan: scanOf([]), linked: counting })
+    expect(looked).toBe(2)
+  })
+
+  it('names a hard-linked file it could not protect, so that commands wait, and takes a grant anew under a new group', async () => {
+    const backend = memoryBackend({ [real]: ROOT_BEFORE, [linkedPath]: inherited })
+    const write = backend.write.bind(backend)
+    backend.write = async (path, change) => {
+      if (path === linkedPath) throw Object.assign(new Error('Access is denied'), { code: 5 })
+      await write(path, change)
+    }
+    const refused = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([linkedPath], { unreadable: ['C:\\Users\\you\\proj\\locked: EPERM'], partial: true }) })
+    expect(refused.failed).toEqual([`could not look in C:\\Users\\you\\proj\\locked: EPERM`, `${linkedPath}: Access is denied`])
+    expect(refused.record.linkedAgain).toBe(true)
+    backend.write = write
+    // Looked for again at the next refresh, though the folder's entries need nothing.
+    const retried = await refreshProject(backend, refused.record, { scan: scanOf([]), linked: linkedOf([linkedPath]) })
+    expect(retried.failed).toEqual([])
+    expect(retried.record.linkedAgain).toBe(false)
+    expect(backend.state.get(linkedPath)).toContain(`(D;;0xc0116;;;${GROUP})`)
+    await removeProjectAccess(backend, retried.record)
+    const first = await grantProject(backend, { folder: real, real, ids: IDS, scan: scanOf([]), linked: linkedOf([linkedPath]) })
+    const second = await grantProject(backend, { folder: real, real, ids: { ...IDS, groupSid: NEW_GROUP }, earlier: first.record, scan: scanOf([]), linked: linkedOf([linkedPath]) })
+    expect(second.failed).toEqual([])
+    expect(backend.state.get(linkedPath)).toContain(NEW_GROUP)
+    expect(backend.state.get(linkedPath)).not.toContain(GROUP)
+  })
+})
+
 describe("the review's cases", () => {
   const real = 'C:\\Users\\you\\proj'
   const inherited = `D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;${PERSON})`
@@ -462,7 +528,11 @@ function virtualNtfs() {
     put(path, { kind: 'junction', target, dacl: 'D:AI', label: '', owner: PERSON })
   }
 
+  let opens = 0
   const openNode = (node: VirtualNode, access: number, share: number): VirtualHandle | number => {
+    opens += 1
+    const refused = hooks.onOpen?.(node, access)
+    if (refused !== undefined) return refused
     if ((access & WRITE_OWNER_RIGHT) !== 0 && node.needsDaclForWriteOwner === true && !node.dacl.includes(`;${PERSON})`)) {
       return ERROR_ACCESS_DENIED
     }
@@ -474,11 +544,12 @@ function virtualNtfs() {
   }
 
   const hooks: {
+    onOpen?: (node: VirtualNode, access: number) => number | undefined
     onOpenRelative?: (parentPath: string, name: string) => void
     onAfterRead?: (node: VirtualNode) => void
     onBeforeWrite?: (node: VirtualNode, info: number) => void
     onReopen?: (handle: VirtualHandle, access: number, real: () => VirtualHandle | number) => VirtualHandle | number
-    overrideFinalPath?: (handle: VirtualHandle, real: string | undefined) => string | undefined
+    overrideFinalPath?: (handle: VirtualHandle, real: string | undefined) => string | number | undefined
   } = {}
 
   const ops: HandleSecurityOps<VirtualHandle> = {
@@ -560,6 +631,7 @@ function virtualNtfs() {
     swapForJunction,
     hooks,
     openCount: () => openHandles.size,
+    opens: () => opens,
   }
 }
 
@@ -738,6 +810,61 @@ describe('handle-relative Windows ACL safety and deterministic TOCTOU races (F-W
     expect(fs.get(victimPath)?.dacl).toBe(outsideDacl)
     expect(fs.get(victimPath)?.label).toBe('')
     expect(fs.openCount()).toBe(0)
+  })
+
+  it('gives back ownership through one walk: each folder opened once, not once for every file in it', async () => {
+    const fs = setupTree()
+    const ACCOUNT = 'S-1-5-21-1-2-3-1029'
+    const names = ['a', 'b', 'c', 'd', 'e', 'f']
+    for (const folder of ['x', 'x\\y']) {
+      fs.put(`${real}\\${folder}`, { kind: 'dir', dacl: inherited, label: '', owner: PERSON })
+      for (const name of names) fs.put(`${real}\\${folder}\\${name}`, { kind: 'file', dacl: inherited, label: '', owner: ACCOUNT })
+    }
+    const listing = (folder: string) => {
+      const lower = folder.toLowerCase()
+      if (lower === real.toLowerCase()) return [{ name: 'x', directory: true, link: false }]
+      const files = names.map((name) => ({ name, directory: false, link: false }))
+      if (lower === `${real}\\x`.toLowerCase()) return [...files, { name: 'y', directory: true, link: false }]
+      if (lower === `${real}\\x\\y`.toLowerCase()) return files
+      return []
+    }
+    const before = fs.opens()
+    const result = await returnOwnership(fs.backend, real, [ACCOUNT], PERSON, { fs: { readdir: async (folder) => listing(folder) } })
+    expect(result).toEqual({ changed: 12, failed: [] })
+    // 15 targets (the folder, x, y, 12 files): each opened once and reopened once to change its owner, plus the walk's
+    // root and the two folders on the way, each opened once (the per-path way opens them for every target: 40 more).
+    expect(fs.opens() - before).toBeLessThanOrEqual(15 + 12 + 1 + 2 + 2)
+    expect(fs.openCount()).toBe(0)
+  })
+
+  it('tries an open refused for sharing again for a moment, then says why; says why a path could not be verified; refuses a closed target', async () => {
+    const fs = setupTree()
+    const gitPath = `${real}\\sub\\.git`
+    let refusals = 3
+    fs.hooks.onOpen = (node) => (node === fs.get(gitPath) && refusals-- > 0 ? ERROR_SHARING_VIOLATION : undefined)
+    const added = await addToPath(fs.backend, gitPath, protectedAces({ path: gitPath, kind: 'git', directory: true }, GROUP), undefined, { root: real })
+    expect(added.added).toHaveLength(1)
+    fs.hooks.onOpen = (node) => (node === fs.get(gitPath) ? ERROR_SHARING_VIOLATION : undefined)
+    await expect(fs.backend.read(gitPath)).rejects.toThrow(/sharing violation/)
+    fs.hooks.onOpen = undefined
+    fs.hooks.overrideFinalPath = () => 6
+    await expect(addToPath(fs.backend, gitPath, [], undefined, { root: real })).rejects.toThrow(/GetFinalPathNameByHandleW: Windows error 6/)
+    fs.hooks.overrideFinalPath = undefined
+    const target = await (fs.backend.open as NonNullable<AclBackend['open']>)(gitPath, { root: real })
+    target.close()
+    await expect(target.read()).rejects.toThrow(/already closed/)
+    expect(fs.openCount()).toBe(0)
+  })
+
+  it("takes a read grant's folder that is a link now as gone, so that uninstall does not keep failing on it", async () => {
+    const fs = setupTree()
+    const tool = 'C:\\Users\\you\\tool'
+    fs.put(tool, { kind: 'symlink', target: outside, dacl: 'D:AI', label: '', owner: PERSON })
+    expect(await removeFromPath(fs.backend, tool, [`(A;OICI;0x1200a9;;;${GROUP})`], [GROUP])).toBe(0)
+    // In a project (with its root), a link is still refused, never taken as gone.
+    fs.put(`${real}\\linked`, { kind: 'symlink', target: outside, dacl: 'D:AI', label: '', owner: PERSON })
+    await expect(removeFromPath(fs.backend, `${real}\\linked`, [], [GROUP], undefined, { root: real })).rejects.toThrow(/link now/)
+    expect(fs.get(outside)?.dacl).toBe(outsideDacl)
   })
 
   it('allows non-surrogate reparse points (OneDrive cloud placeholders) while refusing junctions, symlinks, escapes, and streams', async () => {

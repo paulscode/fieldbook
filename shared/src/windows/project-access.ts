@@ -398,7 +398,7 @@ export class WindowsProjectAccess {
           : await refreshProject(this.#options.backend, earlier, { now, scan: this.#options.scan })
       const others = this.#record.projects.filter((project) => keyOf(project.real) !== keyOf(real))
       await this.#save({ ...this.#record, projects: [...others, outcome.record] })
-      if (first) this.#options.log(`windows access: ${real}: granted to the sandbox in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths)`)
+      if (first) this.#options.log(`windows access: ${real}: granted to the sandbox in ${String(Date.now() - started)} ms (${String(outcome.scan.folders)} folders looked through, ${String(outcome.record.protected.length)} protected paths, ${String(outcome.record.linked?.length ?? 0)} hard-linked files kept from being changed)`)
       if (outcome.failed.length > 0) {
         this.#problems.set(keyOf(real), { code: WINDOWS_ACCESS_CODES.incomplete, message: windowsAccessMessage('incomplete', { folder: real, detail: outcome.failed.slice(0, 5).join('; ') }), warning: true })
         this.#options.log(`windows access: ${real}: ${outcome.failed.length} problems: ${outcome.failed.slice(0, 5).join('; ')}`)

@@ -51,6 +51,7 @@ import { writeFileAtomic } from '../atomic.ts'
 import { readCookieSecret, removeCookieSecret } from '../credentials.ts'
 import { listJobs, listSessions, setSubagentLimit } from '../gateway/api.ts'
 import { GatewayClient } from '../gateway/client.ts'
+import { findLinkedFiles, LINKED_FILES_CODE, linkedFilesMessage } from '../linked-files.ts'
 import { isOwnRunDir } from '../paths.ts'
 import type { FieldbookPaths, PathEnvironment } from '../paths.ts'
 import { SESSION_FOLDER_REQUEST, sessionFolderHandler } from '../session-folder.ts'
@@ -315,7 +316,9 @@ class Supervisor {
     )
   })
   /** The warnings of the last checks that passed: of dsh's home and its dump, and of the running dsh. */
-  #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[]; readonly nestedGit: readonly CheckFinding[]; readonly windowsAccess: readonly CheckFinding[]; readonly network: readonly CheckFinding[] } = { home: [], running: [], nestedGit: [], windowsAccess: [], network: [] }
+  #warnings: { readonly home: readonly CheckFinding[]; readonly running: readonly CheckFinding[]; readonly nestedGit: readonly CheckFinding[]; readonly windowsAccess: readonly CheckFinding[]; readonly network: readonly CheckFinding[]; readonly linkedFiles: readonly CheckFinding[] } = { home: [], running: [], nestedGit: [], windowsAccess: [], network: [], linkedFiles: [] }
+  /** Linux and macOS: what each folder a session began in was found to hold of hard-linked files (SEC3), by folder. */
+  readonly #linkedFiles = new Map<string, CheckFinding | undefined>()
   /** Undo's snapshots of each session's folder, taken as its turns begin and end (PLAN §4.6). */
   readonly #checkpoints: AgentCheckpoints
   /** The network proxy for the commands, with "Ask per site" and "Every site"; kept from one start of dsh to the next. */
@@ -339,6 +342,8 @@ class Supervisor {
       sessions: {
         started: (cwd, sessionId, how) => {
           if (!how.fullAccess) void this.#windowsAccess?.started(cwd, sessionId)
+          // Windows keeps commands from them in its grant (acl.ts); Linux's and macOS's sandboxes cannot: said.
+          if (!how.fullAccess && process.platform !== 'win32') void this.#lookForLinkedFiles(cwd)
         },
         stopped: (cwd, sessionId) => void this.#windowsAccess?.stopped(cwd, sessionId),
       },
@@ -752,14 +757,32 @@ class Supervisor {
 
   /** Every warning the last checks that passed found. */
   get #allWarnings(): readonly CheckFinding[] {
-    return [...this.#warnings.home, ...this.#warnings.running, ...this.#warnings.nestedGit, ...this.#warnings.windowsAccess, ...this.#warnings.network]
+    return [...this.#warnings.home, ...this.#warnings.running, ...this.#warnings.nestedGit, ...this.#warnings.windowsAccess, ...this.#warnings.network, ...this.#warnings.linkedFiles]
+  }
+
+  /**
+   * Linux and macOS: look through a folder a session began in for hard-linked files (pnpm's node_modules, linked into
+   * its store), which a command could change everywhere they are by writing in the folder; a warning while there are
+   * any, for doctor and the panel. In the background: a big node_modules takes a second or so.
+   */
+  async #lookForLinkedFiles(folder: string): Promise<void> {
+    let finding: CheckFinding | undefined
+    try {
+      const found = await findLinkedFiles(folder, { limit: 3 })
+      if (found.count > 0) finding = { code: LINKED_FILES_CODE, row: folder, message: linkedFilesMessage(folder, found), warning: true }
+    } catch (error) {
+      this.#log.note(`hard links: could not look through ${folder}: ${messageOf(error)}`)
+      return
+    }
+    this.#linkedFiles.set(folder, finding)
+    this.#takeWarnings('linkedFiles', [...this.#linkedFiles.values()].filter((one) => one !== undefined))
   }
 
   /**
    * The warnings of a check that passed, of dsh's home and dump or of the running dsh: kept for the status answer and
    * agent.json, and logged when new.
    */
-  #takeWarnings(source: 'home' | 'running' | 'nestedGit' | 'windowsAccess' | 'network', findings: readonly CheckFinding[]): void {
+  #takeWarnings(source: 'home' | 'running' | 'nestedGit' | 'windowsAccess' | 'network' | 'linkedFiles', findings: readonly CheckFinding[]): void {
     const key = (finding: CheckFinding): string => `${finding.code}\0${finding.message}`
     const warnings = [...new Map(findings.filter((finding) => finding.warning === true).map((finding) => [key(finding), finding])).values()]
     const known = new Set(this.#allWarnings.map(key))
@@ -1056,7 +1079,7 @@ class Supervisor {
 
   async #fail(message: string, findings: readonly CheckFinding[]): Promise<void> {
     // The failure's findings say all there is, warnings included.
-    this.#warnings = { home: [], running: [], nestedGit: [], windowsAccess: [], network: [] }
+    this.#warnings = { home: [], running: [], nestedGit: [], windowsAccess: [], network: [], linkedFiles: [] }
     this.#lastError = { message, findings, at: new Date().toISOString() }
     this.#log.note(`not running: ${message}`)
     for (const finding of findings) this.#log.note(`  ${finding.code}: ${finding.message}`)

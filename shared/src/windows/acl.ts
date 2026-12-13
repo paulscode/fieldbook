@@ -32,6 +32,15 @@
 // FILE_DELETE_CHILD would let its `.git` be renamed). Windows' permissions cannot refuse a name that is not there yet,
 // so a `.git` made later is covered from the next refresh on (before each turn: WindowsProjectAccess).
 //
+// On each file in the project that is a hard link (a file with more than one name: pnpm's node_modules link into its
+// store, outside the project), before the folder's own entries are carried down to it: writes, WRITE_DAC and
+// WRITE_OWNER denied to the group, on that file alone (SEC3, measured: the grant's inherited entries and Low label land
+// on the one file, which is the store's too, and a command then changed the store's copy through the project's name).
+// Reads stay (node_modules is read), and DELETE stays, so that a command may still remove or replace the project's name
+// for it (as an install does); the store's own name is in a folder the group cannot write in. This is looked for when
+// the folder's entries are about to be carried down (a first grant, a grant again, a refresh that must write the
+// folder's entries again), not before every turn: a hard link made later gets nothing carried to it.
+//
 // What is added is recorded (AccessRecord), so that it can all be taken back (removeProjectAccess): at uninstall, when
 // the person forgets the folder, and when setup's group was made anew (its SID changes, so the grants are made again).
 //
@@ -39,6 +48,8 @@
 // (acl-native.ts), and tests can check it on any system.
 import { lstat, opendir } from 'node:fs/promises'
 import { win32 } from 'node:path'
+import { findLinkedFiles } from '../linked-files.ts'
+import type { LinkedFiles, LinkFs } from '../linked-files.ts'
 import { PROTECTED_IN_PROJECTS } from '../sandbox-runner.ts'
 
 /** Access rights (winnt.h), as Windows' SDDL writes them. */
@@ -51,6 +62,8 @@ export const RIGHTS = {
   denyWrite: 0x10156,
   /** denyWrite, WRITE_DAC and WRITE_OWNER: what a protected path denies the group. */
   protectedPath: 0xd0156,
+  /** WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, WRITE_DAC, WRITE_OWNER: a hard-linked file's (not DELETE). */
+  linkedFile: 0xc0116,
   delete: 0x10000,
   /** DELETE and FILE_DELETE_CHILD: the folder cannot be moved, nor what is in it removed through it. */
   deleteAndChild: 0x10040,
@@ -316,6 +329,11 @@ export function protectedAces(entry: ProtectedPath, groupSid: string): Ace[] {
   return [ace('D', entry.directory ? INHERIT : [], RIGHTS.protectedPath, groupSid)]
 }
 
+/** The DACL entry on a hard-linked file in a project: on that file alone. */
+export function linkedFileAce(groupSid: string): Ace {
+  return ace('D', [], RIGHTS.linkedFile, groupSid)
+}
+
 /** Whether a name at the top of a project is one other programs run what is in (any case: NTFS does not tell). */
 export function isProtectedAtTop(name: string): boolean {
   const lower = name.toLowerCase()
@@ -362,6 +380,21 @@ const nodeScanFs: ScanFs = {
     for await (const entry of dir) entries.push({ name: entry.name, ...(await entryKind(entry, () => lstat(win32.join(folder, entry.name)))) })
     return entries
   },
+}
+
+/** The hard-linked files of a project, on Windows: links (and other reparse points that are links) not followed. */
+const nodeLinkFs: LinkFs = {
+  async readdir(folder) {
+    return nodeScanFs.readdir(folder)
+  },
+  async links(path) {
+    return (await lstat(path)).nlink
+  },
+}
+
+/** The hard-linked files in a project, as Windows names them. */
+export function findProjectLinkedFiles(project: string): Promise<LinkedFiles> {
+  return findLinkedFiles(project, { fs: nodeLinkFs, join: win32.join, limit: Number.POSITIVE_INFINITY })
 }
 
 /**
@@ -453,6 +486,12 @@ export interface AclBackend {
    * read, write and owner changes operate on the same verified object.
    */
   open?(path: string, options?: { readonly root?: string | undefined }): Promise<AclTarget>
+  /**
+   * Open many paths under `root`, one after another (never two at once), as `open` does with that root, keeping the
+   * root and the folders on the way to the last one open between them: a walk through a big folder opens each folder
+   * once, not once for every file in it.
+   */
+  walk?<T>(root: string, body: (open: (path: string) => Promise<AclTarget>) => Promise<T>): Promise<T>
 }
 
 async function withTarget<T>(backend: AclBackend, path: string, options: { readonly root?: string | undefined } | undefined, body: (target: AclTarget) => Promise<T>): Promise<T> {
@@ -494,6 +533,13 @@ export interface ProjectRecord {
   readonly label: { readonly set: string; readonly before: string | undefined } | undefined
   /** The protected paths in it, and what each was given. */
   readonly protected: readonly PathRecord[]
+  /**
+   * The hard-linked files in it, and what each was given; `undefined` where they were never looked for (a record from
+   * before SEC3: looked for at the next refresh).
+   */
+  readonly linked?: readonly PathRecord[] | undefined
+  /** One of them could not be given its entry: looked for again at the next refresh. */
+  readonly linkedAgain?: boolean | undefined
   /** A grant under this group's SID was begun and not finished (the record before it is kept whole meanwhile). */
   readonly pendingGroupSid?: string | undefined
   /** When it was granted, and last refreshed (ms). */
@@ -562,14 +608,48 @@ export async function removeFromPath(backend: AclBackend, path: string, named: r
       return removed.length
     })
   } catch (error) {
-    if (isGone(error)) return 0
+    // Gone; or, outside a project (a read grant's tool folder), a link now: what was granted is no longer at that
+    // path, and the link is never changed (taken as gone, so that uninstall does not keep failing on it).
+    if (isGone(error) || (root === undefined && isLinkNow(error))) return 0
     throw error
   }
+}
+
+/** Whether a change was refused because a link is at the path now (acl-native.ts says so). */
+function isLinkNow(error: unknown): boolean {
+  return (error as { link?: unknown }).link === true
 }
 
 function isGone(error: unknown): boolean {
   const code = (error as { code?: unknown }).code
   return code === 'ENOENT' || code === 'ENOTDIR' || code === 2 || code === 3 || code === 267
+}
+
+/**
+ * Deny the group writes to each hard-linked file in a project (linkedFileAce), before the folder's own entries are
+ * carried down to it. Those recorded before stay recorded (taken back with the rest), whether or not still linked.
+ * A file that could not be given its entry is named in `failed` by its path (so its folder is not marked ready), and
+ * `whole` is false: the record then says to look again at the next refresh. Folders that
+ * could not be looked in are said as a scan's are.
+ */
+export async function protectLinkedFiles(backend: AclBackend, real: string, groupSid: string, earlier: readonly PathRecord[], find: (path: string) => Promise<LinkedFiles> = findProjectLinkedFiles): Promise<{ readonly linked: PathRecord[]; readonly failed: string[]; readonly found: LinkedFiles; readonly whole: boolean }> {
+  const found = await find(real)
+  const failed = found.unreadable.map((line) => `could not look in ${line}`)
+  if (found.partial && found.unreadable.length === 0) failed.push(`${real} is too big to look through whole for hard links: those past the first files were not looked through`)
+  const linked = new Map(earlier.map((entry) => [entry.path.toLowerCase(), entry]))
+  let whole = true
+  for (const path of found.files) {
+    try {
+      const { added } = await addToPath(backend, path, [linkedFileAce(groupSid)], undefined, { root: real })
+      const was = linked.get(path.toLowerCase())
+      linked.set(path.toLowerCase(), { path, added: unique([...(was?.added ?? []), ...added]) })
+    } catch (error) {
+      if (isGone(error)) continue
+      whole = false
+      failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return { linked: [...linked.values()], failed, found, whole }
 }
 
 /** What granting or refreshing a project did. */
@@ -588,15 +668,17 @@ export interface GrantOutcome {
  * the entry this grant gives them (measured on the test machine: taking that entry off first left the person unable
  * to give such a file its new entries).
  */
-export async function grantProject(backend: AclBackend, { folder, real, ids, earlier, now = Date.now(), scan = (path: string) => scanProject(path) }: { folder: string; real: string; ids: AccessIds; earlier?: ProjectRecord | undefined; now?: number; scan?: (path: string) => Promise<ProjectScan> }): Promise<GrantOutcome> {
+export async function grantProject(backend: AclBackend, { folder, real, ids, earlier, now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles }: { folder: string; real: string; ids: AccessIds; earlier?: ProjectRecord | undefined; now?: number; scan?: (path: string) => Promise<ProjectScan>; linked?: (path: string) => Promise<LinkedFiles> }): Promise<GrantOutcome> {
   const wanted = projectAces(ids)
+  const changed = earlier !== undefined && !sameIds(earlier.ids, ids)
+  // The hard-linked files first: the folder's entries are carried down to everything in it as soon as it has them.
+  const links = await protectLinkedFiles(backend, real, ids.groupSid, changed ? [] : (earlier?.linked ?? []), findLinked)
   const root = await addToPath(backend, real, wanted, projectLabel(), { root: real })
   // What the earlier grant added that this one asks for too stays Fieldbook's (the person's entry, OWNER RIGHTS', and
   // the label, when only the group changed); the rest of it goes once the new grant is on.
   const earlierRoot = earlier?.root ?? []
   const keptRoot = earlierRoot.filter((text) => wanted.some((entry) => sameAce(entry, parseAce(text))))
   const label = root.labelSet ? { set: projectLabel().raw, before: root.labelBefore } : earlier?.label
-  const changed = earlier !== undefined && !sameIds(earlier.ids, ids)
   const base: ProjectRecord = {
     folder,
     real,
@@ -605,12 +687,23 @@ export async function grantProject(backend: AclBackend, { folder, real, ids, ear
     root: unique([...keptRoot, ...root.added]),
     label,
     protected: changed ? [] : (earlier?.protected ?? []),
+    linked: links.linked,
+    linkedAgain: !links.whole,
     grantedAt: changed ? now : (earlier?.grantedAt ?? now),
     refreshedAt: now,
   }
-  const outcome = await refreshProject(backend, base, { now, scan })
+  const refreshed = await refreshProject(backend, base, { now, scan, linked: findLinked })
+  // (A hard-linked file that could not be protected is tried again by that refresh, and said once.)
+  const outcome = { ...refreshed, failed: unique([...links.failed, ...refreshed.failed]) }
   if (!changed) return outcome
   const failed = [...outcome.failed]
+  for (const entry of earlier.linked ?? []) {
+    try {
+      await removeFromPath(backend, entry.path, [], [earlier.ids.groupSid].filter((sid) => sid !== ids.groupSid), undefined, { root: real })
+    } catch (error) {
+      failed.push(`${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
   for (const entry of earlier.protected) {
     try {
       await removeFromPath(backend, entry.path, entry.added.filter((text) => !text.endsWith(`;${ids.groupSid})`)), [earlier.ids.groupSid].filter((sid) => sid !== ids.groupSid), undefined, { root: real })
@@ -646,10 +739,25 @@ export async function plannedGrant(backend: AclBackend, real: string, ids: Acces
  * not found now has its entries taken off where it still is (it was renamed, or is no longer a repository), and stays
  * in the record where that fails or the folder could not be looked through whole.
  */
-export async function refreshProject(backend: AclBackend, record: ProjectRecord, { now = Date.now(), scan = (path: string) => scanProject(path) }: { now?: number; scan?: (path: string) => Promise<ProjectScan> } = {}): Promise<GrantOutcome> {
+export async function refreshProject(backend: AclBackend, record: ProjectRecord, { now = Date.now(), scan = (path: string) => scanProject(path), linked: findLinked = findProjectLinkedFiles }: { now?: number; scan?: (path: string) => Promise<ProjectScan>; linked?: (path: string) => Promise<LinkedFiles> } = {}): Promise<GrantOutcome> {
   const failed: string[] = []
   let root = record.root
   let label = record.label
+  let linked = record.linked
+  let linkedAgain = record.linkedAgain
+  try {
+    // The folder's entries are about to be written again (and so carried down again), or its hard-linked files were
+    // never looked for (a grant from before SEC3): they are looked for, and kept from commands, first.
+    const planned = linked === undefined || linkedAgain === true ? undefined : await plannedGrant(backend, record.real, record.ids)
+    if (planned === undefined || planned.root.length > 0 || planned.label !== undefined) {
+      const links = await protectLinkedFiles(backend, record.real, record.ids.groupSid, linked ?? [], findLinked)
+      linked = links.linked
+      linkedAgain = !links.whole
+      failed.push(...links.failed)
+    }
+  } catch (error) {
+    failed.push(`${record.real}: ${error instanceof Error ? error.message : String(error)}`)
+  }
   try {
     const again = await addToPath(backend, record.real, projectAces(record.ids), projectLabel(), { root: record.real })
     root = unique([...root, ...again.added])
@@ -688,7 +796,7 @@ export async function refreshProject(backend: AclBackend, record: ProjectRecord,
       failed.push(`${earlier.path}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
-  return { record: { ...record, root, label, protected: paths, refreshedAt: now }, failed, scan: found }
+  return { record: { ...record, root, label, protected: paths, linked, linkedAgain, refreshedAt: now }, failed, scan: found }
 }
 
 /**
@@ -706,40 +814,64 @@ export async function returnOwnership(backend: AclBackend, folder: string, owner
   // folder's): those naming the group, the accounts or the project go, and an explicit Low label.
   const named = new Set([...owners, ...strip].map(normalSid))
   let changed = 0
-  const give = async (path: string): Promise<void> => {
-    try {
-      await withTarget(backend, path, { root: folder }, async (target) => {
-        if (target.owner === undefined || target.setOwner === undefined) return
-        if (!theirs.has(normalSid(await target.owner()))) return
-        await target.setOwner(personSid)
-        changed += 1
-        const now = parseSddl(await target.read())
-        const { acl, removed } = now.dacl === null ? { acl: null, removed: [] } : removeAces(now.dacl, (entry) => named.has(entry.sid))
-        const low = now.label?.aces.some((entry) => entry.type === 'ML' && isExplicit(entry) && entry.sid === LOW_LABEL_SID) === true
-        if (removed.length > 0 || low) await target.write({ dacl: removed.length > 0 && acl !== null ? aclText('D', acl) : undefined, label: low ? 'S:' : undefined })
-      })
-    } catch (error) {
-      if (!isGone(error) && failed.length < 20) failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
+  const visit = async (open: (path: string) => Promise<AclTarget>): Promise<void> => {
+    const give = async (path: string): Promise<void> => {
+      try {
+        const target = await open(path)
+        try {
+          if (target.owner === undefined || target.setOwner === undefined) return
+          if (!theirs.has(normalSid(await target.owner()))) return
+          await target.setOwner(personSid)
+          changed += 1
+          const now = parseSddl(await target.read())
+          const { acl, removed } = now.dacl === null ? { acl: null, removed: [] } : removeAces(now.dacl, (entry) => named.has(entry.sid))
+          const low = now.label?.aces.some((entry) => entry.type === 'ML' && isExplicit(entry) && entry.sid === LOW_LABEL_SID) === true
+          if (removed.length > 0 || low) await target.write({ dacl: removed.length > 0 && acl !== null ? aclText('D', acl) : undefined, label: low ? 'S:' : undefined })
+        } finally {
+          target.close()
+        }
+      } catch (error) {
+        if (!isGone(error) && failed.length < 20) failed.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    await give(folder)
+    const queue = [folder]
+    for (let folders = 0; queue.length > 0 && folders < MAX_SCANNED_FOLDERS; folders += 1) {
+      const next = queue.shift() as string
+      let entries: Awaited<ReturnType<ScanFs['readdir']>>
+      try {
+        entries = await fs.readdir(next)
+      } catch (error) {
+        // A folder that is gone has nothing to give back.
+        if (!isGone(error) && failed.length < 20) failed.push(`${next}: ${error instanceof Error ? error.message : String(error)}`)
+        continue
+      }
+      for (const entry of entries) {
+        if (entry.link) continue
+        const path = join(next, entry.name)
+        await give(path)
+        if (entry.directory) queue.push(path)
+      }
     }
   }
-  await give(folder)
-  const queue = [folder]
-  for (let folders = 0; queue.length > 0 && folders < MAX_SCANNED_FOLDERS; folders += 1) {
-    const next = queue.shift() as string
-    let entries: Awaited<ReturnType<ScanFs['readdir']>>
-    try {
-      entries = await fs.readdir(next)
-    } catch (error) {
-      // A folder that is gone has nothing to give back.
-      if (!isGone(error) && failed.length < 20) failed.push(`${next}: ${error instanceof Error ? error.message : String(error)}`)
-      continue
+  // Through one walk where the backend has it (each folder opened once, its files one after another), else each path
+  // opened from the folder anew.
+  const one = async (path: string): Promise<AclTarget> => {
+    if (backend.open !== undefined) return backend.open(path, { root: folder })
+    return {
+      read: () => backend.read(path),
+      write: (change) => backend.write(path, change),
+      owner: backend.owner === undefined ? undefined : () => (backend.owner as (target: string) => Promise<string>)(path),
+      setOwner: backend.setOwner === undefined ? undefined : (sid) => (backend.setOwner as (target: string, ownerSid: string) => Promise<void>)(path, sid),
+      close: () => undefined,
     }
-    for (const entry of entries) {
-      if (entry.link) continue
-      const path = join(next, entry.name)
-      await give(path)
-      if (entry.directory) queue.push(path)
-    }
+  }
+  try {
+    if (backend.walk !== undefined) await backend.walk(folder, visit)
+    else await visit(one)
+  } catch (error) {
+    // The folder itself could not be opened for the walk (gone, or a link now).
+    if (!isGone(error)) failed.push(`${folder}: ${error instanceof Error ? error.message : String(error)}`)
   }
   return { changed, failed }
 }
@@ -753,7 +885,7 @@ export async function returnOwnership(backend: AclBackend, folder: string, owner
 export async function removeProjectAccess(backend: AclBackend, record: ProjectRecord, groupSids: readonly string[] = [record.ids.groupSid], owners: readonly string[] = []): Promise<string[]> {
   const failed: string[] = []
   if (owners.length > 0) failed.push(...(await returnOwnership(backend, record.real, owners, record.ids.personSid, { strip: [...groupSids, record.ids.projectSid] })).failed)
-  for (const entry of record.protected) {
+  for (const entry of [...record.protected, ...(record.linked ?? [])]) {
     try {
       await removeFromPath(backend, entry.path, entry.added, groupSids, undefined, { root: record.real })
     } catch (error) {
