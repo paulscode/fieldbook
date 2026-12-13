@@ -28,7 +28,7 @@ describe('hard-linked files in a project (SEC3)', () => {
     expect(found).toEqual({ files: [join(project, 'node_modules', '.pnpm', 'pkg', 'a.js')], count: 1, partial: false, unreadable: [] })
     expect(linkedFilesMessage(project, found)).toContain('node_modules/.pnpm/pkg/a.js')
     // Names skipped (the supervisor's `.git`, read-only to commands on Linux and macOS) are not looked into.
-    expect((await findLinkedFiles(project, { skip: (name) => name === 'node_modules' })).count).toBe(0)
+    expect((await findLinkedFiles(project, { skip: (path) => path === join(project, 'node_modules') })).count).toBe(0)
     // A folder that is not there has nothing in it.
     expect(await findLinkedFiles(join(root, 'gone'))).toEqual({ files: [], count: 0, partial: false, unreadable: [] })
   })
@@ -51,5 +51,6 @@ describe('hard-linked files in a project (SEC3)', () => {
     expect(found).toEqual({ files: ['/p/b'], count: 2, partial: true, unreadable: ['/p/locked: EACCES: permission denied'] })
     expect(linkedFilesMessage('/p', found)).toContain('2 files that are hard links (b, and 1 more)')
     expect((await findLinkedFiles('/p', { fs, maxEntries: 2 })).partial).toBe(true)
+    expect(linkedFilesMessage('/p', { files: [], count: 0, partial: true, unreadable: [] })).toContain('could not look through all of /p')
   })
 })

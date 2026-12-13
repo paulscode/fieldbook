@@ -98,6 +98,8 @@ import { makeOwnFolder } from '../own-folders.ts'
 
 /** The most entries the supervisor reads looking for hard-linked files in a session's folder (Linux and macOS). */
 const LINKED_FILES_MAX_ENTRIES = 500_000
+/** How long a folder's look for hard links stands before a session beginning there looks again. */
+const LINKED_FILES_AGAIN_MS = 10 * 60_000
 
 export interface ServeAgentOptions {
   readonly paths: FieldbookPaths
@@ -323,6 +325,8 @@ class Supervisor {
   /** Linux and macOS: what each folder a session began in was found to hold of hard-linked files (SEC3), by folder. */
   readonly #linkedFiles = new Map<string, CheckFinding | undefined>()
   readonly #linkedLooking = new Set<string>()
+  /** When each folder was last looked through for hard links (ms): not again within LINKED_FILES_AGAIN_MS. */
+  readonly #linkedLooked = new Map<string, number>()
   /** Undo's snapshots of each session's folder, taken as its turns begin and end (PLAN §4.6). */
   readonly #checkpoints: AgentCheckpoints
   /** The network proxy for the commands, with "Ask per site" and "Every site"; kept from one start of dsh to the next. */
@@ -771,13 +775,18 @@ class Supervisor {
    */
   async #lookForLinkedFiles(folder: string): Promise<void> {
     if (this.#linkedLooking.has(folder)) return
+    if (Date.now() - (this.#linkedLooked.get(folder) ?? -Infinity) < LINKED_FILES_AGAIN_MS) return
     this.#linkedLooking.add(folder)
     let finding: CheckFinding | undefined
     try {
-      // .git is read-only to commands on Linux and macOS: its hard links (a `git clone --local`'s objects) are safe.
+      // The folder's own .git is read-only to commands on Linux and macOS (a nested one is not): its hard links (a `git
+      // clone --local`'s objects) are safe. By name as the file system compares it: without case on macOS (APFS).
       // At most half a million entries: a session in a home folder is not walked whole.
-      const found = await findLinkedFiles(folder, { limit: 3, maxEntries: LINKED_FILES_MAX_ENTRIES, skip: (name) => name.toLowerCase() === '.git' })
-      if (found.count > 0) finding = { code: LINKED_FILES_CODE, row: folder, message: linkedFilesMessage(folder, found), warning: true }
+      const top = join(folder, '.git')
+      const same = process.platform === 'darwin' ? (path: string) => path.toLowerCase() === top.toLowerCase() : (path: string) => path === top
+      const found = await findLinkedFiles(folder, { limit: 3, maxEntries: LINKED_FILES_MAX_ENTRIES, skip: same })
+      this.#linkedLooked.set(folder, Date.now())
+      if (found.count > 0 || found.partial) finding = { code: LINKED_FILES_CODE, row: folder, message: linkedFilesMessage(folder, found), warning: true }
     } catch (error) {
       this.#log.note(`hard links: could not look through ${folder}: ${messageOf(error)}`)
       return
